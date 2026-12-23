@@ -318,7 +318,7 @@ void TestSingleScreenInput() {
         Require(std::fabs(delay.NextDelayMs() - (7.0 - InputFrameDelay::kMarginMs)) < 1e-9,
                 "frame delay counts the applied delay into the slack");
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) delay.Observe(true, 40.0, 0.0);
-        Require(delay.NextDelayMs() == InputFrameDelay::kCapMs, "frame delay is capped");
+        Require(delay.NextDelayMs() == InputFrameDelay::kPairCapMs, "pair frame delay is capped at 24.0 ms");
         delay.Observe(true, 0.2, 6.0);   // near miss
         Require(delay.NextDelayMs() == 0.0, "a near miss stops the frame delay");
         InputFrameDelay reset;
@@ -327,19 +327,27 @@ void TestSingleScreenInput() {
         Require(reset.NextDelayMs() == 0.0, "a pass that is not a pair resets the frame delay");
 
         // Multi-bucket InputFrameDelay Stage 1: all 4 cadence buckets track
-        // independent sliding windows with 2.5 ms margin, 10.5 ms cap, soft
-        // vs hard two-tier backoff, and 30-pass cooldown isolation.
+        // independent sliding windows with 2.0 ms margin, 12.5 ms cap, soft
+        // vs hard two-tier backoff, and 16-pass cooldown isolation.
         using Bucket = InputFrameDelay::CadenceBucket;
         using Headroom = InputFrameDelay::RenderHeadroomSample;
-        Require(InputFrameDelay::kMarginMs == 2.5 &&
-                    InputFrameDelay::kCapMs == 10.5 &&
-                    InputFrameDelay::kSingleStepCapMs == 10.5 &&
-                    InputFrameDelay::kHardNearMissMs == 0.75 &&
-                    InputFrameDelay::kSoftNearMissMs == 1.75 &&
-                    InputFrameDelay::kCooldownPasses == 30U &&
-                    InputFrameDelay::kRenderMarginMs == 3.0 &&
-                    InputFrameDelay::kRenderMinSafeSlackMs == 2.5 &&
-                    InputFrameDelay::kMaxCrossBoundaryMs == 4.0,
+        Require(InputFrameDelay::kWindow == 12U &&
+                    InputFrameDelay::kMarginMs == 2.0 &&
+                    InputFrameDelay::kCapMs == 12.5 &&
+                    InputFrameDelay::kSingleStepCapMs == 12.5 &&
+                    InputFrameDelay::kPairCapMs == 24.0 &&
+                    InputFrameDelay::kPairTotalDelayCapMs == 28.0 &&
+                    InputFrameDelay::kHardNearMissMs == 0.25 &&
+                    InputFrameDelay::kSoftNearMissMs == 1.50 &&
+                    InputFrameDelay::kCooldownPasses == 6U &&
+                    InputFrameDelay::kRenderMarginMs == 2.5 &&
+                    InputFrameDelay::kRenderMinSafeSlackMs == 1.0 &&
+                    InputFrameDelay::kMaxCrossBoundaryMs == 6.0 &&
+                    InputFrameDelay::kRenderCooldownPasses == 12U &&
+                    InputFrameDelay::kSoftRenderCooldownPasses == 6U &&
+                    InputFrameDelay::kStage1RenderStepDownMs == 1.0 &&
+                    InputFrameDelay::kStage1RenderRecoveryStepMs == 1.0 &&
+                    InputFrameDelay::kStage1RenderRecoveryPasses == 6U,
                 "InputFrameDelay Stage 1/2 constants mismatch");
         InputFrameDelay multi;
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
@@ -348,46 +356,46 @@ void TestSingleScreenInput() {
             multi.Observe(12.5, Bucket::SingleNonStep);
             multi.Observe(Bucket::Native30, 10.0, 1.0);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 8.5) < 1e-9,
-                "Pair bucket reports independent slack minus 2.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
-                "SingleStep bucket reports slack minus 2.5 ms margin");
-        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 10.0) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - 9.0) < 1e-9,
+                "Pair bucket reports independent slack minus 2.0 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 4.5) < 1e-9,
+                "SingleStep bucket reports slack minus 2.0 ms margin");
+        Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - 10.5) < 1e-9,
                 "SingleNonStep bucket tracks independent slack without resetting Pair");
-        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 8.5) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Native30) - 9.0) < 1e-9,
                 "Native30 bucket counts applied delay into its independent window");
 
-        // All four cadence buckets cap at 10.5 ms in Stage 1.
+        // Single-refresh buckets cap at 12.5 ms in Stage 1; Pair (33.33 ms) caps at 24.0 ms.
         for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
             multi.Observe(30.0, Bucket::Pair);
             multi.Observe(30.0, Bucket::SingleStep);
             multi.Observe(30.0, Bucket::SingleNonStep);
             multi.Observe(30.0, Bucket::Native30);
         }
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
-                "Pair bucket caps at 10.5 ms");
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9,
+                "Pair bucket caps at 24.0 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep bucket caps at 10.5 ms");
+                "SingleStep bucket caps at 12.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9,
-                "SingleNonStep bucket caps at 10.5 ms");
+                "SingleNonStep bucket caps at 12.5 ms");
         Require(std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
-                "Native30 bucket caps at 10.5 ms");
+                "Native30 bucket caps at 12.5 ms");
 
-        // Soft near-miss (0.75 <= wait < 1.75): proportional step-down clamping
+        // Soft near-miss (0.25 <= wait < 1.50): proportional step-down clamping
         // the window to observed slack without oscillating to 0.0 ms.
-        multi.Observe(Bucket::SingleStep, 1.25, 8.0); // slack = 9.25 -> delay steps down to 6.75 ms
-        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 6.75) < 1e-9,
+        multi.Observe(Bucket::SingleStep, 0.60, 8.65); // slack = 9.25 -> delay steps down to 7.25 ms
+        Require(std::fabs(multi.DelayMs(Bucket::SingleStep) - 7.25) < 1e-9,
                 "SingleStep soft near-miss must step down proportionally without dropping to zero");
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9,
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9,
                 "SingleStep soft near-miss does not disturb other buckets");
 
-        // Hard near-miss (< 0.75 ms) on SingleStep triggers instant drop to 0.0
+        // Hard near-miss (< 0.25 ms) on SingleStep triggers instant drop to 0.0
         // and cooldown ONLY on SingleStep; all other buckets stay untouched.
-        multi.Observe(0.70, Bucket::SingleStep);
+        multi.Observe(0.20, Bucket::SingleStep);
         Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                 "SingleStep hard near-miss immediately drops SingleStep delay to zero");
-        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kCapMs) < 1e-9 &&
+        Require(std::fabs(multi.DelayMs(Bucket::Pair) - InputFrameDelay::kPairCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::SingleNonStep) - InputFrameDelay::kCapMs) < 1e-9 &&
                     std::fabs(multi.DelayMs(Bucket::Native30) - InputFrameDelay::kCapMs) < 1e-9,
                 "SingleStep hard backoff does not disturb Pair, SingleNonStep, or Native30");
@@ -395,58 +403,82 @@ void TestSingleScreenInput() {
         const size_t recoveryPasses =
             std::max<size_t>(InputFrameDelay::kCooldownPasses, InputFrameDelay::kWindow);
         for (size_t pass = 0; pass + 1U < recoveryPasses; ++pass) {
-            multi.Observe(14.0, Bucket::SingleStep);
+            multi.Observe(16.0, Bucket::SingleStep);
             Require(multi.DelayMs(Bucket::SingleStep) == 0.0,
                     "SingleStep remains at zero until cooldown and window recover");
         }
-        multi.Observe(14.0, Bucket::SingleStep);
+        multi.Observe(16.0, Bucket::SingleStep);
         Require(std::fabs(multi.DelayMs(Bucket::SingleStep) -
                           InputFrameDelay::kSingleStepCapMs) < 1e-9,
-                "SingleStep resumes cleanly once 30-pass cooldown and 32-pass window finish");
+                "SingleStep resumes cleanly once cooldown and window finish");
 
         // Stage 2 cross-boundary closed-loop controller:
-        // Ramps up to +4.0 ms when TailFence finishes before swap and render
-        // headroom exists, does not falsely trip Stage 1 hard-backoff when
-        // submitWaitMs == 0 during intentional crossing, and instantly zeroes
-        // Stage 2 in 1 frame on any unsafe render sample while keeping Stage 1 intact.
+        // Ramps up to +6.0 ms when TailFence finishes before swap and render
+        // headroom exists, never applies Stage 2 on SingleNonStep, does not
+        // falsely trip Stage 1 hard-backoff when submitWaitMs == 0 during
+        // intentional crossing, and instantly zeroes Stage 2 in 1 frame on any
+        // unsafe render sample while keeping Stage 1 intact.
         {
             InputFrameDelay cross;
             Require(cross.CrossBoundaryEnabled(), "Stage 2 cross-boundary enabled by default");
-            const Headroom healthy{0.0, 9.0, 8.0, true, false};
+            const Headroom healthy{0.0, 10.0, 9.5, true, false};
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 11.5, 0.0); // Stage 1 = 9.0 ms
+                cross.Observe(Bucket::SingleStep, 11.0, 0.0); // Stage 1 = 9.0 ms
                 cross.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
+                cross.Observe(Bucket::SingleNonStep, 11.0, 0.0);
+                cross.ObserveRenderHeadroom(Bucket::SingleNonStep, healthy);
             }
             Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                     "Stage 1 reaches 9.0 ms");
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
-                    "Stage 2 ramps up to +4.0 ms cap when GPU and render headroom are healthy");
-            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
+                    "Stage 2 ramps up to +6.0 ms cap when GPU and render headroom are healthy");
+            Require(std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
                     "Total delay combines Stage 1 + Stage 2");
+            Require(cross.CrossBoundaryDelayMs(Bucket::SingleNonStep) == 0.0 &&
+                        std::fabs(cross.Stage1DelayMs(Bucket::SingleNonStep) - 9.0) < 1e-9,
+                    "SingleNonStep stays strictly pre-boundary so in-between frames keep full GPU budget");
 
-            // Total delay caps cleanly at Stage 1 (10.5) + Stage 2 (4.0) = 14.5 ms.
+            // Total delay caps cleanly at kTotalDelayCapMs (16.0 ms) even when
+            // Stage 1 (12.5) + Stage 2 (6.0) = 18.5 ms.
             InputFrameDelay capped;
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                capped.Observe(Bucket::Native30, 15.0, 0.0);
+                capped.Observe(Bucket::Native30, 16.0, 0.0);
                 capped.ObserveRenderHeadroom(Bucket::Native30, healthy);
             }
-            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 10.5) < 1e-9 &&
-                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 4.0) < 1e-9 &&
-                        std::fabs(capped.DelayMs(Bucket::Native30) - 14.5) < 1e-9,
-                    "Stage 1 + Stage 2 total delay respects 10.5 + 4.0 ms caps");
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Native30) - 12.5) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Native30) - 6.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Native30) - 16.0) < 1e-9,
+                    "Stage 1 + Stage 2 total delay respects 16.0 ms ceiling");
+            for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                capped.Observe(Bucket::Pair, 28.0, 0.0);
+                capped.ObserveRenderHeadroom(Bucket::Pair, healthy);
+            }
+            Require(std::fabs(capped.Stage1DelayMs(Bucket::Pair) - 24.0) < 1e-9 &&
+                        std::fabs(capped.CrossBoundaryDelayMs(Bucket::Pair) - 6.0) < 1e-9 &&
+                        std::fabs(capped.DelayMs(Bucket::Pair) - 28.0) < 1e-9,
+                    "Pair (33.33 ms) Stage 1 + Stage 2 total delay respects 28.0 ms ceiling");
 
             // During normal cross-boundary operation, submitWaitMs == 0.0 while
-            // applied == 13.0, expectedCross == 4.0, renderIdleMs == 1.5:
-            // effectiveWait = 0 + 4.0 - 1.5 = 2.5 >= 1.75 (healthy) and
-            // slack = 0 + 13.0 - 1.5 = 11.5 (Stage 1 stays 9.0 ms, zero false backoff!).
+            // applied == 15.0, expectedCross == 6.0, renderIdleMs == 4.0:
+            // effectiveWait = 0 + 6.0 - 4.0 = 2.0 >= 1.50 (healthy) and
+            // slack = 0 + 15.0 - 4.0 = 11.0 (Stage 1 stays 9.0 ms, zero false backoff!).
             for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                cross.Observe(Bucket::SingleStep, 0.0, 13.0, 4.0, 1.5);
-                cross.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, true, false});
+                cross.Observe(Bucket::SingleStep, 0.0, 15.0, 6.0, 4.0);
+                cross.ObserveRenderHeadroom(Bucket::SingleStep, {4.0, 6.0, 5.5, true, false});
             }
             Require(std::fabs(cross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
-                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9 &&
-                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 13.0) < 1e-9,
+                        std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9 &&
+                        std::fabs(cross.DelayMs(Bucket::SingleStep) - 15.0) < 1e-9,
                     "Stage 2 crossing D_{K-1} must not falsely trigger Stage 1 hard-backoff");
+
+            // Soft near-miss cools Stage 2 while smoothly stepping Stage 1 down.
+            {
+                InputFrameDelay softTest = cross;
+                softTest.Observe(Bucket::SingleStep, 0.0, 15.0, 6.0, 5.2); // effectiveWait = 0.8 (soft)
+                Require(softTest.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(softTest.Stage1DelayMs(Bucket::SingleStep) - 7.8) < 1e-9,
+                        "soft near-miss cools Stage 2 while keeping Stage 1 smoothly stepped down");
+            }
 
             // Disabling cross-boundary zeroes Stage 2 immediately while preserving Stage 1.
             cross.SetCrossBoundaryEnabled(false);
@@ -454,25 +486,40 @@ void TestSingleScreenInput() {
                         std::fabs(cross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                     "SetCrossBoundaryEnabled(false) disables Stage 2 while keeping Stage 1");
             cross.SetCrossBoundaryEnabled(true);
-            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 4.0) < 1e-9,
+            Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
                     "SetCrossBoundaryEnabled(true) restores Stage 2");
 
-            // Each unsafe render condition must zero Stage 2 in 1 frame while
-            // preserving Stage 1 intact.
-            const std::array<Headroom, 4> unsafeSamples{{
+            // Late GPU tail or missed deadline must zero Stage 2 in 1 frame
+            // while preserving Stage 1 intact.
+            const std::array<Headroom, 2> hardUnsafeSamples{{
                 {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
                 {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
-                {1.5, 2.4, 5.5, true, false},  // PacerWaitMs < 2.5
-                {1.5, 6.5, 2.4, true, false},  // GpuWallSlackMs < 2.5
             }};
-            for (const auto& bad : unsafeSamples) {
+            for (const auto& bad : hardUnsafeSamples) {
                 InputFrameDelay testCross = cross;
                 testCross.ObserveRenderHeadroom(Bucket::SingleStep, bad);
                 Require(testCross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "unsafe render headroom sample must instantly zero Stage 2");
+                        "late GPU/deadline sample must instantly zero Stage 2");
                 Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
                             std::fabs(testCross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
+            }
+            // Tight (but on-time) render slack steps Stage 2 down proportionally
+            // without sawtoothing to 0 when totalHeadroom > kRenderMarginMs, and
+            // zeroes Stage 2 cleanly when totalHeadroom <= kRenderMarginMs.
+            {
+                InputFrameDelay tightSoft = cross;
+                tightSoft.ObserveRenderHeadroom(Bucket::SingleStep, {4.5, 0.9, 5.5, true, false});
+                // totalHeadroom = 0.9 + 4.5 = 5.4 -> Stage 2 steps down to 5.4 - 2.5 = 2.9 ms.
+                Require(std::fabs(tightSoft.CrossBoundaryDelayMs(Bucket::SingleStep) - 2.9) < 1e-9 &&
+                            std::fabs(tightSoft.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "tight on-time slack steps Stage 2 down proportionally without sawtoothing to zero");
+                InputFrameDelay tightZero = cross;
+                tightZero.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 0.9, true, false});
+                // totalHeadroom = 0.9 + 1.5 = 2.4 <= 2.5 -> Stage 2 clamps to 0.0 ms.
+                Require(tightZero.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(tightZero.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "tight slack below render margin clamps Stage 2 to 0 while keeping Stage 1");
             }
 
             // ComputeRenderGpuWallSlackMs must subtract render-thread CPU lead
@@ -490,46 +537,77 @@ void TestSingleScreenInput() {
             Require(std::fabs(heavyCpuSlack - (16.67 - 13.5)) < 1e-6,
                     "heavy render CPU enforces renderBusy + 1.5 ms tail bound");
 
-            // Closed-loop Stage 1 render backoff: persistent late GPU tails
-            // AFTER Stage 2 is already cooling smoothly step Stage 1 down by
-            // kStage1RenderStepDownMs until frames finish on time, while tight
-            // slack alone leaves Stage 1 untouched, and clean streaks recover.
+            // Closed-loop Stage 1 render backoff:
+            // - Pure GPU-bound frames with RenderIdleMs == 0 and DeadlineMissed == false
+            //   zero Stage 2 but NEVER falsely lock out Stage 1 (Stage 1 finishes before D_{K-1}).
+            // - Genuine causal misses (DeadlineMissed or RenderIdleMs > 0.25 with late GPU)
+            //   while Stage 2 is already off step Stage 1 down smoothly and recover cleanly.
             {
                 InputFrameDelay backoff = cross;
-                const Headroom lateGpu{0.0, 5.0, 4.0, false, false};
-                const Headroom tightOnly{0.0, 2.0, 4.0, true, false};
-                // 1st late GPU sample: zeroes Stage 2, keeps Stage 1 at 9.0 ms.
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
+                const Headroom gpuOnlyNoIdle{0.0, 5.0, 4.0, false, false};
+                const Headroom renderStarvedLateGpu{0.8, 5.0, 4.0, false, false};
+                const Headroom deadlineMissNoIdle{0.0, 0.0, 4.0, true, true};
+                const Headroom deadlineMissWithIdle{0.6, 0.0, 4.0, true, true};
+                const Headroom tightOnly{0.0, 0.5, 4.0, true, false};
+                // Repeated pure GPU-bound frames and non-causal deadline misses
+                // (RenderIdleMs == 0) cool Stage 2 without falsely locking out Stage 1.
+                for (int i = 0; i < 5; ++i) {
+                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                }
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
                 Require(backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
                             std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
-                        "first late GPU sample only zeroes Stage 2");
+                        "non-causal GPU/deadline misses with zero render idle must not falsely lock out Stage 1");
                 // Tight slack alone while Stage 2 is cooling does NOT penalise Stage 1.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "tight slack alone must not penalise Stage 1");
-                // 2nd & 3rd late GPU samples while Stage 2 is off step Stage 1 down by 1.5 ms each.
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.5) < 1e-9,
-                        "persistent late GPU while Stage 2 is off steps Stage 1 down by 1.5 ms");
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, lateGpu);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
-                        "continued late GPU keeps stepping Stage 1 down smoothly");
-                // Clean passes recover Stage 1 by 0.5 ms every kStage1RenderRecoveryPasses,
+                // Causal misses (RenderIdleMs > 0.25) while Stage 2 is off step Stage 1 down by 1.0 ms each.
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9,
+                        "render-starved late GPU while Stage 2 is off steps Stage 1 down by 1.0 ms");
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
+                        "causal deadline miss with render idle while Stage 2 is off steps Stage 1 down smoothly");
+                // Clean passes recover Stage 1 by 1.0 ms every kStage1RenderRecoveryPasses (6),
                 // keeping Stage 2 disabled until penalty fully clears.
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 6.5) < 1e-9 &&
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "45 clean passes recover 0.5 ms of Stage 1 while keeping Stage 2 off");
-                for (uint32_t step = 0U; step < 5U; ++step) {
-                    for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
-                        backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
-                    }
+                        "6 clean passes recover 1.0 ms of Stage 1 while keeping Stage 2 off");
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) > 0.0,
                         "full recovery restores Stage 1 and allows Stage 2 to resume");
+
+                // Regression: Stage 1 penalty must recover smoothly under repeated
+                // non-causal !GpuFinishedBeforeSwap && !DeadlineMissed && RenderIdleMs <= 0.25
+                // frames (e.g. pure GPU-bound or transient FIFO-2 lock) while Stage 2 stays off.
+                InputFrameDelay fifo2Recovery = cross;
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "causal misses establish 2.0 ms Stage 1 penalty before GPU-bound recovery test");
+                const Headroom gpuLateBoundaryIdle{0.25, 5.0, 4.0, false, false};
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep,
+                                                        (i % 2U == 0U) ? gpuOnlyNoIdle : gpuLateBoundaryIdle);
+                }
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "6 non-causal !GpuFinishedBeforeSwap frames unwind 1.0 ms of Stage 1 while Stage 2 stays off");
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                    fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
+                }
+                Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "Stage 1 penalty fully unwinds under sustained non-causal GPU-bound frames while Stage 2 stays off");
             }
         }
 
@@ -2479,6 +2557,33 @@ int main(int argc, char** argv) {
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 8U, false) == gb(GB::LeftTrigger) &&
                         MapSwitchNpadButtonsToGamepadMask(uint64_t{1U} << 9U, false) == gb(GB::RightTrigger),
                     "Uncrossed Switch Npad shoulder mapping must map L/R and ZL/ZR 1:1 by label");
+            // 6b. Switch single sideways Joy-Con (JoyLeft / JoyRight) button & stick rotation
+            //     for lock-free 200 Hz Horizon Npad FIFO co-op input.
+            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 15U, SwitchNpadStyleKind::JoyLeft) == gb(GB::A) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 12U, SwitchNpadStyleKind::JoyLeft) == gb(GB::B) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 14U, SwitchNpadStyleKind::JoyLeft) == gb(GB::X) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 13U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Y) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 24U, SwitchNpadStyleKind::JoyLeft) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 25U, SwitchNpadStyleKind::JoyLeft) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 11U, SwitchNpadStyleKind::JoyLeft) == gb(GB::Back) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 4U, SwitchNpadStyleKind::JoyLeft) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                    "Switch JoyLeft sideways button rotation mismatch");
+            Require(MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 2U, SwitchNpadStyleKind::JoyRight) == gb(GB::A) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 0U, SwitchNpadStyleKind::JoyRight) == gb(GB::B) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 3U, SwitchNpadStyleKind::JoyRight) == gb(GB::X) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 1U, SwitchNpadStyleKind::JoyRight) == gb(GB::Y) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 26U, SwitchNpadStyleKind::JoyRight) == gb(GB::LeftShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 27U, SwitchNpadStyleKind::JoyRight) == gb(GB::RightShoulder) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 10U, SwitchNpadStyleKind::JoyRight) == gb(GB::Start) &&
+                        MapSwitchNpadStyleButtonsToGamepadMask(uint64_t{1U} << 5U, SwitchNpadStyleKind::JoyRight) == (gb(GB::LeftStick) | gb(GB::DpadUp)),
+                    "Switch JoyRight sideways button rotation mismatch");
+            const auto leftStickRot = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, false);
+            const auto rightStickRot = MapSwitchNpadStyleSticks(0, 0, 10000, 20000, SwitchNpadStyleKind::JoyRight, false);
+            const auto leftStickHoriz = MapSwitchNpadStyleSticks(10000, 20000, 0, 0, SwitchNpadStyleKind::JoyLeft, true);
+            Require(leftStickRot.LeftX == -20000 && leftStickRot.LeftY == 10000 &&
+                        rightStickRot.LeftX == 20000 && rightStickRot.LeftY == -10000 &&
+                        leftStickHoriz.LeftX == 10000 && leftStickHoriz.LeftY == 20000,
+                    "Switch sideways Joy-Con stick rotation mismatch");
         }
 
         // 7. ReconcileLateCrouchJumpBuffer: late mid-refresh crouch+jump edges
@@ -2568,6 +2673,137 @@ int main(int argc, char** argv) {
                             NativeGamepadButton::RightShoulder,
                     "DefaultTriggersAsShoulders must bind L/R -> ZL/ZR and ZL/ZR -> L/R in default preset");
             StarboardCtr::SetTitleHooks(savedHooks);
+        }
+
+        // 9. Automated co-op P2 timeline channel ("p2" object per segment)
+        //    parses joined/connected state, buttons, and circle pad axes cleanly.
+        {
+            const auto coopPath =
+                std::filesystem::temp_directory_path() / "sm3dl_coop_p2_timeline_test.json";
+            {
+                std::ofstream out(coopPath);
+                out << R"({
+                    "schema": "sm3dl.native_game.input_timeline.v1",
+                    "frame_origin": "run",
+                    "segments": [
+                        {"start_frame": 0, "end_frame_exclusive": 10, "p2": {"joined": true, "buttons": ["l", "r"], "circle_x": 0.5, "circle_y": -0.5}},
+                        {"start_frame": 10, "end_frame_exclusive": 20, "p2": {"joined": true, "connected": false}}
+                    ]
+                })";
+            }
+            const auto tl = NativeA32InputTimeline::LoadFile(coopPath);
+            Require(tl.Enabled() && tl.HasCoopPort1(), "co-op timeline must report HasCoopPort1");
+            const auto s0 = tl.SampleCoopPort1(0U, 5U);
+            Require(s0.Joined && s0.Connected &&
+                        s0.Buttons == (NativeA32HidButtonMask(ThreeDsRecomp::Input::Button::L) |
+                                       NativeA32HidButtonMask(ThreeDsRecomp::Input::Button::R)) &&
+                        s0.CirclePadX > 70 && s0.CirclePadY < -70,
+                    "co-op timeline segment 0 must decode joined, default connected, buttons, and stick");
+            const auto s1 = tl.SampleCoopPort1(0U, 15U);
+            Require(s1.Joined && !s1.Connected && s1.Buttons == 0U,
+                    "co-op timeline segment 1 must preserve explicit connected=false");
+            const auto s2 = tl.SampleCoopPort1(0U, 25U);
+            Require(!s2.Joined && !s2.Connected, "out-of-range co-op sample must read unjoined");
+            std::error_code ec;
+            std::filesystem::remove(coopPath, ec);
+        }
+
+        // 10. Independent right-stick / first-person aim invert X & Y must flip
+        //     right-stick C-Stick and virtual-gyro aim axes without interfering
+        //     with physical gyroscope (InvertGyroX/Y) or southpaw movement.
+        {
+            auto cfg = NativeControlPreset(NativeControlProfile::Controller);
+            cfg.MovementStick = NativeAnalogStick::Left;
+            cfg.NativeAimSource = NativeMotionSource::RightStick;
+            cfg.FreeCameraSource = NativeMotionSource::RightStick;
+            cfg.LookStickDeadZonePercent = 0;
+            cfg.RightStickAimMaximumDegreesPerSecond = 180.0F;
+
+            NativeControlHostInputState baseHost;
+            baseHost.LeftStickX = 16000;
+            baseHost.LeftStickY = -12000;
+            baseHost.RightStickX = 24000;
+            baseHost.RightStickY = -32768; // verify INT16_MIN safe negation clamp
+            baseHost.ControllerMotion.GyroscopeValid = true;
+            baseHost.ControllerMotion.GyroscopeDegreesPerSecond = {12.0F, 24.0F, -36.0F};
+            baseHost.ControllerMotion.AccelerometerValid = true;
+            baseHost.ControllerMotion.Accelerometer = {0.2F, -0.9F, 0.1F};
+
+            const auto uninverted = MapNativeControlInput(cfg, baseHost);
+
+            // Invert Aim X only: flips CStick.X and yaw gyro, leaves Y and physical gyro untouched.
+            auto hostX = baseHost;
+            NativeAimProfileTransform xformX{};
+            ApplyNativeRightStickAimInvert(cfg, true, false, hostX, xformX);
+            const auto invX = MapNativeControlInput(cfg, hostX, xformX);
+            Require(invX.CStick.X == -uninverted.CStick.X &&
+                        invX.CStick.Y == uninverted.CStick.Y &&
+                        invX.Hid.GyroscopeDegreesPerSecond[1] * uninverted.Hid.GyroscopeDegreesPerSecond[1] < 0.0F &&
+                        std::abs(invX.Hid.GyroscopeDegreesPerSecond[0] - uninverted.Hid.GyroscopeDegreesPerSecond[0]) < 0.001F &&
+                        hostX.ControllerMotion.GyroscopeDegreesPerSecond == baseHost.ControllerMotion.GyroscopeDegreesPerSecond &&
+                        hostX.ControllerMotion.Accelerometer == baseHost.ControllerMotion.Accelerometer,
+                    "Invert Aim X must flip horizontal right-stick aim only and leave physical gyro untouched");
+
+            // Invert Aim Y only: flips CStick.Y (safely clamping -32768 -> 32767) and pitch gyro.
+            auto hostY = baseHost;
+            NativeAimProfileTransform xformY{};
+            ApplyNativeRightStickAimInvert(cfg, false, true, hostY, xformY);
+            const auto invY = MapNativeControlInput(cfg, hostY, xformY);
+            Require(hostY.RightStickY == 32767 &&
+                        invY.CStick.X == uninverted.CStick.X &&
+                        invY.CStick.Y == -uninverted.CStick.Y &&
+                        invY.Hid.GyroscopeDegreesPerSecond[0] * uninverted.Hid.GyroscopeDegreesPerSecond[0] < 0.0F &&
+                        hostY.ControllerMotion.GyroscopeDegreesPerSecond == baseHost.ControllerMotion.GyroscopeDegreesPerSecond,
+                    "Invert Aim Y must flip vertical right-stick aim only with safe INT16_MIN clamping");
+
+            // Physical gyro mode (ControllerMotion) must remain completely unaffected by Invert Aim X/Y.
+            auto physCfg = cfg;
+            physCfg.NativeAimSource = NativeMotionSource::ControllerMotion;
+            auto physHost = baseHost;
+            NativeAimProfileTransform physXform{};
+            ApplyNativeRightStickAimInvert(physCfg, true, true, physHost, physXform);
+            const auto physUninv = MapNativeControlInput(physCfg, baseHost);
+            const auto physInv = MapNativeControlInput(physCfg, physHost, physXform);
+            Require(physInv.Hid.GyroscopeDegreesPerSecond == physUninv.Hid.GyroscopeDegreesPerSecond &&
+                        physInv.Hid.Accelerometer == physUninv.Hid.Accelerometer,
+                    "Invert Aim X/Y must never interfere with physical gyroscope/accelerometer aiming");
+
+            // Southpaw (MovementStick == Right): movement CirclePad stays un-inverted while
+            // right-stick virtual-gyro aiming is inverted via aimTransform.
+            auto southpawCfg = cfg;
+            southpawCfg.MovementStick = NativeAnalogStick::Right;
+            auto spHost = baseHost;
+            NativeAimProfileTransform spXform{};
+            ApplyNativeRightStickAimInvert(southpawCfg, true, true, spHost, spXform);
+            const auto spBase = MapNativeControlInput(southpawCfg, baseHost);
+            const auto spInv = MapNativeControlInput(southpawCfg, spHost, spXform);
+            Require(spInv.Hid.CirclePadX == spBase.Hid.CirclePadX &&
+                        spInv.Hid.CirclePadY == spBase.Hid.CirclePadY &&
+                        spXform.RightStickInvertX && spXform.RightStickInvertY &&
+                        spInv.Hid.GyroscopeDegreesPerSecond[0] * spBase.Hid.GyroscopeDegreesPerSecond[0] < 0.0F,
+                    "Southpaw right-stick movement must stay un-inverted while virtual aim inverts");
+
+            // Binoculars / Cannon scope overlay active: CirclePad X/Y inverts cleanly
+            // (for both normal and Southpaw configs) without double-inverting or
+            // affecting regular non-scope movement.
+            auto normalOut = MapNativeControlInput(cfg, baseHost);
+            const int16_t origCpX = normalOut.Hid.CirclePadX;
+            const int16_t origCpY = normalOut.Hid.CirclePadY;
+            Require(origCpX != 0 && origCpY != 0, "base host left stick should drive non-zero CirclePad");
+            ApplyNativeScopeCirclePadAimInvert(false, true, true, normalOut);
+            Require(normalOut.Hid.CirclePadX == origCpX && normalOut.Hid.CirclePadY == origCpY,
+                    "CirclePad must stay un-inverted outside scope overlays");
+            ApplyNativeScopeCirclePadAimInvert(true, true, false, normalOut);
+            Require(normalOut.Hid.CirclePadX == -origCpX && normalOut.Hid.CirclePadY == origCpY,
+                    "Scope Invert Aim X must flip CirclePadX only");
+            ApplyNativeScopeCirclePadAimInvert(true, false, true, normalOut);
+            Require(normalOut.Hid.CirclePadX == -origCpX && normalOut.Hid.CirclePadY == -origCpY,
+                    "Scope Invert Aim Y must flip CirclePadY only");
+            auto spScope = spInv;
+            ApplyNativeScopeCirclePadAimInvert(true, true, true, spScope);
+            Require(spScope.Hid.CirclePadX == -spBase.Hid.CirclePadX &&
+                        spScope.Hid.CirclePadY == -spBase.Hid.CirclePadY,
+                    "Southpaw CirclePad must invert once (not double-invert) inside scope overlays");
         }
     }
 

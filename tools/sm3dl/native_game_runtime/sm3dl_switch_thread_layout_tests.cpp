@@ -28,15 +28,17 @@ SwitchThreadPlacement Place(SwitchThreadLayout layout, SwitchThreadRole role,
 void TestParse() {
     auto config = ParseSwitchThreadLayoutConfig("");
     Require(config.Valid && config.Layout == SwitchThreadLayout::Fixed &&
-                config.PacerSpinMicroseconds == 0,
-            "empty file must be fixed with no pacer spin");
+                config.PacerSpinMicroseconds == 350,
+            "empty file must be fixed with 350 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("float\n");
-    Require(config.Valid && config.Layout == SwitchThreadLayout::Float, "float");
+    Require(config.Valid && config.Layout == SwitchThreadLayout::Float &&
+                config.PacerSpinMicroseconds == 350,
+            "float");
     config = ParseSwitchThreadLayoutConfig("plan0\n");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
-                config.PacerSpinMicroseconds == 0 &&
+                config.PacerSpinMicroseconds == 350 &&
                 std::strcmp(SwitchThreadLayoutName(config.Layout), "plan0") == 0,
-            "plan0 layout must parse with zero pacer spin");
+            "plan0 layout must parse with 350 us pacer spin");
     config = ParseSwitchThreadLayoutConfig("plan0 pacer_spin_us=120");
     Require(config.Valid && config.Layout == SwitchThreadLayout::PlanCore0 &&
                 config.PacerSpinMicroseconds == 120,
@@ -60,10 +62,10 @@ void TestParse() {
     Require(!config.Valid && config.Layout == SwitchThreadLayout::Fixed,
             "unknown mode falls back to fixed, marked invalid");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=abc");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 0,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
             "bad spin value is ignored");
     config = ParseSwitchThreadLayoutConfig("fixed pacer_spin_us=99999");
-    Require(!config.Valid && config.PacerSpinMicroseconds == 0,
+    Require(!config.Valid && config.PacerSpinMicroseconds == 350,
             "spin above 4 ms is refused");
 }
 
@@ -94,21 +96,25 @@ void TestInvariants() {
             Require(plan.CoreMask == 0x7U && plan.IdealCore == 0,
                     "plan0 widens plan worker to cores 0|1|2 with ideal core 0");
         }
-        Require(render.Priority > game.Priority && plan.Priority > render.Priority,
-                "render below the game, plan worker below render");
+        Require(render.Priority >= game.Priority && plan.Priority > render.Priority,
+                "render not above the game, plan worker below render");
         Require(audio.Priority < render.Priority && sdlAudio.Priority < render.Priority,
                 "audio must preempt the render thread");
         Require(render.CoreMask != 0U &&
                     (render.CoreMask & (1U << render.IdealCore)) != 0U,
                 "render ideal core inside its mask");
         if (layout != SwitchThreadLayout::Legacy) {
-            Require(preprep.Priority == kSwitchRenderPriority &&
+            Require(render.Priority < gx.Priority && gx.Priority < plan.Priority,
+                    "render must preempt GX worker on core 2, and GX must stay above plan worker");
+            Require(preprep.Priority == kSwitchPicaPlanPriority &&
+                        preprep.Priority > render.Priority &&
+                        preprep.Priority > gx.Priority &&
                         preprep.Priority > game.Priority &&
                         preprep.Priority > audio.Priority &&
-                        preprep.Priority < plan.Priority,
-                    "StepPrePrepare runs at render priority, below game/audio and above plan");
-            Require(preprep.CoreMask == 0x3U && preprep.IdealCore == 1,
-                    "StepPrePrepare prefers core 1, borrows idle core 0, and stays off render core 2");
+                        preprep.Priority < service.Priority,
+                    "StepPrePrepare runs at 0x2E, strictly below render/gx/game/audio and above service");
+            Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 0,
+                    "StepPrePrepare floats across cores 0|1|2 with ideal core 0");
             Require(service.Priority == kSwitchServicePriority &&
                         service.Priority > plan.Priority,
                     "service threads below every thread that matters");
@@ -122,14 +128,14 @@ void TestInvariants() {
 void TestLayouts() {
     auto render = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::Render);
     Require(render.CoreMask == 0x4U && render.IdealCore == 2 &&
-                render.Priority == 0x2D,
-            "fixed: render pinned to core 2 at 0x2D");
+                render.Priority == 0x2C,
+            "fixed: render pinned to core 2 at 0x2C");
     auto plan = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::PicaPlan);
     Require(plan.CoreMask == 0x6U && plan.IdealCore == 2 && plan.Priority == 0x2E,
             "fixed: plan worker on cores 1|2, ideal 2 (beside the render thread)");
     const auto gx = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::PicaFrontend);
     Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2D,
-            "fixed: GX worker on cores 1|2, ideal 1");
+            "fixed: GX worker on cores 1|2, ideal 1 at 0x2D");
     for (const auto role :
          {SwitchThreadRole::Game, SwitchThreadRole::Render,
           SwitchThreadRole::PicaFrontend, SwitchThreadRole::HostAudio,

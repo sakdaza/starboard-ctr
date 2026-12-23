@@ -36,7 +36,7 @@
 #include <string_view>
 #include <thread>
 
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 namespace Sm3dlNativeGame {
 
@@ -67,7 +67,7 @@ inline NativeOffloadOptions ReadNativeOffloadOptions() {
 #if defined(__SWITCH__)
     const auto part = [](const char* name) {
         std::ifstream input(
-            StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+            StarboardCtr::GetTitleIdentity().SwitchConfigPath(
                 std::string("offload_") + name));
         if (!input) return true;
         std::string text;
@@ -123,6 +123,15 @@ class AsyncLineWriter final {
     ~AsyncLineWriter() { Stop(); }
     AsyncLineWriter(const AsyncLineWriter&) = delete;
     AsyncLineWriter& operator=(const AsyncLineWriter&) = delete;
+
+    // Pre-starts the writer thread during setup so the first live Push() never
+    // pays threadCreate latency on the game or render thread.
+    void Start() {
+        std::lock_guard lock(mMutex);
+        if (!mThread.joinable() && !mStopped) {
+            mThread = std::thread([this] { Loop(); });
+        }
+    }
 
     // False when the line was dropped (queue full).
     bool Push(std::string text) {

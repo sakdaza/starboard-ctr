@@ -163,32 +163,59 @@ void TestSettleAfterChange() {
 }
 
 // Up only with sustained room: UpAfter results in a row whose predicted
-// pair at the scale above fits UpFraction; one result over breaks the run.
+// pair at the scale above fits UpFraction (inside the normal 1x band above the
+// ampleRoom threshold); one mild spike is averaged away, three break the run.
 void TestUpNeedsSustainedRoom() {
   auto c = Make();
   Run(c, 40.0, 200);
   CHECK(Near(c.Scale(), 2.25));
-  // The scene gets light: 18 ms at 3.0.
-  const double light = 18.0;
-  Run(c, light, 30);
+  // Moderate room (26 ms at 3.0 -> predicted ~20.84 ms at 2.5, above the
+  // ampleRoom 20.67 ms threshold and <= 26.67 ms UpFraction -> 1x recovery).
+  const double moderate = 26.0;
+  Run(c, moderate, 30);
   CHECK(Near(c.Scale(), 2.25));
-  // One slow result is averaged away and does not break the run...
+  // One mild slow result is averaged away and does not break the run...
   {
     auto spiked = c;
-    (void)spiked.ObservePair(40.0);
-    Run(spiked, light, 31);
+    (void)spiked.ObservePair(30.0);
+    Run(spiked, moderate, 33);
     CHECK(Near(spiked.Scale(), 2.5));
   }
-  // ...but three in a row lift the predicted pair over 80% and do.
+  // ...but three heavy results in a row lift the predicted pair over 80% and do.
   for (int i = 0; i < 3; ++i)
     (void)c.ObservePair(40.0);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, light, 59);
+  Run(c, moderate, 59);
   CHECK(Near(c.Scale(), 2.25));
-  Run(c, light, 30);
+  Run(c, moderate, 30);
   CHECK(Near(c.Scale(), 2.5));
   // Then the rest of the way up (each level settles and waits again).
-  Run(c, light, 400);
+  Run(c, moderate, 400);
+  CHECK(Near(c.Scale(), 3.0));
+}
+
+// Ample headroom (predicted <= (UpFraction - 0.18) * budget, e.g. light World
+// Map after a spike): recovers 2x faster and decays tail-late hold-up 3x faster.
+void TestAmpleRoomFastRecovery() {
+  auto c = Make();
+  Run(c, 40.0, 200);
+  CHECK(Near(c.Scale(), 2.25));
+  const double light = 18.0; // predicted ~14.85 ms <= 20.67 ms (ampleRoom)
+  Run(c, light, 25);
+  CHECK(Near(c.Scale(), 2.25));
+  // 2x under-budget accumulation crosses UpAfter (60) well before 60 steps.
+  Run(c, light, 15);
+  CHECK(Near(c.Scale(), 2.5));
+  // Three consecutive spikes still break an ample-room run.
+  Run(c, light, 20);
+  for (int i = 0; i < 3; ++i)
+    (void)c.ObservePair(40.0);
+  CHECK(Near(c.Scale(), 2.5));
+  Run(c, light, 25);
+  CHECK(Near(c.Scale(), 2.5));
+  Run(c, light, 20);
+  CHECK(Near(c.Scale(), 2.75));
+  Run(c, light, 120);
   CHECK(Near(c.Scale(), 3.0));
 }
 
@@ -352,6 +379,109 @@ void TestBackendAppliesAtFirstDraw() {
   CHECK(applied == 6);
 }
 
+// Native 60 Hz sporadic early_tail_late (e.g. 2-4 missed scanout deadlines per
+// 150 frames at ~11.4 ms GPU avg + ~7 ms guest): steps down cleanly and holds
+// until late tails stop, while fitting areas with 0 late tails stay at 4.5x.
+void TestNative60HzSporadicTailLate() {
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 4.5F;
+  cfg.MinScale = 3.0F;
+  cfg.HiddenGpuMs = 1.5;
+  cfg.GpuBoundFraction = 0.52;
+  DynamicResolutionController c;
+  c.Configure(cfg, 1000.0 / 60.0);
+  // Outside heavy area: 11.5 ms GPU with 0 late tails stays at crisp 4.5x.
+  for (int i = 0; i < 300; ++i)
+    (void)c.ObservePair(11.5, false, false);
+  CHECK(Near(c.Scale(), 4.5));
+  CHECK(c.Stats().Changes == 0U);
+  // Heavy area: 11.4 ms avg, but frames 30 and 75 miss early_tail_late -> steps down!
+  for (int i = 0; i < 90; ++i)
+    (void)c.ObservePair(11.4, false, i == 30 || i == 75);
+  CHECK(Near(c.Scale(), 4.25));
+  // Single sporadic late tail holds up-steps without bouncing back up to 4.5x.
+  for (int i = 0; i < 150; ++i)
+    (void)c.ObservePair(10.0, false, i == 50);
+  CHECK(Near(c.Scale(), 4.25));
+  // Leave heavy area (0 late tails, lower GPU cost): smoothly recovers to 4.5x.
+  for (int i = 0; i < 300; ++i)
+    (void)c.ObservePair(9.0, false, false);
+  CHECK(Near(c.Scale(), 4.5));
+  // Pure CPU stall (low GPU ms + tailLate) never drops resolution.
+  DynamicResolutionController cpuOnly;
+  cpuOnly.Configure(cfg, 1000.0 / 60.0);
+  for (int i = 0; i < 300; ++i)
+    (void)cpuOnly.ObservePair(4.0, false, (i % 10) == 0);
+  CHECK(Near(cpuOnly.Scale(), 4.5));
+}
+
+// Fast-attack peak protection: emergency 1-step, severe 2-step, faster
+// DownSettleSteps, and immediate tail-late drop when GPU-bound.
+void TestFastAttackEmergencyAndSevereDrops() {
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 4.5F;
+  cfg.MinScale = 2.5F;
+  cfg.HiddenGpuMs = 1.5;
+  cfg.GpuBoundFraction = 0.52;
+  cfg.DownFraction = 0.80;
+  cfg.UpFraction = 0.72;
+  cfg.DownAfter = 2U;
+  cfg.SettleSteps = 5U;
+  cfg.DownSettleSteps = 3U;
+  cfg.EmergencyDownFraction = 0.94;
+  cfg.SevereDownFraction = 1.05;
+  cfg.TailLateImmediateAboveDown = true;
+
+  // Emergency spike: 14.5 ms GPU (+ 1.5 = 16.0 >= 0.94 * 16.67) drops 1 step immediately.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 10; ++i)
+      (void)c.ObservePair(9.0);
+    CHECK(Near(c.Scale(), 4.5));
+    CHECK(c.ObservePair(14.5));
+    CHECK(Near(c.Scale(), 4.25));
+    // Faster DownSettleSteps = 3 ignores 3 stale timestamps, then reacts on the 4th.
+    for (int i = 0; i < 3; ++i)
+      CHECK(!c.ObservePair(14.5));
+    CHECK(c.ObservePair(14.5));
+    CHECK(Near(c.Scale(), 4.0));
+  }
+  // Severe spike: 16.5 ms GPU (+ 1.5 = 18.0 >= 1.05 * 16.67) drops 2 steps immediately.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    CHECK(c.ObservePair(16.5));
+    CHECK(Near(c.Scale(), 4.0));
+  }
+  // Immediate GPU-bound tail-late above DownFraction drops on the 1st late frame.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 10; ++i)
+      (void)c.ObservePair(9.0);
+    // 12.2 ms + 1.5 = 13.7 >= 0.80 * 16.67 (13.33), GPU-bound (>= 8.67).
+    CHECK(c.ObservePair(12.2, false, true));
+    CHECK(Near(c.Scale(), 4.25));
+    // Pure CPU stall (4.0 ms + tailLate) never drops.
+    DynamicResolutionController cpuOnly;
+    cpuOnly.Configure(cfg, 1000.0 / 60.0);
+    for (int i = 0; i < 30; ++i)
+      CHECK(!cpuOnly.ObservePair(4.0, false, true));
+    CHECK(Near(cpuOnly.Scale(), 4.5));
+  }
+}
+
+void TestSampleSuppressionGuards() {
+  using Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample;
+  CHECK(ShouldSuppressDynamicResolutionSample(true, true, "TitleStage"));
+  CHECK(ShouldSuppressDynamicResolutionSample(true, false, nullptr));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, ""));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "TitleStage"));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, false, nullptr));
+}
+
 } // namespace
 
 int main() {
@@ -359,6 +489,9 @@ int main() {
   TestTour19FittingAreasStay();
   TestGovernorSheddingGoesDown();
   TestNoUpWhileShedding();
+  TestNative60HzSporadicTailLate();
+  TestFastAttackEmergencyAndSevereDrops();
+  TestSampleSuppressionGuards();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();
@@ -368,6 +501,7 @@ int main() {
   TestMinimumLimit();
   TestSettleAfterChange();
   TestUpNeedsSustainedRoom();
+  TestAmpleRoomFastRecovery();
   TestHysteresisBand();
   TestBounceBackoff();
   TestInvalidSamples();

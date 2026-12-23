@@ -1,13 +1,16 @@
 #include "sm3dl_switch_loading_screen.h"
-#include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
+#include "starboard_ui_i18n.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -300,7 +303,103 @@ struct CachedFontSize {
     float Ascent = 0.0F;
     float Descent = 0.0F;
     std::array<CachedGlyph, 95> Ascii{};
+    std::unordered_map<int, CachedGlyph> Extra;
 };
+
+int DecodeUtf8Next(std::string_view text, size_t& pos) noexcept {
+    if (pos >= text.size()) return 0;
+    const unsigned char b0 = static_cast<unsigned char>(text[pos++]);
+    if (b0 < 0x80U) return static_cast<int>(b0);
+    if ((b0 & 0xE0U) == 0xC0U && pos < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x1FU)) << 6) | static_cast<int>(b1 & 0x3FU);
+    }
+    if ((b0 & 0xF0U) == 0xE0U && pos + 1U < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x0FU)) << 12) |
+               ((static_cast<int>(b1 & 0x3FU)) << 6) |
+               static_cast<int>(b2 & 0x3FU);
+    }
+    if ((b0 & 0xF8U) == 0xF0U && pos + 2U < text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(text[pos++]);
+        const unsigned char b3 = static_cast<unsigned char>(text[pos++]);
+        return ((static_cast<int>(b0 & 0x07U)) << 18) |
+               ((static_cast<int>(b1 & 0x3FU)) << 12) |
+               ((static_cast<int>(b2 & 0x3FU)) << 6) |
+               static_cast<int>(b3 & 0x3FU);
+    }
+    return ' ';
+}
+
+#if defined(__SWITCH__)
+std::string DetectEarlySwitchUiLanguage() {
+    const auto& titleId = StarboardCtr::GetTitleIdentity();
+    if (std::FILE* f = std::fopen(titleId.SwitchConfigPath("language").c_str(), "rb")) {
+        char buf[16]{};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1U, f);
+        std::fclose(f);
+        std::string code(buf, n);
+        while (!code.empty() && (code.back() == '\r' || code.back() == '\n' || code.back() == ' ' || code.back() == '\t')) {
+            code.pop_back();
+        }
+        if (!code.empty() && code != "auto") {
+            return code;
+        }
+    }
+    if (R_SUCCEEDED(setInitialize())) {
+        u64 langCode = 0;
+        const Result getRc = setGetSystemLanguage(&langCode);
+        if (R_SUCCEEDED(getRc)) {
+            char buf[9]{};
+            for (size_t i = 0U; i < 8U; ++i) {
+                buf[i] = static_cast<char>((langCode >> (i * 8U)) & 0xFFU);
+                if (buf[i] == '\0') break;
+            }
+            const std::string_view sv(buf);
+            if (sv == "ja") { setExit(); return "ja"; }
+            if (sv == "de" || sv.rfind("de-", 0U) == 0U) { setExit(); return "de"; }
+            if (sv == "fr" || sv.rfind("fr-", 0U) == 0U) { setExit(); return "fr"; }
+            if (sv == "es" || sv.rfind("es-", 0U) == 0U) { setExit(); return "es"; }
+            if (sv == "it" || sv.rfind("it-", 0U) == 0U) { setExit(); return "it"; }
+            if (sv == "nl" || sv.rfind("nl-", 0U) == 0U) { setExit(); return "nl"; }
+            if (sv == "pt" || sv.rfind("pt-", 0U) == 0U) { setExit(); return "pt"; }
+            if (sv == "ru" || sv.rfind("ru-", 0U) == 0U) { setExit(); return "ru"; }
+            if (sv == "ko" || sv.rfind("ko-", 0U) == 0U) { setExit(); return "ko"; }
+            if (sv == "zh-CN" || sv == "zh-Hans") { setExit(); return "zh-Hans"; }
+            if (sv == "zh-TW" || sv == "zh-Hant" || sv == "zh-HK") { setExit(); return "zh-Hant"; }
+            if (sv == "en" || sv.rfind("en-", 0U) == 0U) { setExit(); return "en"; }
+        }
+        SetLanguage sysLang = SetLanguage_ENUS;
+        const bool ok = R_SUCCEEDED(getRc) &&
+                        R_SUCCEEDED(setMakeLanguage(langCode, &sysLang));
+        setExit();
+        if (ok) {
+            switch (sysLang) {
+            case SetLanguage_JA: return "ja";
+            case SetLanguage_DE: return "de";
+            case SetLanguage_FR:
+            case SetLanguage_FRCA: return "fr";
+            case SetLanguage_ES:
+            case SetLanguage_ES419: return "es";
+            case SetLanguage_IT: return "it";
+            case SetLanguage_NL: return "nl";
+            case SetLanguage_PT:
+            case SetLanguage_PTBR: return "pt";
+            case SetLanguage_RU: return "ru";
+            case SetLanguage_KO: return "ko";
+            case SetLanguage_ZHCN:
+            case SetLanguage_ZHHANS: return "zh-Hans";
+            case SetLanguage_ZHTW:
+            case SetLanguage_ZHHANT: return "zh-Hant";
+            default: break;
+            }
+        }
+    }
+    return "en";
+}
+#endif
 
 } // namespace
 
@@ -308,9 +407,36 @@ struct LoadingScreenSoftwareRenderer::Impl {
     std::vector<uint8_t> TtfData;
     stbtt_fontinfo FontInfo{};
     bool HasTtf = false;
+    std::vector<uint8_t> FallbackTtfData;
+    stbtt_fontinfo FallbackFontInfo{};
+    bool HasFallbackTtf = false;
+    std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
 
-    const CachedFontSize* GetOrBuildSize(int pixelHeight) {
+    CachedGlyph BakeGlyphFrom(const stbtt_fontinfo& info, int cp, float scale) const {
+        CachedGlyph glyph;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&info, cp, &adv, &lsb);
+        glyph.Advance = static_cast<float>(adv) * scale;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetCodepointBitmapBox(&info, cp, scale, scale, &x0, &y0, &x1, &y1);
+        glyph.OffsetX = x0;
+        glyph.OffsetY = y0;
+        glyph.Width = std::max(0, x1 - x0);
+        glyph.Height = std::max(0, y1 - y0);
+        if (glyph.Width > 0 && glyph.Height > 0) {
+            glyph.Alpha.assign(static_cast<size_t>(glyph.Width) * static_cast<size_t>(glyph.Height), 0U);
+            stbtt_MakeCodepointBitmap(&info, glyph.Alpha.data(), glyph.Width, glyph.Height,
+                                      glyph.Width, scale, scale, cp);
+        }
+        return glyph;
+    }
+
+    CachedGlyph BakeGlyph(int cp, float scale) const {
+        return BakeGlyphFrom(FontInfo, cp, scale);
+    }
+
+    CachedFontSize* GetOrBuildSize(int pixelHeight) {
         if (!HasTtf || pixelHeight <= 0) return nullptr;
         if (const auto it = SizeCache.find(pixelHeight); it != SizeCache.end()) {
             return &it->second;
@@ -324,57 +450,66 @@ struct LoadingScreenSoftwareRenderer::Impl {
         baked.Descent = static_cast<float>(descent) * baked.Scale;
 
         for (int cp = 0x20; cp <= 0x7E; ++cp) {
-            CachedGlyph& glyph = baked.Ascii[static_cast<size_t>(cp - 0x20)];
-            int adv = 0, lsb = 0;
-            stbtt_GetCodepointHMetrics(&FontInfo, cp, &adv, &lsb);
-            glyph.Advance = static_cast<float>(adv) * baked.Scale;
-            int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-            stbtt_GetCodepointBitmapBox(&FontInfo, cp, baked.Scale, baked.Scale, &x0, &y0, &x1, &y1);
-            glyph.OffsetX = x0;
-            glyph.OffsetY = y0;
-            glyph.Width = std::max(0, x1 - x0);
-            glyph.Height = std::max(0, y1 - y0);
-            if (glyph.Width > 0 && glyph.Height > 0) {
-                glyph.Alpha.assign(static_cast<size_t>(glyph.Width) * static_cast<size_t>(glyph.Height), 0U);
-                stbtt_MakeCodepointBitmap(&FontInfo, glyph.Alpha.data(), glyph.Width, glyph.Height,
-                                          glyph.Width, baked.Scale, baked.Scale, cp);
-            }
+            baked.Ascii[static_cast<size_t>(cp - 0x20)] = BakeGlyph(cp, baked.Scale);
         }
         auto [inserted, _] = SizeCache.emplace(pixelHeight, std::move(baked));
         return &inserted->second;
+    }
+
+    const CachedGlyph& GetGlyph(CachedFontSize& font, int cp) {
+        if (cp >= 0x20 && cp <= 0x7E) {
+            return font.Ascii[static_cast<size_t>(cp - 0x20)];
+        }
+        if (const auto it = font.Extra.find(cp); it != font.Extra.end()) {
+            return it->second;
+        }
+        if (stbtt_FindGlyphIndex(&FontInfo, cp) != 0) {
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(cp, font.Scale));
+            return inserted->second;
+        }
+        if (HasFallbackTtf && stbtt_FindGlyphIndex(&FallbackFontInfo, cp) != 0) {
+            const float fbScale =
+                stbtt_ScaleForPixelHeight(&FallbackFontInfo, static_cast<float>(font.PixelHeight));
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(FallbackFontInfo, cp, fbScale));
+            return inserted->second;
+        }
+        auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(' ', font.Scale));
+        return inserted->second;
     }
 
     bool DrawTtfTextCentered(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t strideBytes,
                              std::string_view text, float centerX, float topY, int pixelHeight,
                              uint8_t r, uint8_t g, uint8_t b) {
         if (text.empty()) return true;
-        const CachedFontSize* font = GetOrBuildSize(pixelHeight);
+        CachedFontSize* font = GetOrBuildSize(pixelHeight);
         if (font == nullptr) return false;
+
+        std::vector<int> codepoints;
+        codepoints.reserve(text.size());
+        size_t pos = 0U;
+        while (pos < text.size()) {
+            const int cp = DecodeUtf8Next(text, pos);
+            codepoints.push_back(cp >= 0x20 ? cp : ' ');
+        }
 
         float totalWidth = 0.0F;
         int prevCp = 0;
-        for (char ch : text) {
-            const int cp = (static_cast<unsigned char>(ch) >= 0x20U && static_cast<unsigned char>(ch) <= 0x7EU)
-                               ? static_cast<int>(static_cast<unsigned char>(ch))
-                               : ' ';
+        for (const int cp : codepoints) {
             if (prevCp != 0) {
                 totalWidth += static_cast<float>(stbtt_GetCodepointKernAdvance(&FontInfo, prevCp, cp)) * font->Scale;
             }
-            totalWidth += font->Ascii[static_cast<size_t>(cp - 0x20)].Advance;
+            totalWidth += GetGlyph(*font, cp).Advance;
             prevCp = cp;
         }
 
         float cursorX = centerX - totalWidth * 0.5F;
         const float baselineY = topY + font->Ascent;
         prevCp = 0;
-        for (char ch : text) {
-            const int cp = (static_cast<unsigned char>(ch) >= 0x20U && static_cast<unsigned char>(ch) <= 0x7EU)
-                               ? static_cast<int>(static_cast<unsigned char>(ch))
-                               : ' ';
+        for (const int cp : codepoints) {
             if (prevCp != 0) {
                 cursorX += static_cast<float>(stbtt_GetCodepointKernAdvance(&FontInfo, prevCp, cp)) * font->Scale;
             }
-            const CachedGlyph& glyph = font->Ascii[static_cast<size_t>(cp - 0x20)];
+            const CachedGlyph& glyph = GetGlyph(*font, cp);
             const int gx0 = static_cast<int>(std::lround(cursorX)) + glyph.OffsetX;
             const int gy0 = static_cast<int>(std::lround(baselineY)) + glyph.OffsetY;
             for (int gy = 0; gy < glyph.Height; ++gy) {
@@ -489,12 +624,20 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     // Mirror sm3dl_native_settings_menu_runtime.cpp: config/menu_system_font
     // starting with '0' skips pl:u (needed on Ryujinx without console firmware).
     bool systemFontWanted = true;
-    const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-    if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
-        systemFontWanted = std::fgetc(file) != '0';
-        std::fclose(file);
+    const auto& titleId = StarboardCtr::GetTitleIdentity();
+    if (SwitchBootConfigFilePresent("menu_system_font")) {
+        if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_system_font").c_str(), "rb")) {
+            systemFontWanted = std::fgetc(file) != '0';
+            std::fclose(file);
+        }
     }
-    if (systemFontWanted && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+    const std::string earlyLang = DetectEarlySwitchUiLanguage();
+    // Prefer an explicit user/emulator TTF on the SD card before pl:u so
+    // custom fonts work and firmware-less emulators never fault on FontStandard.
+    if (systemFontWanted && SwitchBootConfigFilePresent("menu_font.ttf")) {
+        LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
+    }
+    if (systemFontWanted && !mImpl->HasTtf && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
         PlFontData font{};
         if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
             font.address != nullptr && font.size != 0U) {
@@ -502,16 +645,51 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
             std::vector<uint8_t> copy(raw, raw + font.size);
             LoadTtfFromMemory(std::move(copy), "system");
         }
+        std::optional<PlSharedFontType> cjkType;
+        if (earlyLang == "ko") {
+            cjkType = PlSharedFontType_KO;
+        } else if (earlyLang == "zh-Hans") {
+            cjkType = PlSharedFontType_ChineseSimplified;
+        } else if (earlyLang == "zh-Hant") {
+            cjkType = PlSharedFontType_ChineseTraditional;
+        }
+        if (cjkType.has_value()) {
+            PlFontData cjkFont{};
+            if (R_SUCCEEDED(plGetSharedFontByType(&cjkFont, *cjkType)) &&
+                cjkFont.address != nullptr && cjkFont.size >= 12U) {
+                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
+                std::vector<uint8_t> copy(raw, raw + cjkFont.size);
+                const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
+                if (offset >= 0) {
+                    mImpl->FallbackTtfData = std::move(copy);
+                    if (stbtt_InitFont(&mImpl->FallbackFontInfo, mImpl->FallbackTtfData.data(), offset)) {
+                        mImpl->HasFallbackTtf = true;
+                        mImpl->SizeCache.clear();
+                    }
+                }
+            }
+        }
         plExit();
     }
-    if (!mImpl->HasTtf) {
-        LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
+    if (mImpl->HasTtf) {
+        mImpl->UiLang = earlyLang;
     }
 #endif
 }
 
 bool LoadingScreenSoftwareRenderer::UsingTtfFont() const noexcept {
     return mImpl != nullptr && mImpl->HasTtf;
+}
+
+void LoadingScreenSoftwareRenderer::ReleaseFontResources() noexcept {
+    if (mImpl == nullptr) {
+        return;
+    }
+    std::vector<uint8_t>().swap(mImpl->TtfData);
+    std::vector<uint8_t>().swap(mImpl->FallbackTtfData);
+    mImpl->SizeCache.clear();
+    mImpl->HasTtf = false;
+    mImpl->HasFallbackTtf = false;
 }
 
 void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height,
@@ -527,9 +705,17 @@ void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t wid
     const float centerX = static_cast<float>(width) * 0.5F;
     const float centerY = static_cast<float>(height) * 0.5F;
 
-    const std::string_view label = snapshot.Label.empty() ? std::string_view("Starting up")
-                                                          : std::string_view(snapshot.Label);
-    const std::string_view detail = snapshot.Detail;
+    const std::string_view rawLabel = snapshot.Label.empty() ? std::string_view("Starting up")
+                                                             : std::string_view(snapshot.Label);
+    const std::string_view rawDetail = snapshot.Detail;
+    const std::string translatedLabel = (mImpl->HasTtf && !mImpl->UiLang.empty() && mImpl->UiLang != "en")
+                                            ? std::string(TranslateUiView(rawLabel, mImpl->UiLang))
+                                            : std::string(rawLabel);
+    const std::string translatedDetail = (mImpl->HasTtf && !mImpl->UiLang.empty() && mImpl->UiLang != "en" && !rawDetail.empty())
+                                             ? TranslateUiDynamic(rawDetail, mImpl->UiLang)
+                                             : std::string(rawDetail);
+    const std::string_view label = translatedLabel;
+    const std::string_view detail = translatedDetail;
 
     const int titlePx = static_cast<int>(std::lround(32.0F * scale));
     const int detailPx = static_cast<int>(std::lround(20.0F * scale));
@@ -899,12 +1085,6 @@ bool SwitchLoadingScreen::Start() {
     mLastFrameHash.store(0U, std::memory_order_release);
     mDistinctFrameHashes.store(0U, std::memory_order_release);
 
-    mRenderer.LoadPlatformFont();
-    {
-        std::scoped_lock lock(mMutex);
-        mFontSource = mRenderer.FontSource();
-    }
-
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
     NWindow* const win = nwindowGetDefault();
@@ -931,33 +1111,9 @@ bool SwitchLoadingScreen::Start() {
     }
     mFramebufferActive.store(true, std::memory_order_release);
 
-    // Draw the initial frame immediately before returning so the display shows
-    // the loading screen right away while the main thread begins file I/O.
-    // Avoid hashing the full 3.7 MB linear framebuffer on cold boot; use the
-    // same lightweight snapshot hash as RenderThreadMain().
-    {
-        u32 stride = 0U;
-        if (void* raw = framebufferBegin(&mFramebuffer, &stride)) {
-            const auto snap = Snapshot();
-            auto* pixels = static_cast<uint8_t*>(raw);
-            mRenderer.RenderRgba8888(pixels, kWidth, kHeight, stride, snap);
-            framebufferEnd(&mFramebuffer);
-            uint64_t stateHash = 14695981039346656037ULL;
-            auto mix = [&stateHash](uint64_t v) {
-                stateHash ^= v;
-                stateHash *= 1099511628211ULL;
-            };
-            mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 20.0)));
-            mix(static_cast<uint64_t>(std::lround(snap.Fraction * 1000.0F)));
-            mix(snap.StageKey.size());
-            mix(snap.Detail.size());
-            for (char c : snap.Detail) mix(static_cast<uint8_t>(c));
-            mFramesPresented.fetch_add(1U, std::memory_order_acq_rel);
-            mLastFrameHash.store(stateHash, std::memory_order_release);
-            mDistinctFrameHashes.store(1U, std::memory_order_release);
-        }
-    }
-
+    // Load the platform font and paint the first loading frame on the
+    // dedicated background thread so main() starts plugin/asset I/O
+    // immediately without waiting on pl:u IPC, TTF baking, or VSync.
     mRenderThread = std::thread([this] { RenderThreadMain(); });
     return true;
 #else
@@ -975,6 +1131,11 @@ bool SwitchLoadingScreen::Start() {
 void SwitchLoadingScreen::RenderThreadMain() {
     constexpr uint32_t kWidth = 1280U;
     constexpr uint32_t kHeight = 720U;
+    mRenderer.LoadPlatformFont();
+    {
+        std::scoped_lock lock(mMutex);
+        mFontSource = mRenderer.FontSource();
+    }
     // Pace cleanly at 20 Hz and wake immediately on stop (never busy-redrawing on
     // rapid shader-precompile progress ticks or byte-hashing 3.7 MB of linear RAM
     // per frame, so UAM keeps full CPU cache and memory bandwidth).
@@ -1044,6 +1205,7 @@ void SwitchLoadingScreen::StopAndClose() noexcept {
     }
     if (shouldClose) {
         framebufferClose(&mFramebuffer);
+        mRenderer.ReleaseFontResources();
         {
             std::scoped_lock lock(mMutex);
             mFramebufferInitialized = false;
@@ -1130,5 +1292,166 @@ std::string SwitchLoadingScreen::FontSource() const {
 void StopSwitchLoadingScreenFramebuffer() noexcept {
     SwitchLoadingScreen::Instance().StopAndClose();
 }
+
+namespace {
+
+#if defined(__SWITCH__)
+// Static initialization right after nx-hbloader maps the NRO.
+const uint64_t gBootTimelineStartTick = armGetSystemTick();
+#else
+const std::chrono::steady_clock::time_point gBootTimelineStartTime =
+    std::chrono::steady_clock::now();
+#endif
+
+struct BootTimelineStore {
+    std::mutex Mutex;
+    std::string Timeline;
+};
+
+BootTimelineStore& GetBootTimelineStore() noexcept {
+    static BootTimelineStore store;
+    return store;
+}
+
+#if defined(__SWITCH__)
+struct SwitchAppVersionCache {
+    std::mutex Mutex;
+    bool Loaded = false;
+    std::string RawVersion;
+};
+
+SwitchAppVersionCache& GetSwitchAppVersionCache() noexcept {
+    static SwitchAppVersionCache cache;
+    return cache;
+}
+
+struct SharedSwitchConfigDirIndex {
+    std::mutex Mutex;
+    std::unordered_set<std::string> Entries;
+    bool Populated = false;
+    bool Valid = false;
+};
+
+SharedSwitchConfigDirIndex& GetSharedSwitchConfigDirIndex() noexcept {
+    static SharedSwitchConfigDirIndex index;
+    return index;
+}
+#endif
+
+} // namespace
+
+uint64_t RecordBootTimelineStage(std::string_view stage) {
+    if (stage.empty()) {
+        return 0U;
+    }
+    std::string key;
+    key.reserve(stage.size() + 2U);
+    key.push_back(' ');
+    key.append(stage.data(), stage.size());
+    key.push_back(':');
+
+    auto& store = GetBootTimelineStore();
+    bool added = false;
+    uint64_t milliseconds = 0U;
+    {
+        std::lock_guard<std::mutex> lock(store.Mutex);
+        if (store.Timeline.find(key) == std::string::npos) {
+#if defined(__SWITCH__)
+            milliseconds = armTicksToNs(armGetSystemTick() - gBootTimelineStartTick) / 1000000U;
+#else
+            milliseconds = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - gBootTimelineStartTime)
+                    .count());
+#endif
+            store.Timeline += key;
+            store.Timeline += std::to_string(milliseconds);
+            added = true;
+        }
+    }
+#if defined(__SWITCH__)
+    if (added) {
+        std::fprintf(stderr, "SM3DL_BOOT stage=%.*s ms=%llu\n",
+                     static_cast<int>(stage.size()), stage.data(),
+                     static_cast<unsigned long long>(milliseconds));
+    }
+#else
+    (void)added;
+#endif
+    return milliseconds;
+}
+
+std::string SnapshotBootTimeline() {
+    auto& store = GetBootTimelineStore();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    return store.Timeline;
+}
+
+void ResetBootTimelineForTest() {
+    auto& store = GetBootTimelineStore();
+    std::lock_guard<std::mutex> lock(store.Mutex);
+    store.Timeline.clear();
+}
+
+#if defined(__SWITCH__)
+std::string ReadCachedSwitchAppVersion(std::string_view fallbackVersion) {
+    auto& cache = GetSwitchAppVersionCache();
+    std::lock_guard<std::mutex> lock(cache.Mutex);
+    if (!cache.Loaded) {
+        cache.Loaded = true;
+        const auto& titleId = StarboardCtr::GetTitleIdentity();
+        std::ifstream file(titleId.SwitchPath("version.txt"));
+        std::string line;
+        std::getline(file, line);
+        while (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        cache.RawVersion = std::move(line);
+    }
+    return !cache.RawVersion.empty() ? cache.RawVersion : std::string(fallbackVersion);
+}
+
+bool SwitchBootConfigFilePresent(std::string_view name) {
+    if (name.empty()) {
+        return false;
+    }
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated) {
+        index.Populated = true;
+        std::error_code ec;
+        const std::filesystem::path dir(
+            StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash());
+        for (std::filesystem::directory_iterator it(dir, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            index.Entries.insert(it->path().filename().string());
+        }
+        index.Valid = !ec;
+    }
+    return !index.Valid || index.Entries.contains(std::string(name));
+}
+
+void NoteSwitchBootConfigFileChange(std::string_view path, bool exists) {
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated || !index.Valid) {
+        return;
+    }
+    const std::string name = std::filesystem::path(path).filename().string();
+    if (exists) {
+        index.Entries.insert(name);
+    } else {
+        index.Entries.erase(name);
+    }
+}
+
+void InvalidateSwitchBootConfigDirIndex() {
+    auto& index = GetSharedSwitchConfigDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    index.Populated = false;
+    index.Valid = false;
+    index.Entries.clear();
+}
+#endif
 
 } // namespace Sm3dlNativeGame

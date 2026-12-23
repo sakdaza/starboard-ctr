@@ -246,3 +246,35 @@ include(CMake/sm3dl/game.cmake)
 
 include(CMake/sm3dl/tests.cmake)
 
+# Opt-in precompiled headers for rapid local iterative development. Kept OFF
+# by default so release CI stays deterministic and byte-identical; enable via
+# `-DSTARBOARD_ENABLE_PCH=ON` (or `tools/dev/starboard-dev.sh pch on`).
+option(STARBOARD_ENABLE_PCH
+    "Enable precompiled STL/common headers on heavy runtime targets for faster local builds" OFF)
+if(STARBOARD_ENABLE_PCH)
+    foreach(_sb_pch_target sm3dl_native_pica_submission sm3dl_native_pica_vulkan_plan sm3dl_native_game)
+        if(TARGET ${_sb_pch_target})
+            target_precompile_headers(${_sb_pch_target} PRIVATE
+                <algorithm>
+                <array>
+                <atomic>
+                <chrono>
+                <cmath>
+                <cstdint>
+                <cstdio>
+                <cstring>
+                <filesystem>
+                <memory>
+                <mutex>
+                <optional>
+                <span>
+                <string>
+                <string_view>
+                <unordered_map>
+                <vector>
+            )
+        endif()
+    endforeach()
+    unset(_sb_pch_target)
+endif()
+

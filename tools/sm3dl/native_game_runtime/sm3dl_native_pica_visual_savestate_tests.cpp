@@ -391,6 +391,8 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(sched.HasSnapshot(bottomXfer, 2U) && sched.HasSnapshot(topXfer, 2U) &&
+                    sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 1U &&
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}) &&
                     backend.DiscardCalls == 1U && backend.LastDiscardNs == 2U &&
                     backend.LastDiscardAddr == 0x18000000U,
@@ -402,6 +404,8 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(!sched.HasSnapshot(bottomXfer, 2U) && !sched.LatestSnapshotCompletion(bottomXfer, 2U).has_value() &&
+                    !sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 0U &&
                     sched.HasSnapshot(topXfer, 2U) &&
                     backend.Transfers == std::vector<std::string>({"transfer:202", "present:202"}) &&
                     backend.DiscardCalls == 2U,
@@ -411,8 +415,11 @@ int main() {
         sched.BeginPresentation(3U);
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::DependencyFlush, false, &error),
                 error);
-        Require(sched.HasSnapshot(bottomXfer, 2U) && backend.DiscardCalls == 2U,
-                "DependencyFlush must still run secondary transfers and never discard primary snapshots");
+        Require(sched.HasSnapshot(bottomXfer, 2U) &&
+                    !sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 0U &&
+                    backend.DiscardCalls == 2U,
+                "DependencyFlush must still run secondary transfers without marking presentation freshness or discarding primary snapshots");
 
         // Held (SetBottomDisplayHeld): the secondary transfer is left out and
         // the snapshot it already has stays; with none yet it runs once.
@@ -437,9 +444,95 @@ int main() {
         Require(sched.Execute(backend, sample, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
                 error);
         Require(sched.HasSnapshot(bottomXfer, 2U) &&
+                    sched.HasFreshNonPrimaryOutput(bottomXfer.OutputPhysicalAddress) &&
+                    sched.FreshNonPrimaryTransferCount() == 1U &&
+                    sched.LatestNonPrimaryTransfer(2U).has_value() &&
+                    sched.LatestNonPrimaryTransfer(2U)->CompletionId == 201U &&
                     backend.Transfers == std::vector<std::string>({"transfer:201", "transfer:202", "present:202"}),
                 "a held lower display with no snapshot still gets its first one");
         sched.SetBottomDisplayHeld(false);
+
+        // Triple-buffered lower display monotonicity: after executing B0 (201),
+        // B1 (203), and B2 (205), LatestNonPrimaryTransfer must track the newest
+        // executed lower output (B2 = 205) so presenting an older slot (B0 = 201)
+        // never steps backwards in time, and purging non-primary snapshots clears it.
+        {
+            auto b1 = bottomXfer;
+            b1.OutputPhysicalAddress = 0x18383400U;
+            b1.CompletionId = 203U;
+            auto top2 = topXfer;
+            top2.CompletionId = 204U;
+            Sm3dlPicaVisualFrame f2{};
+            f2.Sequence = 2U;
+            f2.Draws.push_back(drawA);
+            f2.Draws.push_back(drawB);
+            f2.DisplayTransfers.push_back(b1);
+            f2.DisplayTransfers.push_back(top2);
+            f2.TopTransfer = top2;
+            Sm3dlPicaVisualFrameViewSample s2;
+            Require(ViewSm3dlPicaVisualFrame(f2, s2), "view f2");
+            sched.BeginPresentation(7U);
+            Require(sched.Execute(backend, s2, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                    error);
+            const auto latest = sched.LatestNonPrimaryTransfer(2U);
+            const auto b0Cid = sched.LatestSnapshotCompletion(bottomXfer, 2U);
+            Require(latest.has_value() && latest->OutputPhysicalAddress == 0x18383400U &&
+                        latest->CompletionId == 203U && b0Cid.has_value() && *b0Cid == 201U &&
+                        latest->CompletionId > *b0Cid,
+                    "LatestNonPrimaryTransfer must stay ahead of older triple-buffered lower slot");
+            sched.SetBottomDisplayTransferNeeded(false);
+            sched.BeginPresentation(8U);
+            Require(sched.Execute(backend, s2, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                    error);
+            Require(!sched.LatestNonPrimaryTransfer(2U).has_value(),
+                    "purging non-primary snapshots must clear LatestNonPrimaryTransfer");
+            sched.SetBottomDisplayTransferNeeded(true);
+        }
+
+        // Verify CompleteDeferredDependencyWork discharges PPF obligations
+        // without marking DependencyExecutedThroughDraw so single-pass deko3d
+        // presentation executes the entire frame + raw copy once in ns 2.
+        Sm3dlPicaPresentationScheduler deferredSched;
+        auto rawCopyXfer = bottomXfer;
+        rawCopyXfer.CompletionId = 301U;
+        rawCopyXfer.AfterDrawSubmissionId = drawA.SubmissionId;
+        rawCopyXfer.Transfer.TextureCopyBytes = 768000U;
+        rawCopyXfer.SignalInterrupt = true;
+        deferredSched.Capture(drawA);
+        deferredSched.Capture(rawCopyXfer);
+        Sm3dlPicaVisualFrameViewSample depSample;
+        Require(deferredSched.HasPendingRawCopyCompletion() &&
+                    deferredSched.ViewDependencyWork(depSample) &&
+                    depSample.DisplayTransfers.size() == 1U,
+                "deferred raw copy must surface pending dependency work");
+        deferredSched.CompleteDeferredDependencyWork();
+        Require(!deferredSched.HasPendingRawCopyCompletion() &&
+                    !deferredSched.ViewDependencyWork(depSample),
+                "CompleteDeferredDependencyWork must discharge PPF obligation");
+        deferredSched.Capture(drawB);
+        auto topAfterCopy = topXfer;
+        topAfterCopy.CompletionId = 302U;
+        deferredSched.Capture(topAfterCopy);
+        auto deferredFrame = deferredSched.FinishFrame(topAfterCopy);
+        Require(deferredFrame.has_value() &&
+                    !deferredFrame->DependencyExecutedThroughDraw.has_value() &&
+                    deferredFrame->DependencyExecutedTransfers == 0U &&
+                    deferredFrame->Draws.size() == 2U,
+                "CompleteDeferredDependencyWork must leave full frame unskipped");
+        Sm3dlPicaVisualFrameViewSample presSample;
+        Require(ViewSm3dlPicaVisualFrame(*deferredFrame, presSample, true) &&
+                    presSample.Draws.size() == 2U &&
+                    presSample.DisplayTransfers.size() == 2U,
+                "skipCompletedDependencies view must retain full frame after deferred completion");
+        backend.Transfers.clear();
+        deferredSched.BeginPresentation(10U);
+        Require(deferredSched.Execute(backend, presSample, 2U,
+                    Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                error);
+        Require(deferredSched.HasSnapshot(rawCopyXfer, 2U) &&
+                    deferredSched.HasSnapshot(topAfterCopy, 2U) &&
+                    backend.Transfers == std::vector<std::string>({"transfer:301", "transfer:302", "present:302"}),
+                "single-pass presentation must capture raw copy once in ns 2");
     }
     std::cout << "sm3dl_native_pica_visual_savestate_tests: ok\n";
     return 0;

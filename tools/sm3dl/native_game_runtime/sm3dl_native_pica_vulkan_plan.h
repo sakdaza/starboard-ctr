@@ -4,6 +4,7 @@
 #include "sm3dl_native_pica_program_descriptor.h"
 #include "sm3dl_native_pica_shader_gen.h"
 #include "sm3dl_native_pica_submission.h"
+#include "fast/sm3dl/pica_fragment_lighting.h"
 
 #include <array>
 #include <cmath>
@@ -244,19 +245,32 @@ struct Sm3dlPicaVulkanVertexBinding {
         Sm3dlPicaVertexInputRate::PerVertex;
     std::vector<uint8_t> Bytes;
     std::shared_ptr<const std::vector<uint8_t>> SharedBytes;
+    uint64_t SharedBackingVersion = 0;
+    uint32_t SharedByteOffset = 0;
+    uint32_t SharedByteSize = 0;
     uint64_t ContentVersion = 0;
     uint32_t SourcePhysicalAddress = 0;
     bool ContentVersionAvailable = false;
 
-    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const {
-      return SharedBytes != nullptr ? std::span<const uint8_t>(*SharedBytes)
-                                    : std::span<const uint8_t>(Bytes);
+    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const noexcept {
+      if (SharedBytes != nullptr) {
+        if (SharedByteSize != 0U) {
+          return std::span<const uint8_t>(
+              SharedBytes->data() + SharedByteOffset, SharedByteSize);
+        }
+        return std::span<const uint8_t>(*SharedBytes);
+      }
+      return std::span<const uint8_t>(Bytes);
     }
 
     std::vector<uint8_t> &MutableBytes() {
       if (SharedBytes != nullptr) {
-        Bytes.assign(SharedBytes->begin(), SharedBytes->end());
+        const auto view = ResolvedBytes();
+        Bytes.assign(view.begin(), view.end());
         SharedBytes.reset();
+        SharedBackingVersion = 0;
+        SharedByteOffset = 0;
+        SharedByteSize = 0;
       }
       ContentVersion = 0;
       ContentVersionAvailable = false;
@@ -449,6 +463,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         }
         if (Deferred == nullptr && !other.HasUninitializedLightBinding()) {
             SharedVertexShaderSource = other.SharedVertexShaderSource;
+            SharedFallbackVertexShaderSource = other.SharedFallbackVertexShaderSource;
             SharedFragmentShaderSource = other.SharedFragmentShaderSource;
             SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
             SharedIndexBytes = other.SharedIndexBytes;
@@ -504,6 +519,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         NonZeroLoaderMask = 0x0FFFU;
         VertexFloatUniformNonZeroPageMask = 0x00FFFFFFU;
         SharedVertexShaderSource = other.SharedVertexShaderSource;
+        SharedFallbackVertexShaderSource = other.SharedFallbackVertexShaderSource;
         SharedFragmentShaderSource = other.SharedFragmentShaderSource;
         SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
         SharedIndexBytes = other.SharedIndexBytes;
@@ -563,6 +579,8 @@ struct Sm3dlPicaVulkanDrawPlan {
             VertexShader = std::move(other.VertexShader);
             FragmentShader = std::move(other.FragmentShader);
             SharedVertexShaderSource = std::move(other.SharedVertexShaderSource);
+            SharedFallbackVertexShaderSource =
+                std::move(other.SharedFallbackVertexShaderSource);
             SharedFragmentShaderSource =
                 std::move(other.SharedFragmentShaderSource);
             UberFragmentShader = other.UberFragmentShader;
@@ -636,6 +654,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         VertexShader = std::move(other.VertexShader);
         FragmentShader = std::move(other.FragmentShader);
         SharedVertexShaderSource = std::move(other.SharedVertexShaderSource);
+        SharedFallbackVertexShaderSource =
+            std::move(other.SharedFallbackVertexShaderSource);
         SharedFragmentShaderSource =
             std::move(other.SharedFragmentShaderSource);
         UberFragmentShader = other.UberFragmentShader;
@@ -669,6 +689,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     void ReleasePayloads() noexcept {
         if (Deferred != nullptr) Deferred.reset();
         if (SharedVertexShaderSource != nullptr) SharedVertexShaderSource.reset();
+        if (SharedFallbackVertexShaderSource != nullptr) SharedFallbackVertexShaderSource.reset();
         if (SharedFragmentShaderSource != nullptr) SharedFragmentShaderSource.reset();
         if (SharedUberFragmentShaderSource != nullptr) SharedUberFragmentShaderSource.reset();
         if (SharedIndexBytes != nullptr) SharedIndexBytes.reset();
@@ -736,6 +757,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     // Block 2: ref-counted handles and containers touched by EmplaceDraw,
     // ReleasePayloads, and destruction.
     std::shared_ptr<const std::string> SharedVertexShaderSource;
+    std::shared_ptr<const std::string> SharedFallbackVertexShaderSource;
     std::shared_ptr<const std::string> SharedFragmentShaderSource;
     std::shared_ptr<const std::string> SharedUberFragmentShaderSource;
     std::shared_ptr<const std::vector<uint8_t>> SharedIndexBytes;
@@ -785,6 +807,12 @@ struct Sm3dlPicaVulkanDrawPlan {
                  : std::string_view(VertexShader.Source);
     }
 
+    std::string_view ResolvedFallbackVertexShaderSource() const {
+      return SharedFallbackVertexShaderSource != nullptr
+                 ? std::string_view(*SharedFallbackVertexShaderSource)
+                 : std::string_view{};
+    }
+
     std::string_view ResolvedFragmentShaderSource() const {
         return SharedFragmentShaderSource != nullptr
                    ? std::string_view(*SharedFragmentShaderSource)
@@ -809,6 +837,7 @@ struct Sm3dlPicaVulkanDrawOverrides {
 struct Sm3dlPicaVulkanCachedShaderSource {
     std::shared_ptr<const std::string> Source;
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
+    std::shared_ptr<const std::string> FallbackSource;
 };
 
 struct Sm3dlPicaVulkanVertexStructuralStateKey {
@@ -881,8 +910,10 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     uint64_t CanonicalProgramId = 0;
     bool HasSource = false;
     bool ParametricVertex = false;
+    bool CanonicalizeNormquat = false;
     std::shared_ptr<const std::string> Source;
     Sm3dl::Renderer::PicaShaderSourceIdentity Identity;
+    std::shared_ptr<const std::string> FallbackSource;
     std::shared_ptr<const Sm3dlPicaTemporalVertexProgram> TemporalProgram;
 };
 
@@ -1163,6 +1194,9 @@ struct Sm3dlPicaVulkanShaderSourceCache {
     // Skip per-draw canonical raster/pipeline IDs and fragment hook layout
     // copies for backends that never read them (UsesMinimalPicaDrawView()).
     bool MinimalPlan = false;
+    // Skip TemporalProgram analysis (affine/CMB/reachability) for native 60 Hz
+    // titles where visual interpolation can never run.
+    bool SkipTemporalProgram = false;
     std::unordered_map<uint64_t, Sm3dlPicaVulkanCachedUberFragment>
         UberFragmentsBySpecializedKey;
     std::array<Sm3dlPicaParametricFragmentTemplate, 128>
@@ -1234,6 +1268,47 @@ inline Sm3dlPicaVertexSemanticLocations ResolveSm3dlCmbVertexSemanticLocations(
         break;
     }
     return result;
+}
+
+// True when the vertex shader should canonicalize pica_normquat into a
+// single-hemisphere normal-only quaternion for this draw:
+//   - title identity enables CanonicalizeVertexNormalQuaternion
+//   - fragment lighting is enabled
+//   - bump mapping is disabled (bumpMode == None)
+//   - lighting does not consume the interpolated tangent vector
+[[nodiscard]] inline bool ShouldCanonicalizePicaVertexNormalQuaternion(
+    bool titleEnabled,
+    const Sm3dlPicaFragmentFeatureSet& features,
+    const Sm3dlPicaFragmentUniformState& fragmentUniforms) noexcept {
+    if (!titleEnabled || !features.FragmentLightingEnabled) {
+        return false;
+    }
+    if (features.FragmentLighting.Available() &&
+        features.FragmentLighting.BumpMode !=
+            Sm3dl::Renderer::PicaFragmentLightingBumpMode::None) {
+        return false;
+    }
+    if (fragmentUniforms.ProgramRevision != kSm3dlPicaProgramUnusedRevision) {
+        const auto& prog = fragmentUniforms.LightingProgram;
+        const uint32_t bumpMode = (prog.Control[3] >> 4U) & 3U;
+        if (bumpMode != 0U) {
+            return false;
+        }
+        return !Fast::Sm3dl::PicaLightingProgramNeedsTangent(prog);
+    }
+    if (!features.FragmentLighting.Available()) {
+        return false;
+    }
+    if (features.FragmentLighting.EnvironmentConfiguration == 8U &&
+        features.FragmentLighting.ActiveLightCount > 0U) {
+        for (const auto& sampler : features.FragmentLighting.LutSamplers) {
+            if (sampler.Input ==
+                Sm3dl::Renderer::PicaFragmentLightingLutInput::CosinePhi) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Monotonic time spent generating vertex and fragment GLSL on shader cache

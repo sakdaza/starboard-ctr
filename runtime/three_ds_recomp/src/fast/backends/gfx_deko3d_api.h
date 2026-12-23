@@ -156,15 +156,24 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                std::string* error = nullptr) override;
     void DiscardSupersededPrimarySnapshot(uint64_t renderTargetNamespace,
                                           uint32_t colorPhysicalAddress) noexcept override;
+    void InvalidateNonPrimaryPicaDisplaySnapshots(uint64_t renderTargetNamespace,
+                                                  uint32_t primaryOutputAddress) noexcept override;
     bool SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error = nullptr) override;
     bool SetPinnedPicaTextureCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies,
                                     std::string* error = nullptr) override;
     bool QueuePicaCompletion(uint64_t completionId, std::string* error = nullptr) override;
     std::vector<uint64_t> TakePicaCompletions() override;
     bool ResetPicaState(std::string* error = nullptr) override;
+    bool PresentPreservedPicaScanout() override;
     [[nodiscard]] bool PicaNativeNamespaceObservable() const override {
         return false;
     }
+    [[nodiscard]] bool SupportsPicaRawCopyReadback() const override {
+        return true;
+    }
+    bool ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
+                                     uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
+                                     std::span<uint8_t> bytes, std::string* error = nullptr) override;
     [[nodiscard]] float PicaNamespaceResolutionScale(uint64_t targetNamespace) const noexcept override;
     bool SetPicaNamespaceResolutionScale(uint64_t targetNamespace, float scale) override;
 
@@ -212,7 +221,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     [[nodiscard]] bool IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept;
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
-                                                      uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs);
+                                                      uint64_t waitLimitNs = Deko3d::kUnlimitedWaitNs,
+                                                      std::string_view fallbackCanonical = {});
     void LogPicaProgramCounters(const char* when);
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
@@ -226,6 +236,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const Deko3d::PicaDepthTargetKey& key,
                             Deko3d::PicaDepthTarget& depth);
     void PreservePicaDirectSnapshot(Deko3d::PicaTarget& target);
+    void SnapshotDirectTargetsForReset();
     // Barriers before the next draw: uploads/descriptors/shader code.
     void FlushPicaInvalidations();
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
@@ -241,7 +252,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void EnsureFrame();
     // Package 6 (gfx_deko3d_ui.cpp).
     struct UiTexture {
-        DkMemBlock Memory = nullptr;
+        Deko3d::PicaResources::ImageSlabBlock Allocation;
         DkImage Image{};
         uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
         uint32_t Width = 0;
@@ -249,7 +260,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         Deko3d::PicaSamplerKey Sampler{};
     };
     struct UiRetired {
-        DkMemBlock Memory = nullptr;
+        Deko3d::PicaResources::ImageSlabBlock Allocation;
         uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
         uint64_t Frame = 0;
     };
@@ -258,7 +269,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void SyncCustomImGuiTextures();
     // Frees what the GPU can no longer read (BeginFrame of a device frame).
     void CollectUiRetired();
-    void RetireUi(DkMemBlock memory, uint32_t imageSlot);
+    void RetireUi(const Deko3d::PicaResources::ImageSlabBlock& allocation, uint32_t imageSlot);
     UiTexture* SelectedUiTexture();
     bool UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height);
     // Records one triangle list on the window (vertices in the UI layout).
@@ -273,6 +284,29 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mResourcesFrame = ~0ULL;
     Deko3d::PicaDrawResources mDrawResources;
     Deko3d::PicaTargets mTargets;
+    struct LastDirectPrimaryScanout {
+        bool Valid = false;
+        uint64_t TargetNamespace = 0U;
+        uint32_t InputAddress = 0U;
+        uint32_t InputWidth = 0U;
+        uint32_t InputHeight = 0U;
+        uint32_t InputLineOffset = 0U;
+        uint32_t OutputAddress = 0U;
+        uint32_t OutputHeight = 0U;
+        uint64_t CompletionId = 0U;
+        Deko3d::PicaTransferPlan Plan{};
+    };
+    struct PreservedTopScanout {
+        bool Valid = false;
+        uint64_t TargetNamespace = 0U;
+        uint32_t OutputAddress = 0U;
+        uint32_t Flags = 0U;
+        float AllocScale = 1.0F;
+    };
+    LastDirectPrimaryScanout mLastDirectPrimaryScanout{};
+    LastDirectPrimaryScanout mLastDirectOverlayScanout{};
+    PreservedTopScanout mPreservedTopScanout{};
+    bool mAllowMissingSourceAfterReset = false;
     std::vector<Deko3d::PendingPicaFill> mPendingFills;
     uint64_t mNextFillSerial = 0U;
     // What dkCmdBufBindRenderTargets holds: a PICA colour/depth pair, the
@@ -459,12 +493,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mPicaLean = true;       // config/gl_lean (identical display copies skipped)
     Deko3d::PicaStageCache<DkShader> mVertexStages;
     Deko3d::PicaStageCache<DkShader> mFragmentStages;
-    // Fragment stages the console compiler is working on (identity -> key and
-    // used uniform bytes): looked at before the stage cache.
-    struct PendingStage {
-        uint64_t Key = 0;
-        size_t UsedUniformBytes = static_cast<size_t>(-1);
-    };
+    // Stages the console compiler is working on (identity -> key, used uniform
+    // bytes, and optional ready fallback shader): looked at before the stage cache.
+    using PendingStage = Deko3d::PicaPendingStage<DkShader>;
     std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, PendingStage, Deko3d::PicaShaderIdentityHash>
         mPendingFragmentStages;
     // config/shader_compile_vertex (B50, Deko3d::ParseVertexCompilePolicy):
@@ -502,6 +533,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mUiTexturedVertex = nullptr;
     const DkShader* mUiTexturedFragment = nullptr;
     uint32_t mImGuiFontTexture = 0;
+    uint64_t mCustomImGuiSyncedGen = 0U;
+    std::unordered_map<uint32_t, uint32_t> mCustomImGuiTexIds;
+    std::unordered_map<uint32_t, DkResHandle> mCustomImGuiHandles;
     std::vector<float> mImGuiVertices;
     int mCurrentFramebuffer = 0;
     bool mWindowBound = false;

@@ -436,6 +436,26 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     mTimestamps = MakeBlock(DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
                             "timestamps");
     mTimestampsGpu = mTimestamps != nullptr ? dkMemBlockGetGpuAddr(mTimestamps) : DK_GPU_ADDR_INVALID;
+    // Pre-allocate each frame slot's stream block at boot (10 MiB on full
+    // Title Override RAM, 4 MiB in applet mode) so heavy overworld burst frames
+    // never stall the render thread on a CpuUncached dkMemBlockCreate remap.
+    {
+        uint64_t totalProcessMemory = 0U;
+        const bool fullTitleOverrideRam =
+            R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
+            totalProcessMemory >= (2560ULL << 20);
+        mStreamBlockBytes = fullTitleOverrideRam ? (10U << 20) : kStreamBlockBytes;
+        for (FrameSlot& slot : mSlots) {
+            DkMemBlock block =
+                MakeBlock(mStreamBlockBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "prewarm stream");
+            if (block == nullptr) {
+                break;
+            }
+            slot.StreamBlocks.push_back({block, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(block)),
+                                         dkMemBlockGetGpuAddr(block), mStreamBlockBytes});
+            ++mStats.StreamBlocks;
+        }
+    }
     if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
         char word[64];
         while (std::fscanf(file, "%63s", word) == 1) {
@@ -492,6 +512,11 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
+    }
+    if (mRawReadback != nullptr) {
+        dkMemBlockDestroy(mRawReadback);
+        mRawReadback = nullptr;
+        mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
     if (mSwapchain != nullptr) {
@@ -595,7 +620,44 @@ bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
     return true;
 }
 
+bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba) {
+    if (mDevice == nullptr || mCmd == nullptr || mQueue == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    const uint64_t bytes = uint64_t{width} * height * 4U;
+    if (bytes > 0x7FFFFFFFULL) {
+        return false;
+    }
+    if (mRawReadback == nullptr || mRawReadbackBytes < bytes) {
+        if (mRawReadback != nullptr) {
+            dkQueueWaitIdle(mQueue);
+            dkMemBlockDestroy(mRawReadback);
+            mRawReadback = nullptr;
+            mRawReadbackBytes = 0U;
+        }
+        const uint64_t allocBytes = AlignUp(bytes, DK_MEMBLOCK_ALIGNMENT);
+        mRawReadback = MakeBlock(allocBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                 "raw copy readback");
+        if (mRawReadback == nullptr) {
+            return false;
+        }
+        mRawReadbackBytes = allocBytes;
+    }
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0);
+    const DkImageRect rect{0U, 0U, 0U, width, height, 1U};
+    const DkCopyBuf destination{dkMemBlockGetGpuAddr(mRawReadback), 0U, 0U};
+    dkCmdBufCopyImageToBuffer(mCmd, &view, &rect, &destination, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    Submit();
+    dkQueueWaitIdle(mQueue);
+    outRgba.resize(static_cast<size_t>(bytes));
+    std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mRawReadback), static_cast<size_t>(bytes));
+    return true;
+}
+
 void Device::Destroy() noexcept {
+    mPreSubmitCallback = nullptr;
+    mPreSubmitUser = nullptr;
     StopPresentThread();
     FlushLog();
     if (mQueue != nullptr) {
@@ -604,6 +666,11 @@ void Device::Destroy() noexcept {
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
+    }
+    if (mRawReadback != nullptr) {
+        dkMemBlockDestroy(mRawReadback);
+        mRawReadback = nullptr;
+        mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
     if (mCmd != nullptr) {
@@ -645,6 +712,7 @@ void Device::Destroy() noexcept {
     mLastTailFinishedBeforeSwap = false;
     SetLastTailFinishedBeforeSwap(false);
     SetLastGpuAcquireWaitMs(0.0);
+    SetLastCpuAcquireWaitMs(0.0);
     if (mDevice != nullptr) {
         dkDeviceDestroy(mDevice);
         mDevice = nullptr;
@@ -780,6 +848,9 @@ void Device::MarkSlow(GpuMark phase) {
 void Device::Submit() {
     if (mDevice == nullptr) {
         return;
+    }
+    if (mPreSubmitCallback != nullptr) {
+        mPreSubmitCallback(mPreSubmitUser);
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);
     dkQueueSubmitCommands(mQueue, list);
@@ -1245,7 +1316,8 @@ StreamSpan Device::StreamSlow(uint32_t size, uint32_t alignment) {
             slot.StreamUsed = 0;
             continue;
         }
-        const uint32_t blockSize = std::max<uint32_t>(kStreamBlockBytes, AlignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
+        const uint32_t blockSize =
+            std::max<uint32_t>(mStreamBlockBytes, AlignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
         DkMemBlock block = MakeBlock(blockSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "stream");
         if (block == nullptr) {
             return {};
@@ -1280,6 +1352,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const double cpuAcquireWaitMs = std::exchange(slot.CpuAcquireWaitMs, 0.0);
     const int64_t cpuAcquireReturnNs = std::exchange(slot.CpuAcquireReturnNs, 0);
     const uint64_t tailSubmitGpuTicks = std::exchange(slot.TailSubmitGpuTicks, 0ULL);
+    SetLastCpuAcquireWaitMs(cpuAcquireWaitMs);
     const auto feedCpuAcquireFallback = [&]() {
         if (gpuAcquireCb != nullptr && cpuAcquireWaitMs >= 1.5 &&
             cpuAcquireWaitMs <= 40.0 && cpuAcquireReturnNs > 0) {
@@ -1343,14 +1416,24 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
     const uint64_t ns = GpuTicksToNs(t[3] - t[0]);
     gPerfGpuNs.fetch_add(ns, std::memory_order_relaxed);
     StoreMax(gPerfGpuMaxNs, ns);
+    bool tailLate = false;
     if (split && t[1] >= t[0] && t[3] >= t[1] && t[3] >= t[2]) {
         // When SubmitTail() ran before the pacer wait, t[2] is submitted while
         // the scene may still be running so t[2] - t[1] is naturally near zero;
-        // TailFence polled right before dkQueuePresentImage is the true signal
-        // of whether GPU work finished before the swap.
+        // TailFence polled right before dkQueuePresentImage signals completion,
+        // unless the GPU finished the scene early and sat on dkQueueAcquireImage's
+        // async display-release wait (gpuAcquireWaitNs >= 1.5 ms, normal tail).
+        const uint64_t effectiveT2Early = t[2] >= t[1] ? t[2] : t[1];
+        const uint64_t gpuAcquireWaitNs = GpuTicksToNs(effectiveT2Early - t[1]);
+        const uint64_t earlyTailNs = GpuTicksToNs(t[3] - effectiveT2Early);
+        const uint64_t sceneBusyNs = GpuTicksToNs(t[1] - t[0]);
+        const uint64_t totalBusyNs = sceneBusyNs + earlyTailNs;
         const bool late = slot.TailFenceArmed
-                              ? !slot.TailFinishedBeforeSwap
+                              ? Deko3dIsEarlyTailLate(slot.TailFinishedBeforeSwap,
+                                                      gpuAcquireWaitNs, earlyTailNs,
+                                                      totalBusyNs)
                               : (t[2] < t[1] || t[2] - t[1] < kLateSceneGapTicks);
+        tailLate = late;
         if (late) {
             gPerfLateSceneFrames.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1401,6 +1484,7 @@ void Device::CollectTimestamps(uint32_t slotIndex) {
         Fast::Deko3dGpuFrame frame;
         frame.Kind = slot.Tag.Kind;
         frame.Variant = slot.Tag.Variant;
+        frame.TailLate = tailLate;
         frame.Milliseconds = static_cast<double>(GpuTicksToNs(parts.Busy()) + tail) / 1.0e6;
         frame.CpuMilliseconds = slot.Tag.CpuMilliseconds;
         gGpuFrames[(gGpuFrameHead + gGpuFrameCount) % kGpuFrameRing] = frame;

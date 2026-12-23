@@ -14,6 +14,9 @@
 // layout, what to draw, how navigation works) lives in the title's own
 // repository; this header is title-agnostic.
 
+#include "starboard_ui_sfx.h"
+
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -76,8 +79,22 @@ struct TitleOverlayInput {
     // gameplay HUD (or when the title does not configure lower HUD regions).
     // False on boot, title, and loading screens where gameplay HUD is absent.
     bool LowerHudPresent = true;
+    // True while Starboard's own Settings menu is open (regardless of whether
+    // the guest is halted or paused natively in-guest).
+    bool SettingsMenuOpen = false;
     // The player turned the gameplay HUD off in the settings menu.
     bool HideHud = false;
+    // Smooth binocular/scope HUD hide progress (0 = visible, 1 = fully tucked).
+    float ScopeHudHideProgress = 0.0F;
+    // Full-screen upper-screen transition fade alpha (0 = clear, 1 = opaque fade).
+    float UpperFadeAlpha = 0.0F;
+    // Exact presented screen-normalised bounds (0..1) of the primary Lives
+    // character face icon on Course, Pause, and World Map so a secondary co-op
+    // partner face icon docks directly beside it at identical visual size.
+    bool LivesIconValid = false;
+    float LivesIconRightFrac = 0.0F;
+    float LivesIconCenterYFrac = 0.0F;
+    float LivesIconHeightFrac = 0.0F;
     // The left stick after its dead zone, -1..1 (X to the right, Y up).
     float StickX = 0.0F;
     float StickY = 0.0F;
@@ -117,6 +134,10 @@ struct TitleOverlayInputResult {
     // Guest frames are not run while true (the picture under the overlay
     // stays, audio fades out, the guest sees no input).
     bool HoldsGuest = false;
+    // True when the title is safely freezing gameplay in-guest (e.g. via its
+    // native pause/duck path while keeping BGM streaming), so Starboard's
+    // Settings menu does not need to halt the guest or mute BGM.
+    bool NativeWorldPauseActive = false;
     // TitleOverlayButton bits the guest must not see this frame. A swallowed
     // button stays hidden from the guest until it is released.
     uint32_t SwallowButtons = 0U;
@@ -151,9 +172,33 @@ struct TitleOverlayInputResult {
     bool OpenSettingsMenu = false;
     // Suppress LowerPopupTransform when the title knows no lower popup is open.
     bool SuppressLowerPopupTransform = false;
+    // Optional horizontal offset (in 3DS upper-screen pixels, >= 0) applied to
+    // the value glyphs of the top-left Lives counter while keeping the primary
+    // character icon pinned at the left edge, reserving space for a secondary
+    // player badge alongside it.
+    float CourseLivesValueOffsetX = 0.0F;
+    // Suppress lower-screen HUD extraction and RequireLowerHudPresent upper HUD
+    // relocation during non-gameplay states where the lower HUD stays resident
+    // (such as a Game Over screen whose own buttons overlap upper HUD bounds).
+    bool SuppressLowerHud = false;
     // Suppress the runtime's automatic lower-screen modal while the title's
     // native overlay is already presenting that lower-screen mode directly.
     bool SuppressAutoModal = false;
+    // Suppress automatic lower-screen SubtitleStrip lifting while the title's
+    // native overlay is presenting its own prompt (such as a cutscene skip pill)
+    // so raw lower-screen button text is not duplicated at bottom-center.
+    bool SuppressSubtitleStrip = false;
+    // Temporarily hide relocated gameplay HUD pieces (without suppressing
+    // lower-screen HUD detection or feeding back into TitleOverlayInput::HideHud)
+    // while a native title menu covers the viewport.
+    bool HideHud = false;
+    // Optional bottom-left horizontal clearance (logical pixels at 720p) when
+    // the title draws a persistent bottom-left widget (e.g. minimap) so host
+    // bottom-edge status toasts sit cleanly beside it without overlapping.
+    float BottomLeftAvoidWidth = 0.0F;
+    // Optional host UI sound effect triggered by this overlay input step
+    // (e.g. Open, Close, Cursor, Tab, Confirm, Cancel, Equip).
+    UiSfxEvent SoundEffect = UiSfxEvent::None;
 };
 
 // The left stick of a guest pad as TitleOverlayInput::StickX / StickY (the
@@ -370,6 +415,16 @@ struct TitleNativeOverlayProvider {
     // context or filesystem shutdown (null: none).
     void (*Shutdown)() noexcept = nullptr;
 
+    // Optional hook invoked on the game thread each time PresentVisualFrame
+    // commits a completed guest visual frame into the presentation pipeline.
+    // `delayedPipeline` is true when visual interpolation renders 1 step behind.
+    void (*OnVisualFrameCommitted)(bool delayedPipeline) noexcept = nullptr;
+
+    // Set to false when the overlay draws only over the top screen (never calls
+    // ScreenRegion or reads lower-screen content), avoiding unnecessary lower
+    // screen presentation work while the overlay is visible.
+    bool NeedsLowerScreen = true;
+
     [[nodiscard]] constexpr bool Enabled() const noexcept {
         return HandleInput != nullptr && Draw != nullptr;
     }
@@ -461,6 +516,8 @@ inline constexpr uint16_t Minus = 1U << 9U;
 // images (the provider then draws without them).
 [[nodiscard]] uint32_t RegisterTitleOverlayTexture(uint32_t existingKey, std::span<const uint8_t> rgba8,
                                                    uint32_t width, uint32_t height);
+[[nodiscard]] uint32_t RegisterTitleOverlayTextureMove(uint32_t existingKey, std::vector<uint8_t>&& rgba8,
+                                                       uint32_t width, uint32_t height);
 void UnregisterTitleOverlayTexture(uint32_t key);
 
 // A file of the running title's own game data ("Dir/name.ext"), read from
@@ -477,11 +534,57 @@ void UnregisterTitleOverlayTexture(uint32_t key);
 // settings change so cached overlay atlases can rebuild with HD replacements.
 [[nodiscard]] uint64_t TitleOverlayAssetGeneration() noexcept;
 
+// Interpolation fraction (0..1) of the 3D scene being presented on the current
+// host frame between the previous logical step (0) and the latest logical step (1).
+// Returns 1.0 when visual interpolation is inactive or on step boundaries.
+[[nodiscard]] float TitleOverlayVisualAlpha() noexcept;
+
 struct TitleOverlayPixels {
     uint32_t Width = 0U;
     uint32_t Height = 0U;
     std::vector<uint8_t> Rgba8; // Width * Height * 4, rows top to bottom
 };
+
+// Crops transparent margins from an RGBA8 image (leaving `padPixels` of transparent
+// border around the tight bounding box for clean bilinear filtering).
+inline void TrimRgba8AlphaBounds(std::vector<uint8_t>& rgba8, uint32_t& width, uint32_t& height,
+                                 uint8_t alphaThreshold = 16U, uint32_t padPixels = 1U) {
+    if (rgba8.empty() || width == 0U || height == 0U ||
+        rgba8.size() != static_cast<size_t>(width) * height * 4U) {
+        return;
+    }
+    uint32_t minX = width;
+    uint32_t minY = height;
+    uint32_t maxX = 0U;
+    uint32_t maxY = 0U;
+    for (uint32_t y = 0U; y < height; ++y) {
+        for (uint32_t x = 0U; x < width; ++x) {
+            const uint8_t a = rgba8[(static_cast<size_t>(y) * width + x) * 4U + 3U];
+            if (a >= alphaThreshold) {
+                minX = std::min(minX, x);
+                minY = std::min(minY, y);
+                maxX = std::max(maxX, x);
+                maxY = std::max(maxY, y);
+            }
+        }
+    }
+    if (minX > maxX || minY > maxY) {
+        return;
+    }
+    const uint32_t cropW = maxX - minX + 1U;
+    const uint32_t cropH = maxY - minY + 1U;
+    const uint32_t outW = cropW + padPixels * 2U;
+    const uint32_t outH = cropH + padPixels * 2U;
+    std::vector<uint8_t> trimmed(static_cast<size_t>(outW) * outH * 4U, 0U);
+    for (uint32_t y = 0U; y < cropH; ++y) {
+        const uint8_t* src = rgba8.data() + (static_cast<size_t>(minY + y) * width + minX) * 4U;
+        uint8_t* dst = trimmed.data() + (static_cast<size_t>(y + padPixels) * outW + padPixels) * 4U;
+        std::copy(src, src + static_cast<size_t>(cropW) * 4U, dst);
+    }
+    rgba8 = std::move(trimmed);
+    width = outW;
+    height = outH;
+}
 
 // One image ("timg/name.bflim") out of a layout archive ("Dir/name.arc",
 // compressed or not) of the title's game data, decoded. When `maxExtent > 0`,
@@ -492,6 +595,14 @@ struct TitleOverlayPixels {
 [[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archivePath,
                                                                      std::string_view imageName,
                                                                      uint32_t maxExtent = 0U);
+
+// One glyph (colour or greyscale, e.g. RGBA4 PictureFont icon) out of a BCFNT
+// or BFFNT font inside a title archive, decoded to RGBA8. When `maxExtent > 0`
+// and UI upscaling is active, upscales crisp 2x/4x up to `maxExtent` pixels.
+[[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePath,
+                                                                   std::string_view fontName,
+                                                                   uint32_t charCode,
+                                                                   uint32_t maxExtent = 0U);
 void ReleaseTitleLayoutArchive();
 
 } // namespace StarboardCtr

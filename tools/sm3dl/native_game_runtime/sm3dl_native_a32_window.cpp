@@ -2,6 +2,7 @@
 #include "sm3dl_native_a32_window.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_window_session.h"
+#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
 #include "sm3dl_native_a32_window_summary.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_hang_guest_threads.h"
@@ -33,14 +34,6 @@ namespace Sm3dlA32Window {
 
 #if defined(__SWITCH__)
 namespace {
-// The program's own start: static initialization, right after the homebrew
-// loader has read the NRO from the card and mapped it (the time that loader
-// takes is before this and is not measured here).
-const uint64_t gSwitchBootStartTick = armGetSystemTick();
-// " stage:ms" for each stage the first time it is written (the owner,
-// 2026-12-06: a long black screen before the preparation screen).
-std::string gSwitchBootTimeline;
-
 bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
   return stage == "process_image_mounted" ||
          stage == "host_context_initialized" ||
@@ -54,113 +47,167 @@ bool IsCoalescedIntermediateBootStage(std::string_view stage) noexcept {
          stage == "runtime_loop";
 }
 
-struct SwitchConfigDirIndex {
-  std::unordered_set<std::string> Entries;
-  bool Valid = false;
+struct BootStatusAsyncWriter {
+  std::mutex Mutex;
+  std::condition_variable Wake;
+  std::condition_variable Idle;
+  std::string PendingPath;
+  std::string PendingBody;
+  bool HasPending = false;
+  bool Busy = false;
+  bool Stop = false;
+  std::thread Thread;
 
-  SwitchConfigDirIndex() {
-    std::error_code ec;
-    const auto dir = std::filesystem::path(
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigDirNoSlash());
-    for (std::filesystem::directory_iterator it(dir, ec), end;
-         !ec && it != end; it.increment(ec)) {
-      Entries.insert(it->path().filename().string());
+  ~BootStatusAsyncWriter() {
+    {
+      std::lock_guard lock(Mutex);
+      Stop = true;
     }
-    Valid = !ec;
+    Wake.notify_all();
+    if (Thread.joinable()) {
+      Thread.join();
+    }
+  }
+
+  void Enqueue(std::string path, std::string content) {
+    {
+      std::lock_guard lock(Mutex);
+      PendingPath = std::move(path);
+      PendingBody = std::move(content);
+      HasPending = true;
+      if (!Thread.joinable()) {
+        Thread = std::thread([this] { Loop(); });
+      }
+    }
+    Wake.notify_one();
+  }
+
+  void Drain() {
+    std::unique_lock lock(Mutex);
+    Idle.wait(lock, [this] { return !HasPending && !Busy; });
+  }
+
+  void Loop() {
+    std::unique_lock lock(Mutex);
+    for (;;) {
+      Wake.wait(lock, [this] { return Stop || HasPending; });
+      if (!HasPending) {
+        return;
+      }
+      std::string path = std::move(PendingPath);
+      std::string content = std::move(PendingBody);
+      HasPending = false;
+      Busy = true;
+      lock.unlock();
+      if (std::ofstream out(path, std::ios::trunc); out) {
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+      }
+      lock.lock();
+      Busy = false;
+      Idle.notify_all();
+    }
   }
 };
+
+BootStatusAsyncWriter& SwitchBootStatusAsyncWriter() noexcept {
+  static BootStatusAsyncWriter writer;
+  return writer;
+}
 } // namespace
 
 bool SwitchConfigFilePresent(std::string_view name) {
-  static const SwitchConfigDirIndex index;
-  return !index.Valid || index.Entries.contains(std::string(name));
+  return Sm3dlNativeGame::SwitchBootConfigFilePresent(name);
+}
+
+void DrainSwitchBootStatusWriter() noexcept {
+  SwitchBootStatusAsyncWriter().Drain();
 }
 
 void WriteSwitchBootStage(const char* stage) {
   const std::string_view stageView = stage != nullptr ? std::string_view(stage) : std::string_view{};
-  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stage != nullptr ? stage : "");
-  const std::string key = std::string(" ") + (stage != nullptr ? stage : "") + ":";
-  if (gSwitchBootTimeline.find(key) == std::string::npos) {
-    const uint64_t milliseconds =
-        armTicksToNs(armGetSystemTick() - gSwitchBootStartTick) / 1000000U;
-    gSwitchBootTimeline += key + std::to_string(milliseconds);
-    std::fprintf(stderr, "SM3DL_BOOT stage=%s ms=%llu\n",
-                 stage != nullptr ? stage : "",
-                 static_cast<unsigned long long>(milliseconds));
-  }
-  // Coalesce SD truncates: record every milestone in gSwitchBootTimeline and
-  // stderr immediately, but only flush boot-status.txt to SD at key milestones
-  // (manifest_loaded, runtime_running, preparation_done, and exit/error) so
-  // cold boot avoids ~10 synchronous microSD truncates.
+  Sm3dlNativeGame::SwitchLoadingScreen::Instance().SetStage(stageView);
+  (void)Sm3dlNativeGame::RecordBootTimelineStage(stageView);
+  // Coalesce SD truncates: record every milestone in the in-memory boot timeline
+  // and stderr immediately, and only flush boot-status.txt to SD at key
+  // milestones (manifest_loaded, runtime_running, preparation_done, and
+  // exit/error) so cold boot avoids ~10 synchronous microSD truncates.
   if (IsCoalescedIntermediateBootStage(stageView)) {
     return;
   }
   const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-  std::ofstream stream(titleId.SwitchPath("boot-status.txt"),
-                       std::ios::trunc);
-  if (!stream) {
-    return;
-  }
-  static const std::string version = [&titleId] {
-    std::ifstream file(titleId.SwitchPath("version.txt"));
-    std::string line;
-    std::getline(file, line);
-    while (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
+  const std::string version = Sm3dlNativeGame::ReadCachedSwitchAppVersion(
 #if defined(SM3DL_SWITCH_APP_VERSION)
-    if (line.empty()) {
-      line = SM3DL_SWITCH_APP_VERSION;
-    }
+      SM3DL_SWITCH_APP_VERSION
 #endif
-    return line;
-  }();
-  stream << "status=launching\n";
+  );
+  std::ostringstream payload;
+  payload << "status=launching\n";
   if (!version.empty()) {
-    stream << "version=" << version << '\n';
+    payload << "version=" << version << '\n';
   }
-  stream << "stage=" << stage << '\n';
+  payload << "stage=" << stageView << '\n';
   char plugin[96];
   Sm3dlNativeGame::HangWatch::Text pluginText(plugin, sizeof(plugin));
   if (Sm3dlNativeGame::HangWatch::AppendTitlePluginRange(pluginText)) {
-    stream << "plugin=" << pluginText.Data() << '\n';
+    payload << "plugin=" << pluginText.Data() << '\n';
   }
-  stream << "timeline_ms=" << gSwitchBootTimeline << '\n'
-         << "whole_aot_functions="
+  payload << "timeline_ms=" << Sm3dlNativeGame::SnapshotBootTimeline() << '\n'
+          << "whole_aot_functions="
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
-         << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
+          << Sm3dlNativeGame::SwitchTitlePluginFunctionCount()
 #else
-         << 12419
+          << 12419
 #endif
-         << '\n'
-         << "host_boundaries=3\n"
-         << "residual_a32=0\n"
-         << "block_hook_count=" << gSwitchBlockHookCount << '\n'
-         << "block_hooks_sorted=" << (gSwitchBlockHooksSorted ? 1 : 0)
-         << '\n'
-         << "block_hooks_contain_process_entry="
-         << (gSwitchBlockHooksContainProcessEntry ? 1 : 0) << '\n'
-         << "host_frames=" << gSwitchRuntimeHostFrames << '\n'
-         << "guest_frames=" << gSwitchRuntimeGuestFrames << '\n'
-         << "ui_profile=" << gSwitchUiProfile << '\n'
-         << "gameplay_timing=" << gSwitchGameplayTiming << '\n'
-         << "presentation_rate_hz=" << gSwitchPresentationRateHz << '\n'
-         << "visual_interpolation=" << (gSwitchVisualInterpolation ? 1 : 0)
-         << '\n'
-         << "control_profile=" << gSwitchControlProfile << '\n'
-         << "topscreen_211_assets=" << (gSwitchTopScreen211Assets ? 1 : 0)
-         << '\n'
-         << "whole_aot_block_budget=" << gSwitchWholeAotBlockBudget << '\n'
-         << "whole_aot_block_limit_exits="
-         << gSwitchWholeAotBlockLimitExits << '\n'
-         << "pica_geometry_cache_enabled="
-         << (gSwitchPicaGeometryCacheEnabled ? 1 : 0) << '\n'
-         << "pica_geometry_persistent_draws="
-         << gSwitchPicaGeometryPersistentDraws << '\n'
-         << "pica_geometry_persistent_uploads="
-         << gSwitchPicaGeometryPersistentUploads << '\n'
-         << "pica_geometry_registry_entries="
-         << gSwitchPicaGeometryRegistryEntries << '\n';
+          << '\n'
+          << "host_boundaries=3\n"
+          << "residual_a32=0\n"
+          << "block_hook_count=" << gSwitchBlockHookCount << '\n'
+          << "block_hooks_sorted=" << (gSwitchBlockHooksSorted ? 1 : 0)
+          << '\n'
+          << "block_hooks_contain_process_entry="
+          << (gSwitchBlockHooksContainProcessEntry ? 1 : 0) << '\n'
+          << "host_frames=" << gSwitchRuntimeHostFrames << '\n'
+          << "guest_frames=" << gSwitchRuntimeGuestFrames << '\n'
+          << "ui_profile=" << gSwitchUiProfile << '\n'
+          << "gameplay_timing=" << gSwitchGameplayTiming << '\n'
+          << "presentation_rate_hz=" << gSwitchPresentationRateHz << '\n'
+          << "visual_interpolation=" << (gSwitchVisualInterpolation ? 1 : 0)
+          << '\n'
+          << "control_profile=" << gSwitchControlProfile << '\n'
+          << "topscreen_211_assets=" << (gSwitchTopScreen211Assets ? 1 : 0)
+          << '\n'
+          << "whole_aot_block_budget=" << gSwitchWholeAotBlockBudget << '\n'
+          << "whole_aot_block_limit_exits="
+          << gSwitchWholeAotBlockLimitExits << '\n'
+          << "pica_geometry_cache_enabled="
+          << (gSwitchPicaGeometryCacheEnabled ? 1 : 0) << '\n'
+          << "pica_geometry_persistent_draws="
+          << gSwitchPicaGeometryPersistentDraws << '\n'
+          << "pica_geometry_persistent_uploads="
+          << gSwitchPicaGeometryPersistentUploads << '\n'
+          << "pica_geometry_registry_entries="
+          << gSwitchPicaGeometryRegistryEntries << '\n';
+
+  const std::string statusPath = titleId.SwitchPath("boot-status.txt");
+  std::string body = payload.str();
+  // Cold-boot manifest_loaded (right after main() already synced status=launching
+  // + plugin range) and live-loop receipts ("runtime_running", "preparation_done")
+  // write off Core 0 on a background thread so microSD truncates never stall
+  // cold boot or spike a rendered frame; exit/error stages drain and flush
+  // synchronously, and ~NativeA32WindowSession() drains before returning to main().
+  auto& asyncWriter = SwitchBootStatusAsyncWriter();
+  const bool asyncStage =
+      stageView == "manifest_loaded" ||
+      stageView == "runtime_running" ||
+      stageView == "preparation_done";
+  if (asyncStage) {
+    asyncWriter.Enqueue(statusPath, std::move(body));
+    return;
+  }
+  asyncWriter.Drain();
+  if (std::ofstream stream(statusPath, std::ios::trunc); stream) {
+    stream.write(body.data(), static_cast<std::streamsize>(body.size()));
+  }
 }
 #endif
 
@@ -220,7 +267,8 @@ Sm3dlNativeGame::NativeA32ProcessRunResult
 RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
                   uint32_t wholeAotBlockBudget,
                   const std::atomic<bool> *attention,
-                  const std::chrono::steady_clock::time_point *deadline) {
+                  const std::chrono::steady_clock::time_point *deadline,
+                  const std::chrono::steady_clock::time_point *secondaryDeadline) {
   // With `attention` (GX worker): the run also returns, with threads still
   // ready, once the flag is set and a system call has been handled.
   struct AttentionScope {
@@ -262,6 +310,61 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
   const auto slowGuest = [] {};
 #endif
   gForegroundSpinYielded = false;
+  const uint32_t inheritedSecondaryQuantum =
+      Sm3dlNativeGame::NativeSecondaryBlockQuantum();
+  const uint32_t activeSecondaryQuantum =
+      (secondaryDeadline != nullptr)
+          ? Sm3dlNativeGame::NativeLoadBoost::kSecondaryForegroundBlockQuantum
+          : inheritedSecondaryQuantum;
+  Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secondaryScope(
+      activeSecondaryQuantum);
+  int64_t activeSecondaryYieldDeadlineNs = 0;
+  const auto updateEarliestDeadline = [&](const std::chrono::steady_clock::time_point* tp) {
+    if (tp == nullptr) return;
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           tp->time_since_epoch())
+                           .count();
+    if (ns > 0 && (activeSecondaryYieldDeadlineNs == 0 || ns < activeSecondaryYieldDeadlineNs)) {
+      activeSecondaryYieldDeadlineNs = ns;
+    }
+  };
+  updateEarliestDeadline(secondaryDeadline);
+  if (activeSecondaryQuantum != 0U) {
+    updateEarliestDeadline(deadline);
+  }
+  Sm3dlNativeGame::ScopedNativeSecondaryYieldDeadline secondaryYieldScope(
+      activeSecondaryYieldDeadlineNs);
+  struct DeferSecondaryScope {
+    Sm3dlNativeGame::NativeA32Process &Process;
+    bool Previous = false;
+    explicit DeferSecondaryScope(Sm3dlNativeGame::NativeA32Process &p) noexcept
+        : Process(p), Previous(p.DeferSecondaryWorkers()) {}
+    ~DeferSecondaryScope() noexcept {
+      Process.SetDeferSecondaryWorkers(Previous);
+    }
+  } deferSecondaryScope{process};
+  const auto applySecondaryDeadline = [&]() noexcept -> bool {
+    if (secondaryDeadline == nullptr ||
+        std::chrono::steady_clock::now() < *secondaryDeadline) {
+      return false;
+    }
+    // Once this refresh's secondary-worker budget has elapsed:
+    // - If primary & elevated threads are waiting, yield back so the frame
+    //   presents on time and workers resume during post-present idle headroom.
+    // - If primary (or an elevated thread) is Ready while a near-peer worker
+    //   (priority == primary - 1, e.g. sead ResourceMgr at 47) is also Ready,
+    //   defer secondary workers for the remainder of this run so primary runs
+    //   immediately instead of being starved by the yielded loader.
+    if (process.OnlySecondaryThreadsReady()) {
+      gForegroundSpinYielded = true;
+      return true;
+    }
+    process.SetDeferSecondaryWorkers(true);
+    return false;
+  };
+  if (applySecondaryDeadline()) {
+    return {Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
+  }
   auto result = process.Run(wholeAotBlockBudget);
   slowGuest();
   uint32_t foregroundSlices = 0U;
@@ -270,6 +373,7 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     // waiting, let the host deliver its timers, HID and GPU completions.
     // The worker stays Ready and resumes after those events, not next boot.
     if (process.OnlyBackgroundThreadsReady()) return result;
+    if (applySecondaryDeadline()) return result;
     // A spinning foreground thread (ForegroundSpinSlices, ctr_title_profile.h)
     // also lets the host deliver them; the next run starts with the
     // highest-priority ready thread.
@@ -398,6 +502,7 @@ NativeA32WindowSession::~NativeA32WindowSession() {
   }
   Sm3dlNativeGame::EndSwitchBootFastLoad();
   Sm3dlNativeGame::HangWatch::Stop();
+  DrainSwitchBootStatusWriter();
 #endif
   StopRendering();
 }
@@ -471,8 +576,10 @@ void NativeA32WindowSession::Finish() {
   StopRendering();
   CpuProbe::Thread.Active = false;
   // The audio worker stops before anything below can tear the device down.
+  Sm3dlNativeGame::SetHostAudioSuspended(true);
   Sm3dlNativeGame::SetHostAudioMenuPaused(false);
   hostAudioStream.reset();
+  Sm3dlNativeGame::SetHostAudioSuspended(false);
 
 #if defined(__SWITCH__)
   WriteSwitchBootStage(

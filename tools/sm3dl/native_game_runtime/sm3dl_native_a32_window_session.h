@@ -13,27 +13,21 @@
 #include "fast/renderer/frame_time_distribution.h"
 #include "fast/renderer/slow_frame_samples.h"
 #include "fast/renderer3ds/pica_program_preparation.h"
-#include "fast/renderer3ds/slow_step_trace.h"
 #include "sm3dl_native_preparation_screen.h"
 #include "sm3dl_input_bench.h"
-#include "sm3dl_game_language_panel.h"
 #include "sm3dl_graphics_settings_schedule.h"
 #include "sm3dl_scene_environment.h"
 #include "sm3dl_savestate_library.h"
-#include "sm3dl_savestate_panel.h"
 #include "sm3dl_savestate_settings.h"
 #include "sm3dl_native_settings_menu_runtime.h"
-#ifdef SM3DL_WHOLE_AOT_PRODUCT_MODE
-#include "sm3dl_native_crash_diagnostics.h"
-#endif
 
 #include "sm3dl_a32_provenance.h"
 #include "sm3dl_demo_host_context.h"
-#include "sm3dl_demo_host_io.h"
 #include "sm3dl_demo_host_screenshot.h"
 #include "sm3dl_demo_host_window_timing.h"
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
+#include "ctr_frame_boundary.h"
 #include "ctr_right_eye_skip.h"
 #include "ctr_widescreen_frustum.h"
 #include "ctr_title_profile.h"
@@ -42,14 +36,12 @@
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_memory_adapter.h"
 #include "sm3dl_native_a32_process_image.h"
-#include "sm3dl_native_a32_registry.h"
 #include "sm3dl_native_a32_savestate.h"
 #include "sm3dl_native_a32_scene_view.h"
 #include "fast/sm3dl/grass_interaction_bridge.h"
 #include "sm3dl_native_a32_timing_probe.h"
 #include "sm3dl_native_compiled_functions.h"
 #include "sm3dl_native_guest_profile.h"
-#include "sm3dl_native_controls_settings_panel.h"
 #include "sm3dl_native_frame_rate.h"
 #include "sm3dl_native_cadence_governor.h"
 
@@ -73,10 +65,9 @@
 #include "sm3dl_native_pica_submission.h"
 #include "ctr_single_screen.h"
 #include "ctr_docked_touch_nav.h"
+#include "ctr_hud_tune.h"
 #include "ctr_widescreen_filter.h"
 #include "sm3dl_native_pica_visual_frame.h"
-#include "sm3dl_native_pica_visual_savestate.h"
-#include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_pica_vulkan_plan.h"
 #include "sm3dl_native_pica_deferred_plan.h"
 #include "sm3dl_native_half_step.h"
@@ -89,7 +80,6 @@
 #include "sm3dl_vsync_clock.h"
 #include "sm3dl_native_scenario_bootstrap.h"
 #include "sm3dl_native_temporal_event_ledger.h"
-#include "sm3dl_native_true_aot_blocks.h"
 #include "sm3dl_native_whole_aot_runtime.h"
 #ifdef SM3DL_NATIVE_DIRECT_AOT_PLUGIN
 #include "sm3dl_native_direct_aot.h"
@@ -97,19 +87,13 @@
 
 #include "fast/Fast3dGui.h"
 #include "fast/Fast3dWindow.h"
-#include "fast/sm3dl/graphics_settings_persistence.h"
 #include "fast/sm3dl/graphics_settings_runtime.h"
 #include "fast/sm3dl/graphics_settings_window.h"
-#include "fast/sm3dl/perspective_fov_policy.h"
 #include "fast/sm3dl/presentation_pacing_policy.h"
 #include "fast/sm3dl/title_render_backend.h"
 #include "ship/Context.h"
 #include "ship/audio/Audio.h"
 #include "ship/audio/AudioPlayer.h"
-#include "ship/controller/controldeck/ControlDeck.h"
-#include "ship/controller/controldevice/controller/mapping/keyboard/KeyboardScancodes.h"
-#include "ship/controller/physicaldevice/ConnectedPhysicalDeviceManager.h"
-#include "ship/controller/physicaldevice/GlobalSDLDeviceSettings.h"
 #include "ship/window/gui/Gui.h"
 
 #include <SDL2/SDL.h>
@@ -173,6 +157,7 @@ inline uint64_t gSwitchPicaGeometryRegistryEntries = 0U;
 inline bool gSwitchPicaGeometryCacheObserved = false;
 
 void WriteSwitchBootStage(const char* stage);
+void DrainSwitchBootStatusWriter() noexcept;
 #endif
 
 // CtrTitleProfile::ForegroundSpinSlices of the running title (RunUntilGuestWait).
@@ -210,7 +195,8 @@ Sm3dlNativeGame::NativeA32ProcessRunResult
 RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
                   uint32_t wholeAotBlockBudget,
                   const std::atomic<bool> *attention = nullptr,
-                  const std::chrono::steady_clock::time_point *deadline = nullptr);
+                  const std::chrono::steady_clock::time_point *deadline = nullptr,
+                  const std::chrono::steady_clock::time_point *secondaryDeadline = nullptr);
 
 void RequireRunnableGuest(
     const Sm3dlNativeGame::NativeA32ProcessRunResult &result);
@@ -306,8 +292,12 @@ private:
       Sm3dlNativeGame::NativeA32InputFrame &inputFrame);
   void DeliverDspAudioFrames(uint32_t dspAudioFrames);
   void RunGuestRefresh(FastClockStamp hostFrameGuestStart,
-                       bool loadBoostCatchingUp);
+                       bool loadBoostCatchingUp,
+                       bool pair30HzStep = false);
   void PresentVisualFrame(const double &presentationElapsedSeconds, const float &visualInterpolationAlpha);
+#if defined(__SWITCH__)
+  void FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api);
+#endif
   // Render thread: the in-between picture (see the definitions).
   bool InBetweenVisualSampleReady() const;
   bool PresentInBetweenVisualSample(double presentationElapsedSeconds, float visualInterpolationAlpha, uint64_t &reducedRefusedThisFrame);
@@ -331,6 +321,12 @@ private:
   void RequireStoppedGuest();
   std::vector<Fast::Renderer3ds::PicaTextureCopyReference> CollectGuestCopyReferences();
   void PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample& sample);
+  struct DrainSubmittedPicaWorkResult {
+    bool HadWork = false;
+    bool SignaledPicaCompletion = false;
+  };
+  bool DrainSubmittedPicaWork(std::string *errorOut,
+                              DrainSubmittedPicaWorkResult *resultOut = nullptr);
   bool FlushNativeDependencies();
   // Render thread: configures the paced interpolation once the backend and
   // the pacer rate are known (and again if the rate changes).
@@ -340,7 +336,7 @@ private:
   void FinishRenderFrameCost();
   // Render thread, right after the swap: the presentation cadence
   // (sm3dl_native_cadence_governor.h) of the frame just presented.
-  void ObservePresentCadence(uint8_t renderFrameKind);
+  void ObservePresentCadence(uint8_t renderFrameKind, double pacerWaitMs = -1.0);
   // config/frame_spikes (or gpu_timing): one sample per presented frame
   // (render thread, after the swap); a frame that lost its vsync goes to
   // spikeRing (logs/spikes.txt). skipped: a renderer-skipped present (only
@@ -407,6 +403,7 @@ private:
   bool publishedEmptySceneView = false;
   uint64_t lastPublishedSceneViewSettingsRevision = 0U;
   bool hasSubmittedSceneViewState = false;
+  bool holdPreservedTopAfterSavestateLoad = false;
   bool lastSubmittedHasSnapshot = false;
   uint64_t lastSubmittedSnapshotSerial = 0U;
   std::optional<uint16_t> lastSubmittedSceneId;
@@ -711,6 +708,8 @@ private:
   // governor that sheds with this above the GPU is CPU-bound and fewer
   // pixels do not help (dynamic resolution ignores that shedding).
   double drsRenderBusyAverageMs = 0.0;
+  uint64_t lastFastLoadReleaseCount = 0U;
+  uint32_t fastLoadDrsGraceFrames = 0U;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;
@@ -748,8 +747,18 @@ private:
   std::atomic<uint64_t> hitchRefreshes{0U};
   std::atomic<uint64_t> hitchSoundFrames{0U};
   double hitchGuestMs = 0.0;
+  Sm3dlNativeGame::NativeA32GuestSpikeProfile hitchGuestSpike;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(Sm3dlNativeGame::HitchCause::Count)>
       hitchCounts{};
+  std::array<std::atomic<uint64_t>, 4U> hitchMicroBuckets{};
+  std::atomic<uint64_t> hitchGpuLateEvents{0U};
+  bool hitchPendingTailLate = false;
+  double hitchPendingTailLateGpuMs = 0.0;
+  std::atomic<uint64_t> hitchPrevGxWorkNs{0U};
+  std::atomic<uint64_t> hitchPrevCaptureNs{0U};
+  std::atomic<double> hitchLastUiOverlayMs{0.0};
+  std::atomic<bool> titleOverlayActiveForMarkers{false};
+  Sm3dlNativeGame::HudTuneWatcher hudTuneWatcher{};
   // Frame spikes (sm3dl_frame_spike_log.h): config/frame_spikes or
   // config/gpu_timing. Render-thread scratch below is written by
   // FinishRenderFrameCost and the scene lambda, read at the present.
@@ -784,6 +793,10 @@ private:
   bool switchHeapStatsEnabled = false;
   uint32_t switchHeapCheckWindows = 0U;
   bool switchRuntimeReceiptPostPrepWritten = false;
+  // Total synchronous RomFS read calls recorded at preparation_done so
+  // perf.txt can expose any live-gameplay main-thread SD I/O regression.
+  std::atomic<uint64_t> syncFsReadsAtPrepDone{0U};
+  std::atomic<bool> syncFsPrepDoneCaptured{false};
   // DSP HLE frames of one refresh: storage reused across refreshes.
   std::vector<int16_t> refreshAudioSamples;
   // config/audio_deferred (Switch, absent = on, "0" = off): DSP frames of
@@ -874,6 +887,18 @@ private:
       drainedDisplayTransfers;
   std::vector<Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission>
       drainedMemoryFills;
+  bool drainingSubmittedPicaWork = false;
+  bool activeGuestRefreshDrainTracking = false;
+  size_t activeRefreshDrainPasses = 0;
+  bool activeRefreshHadNativeDraws = false;
+  bool previousRefreshHadHeavyDraws = false;
+  size_t activeRefreshTraceDraws = 0;
+  size_t activeRefreshTraceTransfers = 0;
+  size_t activeRefreshTraceFills = 0;
+  const void *hudTagSourcePtr = nullptr;
+  uint64_t hudTagSourceEpoch = 0U;
+  uint64_t hudTagConsumedOrdinal = 0U;
+  std::deque<Sm3dlNativeGame::CtrHudViewportTag> pendingHudTags;
   bool quickSaveKeyWasDown = false;
   bool quickLoadKeyWasDown = false;
   // F7 / Minus hides/shows a generic title's lower-screen overlay or PiP.
@@ -894,6 +919,7 @@ private:
   // The title's native overlay (starboard_title_overlay.h): what its
   // HandleInput answered on the latest host frame.
   bool titleOverlayHoldsGuest = false;
+  bool titleOverlayNativeWorldPause = false;
   uint32_t titleOverlaySwallowHidMask = 0U;
   uint32_t titleOverlayPrevHeld = 0U;
   uint32_t titleOverlayPrevGuestHeld = 0U;
@@ -912,6 +938,8 @@ private:
   bool centeredOverlayWasAutoModal = false;
   Sm3dlNativeGame::SettingsMenuRuntime::BottomScreenModalChromeSpec lastAutoModalChromeSpec{};
   bool guiFrameActiveThisFrame = false;
+  bool autoModalSnapshotLatched = false;
+  uint8_t autoModalSnapshotWaitFrames = 0U;
   bool automatedStateSaved = false;
   bool automatedStateSaveFailed = false;
   // The settings block of the --load-state file, for --convert-state.

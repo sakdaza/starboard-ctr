@@ -178,6 +178,8 @@ struct PicaCachedGeometry {
     std::array<DkVtxBufferState, kPicaVertexAttributeCount> DkBuffers{};
     std::array<DkBufExtents, kPicaVertexAttributeCount> DkExtents{};
     uint32_t DkBufferCount = 1;
+    std::array<uint64_t, kPicaConstantVertexBinding> SharedVertexBackings{};
+    uint8_t SharedVertexBackingCount = 0;
 };
 
 static_assert(sizeof(Renderer3ds::PicaVertexAttributeView) == 6U &&
@@ -227,7 +229,8 @@ class PicaResources {
 
     bool Init(Device& device);
     void Shutdown() noexcept;
-    void ClearGeometryCache() noexcept;
+    void ClearGeometryCache(bool keepWarmSlab = true) noexcept;
+    void FlushDirtyGeometrySlabs() noexcept;
 
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
@@ -249,7 +252,7 @@ class PicaResources {
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.
     [[nodiscard]] bool HasPendingInvalidation() const noexcept {
-        return mBeginFrameInvalidate || mImageUploaded || mDescriptorWritten;
+        return mBeginFrameInvalidate || mImageUploaded || mDescriptorWritten || mGeometryUploaded;
     }
     bool TakeBeginFrameInvalidate() noexcept {
         const bool pending = mBeginFrameInvalidate;
@@ -264,6 +267,11 @@ class PicaResources {
     bool TakeDescriptorWritten() noexcept {
         const bool pending = mDescriptorWritten;
         mDescriptorWritten = false;
+        return pending;
+    }
+    bool TakeGeometryUploaded() noexcept {
+        const bool pending = mGeometryUploaded;
+        mGeometryUploaded = false;
         return pending;
     }
 
@@ -288,6 +296,8 @@ class PicaResources {
     [[nodiscard]] DkGpuAddr ConstantAttribute() const noexcept { return mConstantGpu; }
 
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
+    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
+                             DkMemBlock& outBlock);
     void FreeImageBlock(const ImageSlabBlock& block) noexcept;
 
     // Image descriptors owned by others (display images of package 5).
@@ -450,7 +460,7 @@ class PicaResources {
         uint32_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
     };
-    static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight;
+    static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight * 2U;
 
     void InvalidateGeometryL1() noexcept {
         mGeometryL1.fill({});
@@ -488,7 +498,6 @@ class PicaResources {
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
     void Destroy(Texture& texture) noexcept;
     void RetireImage(Texture& texture, uint64_t retiredFrame);
-    bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu);
     void CollectRetiredImages(uint64_t frame);
     bool TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
     bool PrepareCachedGeometry(const GfxNativePicaDrawView& draw, PicaDrawResources& out);
@@ -529,14 +538,19 @@ class PicaResources {
     std::vector<DkMemBlock> mImageSlabs;
     std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
+    size_t mWarmImageSlabs = 2U;
+    static void PreSubmitFlushCallback(void* user) noexcept;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
         uint8_t* Cpu = nullptr;
         DkGpuAddr Gpu = DK_GPU_ADDR_INVALID;
         uint64_t EmptySinceFrame = ~0ULL;
+        SlabDirtyTracker<kGeometrySlabBytes> Dirty{};
     };
     std::vector<GeometrySlabInfo> mGeometrySlabs;
     SlabPool mGeometrySlabPool{kGeometrySlabBytes};
+    size_t mWarmGeometrySlabs = 1U;
+    bool mAnyGeometrySlabDirty = false;
     Sm3dl::PicaGeometryRegistry mGeometryRegistry{8192U};
     struct VertexLayoutEntry {
         uint64_t Hash = 0;
@@ -549,6 +563,21 @@ class PicaResources {
                                   const std::array<DkVtxBufferState, kPicaVertexAttributeCount>& buffers,
                                   uint32_t bufferCount);
     std::vector<VertexLayoutEntry> mVertexLayouts;
+    struct SharedVertexGpuEntry {
+        SlabAllocation Slab;
+        DkMemBlock DedicatedMemory = nullptr;
+        uint32_t DedicatedBytes = 0;
+        DkGpuAddr BaseGpu = DK_GPU_ADDR_INVALID;
+        uint32_t ByteSize = 0;
+        uint32_t RefCount = 0;
+    };
+    bool AllocateGeometryStorage(uint32_t byteSize, SlabAllocation& slabOut, DkMemBlock& dedicatedOut,
+                                 uint32_t& dedicatedBytesOut, uint8_t*& cpuOut, DkGpuAddr& gpuOut,
+                                 DkMemBlock& blockOut, uint32_t& offsetOut, uint32_t& blockBytesOut);
+    void FlushGeometryStorage(const SlabAllocation& slab, DkMemBlock block, uint32_t offset, uint32_t blockBytes,
+                              uint32_t byteSize) noexcept;
+    void ReleaseSharedVertexBackings(GeometryGpuEntry& entry) noexcept;
+    std::unordered_map<uint64_t, SharedVertexGpuEntry> mSharedVertexGpu;
     std::unordered_map<uint64_t, GeometryGpuEntry> mGeometryGpu;
     std::array<GeometryL1Set, kGeometryL1Sets> mGeometryL1{};
     uint64_t mNextGeometryRevision = 1U;
@@ -577,8 +606,13 @@ class PicaResources {
     bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
+    uint64_t mReplacementUploadNsThisFrame = 0; // cumulative render-thread upload ns this frame
+    uint64_t mSyncPackWaitUsedNsThisFrame = 0;  // cumulative preferSyncPack wait ns this frame
+    uint64_t mNativeTexCreateNsThisFrame = 0;   // mandatory native texture decode/create ns this frame
+    uint64_t mGeometryUploadBytesThisFrame = 0; // mandatory persistent geometry upload bytes this frame
+    uint32_t mConsecutiveOptionalDeferFrames = 0;
+    bool mOptionalUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
-    uint32_t mSyncPackWaitUsedMsThisFrame = 0; // bounded sync UI pack wait budget on non-gameplay screens
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
@@ -592,6 +626,7 @@ class PicaResources {
     bool mBeginFrameInvalidate = false;
     bool mImageUploaded = false;
     bool mDescriptorWritten = false;
+    bool mGeometryUploaded = false;
     bool mFallbacksUploaded = false;
     PicaUniformDedupCache<64U, 1664U> mLastVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;

@@ -292,6 +292,7 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
     const bool beginFrame = mResources.TakeBeginFrameInvalidate();
     const bool descWritten = mResources.TakeDescriptorWritten();
     const bool imageUploaded = mResources.TakeImageUploaded();
+    const bool geometryUploaded = mResources.TakeGeometryUploaded();
     if (!mLeanBarriers) {
         if (beginFrame || descWritten || imageUploaded) {
             mode = mImageBarrierMode;
@@ -308,6 +309,9 @@ void GfxRenderingAPIDeko3d::FlushPicaInvalidations() {
             mode = mImageBarrierMode;
             flags |= mImageBarrierFlags;
         }
+    }
+    if (geometryUploaded) {
+        flags |= DkInvalidateFlags_L2Cache;
     }
     if (mShaders.TakeCodeWritten()) {
         flags |= DkInvalidateFlags_Shader;
@@ -402,6 +406,65 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     display->FxaaApplied = target.FxaaAppliedSinceClear;
     ++mCounters.PicaTransfers;
     mDevice.Checkpoint("transfer.cow", snap.Plan.SourceWidth, snap.Plan.SourceHeight);
+}
+
+void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
+    if (!mDeviceReady) {
+        return;
+    }
+    bool recordedAny = false;
+    const auto ensureAndRecord = [&]() {
+        if (!recordedAny) {
+            EnsureFrame();
+            recordedAny = true;
+        }
+    };
+    mTargets.ForEach([&](const PicaColorTargetKey&, PicaTarget& target) {
+        if (target.PendingDirectSnapshot.has_value()) {
+            ensureAndRecord();
+            PreservePicaDirectSnapshot(target);
+        }
+    });
+    const auto snapshotDirect = [&](const LastDirectPrimaryScanout& direct) {
+        if (!direct.Valid || !direct.Plan.Valid) {
+            return;
+        }
+        const auto [key, source] = mTargets.FindColor(
+            direct.TargetNamespace, direct.InputAddress,
+            direct.InputWidth, direct.InputHeight,
+            direct.InputLineOffset, direct.OutputHeight);
+        if (source == nullptr) {
+            return;
+        }
+        const PicaTransferPlan& plan = direct.Plan;
+        PicaDisplay* display = mTargets.GetDisplay(
+            direct.TargetNamespace, direct.OutputAddress,
+            plan.OutputWidth, plan.OutputHeight, plan.AllocWidth, plan.AllocHeight);
+        if (display == nullptr) {
+            return;
+        }
+        ensureAndRecord();
+        DkCmdBuf cmd = mDevice.Cmd();
+        MarkDrawRun();
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, 0);
+        const DkImageRect sourceRect = {0, plan.SourceY, 0, plan.SourceWidth, plan.SourceHeight, 1};
+        const DkImageRect destRect = {0, 0, 0, plan.ContentWidth, plan.ContentHeight, 1};
+        dkCmdBufBlitImage(cmd, &source->ColorView, &sourceRect, &display->View, &destRect,
+                          plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        display->LastCopy = {};
+        display->LastCompletionId = direct.CompletionId;
+        display->ContentWidth = plan.ContentWidth;
+        display->ContentHeight = plan.ContentHeight;
+        display->Saw3dDraws = source->Saw3dDrawSinceClear;
+        display->FxaaApplied = source->FxaaAppliedSinceClear;
+    };
+    snapshotDirect(mLastDirectPrimaryScanout);
+    snapshotDirect(mLastDirectOverlayScanout);
+    if (recordedAny || mDevice.FrameOpen()) {
+        mDevice.Submit();
+        mDevice.WaitIdle();
+    }
 }
 
 void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView& fill, const PicaColorTargetKey& key,
@@ -581,6 +644,7 @@ void LogFailedPicaDraw(const GfxNativePicaDrawView& draw, const Deko3d::PicaDraw
 } // namespace
 
 bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, std::string* error) {
+    mAllowMissingSourceAfterReset = false;
     const auto reject = [&](const char* why) {
         if (mCounters.PicaDrawsRejected++ < 10U) {
             Deko3d::Log("draw rejected: %s", why);
@@ -994,12 +1058,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         PreservePicaDirectSnapshot(target);
     }
     if (needFxaaClass && merger.ColorMask != 0U) {
-        const bool is3dWorld =
-            !is2dUi &&
-            (draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
-             draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
-             draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere ||
-             draw.DepthTestEnabled);
+        const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
             target.Saw3dDrawSinceClear = true;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
@@ -1301,11 +1360,17 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
         }
     };
-    if (draw.GlyphOutline > 0.0F && merger.BlendEnable && merger.ColorMask != 0U && !draw.DepthOnly) [[unlikely]] {
-        // Two-tier feathered outline: gather an outer 16-point halo at softer
-        // opacity and an inner 8-point core at higher opacity into target alpha
-        // (via Max blend), then darken target RGB once by (1 - gathered alpha)
-        // before drawing the glyph itself on top.
+    const PicaGlyphOutlinePlan outlinePlan =
+        PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly);
+    if (outlinePlan.Active) [[unlikely]] {
+        // Two-tier feathered outline: DkBlendOp_Max ignores ConstAlpha blend
+        // factors on Maxwell hardware, so gather outer coverage (max_outer)
+        // into target alpha, scale target alpha once by OuterWeight/InnerWeight
+        // using a single clip-space triangle, gather inner coverage via Max
+        // (max(OuterWeight/InnerWeight * outer, inner)), scale target alpha
+        // once by InnerWeight (= max(OuterWeight * outer, InnerWeight * inner)),
+        // then darken target RGB once by (1 - dstA) and clear dstA before
+        // drawing the glyph itself on top.
         static constexpr std::array<std::array<float, 2>, 16> kOuterRing{{
             {1.0000F, 0.0000F},  {0.9239F, 0.3827F},  {0.7071F, 0.7071F},  {0.3827F, 0.9239F},
             {0.0000F, 1.0000F},  {-0.3827F, 0.9239F}, {-0.7071F, 0.7071F}, {-0.9239F, 0.3827F},
@@ -1316,56 +1381,221 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             {0.5000F, 0.0000F},  {0.3536F, 0.3536F},  {0.0000F, 0.5000F},  {-0.3536F, 0.3536F},
             {-0.5000F, 0.0000F}, {-0.3536F, -0.3536F}, {0.0000F, -0.5000F}, {0.3536F, -0.3536F},
         }};
-        const float reach = std::max(1.0F, draw.GlyphOutline * scale);
+        const float reach = outlinePlan.ReachPixels;
         const auto drawAt = [&](float dx, float dy) {
             ApplyDkViewport(cmd, static_cast<float>(viewport.X) + dx * reach,
                             static_cast<float>(viewport.Y) + dy * reach,
                             static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
             issueDraw();
         };
+
         DkColorState outlineColor;
         dkColorStateDefaults(&outlineColor);
         dkColorStateSetBlendEnable(&outlineColor, 0, true);
         dkCmdBufBindColorState(cmd, &outlineColor);
+
         DkColorWriteState alphaOnly;
         dkColorWriteStateDefaults(&alphaOnly);
         dkColorWriteStateSetMask(&alphaOnly, 0, DkColorMask_A);
-        dkCmdBufBindColorWriteState(cmd, &alphaOnly);
-        DkBlendState outline{};
-        dkBlendStateDefaults(&outline);
-        outline.colorBlendOp = DkBlendOp_Add;
-        outline.srcColorBlendFactor = DkBlendFactor_Zero;
-        outline.dstColorBlendFactor = DkBlendFactor_One;
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
-        outline.alphaBlendOp = DkBlendOp_Max;
-        outline.srcAlphaBlendFactor = DkBlendFactor_ConstAlpha;
-        outline.dstAlphaBlendFactor = DkBlendFactor_One;
-        dkCmdBufBindBlendState(cmd, 0, &outline);
-        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.48F);
-        for (const auto& pt : kOuterRing) {
-            drawAt(pt[0], pt[1]);
-        }
-        dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, 0.88F);
-        for (const auto& pt : kInnerRing) {
-            drawAt(pt[0], pt[1]);
-        }
-        mDrawState.BlendConstValid = false;
         DkColorWriteState allChannels;
         dkColorWriteStateDefaults(&allChannels);
         dkColorWriteStateSetMask(&allChannels, 0, DkColorMask_RGBA);
-        dkCmdBufBindColorWriteState(cmd, &allChannels);
-        outline.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
-        outline.alphaBlendOp = DkBlendOp_Add;
-        outline.srcAlphaBlendFactor = DkBlendFactor_Zero;
-        outline.dstAlphaBlendFactor = DkBlendFactor_Zero;
-        dkCmdBufBindBlendState(cmd, 0, &outline);
-        drawAt(0.0F, 0.0F);
-        for (const auto& pt : kInnerRing) {
-            drawAt(pt[0], pt[1]);
+
+        DkBlendState gatherMax{};
+        dkBlendStateDefaults(&gatherMax);
+        gatherMax.colorBlendOp = DkBlendOp_Add;
+        gatherMax.srcColorBlendFactor = DkBlendFactor_Zero;
+        gatherMax.dstColorBlendFactor = DkBlendFactor_One;
+        gatherMax.alphaBlendOp = DkBlendOp_Max;
+        gatherMax.srcAlphaBlendFactor = DkBlendFactor_One;
+        gatherMax.dstAlphaBlendFactor = DkBlendFactor_One;
+
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_A, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+        dkCmdBufBindBlendState(cmd, 0, &gatherMax);
+
+        constexpr uint32_t kSolidParamsBytes = AlignUp(20U * sizeof(float), DK_UNIFORM_BUF_ALIGNMENT);
+        constexpr float kSolidTri[3 * 8] = {
+            -1.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+             3.0F, -1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+            -1.0F,  3.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F,
+        };
+        StreamSpan solidParams{};
+        StreamSpan solidVerts{};
+        bool useTwoTierScale = mUiSolidVertex != nullptr && mUiSolidFragment != nullptr &&
+                               target.Extent.Width != 0U && target.Extent.Height != 0U;
+        if (useTwoTierScale) {
+            solidParams = mDevice.Stream(kSolidParamsBytes, DK_UNIFORM_BUF_ALIGNMENT);
+            solidVerts = mDevice.Stream(sizeof(kSolidTri), 16U);
+            if (solidParams.Cpu == nullptr || solidVerts.Cpu == nullptr) {
+                useTwoTierScale = false;
+            } else {
+                static constexpr float kIdentityParams[20] = {
+                    1.0F, 0.0F, 0.0F, 0.0F,
+                    0.0F, 1.0F, 0.0F, 0.0F,
+                    0.0F, 0.0F, 1.0F, 0.0F,
+                    0.0F, 0.0F, 0.0F, 1.0F,
+                    1.0F, 0.0F, 0.0F, 0.0F,
+                };
+                std::memcpy(solidParams.Cpu, kIdentityParams, sizeof(kIdentityParams));
+                std::memcpy(solidVerts.Cpu, kSolidTri, sizeof(kSolidTri));
+            }
         }
-        for (const auto& pt : kOuterRing) {
-            drawAt(pt[0], pt[1]);
+
+        if (useTwoTierScale) {
+            const auto bindSolidPipeline = [&]() {
+                DkRasterizerState quadRaster;
+                dkRasterizerStateDefaults(&quadRaster);
+                quadRaster.cullMode = DkFace_None;
+                dkCmdBufBindRasterizerState(cmd, &quadRaster);
+                DkDepthStencilState quadDepth;
+                dkDepthStencilStateDefaults(&quadDepth);
+                quadDepth.depthTestEnable = 0;
+                quadDepth.depthWriteEnable = 0;
+                quadDepth.stencilTestEnable = 0;
+                dkCmdBufBindDepthStencilState(cmd, &quadDepth);
+                ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(target.Extent.Width),
+                                static_cast<float>(target.Extent.Height));
+                DkVtxAttribState attributes[2] = {};
+                attributes[0].bufferId = 0;
+                attributes[0].offset = 0;
+                attributes[0].size = DkVtxAttribSize_4x32;
+                attributes[0].type = DkVtxAttribType_Float;
+                attributes[1].bufferId = 0;
+                attributes[1].offset = 16;
+                attributes[1].size = DkVtxAttribSize_4x32;
+                attributes[1].type = DkVtxAttribType_Float;
+                const DkVtxBufferState buffer = {8U * sizeof(float), 0U};
+                const DkBufExtents extent = {solidVerts.Gpu, sizeof(kSolidTri)};
+                dkCmdBufBindVtxAttribState(cmd, attributes, 2);
+                dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
+                dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+                const DkShader* uiShaders[] = {mUiSolidVertex, mUiSolidFragment};
+                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, uiShaders, 2);
+                dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, solidParams.Gpu, kSolidParamsBytes);
+            };
+            const auto rebindPicaPipeline = [&]() {
+                const DkShader* picaShaders[] = {program.Vertex, program.Fragment};
+                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, picaShaders, 2);
+                if (res.VertexUniforms != DK_GPU_ADDR_INVALID) {
+                    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
+                }
+                if (res.CachedGeometry != nullptr) {
+                    const PicaCachedGeometry& cached = *res.CachedGeometry;
+                    dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
+                                               static_cast<uint32_t>(cached.DkAttribs.size()));
+                    dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), cached.DkBufferCount);
+                    dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), cached.DkBufferCount);
+                } else {
+                    std::array<DkVtxAttribState, kPicaVertexAttributeCount> attributes;
+                    std::array<DkVtxBufferState, kPicaVertexAttributeCount> buffers;
+                    std::array<DkBufExtents, kPicaVertexAttributeCount> extents;
+                    const uint32_t bufferCount = FillDkVertexInputState(
+                        res.Vertices, res.VertexStream, mResources.ConstantAttribute(), attributes, buffers, extents);
+                    dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
+                    dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
+                    dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+                }
+                DkDepthStencilState picaDepth;
+                dkDepthStencilStateDefaults(&picaDepth);
+                picaDepth.depthTestEnable = depthTestEnable;
+                picaDepth.depthWriteEnable = draw.DepthWriteEnabled;
+                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+                picaDepth.stencilTestEnable = draw.Stencil.Enabled;
+                if (draw.Stencil.Enabled) {
+                    const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
+                    const auto depthFail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.DepthFail));
+                    const auto pass = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Pass));
+                    const auto compare = static_cast<DkCompareOp>(DekoCompareOp(draw.Stencil.Compare));
+                    picaDepth.stencilFrontFailOp = fail;
+                    picaDepth.stencilFrontDepthFailOp = depthFail;
+                    picaDepth.stencilFrontPassOp = pass;
+                    picaDepth.stencilFrontCompareOp = compare;
+                    picaDepth.stencilBackFailOp = fail;
+                    picaDepth.stencilBackDepthFailOp = depthFail;
+                    picaDepth.stencilBackPassOp = pass;
+                    picaDepth.stencilBackCompareOp = compare;
+                }
+                dkCmdBufBindDepthStencilState(cmd, &picaDepth);
+                DkRasterizerState picaRaster;
+                dkRasterizerStateDefaults(&picaRaster);
+                picaRaster.depthClampEnable = 0;
+                picaRaster.cullMode = dkCull;
+                picaRaster.frontFace = dkFront;
+                picaRaster.depthBiasEnableMask = draw.DepthOnly ? DkPolygonFlag_All : 0U;
+                dkCmdBufBindRasterizerState(cmd, &picaRaster);
+            };
+
+            // 1) Gather outer 16-tap halo into target alpha, then scale once by OuterWeight/InnerWeight.
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            DkBlendState scaleAlpha{};
+            dkBlendStateDefaults(&scaleAlpha);
+            scaleAlpha.colorBlendOp = DkBlendOp_Add;
+            scaleAlpha.srcColorBlendFactor = DkBlendFactor_Zero;
+            scaleAlpha.dstColorBlendFactor = DkBlendFactor_One;
+            scaleAlpha.alphaBlendOp = DkBlendOp_Add;
+            scaleAlpha.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            scaleAlpha.dstAlphaBlendFactor = DkBlendFactor_ConstAlpha;
+            bindSolidPipeline();
+            dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+            dkCmdBufBindBlendState(cmd, 0, &scaleAlpha);
+            dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, outlinePlan.OuterToInnerRatio);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            // 2) Gather inner 8-tap core via Max, then scale combined alpha once by InnerWeight.
+            rebindPicaPipeline();
+            dkCmdBufBindBlendState(cmd, 0, &gatherMax);
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            bindSolidPipeline();
+            dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+            dkCmdBufBindBlendState(cmd, 0, &scaleAlpha);
+            dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, outlinePlan.InnerWeight);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            // 3) Darken target RGB once by (1 - dstAlpha) and clear target alpha.
+            DkBlendState darkenRgb{};
+            dkBlendStateDefaults(&darkenRgb);
+            darkenRgb.colorBlendOp = DkBlendOp_Add;
+            darkenRgb.srcColorBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
+            darkenRgb.alphaBlendOp = DkBlendOp_Add;
+            darkenRgb.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstAlphaBlendFactor = DkBlendFactor_Zero;
+            dkCmdBufBindColorWriteState(cmd, &allChannels);
+            dkCmdBufBindBlendState(cmd, 0, &darkenRgb);
+            dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+
+            rebindPicaPipeline();
+        } else {
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            dkCmdBufBindColorWriteState(cmd, &allChannels);
+            DkBlendState darkenRgb{};
+            dkBlendStateDefaults(&darkenRgb);
+            darkenRgb.colorBlendOp = DkBlendOp_Add;
+            darkenRgb.srcColorBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstColorBlendFactor = DkBlendFactor_InvDstAlpha;
+            darkenRgb.alphaBlendOp = DkBlendOp_Add;
+            darkenRgb.srcAlphaBlendFactor = DkBlendFactor_Zero;
+            darkenRgb.dstAlphaBlendFactor = DkBlendFactor_Zero;
+            dkCmdBufBindBlendState(cmd, 0, &darkenRgb);
+            drawAt(0.0F, 0.0F);
+            for (const auto& pt : kInnerRing) {
+                drawAt(pt[0], pt[1]);
+            }
+            for (const auto& pt : kOuterRing) {
+                drawAt(pt[0], pt[1]);
+            }
         }
+
         DkColorWriteState writeState;
         dkColorWriteStateDefaults(&writeState);
         dkColorWriteStateSetMask(&writeState, 0, merger.ColorMask);
@@ -1381,6 +1611,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         blend.srcAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.SourceAlpha));
         blend.dstAlphaBlendFactor = static_cast<DkBlendFactor>(DekoBlendFactor(draw.Blend.DestAlpha));
         dkCmdBufBindBlendState(cmd, 0, &blend);
+        if (merger.UsesConstantColor) {
+            dkCmdBufSetBlendConst(cmd, draw.Blend.ConstantColor[0], draw.Blend.ConstantColor[1],
+                                  draw.Blend.ConstantColor[2], draw.Blend.ConstantColor[3]);
+            mDrawState.BlendConstValid = true;
+            std::memcpy(mDrawState.BlendConst.data(), draw.Blend.ConstantColor,
+                        sizeof(draw.Blend.ConstantColor));
+        } else {
+            mDrawState.BlendConstValid = false;
+        }
         DkColorState colorState;
         dkColorStateDefaults(&colorState);
         dkColorStateSetBlendEnable(&colorState, 0, true);
@@ -1408,13 +1647,12 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         return true;
     }
     EnsureFrame();
-    const PicaColorTargetKey* sourceKey = nullptr;
-    PicaTarget* sourceTarget = nullptr;
+    Deko3d::PicaTargets::PicaRawCopyTargets rawTargets;
     PicaRawCopy::RawCopyPlan plan;
     bool alreadyHandled = false;
     bool needsGuestComplete = false;
     std::string why;
-    if (!mTargets.PlanRawCopy(transfer, sourceKey, sourceTarget, plan, alreadyHandled, needsGuestComplete, &why)) {
+    if (!mTargets.PlanRawCopy(transfer, rawTargets, plan, alreadyHandled, needsGuestComplete, &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy rejected: %s (ns %llu, %08x -> %08x, bytes %u, in %ux%u, out %ux%u)", why.c_str(),
                         static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
@@ -1435,8 +1673,23 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         }
         return true;
     }
-    ApplyPendingPicaColorFills(*sourceKey, *sourceTarget);
-    if (!mTargets.CaptureRawCopy(transfer, *sourceKey, *sourceTarget, std::move(plan), &why)) {
+    ApplyPendingPicaColorFills(*rawTargets.SourceKey, *rawTargets.SourceTarget);
+    for (const auto& [dstKey, dstTarget] : rawTargets.DestinationUpdates) {
+        if (dstKey == nullptr || dstTarget == nullptr) {
+            continue;
+        }
+        if (dstTarget->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*dstTarget);
+        }
+        ApplyPendingPicaColorFills(*dstKey, *dstTarget);
+    }
+    for (const auto& [retiredKey, retiredTarget] : rawTargets.RetiredTargets) {
+        (void)retiredKey;
+        if (retiredTarget != nullptr && retiredTarget->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*retiredTarget);
+        }
+    }
+    if (!mTargets.CaptureRawCopy(transfer, rawTargets, std::move(plan), &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy failed: %s", why.c_str());
         }
@@ -1444,6 +1697,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
             *error = why;
         }
         return false;
+    }
+    if (!rawTargets.RetiredTargets.empty()) {
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mDrawState.ScissorValid = false;
     }
     if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
         if (error != nullptr) {
@@ -1453,6 +1711,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
     }
     ++mCounters.PicaTransfers;
     return true;
+}
+
+bool GfxRenderingAPIDeko3d::ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
+                                                        uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
+                                                        std::span<uint8_t> bytes, std::string* error) {
+    if (!mDeviceReady) {
+        if (error != nullptr) {
+            *error = "deko3d device not ready for raw copy readback";
+        }
+        return false;
+    }
+    EnsureFrame();
+    return mTargets.ReadRawCopyBytes(renderTargetNamespace, completionId, afterDrawSubmissionId,
+                                     physicalAddress, bytes, error);
 }
 
 bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,
@@ -1493,7 +1765,33 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                            transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight);
     if (source == nullptr) {
         if (transfer.Present) {
+            if (PicaDisplay* preserved = mTargets.FindDisplay(transfer.RenderTargetNamespace,
+                                                              transfer.OutputPhysicalAddress);
+                preserved != nullptr && preserved->ContentWidth > 0U && preserved->ContentHeight > 0U &&
+                preserved->AllocWidth > 0U && preserved->AllocHeight > 0U &&
+                preserved->Width > 0U && preserved->Height > 0U) {
+                PicaTransferPlan fallbackPlan{};
+                fallbackPlan.Valid = true;
+                fallbackPlan.OutputWidth = preserved->Width;
+                fallbackPlan.OutputHeight = preserved->Height;
+                fallbackPlan.AllocWidth = preserved->AllocWidth;
+                fallbackPlan.AllocHeight = preserved->AllocHeight;
+                fallbackPlan.ContentWidth = preserved->ContentWidth;
+                fallbackPlan.ContentHeight = preserved->ContentHeight;
+                fallbackPlan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
+                const float preservedAllocScale =
+                    preserved->Width > 0U
+                        ? static_cast<float>(preserved->AllocWidth) / static_cast<float>(preserved->Width)
+                        : mTargets.Scale();
+                ++mCounters.PicaTransfersRepeated;
+                DrawPicaScanout(transfer, *preserved, fallbackPlan, preservedAllocScale);
+                mDevice.Checkpoint("scanout.preserved", transfer.OutputPhysicalAddress, 0);
+                return true;
+            }
             BindWindowTarget(); // the window still shows the clear
+        }
+        if (mAllowMissingSourceAfterReset) {
+            return true;
         }
         return reject("PICA display transfer source is missing");
     }
@@ -1545,12 +1843,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
+    PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
+    const bool displayInvalidated =
+        capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U;
     const bool canDirect =
+        !(!transfer.Present && displayInvalidated) &&
         CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
                                      source->Alloc.Width, source->Alloc.Height) &&
         (allowSubRectDirect ||
          (plan.AllocWidth == source->Alloc.Width && plan.AllocHeight == source->Alloc.Height));
-    PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
     const PicaDirectSnapshotAction action = PlanPicaDirectSnapshot(
         canDirect, transfer.Present, transfer.CompletionId,
         capturedDisplay != nullptr, capturedDisplay != nullptr ? capturedDisplay->LastCompletionId : 0U);
@@ -1563,6 +1864,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
         }
         DrawPicaScanout(transfer, *capturedDisplay, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {};
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
         return true;
     }
@@ -1620,6 +1931,40 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.Saw3dDraws = source->Saw3dDrawSinceClear;
         view.FxaaApplied = source->FxaaAppliedSinceClear;
         DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.InputPhysicalAddress,
+                transfer.InputWidth,
+                transfer.InputHeight,
+                transfer.InputLineOffset,
+                transfer.OutputPhysicalAddress,
+                transfer.OutputHeight,
+                transfer.CompletionId,
+                plan,
+            };
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        } else {
+            mLastDirectOverlayScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.InputPhysicalAddress,
+                transfer.InputWidth,
+                transfer.InputHeight,
+                transfer.InputLineOffset,
+                transfer.OutputPhysicalAddress,
+                transfer.OutputHeight,
+                transfer.CompletionId,
+                plan,
+            };
+        }
         if (ShouldKeepDirectSnapshotAfterPresent(sharedColorTarget, transfer.PresentationMode) &&
             transfer.CompletionId != 0U) {
             source->PendingDirectSnapshot = PicaPendingDirectSnapshot{
@@ -1651,6 +1996,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     DkCmdBuf cmd = mDevice.Cmd();
     const bool reuseCapturedCompletion =
         transfer.Present && transfer.CompletionId != 0U && display->LastCompletionId == transfer.CompletionId;
+    if (transfer.Present && transfer.PresentationMode != GfxNativePicaPresentationMode::Replace &&
+        source->HasPrimaryTopTransfer && display->LastCompletionId == 0U) {
+        // An invalidated non-primary display must wait for a fresh off-screen
+        // snapshot blit rather than presenting stale pixels or blitting the
+        // live top-screen primary target into the overlay box.
+        static uint32_t invalidatedOverlaySkipLogs = 0U;
+        if (invalidatedOverlaySkipLogs++ < 4U) {
+            Deko3d::Log("pica: skipped invalidated overlay present (ns %llu, src %08x -> out %08x, cid %llu)",
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                        transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress,
+                        static_cast<unsigned long long>(transfer.CompletionId));
+        }
+        return true;
+    }
     const bool preserveCapturedOverlayOnSharedPrimary =
         transfer.Present && transfer.PresentationMode != GfxNativePicaPresentationMode::Replace &&
         display->LastCompletionId != 0U && source->HasPrimaryTopTransfer;
@@ -1696,13 +2055,13 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         dkCmdBufBarrier(cmd, mScanoutBarrier, DkInvalidateFlags_Image);
         display->LastCopy = copy;
         display->LastCompletionId = transfer.CompletionId;
+        display->ContentWidth = plan.ContentWidth;
+        display->ContentHeight = plan.ContentHeight;
+        display->Saw3dDraws = source->Saw3dDrawSinceClear;
+        display->FxaaApplied = source->FxaaAppliedSinceClear;
         mDevice.Checkpoint("transfer", plan.SourceWidth, plan.SourceHeight);
         ++mCounters.PicaTransfers;
     }
-    display->ContentWidth = plan.ContentWidth;
-    display->ContentHeight = plan.ContentHeight;
-    display->Saw3dDraws = source->Saw3dDrawSinceClear;
-    display->FxaaApplied = source->FxaaAppliedSinceClear;
     if (transfer.Present && source->DynamicEligible) {
         auto& dynamic = PicaGlDynamicScale::gState;
         dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
@@ -1711,6 +2070,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (transfer.Present) {
         DrawPicaScanout(transfer, *display, plan, source->Alloc.Scale);
+        if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
+            mLastDirectPrimaryScanout = {};
+            mPreservedTopScanout = {
+                true,
+                transfer.RenderTargetNamespace,
+                transfer.OutputPhysicalAddress,
+                transfer.Flags,
+                source->Alloc.Scale,
+            };
+        }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
     }
     return true;
@@ -2128,6 +2497,14 @@ void GfxRenderingAPIDeko3d::DiscardSupersededPrimarySnapshot(uint64_t renderTarg
     });
 }
 
+void GfxRenderingAPIDeko3d::InvalidateNonPrimaryPicaDisplaySnapshots(uint64_t renderTargetNamespace,
+                                                                   uint32_t primaryOutputAddress) noexcept {
+    if (!mDeviceReady) {
+        return;
+    }
+    mTargets.InvalidateNonPrimaryDisplays(renderTargetNamespace, primaryOutputAddress);
+}
+
 bool GfxRenderingAPIDeko3d::SubmitPicaMemoryFill(const GfxNativePicaMemoryFillView& fill, std::string* error) {
     if (mCalls.Fills++ == 0U) {
         Deko3d::Log("pica: first memory fill (ns %llu, %08x-%08x, control %04x)",
@@ -2158,17 +2535,58 @@ bool GfxRenderingAPIDeko3d::SetPinnedPicaTextureCopies(
     return true;
 }
 
+bool GfxRenderingAPIDeko3d::PresentPreservedPicaScanout() {
+    if (!mDeviceReady || !mPreservedTopScanout.Valid) {
+        return false;
+    }
+    PicaDisplay* preserved =
+        mTargets.FindDisplay(mPreservedTopScanout.TargetNamespace, mPreservedTopScanout.OutputAddress);
+    if (preserved == nullptr || preserved->ContentWidth == 0U || preserved->ContentHeight == 0U ||
+        preserved->AllocWidth == 0U || preserved->AllocHeight == 0U ||
+        preserved->Width == 0U || preserved->Height == 0U) {
+        return false;
+    }
+    EnsureFrame();
+    GfxNativePicaDisplayTransferView view{};
+    view.RenderTargetNamespace = mPreservedTopScanout.TargetNamespace;
+    view.OutputPhysicalAddress = mPreservedTopScanout.OutputAddress;
+    view.OutputWidth = preserved->Width;
+    view.OutputHeight = preserved->Height;
+    view.Flags = mPreservedTopScanout.Flags;
+    view.Present = true;
+    view.PresentationMode = GfxNativePicaPresentationMode::Replace;
+    PicaTransferPlan plan{};
+    plan.Valid = true;
+    plan.OutputWidth = preserved->Width;
+    plan.OutputHeight = preserved->Height;
+    plan.AllocWidth = preserved->AllocWidth;
+    plan.AllocHeight = preserved->AllocHeight;
+    plan.ContentWidth = preserved->ContentWidth;
+    plan.ContentHeight = preserved->ContentHeight;
+    plan.Flip = PicaTransferFlipFromFlags(mPreservedTopScanout.Flags);
+    ++mCounters.PicaTransfersRepeated;
+    DrawPicaScanout(view, *preserved, plan, mPreservedTopScanout.AllocScale);
+    mDevice.Checkpoint("scanout.held", mPreservedTopScanout.OutputAddress, 0);
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::ResetPicaState(std::string*) {
     Deko3d::Log("pica: reset %llu", static_cast<unsigned long long>(++mCalls.Resets));
     if (!mDeviceReady) {
         return true;
     }
-    // Like the GL backend's re-init: targets and display images start over.
+    // Preserve the last presented display image across target teardown so
+    // savestate loads hold the previous scene cleanly instead of flashing black
+    // while the restored guest renders its first frame.
+    SnapshotDirectTargetsForReset();
     if (mDevice.FrameOpen()) {
         mDevice.Submit();
     }
     mDevice.WaitIdle();
-    mTargets.Reset();
+    mTargets.Reset(/*preserveDisplays=*/true);
+    mAllowMissingSourceAfterReset = true;
+    mLastDirectPrimaryScanout = {};
+    mLastDirectOverlayScanout = {};
     mResources.ClearExternalUniformPointers();
     mResources.ClearGeometryCache();
     mPendingFills.clear();

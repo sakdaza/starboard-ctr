@@ -601,6 +601,83 @@ class SlabPool {
     uint64_t mLiveBytes = 0U;
 };
 
+// Coalesces per-mesh CPU cache flushes within a CpuCached geometry slab into
+// one flush per contiguous dirty chunk run before queue submit, avoiding
+// hundreds of redundant full data synchronization barriers on area-load bursts
+// while still skipping large clean gaps between disjoint allocations.
+template <uint32_t kSlabBytes = 16U << 20, uint32_t kChunkShift = 16U>
+class SlabDirtyTracker {
+  public:
+    static constexpr uint32_t kChunkBytes = 1U << kChunkShift;
+    static constexpr uint32_t kChunkCount = kSlabBytes >> kChunkShift;
+    static constexpr size_t kWordCount = (kChunkCount + 63U) / 64U;
+    static_assert((kSlabBytes & (kChunkBytes - 1U)) == 0U && kChunkCount > 0U);
+
+    void Mark(uint32_t offset, uint32_t end) noexcept {
+        if (offset >= kSlabBytes) {
+            return;
+        }
+        const uint32_t clampedEnd = std::min<uint32_t>(end, kSlabBytes);
+        if (clampedEnd <= offset) {
+            return;
+        }
+        const uint32_t firstChunk = offset >> kChunkShift;
+        const uint32_t lastChunk = (clampedEnd - 1U) >> kChunkShift;
+        for (uint32_t chunk = firstChunk; chunk <= lastChunk; ++chunk) {
+            mChunkBits[chunk >> 6U] |= (1ULL << (chunk & 63U));
+        }
+        if (offset < mDirtyMin) {
+            mDirtyMin = offset;
+        }
+        if (clampedEnd > mDirtyMax) {
+            mDirtyMax = clampedEnd;
+        }
+    }
+
+    [[nodiscard]] bool Dirty() const noexcept { return mDirtyMin < mDirtyMax; }
+
+    void Reset() noexcept {
+        mChunkBits.fill(0U);
+        mDirtyMin = ~0U;
+        mDirtyMax = 0U;
+    }
+
+    template <typename FlushFn>
+    void FlushAndReset(FlushFn&& flushSpan) noexcept(noexcept(flushSpan(0U, 0U))) {
+        if (mDirtyMin >= mDirtyMax) {
+            Reset();
+            return;
+        }
+        const uint32_t dirtyMin = mDirtyMin;
+        const uint32_t dirtyMax = mDirtyMax;
+        uint32_t runStart = kChunkCount;
+        for (uint32_t chunk = 0U; chunk <= kChunkCount; ++chunk) {
+            const bool set =
+                chunk < kChunkCount && ((mChunkBits[chunk >> 6U] & (1ULL << (chunk & 63U))) != 0U);
+            if (set) {
+                if (runStart == kChunkCount) {
+                    runStart = chunk;
+                }
+            } else if (runStart < kChunkCount) {
+                const uint32_t rawStart = runStart * kChunkBytes;
+                const uint32_t rawEnd = chunk * kChunkBytes;
+                const uint32_t start = std::max(rawStart, dirtyMin);
+                const uint32_t end = std::min(rawEnd, dirtyMax);
+                if (end > start) {
+                    flushSpan(start, end - start);
+                }
+                runStart = kChunkCount;
+            }
+        }
+        Reset();
+    }
+
+  private:
+    std::array<uint64_t, kWordCount> mChunkBits{};
+    uint32_t mDirtyMin = ~0U;
+    uint32_t mDirtyMax = 0U;
+};
+
 // ---- vertices -------------------------------------------------------------
 
 constexpr uint32_t kPicaVertexAttributeCount = 16U;
@@ -819,6 +896,39 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     }
     const std::string_view trimmed = TrimAsciiWhitespace(text);
     return trimmed.empty() || trimmed.front() != '0';
+}
+
+// Whether an early-tail frame actually missed its GPU deadline before swap.
+// On triple-buffered Switch swapchains with SubmitTail() enabled, dkQueueAcquireImage
+// queues an async display-release wait on the GPU. When the scene finishes well
+// ahead of VSync and the GPU waits >= 1.5 ms for the display compositor to release
+// the next swapchain image before running a normal (< 8 ms) scanout tail, TailFence
+// naturally signals after EndFrame() even on light 4-7 ms frames and must not be
+// misclassified as GPU-late (which would spam hitches.txt and penalise DRS).
+constexpr uint64_t kEarlyTailDisplayReleaseWaitNs = 1'500'000ULL;
+constexpr uint64_t kEarlyTailNormalTailCeilingNs = 8'000'000ULL;
+// Any frame whose total GPU busy work finishes under 14.0 ms with a normal scanout
+// tail fits comfortably inside a 16.67 ms refresh and must not be misclassified as
+// GPU-late (which caused single 13 ms transition frames to panic-drop handheld 720p
+// to blurry 660p for several seconds despite 0 dropped frames).
+constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 14'000'000ULL;
+
+[[nodiscard]] constexpr bool Deko3dIsEarlyTailLate(bool tailFinishedBeforeSwap,
+                                                   uint64_t gpuAcquireWaitNs,
+                                                   uint64_t tailNs,
+                                                   uint64_t totalBusyNs = ~0ULL) noexcept {
+    if (tailFinishedBeforeSwap) {
+        return false;
+    }
+    if (gpuAcquireWaitNs >= kEarlyTailDisplayReleaseWaitNs &&
+        tailNs < kEarlyTailNormalTailCeilingNs) {
+        return false;
+    }
+    if (totalBusyNs < kEarlyTailLightFrameBusyCeilingNs &&
+        tailNs < kEarlyTailNormalTailCeilingNs) {
+        return false;
+    }
+    return true;
 }
 
 // config/deko3d_alpha_zero_drop: on by default so alpha-blended draws that
@@ -1515,9 +1625,32 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
 }
 
 constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
-constexpr uint32_t kBoostedPackResolvesPerFrame = 32U;
-constexpr uint64_t kNormalReplacementBytesPerFrame = 4ULL << 20;
-constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
+constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
+constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
+constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
+constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
+// Live gameplay frames must never synchronously block waiting for texture-pack
+// PNG decoding. During boot/title/file-select transitions (preferSyncPack), allow
+// a generous per-frame wait so high-res logos and intro sheets land on their first
+// frame instead of flashing the native 3DS texture.
+constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 45U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 60'000'000ULL;
+// Cap cumulative render-thread time spent uploading HD texture replacements
+// per frame so bursts of large textures spread cleanly across 60 Hz frames.
+constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
+constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
+
+[[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
+    if (usedWaitNsThisFrame >= kPreferSyncUiPackFrameWaitBudgetNs) {
+        return 0U;
+    }
+    const uint64_t remainingNs = kPreferSyncUiPackFrameWaitBudgetNs - usedWaitNsThisFrame;
+    const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
+    return std::min(remainingMs, kPreferSyncUiPackWaitBudgetMs);
+}
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;
@@ -1527,6 +1660,10 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
     return boosted ? kBoostedReplacementBytesPerFrame : kNormalReplacementBytesPerFrame;
 }
 
+[[nodiscard]] inline uint64_t EffectiveReplacementUploadBudgetNs(bool boosted = TexturePackLivePreviewBoost()) noexcept {
+    return boosted ? kBoostedReplacementUploadBudgetNs : kNormalReplacementUploadBudgetNs;
+}
+
 // Combined per-frame byte budget gate for large HD texture uploads (always
 // permits at least one upload when nothing has uploaded on this frame yet).
 [[nodiscard]] constexpr bool AllowsLargeTextureUpload(uint64_t usedBytesThisFrame, uint64_t uploadBytes,
@@ -1534,14 +1671,63 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 32ULL << 20;
     return usedBytesThisFrame == 0U || usedBytesThisFrame + uploadBytes <= budgetBytes;
 }
 
+// Combined per-frame byte and render-thread time budget gate for HD uploads.
+// Permits at least one upload on an empty frame for forward progress, then
+// defers further uploads once either the byte or time budget is exhausted.
+[[nodiscard]] constexpr bool AllowsReplacementTextureUpload(uint64_t usedBytesThisFrame, uint64_t uploadBytes,
+                                                            uint64_t budgetBytes, uint64_t usedNsThisFrame,
+                                                            uint64_t budgetNs) noexcept {
+    if (usedBytesThisFrame == 0U && usedNsThisFrame == 0U) {
+        return true;
+    }
+    return usedBytesThisFrame + uploadBytes <= budgetBytes && usedNsThisFrame < budgetNs;
+}
+
+// Defer optional (non-boosted) HD replacement and UI-upscale uploads by one
+// frame whenever the current frame already spent significant budget on
+// mandatory native texture creation or large persistent geometry bursts (e.g.
+// region crossings). Native textures still draw immediately on that frame, and
+// a 2-frame consecutive cap guarantees forward progress under sustained loads.
+constexpr uint64_t kDeferOptionalUploadNativeTexNs = 1'500'000ULL;
+constexpr uint64_t kDeferOptionalUploadGeometryBytes = 512ULL << 10;
+constexpr uint32_t kMaxConsecutiveOptionalUploadDefers = 2U;
+
+[[nodiscard]] constexpr bool ShouldDeferOptionalTextureUpload(bool boosted, uint64_t nativeTexCreateNsThisFrame,
+                                                              uint64_t geometryUploadBytesThisFrame,
+                                                              uint32_t consecutiveDeferFrames) noexcept {
+    if (boosted || consecutiveDeferFrames >= kMaxConsecutiveOptionalUploadDefers) {
+        return false;
+    }
+    return nativeTexCreateNsThisFrame >= kDeferOptionalUploadNativeTexNs ||
+           geometryUploadBytesThisFrame >= kDeferOptionalUploadGeometryBytes;
+}
+
 // ---- reusable large staging pool policy -----------------------------------
 
-constexpr uint64_t kLargeStagingIdleFrames = 300U;
+constexpr uint64_t kLargeStagingIdleFrames = 3600U;
+constexpr uint32_t kLargeStagingMaxPermanentWarmBytes = 16U << 20;
 
 struct PicaLargeStagingSlotMeta {
     uint32_t Bytes = 0;
     uint64_t LastUsedFrame = 0;
 };
+
+// Picks the single largest pooled staging slot within `maxBytes` to keep warm
+// across idle stretches so region-crossing HD texture uploads avoid repeat
+// dkMemBlockCreate kernel stalls on the render thread.
+[[nodiscard]] inline size_t SelectRetainedWarmLargeStagingSlot(
+    std::span<const PicaLargeStagingSlotMeta> slots,
+    uint32_t maxBytes = kLargeStagingMaxPermanentWarmBytes) noexcept {
+    size_t bestIdx = slots.size();
+    uint32_t bestBytes = 0U;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        if (slots[i].Bytes > bestBytes && slots[i].Bytes <= maxBytes) {
+            bestBytes = slots[i].Bytes;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
 
 // Rounds large staging block sizes into coarse tiers so slightly larger
 // uploads reuse a warm block instead of churning dkMemBlockCreate/Destroy.
@@ -1558,16 +1744,30 @@ struct PicaLargeStagingSlotMeta {
     if (alignedBytes <= (12U << 20)) {
         return 12U << 20;
     }
+    if (alignedBytes <= (16U << 20)) {
+        return 16U << 20;
+    }
+    if (alignedBytes <= (24U << 20)) {
+        return 24U << 20;
+    }
     return alignedBytes;
 }
 
+constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
+
 [[nodiscard]] constexpr bool IsLargeStagingSlotGpuFree(uint64_t lastUsedFrame, uint64_t currentFrame,
                                                        uint64_t framesInFlight) noexcept {
+    if (lastUsedFrame == kLargeStagingNeverUsedFrame) {
+        return true;
+    }
     return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= framesInFlight;
 }
 
 [[nodiscard]] constexpr bool IsLargeStagingSlotIdleExpired(uint64_t lastUsedFrame, uint64_t currentFrame,
                                                            uint64_t idleFrames = kLargeStagingIdleFrames) noexcept {
+    if (lastUsedFrame == kLargeStagingNeverUsedFrame) {
+        return false;
+    }
     return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= idleFrames;
 }
 
@@ -1610,8 +1810,11 @@ struct PicaLargeStagingSlotMeta {
 // Pure classification shared between 3D-only FXAA boundary detection and built-in
 // 2D UI texture upscaling. WidescreenPlacement == 2 always marks a native-aspect
 // 2D UI canvas; WidescreenPlacement == 1 stretches across the widened axis for
-// both perspective 3D world draws and full-width 2D artwork/text, so placement 1
-// counts as 2D only when both depth testing and depth writing are disabled.
+// both perspective 3D world draws and full-width 2D artwork/text. PICA register
+// 0x0107 with depth_test=0 and leftover depth_write=1 (0x1F40) is decoded as
+// DepthTestEnabled=true with DepthCompare=Always, so only an active depth
+// comparison (DepthTestEnabled && DepthCompare != Always) indicates 3D depth
+// testing.
 [[nodiscard]] inline bool IsPica2dUiOrArtworkDrawPlan(const Renderer3ds::PicaDrawView& draw) noexcept {
     if (draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
         draw.CompositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
@@ -1626,11 +1829,13 @@ struct PicaLargeStagingSlotMeta {
     if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
         return false;
     }
+    const bool effectiveDepthTest =
+        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
     if (draw.WidescreenPlacement == 2U) {
         return true;
     }
     if (draw.WidescreenPlacement == 1U) {
-        return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+        return !effectiveDepthTest;
     }
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
         const size_t byteOffset = Sm3dl::kPicaPackedVertexFloatOffset + rowOffset * Sm3dl::kPicaPackedVec4Bytes;
@@ -1658,7 +1863,23 @@ struct PicaLargeStagingSlotMeta {
     if (draw.Stencil.Enabled) {
         return false;
     }
-    return !draw.DepthTestEnabled && !draw.DepthWriteEnabled;
+    return !effectiveDepthTest;
+}
+
+// Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
+// draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always
+// draws (such as 0x1F40 layout panes) as 3D world geometry.
+[[nodiscard]] inline bool IsPica3dWorldDrawForFxaa(const Renderer3ds::PicaDrawView& draw, bool is2dUi,
+                                                   bool anyCopyReference) noexcept {
+    if (is2dUi || anyCopyReference) {
+        return false;
+    }
+    const bool effectiveDepthTest =
+        draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
+    return draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::OpaqueWorld ||
+           draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
+           draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere ||
+           effectiveDepthTest;
 }
 
 // ---- compiled DKSH RAM preload cache --------------------------------------

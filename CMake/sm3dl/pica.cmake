@@ -234,7 +234,10 @@ sm3dl_target_defaults(sm3dl_native_pica_transfer_tests FOLDER Tests)
 add_library(sm3dl_native_pica_submission STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_submission.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen.cpp
+    tools/sm3dl/native_game_runtime/ctr_single_screen_measure.cpp
     tools/sm3dl/native_game_runtime/ctr_single_screen_layout.cpp
+    tools/sm3dl/native_game_runtime/ctr_widescreen_filter.cpp
+    tools/sm3dl/native_game_runtime/ctr_widescreen_measure.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_a32_memory_view.cpp
 )
 target_include_directories(sm3dl_native_pica_submission PUBLIC
@@ -304,6 +307,7 @@ sm3dl_target_defaults(sm3dl_native_pica_composition NO_WARNING_OVERRIDE FOLDER T
 add_library(sm3dl_native_pica_vulkan_plan STATIC EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_vulkan_plan.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_visual_frame.cpp
+    tools/sm3dl/native_game_runtime/sm3dl_native_pica_visual_frame_accumulator.cpp
     tools/sm3dl/native_game_runtime/sm3dl_native_pica_deferred_plan.cpp
 )
 target_include_directories(sm3dl_native_pica_vulkan_plan PUBLIC
@@ -344,7 +348,8 @@ sm3dl_target_defaults(sm3dl_pica_ui_upscale_tests FOLDER Tests)
 
 # Debug menu (L3+R3) of the console build (debug_menu.h).
 add_executable(sm3dl_native_settings_menu_tests EXCLUDE_FROM_ALL
-    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_tests.cpp)
+    tools/sm3dl/native_game_runtime/sm3dl_native_settings_menu_tests.cpp
+    tools/sm3dl/native_game_runtime/starboard_ui_i18n.cpp)
 sm3dl_target_defaults(sm3dl_native_settings_menu_tests FOLDER Tests)
 
 # The right-eye draw list switch (ctr_right_eye_skip.h).
@@ -356,12 +361,29 @@ sm3dl_target_defaults(ctr_right_eye_skip_tests FOLDER Tests)
 add_executable(ctr_widescreen_frustum_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_widescreen_frustum_tests.cpp)
 target_compile_features(ctr_widescreen_frustum_tests PRIVATE cxx_std_20)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND NOT MSVC)
+    target_compile_options(ctr_widescreen_frustum_tests PRIVATE -ffp-contract=off)
+endif()
 sm3dl_target_defaults(ctr_widescreen_frustum_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 add_executable(ctr_gateway_cheats_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_gateway_cheats_tests.cpp)
 target_compile_features(ctr_gateway_cheats_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(ctr_gateway_cheats_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Co-op primitives (starboard_coop.h): ports, scopes, call chains, slot
+# patches, shared camera and lockstep. Header-only and game-free.
+add_executable(starboard_coop_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_coop_tests.cpp)
+target_compile_features(starboard_coop_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_coop_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Extra controller ports for couch co-op (starboard_coop_input.h): seating,
+# circle pad direction bits and the state the title reads. SDL-free.
+add_executable(starboard_coop_input_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/starboard_coop_input_tests.cpp)
+target_compile_features(starboard_coop_input_tests PRIVATE cxx_std_20)
+sm3dl_target_defaults(starboard_coop_input_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 # Game font decoder (BCFNT / BFFNT and hash-only SARC @largest-font lookup).
 add_executable(ctr_game_font_tests EXCLUDE_FROM_ALL
@@ -382,6 +404,15 @@ add_executable(starboard_title_overlay_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/starboard_title_overlay_tests.cpp)
 target_compile_features(starboard_title_overlay_tests PRIVATE cxx_std_20)
 sm3dl_target_defaults(starboard_title_overlay_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
+# Developer diagnostics: one-shot UI draw dumper (ctr_ui_draw_dumper.h) and
+# live HUD tuning INI overrides (ctr_hud_tune.h).
+add_executable(ctr_dev_diagnostics_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/ctr_dev_diagnostics_tests.cpp)
+target_compile_features(ctr_dev_diagnostics_tests PRIVATE cxx_std_20)
+target_include_directories(ctr_dev_diagnostics_tests PRIVATE
+    tools/sm3dl/native_game_runtime)
+sm3dl_target_defaults(ctr_dev_diagnostics_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
 add_executable(sm3dl_debug_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_debug_menu_tests.cpp)

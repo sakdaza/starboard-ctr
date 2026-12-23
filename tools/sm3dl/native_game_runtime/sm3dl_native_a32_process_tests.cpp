@@ -1,6 +1,7 @@
 #include "sm3dl_native_a32_process.h"
 #include "sm3dl_native_a32_memory_region.h"
 #include "sm3dl_native_compiled_functions.h"
+#include "sm3dl_native_load_boost.h"
 #include "sm3dl_native_owner_call_adapter.h"
 #include "sm3dl_native_true_aot_blocks.h"
 
@@ -620,13 +621,63 @@ void TestPrioritySchedulerAndTls(bool testScheduler = true) {
     Expect(process.DispatchBlockBudget(1'000'000U) == 10'000U &&
                process.DispatchBlockBudget(128U) == 128U,
            "background work uses a bounded quantum without enlarging a smaller caller budget");
+    background["primary_thread_priority"] = 48U;
     background["secondary_threads"][0]["priority"] = 24U;
     background["secondary_threads"][0]["status"] =
         static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
     Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady(),
            "foreground-priority service work must complete before host yield");
+    Expect(process.PrimaryThreadWaiting() && !process.OnlySecondaryThreadsReady(),
+           "elevated-priority interrupt/service threads (priority < primary) must never be throttled");
     Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
            "foreground service work must retain its full dispatch budget");
+    {
+        background["current_thread_id"] = 1U;
+        Expect(process.RestoreState(background, &error), error.c_str());
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(16'384U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
+               "scoped secondary block quantum must NOT throttle elevated-priority system threads");
+    }
+    // Peer-priority secondary worker (priority == primary, e.g. area/asset loader)
+    // IS eligible for bounded secondary slices once primary & elevated threads wait.
+    background["secondary_threads"][0]["priority"] = 48U;
+    background["current_thread_id"] = 1U;
+    Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady() &&
+               process.OnlySecondaryThreadsReady(),
+           "OnlySecondaryThreadsReady must report peer-priority workers when primary and elevated threads wait");
+    {
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(16'384U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 16'384U &&
+                   process.DispatchBlockBudget(4096U) == 4096U,
+               "scoped secondary block quantum must bound peer-priority secondary workers");
+    }
+    Expect(process.DispatchBlockBudget(1'000'000U) == 1'000'000U,
+           "secondary block quantum must restore to unbounded on scope exit");
+
+    // Near-peer async loader (priority == primary - 1, e.g. sead ResourceMgr at
+    // 47 when primary is 48) is also treated as a cooperatively sliced secondary
+    // worker, and SetDeferSecondaryWorkers lets primary run ahead of it when
+    // the refresh's secondary wall-clock budget has expired.
+    background["secondary_threads"][0]["priority"] = 47U;
+    background["current_thread_id"] = 1U;
+    Expect(process.RestoreState(background, &error) && !process.OnlyBackgroundThreadsReady() &&
+               process.OnlySecondaryThreadsReady(),
+           "OnlySecondaryThreadsReady must include near-peer loaders at primary - 1");
+    {
+        Sm3dlNativeGame::ScopedNativeSecondaryBlockQuantum secScope(4096U);
+        Expect(process.DispatchBlockBudget(1'000'000U) == 4096U,
+               "scoped secondary block quantum must bound near-peer loaders at primary - 1");
+    }
+    background["primary_thread_status"] =
+        static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);
+    Expect(process.RestoreState(background, &error) && process.NextReadyThreadId() == 1U,
+           "without deferral, priority 47 loader runs ahead of priority 48 primary");
+    process.SetDeferSecondaryWorkers(true);
+    Expect(process.NextReadyThreadId() == 0U,
+           "with SetDeferSecondaryWorkers(true), primary runs ahead of priority 47 loader");
+    process.SetDeferSecondaryWorkers(false);
+    Expect(process.NextReadyThreadId() == 1U,
+           "clearing SetDeferSecondaryWorkers restores priority 47 ahead of primary");
 
     // svcSleepThread(0) yields to the next ready thread of its own priority.
     const auto ready = static_cast<uint32_t>(Sm3dlNativeGame::NativeA32ThreadStatus::Ready);

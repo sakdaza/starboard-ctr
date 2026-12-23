@@ -45,10 +45,10 @@ namespace Sm3dlNativeGame {
 class GpuVariantTuner {
   public:
     struct Config {
-        double EnterMs = 8.5;
-        double ExitMs = 6.0;
+        double EnterMs = 12.5;
+        double ExitMs = 9.5;
         uint32_t BlockPictures = 4U;
-        uint32_t TrialPictures = 60U;
+        uint32_t TrialPictures = 24U;
         uint32_t HoldPictures = 1800U;
         double MinGain = 0.03;
         uint32_t EarlyPictures = 6U;
@@ -61,6 +61,15 @@ class GpuVariantTuner {
         uint32_t CheckPictures = 4U; // at most 16
         double ConfirmGain = 0.075;
         uint32_t MaximumHoldFactor = 12U;
+        // Safety guards (0 disables, preserving legacy unit-test defaults):
+        // - TrialAbortRegressFraction: abort a trial early to Hold(A) once A has
+        //   BlockPictures and B has >= 2 pictures if B is already slower by this
+        //   fraction (prevents 6-24 slow trial frames on vertex-heavy scenes).
+        // - HoldBSpikeMs: while holding B, if two consecutive frames spike at or
+        //   above this GPU ms (and >= 1.25x hold baseline), revert immediately to
+        //   plain A (Idle) instead of holding a hurting prepass for 600+ frames.
+        double TrialAbortRegressFraction = 0.0;
+        double HoldBSpikeMs = 0.0;
     };
     enum class State : uint8_t { Idle, Trial, Hold, Check };
 
@@ -116,6 +125,23 @@ class GpuVariantTuner {
                 mSumA += gpuMs;
                 ++mCountA;
             }
+            if (mConfig.TrialAbortRegressFraction > 0.0 &&
+                mCountA >= mConfig.BlockPictures && mCountB >= 2U) {
+                const double meanA = mSumA / static_cast<double>(mCountA);
+                const double meanB = mSumB / static_cast<double>(mCountB);
+                if (meanB >= meanA * (1.0 + mConfig.TrialAbortRegressFraction)) {
+                    mLastMeanA = meanA;
+                    mLastMeanB = meanB;
+                    mChosenB = false;
+                    mChoiceClear = true;
+                    mHoldTarget = mConfig.HoldPictures * mConfig.LongHoldFactor;
+                    mHoldMeanMs = meanA;
+                    mState = State::Hold;
+                    mHeld = 0U;
+                    ++mTrials;
+                    break;
+                }
+            }
             if (mCountA >= mConfig.EarlyPictures && mCountB >= mConfig.EarlyPictures) {
                 const double meanA = mSumA / static_cast<double>(mCountA);
                 const double meanB = mSumB / static_cast<double>(mCountB);
@@ -145,13 +171,34 @@ class GpuVariantTuner {
                     StartTrial();
                     break;
                 }
+            } else if (mChosenB && mConfig.HoldBSpikeMs > 0.0 && mHeld >= 24U &&
+                       gpuMs >= mConfig.HoldBSpikeMs &&
+                       (mHoldMeanMs <= 0.0 || gpuMs >= mHoldMeanMs * 1.25)) {
+                if (++mOverBudgetStreak >= 2U) {
+                    mState = State::Idle;
+                    mChosenB = false;
+                    mHeld = 0U;
+                    mOverBudgetStreak = 0U;
+                    break;
+                }
             } else {
                 mOverBudgetStreak = 0U;
             }
             if (mHeld >= mConfig.MinimumHoldPictures && mHoldMeanMs > 0.0 &&
-                std::abs(mMeanMs - mHoldMeanMs) >= mConfig.DriftRetrial * mHoldMeanMs && mMeanMs > mConfig.ExitMs) {
-                StartTrial();
-                break;
+                mMeanMs > mConfig.ExitMs) {
+                const bool driftedSlower =
+                    mMeanMs >= mHoldMeanMs * (1.0 + mConfig.DriftRetrial);
+                // Only re-probe on a faster-GPU drift when B (prepass) is active
+                // and GPU time is still heavy enough to matter; panning from an
+                // 11 ms angle to a light 8 ms angle must not start a mid-scene
+                // 120-picture prepass oscillation trial.
+                const bool driftedFasterHeavyB =
+                    mChosenB && mMeanMs > mConfig.EnterMs + 1.5 &&
+                    mMeanMs <= mHoldMeanMs * (1.0 - mConfig.DriftRetrial);
+                if (driftedSlower || driftedFasterHeavyB) {
+                    StartTrial();
+                    break;
+                }
             }
             if (mHeld >= mHoldTarget) {
                 if (mMeanMs < mConfig.ExitMs) {
@@ -216,13 +263,15 @@ class GpuVariantTuner {
         }
     }
 
-    // Resets a stale light-stage Hold(off) or Check when entering a new stage
-    // so heavy open stages evaluate depth prepass immediately without waiting
-    // out the previous stage's hold window. Keeps Hold(on) active across heavy
-    // stage transitions so already-protected scenes never drop frames.
+    // Resets a stale Hold(off) or Check when entering a new stage only when
+    // GPU time is already near or above EnterMs; light/medium stages (e.g.
+    // seamless 9-11 ms overworld tiles) keep their Hold(off) instead of
+    // re-entering prepass trials on every tile boundary. Keeps Hold(on) active
+    // across heavy stage transitions so already-protected scenes never drop frames.
     void NotifySceneTransition() noexcept {
         mOverBudgetStreak = 0U;
-        if ((mState == State::Hold && !mChosenB) || mState == State::Check) {
+        if (mState == State::Check ||
+            (mState == State::Hold && !mChosenB && (!mHaveMean || mMeanMs >= mConfig.EnterMs))) {
             mState = State::Idle;
             mChosenB = false;
             mHeld = 0U;

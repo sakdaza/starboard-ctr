@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sm3dl_native_a32_ctr_host.h"
+#include "starboard_title_hooks.h"
 
 #include <array>
 #include <cstddef>
@@ -34,6 +35,10 @@ struct CtrLayeredRomFsBuildOptions {
     std::filesystem::path ModsConfigPath;  // Optional config/mods.json.
     // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
     std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
+    // Optional title-provided virtual RomFS overlay builder (applied before user mods).
+    std::function<void(const StarboardCtr::TitleRomFsReader& reader,
+                       std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles)>
+        BuildVirtualFiles;
 };
 
 class CtrLayeredRomFs;
@@ -100,6 +105,7 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         BaseRomFs,
         HostFile,
         MemoryBuffer,
+        LazyMemory,
     };
 
     struct RomFsExtent {
@@ -126,6 +132,11 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
                uint32_t* writtenSize) override;
     bool Resize(uint64_t size) override;
     uint64_t Size() const noexcept override { return mTotalSize; }
+    bool NeedsAsyncWarm(uint64_t offset, size_t size,
+                        size_t minAsyncBytes) const override;
+    bool WarmRange(uint64_t offset, size_t size) override;
+    bool PlanPostReadPrefetch(uint64_t readEnd, uint64_t& outOffset,
+                              size_t& outSize) const override;
 
     // FNV-1a-64 fingerprint over active mod names, relative paths, sizes, and mtimes.
     uint64_t Fingerprint() const noexcept { return mFingerprint; }
@@ -158,6 +169,9 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     bool ReadBaseRomFsBytes(uint64_t absoluteOffset, std::span<uint8_t> dst);
     bool ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
                            std::span<uint8_t> dst);
+    bool EnsureLazyBufferCached(size_t generatorIndex, uint64_t expectedLength);
+    bool ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
+                             uint64_t expectedLength, std::span<uint8_t> dst);
 
     struct CachedHostStream {
         size_t PathIndex = static_cast<size_t>(-1);
@@ -165,6 +179,16 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
         std::ifstream Stream;
     };
     static constexpr size_t kHostStreamCacheSlots = 8U;
+
+    struct CachedLazyBuffer {
+        size_t GeneratorIndex = static_cast<size_t>(-1);
+        uint64_t LastUse = 0;
+        std::vector<uint8_t> Data;
+    };
+    static constexpr size_t kLazyBufferCacheSlots = 12U;
+
+    using LazyGeneratorFn = std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&,
+                                               std::vector<uint8_t>&)>;
 
     std::filesystem::path mBaseRomFsPath;
     std::shared_ptr<NativeA32CtrFile> mBaseRomFsFile;
@@ -177,10 +201,15 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
 
     std::vector<std::filesystem::path> mHostFilePaths;
     std::vector<std::vector<uint8_t>> mMemoryBuffers;
+    std::vector<LazyGeneratorFn> mLazyGenerators;
 
     std::array<CachedHostStream, kHostStreamCacheSlots> mHostStreamCache{};
     uint64_t mHostStreamUseCounter = 0;
     std::mutex mHostStreamMutex;
+
+    std::array<CachedLazyBuffer, kLazyBufferCacheSlots> mLazyBufferCache{};
+    uint64_t mLazyBufferUseCounter = 0;
+    mutable std::mutex mLazyBufferMutex;
 
     std::vector<std::string> mActiveModNames;
     std::vector<std::filesystem::path> mExeFsOverrideDirectories;

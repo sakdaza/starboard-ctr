@@ -249,6 +249,17 @@ void TestClassification() {
     }
     Require(ClassifyCtrSingleScreenScene(MapElements()) == CtrSingleScreenScene::Map, "the world map is not Map");
     {
+        // Touch-selecting a course node on the World Map draws a temporary
+        // ring-sized highlight (~154x154) over the map panel; the panel must
+        // keep the scene classified as Map instead of flipping to Course.
+        auto mapWithTouchRing = MapElements();
+        mapWithTouchRing.push_back(kReserveRing);
+        mapWithTouchRing.push_back(kStarMedals);
+        mapWithTouchRing.push_back(kLives);
+        Require(ClassifyCtrSingleScreenScene(mapWithTouchRing) == CtrSingleScreenScene::Map,
+                "a touch highlight ring over the map panel must stay classified as Map");
+    }
+    {
         // The panel alone, and a panel-sized element placed too high.
         const std::vector<CtrLowerScreenElement> alone{kMapPanel};
         Require(ClassifyCtrSingleScreenScene(alone) == CtrSingleScreenScene::Map, "the map panel alone is not Map");
@@ -440,6 +451,48 @@ void TestCourseLayout() {
     const auto timerPlacement = PlaceCtrUpperScreenElement(scene, kUpperTimer, 32U, 256U);
     Require(coinsPlacement.Moves && coinsPlacement.Scale < 0.8F && coinsPlacement.WideSide < 0.0F,
             "Coins counter does not move/scale to the left edge");
+    // Individual Coin glyphs across all 4 PictureFont20 sheets (resting y=2..31
+    // and Flash animation y=6..35, Left=5.5, 20, 36, 52) must all relocate
+    // identically to Row 2 alongside the Coin icon.
+    for (const auto& piece : {CtrLowerScreenRect{5.5F, 2.0F, 29.5F, 31.0F},
+                              CtrLowerScreenRect{20.0F, 2.0F, 36.0F, 31.0F},
+                              CtrLowerScreenRect{36.0F, 2.0F, 66.0F, 31.0F},
+                              CtrLowerScreenRect{52.0F, 2.0F, 84.0F, 31.0F},
+                              CtrLowerScreenRect{5.5F, 6.0F, 29.5F, 35.0F},
+                              CtrLowerScreenRect{20.0F, 6.0F, 36.0F, 35.0F},
+                              CtrLowerScreenRect{36.0F, 6.0F, 66.0F, 35.0F},
+                              CtrLowerScreenRect{52.0F, 6.0F, 84.0F, 35.0F}}) {
+        const auto p = PlaceCtrUpperScreenElement(scene, piece, 32U, 256U);
+        Require(p.Moves && Near(p.Scale, coinsPlacement.Scale, 1e-4F) &&
+                    Near(p.AnchorX, coinsPlacement.AnchorX, 1e-4F) &&
+                    Near(p.AnchorY, coinsPlacement.AnchorY, 1e-4F) &&
+                    Near(p.TargetX, coinsPlacement.TargetX, 1e-4F) &&
+                    Near(p.TargetY, coinsPlacement.TargetY, 1e-4F) &&
+                    Near(p.WideSide, coinsPlacement.WideSide, 1e-4F),
+                "Separate Coin digit or glyph draw failed to relocate to Row 2 with Coin icon");
+        const auto hidden = PlaceCtrUpperScreenElement(scene, piece, 32U, 256U, false, false, false, 1.0F, true);
+        Require(hidden.Hidden && !hidden.Moves, "Separate Coin digit draw was not hidden by HideHud");
+    }
+    // GameCountUp popups (exiting clock bonus at x<=0 and Star Medal coin
+    // popup at y=32..55) must NOT match CounterCoin bounds.
+    Require(!PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{-10.0F, 8.0F, 42.0F, 28.0F}, 32U, 256U).Moves &&
+                !PlaceCtrUpperScreenElement(scene, CtrLowerScreenRect{22.0F, 32.0F, 77.0F, 55.0F}, 32U, 256U).Moves,
+            "GameCountUp popup draw was falsely relocated as CounterCoin");
+    {
+        CtrLowerScreenElement faceIcon{};
+        faceIcon.Bounds = {220.0F, 6.5F, 248.0F, 35.5F};
+        faceIcon.BoundsKnown = true;
+        CtrLowerScreenElement crossGlyph{};
+        crossGlyph.Bounds = {244.0F, 6.5F, 272.0F, 35.5F};
+        crossGlyph.BoundsKnown = true;
+        CtrLowerScreenElement digits{};
+        digits.Bounds = {268.0F, 6.5F, 310.0F, 35.5F};
+        digits.BoundsKnown = true;
+        Require(!IsCtrCourseLivesValueElement(faceIcon, 220.0F) &&
+                    IsCtrCourseLivesValueElement(crossGlyph, 220.0F) &&
+                    IsCtrCourseLivesValueElement(digits, 220.0F),
+                "IsCtrCourseLivesValueElement failed to separate primary face icon from value glyphs");
+    }
     Require(timerPlacement.Moves && timerPlacement.Scale < 0.85F && timerPlacement.WideSide > 0.0F,
             "Timer counter does not move/scale to the right edge");
     const auto coins = MovedUpperRect(scene, kUpperCoins);
@@ -869,8 +922,46 @@ void TestWindowLayout() {
     // own arrangement.
     const auto frame = UpperRect(scene, InWindow(kWindowFrame));
     Require(Near(frame.CenterX(), 200.0F, 1.0F) && Near(frame.CenterY(), 120.0F, 1.0F), "the window is not centred");
-    Require(frame.Width() < kWindowFrame.Bounds.Width() && frame.Width() >= 200.0F,
-            "the window is not a smaller box of a readable size");
+    Require(frame.Width() < kWindowFrame.Bounds.Width() && frame.Width() >= 180.0F && frame.Width() <= 210.0F,
+            "the window is not scaled to compact HUD-matched size (~0.60x)");
+    // Upper-screen modal pop-ups (WindowSave, WindowInterval, WindowMessage):
+    // recognized across their full appear/end slide & scale animations, scaled
+    // uniformly to 0.60x around (200, 120), while leaving fullscreen scrims,
+    // bottom-right (A) prompts, exact 400x240 photo borders, and WindowSaving
+    // untouched.
+    {
+        const CtrLowerScreenRect winSaveFrame{-11.2F, 14.4F, 411.2F, 225.6F};
+        const CtrLowerScreenRect winSaveAppearFrame{-11.2F, 224.4F, 411.2F, 435.6F};
+        const CtrLowerScreenRect winIntervalFrame{8.0F, 24.0F, 392.0F, 216.0F};
+        const CtrLowerScreenRect winMessageFrame{8.0F, -8.0F, 392.0F, 152.0F};
+        const CtrLowerScreenRect photoBorder{0.0F, 0.0F, 400.0F, 240.0F};
+        Require(IsCtrUpperScreenModalWindowFrame(winSaveFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winSaveAppearFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winIntervalFrame, 16U, 16U, true, 24U) &&
+                    IsCtrUpperScreenModalWindowFrame(winMessageFrame, 16U, 16U, true, 24U),
+                "upper-screen WindowSave/Interval/Message frames must be recognized across animations");
+        Require(!IsCtrUpperScreenModalWindowFrame(photoBorder, 16U, 16U, true, 24U) &&
+                    !IsCtrUpperScreenModalWindowFrame(winSaveFrame, 16U, 16U, true, 6U) &&
+                    !IsCtrUpperScreenModalWindowFrame(winSaveFrame, 32U, 32U, true, 24U),
+                "exact 400x240 photo borders and non-window draws must not match modal window frames");
+        const auto savePlace = PlaceCtrUpperScreenModalElement(winSaveFrame, winSaveFrame, 16U, 16U, true, 24U);
+        const CtrLowerScreenRect saveText{53.7F, 95.0F, 346.3F, 145.0F};
+        const auto saveTextPlace = PlaceCtrUpperScreenModalElement(saveText, winSaveFrame, 256U, 32U, true, 60U);
+        const CtrLowerScreenRect miiBalloon{164.8F, 146.8F, 235.2F, 217.2F};
+        const auto miiPlace = PlaceCtrUpperScreenModalElement(miiBalloon, winMessageFrame, 64U, 64U, true, 6U);
+        const CtrLowerScreenRect scrim{-86.0F, -51.6F, 486.0F, 291.6F};
+        const CtrLowerScreenRect aPrompt{349.0F, 191.0F, 393.0F, 235.0F};
+        const CtrLowerScreenRect savingText{110.0F, 220.0F, 290.0F, 238.0F};
+        Require(savePlace.Moves && Near(savePlace.Scale, 0.60F, 1e-4F) &&
+                    Near(savePlace.TargetX, 200.0F, 1e-4F) && Near(savePlace.TargetY, 120.0F, 1e-4F) &&
+                    saveTextPlace.Moves && Near(saveTextPlace.Scale, 0.60F, 1e-4F) &&
+                    miiPlace.Moves && Near(miiPlace.Scale, 0.60F, 1e-4F),
+                "upper-screen modal frame, text, and Mii balloon must scale uniformly to 0.60x centered");
+        Require(!PlaceCtrUpperScreenModalElement(scrim, winSaveFrame, 8U, 8U, true, 6U).Moves &&
+                    !PlaceCtrUpperScreenModalElement(aPrompt, winIntervalFrame, 32U, 32U, true, 6U).Moves &&
+                    !PlaceCtrUpperScreenModalElement(savingText, winSaveFrame, 256U, 64U, true, 60U).Moves,
+                "fullscreen scrim, bottom-right (A) prompt, and WindowSaving text must stay unscaled");
+    }
     Require(frame.Top >= 0.0F && frame.Bottom <= kCtrUpperScreenHeight, "the window leaves the picture");
     for (const auto& piece : {kWindowMessage, kWindowButtonLeft, kWindowButtonRight}) {
         const auto upper = UpperRect(scene, InWindow(piece));
@@ -1211,6 +1302,25 @@ void TestDialogLayout() {
     const std::vector<CtrLowerScreenElement> transitionWithCapture{capture, kLives};
     Require(ClassifyCtrSingleScreenScene(transitionWithCapture) != CtrSingleScreenScene::Dialog,
             "frame capture plus a stray HUD element was misclassified as Dialog");
+    // WipeBookD's PicBookCover ([-15.2..464.8, -30..270], 16x16) drawn after a
+    // frame capture OR on its own handoff frame must NEVER classify as a Dialog
+    // dim overlay (which would latch mFileSelectFade and slap the frozen frame
+    // capture over the sliding Photo Album book cover).
+    auto wipeBookCoverAfterCapture = Layered(Element(-15.2F, -30.0F, 464.8F, 270.0F), 2);
+    wipeBookCoverAfterCapture.TextureWidth = 16U;
+    wipeBookCoverAfterCapture.TextureHeight = 16U;
+    wipeBookCoverAfterCapture.AfterFrameCapture = true;
+    Require(!IsCtrLowerScreenDimOverlay(wipeBookCoverAfterCapture),
+            "WipeBookD cover after frame capture was mistaken for a dim overlay");
+    auto wipeBookCoverStandalone = Layered(Element(-78.6F, -30.0F, 401.4F, 270.0F), 2);
+    wipeBookCoverStandalone.TextureWidth = 16U;
+    wipeBookCoverStandalone.TextureHeight = 16U;
+    Require(!IsCtrLowerScreenDimOverlay(wipeBookCoverStandalone),
+            "vertically oversized WipeBookD cover was mistaken for a dim overlay");
+    auto wipeBookEdge = Element(-20.0F, 180.8F, 464.0F, 264.0F);
+    const std::vector<CtrLowerScreenElement> wipeBookTransition{capture, wipeBookCoverAfterCapture, wipeBookEdge};
+    Require(ClassifyCtrSingleScreenScene(wipeBookTransition) != CtrSingleScreenScene::Dialog,
+            "WipeBookD opening transition was misclassified as Dialog");
 }
 
 void TestEveryRuleStaysOnScreen() {
@@ -1706,13 +1816,18 @@ void TestHudScale() {
                     !PlaceCtrReserveItem(CtrSingleScreenScene::Map, rawScale).has_value(),
                 "non-Course scenes must not return a reserve item placement");
 
-        // Course D-pad Up hint scales with ring and strictly clears bottom <= 226.0F.
+        // Course D-pad Up hint scales with ring (~30% larger handheld badge) and
+        // strictly clears bottom <= 226.0F without overlapping the reserve item center.
         const auto courseHints =
             CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, 1.0F, 0xFFU, rawScale);
+        const float hintDx = courseHints[0].Center.X - reserveOpt->TargetX;
+        const float hintDy = courseHints[0].Center.Y - reserveOpt->TargetY;
+        const float hintDistFromCenter = std::hypot(hintDx, hintDy);
         Require(courseHints.size() == 1U && courseHints[0].Kind == CtrButtonHintKind::DpadUp &&
-                    Near(courseHints[0].Height, 7.5F * s, 1e-3F) &&
-                    courseHints[0].Center.Y + courseHints[0].Height * 0.5F <= 226.0F,
-                "Course D-pad Up hint did not scale cleanly or crossed y = 226");
+                    Near(courseHints[0].Height, 9.6F * s, 1e-3F) &&
+                    courseHints[0].Center.Y + courseHints[0].Height * 0.5F <= 226.0F &&
+                    hintDistFromCenter >= expectedReserveRadius,
+                "Course D-pad Up hint did not scale cleanly, overlapped item interior, or crossed y = 226");
 
         // Course Clear smoothstep eases from scaled HUD to native 1.0x.
         const auto clearTopCoins = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, kUpperCoins, 32U, 256U,
@@ -1956,10 +2071,11 @@ void TestHardwarePolishLayout() {
     }
 
     // 3. #10 "Saving..." / "Save complete" MessageFont text stays centered and is never stolen by Medal Total.
-    //    Includes 64x64 (MessageFont18) and 64x128 (MessageFont14) sheets.
+    //    Includes 64x64/64x128 (EN/IT/NL/RU), 256x32 (FR MessageFont18), and 256x64 (FR/DE/ES/PT MessageFont14/18).
     {
         const CtrLowerScreenRect savingRect{148.0F, 220.0F, 252.0F, 238.0F};
         for (const auto [tw, th] : {std::pair<uint16_t, uint16_t>{64U, 64U}, {64U, 128U}, {128U, 64U},
+                                    {256U, 32U}, {256U, 64U}, {64U, 256U},
                                     {128U, 128U}, {256U, 256U}, {512U, 256U}}) {
             const auto normal = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th);
             const auto hiddenHud = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, savingRect, tw, th,
@@ -1968,12 +2084,13 @@ void TestHardwarePolishLayout() {
                     "MessageFont Saving.../Save complete text must stay untouched at bottom-centre");
         }
         Require(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 256U).Moves &&
-                    PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 32U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 32U).Moves &&
+                    !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 256U, 64U).Moves &&
                     PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 32U, 32U).Moves &&
                     PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 16U, 16U).Moves &&
                     !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 64U).Moves &&
                     !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, kUpperMapMedalTotal, 64U, 128U).Moves,
-                "PictureFont20 and <=32x32 Star Medal Total draws must relocate while 64x64/64x128 MessageFont stays out");
+                "PictureFont20 (32x256) and <=32x32 Star Medal Total draws must relocate while localized MessageFont sheets stay out");
     }
 
     // 4. #21 Enlarged & lifted Star Medal Total on locked stages stays normalized in top-right Row 2.

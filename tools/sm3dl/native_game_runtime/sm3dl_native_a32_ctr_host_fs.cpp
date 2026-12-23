@@ -1,6 +1,6 @@
 // CTR host services: the fs:USER session and RomFS files.
 #include "sm3dl_native_a32_ctr_host_internal.h"
-#include "sm3dl_hitch_recorder.h"
+#include "starboard_hitch_counters.h"
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "starboard_mii_bridge.h"
@@ -51,6 +51,22 @@ bool ReadExtDataLowPath(NativeA32Memory& memory, uint32_t type, uint32_t size, u
            memory.Read32(address + 4U, low) && memory.Read32(address + 8U, high);
 }
 
+constexpr size_t kMaxExtDataRamCacheFileBytes = 512U * 1024U;
+constexpr size_t kMaxExtDataRamCacheEntries = 64U;
+constexpr size_t kMaxExtDataRamCacheTotalBytes = 8U * 1024U * 1024U;
+
+bool IsCflDatabaseLeaf(const std::filesystem::path& path) {
+    std::string leaf = path.filename().string();
+    std::transform(leaf.begin(), leaf.end(), leaf.begin(), [](unsigned char c) {
+        return static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+    });
+    return leaf == "CFL_DB.DAT";
+}
+
+std::string NormalizeExtDataCacheKey(const std::filesystem::path& path) {
+    return path.lexically_normal().generic_string();
+}
+
 class CachedRomFsCtrFile final : public NativeA32CtrFile {
   public:
     CachedRomFsCtrFile(std::shared_ptr<CtrRomFsBlockCache> backing, uint64_t size)
@@ -74,7 +90,13 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
             return true;
         }
         bool opened = false;
-        if (!mBacking->Read(offset, destination.first(toRead), &opened)) {
+        if (!mBacking->ReadWithSink(
+                offset, toRead,
+                [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                    std::memcpy(destination.data() + dstOffset, chunk.data(), chunk.size());
+                    return true;
+                },
+                &opened, nullptr, nullptr, /*skipSyncReadAhead=*/true)) {
             return false;
         }
         if (returnedSize != nullptr) {
@@ -94,6 +116,20 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
     bool Resize(uint64_t) override { return false; }
 
     uint64_t Size() const noexcept override { return mSize; }
+
+    bool NeedsAsyncWarm(uint64_t offset, size_t size,
+                        size_t minAsyncBytes) const override {
+        return mBacking && size >= minAsyncBytes && mBacking->NeedsWarm(offset, size);
+    }
+
+    bool WarmRange(uint64_t offset, size_t size) override {
+        return mBacking && mBacking->Warm(offset, size);
+    }
+
+    bool PlanPostReadPrefetch(uint64_t readEnd, uint64_t& outOffset,
+                              size_t& outSize) const override {
+        return mBacking && mBacking->PlanSequentialPrefetch(readEnd, outOffset, outSize);
+    }
 
   private:
     std::shared_ptr<CtrRomFsBlockCache> mBacking;
@@ -130,6 +166,219 @@ NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) 
     return entry;
 }
 
+struct NativeA32CtrHostServices::ExtDataSmallFileCache {
+    struct Entry {
+        std::vector<uint8_t> Bytes;
+        uint64_t MiiBridgeGen = 0U;
+        uint64_t LastUse = 0U;
+        bool IsCflDb = false;
+    };
+
+    mutable std::mutex Mutex;
+    std::unordered_map<std::string, Entry> Entries;
+    size_t TotalBytes = 0U;
+    uint64_t Clock = 0U;
+
+    bool IsEntryFreshLocked(const Entry& entry) const noexcept {
+        return !entry.IsCflDb ||
+               entry.MiiBridgeGen == StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    }
+
+    void EraseLocked(std::unordered_map<std::string, Entry>::iterator it) noexcept {
+        TotalBytes -= it->second.Bytes.size();
+        Entries.erase(it);
+    }
+
+    void EvictForCapacityLocked(size_t incomingBytes) {
+        while (!Entries.empty() &&
+               (Entries.size() >= kMaxExtDataRamCacheEntries ||
+                TotalBytes + incomingBytes > kMaxExtDataRamCacheTotalBytes)) {
+            auto victim = Entries.begin();
+            for (auto it = Entries.begin(); it != Entries.end(); ++it) {
+                if (it->second.LastUse < victim->second.LastUse) {
+                    victim = it;
+                }
+            }
+            EraseLocked(victim);
+        }
+    }
+};
+
+bool NativeA32CtrHostServices::IsCacheableExtDataPath(const std::filesystem::path& path) const {
+    return mConfig.Filesystem == nullptr && !mConfig.SaveDataDirectory.empty() && !path.empty() &&
+           CtrPathWithin(CtrExtDataBaseDirectory(mConfig.SaveDataDirectory), path);
+}
+
+bool NativeA32CtrHostServices::TryGetExtDataCachedSize(const std::filesystem::path& path,
+                                                       uint64_t* outSize) const {
+    if (!mExtDataFileCache || outSize == nullptr) return false;
+    const std::string key = NormalizeExtDataCacheKey(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    const auto it = mExtDataFileCache->Entries.find(key);
+    if (it == mExtDataFileCache->Entries.end()) return false;
+    if (!mExtDataFileCache->IsEntryFreshLocked(it->second)) {
+        mExtDataFileCache->EraseLocked(it);
+        return false;
+    }
+    it->second.LastUse = ++mExtDataFileCache->Clock;
+    *outSize = it->second.Bytes.size();
+    return true;
+}
+
+bool NativeA32CtrHostServices::TryReadExtDataCached(const std::filesystem::path& path,
+                                                    uint64_t offset,
+                                                    std::span<uint8_t> dst,
+                                                    uint32_t* returned) const {
+    if (!mExtDataFileCache || returned == nullptr) return false;
+    const std::string key = NormalizeExtDataCacheKey(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    const auto it = mExtDataFileCache->Entries.find(key);
+    if (it == mExtDataFileCache->Entries.end()) return false;
+    if (!mExtDataFileCache->IsEntryFreshLocked(it->second)) {
+        mExtDataFileCache->EraseLocked(it);
+        return false;
+    }
+    it->second.LastUse = ++mExtDataFileCache->Clock;
+    const auto& bytes = it->second.Bytes;
+    if (offset >= bytes.size() || dst.empty()) {
+        *returned = 0U;
+        return true;
+    }
+    const size_t avail = bytes.size() - static_cast<size_t>(offset);
+    const size_t toCopy = std::min(dst.size(), avail);
+    std::memcpy(dst.data(), bytes.data() + static_cast<size_t>(offset), toCopy);
+    *returned = static_cast<uint32_t>(toCopy);
+    return true;
+}
+
+void NativeA32CtrHostServices::StoreExtDataCacheEntry(const std::filesystem::path& path,
+                                                      std::vector<uint8_t> bytes,
+                                                      uint64_t miiBridgeGen) {
+    if (bytes.size() > kMaxExtDataRamCacheFileBytes) {
+        InvalidateExtDataCachePath(path);
+        return;
+    }
+    if (!mExtDataFileCache) {
+        mExtDataFileCache = std::make_shared<ExtDataSmallFileCache>();
+    }
+    const std::string key = NormalizeExtDataCacheKey(path);
+    const bool isCflDb = IsCflDatabaseLeaf(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    if (const auto it = mExtDataFileCache->Entries.find(key);
+        it != mExtDataFileCache->Entries.end()) {
+        mExtDataFileCache->EraseLocked(it);
+    }
+    mExtDataFileCache->EvictForCapacityLocked(bytes.size());
+    const size_t storedSize = bytes.size();
+    ExtDataSmallFileCache::Entry entry;
+    entry.Bytes = std::move(bytes);
+    entry.MiiBridgeGen = miiBridgeGen;
+    entry.LastUse = ++mExtDataFileCache->Clock;
+    entry.IsCflDb = isCflDb;
+    mExtDataFileCache->Entries.emplace(key, std::move(entry));
+    mExtDataFileCache->TotalBytes += storedSize;
+}
+
+void NativeA32CtrHostServices::UpdateExtDataCacheOnWrite(const std::filesystem::path& path,
+                                                         uint64_t offset,
+                                                         std::span<const uint8_t> bytes,
+                                                         uint64_t newFileSize) {
+    if (IsCflDatabaseLeaf(path)) {
+        StarboardCtr::MiiBridge::InvalidateDatabaseSyncCache(path);
+    }
+    if (!mExtDataFileCache) return;
+    const std::string key = NormalizeExtDataCacheKey(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    const auto it = mExtDataFileCache->Entries.find(key);
+    if (it == mExtDataFileCache->Entries.end()) return;
+    if (!mExtDataFileCache->IsEntryFreshLocked(it->second) ||
+        newFileSize > kMaxExtDataRamCacheFileBytes ||
+        offset > newFileSize ||
+        bytes.size() > newFileSize - offset) {
+        mExtDataFileCache->EraseLocked(it);
+        return;
+    }
+    const size_t oldSize = it->second.Bytes.size();
+    const size_t targetSize = static_cast<size_t>(newFileSize);
+    if (targetSize != std::max<size_t>(oldSize, static_cast<size_t>(offset) + bytes.size())) {
+        mExtDataFileCache->EraseLocked(it);
+        return;
+    }
+    if (targetSize > oldSize) {
+        const size_t delta = targetSize - oldSize;
+        if (mExtDataFileCache->TotalBytes + delta > kMaxExtDataRamCacheTotalBytes) {
+            mExtDataFileCache->EraseLocked(it);
+            return;
+        }
+        it->second.Bytes.resize(targetSize, 0U);
+        mExtDataFileCache->TotalBytes += delta;
+    }
+    if (!bytes.empty()) {
+        std::memcpy(it->second.Bytes.data() + static_cast<size_t>(offset),
+                    bytes.data(), bytes.size());
+    }
+    it->second.MiiBridgeGen = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    it->second.LastUse = ++mExtDataFileCache->Clock;
+}
+
+void NativeA32CtrHostServices::UpdateExtDataCacheOnResize(const std::filesystem::path& path,
+                                                          uint64_t newFileSize) {
+    if (IsCflDatabaseLeaf(path)) {
+        StarboardCtr::MiiBridge::InvalidateDatabaseSyncCache(path);
+    }
+    if (!mExtDataFileCache) return;
+    const std::string key = NormalizeExtDataCacheKey(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    const auto it = mExtDataFileCache->Entries.find(key);
+    if (it == mExtDataFileCache->Entries.end()) return;
+    if (!mExtDataFileCache->IsEntryFreshLocked(it->second) ||
+        newFileSize > kMaxExtDataRamCacheFileBytes) {
+        mExtDataFileCache->EraseLocked(it);
+        return;
+    }
+    const size_t oldSize = it->second.Bytes.size();
+    const size_t targetSize = static_cast<size_t>(newFileSize);
+    if (targetSize > oldSize &&
+        mExtDataFileCache->TotalBytes + (targetSize - oldSize) > kMaxExtDataRamCacheTotalBytes) {
+        mExtDataFileCache->EraseLocked(it);
+        return;
+    }
+    it->second.Bytes.resize(targetSize, 0U);
+    mExtDataFileCache->TotalBytes = (mExtDataFileCache->TotalBytes - oldSize) + targetSize;
+    it->second.MiiBridgeGen = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    it->second.LastUse = ++mExtDataFileCache->Clock;
+}
+
+void NativeA32CtrHostServices::InvalidateExtDataCachePath(const std::filesystem::path& path) {
+    if (IsCflDatabaseLeaf(path)) {
+        StarboardCtr::MiiBridge::InvalidateDatabaseSyncCache(path);
+    }
+    if (!mExtDataFileCache) return;
+    const std::string key = NormalizeExtDataCacheKey(path);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    if (const auto it = mExtDataFileCache->Entries.find(key);
+        it != mExtDataFileCache->Entries.end()) {
+        mExtDataFileCache->EraseLocked(it);
+    }
+}
+
+void NativeA32CtrHostServices::InvalidateExtDataCacheDirectory(
+    const std::filesystem::path& directory) {
+    StarboardCtr::MiiBridge::InvalidateDatabaseSyncCache({});
+    if (!mExtDataFileCache) return;
+    const std::filesystem::path normalizedDir = CtrLexicalDirectory(directory);
+    std::lock_guard lock(mExtDataFileCache->Mutex);
+    for (auto it = mExtDataFileCache->Entries.begin();
+         it != mExtDataFileCache->Entries.end();) {
+        if (CtrPathWithin(normalizedDir, std::filesystem::path(it->first))) {
+            mExtDataFileCache->TotalBytes -= it->second.Bytes.size();
+            it = mExtDataFileCache->Entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
     auto* state = read.Process->ThreadState(read.ThreadId);
     const auto status = read.Process->ThreadStatus(read.ThreadId);
@@ -140,15 +389,67 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
     auto& memory = read.Process->Memory();
     const auto start = RuntimeProfileClock::now();
     bool targetWriteFailed = false;
-    const bool success = read.Backing->ReadWithSink(
-        read.BackingOffset, read.Requested,
-        [&](size_t dstOffset, std::span<const uint8_t> chunk) {
-            return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
-        },
-        nullptr, &targetWriteFailed);
+    bool success = false;
+    uint32_t returned = 0U;
+    if (read.FileBackend != nullptr) {
+        const std::span<uint8_t> directDst =
+            read.Requested != 0U ? memory.SynchronousWriteView(read.Address, read.Requested)
+                                 : std::span<uint8_t>{};
+        if (directDst.size() == read.Requested && read.Requested != 0U) {
+            success = read.FileBackend->Read(read.BackingOffset, directDst, &returned) &&
+                      returned <= read.Requested;
+            if (success && returned != 0U) {
+                memory.CommitSynchronousWrite(read.Address, returned);
+            }
+        } else {
+            std::array<uint8_t, 4096> stackReadBuf{};
+            std::vector<uint8_t> heapReadBuf;
+            std::span<uint8_t> readStorage;
+            if (read.Requested <= stackReadBuf.size()) {
+                readStorage = std::span<uint8_t>(stackReadBuf.data(), read.Requested);
+            } else {
+                heapReadBuf.resize(read.Requested);
+                readStorage = heapReadBuf;
+            }
+            success = read.FileBackend->Read(read.BackingOffset, readStorage, &returned) &&
+                      returned <= read.Requested;
+            if (success && returned != 0U &&
+                !memory.WriteBytes(read.Address, std::span<const uint8_t>(readStorage.data(), returned))) {
+                targetWriteFailed = true;
+                success = false;
+            }
+        }
+        if (success && mConfig.AsyncBackgroundFileReads && returned != 0U) {
+            uint64_t prefetchOffset = 0U;
+            size_t prefetchSize = 0U;
+            if (read.FileBackend->PlanPostReadPrefetch(
+                    read.BackingOffset + returned, prefetchOffset, prefetchSize)) {
+                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                mRomFsWarmWorker->SubmitBackendPrefetch(
+                    read.FileBackend, prefetchOffset, prefetchSize);
+            }
+        }
+    } else {
+        success = read.Backing->ReadWithSink(
+            read.BackingOffset, read.Requested,
+            [&](size_t dstOffset, std::span<const uint8_t> chunk) {
+                return memory.WriteBytes(read.Address + static_cast<uint32_t>(dstOffset), chunk);
+            },
+            nullptr, &targetWriteFailed);
+        returned = success ? read.Requested : 0U;
+        if (success && mConfig.AsyncBackgroundFileReads && read.Requested != 0U) {
+            uint64_t prefetchOffset = 0U;
+            size_t prefetchSize = 0U;
+            if (read.Backing->PlanSequentialPrefetch(
+                    read.BackingOffset + read.Requested, prefetchOffset, prefetchSize)) {
+                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                mRomFsWarmWorker->SubmitPrefetch(read.Backing, prefetchOffset, prefetchSize);
+            }
+        }
+    }
     auto& hitchReads = GetHitchFileReadCounters();
     hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
-    hitchReads.Bytes.fetch_add(success ? read.Requested : 0U, std::memory_order_relaxed);
+    hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
     hitchReads.Nanoseconds.fetch_add(RuntimeProfileElapsedNanoseconds(start),
                                      std::memory_order_relaxed);
     if (!success) {
@@ -159,7 +460,7 @@ void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
             read.FileOffset, read.Length));
     } else if (memory.Write32(read.CommandBuffer, kFileReadResponse) &&
                memory.Write32(read.CommandBuffer + 4U, kResultSuccess) &&
-               memory.Write32(read.CommandBuffer + 8U, read.Requested) &&
+               memory.Write32(read.CommandBuffer + 8U, returned) &&
                memory.Write32(read.CommandBuffer + 12U, read.Descriptor) &&
                memory.Write32(read.CommandBuffer + 16U, read.Address)) {
         state->r[0] = kResultSuccess;
@@ -199,6 +500,7 @@ CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
     const auto lexicalRoot = CtrLexicalDirectory(mConfig.SaveDataDirectory);
     if (!mSaveJournal || mSaveJournal->Directory() != lexicalRoot) {
         mSaveJournal = std::make_shared<CtrSaveJournal>(mConfig.SaveDataDirectory);
+        mSaveJournal->SetAsyncBufferedCommit(mConfig.AsyncSaveCommits);
         // First access to the save in this run (OpenArchive, OpenFile, I/O,
         // GetFormatInfo, savestate restore): finishes an interrupted swap
         // before any read.
@@ -407,7 +709,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
     }
     const bool needsCurrentSize =
         event.Detail != kFileFlushRequest && event.Detail != kFileCloseRequest;
+    const bool extDataCacheable =
+        !romfs && !file.FileBackend && journal == nullptr &&
+        IsCacheableExtDataPath(file.FilePath);
     if (!romfs && needsCurrentSize) {
+        uint64_t cachedSize = 0U;
         if (file.FileBackend) {
             file.FileSize = file.FileBackend->Size();
         } else if (journal != nullptr) {
@@ -416,6 +722,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 return fail(kFsBackendFailure, "stat-failed");
             }
             file.FileSize = size;
+        } else if (extDataCacheable &&
+                   TryGetExtDataCachedSize(file.FilePath, &cachedSize)) {
+            file.FileSize = cachedSize;
         } else {
             std::error_code error;
             const auto size = std::filesystem::file_size(file.FilePath, error);
@@ -512,7 +821,15 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 success = static_cast<bool>(stream) && endPos >= std::streampos(0);
                 stream.close();
                 success = success && !stream.fail();
-                if (success) { file.FileSize = static_cast<uint64_t>(endPos); written = length; }
+                if (success) {
+                    file.FileSize = static_cast<uint64_t>(endPos);
+                    written = length;
+                    if (extDataCacheable) {
+                        UpdateExtDataCacheOnWrite(file.FilePath, offset, writeBytes, file.FileSize);
+                    }
+                } else if (extDataCacheable) {
+                    InvalidateExtDataCachePath(file.FilePath);
+                }
             }
             if (!success) return fail(kFsBackendFailure, "backend-write-failed", offset, length);
             return reply(kFileWriteResponse, "Write", written, descriptor, address);
@@ -525,54 +842,98 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
         uint32_t returned = 0U;
         bool success = false;
         bool targetWriteFailed = false;
-        // A large read of data that is still on the card, by a thread other
-        // than the main one: the worker reads it and only this thread waits
-        // (NativeA32CtrHostConfig::AsyncBackgroundFileReads). The reply is
-        // written by CompleteParkedFileRead; nothing of the guest changes
-        // here.
+        // A large read of data that is still on the card (or a cold lazy virtual
+        // RomFS synthesis), by a thread other than the main one: the worker warms
+        // it and only this thread waits (NativeA32CtrHostConfig::AsyncBackgroundFileReads).
+        // The reply is written by CompleteParkedFileRead; nothing of the guest
+        // changes here.
         if (mConfig.AsyncBackgroundFileReads && context.CanPark && context.ThreadId != 0U &&
-            romfs && !exefs && !file.FileBackend &&
-            requested >= mConfig.AsyncBackgroundFileReadMinimumBytes) {
-            if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
-            if (file.RomFsBacking->NeedsWarm(file.FileOffset + offset, requested)) {
-                if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
-                ParkedFileRead parked;
-                parked.Process = &context.Process;
-                parked.ThreadId = context.ThreadId;
-                parked.Backing = file.RomFsBacking;
-                parked.Job = mRomFsWarmWorker->Submit(file.RomFsBacking,
-                                                      file.FileOffset + offset, requested);
-                parked.BackingOffset = file.FileOffset + offset;
-                parked.FileOffset = offset;
-                parked.Requested = requested;
-                parked.Length = length;
-                parked.CommandBuffer = commandBuffer;
-                parked.Descriptor = descriptor;
-                parked.Address = address;
-                parked.SessionType = sessionType;
-                // The dispatcher lets a thread wait only for a request with a
-                // handled event of its own (not whatever came before it).
-                auto parkedEvent = event;
-                parkedEvent.Name += ":Read:parked";
-                parkedEvent.Handled = true;
-                mSvcEvents.push_back(std::move(parkedEvent));
-                parked.Event = std::move(event);
-                mParkedFileReads.push_back(std::move(parked));
-                return {NativeA32HostAction::Wait};
+            romfs && !exefs && requested != 0U) {
+            if (file.FileBackend != nullptr) {
+                if (file.FileBackend->NeedsAsyncWarm(
+                        file.FileOffset + offset, requested,
+                        mConfig.AsyncBackgroundFileReadMinimumBytes)) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    ParkedFileRead parked;
+                    parked.Process = &context.Process;
+                    parked.ThreadId = context.ThreadId;
+                    parked.FileBackend = file.FileBackend;
+                    parked.Job = mRomFsWarmWorker->SubmitBackend(
+                        file.FileBackend, file.FileOffset + offset, requested);
+                    parked.BackingOffset = file.FileOffset + offset;
+                    parked.FileOffset = offset;
+                    parked.Requested = requested;
+                    parked.Length = length;
+                    parked.CommandBuffer = commandBuffer;
+                    parked.Descriptor = descriptor;
+                    parked.Address = address;
+                    parked.SessionType = sessionType;
+                    auto parkedEvent = event;
+                    parkedEvent.Name += ":Read:parked";
+                    parkedEvent.Handled = true;
+                    mSvcEvents.push_back(std::move(parkedEvent));
+                    parked.Event = std::move(event);
+                    mParkedFileReads.push_back(std::move(parked));
+                    return {NativeA32HostAction::Wait};
+                }
+            } else if (requested >= mConfig.AsyncBackgroundFileReadMinimumBytes) {
+                if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
+                if (file.RomFsBacking->NeedsWarm(file.FileOffset + offset, requested)) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    ParkedFileRead parked;
+                    parked.Process = &context.Process;
+                    parked.ThreadId = context.ThreadId;
+                    parked.Backing = file.RomFsBacking;
+                    parked.Job = mRomFsWarmWorker->Submit(file.RomFsBacking,
+                                                          file.FileOffset + offset, requested);
+                    parked.BackingOffset = file.FileOffset + offset;
+                    parked.FileOffset = offset;
+                    parked.Requested = requested;
+                    parked.Length = length;
+                    parked.CommandBuffer = commandBuffer;
+                    parked.Descriptor = descriptor;
+                    parked.Address = address;
+                    parked.SessionType = sessionType;
+                    // The dispatcher lets a thread wait only for a request with a
+                    // handled event of its own (not whatever came before it).
+                    auto parkedEvent = event;
+                    parkedEvent.Name += ":Read:parked";
+                    parkedEvent.Handled = true;
+                    mSvcEvents.push_back(std::move(parkedEvent));
+                    parked.Event = std::move(event);
+                    mParkedFileReads.push_back(std::move(parked));
+                    return {NativeA32HostAction::Wait};
+                }
             }
         }
         const auto start = romfs ? RuntimeProfileClock::now() : RuntimeProfileClock::time_point{};
         if (mConfig.ProfileRuntime && romfs) ++mRuntimeProfile.RomFsReadCalls;
+        bool syncDiskRead = false;
         if (!file.FileBackend && romfs) {
             if (!file.RomFsBacking) file.RomFsBacking = SharedRomFsBacking(file.FilePath);
             bool opened = false;
+            const bool skipSyncReadAhead = mConfig.AsyncBackgroundFileReads;
             success = file.RomFsBacking->ReadWithSink(
                 file.FileOffset + offset, requested,
                 [&](size_t dstOffset, std::span<const uint8_t> chunk) {
                     return memory.WriteBytes(address + static_cast<uint32_t>(dstOffset), chunk);
                 },
-                &opened, &targetWriteFailed);
+                &opened, &targetWriteFailed, &syncDiskRead, skipSyncReadAhead);
             returned = success ? requested : 0U;
+            if (success && mConfig.AsyncBackgroundFileReads && requested != 0U) {
+                uint64_t prefetchOffset = 0U;
+                size_t prefetchSize = 0U;
+                const uint64_t readEnd = file.FileOffset + offset + requested;
+                const bool havePrefetch =
+                    file.RomFsBacking->PlanSequentialPrefetch(readEnd, prefetchOffset, prefetchSize) ||
+                    (syncDiskRead &&
+                     file.RomFsBacking->PlanPostMissPrefetch(readEnd, prefetchOffset, prefetchSize));
+                if (havePrefetch) {
+                    if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                    mRomFsWarmWorker->SubmitPrefetch(
+                        file.RomFsBacking, prefetchOffset, prefetchSize);
+                }
+            }
             if (mConfig.ProfileRuntime && opened) ++mRuntimeProfile.RomFsStreamOpenCalls;
         } else if (!file.FileBackend && journal != nullptr) {
             struct MemorySinkContext {
@@ -588,10 +949,16 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             success = journal->ReadFile(file.FilePath, file.FileOffset + offset, requested,
                                         writeSink, &sinkCtx, &returned, &targetWriteFailed);
         } else {
+            const std::span<uint8_t> directDst =
+                requested != 0U ? memory.SynchronousWriteView(address, requested)
+                                : std::span<uint8_t>{};
+            const bool directWrite = (requested != 0U && directDst.size() == requested);
             std::array<uint8_t, 4096> stackReadBuf{};
             std::vector<uint8_t> heapReadBuf;
             std::span<uint8_t> readStorage;
-            if (requested <= stackReadBuf.size()) {
+            if (directWrite) {
+                readStorage = directDst;
+            } else if (requested <= stackReadBuf.size()) {
                 readStorage = std::span<uint8_t>(stackReadBuf.data(), requested);
             } else {
                 heapReadBuf.resize(requested);
@@ -600,27 +967,94 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             if (file.FileBackend) {
                 success = file.FileBackend->Read(file.FileOffset + offset, readStorage, &returned) &&
                           returned <= requested;
+                if (success && romfs && mConfig.AsyncBackgroundFileReads && returned != 0U) {
+                    uint64_t prefetchOffset = 0U;
+                    size_t prefetchSize = 0U;
+                    if (file.FileBackend->PlanPostReadPrefetch(
+                            file.FileOffset + offset + returned, prefetchOffset, prefetchSize)) {
+                        if (!mRomFsWarmWorker) mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+                        mRomFsWarmWorker->SubmitBackendPrefetch(
+                            file.FileBackend, prefetchOffset, prefetchSize);
+                    }
+                }
+            } else if (extDataCacheable &&
+                       TryReadExtDataCached(file.FilePath, file.FileOffset + offset,
+                                            readStorage, &returned)) {
+                success = true;
             } else {
-                std::ifstream stream(diskPath(), std::ios::binary);
-                stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
-                success = static_cast<bool>(stream);
-                if (success && requested) {
-                    stream.read(reinterpret_cast<char*>(readStorage.data()),
-                                static_cast<std::streamsize>(requested));
-                    returned = static_cast<uint32_t>(stream.gcount());
-                    success = !stream.bad() && (stream.good() || stream.eof());
+                syncDiskRead = true;
+                const auto pathToRead = diskPath();
+                if (extDataCacheable) {
+                    const uint64_t miiGenBeforeRead =
+                        StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+                    std::ifstream stream(pathToRead, std::ios::binary | std::ios::ate);
+                    const std::streampos endPos = stream ? stream.tellg() : std::streampos(-1);
+                    if (stream && endPos >= std::streampos(0) &&
+                        static_cast<uint64_t>(endPos) <= kMaxExtDataRamCacheFileBytes) {
+                        const size_t fullSize = static_cast<size_t>(endPos);
+                        std::vector<uint8_t> fullBytes(fullSize);
+                        stream.seekg(0, std::ios::beg);
+                        if (fullSize > 0U) {
+                            stream.read(reinterpret_cast<char*>(fullBytes.data()),
+                                        static_cast<std::streamsize>(fullSize));
+                        }
+                        success = !stream.bad() &&
+                                  (fullSize == 0U ||
+                                   static_cast<size_t>(stream.gcount()) == fullSize);
+                        if (success) {
+                            const uint64_t readOff = file.FileOffset + offset;
+                            if (readOff < fullBytes.size() && requested != 0U) {
+                                const size_t avail =
+                                    fullBytes.size() - static_cast<size_t>(readOff);
+                                const size_t toCopy = std::min<size_t>(requested, avail);
+                                std::memcpy(readStorage.data(),
+                                            fullBytes.data() + static_cast<size_t>(readOff),
+                                            toCopy);
+                                returned = static_cast<uint32_t>(toCopy);
+                            } else {
+                                returned = 0U;
+                            }
+                            StoreExtDataCacheEntry(file.FilePath, std::move(fullBytes),
+                                                   miiGenBeforeRead);
+                        }
+                    } else if (stream && endPos >= std::streampos(0)) {
+                        stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
+                        success = static_cast<bool>(stream);
+                        if (success && requested) {
+                            stream.read(reinterpret_cast<char*>(readStorage.data()),
+                                        static_cast<std::streamsize>(requested));
+                            returned = static_cast<uint32_t>(stream.gcount());
+                            success = !stream.bad() && (stream.good() || stream.eof());
+                        }
+                    }
+                } else {
+                    std::ifstream stream(pathToRead, std::ios::binary);
+                    stream.seekg(static_cast<std::streamoff>(file.FileOffset + offset));
+                    success = static_cast<bool>(stream);
+                    if (success && requested) {
+                        stream.read(reinterpret_cast<char*>(readStorage.data()),
+                                    static_cast<std::streamsize>(requested));
+                        returned = static_cast<uint32_t>(stream.gcount());
+                        success = !stream.bad() && (stream.good() || stream.eof());
+                    }
                 }
             }
-            if (success && returned != 0U &&
-                !memory.WriteBytes(address, std::span<const uint8_t>(readStorage.data(), returned))) {
-                targetWriteFailed = true;
-                success = false;
+            if (success && returned != 0U) {
+                if (directWrite) {
+                    memory.CommitSynchronousWrite(address, returned);
+                } else if (!memory.WriteBytes(address, std::span<const uint8_t>(readStorage.data(), returned))) {
+                    targetWriteFailed = true;
+                    success = false;
+                }
             }
         }
         if (romfs) {
             const uint64_t readNanoseconds = RuntimeProfileElapsedNanoseconds(start);
             auto& hitchReads = GetHitchFileReadCounters();
             hitchReads.Calls.fetch_add(1U, std::memory_order_relaxed);
+            if (syncDiskRead) {
+                hitchReads.SyncDiskCalls.fetch_add(1U, std::memory_order_relaxed);
+            }
             hitchReads.Bytes.fetch_add(success ? returned : 0U, std::memory_order_relaxed);
             hitchReads.Nanoseconds.fetch_add(readNanoseconds, std::memory_order_relaxed);
             if (mConfig.ProfileRuntime) {
@@ -651,6 +1085,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             std::error_code error;
             std::filesystem::resize_file(file.FilePath, size, error);
             resized = !error;
+            if (extDataCacheable) {
+                if (resized) {
+                    UpdateExtDataCacheOnResize(file.FilePath, size);
+                } else {
+                    InvalidateExtDataCachePath(file.FilePath);
+                }
+            }
         }
         if (!resized) return fail(kFsBackendFailure, "backend-resize-failed", 0U, size);
         file.FileSize = size;
@@ -1153,6 +1594,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             // The deleted file is kept in <save>-backups (PrepareDelete).
                             removed = std::filesystem::remove(target, error);
                             success = !error;
+                            if (IsCtrExtDataArchiveId(archive->Id)) {
+                                InvalidateExtDataCachePath(target);
+                            }
                         }
                     }
                 }
@@ -1257,6 +1701,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             if (!fileError) {
                                 if (journal != nullptr) {
                                     journal->NotifyFileCreated(filePath, fileSize);
+                                } else if (IsCtrExtDataArchiveId(archive->Id)) {
+                                    InvalidateExtDataCachePath(filePath);
                                 }
                                 result = kResultSuccess;
                             }
@@ -1379,6 +1825,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     if (journal != nullptr && journal->TryGetCachedFileSize(filePath, &openedSize)) {
                         exists = true;
                         haveSize = true;
+                    } else if (journal == nullptr && IsCtrExtDataArchiveId(archive->Id) &&
+                               TryGetExtDataCachedSize(filePath, &openedSize)) {
+                        exists = true;
+                        haveSize = true;
                     } else {
                         const auto diskPath =
                             journal != nullptr ? journal->ActivePath(filePath) : filePath;
@@ -1396,6 +1846,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                                 haveSize = true;
                                 if (journal != nullptr) {
                                     journal->NotifyFileCreated(filePath, 0U);
+                                } else if (IsCtrExtDataArchiveId(archive->Id)) {
+                                    InvalidateExtDataCachePath(filePath);
                                 }
                             }
                         }
@@ -1510,10 +1962,12 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             if (shared && media == 0U && low == kPlayCoinsExtDataLow && high == 0U) {
                 const auto cflPath = directory / "CFL_DB.dat";
                 StarboardCtr::MiiBridge::SetDatabasePath(cflPath);
-                if (!std::filesystem::exists(directory, error) && !error &&
-                    !CreateDefaultPlayCoinsExtData(directory)) {
-                    return FailFsRequest(state, memory, commandBuffer, sessionType, event,
-                                         kFsBackendFailure, "play-coins-extdata-create-failed");
+                if (!std::filesystem::exists(directory, error) && !error) {
+                    if (!CreateDefaultPlayCoinsExtData(directory)) {
+                        return FailFsRequest(state, memory, commandBuffer, sessionType, event,
+                                             kFsBackendFailure, "play-coins-extdata-create-failed");
+                    }
+                    InvalidateExtDataCachePath(directory / "gamecoin.dat");
                 }
                 if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
                     (void)StarboardCtr::MiiBridge::SyncActiveDatabaseFile(cflPath);
@@ -1889,6 +2343,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             std::filesystem::path aside;
             const bool ok = media <= 1U && CtrMoveDirectoryAside(directory, CtrSaveBackupRoot(base), name,
                                                                  {".format", ".icon"}, &aside);
+            if (ok) {
+                InvalidateExtDataCacheDirectory(directory);
+            }
             if (!aside.empty())
                 std::fprintf(stderr, "SM3DL_EXTDATA_DELETE extdata moved to %s\n", aside.string().c_str());
             const uint32_t result = ok ? kResultSuccess : kFsBackendFailure;

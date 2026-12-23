@@ -20,6 +20,16 @@ struct CtrFastMathTables {
 void SetCtrFastMathTables(const CtrFastMathTables& tables) noexcept;
 CtrFastMathTables GetCtrFastMathTables() noexcept;
 
+struct CtrFastRuntimeExtraConfig {
+    uint32_t SeadSlotArrayDefaultSlotOff = 0U;
+    uint32_t NwBchVramFlagAddr = 0U;
+    uint32_t KclCollisionInitPc = 0U;
+    uint32_t KclCollisionInitNewPc = 0U;
+    uint32_t KclCollisionInitGlobAddr = 0U;
+};
+void SetCtrFastRuntimeExtraConfig(const CtrFastRuntimeExtraConfig& config) noexcept;
+CtrFastRuntimeExtraConfig GetCtrFastRuntimeExtraConfig() noexcept;
+
 } // namespace Sm3dlNativeGame
 
 extern "C" {
@@ -267,6 +277,15 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_atan_idx_core_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_sincos_idx_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_nw_eflk_find_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_nw_slnk_find_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_res_table_find_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -333,6 +352,14 @@ void sm3dl_fast_list_node_erase_entry() noexcept;
 void sm3dl_fast_ptr_array_set_buffer_entry() noexcept;
 void sm3dl_fast_atan_idx_core_entry() noexcept;
 void sm3dl_fast_sincos_idx_entry() noexcept;
+void sm3dl_fast_nw_eflk_find_entry() noexcept;
+void sm3dl_fast_nw_slnk_find_entry() noexcept;
+void sm3dl_fast_nw_strpair_neg1_entry() noexcept;
+void sm3dl_fast_nw_strpair_u16max_entry() noexcept;
+void sm3dl_fast_res_table_find_entry() noexcept;
+void sm3dl_fast_sead_slot_array_find_entry() noexcept;
+void sm3dl_fast_nw_bch_relocate_entry() noexcept;
+void sm3dl_fast_kcl_init_entry() noexcept;
 #endif
 
 } // extern "C"

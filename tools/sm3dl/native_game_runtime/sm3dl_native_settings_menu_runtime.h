@@ -26,6 +26,7 @@
 #include <vector>
 
 struct ImDrawList;
+struct ImFont;
 
 namespace Sm3dlNativeGame {
 class NativeControlConfigRuntime;
@@ -60,6 +61,11 @@ struct CornerHudPillMetrics {
     return m;
 }
 
+// Preloads RomFS game fonts and platform shared-font bytes before the renderer
+// tears down the pre-window software splash screen, eliminating mid-splash
+// black gaps during font/RomFS I/O. Safe to call without an ImGui context.
+void PreloadBeforeWindow(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize);
+
 // Once, before the first ImGui frame: rows and their configured values, and
 // the game's fonts from its RomFS (the menu falls back to ImGui's font when
 // they cannot be read).
@@ -86,7 +92,7 @@ void RequestOpen();
 // foreground list. bottomHudLift shifts bottom-left overlays upward to clear
 // bottom HUD bars; overlayTopLeft anchors corner pills at the top-left instead.
 void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F,
-          bool overlayTopLeft = false);
+          bool overlayTopLeft = false, float statusToastOffsetX = 0.0F);
 
 // Button hints (CtrSingleScreenButtonHints) over the presented picture
 // (presentedWidth: its width in upper-screen pixels, 400 times the
@@ -127,6 +133,10 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] bool CameraPitchOn();
 [[nodiscard]] bool InvertCameraX();
 [[nodiscard]] bool InvertCameraY();
+// Live right-stick / first-person aim axis inversion (config/invert_aim,
+// with legacy fallback to invert_aim_x/y; independent of physical gyro).
+[[nodiscard]] bool InvertAimX();
+[[nodiscard]] bool InvertAimY();
 // Live gyroscope sensitivity multiplier (low = 0.65, normal = 1.0, high = 1.45) and axis inversion.
 [[nodiscard]] float GyroSensitivityScale();
 [[nodiscard]] bool InvertGyroX();
@@ -152,8 +162,9 @@ void SetGatewayCheatContext(std::optional<uint64_t> titleId, uint32_t codeStart,
 // title's OnSettingChanged runs, as for a change made in the menu. Returns
 // false for an unknown key, a value out of range or no change.
 bool SetTitleSetting(std::string_view key, int valueIndex);
-// Live toggle for in-game PICA distance fog (on by default).
+// Live strength slider for in-game PICA distance fog (0..100%, default 100%).
 [[nodiscard]] bool DistanceFogOn();
+[[nodiscard]] uint32_t DistanceFogPercent();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
 [[nodiscard]] uint8_t HdTextureScaleShift();
 // Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.
@@ -189,11 +200,15 @@ void NotifyStatusToast(std::string message, float durationSeconds = 2.6F);
 // Syncs the active display mode (docked vs handheld) so HUD size tracks each
 // mode's saved preference live.
 void SetDockedMode(bool docked);
-// Configures detected RomFS languages and active boot language before Init()
-// so System -> Language displays only available languages (hidden on single-language dumps).
+// Configures detected RomFS languages and active boot/UI language before Init()
+// so System -> Language displays only available languages (hidden on
+// single-language dumps) while host UI and system fonts follow the console's
+// language even when the mounted 3DS ROM lacks that game language.
 void SetGameLanguageContext(std::vector<GameLanguage> available,
                             std::string activeBootCode,
-                            std::string activeBootLabel);
+                            std::string activeBootLabel,
+                            std::string activeUiCode = {},
+                            std::string autoUiCode = {});
 
 // Switch-themed modal chrome and corner minimap bezel for dual-screen titles
 // using CtrTitleProfile::OverlayStyledModalChrome.
@@ -242,7 +257,7 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 // The title's native overlay (starboard_title_overlay.h), drawn under the
 // rest of the host interface. The lower-screen regions it asked for stay
 // readable until the next call.
-void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds);
+void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float visualAlpha = 1.0F);
 void ClearTitleOverlayScreenRegions();
 [[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
@@ -288,6 +303,17 @@ void CloseMiiPicker();
 // or physical L/R haven't been released after firing a shortcut, so only the
 // physical L/R shortcut buttons are suppressed (never ZL/ZR crouch).
 [[nodiscard]] bool SuppressesSavestateShortcutButtons();
+
+// Accessors used by starboard_title_overlay.cpp and starboard_single_screen_chrome.cpp
+// without coupling overlay asset decoding or modal chrome to the settings menu monolith.
+[[nodiscard]] bool GetTitleGameRomFsLocation(std::filesystem::path& image,
+                                             uint64_t& offset, uint64_t& size);
+[[nodiscard]] std::string ActiveBootLanguageCode();
+[[nodiscard]] std::string ActiveUiLanguageCode();
+[[nodiscard]] float TitleOverlayVisualAlphaValue() noexcept;
+[[nodiscard]] ImFont* ResolveMenuBodyFont(float size);
+void DrawMenuBodyText(ImDrawList* list, float size, float x, float y,
+                      uint32_t colour, const char* text);
 
 // Joins any active background updater worker thread cleanly before exit.
 void Shutdown();

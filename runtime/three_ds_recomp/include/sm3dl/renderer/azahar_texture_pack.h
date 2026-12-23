@@ -58,6 +58,10 @@ struct AzaharTextureRequest {
     // Optional bounded wait (ms) for a newly queued or pending decode to finish
     // on the worker thread (used only on non-gameplay title/menu screens).
     uint32_t SyncWaitMs = 0;
+    // When true, only block for SyncWaitMs if the resolved texture hash is in
+    // the boot-prewarm set (seeds or loaded manifest); all other textures
+    // return immediately while keeping PrioritizeFront ordering.
+    bool SyncWaitBootPrewarmOnly = false;
 };
 
 struct AzaharTextureReplacement {
@@ -272,6 +276,13 @@ void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t*
 void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelFormat format,
                           std::vector<uint8_t>& out);
 
+[[nodiscard]] constexpr int ResolveSwitchTexturePackWorkerPriority(bool bootPrewarmActive) noexcept {
+    // Horizon OS does not time-slice below 0x3B. Render runs at 0x2D, so
+    // texture-pack workers must stay strictly below Render (>= 0x2E): 0x2E
+    // during boot prewarm only, and 0x3B during live menus and gameplay.
+    return bootPrewarmActive ? 0x2E : 0x3B;
+}
+
 class AzaharTexturePackRuntime final {
   public:
     AzaharTexturePackRuntime();
@@ -308,6 +319,9 @@ class AzaharTexturePackRuntime final {
     // to prewarm in parallel as soon as the pack index is ready (even on the
     // very first launch before a persisted prewarm manifest exists).
     void SetBootPrewarmSeeds(std::span<const AzaharBootPrewarmSeed> seeds);
+    // Returns true when `hash` belongs to the active boot-prewarm set
+    // (built-in seeds or the loaded prewarm manifest).
+    [[nodiscard]] bool IsBootPrewarmHash(uint64_t hash) const noexcept;
     // Returns true while an active texture pack is indexing or decoding its
     // initial boot prewarm batch, reporting progress via outDone / outTotal.
     [[nodiscard]] bool BootPrewarmProgress(uint32_t& outDone, uint32_t& outTotal) const noexcept;

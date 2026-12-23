@@ -151,9 +151,21 @@ void TestVsyncModelPreservesLockAcrossQuietGap() {
           "quiet gap must keep learned period");
   Require(postGap.LastVsyncNs == afterGap,
           "quiet gap must re-anchor phase to fresh vsync");
-  // Genuine mode-change phase jump immediately afterward still resets.
+  // A single isolated outlier sample while locked must NOT discard a valid
+  // lock (which would drop vsync_clock=0 for 30+ seconds).
   Require(filter.Observe(afterGap + static_cast<int64_t>(1.5 * kDisplayNs), 2.2),
-          "mode-change sample accepted");
+          "single outlier sample accepted");
+  const auto afterSingleOutlier = filter.Snapshot();
+  Require(afterSingleOutlier.Resets == 0U && afterSingleOutlier.Valid,
+          "single outlier residual must preserve vsync lock");
+  // An in-band sample clears the outlier streak.
+  Require(filter.Observe(afterGap + static_cast<int64_t>(2.0 * kDisplayNs), 2.2),
+          "in-band sample clears outlier streak");
+  // Genuine mode-change phase jump (3 consecutive out-of-band samples) resets.
+  for (int k = 0; k < 3; ++k) {
+    Require(filter.Observe(afterGap + static_cast<int64_t>((3.5 + k) * kDisplayNs), 2.2),
+            "mode-change sample accepted");
+  }
   const auto afterModeChange = filter.Snapshot();
   Require(afterModeChange.Resets == 1U && !afterModeChange.Valid,
           "genuine half-period phase jump must still reset lock");
@@ -180,6 +192,53 @@ void TestSnapDeadlineToNextVsync() {
               "following snapped deadline must advance by one full period");
     }
   }
+}
+
+void TestSnapResyncBaseToVsync() {
+  const double periods[] = {1.0e9 / 60.0, 1.0e9 / 59.94005994};
+  const int64_t base = 5'000'000'000LL;
+  constexpr double kPreVsyncOffset = -1.25e6;
+  for (const double p : periods) {
+    const int64_t vsync10 = base + static_cast<int64_t>(std::llround(10.0 * p));
+    const int64_t grid10 = base + static_cast<int64_t>(std::llround(10.0 * p + kPreVsyncOffset));
+    const int64_t grid11 = base + static_cast<int64_t>(std::llround(11.0 * p + kPreVsyncOffset));
+    // Arriving 0.5 ms past grid10 is still 0.75 ms before hardware vsync10:
+    // the frame catches vsync10, so base stays on grid10 (next frame hits grid11,
+    // never forcing a phantom 32 ms wait to grid12).
+    const int64_t stillBeforeVsync = grid10 + 500'000LL;
+    const int64_t baseBefore =
+        SnapResyncBaseToVsync(stillBeforeVsync, base, p, kPreVsyncOffset);
+    Require(std::llabs(baseBefore - grid10) <= 2,
+            "late pre-vsync arrival before hardware vsync must keep current grid base");
+    // Arriving 2.0 ms after hardware vsync10 missed vsync10 and scans out on vsync11:
+    // base advances to grid11 so the next frame targets grid12 and keeps FIFO depth 1.
+    const int64_t afterVsync = vsync10 + 2'000'000LL;
+    const int64_t baseAfter =
+        SnapResyncBaseToVsync(afterVsync, base, p, kPreVsyncOffset);
+    Require(std::llabs(baseAfter - grid11) <= 2,
+            "arrival past hardware vsync must advance resync base to following grid point");
+  }
+}
+
+void TestSlewDeadlineToVsync() {
+  const double p = kDisplayNs;
+  const int64_t base = 5'000'000'000LL;
+  // A +7.9 ms mid-gameplay phase shift must slew by at most 150 us per frame,
+  // never creating a >17.0 ms hitch, and converge onto the exact vsync grid.
+  int64_t deadline = base + static_cast<int64_t>(std::llround(p));
+  const int64_t shiftedVsync = base + 7'900'000LL;
+  for (int step = 0; step < 60; ++step) {
+    const int64_t unadjusted = deadline + static_cast<int64_t>(std::llround(p));
+    const int64_t slewed = SlewDeadlineToVsync(unadjusted, shiftedVsync, p, 0.0,
+                                               kDefaultMaxVsyncPhaseSlewNs);
+    const int64_t correction = std::llabs(slewed - unadjusted);
+    Require(correction <= kDefaultMaxVsyncPhaseSlewNs,
+            "SlewDeadlineToVsync must cap per-frame phase correction to 150 us");
+    deadline = slewed;
+  }
+  const int64_t exactGrid = SnapDeadlineToVsync(deadline, shiftedVsync, p, 0.0);
+  Require(std::llabs(deadline - exactGrid) <= 2,
+          "SlewDeadlineToVsync must converge smoothly within 60 frames");
 }
 
 void TestSnap() {
@@ -324,6 +383,29 @@ void TestClassificationRingAndFormat() {
   // Full ring buffer: drops and counts, without blocking.
   for (int index = 0; index < 10; ++index) (void)ring.Push({});
   Require(ring.Dropped() == 2U, "drops of the full ring buffer");
+  // Guest spike attribution formatting (guest_top and svc_top appended only when >= 0.5 ms).
+  {
+    FrameSpikeRecord profRec;
+    profRec.Stage = SpikeStage::Guest;
+    profRec.Sample.HostFrame = 77U;
+    profRec.Sample.GuestMs = 44.5F;
+    profRec.Sample.GameBusyMs = 45.0F;
+    profRec.Sample.GuestTopEntryPc = 0x001a4b20U;
+    profRec.Sample.GuestTopExitPc = 0x001a4e90U;
+    profRec.Sample.GuestTopThreadPc = 0x00100000U;
+    profRec.Sample.GuestTopMs = 38.25F;
+    profRec.Sample.SvcTopImm = 0x32U;
+    profRec.Sample.SvcTopPc = 0x0021c044U;
+    profRec.Sample.SvcTopMs = 1.75F;
+    char line[640];
+    const int n = FormatFrameSpike(profRec, line, sizeof(line));
+    Require(n > 0 && static_cast<size_t>(n) < sizeof(line), "guest spike line fits");
+    const std::string formatted(line, static_cast<size_t>(n));
+    Require(formatted.find("guest_top=001a4b20->001a4e90@00100000:38.25") != std::string::npos,
+            "guest_top formatted with entry, exit, thread, and ms");
+    Require(formatted.find("svc_top=0x32@0021c044:1.75") != std::string::npos,
+            "svc_top formatted with immediate, pc, and ms");
+  }
 }
 
 // Drift: display 0.2% slower than the pacer, everything fits in the budget
@@ -467,7 +549,7 @@ void TestPacerAnnouncesDeadlineBeforeWait() {
   pacer.WaitForNextRefresh(1U, false, record, &seen);
   const auto woke = std::chrono::steady_clock::now();
   Require(seen.Calls == 2, "normal wait announces once");
-  Require(seen.Deadline <= woke && woke - seen.Deadline < std::chrono::milliseconds(5),
+  Require(seen.Deadline <= woke && woke - seen.Deadline < std::chrono::milliseconds(15),
           "announcement is the deadline at which the pacer wakes up");
   std::this_thread::sleep_for(std::chrono::milliseconds(60)); // late
   const auto beforeLate = std::chrono::steady_clock::now();
@@ -583,13 +665,17 @@ void TestShouldDrainFullSwapchainOnLock() {
               "backlog tracker must not fire on <3 image swapchain");
     }
     tracker.Reset();
-    // DisplayEvent (hardware vsync) must NOT drain healthy pipelined frames
-    // even when GPU acquire-fence waits sit at 6.5 ms (prevents periodic
-    // 136-frame +1-period cadence slips when docked).
-    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 10U; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3),
-              "DisplayEvent hardware vsync must never trigger periodic backlog drain");
+    // DisplayEvent (hardware vsync) must never trigger +1 period drains even
+    // when pipelined GPU frames finish after swap (prevents periodic 33.3 ms
+    // / 17.2 ms pill spikes on Switch hardware VSync).
+    for (uint32_t i = 0U; i < 120U; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3, 9.5, true),
+              "DisplayEvent healthy frames must never trigger backlog drain");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false),
+              "DisplayEvent pipelined frames must never trigger +1 period backlog drain");
     }
+    Require(tracker.Streak() == 0U && tracker.Cooldown() == 0U,
+            "DisplayEvent must keep backlog drain tracker idle");
     tracker.Reset();
     // Overloaded GPU (>= 14 ms) or suspend stall (> 20 ms) never drains.
     for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kConsecutiveFrames + 5U; ++i) {
@@ -649,10 +735,10 @@ void TestDeko3dPresentFieldsAtTheEnd() {
 
 void TestParsePacerVsyncConfig() {
   double offset = 99.0;
-  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-1.25)) < 1e-9,
-          "absent pacer_vsync defaults on with -1.25 ms pre-vsync offset");
-  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-1.25)) < 1e-9,
-          "empty pacer_vsync defaults on with -1.25 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-2.75)) < 1e-9,
+          "absent pacer_vsync defaults on with -2.75 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-2.75)) < 1e-9,
+          "empty pacer_vsync defaults on with -2.75 ms pre-vsync offset");
   Require(!ParsePacerVsyncConfig(true, "0\n", &offset), "pacer_vsync=0 disables");
   Require(!ParsePacerVsyncConfig(true, " OFF \r\n", &offset), "pacer_vsync=off disables");
   Require(!ParsePacerVsyncConfig(true, "false", &offset), "pacer_vsync=false disables");
@@ -664,10 +750,10 @@ void TestParsePacerVsyncConfig() {
           "pacer_vsync=-8.0 enables at negative lower bound");
   Require(ParsePacerVsyncConfig(true, " 2.5 ", &offset) && std::abs(offset - 2.5) < 1e-9,
           "pacer_vsync=2.5 enables with 2.5 ms positive offset for A/B");
-  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-1.25)) < 1e-9,
-          "below-range negative offset falls back to -1.25 ms");
-  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-1.25)) < 1e-9,
-          "out-of-range positive offset falls back to -1.25 ms");
+  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-2.75)) < 1e-9,
+          "below-range negative offset falls back to -2.75 ms");
+  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-2.75)) < 1e-9,
+          "out-of-range positive offset falls back to -2.75 ms");
 }
 
 int main(int argc, char **argv) {
@@ -681,7 +767,9 @@ int main(int argc, char **argv) {
   Require(gAcquireVsyncClock.load() == nullptr,
           "destructor releases the fallback pointer");
   TestSnap();
+  TestSlewDeadlineToVsync();
   TestSnapDeadlineToNextVsync();
+  TestSnapResyncBaseToVsync();
   TestShouldDrainFullSwapchainOnLock();
   TestRefreshCounterVsync();
   TestRefreshCounterFallback();

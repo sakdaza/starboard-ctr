@@ -7,12 +7,17 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
-#include "ctr_title_profile.h"
 #include "starboard_hd_rumble.h"
+#include "starboard_title_identity.h"
 #include "starboard_title_overlay.h"
+
+namespace Sm3dlNativeGame {
+struct CtrTitleProfile;
+}
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,125 +25,6 @@
 #include <vector>
 
 namespace StarboardCtr {
-
-struct TitleIdentity {
-    std::string_view Slug = "sm3dl";
-    std::string_view DisplayName = "Super Mario 3D Land";
-    std::string_view AppId = "sm3dl_native_game";
-    std::string_view ConfigFilename = "sm3dl_native_game.json";
-    std::string_view ControlsConfigFilename = "sm3dl_controls.json";
-    std::string_view UiProfile = "sm3dl";
-    std::string_view SwitchRootDir = "sdmc:/switch/sm3dl";
-    std::string_view NroFilename = "sm3dl.nro";
-    std::string_view PluginFilename = "sm3dl_title_aot.so";
-    std::string_view WindowsPluginFilename = "sm3dl_title_aot.dll";
-    std::string_view ProcessManifestFilename = "sm3dl_native_process_manifest.json";
-    std::string_view DefaultUpdaterManifestUrl =
-        "https://github.com/starboard-nx/sm3dl-switch/releases/latest/download/sm3dl-switch-release.json";
-    // Optional explicit pre-release OTA manifest URL. When empty, Starboard
-    // derives /releases/download/prerelease/<file> from DefaultUpdaterManifestUrl.
-    std::string_view DefaultPrereleaseManifestUrl{};
-    std::string_view PcSetupToolName = "sm3dl-switch-setup";
-    std::string_view GameFontArchive = "LocalizedData/EuEnglish/LayoutData/Font.szs";
-    // The same archive in the title's other releases, tried in order when the
-    // RomFS has no GameFontArchive (another region has other LocalizedData folders).
-    std::array<std::string_view, 3> GameFontArchiveFallbacks{
-        "LocalizedData/UsEnglish/LayoutData/Font.szs",
-        "LocalizedData/JpJapanese/LayoutData/Font.szs",
-        {}};
-    std::string_view TitleFontName = "MarioFont32.bcfnt";
-    std::string_view TextFontName = "MessageFont18.bcfnt";
-    std::string_view SmallFontName = "MessageFont14.bcfnt";
-    // Minimum existing shader precompile recipe version accepted without
-    // re-scanning RomFS on OTA updates. 0 requires an exact match to
-    // kSwitchShaderPrecompileRecipeVersion.
-    uint32_t MinCompatibleShaderRecipeVersion = 0U;
-
-    // GameFontArchive, then each non-empty fallback.
-    [[nodiscard]] std::vector<std::string_view> GameFontArchives() const {
-        std::vector<std::string_view> out;
-        if (!GameFontArchive.empty()) {
-            out.push_back(GameFontArchive);
-        }
-        for (const std::string_view fallback : GameFontArchiveFallbacks) {
-            if (!fallback.empty()) {
-                out.push_back(fallback);
-            }
-        }
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchPath(std::string_view rel) const {
-        std::string out;
-        out.reserve(SwitchRootDir.size() + 1U + rel.size());
-        out.append(SwitchRootDir);
-        out.push_back('/');
-        out.append(rel);
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchConfigDir() const {
-        return SwitchPath("config/");
-    }
-
-    [[nodiscard]] std::string SwitchConfigDirNoSlash() const {
-        return SwitchPath("config");
-    }
-
-    // Path relative to libnx's sdmc FsFileSystem root (strips leading "sdmc:").
-    [[nodiscard]] std::string SwitchSdmcFsPath(std::string_view rel) const {
-        std::string_view root = SwitchRootDir;
-        if (root.starts_with("sdmc:")) {
-            root.remove_prefix(5U);
-        }
-        std::string out;
-        out.reserve(root.size() + 1U + rel.size());
-        out.append(root);
-        out.push_back('/');
-        out.append(rel);
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchConfigPath(std::string_view file) const {
-        std::string out;
-        out.reserve(SwitchRootDir.size() + 8U + file.size());
-        out.append(SwitchRootDir);
-        out.append("/config/");
-        out.append(file);
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchLogPath(std::string_view file) const {
-        std::string out;
-        out.reserve(SwitchRootDir.size() + 6U + file.size());
-        out.append(SwitchRootDir);
-        out.append("/logs/");
-        out.append(file);
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchDefaultNroPath() const {
-        return SwitchPath(NroFilename);
-    }
-
-    [[nodiscard]] std::string SwitchDefaultPluginPath() const {
-        std::string out;
-        out.reserve(SwitchRootDir.size() + 6U + PluginFilename.size());
-        out.append(SwitchRootDir);
-        out.append("/game/");
-        out.append(PluginFilename);
-        return out;
-    }
-
-    [[nodiscard]] std::string SwitchProcessManifestPath() const {
-        std::string out;
-        out.reserve(SwitchRootDir.size() + 6U + ProcessManifestFilename.size());
-        out.append(SwitchRootDir);
-        out.append("/game/");
-        out.append(ProcessManifestFilename);
-        return out;
-    }
-};
 
 [[nodiscard]] constexpr uint32_t PackRgba32(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255U) noexcept {
     return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8U) | (static_cast<uint32_t>(b) << 16U) |
@@ -284,6 +170,12 @@ struct TitleSettingsProvider {
     std::span<const TitleSettingRowSpec> Rows{};
     void (*OnSettingChanged)(std::string_view key, int valueIndex) noexcept = nullptr;
     std::span<const TitleSettingCategoryStyle> CategoryStyles{};
+    // Optional per-title UI string translator (English key + ISO language code ->
+    // UTF-8 translation, or nullptr to fall back to Starboard's shared table).
+    const char* (*TranslateText)(std::string_view enText, std::string_view langCode) noexcept = nullptr;
+    // Optional extra UTF-8 glyph corpus (e.g. title native-menu chrome labels)
+    // included when building the CJK / Cyrillic Switch font atlas.
+    const char* (*ExtraGlyphText)(std::string_view langCode) noexcept = nullptr;
 };
 
 [[nodiscard]] constexpr const TitleSettingCategoryStyle* FindTitleSettingCategoryStyle(
@@ -345,6 +237,12 @@ struct TitleCheatsProvider {
     bool (*ShouldUpdate)() noexcept = nullptr;
     void (*ResetIdleState)() noexcept = nullptr;
     void (*NoteStateRestored)() noexcept = nullptr;
+    // Optional opaque title-hook state persisted inside savestates alongside guest RAM
+    // (returns byte count written into `out`, or 0 when nothing to persist).
+    size_t (*SaveStateBlob)(uint8_t* out, size_t capacity) noexcept = nullptr;
+    // Optional counterpart called on savestate load instead of NoteStateRestored when
+    // a matching blob was present in the savestate file.
+    void (*NoteStateRestoredWithBlob)(const uint8_t* data, size_t size) noexcept = nullptr;
     void (*Update)(const TitleCheatMemory& memory) noexcept = nullptr;
     bool (*HandlesPc)(uint32_t pc) noexcept = nullptr;
     bool (*ExecuteHook)(uint32_t pc, TitleCheatGuestState& state,
@@ -356,13 +254,66 @@ struct TitleCheatsProvider {
     uint64_t (*RepeatStarMedalEvent)() noexcept = nullptr;
     // Optional active stage/scene identifier for diagnostic logs (nullptr or "" when unknown).
     const char* (*CurrentStageName)() noexcept = nullptr;
+    // Optional short mode/UI tag for diagnostic timeline markers (e.g. menu, map, co-op state);
+    // kept separate from CurrentStageName so UI transitions do not reset scene tuners.
+    const char* (*CurrentModeMarker)() noexcept = nullptr;
+    // Optional title-specific key=value metrics appended to each periodic perf.txt window
+    // (returns bytes written, excluding NUL; 0 omits).
+    size_t (*FormatPerfMetrics)(char* out, size_t size) noexcept = nullptr;
+};
+
+// Optional save-file layout for titles that embed 3DS CFSD Mii structs inside
+// their save archive so Starboard's Mii bridge can prewarm real 3D portraits.
+struct MiiSaveSlotLayout {
+    size_t Slot0Offset = 0U;
+    size_t SlotStride = 0U;
+    size_t SlotCount = 0U;
+
+    [[nodiscard]] constexpr bool Enabled() const noexcept {
+        return SlotCount > 0U && SlotStride > 0U;
+    }
+};
+
+struct TitleRomFsReader {
+    void* Context = nullptr;
+    // Locates a file in the base RomFS image (path with or without leading '/'),
+    // returning its absolute offset and byte size inside the base RomFS backing file.
+    bool (*LocateFile)(void* ctx, std::string_view path,
+                       uint64_t* outAbsoluteOffset, uint64_t* outSize) = nullptr;
+    // Reads arbitrary bytes from the base RomFS backing file at absoluteOffset.
+    bool (*ReadRange)(void* ctx, uint64_t absoluteOffset,
+                      std::span<uint8_t> destination) = nullptr;
+    // Lists all base RomFS file paths (with leading '/') under dirPrefix.
+    void (*ListFiles)(void* ctx, std::string_view dirPrefix,
+                      std::vector<std::string>& outPaths) = nullptr;
+};
+
+using TitleRomFsReadRangeFn = std::function<bool(uint64_t absoluteOffset, std::span<uint8_t> dst)>;
+
+// Virtual RomFS file synthesized purely from the player's own base RomFS at boot
+// (either eager StaticData or on-demand LazyGenerator with exact VirtualSize).
+struct TitleVirtualRomFsFile {
+    std::string Path;
+    uint64_t VirtualSize = 0U;
+    std::vector<uint8_t> StaticData;
+    std::function<bool(const TitleRomFsReadRangeFn& readBaseRange,
+                       std::vector<uint8_t>& outBytes)> LazyGenerator;
+};
+
+// Load-time AArch64 AOT immediate-constant patch applied within a single
+// compiled guest function before RX code mapping. Supports shifted high-16-bit
+// immediates (`movz wRd, #(imm >> 16), lsl #16`, low 16 bits must be zero).
+struct TitleAotImm32Patch {
+    uint32_t OwnerGuestPc = 0U;
+    uint32_t OldImm32 = 0U;
+    uint32_t NewImm32 = 0U;
+    uint32_t MaxMatches = 4U;
 };
 
 struct TitleHooks {
     TitleIdentity Identity{};
     SettingsMenuTheme MenuTheme{};
-    Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) =
-        &Sm3dlNativeGame::SelectCtrTitleProfile;
+    Sm3dlNativeGame::CtrTitleProfile (*SelectProfile)(std::optional<uint64_t>) = nullptr;
     void (*InstallGraphicsDefaults)() = nullptr;
     // Opt in to SM3DL's built-in deko3d/settings grass source rules when
     // Identity.Slug != "sm3dl". Ignored when InstallGraphicsDefaults is set.
@@ -373,6 +324,18 @@ struct TitleHooks {
     bool UseNw4cViewMatrixUniforms = true;
     // Enable Switch -> 3DS Mii bridge refresh and Mii Picker support.
     bool ShowMiiSettings = true;
+    // Show "Distance fog" toggle in Settings -> Display (hide for titles whose
+    // PICA shaders never enable hardware distance fog).
+    bool ShowDistanceFogSetting = true;
+    // Show motion/gyro aiming rows in Settings -> Camera (hide for titles that
+    // never read 3DS gyroscope/accelerometer input).
+    bool ShowMotionSettings = true;
+    // Default config/depth_prepass to Off instead of Auto when the user has not
+    // created a config/depth_prepass override file (for low-overdraw titles
+    // where doubling opaque draws for a depth prepass always costs CPU time).
+    bool DefaultDepthPrepassOff = false;
+    // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
+    MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.
     // Off by default because titles using APT MiiSelector open the in-game Mii
     // Picker directly; titles that never invoke MiiSelector can opt in with true.
@@ -415,6 +378,32 @@ struct TitleHooks {
     // whether any changed. For wording that names hardware the title no
     // longer runs on.
     bool (*PatchDecompressedData)(std::span<uint8_t> data) noexcept = nullptr;
+    // Optional callback returning true during known heavy primary-thread bursts
+    // (such as overworld region-crossing swaps) to temporarily bypass the
+    // pre-step input-frame-delay sleep and give the guest the full VSync budget.
+    bool (*SuppressInputFrameDelay)() noexcept = nullptr;
+    // Optional virtual RomFS overlay builder invoked once at mount time with
+    // read-only access to the user's base RomFS image (user mods override these).
+    void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,
+                                   std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional on-demand legacy virtual RomFS builder invoked ONLY when loading
+    // a savestate whose recorded virtual RomFS size differs from the active
+    // overlay and unmodified base RomFS. Called with candidateIndex = 0, 1, ...
+    // until it returns false; the runtime picks the candidate whose built
+    // layered RomFS size matches the savestate. Zero cost on normal boot.
+    bool (*BuildLegacyVirtualRomFsFiles)(const TitleRomFsReader& reader,
+                                         uint32_t candidateIndex,
+                                         std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional minimum 3DS application FCRAM size in bytes (e.g. 96 MiB =
+    // 0x06000000U, standard CTR Memory Mode 2). When larger than the process
+    // manifest's default 64 MiB linear heap, Starboard expands LinearHeapSize,
+    // ResourceLimitValues[1], and ConfigMem[0x1FF80040] at boot and relocates
+    // the shared font to 0x1B000000 inside the 128 MiB FCRAM linear window.
+    // 0 leaves the title's manifest unchanged.
+    uint32_t MinAppMemoryBytes = 0U;
+    // Optional load-time AArch64 AOT immediate-constant patches applied to
+    // validated compiled guest functions before RX mapping.
+    std::span<const TitleAotImm32Patch> AotImm32Patches{};
 };
 
 namespace detail {
@@ -428,6 +417,7 @@ inline TitleHooks& MutableTitleHooks() noexcept {
 
 inline void SetTitleHooks(const TitleHooks& hooks) noexcept {
     detail::MutableTitleHooks() = hooks;
+    SetTitleIdentity(hooks.Identity);
 }
 
 [[nodiscard]] inline const TitleHooks& GetTitleHooks() noexcept {

@@ -1934,6 +1934,58 @@ void FeedCustomLowerFrame(Stream& stream, const std::vector<Sm3dlPicaDrawPacket>
     stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
 }
 
+void TestWindowSavingTevBackdrop() {
+    gSection = "WindowSaving TEV-tinted backdrop dim overlay";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    auto configureTevTint = [](Sm3dlPicaDrawPacket& pkt, uint32_t stage0ConstRgba) {
+        // Stage 0: primary (0) * stage constant (14), RGB & Alpha multiply (1).
+        pkt.Registers[0x0C0U] = 0x00E000E0U;
+        pkt.Registers[0x0C1U] = 0x00000000U;
+        pkt.Registers[0x0C2U] = 0x00010001U;
+        pkt.Registers[0x0C3U] = stage0ConstRgba;
+        pkt.Registers[0x0C4U] = 0x00000000U;
+        // Stages 1..5: pass-through previous (15) with REPLACE (0).
+        constexpr std::array<uint16_t, 5> kPassStages{0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+        for (const uint16_t base : kPassStages) {
+            pkt.Registers[base + 0U] = 0x000F000FU;
+            pkt.Registers[base + 1U] = 0x00000000U;
+            pkt.Registers[base + 2U] = 0x00000000U;
+            pkt.Registers[base + 3U] = 0xFFFFFFFFU;
+            pkt.Registers[base + 4U] = 0x00000000U;
+        }
+    };
+
+    // Frame 1: FileSelect backdrop + rows + DialogDimOverlay with white vertex
+    // color (1,1,1,1) and dark semi-transparent TEV constant (0x80000000, as
+    // NW4C WindowSaving PicBG draws). EvaluateBackdropTevColor must evaluate
+    // the TEV dark tint so IsCtrLowerScreenDimOverlay classifies Dialog.
+    std::vector<Sm3dlPicaDrawPacket> darkTevDialog;
+    for (const uint32_t sprite : {Backdrop, FileRowA, FileRowB, FileRowC, Backdrop, FileBackButton}) {
+        darkTevDialog.push_back(MakeDraw(sprite, Pass::Lower));
+    }
+    auto darkScrim = MakeColoredDraw(DialogDimOverlay, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+    configureTevTint(darkScrim, 0x80000000U);
+    darkTevDialog.push_back(darkScrim);
+    darkTevDialog.push_back(MakeDraw(DialogStrip, Pass::Lower));
+
+    FeedCustomLowerFrame(stream, darkTevDialog, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Dialog,
+            "white-vertex backdrop with black TEV constant must classify as Dialog");
+
+    // Frame 2: same pass with white TEV constant (0xFFFFFFFF, bright fade) must
+    // NOT be treated as a dark dim overlay (falls back to FileSelect).
+    std::vector<Sm3dlPicaDrawPacket> brightTevFade = darkTevDialog;
+    configureTevTint(brightTevFade[6], 0xFFFFFFFFU);
+    FeedCustomLowerFrame(stream, brightTevFade, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() != CtrSingleScreenScene::Dialog,
+            "white-vertex backdrop with white TEV constant must not classify as Dialog");
+}
+
 void TestMapFadePatchesAndWorldWipe() {
     gSection = "map fade patches and non-map wipe";
     Fixture fixture;
@@ -2022,6 +2074,204 @@ void TestMapFadePatchesAndWorldWipe() {
         const auto batch = fixture.Queue->TakePendingBatch();
         Require(batch.Draws.size() == 2U && !composer.MapFadeActive() && !composer.PiecesPlaced(),
                 "patches were still drawn in the frame after a black 8x8 wipe");
+    }
+}
+
+void TestMapCurtainWipeClippingAndHints() {
+    gSection = "map level-entry curtain wipe clips patches and L hint";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    auto makeLowerRect = [](Rect r, uint32_t sprite = MapStop, uint32_t tev0 = 0U, uint32_t tev1 = 0U) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(sprite, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F});
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + sprite] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        p.Registers[0x0DBU] = tev0;
+        p.Registers[0x0F3U] = tev1;
+        return p;
+    };
+    // Layout-row (c4-c7) perspective 800x240 32x32 upper WipeCurtain positioned at [left, left + 800].
+    auto makeLayoutCurtain = [](float left) {
+        Sm3dlPicaDrawPacket pkt = MakeDraw(UpperQuad, Pass::Upper);
+        using namespace Asm;
+        auto& shader = pkt.VertexShader;
+        const std::array<uint32_t, 6> descriptors{
+            Descriptor("xyzw"),
+            Descriptor("xy", "yxyx", "xyzw", "zwzw"),
+            Descriptor("x", "xyzw", "xyzw"),
+            Descriptor("y", "xyzw", "xyzw"),
+            Descriptor("z", "xyzw", "xyzw"),
+            Descriptor("w", "xyzw", "xyzw"),
+        };
+        const std::array<uint32_t, 8> program{
+            F1(MOV, R(0), C(8), 0, 0),
+            F1(MOV, R(1), C(9), 0, 0),
+            Mad(R(0), V(0), C(9), R(1), 1),
+            F1(DP4, O(0), C(4), R(0), 2),
+            F1(DP4, O(0), C(5), R(0), 3),
+            F1(DP4, O(0), C(6), R(0), 4),
+            F1(DP4, O(0), C(7), R(0), 5),
+            F2(END, 0, 0),
+        };
+        for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+        for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+        shader.ProgramWordCount = program.size();
+        shader.SwizzleWordCount = descriptors.size();
+        const float right = left + 800.0F;
+        const float ndcMaxX = 1.0F - 0.0F / 120.0F;
+        const float ndcMinX = 1.0F - 240.0F / 120.0F;
+        const float ndcMaxY = 1.0F - left / 200.0F;
+        const float ndcMinY = 1.0F - right / 200.0F;
+        const float spanX = ndcMaxX - ndcMinX;
+        const float spanY = ndcMaxY - ndcMinY;
+        const float centerX = 0.5F * (ndcMaxX + ndcMinX);
+        const float centerY = 0.5F * (ndcMaxY + ndcMinY);
+        shader.FloatUniforms[8] = {0.0F, 0.0F, -1.0F, 1.0F};
+        shader.FloatUniforms[9] = {-spanX, -spanY, 0.5F * spanX, 0.5F * spanY};
+        shader.FloatUniforms[4] = {1.0F, 0.0F, -centerX, 0.0F};
+        shader.FloatUniforms[5] = {0.0F, 1.0F, -centerY, 0.0F};
+        shader.FloatUniforms[6] = {0.0F, 0.0F, -0.5F, 0.0F};
+        shader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+        pkt.Registers[0x082U] = (32U << 16U) | 32U;
+        return pkt;
+    };
+
+    auto makeUpperTexRect = [](Rect r, uint16_t tw, uint16_t th) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(UpperQuad, Pass::Upper, {1.0F, 1.0F, 1.0F, 1.0F}, tw, th);
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + UpperQuad] = {r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top};
+        return p;
+    };
+    const auto upperMapWorldHud = makeUpperTexRect({9.0F, 5.0F, 87.0F, 33.0F}, 32U, 256U);
+
+    // World 4 selected with Worlds 1..4 unlocked -> L hint sits left of W1-W8 (~x 121 in 4:3),
+    // strip spans ~128..272, and track spans ~16..100.
+    std::vector<Sm3dlPicaDrawPacket> mapLower{
+        MakeDraw(Backdrop, Pass::Lower),
+        MakeDraw(MapPanel, Pass::Lower),
+        makeLowerRect({120.0F, 0.0F, 160.0F, 40.0F}, MapTab),
+        MakeColoredDraw(MapStop, Pass::Lower, {1.0F, 1.0F, 1.0F, 1.0F}),
+    };
+    for (int t = 0; t < 8; ++t) {
+        const float left = static_cast<float>(t) * 40.0F + 6.0F;
+        mapLower.push_back(makeLowerRect({left, 16.0F, left + 26.0F, 36.0F}, MapStop,
+                                         t <= 3 ? 0xFF140A00U : 0xFFC8C8C8U, 0x00FFFFFFU));
+    }
+    for (unsigned frame = 0; frame <= 11U; ++frame) {
+        FeedCustomLowerFrame(stream, mapLower, frame, {upperMapWorldHud});
+        (void)fixture.Queue->TakePendingBatch();
+    }
+    const auto baselineHints = CtrSingleScreenButtonHints(
+        CtrSingleScreenScene::Map, composer.SelectedWorldTab(), composer.CharacterButtonShown(),
+        composer.WidescreenFactor(), composer.UnlockedWorldTabMask(), composer.HudScale());
+    Require(composer.Scene() == CtrSingleScreenScene::Map && composer.PiecesPlaced() &&
+                baselineHints.size() == 1U && baselineHints[0].Kind == CtrButtonHintKind::L,
+            "settled map did not produce a single L button hint");
+    const float lHintX = baselineHints[0].Center.X;
+
+    const auto copyDraw = MakeFrameCaptureCopyDraw();
+    const auto yellowCurtainD = MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 0.90F, 0.0F, 1.0F}, 32U, 32U);
+    auto makeLowerCurtainWipe = [](float left) {
+        Sm3dlPicaDrawPacket p = MakeColoredDraw(Backdrop, Pass::Lower, {1.0F, 0.90F, 0.0F, 1.0F}, 32U, 32U);
+        p.VertexShader.FloatUniforms[kSpriteUniformBase + Backdrop] = {left, 0.0F, 800.0F, 240.0F};
+        return p;
+    };
+
+    // Frame 0 of course entry: upper Map HUD disappears (captured frame) while upper
+    // WipeCurtain is still off-screen at x=410 and lower WipeCurtainD (800x240, 32x32)
+    // is already drawn after frame capture. Patches AND L hint must stay alive with
+    // full HintStrength (no 1-frame [L]/[R] blink and no premature map disappearance).
+    FeedCustomLowerFrame(stream, {copyDraw, makeLowerCurtainWipe(340.0F)}, 12U, {makeLayoutCurtain(410.0F)});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 5U,
+                "off-screen curtain wipe frame did not preserve both map patches");
+        Require(composer.MapFadeActive() && composer.PiecesPlaced() &&
+                    !composer.UpperCurtainActive() &&
+                    Near(composer.HintStrength(), 1.0F, 1.0e-4F) &&
+                    !composer.UpperCurtainCovers(lHintX),
+                "off-screen curtain wipe frame dropped L hint or Strength on upper HUD capture drop");
+    }
+
+    // Frame 1 of course entry: WipeCurtain sweeps in from the right to x=220.
+    // Both strip (horizontally clipped at x=220 -> Y1 >= 180) and track (uncovered)
+    // remain drawn, yellow lower curtain is hidden, and L hint stays active.
+    FeedCustomLowerFrame(stream, {copyDraw, yellowCurtainD}, 13U, {makeLayoutCurtain(220.0F)});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // 2 base upper + 1 WipeCurtain + 2 clipped map patches (strip + track) = 5 draws.
+        Require(batch.Draws.size() == 5U,
+                "first curtain-wipe frame did not preserve both clipped strip and track patches");
+        const auto& stripScissor = batch.Draws[3].State.Scissor;
+        Require(stripScissor.Mode == Sm3dlPicaScissorMode::Include &&
+                    stripScissor.Y1 >= 180U && stripScissor.Y1 <= stripScissor.Y2,
+                "strip patch was not horizontally clipped to the uncovered left of the curtain");
+        Require(composer.MapFadeActive() && composer.PiecesPlaced() &&
+                    composer.UpperCurtainActive() &&
+                    Near(composer.HintStrength(), 1.0F, 1.0e-4F) &&
+                    !composer.UpperCurtainCovers(lHintX),
+                "first curtain-wipe frame dropped L hint while still uncovered");
+    }
+
+    // Frame 2 (mScene is now Unknown!): WipeCurtain sweeps to x=75, covering the
+    // entire W1-W8 strip AND the L hint, while leaving the left part of map_track
+    // uncovered. Only 1 clipped patch (track) is drawn, and MapFadeActive drops false.
+    FeedCustomLowerFrame(stream, {copyDraw, yellowCurtainD}, 14U, {makeLayoutCurtain(75.0F)});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // 2 base upper + 1 WipeCurtain + 1 clipped track patch = 4 draws.
+        Require(batch.Draws.size() == 4U,
+                "mid curtain-wipe frame did not drop covered strip while keeping clipped track");
+        const auto& trackScissor = batch.Draws[3].State.Scissor;
+        Require(trackScissor.Mode == Sm3dlPicaScissorMode::Include &&
+                    trackScissor.Y1 >= 325U && trackScissor.Y1 <= trackScissor.Y2,
+                "track patch was not horizontally clipped to x=75");
+        Require(!composer.MapFadeActive() && composer.PiecesPlaced() &&
+                    composer.UpperCurtainActive() &&
+                    composer.UpperCurtainCovers(lHintX),
+                "L hint was not hidden once curtain swept past its X position");
+    }
+
+    // Frame 3: WipeCurtain covers the entire screen (x=-20..780). Both patches have
+    // uncovered width <= 0.5, so 0 patches are drawn and mMapFadeArmed disarms.
+    FeedCustomLowerFrame(stream, {copyDraw, yellowCurtainD}, 15U, {makeLayoutCurtain(-20.0F)});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 3U && !composer.MapFadeActive() && !composer.PiecesPlaced() &&
+                    composer.UpperCurtainActive(),
+                "full-coverage curtain did not hide all patches and disarm map fade");
+    }
+
+    // Frame 4: After full coverage disarmed mMapFadeArmed, a subsequent frame copy
+    // without a new Map frame emits zero patches.
+    FeedCustomLowerFrame(stream, {copyDraw, yellowCurtainD}, 16U, {makeLayoutCurtain(220.0F)});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 3U && !composer.MapFadeActive() && !composer.PiecesPlaced(),
+                "disarmed map fade re-emitted patches after curtain completed");
+    }
+
+    // Widescreen (16:9 -> wideFactor 16/15): a partial WipeCurtain at upper.Left=220
+    // is centered (presentedLeft = 220 + centred = 233.333), NOT stretched by wideFactor
+    // (220 * 16/15 = 234.667).
+    {
+        Fixture wideFixture;
+        auto& wideComposer = *wideFixture.Composer;
+        constexpr float kWide = 16.0F / 15.0F;
+        wideComposer.SetWidescreenFactor(kWide);
+        Stream wideStream(wideComposer);
+        for (unsigned frame = 0; frame <= 11U; ++frame) {
+            FeedCustomLowerFrame(wideStream, mapLower, frame, {upperMapWorldHud});
+            (void)wideFixture.Queue->TakePendingBatch();
+        }
+        FeedCustomLowerFrame(wideStream, {copyDraw, makeLowerCurtainWipe(220.0F)}, 12U,
+                             {makeLayoutCurtain(220.0F)});
+        (void)wideFixture.Queue->TakePendingBatch();
+        const float centred = (kWide - 1.0F) * kCtrUpperScreenWidth * 0.5F;
+        const float expectedLeft = 220.0F + centred;
+        Require(wideComposer.UpperCurtainActive() &&
+                    !wideComposer.UpperCurtainCovers(expectedLeft - 0.5F) &&
+                    wideComposer.UpperCurtainCovers(expectedLeft + 0.5F),
+                "widescreen WipeCurtain presentedLeft did not use upper.Left + centred");
     }
 }
 
@@ -4996,10 +5246,98 @@ void TestCtrWidescreenFilter() {
                     !subFilter.LowerSubtitleHasContent(),
                 "blank frame between subtitle lines must keep SubtitleStrip active with LowerSubtitleHasContent=false");
 
+        // Explicit SetLowerSubtitleComposeEnabled(false) must block SubtitleStrip
+        // lifting even while LowerHudComposeEnabled is true during a 3D scene
+        // (e.g. suppressing duplicate lower-screen "Skip" text while a native Skip
+        // pill is shown).
+        CtrTitleProfile::LowerHudRegion dummyHud{};
+        dummyHud.SrcLeft = 250.0F; dummyHud.SrcTop = 0.0F;
+        dummyHud.SrcRight = 320.0F; dummyHud.SrcBottom = 36.0F;
+        dummyHud.MaxDrawWidth = 76.0F; dummyHud.MaxDrawHeight = 36.0F;
+        dummyHud.AnchorX = 320.0F; dummyHud.AnchorY = 2.0F;
+        dummyHud.TargetX = 384.0F; dummyHud.TargetY = 9.0F;
+        dummyHud.Scale = 0.65F;
+        subFilter.SetLowerHudRegions(&dummyHud, 1U, 1U);
+        subFilter.SetLowerHudComposeEnabled(true);
+        subFilter.SetLowerSubtitleComposeEnabled(false);
+        Require(subFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)), "sub sup 3d");
+        Require(subFilter.SubmitDisplayTransfer(upperXfer, &deferred), "sub sup upper xfer");
+        Require(subFilter.SubmitMemoryFill(colorClear, &deferred), "sub sup lower clear");
+        Require(subFilter.SubmitDrawPacket(makeLowerRect(92.0F, 184.0F, 228.0F, 200.0F)), "sub sup skip text");
+        Require(subFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "sub sup lower xfer");
+        const auto supBatch = queue.TakePendingBatch();
+        Require(supBatch.Draws.size() == 1U && subFilter.LowerSubtitleStripActive(),
+                "SetLowerSubtitleComposeEnabled(false) must suppress subtitle lift even when HUD compose is ready");
+        subFilter.SetLowerSubtitleComposeEnabled(true);
+
         subFilter.Reset();
         Require(!subFilter.LowerSubtitleStripActive() && !subFilter.LowerSubtitleHasContent(),
                 "Reset() must clear SubtitleStrip active and content flags");
         (void)queue.TakePendingBatch();
+
+        // 14b. AlignBottomToContent: Frame 1 of a new caption block (rawAnchor == 0
+        // after a blank gap) must suppress emitting the unmeasured caption draw while
+        // still measuring mSubtitleLastRawBottomY so Frame 2 renders immediately at
+        // the exact measured bottom Y with zero vertical jump.
+        {
+            CtrWidescreenFilter alignFilter(queue, mem, kWide);
+            CtrTitleProfile::LowerScreenAutoModeRule alignRule = subRule;
+            alignRule.SubtitleSpec.SrcTop = 60.0F;
+            alignRule.SubtitleSpec.SrcBottom = 188.0F;
+            alignRule.SubtitleSpec.MaxDrawHeight = 128.0F;
+            alignRule.SubtitleSpec.AlignBottomToContent = true;
+            alignFilter.SetLowerAutoModeRules(&alignRule, 1U);
+
+            // Calibrate and activate SubtitleStrip on a blank caption gap after 2 frames,
+            // then run a blank frame so mSubtitleLastRawBottomY resets to 0.
+            for (int f = 0; f < 2; ++f) {
+                Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align cal");
+                Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align cal upper");
+                Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align cal clear");
+                Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 90.0F, 272.0F, 130.0F)), "align cal cap");
+                Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align cal lower");
+            }
+            (void)queue.TakePendingBatch();
+            // Blank frame between blocks resets mSubtitleLastRawBottomY to 0.
+            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align blank");
+            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align blank upper");
+            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align blank clear");
+            Require(alignFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), "align blank bg");
+            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align blank lower");
+            (void)queue.TakePendingBatch();
+            Require(alignFilter.LowerSubtitleStripActive() && !alignFilter.LowerSubtitleHasContent(),
+                    "AlignBottomToContent blank gap must reset caption content");
+
+            // Frame 1 of new caption block (bottom=132.0F, well above SrcBottom=188.0F):
+            // must be suppressed (only upper draw emitted) while measuring rawAnchor=132.0F.
+            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align f1");
+            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align f1 upper");
+            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align f1 clear");
+            Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 132.0F)), "align f1 cap");
+            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align f1 lower");
+            const auto f1Batch = queue.TakePendingBatch();
+            Require(f1Batch.Draws.size() == 1U && alignFilter.LowerSubtitleHasContent(),
+                    "AlignBottomToContent Frame 1 with rawAnchor==0 must suppress draw while recording content");
+
+            // Frame 2 of new caption block: emits caption anchored directly at 132.0F.
+            Require(alignFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, false, 400U, false)), "align f2");
+            Require(alignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "align f2 upper");
+            Require(alignFilter.SubmitMemoryFill(colorClear, &deferred), "align f2 clear");
+            Require(alignFilter.SubmitDrawPacket(makeLowerRect(48.0F, 100.0F, 272.0F, 132.0F)), "align f2 cap");
+            Require(alignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "align f2 lower");
+            const auto f2Batch = queue.TakePendingBatch();
+            CtrSingleScreenPlacement expAlign{};
+            expAlign.Scale = alignRule.SubtitleSpec.Scale;
+            expAlign.AnchorX = (alignRule.SubtitleSpec.SrcLeft + alignRule.SubtitleSpec.SrcRight) * 0.5F;
+            expAlign.AnchorY = 132.0F;
+            expAlign.TargetX = alignRule.SubtitleSpec.TargetCenterX;
+            expAlign.TargetY = alignRule.SubtitleSpec.TargetBottomY;
+            const auto expAlignVp = CtrSingleScreenViewportFor(expAlign);
+            Require(f2Batch.Draws.size() == 2U &&
+                        f2Batch.Draws[1].State.Viewport.CornerX == expAlignVp.CornerX &&
+                        f2Batch.Draws[1].State.Viewport.CornerY == expAlignVp.CornerY,
+                    "AlignBottomToContent Frame 2 must land immediately at measured bottom anchor");
+        }
 
         // 14a. BackdropSkipWhenUpperOverlay with Backdrop2dOnly=false (3D-layered
         // story scenes emit cinema scrim while title screens with an upper 2D
@@ -5820,6 +6158,45 @@ void TestCtrWidescreenFilter() {
             }
             Require(guardFilter.LowerSubtitleStripActive(),
                     "RequireUpperOverlay must allow SubtitleStrip while the wide upper overlay is active");
+            // Regression: if a stereo (2 upper transfers/frame) frame ends without a
+            // lower transfer while SubtitleStrip holds mWithheldUpperTransfer, the next
+            // frame must reset mUpperTransfersThisFrame on release so SubtitleStrip keeps
+            // lifting on the very next frame and mUpperTransfersPerFrame never exceeds 2.
+            {
+                // Establish stereo 2-upper-pass cadence (left + right + lower).
+                for (int f = 0; f < 2; ++f) {
+                    Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "stereo title logo");
+                    Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "stereo left xfer");
+                    Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "stereo right xfer");
+                    Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "stereo prompt");
+                    Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "stereo lower xfer");
+                    (void)queue.TakePendingBatch();
+                }
+                const uint64_t liftedBefore = guardFilter.Stats().LiftedSubtitleDraws;
+                // Frame A: submits left + right upper transfers, then skips its lower pass.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "orphan logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "orphan left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "orphan right xfer");
+                // Frame B: immediately starts a new upper draw into the same colour buffer,
+                // followed by left + right upper transfers and a normal lower prompt pass.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "recover logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "recover left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "recover right xfer");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "recover prompt");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "recover lower xfer");
+                (void)queue.TakePendingBatch();
+                Require(guardFilter.Stats().LiftedSubtitleDraws == liftedBefore + 1U,
+                        "SubtitleStrip must recover on the very next frame after a skipped lower pass");
+                // Frame C: verify mUpperTransfersPerFrame was not corrupted (>2) and still lifts.
+                Require(guardFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 30.0F, 360.0F, 150.0F)), "post logo");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "post left xfer");
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "post right xfer");
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(80.0F, 110.0F, 260.0F, 128.0F)), "post prompt");
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "post lower xfer");
+                (void)queue.TakePendingBatch();
+                Require(guardFilter.Stats().LiftedSubtitleDraws == liftedBefore + 2U,
+                        "SubtitleStrip must continue lifting cleanly on subsequent stereo frames");
+            }
             guardFilter.SetLowerAutoModeRules(&subRule, 1U);
             for (int f = 0; f < 8; ++f) {
                 Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "prompt reset upper");
@@ -5827,6 +6204,57 @@ void TestCtrWidescreenFilter() {
                 (void)queue.TakePendingBatch();
             }
             Require(!guardFilter.LowerSubtitleStripActive(), "SubtitleStrip must exit on empty lower frames");
+            Require(!guardFilter.LowerSubtitleStripPending(), "SubtitleStripPending must clear on empty lower frames");
+        }
+
+        // 0b. LowerSubtitleStripPending must engage on frame 1 even when EnterStreak
+        //     exceeds BottomScreenOverlayBootEnterFrames (e.g. EnterStreak=10 with 10+
+        //     lower glyph draws), preventing the boot overlay from flashing during intro captions,
+        //     and UpperDimScrimActive must reflect an upper full-screen fade/dim quad.
+        {
+            CtrTitleProfile::LowerScreenAutoModeRule longSub = subRule;
+            longSub.MinTexturedDraws = 2U;
+            longSub.MaxTexturedDraws = 16U;
+            longSub.EnterStreak = 10U;
+            guardFilter.SetLowerAutoModeRules(&longSub, 1U);
+            for (int f = 0; f < 9; ++f) {
+                Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "pending sub upper");
+                for (int d = 0; d < 10; ++d) {
+                    Require(guardFilter.SubmitDrawPacket(makeLowerRect(40.0F, 118.0F, 250.0F, 134.0F)), "pending sub draw");
+                }
+                Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "pending sub lower");
+                (void)queue.TakePendingBatch();
+                Require(!guardFilter.LowerSubtitleStripActive(),
+                        "SubtitleStrip must stay inactive before EnterStreak=10");
+                Require(guardFilter.LowerSubtitleStripPending(),
+                        "LowerSubtitleStripPending must be true from frame 1 to hold off boot overlay");
+            }
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "active sub upper");
+            for (int d = 0; d < 10; ++d) {
+                Require(guardFilter.SubmitDrawPacket(makeLowerRect(40.0F, 118.0F, 250.0F, 134.0F)), "active sub draw");
+            }
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "active sub lower");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.LowerSubtitleStripActive(),
+                    "SubtitleStrip must activate on frame 10");
+            Require(guardFilter.LowerSubtitleStripPending(),
+                    "LowerSubtitleStripPending remains true while matching");
+            // Upper full-screen alpha-blended dim quad sets UpperDimScrimActive for that pass.
+            auto titleFadeQuad = makeUpperPerspDepthless(0.0F, 0.0F, 400.0F, 240.0F);
+            titleFadeQuad.Registers[0x100U] = 0x100U;
+            titleFadeQuad.Registers[0x101U] = 0x00500000U;
+            Require(guardFilter.SubmitDrawPacket(titleFadeQuad), "title fade quad");
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "title fade upper");
+            Require(guardFilter.UpperDimScrimActive(),
+                    "UpperDimScrimActive must be true after an upper full-screen fade/dim quad");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "title fade lower");
+            (void)queue.TakePendingBatch();
+            Require(guardFilter.SubmitDisplayTransfer(upperXfer, &deferred), "clear fade upper");
+            Require(!guardFilter.UpperDimScrimActive(),
+                    "UpperDimScrimActive must clear on a pass without a full-screen dim quad");
+            Require(guardFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "clear fade lower");
+            (void)queue.TakePendingBatch();
+            guardFilter.SetLowerAutoModeRules(&subRule, 1U);
         }
 
         // 1. Wide upper overlay active (e.g. title logo): SubtitleStrip with
@@ -5974,6 +6402,71 @@ void TestCtrWidescreenFilter() {
                     Near(popBatch.Draws[0].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F) &&
                     Near(popBatch.Draws[1].State.Viewport.HalfWidth, 120.0F * 0.60F, 0.5F),
                 "LowerPopupTransform must scale container + child, clamp inside bounds, and export Src/Dst");
+
+        // 6b. LowerPopupTransform with AnchorY = 0.0 keeps DstTop locked to SrcTop
+        //     so a top-pointer popup stays directly beneath its pin instead of dropping away.
+        CtrWidescreenFilter topPopFilter(queue, mem, kWide);
+        popCfg.AnchorY = 0.0F;
+        topPopFilter.SetLowerPopupTransform(popCfg);
+        Require(topPopFilter.SubmitDrawPacket(makeLowerRect(110.0F, 80.0F, 300.0F, 130.0F)), "top popup bg");
+        Require(topPopFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "top popup xfer");
+        (void)queue.TakePendingBatch();
+        const auto topPopBounds = topPopFilter.LastLowerPopupBounds();
+        Require(topPopBounds.Active && Near(topPopBounds.DstTop, 80.0F, 0.2F) &&
+                    Near(topPopBounds.DstBottom, 80.0F + 50.0F * 0.60F, 0.3F),
+                "LowerPopupTransform with AnchorY=0 must anchor top edge to SrcTop");
+
+        // 6c. AnchorProbeIndex locks horizontal tail fixed-point to marker X and auto-picks
+        //     bottom-anchor when popup sits above marker, top-anchor when popup sits below marker.
+        {
+            auto makeLowerSprite = [&](float left, float top, float right, float bottom) {
+                auto pkt = makeLowerRect(left, top, right, bottom);
+                const float x0 = (240.0F - bottom) / 120.0F - 1.0F;
+                const float x1 = (240.0F - top) / 120.0F - 1.0F;
+                const float y0 = (320.0F - right) / 160.0F - 1.0F;
+                const float y1 = (320.0F - left) / 160.0F - 1.0F;
+                const float verts[24] = {
+                    x0, y0, 0.0F, 1.0F, x1, y0, 0.0F, 1.0F, x1, y1, 0.0F, 1.0F,
+                    x0, y0, 0.0F, 1.0F, x1, y1, 0.0F, 1.0F, x0, y1, 0.0F, 1.0F,
+                };
+                Require(memory.WriteBytes(
+                            kGuestBase + kVertexOffset,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                        "write 6-vtx sprite");
+                pkt.Registers[0x228U] = 6U;
+                return pkt;
+            };
+            CtrWidescreenFilter pinFilter(queue, mem, kWide);
+            CtrTitleProfile::LowerDrawProbe markerProbe{};
+            markerProbe.MinWidth = 30.0F; markerProbe.MaxWidth = 42.0F;
+            markerProbe.MinHeight = 60.0F; markerProbe.MaxHeight = 80.0F;
+            pinFilter.SetLowerDrawProbes(&markerProbe, 1U);
+            CtrTitleProfile::LowerPopupTransform pinPopCfg = popCfg;
+            pinPopCfg.Scale = 0.56F;
+            pinPopCfg.ClampLeft = 10.0F; pinPopCfg.ClampRight = 248.0F;
+            pinPopCfg.AnchorProbeIndex = 0;
+            pinFilter.SetLowerPopupTransform(pinPopCfg);
+            // Popup ABOVE marker (marker at cx=192, cy=144; popup [69.5..242.5, 69..133]).
+            Require(pinFilter.SubmitDrawPacket(makeLowerSprite(174.4F, 108.5F, 209.6F, 178.9F)), "marker bottom");
+            Require(pinFilter.SubmitDrawPacket(makeLowerRect(69.5F, 69.0F, 242.5F, 133.0F)), "popup above");
+            Require(pinFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "xfer above");
+            (void)queue.TakePendingBatch();
+            const auto aboveB = pinFilter.LastLowerPopupBounds();
+            const float expectedLeft = 192.0F - (192.0F - 69.5F) * 0.56F;
+            Require(aboveB.Active && Near(aboveB.DstLeft, expectedLeft, 0.4F) &&
+                        Near(aboveB.DstBottom, 133.0F, 0.3F),
+                    "AnchorProbeIndex must bottom-anchor and pin-lock X when popup is above marker");
+
+            // Popup BELOW marker (marker at cx=192, cy=28; popup [69.5..242.5, 54..118]).
+            Require(pinFilter.SubmitDrawPacket(makeLowerSprite(174.4F, -6.5F, 209.6F, 63.9F)), "marker top");
+            Require(pinFilter.SubmitDrawPacket(makeLowerRect(69.5F, 54.0F, 242.5F, 118.0F)), "popup below");
+            Require(pinFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "xfer below");
+            (void)queue.TakePendingBatch();
+            const auto belowB = pinFilter.LastLowerPopupBounds();
+            Require(belowB.Active && Near(belowB.DstLeft, expectedLeft, 0.4F) &&
+                        Near(belowB.DstTop, 54.0F, 0.3F),
+                    "AnchorProbeIndex must top-anchor and pin-lock X when popup is below marker");
+        }
     }
 
     // 14. Starboard-wide 3D depthless VFX rejection & AlignXWhenRegionMask:
@@ -6062,7 +6555,7 @@ void TestCtrWidescreenFilter() {
                 "3D depthless VFX and additive blooms must never trip dialog/center-modal flags");
         Require(vfxFilter.Stats().RelocatedUpperHudDraws == 1U,
                 "upper HUD must remain relocated when 3D depthless VFX cover the upper screen");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "lower rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "lower currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "lower Y only");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx lower1");
         (void)queue.TakePendingBatch();
@@ -6071,7 +6564,7 @@ void TestCtrWidescreenFilter() {
         Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f2 3d");
         Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f2 upper");
         Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f2 lower clear");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f2 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f2 currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f2 Y absent-X");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f2 lower");
         const auto batchYOnly = queue.TakePendingBatch();
@@ -6082,7 +6575,7 @@ void TestCtrWidescreenFilter() {
         Require(vfxFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "vfx f3 3d");
         Require(vfxFilter.SubmitDisplayTransfer(upperXfer, &deferred), "vfx f3 upper");
         Require(vfxFilter.SubmitMemoryFill(colorClear, &deferred), "vfx f3 lower clear");
-        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f3 rupees");
+        Require(vfxFilter.SubmitDrawPacket(makeLowerRect(260.0F, 4.0F, 316.0F, 28.0F)), "vfx f3 currency");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 42.0F, 316.0F, 102.0F)), "vfx f3 X present");
         Require(vfxFilter.SubmitDrawPacket(makeLowerRect(258.0F, 108.0F, 316.0F, 168.0F)), "vfx f3 Y with X");
         Require(vfxFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "vfx f3 lower");
@@ -7027,6 +7520,37 @@ void TestHideHudComposer() {
         Require(composer.SelectedWorldTab() == 3 && composer.UnlockedWorldTabMask() == 0x0FU &&
                     composer.CharacterButtonShown(),
                 "HideHud on Map must preserve SelectedWorldTab, UnlockedWorldTabMask, and CharacterButtonShown");
+    }
+    // Regression: switching worlds on the World Map passes through a solid-white
+    // wipe frame where the lower screen has no countable elements (Unknown), then
+    // the first reveal frame draws top-corner Map HUD (W2-arrow, Lives) on the
+    // upper pass BEFORE the lower pass restores Map. Keeping Map HUD placement
+    // across Map -> Unknown eliminates the 1-frame unscaled big-text flicker,
+    // while leaving centered Course Start banners unmoved.
+    composer.SetHideHud(false);
+    FeedCustomLowerFrame(stream, mapLower, 8U, {upperMapWorld, upperMapLives});
+    const auto steadyMapBatch = fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Map && steadyMapBatch.Draws.size() == 4U,
+            "Map steady baseline before world-change wipe");
+    const auto steadyWorldVp = steadyMapBatch.Draws[2].Packet.Registers[0x041U];
+    const auto steadyLivesVp = steadyMapBatch.Draws[3].Packet.Registers[0x041U];
+    // Solid white wipe frame: lower screen only draws backdrop -> scene drops to Unknown.
+    FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 9U, {});
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Unknown,
+            "solid white world-change wipe classifies lower pass as Unknown");
+    // First reveal frame out of white wipe: upper draws W2-arrow & Lives while
+    // mUpperScene is still Unknown, and lower restores Map at end of frame.
+    FeedCustomLowerFrame(stream, mapLower, 10U, {upperMapWorld, upperMapLives});
+    {
+        const auto revealBatch = fixture.Queue->TakePendingBatch();
+        Require(revealBatch.Draws.size() == 4U &&
+                    revealBatch.Draws[2].Packet.Registers[0x041U] == steadyWorldVp &&
+                    revealBatch.Draws[3].Packet.Registers[0x041U] == steadyLivesVp,
+                "first reveal frame after Map world-change white wipe keeps exact Map HUD scale/position");
+    }
+    composer.SetHideHud(true);
+    {
         Require(!composer.MapTouch(200.0F, 230.0F).has_value(),
                 "MapTouch must return nullopt on Map when HideHud is enabled");
     }
@@ -7852,6 +8376,41 @@ void TestRc5Worker2ComposerFixes() {
                     "3-digit Lives (Left=204) did not update mCourseLivesAnchorX to align flush at x=16");
         }
 
+        // 2b. SetLivesSecondaryIconShift shifts ONLY the value glyphs ('x' + digits)
+        //     right by shift * hudScale while keeping the primary face icon pinned at x=16.
+        {
+            composer.SetLivesSecondaryIconShift(15.0F);
+            composer.SetHudScale(1.0F);
+            std::vector<Sm3dlPicaDrawPacket> splitLives{
+                MakeDraw(Backdrop, Pass::Lower),
+                MakeDraw(StripBackground, Pass::Lower),
+                MakeDraw(LevelLabel, Pass::Lower),
+                MakeDraw(StarMedals, Pass::Lower),
+                makeLowerRect({204.0F, 6.5F, 232.0F, 35.5F}, Lives),
+                makeLowerRect({230.0F, 6.5F, 254.0F, 35.5F}, Lives),
+                makeLowerRect({252.0F, 6.5F, 310.0F, 35.5F}, Lives),
+                MakeDraw(ReserveBox, Pass::Lower),
+            };
+            FeedCustomLowerFrame(stream, splitLives, 3U);
+            const auto shiftedBatch = fixture.Queue->TakePendingBatch();
+            Require(shiftedBatch.Draws.size() == 7U, "expected split Lives draws in Course");
+            const auto toUpperRect = [](const Sm3dlPicaViewportState& vpState, CtrLowerScreenRect r) {
+                const CtrSingleScreenViewport vp{
+                    vpState.HalfWidth, vpState.HalfHeight, vpState.CornerX, vpState.CornerY,
+                    vpState.HalfHeight / kCtrLowerTargetHalfHeight};
+                return CtrLowerToUpper(vp, r);
+            };
+            const auto faceRect = toUpperRect(shiftedBatch.Draws[3].State.Viewport, {204.0F, 6.5F, 232.0F, 35.5F});
+            const auto xRect = toUpperRect(shiftedBatch.Draws[4].State.Viewport, {230.0F, 6.5F, 254.0F, 35.5F});
+            const auto digitRect = toUpperRect(shiftedBatch.Draws[5].State.Viewport, {252.0F, 6.5F, 310.0F, 35.5F});
+            const float livesScale = shiftedBatch.Draws[3].State.Viewport.HalfHeight / kCtrLowerTargetHalfHeight;
+            Require(Near(faceRect.Left, 16.0F, 0.75F) &&
+                        Near(xRect.Left, 16.0F + 15.0F + (230.0F - 204.0F) * livesScale, 0.75F) &&
+                        Near(digitRect.Left, 16.0F + 15.0F + (252.0F - 204.0F) * livesScale, 0.75F),
+                    "SetLivesSecondaryIconShift did not pin primary icon while shifting value glyphs");
+            composer.SetLivesSecondaryIconShift(0.0F);
+        }
+
         // Map: 3-digit enlarged Medal Total (95..305) + 64x64 ("Save complete!") and 64x128 ("Saving...") notices.
         std::vector<Sm3dlPicaDrawPacket> mapLowerFull{
             MakeDraw(Backdrop, Pass::Lower),
@@ -8445,6 +9004,298 @@ void TestLowerPopupTouchPivotAndYieldDebounce() {
     Require(profile.OverlayDisableVirtualCursor, "OverlayDisableVirtualCursor opt-in must persist");
 }
 
+void TestCutscenePhotoWidescreenFrame() {
+    gSection = "cutscene photo 16:9 WinFrame and native wide parallax layers";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    constexpr float kWide = 16.0F / 15.0F;
+    composer.SetWidescreenFactor(kWide);
+    Stream stream(composer);
+
+    // Calibrate into Menu scene so upper draws pass through widescreen layout rules.
+    FrameSpec menu;
+    menu.LowerSprites = kMenuSprites;
+    FeedFrame(stream, menu, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+
+    auto encodeF24 = [](float v) -> uint32_t {
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+        return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+    };
+
+    // Minimal perspective layout shader (rows c4..c7 -> FirstRow = 4 < kLayoutProjectionRowLimit).
+    Sm3dlPicaShaderState shader;
+    shader.Swizzles[0] = Asm::Descriptor("x");
+    shader.Swizzles[1] = Asm::Descriptor("y");
+    shader.Swizzles[2] = Asm::Descriptor("z");
+    shader.Swizzles[3] = Asm::Descriptor("w");
+    shader.SwizzleWordCount = 4U;
+    shader.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(4U), Asm::V(0), 0);
+    shader.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(5U), Asm::V(0), 1);
+    shader.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(6U), Asm::V(0), 2);
+    shader.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(7U), Asm::V(0), 3);
+    shader.Program[4] = Asm::F2(Asm::END, 0, 0);
+    shader.ProgramWordCount = 5U;
+
+    constexpr uint32_t kScratchVboBase = 0x00070000U;
+    uint32_t nextVboOffset = kScratchVboBase;
+    auto makeLayoutDraw = [&](float x0, float y0, float x1, float y1, uint32_t vertexCount,
+                              uint16_t texW, uint16_t texH) {
+        std::vector<float> verts(static_cast<size_t>(vertexCount) * 4U, 0.0F);
+        // Set bounding vertices across the draw so MeasureNdc sees exact [x0..x1] x [y0..y1] (w = -z = 1).
+        for (uint32_t i = 0U; i < vertexCount; ++i) {
+            const float x = (i & 1U) ? x1 : x0;
+            const float y = (i & 2U) ? y1 : y0;
+            verts[i * 4U + 0U] = x;
+            verts[i * 4U + 1U] = y;
+            verts[i * 4U + 2U] = -1.0F;
+            verts[i * 4U + 3U] = 1.0F;
+        }
+        const uint32_t vboOff = nextVboOffset;
+        nextVboOffset += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+        Require(fixture.Memory.WriteBytes(
+                    kGuestBase + vboOff,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                             verts.size() * sizeof(float))),
+                "write cutscene photo test vertices");
+
+        Sm3dlPicaDrawPacket pkt;
+        pkt.VertexShader = shader;
+        pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F}; // perspective w = -z
+        pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+        pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+        pkt.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U);
+        pkt.Registers[0x041U] = encodeF24(120.0F);
+        pkt.Registers[0x043U] = encodeF24(200.0F);
+        pkt.Registers[0x2BDU] = 1U;
+        pkt.Registers[0x050U] = 0x03020100U;
+        pkt.Registers[0x080U] = 1U; // texture unit 0 enabled
+        pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        pkt.Registers[0x085U] = (kPhysicalBase + 0x00010000U) / 8U;
+        pkt.Registers[0x107U] = 0x1F01U;
+        pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+        pkt.Registers[0x201U] = 0x0000000FU;
+        pkt.Registers[0x202U] = 0U;
+        pkt.Registers[0x203U] = vboOff;
+        pkt.Registers[0x204U] = 0U;
+        pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+        pkt.Registers[0x228U] = vertexCount;
+        return pkt;
+    };
+
+    auto makeHollowFrameDraw = [&](float outer, float inner, uint16_t texW, uint16_t texH) {
+        // Realistic 24-vertex hollow 4-bar nw::lyt::Window frame: outer edge at +/-outer,
+        // inner hole vertices at +/-inner (so MeasureNdc(..., cornersOnly=true) would abort!).
+        std::vector<float> verts;
+        verts.reserve(24U * 4U);
+        auto pushQuad = [&](float ax0, float ay0, float ax1, float ay1) {
+            const float pts[6][2] = {
+                {ax0, ay0}, {ax1, ay0}, {ax0, ay1},
+                {ax1, ay0}, {ax1, ay1}, {ax0, ay1},
+            };
+            for (const auto& p : pts) {
+                verts.push_back(p[0]);
+                verts.push_back(p[1]);
+                verts.push_back(-1.0F);
+                verts.push_back(1.0F);
+            }
+        };
+        pushQuad(-outer, -outer, -inner, outer);
+        pushQuad(inner, -outer, outer, outer);
+        pushQuad(-inner, -outer, inner, -inner);
+        pushQuad(-inner, inner, inner, outer);
+        const uint32_t vboOff = nextVboOffset;
+        nextVboOffset += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+        Require(fixture.Memory.WriteBytes(
+                    kGuestBase + vboOff,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                             verts.size() * sizeof(float))),
+                "write hollow frame test vertices");
+        Sm3dlPicaDrawPacket pkt = makeLayoutDraw(-outer, -outer, outer, outer, 24U, texW, texH);
+        pkt.Registers[0x203U] = vboOff;
+        return pkt;
+    };
+
+    // 1. Hollow 24-vertex 8x8 WinFrame covering exact 400x240 [-1, +1] with inner hole at +/-0.92
+    //    -> MUST stretch to 16:9 (row5 untouched), proving cornersOnly=false works on real frames.
+    const auto winFrame = makeHollowFrameDraw(1.0F, 0.92F, 8U, 8U);
+    // 2. Oversized 24-vertex 8x8 WinWipeRing iris frame covering [-2.5, +2.5] -> MUST stay 1:1.
+    const auto irisFrame = makeHollowFrameDraw(2.5F, 0.40F, 8U, 8U);
+    // 3. 6-vertex 512x256 PicBG -> stretches cleanly to 16:9 (zero white sidebars).
+    const auto picBg = makeLayoutDraw(-1.03F, -1.03F, 1.03F, 1.03F, 6U, 512U, 256U);
+    // 4. 6-vertex foreground photo sprite (e.g. Tail Goomba inside WinFrame) -> stretches with WinFrame
+    //    once photo-card mode is active so sprites never clip past the white frame.
+    const auto picSprite = makeLayoutDraw(-0.4F, -0.8F, 0.4F, 0.8F, 6U, 128U, 128U);
+    // 5. 6-vertex 8x8 PicFlash covering [-1.0, +1.0] -> stretches to 16:9.
+    const auto picFlash = makeLayoutDraw(-1.0F, -1.0F, 1.0F, 1.0F, 6U, 8U, 8U);
+
+    stream.Fill();
+    stream.Draw(winFrame);
+    stream.Draw(irisFrame);
+    stream.Draw(picBg);
+    stream.Draw(picSprite);
+    stream.Draw(picFlash);
+    stream.Interrupt();
+    stream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+    stream.Fill();
+    stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+    stream.Interrupt();
+    stream.Transfer(kColorOffset, kRightFramebufferOffsets[1], kUpperTransferSize);
+    stream.Fill();
+    for (const uint32_t sprite : kMenuSprites) stream.Draw(MakeDraw(sprite, Pass::Lower));
+    stream.Interrupt();
+    stream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+
+    const auto batch = fixture.Queue->TakePendingBatch();
+    Require(batch.Draws.size() >= 5U, "expected 5 cutscene photo draws in batch");
+    Require(Near(batch.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+            "hollow 24-vertex 8x8 WinFrame [-1, +1] must stretch to 16:9");
+    Require(Near(batch.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+            "oversized 24-vertex WinWipeRing iris frame must stay widened 1:1");
+    Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+            "512x256 PicBG must stretch cleanly edge-to-edge to 16:9");
+    Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+            "foreground photo sprite must stretch in lockstep with WinFrame");
+    Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+            "exact 400x240 PicFlash quad must stretch to 16:9");
+}
+
+void TestOffscreenParkedLayoutBookCoverStaysStretched() {
+    gSection = "parked off-screen layout book cover stays stretched before PhotoAlbumMenu activates";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    constexpr float kWide = 16.0F / 15.0F;
+    composer.SetWidescreenFactor(kWide);
+    Stream stream(composer);
+
+    // Stay in Course (PhotoAlbumMenu has NOT activated yet).
+    std::vector<Sm3dlPicaDrawPacket> courseLower;
+    for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+    FeedCustomLowerFrame(stream, courseLower, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, courseLower, 1U);
+    (void)fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course,
+            "expected Course scene before PhotoAlbumMenu activates");
+
+    auto encodeF24 = [](float v) -> uint32_t {
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+        return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+    };
+
+    auto makePerspShader = [](uint32_t firstRow) {
+        Sm3dlPicaShaderState shader;
+        shader.Swizzles[0] = Asm::Descriptor("x");
+        shader.Swizzles[1] = Asm::Descriptor("y");
+        shader.Swizzles[2] = Asm::Descriptor("z");
+        shader.Swizzles[3] = Asm::Descriptor("w");
+        shader.SwizzleWordCount = 4U;
+        shader.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(firstRow + 0U), Asm::V(0), 0);
+        shader.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(firstRow + 1U), Asm::V(0), 1);
+        shader.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(firstRow + 2U), Asm::V(0), 2);
+        shader.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(firstRow + 3U), Asm::V(0), 3);
+        shader.Program[4] = Asm::F2(Asm::END, 0, 0);
+        shader.ProgramWordCount = 5U;
+        return shader;
+    };
+
+    const Sm3dlPicaShaderState layoutShader = makePerspShader(4U);
+    const Sm3dlPicaShaderState worldShader = makePerspShader(86U);
+    uint32_t nextVboOffset = 0x00078000U;
+    auto makeQuad = [&](bool isLayout, float x0, float y0, float x1, float y1,
+                        uint32_t vertexCount, uint16_t texW, uint16_t texH) {
+        std::vector<float> verts(static_cast<size_t>(vertexCount) * 4U, 0.0F);
+        for (uint32_t i = 0U; i < vertexCount; ++i) {
+            verts[i * 4U + 0U] = (i & 1U) ? x1 : x0;
+            verts[i * 4U + 1U] = (i & 2U) ? y1 : y0;
+            verts[i * 4U + 2U] = -1.0F;
+            verts[i * 4U + 3U] = 1.0F;
+        }
+        const uint32_t vboOff = nextVboOffset;
+        nextVboOffset += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+        Require(fixture.Memory.WriteBytes(
+                    kGuestBase + vboOff,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                             verts.size() * sizeof(float))),
+                "write parked book cover test vertices");
+        const uint32_t firstRow = isLayout ? 4U : 86U;
+        Sm3dlPicaDrawPacket pkt;
+        pkt.VertexShader = isLayout ? layoutShader : worldShader;
+        pkt.VertexShader.FloatUniforms[firstRow + 0U] = {1.0F, 0.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[firstRow + 1U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[firstRow + 2U] = {0.0F, 0.0F, 1.0F, 0.0F};
+        pkt.VertexShader.FloatUniforms[firstRow + 3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+        pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+        pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+        pkt.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U);
+        pkt.Registers[0x041U] = encodeF24(120.0F);
+        pkt.Registers[0x043U] = encodeF24(200.0F);
+        pkt.Registers[0x2BDU] = 1U;
+        pkt.Registers[0x050U] = 0x03020100U;
+        pkt.Registers[0x080U] = 1U;
+        pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        pkt.Registers[0x085U] = (kPhysicalBase + 0x00010000U) / 8U;
+        pkt.Registers[0x107U] = 0x1F01U;
+        pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+        pkt.Registers[0x201U] = 0x0000000FU;
+        pkt.Registers[0x202U] = 0U;
+        pkt.Registers[0x203U] = vboOff;
+        pkt.Registers[0x204U] = 0U;
+        pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+        pkt.Registers[0x228U] = vertexCount;
+        return pkt;
+    };
+
+    // Rotated 3DS framebuffer: NDC Y = 1 - x/200 (right edge x=400 => NDC Y=-1.0),
+    // NDC X = 1 - y/120 (top/bottom edges y=0..240 => NDC X=+1..-1).
+    // 0: 6-vertex partial-height layout cover parked wholly right of view (MaxY = -1.0).
+    const auto cover6 = makeQuad(true, -0.8F, -2.2F, 0.8F, -1.0F, 6U, 256U, 256U);
+    // 1: 24-vertex textured layout cover parked wholly right of view (MaxY = -1.02).
+    const auto cover24 = makeQuad(true, -0.95F, -2.5F, 0.95F, -1.02F, 24U, 256U, 256U);
+    // 2: 6-vertex layout draw partly inside view (MaxY = -0.6) -> stays widened 1:1.
+    const auto slidingIn = makeQuad(true, -0.8F, -1.4F, 0.8F, -0.6F, 6U, 256U, 256U);
+    // 3: 12-vertex non-layout 3D world partial-height quad beside view -> stays widened 1:1.
+    const auto worldSide = makeQuad(false, -0.8F, -2.2F, 0.8F, -1.0F, 12U, 256U, 256U);
+
+    // 4: WipeBook PicBookCover (16x16, y=-30..270 => NDC X [-1.25, +1.25]) sliding
+    //    into view, followed by sibling PicStar and PicLine (12 vertices). All three
+    //    must stretch together in 16:9 lockstep without snapping at PhotoAlbumMenu.
+    const auto bookCover = makeQuad(true, -1.25F, -1.4F, 1.25F, 0.2F, 6U, 16U, 16U);
+    const auto bookStar = makeQuad(true, -0.95F, -0.6F, 0.25F, 0.1F, 6U, 128U, 128U);
+    const auto bookLine = makeQuad(true, -1.1F, -1.0F, 0.85F, 0.3F, 12U, 128U, 128U);
+
+    FeedCustomLowerFrame(stream, courseLower, 2U, {cover6, cover24, slidingIn, worldSide});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() >= 6U, "expected 2 base + 4 parked book cover test draws");
+        Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "parked 6-vertex partial-height layout cover must stay stretched off-screen");
+        Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "parked 24-vertex textured layout cover must stay stretched off-screen");
+        Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                "partially visible layout draw sliding into view must stay widened 1:1");
+        Require(Near(batch.Draws[5].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
+                "non-layout 3D world partial-height quad beside view must stay widened 1:1");
+    }
+
+    FeedCustomLowerFrame(stream, courseLower, 3U, {bookCover, bookStar, bookLine});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() >= 5U, "expected 2 base + 3 WipeBook draws");
+        Require(Near(batch.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicBookCover must stretch to 16:9 while sliding in");
+        Require(Near(batch.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicStar must stretch in lockstep with PicBookCover");
+        Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
+                "WipeBook PicLine must stretch in lockstep with PicBookCover");
+    }
+}
+
 int main() {
     TestLowerDrawProbeHelpers();
     TestLowerPopupTouchPivotAndYieldDebounce();
@@ -8455,6 +9306,8 @@ int main() {
     // elements (config/single_screen_clip 0): since 2026-11-28 the clip is on
     // by default and moves the scissor instead of turning it off.
     setenv("SM3DL_SINGLE_SCREEN_CLIP", "0", 1);
+    TestCutscenePhotoWidescreenFrame();
+    TestOffscreenParkedLayoutBookCoverStaysStretched();
     TestQueueHoldAndViewport();
     TestProjectionTimesViewRows();
     TestMenuFrames(true, false);
@@ -8474,6 +9327,7 @@ int main() {
     TestUpperIrisHidesLowerPieces();
     TestFarOutsideUpperDraws();
     TestMapFadePatchesAndWorldWipe();
+    TestMapCurtainWipeClippingAndHints();
     TestMapAppearRamp();
     TestMapRevealWipeAndFileSelectFade();
     TestFrameCaptureNeverArmsDialogOrCoversUpperWipes();
@@ -8483,6 +9337,7 @@ int main() {
     TestMeasureNdcMemoEquivalence();
     TestMovingSpriteMissEquivalence();
     TestDialogScene();
+    TestWindowSavingTevBackdrop();
     TestWithheldRawCopyCapturesComposedFrame();
     TestForcedScene();
     TestKeepRightEye();

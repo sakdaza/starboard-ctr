@@ -116,6 +116,12 @@ public:
   // GPU completion may precede scanout. Retain the native prefix in the complete
   // frame rather than consuming the only interpolation source.
   bool ViewDependencyWork(Sm3dlPicaVisualFrameViewSample& output);
+  bool ViewUnexecutedRawCopyWork(uint64_t targetCompletionId,
+                                 Sm3dlPicaVisualFrameViewSample& output);
+  // Discharges pending raw-copy PPF obligations without rendering a separate
+  // native-namespace dependency prefix (used when raw copies stay GPU-resident
+  // in the presentation namespace and guest memory never observes readbacks).
+  void CompleteDeferredDependencyWork();
 
   void BeginPresentation(uint64_t presentationSerial);
 
@@ -132,6 +138,15 @@ public:
                        Sm3dl::Renderer::PicaPresentationMode mode =
                            Sm3dl::Renderer::PicaPresentationMode::Replace);
 
+  // Present from a preserved PICA display surface after a savestate/resize
+  // reset before the restored guest records new snapshot completions.
+  bool PresentPreservedExisting(
+      Sm3dl::Renderer::PicaRenderBackend &backend,
+      const Sm3dlPicaDisplayTransferSubmission &transfer,
+      uint64_t renderTargetNamespace, std::string *error = nullptr,
+      Sm3dl::Renderer::PicaPresentationMode mode =
+          Sm3dl::Renderer::PicaPresentationMode::Replace);
+
   bool HasSnapshot(const Sm3dlPicaDisplayTransferSubmission &transfer,
                    uint64_t renderTargetNamespace) const;
   // Completion id of the last snapshot executed into this transfer's output,
@@ -140,6 +155,12 @@ public:
   std::optional<uint64_t>
   LatestSnapshotCompletion(const Sm3dlPicaDisplayTransferSubmission &transfer,
                            uint64_t renderTargetNamespace) const;
+  // Most recently executed non-primary display transfer in
+  // `renderTargetNamespace` (excluding raw texture copies and the primary top
+  // transfer), preventing multi-buffered lower displays from stepping backwards
+  // to an older swapchain slot.
+  std::optional<Sm3dlPicaDisplayTransferSubmission>
+  LatestNonPrimaryTransfer(uint64_t renderTargetNamespace) const;
 
   void SetTimingEnabled(bool enabled) noexcept;
   // config/skip_bottom_screen (TopScreen profile): presentation samples
@@ -165,6 +186,24 @@ public:
   // presented (an output with no snapshot yet still gets its first).
   void SetBottomDisplayHeld(bool held) noexcept { mBottomDisplayHeld = held; }
   [[nodiscard]] bool BottomDisplayHeld() const noexcept { return mBottomDisplayHeld; }
+  // Thread-safe check for whether the render thread has executed a fresh
+  // non-primary display transfer into `outputPhysicalAddress` since the last
+  // non-primary snapshot purge (prevents modal chrome from flashing an empty
+  // frame before the first File Select / menu lower blit lands).
+  [[nodiscard]] bool HasFreshNonPrimaryOutput(uint32_t outputPhysicalAddress) const noexcept {
+    if (outputPhysicalAddress == 0U) {
+      return false;
+    }
+    for (const auto &slot : mFreshNonPrimaryOutputs) {
+      if (slot.load(std::memory_order_acquire) == outputPhysicalAddress) {
+        return true;
+      }
+    }
+    return false;
+  }
+  [[nodiscard]] uint32_t FreshNonPrimaryTransferCount() const noexcept {
+    return mFreshNonPrimaryTransferCount.load(std::memory_order_acquire);
+  }
   // Cumulative, readable from any thread (perf.txt bottom_skip:): samples by
   // BottomSkipReason, lower draws skipped, transfers left out for a
   // missing source.
@@ -230,9 +269,15 @@ private:
   std::vector<Sm3dl::Renderer::PicaCompositionDrawReference>
       mCompositionDrawScratch;
   std::map<SnapshotTarget, uint64_t> mSnapshotCompletions;
+  std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
+      mLatestNonPrimaryTransfers;
   bool mSkipBottomScreen = false;
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;
+  bool mNonPrimarySnapshotsInvalidated = false;
+  std::array<std::atomic<uint32_t>, 8U> mFreshNonPrimaryOutputs{};
+  size_t mFreshNonPrimaryNextSlot = 0U;
+  std::atomic<uint32_t> mFreshNonPrimaryTransferCount{0U};
   std::vector<BottomSkipDraw> mBottomSkipDraws;
   std::vector<BottomSkipRange> mBottomSkipFills;
   std::vector<BottomSkipTransfer> mBottomSkipTransfers;

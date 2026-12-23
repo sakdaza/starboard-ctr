@@ -39,6 +39,10 @@ inline std::atomic<double>& LastGpuAcquireWaitMsValue() noexcept {
     static std::atomic<double> waitMs{0.0};
     return waitMs;
 }
+inline std::atomic<double>& LastCpuAcquireWaitMsValue() noexcept {
+    static std::atomic<double> waitMs{0.0};
+    return waitMs;
+}
 using GpuAcquireVsyncCallbackFn = void (*)(int64_t vsyncSteadyNs, double waitMs) noexcept;
 inline std::atomic<GpuAcquireVsyncCallbackFn>& GpuAcquireVsyncCallbackSlot() noexcept {
     static std::atomic<GpuAcquireVsyncCallbackFn> fn{nullptr};
@@ -77,6 +81,10 @@ inline void SetLastTailFinishedBeforeSwap(bool finished) noexcept {
 
 inline void SetLastGpuAcquireWaitMs(double waitMs) noexcept {
     detail::LastGpuAcquireWaitMsValue().store(waitMs, std::memory_order_release);
+}
+
+inline void SetLastCpuAcquireWaitMs(double waitMs) noexcept {
+    detail::LastCpuAcquireWaitMsValue().store(waitMs, std::memory_order_release);
 }
 
 using GpuAcquireVsyncCallbackFn = detail::GpuAcquireVsyncCallbackFn;
@@ -221,6 +229,10 @@ uint32_t Deko3dRegisterImGuiRgba8Texture(uint32_t existingKey,
                                          const uint8_t* rgba8,
                                          uint32_t width,
                                          uint32_t height);
+uint32_t Deko3dRegisterImGuiRgba8TextureMove(uint32_t existingKey,
+                                             std::vector<uint8_t>&& rgba8,
+                                             uint32_t width,
+                                             uint32_t height);
 void Deko3dUnregisterImGuiTexture(uint32_t key);
 
 // Live deko3d swapchain dimensions (updated on Init and docked/handheld
@@ -244,6 +256,8 @@ struct Deko3dGpuFrame {
     uint8_t Kind = 0;
     // How the frame was drawn (the caller's tag; 1 = with the depth-only pass).
     uint8_t Variant = 0;
+    // True when GPU work had not finished before dkQueuePresentImage (early_tail_late).
+    bool TailLate = false;
     double Milliseconds = 0.0;
     double CpuMilliseconds = 0.0;
 };
@@ -278,6 +292,13 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
     return Deko3d::detail::LastGpuAcquireWaitMsValue().load(std::memory_order_acquire);
 }
 
+// Most recent CPU-side dkQueueAcquireImage blocking wait in milliseconds.
+// Healthy 2-deep GPU pipelining reports ~0.2 ms CPU wait even when the async
+// GPU acquire fence waits 2-10 ms, so backlog draining watches this signal.
+[[nodiscard]] inline double Deko3dLastCpuAcquireWaitMs() noexcept {
+    return Deko3d::detail::LastCpuAcquireWaitMsValue().load(std::memory_order_acquire);
+}
+
 // Active deko3d swapchain image count (2-4; default 3). Lock-free.
 [[nodiscard]] inline uint32_t Deko3dSwapchainImageCount() noexcept {
     return Deko3d::detail::SwapchainImageCountValue().load(std::memory_order_acquire);
@@ -289,4 +310,21 @@ Deko3dSwapTimes Deko3dLastSwapTimes();
 // logs/deko3d.txt; nothing is drawn yet.
 void Deko3dConfigureGrass(std::string_view graphicsJson);
 bool Deko3dTakeGpuFrame(Deko3dGpuFrame& frame);
+
+#if defined(__SWITCH__)
+// Cold-boot acceleration (Switch only):
+//   - BeginPrefetchShaderPack() starts reading deko3d[-fast].pack on a
+//     background worker thread early in main() so ShaderStore::Init() consumes
+//     the bytes immediately without blocking InitWindow().
+//   - ShutdownPrefetchShaderPack() joins any unclaimed prefetch thread on exit.
+//   - BeginEarlyTexturePackInit() starts HD texture pack indexing & boot
+//     prewarm in main() (~2 s earlier, overlapping plugin/context setup).
+void Deko3dBeginPrefetchShaderPack() noexcept;
+void Deko3dShutdownPrefetchShaderPack() noexcept;
+void Deko3dBeginEarlyTexturePackInit() noexcept;
+#else
+inline void Deko3dBeginPrefetchShaderPack() noexcept {}
+inline void Deko3dShutdownPrefetchShaderPack() noexcept {}
+inline void Deko3dBeginEarlyTexturePackInit() noexcept {}
+#endif
 } // namespace Fast

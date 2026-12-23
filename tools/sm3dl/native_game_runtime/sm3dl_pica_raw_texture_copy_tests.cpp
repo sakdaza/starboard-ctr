@@ -229,12 +229,59 @@ void TestTargetSelection() {
     Require(PlanRawTextureCopy(copy, sharedColor, false, plan, &error) && plan.SourceTargetIndex == 1U,
             "same colour target with newer version wins");
 
-    // Destination overlaps an active colour attachment in the same namespace.
+    // Destination partially/incompatibly overlaps a stale colour attachment in
+    // the same namespace: plans cleanly and retires the stale overlapping target
+    // instead of failing.
     PicaDisplayTransferView aliasCopy = copy;
     aliasCopy.OutputPhysicalAddress = 0x18100000U + 1024U;
-    Require(!PlanRawTextureCopy(aliasCopy, targets, false, plan, &error) &&
-                error.find("aliases") != std::string::npos,
-            "destination overlapping active attachment rejected");
+    Require(PlanRawTextureCopy(aliasCopy, targets, false, plan, &error) &&
+                plan.SourceTargetIndex == 1U &&
+                plan.DestinationUpdates.empty() &&
+                plan.RetiredTargetIndices == std::vector<size_t>{2U},
+            "incompatible destination overlap retires stale attachment cleanly");
+
+    // Destination matches a compatible colour attachment (same format, copy
+    // enclosed and tile-aligned): plans an in-place GPU attachment update with
+    // zero retirements (e.g. screen capture copied into a live RTT).
+    const std::vector<TargetCandidate> compatTargets{
+        {0U, 2U, 0x18000080U, 240U, 400U, 0U, 9U},
+        {1U, 2U, 0x18200000U, 240U, 400U, 0U, 5U},
+    };
+    Require(PlanRawTextureCopy(copy, compatTargets, false, plan, &error) &&
+                plan.SourceTargetIndex == 0U &&
+                plan.RetiredTargetIndices.empty() &&
+                plan.DestinationUpdates.size() == 1U &&
+                plan.DestinationUpdates[0].TargetIndex == 1U &&
+                plan.DestinationUpdates[0].CoversWholeTarget &&
+                !plan.DestinationUpdates[0].Regions.empty(),
+            "compatible destination attachment plans in-place GPU update");
+
+    // Format mismatch at the same destination address retires the old target
+    // instead of attempting an incompatible in-place blit.
+    const std::vector<TargetCandidate> formatMismatchTargets{
+        {0U, 2U, 0x18000080U, 240U, 400U, 0U, 9U},
+        {1U, 2U, 0x18200000U, 240U, 400U, 3U, 5U}, // RGB565 vs RGBA8
+    };
+    Require(PlanRawTextureCopy(copy, formatMismatchTargets, false, plan, &error) &&
+                plan.SourceTargetIndex == 0U &&
+                plan.DestinationUpdates.empty() &&
+                plan.RetiredTargetIndices == std::vector<size_t>{1U},
+            "format-mismatched destination attachment is retired");
+
+    // Self-copy (source == destination) plans an in-place update without retiring
+    // source (backends capture an immutable snapshot before blitting back).
+    PicaDisplayTransferView selfCopy = copy;
+    selfCopy.OutputPhysicalAddress = selfCopy.InputPhysicalAddress;
+    const std::vector<TargetCandidate> selfTargets{
+        {0U, 2U, 0x18000080U, 240U, 400U, 0U, 9U},
+    };
+    Require(PlanRawTextureCopy(selfCopy, selfTargets, false, plan, &error) &&
+                plan.SourceTargetIndex == 0U &&
+                plan.RetiredTargetIndices.empty() &&
+                plan.DestinationUpdates.size() == 1U &&
+                plan.DestinationUpdates[0].TargetIndex == 0U &&
+                plan.DestinationUpdates[0].CoversWholeTarget,
+            "self-copy plans in-place update from immutable snapshot");
 
     // Sub-row tile-aligned copy out of a wider padded target (240x400 out of 512x400).
     PicaDisplayTransferView subRow{};
@@ -658,6 +705,46 @@ void TestRowOrientationAgainstNativeOracle() {
         }
         Require(subDerived == subOracleDecoded,
                 "sub-row flipped capture + region blit matches native encode + decode pixel-for-pixel");
+
+        // Destination render-target update oracle: copying a tile-aligned
+        // sub-rect from wideAttachment (32x24) into an existing 32x32 render
+        // target at OutputPhysicalAddress via ScaleCopyRegionToRenderTarget +
+        // FlipY must leave the destination render target matching the native
+        // byte-copied framebuffer pixel-for-pixel (preserving untouched rows).
+        const std::vector<TargetCandidate> aliasDstCandidates{
+            {0U, 2U, 0x18000000U, kWideSrcW, kSrcH, 0U, 1U},
+            {1U, 2U, 0x18100000U, kDstW, kDstH, 0U, 2U},
+        };
+        RawCopyPlan aliasDstPlan;
+        Require(PlanRawTextureCopy(subCopy, aliasDstCandidates, false, aliasDstPlan, &planErr) &&
+                    aliasDstPlan.SourceTargetIndex == 0U &&
+                    aliasDstPlan.RetiredTargetIndices.empty() &&
+                    aliasDstPlan.DestinationUpdates.size() == 1U &&
+                    aliasDstPlan.DestinationUpdates[0].TargetIndex == 1U &&
+                    !aliasDstPlan.DestinationUpdates[0].CoversWholeTarget,
+                "sub-row copy into existing destination attachment plans in-place update");
+        std::vector<uint8_t> dstAttachment(kDstW * kDstH * 4U, 0U);
+        for (const auto& region : aliasDstPlan.DestinationUpdates[0].Regions) {
+            const ScaledBlitRect rect = ScaleCopyRegionToRenderTarget(
+                region, subMeta, kDstW, kDstH, kDstW, kDstH);
+            const uint32_t w = rect.DestinationX1 - rect.DestinationX0;
+            const uint32_t h = rect.DestinationY1 - rect.DestinationY0;
+            // Blit from flipped copy surface into render target with FlipY.
+            for (uint32_t ry = 0U; ry < h; ++ry) {
+                const uint32_t srcY = rect.SourceY0 + ry;
+                const uint32_t dstY = rect.DestinationY1 - 1U - ry;
+                std::memcpy(dstAttachment.data() + (dstY * kDstW + rect.DestinationX0) * 4U,
+                            wideCopySurface.data() + (srcY * kWideSrcW + rect.SourceX0) * 4U, w * 4U);
+            }
+        }
+        // Flip dstAttachment to native memory row order to compare with subOracleDecoded.
+        std::vector<uint8_t> dstNativeOrder(kDstW * kDstH * 4U, 0U);
+        for (uint32_t y = 0U; y < kDstH; ++y) {
+            std::memcpy(dstNativeOrder.data() + y * kDstW * 4U,
+                        dstAttachment.data() + (kDstH - 1U - y) * kDstW * 4U, kDstW * 4U);
+        }
+        Require(dstNativeOrder == subOracleDecoded,
+                "in-place destination attachment update (ScaleCopyRegionToRenderTarget + FlipY) matches native oracle");
     }
 }
 
@@ -717,6 +804,74 @@ void TestPinAndRetireRules() {
     Require((retired == std::vector<uint64_t>{3U, 4U}), "both unpinned surfaces retire once frame 11 completes");
 }
 
+void TestMaterializedSpanReadback() {
+    // Strided 240x400 RGB565 copy into a 256x512 destination (outWidth=240*16, outGap=16*16):
+    // matches a screen-fade TextureCopy -> B2L DisplayTransfer layout.
+    PicaDisplayTransferView xfer{};
+    xfer.RenderTargetNamespace = 2U;
+    xfer.CompletionId = 500U;
+    xfer.AfterDrawSubmissionId = 900U;
+    xfer.InputPhysicalAddress = 0x180BB880U;
+    xfer.OutputPhysicalAddress = 0x18200000U;
+    xfer.InputWidth = 0U;
+    xfer.InputHeight = 0U;
+    xfer.OutputWidth = 240U;
+    xfer.OutputHeight = 16U;
+    xfer.TextureCopyBytes = 240U * 400U * 2U;
+    std::vector<PicaRawCopySpan> spans;
+    uint64_t inEnd = 0U, outEnd = 0U;
+    Require(WalkRawCopySpans(xfer, spans, inEnd, outEnd), "walk strided 240x400->256x512 spans");
+    Require(spans.size() == 50U, "240x400 RGB565 splits into 50 tile-row spans of 3840 bytes");
+
+    CopySurfaceMeta meta{};
+    meta.Identity = 77U;
+    meta.Namespace = 2U;
+    meta.CompletionId = 500U;
+    meta.AfterDrawSubmissionId = 900U;
+    meta.DestinationAddress = 0x18200000U;
+    meta.SourceAddress = 0x180BB880U;
+    meta.SourceWidth = 240U;
+    meta.SourceHeight = 400U;
+    meta.SourceFormat = 3U; // RGB565
+    meta.Spans = spans;
+
+    std::vector<uint8_t> materialized(240U * 400U * 2U);
+    for (size_t i = 0U; i < materialized.size(); ++i) {
+        materialized[i] = static_cast<uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+
+    // Read row 0 and row 19 (strided by 3840 + 256 = 4096 bytes each).
+    std::vector<uint8_t> row0(3840U, 0U);
+    Require(ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U, row0) &&
+                std::equal(row0.begin(), row0.end(), materialized.begin()),
+            "row 0 readback matches materialized bytes");
+
+    std::vector<uint8_t> row19(3840U, 0U);
+    Require(ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U + 19U * 4096U, row19) &&
+                std::equal(row19.begin(), row19.end(), materialized.begin() + 19 * 3840),
+            "strided row 19 readback maps across output gaps accurately");
+
+    // Address inside the 256-byte output gap between rows fails cleanly.
+    std::array<uint8_t, 16> gapBytes{};
+    Require(!ReadMaterializedCopySpanBytes(meta, materialized, 0x18200000U + 3840U, gapBytes),
+            "out-of-span gap address is rejected cleanly");
+
+    // FindCopyProducerIdentity prefers exact namespace and falls back across namespaces.
+    struct DummySurface {
+        CopySurfaceMeta Meta;
+    };
+    std::map<ProducerKey, uint64_t> producers;
+    std::map<uint64_t, DummySurface> surfaces;
+    producers[{2U, 500U, 900U}] = 77U;
+    surfaces[77U] = {meta};
+    Require(FindCopyProducerIdentity(producers, surfaces, ProducerKey{2U, 500U, 900U}) == 77U,
+            "exact namespace lookup finds producer identity");
+    Require(FindCopyProducerIdentity(producers, surfaces, ProducerKey{1U, 500U, 900U}) == 77U,
+            "cross-namespace fallback finds producer identity");
+    Require(!FindCopyProducerIdentity(producers, surfaces, ProducerKey{2U, 501U, 900U}).has_value(),
+            "unknown completion returns nullopt");
+}
+
 } // namespace
 
 int main() {
@@ -726,6 +881,7 @@ int main() {
     TestConsumerResolutionAndScaling();
     TestRowOrientationAgainstNativeOracle();
     TestPinAndRetireRules();
+    TestMaterializedSpanReadback();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

@@ -1,9 +1,11 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
+#include "starboard_runtime_toggles.h"
 #include "fast/backends/pica_ab_cycle.h"
 
 #include "sm3dl_native_pica_vulkan_bridge.h"
 #include "sm3dl_native_gpu_variant_tuner.h"
 #include "starboard_title_hooks.h"
+#include "starboard_title_identity.h"
 
 #include <algorithm>
 #include <atomic>
@@ -117,6 +119,17 @@ bool Sm3dlPicaPresentationScheduler::ViewDependencyWork(
   return mAccumulator.ViewDependencyWork(output);
 }
 
+bool Sm3dlPicaPresentationScheduler::ViewUnexecutedRawCopyWork(
+    uint64_t targetCompletionId,
+    Sm3dlPicaVisualFrameViewSample& output) {
+  return mAccumulator.ViewUnexecutedRawCopyWork(targetCompletionId, output);
+}
+
+void Sm3dlPicaPresentationScheduler::CompleteDeferredDependencyWork() {
+  mAccumulator.CompleteDependencyWork(/*executedOnGpu=*/false);
+  ++mStats.DependencyFlushes;
+}
+
 Sm3dlPicaPresentationSchedulerState
 Sm3dlPicaPresentationScheduler::CaptureState() const {
   return {mAccumulator.CaptureState(), mSnapshotCompletions};
@@ -128,6 +141,7 @@ bool Sm3dlPicaPresentationScheduler::RestoreState(
     return false;
   }
   mSnapshotCompletions = std::move(state.SnapshotCompletions);
+  mLatestNonPrimaryTransfers.clear();
   mPresentationSerial.reset();
   mExecutedDrawsThisPresentation.clear();
   return true;
@@ -281,7 +295,7 @@ namespace {
 bool SkyLastEnabled() {
   static const bool configured = [] {
 #if defined(__SWITCH__)
-    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("sky_last").c_str(), "rb")) {
+    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("sky_last").c_str(), "rb")) {
       const int first = std::fgetc(file);
       std::fclose(file);
       return first != '0';
@@ -428,14 +442,16 @@ enum class DepthPrepassMode : uint8_t { Off, On, Auto };
 DepthPrepassMode ConfiguredDepthPrepassMode() {
   static const DepthPrepassMode mode = [] {
 #if defined(__SWITCH__)
-    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("depth_prepass").c_str(), "rb")) {
+    if (std::FILE *file = std::fopen(StarboardCtr::GetTitleIdentity().SwitchConfigPath("depth_prepass").c_str(), "rb")) {
       const int first = std::fgetc(file);
       std::fclose(file);
       if (first == '0') return DepthPrepassMode::Off;
       if (first == 'a' || first == 'A') return DepthPrepassMode::Auto;
       return DepthPrepassMode::On;
     }
-    return DepthPrepassMode::Auto;
+    return StarboardCtr::GetTitleHooks().DefaultDepthPrepassOff
+               ? DepthPrepassMode::Off
+               : DepthPrepassMode::Auto;
 #else
     const char *value = std::getenv("SM3DL_DEPTH_PREPASS");
     if (value == nullptr) return DepthPrepassMode::Off;
@@ -448,7 +464,18 @@ DepthPrepassMode ConfiguredDepthPrepassMode() {
 }
 
 GpuVariantTuner &DepthPrepassTuner() {
-  static GpuVariantTuner tuner;
+  static GpuVariantTuner tuner([] {
+    GpuVariantTuner::Config cfg;
+    // Require a clear >= 6% GPU win before doubling vertex draws with a depth
+    // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
+    // 19-22 ms spikes), abort hurting trials in 2 frames, and drop a held
+    // prepass immediately if a vertex-heavy cutscene/boss spikes >= 14.5 ms.
+    cfg.MinGain = 0.06;
+    cfg.TrialPictures = 12U;
+    cfg.TrialAbortRegressFraction = 0.12;
+    cfg.HoldBSpikeMs = 14.5;
+    return cfg;
+  }());
   return tuner;
 }
 
@@ -910,6 +937,35 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   bool topSourceSkipped = false;
   const auto fills = sample.MemoryFills;
   const auto transfers = sample.DisplayTransfers;
+  // When no lower-screen overlay/modal/minimap is needed during presentation,
+  // proactively purge all non-primary snapshots in this namespace even on
+  // top-only frames with zero lower display transfers so stale gameplay lower
+  // buffers can never flash when a menu or File Select opens later.
+  if (presentation && !mBottomDisplayTransferNeeded) {
+    const SnapshotTarget topTarget =
+        MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+    bool erasedAny = false;
+    for (auto it = mSnapshotCompletions.begin();
+         it != mSnapshotCompletions.end();) {
+      if (it->first.first == renderTargetNamespace && it->first != topTarget) {
+        it = mSnapshotCompletions.erase(it);
+        erasedAny = true;
+      } else {
+        ++it;
+      }
+    }
+    if (erasedAny || !mNonPrimarySnapshotsInvalidated) {
+      backend.InvalidateNonPrimaryPicaDisplaySnapshots(
+          renderTargetNamespace, sample.TopTransfer.OutputPhysicalAddress);
+      mLatestNonPrimaryTransfers.erase(renderTargetNamespace);
+      for (auto &slot : mFreshNonPrimaryOutputs) {
+        slot.store(0U, std::memory_order_release);
+      }
+      mFreshNonPrimaryNextSlot = 0U;
+      mFreshNonPrimaryTransferCount.store(0U, std::memory_order_release);
+      mNonPrimarySnapshotsInvalidated = true;
+    }
+  }
   struct ColorTargetScreenRole {
     uint32_t Address = 0U;
     bool UpperOnlySinceWrite = false;
@@ -1030,6 +1086,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           ++it;
         }
       }
+      mLatestNonPrimaryTransfers.erase(renderTargetNamespace);
       return true;
     }
     // Never overwrite a lower-screen display snapshot from a shared colour
@@ -1061,6 +1118,40 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     mSnapshotCompletions[MakeSnapshotTarget(transfer, renderTargetNamespace)] =
         transfer.CompletionId;
+    if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
+        transfer.Transfer.TextureCopyBytes == 0U) {
+      mNonPrimarySnapshotsInvalidated = false;
+      auto &latest = mLatestNonPrimaryTransfers[renderTargetNamespace];
+      if (transfer.CompletionId >= latest.CompletionId) {
+        latest = transfer;
+      }
+      const uint32_t outAddr = transfer.OutputPhysicalAddress;
+      if (outAddr != 0U) {
+        bool found = false;
+        for (const auto &slot : mFreshNonPrimaryOutputs) {
+          if (slot.load(std::memory_order_relaxed) == outAddr) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          for (auto &slot : mFreshNonPrimaryOutputs) {
+            if (slot.load(std::memory_order_relaxed) == 0U) {
+              slot.store(outAddr, std::memory_order_release);
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            mFreshNonPrimaryOutputs[mFreshNonPrimaryNextSlot].store(
+                outAddr, std::memory_order_release);
+            mFreshNonPrimaryNextSlot =
+                (mFreshNonPrimaryNextSlot + 1U) % mFreshNonPrimaryOutputs.size();
+          }
+        }
+        mFreshNonPrimaryTransferCount.fetch_add(1U, std::memory_order_release);
+      }
+    }
     ++mStats.DisplaySnapshotsExecuted;
     topSnapshotExecuted =
         topSnapshotExecuted || SameTransfer(transfer, sample.TopTransfer);
@@ -1198,7 +1289,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       SetError(error, "PICA dependency flush cannot present a scanout");
       return false;
     }
-    mAccumulator.CompleteDependencyWork();
+    uint64_t maxRawCompletionId = 0U;
+    for (const auto& t : transfers) {
+      if (t.Transfer.TextureCopyBytes != 0U && t.CompletionId > maxRawCompletionId) {
+        maxRawCompletionId = t.CompletionId;
+      }
+    }
+    mAccumulator.CompleteDependencyWork(
+        /*executedOnGpu=*/true,
+        maxRawCompletionId != 0U ? std::optional<uint64_t>(maxRawCompletionId)
+                                 : std::nullopt);
     return true;
   }
   if (!topSnapshotExecuted) {
@@ -1245,6 +1345,21 @@ bool Sm3dlPicaPresentationScheduler::PresentExisting(
   return true;
 }
 
+bool Sm3dlPicaPresentationScheduler::PresentPreservedExisting(
+    Sm3dl::Renderer::PicaRenderBackend &backend,
+    const Sm3dlPicaDisplayTransferSubmission &transfer,
+    uint64_t renderTargetNamespace, std::string *error,
+    Sm3dl::Renderer::PicaPresentationMode mode) {
+  OptionalTimer timer(mTimings.Enabled, mTimings.PresentExistingSeconds);
+  if (!SubmitSm3dlPicaVulkanDisplayTransfer(backend, transfer, true, error,
+                                            renderTargetNamespace, false, mode)) {
+    return false;
+  }
+  ++mStats.PresentedTransfers;
+  ++mStats.ReusedSnapshots;
+  return true;
+}
+
 bool Sm3dlPicaPresentationScheduler::HasSnapshot(
     const Sm3dlPicaDisplayTransferSubmission &transfer,
     uint64_t renderTargetNamespace) const {
@@ -1260,6 +1375,17 @@ std::optional<uint64_t> Sm3dlPicaPresentationScheduler::LatestSnapshotCompletion
   const auto found = mSnapshotCompletions.find(
       MakeSnapshotTarget(transfer, renderTargetNamespace));
   if (found == mSnapshotCompletions.end()) return std::nullopt;
+  return found->second;
+}
+
+std::optional<Sm3dlPicaDisplayTransferSubmission>
+Sm3dlPicaPresentationScheduler::LatestNonPrimaryTransfer(
+    uint64_t renderTargetNamespace) const {
+  const auto found = mLatestNonPrimaryTransfers.find(renderTargetNamespace);
+  if (found == mLatestNonPrimaryTransfers.end() ||
+      found->second.CompletionId == 0U) {
+    return std::nullopt;
+  }
   return found->second;
 }
 
@@ -1280,6 +1406,13 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mExecutedDrawsThisPresentation.clear();
   mCompositionDrawScratch.clear();
   mSnapshotCompletions.clear();
+  mLatestNonPrimaryTransfers.clear();
+  mNonPrimarySnapshotsInvalidated = false;
+  for (auto &slot : mFreshNonPrimaryOutputs) {
+    slot.store(0U, std::memory_order_release);
+  }
+  mFreshNonPrimaryNextSlot = 0U;
+  mFreshNonPrimaryTransferCount.store(0U, std::memory_order_release);
   mBottomSkipTracker.Reset();
   mBottomSkipMenuGate.Reset();
   mDepthPrepassPlainFragmentL1 = {};

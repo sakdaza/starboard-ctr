@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace Sm3dlNativeGame {
@@ -12,7 +13,7 @@ namespace Sm3dlNativeGame {
 // 1. Sub-millisecond vsync / 59.94 Hz drift across the 0.0 / 1.0 phase cliff:
 //    Holding phase centered at 0.5 within the normal 1-refresh deadband
 //    ([0.75, 1.85) refreshes, re-centering when elapsed is within 0.85..1.20
-//    refreshes) prevents 59.94 Hz TVs and ±2 ms swapchain jitter from ever
+//    refreshes) prevents 59.94 Hz TVs and +/-2 ms swapchain jitter from ever
 //    causing due=0 (duplicate freeze) or spurious due=2 cadence glitches.
 // 2. Odd-parity due=2 step splits:
 //    In 30 Hz gameplay (2 refreshes per step), running due=2 when the very
@@ -27,10 +28,11 @@ namespace Sm3dlNativeGame {
 //    a clean, refresh-conserving return to (1, 1, 1, 1) at mid-bucket phase 0.5.
 class NativePairCadenceController {
 public:
-    static constexpr double kDefaultFastStepMs = 13.5;
+    static constexpr double kDefaultFastStepMs = 16.5;
     static constexpr uint32_t kDefaultFastStreakToExit = 15U;
-    static constexpr double kDefaultSlowStepMs = 16.5;
-    static constexpr uint32_t kDefaultSlowStreakToEnter = 2U;
+    static constexpr double kDefaultSlowStepMs = 20.5;
+    static constexpr double kDefaultSlowSingleRefreshMs = 16.0;
+    static constexpr uint32_t kDefaultSlowStreakToEnter = 3U;
     static constexpr double kMidBucketPhase = 0.5;
     static constexpr double kCatchUpThreshold = 1.85;
     static constexpr double kMinSteadyElapsed = 0.85;
@@ -44,6 +46,7 @@ public:
         double FastStepMs = kDefaultFastStepMs;
         uint32_t FastStreakToExit = kDefaultFastStreakToExit;
         double SlowStepMs = kDefaultSlowStepMs;
+        double SlowSingleRefreshMs = kDefaultSlowSingleRefreshMs;
         uint32_t SlowStreakToEnter = kDefaultSlowStreakToEnter;
     };
 
@@ -158,10 +161,12 @@ public:
             mInPairMode = false;
             mExitPending = false;
             mFastStreak = 0U;
-            // Proactive slow-step entry: in 30 Hz single mode, a heavy stage
-            // whose 2-refresh step exceeds one display period (wholeStepMs >=
-            // SlowStepMs) cannot finish within a 16.67 ms single-refresh window
-            // even after frame delay backs off to 0. Returning true on this
+            // Proactive slow-step entry: in 30 Hz single mode, the two refreshes
+            // of a step run in separate 16.67 ms host frames, so only enter pair
+            // mode when the step-completing refresh itself threatens 16.67 ms
+            // (stepRefreshMs >= SlowSingleRefreshMs) or the combined 2-refresh
+            // work is genuinely heavy (wholeStepMs >= SlowStepMs) for
+            // SlowStreakToEnter consecutive steps. Returning true on this
             // step-completing refresh presents both pictures of the step (Step
             // + In-Between, zero skip/dup) and moves the next pass cleanly onto
             // even-parity due=2 pair mode (33.33 ms budget).
@@ -169,9 +174,10 @@ public:
                 guestRefreshesRun == 1U && hostFrameCompletedStep &&
                 stepsCompletedThisPass == 1U && lastRefreshCompletedStep) {
                 if (hadPendingNonStep) {
-                    const double wholeStepMs =
-                        pendingNonStepMs + std::max(0.0, passStepWorkMs);
-                    if (wholeStepMs >= mConfig.SlowStepMs) {
+                    const double stepRefreshMs = std::max(0.0, passStepWorkMs);
+                    const double wholeStepMs = pendingNonStepMs + stepRefreshMs;
+                    if (wholeStepMs >= mConfig.SlowStepMs ||
+                        stepRefreshMs >= mConfig.SlowSingleRefreshMs) {
                         ++mSlowStreak;
                         if (mSlowStreak >= mConfig.SlowStreakToEnter) {
                             mInPairMode = true;
@@ -241,5 +247,84 @@ private:
     bool mPendingSingleStepHasNonStep = false;
     double mPendingSingleStepWorkMs = 0.0;
 };
+
+struct SteadyPacedRefreshPlan {
+    bool Active = false;
+    uint32_t Due = 1U;
+    uint32_t Dropped = 0U;
+    double NextPhase = NativePairCadenceController::kMidBucketPhase;
+};
+
+// Universal mid-bucket phase deadband for paced 60 Hz and 30 Hz presentation
+// modes that do not run NativePairCadenceController (native 60 Hz titles,
+// 30 FPS mode, early_frame_slot, and desktop 60/30 Hz).
+// Holding guest-refresh phase centered at 0.5 within the normal refresh
+// deadband eliminates 0-then-2 (repeat + superseded frame) oscillation from
+// microsecond VSync slew jitter, 59.94 Hz TVs, and post-hitch recovery.
+[[nodiscard]] inline SteadyPacedRefreshPlan
+PlanSteadyPacedRefreshes(uint32_t targetRateHz, double elapsedRefreshes,
+                         double currentPhase,
+                         bool allowDoubleCatchUp = true) noexcept {
+    const double clampedElapsed = std::max(0.0, elapsedRefreshes);
+    const double clampedPhase = std::max(0.0, currentPhase);
+    constexpr double kMid = NativePairCadenceController::kMidBucketPhase;
+    constexpr double kDiscontinuity =
+        NativePairCadenceController::kDiscontinuityRefreshes;
+    if (targetRateHz == 60U) {
+        if (clampedElapsed >= kDiscontinuity) {
+            return {true, 1U, 0U, kMid};
+        }
+        const double total = clampedPhase + clampedElapsed;
+        if (total < 0.25) {
+            return {true, 0U, 0U, total};
+        }
+        if (total < NativePairCadenceController::kCatchUpThreshold) {
+            const double nextPhase =
+                (clampedElapsed >= NativePairCadenceController::kMinSteadyElapsed &&
+                 clampedElapsed <= NativePairCadenceController::kMaxSteadyElapsed)
+                    ? kMid
+                    : std::clamp(total - 1.0, 0.25, 0.85);
+            return {true, 1U, 0U, nextPhase};
+        }
+        const uint32_t owed =
+            static_cast<uint32_t>(std::floor(total + 1.0e-9));
+        if (!allowDoubleCatchUp) {
+            // Native 60 Hz titles run 1 full guest+GX frame per refresh. Running
+            // 2 refreshes inside one 16.67 ms host frame after a stage-load hitch
+            // takes 20-30 ms, misses the next VBlank, and triggers a multi-frame
+            // catch-up death spiral. Drop excess catch-up debt cleanly and return
+            // immediately to a single 60 Hz refresh centered at mid-bucket.
+            const uint32_t dropped = owed > 1U ? (owed - 1U) : 0U;
+            return {true, 1U, dropped, kMid};
+        }
+        const uint32_t consumed = std::max<uint32_t>(owed, 2U);
+        const uint32_t dropped = consumed > 2U ? (consumed - 2U) : 0U;
+        const double nextPhase =
+            std::clamp(total - static_cast<double>(consumed), 0.0, 0.85);
+        return {true, 2U, dropped, nextPhase};
+    }
+    if (targetRateHz == 30U) {
+        if (clampedElapsed >= kDiscontinuity) {
+            return {true, 2U, 0U, kMid};
+        }
+        const double total = clampedPhase + clampedElapsed;
+        if (total < 0.75) {
+            return {true, 0U, 0U, total};
+        }
+        if (total < 1.35) {
+            return {true, 1U, 0U, std::clamp(total - 1.0, 0.0, 0.85)};
+        }
+        const uint32_t owed =
+            static_cast<uint32_t>(std::floor(total + 1.0e-9));
+        const uint32_t consumed = std::max<uint32_t>(owed, 2U);
+        const uint32_t dropped = consumed > 2U ? (consumed - 2U) : 0U;
+        const double nextPhase =
+            (clampedElapsed >= 1.60 && clampedElapsed <= 2.40)
+                ? kMid
+                : std::clamp(total - static_cast<double>(consumed), 0.0, 0.85);
+        return {true, 2U, dropped, nextPhase};
+    }
+    return {};
+}
 
 } // namespace Sm3dlNativeGame

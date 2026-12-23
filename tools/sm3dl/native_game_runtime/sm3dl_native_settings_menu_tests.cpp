@@ -4,6 +4,7 @@
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
 #include "starboard_title_hooks.h"
+#include "starboard_ui_i18n.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
 
 #include <array>
@@ -100,6 +101,22 @@ int main() {
         Require(!plain.DefaultOn && BuildTitleSettingRow(plain, std::nullopt).Current == 0 &&
                     BuildTitleSettingRow(plain, std::nullopt).DefaultValue == 0,
                 "a plain title toggle stays off by default");
+        static constexpr std::array<StarboardCtr::TitleSettingOption, 5> kCenteredOpts{{
+            {"Very close", std::string_view("very_close")},
+            {"Close", std::string_view("close")},
+            {"Normal", std::nullopt},
+            {"Far", std::string_view("far")},
+            {"Very far", std::string_view("very_far")},
+        }};
+        const StarboardCtr::TitleSettingRowSpec centered{
+            "cam_dist", "cam_dist", "TEST_CAM_DIST", "Camera distance", "Adjust zoom", kCenteredOpts, "Camera"};
+        const Row centeredFresh = BuildTitleSettingRow(centered, std::nullopt);
+        Require(centeredFresh.Current == 2 && centeredFresh.Configured == 2 && centeredFresh.DefaultValue == 2,
+                "option list with nullopt FileValue at index 2 defaults to index 2");
+        Require(BuildTitleSettingRow(centered, std::string("close")).Current == 1 &&
+                    BuildTitleSettingRow(centered, std::string("very_far")).Current == 4 &&
+                    BuildTitleSettingRow(centered, std::string("very_close")).Current == 0,
+                "saved string FileValues map cleanly across reordered options");
 
         // A value set from outside the menu's own controls.
         std::vector<Row> rows;
@@ -640,8 +657,16 @@ int main() {
             r.Label = "Distance fog";
             r.Category = "Display";
             r.When = Applies::Now;
-            r.Values = {{"off", std::string("0"), 0U}, {"on", std::string("1"), 0U}};
-            r.Configured = r.Current = 1;
+            r.Values = {
+                {"0%", std::string("0"), 0U},   {"10%", std::string("10"), 0U},
+                {"20%", std::string("20"), 0U}, {"30%", std::string("30"), 0U},
+                {"40%", std::string("40"), 0U}, {"50%", std::string("50"), 0U},
+                {"60%", std::string("60"), 0U}, {"70%", std::string("70"), 0U},
+                {"80%", std::string("80"), 0U}, {"90%", std::string("90"), 0U},
+                {"100%", std::string("100"), 0U},
+            };
+            r.Configured = r.Current = 10;
+            r.IsSlider = true;
             rows.push_back(std::move(r));
         }
         {
@@ -680,18 +705,24 @@ int main() {
         Require(ch.has_value() && display.Find("hide_hud")->Current == 0 && !display.FileText(0U).has_value(),
                 "hide_hud toggles back off and deletes file");
 
-        // distance_fog: default on -> off ("0") -> on ("1").
+        // distance_fog: slider 0%..100% (default 100%, clamps without wrapping).
         Step(display, down); Step(display, none);
-        Require(display.Selected() == 1U && display.Find("distance_fog")->Current == 1,
-                "distance_fog defaults to on");
+        Require(display.Selected() == 1U && display.Find("distance_fog")->Current == 10 &&
+                    display.Find("distance_fog")->IsSlider,
+                "distance_fog defaults to 100% slider");
         Step(display, left, &ch); Step(display, none);
-        Require(ch.has_value() && display.Find("distance_fog")->Current == 0 &&
-                    display.FileText(1U) == std::optional<std::string>("0"),
-                "distance_fog off writes 0 so disabled state persists");
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 9 &&
+                    display.FileText(1U) == std::optional<std::string>("90"),
+                "distance_fog Left steps down from 100% to 90% and writes 90");
         Step(display, right, &ch); Step(display, none);
-        Require(ch.has_value() && display.Find("distance_fog")->Current == 1 &&
-                    display.FileText(1U) == std::optional<std::string>("1"),
-                "distance_fog on writes 1");
+        Require(ch.has_value() && display.Find("distance_fog")->Current == 10 &&
+                    display.FileText(1U) == std::optional<std::string>("100"),
+                "distance_fog Right steps back up to 100% and writes 100");
+        // Slider clamps at 100% rather than wrapping to 0%.
+        ch.reset();
+        Step(display, right, &ch); Step(display, none);
+        Require(!ch.has_value() && display.Find("distance_fog")->Current == 10,
+                "distance_fog slider clamps at 100%");
 
         // hd_texture_scale: Full (nullopt) -> Half ("half") -> Quarter ("quarter"), wraps on Left/Right.
         Step(display, down); Step(display, none);
@@ -1682,10 +1713,11 @@ int main() {
             Require(!m.HoldsInput(), "releasing ZR releases pad");
         }
 
-        // 2. TitleHooks::ShowSystemMiiSettings defaults to false while ShowMiiSettings stays true.
+        // 2. TitleHooks::ShowSystemMiiSettings defaults to false while ShowMiiSettings and ShowMotionSettings stay true.
         {
             const auto savedHooks = StarboardCtr::GetTitleHooks();
             Require(savedHooks.ShowMiiSettings, "ShowMiiSettings stays true by default for Mii Picker");
+            Require(savedHooks.ShowMotionSettings, "ShowMotionSettings stays true by default for gyro titles");
             Require(!savedHooks.ShowSystemMiiSettings,
                     "ShowSystemMiiSettings defaults to false to keep System tab uncluttered");
         }
@@ -1828,6 +1860,172 @@ int main() {
                 }
             }
             Require(!hasDuplicate, "RebindWithAutoSwap preserves zero-duplicate invariant");
+        }
+
+        // 5. Shared Starboard UI localisation (all 11 languages + title callback + dynamic patterns + glyph corpus).
+        {
+            using Sm3dlNativeGame::CollectUiGlyphCorpus;
+            using Sm3dlNativeGame::TranslateUiCStr;
+            using Sm3dlNativeGame::TranslateUiDynamic;
+            using Sm3dlNativeGame::TranslateUiText;
+            const std::array<const char*, 11> langs = {
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant"};
+            for (const char* lang : langs) {
+                const char* settingsTr = TranslateUiText("Settings", lang);
+                Require(settingsTr != nullptr && settingsTr[0] != '\0',
+                        "Settings translates for every supported language");
+                const char* displayTr = TranslateUiText("Display", lang);
+                Require(displayTr != nullptr && displayTr[0] != '\0',
+                        "Display translates for every supported language");
+                const char* controlsTr = TranslateUiText("Controls", lang);
+                Require(controlsTr != nullptr && controlsTr[0] != '\0',
+                        "Controls translates for every supported language");
+                const char* dpadTr = TranslateUiText("D-Pad Up", lang);
+                Require(dpadTr != nullptr && dpadTr[0] != '\0',
+                        "D-Pad direction labels translate for every supported language");
+                Require(TranslateUiText("Left stick deadzone", lang) != nullptr &&
+                            TranslateUiText("Right stick deadzone", lang) != nullptr,
+                        "Deadzone slider labels match shared table keys");
+                Require(TranslateUiText("Player 2 joined", lang) != nullptr &&
+                            TranslateUiText("Player 2 left", lang) != nullptr &&
+                            TranslateUiText("Saving state...", lang) != nullptr &&
+                            TranslateUiText("Loading state...", lang) != nullptr &&
+                            TranslateUiText("Button mapping reset", lang) != nullptr &&
+                            TranslateUiText("Rebind cancelled", lang) != nullptr,
+                        "Co-op, savestate, and button-mapping toasts translate in all 11 languages");
+                const std::string dynFollow = TranslateUiDynamic("Follow Switch system language (active: English)", lang);
+                Require(dynFollow != "Follow Switch system language (active: English)",
+                        "Dynamic Follow Switch language translates for every supported language");
+                const std::string dynOvrQuick = TranslateUiDynamic("Overwrite Slot 1 with Quick save?", lang);
+                Require(dynOvrQuick.find("with Quick save") == std::string::npos,
+                        "Overwrite with Quick save pattern takes precedence over generic Overwrite");
+                const std::string dynResetBind = TranslateUiDynamic("Reset Jump -> A", lang);
+                Require(dynResetBind != "Reset Jump -> A" &&
+                            dynResetBind.find(" -> ") != std::string::npos,
+                        "Reset action -> button uses its own result pattern instead of Reset <tab>");
+                const std::string dynBound = TranslateUiDynamic("Bound Jump -> B", lang);
+                Require(dynBound != "Bound Jump -> B",
+                        "Bound action -> button translates for every supported language");
+                const std::string dynCopied = TranslateUiDynamic("Copied Quick to Slot 1", lang);
+                Require(dynCopied != "Copied Quick to Slot 1",
+                        "Copied Quick to slot translates for every supported language");
+                const std::string dynPreset = TranslateUiDynamic("Preset: Classic", lang);
+                Require(dynPreset != "Preset: Classic",
+                        "Preset toast translates for every supported language");
+            }
+            Require(TranslateUiText("Settings", "en") == nullptr, "English returns nullptr (pass-through)");
+            Require(std::string(TranslateUiCStr("Settings", "en")) == "Settings", "English CStr passes through");
+            Require(std::string(TranslateUiCStr("Display", "de")) == "Anzeige", "German Display lookup");
+            Require(std::string(TranslateUiCStr("Controls", "fr")) == "Commandes", "French Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "es")) == "Controles", "Spanish Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "it")) == "Comandi", "Italian Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "nl")) == "Besturing", "Dutch Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "pt")) == "Controlos", "Portuguese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ru")) == "\xD0\xA3\xD0\xBF\xD1\x80\xD0\xB0\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5", "Russian Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ja")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Japanese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "ko")) == "\xEC\xA1\xB0\xEC\x9E\x91", "Korean Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "zh-Hans")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Simplified Chinese Controls lookup");
+            Require(std::string(TranslateUiCStr("Controls", "zh-Hant")) == "\xE6\x93\x8D\xE4\xBD\x9C", "Traditional Chinese Controls lookup");
+            Require(!CollectUiGlyphCorpus("ko").empty() &&
+                        !CollectUiGlyphCorpus("zh-Hans").empty() &&
+                        !CollectUiGlyphCorpus("zh-Hant").empty(),
+                    "CollectUiGlyphCorpus supplies non-empty CJK glyph corpora");
+            Require(std::string(TranslateUiCStr("Close", "fr")) == "Fermer", "French Close verb lookup");
+            Require(std::string(TranslateUiCStr("Close (distance)", "fr")) == "Proche", "French Close distance lookup");
+            Require(std::string(TranslateUiCStr("Close", "de")) == "Schlie\xC3\x9F""en", "German Close verb lookup");
+            Require(std::string(TranslateUiCStr("Close (distance)", "de")) == "Nah", "German Close distance lookup");
+            Require(TranslateUiDynamic("Follow Switch system language (active: Deutsch)", "de") ==
+                        "Switch-Systemsprache folgen (aktiv: Deutsch)",
+                    "Dynamic Follow Switch language translation");
+            Require(TranslateUiDynamic("Hold L3 + R3 for 0.5s to open or close Settings", "fr") ==
+                        "Maintenir L3 + R3 0,5 s pour ouvrir/fermer",
+                    "Dynamic Hold combo translation");
+            Require(TranslateUiDynamic("Overwrite Slot 2?", "de") ==
+                        "Platz 2 \xC3\xBC""berschreiben?",
+                    "Dynamic Overwrite slot translation");
+            Require(TranslateUiDynamic("Reset Display", "de") ==
+                        "Anzeige zur\xC3\xBC""cksetzen",
+                    "Dynamic Reset tab translation");
+
+            // TitleSettingsProvider::TranslateText takes precedence over shared table.
+            const auto savedHooks = StarboardCtr::GetTitleHooks();
+            auto custom = savedHooks;
+            custom.Settings.TranslateText = [](std::string_view key, std::string_view lang) noexcept -> const char* {
+                if (key == "Custom Title Row" && lang == "de") return "Eigene Zeile";
+                if (key == "Display" && lang == "de") return "Titel-Anzeige";
+                return nullptr;
+            };
+            StarboardCtr::SetTitleHooks(custom);
+            Require(std::string(TranslateUiCStr("Custom Title Row", "de")) == "Eigene Zeile",
+                    "Title TranslateText resolves title-specific string");
+            Require(std::string(TranslateUiCStr("Display", "de")) == "Titel-Anzeige",
+                    "Title TranslateText overrides shared table when non-null");
+            Require(std::string(TranslateUiCStr("Controls", "de")) == "Steuerung",
+                    "Null title TranslateText falls back to shared table");
+            StarboardCtr::SetTitleHooks(savedHooks);
+        }
+
+        // 6. Camera -> Invert aim (Off / X / Y / Both) visibility gating, persistence, and reset.
+        {
+            Require(ShowRightStickAimInvertRows(true, true) &&
+                        ShowRightStickAimInvertRows(true, false) &&
+                        ShowRightStickAimInvertRows(false, true) &&
+                        !ShowRightStickAimInvertRows(false, false),
+                    "ShowRightStickAimInvertRows must hide row on titles without right-stick/motion aim");
+
+            auto makeAimRow = []() {
+                Row r;
+                r.Key = r.File = "invert_aim";
+                r.Label = "Invert aim";
+                r.When = Applies::Now;
+                r.Values = {
+                    {"Off", std::nullopt, 0U},
+                    {"X", std::string("x"), 0U},
+                    {"Y", std::string("y"), 0U},
+                    {"Both", std::string("both"), 0U},
+                };
+                r.Configured = r.Current = 0;
+                r.DefaultValue = 0;
+                r.Resettable = true;
+                return r;
+            };
+            auto buildMenuForAim = [&](bool rightStickCamera, bool motionAim) {
+                std::vector<Row> raw;
+                raw.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
+                raw.push_back(makeAimRow());
+                std::vector<RowPlacement> placements;
+                placements.push_back({"left_stick_deadzone", "Controls", "Left deadzone"});
+                if (ShowRightStickAimInvertRows(rightStickCamera, motionAim)) {
+                    placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
+                }
+                return Menu(ApplyRowPlacements(std::move(raw), placements, false));
+            };
+
+            // Title without right-stick camera or motion aim: row stays hidden.
+            Menu hiddenMenu = buildMenuForAim(false, false);
+            Require(hiddenMenu.Find("invert_aim") != nullptr && hiddenMenu.Find("invert_aim")->Hidden,
+                    "Invert aim must stay hidden on titles without right-stick/motion aim");
+
+            // Title with right-stick/motion aim: visible under Camera, default Off, persists x/y/both, resets cleanly.
+            Menu aimMenu = buildMenuForAim(false, true);
+            const Row* aim = aimMenu.Find("invert_aim");
+            Require(aim != nullptr && !aim->Hidden && aim->Category == "Camera" && aim->Current == 0,
+                    "Invert aim must be visible under Camera with default Off");
+            const auto chX = aimMenu.SetRowValue("invert_aim", 1);
+            Require(chX.has_value() && aimMenu.FileText(chX->RowIndex) == std::optional<std::string>("x"),
+                    "Setting Invert aim to X must persist 'x'");
+            const auto chY = aimMenu.SetRowValue("invert_aim", 2);
+            Require(chY.has_value() && aimMenu.FileText(chY->RowIndex) == std::optional<std::string>("y"),
+                    "Setting Invert aim to Y must persist 'y'");
+            const auto chBoth = aimMenu.SetRowValue("invert_aim", 3);
+            Require(chBoth.has_value() && aimMenu.FileText(chBoth->RowIndex) == std::optional<std::string>("both"),
+                    "Setting Invert aim to Both must persist 'both'");
+            aimMenu.SelectCategory(1U); // Camera
+            const auto resetRes = aimMenu.ResetActiveCategory();
+            Require(resetRes.size() == 1U &&
+                        aimMenu.Find("invert_aim")->Current == 0 &&
+                        !aimMenu.FileText(chBoth->RowIndex).has_value(),
+                    "ResetActiveCategory must reset Invert aim to Off and remove config file");
         }
     }
 
