@@ -2,6 +2,7 @@
 #include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 #include "sm3dl_native_a32_memory.h"
+#include "sm3dl_native_load_boost.h"
 
 #include <atomic>
 #include <bit>
@@ -1256,9 +1257,19 @@ Sm3dlWholeAotFlow sm3dl_native_yaz0_decomp_fast_c(
     if (context == nullptr || state == nullptr) {
         return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
     }
+    const uint32_t decompPc = GetCtrYaz0DecompPc();
+    const int64_t yieldDeadlineNs =
+        (decompPc != 0U && NativeCurrentThreadIsSecondary())
+            ? NativeSecondaryYieldDeadlineNs()
+            : 0;
     uint32_t retVal = 0U;
     uint32_t faultAddr = 0U;
-    if (!ExecuteCtrYaz0Decomp(context->Memory, state->R[0], state->R[1], retVal, faultAddr)) {
+    const CtrYaz0ExecStatus status = ExecuteCtrYaz0DecompEx(
+        context->Memory, state->R[0], state->R[1], yieldDeadlineNs, retVal, faultAddr);
+    if (status == CtrYaz0ExecStatus::Yielded) {
+        return Sm3dlAotBlockLimit(*context, decompPc);
+    }
+    if (status == CtrYaz0ExecStatus::Faulted) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
     }
     state->R[0] = retVal;
@@ -1272,9 +1283,23 @@ Sm3dlWholeAotFlow sm3dl_native_yaz0_stream_fast_c(
     if (context == nullptr || state == nullptr) {
         return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
     }
+    const uint32_t streamPc = GetCtrYaz0StreamDecompPc();
+    const int64_t yieldDeadlineNs =
+        (streamPc != 0U && NativeCurrentThreadIsSecondary())
+            ? NativeSecondaryYieldDeadlineNs()
+            : 0;
     uint32_t retVal = 0U;
     uint32_t faultAddr = 0U;
-    if (!ExecuteCtrYaz0StreamDecomp(context->Memory, state->R[0], state->R[1], state->R[2], retVal, faultAddr)) {
+    uint32_t consumedSrc = 0U;
+    const CtrYaz0ExecStatus status = ExecuteCtrYaz0StreamDecompEx(
+        context->Memory, state->R[0], state->R[1], state->R[2],
+        yieldDeadlineNs, retVal, faultAddr, consumedSrc);
+    if (status == CtrYaz0ExecStatus::Yielded) {
+        state->R[1] += consumedSrc;
+        state->R[2] -= consumedSrc;
+        return Sm3dlAotBlockLimit(*context, streamPc);
+    }
+    if (status == CtrYaz0ExecStatus::Faulted) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
     }
     state->R[0] = retVal;
@@ -1916,6 +1941,54 @@ Sm3dlWholeAotFlow sm3dl_native_aeabi_vec_ctor_fast_c(
             --context->BlocksRemaining;
         }
         return {Sm3dlWholeAotFlowKind::Returned, origLr, 0U};
+    }
+    // Fast path for trivial ARM32 zero-filling leaf constructors of 4/8/12/16-byte
+    // structs (e.g. `mov r1, #0; str r1, [r0, #0..elemSize-4]; bx lr`), collapsing
+    // tens of thousands of nested guest calls into one native FillGuestBytes.
+    if ((ctorPc & 3U) == 0U && elemSize >= 4U && elemSize <= 16U && (elemSize & 3U) == 0U) {
+        const uint32_t storeWords = elemSize / 4U;
+        uint32_t w0 = 0U;
+        uint32_t wLast = 0U;
+        NativeA32Memory& mem = context->Memory;
+        if (mem.ReadFast<uint32_t>(ctorPc, &w0) &&
+            (w0 & 0xFFFF0FFFU) == 0xE3A00000U && // mov rRd, #0
+            mem.ReadFast<uint32_t>(ctorPc + (storeWords + 1U) * 4U, &wLast) &&
+            wLast == 0xE12FFF1EU) { // bx lr
+            const uint32_t zeroReg = (w0 >> 12U) & 0xFU;
+            if (zeroReg >= 1U && zeroReg <= 3U) {
+                bool allZeroStores = true;
+                uint32_t seenMask = 0U;
+                for (uint32_t k = 0U; k < storeWords; ++k) {
+                    uint32_t sw = 0U;
+                    if (!mem.ReadFast<uint32_t>(ctorPc + (k + 1U) * 4U, &sw) ||
+                        (sw & 0xFFFFF000U) != (0xE5800000U | (zeroReg << 12U))) {
+                        allZeroStores = false;
+                        break;
+                    }
+                    const uint32_t off = sw & 0xFFFU;
+                    if ((off & 3U) != 0U || off >= elemSize) {
+                        allZeroStores = false;
+                        break;
+                    }
+                    seenMask |= (1U << (off / 4U));
+                }
+                if (allZeroStores && seenMask == ((1U << storeWords) - 1U)) {
+                    const uint64_t totalBytes =
+                        static_cast<uint64_t>(elemSize) * static_cast<uint64_t>(count);
+                    if (totalBytes <= 0x10000000ULL) {
+                        uint32_t faultAddress = 0U;
+                        if (!mem.FillGuestBytes(arrayPtr, static_cast<uint32_t>(totalBytes), 0U, &faultAddress)) {
+                            return sm3dl_asm_memory_fault(context, origLr, faultAddress);
+                        }
+                        state->R[0] = arrayPtr;
+                        if (context->BlocksRemaining != 0U) {
+                            --context->BlocksRemaining;
+                        }
+                        return {Sm3dlWholeAotFlowKind::Returned, origLr, 0U};
+                    }
+                }
+            }
+        }
     }
     const CtrFastThumbTargets targets = GetCtrFastThumbTargets();
     const uint32_t basePc = targets.AeabiVecCtorNoCookieNoDtorPc;
@@ -2610,6 +2683,254 @@ Sm3dlWholeAotFlow sm3dl_native_sincos_idx_fast_c(
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_eflk_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwEflkFind(context->Memory, state->R[0], state->R[1],
+                                  result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_slnk_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwSlnkFind(context->Memory, state->R[0], state->R[1],
+                                  result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_res_table_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0xFFFFFFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastResTableFind(context->Memory, state->R[0], state->R[1],
+                                    state->R[2], result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_strpair_neg1_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0xFFFFFFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwStrPairFind(context->Memory, state->R[0], state->R[1],
+                                     0xFFFFFFFFU, result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_strpair_u16max_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0x0000FFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwStrPairFind(context->Memory, state->R[0], state->R[1],
+                                     0x0000FFFFU, result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+namespace {
+uint32_t gSm3dlFastSeadSlotArrayDefaultSlotOff = 0U;
+uint32_t gSm3dlFastNwBchVramFlagAddr = 0U;
+uint32_t gSm3dlFastKclCollisionInitPc = 0U;
+uint32_t gSm3dlFastKclCollisionInitNewPc = 0U;
+uint32_t gSm3dlFastKclCollisionInitGlobAddr = 0U;
+} // namespace
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_sead_slot_array_find_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t result = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastSeadSlotArrayFind(
+            context->Memory, state->R[0], state->R[1],
+            static_cast<int32_t>(state->R[2]),
+            gSm3dlFastSeadSlotArrayDefaultSlotOff, result, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = result;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_bch_relocate_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwBchRelocate(
+            context->Memory, state->R[0], state->R[2], state->R[3],
+            state->R[13], gSm3dlFastNwBchVramFlagAddr, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    // ARM AAPCS struct-return convention leaves R0 pointing to outResultAddr.
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr ||
+        gSm3dlFastKclCollisionInitPc == 0U || gSm3dlFastKclCollisionInitNewPc == 0U ||
+        gSm3dlFastKclCollisionInitGlobAddr == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t thisPtr = state->R[0];
+    const uint32_t kclData = state->R[1];
+    const uint32_t heapPtr = state->R[3];
+    const uint32_t origR4 = state->R[4];
+    const uint32_t origR5 = state->R[5];
+    const uint32_t origR6 = state->R[6];
+    const uint32_t origR7 = state->R[7];
+    const uint32_t origR8 = state->R[8];
+    const uint32_t origR9 = state->R[9];
+    const uint32_t origR10 = state->R[10];
+    const uint32_t origSp = state->R[13];
+    const uint32_t origLr = state->R[14];
+    const uint32_t origVfp[4] = {
+        guest->vfp[16], guest->vfp[17], guest->vfp[18], guest->vfp[19],
+    };
+
+    NativeA32Memory& memory = context->Memory;
+    uint32_t faultAddress = 0U;
+    uint32_t hdrWords[4]{};
+    if (!memory.WriteFast<uint32_t>(thisPtr + 180U, kclData, &faultAddress)) {
+        return sm3dl_asm_memory_fault(context, gSm3dlFastKclCollisionInitPc, faultAddress);
+    }
+    for (uint32_t k = 0U; k < 4U; ++k) {
+        if (!memory.ReadFast<uint32_t>(kclData + k * 4U, &hdrWords[k], &faultAddress) ||
+            !memory.WriteFast<uint32_t>(thisPtr + 184U + k * 4U, hdrWords[k], &faultAddress)) {
+            return sm3dl_asm_memory_fault(context, gSm3dlFastKclCollisionInitPc, faultAddress);
+        }
+    }
+    for (uint32_t k = 0U; k < 4U; ++k) {
+        if (!memory.WriteFast<uint32_t>(kclData + k * 4U, hdrWords[k] + kclData, &faultAddress)) {
+            return sm3dl_asm_memory_fault(context, gSm3dlFastKclCollisionInitPc, faultAddress);
+        }
+    }
+    const uint32_t triBytes = (hdrWords[3] + kclData) - (hdrWords[2] + kclData);
+    const int32_t triCount = static_cast<int32_t>(triBytes >> 4U);
+    if (triCount > 0) {
+        // Push the exact 48-byte ARM32 prologue frame (`push {r4-r10, lr}; vpush {d8, d9}`)
+        // so any mid-allocation BlockLimit or SVC resumes transparently at +0x8C.
+        const uint32_t newSp = origSp - 48U;
+        const uint32_t frameWords[12] = {
+            origVfp[0], origVfp[1], origVfp[2], origVfp[3],
+            origR4, origR5, origR6, origR7, origR8, origR9, origR10, origLr,
+        };
+        if (!memory.WriteWordsFast(newSp, frameWords, 12U)) {
+            for (uint32_t k = 0U; k < 12U; ++k) {
+                if (!memory.WriteFast<uint32_t>(newSp + k * 4U, frameWords[k], &faultAddress)) {
+                    return sm3dl_asm_memory_fault(context, gSm3dlFastKclCollisionInitPc, faultAddress);
+                }
+            }
+        }
+        const uint32_t resumePc = gSm3dlFastKclCollisionInitPc + 0x8CU;
+        state->R[0] = static_cast<uint32_t>(triCount) << 3U;
+        state->R[1] = heapPtr;
+        state->R[2] = 4U;
+        state->R[4] = thisPtr;
+        state->R[5] = kclData;
+        state->R[6] = static_cast<uint32_t>(triCount);
+        state->R[13] = newSp;
+        state->R[14] = resumePc;
+
+        const CtrFastNestedLoopFn runNested = GetCtrFastNestedLoopRunner();
+        uint32_t flowKind = 0U;
+        uint32_t flowPc = 0U;
+        uint32_t flowDetail = 0U;
+        if (runNested == nullptr ||
+            !runNested(guest, context, state, gSm3dlFastKclCollisionInitNewPc, resumePc,
+                       &flowKind, &flowPc, &flowDetail)) {
+            return {Sm3dlWholeAotFlowKind::Branch, gSm3dlFastKclCollisionInitNewPc, 0U};
+        }
+        const auto kind = static_cast<Sm3dlWholeAotFlowKind>(flowKind);
+        if (!((kind == Sm3dlWholeAotFlowKind::Returned ||
+               kind == Sm3dlWholeAotFlowKind::Branch) &&
+              flowPc == resumePc)) {
+            return {kind, flowPc, flowDetail};
+        }
+        const uint32_t allocPtr = state->R[0];
+        if (allocPtr != 0U) {
+            if (!memory.FillGuestBytes(allocPtr, static_cast<uint32_t>(triCount) << 3U, 0U, &faultAddress) ||
+                !memory.WriteFast<uint32_t>(thisPtr + 204U, allocPtr, &faultAddress) ||
+                !memory.WriteFast<uint32_t>(thisPtr + 200U, static_cast<uint32_t>(triCount), &faultAddress)) {
+                return sm3dl_asm_memory_fault(context, resumePc, faultAddress);
+            }
+        }
+    }
+
+    if (!ExecuteCtrFastKclCollisionFinish(
+            memory, thisPtr, kclData, gSm3dlFastKclCollisionInitGlobAddr, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, gSm3dlFastKclCollisionInitPc, faultAddress);
+    }
+    state->R[0] = gSm3dlFastKclCollisionInitGlobAddr;
+    state->R[4] = origR4;
+    state->R[5] = origR5;
+    state->R[6] = origR6;
+    state->R[7] = origR7;
+    state->R[8] = origR8;
+    state->R[9] = origR9;
+    state->R[10] = origR10;
+    state->R[13] = origSp;
+    state->R[14] = origLr;
+    guest->vfp[16] = origVfp[0];
+    guest->vfp[17] = origVfp[1];
+    guest->vfp[18] = origVfp[2];
+    guest->vfp[19] = origVfp[3];
+    if (context->BlocksRemaining != 0U) {
+        --context->BlocksRemaining;
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, origLr, 0U};
+}
+
 } // extern "C"
 
 namespace Sm3dlNativeGame {
@@ -2621,6 +2942,24 @@ void SetCtrFastMathTables(const CtrFastMathTables& tables) noexcept {
 
 CtrFastMathTables GetCtrFastMathTables() noexcept {
     return {gSm3dlFastAtanIdxTableAddr, gSm3dlFastSinCosTableAddr};
+}
+
+void SetCtrFastRuntimeExtraConfig(const CtrFastRuntimeExtraConfig& config) noexcept {
+    gSm3dlFastSeadSlotArrayDefaultSlotOff = config.SeadSlotArrayDefaultSlotOff;
+    gSm3dlFastNwBchVramFlagAddr = config.NwBchVramFlagAddr;
+    gSm3dlFastKclCollisionInitPc = config.KclCollisionInitPc;
+    gSm3dlFastKclCollisionInitNewPc = config.KclCollisionInitNewPc;
+    gSm3dlFastKclCollisionInitGlobAddr = config.KclCollisionInitGlobAddr;
+}
+
+CtrFastRuntimeExtraConfig GetCtrFastRuntimeExtraConfig() noexcept {
+    return {
+        gSm3dlFastSeadSlotArrayDefaultSlotOff,
+        gSm3dlFastNwBchVramFlagAddr,
+        gSm3dlFastKclCollisionInitPc,
+        gSm3dlFastKclCollisionInitNewPc,
+        gSm3dlFastKclCollisionInitGlobAddr,
+    };
 }
 
 } // namespace Sm3dlNativeGame
@@ -3020,6 +3359,13 @@ __asm__(
     "  cbz  x11, .Lsc_slow\n"
     "  add  x10, x10, x8\n"
     "  add  x11, x11, x9\n"
+    // Fast byte-0 check avoids ~25 cycles of NEON uminv/umaxv/fmov stalls on
+    // the >95% of linear-search misses that differ in their first character.
+    "  ldrb w13, [x10]\n"
+    "  ldrb w14, [x11]\n"
+    "  cmp  w13, w14\n"
+    "  b.ne .Lsc_diff\n"
+    "  cbz  w13, .Lsc_eq\n"
     "  and  w12, w8, #4095\n"
     "  and  w13, w9, #4095\n"
     "  cmp  w12, w13\n"
@@ -3076,6 +3422,11 @@ __asm__(
     "  cbz  x11, .Lse_slow\n"
     "  add  x10, x10, x8\n"
     "  add  x11, x11, x9\n"
+    "  ldrb w13, [x10]\n"
+    "  ldrb w14, [x11]\n"
+    "  cmp  w13, w14\n"
+    "  b.ne .Lse_ne\n"
+    "  cbz  w13, .Lse_eq\n"
     "  and  w12, w8, #4095\n"
     "  and  w13, w9, #4095\n"
     "  cmp  w12, w13\n"
@@ -5268,5 +5619,61 @@ __asm__(
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lsincos_slow, sm3dl_native_sincos_idx_fast_c\n"
     ".size sm3dl_fast_sincos_idx_entry, .-sm3dl_fast_sincos_idx_entry\n"
+    // O(1) hash-cached NintendoWare/CTR linear string-table search entries.
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_eflk_find_entry\n"
+    ".type sm3dl_fast_nw_eflk_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_eflk_find_entry, sm3dl_native_nw_eflk_find_fast_c\n"
+    ".size sm3dl_fast_nw_eflk_find_entry, .-sm3dl_fast_nw_eflk_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_slnk_find_entry\n"
+    ".type sm3dl_fast_nw_slnk_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_slnk_find_entry, sm3dl_native_nw_slnk_find_fast_c\n"
+    ".size sm3dl_fast_nw_slnk_find_entry, .-sm3dl_fast_nw_slnk_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_strpair_neg1_entry\n"
+    ".type sm3dl_fast_nw_strpair_neg1_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_strpair_neg1_entry, sm3dl_native_nw_strpair_neg1_fast_c\n"
+    ".size sm3dl_fast_nw_strpair_neg1_entry, .-sm3dl_fast_nw_strpair_neg1_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_strpair_u16max_entry\n"
+    ".type sm3dl_fast_nw_strpair_u16max_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_strpair_u16max_entry, sm3dl_native_nw_strpair_u16max_fast_c\n"
+    ".size sm3dl_fast_nw_strpair_u16max_entry, .-sm3dl_fast_nw_strpair_u16max_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_res_table_find_entry\n"
+    ".type sm3dl_fast_res_table_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_res_table_find_entry, sm3dl_native_res_table_find_fast_c\n"
+    ".size sm3dl_fast_res_table_find_entry, .-sm3dl_fast_res_table_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_sead_slot_array_find_entry\n"
+    ".type sm3dl_fast_sead_slot_array_find_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_sead_slot_array_find_entry, sm3dl_native_sead_slot_array_find_fast_c\n"
+    ".size sm3dl_fast_sead_slot_array_find_entry, .-sm3dl_fast_sead_slot_array_find_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_bch_relocate_entry\n"
+    ".type sm3dl_fast_nw_bch_relocate_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_bch_relocate_entry, sm3dl_native_nw_bch_relocate_fast_c\n"
+    ".size sm3dl_fast_nw_bch_relocate_entry, .-sm3dl_fast_nw_bch_relocate_entry\n"
+    // Mid-function-resumable (PatchAtEntry=false) KCL collision init HLE.
+    ".balign 16\n"
+    ".global sm3dl_fast_kcl_init_entry\n"
+    ".type sm3dl_fast_kcl_init_entry, %function\n"
+    "sm3dl_fast_kcl_init_entry:\n"
+    "  ldr  x0, [sp, #0]\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_kcl_collision_init_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ldp  x27, x28, [sp, #32]\n"
+    "  ldp  x25, x26, [sp, #16]\n"
+    "  ldp  x23, x24, [sp], #48\n"
+    "  ret\n"
+    ".size sm3dl_fast_kcl_init_entry, .-sm3dl_fast_kcl_init_entry\n"
 );
 #endif

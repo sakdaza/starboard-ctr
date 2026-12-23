@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -28,6 +29,14 @@ struct CtrYaz0RuntimeStats {
     uint64_t DecompCalls = 0U;
     uint64_t StreamCalls = 0U;
     uint64_t BytesDecompressed = 0U;
+    uint64_t CacheHits = 0U;
+    uint64_t CooperativeYields = 0U;
+};
+
+enum class CtrYaz0ExecStatus : uint8_t {
+    Completed = 0U,
+    Yielded = 1U,
+    Faulted = 2U,
 };
 
 namespace detail {
@@ -35,6 +44,189 @@ namespace detail {
 inline std::atomic<uint64_t> gCtrYaz0DecompCalls{0U};
 inline std::atomic<uint64_t> gCtrYaz0StreamCalls{0U};
 inline std::atomic<uint64_t> gCtrYaz0BytesOut{0U};
+inline std::atomic<uint64_t> gCtrYaz0CacheHits{0U};
+inline std::atomic<uint64_t> gCtrYaz0CooperativeYields{0U};
+inline std::atomic<uint32_t> gCtrYaz0DecompPc{0U};
+inline std::atomic<uint32_t> gCtrYaz0StreamDecompPc{0U};
+
+inline int64_t Yaz0SteadyNowNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Fast 128-bit digest over a compressed Yaz0 payload (processes 8 bytes per
+// step with two independent multiply-xorshift accumulators) used to validate
+// decompressed SZS LRU cache hits without storing the compressed stream.
+inline void ComputeYaz0Digest128(const uint8_t* data,
+                                 size_t size,
+                                 uint64_t& outLo,
+                                 uint64_t& outHi) noexcept {
+    uint64_t h0 = 0xCBF29CE484222325ULL ^ (static_cast<uint64_t>(size) * 0x9E3779B97F4A7C15ULL);
+    uint64_t h1 = 0x84222325CBF29CE4ULL ^ (static_cast<uint64_t>(size) * 0xBF58476D1CE4E5B9ULL);
+    size_t i = 0U;
+    for (; i + 8U <= size; i += 8U) {
+        uint64_t w = 0U;
+        std::memcpy(&w, data + i, sizeof(w));
+        h0 = (h0 ^ w) * 0x100000001B3ULL;
+        h1 = (h1 ^ ((w << 27U) | (w >> 37U))) * 0x94D049BB133111EBULL;
+    }
+    if (i < size) {
+        uint64_t tail = 0U;
+        std::memcpy(&tail, data + i, size - i);
+        h0 = (h0 ^ tail) * 0x100000001B3ULL;
+        h1 = (h1 ^ tail) * 0x94D049BB133111EBULL;
+    }
+    h0 ^= h0 >> 33U;
+    h0 *= 0xFF51AFD7ED558CCDULL;
+    h0 ^= h0 >> 33U;
+    h1 ^= h1 >> 31U;
+    h1 *= 0xC4CEB9FE1A85EC53ULL;
+    h1 ^= h1 >> 31U;
+    outLo = h0;
+    outHi = h1;
+}
+
+struct Yaz0LruCacheEntry {
+    uint32_t DecompSize = 0U;
+    uint32_t CompSize = 0U;
+    uint64_t DigestLo = 0U;
+    uint64_t DigestHi = 0U;
+    std::array<uint8_t, 32U> Head{};
+    std::array<uint8_t, 32U> Tail{};
+    uint64_t LastUse = 0U;
+    std::vector<uint8_t> Data;
+};
+
+struct Yaz0LruCache {
+    static constexpr size_t kMaxEntries = 12U;
+    static constexpr size_t kMinCacheDecompBytes = 64U * 1024U;
+    static constexpr size_t kMaxCacheDecompBytes = 8U * 1024U * 1024U;
+    static constexpr size_t kMaxTotalBytes = 24U * 1024U * 1024U;
+
+    std::array<Yaz0LruCacheEntry, kMaxEntries> Entries{};
+    size_t TotalBytes = 0U;
+    uint64_t UseClock = 0U;
+
+    [[nodiscard]] const Yaz0LruCacheEntry* Find(uint32_t decompSize,
+                                                const uint8_t* srcData,
+                                                size_t srcAvail) noexcept {
+        if (decompSize < kMinCacheDecompBytes || decompSize > kMaxCacheDecompBytes) {
+            return nullptr;
+        }
+        for (auto& e : Entries) {
+            if (e.DecompSize != decompSize || e.CompSize == 0U || e.CompSize > srcAvail ||
+                e.Data.size() != decompSize) {
+                continue;
+            }
+            const size_t headN = std::min<size_t>(e.CompSize, e.Head.size());
+            if (std::memcmp(srcData, e.Head.data(), headN) != 0) {
+                continue;
+            }
+            const size_t tailN = std::min<size_t>(e.CompSize, e.Tail.size());
+            if (std::memcmp(srcData + e.CompSize - tailN, e.Tail.data(), tailN) != 0) {
+                continue;
+            }
+            uint64_t lo = 0U;
+            uint64_t hi = 0U;
+            ComputeYaz0Digest128(srcData, e.CompSize, lo, hi);
+            if (lo == e.DigestLo && hi == e.DigestHi) {
+                e.LastUse = ++UseClock;
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    void Insert(uint32_t decompSize,
+                const uint8_t* srcData,
+                size_t compSize,
+                const uint8_t* decompData) noexcept {
+        if (decompSize < kMinCacheDecompBytes || decompSize > kMaxCacheDecompBytes ||
+            compSize == 0U || compSize > 16U * 1024U * 1024U) {
+            return;
+        }
+        uint64_t lo = 0U;
+        uint64_t hi = 0U;
+        ComputeYaz0Digest128(srcData, compSize, lo, hi);
+        for (auto& e : Entries) {
+            if (e.DecompSize == decompSize && e.CompSize == compSize &&
+                e.DigestLo == lo && e.DigestHi == hi) {
+                e.LastUse = ++UseClock;
+                return;
+            }
+        }
+        while (TotalBytes + decompSize > kMaxTotalBytes) {
+            size_t victim = kMaxEntries;
+            uint64_t oldest = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0U; i < kMaxEntries; ++i) {
+                if (!Entries[i].Data.empty() && Entries[i].LastUse < oldest) {
+                    oldest = Entries[i].LastUse;
+                    victim = i;
+                }
+            }
+            if (victim >= kMaxEntries) {
+                break;
+            }
+            TotalBytes -= Entries[victim].Data.size();
+            Entries[victim] = {};
+        }
+        size_t slot = 0U;
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0U; i < kMaxEntries; ++i) {
+            if (Entries[i].Data.empty()) {
+                slot = i;
+                break;
+            }
+            if (Entries[i].LastUse < oldest) {
+                oldest = Entries[i].LastUse;
+                slot = i;
+            }
+        }
+        auto& dst = Entries[slot];
+        TotalBytes -= dst.Data.size();
+        dst = {};
+        dst.DecompSize = decompSize;
+        dst.CompSize = static_cast<uint32_t>(compSize);
+        dst.DigestLo = lo;
+        dst.DigestHi = hi;
+        const size_t headN = std::min<size_t>(compSize, dst.Head.size());
+        std::memcpy(dst.Head.data(), srcData, headN);
+        const size_t tailN = std::min<size_t>(compSize, dst.Tail.size());
+        std::memcpy(dst.Tail.data(), srcData + compSize - tailN, tailN);
+        dst.Data.assign(decompData, decompData + decompSize);
+        dst.LastUse = ++UseClock;
+        TotalBytes += dst.Data.size();
+    }
+
+    void Clear() noexcept {
+        for (auto& e : Entries) {
+            e = {};
+        }
+        TotalBytes = 0U;
+        UseClock = 0U;
+    }
+};
+
+// Resumable cursor for cooperatively time-sliced whole-buffer Yaz0
+// decompression on a secondary loader thread. Cleared on completion,
+// savestate restore, or parameter mismatch.
+struct Yaz0ResumableDecompCursor {
+    bool Active = false;
+    bool CacheCopyMode = false;
+    uint32_t DstAddr = 0U;
+    uint32_t SrcAddr = 0U;
+    uint32_t DecompSize = 0U;
+    size_t SrcPos = 0U;
+    uint32_t OutPos = 0U;
+    uint32_t Mask = 0U;
+    uint8_t Flags = 0U;
+    uint64_t SrcHead64 = 0U;
+    const Yaz0LruCacheEntry* CacheEntry = nullptr;
+};
+
+inline thread_local Yaz0LruCache gYaz0LruCache;
+inline thread_local Yaz0ResumableDecompCursor gYaz0ResumableCursor;
 
 inline uint32_t ReadLe32(const uint8_t* p) noexcept {
     uint32_t v = 0U;
@@ -125,17 +317,41 @@ inline size_t ContiguousReadableLookback(const NativeA32Memory& memory,
     return std::min(avail, clampedMax);
 }
 
-inline void CopyOverlapBackref(uint8_t* dst, uint32_t dist, uint32_t count) noexcept {
+inline void CopyOverlapBackref(uint8_t* dst, uint32_t dist, uint32_t count,
+                               size_t dstSpace = 0U) noexcept {
     if (dist == 1U) {
-        std::memset(dst, dst[-1], count);
-    } else if (dist >= count) {
-        std::memcpy(dst, dst - dist, count);
-    } else {
+        const uint8_t v = dst[-1];
+        if (count >= 32U) {
+            std::memset(dst, v, count);
+        } else if (dstSpace >= static_cast<size_t>(count) + 8U) {
+            const uint64_t fill = static_cast<uint64_t>(v) * 0x0101010101010101ULL;
+            for (uint32_t off = 0U; off < count; off += 8U) {
+                std::memcpy(dst + off, &fill, sizeof(fill));
+            }
+        } else {
+            for (uint32_t i = 0U; i < count; ++i) {
+                dst[i] = v;
+            }
+        }
+        return;
+    }
+    if (dist >= 8U && dstSpace >= static_cast<size_t>(count) + 8U) {
+        const uint8_t* src = dst - dist;
+        for (uint32_t off = 0U; off < count; off += 8U) {
+            uint64_t chunk = 0U;
+            std::memcpy(&chunk, src + off, sizeof(chunk));
+            std::memcpy(dst + off, &chunk, sizeof(chunk));
+        }
+        return;
+    }
+    if (count <= 16U || dist < count) {
         const uint8_t* src = dst - dist;
         for (uint32_t i = 0U; i < count; ++i) {
             dst[i] = src[i];
         }
+        return;
     }
+    std::memcpy(dst, dst - dist, count);
 }
 
 inline bool FindFirstUnwritableAddress(NativeA32Memory& memory,
@@ -272,6 +488,8 @@ inline void SetCtrYaz0OutputPatch(CtrYaz0OutputPatchFn patch) noexcept {
         detail::gCtrYaz0DecompCalls.load(std::memory_order_relaxed),
         detail::gCtrYaz0StreamCalls.load(std::memory_order_relaxed),
         detail::gCtrYaz0BytesOut.load(std::memory_order_relaxed),
+        detail::gCtrYaz0CacheHits.load(std::memory_order_relaxed),
+        detail::gCtrYaz0CooperativeYields.load(std::memory_order_relaxed),
     };
 }
 
@@ -279,6 +497,25 @@ inline void ResetCtrYaz0RuntimeStats() noexcept {
     detail::gCtrYaz0DecompCalls.store(0U, std::memory_order_relaxed);
     detail::gCtrYaz0StreamCalls.store(0U, std::memory_order_relaxed);
     detail::gCtrYaz0BytesOut.store(0U, std::memory_order_relaxed);
+    detail::gCtrYaz0CacheHits.store(0U, std::memory_order_relaxed);
+    detail::gCtrYaz0CooperativeYields.store(0U, std::memory_order_relaxed);
+}
+
+inline void SetCtrYaz0FunctionPcs(const CtrYaz0Functions& fns) noexcept {
+    detail::gCtrYaz0DecompPc.store(fns.DecompPc, std::memory_order_relaxed);
+    detail::gCtrYaz0StreamDecompPc.store(fns.StreamDecompPc, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint32_t GetCtrYaz0DecompPc() noexcept {
+    return detail::gCtrYaz0DecompPc.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint32_t GetCtrYaz0StreamDecompPc() noexcept {
+    return detail::gCtrYaz0StreamDecompPc.load(std::memory_order_relaxed);
+}
+
+inline void ResetCtrYaz0ResumableState() noexcept {
+    detail::gYaz0ResumableCursor = {};
 }
 
 // Generic ARM32 code-segment scanner for standard CTR SZS/Yaz0 decompressor
@@ -353,35 +590,48 @@ inline void FindCtrYaz0Functions(uint32_t segmentBasePc,
     }
 }
 
-// Native equivalent of whole-buffer Yaz0 `decomp(uint8_t* dst, const uint8_t* src) -> uint32_t`.
-// Returns false with `outFaultAddress` populated on guest memory access fault.
-inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
-                                 uint32_t dstAddr,
-                                 uint32_t srcAddr,
-                                 uint32_t& outReturnValue,
-                                 uint32_t& outFaultAddress) noexcept {
+// Native equivalent of whole-buffer Yaz0 `decomp(uint8_t* dst, const uint8_t* src) -> uint32_t`
+// with optional cooperative wall-clock preemption (when `yieldDeadlineNs > 0`)
+// and a 24 MiB decompressed-SZS LRU cache for repeated area loads.
+inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
+                                                uint32_t dstAddr,
+                                                uint32_t srcAddr,
+                                                int64_t yieldDeadlineNs,
+                                                uint32_t& outReturnValue,
+                                                uint32_t& outFaultAddress) noexcept {
     outReturnValue = 0U;
     outFaultAddress = 0U;
 
     uint32_t sizeBe = 0U;
     if (!memory.ReadFast<uint32_t>(srcAddr + 4U, &sizeBe, &outFaultAddress)) {
-        return false;
+        detail::gYaz0ResumableCursor = {};
+        return CtrYaz0ExecStatus::Faulted;
     }
     const uint32_t decompSize =
         ((sizeBe & 0x000000FFU) << 24U) | ((sizeBe & 0x0000FF00U) << 8U) |
         ((sizeBe & 0x00FF0000U) >> 8U) | ((sizeBe & 0xFF000000U) >> 24U);
     if (decompSize == 0U) {
+        detail::gYaz0ResumableCursor = {};
         detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
-        return true;
+        return CtrYaz0ExecStatus::Completed;
     }
 
     const uint32_t dataStart = srcAddr + 16U;
     // Fast contiguous scratch path for normal archives (<= 32 MiB) where src and dst
     // do not overlap; falls back to exact byte-by-byte guest memory accesses otherwise.
     constexpr uint32_t kMaxFastScratchBytes = 32U * 1024U * 1024U;
-    const size_t maxSrcProbe =
+    size_t maxSrcProbe =
         std::min<size_t>(static_cast<size_t>(decompSize) + (static_cast<size_t>(decompSize) >> 3U) + 64U,
                          static_cast<size_t>(40U * 1024U * 1024U));
+    // sead::ExpHeap commonly places dstBuf right after srcBuf in guest RAM;
+    // clamp the speculative upper probe before dstAddr so an over-wide probe
+    // does not falsely flag src/dst overlap and force a 5+ MiB scratch copy.
+    if (dstAddr > dataStart) {
+        const size_t distToDst = static_cast<size_t>(dstAddr - dataStart);
+        if (distToDst < maxSrcProbe) {
+            maxSrcProbe = distToDst;
+        }
+    }
     const size_t srcContig = detail::ContiguousReadableBytes(memory, dataStart, maxSrcProbe);
     const std::span<const uint8_t> srcView =
         srcContig > 0U ? memory.SynchronousReadView(dataStart, srcContig) : std::span<const uint8_t>{};
@@ -392,6 +642,70 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
         const std::span<uint8_t> directDst =
             !srcDstOverlap ? memory.SynchronousWriteView(dstAddr, decompSize) : std::span<uint8_t>{};
         const bool directWrite = (directDst.size() == decompSize);
+        const uint8_t* const srcPtr = srcView.data();
+        const size_t srcSize = srcView.size();
+        const bool canYield = (yieldDeadlineNs > 0) && directWrite && !srcDstOverlap &&
+                              decompSize > (64U * 1024U);
+        uint64_t srcHead64 = 0U;
+        if (srcSize >= 8U) {
+            std::memcpy(&srcHead64, srcPtr, sizeof(srcHead64));
+        }
+
+        auto& cursor = detail::gYaz0ResumableCursor;
+        const bool resuming =
+            cursor.Active && directWrite && !srcDstOverlap &&
+            cursor.DstAddr == dstAddr && cursor.SrcAddr == srcAddr &&
+            cursor.DecompSize == decompSize && cursor.SrcHead64 == srcHead64 &&
+            cursor.OutPos < decompSize;
+        if (!resuming) {
+            cursor = {};
+        }
+
+        // Fast decompressed-SZS LRU cache path (chunk-preemptable when canYield).
+        const detail::Yaz0LruCacheEntry* cacheHit =
+            (resuming && cursor.CacheCopyMode)
+                ? cursor.CacheEntry
+                : ((!resuming && !srcDstOverlap)
+                       ? detail::gYaz0LruCache.Find(decompSize, srcPtr, srcSize)
+                       : nullptr);
+        if (cacheHit != nullptr && cacheHit->DecompSize == decompSize &&
+            cacheHit->Data.size() == decompSize) {
+            uint8_t* const outData = directWrite ? directDst.data() : nullptr;
+            if (directWrite) {
+                uint32_t copied = resuming ? cursor.OutPos : 0U;
+                constexpr uint32_t kCopyChunkBytes = 256U * 1024U;
+                while (copied < decompSize) {
+                    const uint32_t step = std::min<uint32_t>(kCopyChunkBytes, decompSize - copied);
+                    std::memcpy(outData + copied, cacheHit->Data.data() + copied, step);
+                    copied += step;
+                    if (canYield && copied < decompSize &&
+                        detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                        cursor.Active = true;
+                        cursor.CacheCopyMode = true;
+                        cursor.DstAddr = dstAddr;
+                        cursor.SrcAddr = srcAddr;
+                        cursor.DecompSize = decompSize;
+                        cursor.OutPos = copied;
+                        cursor.SrcHead64 = srcHead64;
+                        cursor.CacheEntry = cacheHit;
+                        detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
+                        return CtrYaz0ExecStatus::Yielded;
+                    }
+                }
+                memory.CommitSynchronousWrite(dstAddr, decompSize);
+            } else if (!memory.WriteBytes(dstAddr, std::span<const uint8_t>(cacheHit->Data.data(), decompSize))) {
+                detail::FindFirstUnwritableAddress(memory, dstAddr, decompSize, outFaultAddress);
+                cursor = {};
+                return CtrYaz0ExecStatus::Faulted;
+            }
+            cursor = {};
+            detail::gCtrYaz0CacheHits.fetch_add(1U, std::memory_order_relaxed);
+            detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
+            detail::gCtrYaz0BytesOut.fetch_add(decompSize, std::memory_order_relaxed);
+            outReturnValue = decompSize;
+            return CtrYaz0ExecStatus::Completed;
+        }
+
         uint8_t* outData = directDst.data();
         if (!directWrite) {
             auto& outBuf = detail::gYaz0Scratch;
@@ -400,18 +714,17 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             }
             outData = outBuf.data();
         }
-        const uint8_t* const srcPtr = srcView.data();
-        const size_t srcSize = srcView.size();
-        size_t srcPos = 0U;
-        uint32_t outPos = 0U;
-        uint32_t mask = 0U;
-        uint8_t flags = 0U;
+        size_t srcPos = resuming ? cursor.SrcPos : 0U;
+        uint32_t outPos = resuming ? cursor.OutPos : 0U;
+        uint32_t mask = resuming ? cursor.Mask : 0U;
+        uint8_t flags = resuming ? cursor.Flags : 0U;
 
-        const auto finishFault = [&]() noexcept -> bool {
+        const auto finishFault = [&]() noexcept -> CtrYaz0ExecStatus {
+            cursor = {};
             if (directWrite && outPos > 0U) {
                 memory.CommitSynchronousWrite(dstAddr, outPos);
             }
-            return false;
+            return CtrYaz0ExecStatus::Faulted;
         };
 
         const auto readSrcByte = [&](uint8_t& b) noexcept -> bool {
@@ -427,11 +740,139 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             return true;
         };
 
+        constexpr uint32_t kYieldChunkBytes = 64U * 1024U;
+        uint32_t nextYieldCheckOut = outPos + kYieldChunkBytes;
+
+        // Unchecked 8-flag group fast inner loop: 1 flag byte + at most 8*3=24
+        // source bytes produce at most 8*273=2184 destination bytes (+8 wild-copy
+        // slack = 2192), so zero per-item bounds checks are required until near
+        // the end of the source view or destination buffer.
+        constexpr size_t kFastGroupMaxSrcBytes = 25U;
+        constexpr uint32_t kFastGroupMaxDstBytes = 8U * 273U + 8U;
+        while (mask == 0U && srcPos <= srcSize && (srcSize - srcPos) >= kFastGroupMaxSrcBytes &&
+               (decompSize - outPos) >= kFastGroupMaxDstBytes) {
+            const uint8_t grpFlags = srcPtr[srcPos++];
+            if (grpFlags == 0xFFU) {
+                std::memcpy(outData + outPos, srcPtr + srcPos, 8U);
+                srcPos += 8U;
+                outPos += 8U;
+                if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
+                    if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                        cursor.Active = true;
+                        cursor.CacheCopyMode = false;
+                        cursor.DstAddr = dstAddr;
+                        cursor.SrcAddr = srcAddr;
+                        cursor.DecompSize = decompSize;
+                        cursor.SrcPos = srcPos;
+                        cursor.OutPos = outPos;
+                        cursor.Mask = 0U;
+                        cursor.Flags = 0U;
+                        cursor.SrcHead64 = srcHead64;
+                        cursor.CacheEntry = nullptr;
+                        detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
+                        return CtrYaz0ExecStatus::Yielded;
+                    }
+                    nextYieldCheckOut = outPos + kYieldChunkBytes;
+                }
+                continue;
+            }
+            for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                if ((grpFlags & bit) != 0U) {
+                    outData[outPos++] = srcPtr[srcPos++];
+                } else {
+                    const uint8_t b0 = srcPtr[srcPos];
+                    const uint8_t b1 = srcPtr[srcPos + 1U];
+                    srcPos += 2U;
+                    const uint32_t dist =
+                        ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                    uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                    if (len == 0U) {
+                        len = static_cast<uint32_t>(srcPtr[srcPos++]) + 18U;
+                    } else {
+                        len += 2U;
+                    }
+                    if (dist <= outPos) [[likely]] {
+                        detail::CopyOverlapBackref(outData + outPos, dist, len,
+                                                   decompSize - outPos);
+                        outPos += len;
+                    } else {
+                        for (uint32_t k = 0U; k < len; ++k) {
+                            uint8_t v = 0U;
+                            if (dist <= outPos) {
+                                v = outData[outPos - dist];
+                            } else if (!memory.ReadFast<uint8_t>(dstAddr + outPos - dist, &v,
+                                                                 &outFaultAddress)) {
+                                return finishFault();
+                            }
+                            outData[outPos++] = v;
+                        }
+                    }
+                }
+            }
+            if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
+                if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                    cursor.Active = true;
+                    cursor.CacheCopyMode = false;
+                    cursor.DstAddr = dstAddr;
+                    cursor.SrcAddr = srcAddr;
+                    cursor.DecompSize = decompSize;
+                    cursor.SrcPos = srcPos;
+                    cursor.OutPos = outPos;
+                    cursor.Mask = 0U;
+                    cursor.Flags = 0U;
+                    cursor.SrcHead64 = srcHead64;
+                    cursor.CacheEntry = nullptr;
+                    detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
+                    return CtrYaz0ExecStatus::Yielded;
+                }
+                nextYieldCheckOut = outPos + kYieldChunkBytes;
+            }
+        }
+
         while (outPos < decompSize) {
             mask >>= 1U;
             if (mask == 0U) {
+                // Fast path for literal-only Yaz0 groups (flags == 0xFF, including
+                // store-mode virtual SZS archives): bulk-copy 8 literal bytes per
+                // group instead of running 8 bit-test iterations + lambda calls.
+                while (srcPos + 9U <= srcSize && outPos + 8U <= decompSize &&
+                       srcPtr[srcPos] == 0xFFU) {
+                    std::memcpy(outData + outPos, srcPtr + srcPos + 1U, 8U);
+                    srcPos += 9U;
+                    outPos += 8U;
+                    if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
+                        if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                            cursor.Active = true;
+                            cursor.CacheCopyMode = false;
+                            cursor.DstAddr = dstAddr;
+                            cursor.SrcAddr = srcAddr;
+                            cursor.DecompSize = decompSize;
+                            cursor.SrcPos = srcPos;
+                            cursor.OutPos = outPos;
+                            cursor.Mask = 0U;
+                            cursor.Flags = 0U;
+                            cursor.SrcHead64 = srcHead64;
+                            cursor.CacheEntry = nullptr;
+                            detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
+                            return CtrYaz0ExecStatus::Yielded;
+                        }
+                        nextYieldCheckOut = outPos + kYieldChunkBytes;
+                    }
+                }
+                if (outPos >= decompSize) {
+                    break;
+                }
                 if (!readSrcByte(flags)) {
                     return finishFault();
+                }
+                if (flags == 0xFFU) {
+                    const uint32_t chunk = std::min<uint32_t>(8U, decompSize - outPos);
+                    if (srcPos + chunk <= srcSize) [[likely]] {
+                        std::memcpy(outData + outPos, srcPtr + srcPos, chunk);
+                        srcPos += chunk;
+                        outPos += chunk;
+                        continue;
+                    }
                 }
                 mask = 0x80U;
             }
@@ -464,7 +905,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                     len = remaining;
                 }
                 if (dist <= outPos) [[likely]] {
-                    detail::CopyOverlapBackref(outData + outPos, dist, len);
+                    detail::CopyOverlapBackref(outData + outPos, dist, len, remaining);
                     outPos += len;
                 } else {
                     for (uint32_t k = 0U; k < len; ++k) {
@@ -479,22 +920,29 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                 }
             }
         }
+        cursor = {};
+        bool wasPatched = false;
         if (const CtrYaz0OutputPatchFn patch = detail::gCtrYaz0OutputPatch.load(std::memory_order_relaxed);
             patch != nullptr && patch(std::span<uint8_t>(outData, decompSize))) {
             detail::gCtrYaz0OutputsPatched.fetch_add(1U, std::memory_order_relaxed);
+            wasPatched = true;
+        }
+        if (!wasPatched && !srcDstOverlap && srcPos > 0U && srcPos <= srcSize) {
+            detail::gYaz0LruCache.Insert(decompSize, srcPtr, srcPos, outData);
         }
         if (directWrite) {
             memory.CommitSynchronousWrite(dstAddr, decompSize);
         } else if (!memory.WriteBytes(dstAddr, std::span<const uint8_t>(outData, decompSize))) {
             detail::FindFirstUnwritableAddress(memory, dstAddr, decompSize, outFaultAddress);
-            return false;
+            return CtrYaz0ExecStatus::Faulted;
         }
         detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
         detail::gCtrYaz0BytesOut.fetch_add(decompSize, std::memory_order_relaxed);
         outReturnValue = decompSize;
-        return true;
+        return CtrYaz0ExecStatus::Completed;
     }
 
+    detail::gYaz0ResumableCursor = {};
     // Exact byte-by-byte fallback for cross-region or oversized buffers.
     uint32_t srcCur = dataStart;
     uint32_t dstCur = dstAddr;
@@ -505,17 +953,17 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
         mask >>= 1U;
         if (mask == 0U) {
             if (!memory.ReadFast<uint8_t>(srcCur++, &flags, &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             mask = 0x80U;
         }
         if ((flags & mask) != 0U) {
             uint8_t lit = 0U;
             if (!memory.ReadFast<uint8_t>(srcCur++, &lit, &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             if (!memory.WriteFast<uint8_t>(dstCur++, lit, &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             --rem;
         } else {
@@ -523,7 +971,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             uint8_t b1 = 0U;
             if (!memory.ReadFast<uint8_t>(srcCur++, &b0, &outFaultAddress) ||
                 !memory.ReadFast<uint8_t>(srcCur++, &b1, &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             const uint32_t pair = (static_cast<uint32_t>(b0) << 8U) | b1;
             const uint32_t dist = (pair & 0x0FFFU) + 1U;
@@ -531,7 +979,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
             if (len == 0U) {
                 uint8_t b2 = 0U;
                 if (!memory.ReadFast<uint8_t>(srcCur++, &b2, &outFaultAddress)) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
                 len = static_cast<uint32_t>(b2) + 18U;
             } else {
@@ -545,7 +993,7 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
                 uint8_t v = 0U;
                 if (!memory.ReadFast<uint8_t>(dstCur - dist, &v, &outFaultAddress) ||
                     !memory.WriteFast<uint8_t>(dstCur++, v, &outFaultAddress)) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
             }
         }
@@ -554,34 +1002,40 @@ inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
     detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
     detail::gCtrYaz0BytesOut.fetch_add(decompSize, std::memory_order_relaxed);
     outReturnValue = decompSize;
-    return true;
+    return CtrYaz0ExecStatus::Completed;
 }
 
-// Native equivalent of streaming Yaz0 `streamDecomp(DecompContext* ctx, const void* src, uint32_t len) -> int32_t`.
-// Exact DecompContext field layout:
-//   +0x00 u32 destp
-//   +0x04 s32 destCount
-//   +0x08 s32 forceDestSize
-//   +0x0C u8  flagMask
-//   +0x0D u8  flags
-//   +0x0E u8  packHigh
-//   +0x0F u8  step
-//   +0x10 u16 lzOffset
-//   +0x12 u8  headerSize
-inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
-                                       uint32_t ctxAddr,
-                                       uint32_t srcAddr,
-                                       uint32_t srcLen,
-                                       uint32_t& outReturnValue,
-                                       uint32_t& outFaultAddress) noexcept {
+// Native equivalent of whole-buffer Yaz0 `decomp(uint8_t* dst, const uint8_t* src) -> uint32_t`.
+// Returns false with `outFaultAddress` populated on guest memory access fault.
+inline bool ExecuteCtrYaz0Decomp(NativeA32Memory& memory,
+                                 uint32_t dstAddr,
+                                 uint32_t srcAddr,
+                                 uint32_t& outReturnValue,
+                                 uint32_t& outFaultAddress) noexcept {
+    return ExecuteCtrYaz0DecompEx(memory, dstAddr, srcAddr, 0, outReturnValue, outFaultAddress) ==
+           CtrYaz0ExecStatus::Completed;
+}
+
+// Native equivalent of streaming Yaz0 `streamDecomp(DecompContext* ctx, const void* src, uint32_t len) -> int32_t`
+// with optional cooperative preemption (writes back DecompContext and reports
+// `outConsumedSrc` so the caller advances guest r1/r2 before BlockLimit yield).
+inline CtrYaz0ExecStatus ExecuteCtrYaz0StreamDecompEx(NativeA32Memory& memory,
+                                                      uint32_t ctxAddr,
+                                                      uint32_t srcAddr,
+                                                      uint32_t srcLen,
+                                                      int64_t yieldDeadlineNs,
+                                                      uint32_t& outReturnValue,
+                                                      uint32_t& outFaultAddress,
+                                                      uint32_t& outConsumedSrc) noexcept {
     outReturnValue = 0U;
     outFaultAddress = 0U;
+    outConsumedSrc = 0U;
 
     std::array<uint8_t, 19U> ctxRaw{};
     if (!memory.ReadBytes(ctxAddr, ctxRaw)) {
         for (uint32_t i = 0U; i < ctxRaw.size(); ++i) {
             if (!memory.ReadFast<uint8_t>(ctxAddr + i, &ctxRaw[i], &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
         }
     }
@@ -619,12 +1073,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
     if (headerSize > 0U) {
         if (remSrc == 0U) {
             outReturnValue = 0xFFFFFFFFU;
-            return true;
+            return CtrYaz0ExecStatus::Completed;
         }
         while (remSrc > 0U && headerSize > 0U) {
             uint8_t b = 0U;
             if (!memory.ReadFast<uint8_t>(srcCur, &b, &outFaultAddress)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             headerSize = static_cast<uint8_t>(headerSize - 1U);
             bool badMagic = false;
@@ -643,11 +1097,11 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             }
             if (badMagic) {
                 if (!writeBackContext()) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
                 outReturnValue = 0xFFFFFFFFU; // -1: invalid magic
                 detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-                return true;
+                return CtrYaz0ExecStatus::Completed;
             }
             ++srcCur;
             --remSrc;
@@ -660,11 +1114,11 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         }
         if (remSrc == 0U) {
             if (!writeBackContext()) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             outReturnValue = (headerSize == 0U) ? static_cast<uint32_t>(destCount) : 0xFFFFFFFFU;
             detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-            return true;
+            return CtrYaz0ExecStatus::Completed;
         }
     }
 
@@ -676,7 +1130,7 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             outReturnValue = static_cast<uint32_t>(destCount);
         }
         detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-        return true;
+        return CtrYaz0ExecStatus::Completed;
     }
 
     // Fast scratch path with up to 4096 bytes of preceding output lookback window.
@@ -688,7 +1142,7 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         if (!memory.ReadBytes(srcCur, srcFallbackBuf)) {
             for (uint32_t i = 0U; i < remSrc; ++i) {
                 if (!memory.ReadFast<uint8_t>(srcCur + i, &srcFallbackBuf[i], &outFaultAddress)) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
             }
         }
@@ -713,9 +1167,14 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         uint8_t* const outData = directDst.data();
         size_t srcIdx = 0U;
         size_t outPos = 0U;
+        const bool canYield = (yieldDeadlineNs > 0) && remSrc > (32U * 1024U) &&
+                              destCount > static_cast<int32_t>(64U * 1024U);
+        constexpr size_t kStreamYieldChunkBytes = 64U * 1024U;
+        size_t nextYieldCheckOut = kStreamYieldChunkBytes;
         const auto emitDirectBackref = [&](uint32_t dist, uint32_t count) noexcept -> bool {
             if (dist <= outPos + directLookback) [[likely]] {
-                detail::CopyOverlapBackref(outData + outPos, dist, count);
+                detail::CopyOverlapBackref(outData + outPos, dist, count,
+                                           static_cast<size_t>(destCount));
                 outPos += count;
                 return true;
             }
@@ -735,7 +1194,88 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             return true;
         };
 
+        constexpr uint32_t kStreamFastGroupMaxSrc = 25U;
+        constexpr int32_t kStreamFastGroupMaxDst = 8 * 273 + 8;
+        bool yieldedMidStream = false;
         while (remSrc > 0U && destCount > 0) {
+            if (step == 0U && flagMask == 0U &&
+                remSrc >= kStreamFastGroupMaxSrc && destCount >= kStreamFastGroupMaxDst) {
+                size_t s = srcIdx;
+                uint32_t rSrc = remSrc;
+                int32_t dCnt = destCount;
+                size_t oPos = outPos;
+                uint8_t lastFlags = flags;
+                while (rSrc >= kStreamFastGroupMaxSrc && dCnt >= kStreamFastGroupMaxDst) {
+                    const uint8_t grpFlags = srcPtr[s++];
+                    --rSrc;
+                    lastFlags = grpFlags;
+                    if (grpFlags == 0xFFU) {
+                        std::memcpy(outData + oPos, srcPtr + s, 8U);
+                        oPos += 8U;
+                        s += 8U;
+                        rSrc -= 8U;
+                        dCnt -= 8;
+                        if (canYield && oPos >= nextYieldCheckOut) {
+                            if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                                yieldedMidStream = true;
+                                break;
+                            }
+                            nextYieldCheckOut = oPos + kStreamYieldChunkBytes;
+                        }
+                        continue;
+                    }
+                    for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                        if ((grpFlags & bit) != 0U) {
+                            outData[oPos++] = srcPtr[s++];
+                            --rSrc;
+                            --dCnt;
+                        } else {
+                            const uint8_t b0 = srcPtr[s];
+                            const uint8_t b1 = srcPtr[s + 1U];
+                            s += 2U;
+                            rSrc -= 2U;
+                            const uint32_t dist =
+                                ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                            uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                            if (len == 0U) {
+                                len = static_cast<uint32_t>(srcPtr[s++]) + 18U;
+                                --rSrc;
+                            } else {
+                                len += 2U;
+                            }
+                            if (dist <= oPos + directLookback) [[likely]] {
+                                detail::CopyOverlapBackref(outData + oPos, dist, len,
+                                                           static_cast<size_t>(dCnt));
+                                oPos += len;
+                            } else {
+                                outPos = oPos;
+                                destCount = dCnt;
+                                if (!emitDirectBackref(dist, len)) {
+                                    return CtrYaz0ExecStatus::Faulted;
+                                }
+                                oPos = outPos;
+                            }
+                            dCnt -= static_cast<int32_t>(len);
+                        }
+                    }
+                    if (canYield && oPos >= nextYieldCheckOut) {
+                        if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                            yieldedMidStream = true;
+                            break;
+                        }
+                        nextYieldCheckOut = oPos + kStreamYieldChunkBytes;
+                    }
+                }
+                srcIdx = s;
+                remSrc = rSrc;
+                destCount = dCnt;
+                outPos = oPos;
+                flags = lastFlags;
+                if (yieldedMidStream) {
+                    break;
+                }
+                continue;
+            }
             if (step == 2U) {
                 const uint8_t b = srcPtr[srcIdx++];
                 --remSrc;
@@ -747,12 +1287,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                         }
                         outReturnValue = 0xFFFFFFFEU;
                         detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-                        return true;
+                        return CtrYaz0ExecStatus::Completed;
                     }
                     n = static_cast<uint16_t>(destCount);
                 }
                 if (!emitDirectBackref(lzOffset, n)) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
                 destCount -= static_cast<int32_t>(n);
                 step = 0U;
@@ -774,12 +1314,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                         }
                         outReturnValue = 0xFFFFFFFEU;
                         detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-                        return true;
+                        return CtrYaz0ExecStatus::Completed;
                     }
                     n = static_cast<uint16_t>(destCount);
                 }
                 if (!emitDirectBackref(lzOffset, n)) {
-                    return false;
+                    return CtrYaz0ExecStatus::Faulted;
                 }
                 destCount -= static_cast<int32_t>(n);
                 step = 0U;
@@ -787,6 +1327,14 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                 if (flagMask == 0U) {
                     flags = srcPtr[srcIdx++];
                     --remSrc;
+                    if (flags == 0xFFU && remSrc >= 8U && destCount >= 8) {
+                        std::memcpy(outData + outPos, srcPtr + srcIdx, 8U);
+                        outPos += 8U;
+                        srcIdx += 8U;
+                        remSrc -= 8U;
+                        destCount -= 8;
+                        continue;
+                    }
                     flagMask = 0x80U;
                     if (remSrc == 0U) {
                         break;
@@ -810,7 +1358,13 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             destp = dstStart + static_cast<uint32_t>(outPos);
         }
         if (!writeBackContext()) {
-            return false;
+            return CtrYaz0ExecStatus::Faulted;
+        }
+        if (yieldedMidStream && remSrc > 0U && destCount > 0) {
+            outConsumedSrc = static_cast<uint32_t>((srcCur - srcAddr) + srcIdx);
+            detail::gCtrYaz0BytesOut.fetch_add(outPos, std::memory_order_relaxed);
+            detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
+            return CtrYaz0ExecStatus::Yielded;
         }
         if (destCount == 0) {
             if (const detail::Yaz0OpenStream open = detail::TakeYaz0OpenStream(ctxAddr);
@@ -825,7 +1379,7 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         } else {
             outReturnValue = static_cast<uint32_t>(destCount);
         }
-        return true;
+        return CtrYaz0ExecStatus::Completed;
     }
 
     auto& outBuf = detail::gYaz0Scratch;
@@ -864,7 +1418,7 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         ensureOutSpace(count);
         uint8_t* const outData = outBuf.data();
         if (dist <= outPos) [[likely]] {
-            detail::CopyOverlapBackref(outData + outPos, dist, count);
+            detail::CopyOverlapBackref(outData + outPos, dist, count, outBuf.size() - outPos);
             outPos += count;
             return true;
         }
@@ -883,7 +1437,57 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
         return true;
     };
 
+    constexpr uint32_t kScratchFastGroupMaxSrc = 25U;
+    constexpr int32_t kScratchFastGroupMaxDst = 8 * 273 + 8;
     while (remSrc > 0U && destCount > 0) {
+        if (step == 0U && flagMask == 0U &&
+            remSrc >= kScratchFastGroupMaxSrc && destCount >= kScratchFastGroupMaxDst) {
+            while (remSrc >= kScratchFastGroupMaxSrc && destCount >= kScratchFastGroupMaxDst) {
+                ensureOutSpace(static_cast<size_t>(kScratchFastGroupMaxDst));
+                uint8_t* const outData = outBuf.data();
+                const uint8_t grpFlags = srcPtr[srcIdx++];
+                --remSrc;
+                flags = grpFlags;
+                if (grpFlags == 0xFFU) {
+                    std::memcpy(outData + outPos, srcPtr + srcIdx, 8U);
+                    outPos += 8U;
+                    srcIdx += 8U;
+                    remSrc -= 8U;
+                    destCount -= 8;
+                    continue;
+                }
+                for (uint32_t bit = 0x80U; bit != 0U; bit >>= 1U) {
+                    if ((grpFlags & bit) != 0U) {
+                        outData[outPos++] = srcPtr[srcIdx++];
+                        --remSrc;
+                        --destCount;
+                    } else {
+                        const uint8_t b0 = srcPtr[srcIdx];
+                        const uint8_t b1 = srcPtr[srcIdx + 1U];
+                        srcIdx += 2U;
+                        remSrc -= 2U;
+                        const uint32_t dist =
+                            ((static_cast<uint32_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                        uint32_t len = static_cast<uint32_t>(b0 >> 4U);
+                        if (len == 0U) {
+                            len = static_cast<uint32_t>(srcPtr[srcIdx++]) + 18U;
+                            --remSrc;
+                        } else {
+                            len += 2U;
+                        }
+                        if (dist <= outPos) [[likely]] {
+                            detail::CopyOverlapBackref(outData + outPos, dist, len,
+                                                       outBuf.size() - outPos);
+                            outPos += len;
+                        } else if (!emitBackref(dist, len)) {
+                            return CtrYaz0ExecStatus::Faulted;
+                        }
+                        destCount -= static_cast<int32_t>(len);
+                    }
+                }
+            }
+            continue;
+        }
         if (step == 2U) {
             const uint8_t b = srcPtr[srcIdx++];
             --remSrc;
@@ -892,12 +1496,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                 if (forceDestSize == 0) {
                     outReturnValue = 0xFFFFFFFEU; // -2: dest overflow
                     detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-                    return true;
+                    return CtrYaz0ExecStatus::Completed;
                 }
                 n = static_cast<uint16_t>(destCount);
             }
             if (!emitBackref(lzOffset, n)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             destCount -= static_cast<int32_t>(n);
             step = 0U;
@@ -916,12 +1520,12 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
                 if (forceDestSize == 0) {
                     outReturnValue = 0xFFFFFFFEU; // -2: dest overflow
                     detail::gCtrYaz0StreamCalls.fetch_add(1U, std::memory_order_relaxed);
-                    return true;
+                    return CtrYaz0ExecStatus::Completed;
                 }
                 n = static_cast<uint16_t>(destCount);
             }
             if (!emitBackref(lzOffset, n)) {
-                return false;
+                return CtrYaz0ExecStatus::Faulted;
             }
             destCount -= static_cast<int32_t>(n);
             step = 0U;
@@ -929,6 +1533,15 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
             if (flagMask == 0U) {
                 flags = srcPtr[srcIdx++];
                 --remSrc;
+                if (flags == 0xFFU && remSrc >= 8U && destCount >= 8) {
+                    ensureOutSpace(8U);
+                    std::memcpy(outBuf.data() + outPos, srcPtr + srcIdx, 8U);
+                    outPos += 8U;
+                    srcIdx += 8U;
+                    remSrc -= 8U;
+                    destCount -= 8;
+                    continue;
+                }
                 flagMask = 0x80U;
                 if (remSrc == 0U) {
                     break;
@@ -953,13 +1566,13 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
     if (written > 0U) {
         if (!memory.WriteBytes(dstStart, std::span<const uint8_t>(outBuf.data() + lookbackAvail, written))) {
             detail::FindFirstUnwritableAddress(memory, dstStart, written, outFaultAddress);
-            return false;
+            return CtrYaz0ExecStatus::Faulted;
         }
         destp = dstStart + static_cast<uint32_t>(written);
     }
 
     if (!writeBackContext()) {
-        return false;
+        return CtrYaz0ExecStatus::Faulted;
     }
     if (destCount == 0) {
         if (const detail::Yaz0OpenStream open = detail::TakeYaz0OpenStream(ctxAddr);
@@ -976,7 +1589,19 @@ inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
     } else {
         outReturnValue = static_cast<uint32_t>(destCount);
     }
-    return true;
+    return CtrYaz0ExecStatus::Completed;
+}
+
+inline bool ExecuteCtrYaz0StreamDecomp(NativeA32Memory& memory,
+                                       uint32_t ctxAddr,
+                                       uint32_t srcAddr,
+                                       uint32_t srcLen,
+                                       uint32_t& outReturnValue,
+                                       uint32_t& outFaultAddress) noexcept {
+    uint32_t consumed = 0U;
+    return ExecuteCtrYaz0StreamDecompEx(memory, ctxAddr, srcAddr, srcLen, 0,
+                                        outReturnValue, outFaultAddress, consumed) ==
+           CtrYaz0ExecStatus::Completed;
 }
 
 } // namespace Sm3dlNativeGame

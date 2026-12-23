@@ -620,12 +620,8 @@ int main() {
                 "a heap not at 0x14000000 was widened to the linear window");
     }
 
-    const auto hashBytes = [](std::span<const uint8_t> bytes) {
-        uint64_t hash = 1469598103934665603ULL;
-        for (const auto byte : bytes) hash = (hash ^ byte) * 1099511628211ULL;
-        return hash == 0U ? 1U : hash;
-    };
-    const uint64_t baseHash = hashBytes(mipResource.ResolvedBytes().first(1024U));
+    const uint64_t baseHash =
+        Sm3dlNativeGame::HashSm3dlPicaSnapshot(mipResource.ResolvedBytes().first(1024U));
     Require(mipResource.BaseLevelContentHashAvailable &&
                 mipResource.BaseLevelContentHash == baseHash &&
                 mipResource.ContentHash != baseHash,
@@ -1127,6 +1123,28 @@ int main() {
                     d2[0].Resources[2].SharedBytes == d1[0].Resources[2].SharedBytes,
                 "L1 snapshot cache did not reuse identical SharedBytes");
 
+        // Changing sampler-only fields (wrap, filter, LOD bias) without a
+        // payload transform still hits the same cached texture snapshot with
+        // zero extra copy or hash while preserving each draw's sampler state.
+        {
+            const auto beforeCounters = l1Queue.Counters();
+            auto p16Sampler = p16;
+            // Toggle Tex0 WrapS/WrapT/MinLinear/MagLinear bits in PICA reg 0x083
+            // and LOD bias in reg 0x084 while keeping address/dims/format/mips.
+            p16Sampler.Registers[0x083] ^= 0x00003303U;
+            p16Sampler.Registers[0x084] ^= 0x00000100U;
+            Require(l1Queue.SubmitDrawPacket(p16Sampler, &error), error);
+            const auto dSampler = l1Queue.TakePendingDraws();
+            const auto afterCounters = l1Queue.Counters();
+            Require(dSampler.size() == 1U &&
+                        dSampler[0].Resources[2].SharedBytes == d1[0].Resources[2].SharedBytes &&
+                        afterCounters.CopiedBytes == beforeCounters.CopiedBytes &&
+                        afterCounters.HashedBytes == beforeCounters.HashedBytes &&
+                        (dSampler[0].State.Textures[0].WrapS != d1[0].State.Textures[0].WrapS ||
+                         dSampler[0].State.Textures[0].MinLinear != d1[0].State.Textures[0].MinLinear),
+                    "sampler-only texture state change missed snapshot cache or lost sampler state");
+        }
+
         // Mutate vertex bytes in place -> write generation changes -> L1 updates in place!
         const std::array<uint8_t, 1> patched{99U};
         Require(memory.WriteBytes(0x14000100U + 300U * 4U, patched), "patch vertex byte");
@@ -1463,6 +1481,268 @@ int main() {
                 "stable probe confirms");
         Require(probe.CurrentCooldownStep() == 64U && !probe.InCooldown(),
                 "confirmed probe resets backoff step to 64");
+    }
+    {
+        // Hardware/table dual-CRC64 snapshot hash must match bit-by-bit reflected
+        // IEEE CRC32 + Castagnoli CRC32C across zero runs, unaligned slices, and
+        // arbitrary split boundaries.
+        const auto refDualCrc64 = [](std::span<const uint8_t> data) {
+            uint32_t c1 = static_cast<uint32_t>(Sm3dlNativeGame::kSm3dlPicaSnapshotHashSeed);
+            uint32_t c2 = static_cast<uint32_t>(Sm3dlNativeGame::kSm3dlPicaSnapshotHashSeed >> 32U);
+            for (const uint8_t b : data) {
+                c1 ^= b;
+                c2 ^= b;
+                for (int bit = 0; bit < 8; ++bit) {
+                    c1 = (c1 >> 1U) ^ (0xEDB88320U & (0U - (c1 & 1U)));
+                    c2 = (c2 >> 1U) ^ (0x82F63B78U & (0U - (c2 & 1U)));
+                }
+            }
+            return (static_cast<uint64_t>(c2) << 32U) | static_cast<uint64_t>(c1);
+        };
+        for (size_t len = 0U; len <= 65U; ++len) {
+            std::vector<uint8_t> zeros(len, 0U);
+            Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(zeros) == refDualCrc64(zeros),
+                    "zero buffer dual-CRC64 mismatch");
+            std::vector<uint8_t> mixed(len, 0U);
+            for (size_t i = 0U; i < len; ++i) {
+                mixed[i] = (i % 11U < 4U) ? 0U : static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+            }
+            const uint64_t full = Sm3dlNativeGame::HashSm3dlPicaSnapshot(mixed);
+            Require(full == refDualCrc64(mixed), "mixed buffer dual-CRC64 mismatch");
+            const size_t split = len / 3U;
+            const uint64_t continued = Sm3dlNativeGame::ContinueSm3dlPicaSnapshotHash(
+                Sm3dlNativeGame::HashSm3dlPicaSnapshot(std::span<const uint8_t>(mixed).first(split)),
+                std::span<const uint8_t>(mixed).subspan(split));
+            Require(continued == full, "continued dual-CRC64 mismatch");
+            if (len > 3U) {
+                const auto unaligned = std::span<const uint8_t>(mixed).subspan(3U);
+                Require(Sm3dlNativeGame::HashSm3dlPicaSnapshot(unaligned) == refDualCrc64(unaligned),
+                        "unaligned slice dual-CRC64 mismatch");
+            }
+        }
+    }
+    {
+        // Batch-coalesced shared vertex buffer capture (NW4C/BCH sub-meshes sharing
+        // one base vertex buffer): overlapping & within-4KiB slices merge into ONE
+        // shared buffer copy with ONE SharedBackingVersion, >4KiB gaps stay split,
+        // newly-visible slices inside the cached span hit with 0 copied bytes, and
+        // dynamic mutations invalidate and auto-demote cleanly.
+        Sm3dlNativeGame::NativeA32Memory coalMem;
+        Require(coalMem.MapRegion({"fcram", 0x14000000U, 0x20000U, true, false}, &error), error);
+        std::vector<uint8_t> initBytes(0x20000U);
+        for (size_t i = 0U; i < initBytes.size(); ++i) {
+            initBytes[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+        }
+        Require(coalMem.WriteBytes(0x14000000U, initBytes), "fill coalescing buffer");
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView coalView(
+            coalMem, {{0x20000000U, 0x14000000U, 0x20000U}});
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue cq(coalView, true);
+        cq.SetLeanCapture(true);
+
+        // Loader 0 base = 0x20001000, stride = 16 bytes (4 floats).
+        auto makeSliceDraw = [&](uint32_t firstVertex, uint32_t vertexCount) {
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket p;
+            p.Indexed = false;
+            p.Registers[0x11DU] = 0x2001C000U >> 3U;
+            p.Registers[0x11CU] = 0x2001E000U >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x200U] = 0x20000000U >> 3U;
+            p.Registers[0x201U] = 0x00000003U; // attr 0 = float4 (16 B)
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = 0x1000U; // loader 0 base = 0x20001000
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = vertexCount;
+            p.Registers[0x22AU] = firstVertex;
+            return p;
+        };
+
+        // Batch 1: 4 overlapping/adjacent slices in cluster A ([0..400), [100..600),
+        // [550..900), [1000..1200) -> 100-vertex = 1600B <= 4KiB gap) + 1 far slice
+        // in cluster B ([2000..2200) -> 800-vertex = 12800B > 4KiB gap, stays split!).
+        cq.BeginCommandListBatch();
+        Require(cq.SubmitDrawPacket(makeSliceDraw(0U, 400U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(100U, 500U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(550U, 350U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(1000U, 200U), &error), error);
+        Require(cq.SubmitDrawPacket(makeSliceDraw(2000U, 200U), &error), error);
+        cq.EndCommandListBatch();
+        const auto d1 = cq.TakePendingDraws();
+        Require(d1.size() == 5U, "coalesced batch draw count mismatch");
+
+        // All 4 cluster-A draws share ONE backing vector (1200 * 16 = 19200 B) and ONE
+        // non-zero SharedBackingVersion; far slice B (200 * 16 = 3200 B) stayed split.
+        const auto &r0 = d1[0].Resources[0];
+        const auto &r1 = d1[1].Resources[0];
+        const auto &r2 = d1[2].Resources[0];
+        const auto &r3 = d1[3].Resources[0];
+        const auto &r4 = d1[4].Resources[0];
+        Require(r0.SharedBytes != nullptr && r0.SharedBytes == r1.SharedBytes &&
+                    r0.SharedBytes == r2.SharedBytes && r0.SharedBytes == r3.SharedBytes,
+                "overlapping/adjacent slices did not share one coalesced backing buffer");
+        Require(r0.SharedBackingVersion != 0U &&
+                    r0.SharedBackingVersion == r1.SharedBackingVersion &&
+                    r0.SharedBackingVersion == r2.SharedBackingVersion &&
+                    r0.SharedBackingVersion == r3.SharedBackingVersion,
+                "coalesced cluster slices did not share one backing version");
+        Require(r0.SharedBytes->size() == 1200U * 16U,
+                "coalesced cluster backing size mismatch");
+        Require(r4.SharedBytes != r0.SharedBytes && r4.SharedBackingVersion == 0U &&
+                    r4.ResolvedBytes().size() == 200U * 16U,
+                "far slice past 4KiB gap must stay split");
+        // CopiedBytes must equal cluster A (19200 B) + isolated slice B (3200 B) = 22400 B,
+        // NOT the uncoalesced sum (400+500+350+200+200)*16 = 26400 B.
+        Require(cq.Counters().CopiedBytes == (1200U + 200U) * 16U,
+                "coalesced batch copied more bytes than merged span");
+
+        // Exact byte-for-byte check for every slice!
+        const std::array<std::pair<uint32_t, uint32_t>, 5> expectedSlices{{
+            {0U, 400U}, {100U, 500U}, {550U, 350U}, {1000U, 200U}, {2000U, 200U},
+        }};
+        for (size_t i = 0U; i < expectedSlices.size(); ++i) {
+            const auto [firstV, countV] = expectedSlices[i];
+            const auto got = d1[i].Resources[0].ResolvedBytes();
+            const size_t off = 0x1000U + static_cast<size_t>(firstV) * 16U;
+            const size_t len = static_cast<size_t>(countV) * 16U;
+            Require(got.size() == len &&
+                        std::memcmp(got.data(), initBytes.data() + off, len) == 0,
+                    "coalesced slice byte content mismatch");
+        }
+
+        // Batch 2: brand-new sub-mesh [250..450) strictly inside already-cached cluster A
+        // must hit the vertex span cache with ZERO bytes copied and the SAME backing version!
+        const uint64_t copiedBeforeNewSlice = cq.Counters().CopiedBytes;
+        Require(cq.SubmitDrawPacket(makeSliceDraw(250U, 200U), &error), error);
+        const auto d2 = cq.TakePendingDraws();
+        Require(d2.size() == 1U &&
+                    d2[0].Resources[0].SharedBytes == r0.SharedBytes &&
+                    d2[0].Resources[0].SharedBackingVersion == r0.SharedBackingVersion &&
+                    d2[0].Resources[0].SharedByteOffset == 250U * 16U &&
+                    d2[0].Resources[0].SharedByteSize == 200U * 16U &&
+                    cq.Counters().CopiedBytes == copiedBeforeNewSlice,
+                "newly-visible sub-mesh inside cached span did not zero-copy hit");
+
+        // Savestate CaptureState / RestoreState must work cleanly with coalesced spans.
+        const auto savedCoalesced = cq.CaptureState();
+        Require(cq.RestoreState(savedCoalesced, &error), error);
+
+        // Dynamic vertex buffer mutation: writing into slice [100..600) must return
+        // exact updated bytes and invalidate the coalesced span.
+        const std::array<uint8_t, 4> mutVtx{0xFEU, 0xEDU, 0xFAU, 0xCEU};
+        Require(coalMem.WriteBytes(0x14001000U + 100U * 16U, mutVtx), "mutate coalesced vertex");
+        cq.BeginCommandListBatch();
+        Require(cq.SubmitDrawPacket(makeSliceDraw(100U, 500U), &error), error);
+        cq.EndCommandListBatch();
+        const auto dMut = cq.TakePendingDraws();
+        Require(dMut.size() == 1U &&
+                    dMut[0].Resources[0].ResolvedBytes().size() == 500U * 16U &&
+                    dMut[0].Resources[0].ResolvedBytes()[0] == 0xFEU &&
+                    dMut[0].Resources[0].ResolvedBytes()[3] == 0xCEU,
+                "mutated coalesced vertex slice did not refresh bytes");
+
+        // Sliding-window dynamic vertex base demotion & recovery:
+        // 1. Area-swap heap reuse: mutating the base once every 20 frames (across
+        //    5 swaps > old eternal threshold of 2) must keep re-coalescing with
+        //    SharedBackingVersion != 0 on every swap.
+        {
+            Sm3dlNativeGame::NativeA32Memory winMem;
+            Require(winMem.MapRegion({"fcram", 0x14000000U, 0x20000U, true, false}, &error), error);
+            std::vector<uint8_t> buf(0x20000U, 0x11U);
+            Require(winMem.WriteBytes(0x14000000U, buf), "fill sliding window test buffer");
+            Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView winView(
+                winMem, {{0x20000000U, 0x14000000U, 0x20000U}});
+            Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue wq(winView, true);
+            wq.SetLeanCapture(true);
+
+            auto submitPair = [&](uint32_t firstA, uint32_t countA, uint32_t firstB, uint32_t countB) {
+                wq.BeginCommandListBatch();
+                Require(wq.SubmitDrawPacket(makeSliceDraw(firstA, countA), &error), error);
+                Require(wq.SubmitDrawPacket(makeSliceDraw(firstB, countB), &error), error);
+                wq.EndCommandListBatch();
+                return wq.TakePendingDraws();
+            };
+
+            // Initial coalesced area.
+            const auto initial = submitPair(0U, 300U, 200U, 300U);
+            uint64_t prevBacking = initial[0].Resources[0].SharedBackingVersion;
+            Require(prevBacking != 0U && prevBacking == initial[1].Resources[0].SharedBackingVersion,
+                    "sliding window initial pair did not coalesce");
+
+            // 4 area swaps spaced 20 frames apart: each must re-coalesce cleanly.
+            for (uint32_t swap = 1U; swap <= 4U; ++swap) {
+                for (uint32_t quiet = 0U; quiet < 20U; ++quiet) {
+                    (void)submitPair(0U, 300U, 200U, 300U);
+                }
+                const std::array<uint8_t, 4> tag{
+                    static_cast<uint8_t>(0xA0U + swap), 0x55U, 0xAAU, static_cast<uint8_t>(swap)};
+                Require(winMem.WriteBytes(0x14001000U, tag), "write area swap tag A");
+                Require(winMem.WriteBytes(0x14001000U + 200U * 16U, tag), "write area swap tag B");
+                const auto swapped = submitPair(0U, 300U, 200U, 300U);
+                const uint64_t nextBacking = swapped[0].Resources[0].SharedBackingVersion;
+                Require(nextBacking != 0U && nextBacking != prevBacking &&
+                            nextBacking == swapped[1].Resources[0].SharedBackingVersion &&
+                            swapped[0].Resources[0].SharedBytes == swapped[1].Resources[0].SharedBytes,
+                        "area-swap mutation every 20 frames permanently disabled coalescing");
+                prevBacking = nextBacking;
+            }
+
+            // 2. Streaming dynamic vertex buffer: mutating on 4 consecutive frames
+            //    must demote the base to dynamic (SharedBackingVersion == 0).
+            std::vector<Sm3dlNativeGame::Sm3dlPicaDrawSubmission> lastDyn;
+            for (uint32_t f = 1U; f <= 4U; ++f) {
+                const std::array<uint8_t, 4> dynTag{
+                    static_cast<uint8_t>(0xC0U + f), 0x12U, 0x34U, static_cast<uint8_t>(f)};
+                Require(winMem.WriteBytes(0x14001000U, dynTag), "write consecutive dynamic tag A");
+                Require(winMem.WriteBytes(0x14001000U + 200U * 16U, dynTag), "write consecutive dynamic tag B");
+                lastDyn = submitPair(0U, 300U, 200U, 300U);
+            }
+            Require(lastDyn.size() == 2U &&
+                        lastDyn[0].Resources[0].SharedBackingVersion == 0U &&
+                        lastDyn[1].Resources[0].SharedBackingVersion == 0U,
+                    "4 consecutive frame mutations did not demote vertex base to dynamic");
+
+            // 3. Recovery after 20 quiet frames: a formerly dynamic base expires back
+            //    to static and coalesces fresh slices with SharedBackingVersion != 0.
+            for (uint32_t quiet = 0U; quiet < 20U; ++quiet) {
+                (void)submitPair(0U, 300U, 200U, 300U);
+            }
+            const auto recovered = submitPair(600U, 300U, 800U, 300U);
+            Require(recovered.size() == 2U &&
+                        recovered[0].Resources[0].SharedBackingVersion != 0U &&
+                        recovered[0].Resources[0].SharedBackingVersion ==
+                            recovered[1].Resources[0].SharedBackingVersion &&
+                        recovered[0].Resources[0].SharedBytes ==
+                            recovered[1].Resources[0].SharedBytes,
+                    "demoted vertex base did not recover coalescing after 20 quiet frames");
+
+            // 4. Cross-frame panning single-draw frustum-culled mesh: frame 1
+            //    draws one isolated slice (stays exact, SharedBackingVersion == 0);
+            //    frame 2 pans to a second sub-range on the same static base and
+            //    coalesces into one shared backing instead of creating endless
+            //    per-slice GPU buffers across overworld region transitions.
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue panQ(winView, true);
+                panQ.SetLeanCapture(true);
+                auto submitSingle = [&](uint32_t first, uint32_t count) {
+                    panQ.BeginCommandListBatch();
+                    Require(panQ.SubmitDrawPacket(makeSliceDraw(first, count), &error), error);
+                    panQ.EndCommandListBatch();
+                    return panQ.TakePendingDraws();
+                };
+                const auto f1 = submitSingle(100U, 200U);
+                Require(f1.size() == 1U && f1[0].Resources[0].SharedBackingVersion == 0U,
+                        "first isolated slice should not speculate a coalesced backing");
+                const auto f2 = submitSingle(350U, 200U);
+                Require(f2.size() == 1U && f2[0].Resources[0].SharedBackingVersion != 0U,
+                        "second panning slice on same static base did not coalesce");
+                const auto f3 = submitSingle(150U, 200U);
+                Require(f3.size() == 1U &&
+                            f3[0].Resources[0].SharedBackingVersion ==
+                                f2[0].Resources[0].SharedBackingVersion &&
+                            f3[0].Resources[0].SharedBytes == f2[0].Resources[0].SharedBytes,
+                        "subsequent panning slice within coalesced span did not reuse backing");
+            }
+        }
     }
 
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";

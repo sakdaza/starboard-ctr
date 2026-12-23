@@ -477,6 +477,27 @@ struct CtrUpperScreenPlacement {
                                                 uint16_t textureWidth, uint16_t textureHeight,
                                                 bool textureEnabled = true) noexcept;
 
+// Localized MessageFont14 / MessageFont18 glyph-sheet dimensions across all
+// supported languages (including 256x32 French MessageFont18 and 256x64
+// FR/DE/PT/ES MessageFont14/18), distinct from 32x256 PictureFont20 HUD digits.
+[[nodiscard]] bool IsCtrMessageFontSheet(uint16_t textureWidth, uint16_t textureHeight) noexcept;
+
+// Upper-screen modal pop-up window frame or shadow (WindowSave, WindowInterval,
+// WindowMessage: 16x16 MyWindow/MyWindowShadow 24-vertex 4-quadrant border).
+[[nodiscard]] bool IsCtrUpperScreenModalWindowFrame(const CtrLowerScreenRect& upperBounds,
+                                                    uint16_t textureWidth, uint16_t textureHeight,
+                                                    bool textureEnabled, uint32_t vertexCount) noexcept;
+
+// Centered compact placement (0.60x around (200, 120), matching top-screen HUD
+// scaling) for an upper-screen modal pop-up frame and its child icons/text/Mii
+// balloon, while leaving fullscreen scrims, bottom-right (A) prompts, and
+// WindowSaving's bottom strip untouched.
+[[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
+    const CtrLowerScreenRect& upperBounds,
+    const CtrLowerScreenRect& modalFrameBounds,
+    uint16_t textureWidth, uint16_t textureHeight,
+    bool textureEnabled, uint32_t vertexCount) noexcept;
+
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's
 // bounds and vertex count.
@@ -572,6 +593,10 @@ struct CtrWidescreenPlacement {
 
 // Lower-screen point a tap must hit to take the reserve item out in a level.
 [[nodiscard]] CtrScreenPoint CtrCourseReserveItemTouchPoint() noexcept;
+// True for the value glyph draws ('x' and digits) of the Course Lives counter,
+// drawn to the right of the primary character face icon at livesAnchorLeftX.
+[[nodiscard]] bool IsCtrCourseLivesValueElement(const CtrLowerScreenElement& element,
+                                                float livesAnchorLeftX) noexcept;
 
 // Button hints for what the 3DS did by touch (drawn as an overlay in the
 // style of the Switch's own Mario games): on the world map L before the
@@ -599,5 +624,23 @@ struct CtrButtonHint {
 // Lower-screen point a tap must hit on the world map to switch between Mario
 // and Luigi (the button exists once Luigi is unlocked).
 [[nodiscard]] CtrScreenPoint CtrMapCharacterButtonTouchPoint() noexcept;
+
+enum class CtrTitleParallaxMode : uint8_t {
+    Off = 0,
+    RightStick = 1,
+    Sway = 2,
+};
+
+struct CtrTitleParallaxConfig {
+    CtrTitleParallaxMode Mode = CtrTitleParallaxMode::Off;
+    float Amplitude = 0.0F;
+};
+
+// Parse config/title_parallax (or SM3DL_TITLE_PARALLAX):
+//   "off" / "0" / ""   -> steady 2D camera (default)
+//   "stick" / "peek"   -> player-controlled right-stick diorama peek (0.65x)
+//   "sway" / "gentle"  -> gentle centered sway (0.35x, latched once per frame)
+//   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
+[[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
 
 } // namespace Sm3dlNativeGame

@@ -164,8 +164,8 @@ class PicaTargets {
     // the top-screen target (config/widescreen and the window shape).
     bool Init(Device& device, PicaResources& resources, float scale, float widescreenFactor);
     void Shutdown() noexcept;
-    // Every target and display image (after the GPU is idle).
-    void Reset() noexcept;
+    // Every target (and display images unless preserveDisplays is true, after the GPU is idle).
+    void Reset(bool preserveDisplays = false) noexcept;
     // After Device::BeginFrame: destroys what the frames in flight released.
     void BeginFrame(uint64_t frame);
 
@@ -206,7 +206,7 @@ class PicaTargets {
     bool ApplySecondaryScale(const PicaColorTargetKey& key, PicaTarget& target);
     [[nodiscard]] float NamespaceScale(uint64_t targetNamespace) const noexcept;
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
-    void ReconfigureScale(float scale, float widescreenFactor);
+    void ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays = false);
     // The operation mode the targets are made for: without the file
     // config/deko3d_fb_compression, colour compression of the top-screen targets
     // is on when docked and off in the hand (the owner's docked console runs:
@@ -217,14 +217,37 @@ class PicaTargets {
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);
     PicaDisplay* FindDisplay(uint64_t targetNamespace, uint32_t outputAddress) noexcept;
+    void InvalidateNonPrimaryDisplays(uint64_t targetNamespace, uint32_t primaryOutputAddress) noexcept {
+        for (auto& [key, display] : mDisplays) {
+            if (key.first == targetNamespace && key.second != primaryOutputAddress) {
+                display.LastCompletionId = 0U;
+                display.LastCopy = {};
+            }
+        }
+        for (auto& [key, target] : mTargets) {
+            if (key.Namespace == targetNamespace && target.PendingDirectSnapshot.has_value() &&
+                target.PendingDirectSnapshot->OutputAddress != primaryOutputAddress) {
+                target.PendingDirectSnapshot.reset();
+            }
+        }
+    }
     [[nodiscard]] bool ColorAddressShared(uint64_t targetNamespace, uint32_t colorAddress) const noexcept;
 
+    struct PicaRawCopyTargets {
+        const PicaColorTargetKey* SourceKey = nullptr;
+        PicaTarget* SourceTarget = nullptr;
+        std::vector<std::pair<const PicaColorTargetKey*, PicaTarget*>> DestinationUpdates;
+        std::vector<std::pair<PicaColorTargetKey, PicaTarget*>> RetiredTargets;
+    };
+
     void SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies);
-    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey*& sourceKey,
-                     PicaTarget*& sourceTarget, PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled,
-                     bool& needsGuestComplete, std::string* error);
-    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaColorTargetKey& sourceKey,
-                        const PicaTarget& sourceTarget, PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    bool PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, PicaRawCopyTargets& targets,
+                     PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled, bool& needsGuestComplete,
+                     std::string* error);
+    bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
+                        PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
+                          uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                    bool* targetRebound);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
@@ -254,6 +277,7 @@ class PicaTargets {
         DkImageView View{};
         uint32_t ImageSlot = PicaResources::kMaxImages;
         PicaRawCopy::CopySurfaceMeta Meta;
+        std::vector<uint8_t> MaterializedNativeBytes;
     };
     struct PicaDerivedCopy {
         PicaResources::ImageSlabBlock Allocation;

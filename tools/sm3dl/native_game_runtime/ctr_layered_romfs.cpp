@@ -401,6 +401,8 @@ struct VirtualFileNode {
     uint64_t Size = 0;
     std::filesystem::path HostPath;
     std::vector<uint8_t> MemoryData;
+    std::function<bool(const StarboardCtr::TitleRomFsReadRangeFn&, std::vector<uint8_t>&)>
+        LazyGenerator;
     bool Modified = false;
     bool Patched = false;
 };
@@ -789,8 +791,76 @@ bool ReadCurrentVirtualFileBytes(const VirtualFileNode& node,
     case CtrLayeredRomFs::ExtentSource::MemoryBuffer:
         *out = node.MemoryData;
         return true;
+    case CtrLayeredRomFs::ExtentSource::LazyMemory: {
+        if (!node.LazyGenerator) {
+            return false;
+        }
+        StarboardCtr::TitleRomFsReadRangeFn readRange =
+            [&baseReader](uint64_t absOff, std::span<uint8_t> dst) -> bool {
+            return baseReader.ReadAt(absOff, dst);
+        };
+        if (!node.LazyGenerator(readRange, *out) || out->size() != node.Size) {
+            SetError(error, "Failed to materialize lazy virtual RomFS file for patch target");
+            return false;
+        }
+        return true;
+    }
     }
     return false;
+}
+
+bool SplitVirtualRomFsPath(std::string_view path,
+                           std::vector<std::u16string>& outComponents) {
+    outComponents.clear();
+    size_t pos = 0U;
+    while (pos < path.size()) {
+        while (pos < path.size() && (path[pos] == '/' || path[pos] == '\\')) {
+            ++pos;
+        }
+        if (pos >= path.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < path.size() && path[end] != '/' && path[end] != '\\') {
+            ++end;
+        }
+        const std::string_view part = path.substr(pos, end - pos);
+        if (part.empty() || part == "." || part == "..") {
+            return false;
+        }
+        std::u16string u16;
+        u16.reserve(part.size());
+        for (const unsigned char ch : part) {
+            u16.push_back(static_cast<char16_t>(ch));
+        }
+        outComponents.push_back(std::move(u16));
+        pos = end;
+    }
+    return !outComponents.empty();
+}
+
+void CollectBaseRomFsPaths(const VirtualDirNode& dir, const std::string& prefix,
+                           std::string_view filterPrefix,
+                           std::vector<std::string>& outPaths) {
+    for (const auto& [name, node] : dir.Files) {
+        (void)node;
+        std::string full = prefix;
+        full.push_back('/');
+        for (const char16_t ch : name) {
+            full.push_back(static_cast<char>(ch & 0x7FU));
+        }
+        if (filterPrefix.empty() || full.starts_with(filterPrefix)) {
+            outPaths.push_back(std::move(full));
+        }
+    }
+    for (const auto& [name, sub] : dir.Subdirs) {
+        std::string nextPrefix = prefix;
+        nextPrefix.push_back('/');
+        for (const char16_t ch : name) {
+            nextPrefix.push_back(static_cast<char>(ch & 0x7FU));
+        }
+        CollectBaseRomFsPaths(*sub, nextPrefix, filterPrefix, outPaths);
+    }
 }
 
 struct FlatDirRecord {
@@ -1255,7 +1325,7 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     if (error != nullptr) {
         error->clear();
     }
-    if (enabledMods.empty()) {
+    if (enabledMods.empty() && options.BuildVirtualFiles == nullptr) {
         return nullptr;
     }
 
@@ -1296,8 +1366,9 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
         scannedMods.push_back(std::move(scanned));
     }
 
-    // Fast-path bypass: zero runtime overhead if no enabled mod touches romfs/.
-    if (!hasAnyRomFsEntry) {
+    // Fast-path bypass: zero runtime overhead if no enabled mod touches romfs/
+    // and no virtual RomFS overlay builder is registered.
+    if (!hasAnyRomFsEntry && options.BuildVirtualFiles == nullptr) {
         return nullptr;
     }
 
@@ -1310,6 +1381,88 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     std::set<std::u16string> baseFileKeys;
     if (!ParseBaseRomFsTree(baseReader, options.BaseRomFsOffset,
                             options.BaseRomFsSize, root, baseFileKeys, error)) {
+        return nullptr;
+    }
+
+    // Phase 2b: Apply optional title-synthesized virtual RomFS files (derived
+    // purely from the user's own base RomFS; user mods below override these).
+    bool hasAnyVirtualFile = false;
+    if (options.BuildVirtualFiles != nullptr) {
+        struct BaseViewCtx {
+            VirtualDirNode* Root = nullptr;
+            BaseRomFsReader* Reader = nullptr;
+        } viewCtx{&root, &baseReader};
+
+        StarboardCtr::TitleRomFsReader titleReader{};
+        titleReader.Context = &viewCtx;
+        titleReader.LocateFile = [](void* rawCtx, std::string_view path,
+                                    uint64_t* outOffset, uint64_t* outSize) -> bool {
+            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+            std::vector<std::u16string> parts;
+            if (!SplitVirtualRomFsPath(path, parts)) {
+                return false;
+            }
+            const std::span<const std::u16string> dirParts(parts.data(), parts.size() - 1U);
+            VirtualDirNode* dir = FindDir(*ctx->Root, dirParts);
+            if (dir == nullptr) {
+                return false;
+            }
+            const auto it = dir->Files.find(parts.back());
+            if (it == dir->Files.end() ||
+                it->second.Source != ExtentSource::BaseRomFs) {
+                return false;
+            }
+            if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
+            if (outSize != nullptr) *outSize = it->second.Size;
+            return true;
+        };
+        titleReader.ReadRange = [](void* rawCtx, uint64_t absOffset,
+                                   std::span<uint8_t> dst) -> bool {
+            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+            return ctx->Reader->ReadAt(absOffset, dst);
+        };
+        titleReader.ListFiles = [](void* rawCtx, std::string_view dirPrefix,
+                                   std::vector<std::string>& outPaths) {
+            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+            CollectBaseRomFsPaths(*ctx->Root, {}, dirPrefix, outPaths);
+        };
+
+        std::vector<StarboardCtr::TitleVirtualRomFsFile> virtualFiles;
+        options.BuildVirtualFiles(titleReader, virtualFiles);
+        for (auto& vf : virtualFiles) {
+            std::vector<std::u16string> parts;
+            if (!SplitVirtualRomFsPath(vf.Path, parts)) {
+                continue;
+            }
+            const bool isStatic = !vf.StaticData.empty();
+            if (!isStatic && (!vf.LazyGenerator || vf.VirtualSize == 0U)) {
+                continue;
+            }
+            const std::span<const std::u16string> dirParts(parts.data(), parts.size() - 1U);
+            VirtualDirNode* dir = EnsureDir(root, dirParts);
+            const std::u16string& fileName = parts.back();
+            dir->Subdirs.erase(fileName);
+
+            VirtualFileNode fileNode;
+            fileNode.Modified = true;
+            fileNode.Patched = true;
+            if (isStatic) {
+                fileNode.Source = ExtentSource::MemoryBuffer;
+                fileNode.Size = vf.StaticData.size();
+                fileNode.MemoryData = std::move(vf.StaticData);
+            } else {
+                fileNode.Source = ExtentSource::LazyMemory;
+                fileNode.Size = vf.VirtualSize;
+                fileNode.LazyGenerator = std::move(vf.LazyGenerator);
+            }
+            hasher.UpdateString("virtual");
+            hasher.UpdateString(vf.Path);
+            hasher.UpdateU64(fileNode.Size);
+            dir->Files[fileName] = std::move(fileNode);
+            hasAnyVirtualFile = true;
+        }
+    }
+    if (!hasAnyRomFsEntry && !hasAnyVirtualFile) {
         return nullptr;
     }
 
@@ -1609,6 +1762,10 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
                 ext.SourceIndex = instance->mMemoryBuffers.size();
                 instance->mMemoryBuffers.push_back(std::move(node.MemoryData));
                 break;
+            case ExtentSource::LazyMemory:
+                ext.SourceIndex = instance->mLazyGenerators.size();
+                instance->mLazyGenerators.push_back(std::move(node.LazyGenerator));
+                break;
             }
             instance->mExtents.push_back(ext);
             dataCursor = AlignUp64(dataCursor + node.Size, 16ULL);
@@ -1769,6 +1926,228 @@ bool CtrLayeredRomFs::ReadHostFileBytes(size_t pathIndex, uint64_t fileOffset,
            static_cast<size_t>(chosen->Stream.gcount()) == dst.size();
 }
 
+bool CtrLayeredRomFs::EnsureLazyBufferCached(size_t generatorIndex,
+                                             uint64_t expectedLength) {
+    if (generatorIndex >= mLazyGenerators.size() || !mLazyGenerators[generatorIndex]) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+        for (auto& slot : mLazyBufferCache) {
+            if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
+                slot.LastUse = ++mLazyBufferUseCounter;
+                return true;
+            }
+        }
+    }
+    // Generate outside mLazyBufferMutex so concurrent reads of already-cached
+    // lazy files on another thread never wait on background synthesis.
+    std::vector<uint8_t> generated;
+    StarboardCtr::TitleRomFsReadRangeFn readRange =
+        [this](uint64_t absOff, std::span<uint8_t> out) -> bool {
+        return ReadBaseRomFsBytes(absOff, out);
+    };
+    if (!mLazyGenerators[generatorIndex](readRange, generated) ||
+        generated.size() != expectedLength) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+    for (auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
+            slot.LastUse = ++mLazyBufferUseCounter;
+            return true;
+        }
+    }
+    CachedLazyBuffer* chosen = nullptr;
+    for (auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex == static_cast<size_t>(-1)) {
+            chosen = &slot;
+            break;
+        }
+        if (chosen == nullptr || slot.LastUse < chosen->LastUse) {
+            chosen = &slot;
+        }
+    }
+    chosen->GeneratorIndex = generatorIndex;
+    chosen->Data = std::move(generated);
+    chosen->LastUse = ++mLazyBufferUseCounter;
+    return true;
+}
+
+bool CtrLayeredRomFs::ReadLazyMemoryBytes(size_t generatorIndex, uint64_t fileOffset,
+                                          uint64_t expectedLength,
+                                          std::span<uint8_t> dst) {
+    if (dst.empty()) {
+        return true;
+    }
+    if (!EnsureLazyBufferCached(generatorIndex, expectedLength)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+    for (auto& slot : mLazyBufferCache) {
+        if (slot.GeneratorIndex == generatorIndex && slot.Data.size() == expectedLength) {
+            slot.LastUse = ++mLazyBufferUseCounter;
+            if (fileOffset + dst.size() > slot.Data.size()) {
+                return false;
+            }
+            std::memcpy(dst.data(), slot.Data.data() + static_cast<size_t>(fileOffset), dst.size());
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CtrLayeredRomFs::NeedsAsyncWarm(uint64_t offset, size_t size,
+                                     size_t minAsyncBytes) const {
+    if (size == 0U || offset >= mTotalSize) {
+        return false;
+    }
+    const size_t toScan = static_cast<size_t>(
+        std::min<uint64_t>(size, mTotalSize - offset));
+    const size_t baseThreshold = (toScan >= minAsyncBytes) ? 0U : minAsyncBytes;
+    size_t done = 0U;
+    while (done < toScan) {
+        const uint64_t cur = offset + done;
+        const size_t remaining = toScan - done;
+        if (cur < mMetadata.size()) {
+            done += std::min<size_t>(remaining, mMetadata.size() - static_cast<size_t>(cur));
+            continue;
+        }
+        const auto nextIt = std::upper_bound(
+            mExtents.begin(), mExtents.end(), cur,
+            [](uint64_t pos, const RomFsExtent& ext) {
+                return pos < ext.VirtualOffset;
+            });
+        if (nextIt != mExtents.begin()) {
+            const RomFsExtent& ext = *std::prev(nextIt);
+            if (cur < ext.VirtualOffset + ext.Length) {
+                const uint64_t within = cur - ext.VirtualOffset;
+                const size_t chunk = static_cast<size_t>(
+                    std::min<uint64_t>(remaining, ext.Length - within));
+                switch (ext.Source) {
+                case ExtentSource::LazyMemory: {
+                    std::lock_guard<std::mutex> lock(mLazyBufferMutex);
+                    bool hot = false;
+                    for (const auto& slot : mLazyBufferCache) {
+                        if (slot.GeneratorIndex == ext.SourceIndex &&
+                            slot.Data.size() == ext.Length) {
+                            hot = true;
+                            break;
+                        }
+                    }
+                    if (!hot) {
+                        return true;
+                    }
+                    break;
+                }
+                case ExtentSource::BaseRomFs:
+                    if (mBaseRomFsFile != nullptr &&
+                        mBaseRomFsFile->NeedsAsyncWarm(ext.SourceOffset + within, chunk,
+                                                       baseThreshold)) {
+                        return true;
+                    }
+                    break;
+                case ExtentSource::HostFile:
+                    if (toScan >= minAsyncBytes) {
+                        return true;
+                    }
+                    break;
+                case ExtentSource::MemoryBuffer:
+                    break;
+                }
+                done += chunk;
+                continue;
+            }
+        }
+        const uint64_t gapEnd =
+            (nextIt != mExtents.end()) ? nextIt->VirtualOffset : mTotalSize;
+        done += static_cast<size_t>(std::min<uint64_t>(remaining, gapEnd - cur));
+    }
+    return false;
+}
+
+bool CtrLayeredRomFs::WarmRange(uint64_t offset, size_t size) {
+    if (size == 0U || offset >= mTotalSize) {
+        return true;
+    }
+    const size_t toWarm = static_cast<size_t>(
+        std::min<uint64_t>(size, mTotalSize - offset));
+    size_t done = 0U;
+    bool allOk = true;
+    while (done < toWarm) {
+        const uint64_t cur = offset + done;
+        const size_t remaining = toWarm - done;
+        if (cur < mMetadata.size()) {
+            done += std::min<size_t>(remaining, mMetadata.size() - static_cast<size_t>(cur));
+            continue;
+        }
+        const auto nextIt = std::upper_bound(
+            mExtents.begin(), mExtents.end(), cur,
+            [](uint64_t pos, const RomFsExtent& ext) {
+                return pos < ext.VirtualOffset;
+            });
+        if (nextIt != mExtents.begin()) {
+            const RomFsExtent& ext = *std::prev(nextIt);
+            if (cur < ext.VirtualOffset + ext.Length) {
+                const uint64_t within = cur - ext.VirtualOffset;
+                const size_t chunk = static_cast<size_t>(
+                    std::min<uint64_t>(remaining, ext.Length - within));
+                if (ext.Source == ExtentSource::LazyMemory) {
+                    if (!EnsureLazyBufferCached(ext.SourceIndex, ext.Length)) {
+                        allOk = false;
+                    }
+                } else if (ext.Source == ExtentSource::BaseRomFs &&
+                           mBaseRomFsFile != nullptr) {
+                    if (!mBaseRomFsFile->WarmRange(ext.SourceOffset + within, chunk)) {
+                        allOk = false;
+                    }
+                }
+                done += chunk;
+                continue;
+            }
+        }
+        const uint64_t gapEnd =
+            (nextIt != mExtents.end()) ? nextIt->VirtualOffset : mTotalSize;
+        done += static_cast<size_t>(std::min<uint64_t>(remaining, gapEnd - cur));
+    }
+    return allOk;
+}
+
+bool CtrLayeredRomFs::PlanPostReadPrefetch(uint64_t readEnd, uint64_t& outOffset,
+                                           size_t& outSize) const {
+    if (mBaseRomFsFile == nullptr || readEnd <= mMetadata.size() || readEnd >= mTotalSize) {
+        return false;
+    }
+    const auto nextIt = std::upper_bound(
+        mExtents.begin(), mExtents.end(), readEnd,
+        [](uint64_t pos, const RomFsExtent& ext) {
+            return pos < ext.VirtualOffset;
+        });
+    if (nextIt == mExtents.begin()) {
+        return false;
+    }
+    const RomFsExtent& ext = *std::prev(nextIt);
+    if (ext.Source != ExtentSource::BaseRomFs ||
+        readEnd <= ext.VirtualOffset || readEnd >= ext.VirtualOffset + ext.Length) {
+        return false;
+    }
+    const uint64_t within = readEnd - ext.VirtualOffset;
+    const uint64_t baseEnd = ext.SourceOffset + within;
+    uint64_t basePrefetchOff = 0U;
+    size_t basePrefetchSz = 0U;
+    if (!mBaseRomFsFile->PlanPostReadPrefetch(baseEnd, basePrefetchOff, basePrefetchSz)) {
+        return false;
+    }
+    if (basePrefetchOff < ext.SourceOffset ||
+        basePrefetchOff >= ext.SourceOffset + ext.Length) {
+        return false;
+    }
+    const uint64_t extRem = (ext.SourceOffset + ext.Length) - basePrefetchOff;
+    outOffset = ext.VirtualOffset + (basePrefetchOff - ext.SourceOffset);
+    outSize = static_cast<size_t>(std::min<uint64_t>(basePrefetchSz, extRem));
+    return outSize != 0U;
+}
+
 bool CtrLayeredRomFs::Read(uint64_t offset, std::span<uint8_t> destination,
                            uint32_t* returnedSize) {
     if (returnedSize != nullptr) {
@@ -1827,6 +2206,9 @@ bool CtrLayeredRomFs::Read(uint64_t offset, std::span<uint8_t> destination,
                             chunk);
                         ok = true;
                     }
+                    break;
+                case ExtentSource::LazyMemory:
+                    ok = ReadLazyMemoryBytes(ext.SourceIndex, within, ext.Length, slice);
                     break;
                 }
                 if (!ok) {

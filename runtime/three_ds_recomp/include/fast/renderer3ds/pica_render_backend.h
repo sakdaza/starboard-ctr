@@ -43,6 +43,10 @@ struct PicaDrawView {
     std::string_view FragmentShaderSource;
     PicaShaderSourceIdentity VertexShaderSourceIdentity;
     PicaShaderSourceIdentity FragmentShaderSourceIdentity;
+    // Optional pre-canonicalization (v6) vertex shader GLSL used as a zero-wait
+    // fallback while the primary canonicalized vertex shader compiles in the
+    // background on an OTA upgrade.
+    std::string_view FallbackVertexShaderSource;
     PicaTemporalVertexProgramView TemporalVertexProgram;
     PicaShaderHookLayout FragmentShaderHooks;
     // The always-available program of the same draw (hybrid preparation):
@@ -468,6 +472,11 @@ class PicaRenderBackend {
     // on that colour target can be discarded without blitting.
     virtual void DiscardSupersededPrimarySnapshot(
         uint64_t, uint32_t) noexcept {}
+    // Clears cached completion/copy metadata on non-primary display snapshots
+    // in the given namespace when no lower-screen overlay or modal is active,
+    // preventing stale lower-screen buffers from flashing when a menu reopens.
+    virtual void InvalidateNonPrimaryPicaDisplaySnapshots(
+        uint64_t, uint32_t) noexcept {}
     virtual bool SubmitPicaMemoryFill(
         const PicaMemoryFillView& fill, std::string* error = nullptr) = 0;
     // Copy versions a retained plan can still replay. The backend keeps those
@@ -571,6 +580,13 @@ class PicaRenderBackend {
         return false;
     }
 
+    // Re-presents the last preserved top-screen display image after a backend
+    // reset (e.g. while a savestate-restored guest renders its first frame) to
+    // avoid black flash frames. Returns false when no preserved image exists.
+    virtual bool PresentPreservedPicaScanout() {
+        return false;
+    }
+
     virtual bool PublishPicaFrameTemporalSample(
         const PicaFrameTemporalSample&) {
         return false;
@@ -581,6 +597,19 @@ class PicaRenderBackend {
     // savestate capture): its replay can then be skipped.
     [[nodiscard]] virtual bool PicaNativeNamespaceObservable() const {
         return true;
+    }
+    // True when the backend can lazily read back a GPU-captured raw PICA
+    // texture copy into guest RAM on demand without disabling skipNativeReplay.
+    [[nodiscard]] virtual bool SupportsPicaRawCopyReadback() const {
+        return false;
+    }
+    virtual bool ReadPicaRawTextureCopyBytes(
+        uint64_t, uint64_t, uint64_t, uint32_t, std::span<uint8_t>,
+        std::string* error = nullptr) {
+        if (error != nullptr) {
+            *error = "rendering backend does not support raw PICA copy readback";
+        }
+        return false;
     }
     // Host pixels per native pixel of a namespace's images. A namespace can
     // be given a lower scale than the backend's (a cheaper in-between frame);

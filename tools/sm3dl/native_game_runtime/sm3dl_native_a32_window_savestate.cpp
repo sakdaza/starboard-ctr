@@ -1,5 +1,6 @@
 // Native A32 window session: savestate save, load and the restore of renderer and title state.
 #include "sm3dl_native_a32_window_session.h"
+#include "sm3dl_native_pica_visual_savestate.h"
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 #include "sm3dl_native_settings_menu_runtime.h"
@@ -328,22 +329,22 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
 #endif
   struct ScopedAudioFadeGuard {
     bool Active = false;
-    bool WasPaused = false;
+    bool WasSuspended = false;
     ~ScopedAudioFadeGuard() {
       if (Active) {
-        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+        Sm3dlNativeGame::SetHostAudioSuspended(WasSuspended);
       }
     }
   } audioFadeGuard;
   if (willBlockForAudioFade && hostAudioStream != nullptr) {
     audioFadeGuard.Active = true;
-    audioFadeGuard.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-    if (!audioFadeGuard.WasPaused) {
-      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    audioFadeGuard.WasSuspended = Sm3dlNativeGame::HostAudioSuspended();
+    if (!audioFadeGuard.WasSuspended) {
+      Sm3dlNativeGame::SetHostAudioSuspended(true);
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
       }
     }
   }
@@ -385,6 +386,16 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   runtime.FrameRatePolicyTemporalStateAvailable = true;
   runtime.FrameRatePolicyTemporalState =
       frameRatePolicy.CaptureTemporalState();
+  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+      cheats.SaveStateBlob != nullptr) {
+    std::array<uint8_t, 512U> blob{};
+    const size_t n = cheats.SaveStateBlob(blob.data(), blob.size());
+    if (n > 0U && n <= blob.size()) {
+      runtime.TitleCheatsStateAvailable = true;
+      runtime.TitleCheatsState.assign(
+          blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+  }
   // Presentation state (visual replay, interpolation targets, display
   // images) is not the game moment: the restoring session starts its
   // presentation afresh and the next guest frame rebuilds it.
@@ -522,22 +533,22 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
   // state glides back in cleanly over 100 ms.
   struct ScopedLoadAudioFade {
     bool Active = false;
-    bool WasPaused = false;
+    bool WasSuspended = false;
     ~ScopedLoadAudioFade() {
       if (Active) {
-        Sm3dlNativeGame::SetHostAudioMenuPaused(WasPaused);
+        Sm3dlNativeGame::SetHostAudioSuspended(WasSuspended);
       }
     }
   } loadAudioFade;
   if (hostAudioStream != nullptr) {
     loadAudioFade.Active = true;
-    loadAudioFade.WasPaused = Sm3dlNativeGame::HostAudioMenuPaused();
-    if (!loadAudioFade.WasPaused) {
-      Sm3dlNativeGame::SetHostAudioMenuPaused(true);
+    loadAudioFade.WasSuspended = Sm3dlNativeGame::HostAudioSuspended();
+    if (!loadAudioFade.WasSuspended) {
+      Sm3dlNativeGame::SetHostAudioSuspended(true);
       hostAudioStream->Pump();
       if (audioPlayer != nullptr && audioPlayer->IsInitialized() &&
           audioPlayer->Buffered() > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
       }
     }
   }
@@ -664,7 +675,11 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     rightEyeSkip.NoteStateRestored();
     widescreenFrustum.NoteStateRestored();
     if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
-        cheats.NoteStateRestored != nullptr) {
+        runtime.TitleCheatsStateAvailable && !runtime.TitleCheatsState.empty() &&
+        cheats.NoteStateRestoredWithBlob != nullptr) {
+      cheats.NoteStateRestoredWithBlob(runtime.TitleCheatsState.data(),
+                                       runtime.TitleCheatsState.size());
+    } else if (cheats.NoteStateRestored != nullptr) {
       cheats.NoteStateRestored();
     }
     refreshTickRemainder = runtime.RefreshTickRemainder;
@@ -744,6 +759,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     lastSelectedTopTransferCompletionId = 0;
     ++visualContinuityEpoch;
     RestoreSavestatePicaVisualReplayState(runtime);
+    holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -813,7 +829,16 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
   const bool interactive = launch.SavestateActions.empty();
   const bool bannerAlreadyShown =
       Sm3dlNativeGame::SettingsMenuRuntime::ConsumeSavestateBannerShown();
-  if (interactive && !bannerAlreadyShown) {
+  const bool hotLoadReady =
+      request->Kind == Sm3dlNativeGame::SavestateRequestKind::Load &&
+      [&]() -> bool {
+        const auto candidate = request->Path.empty()
+                                   ? savestateLibrary->LastState()
+                                   : std::optional(request->Path);
+        return candidate.has_value() &&
+               Sm3dlNativeGame::HasHotSavestateCache(*candidate);
+      }();
+  if (interactive && !bannerAlreadyShown && !hotLoadReady) {
     // Present one visible "Saving state..." / "Loading state..." banner frame
     // before blocking on disk I/O so interactive savestate operations never
     // appear hung.
@@ -875,19 +900,22 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
     report(false, "No save state to load yet");
     return;
   }
-  // Ensure any in-flight async savestate background write has finalized on
-  // disk (and populated the hot RAM cache) before checking file existence.
-  (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
-  bool asyncOk = true;
-  std::string asyncError;
-  if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncError) && !asyncOk) {
-    report(false, "Save state failed: " + asyncError);
-    return;
-  }
-  std::error_code existsError;
-  if (!std::filesystem::is_regular_file(*path, existsError)) {
-    report(false, "Save state not found: " + fileName(*path));
-    return;
+  // When the requested slot is already in the hot RAM cache (including a
+  // pending async save snapshot), restore immediately without blocking on the
+  // background Zstd disk write or touching the SD card.
+  if (!Sm3dlNativeGame::HasHotSavestateCache(*path)) {
+    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+    bool asyncOk = true;
+    std::string asyncError;
+    if (Sm3dlNativeGame::ConsumeAsyncSavestateCompleted(&asyncOk, &asyncError) && !asyncOk) {
+      report(false, "Save state failed: " + asyncError);
+      return;
+    }
+    std::error_code existsError;
+    if (!std::filesystem::is_regular_file(*path, existsError)) {
+      report(false, "Save state not found: " + fileName(*path));
+      return;
+    }
   }
   if (!LoadState(*path, request->WithSettings)) {
     report(false, "Load failed: " + lastSavestateMessage);

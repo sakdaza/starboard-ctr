@@ -57,8 +57,9 @@ struct VsyncClockSnapshot {
 
 class VsyncClockModel {
 public:
-  static constexpr uint32_t kMinimumSamples = 30U;
+  static constexpr uint32_t kMinimumSamples = 12U;
   static constexpr uint32_t kWindow = 1200U; // ~20 s: restarts the regression
+  static constexpr uint32_t kOutlierResetStreak = 3U;
 
   explicit VsyncClockModel(double nominalPeriodNs = 1.0e9 / 60.0)
       : mNominalNs(nominalPeriodNs), mPeriodNs(nominalPeriodNs) {}
@@ -66,6 +67,17 @@ public:
   void Observe(int64_t vsyncNs) {
     ++mVsyncs;
     if (!mStarted) {
+      if (mValid) {
+        mStarted = true;
+        mPhaseNs = vsyncNs;
+        mIndex = 0;
+        mFitIndex0 = 0;
+        mFitT0 = vsyncNs;
+        mSx = mSy = mSxx = mSxy = 0.0;
+        mN = 0U;
+        mOutlierStreak = 0U;
+        return;
+      }
       Restart(vsyncNs);
       return;
     }
@@ -89,6 +101,7 @@ public:
         mFitT0 = vsyncNs;
         mSx = mSy = mSxx = mSxy = 0.0;
         mN = 0U;
+        mOutlierStreak = 0U;
         return;
       }
       ++mResets;
@@ -96,10 +109,16 @@ public:
       return;
     }
     if (std::abs(residual) > 0.25 * mPeriodNs) {
+      if (mValid && ++mOutlierStreak < kOutlierResetStreak) {
+        // Reject isolated transient outlier acquires/wakeups while locked so
+        // a single hitch does not discard a valid vsync lock for 30+ seconds.
+        return;
+      }
       ++mResets;
       Restart(vsyncNs);
       return;
     }
+    mOutlierStreak = 0U;
     mIndex += static_cast<int64_t>(steps);
     const double base = static_cast<double>(mPhaseNs) + steps * mPeriodNs;
     mPhaseNs = static_cast<int64_t>(std::llround(
@@ -128,6 +147,25 @@ public:
     }
   }
 
+  // Drops stale phase after an Album/HOME/Sleep/applet pause while keeping a
+  // previously learned panel refresh period intact so re-locking phase takes
+  // only a single valid acquire instead of 12+ blocked acquires.
+  void ResetPhaseKeepPeriod() noexcept {
+    if (!mValid) {
+      Reset();
+      return;
+    }
+    mStarted = false;
+    mPhaseNs = 0;
+    mIndex = 0;
+    mFitIndex0 = 0;
+    mFitT0 = 0;
+    mSx = mSy = mSxx = mSxy = 0.0;
+    mN = 0U;
+    mOutlierStreak = 0U;
+    ++mResets;
+  }
+
   void Reset() noexcept {
     mStarted = false;
     mValid = false;
@@ -137,6 +175,7 @@ public:
     mFitT0 = 0;
     mSx = mSy = mSxx = mSxy = 0.0;
     mN = 0U;
+    mOutlierStreak = 0U;
     mPeriodNs = mNominalNs;
     ++mResets;
   }
@@ -161,6 +200,7 @@ private:
     mFitT0 = vsyncNs;
     mSx = mSy = mSxx = mSxy = 0.0;
     mN = 0U;
+    mOutlierStreak = 0U;
     mPeriodNs = mNominalNs;
   }
 
@@ -174,6 +214,7 @@ private:
   int64_t mFitT0 = 0;
   double mSx = 0.0, mSy = 0.0, mSxx = 0.0, mSxy = 0.0;
   uint32_t mN = 0U;
+  uint32_t mOutlierStreak = 0U;
   uint64_t mVsyncs = 0U;
   uint64_t mResets = 0U;
 };
@@ -190,6 +231,24 @@ private:
   return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
 }
 
+// Per-frame phase slew cap (150 us = 0.15 ms): outpaces 0.2% panel clock drift
+// (~33 us/frame) by 4.5x while guaranteeing a phase shift or vsync re-lock
+// never injects a multi-millisecond single-frame hitch (stage=pacer refreshes=2).
+inline constexpr int64_t kDefaultMaxVsyncPhaseSlewNs = 150'000;
+
+[[nodiscard]] inline int64_t SlewDeadlineToVsync(
+    int64_t deadlineNs, int64_t lastVsyncNs, double periodNs, double offsetNs,
+    int64_t maxSlewNs = kDefaultMaxVsyncPhaseSlewNs) noexcept {
+  if (!(periodNs > 0.0)) return deadlineNs;
+  const int64_t targetNs =
+      SnapDeadlineToVsync(deadlineNs, lastVsyncNs, periodNs, offsetNs);
+  if (maxSlewNs <= 0) return targetNs;
+  const int64_t deltaNs = targetNs - deadlineNs;
+  if (deltaNs > maxSlewNs) return deadlineNs + maxSlewNs;
+  if (deltaNs < -maxSlewNs) return deadlineNs - maxSlewNs;
+  return targetNs;
+}
+
 // Earliest vsync grid point (lastVsync + k*period + offset) at or after nowNs.
 // Used when resyncing a late presentation so the next frame's deadline lands
 // in the following scanout interval rather than doubling into the same vsync.
@@ -197,6 +256,26 @@ private:
                                                      double periodNs, double offsetNs) {
   if (!(periodNs > 0.0)) return nowNs;
   const double delta = static_cast<double>(nowNs - lastVsyncNs) - offsetNs;
+  const double k = std::ceil(delta / periodNs);
+  return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
+}
+
+// Aligns the resync base deadline for a late frame onto the vsync grid so the
+// next frame (at base + period) targets the following hardware vsync without
+// skipping a scanout or swelling the swapchain FIFO.
+// When offsetNs < 0 (pre-vsync deadline) and nowNs still precedes the imminent
+// hardware vsync by at least swapMarginNs, the frame still beats that vsync,
+// so base stays on the current grid point instead of forcing a 32 ms wait.
+[[nodiscard]] inline int64_t SnapResyncBaseToVsync(
+    int64_t nowNs, int64_t lastVsyncNs, double periodNs, double offsetNs,
+    double swapMarginNs = 250'000.0) {
+  if (!(periodNs > 0.0)) return nowNs;
+  const double effectiveEdgeOffset =
+      offsetNs < 0.0
+          ? -std::min(std::abs(offsetNs), std::max(0.0, swapMarginNs))
+          : offsetNs;
+  const double delta =
+      static_cast<double>(nowNs - lastVsyncNs) - effectiveEdgeOffset;
   const double k = std::ceil(delta / periodNs);
   return lastVsyncNs + static_cast<int64_t>(std::llround(offsetNs + k * periodNs));
 }
@@ -265,6 +344,7 @@ public:
     return true;
   }
   void Reset() noexcept { mModel.Reset(); }
+  void ResetPhaseKeepPeriod() noexcept { mModel.ResetPhaseKeepPeriod(); }
   [[nodiscard]] VsyncClockSnapshot Snapshot() const { return mModel.Snapshot(); }
   [[nodiscard]] uint64_t Used() const { return mUsed; }
   [[nodiscard]] uint64_t Ignored() const { return mIgnored; }
@@ -289,11 +369,12 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 }
 
 // Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
-// a hardware or acquire vsync source (e.g. after a brief mid-gameplay hitch
-// queues an extra frame into a 3-image swapchain). When GPU acquire-fence waits
-// stay elevated for kConsecutiveFrames while GPU busy time is well within
-// budget, requests a single +1 period drain with a cooldown so FIFO depth
-// returns to 1 instead of staying stuck with sustained late-scene jitter.
+// an Acquire VSync source (e.g. after a brief mid-gameplay hitch queues an
+// extra frame into a 3-image swapchain).
+// Only drains Acquire-clock backlogs: DisplayEvent hardware VSync already
+// locks presentation to the display refresh, and firing a +1 period drain on
+// DisplayEvent injects visible 33.3 ms (17.2 ms pill) spikes whenever normal
+// 10-13 ms docked GPU frames pipeline past VBlank.
 class SwapchainBacklogDrainTracker {
 public:
   static constexpr double kMinAcquireWaitMs = 1.6;
@@ -304,12 +385,12 @@ public:
 
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
                              uint32_t swapchainImages,
-                             double gpuAcquireWaitMs,
-                             double gpuBusyMs) noexcept {
-    // Only drain an Acquire-clock backlog: DisplayEvent hardware vsync
-    // already locks presentation to the display refresh, and healthy 2-deep
-    // pipelining on high-scale docked frames naturally shows 2-10 ms GPU
-    // acquire-fence waits with zero CPU stall.
+                             double cpuAcquireWaitMs,
+                             double gpuBusyMs,
+                             double gpuAcquireWaitMs = 0.0,
+                             bool tailFinishedBeforeSwap = true) noexcept {
+    (void)gpuAcquireWaitMs;
+    (void)tailFinishedBeforeSwap;
     if (!anchored || source != VsyncClockSource::Acquire ||
         swapchainImages < 3U) {
       mStreak = 0U;
@@ -322,9 +403,9 @@ public:
       return false;
     }
     const bool validAcquire =
-        std::isfinite(gpuAcquireWaitMs) &&
-        gpuAcquireWaitMs >= kMinAcquireWaitMs &&
-        gpuAcquireWaitMs <= kMaxAcquireWaitMs;
+        std::isfinite(cpuAcquireWaitMs) &&
+        cpuAcquireWaitMs >= kMinAcquireWaitMs &&
+        cpuAcquireWaitMs <= kMaxAcquireWaitMs;
     const bool gpuWithinBudget =
         std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
         gpuBusyMs < kMaxGpuBusyMs;
@@ -392,7 +473,7 @@ public:
   void ResetAcquire() noexcept {
     if (mSource.load(std::memory_order_acquire) != VsyncClockSource::Acquire)
       return;
-    mAcquire.Reset();
+    mAcquire.ResetPhaseKeepPeriod();
     mPublisher.Publish(mAcquire.Snapshot());
   }
   [[nodiscard]] VsyncClockSource Source() const {
@@ -413,13 +494,14 @@ private:
   void *mImpl = nullptr;
 };
 
-// config/pacer_vsync: on by default on Switch (absent = on with -1.25 ms
+// config/pacer_vsync: on by default on Switch (absent = on with -2.75 ms
 // pre-vsync offset so completed frames queue just before scanout instead of
-// right after, while leaving enough acquire/submit margin under GPU spikes).
+// right after, leaving >1.2 ms headroom above p99 dk_present_ms ~1.5 ms so
+// easy frames never cross VSync into 17.0-17.9 ms micro-hitches).
 // "0", "off", or "false" disables for A/B comparison. A finite number in
-// [-8.0, 16.0] (e.g. "-1.25", "0.0", "1.0") enables with that offset in
+// [-8.0, 16.0] (e.g. "-2.75", "0.0", "1.0") enables with that offset in
 // milliseconds.
-inline constexpr double kDefaultPacerVsyncOffsetMs = -1.25;
+inline constexpr double kDefaultPacerVsyncOffsetMs = -2.75;
 inline constexpr double kMinPacerVsyncOffsetMs = -8.0;
 inline constexpr double kMaxPacerVsyncOffsetMs = 16.0;
 

@@ -37,18 +37,38 @@ class NativeLoadBoost {
     static constexpr double kDefaultBudgetMilliseconds = 11.0;
     static constexpr double kMaximumBudgetMilliseconds = 15.0;
     // Tighter draw-refresh cap for 60 Hz native titles so active gameplay
-    // frames stay inside 16.67 ms while zero-draw black loading screens keep
-    // the full budget.
-    static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 4.5;
+    // frames stay inside 16.67 ms (secondary loaders still receive the full
+    // 10.5 ms post-present idle Core 0 window) while zero-draw black loading
+    // screens keep the full 11 ms budget.
+    static constexpr double kDefaultNative60HzDrawBudgetMilliseconds = 2.0;
     // Post-present / input-delay idle window ceiling (total frame wall time
     // from the VSync boundary) for 60 Hz native titles: leaves >6 ms before
     // the 16.67 ms deadline while letting background streaming threads use
     // idle Core 0 time without adding render or input latency.
     static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
+    static constexpr double kDefaultActiveDrawBudgetMilliseconds = 9.0;
+    // 30 Hz pair-mode loading/transition budgets (33.33 ms step window):
+    // dark 0-draw loading screens spend up to 20 ms draining background loaders,
+    // while light animated cards with draws (<= 32 draws, e.g. World Info) cap
+    // at 9 ms so 60 Hz presentation is not starved into 21-29 ms hitches.
+    static constexpr double kDefault30HzLoadScreenBudgetMilliseconds = 20.0;
+    static constexpr double kDefault30HzLightDrawLoadBudgetMilliseconds = 9.0;
     static constexpr uint32_t kNative60HzForegroundResumeBackgroundQuantum = 256U;
+    static constexpr uint32_t kActiveDrawForegroundResumeBackgroundQuantum = 2048U;
     static constexpr uint32_t kNative60HzActiveDrawBlockBudget = 2048U;
+    static constexpr uint32_t kActiveDrawBlockBudget = 4096U;
     static constexpr uint32_t kDefaultBackgroundBlockQuantum = 10'000U;
-    static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 100'000U;
+    // Bounded per-slice block quantum for zero-draw loading/transition frames:
+    // ~1.5-2.5 ms per slice on Switch Cortex-A57 so multi-slice loops still use
+    // the full 11 ms loading budget while checking the wall-clock deadline and
+    // never overrunning past 16.7 ms on room or world fades.
+    static constexpr uint32_t kZeroDrawLoadBackgroundBlockQuantum = 12'000U;
+    // Bounded per-dispatch block quantum for secondary threads running under a
+    // wall-clock yield deadline (e.g. near-main-priority streaming/loader
+    // threads on Native60Hz titles): ~0.35 ms per slice on Switch Cortex-A57 so
+    // frame pacing and GX attention are checked promptly without blowing past
+    // the 16.67 ms refresh deadline.
+    static constexpr uint32_t kSecondaryForegroundBlockQuantum = 4'096U;
 
     // 0: off.
     void SetBudgetMilliseconds(double milliseconds) noexcept {
@@ -92,16 +112,32 @@ class NativeLoadBoost {
     }
     [[nodiscard]] bool Enabled() const noexcept { return mBudgetSeconds > 0.0; }
 
+    [[nodiscard]] double EffectiveBudgetSeconds(bool hadDraws,
+                                                bool pair30HzLightLoad = false) const noexcept {
+        if (!Enabled()) return 0.0;
+        if (pair30HzLightLoad) {
+            if (hadDraws) {
+                return std::max(DrawBudgetSeconds(),
+                                kDefault30HzLightDrawLoadBudgetMilliseconds / 1000.0);
+            }
+            return std::max(mBudgetSeconds, kDefault30HzLoadScreenBudgetMilliseconds / 1000.0);
+        }
+        return hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;
+    }
+
     // The refresh may give a low-priority thread another slice:
     // lowPriorityReady = the guest came back with only such threads ready,
     // elapsedSeconds = time used by this host frame's guest pass so far,
-    // catchingUp = this host frame is already running more than one refresh
-    //   (never burn extra time on background threads during catch-up),
-    // hadDraws = this refresh already submitted native PICA draws.
+    // catchingUp = this host frame is already running more than its expected
+    //   refresh count (never burn extra time on background threads during catch-up),
+    // hadDraws = this refresh already submitted native PICA draws,
+    // pair30HzLightLoad = 30 Hz pair-mode light/zero-draw loading screen inside
+    //   a 33.33 ms step window.
     [[nodiscard]] bool Allows(bool lowPriorityReady, double elapsedSeconds,
                               bool catchingUp = false,
-                              bool hadDraws = false) const noexcept {
-        const double limit = hadDraws ? DrawBudgetSeconds() : mBudgetSeconds;
+                              bool hadDraws = false,
+                              bool pair30HzLightLoad = false) const noexcept {
+        const double limit = EffectiveBudgetSeconds(hadDraws, pair30HzLightLoad);
         return Enabled() && lowPriorityReady && !mSuspended && !catchingUp && elapsedSeconds < limit;
     }
 
@@ -124,22 +160,22 @@ class NativeLoadBoost {
     }
 
     // Per-slice block budget for load-boost execution:
-    // - Zero-draw loading screens enlarge to kZeroDrawLoadBackgroundBlockQuantum
-    //   so compressed archive decompression avoids excessive BlockLimit exits.
-    // - Active gameplay draws on 60 Hz native titles cap to 4096 blocks so a
-    //   background worker slice cannot overrun a 16.67 ms frame.
-    // - Active gameplay draws on 30 Hz interpolated titles keep requested.
+    // - Zero-draw and 30 Hz pair-mode light-draw loading screens cap at
+    //   kZeroDrawLoadBackgroundBlockQuantum so each slice checks the wall-clock
+    //   deadline cleanly while sustaining full decompression throughput.
+    // - Active gameplay draws cap to 2048 blocks on 60 Hz native titles and
+    //   4096 blocks on 30 Hz interpolated titles.
     [[nodiscard]] uint32_t SliceBlockBudget(uint32_t requested,
                                             bool hadDraws,
-                                            bool native60Hz) const noexcept {
+                                            bool native60Hz,
+                                            bool pair30HzLightLoad = false) const noexcept {
         if (requested == 0U) return 0U;
-        if (!hadDraws) {
-            return std::max(requested, kZeroDrawLoadBackgroundBlockQuantum);
+        if (!hadDraws || pair30HzLightLoad) {
+            return std::min(requested, kZeroDrawLoadBackgroundBlockQuantum);
         }
-        if (native60Hz) {
-            return std::min(requested, kNative60HzActiveDrawBlockBudget);
-        }
-        return requested;
+        return std::min(requested,
+                        native60Hz ? kNative60HzActiveDrawBlockBudget
+                                   : kActiveDrawBlockBudget);
     }
 
     // Once at the end of every refresh. boosted: Allows was true at least
@@ -207,6 +243,79 @@ class ScopedNativeBackgroundBlockQuantum final {
 
   private:
     uint32_t mPrevious;
+};
+
+// Optional thread-local per-dispatch block cap for non-primary threads
+// (0 = unbounded, preserving default full-budget service dispatch).
+inline thread_local uint32_t gNativeSecondaryBlockQuantum = 0U;
+
+[[nodiscard]] inline uint32_t NativeSecondaryBlockQuantum() noexcept {
+    return gNativeSecondaryBlockQuantum;
+}
+
+class ScopedNativeSecondaryBlockQuantum final {
+  public:
+    explicit ScopedNativeSecondaryBlockQuantum(uint32_t quantum) noexcept
+        : mPrevious(gNativeSecondaryBlockQuantum) {
+        gNativeSecondaryBlockQuantum = quantum;
+    }
+    ~ScopedNativeSecondaryBlockQuantum() noexcept {
+        gNativeSecondaryBlockQuantum = mPrevious;
+    }
+    ScopedNativeSecondaryBlockQuantum(const ScopedNativeSecondaryBlockQuantum&) = delete;
+    ScopedNativeSecondaryBlockQuantum& operator=(const ScopedNativeSecondaryBlockQuantum&) = delete;
+
+  private:
+    uint32_t mPrevious;
+};
+
+// Thread-local flag indicating whether the currently executing guest thread is
+// a peer/lower-priority secondary worker (id != 0 && Priority >= primary).
+inline thread_local bool gNativeCurrentThreadIsSecondary = false;
+
+[[nodiscard]] inline bool NativeCurrentThreadIsSecondary() noexcept {
+    return gNativeCurrentThreadIsSecondary;
+}
+
+class ScopedNativeCurrentThreadSecondary final {
+  public:
+    explicit ScopedNativeCurrentThreadSecondary(bool isSecondary) noexcept
+        : mPrevious(gNativeCurrentThreadIsSecondary) {
+        gNativeCurrentThreadIsSecondary = isSecondary;
+    }
+    ~ScopedNativeCurrentThreadSecondary() noexcept {
+        gNativeCurrentThreadIsSecondary = mPrevious;
+    }
+    ScopedNativeCurrentThreadSecondary(const ScopedNativeCurrentThreadSecondary&) = delete;
+    ScopedNativeCurrentThreadSecondary& operator=(const ScopedNativeCurrentThreadSecondary&) = delete;
+
+  private:
+    bool mPrevious;
+};
+
+// Optional steady_clock nanosecond deadline for cooperatively preempting long
+// native HLE loops (such as multi-MiB Yaz0 decompression) running on a
+// secondary guest thread during active 60 Hz gameplay (0 = disabled).
+inline thread_local int64_t gNativeSecondaryYieldDeadlineNs = 0;
+
+[[nodiscard]] inline int64_t NativeSecondaryYieldDeadlineNs() noexcept {
+    return gNativeSecondaryYieldDeadlineNs;
+}
+
+class ScopedNativeSecondaryYieldDeadline final {
+  public:
+    explicit ScopedNativeSecondaryYieldDeadline(int64_t deadlineNs) noexcept
+        : mPrevious(gNativeSecondaryYieldDeadlineNs) {
+        gNativeSecondaryYieldDeadlineNs = deadlineNs;
+    }
+    ~ScopedNativeSecondaryYieldDeadline() noexcept {
+        gNativeSecondaryYieldDeadlineNs = mPrevious;
+    }
+    ScopedNativeSecondaryYieldDeadline(const ScopedNativeSecondaryYieldDeadline&) = delete;
+    ScopedNativeSecondaryYieldDeadline& operator=(const ScopedNativeSecondaryYieldDeadline&) = delete;
+
+  private:
+    int64_t mPrevious;
 };
 
 } // namespace Sm3dlNativeGame

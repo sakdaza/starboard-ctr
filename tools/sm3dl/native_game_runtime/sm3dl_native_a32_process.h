@@ -126,6 +126,16 @@ struct NativeA32ThreadTime {
 };
 inline constexpr size_t kNativeA32ThreadTimeSlots = 16U;
 
+struct NativeA32GuestSpikeProfile {
+    uint64_t MaxAotNanoseconds = 0U;
+    uint32_t MaxAotEntryPc = 0U;
+    uint32_t MaxAotExitPc = 0U;
+    uint32_t MaxAotThreadEntryPc = 0U;
+    uint64_t MaxSvcNanoseconds = 0U;
+    uint32_t MaxSvcImmediate = 0U;
+    uint32_t MaxSvcPc = 0U;
+};
+
 class NativeA32Process {
   public:
     NativeA32Process(const sm3dl::recomp::a32::Registry& registry,
@@ -195,6 +205,11 @@ class NativeA32Process {
     NativeA32ProcessTimingStats TimingStats() const noexcept;
     void SetThreadTimingEnabled(bool enabled) noexcept;
     bool ThreadTimingEnabled() const noexcept { return mThreadTimingEnabled; }
+    void SetGuestSpikeProfileEnabled(bool enabled) noexcept;
+    bool GuestSpikeProfileEnabled() const noexcept {
+        return mGuestSpikeProfileEnabled;
+    }
+    NativeA32GuestSpikeProfile TakeGuestSpikeProfile() noexcept;
     void SetManualCompiledFunctionsEnabled(bool enabled) noexcept {
         mManualCompiledFunctions = enabled;
     }
@@ -222,7 +237,20 @@ class NativeA32Process {
     sm3dl::recomp::a32::GuestState& PrimaryThreadState();
     const sm3dl::recomp::a32::GuestState& PrimaryThreadState() const;
     NativeA32ThreadStatus PrimaryThreadStatus() const;
+    bool PrimaryThreadWaiting() const noexcept {
+        return mPrimaryThreadStatus == NativeA32ThreadStatus::Waiting;
+    }
+    bool OnlySecondaryThreadsReady() const;
     bool OnlyBackgroundThreadsReady() const;
+    bool IsSecondaryWorkerPriority(uint32_t priority) const noexcept {
+        return mPrimaryThreadPriority > 0U ? (priority >= mPrimaryThreadPriority - 1U) : true;
+    }
+    void SetDeferSecondaryWorkers(bool defer) noexcept {
+        mDeferSecondaryWorkers = defer;
+    }
+    bool DeferSecondaryWorkers() const noexcept {
+        return mDeferSecondaryWorkers;
+    }
     uint32_t DispatchBlockBudget(uint32_t requested) const;
     size_t ThreadCount() const;
     // The thread the last Run call ran last (0: the primary thread).
@@ -298,6 +326,7 @@ class NativeA32Process {
     uint32_t mPrimaryThreadArgument = 0;
     uint32_t mCurrentThreadId = 0;
     std::optional<uint32_t> mYieldingThread;
+    bool mDeferSecondaryWorkers = false;
     uint32_t mTlsBaseAddress = 0;
     size_t mTlsSize = 0;
     size_t mNextTlsOffset = 0;
@@ -315,6 +344,8 @@ class NativeA32Process {
     bool mTimingEnabled = false;
     NativeA32ProcessTimingStats mTimingStats;
     bool mThreadTimingEnabled = false;
+    bool mGuestSpikeProfileEnabled = false;
+    NativeA32GuestSpikeProfile mGuestSpikeProfile;
     bool mManualCompiledFunctions = false;
     std::array<NativeA32ThreadTime, kNativeA32ThreadTimeSlots> mThreadTimes{};
 };

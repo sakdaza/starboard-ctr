@@ -103,14 +103,14 @@ int main() {
 
     // Native60Hz draw budget & block-slice budget + zero-draw background quantum.
     {
-        Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 4.5,
+        Require(NativeLoadBoost::kDefaultNative60HzDrawBudgetMilliseconds == 2.0,
                 "60 Hz native draw budget default mismatch");
         Require(NativeLoadBoost::kDefaultNative60HzPostPresentBudgetMilliseconds == 10.5,
                 "60 Hz native post-present budget default mismatch");
         Require(NativeLoadBoost::kNative60HzActiveDrawBlockBudget == 2048U,
                 "60 Hz native active draw block budget mismatch");
         Require(NativeLoadBoost::kDefaultBackgroundBlockQuantum == 10'000U &&
-                    NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 100'000U,
+                    NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum == 12'000U,
                 "background block quantum constants mismatch");
 
         NativeLoadBoost native60Boost;
@@ -125,10 +125,10 @@ int main() {
         Require(native60Boost.HasPostPresentBudget() &&
                     native60Boost.PostPresentBudgetSeconds() == 0.0105,
                 "post-present budget not stored");
-        Require(native60Boost.Allows(true, 0.004, false, /*hadDraws=*/true),
-                "60 Hz draw refresh inside 4.5 ms budget was blocked");
-        Require(!native60Boost.Allows(true, 0.0046, false, /*hadDraws=*/true),
-                "60 Hz draw refresh past 4.5 ms budget was boosted");
+        Require(native60Boost.Allows(true, 0.0018, false, /*hadDraws=*/true),
+                "60 Hz draw refresh inside 2.0 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.0021, false, /*hadDraws=*/true),
+                "60 Hz draw refresh past 2.0 ms budget was boosted");
         Require(native60Boost.AllowsPostPresent(true, 0.007, false),
                 "60 Hz post-present boost inside 10.5 ms budget was blocked");
         Require(!native60Boost.AllowsPostPresent(true, 0.0106, false),
@@ -150,20 +150,52 @@ int main() {
         Require(native60Boost.Allows(true, 0.010, false, /*hadDraws=*/false),
                 "60 Hz zero-draw loading screen was capped by draw budget");
 
-        // Slice block budget: capped at 2048 during active 60 Hz draws,
-        // preserved on 30 Hz draws, enlarged to 100,000 on zero-draw loads.
+        // Slice block budget: capped at 2048 during active draws on 60 Hz
+        // native titles, 4096 on 30 Hz interpolated titles, and bounded to
+        // 12,000 on zero-draw and 30 Hz pair-mode light loading screens.
         Require(NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum == 256U,
                 "60 Hz foreground resume background quantum mismatch");
+        Require(NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds == 9.0,
+                "30 Hz active draw budget default mismatch");
+        Require(NativeLoadBoost::kDefault30HzLoadScreenBudgetMilliseconds == 20.0,
+                "30 Hz pair load-screen budget default mismatch");
+        Require(NativeLoadBoost::kDefault30HzLightDrawLoadBudgetMilliseconds == 9.0,
+                "30 Hz pair light-draw load budget default mismatch");
+        Require(NativeLoadBoost::kActiveDrawForegroundResumeBackgroundQuantum == 2048U,
+                "30 Hz foreground resume background quantum mismatch");
         Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/true) == 2048U,
                 "60 Hz active draw slice was not capped to 2048");
         Require(native60Boost.SliceBlockBudget(1024U, /*hadDraws=*/true, /*native60Hz=*/true) == 1024U,
                 "60 Hz active draw slice enlarged smaller caller budget");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 16384U,
-                "30 Hz active draw slice changed requested budget");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 100'000U,
-                "zero-draw loading slice did not raise block budget to 100,000");
-        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 100'000U,
-                "zero-draw loading slice on 30 Hz did not raise block budget to 100,000");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false) == 4096U,
+                "30 Hz active draw slice was not capped to 4096");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/true, /*native60Hz=*/false,
+                                               /*pair30HzLightLoad=*/true) == 12'000U,
+                "30 Hz pair light-load slice was not bounded to 12,000");
+        // Dark 0-draw 30 Hz loading screens keep the full 20 ms budget.
+        Require(native60Boost.Allows(true, 0.018, /*catchingUp=*/false, /*hadDraws=*/false,
+                                     /*pair30HzLightLoad=*/true),
+                "30 Hz pair 0-draw load inside 20 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.021, /*catchingUp=*/false, /*hadDraws=*/false,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair 0-draw load past 20 ms budget was allowed");
+        // Light animated 30 Hz cards with draws (<= 32 draws, e.g. World Info)
+        // cap at 9 ms so 60 Hz presentation is not starved into 21-29 ms hitches.
+        Require(native60Boost.Allows(true, 0.0085, /*catchingUp=*/false, /*hadDraws=*/true,
+                                     /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-draw load inside 9 ms budget was blocked");
+        Require(!native60Boost.Allows(true, 0.0095, /*catchingUp=*/false, /*hadDraws=*/true,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-draw load past 9 ms budget was allowed");
+        Require(!native60Boost.Allows(true, 0.005, /*catchingUp=*/true, /*hadDraws=*/true,
+                                      /*pair30HzLightLoad=*/true),
+                "30 Hz pair light-load was allowed during catch-up");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/true) == 12'000U,
+                "zero-draw loading slice was not bounded to 12,000");
+        Require(native60Boost.SliceBlockBudget(16384U, /*hadDraws=*/false, /*native60Hz=*/false) == 12'000U,
+                "zero-draw loading slice on 30 Hz was not bounded to 12,000");
+        Require(native60Boost.SliceBlockBudget(4096U, /*hadDraws=*/false, /*native60Hz=*/true) == 4096U,
+                "zero-draw loading slice enlarged smaller caller budget");
         Require(native60Boost.SliceBlockBudget(0U, /*hadDraws=*/false, /*native60Hz=*/false) == 0U,
                 "zero requested budget must remain zero");
 
@@ -173,14 +205,14 @@ int main() {
         {
             Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum loadScope(
                 NativeLoadBoost::kZeroDrawLoadBackgroundBlockQuantum);
-            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 12'000U,
                     "scoped zero-draw quantum did not apply");
             {
                 Sm3dlNativeGame::ScopedNativeBackgroundBlockQuantum innerScope(4096U);
                 Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 4096U,
                         "nested quantum scope did not apply");
             }
-            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 100'000U,
+            Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 12'000U,
                     "nested quantum scope did not restore outer quantum");
         }
         Require(Sm3dlNativeGame::NativeBackgroundBlockQuantum() == 10'000U,
@@ -230,6 +262,21 @@ int main() {
         }
         Require(cpuBoost.Observe(true), "cpu boost did not activate at threshold");
         Require(!cpuBoost.Observe(false), "cpu boost did not turn off immediately on gameplay refresh");
+
+        // Boot FastLoad lease publishes active state and release generation for DRS suppression.
+        const uint64_t relBefore = Sm3dlNativeGame::SwitchFastLoadReleaseCount();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "fast load must start inactive");
+        Sm3dlNativeGame::BeginSwitchBootFastLoad(true);
+        Require(Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "boot fast load did not set active flag");
+        Sm3dlNativeGame::EndSwitchBootFastLoad();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "boot fast load end did not clear active flag");
+        Require(Sm3dlNativeGame::SwitchFastLoadReleaseCount() == relBefore + 1U,
+                "boot fast load release did not increment release generation");
+        // Idempotent second end must not alter generation or underflow.
+        Sm3dlNativeGame::EndSwitchBootFastLoad();
+        Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
+                    Sm3dlNativeGame::SwitchFastLoadReleaseCount() == relBefore + 1U,
+                "second EndSwitchBootFastLoad was not idempotent");
     }
 
     std::cout << "sm3dl_native_load_boost_tests: ok\n";

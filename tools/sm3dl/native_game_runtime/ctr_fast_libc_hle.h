@@ -113,6 +113,19 @@ struct CtrFastLibcFunctions {
     uint32_t ThumbMbrlenPc = 0U;                // Thumb mbrlen(s, n, ps)
     uint32_t ThumbMbrtowcPc = 0U;               // Thumb mbrtowc(pwc, s, n, ps)
     uint32_t ThumbLcCtypePtrAddr = 0U;          // Guest pointer slot to active RVCT _lc_ctype table
+    // NintendoWare / CTR linear string-table search routines (hash-cached in native C++).
+    uint32_t NwEflkFindPc = 0U;                 // Effect linker ('eflk') table lookup(mgr, name)
+    uint32_t NwSlnkFindPc = 0U;                 // Sound linker ('SLNK') table lookup(mgr, name)
+    uint32_t NwStrPairFindNeg1Pc = 0U;          // Stride-8 (name, val) pair lookup returning -1 on miss
+    uint32_t NwStrPairFindU16MaxPc = 0U;        // Stride-8 (name, val) pair lookup returning 0xFFFF on miss
+    uint32_t ResTableFindPc = 0U;               // Stride-60 resource entry lookup(container, name, slot)
+    uint32_t SeadSlotArrayFindPc = 0U;          // 7-slot sead::PtrArray SafeString lookup(mgr, key, slot)
+    uint32_t SeadSlotArrayDefaultSlotOff = 0U;  // Guest offset of int8 default slot index inside mgr
+    uint32_t NwBchRelocatePc = 0U;              // NintendoWare BCH section relocation loop
+    uint32_t NwBchVramFlagAddr = 0U;            // Guest address of alt-VRAM mode flag byte for BCH reloc
+    uint32_t KclCollisionInitPc = 0U;           // Nintendo KCL collision header + triangle AABB builder
+    uint32_t KclCollisionInitNewPc = 0U;        // Guest operator new[] target called by KclCollisionInitPc
+    uint32_t KclCollisionInitGlobAddr = 0U;     // Guest global float[2] min-radius tracker updated at epilogue
 
     [[nodiscard]] bool Any() const noexcept {
         return MemcpyPc != 0U || MemcpyV6Pc != 0U || Memcpy4Pc != 0U || MemmovePc != 0U ||
@@ -137,7 +150,11 @@ struct CtrFastLibcFunctions {
                AeabiVecDtorPc != 0U || ThumbMemcmpPc != 0U || ThumbWcslenPc != 0U ||
                ThumbWcsncmpPc != 0U || ThumbPtrNullOrZeroPc != 0U ||
                ThumbVsnprintfPc != 0U || ThumbVswprintfPc != 0U ||
-               ThumbMbrlenPc != 0U || ThumbMbrtowcPc != 0U;
+               ThumbMbrlenPc != 0U || ThumbMbrtowcPc != 0U ||
+               NwEflkFindPc != 0U || NwSlnkFindPc != 0U ||
+               NwStrPairFindNeg1Pc != 0U || NwStrPairFindU16MaxPc != 0U ||
+               ResTableFindPc != 0U || SeadSlotArrayFindPc != 0U ||
+               NwBchRelocatePc != 0U || KclCollisionInitPc != 0U;
     }
 
     [[nodiscard]] size_t Count() const noexcept {
@@ -204,6 +221,14 @@ struct CtrFastLibcFunctions {
         n += (ThumbVswprintfPc != 0U) ? 1U : 0U;
         n += (ThumbMbrlenPc != 0U) ? 1U : 0U;
         n += (ThumbMbrtowcPc != 0U) ? 1U : 0U;
+        n += (NwEflkFindPc != 0U) ? 1U : 0U;
+        n += (NwSlnkFindPc != 0U) ? 1U : 0U;
+        n += (NwStrPairFindNeg1Pc != 0U) ? 1U : 0U;
+        n += (NwStrPairFindU16MaxPc != 0U) ? 1U : 0U;
+        n += (ResTableFindPc != 0U) ? 1U : 0U;
+        n += (SeadSlotArrayFindPc != 0U) ? 1U : 0U;
+        n += (NwBchRelocatePc != 0U) ? 1U : 0U;
+        n += (KclCollisionInitPc != 0U) ? 1U : 0U;
         return n;
     }
 };
@@ -1013,6 +1038,222 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
                 if (containsPc(out.GrMakePaddingCmdPcs, tPad) &&
                     containsPc(out.GrMakeJumpCmdPcs, tJmp)) {
                     out.GrJumpHelperPutPcs.Add(pc);
+                    continue;
+                }
+            }
+        }
+    }
+
+    // Pass 3b: NintendoWare / CTR linear string-table search loops calling strcmp.
+    if (out.StrcmpPc != 0U) {
+        for (size_t i = 0U; i + 60U <= nWords; ++i) {
+            const uint32_t w0 = W(i);
+            const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+
+            // 'eflk' Effect Linker find(mgr, name) -> entryPtr or 0:
+            // push {r4-r11, lr}; sub sp, sp, #12; mov r8, #0; mov r9, r0; mov r10, r1;
+            // checks 'e','f','l','k' + version 9, then scans 8-byte pairs calling strcmp.
+            if (out.NwEflkFindPc == 0U && w0 == 0xE92D4FF0U && i + 69U <= nWords &&
+                W(i + 1U) == 0xE24DD00CU && W(i + 2U) == 0xE3A08000U &&
+                W(i + 3U) == 0xE1A09000U && W(i + 4U) == 0xE1A0A001U &&
+                W(i + 5U) == 0xE5900004U && W(i + 14U) == 0xE3500065U &&
+                W(i + 17U) == 0xE3500066U && W(i + 19U) == 0x0350006CU &&
+                W(i + 21U) == 0x0350006BU && W(i + 29U) == 0xE3500009U &&
+                W(i + 46U) == 0xE0850184U &&
+                (W(i + 50U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 65U) == 0xE7950184U && W(i + 67U) == 0xE0800007U &&
+                W(i + 68U) == 0xE8BD8FF0U) {
+                const uint32_t target = detail::DecodeArmBranchTarget(pc + 50U * 4U, W(i + 50U));
+                if (target == out.StrcmpPc) {
+                    out.NwEflkFindPc = pc;
+                    continue;
+                }
+            }
+
+            // 'SLNK' Sound Linker find(mgr, name) -> entryPtr or 0:
+            // push {r4-r10, lr}; mov r8, #0; mov r9, r0; ldr r0, [r0, #4]; mov r10, r1;
+            // checks 'S','L','N','K' + [table+8] == 50, writes [entry+0x1C] = strTab, calls strcmp.
+            if (out.NwSlnkFindPc == 0U && w0 == 0xE92D47F0U && i + 53U <= nWords &&
+                W(i + 1U) == 0xE3A08000U && W(i + 2U) == 0xE1A09000U &&
+                W(i + 3U) == 0xE5900004U && W(i + 4U) == 0xE1A0A001U &&
+                W(i + 12U) == 0xE3500053U && W(i + 15U) == 0xE350004CU &&
+                W(i + 17U) == 0x0350004EU && W(i + 20U) == 0xE350004BU &&
+                W(i + 22U) == 0x03500032U && W(i + 34U) == 0xE584701CU &&
+                (W(i + 37U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 50U) == 0xE8BD87F0U && W(i + 51U) == 0xE1A00004U &&
+                W(i + 52U) == 0xE8BD87F0U) {
+                const uint32_t target = detail::DecodeArmBranchTarget(pc + 37U * 4U, W(i + 37U));
+                if (target == out.StrcmpPc) {
+                    out.NwSlnkFindPc = pc;
+                    continue;
+                }
+            }
+
+            // Stride-8 (namePtr, u32 val) linear string-table lookup(table, name):
+            //   table+4 = int32 count, table+8 = entries ptr (each 8 bytes).
+            //   Variant A (eflk_ptcl_find): word+19 = mvn r0, #0 (0xFFFFFFFF on miss).
+            //   Variant B (slnk_item_find): word+19 = ldr r0, [pc, #8] -> 0x0000FFFF at +23.
+            if (w0 == 0xE92D41F0U && i + 23U <= nWords &&
+                W(i + 1U) == 0xE1A06000U && W(i + 2U) == 0xE1A07001U &&
+                W(i + 3U) == 0xE5900004U && W(i + 4U) == 0xE3A04000U &&
+                W(i + 5U) == 0xE3500000U && W(i + 6U) == 0xDA00000BU &&
+                W(i + 7U) == 0xE5960008U && W(i + 8U) == 0xE1A01007U &&
+                W(i + 9U) == 0xE0805184U && W(i + 10U) == 0xE5950000U &&
+                (W(i + 11U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 12U) == 0xE3500000U && W(i + 13U) == 0xE320F000U &&
+                W(i + 14U) == 0x0A000005U && W(i + 15U) == 0xE5960004U &&
+                W(i + 16U) == 0xE2844001U && W(i + 17U) == 0xE1500004U &&
+                W(i + 18U) == 0xCAFFFFF3U && W(i + 20U) == 0xE8BD81F0U &&
+                W(i + 21U) == 0xE5950004U && W(i + 22U) == 0xE8BD81F0U) {
+                const uint32_t target = detail::DecodeArmBranchTarget(pc + 11U * 4U, W(i + 11U));
+                if (target == out.StrcmpPc) {
+                    if (out.NwStrPairFindNeg1Pc == 0U && W(i + 19U) == 0xE3E00000U) {
+                        out.NwStrPairFindNeg1Pc = pc;
+                        continue;
+                    }
+                    if (out.NwStrPairFindU16MaxPc == 0U && W(i + 19U) == 0xE59F0008U &&
+                        i + 24U <= nWords && W(i + 23U) == 0x0000FFFFU) {
+                        out.NwStrPairFindU16MaxPc = pc;
+                        continue;
+                    }
+                }
+            }
+
+            // Stride-60 resource entry table lookup(container, name, slotIdx) -> idx or -1:
+            if (out.ResTableFindPc == 0U && w0 == 0xE590000CU && i + 36U <= nWords &&
+                W(i + 1U) == 0xE7900102U && W(i + 2U) == 0xE3500000U &&
+                W(i + 3U) == 0x03E00000U && W(i + 6U) == 0xE12FFF1EU &&
+                W(i + 7U) == 0xE92D4070U && W(i + 8U) == 0xE1A04000U &&
+                W(i + 9U) == 0xE590000CU && W(i + 15U) == 0xE5941018U &&
+                W(i + 16U) == 0xE0650205U && W(i + 17U) == 0xE0810100U &&
+                W(i + 18U) == 0xE5941010U && W(i + 19U) == 0xE5900000U &&
+                W(i + 20U) == 0xE5900008U &&
+                (W(i + 23U) & 0xFF000000U) == 0xEB000000U &&
+                W(i + 32U) == 0xE3E00000U && W(i + 34U) == 0xE1A00005U &&
+                W(i + 35U) == 0xE8BD8070U) {
+                const uint32_t target = detail::DecodeArmBranchTarget(pc + 23U * 4U, W(i + 23U));
+                if (target == out.StrcmpPc) {
+                    out.ResTableFindPc = pc;
+                    continue;
+                }
+            }
+        }
+    }
+
+    // Pass 3c: 7-slot sead::PtrArray SafeString lookup and NintendoWare BCH relocation.
+    for (size_t i = 0U; i + 114U <= nWords; ++i) {
+        const uint32_t w0 = W(i);
+        const uint32_t pc = baseAddress + static_cast<uint32_t>(i * 4U);
+
+        // 7-slot sead::PtrArray SafeString lookup(mgr, keySafeStr, slot) -> objPtr or 0:
+        if (out.SeadSlotArrayFindPc == 0U && w0 == 0xE92D47F0U &&
+            W(i + 1U) == 0xE3720001U && W(i + 2U) == 0xE1A08000U &&
+            W(i + 3U) == 0xE1A09001U && W(i + 4U) == 0xE1A07002U &&
+            W(i + 5U) == 0x1A000002U &&
+            (W(i + 6U) & 0xFFFFF000U) == 0xE59F0000U &&
+            W(i + 7U) == 0xE7900008U && W(i + 8U) == 0xE6AF7070U &&
+            W(i + 9U) == 0xE3570007U && W(i + 15U) == 0xE3A03065U &&
+            W(i + 16U) == 0xE0020397U && W(i + 17U) == 0xE0811182U &&
+            (W(i + 27U) & 0xFFFFF000U) == 0xE59F6000U &&
+            W(i + 28U) == 0xE5B5100CU && W(i + 35U) == 0xE12FFF36U &&
+            W(i + 43U) == 0xE3570001U && W(i + 45U) == 0xE3570002U &&
+            W(i + 47U) == 0xE3570004U && W(i + 50U) == 0xE598166CU &&
+            W(i + 102U) == 0xE5981344U && W(i + 106U) == 0xE598101CU) {
+            const uint32_t lit0 = W(i + 6U) & 0xFFFU;
+            const uint32_t lit6 = W(i + 27U) & 0xFFFU;
+            const size_t slotOffIdx = i + 8U + (lit0 / 4U);
+            const size_t cmpFnIdx = i + 29U + (lit6 / 4U);
+            if ((lit0 & 3U) == 0U && (lit6 & 3U) == 0U &&
+                slotOffIdx < nWords && cmpFnIdx < nWords) {
+                const uint32_t cmpFnPc = W(cmpFnIdx);
+                if (cmpFnPc >= baseAddress && (cmpFnPc & 3U) == 0U) {
+                    const size_t c = static_cast<size_t>((cmpFnPc - baseAddress) / 4U);
+                    if (c + 24U <= nWords &&
+                        W(c + 0U) == 0xE92D4070U && W(c + 1U) == 0xE2804024U &&
+                        W(c + 2U) == 0xE5900024U && W(c + 3U) == 0xE1A05001U &&
+                        W(c + 12U) == 0xE5946004U && W(c + 16U) == 0xE5951004U &&
+                        W(c + 21U) == 0xE19320D0U && W(c + 22U) == 0xE191C0D0U) {
+                        out.SeadSlotArrayFindPc = pc;
+                        out.SeadSlotArrayDefaultSlotOff = W(slotOffIdx);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // NintendoWare BCH relocation inner function:
+        //   push {r0-r11, lr}; mov r1, #1; mov r7, r2; mov r8, #0; vpush {d8}; sub sp, #12;
+        //   calls getVramStart(0x20000) + GetPhysicalAddress, then relocates relocTable[0..r3-1].
+        if (out.NwBchRelocatePc == 0U && out.GetPhysicalAddressPcs.Any() &&
+            w0 == 0xE92D4FFFU && i + 153U <= nWords &&
+            W(i + 1U) == 0xE3A01001U && W(i + 2U) == 0xE1A07002U &&
+            W(i + 3U) == 0xE3A08000U && W(i + 4U) == 0xED2D8B02U &&
+            W(i + 5U) == 0xE24DD00CU && W(i + 10U) == 0xE3A00802U &&
+            (W(i + 11U) & 0xFF000000U) == 0xEB000000U &&
+            (W(i + 12U) & 0xFF000000U) == 0xEB000000U &&
+            W(i + 21U) == 0xE7970106U && W(i + 25U) == 0xE3C004FEU &&
+            W(i + 36U) == 0xE353000EU && W(i + 38U) == 0x379FF103U &&
+            W(i + 63U) == 0xE353000FU && W(i + 67U) == 0x379FF103U &&
+            W(i + 152U) == 0xE8BD8FF0U) {
+            const uint32_t physTarget = detail::DecodeArmBranchTarget(pc + 12U * 4U, W(i + 12U));
+            bool physMatched = false;
+            for (uint8_t k = 0U; k < out.GetPhysicalAddressPcs.Count; ++k) {
+                if (out.GetPhysicalAddressPcs.Pcs[k] == physTarget) {
+                    physMatched = true;
+                    break;
+                }
+            }
+            const uint32_t vramHelperPc = detail::DecodeArmBranchTarget(pc + 11U * 4U, W(i + 11U));
+            if (physMatched && vramHelperPc >= baseAddress && (vramHelperPc & 3U) == 0U) {
+                const size_t v = static_cast<size_t>((vramHelperPc - baseAddress) / 4U);
+                if (v + 16U <= nWords &&
+                    W(v + 0U) == 0xE3500802U && W(v + 1U) == 0xE92D4010U &&
+                    W(v + 2U) == 0x0A000007U &&
+                    (W(v + 12U) & 0xFF000000U) == 0xEB000000U &&
+                    W(v + 15U) == 0x03A0041FU) {
+                    const uint32_t altFnPc = detail::DecodeArmBranchTarget(vramHelperPc + 12U * 4U, W(v + 12U));
+                    if (altFnPc >= baseAddress && (altFnPc & 3U) == 0U) {
+                        const size_t a = static_cast<size_t>((altFnPc - baseAddress) / 4U);
+                        if (a + 4U <= nWords &&
+                            W(a + 0U) == 0xE59F0004U && W(a + 1U) == 0xE1D000D1U &&
+                            W(a + 2U) == 0xE12FFF1EU) {
+                            out.NwBchRelocatePc = pc;
+                            out.NwBchVramFlagAddr = W(a + 3U) + 1U;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nintendo KCL collision init (header offset relocation + 8-byte per-triangle
+        // zero-initialized array allocation + triangle prism AABB builder):
+        //   push {r4-r10, lr}; mov r4, r0; mov r5, r1; mov r2, #4; vpush {d8, d9};
+        //   str r1, [r0, #180]; ...; vpop {d8, d9}; pop {r4-r10, pc}.
+        if (out.KclCollisionInitPc == 0U &&
+            w0 == 0xE92D47F0U && i + 248U <= nWords &&
+            W(i + 1U) == 0xE1A04000U && W(i + 2U) == 0xE1A05001U &&
+            W(i + 3U) == 0xE3A02004U && W(i + 4U) == 0xED2D8B04U &&
+            W(i + 5U) == 0xE58010B4U && W(i + 27U) == 0xE1C000D8U &&
+            W(i + 29U) == 0xE1A06220U &&
+            (W(i + 34U) & 0xFF000000U) == 0xEB000000U &&
+            W(i + 37U) == 0xE59F1330U && W(i + 39U) == 0xE3A02008U &&
+            (W(i + 40U) & 0xFE000000U) == 0xFA000000U &&
+            W(i + 44U) == 0xED9F0AC6U && W(i + 55U) == 0xCDDF4ABDU &&
+            W(i + 225U) == 0xE59F0050U && W(i + 241U) == 0xECBD8B04U &&
+            W(i + 242U) == 0xE8BD87F0U &&
+            W(i + 244U) == 0x7F7FFFFFU && W(i + 245U) == 0xFF7FFFFFU &&
+            W(i + 246U) == 0x00000000U) {
+            const uint32_t ctorPc = W(i + 243U);
+            const uint32_t globAddr = W(i + 247U);
+            if (ctorPc >= baseAddress && (ctorPc & 3U) == 0U && globAddr != 0U) {
+                const size_t c = static_cast<size_t>((ctorPc - baseAddress) / 4U);
+                if (c + 4U <= nWords &&
+                    W(c + 0U) == 0xE3A01000U && W(c + 1U) == 0xE5801000U &&
+                    W(c + 2U) == 0xE5801004U && W(c + 3U) == 0xE12FFF1EU) {
+                    out.KclCollisionInitPc = pc;
+                    out.KclCollisionInitNewPc = detail::DecodeArmBranchTarget(pc + 34U * 4U, W(i + 34U));
+                    out.KclCollisionInitGlobAddr = globAddr;
                     continue;
                 }
             }
@@ -3490,6 +3731,1404 @@ inline void SetCtrFastNestedLoopRunner(CtrFastNestedLoopFn runner) noexcept {
     detail::gCtrFastLibcStringCalls.store(
         detail::gCtrFastLibcStringCalls.load(std::memory_order_relaxed) + 1U,
         std::memory_order_relaxed);
+    return true;
+}
+
+// O(1) RangeWriteGeneration-coherent hash-table caches for NintendoWare
+// 'eflk' (Effect Linker), 'SLNK' (Sound Linker), and stride-60 resource entry
+// tables. Every cache slot validates both GlobalWriteCertificate and per-table
+// RangeWriteGeneration before trusting a cached lookup, and every hit verifies
+// the live guest string bytes against the search key.
+namespace detail {
+
+inline uint64_t HashGuestCString(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const char c : s) {
+        h ^= static_cast<uint8_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h != 0U ? h : 1U;
+}
+
+inline bool ReadGuestCStringSmall(const NativeA32Memory& memory,
+                                  uint32_t addr,
+                                  char* dst,
+                                  size_t cap,
+                                  size_t& outLen,
+                                  uint32_t& outFault) noexcept {
+    outLen = 0U;
+    if (addr == 0U || cap == 0U) {
+        outFault = addr;
+        return false;
+    }
+    const uint32_t pageRem = 0x1000U - (addr & 0xFFFU);
+    const size_t probe = std::min<size_t>(cap, pageRem);
+    if (const auto view = memory.SynchronousReadView(addr, probe); view.size() == probe) {
+        if (const void* nul = std::memchr(view.data(), '\0', probe); nul != nullptr) {
+            outLen = static_cast<size_t>(static_cast<const uint8_t*>(nul) - view.data());
+            std::memcpy(dst, view.data(), outLen + 1U);
+            return true;
+        }
+    }
+    for (size_t i = 0U; i + 1U < cap; ++i) {
+        uint8_t ch = 0U;
+        if (!memory.ReadFast<uint8_t>(addr + static_cast<uint32_t>(i), &ch, &outFault)) {
+            return false;
+        }
+        dst[i] = static_cast<char>(ch);
+        if (ch == 0U) {
+            outLen = i;
+            return true;
+        }
+    }
+    dst[cap - 1U] = '\0';
+    outLen = cap - 1U;
+    return true;
+}
+
+inline bool GuestCStringEquals(const NativeA32Memory& memory,
+                               uint32_t guestAddr,
+                               const char* key,
+                               size_t keyLen,
+                               uint32_t& outFault) noexcept {
+    const size_t need = keyLen + 1U;
+    if (const auto view = memory.SynchronousReadView(guestAddr, need); view.size() == need) {
+        return std::memcmp(view.data(), key, need) == 0;
+    }
+    for (size_t i = 0U; i < need; ++i) {
+        uint8_t ch = 0U;
+        if (!memory.ReadFast<uint8_t>(guestAddr + static_cast<uint32_t>(i), &ch, &outFault)) {
+            return false;
+        }
+        if (ch != static_cast<uint8_t>(key[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct FastStringTableBucket {
+    uint64_t Hash = 0U;
+    uint32_t NameAddr = 0U;
+    uint32_t ResultValue = 0U;
+};
+
+struct FastStringTableCacheSlot {
+    uint32_t TableAddr = 0U;
+    uint32_t Count = 0U;
+    uint32_t AuxAddr = 0U;
+    uint32_t AuxAddr2 = 0U;
+    uint32_t RangeSpan = 0U;
+    uint32_t StrMinAddr = 0U;
+    uint32_t StrSpan = 0U;
+    uint64_t TableRangeGen = 0U;
+    uint64_t StrRangeGen = 0U;
+    uint64_t VerifiedGlobalCert = 0U;
+    uint64_t LastUse = 0U;
+    uint32_t Mask = 0U;
+    std::vector<FastStringTableBucket> Buckets;
+
+    [[nodiscard]] bool IsValid(const NativeA32Memory& memory) noexcept {
+        if (TableAddr == 0U || Buckets.empty() || RangeSpan == 0U) {
+            return false;
+        }
+        const uint64_t globalCert = memory.GlobalWriteCertificate();
+        if (globalCert != 0U && globalCert == VerifiedGlobalCert) {
+            return true;
+        }
+        const auto curTableGen = memory.RangeWriteGeneration(TableAddr, RangeSpan);
+        if (!curTableGen.has_value() || *curTableGen != TableRangeGen) {
+            return false;
+        }
+        if (StrSpan != 0U) {
+            const auto curStrGen = memory.RangeWriteGeneration(StrMinAddr, StrSpan);
+            if (!curStrGen.has_value() || *curStrGen != StrRangeGen) {
+                return false;
+            }
+        }
+        VerifiedGlobalCert = globalCert;
+        return true;
+    }
+
+    void PrepareBuckets(uint32_t count) {
+        uint32_t cap = 16U;
+        while (cap < count * 2U + 8U) {
+            cap <<= 1U;
+        }
+        Mask = cap - 1U;
+        Buckets.assign(cap, FastStringTableBucket{});
+    }
+
+    void InsertFirst(uint64_t hash, uint32_t nameAddr, uint32_t value) noexcept {
+        uint32_t idx = static_cast<uint32_t>(hash) & Mask;
+        for (uint32_t probe = 0U; probe <= Mask; ++probe) {
+            auto& b = Buckets[idx];
+            if (b.Hash == 0U) {
+                b.Hash = hash;
+                b.NameAddr = nameAddr;
+                b.ResultValue = value;
+                return;
+            }
+            idx = (idx + 1U) & Mask;
+        }
+    }
+
+    [[nodiscard]] bool Lookup(const NativeA32Memory& memory,
+                              uint64_t hash,
+                              const char* key,
+                              size_t keyLen,
+                              uint32_t& outValue,
+                              uint32_t& outFault) const noexcept {
+        uint32_t idx = static_cast<uint32_t>(hash) & Mask;
+        for (uint32_t probe = 0U; probe <= Mask; ++probe) {
+            const auto& b = Buckets[idx];
+            if (b.Hash == 0U) {
+                return false;
+            }
+            if (b.Hash == hash &&
+                GuestCStringEquals(memory, b.NameAddr, key, keyLen, outFault)) {
+                outValue = b.ResultValue;
+                return true;
+            }
+            idx = (idx + 1U) & Mask;
+        }
+        return false;
+    }
+};
+
+struct FastStringTableCachePool {
+    static constexpr size_t kSlots = 8U;
+    std::array<FastStringTableCacheSlot, kSlots> Slots{};
+    uint64_t Clock = 0U;
+
+    FastStringTableCacheSlot* FindSlot(uint32_t tableAddr, uint32_t count,
+                                       uint32_t aux1, uint32_t aux2) noexcept {
+        for (auto& s : Slots) {
+            if (s.TableAddr == tableAddr && s.Count == count &&
+                s.AuxAddr == aux1 && s.AuxAddr2 == aux2) {
+                s.LastUse = ++Clock;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    FastStringTableCacheSlot& AllocSlot() noexcept {
+        size_t best = 0U;
+        uint64_t oldest = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0U; i < kSlots; ++i) {
+            if (Slots[i].TableAddr == 0U) {
+                best = i;
+                break;
+            }
+            if (Slots[i].LastUse < oldest) {
+                oldest = Slots[i].LastUse;
+                best = i;
+            }
+        }
+        Slots[best] = {};
+        Slots[best].LastUse = ++Clock;
+        return Slots[best];
+    }
+
+    void Clear() noexcept {
+        for (auto& s : Slots) {
+            s = {};
+        }
+        Clock = 0U;
+    }
+};
+
+inline thread_local FastStringTableCachePool gNwEflkCache;
+inline thread_local FastStringTableCachePool gNwSlnkCache;
+inline thread_local FastStringTableCachePool gNwStrPairCache;
+inline thread_local FastStringTableCachePool gResTableCache;
+inline thread_local FastStringTableCachePool gSeadSlotArrayCache;
+
+} // namespace detail
+
+inline void ResetCtrFastTableLookupCaches() noexcept {
+    detail::gNwEflkCache.Clear();
+    detail::gNwSlnkCache.Clear();
+    detail::gNwStrPairCache.Clear();
+    detail::gResTableCache.Clear();
+    detail::gSeadSlotArrayCache.Clear();
+}
+
+// Native O(1) hash-cached equivalent of NintendoWare 'eflk' Effect Linker find(mgr, name).
+[[nodiscard]] inline bool ExecuteCtrFastNwEflkFind(const NativeA32Memory& memory,
+                                                   uint32_t mgrAddr,
+                                                   uint32_t keyAddr,
+                                                   uint32_t& outResult,
+                                                   uint32_t& outFaultAddress) noexcept {
+    outResult = 0U;
+    outFaultAddress = 0U;
+    uint32_t rawTableCount = 0U;
+    if (!memory.ReadFast<uint32_t>(mgrAddr + 4U, &rawTableCount, &outFaultAddress)) {
+        return false;
+    }
+    const int32_t tableCount = static_cast<int32_t>(rawTableCount);
+    if (tableCount <= 0) {
+        return true;
+    }
+    char keyBuf[256];
+    size_t keyLen = 0U;
+    if (!detail::ReadGuestCStringSmall(memory, keyAddr, keyBuf, sizeof(keyBuf), keyLen, outFaultAddress)) {
+        return false;
+    }
+    const bool keyTruncated = (keyLen + 1U >= sizeof(keyBuf));
+    const uint64_t keyHash = detail::HashGuestCString(std::string_view(keyBuf, keyLen));
+
+    uint32_t tableArrayAddr = 0U;
+    if (!memory.ReadFast<uint32_t>(mgrAddr + 8U, &tableArrayAddr, &outFaultAddress)) {
+        return false;
+    }
+    for (int32_t t = 0; t < tableCount; ++t) {
+        uint32_t tableAddr = 0U;
+        if (!memory.ReadFast<uint32_t>(tableArrayAddr + static_cast<uint32_t>(t) * 4U,
+                                       &tableAddr, &outFaultAddress)) {
+            return false;
+        }
+        if (tableAddr == 0U) {
+            continue;
+        }
+        uint32_t magic = 0U;
+        uint32_t version = 0U;
+        uint32_t rawEntryCount = 0U;
+        uint32_t strTabOff = 0U;
+        if (!memory.ReadFast<uint32_t>(tableAddr + 0U, &magic, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(tableAddr + 4U, &version, &outFaultAddress)) {
+            return false;
+        }
+        if (magic != 0x6B6C6665U || version != 9U) { // "eflk"
+            continue;
+        }
+        if (!memory.ReadFast<uint32_t>(tableAddr + 8U, &rawEntryCount, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(tableAddr + 12U, &strTabOff, &outFaultAddress)) {
+            return false;
+        }
+        const int32_t entryCount = static_cast<int32_t>(rawEntryCount);
+        if (entryCount <= 0) {
+            continue;
+        }
+        const uint32_t strTab = tableAddr + strTabOff;
+        if (!keyTruncated && entryCount <= 32768) {
+            const uint32_t uCount = static_cast<uint32_t>(entryCount);
+            auto* slot = detail::gNwEflkCache.FindSlot(tableAddr, uCount, strTabOff, 0U);
+            if (slot != nullptr && slot->IsValid(memory)) {
+                uint32_t found = 0U;
+                if (slot->Lookup(memory, keyHash, keyBuf, keyLen, found, outFaultAddress)) {
+                    outResult = found;
+                    return true;
+                }
+                if (outFaultAddress != 0U) {
+                    return false;
+                }
+                continue;
+            }
+            const uint32_t headerAndEntriesBytes = 16U + uCount * 8U;
+            const auto tableGen = memory.RangeWriteGeneration(tableAddr, headerAndEntriesBytes);
+            if (tableGen.has_value()) {
+                auto& fresh = (slot != nullptr) ? *slot : detail::gNwEflkCache.AllocSlot();
+                fresh.TableAddr = tableAddr;
+                fresh.Count = uCount;
+                fresh.AuxAddr = strTabOff;
+                fresh.AuxAddr2 = 0U;
+                fresh.RangeSpan = headerAndEntriesBytes;
+                fresh.TableRangeGen = *tableGen;
+                fresh.PrepareBuckets(uCount);
+                uint32_t minStr = 0xFFFFFFFFU;
+                uint32_t maxStrEnd = 0U;
+                bool ok = true;
+                char nameBuf[256];
+                for (uint32_t j = 0U; j < uCount; ++j) {
+                    uint32_t dataOff = 0U;
+                    uint32_t nameOff = 0U;
+                    const uint32_t ep = tableAddr + 16U + j * 8U;
+                    if (!memory.ReadFast<uint32_t>(ep + 0U, &dataOff, &outFaultAddress) ||
+                        !memory.ReadFast<uint32_t>(ep + 4U, &nameOff, &outFaultAddress)) {
+                        fresh = {};
+                        return false;
+                    }
+                    const uint32_t nameAddr = strTab + nameOff;
+                    size_t nLen = 0U;
+                    if (!detail::ReadGuestCStringSmall(memory, nameAddr, nameBuf, sizeof(nameBuf), nLen, outFaultAddress)) {
+                        fresh = {};
+                        return false;
+                    }
+                    if (nLen + 1U >= sizeof(nameBuf)) {
+                        ok = false;
+                        break;
+                    }
+                    minStr = std::min(minStr, nameAddr);
+                    maxStrEnd = std::max(maxStrEnd, nameAddr + static_cast<uint32_t>(nLen) + 1U);
+                    fresh.InsertFirst(detail::HashGuestCString(std::string_view(nameBuf, nLen)),
+                                      nameAddr, tableAddr + dataOff);
+                }
+                if (ok && minStr < maxStrEnd) {
+                    const uint32_t strSpan = maxStrEnd - minStr;
+                    const auto strGen = memory.RangeWriteGeneration(minStr, strSpan);
+                    if (strGen.has_value()) {
+                        fresh.StrMinAddr = minStr;
+                        fresh.StrSpan = strSpan;
+                        fresh.StrRangeGen = *strGen;
+                        fresh.VerifiedGlobalCert = memory.GlobalWriteCertificate();
+                        uint32_t found = 0U;
+                        if (fresh.Lookup(memory, keyHash, keyBuf, keyLen, found, outFaultAddress)) {
+                            outResult = found;
+                            return true;
+                        }
+                        if (outFaultAddress != 0U) {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
+                fresh = {};
+            }
+        }
+        // Fallback linear scan for oversized strings or uncached regions.
+        for (int32_t j = 0; j < entryCount; ++j) {
+            uint32_t dataOff = 0U;
+            uint32_t nameOff = 0U;
+            const uint32_t ep = tableAddr + 16U + static_cast<uint32_t>(j) * 8U;
+            if (!memory.ReadFast<uint32_t>(ep + 0U, &dataOff, &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(ep + 4U, &nameOff, &outFaultAddress)) {
+                return false;
+            }
+            int32_t cmp = 1;
+            if (!ExecuteCtrFastStrcmp(memory, strTab + nameOff, keyAddr, cmp, outFaultAddress)) {
+                return false;
+            }
+            if (cmp == 0) {
+                outResult = tableAddr + dataOff;
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+// Native O(1) hash-cached equivalent of NintendoWare 'SLNK' Sound Linker find(mgr, name).
+// Preserves the guest side effect `*(uint32_t*)(entry + 0x1C) = strTab`.
+[[nodiscard]] inline bool ExecuteCtrFastNwSlnkFind(NativeA32Memory& memory,
+                                                   uint32_t mgrAddr,
+                                                   uint32_t keyAddr,
+                                                   uint32_t& outResult,
+                                                   uint32_t& outFaultAddress) noexcept {
+    outResult = 0U;
+    outFaultAddress = 0U;
+    uint32_t rawTableCount = 0U;
+    if (!memory.ReadFast<uint32_t>(mgrAddr + 4U, &rawTableCount, &outFaultAddress)) {
+        return false;
+    }
+    const int32_t tableCount = static_cast<int32_t>(rawTableCount);
+    if (tableCount <= 0) {
+        return true;
+    }
+    char keyBuf[256];
+    size_t keyLen = 0U;
+    if (!detail::ReadGuestCStringSmall(memory, keyAddr, keyBuf, sizeof(keyBuf), keyLen, outFaultAddress)) {
+        return false;
+    }
+    const bool keyTruncated = (keyLen + 1U >= sizeof(keyBuf));
+    const uint64_t keyHash = detail::HashGuestCString(std::string_view(keyBuf, keyLen));
+
+    uint32_t tableArrayAddr = 0U;
+    if (!memory.ReadFast<uint32_t>(mgrAddr + 8U, &tableArrayAddr, &outFaultAddress)) {
+        return false;
+    }
+    for (int32_t t = 0; t < tableCount; ++t) {
+        uint32_t tableAddr = 0U;
+        if (!memory.ReadFast<uint32_t>(tableArrayAddr + static_cast<uint32_t>(t) * 4U,
+                                       &tableAddr, &outFaultAddress)) {
+            return false;
+        }
+        if (tableAddr == 0U) {
+            continue;
+        }
+        uint32_t magic = 0U;
+        uint32_t version = 0U;
+        uint32_t entryCount = 0U;
+        if (!memory.ReadFast<uint32_t>(tableAddr + 0U, &magic, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(tableAddr + 8U, &version, &outFaultAddress)) {
+            return false;
+        }
+        if (magic != 0x4B4E4C53U || version != 50U) { // "SLNK"
+            continue;
+        }
+        if (!memory.ReadFast<uint32_t>(tableAddr + 12U, &entryCount, &outFaultAddress)) {
+            return false;
+        }
+        if (entryCount == 0U) {
+            continue;
+        }
+        const uint32_t strTab = tableAddr + 16U + entryCount * 4U;
+        if (!keyTruncated && entryCount <= 32768U) {
+            auto* slot = detail::gNwSlnkCache.FindSlot(tableAddr, entryCount, strTab, 0U);
+            if (slot != nullptr && slot->IsValid(memory)) {
+                uint32_t found = 0U;
+                if (slot->Lookup(memory, keyHash, keyBuf, keyLen, found, outFaultAddress)) {
+                    uint32_t curStrTab = 0U;
+                    if (!memory.ReadFast<uint32_t>(found + 0x1CU, &curStrTab, &outFaultAddress)) {
+                        return false;
+                    }
+                    if (curStrTab != strTab) {
+                        if (!memory.WriteFast<uint32_t>(found + 0x1CU, strTab, &outFaultAddress)) {
+                            return false;
+                        }
+                    }
+                    outResult = found;
+                    return true;
+                }
+                if (outFaultAddress != 0U) {
+                    return false;
+                }
+                continue;
+            }
+            const uint32_t headerAndOffsetsBytes = 16U + entryCount * 4U;
+            auto& fresh = (slot != nullptr) ? *slot : detail::gNwSlnkCache.AllocSlot();
+            fresh.TableAddr = tableAddr;
+            fresh.Count = entryCount;
+            fresh.AuxAddr = strTab;
+            fresh.AuxAddr2 = 0U;
+            fresh.RangeSpan = headerAndOffsetsBytes;
+            fresh.PrepareBuckets(entryCount);
+            uint32_t minStr = 0xFFFFFFFFU;
+            uint32_t maxStrEnd = 0U;
+            bool ok = true;
+            char nameBuf[256];
+            for (uint32_t j = 0U; j < entryCount; ++j) {
+                uint32_t entryOff = 0U;
+                if (!memory.ReadFast<uint32_t>(tableAddr + 16U + j * 4U, &entryOff, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                const uint32_t entryAddr = tableAddr + entryOff;
+                // Preserve exact guest write `[entry + 0x1C] = strTab`.
+                uint32_t curStrTab = 0U;
+                if (!memory.ReadFast<uint32_t>(entryAddr + 0x1CU, &curStrTab, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                if (curStrTab != strTab &&
+                    !memory.WriteFast<uint32_t>(entryAddr + 0x1CU, strTab, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                uint32_t nameOff = 0U;
+                if (!memory.ReadFast<uint32_t>(entryAddr + 8U, &nameOff, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                const uint32_t nameAddr = strTab + nameOff;
+                size_t nLen = 0U;
+                if (!detail::ReadGuestCStringSmall(memory, nameAddr, nameBuf, sizeof(nameBuf), nLen, outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                if (nLen + 1U >= sizeof(nameBuf)) {
+                    ok = false;
+                    break;
+                }
+                minStr = std::min(minStr, nameAddr);
+                maxStrEnd = std::max(maxStrEnd, nameAddr + static_cast<uint32_t>(nLen) + 1U);
+                fresh.InsertFirst(detail::HashGuestCString(std::string_view(nameBuf, nLen)),
+                                  nameAddr, entryAddr);
+            }
+            const auto tableGen = memory.RangeWriteGeneration(tableAddr, headerAndOffsetsBytes);
+            if (ok && tableGen.has_value() && minStr < maxStrEnd) {
+                const uint32_t strSpan = maxStrEnd - minStr;
+                const auto strGen = memory.RangeWriteGeneration(minStr, strSpan);
+                if (strGen.has_value()) {
+                    fresh.TableRangeGen = *tableGen;
+                    fresh.StrMinAddr = minStr;
+                    fresh.StrSpan = strSpan;
+                    fresh.StrRangeGen = *strGen;
+                    fresh.VerifiedGlobalCert = memory.GlobalWriteCertificate();
+                    uint32_t found = 0U;
+                    if (fresh.Lookup(memory, keyHash, keyBuf, keyLen, found, outFaultAddress)) {
+                        outResult = found;
+                        return true;
+                    }
+                    if (outFaultAddress != 0U) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            fresh = {};
+        }
+        for (uint32_t j = 0U; j < entryCount; ++j) {
+            uint32_t entryOff = 0U;
+            if (!memory.ReadFast<uint32_t>(tableAddr + 16U + j * 4U, &entryOff, &outFaultAddress)) {
+                return false;
+            }
+            const uint32_t entryAddr = tableAddr + entryOff;
+            if (!memory.WriteFast<uint32_t>(entryAddr + 0x1CU, strTab, &outFaultAddress)) {
+                return false;
+            }
+            uint32_t nameOff = 0U;
+            if (!memory.ReadFast<uint32_t>(entryAddr + 8U, &nameOff, &outFaultAddress)) {
+                return false;
+            }
+            int32_t cmp = 1;
+            if (!ExecuteCtrFastStrcmp(memory, strTab + nameOff, keyAddr, cmp, outFaultAddress)) {
+                return false;
+            }
+            if (cmp == 0) {
+                outResult = entryAddr;
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+// Native O(1) hash-cached equivalent of stride-60 resource table find(container, name, slotIdx).
+[[nodiscard]] inline bool ExecuteCtrFastResTableFind(const NativeA32Memory& memory,
+                                                     uint32_t containerAddr,
+                                                     uint32_t keyAddr,
+                                                     uint32_t slotIdx,
+                                                     uint32_t& outResult,
+                                                     uint32_t& outFaultAddress) noexcept {
+    outResult = 0xFFFFFFFFU;
+    outFaultAddress = 0U;
+    uint32_t slotsPtr = 0U;
+    if (!memory.ReadFast<uint32_t>(containerAddr + 0x0CU, &slotsPtr, &outFaultAddress)) {
+        return false;
+    }
+    uint32_t tableAddr = 0U;
+    if (!memory.ReadFast<uint32_t>(slotsPtr + slotIdx * 4U, &tableAddr, &outFaultAddress)) {
+        return false;
+    }
+    if (tableAddr == 0U) {
+        return true;
+    }
+    uint32_t hdrPtr = 0U;
+    uint32_t rawCount = 0U;
+    if (!memory.ReadFast<uint32_t>(tableAddr + 0x0CU, &hdrPtr, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(hdrPtr + 0x08U, &rawCount, &outFaultAddress)) {
+        return false;
+    }
+    const int32_t count = static_cast<int32_t>(rawCount);
+    if (count <= 0) {
+        return true;
+    }
+    uint32_t strBase = 0U;
+    uint32_t arrBase = 0U;
+    if (!memory.ReadFast<uint32_t>(tableAddr + 0x10U, &strBase, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(tableAddr + 0x18U, &arrBase, &outFaultAddress)) {
+        return false;
+    }
+    char keyBuf[256];
+    size_t keyLen = 0U;
+    if (!detail::ReadGuestCStringSmall(memory, keyAddr, keyBuf, sizeof(keyBuf), keyLen, outFaultAddress)) {
+        return false;
+    }
+    const bool keyTruncated = (keyLen + 1U >= sizeof(keyBuf));
+    const uint64_t keyHash = detail::HashGuestCString(std::string_view(keyBuf, keyLen));
+
+    if (!keyTruncated && count <= 16384) {
+        const uint32_t uCount = static_cast<uint32_t>(count);
+        auto* slot = detail::gResTableCache.FindSlot(arrBase, uCount, strBase, tableAddr);
+        if (slot != nullptr && slot->IsValid(memory)) {
+            uint32_t foundIdx = 0xFFFFFFFFU;
+            if (slot->Lookup(memory, keyHash, keyBuf, keyLen, foundIdx, outFaultAddress)) {
+                outResult = foundIdx;
+                return true;
+            }
+            return outFaultAddress == 0U;
+        }
+        const uint32_t arrSpan = uCount * 60U;
+        const auto arrGen = memory.RangeWriteGeneration(arrBase, arrSpan);
+        if (arrGen.has_value()) {
+            auto& fresh = (slot != nullptr) ? *slot : detail::gResTableCache.AllocSlot();
+            fresh.TableAddr = arrBase;
+            fresh.Count = uCount;
+            fresh.AuxAddr = strBase;
+            fresh.AuxAddr2 = tableAddr;
+            fresh.RangeSpan = arrSpan;
+            fresh.TableRangeGen = *arrGen;
+            fresh.PrepareBuckets(uCount);
+            uint32_t minStr = 0xFFFFFFFFU;
+            uint32_t maxStrEnd = 0U;
+            bool ok = true;
+            char nameBuf[256];
+            for (uint32_t j = 0U; j < uCount; ++j) {
+                uint32_t entryObj = 0U;
+                uint32_t nameOff = 0U;
+                if (!memory.ReadFast<uint32_t>(arrBase + j * 60U, &entryObj, &outFaultAddress) ||
+                    !memory.ReadFast<uint32_t>(entryObj + 8U, &nameOff, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                const uint32_t nameAddr = strBase + nameOff;
+                size_t nLen = 0U;
+                if (!detail::ReadGuestCStringSmall(memory, nameAddr, nameBuf, sizeof(nameBuf), nLen, outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                if (nLen + 1U >= sizeof(nameBuf)) {
+                    ok = false;
+                    break;
+                }
+                minStr = std::min(minStr, nameAddr);
+                maxStrEnd = std::max(maxStrEnd, nameAddr + static_cast<uint32_t>(nLen) + 1U);
+                fresh.InsertFirst(detail::HashGuestCString(std::string_view(nameBuf, nLen)),
+                                  nameAddr, j);
+            }
+            if (ok && minStr < maxStrEnd) {
+                const uint32_t strSpan = maxStrEnd - minStr;
+                const auto strGen = memory.RangeWriteGeneration(minStr, strSpan);
+                if (strGen.has_value()) {
+                    fresh.StrMinAddr = minStr;
+                    fresh.StrSpan = strSpan;
+                    fresh.StrRangeGen = *strGen;
+                    fresh.VerifiedGlobalCert = memory.GlobalWriteCertificate();
+                    uint32_t foundIdx = 0xFFFFFFFFU;
+                    if (fresh.Lookup(memory, keyHash, keyBuf, keyLen, foundIdx, outFaultAddress)) {
+                        outResult = foundIdx;
+                        return true;
+                    }
+                    return outFaultAddress == 0U;
+                }
+            }
+            fresh = {};
+        }
+    }
+    for (int32_t j = 0; j < count; ++j) {
+        uint32_t entryObj = 0U;
+        uint32_t nameOff = 0U;
+        if (!memory.ReadFast<uint32_t>(arrBase + static_cast<uint32_t>(j) * 60U, &entryObj, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(entryObj + 8U, &nameOff, &outFaultAddress)) {
+            return false;
+        }
+        int32_t cmp = 1;
+        if (!ExecuteCtrFastStrcmp(memory, keyAddr, strBase + nameOff, cmp, outFaultAddress)) {
+            return false;
+        }
+        if (cmp == 0) {
+            outResult = static_cast<uint32_t>(j);
+            return true;
+        }
+    }
+    return true;
+}
+
+// Native O(1) hash-cached equivalent of NintendoWare stride-8 (namePtr, u32 val)
+// string-table lookup(table, name). Returns val on match or `missValue` on miss.
+[[nodiscard]] inline bool ExecuteCtrFastNwStrPairFind(const NativeA32Memory& memory,
+                                                      uint32_t tableAddr,
+                                                      uint32_t keyAddr,
+                                                      uint32_t missValue,
+                                                      uint32_t& outResult,
+                                                      uint32_t& outFaultAddress) noexcept {
+    outResult = missValue;
+    outFaultAddress = 0U;
+    uint32_t rawCount = 0U;
+    if (!memory.ReadFast<uint32_t>(tableAddr + 4U, &rawCount, &outFaultAddress)) {
+        return false;
+    }
+    const int32_t count = static_cast<int32_t>(rawCount);
+    if (count <= 0) {
+        return true;
+    }
+    uint32_t entriesBase = 0U;
+    if (!memory.ReadFast<uint32_t>(tableAddr + 8U, &entriesBase, &outFaultAddress)) {
+        return false;
+    }
+    char keyBuf[256];
+    size_t keyLen = 0U;
+    if (!detail::ReadGuestCStringSmall(memory, keyAddr, keyBuf, sizeof(keyBuf), keyLen, outFaultAddress)) {
+        return false;
+    }
+    const bool keyTruncated = (keyLen + 1U >= sizeof(keyBuf));
+    const uint64_t keyHash = keyTruncated ? 0U : detail::HashGuestCString(std::string_view(keyBuf, keyLen));
+
+    if (!keyTruncated && count <= 16384) {
+        const uint32_t uCount = static_cast<uint32_t>(count);
+        auto* slot = detail::gNwStrPairCache.FindSlot(entriesBase, uCount, tableAddr, 0U);
+        if (slot != nullptr && slot->IsValid(memory)) {
+            uint32_t foundVal = missValue;
+            if (slot->Lookup(memory, keyHash, keyBuf, keyLen, foundVal, outFaultAddress)) {
+                outResult = foundVal;
+                return true;
+            }
+            return outFaultAddress == 0U;
+        }
+        const uint32_t arrSpan = uCount * 8U;
+        const auto arrGen = memory.RangeWriteGeneration(entriesBase, arrSpan);
+        if (arrGen.has_value()) {
+            auto& fresh = (slot != nullptr) ? *slot : detail::gNwStrPairCache.AllocSlot();
+            fresh.TableAddr = entriesBase;
+            fresh.Count = uCount;
+            fresh.AuxAddr = tableAddr;
+            fresh.AuxAddr2 = 0U;
+            fresh.RangeSpan = arrSpan;
+            fresh.TableRangeGen = *arrGen;
+            fresh.PrepareBuckets(uCount);
+            uint32_t minStr = 0xFFFFFFFFU;
+            uint32_t maxStrEnd = 0U;
+            bool ok = true;
+            char nameBuf[256];
+            for (uint32_t j = 0U; j < uCount; ++j) {
+                uint32_t nameAddr = 0U;
+                uint32_t val = 0U;
+                if (!memory.ReadFast<uint32_t>(entriesBase + j * 8U, &nameAddr, &outFaultAddress) ||
+                    !memory.ReadFast<uint32_t>(entriesBase + j * 8U + 4U, &val, &outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                size_t nLen = 0U;
+                if (!detail::ReadGuestCStringSmall(memory, nameAddr, nameBuf, sizeof(nameBuf), nLen, outFaultAddress)) {
+                    fresh = {};
+                    return false;
+                }
+                if (nLen + 1U >= sizeof(nameBuf)) {
+                    ok = false;
+                    break;
+                }
+                minStr = std::min(minStr, nameAddr);
+                maxStrEnd = std::max(maxStrEnd, nameAddr + static_cast<uint32_t>(nLen) + 1U);
+                fresh.InsertFirst(detail::HashGuestCString(std::string_view(nameBuf, nLen)),
+                                  nameAddr, val);
+            }
+            if (ok && minStr < maxStrEnd) {
+                const uint32_t strSpan = maxStrEnd - minStr;
+                const auto strGen = memory.RangeWriteGeneration(minStr, strSpan);
+                if (strGen.has_value()) {
+                    fresh.StrMinAddr = minStr;
+                    fresh.StrSpan = strSpan;
+                    fresh.StrRangeGen = *strGen;
+                    fresh.VerifiedGlobalCert = memory.GlobalWriteCertificate();
+                    uint32_t foundVal = missValue;
+                    if (fresh.Lookup(memory, keyHash, keyBuf, keyLen, foundVal, outFaultAddress)) {
+                        outResult = foundVal;
+                        return true;
+                    }
+                    return outFaultAddress == 0U;
+                }
+            }
+            fresh = {};
+        }
+    }
+    for (int32_t j = 0; j < count; ++j) {
+        uint32_t nameAddr = 0U;
+        if (!memory.ReadFast<uint32_t>(entriesBase + static_cast<uint32_t>(j) * 8U, &nameAddr, &outFaultAddress)) {
+            return false;
+        }
+        int32_t cmp = 1;
+        if (!ExecuteCtrFastStrcmp(memory, nameAddr, keyAddr, cmp, outFaultAddress)) {
+            return false;
+        }
+        if (cmp == 0) {
+            return memory.ReadFast<uint32_t>(entriesBase + static_cast<uint32_t>(j) * 8U + 4U,
+                                             &outResult, &outFaultAddress);
+        }
+    }
+    return true;
+}
+
+// Native O(1) hash-cached equivalent of the 7-slot sead::PtrArray SafeString
+// lookup(mgr, keySafeStr, slot) routine (replaces O(N) linear scan + 3 virtual
+// assureTerminationImpl_() calls per entry).
+[[nodiscard]] inline bool ExecuteCtrFastSeadSlotArrayFind(const NativeA32Memory& memory,
+                                                          uint32_t mgrAddr,
+                                                          uint32_t keySafeStrAddr,
+                                                          int32_t slotArg,
+                                                          uint32_t defaultSlotOff,
+                                                          uint32_t& outResult,
+                                                          uint32_t& outFaultAddress) noexcept {
+    outResult = 0U;
+    outFaultAddress = 0U;
+    uint32_t keyAddr = 0U;
+    if (!memory.ReadFast<uint32_t>(keySafeStrAddr + 4U, &keyAddr, &outFaultAddress)) {
+        return false;
+    }
+    char keyBuf[256];
+    size_t keyLen = 0U;
+    if (!detail::ReadGuestCStringSmall(memory, keyAddr, keyBuf, sizeof(keyBuf), keyLen, outFaultAddress)) {
+        return false;
+    }
+    const bool keyTruncated = (keyLen + 1U >= sizeof(keyBuf));
+    const uint64_t keyHash = keyTruncated ? 0U : detail::HashGuestCString(std::string_view(keyBuf, keyLen));
+
+    constexpr uint32_t kSlotBaseOff = 0x10U;
+    constexpr uint32_t kSlotStride = 101U * 8U; // 0x328
+    constexpr uint32_t kPtrArrayOff = 0x0CU;
+    constexpr uint32_t kObjNamePtrOff = 0x28U;  // obj + 0x24 (SafeString) + 4 (mStringTop)
+
+    auto slotArrayAddr = [&](int32_t s) noexcept -> uint32_t {
+        const uint32_t idx = (static_cast<uint32_t>(s) < 7U) ? static_cast<uint32_t>(s) : 0U;
+        return mgrAddr + kSlotBaseOff + idx * kSlotStride + kPtrArrayOff;
+    };
+
+    // Searches one slot array. Returns false on guest memory fault.
+    // Sets outFound != 0 if matched; outCount returns the slot's raw int32 count.
+    auto searchSlot = [&](int32_t s, uint32_t& outFound, int32_t& outCount) noexcept -> bool {
+        outFound = 0U;
+        outCount = 0;
+        const uint32_t ptrArr = slotArrayAddr(s);
+        uint32_t rawCount = 0U;
+        if (!memory.ReadFast<uint32_t>(ptrArr + 0U, &rawCount, &outFaultAddress)) {
+            return false;
+        }
+        outCount = static_cast<int32_t>(rawCount);
+        if (outCount <= 0) {
+            return true;
+        }
+        uint32_t entriesBase = 0U;
+        if (!memory.ReadFast<uint32_t>(ptrArr + 8U, &entriesBase, &outFaultAddress)) {
+            return false;
+        }
+        if (!keyTruncated && outCount <= 16384) {
+            const uint32_t uCount = static_cast<uint32_t>(outCount);
+            auto* slot = detail::gSeadSlotArrayCache.FindSlot(entriesBase, uCount, ptrArr, 0U);
+            if (slot != nullptr && slot->IsValid(memory)) {
+                uint32_t foundObj = 0U;
+                if (slot->Lookup(memory, keyHash, keyBuf, keyLen, foundObj, outFaultAddress)) {
+                    outFound = foundObj;
+                    return true;
+                }
+                return outFaultAddress == 0U;
+            }
+            const uint32_t arrSpan = uCount * 4U;
+            const auto arrGen = memory.RangeWriteGeneration(entriesBase, arrSpan);
+            if (arrGen.has_value()) {
+                auto& fresh = (slot != nullptr) ? *slot : detail::gSeadSlotArrayCache.AllocSlot();
+                fresh.TableAddr = entriesBase;
+                fresh.Count = uCount;
+                fresh.AuxAddr = ptrArr;
+                fresh.AuxAddr2 = 0U;
+                fresh.RangeSpan = arrSpan;
+                fresh.TableRangeGen = *arrGen;
+                fresh.PrepareBuckets(uCount);
+                uint32_t minTracked = 0xFFFFFFFFU;
+                uint32_t maxTrackedEnd = 0U;
+                bool ok = true;
+                char nameBuf[256];
+                for (uint32_t j = 0U; j < uCount; ++j) {
+                    uint32_t objAddr = 0U;
+                    if (!memory.ReadFast<uint32_t>(entriesBase + j * 4U, &objAddr, &outFaultAddress)) {
+                        fresh = {};
+                        return false;
+                    }
+                    if (objAddr == 0U) {
+                        continue;
+                    }
+                    uint32_t nameAddr = 0U;
+                    if (!memory.ReadFast<uint32_t>(objAddr + kObjNamePtrOff, &nameAddr, &outFaultAddress)) {
+                        fresh = {};
+                        return false;
+                    }
+                    size_t nLen = 0U;
+                    if (!detail::ReadGuestCStringSmall(memory, nameAddr, nameBuf, sizeof(nameBuf), nLen, outFaultAddress)) {
+                        fresh = {};
+                        return false;
+                    }
+                    if (nLen + 1U >= sizeof(nameBuf)) {
+                        ok = false;
+                        break;
+                    }
+                    minTracked = std::min(minTracked, std::min(objAddr + kObjNamePtrOff, nameAddr));
+                    maxTrackedEnd = std::max(maxTrackedEnd,
+                                             std::max(objAddr + kObjNamePtrOff + 4U,
+                                                      nameAddr + static_cast<uint32_t>(nLen) + 1U));
+                    fresh.InsertFirst(detail::HashGuestCString(std::string_view(nameBuf, nLen)),
+                                      nameAddr, objAddr);
+                }
+                constexpr uint32_t kMaxTrackedSpan = 32U * 1024U * 1024U;
+                if (ok && minTracked < maxTrackedEnd && (maxTrackedEnd - minTracked) <= kMaxTrackedSpan) {
+                    const uint32_t strSpan = maxTrackedEnd - minTracked;
+                    const auto strGen = memory.RangeWriteGeneration(minTracked, strSpan);
+                    if (strGen.has_value()) {
+                        fresh.StrMinAddr = minTracked;
+                        fresh.StrSpan = strSpan;
+                        fresh.StrRangeGen = *strGen;
+                        fresh.VerifiedGlobalCert = memory.GlobalWriteCertificate();
+                        uint32_t foundObj = 0U;
+                        if (fresh.Lookup(memory, keyHash, keyBuf, keyLen, foundObj, outFaultAddress)) {
+                            outFound = foundObj;
+                            return true;
+                        }
+                        return outFaultAddress == 0U;
+                    }
+                }
+                fresh = {};
+            }
+        }
+        // Fallback linear scan.
+        for (int32_t j = 0; j < outCount; ++j) {
+            uint32_t objAddr = 0U;
+            if (!memory.ReadFast<uint32_t>(entriesBase + static_cast<uint32_t>(j) * 4U,
+                                           &objAddr, &outFaultAddress)) {
+                return false;
+            }
+            if (objAddr == 0U) {
+                continue;
+            }
+            uint32_t nameAddr = 0U;
+            if (!memory.ReadFast<uint32_t>(objAddr + kObjNamePtrOff, &nameAddr, &outFaultAddress)) {
+                return false;
+            }
+            int32_t cmp = 1;
+            if (!ExecuteCtrFastStrcmp(memory, nameAddr, keyAddr, cmp, outFaultAddress)) {
+                return false;
+            }
+            if (cmp == 0) {
+                outFound = objAddr;
+                return true;
+            }
+        }
+        return true;
+    };
+
+    int32_t curSlot = slotArg;
+    if (curSlot == -1) {
+        uint8_t rawSlot = 0U;
+        if (!memory.ReadFast<uint8_t>(mgrAddr + defaultSlotOff, &rawSlot, &outFaultAddress)) {
+            return false;
+        }
+        curSlot = static_cast<int32_t>(static_cast<int8_t>(rawSlot));
+    }
+    if (curSlot == 7) {
+        for (int32_t s = 0; s < 7; ++s) {
+            uint32_t found = 0U;
+            int32_t cnt = 0;
+            if (!searchSlot(s, found, cnt)) {
+                return false;
+            }
+            if (found != 0U) {
+                outResult = found;
+                return true;
+            }
+        }
+        return true;
+    }
+
+    // Exact tail-recursive fallback chain: (4|5) -> 2 -> 1 -> 0.
+    for (int depth = 0; depth < 5; ++depth) {
+        uint32_t found = 0U;
+        int32_t cnt = 0;
+        if (!searchSlot(curSlot, found, cnt)) {
+            return false;
+        }
+        if (found != 0U) {
+            outResult = found;
+            return true;
+        }
+        if (cnt == 0) {
+            return true;
+        }
+        auto slotNonEmpty = [&](int32_t s, bool& nonEmpty) noexcept -> bool {
+            uint32_t c = 0U;
+            if (!memory.ReadFast<uint32_t>(slotArrayAddr(s), &c, &outFaultAddress)) {
+                return false;
+            }
+            nonEmpty = (c != 0U);
+            return true;
+        };
+        if (curSlot == 1) {
+            bool has0 = false;
+            if (!slotNonEmpty(0, has0)) return false;
+            if (!has0) return true;
+            curSlot = 0;
+        } else if (curSlot == 2) {
+            bool has1 = false;
+            if (!slotNonEmpty(1, has1)) return false;
+            if (has1) {
+                curSlot = 1;
+            } else {
+                bool has0 = false;
+                if (!slotNonEmpty(0, has0)) return false;
+                if (!has0) return true;
+                curSlot = 0;
+            }
+        } else if (curSlot == 4 || curSlot == 5) {
+            bool has2 = false;
+            if (!slotNonEmpty(2, has2)) return false;
+            if (has2) {
+                curSlot = 2;
+            } else {
+                bool has1 = false;
+                if (!slotNonEmpty(1, has1)) return false;
+                if (has1) {
+                    curSlot = 1;
+                } else {
+                    bool has0 = false;
+                    if (!slotNonEmpty(0, has0)) return false;
+                    if (!has0) return true;
+                    curSlot = 0;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    return true;
+}
+
+// Native bit-exact equivalent of NintendoWare BCH pointer relocation loop.
+// Arguments match ARM AAPCS:
+//   r0 = outResultAddr ({uint32_t savedCursor, uint32_t statusFlags})
+//   r2 = relocTableAddr, r3 = relocCount
+//   [sp+0] = sectionAddrsPtr (9 words: [0..7] sections, [8] gpuAlt)
+//   [sp+4] = bchHeaderPtr ([+64] u8 flags, [+66] u16 expectedAddrCount)
+//   [sp+8] = cursorPtrAddr (uint32_t* address-list write cursor)
+[[nodiscard]] inline bool ExecuteCtrFastNwBchRelocate(NativeA32Memory& memory,
+                                                      uint32_t outResultAddr,
+                                                      uint32_t relocTableAddr,
+                                                      uint32_t relocCount,
+                                                      uint32_t callerSpAddr,
+                                                      uint32_t vramFlagAddr,
+                                                      uint32_t& outFaultAddress) noexcept {
+    outFaultAddress = 0U;
+    uint32_t sectionAddrsPtr = 0U;
+    uint32_t bchHeaderPtr = 0U;
+    uint32_t cursorPtrAddr = 0U;
+    if (!memory.ReadFast<uint32_t>(callerSpAddr + 0U, &sectionAddrsPtr, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(callerSpAddr + 4U, &bchHeaderPtr, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(callerSpAddr + 8U, &cursorPtrAddr, &outFaultAddress)) {
+        return false;
+    }
+
+    uint8_t headerFlags = 0U;
+    if (!memory.ReadFast<uint8_t>(bchHeaderPtr + 64U, &headerFlags, &outFaultAddress)) {
+        return false;
+    }
+    const bool recordAddrs = (headerFlags & 4U) == 0U;
+
+    uint8_t vramFlagByte = 0U;
+    if (vramFlagAddr != 0U &&
+        !memory.ReadFast<uint8_t>(vramFlagAddr, &vramFlagByte, &outFaultAddress)) {
+        return false;
+    }
+    const uint32_t vramVirt = (vramFlagByte != 0U) ? 0x1F180000U : 0x1F000000U;
+    const uint32_t vramPhys = ExecuteCtrFastGetPhysicalAddress(vramVirt);
+
+    uint32_t savedCursor = 0U;
+    if (!memory.ReadFast<uint32_t>(cursorPtrAddr, &savedCursor, &outFaultAddress)) {
+        return false;
+    }
+    uint32_t curCursor = savedCursor;
+
+    std::array<uint32_t, 9U> secAddrs{};
+    for (uint32_t s = 0U; s < 9U; ++s) {
+        if (!memory.ReadFast<uint32_t>(sectionAddrsPtr + s * 4U, &secAddrs[s], &outFaultAddress)) {
+            return false;
+        }
+    }
+
+    uint32_t statusFlags = 0U;
+    uint32_t addrCount = 0U;
+    const uint32_t gpuAlt = secAddrs[8U];
+    const std::span<const uint8_t> relocView =
+        (relocCount > 0U && relocCount <= (16U * 1024U * 1024U))
+            ? memory.SynchronousReadView(relocTableAddr, static_cast<size_t>(relocCount) * 4U)
+            : std::span<const uint8_t>{};
+    const bool fastRelocView = (relocView.size() == static_cast<size_t>(relocCount) * 4U);
+
+    auto pushRecordedAddr = [&](uint32_t addrVal) noexcept -> bool {
+        ++addrCount;
+        const uint32_t aligned = (curCursor + 3U) & ~3U;
+        curCursor = aligned + 4U;
+        if (!memory.WriteFast<uint32_t>(cursorPtrAddr, curCursor, &outFaultAddress) ||
+            !memory.WriteFast<uint32_t>(aligned, addrVal, &outFaultAddress)) {
+            return false;
+        }
+        return true;
+    };
+
+    static constexpr uint8_t kTgtSecMap[16] = {
+        0U, 1U, 2U, 2U, 3U, 3U, 3U, 3U, 3U, 4U, 4U, 4U, 4U, 4U, 0U, 0U
+    };
+
+    for (uint32_t idx = 0U; idx < relocCount; ++idx) {
+        uint32_t entry = 0U;
+        if (fastRelocView) {
+            std::memcpy(&entry, relocView.data() + static_cast<size_t>(idx) * 4U, sizeof(entry));
+        } else if (!memory.ReadFast<uint32_t>(relocTableAddr + idx * 4U, &entry, &outFaultAddress)) {
+            return false;
+        }
+        const uint32_t srcSec = entry >> 29U;
+        const uint32_t tgtType = (entry >> 25U) & 0x0FU;
+        uint32_t off = entry & 0x01FFFFFFU;
+        if (tgtType != 1U) {
+            off <<= 2U;
+        }
+        const uint32_t targetAddr =
+            (srcSec == 2U && gpuAlt != 0U) ? (gpuAlt + off) : (secAddrs[srcSec] + off);
+        uint32_t rawWord = 0U;
+        if (!memory.ReadFast<uint32_t>(targetAddr, &rawWord, &outFaultAddress)) {
+            return false;
+        }
+        const uint32_t resolved = secAddrs[kTgtSecMap[tgtType]] + rawWord;
+        switch (tgtType) {
+        case 0U:
+        case 1U:
+        case 2U:
+        case 4U:
+        case 9U:
+            if (!memory.WriteFast<uint32_t>(targetAddr, resolved, &outFaultAddress)) {
+                return false;
+            }
+            break;
+        case 3U: {
+            const uint32_t val = (gpuAlt != 0U) ? (gpuAlt + rawWord) : resolved;
+            if (!memory.WriteFast<uint32_t>(targetAddr, val, &outFaultAddress)) {
+                return false;
+            }
+            break;
+        }
+        case 5U:
+        case 10U: {
+            const uint32_t phys = ExecuteCtrFastGetPhysicalAddress(resolved);
+            if (!memory.WriteFast<uint32_t>(targetAddr, phys >> 3U, &outFaultAddress)) {
+                return false;
+            }
+            if (recordAddrs && !pushRecordedAddr(resolved)) {
+                return false;
+            }
+            break;
+        }
+        case 6U:
+        case 11U:
+        case 8U:
+        case 13U: {
+            const uint32_t phys = ExecuteCtrFastGetPhysicalAddress(resolved);
+            if (!memory.WriteFast<uint32_t>(targetAddr, phys - vramPhys, &outFaultAddress)) {
+                return false;
+            }
+            if (recordAddrs && !pushRecordedAddr(resolved)) {
+                return false;
+            }
+            break;
+        }
+        case 7U:
+        case 12U: {
+            const uint32_t phys = ExecuteCtrFastGetPhysicalAddress(resolved);
+            if (!memory.WriteFast<uint32_t>(targetAddr, (phys - vramPhys) | 0x80000000U, &outFaultAddress)) {
+                return false;
+            }
+            if (recordAddrs && !pushRecordedAddr(resolved)) {
+                return false;
+            }
+            break;
+        }
+        case 14U:
+            if (!memory.WriteFast<uint32_t>(targetAddr, vramPhys >> 3U, &outFaultAddress)) {
+                return false;
+            }
+            break;
+        default:
+            statusFlags |= 0x80000080U;
+            break;
+        }
+    }
+
+    if (recordAddrs) {
+        uint16_t expectedAddrCount = 0U;
+        if (!memory.ReadFast<uint16_t>(bchHeaderPtr + 66U, &expectedAddrCount, &outFaultAddress)) {
+            return false;
+        }
+        if (static_cast<uint32_t>(expectedAddrCount) != addrCount) {
+            statusFlags |= 0x80000080U;
+        }
+    }
+    if (!memory.WriteFast<uint32_t>(outResultAddr + 0U, savedCursor, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(outResultAddr + 4U, statusFlags, &outFaultAddress)) {
+        return false;
+    }
+    return true;
+}
+
+// Host-native execution of Nintendo KCL collision triangle AABB computation +
+// epilogue radius update (`KclCollision::init` +0xB0..+0x3C4). Runs the entire
+// triangle-prism vertex reconstruction and bounding-box reduction natively
+// instead of executing ~165 ARM32 instructions per collision triangle.
+[[nodiscard]] inline bool ExecuteCtrFastKclCollisionFinish(NativeA32Memory& memory,
+                                                           uint32_t thisPtr,
+                                                           uint32_t kclData,
+                                                           uint32_t globAddr,
+                                                           uint32_t& outFaultAddress) noexcept {
+    constexpr uint32_t kFltMaxBits = 0x7F7FFFFFU;
+    constexpr uint32_t kNegFltMaxBits = 0xFF7FFFFFU;
+    float minX = 0.0F;
+    float maxX = 0.0F;
+    std::memcpy(&minX, &kFltMaxBits, sizeof(minX));
+    std::memcpy(&maxX, &kNegFltMaxBits, sizeof(maxX));
+    float minY = minX;
+    float minZ = minX;
+    float maxY = maxX;
+    float maxZ = maxX;
+
+    if (!memory.WriteFast<uint32_t>(thisPtr + 208U, kFltMaxBits, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(thisPtr + 212U, kFltMaxBits, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(thisPtr + 216U, kFltMaxBits, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(thisPtr + 220U, kNegFltMaxBits, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(thisPtr + 224U, kNegFltMaxBits, &outFaultAddress) ||
+        !memory.WriteFast<uint32_t>(thisPtr + 228U, kNegFltMaxBits, &outFaultAddress)) {
+        return false;
+    }
+
+    uint32_t countRaw = 0U;
+    if (!memory.ReadFast<uint32_t>(thisPtr + 200U, &countRaw, &outFaultAddress)) {
+        return false;
+    }
+    const int32_t count = static_cast<int32_t>(countRaw);
+    if (count > 1) {
+        uint32_t hdr = 0U;
+        uint32_t posBase = 0U;
+        uint32_t nrmBase = 0U;
+        uint32_t triBase = 0U;
+        if (!memory.ReadFast<uint32_t>(thisPtr + 180U, &hdr, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(hdr + 0U, &posBase, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(hdr + 4U, &nrmBase, &outFaultAddress) ||
+            !memory.ReadFast<uint32_t>(hdr + 8U, &triBase, &outFaultAddress)) {
+            return false;
+        }
+        const auto readVec3 = [&](uint32_t addr, float outV[3]) noexcept -> bool {
+            uint32_t w[3]{};
+            if (!memory.ReadFast<uint32_t>(addr + 0U, &w[0], &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(addr + 4U, &w[1], &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(addr + 8U, &w[2], &outFaultAddress)) {
+                return false;
+            }
+            std::memcpy(&outV[0], &w[0], sizeof(float));
+            std::memcpy(&outV[1], &w[1], sizeof(float));
+            std::memcpy(&outV[2], &w[2], sizeof(float));
+            return true;
+        };
+        const auto accumPoint = [&](float x, float y, float z) noexcept {
+            if (minX > x) minX = x;
+            if (minY > y) minY = y;
+            if (minZ > z) minZ = z;
+            if (!(maxX > x)) maxX = x;
+            if (!(maxY > y)) maxY = y;
+            if (!(maxZ > z)) maxZ = z;
+        };
+        for (int32_t idx = 1; idx < count; ++idx) {
+            const uint32_t triAddr = triBase + (static_cast<uint32_t>(idx) << 4U);
+            uint32_t triW[4]{};
+            if (!memory.ReadFast<uint32_t>(triAddr + 0U, &triW[0], &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(triAddr + 4U, &triW[1], &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(triAddr + 8U, &triW[2], &outFaultAddress) ||
+                !memory.ReadFast<uint32_t>(triAddr + 12U, &triW[3], &outFaultAddress)) {
+                return false;
+            }
+            float len = 0.0F;
+            std::memcpy(&len, &triW[0], sizeof(len));
+            const uint32_t posIdx = triW[1] & 0xFFFFU;
+            const uint32_t fnIdx = triW[1] >> 16U;
+            const uint32_t e1Idx = triW[2] & 0xFFFFU;
+            const uint32_t e2Idx = triW[2] >> 16U;
+            const uint32_t e3Idx = triW[3] & 0xFFFFU;
+            float v0[3]{};
+            float fn[3]{};
+            float e1[3]{};
+            float e2[3]{};
+            float e3[3]{};
+            if (!readVec3(posBase + posIdx * 12U, v0) ||
+                !readVec3(nrmBase + fnIdx * 12U, fn) ||
+                !readVec3(nrmBase + e1Idx * 12U, e1) ||
+                !readVec3(nrmBase + e2Idx * 12U, e2) ||
+                !readVec3(nrmBase + e3Idx * 12U, e3)) {
+                return false;
+            }
+            // Vertex 1: cross(e1, fn) intersected with edge3 plane.
+            const float c1x = fn[2] * e1[1] - fn[1] * e1[2];
+            const float c1y = fn[0] * e1[2] - fn[2] * e1[0];
+            const float c1z = fn[1] * e1[0] - fn[0] * e1[1];
+            const float d1 = c1x * e3[0] + c1y * e3[1] + c1z * e3[2];
+            float p1x = v0[0];
+            float p1y = v0[1];
+            float p1z = v0[2];
+            if (d1 > 0.0F) {
+                const float s1 = len / d1;
+                p1x += c1x * s1;
+                p1y += c1y * s1;
+                p1z += c1z * s1;
+            }
+            // Vertex 2: cross(fn, e2) intersected with edge3 plane.
+            const float c2x = e2[2] * fn[1] - e2[1] * fn[2];
+            const float c2y = e2[0] * fn[2] - e2[2] * fn[0];
+            const float c2z = e2[1] * fn[0] - e2[0] * fn[1];
+            const float d2 = c2x * e3[0] + c2y * e3[1] + c2z * e3[2];
+            float p2x = v0[0];
+            float p2y = v0[1];
+            float p2z = v0[2];
+            if (d2 > 0.0F) {
+                const float s2 = len / d2;
+                p2x += c2x * s2;
+                p2y += c2y * s2;
+                p2z += c2z * s2;
+            }
+            accumPoint(v0[0], v0[1], v0[2]);
+            accumPoint(p1x, p1y, p1z);
+            accumPoint(p2x, p2y, p2z);
+        }
+        uint32_t outW[6]{};
+        std::memcpy(&outW[0], &minX, sizeof(float));
+        std::memcpy(&outW[1], &minY, sizeof(float));
+        std::memcpy(&outW[2], &minZ, sizeof(float));
+        std::memcpy(&outW[3], &maxX, sizeof(float));
+        std::memcpy(&outW[4], &maxY, sizeof(float));
+        std::memcpy(&outW[5], &maxZ, sizeof(float));
+        for (uint32_t k = 0U; k < 6U; ++k) {
+            if (!memory.WriteFast<uint32_t>(thisPtr + 208U + k * 4U, outW[k], &outFaultAddress)) {
+                return false;
+            }
+        }
+    }
+
+    uint32_t hdr = 0U;
+    uint32_t r56Bits = 0U;
+    uint32_t g0Bits = 0U;
+    uint32_t g4Bits = 0U;
+    uint32_t h16Bits = 0U;
+    if (!memory.ReadFast<uint32_t>(thisPtr + 180U, &hdr, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(hdr + 56U, &r56Bits, &outFaultAddress)) {
+        return false;
+    }
+    float r56 = 0.0F;
+    std::memcpy(&r56, &r56Bits, sizeof(r56));
+    const float r56Sq = r56 * r56;
+    uint32_t r56SqBits = 0U;
+    std::memcpy(&r56SqBits, &r56Sq, sizeof(r56SqBits));
+    if (!memory.WriteFast<uint32_t>(thisPtr + 232U, r56SqBits, &outFaultAddress)) {
+        return false;
+    }
+    if (!memory.ReadFast<uint32_t>(globAddr + 0U, &g0Bits, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(kclData + 56U, &r56Bits, &outFaultAddress)) {
+        return false;
+    }
+    float g0 = 0.0F;
+    float k56 = 0.0F;
+    std::memcpy(&g0, &g0Bits, sizeof(g0));
+    std::memcpy(&k56, &r56Bits, sizeof(k56));
+    if (g0 > k56) {
+        g0 = k56;
+        std::memcpy(&g0Bits, &g0, sizeof(g0Bits));
+    }
+    if (!memory.WriteFast<uint32_t>(globAddr + 0U, g0Bits, &outFaultAddress)) {
+        return false;
+    }
+    if (!memory.ReadFast<uint32_t>(globAddr + 4U, &g4Bits, &outFaultAddress) ||
+        !memory.ReadFast<uint32_t>(kclData + 16U, &h16Bits, &outFaultAddress)) {
+        return false;
+    }
+    float g4 = 0.0F;
+    float h16 = 0.0F;
+    std::memcpy(&g4, &g4Bits, sizeof(g4));
+    std::memcpy(&h16, &h16Bits, sizeof(h16));
+    if (g4 > h16) {
+        g4 = h16;
+        std::memcpy(&g4Bits, &g4, sizeof(g4Bits));
+    }
+    if (!memory.WriteFast<uint32_t>(globAddr + 4U, g4Bits, &outFaultAddress)) {
+        return false;
+    }
     return true;
 }
 

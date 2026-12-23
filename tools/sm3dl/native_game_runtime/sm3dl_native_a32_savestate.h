@@ -1,5 +1,7 @@
 #pragma once
 
+#include "starboard_runtime_toggles.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -123,6 +125,11 @@ struct NativeA32SavestateRuntimeState {
     // never depends on it.
     bool HostSettingsAvailable = false;
     std::string HostSettingsJson;
+    // Optional opaque title-hook state (for example a co-op persist block)
+    // saved alongside the game moment so loads restore hidden or bubbled state
+    // immediately on frame 0. Older savestates load cleanly with Available == false.
+    bool TitleCheatsStateAvailable = false;
+    std::vector<uint8_t> TitleCheatsState;
     // Optional snapshot of the SaveData directory (plus sibling .format) so
     // savestate loads keep guest RAM and on-disk save files consistent. Older
     // savestates without this section load cleanly with Present == false.
@@ -226,18 +233,18 @@ bool SaveNativeA32StateFastStreamingAsync(
 // Returns true while an async savestate background flush is still in flight.
 [[nodiscard]] bool IsAsyncSavestatePending() noexcept;
 
-// Waits for any in-flight async savestate background flush to finish.
-// Returns true if no save was pending or the save succeeded; returns false
-// and populates *error if the background flush failed. Idempotent.
-bool JoinPendingAsyncSavestate(std::string* error = nullptr) noexcept;
+// Returns true when `path` is already present in the hot RAM savestate cache
+// (including a pending async save snapshot) and can be loaded immediately
+// without disk I/O or a blocking "Loading state..." banner frame.
+[[nodiscard]] bool HasHotSavestateCache(const std::filesystem::path& path) noexcept;
+
+// JoinPendingAsyncSavestate() and ClearHotSavestateCache() are declared in
+// starboard_runtime_toggles.h (included above).
 
 // Non-blocking completion poll for interactive UI refresh: returns true once
 // after a background async save finishes, optionally reporting its status.
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
                                     std::string* outError = nullptr) noexcept;
-
-// Clears the 1-slot in-memory compressed savestate cache (used by tests).
-void ClearHotSavestateCache() noexcept;
 
 // Test hook for the v4 capture's page packing: the page bitset and the packed
 // non-zero 4 KiB pages of `bytes`, by the serial pass or by the pass that

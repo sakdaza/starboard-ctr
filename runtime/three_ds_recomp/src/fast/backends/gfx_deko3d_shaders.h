@@ -69,9 +69,27 @@ class ShaderStore {
     // first in line (TakeCompiled/WaitCompiled return it later).
     const DkShader* Find(ShaderStage stage, std::string_view text, bool block = true, bool* pending = nullptr,
                          uint64_t* keyOut = nullptr, uint64_t waitLimitNs = kUnlimitedWaitNs);
+    // Looks up an already-ready stage (loaded RAM, pack, or compiled cache)
+    // without queueing compilation or recording a miss.
+    const DkShader* FindReadyKey(ShaderStage stage, uint64_t key);
+    // Like Find, except when the primary stage misses both pack and compiled
+    // cache and `fallbackKey` is already ready: queues the primary stage
+    // asynchronously (never blocking) and returns the ready fallback immediately
+    // with `*pending = true` and `*usedFallbackOut = true`.
+    const DkShader* FindWithFallback(ShaderStage stage, std::string_view text, uint64_t fallbackKey, bool block = true,
+                                     bool* pending = nullptr, uint64_t* keyOut = nullptr,
+                                     uint64_t waitLimitNs = kUnlimitedWaitNs, bool* usedFallbackOut = nullptr);
     // An already computed key (internal shaders embedded in the binary).
     const DkShader* FindKey(ShaderStage stage, uint64_t key, std::string_view textForRecord, bool block = true,
                             bool* pending = nullptr, uint64_t waitLimitNs = kUnlimitedWaitNs);
+    // Warm metadata lookup/persistence (shadercache/stage_meta.v1.cache) mapping
+    // canonical PICA shader identity -> (dkshKey, usedUniformBytes) so warm runs
+    // skip GLSL 4.3 translation and uniform-trim scanning for packed/cached stages.
+    [[nodiscard]] bool LookupStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength,
+                                       uint64_t& dkshKeyOut, size_t& usedUniformBytesOut) const noexcept;
+    [[nodiscard]] bool HasReadyKey(ShaderStage stage, uint64_t key) const noexcept;
+    void RecordStageMeta(ShaderStage stage, uint64_t canonicalHash, uint32_t canonicalLength, uint64_t dkshKey,
+                         size_t usedUniformBytes);
     // A stage queued by a non-blocking lookup: loaded and returned once the
     // worker compiled it; nullptr while it is compiling, and *failed set
     // when it could not be compiled.
@@ -128,6 +146,10 @@ class ShaderStore {
         uint64_t Key = 0;
         std::vector<uint8_t> Dksh;
     };
+    struct PendingPreload {
+        uint64_t Key = 0;
+        std::string Path;
+    };
     void BoostWorkerForWaitLocked(bool boost) noexcept;
     static void CompileWorkerEntry(void* self);
     bool mCompileEnabled = false;
@@ -150,6 +172,15 @@ class ShaderStore {
     std::condition_variable mJobReady;
     std::deque<CompileJob> mJobs;
     std::deque<PendingDiskWrite> mPendingDiskWrites;
+    std::deque<PendingPreload> mPendingPreloads;
+    std::vector<uint8_t> mPendingStageMetaWrite;
+    StageMetaCache mStageMetaCache;
+    uint32_t mStageMetaUnsavedCount = 0U;
+    bool mStageMetaDirty = false;
+    size_t mPreloadTargetCount = 0U;
+    size_t mPreloadDoneCount = 0U;
+    size_t mPreloadDoneBytes = 0U;
+    std::chrono::steady_clock::time_point mPreloadStart{};
     std::unordered_map<uint64_t, std::vector<uint8_t>> mCompiledDone;
     std::unordered_set<uint64_t> mQueued;
     std::unordered_set<uint64_t> mCompileFailed;

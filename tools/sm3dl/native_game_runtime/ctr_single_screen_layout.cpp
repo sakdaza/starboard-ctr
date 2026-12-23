@@ -84,7 +84,7 @@ constexpr float kPauseLevelLabelScale = 0.60F;
 // 0.58x optical scale across all HUD scale presets.
 constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-24.0F, -28.0F, 122.0F, 54.0F};
 constexpr CtrScreenPoint kCourseCoinsAnchor{3.0F, 16.5F};
-constexpr CtrLowerScreenRect kCourseTimerUpperRegion{272.0F, -24.0F, 416.0F, 50.0F};
+constexpr CtrLowerScreenRect kCourseTimerUpperRegion{264.0F, -32.0F, 416.0F, 64.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
 // Course Clear -> yellow wipe & tally glide (Unknown right after Course):
 // keep Coins and Timer pinned to their compact Course HUD spots while resting
@@ -175,7 +175,7 @@ constexpr float kDimOverlayMinimumWidth = 340.0F;
 constexpr CtrLowerScreenRect kWindowFrame{0.0F, 8.0F, 320.0F, 232.0F};
 constexpr CtrLowerScreenRect kWindowShadow{-6.4F, 4.3F, 326.4F, 241.7F};
 constexpr float kWindowEdgeTolerance = 3.0F;
-constexpr float kWindowScale = 0.75F;
+constexpr float kWindowScale = 0.60F;
 constexpr CtrScreenPoint kWindowLowerCenter{160.0F, 120.0F};
 constexpr CtrScreenPoint kWindowUpperCenter{200.0F, 120.0F};
 // The window drops in from above the lower screen and bounces (its frame's
@@ -294,9 +294,9 @@ constexpr CtrLowerScreenRect kAlbumPageRegion{126.0F, 82.0F, 194.0F, 130.0F};
 constexpr CtrLowerScreenRect kAlbumSaveRegion{42.0F, 188.0F, 328.0F, 244.0F};
 constexpr float kAlbumArrowScale = 0.5F;
 constexpr CtrScreenPoint kAlbumPrevLowerCenter{86.0F, 110.0F};
-constexpr CtrScreenPoint kAlbumPrevUpperCenter{24.0F, 120.0F};
+constexpr CtrScreenPoint kAlbumPrevUpperCenter{30.0F, 120.0F};
 constexpr CtrScreenPoint kAlbumNextLowerCenter{234.0F, 110.0F};
-constexpr CtrScreenPoint kAlbumNextUpperCenter{376.0F, 120.0F};
+constexpr CtrScreenPoint kAlbumNextUpperCenter{370.0F, 120.0F};
 constexpr float kAlbumPageScale = 0.55F;
 constexpr CtrScreenPoint kAlbumPageLowerCenter{160.0F, 106.0F};
 constexpr CtrScreenPoint kAlbumPageUpperCenter{200.0F, 222.0F};
@@ -418,7 +418,7 @@ constexpr CtrScreenPoint kMapReserveSlotTarget{kHudMarginX, 212.0F};
 // Total Star Medal count moved from the bottom strip up beneath Lives at
 // top-right, matched to Lives' icon/digit scale (0.80) and dynamically
 // left-aligned to a shared right-docked stat rail in ctr_single_screen.cpp so
-// Mario sits directly above the Star Medal and × sits directly above ×.
+// Mario sits directly above the Star Medal and x sits directly above x.
 // Expanded vertically (y 170..256) and horizontally (x 90..310) to catch
 // 3-digit enlarged/lifted counters shown on Star-Medal-locked stages;
 // texture filtering rejects MessageFont notices.
@@ -855,7 +855,13 @@ bool IsCtrLowerScreenDimOverlay(const CtrLowerScreenElement& element) noexcept {
     // so level-entry / death wipe captures are never mistaken for a dark Dialog
     // scrim (which would latch mFileSelectFade across Unknown and hide upper
     // 2D cards like StageStartInfo and CounterMarioInfo).
-    if (IsCtrLowerScreenFrameCapture(element)) return false;
+    if (IsCtrLowerScreenFrameCapture(element) || element.AfterFrameCapture) return false;
+    // A real dialog dim overlay covers the native 240 px screen height
+    // (Top ~0, Bottom ~240); vertically oversized transition covers such as
+    // WipeBookD (Top -30, Bottom 270) are not modal dim scrims.
+    if (element.Bounds.Top < -8.0F || element.Bounds.Bottom > kCtrLowerScreenHeight + 8.0F) {
+        return false;
+    }
     if (element.ColorKnown &&
         (element.Color[0] > 0.5F || element.Color[1] > 0.5F || element.Color[2] > 0.5F)) {
         return false;
@@ -872,7 +878,11 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
         return CtrSingleScreenScene::Window;
     }
     const auto buttonRows = static_cast<unsigned>(std::count_if(elements.begin(), elements.end(), IsButtonRow));
-    const bool reserveRing = std::any_of(elements.begin(), elements.end(), IsReserveRing);
+    const bool hasMapPanel = std::any_of(elements.begin(), elements.end(), IsMapPanel);
+    // World Map touch-select highlights/ribbons can momentarily match the
+    // reserve-ring box while the World Map bottom panel is still on screen;
+    // never treat a World Map screen as an in-level Course reserve ring.
+    const bool reserveRing = !hasMapPanel && std::any_of(elements.begin(), elements.end(), IsReserveRing);
     // Outside a level, a dark layer over the lower screen means a notice has
     // made the menu inactive. (In a level the pause layout keeps its rules.)
     if (!reserveRing && std::any_of(elements.begin(), elements.end(), IsCtrLowerScreenDimOverlay)) {
@@ -895,7 +905,7 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
             return IsButtonRow(element) && kTwoRowPanelRegion.Contains(element.Bounds, kRegionTolerance);
         };
         if (buttonRows == 2U && std::count_if(elements.begin(), elements.end(), inTwoRowPanel) == 2) {
-            if (std::any_of(elements.begin(), elements.end(), IsMapPanel)) {
+            if (hasMapPanel) {
                 return CtrSingleScreenScene::MapPause;
             }
             if (reserveRing) {
@@ -942,7 +952,7 @@ CtrSingleScreenScene ClassifyCtrSingleScreenScene(std::span<const CtrLowerScreen
          std::any_of(elements.begin(), elements.end(), IsAlbumSaveButton))) {
         return CtrSingleScreenScene::PhotoAlbumMenu;
     }
-    if (std::any_of(elements.begin(), elements.end(), IsMapPanel)) return CtrSingleScreenScene::Map;
+    if (hasMapPanel) return CtrSingleScreenScene::Map;
     if (std::count_if(elements.begin(), elements.end(), IsTitleGuideFrame) >=
         static_cast<std::ptrdiff_t>(kTitleMinimumGuideFrames)) {
         return CtrSingleScreenScene::Title;
@@ -1087,18 +1097,20 @@ std::vector<CtrButtonHint> CtrSingleScreenButtonHints(CtrSingleScreenScene scene
                              {right + gap + iconHeight * 0.5F, middleY}, iconHeight});
         }
     } else if (scene == CtrSingleScreenScene::Course) {
-        // Bottom-right rim of the compact bottom-left item ring, matching
-        // Super Mario 3D World's button badge. The ring stays anchored to the
-        // left edge in widescreen (x offset = 0) and clears y = 226 at all scales.
-        constexpr float kBadgeHeight = 7.5F;
+        // Bottom-right rim of the compact bottom-left reserve-item shortcut ring.
+        // Sized ~28% larger than v0.3 for crisp handheld readability at default
+        // HUD scale while hugging the outer rim without overlapping the item
+        // frame or crossing y = 226 at any HUD scale.
+        constexpr float kBadgeHeight = 9.6F;
         const float reserveScale = kCourseReserveItemScale * s;
         const float radius = kCourseReserveRingRadius * reserveScale;
         const float centerX = kHudMarginX + radius;
         const float centerY = kCtrUpperScreenHeight - kCourseReserveItemBottomMargin - radius;
         const float badgeHeight = kBadgeHeight * s;
-        const float offset = radius * 0.74F;
+        const float offsetX = radius * 0.80F;
+        const float offsetY = radius * 0.62F;
         hints.push_back({CtrButtonHintKind::DpadUp,
-                         {centerX + offset, centerY + offset},
+                         {centerX + offsetX, centerY + offsetY},
                          badgeHeight});
     }
     return hints;
@@ -1305,6 +1317,101 @@ bool IsCtrUpperScreenScopeOverlay(const CtrLowerScreenRect& upperBounds,
            upperBounds.Top <= -4.0F && upperBounds.Bottom >= kCtrUpperScreenHeight + 4.0F;
 }
 
+bool IsCtrMessageFontSheet(uint16_t textureWidth, uint16_t textureHeight) noexcept {
+    return (textureWidth == 64U && textureHeight == 64U) ||
+           (textureWidth == 64U && textureHeight == 128U) ||
+           (textureWidth == 128U && textureHeight == 64U) ||
+           (textureWidth == 256U && textureHeight == 64U) ||
+           (textureWidth == 64U && textureHeight == 256U) ||
+           (textureWidth == 256U && textureHeight == 32U) ||
+           (textureWidth >= 128U && textureHeight >= 128U);
+}
+
+bool IsCtrUpperScreenModalWindowFrame(const CtrLowerScreenRect& upperBounds,
+                                      uint16_t textureWidth, uint16_t textureHeight,
+                                      bool textureEnabled, uint32_t vertexCount) noexcept {
+    if (!textureEnabled || !upperBounds.Valid() || textureWidth != 16U || textureHeight != 16U ||
+        vertexCount != 24U) {
+        return false;
+    }
+    const float w = upperBounds.Width();
+    const float h = upperBounds.Height();
+    // WindowSave (422x211 / 439x232), WindowInterval (384x192 / 399x211), and
+    // WindowMessage (384x160 / 399x176), including 0.9x..1.05x appear/end scale
+    // and vertical slide-in/out animations. Exclude exact 400x240 photo borders.
+    if (std::fabs(upperBounds.CenterX() - kWindowUpperCenter.X) > 16.0F) {
+        return false;
+    }
+    if (w < 330.0F || w > 480.0F || h < 135.0F || h > 265.0F) {
+        return false;
+    }
+    if (std::fabs(w - kCtrUpperScreenWidth) <= 4.0F &&
+        std::fabs(h - kCtrUpperScreenHeight) <= 4.0F) {
+        return false;
+    }
+    return true;
+}
+
+CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
+    const CtrLowerScreenRect& upperBounds,
+    const CtrLowerScreenRect& modalFrameBounds,
+    uint16_t textureWidth, uint16_t textureHeight,
+    bool textureEnabled, uint32_t vertexCount) noexcept {
+    CtrUpperScreenPlacement placement;
+    if (!upperBounds.Valid() || !modalFrameBounds.Valid()) {
+        return placement;
+    }
+    const bool isFrame = IsCtrUpperScreenModalWindowFrame(
+        upperBounds, textureWidth, textureHeight, textureEnabled, vertexCount);
+    if (!isFrame) {
+        const float w = upperBounds.Width();
+        const float h = upperBounds.Height();
+        // Fullscreen dim scrim / wipe / fade stays unscaled.
+        if (upperBounds.Left <= 4.0F && upperBounds.Right >= kCtrUpperScreenWidth - 4.0F &&
+            upperBounds.Top <= 4.0F && upperBounds.Bottom >= kCtrUpperScreenHeight - 4.0F) {
+            return placement;
+        }
+        // Bottom-right GuideAButton prompt (349..393, 191..235) stays unscaled.
+        if (upperBounds.Left >= 340.0F && upperBounds.Top >= 185.0F && w <= 64.0F && h <= 64.0F) {
+            return placement;
+        }
+        // WindowSaving's bottom strip (0..400, 220..240) stays unscaled.
+        if (upperBounds.Left <= 4.0F && upperBounds.Right >= kCtrUpperScreenWidth - 4.0F &&
+            upperBounds.Top >= 214.0F && h <= 32.0F) {
+            return placement;
+        }
+        // Reject WindowSaving's stationary bottom-bar text ("Saving..." /
+        // "Sauvegarde...") drawn at y 220..238 while WindowSave is centered.
+        if (upperBounds.Top >= 216.0F && upperBounds.Bottom <= 244.0F && h <= 26.0F &&
+            modalFrameBounds.Top < 60.0F && modalFrameBounds.Bottom <= 248.0F &&
+            IsCtrMessageFontSheet(textureWidth, textureHeight)) {
+            return placement;
+        }
+        // Child content lies inside the modal window's frame (text, interval
+        // icons), or is WindowMessage's centered Mii balloon right beneath it
+        // (PicBalloon 32x32 / PicMii 64x64: ~64x64..70x70 square, never a thin
+        // bottom-bar text strip).
+        const bool insideFrame = modalFrameBounds.Contains(upperBounds, 6.0F);
+        const bool isMiiBalloon =
+            std::fabs(upperBounds.CenterX() - kWindowUpperCenter.X) <= 24.0F &&
+            w >= 44.0F && w <= 88.0F && h >= 44.0F && h <= 88.0F &&
+            upperBounds.Top >= modalFrameBounds.Bottom - 28.0F &&
+            upperBounds.Top <= modalFrameBounds.Bottom + 24.0F &&
+            upperBounds.Bottom <= kCtrUpperScreenHeight + 12.0F;
+        if (!insideFrame && !isMiiBalloon) {
+            return placement;
+        }
+    }
+    placement.Moves = true;
+    placement.Scale = kWindowScale;
+    placement.AnchorX = kWindowUpperCenter.X;
+    placement.AnchorY = kWindowUpperCenter.Y;
+    placement.TargetX = kWindowUpperCenter.X;
+    placement.TargetY = kWindowUpperCenter.Y;
+    placement.WideSide = 0.0F;
+    return placement;
+}
+
 bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept {
     return scene == CtrSingleScreenScene::Pause || scene == CtrSingleScreenScene::Map ||
            scene == CtrSingleScreenScene::MapPause || scene == CtrSingleScreenScene::FileSelect ||
@@ -1314,12 +1421,12 @@ bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept
 bool CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene scene, uint16_t textureWidth,
                                       uint16_t textureHeight) noexcept {
     if (scene != CtrSingleScreenScene::Course) return CtrSingleScreenSceneMovesUpperElements(scene);
-    // 3D hints (64x32, 32x32, 8x8), PictureFont20 HUD counters (32x256 /
-    // 256x32), coin sparkle (16x16 / 32x32 / 64x64), Telescope/Cannon scope
-    // mask (64x64), and GuideGyro (64x64 + 8x16).
+    // 3D hints (64x32, 32x32, 8x8), PictureFont20 HUD counters (32x256),
+    // coin sparkle (16x16 / 32x32 / 64x64), Telescope/Cannon scope mask
+    // (64x64), and GuideGyro (64x64 + 8x16).
     return (textureWidth == 64U && textureHeight == 32U) || (textureWidth == 32U && textureHeight == 32U) ||
            (textureWidth == 8U && textureHeight == 8U) || (textureWidth == 32U && textureHeight == 256U) ||
-           (textureWidth == 256U && textureHeight == 32U) || (textureWidth == 64U && textureHeight == 64U) ||
+           (textureWidth == 64U && textureHeight == 64U) ||
            (textureWidth == 8U && textureHeight == 16U) || (textureWidth == 16U && textureHeight == 8U) ||
            (textureWidth == 16U && textureHeight == 16U);
 }
@@ -1346,15 +1453,12 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     const bool wideIconTexture = textureWidth == 64U && textureHeight == 32U;
     const bool hintTexture = wideIconTexture || (textureWidth == 32U && textureHeight == 32U) ||
                              (textureWidth == 8U && textureHeight == 8U);
-    const bool hudFontTexture = (textureWidth == 32U && textureHeight == 256U) ||
-                                (textureWidth == 256U && textureHeight == 32U);
+    // PictureFont20 is always 32x256 across every language; 256x32 is French
+    // MessageFont18 ("Sauvegarde effectuee.") and must never match HUD digits.
+    const bool hudFontTexture = (textureWidth == 32U && textureHeight == 256U);
     const bool mapMedalTotalTexture =
         hudFontTexture || (textureWidth <= 32U && textureHeight <= 32U);
-    const bool messageFontTexture =
-        (textureWidth == 64U && textureHeight == 64U) ||
-        (textureWidth == 64U && textureHeight == 128U) ||
-        (textureWidth == 128U && textureHeight == 64U) ||
-        (textureWidth >= 128U && textureHeight >= 128U);
+    const bool messageFontTexture = IsCtrMessageFontSheet(textureWidth, textureHeight);
     const bool coinEffectTexture = hudFontTexture || (textureWidth == 32U && textureHeight == 32U) ||
                                    (textureWidth == 16U && textureHeight == 16U);
     const bool gyroArrowTexture = (textureWidth == 8U && textureHeight == 16U) ||
@@ -1373,8 +1477,14 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         // including its slide-in animation before the scope mask finishes appearing.
         placement.Hidden = true;
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
-               !scopeActive && kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F) &&
-               (!textureKnown || coinEffectTexture)) {
+               !scopeActive &&
+               (((!textureKnown || hudFontTexture) &&
+                 upperBounds.Left >= 2.0F && upperBounds.Right <= 116.0F &&
+                 upperBounds.Top >= -6.0F && upperBounds.Top <= 11.0F &&
+                 upperBounds.Bottom >= 24.0F && upperBounds.Bottom <= 41.0F &&
+                 upperBounds.Height() >= 22.0F && upperBounds.Height() <= 39.0F) ||
+                (textureKnown && !hudFontTexture && coinEffectTexture &&
+                 kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F)))) {
         if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
             placement.Hidden = true;
         } else {
@@ -1613,6 +1723,11 @@ CtrWidescreenPlacement PlaceCtrWidescreenElement(bool known, float left, float r
     if (centre < kCtrUpperScreenWidth / 3.0F) placement.Shift = -1.0F;
     else if (centre > kCtrUpperScreenWidth * 2.0F / 3.0F) placement.Shift = 1.0F;
     return placement;
+}
+
+bool IsCtrCourseLivesValueElement(const CtrLowerScreenElement& element,
+                                  float livesAnchorLeftX) noexcept {
+    return element.BoundsKnown && element.Bounds.Left >= livesAnchorLeftX + 12.0F;
 }
 
 } // namespace Sm3dlNativeGame

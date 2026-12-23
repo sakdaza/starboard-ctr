@@ -259,6 +259,17 @@ MatchGenericRegionLanguage(std::string_view regionDir,
   return std::nullopt;
 }
 
+// Layout 2b: top-level <Region>_<Language> directories at the RomFS root
+// (e.g. EU_English, EU_French, EU_German, US_Spanish, JP_Japanese).
+std::optional<CanonicalLangIndex>
+MatchTopLevelRegionLanguage(std::string_view dirName) noexcept {
+  const size_t sep = dirName.find('_');
+  if (sep == std::string_view::npos || sep == 0U || sep + 1U >= dirName.size()) {
+    return std::nullopt;
+  }
+  return MatchGenericRegionLanguage(dirName.substr(0U, sep), dirName);
+}
+
 struct RomFsView {
   std::span<const uint8_t> DirTable;
   std::span<const uint8_t> FileTable;
@@ -422,15 +433,26 @@ DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
   std::array<bool, kCanonicalLanguageCount> found{};
   ForEachChildDir(
       romfs, 0U,
-      [&](uint32_t regionDirOffset, std::string_view regionName) noexcept {
-        if (!IsKnownRegionDir(regionName)) {
+      [&](uint32_t rootChildOffset, std::string_view rootChildName) noexcept {
+        if (const auto topLang = MatchTopLevelRegionLanguage(rootChildName);
+            topLang.has_value()) {
+          size_t visitBudget =
+              std::min<size_t>(romfs.DirTable.size() / 24U + 1U, 4096U);
+          if (DirectoryHasMatchingFile(romfs, rootChildOffset,
+                                       /*requireSzs=*/false,
+                                       /*maxDepth=*/8U, visitBudget)) {
+            found[*topLang] = true;
+          }
+          return true;
+        }
+        if (!IsKnownRegionDir(rootChildName)) {
           return true;
         }
         ForEachChildDir(
-            romfs, regionDirOffset,
+            romfs, rootChildOffset,
             [&](uint32_t langDirOffset, std::string_view childName) noexcept {
               const auto lang =
-                  MatchGenericRegionLanguage(regionName, childName);
+                  MatchGenericRegionLanguage(rootChildName, childName);
               if (!lang.has_value()) {
                 return true;
               }
@@ -613,6 +635,57 @@ MapSwitchSetLanguageToCtrSystemId(int32_t switchSetLanguage) noexcept {
   }
 }
 
+std::optional<uint8_t>
+MapSwitchLanguageCodeToCtrSystemId(uint64_t switchLanguageCode) noexcept {
+  char buf[9]{};
+  for (size_t i = 0U; i < 8U; ++i) {
+    buf[i] = static_cast<char>((switchLanguageCode >> (i * 8U)) & 0xFFU);
+    if (buf[i] == '\0') {
+      break;
+    }
+  }
+  const std::string_view code = TrimAsciiWhitespace(std::string_view(buf));
+  if (code.empty()) {
+    return std::nullopt;
+  }
+  if (EqualsIgnoreCase(code, "ja")) return 0U;
+  if (EqualsIgnoreCase(code, "en") || StartsWithIgnoreCase(code, "en-")) return 1U;
+  if (EqualsIgnoreCase(code, "fr") || StartsWithIgnoreCase(code, "fr-")) return 2U;
+  if (EqualsIgnoreCase(code, "de") || StartsWithIgnoreCase(code, "de-")) return 3U;
+  if (EqualsIgnoreCase(code, "it") || StartsWithIgnoreCase(code, "it-")) return 4U;
+  if (EqualsIgnoreCase(code, "es") || StartsWithIgnoreCase(code, "es-")) return 5U;
+  if (EqualsIgnoreCase(code, "zh-CN") || EqualsIgnoreCase(code, "zh-Hans")) return 6U;
+  if (EqualsIgnoreCase(code, "ko") || StartsWithIgnoreCase(code, "ko-")) return 7U;
+  if (EqualsIgnoreCase(code, "nl") || StartsWithIgnoreCase(code, "nl-")) return 8U;
+  if (EqualsIgnoreCase(code, "pt") || StartsWithIgnoreCase(code, "pt-")) return 9U;
+  if (EqualsIgnoreCase(code, "ru") || StartsWithIgnoreCase(code, "ru-")) return 10U;
+  if (EqualsIgnoreCase(code, "zh-TW") || EqualsIgnoreCase(code, "zh-Hant") ||
+      EqualsIgnoreCase(code, "zh-HK")) return 11U;
+  return std::nullopt;
+}
+
+std::string_view CtrLanguageCodeFromSystemId(uint8_t systemId) noexcept {
+  for (const auto &lang : kCanonicalLanguages) {
+    if (lang.SystemId == systemId) {
+      return lang.Code;
+    }
+  }
+  return {};
+}
+
+std::string_view NormalizeSupportedLanguageCode(std::string_view code) noexcept {
+  const std::string_view trimmed = TrimAsciiWhitespace(code);
+  if (trimmed.empty()) {
+    return {};
+  }
+  for (const auto &lang : kCanonicalLanguages) {
+    if (EqualsIgnoreCase(trimmed, lang.Code)) {
+      return lang.Code;
+    }
+  }
+  return {};
+}
+
 std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept {
 #if defined(__SWITCH__)
   if (R_FAILED(setInitialize())) {
@@ -620,6 +693,13 @@ std::optional<uint8_t> QuerySwitchSystemLanguageId() noexcept {
   }
   u64 languageCode = 0;
   const Result getRc = setGetSystemLanguage(&languageCode);
+  if (R_SUCCEEDED(getRc)) {
+    if (const auto direct = MapSwitchLanguageCodeToCtrSystemId(languageCode);
+        direct.has_value()) {
+      setExit();
+      return direct;
+    }
+  }
   SetLanguage lang = SetLanguage_ENUS;
   const Result makeRc =
       R_SUCCEEDED(getRc) ? setMakeLanguage(languageCode, &lang) : getRc;
@@ -660,6 +740,26 @@ GameLanguage ResolveGameLanguage(
     return available.front();
   }
   return GameLanguage{"en", "English", 1U};
+}
+
+std::string ResolveUiLanguageCode(
+    const GameLanguage &activeGameLanguage, std::string_view configuredCode,
+    std::optional<uint8_t> systemLanguageId) noexcept {
+  const std::string_view trimmed = TrimAsciiWhitespace(configuredCode);
+  if (!trimmed.empty() && !EqualsIgnoreCase(trimmed, "auto")) {
+    const std::string_view normalized = NormalizeSupportedLanguageCode(trimmed);
+    if (!normalized.empty()) {
+      return std::string(normalized);
+    }
+  }
+  if (systemLanguageId.has_value()) {
+    const std::string_view sysCode = CtrLanguageCodeFromSystemId(*systemLanguageId);
+    if (!sysCode.empty()) {
+      return std::string(sysCode);
+    }
+  }
+  return activeGameLanguage.Code.empty() ? std::string("en")
+                                         : activeGameLanguage.Code;
 }
 
 static std::string LegacyGameLanguageFormat() {

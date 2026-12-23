@@ -8,20 +8,23 @@
 //   The game thread reads the controller, runs a pass, and blocks at the
 //   frame-ending submit until the render thread finishes frame K-1 at D_{K-1}.
 //   Sleeping before the controller read by the sliding-window minimum slack
-//   minus kMarginMs (2.5 ms, capped at 10.5 ms across all four buckets) moves
+//   minus kMarginMs (2.0 ms, capped at 12.5 ms across all four buckets) moves
 //   the controller poll closer to D_{K-1} with two-tier backoff:
-//   - Hard near-miss (< 0.75 ms): instant drop to 0.0 ms for 30 passes.
-//   - Soft near-miss (0.75..1.75 ms): proportional step-down clamping the
-//     window to the observed slack without oscillating to 0.0 ms.
+//   - Hard near-miss (< 0.25 ms): instant drop to 0.0 ms for 16 passes.
+//   - Soft near-miss (0.25..1.50 ms): proportional step-down clamping the
+//     window to the observed slack and cooling Stage 2 without oscillating
+//     Stage 1 to 0.0 ms.
 //
 // Stage 2 (closed-loop cross-boundary):
 //   When the render thread and GPU have proven spare headroom inside frame K
-//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 2.5
-//   ms, and GpuWallSlackMs >= 2.5 ms across a full window), Stage 2 adds up to
-//   +4.0 ms (minus 3.0 ms render margin, total capped at 16.0 ms) so handoff
+//   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 1.0
+//   ms, and GpuWallSlackMs >= 1.0 ms across a full window), Stage 2 adds up to
+//   +6.0 ms (minus 2.5 ms render margin, total capped at 16.0 ms) so handoff
 //   intentionally crosses D_{K-1} and trims input-to-photon latency further.
-//   Any single unsafe render sample instantly zeroes Stage 2 for 60 passes
-//   while keeping Stage 1 intact.
+//   SingleNonStep never uses Stage 2 so interpolated in-between frames keep
+//   their full GPU window and SingleStep starts cleanly on D_{K-1}. Any single
+//   unsafe render sample instantly zeroes Stage 2 for 30 passes while keeping
+//   Stage 1 intact.
 
 #include <algorithm>
 #include <array>
@@ -78,26 +81,34 @@ class InputFrameDelay {
     };
 
     static constexpr size_t kBucketCount = 4U;
-    static constexpr size_t kWindow = 32U;
-    static constexpr double kMarginMs = 2.5;
-    static constexpr double kCapMs = 10.5;
-    static constexpr double kSingleStepCapMs = 10.5;
-    static constexpr double kHardNearMissMs = 0.75;
-    static constexpr double kSoftNearMissMs = 1.75;
+    static constexpr size_t kWindow = 12U;
+    static constexpr double kMarginMs = 2.0;
+    static constexpr double kCapMs = 12.5;
+    static constexpr double kSingleStepCapMs = 12.5;
+    static constexpr double kPairCapMs = 24.0;
+    static constexpr double kHardNearMissMs = 0.25;
+    static constexpr double kSoftNearMissMs = 1.50;
     static constexpr double kNearMissMs = kHardNearMissMs;
-    static constexpr uint32_t kCooldownPasses = 30U;
+    static constexpr uint32_t kCooldownPasses = 6U;
 
-    static constexpr double kRenderMarginMs = 3.0;
-    static constexpr double kRenderMinSafeSlackMs = 2.5;
-    static constexpr double kMaxCrossBoundaryMs = 4.0;
+    static constexpr double kRenderMarginMs = 2.5;
+    static constexpr double kRenderMinSafeSlackMs = 1.0;
+    static constexpr double kMaxCrossBoundaryMs = 6.0;
     static constexpr double kTotalDelayCapMs = 16.0;
-    static constexpr uint32_t kRenderCooldownPasses = 60U;
-    static constexpr double kStage1RenderStepDownMs = 1.5;
-    static constexpr double kStage1RenderRecoveryStepMs = 0.5;
-    static constexpr uint32_t kStage1RenderRecoveryPasses = 45U;
+    static constexpr double kPairTotalDelayCapMs = 28.0;
+    static constexpr uint32_t kRenderCooldownPasses = 12U;
+    static constexpr uint32_t kSoftRenderCooldownPasses = 6U;
+    static constexpr double kStage1RenderStepDownMs = 1.0;
+    static constexpr double kStage1RenderRecoveryStepMs = 1.0;
+    static constexpr uint32_t kStage1RenderRecoveryPasses = 6U;
 
     [[nodiscard]] static constexpr double CapMsForBucket(CadenceBucket bucket) noexcept {
+        if (bucket == CadenceBucket::Pair) return kPairCapMs;
         return bucket == CadenceBucket::SingleStep ? kSingleStepCapMs : kCapMs;
+    }
+
+    [[nodiscard]] static constexpr double TotalCapMsForBucket(CadenceBucket bucket) noexcept {
+        return bucket == CadenceBucket::Pair ? kPairTotalDelayCapMs : kTotalDelayCapMs;
     }
 
     void SetCrossBoundaryEnabled(bool enabled) noexcept {
@@ -152,7 +163,12 @@ class InputFrameDelay {
         }
         if (effectiveWait < kSoftNearMissMs) {
             // Proportional step-down: clamp every entry in the sliding window
-            // to <= slack so Stage 1 steps back smoothly without dropping to 0.
+            // to <= slack and briefly cool Stage 2 so Stage 1 steps back smoothly
+            // without oscillating to 0.0 ms.
+            if (state.Cooldown > 0U) --state.Cooldown;
+            state.RenderCooldown =
+                std::max(state.RenderCooldown, kSoftRenderCooldownPasses);
+            state.RenderCount = 0U;
             for (size_t index = 0U; index < state.Count; ++index) {
                 state.Slack[index] = std::min(state.Slack[index], slack);
             }
@@ -197,11 +213,13 @@ class InputFrameDelay {
 
     // Closed-loop Stage 2 render/GPU headroom observation from the render thread.
     // The first unsafe render sample instantly zeroes Stage 2 for
-    // kRenderCooldownPasses while keeping Stage 1 intact. If actual late GPU
-    // tails or deadline misses persist while Stage 2 is already off (e.g.
-    // Stage 1 starving Core-1 async pre-prepare on heavy scenes), Stage 1
-    // steps down smoothly by kStage1RenderStepDownMs until GPU frames finish
-    // on time, then slowly recovers after clean headroom returns.
+    // kRenderCooldownPasses while keeping Stage 1 intact. If an actual
+    // presentation deadline miss or render-starved GPU tail persists while
+    // Stage 2 is already off, Stage 1 steps down smoothly by
+    // kStage1RenderStepDownMs until frames finish on time, then recovers after
+    // clean headroom returns. Pure GPU-bound frames with zero render idle and
+    // zero deadline miss never falsely lock out Stage 1 (pre-boundary delay
+    // finishes before D_{K-1} and has no effect on GPU fillrate).
     void ObserveRenderHeadroom(CadenceBucket bucket,
                                const RenderHeadroomSample& sample) noexcept {
         BucketState& state = mBuckets[BucketIndex(bucket)];
@@ -211,20 +229,58 @@ class InputFrameDelay {
             !std::isfinite(sample.GpuWallSlackMs);
         const bool gpuOrDeadlineLate =
             invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
+        const bool stage1CausalLate =
+            invalid ||
+            ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
+             sample.RenderIdleMs > 0.25);
         const bool tightSlack =
             !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
                          sample.GpuWallSlackMs < kRenderMinSafeSlackMs);
-        if (gpuOrDeadlineLate || tightSlack) {
+        if (gpuOrDeadlineLate) {
             const bool stage2AlreadyOff =
                 state.RenderCooldown > 0U || !mCrossBoundaryEnabled;
             state.RenderCooldown = kRenderCooldownPasses;
             state.RenderCount = 0U;
-            state.Stage1RenderCleanStreak = 0U;
-            if (stage2AlreadyOff && gpuOrDeadlineLate) {
-                state.Stage1RenderPenaltyMs = std::min(
-                    CapMsForBucket(bucket),
-                    state.Stage1RenderPenaltyMs + kStage1RenderStepDownMs);
+            if (stage1CausalLate) {
+                state.Stage1RenderCleanStreak = 0U;
+                if (stage2AlreadyOff) {
+                    state.Stage1RenderPenaltyMs = std::min(
+                        CapMsForBucket(bucket),
+                        state.Stage1RenderPenaltyMs + kStage1RenderStepDownMs);
+                }
+            } else if (!sample.DeadlineMissed) {
+                // Pure GPU-bound or transient FIFO-2 !GpuFinishedBeforeSwap
+                // where Stage 1 did not starve the render thread
+                // (RenderIdleMs <= 0.25): keep Stage 2 off, but allow any
+                // prior Stage 1 penalty to unwind instead of deadlocking.
+                if (state.Stage1RenderPenaltyMs > 0.0) {
+                    ++state.Stage1RenderCleanStreak;
+                    if (state.Stage1RenderCleanStreak >= kStage1RenderRecoveryPasses) {
+                        state.Stage1RenderCleanStreak = 0U;
+                        state.Stage1RenderPenaltyMs = std::max(
+                            0.0, state.Stage1RenderPenaltyMs - kStage1RenderRecoveryStepMs);
+                    }
+                }
+            } else {
+                state.Stage1RenderCleanStreak = 0U;
             }
+            return;
+        }
+        const double idle = std::max(0.0, sample.RenderIdleMs);
+        const double totalHeadroom =
+            std::min(sample.PacerWaitMs, sample.GpuWallSlackMs) + idle;
+        if (tightSlack) {
+            // Proportional Stage 2 step-down on tight (but on-time) render
+            // slack: clamp the render headroom window down so Stage 2 settles
+            // smoothly at the safe ceiling instead of sawtoothing 0 <-> +6 ms.
+            state.Stage1RenderCleanStreak = 0U;
+            for (size_t index = 0U; index < state.RenderCount; ++index) {
+                state.RenderHeadroom[index] =
+                    std::min(state.RenderHeadroom[index], totalHeadroom);
+            }
+            state.RenderHeadroom[state.RenderNext] = totalHeadroom;
+            state.RenderNext = (state.RenderNext + 1U) % kWindow;
+            state.RenderCount = std::min(state.RenderCount + 1U, kWindow);
             return;
         }
         if (state.Stage1RenderPenaltyMs > 0.0) {
@@ -236,9 +292,6 @@ class InputFrameDelay {
             }
         }
         if (state.RenderCooldown > 0U) --state.RenderCooldown;
-        const double idle = std::max(0.0, sample.RenderIdleMs);
-        const double totalHeadroom =
-            std::min(sample.PacerWaitMs, sample.GpuWallSlackMs) + idle;
         state.RenderHeadroom[state.RenderNext] = totalHeadroom;
         state.RenderNext = (state.RenderNext + 1U) % kWindow;
         state.RenderCount = std::min(state.RenderCount + 1U, kWindow);
@@ -257,8 +310,10 @@ class InputFrameDelay {
     }
 
     // Stage 2 cross-boundary delay only (requires healthy warmed-up Stage 1 + render windows).
+    // SingleNonStep stays strictly pre-boundary so interpolated in-between
+    // frames keep their full GPU budget and SingleStep starts cleanly on D_{K-1}.
     [[nodiscard]] double CrossBoundaryDelayMs(CadenceBucket bucket) const noexcept {
-        if (!mCrossBoundaryEnabled) return 0.0;
+        if (!mCrossBoundaryEnabled || bucket == CadenceBucket::SingleNonStep) return 0.0;
         const BucketState& state = mBuckets[BucketIndex(bucket)];
         if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
         if (state.Stage1RenderPenaltyMs > 0.0) return 0.0;
@@ -274,7 +329,7 @@ class InputFrameDelay {
     [[nodiscard]] double DelayMs(CadenceBucket bucket) const noexcept {
         const double stage1 = Stage1DelayMs(bucket);
         const double stage2 = CrossBoundaryDelayMs(bucket);
-        return std::clamp(stage1 + stage2, 0.0, kTotalDelayCapMs);
+        return std::clamp(stage1 + stage2, 0.0, TotalCapMsForBucket(bucket));
     }
 
     // Backwards-compatible query (defaults to CadenceBucket::Pair).

@@ -22,14 +22,103 @@
 #include <utility>
 #include <vector>
 
+#if defined(__ARM_FEATURE_CRC32) && (defined(__aarch64__) || defined(_M_ARM64))
+#include <arm_acle.h>
+#endif
+
 #include <nlohmann/json_fwd.hpp>
 
 namespace Sm3dlNativeGame {
 
-inline uint64_t HashSm3dlPicaSnapshot(std::span<const uint8_t> bytes) {
-    uint64_t hash = 1469598103934665603ULL;
-    for (const auto value : bytes) hash = (hash ^ value) * 1099511628211ULL;
-    return hash;
+namespace detail {
+
+[[nodiscard]] constexpr std::array<uint32_t, 256U> MakeReflectedCrc32Table(
+    uint32_t polynomial) noexcept {
+    std::array<uint32_t, 256U> table{};
+    for (uint32_t i = 0U; i < 256U; ++i) {
+        uint32_t crc = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1U) ^ (polynomial & (0U - (crc & 1U)));
+        }
+        table[i] = crc;
+    }
+    return table;
+}
+
+inline constexpr std::array<uint32_t, 256U> kPicaSnapshotCrc32Table =
+    MakeReflectedCrc32Table(0xEDB88320U);
+inline constexpr std::array<uint32_t, 256U> kPicaSnapshotCrc32cTable =
+    MakeReflectedCrc32Table(0x82F63B78U);
+
+} // namespace detail
+
+inline constexpr uint64_t kSm3dlPicaSnapshotHashSeed = 0x9E3779B97F4A7C15ULL;
+
+// Streaming-associative 64-bit snapshot hash combining independent IEEE CRC32
+// (0xEDB88320) and Castagnoli CRC32C (0x82F63B78) states. Uses single-cycle
+// ARMv8 hardware CRC32/CRC32C instructions on Switch/ARM64 (~25x faster than
+// scalar FNV-1a on area-load texture bursts) with a bit-identical portable
+// lookup-table fallback elsewhere.
+inline uint64_t ContinueSm3dlPicaSnapshotHash(uint64_t hash, std::span<const uint8_t> bytes) noexcept {
+    uint32_t c1 = static_cast<uint32_t>(hash);
+    uint32_t c2 = static_cast<uint32_t>(hash >> 32U);
+    const uint8_t* ptr = bytes.data();
+    size_t remaining = bytes.size();
+#if defined(__ARM_FEATURE_CRC32) && (defined(__aarch64__) || defined(_M_ARM64))
+    while (remaining >= 16U) {
+        uint64_t w0 = 0U;
+        uint64_t w1 = 0U;
+        std::memcpy(&w0, ptr, 8U);
+        std::memcpy(&w1, ptr + 8U, 8U);
+        c1 = __crc32d(c1, w0);
+        c2 = __crc32cd(c2, w0);
+        c1 = __crc32d(c1, w1);
+        c2 = __crc32cd(c2, w1);
+        ptr += 16U;
+        remaining -= 16U;
+    }
+    if (remaining >= 8U) {
+        uint64_t w = 0U;
+        std::memcpy(&w, ptr, 8U);
+        c1 = __crc32d(c1, w);
+        c2 = __crc32cd(c2, w);
+        ptr += 8U;
+        remaining -= 8U;
+    }
+    if (remaining >= 4U) {
+        uint32_t w = 0U;
+        std::memcpy(&w, ptr, 4U);
+        c1 = __crc32w(c1, w);
+        c2 = __crc32cw(c2, w);
+        ptr += 4U;
+        remaining -= 4U;
+    }
+    if (remaining >= 2U) {
+        uint16_t w = 0U;
+        std::memcpy(&w, ptr, 2U);
+        c1 = __crc32h(c1, w);
+        c2 = __crc32ch(c2, w);
+        ptr += 2U;
+        remaining -= 2U;
+    }
+    if (remaining != 0U) {
+        c1 = __crc32b(c1, *ptr);
+        c2 = __crc32cb(c2, *ptr);
+    }
+#else
+    const auto& t1 = detail::kPicaSnapshotCrc32Table;
+    const auto& t2 = detail::kPicaSnapshotCrc32cTable;
+    while (remaining-- > 0U) {
+        const uint8_t b = *ptr++;
+        c1 = (c1 >> 8U) ^ t1[(c1 ^ b) & 0xFFU];
+        c2 = (c2 >> 8U) ^ t2[(c2 ^ b) & 0xFFU];
+    }
+#endif
+    return (static_cast<uint64_t>(c2) << 32U) | static_cast<uint64_t>(c1);
+}
+
+inline uint64_t HashSm3dlPicaSnapshot(std::span<const uint8_t> bytes) noexcept {
+    return ContinueSm3dlPicaSnapshotHash(kSm3dlPicaSnapshotHashSeed, bytes);
 }
 
 class NativeA32Memory;
@@ -113,6 +202,11 @@ class Sm3dlPicaPhysicalMemoryView {
                    ? NativeRangeWriteGeneration(guestAddress, size)
                    : std::nullopt;
     }
+    [[nodiscard]] bool ReadRangePageWriteGenerationsGuest(
+        uint32_t guestAddress, size_t size,
+        std::vector<uint64_t>& pageGenerations,
+        uint64_t& minGenerationOut,
+        uint64_t& maxGenerationOut) const;
     uint64_t GlobalWriteCertificate() const noexcept;
     uint64_t GlobalWriteCertificateAcquire() const noexcept;
     bool Read(uint32_t physicalAddress, std::span<uint8_t> output) const;
@@ -167,11 +261,15 @@ struct Sm3dlPicaResourceSnapshot {
         Sm3dlPicaResourceKind kind, uint8_t slot, uint32_t physicalAddress,
         uint32_t firstElement,
         const std::shared_ptr<const std::vector<uint8_t>>& sharedBytes,
-        uint64_t contentVersion) noexcept
+        uint64_t contentVersion, uint32_t sharedByteOffset = 0U,
+        uint32_t sharedByteSize = 0U, uint64_t sharedBackingVersion = 0U) noexcept
         : SharedBytes(sharedBytes),
+          SharedBackingVersion(sharedBackingVersion),
           ContentVersion(contentVersion),
           PhysicalAddress(physicalAddress),
           FirstElement(firstElement),
+          SharedByteOffset(sharedByteOffset),
+          SharedByteSize(sharedByteSize),
           Kind(kind),
           Slot(slot),
           ContentVersionAvailable(true) {}
@@ -196,11 +294,14 @@ struct Sm3dlPicaResourceSnapshot {
     // not CPU payload: their slots in ResolvedBytes are zeroed and must be
     // replaced by the immutable GPU version. Only uncovered bytes come from RAM.
     std::vector<Fast::Renderer3ds::PicaTextureCopyReference> CopyReferences;
+    uint64_t SharedBackingVersion = 0;
     uint64_t ContentHash = 0;
     uint64_t ContentVersion = 0;
     uint64_t BaseLevelContentHash = 0;
     uint32_t PhysicalAddress = 0;
     uint32_t FirstElement = 0;
+    uint32_t SharedByteOffset = 0;
+    uint32_t SharedByteSize = 0;
     // Optional presentation texture extent; native decoded PICA state stays intact.
     uint16_t ReplacementWidth = 0;
     uint16_t ReplacementHeight = 0;
@@ -210,10 +311,15 @@ struct Sm3dlPicaResourceSnapshot {
     bool ContentVersionAvailable = false;
     bool BaseLevelContentHashAvailable = false;
 
-    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const {
-        return SharedBytes != nullptr
-                   ? std::span<const uint8_t>(*SharedBytes)
-                   : std::span<const uint8_t>(Bytes);
+    [[nodiscard]] std::span<const uint8_t> ResolvedBytes() const noexcept {
+        if (SharedBytes != nullptr) {
+            if (SharedByteSize != 0U) {
+                return std::span<const uint8_t>(
+                    SharedBytes->data() + SharedByteOffset, SharedByteSize);
+            }
+            return std::span<const uint8_t>(*SharedBytes);
+        }
+        return std::span<const uint8_t>(Bytes);
     }
 };
 static_assert(std::is_nothrow_move_constructible_v<Sm3dlPicaResourceSnapshot>);
@@ -869,6 +975,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
 
     struct GeometrySnapshotCacheEntry {
       std::shared_ptr<const std::vector<uint8_t>> Bytes;
+      uint64_t SharedBackingVersion = 0;
+      uint32_t SharedByteOffset = 0;
+      uint32_t SharedByteSize = 0;
+      uint32_t VertexBaseAddress = 0;
       mutable uint64_t ContentHash = 0;
       // Lean capture: the hash of Bytes is computed when first needed
       // (savestate); a restored entry without bytes always has it.
@@ -887,6 +997,39 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
       // Intrusive doubly-linked LRU pointers (GeometrySnapshotCacheMap::value_type*).
       void* LruPrev = nullptr;
       void* LruNext = nullptr;
+
+      [[nodiscard]] std::span<const uint8_t> ResolvedSpan() const noexcept {
+        if (Bytes == nullptr) return {};
+        if (SharedByteSize != 0U) {
+          return std::span<const uint8_t>(Bytes->data() + SharedByteOffset,
+                                          SharedByteSize);
+        }
+        return std::span<const uint8_t>(*Bytes);
+      }
+    };
+
+    // Coalesced backing vertex buffer span shared by sub-meshes of the same
+    // base vertex buffer (NW4C/BCH models reuse one base vertex array across
+    // dozens of sub-mesh draws with overlapping index ranges).
+    struct VertexSpanEntry {
+      uint32_t StartAddress = 0;
+      uint32_t ByteSize = 0;
+      std::shared_ptr<const std::vector<uint8_t>> Bytes;
+      uint64_t ContentVersion = 0;
+      uint64_t SourceWriteGeneration = 0;
+      uint64_t LastUsedSequence = 0;
+      uint32_t CachedGuestAddress = 0;
+      bool HasCachedGuestAddress = false;
+    };
+
+    struct DeferredVertexCapture {
+      size_t StagedDrawIndex = 0;
+      size_t ResourceIndex = 0;
+      uint32_t BaseAddress = 0;
+      uint32_t PhysicalAddress = 0;
+      uint32_t ByteSize = 0;
+      uint32_t FirstElement = 0;
+      uint8_t Slot = 0;
     };
 
     struct TextureSnapshotKey {
@@ -1006,7 +1149,25 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint32_t firstElement, size_t byteCount, uint64_t &drawGlobalCert,
         size_t l1SetMask, CertStampBatch &certStamps,
         Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> &resources,
-        std::string *error, GeometrySnapshotCacheEntry **entry = nullptr);
+        std::string *error, GeometrySnapshotCacheEntry **entry = nullptr,
+        uint32_t vertexBaseAddress = 0U, bool allowDefer = false,
+        size_t stagedDrawIndex = 0U);
+    bool TryHitVertexSpanCacheLocked(
+        uint32_t baseAddress, uint8_t slot, uint32_t physicalAddress,
+        uint32_t firstElement, size_t byteCount, size_t l1SetMask,
+        Sm3dlPicaSmallVector<Sm3dlPicaResourceSnapshot, 5> &resources);
+    void ResolveDeferredVertexCapturesLocked();
+    [[nodiscard]] bool IsDynamicVertexBaseLocked(uint32_t baseAddress) noexcept;
+    void RecordVertexBaseMutationLocked(uint32_t baseAddress);
+    void InvalidateVertexSpanForRangeLocked(uint32_t baseAddress,
+                                            uint32_t physicalAddress,
+                                            size_t byteCount) noexcept;
+    void EvictVertexSpanCacheIfNeededLocked() noexcept;
+    void InsertGeometrySnapshotFromSpanLocked(
+        uint8_t slot, uint32_t baseAddress, uint32_t physicalAddress,
+        size_t byteCount, const VertexSpanEntry &span,
+        uint32_t sharedByteOffset, std::optional<uint64_t> sourceWriteGen,
+        size_t l1SetMask);
     bool SubmitDrawLocked(
         Sm3dlPicaDrawSubmission& submission, bool statePredecoded,
         const std::array<uint32_t, 0x300>* rawRegisters, std::string* error);
@@ -1111,6 +1272,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mLeanCapture = false;
     CaptureCounters mCounters;
     uint64_t mCountersTicks = 0;
+    bool mTimingCaptureActive = false;
     TexturePayloadTransform mTexturePayloadTransform;
     TextureSnapshotTransform mTextureSnapshotTransform;
     static constexpr size_t kSnapshotL1Sets = 256U;
@@ -1200,6 +1362,29 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     TextureSnapshotCacheMap mTextureSnapshotCache;
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
+    static constexpr size_t kVertexSpanMergeGapBytes = 4096U;
+    static constexpr size_t kMaxVertexSpanBytes = 6U << 20;
+    static constexpr size_t kMaxVertexSpanCacheBytes = 32U << 20;
+    static constexpr uint32_t kDynamicVertexBaseThreshold = 3U;
+    static constexpr uint64_t kDynamicVertexMutationWindowEpochs = 8U;
+    static constexpr uint64_t kDynamicVertexRecoveryEpochs = 16U;
+    static constexpr size_t kSeenStaticVertexBoundsLimit = 4096U;
+    struct DynamicVertexBaseState {
+        uint64_t LastMutationEpoch = 0U;
+        uint32_t RecentMutations = 0U;
+    };
+    struct SeenStaticVertexRange {
+        uint32_t MinAddress = 0U;
+        uint32_t MaxAddress = 0U;
+    };
+    std::unordered_map<uint32_t, std::vector<VertexSpanEntry>> mVertexSpanCache;
+    std::unordered_map<uint32_t, DynamicVertexBaseState> mDynamicVertexBases;
+    std::unordered_map<uint32_t, SeenStaticVertexRange> mSeenStaticVertexBounds;
+    std::vector<DeferredVertexCapture> mDeferredVertexCaptures;
+    std::vector<uint64_t> mSpanPageWriteGenerations;
+    size_t mVertexSpanCacheBytes = 0U;
+    uint64_t mVertexSpanSequence = 0U;
+    uint64_t mSubmitEpoch = 0U;
     GeometrySnapshotCacheMap::value_type* mGeometryLruHead = nullptr;
     GeometrySnapshotCacheMap::value_type* mGeometryLruTail = nullptr;
     bool mGeometryLruDirty = false;

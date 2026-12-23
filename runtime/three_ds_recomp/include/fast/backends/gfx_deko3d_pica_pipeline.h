@@ -195,6 +195,69 @@ struct PicaOutputMergerPlan {
     return plan;
 }
 
+// ---- synthetic glyph outline (lifted lower-screen captions) -----------------
+
+struct PicaGlyphOutlinePlan {
+    bool Active = false;
+    float ReachPixels = 0.0F;
+    // Two-tier opacity weights: outer 16-tap halo scaled by OuterToInnerRatio
+    // before gathering the inner 8-tap core via Max blend, then scaled by
+    // InnerWeight before darkening target RGB by (1 - dstAlpha). This achieves
+    // max(OuterWeight * outerAlpha, InnerWeight * innerAlpha) on Maxwell/Vulkan
+    // hardware where Max blend ignores ConstAlpha blend factors.
+    float OuterWeight = 0.0F;
+    float InnerWeight = 0.0F;
+    float OuterToInnerRatio = 0.0F;
+};
+
+[[nodiscard]] constexpr float PicaBlendConstantFadeFactor(
+    const Renderer3ds::NativeBlendState& blend) noexcept {
+    using F = Renderer3ds::NativeBlendFactor;
+    switch (blend.SourceRgb) {
+        case F::ConstantAlpha:
+            return std::clamp(blend.ConstantColor[3], 0.0F, 1.0F);
+        case F::OneMinusConstantAlpha:
+            return std::clamp(1.0F - blend.ConstantColor[3], 0.0F, 1.0F);
+        case F::ConstantColor:
+            return std::clamp(
+                std::max(blend.ConstantColor[0],
+                         std::max(blend.ConstantColor[1], blend.ConstantColor[2])),
+                0.0F, 1.0F);
+        case F::OneMinusConstantColor:
+            return std::clamp(
+                1.0F - std::min(blend.ConstantColor[0],
+                                std::min(blend.ConstantColor[1], blend.ConstantColor[2])),
+                0.0F, 1.0F);
+        default:
+            return 1.0F;
+    }
+}
+
+[[nodiscard]] constexpr PicaGlyphOutlinePlan PlanPicaGlyphOutline(
+    float glyphOutlineGuestPixels, float targetScale,
+    const PicaOutputMergerPlan& merger,
+    const Renderer3ds::NativeBlendState& blend, bool depthOnly) noexcept {
+    PicaGlyphOutlinePlan plan;
+    if (!(glyphOutlineGuestPixels > 0.0F) || !merger.BlendEnable ||
+        merger.ColorMask == 0U || depthOnly) {
+        return plan;
+    }
+    constexpr float kBaseOuterWeight = 0.48F;
+    constexpr float kBaseInnerWeight = 0.88F;
+    const float constFade = PicaBlendConstantFadeFactor(blend);
+    const float outerWeight = kBaseOuterWeight * constFade;
+    const float innerWeight = kBaseInnerWeight * constFade;
+    if (innerWeight <= 0.005F) {
+        return plan;
+    }
+    plan.Active = true;
+    plan.ReachPixels = std::max(1.0F, glyphOutlineGuestPixels * targetScale);
+    plan.OuterWeight = outerWeight;
+    plan.InnerWeight = innerWeight;
+    plan.OuterToInnerRatio = outerWeight / innerWeight;
+    return plan;
+}
+
 // ---- cull -----------------------------------------------------------------
 
 struct PicaCullPlan {
@@ -350,15 +413,22 @@ struct PicaTargetExtent {
 
 // GetPicaGlTarget's extent: the native extent times the scale; a top-screen
 // target taller by the widescreen factor (> 1 only when enabled and the
-// window is wider than 5:3).
+// window is wider than 5:3). Small auxiliary offscreen targets (<= 128x128,
+// such as dynamic shadow/blur maps) are capped at 2.0x (still 4x native pixels)
+// so docked 4.5x does not burn 20.25x fillrate and VRAM on offscreen effects.
 [[nodiscard]] inline PicaTargetExtent PlanPicaTargetExtent(uint32_t width, uint32_t height, float scale,
                                                            float widescreenFactor, uint32_t topWidth,
                                                            uint32_t topHeight) noexcept {
+    constexpr float kMaxSmallOffscreenScale = 2.0F;
+    const float effectiveScale =
+        (width <= 128U && height <= 128U && !(width == topWidth && height == topHeight))
+            ? std::min(scale, kMaxSmallOffscreenScale)
+            : scale;
     PicaTargetExtent extent;
-    extent.Scale = scale;
-    extent.Width = ScaledExtent(width, scale);
-    extent.Height = ScaledExtent(height, scale);
-    extent.ScaleY = scale;
+    extent.Scale = effectiveScale;
+    extent.Width = ScaledExtent(width, effectiveScale);
+    extent.Height = ScaledExtent(height, effectiveScale);
+    extent.ScaleY = effectiveScale;
     if (width == topWidth && height == topHeight && widescreenFactor > 1.0F) {
         extent.Height = static_cast<uint32_t>(std::lround(static_cast<float>(extent.Height) * widescreenFactor));
         extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(height);
@@ -613,6 +683,12 @@ struct PicaTransferPlan {
     bool Flip = false;         // scanout reads the image upside down
 };
 
+[[nodiscard]] constexpr bool PicaTransferFlipFromFlags(uint32_t flags) noexcept {
+    const bool inputLinear = (flags & (1U << 1U)) != 0U;
+    const bool dontSwizzle = (flags & (1U << 5U)) != 0U;
+    return (!inputLinear != (inputLinear != dontSwizzle)) ^ ((flags & 1U) != 0U);
+}
+
 // SubmitPicaDisplayTransfer of the GL backend, minus dynamic resolution
 // (scale == allocation scale): the extents of the copy into the display
 // image (keyed by namespace and output address) and the scanout flip.
@@ -695,9 +771,7 @@ struct PicaTransferPlan {
     plan.SourceWidth = std::min<uint32_t>(ScaledExtent(plan.OutputWidth * horizontalSamples, scale), targetWidth);
     const uint32_t availHeight = targetHeight > plan.SourceY ? targetHeight - plan.SourceY : 0U;
     plan.SourceHeight = std::min<uint32_t>(scaledY(plan.OutputHeight * verticalSamples), availHeight);
-    const bool inputLinear = (transfer.Flags & (1U << 1U)) != 0U;
-    const bool dontSwizzle = (transfer.Flags & (1U << 5U)) != 0U;
-    plan.Flip = (!inputLinear != (inputLinear != dontSwizzle)) ^ ((transfer.Flags & 1U) != 0U);
+    plan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
     plan.Valid = plan.SourceWidth > 0U && plan.SourceHeight > 0U;
     return plan;
 }
