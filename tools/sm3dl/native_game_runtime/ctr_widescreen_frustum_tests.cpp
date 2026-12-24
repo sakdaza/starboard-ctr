@@ -1731,6 +1731,24 @@ int main() {
         Require(gate.Enabled(), "a rewound counter restarts the window");
         gate.Reset();
         Require(gate.Enabled() && gate.Switches() == 0U, "reset returns to the initial state");
+
+        // Course entry starts lean on frame 0 so heavy opening vistas never pay
+        // +14% vertical shadow overscan or 6.5x far-clip during the first 8 refreshes.
+        total = 1000U;
+        gate.Observe(total);
+        gate.NotifyCourseEntry();
+        Require(!gate.Enabled() && gate.Switches() == 0U,
+                "course entry disables shadow margin immediately without counting a switch");
+        run(16U, 100U);
+        Require(!gate.Enabled(), "course entry stays lean during the brief opening hold");
+        run(24U, 100U);
+        Require(gate.Enabled(), "light course smoothly re-enables shadow margin after opening hold");
+        gate.NotifyCourseEntry();
+        run(48U, 280U);
+        Require(!gate.Enabled(), "heavy opening vista stays lean past the course-entry hold");
+        Require(CtrShadowMarginGate::kHeavyVistaFarFactorCap >= 3.0F &&
+                    CtrShadowMarginGate::kHeavyVistaFarFactorCap < 6.5F,
+                "heavy vista far-clip cap stays well above stock 3DS while below 6.5x");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

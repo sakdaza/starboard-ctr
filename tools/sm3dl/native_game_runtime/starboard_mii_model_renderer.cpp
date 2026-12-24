@@ -2048,6 +2048,21 @@ void SetArchiveDirectoryForTesting(const std::filesystem::path& dir) {
     st.TexturePath.clear();
 }
 
+void Shutdown() noexcept {
+    auto& st = ArchiveState();
+    std::lock_guard lock(st.Mutex);
+#if defined(__SWITCH__)
+    if (st.MountedRomfs) {
+        (void)romfsUnmount("miimodel");
+        st.MountedRomfs = false;
+    }
+#endif
+    st.Initialised = false;
+    st.Available = false;
+    st.ShapePath.clear();
+    st.TexturePath.clear();
+}
+
 bool RenderPortraitRgba8(const SwitchCharInfoRaw& info,
                          uint32_t size,
                          std::vector<uint8_t>& outRgba8) {

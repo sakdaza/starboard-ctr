@@ -1327,6 +1327,24 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcDispatch(
                   << " pc=0x" << state.r[15] << std::dec << " thread=" << context.ThreadId;
             if (event) error << " request=" << std::quoted(event->Name)
                              << " detail=0x" << std::hex << event->Detail;
+            if (immediate == 0x3CU) {
+                error << " r0=0x" << std::hex << state.r[0]
+                      << " r1=0x" << state.r[1]
+                      << " r2=0x" << state.r[2]
+                      << " r3=0x" << state.r[3]
+                      << " sp=0x" << state.r[13]
+                      << " lr=0x" << state.r[14]
+                      << " stk=[";
+                for (uint32_t i = 0U; i < 12U; ++i) {
+                    uint32_t word = 0U;
+                    if (!memory.Read32(state.r[13] + i * 4U, &word)) {
+                        break;
+                    }
+                    if (i != 0U) error << ',';
+                    error << "0x" << word;
+                }
+                error << "]";
+            }
             std::fprintf(stderr, "%s\n", error.str().c_str());
             return {NativeA32HostAction::Fault, std::nullopt, 0U, error.str()};
         }

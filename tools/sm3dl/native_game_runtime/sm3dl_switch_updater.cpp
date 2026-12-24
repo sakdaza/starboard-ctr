@@ -1763,18 +1763,27 @@ size_t CurlWriteFileCallback(char* ptr, size_t size, size_t nmemb, void* userdat
     return chunk;
 }
 
+std::mutex& SwitchSocketsMutex() noexcept {
+    static std::mutex sMutex;
+    return sMutex;
+}
+
+bool& SwitchSocketsActiveFlag() noexcept {
+    static bool sActive = false;
+    return sActive;
+}
+
 bool EnsureSwitchSocketsInitialized() noexcept {
-    static std::mutex sSocketsMutex;
-    static bool sSocketsActive = false;
-    std::lock_guard<std::mutex> lock(sSocketsMutex);
-    if (!sSocketsActive) {
+    std::lock_guard<std::mutex> lock(SwitchSocketsMutex());
+    bool& active = SwitchSocketsActiveFlag();
+    if (!active) {
         // Initialize bsd:u once per process and keep it active until process exit.
         // Calling socketExit() mid-session tears down libnx's transfer memory and
         // returns those pages to the heap while other threads (e.g. Mii prewarm)
         // are allocating, which can trigger Perm_None write faults in _malloc_r.
-        sSocketsActive = R_SUCCEEDED(socketInitializeDefault());
+        active = R_SUCCEEDED(socketInitializeDefault());
     }
-    return sSocketsActive;
+    return active;
 }
 
 // Player-facing text for a transfer that curl ended (at most 68 characters).
@@ -2203,5 +2212,16 @@ bool ScheduleSwitchNroReload(const char* nroPath, std::string* error) noexcept {
     return true;
 }
 #endif
+
+void ShutdownSwitchSockets() noexcept {
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER_CURL)
+    std::lock_guard<std::mutex> lock(SwitchSocketsMutex());
+    bool& active = SwitchSocketsActiveFlag();
+    if (active) {
+        socketExit();
+        active = false;
+    }
+#endif
+}
 
 } // namespace Sm3dlNativeGame

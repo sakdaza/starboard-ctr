@@ -240,15 +240,28 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   const bool inCourseCamera =
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Course ||
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Pause;
-  const float minFar = inCourseCamera ? 6.5F : 1.0F;
-  const float farFactor =
-      (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
-          ? std::clamp(vertFactor * vertFactor * vertFactor * 6.5F, minFar, 8.5F)
-          : 1.0F;
+  if (inCourseCamera && !lastFrustumInCourseCamera) {
+    shadowMarginGate.NotifyCourseEntry();
+  }
+  lastFrustumInCourseCamera = inCourseCamera;
   // The vertical shadow margin is dropped while the scene is heavy
   // (CtrShadowMarginGate): the draws it adds must never cost the 60 fps lock.
   if (submissionQueueStorage.has_value()) {
     shadowMarginGate.Observe(submissionQueueStorage->Counters().Draws);
+  }
+  const float minFar = inCourseCamera ? 6.5F : 1.0F;
+  float farFactor =
+      (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
+          ? std::clamp(vertFactor * vertFactor * vertFactor * 6.5F, minFar, 8.5F)
+          : 1.0F;
+  if (inCourseCamera && !shadowMarginGate.Enabled()) {
+    // Heavy opening vista (e.g. W1-1 FirstStage at ~600 draws/step) or first
+    // 0.4s of course entry: keep 3.25x+ stock 3DS far-clip (6500+ vs 2000) so
+    // nothing visible pops in while capping extreme far-end actor CPU load.
+    const float heavyCap = std::max(
+        Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap,
+        Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap * zoomOut);
+    farFactor = std::min(farFactor, heavyCap);
   }
   widescreenFrustum.Update(memory, horizFactor, vertFactor, farFactor,
                            shadowMarginGate.Enabled());

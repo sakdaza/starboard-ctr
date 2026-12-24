@@ -956,6 +956,28 @@ int main() {
             devCtrl.OnCheckCompleted(true, oldManifest);
             Require(devCtrl.Snapshot().Phase == SwitchUpdaterUiPhase::UpdateAvailable,
                     "manual dev check accepts older release for rollback");
+
+            // Regression: running stable v0.4.0 on Pre-release channel when the
+            // rolling prerelease tag still holds an older v0.3.1-rc.4 must NEVER
+            // offer or toast a downgrade unless an explicit target release is chosen.
+            SwitchReleaseManifest stalePre = oldManifest;
+            stalePre.Version = "0.3.1-rc.4";
+            stalePre.Tag = "prerelease";
+            const SwitchInstalledVersion v040{"0.4.0", 2U, 3U};
+            SwitchUpdaterUiController preChanCtrl(
+                v040, "https://github.com/starboard-nx/sm3dl-switch/releases/download/prerelease/sm3dl-switch-release.json");
+            preChanCtrl.SetAllowDowngrade(false);
+            std::string preToast;
+            Require(!preChanCtrl.OnBackgroundCheckCompleted(true, stalePre, &preToast) && preToast.empty(),
+                    "background check on v0.4.0 ignores older v0.3.1-rc.4 prerelease");
+            SwitchUpdaterUiController preManualCtrl(
+                v040, "https://github.com/starboard-nx/sm3dl-switch/releases/download/prerelease/sm3dl-switch-release.json");
+            preManualCtrl.SetAllowDowngrade(false);
+            Require(preManualCtrl.Activate() == SwitchUpdaterUiAction::StartCheck,
+                    "manual prerelease channel check starts");
+            preManualCtrl.OnCheckCompleted(true, stalePre);
+            Require(preManualCtrl.Snapshot().Phase == SwitchUpdaterUiPhase::UpToDate,
+                    "manual prerelease channel check on v0.4.0 stays UpToDate against v0.3.1-rc.4");
         }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';

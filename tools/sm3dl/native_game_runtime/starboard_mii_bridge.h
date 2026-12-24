@@ -214,6 +214,7 @@ void NoteSelectorMiiChosen(const std::array<uint8_t, kCtrMiiStoreSize>& cfsd);
 // Pre-renders cached save-slot 3D Mii portraits on a low-priority background
 // worker so opening Save File Select hits the portrait cache with zero hitch.
 void PrewarmSaveSlotPortraitsAsync();
+void Shutdown() noexcept;
 void WaitForPortraitPrewarmForTesting();
 [[nodiscard]] size_t CachedPortraitCountForTesting() noexcept;
 

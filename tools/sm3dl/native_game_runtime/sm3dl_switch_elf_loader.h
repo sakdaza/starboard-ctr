@@ -164,6 +164,19 @@ struct SwitchElfAotImm32Patch {
 // plugin is materialized (must be called before the title plugin is loaded).
 void SetSwitchElfAotImm32Patches(std::span<const SwitchElfAotImm32Patch> patches);
 
+// Page-aligned contiguous [Offset, Offset + Size) span within a mapped ELF
+// image that stays inside a single PT_LOAD segment or inter-segment gap.
+// Horizon OS requires svcUnmapProcessCodeMemory calls not to cross Code vs
+// CodeData memory-state boundaries created by svcSetProcessMemoryPermission.
+struct SwitchElfUnmapSpan {
+    uint64_t Offset = 0U;
+    uint64_t Size = 0U;
+};
+
+[[nodiscard]] std::vector<SwitchElfUnmapSpan> PlanSwitchElfUnmapSpans(
+    const SwitchElfLayout& layout,
+    uint64_t totalSize);
+
 #if defined(__SWITCH__)
 // Default host C/C++ ABI import table for Switch AArch64 whole-AOT title plugins.
 [[nodiscard]] std::span<const SwitchElfImport> DefaultSwitchElfHostImports() noexcept;
