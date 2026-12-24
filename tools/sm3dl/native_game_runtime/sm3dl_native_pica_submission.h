@@ -600,6 +600,9 @@ struct Sm3dlPicaDisplayTransferSubmission {
     // Native lines from the start of the render target at
     // InputPhysicalAddress to the transfer's source (SetSubRectDisplayTransfers).
     uint16_t InputLineOffset = 0;
+    // SetGpuRawCopyDisplayTransfers: the ordered raw-copy versions that own
+    // the source bytes; non-empty means the GPU derives the source from them.
+    std::vector<Fast::Renderer3ds::PicaTextureCopyReference> InputCopyReferences;
     // Visible LCD sub-rectangle inside a padded display transfer output
     // (portrait coordinates, post-scaling). All zeros mean the full transfer.
     uint16_t ScanoutCropX = 0;
@@ -712,6 +715,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // relative to the GPU render (a captured-screen transition shows the old
     // bytes instead of the frame).
     void SetGpuRawTextureCopies(bool enabled) noexcept { mGpuRawTextureCopies = enabled; }
+    // A tiled -> tiled display transfer (an optional 2x1/2x2 box downscale)
+    // whose source bytes are owned by GPU raw copies runs on the GPU too: its
+    // output becomes one more raw-copy producer and the guest gets its PPF at
+    // once, as from the CPU path. Off, such a transfer reads the copy back
+    // through a lazy guest-memory readback (a render-thread sync per span).
+    // Needs SetGpuRawTextureCopies and a backend that resolves
+    // PicaDisplayTransferView::InputCopyReferences (deko3d).
+    void SetGpuRawCopyDisplayTransfers(bool enabled) noexcept { mGpuRawCopyDisplayTransfers = enabled; }
     [[nodiscard]] bool DefersRawTextureCopies() const noexcept {
         return mDeferGpuBackedDisplayTransfers && mGpuRawTextureCopies && HasGuestWriteObservation();
     }
@@ -1160,6 +1171,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void CollectCopyReferences(
         uint64_t drawSubmissionId, uint32_t physicalAddress, size_t byteCount,
         std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) const;
+    // SetGpuRawCopyDisplayTransfers: queues an eligible display transfer for
+    // the GPU (handled = true) or leaves it to the caller's CPU path.
+    bool TrySubmitRawCopyDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer,
+                                         uint32_t inputPhysical, bool& handled,
+                                         std::string* error);
 
     struct CertStampBatch {
         std::array<uint64_t*, 16> Targets{};
@@ -1279,6 +1295,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mDeferGpuBackedDisplayTransfers = false;
     bool mSubRectDisplayTransfers = false;
     bool mGpuRawTextureCopies = true;
+    bool mGpuRawCopyDisplayTransfers = false;
     uint32_t mNextDrawOverrideMask = 0U;
     Sm3dlPicaViewportState mNextDrawViewport{};
     Sm3dlPicaScissorState mNextDrawSourceClip{};

@@ -1723,6 +1723,42 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
     return true;
 }
 
+bool GfxRenderingAPIDeko3d::SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer,
+                                                          std::string* error) {
+    ++mCalls.Transfers;
+    if (!mDeviceReady) {
+        return true;
+    }
+    EnsureFrame();
+    bool targetRebound = false;
+    std::string why;
+    if (!mTargets.CaptureCopyDisplayTransfer(transfer, &targetRebound, &why)) {
+        if (mCounters.PicaTransfersRejected++ < 10U) {
+            Deko3d::Log("copy transfer rejected: %s (ns %llu, %08x %ux%u -> %08x, flags %08x, refs %zu)", why.c_str(),
+                        static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
+                        transfer.InputWidth, transfer.InputHeight, transfer.OutputPhysicalAddress, transfer.Flags,
+                        transfer.InputCopyReferences.size());
+        }
+        if (error != nullptr) {
+            *error = why;
+        }
+        return false;
+    }
+    if (targetRebound) {
+        mBoundTarget = nullptr;
+        mBoundDepth = nullptr;
+        mDrawState.ScissorValid = false;
+    }
+    if (transfer.MaterializeGuest && mPhysicalMemoryComplete && !mPhysicalMemoryComplete(transfer.CompletionId)) {
+        if (error != nullptr) {
+            *error = "copy display transfer completion failed";
+        }
+        return false;
+    }
+    ++mCounters.PicaTransfers;
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::ReadPicaRawTextureCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId,
                                                         uint64_t afterDrawSubmissionId, uint32_t physicalAddress,
                                                         std::span<uint8_t> bytes, std::string* error) {
@@ -1741,6 +1777,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                                                       std::string* error) {
     if (transfer.TextureCopyBytes != 0U) {
         return SubmitPicaRawTextureCopy(transfer, error);
+    }
+    if (!transfer.InputCopyReferences.empty()) {
+        return SubmitPicaCopyDisplayTransfer(transfer, error);
     }
     const auto reject = [&](const char* why, const PicaColorTargetKey* srcKey = nullptr) {
         if (mCounters.PicaTransfersRejected++ < 10U) {

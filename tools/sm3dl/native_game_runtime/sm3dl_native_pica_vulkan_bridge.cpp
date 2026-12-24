@@ -1167,6 +1167,7 @@ bool SubmitSm3dlPicaVulkanDisplayTransfer(
     view.InputPhysicalAddress = submission.InputPhysicalAddress;
     view.OutputPhysicalAddress = submission.OutputPhysicalAddress;
     view.InputLineOffset = submission.InputLineOffset;
+    view.InputCopyReferences = submission.InputCopyReferences;
     view.ScanoutCropX = submission.ScanoutCropX;
     view.ScanoutCropY = submission.ScanoutCropY;
     view.ScanoutCropWidth = submission.ScanoutCropWidth;
