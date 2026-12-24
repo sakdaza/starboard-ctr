@@ -1023,6 +1023,12 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U) {
                         continue;
                     }
+                    if (r.RequireMatchedRegionMask != 0U &&
+                        (mCurrentLowerMatchedHudMask & r.RequireMatchedRegionMask) != r.RequireMatchedRegionMask &&
+                        (mLastMatchedLowerHudMask.load(std::memory_order_relaxed) & r.RequireMatchedRegionMask) !=
+                            r.RequireMatchedRegionMask) {
+                        continue;
+                    }
                     if ((r.RequiredTextureWidth != 0U && (!textured || lowerTex0W != r.RequiredTextureWidth)) ||
                         (r.RequiredTextureHeight != 0U && (!textured || lowerTex0H != r.RequiredTextureHeight))) {
                         continue;
