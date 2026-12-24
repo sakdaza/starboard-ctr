@@ -111,6 +111,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void SetWidenDepthTestedOrthoDraws(bool enabled) noexcept {
         mWidenDepthTestedOrthoDraws = enabled;
     }
+    void SetAllowPassthroughUpper2d(bool enabled) noexcept {
+        mAllowPassthroughUpper2d = enabled;
+    }
+    void SetStretchDepthTestedOrthoDraws(bool enabled) noexcept {
+        mStretchDepthTestedOrthoDraws = enabled;
+    }
 
     void SetLowerDrawProbes(const CtrTitleProfile::LowerDrawProbe* probes, size_t count) noexcept {
         mLowerDrawProbeCount = 0U;
@@ -1062,6 +1068,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mCurrentLowerDimOverlaySeen = false;
     bool mLastLowerDimOverlaySeen = false;
     bool mWidenDepthTestedOrthoDraws = false;
+    bool mAllowPassthroughUpper2d = false;
+    bool mStretchDepthTestedOrthoDraws = false;
+    uint16_t mLastUpperFramebufferHeight = static_cast<uint16_t>(kCtrUpperScreenWidth);
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};
     std::atomic<bool> mLowerHudSuppressed{false};

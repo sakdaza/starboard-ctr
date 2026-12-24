@@ -124,6 +124,12 @@ public:
   void CompleteDeferredDependencyWork();
 
   void BeginPresentation(uint64_t presentationSerial);
+  // Clears the per-presentation executed-draw record for a single namespace
+  // (used after flushing superseded frames into the presentation namespace so
+  // subsequent current-frame draws in the same host presentation still run).
+  void ClearExecutedDraws(uint64_t renderTargetNamespace) {
+    mExecutedDrawsThisPresentation.erase(renderTargetNamespace);
+  }
 
   bool Execute(Sm3dl::Renderer::PicaRenderBackend &backend,
                const Sm3dlPicaVisualFrameViewSample &sample,

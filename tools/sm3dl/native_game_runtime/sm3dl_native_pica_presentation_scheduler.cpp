@@ -1068,8 +1068,21 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // frames never flash if the lower screen opens on a later frame.
     // The same transfers while the lower display is held
     // (SetBottomDisplayHeld): left out, and the snapshot stays.
-    if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
+    const bool transferDontSwizzle = (transfer.Transfer.Flags & 0x20U) != 0U;
+    const uint32_t transferScaling = (transfer.Transfer.Flags >> 24U) & 3U;
+    const uint32_t transferHorizShift = transferScaling != 0U ? 1U : 0U;
+    const uint32_t transferVertShift = transferScaling == 2U ? 1U : 0U;
+    const uint32_t transferOutWidth =
+        (transfer.Transfer.OutputSize & 0xFFFFU) >> transferHorizShift;
+    const uint32_t transferOutHeight =
+        (transfer.Transfer.OutputSize >> 16U) >> transferVertShift;
+    const bool isLowerLcdTransfer =
         transfer.Transfer.TextureCopyBytes == 0U &&
+        !transferDontSwizzle && transferScaling <= 1U &&
+        (transferOutWidth == 240U || transferOutWidth == 256U) &&
+        transferOutHeight > 0U && transferOutHeight <= 320U;
+    if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
+        isLowerLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
         !TransferOutputRead(sample, transfer) &&
         mSnapshotCompletions.find(MakeSnapshotTarget(
@@ -1077,7 +1090,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       return true;
     }
     if (presentation && !mBottomDisplayTransferNeeded &&
-        transfer.Transfer.TextureCopyBytes == 0U &&
+        isLowerLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
         !TransferOutputRead(sample, transfer)) {
       // Purge all non-primary snapshots in this namespace so neither lower
@@ -1096,9 +1109,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // Never overwrite a lower-screen display snapshot from a shared colour
     // target that currently holds only an un-cleared primary upper-screen pass
     // (e.g. a transient transition frame with zero lower draws or clears).
-    const uint32_t transferOutHeight = transfer.Transfer.OutputSize >> 16U;
-    if (presentation && transfer.Transfer.TextureCopyBytes == 0U &&
-        transferOutHeight > 0U && transferOutHeight <= 320U &&
+    if (presentation && isLowerLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
         !TransferOutputRead(sample, transfer) &&
         isColorTargetUpperOnly(transfer.InputPhysicalAddress)) {
@@ -1123,7 +1134,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     mSnapshotCompletions[MakeSnapshotTarget(transfer, renderTargetNamespace)] =
         transfer.CompletionId;
     if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
-        transfer.Transfer.TextureCopyBytes == 0U) {
+        isLowerLcdTransfer) {
       mNonPrimarySnapshotsInvalidated = false;
       auto &latest = mLatestNonPrimaryTransfers[renderTargetNamespace];
       if (transfer.CompletionId >= latest.CompletionId) {
@@ -1296,7 +1307,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (draw.State.Framebuffer.ColorWriteEnabled && draw.State.Framebuffer.ColorPhysicalAddress != 0U) {
       const float drawVpHeight = draw.State.Viewport.HalfHeight * 2.0F;
       const bool upperOnlyDraw =
-          (draw.State.Framebuffer.Width == 240U || draw.State.Framebuffer.Width == 256U) &&
+          (draw.State.Framebuffer.Width == 240U || draw.State.Framebuffer.Width == 256U ||
+           draw.State.Framebuffer.Width == 480U || draw.State.Framebuffer.Width == 512U) &&
           (draw.State.Framebuffer.Height == 400U || draw.State.Framebuffer.Height == 416U) &&
           drawVpHeight > 322.0F;
       setColorTargetUpperOnly(draw.State.Framebuffer.ColorPhysicalAddress, upperOnlyDraw);

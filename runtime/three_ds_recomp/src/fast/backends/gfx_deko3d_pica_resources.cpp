@@ -262,6 +262,7 @@ bool PicaResources::Init(Device& device) {
         R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
         totalProcessMemory >= (2560ULL << 20);
     mWarmImageSlabs = fullTitleOverrideRam ? 4U : 2U;
+    mWarmLargeImageSlabs = fullTitleOverrideRam ? 2U : 1U;
     mWarmGeometrySlabs = fullTitleOverrideRam ? 9U : 1U;
 
     // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
@@ -592,6 +593,22 @@ void PicaResources::Shutdown() noexcept {
     mImageSlabs.clear();
     mImageSlabEmptySince.clear();
     mImageSlabPool.Clear();
+    for (DkMemBlock slab : mLargeImageSlabs) {
+        if (slab != nullptr) {
+            dkMemBlockDestroy(slab);
+        }
+    }
+    mLargeImageSlabs.clear();
+    mLargeImageSlabEmptySince.clear();
+    mLargeImageSlabPool.Clear();
+    for (DkMemBlock slab : mHugeImageSlabs) {
+        if (slab != nullptr) {
+            dkMemBlockDestroy(slab);
+        }
+    }
+    mHugeImageSlabs.clear();
+    mHugeImageSlabEmptySince.clear();
+    mHugeImageSlabPool.Clear();
     if (mFixed != nullptr) {
         dkMemBlockDestroy(mFixed);
         mFixed = nullptr;
@@ -683,36 +700,90 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
     }
     alignment = std::max<uint32_t>(alignment, 256U);
     if (bytes <= kImageSlabMaxAlloc) {
-        SlabAllocation alloc = mImageSlabPool.TryAllocate(bytes, alignment);
+        const uint8_t tier = bytes > kHugeImageThreshold ? 2U : (bytes >= kLargeImageThreshold ? 1U : 0U);
+        const uint32_t slabBytes = tier == 2U ? kHugeImageSlabBytes : kImageSlabBytes;
+        const auto poolFor = [&](uint8_t t) noexcept -> SlabPool& {
+            return t == 2U ? mHugeImageSlabPool : (t == 1U ? mLargeImageSlabPool : mImageSlabPool);
+        };
+        const auto slabsFor = [&](uint8_t t) noexcept -> std::vector<DkMemBlock>& {
+            return t == 2U ? mHugeImageSlabs : (t == 1U ? mLargeImageSlabs : mImageSlabs);
+        };
+        const auto emptyFor = [&](uint8_t t) noexcept -> std::vector<uint64_t>& {
+            return t == 2U ? mHugeImageSlabEmptySince : (t == 1U ? mLargeImageSlabEmptySince : mImageSlabEmptySince);
+        };
+        auto& pool = poolFor(tier);
+        auto& slabs = slabsFor(tier);
+        auto& emptySince = emptyFor(tier);
+        SlabAllocation alloc = pool.TryAllocate(bytes, alignment);
         if (!alloc.Valid()) {
-            DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                                                 "image slab");
-            if (slab != nullptr) {
-                const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
-                if (slabIdx < mImageSlabs.size()) {
-                    mImageSlabs[slabIdx] = slab;
-                    mImageSlabEmptySince[slabIdx] = ~0ULL;
-                } else {
-                    mImageSlabs.push_back(slab);
-                    mImageSlabEmptySince.push_back(~0ULL);
+            // Reuse an already-empty 16 MiB slab across equal-sized tiers
+            // (small <-> large) before allocating a fresh DkMemBlock, avoiding
+            // newlib memalign arena fragmentation from repeated destroy/create.
+            DkMemBlock slab = nullptr;
+            if (tier < 2U) {
+                const uint8_t otherTier = tier == 0U ? 1U : 0U;
+                auto& otherPool = poolFor(otherTier);
+                auto& otherSlabs = slabsFor(otherTier);
+                auto& otherEmptySince = emptyFor(otherTier);
+                const size_t otherWarm = otherTier == 0U ? mWarmImageSlabs : mWarmLargeImageSlabs;
+                if (otherPool.ActiveSlabCount() > otherWarm) {
+                    for (uint32_t i = 0U; i < otherSlabs.size(); ++i) {
+                        if (otherSlabs[i] == nullptr || !otherPool.IsSlabEmpty(i)) continue;
+                        bool inRetired = false;
+                        for (const RetiredImage& retired : mRetiredImages) {
+                            if (retired.Allocation.PoolTier == otherTier &&
+                                retired.Allocation.Slab.Valid() &&
+                                retired.Allocation.Slab.SlabIndex == i) {
+                                inRetired = true;
+                                break;
+                            }
+                        }
+                        if (!inRetired && otherPool.ReclaimEmptySlab(i)) {
+                            slab = otherSlabs[i];
+                            otherSlabs[i] = nullptr;
+                            otherEmptySince[i] = ~0ULL;
+                            break;
+                        }
+                    }
                 }
-                alloc = mImageSlabPool.TryAllocate(bytes, alignment);
+            }
+            if (slab == nullptr) {
+                const char* label = tier == 2U ? "huge image slab"
+                                               : (tier == 1U ? "large image slab" : "image slab");
+                slab = mDevice->MakeBlock(slabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
+            }
+            if (slab != nullptr) {
+                const uint32_t slabIdx = pool.AddSlab(slabBytes);
+                if (slabIdx < slabs.size()) {
+                    slabs[slabIdx] = slab;
+                    emptySince[slabIdx] = ~0ULL;
+                } else {
+                    slabs.push_back(slab);
+                    emptySince.push_back(~0ULL);
+                }
+                alloc = pool.TryAllocate(bytes, alignment);
             }
         }
         if (alloc.Valid()) {
-            if (alloc.SlabIndex < mImageSlabEmptySince.size()) {
-                mImageSlabEmptySince[alloc.SlabIndex] = ~0ULL;
+            if (alloc.SlabIndex < emptySince.size()) {
+                emptySince[alloc.SlabIndex] = ~0ULL;
             }
-            return {mImageSlabs[alloc.SlabIndex], alloc};
+            return {slabs[alloc.SlabIndex], alloc, tier};
         }
     }
     DkMemBlock dedicated = mDevice->MakeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what);
-    return {dedicated, {}};
+    return {dedicated, {}, 0U};
 }
 
 void PicaResources::FreeImageBlock(const ImageSlabBlock& block) noexcept {
     if (block.Slab.Valid()) {
-        mImageSlabPool.Free(block.Slab);
+        if (block.PoolTier == 2U) {
+            mHugeImageSlabPool.Free(block.Slab);
+        } else if (block.PoolTier == 1U) {
+            mLargeImageSlabPool.Free(block.Slab);
+        } else {
+            mImageSlabPool.Free(block.Slab);
+        }
     } else if (block.Memory != nullptr) {
         dkMemBlockDestroy(block.Memory);
     }
@@ -1299,39 +1370,48 @@ void PicaResources::Evict() {
             CollectRetiredGeometry(mFrame);
         }
     }
-    // Reclaim completely empty 16 MiB slabs after 60 frames (~1 s) hysteresis
-    // while keeping the warm reserve (mWarmImageSlabs, mWarmGeometrySlabs) so
-    // level transitions never churn dkMemBlockCreate/Destroy and long sessions
-    // never bloat Switch RAM past the eviction budget.
-    constexpr uint64_t kSlabReclaimIdleFrames = 60U;
-    for (uint32_t i = 0U; i < mImageSlabs.size(); ++i) {
-        if (mImageSlabs[i] == nullptr) {
-            continue;
-        }
-        if (!mImageSlabPool.IsSlabEmpty(i)) {
-            mImageSlabEmptySince[i] = ~0ULL;
-            continue;
-        }
-        if (mImageSlabEmptySince[i] == ~0ULL) {
-            mImageSlabEmptySince[i] = mFrame;
-            continue;
-        }
-        if (mImageSlabPool.ActiveSlabCount() > mWarmImageSlabs &&
-            mFrame >= mImageSlabEmptySince[i] + kSlabReclaimIdleFrames) {
-            bool inRetired = false;
-            for (const RetiredImage& retired : mRetiredImages) {
-                if (retired.Allocation.Slab.Valid() && retired.Allocation.Slab.SlabIndex == i) {
-                    inRetired = true;
-                    break;
+    // Reclaim completely empty image/geometry slabs after idle hysteresis while
+    // keeping the warm reserve so level transitions never churn dkMemBlockCreate
+    // /Destroy and long sessions never bloat Switch RAM past the eviction budget.
+    constexpr uint64_t kSlabReclaimIdleFrames = 180U;
+    const auto reclaimTier = [&](uint8_t tier, std::vector<DkMemBlock>& slabs,
+                                 std::vector<uint64_t>& emptySince, SlabPool& pool,
+                                 size_t warmReserve, uint64_t idleFrames) {
+        for (uint32_t i = 0U; i < slabs.size(); ++i) {
+            if (slabs[i] == nullptr) {
+                continue;
+            }
+            if (!pool.IsSlabEmpty(i)) {
+                emptySince[i] = ~0ULL;
+                continue;
+            }
+            if (emptySince[i] == ~0ULL) {
+                emptySince[i] = mFrame;
+                continue;
+            }
+            if (pool.ActiveSlabCount() > warmReserve &&
+                mFrame >= emptySince[i] + idleFrames) {
+                bool inRetired = false;
+                for (const RetiredImage& retired : mRetiredImages) {
+                    if (retired.Allocation.PoolTier == tier && retired.Allocation.Slab.Valid() &&
+                        retired.Allocation.Slab.SlabIndex == i) {
+                        inRetired = true;
+                        break;
+                    }
+                }
+                if (!inRetired && pool.ReclaimEmptySlab(i)) {
+                    dkMemBlockDestroy(slabs[i]);
+                    slabs[i] = nullptr;
+                    emptySince[i] = ~0ULL;
                 }
             }
-            if (!inRetired && mImageSlabPool.ReclaimEmptySlab(i)) {
-                dkMemBlockDestroy(mImageSlabs[i]);
-                mImageSlabs[i] = nullptr;
-                mImageSlabEmptySince[i] = ~0ULL;
-            }
         }
-    }
+    };
+    reclaimTier(0U, mImageSlabs, mImageSlabEmptySince, mImageSlabPool, mWarmImageSlabs, kSlabReclaimIdleFrames);
+    reclaimTier(1U, mLargeImageSlabs, mLargeImageSlabEmptySince, mLargeImageSlabPool, mWarmLargeImageSlabs,
+                kSlabReclaimIdleFrames);
+    reclaimTier(2U, mHugeImageSlabs, mHugeImageSlabEmptySince, mHugeImageSlabPool, kWarmHugeImageSlabs,
+                kSlabReclaimIdleFrames);
     for (uint32_t i = 0U; i < mGeometrySlabs.size(); ++i) {
         if (mGeometrySlabs[i].Block == nullptr) {
             continue;

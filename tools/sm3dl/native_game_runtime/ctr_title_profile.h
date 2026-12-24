@@ -125,6 +125,14 @@ struct CtrTitleProfile {
     // across 16:9 by scaling the presented-X projection row by 1/wideFactor
     // instead of treating them as 2D HUD overlays.
     bool WidenDepthTestedOrthoDraws = false;
+    // Allow constant-W pass-through NDC upper-screen shaders (no uniform
+    // projection matrix) to be measured as 2D orthographic quads on 240-wide
+    // targets (already active automatically on 2x-SSAA >=480-wide targets).
+    bool AllowPassthroughUpper2d = false;
+    // Stretch non-fullscreen depth-tested orthographic upper-screen draws
+    // (such as world skybox or cloud planes without perspective W) edge-to-edge
+    // in 16:9 instead of anchoring them to 5:3 screen edges.
+    bool StretchDepthTestedOrthoDraws = false;
     // Present the toggled lower screen as a large centered overlay (~76% height)
     // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
     bool BottomScreenCenteredOverlay = false;
@@ -546,6 +554,9 @@ struct CtrTitleProfile {
         // so right-aligned counters stay cleanly left-aligned beside their icon
         // across 1-, 2-, and 3-digit counts.
         bool AnchorToMeasuredLeft = false;
+        // Dark outline (lower-screen pixels, before Scale) drawn under lifted
+        // glyphs from their own alpha coverage; 0 = none.
+        float OutlinePixels = 0.0F;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }
@@ -766,6 +777,10 @@ struct CtrTitleProfile {
         uint32_t MinTexturedDraws = 0U;
         uint32_t MaxTexturedDraws = 0xFFFFFFFFU;
         bool RequireNoLowerHudMatch = true;
+        // When true, match only when at least one LowerHudRegion matched on the
+        // current lower-screen pass (guards gameplay-only corner cards against
+        // non-gameplay modals that share draw counts or probes).
+        bool RequireLowerHudMatch = false;
         // When true, block matching while a wide 2D upper-screen overlay or
         // dialogue banner is active (prevents subtitle rules from matching
         // title or save-select transitions).
@@ -831,6 +846,10 @@ struct CtrTitleProfile {
         uint32_t MinTotalDraws = 1U;
         uint32_t MaxTotalDraws = 8U;
         bool RequireNoLowerHudMatch = true;
+        // When true, match only when at least one LowerHudRegion matched on the
+        // current lower-screen pass (guards gameplay-only corner cards against
+        // non-gameplay modals that share draw counts or probes).
+        bool RequireLowerHudMatch = false;
         uint32_t TriggerButtonMask = 0U;
         bool ConsumeTriggerButtons = true;
         uint16_t TapX = 0U;

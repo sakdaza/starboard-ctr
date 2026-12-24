@@ -837,6 +837,21 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawVertexCount = vertexCount;
         mNextDrawOverrideMask |= kOverrideVertexSlice;
     }
+    // Overrides the decoded framebuffer height of the next submitted draw
+    // (used when lifting a 240x320 lower-screen HUD/subtitle draw onto a
+    // shared 240x400 upper render target).
+    void SetNextDrawFramebufferHeight(uint16_t height) noexcept {
+        mNextDrawFramebufferHeight = height;
+        mNextDrawOverrideMask |= kOverrideFramebufferHeight;
+    }
+    // Adds a fractional native-pixel offset to the next draw's viewport origin
+    // without touching scissor state (used to recenter subpixel-nudged
+    // fullscreen post-process/dim quads at high resolution scales).
+    void SetNextDrawViewportSubpixelShift(float shiftX, float shiftY) noexcept {
+        mNextDrawViewportSubpixelShiftX = shiftX;
+        mNextDrawViewportSubpixelShiftY = shiftY;
+        mNextDrawOverrideMask |= kOverrideViewportSubpixelShift;
+    }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
     // flag) instead of running DecodeSm3dlPicaDrawState a second time.
@@ -1103,6 +1118,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t BaseLevelContentHash = 0;
         uint64_t SourceWriteGeneration = 0;
         uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastUsedSequence = 0;
         uint32_t CachedGuestAddress = 0;
         bool HasCachedGuestAddress = false;
     };
@@ -1202,28 +1218,31 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
                                  CertStampBatch &certStamps,
                                  std::string *error);
 
-    static constexpr uint16_t kOverrideViewport = 1U << 0U;
-    static constexpr uint16_t kOverrideSourceClip = 1U << 1U;
-    static constexpr uint16_t kOverrideTargetClip = 1U << 2U;
-    static constexpr uint16_t kOverrideFlatRows = 1U << 3U;
-    static constexpr uint16_t kOverrideWidescreen = 1U << 4U;
-    static constexpr uint16_t kOverrideUniformRow = 1U << 5U;
-    static constexpr uint16_t kOverrideRowAdd = 1U << 6U;
-    static constexpr uint16_t kOverrideScaledComponents = 1U << 7U;
-    static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
-    static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
-    static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
-    static constexpr uint16_t kOverrideColorTarget = 1U << 11U;
-    static constexpr uint16_t kOverrideGlyphOutline = 1U << 12U;
-    static constexpr uint16_t kOverrideForceSourceClip = 1U << 13U;
-    static constexpr uint16_t kOverrideVertexSlice = 1U << 14U;
-    static constexpr uint16_t kOverrideUniformMask =
+    static constexpr uint32_t kOverrideViewport = 1U << 0U;
+    static constexpr uint32_t kOverrideSourceClip = 1U << 1U;
+    static constexpr uint32_t kOverrideTargetClip = 1U << 2U;
+    static constexpr uint32_t kOverrideFlatRows = 1U << 3U;
+    static constexpr uint32_t kOverrideWidescreen = 1U << 4U;
+    static constexpr uint32_t kOverrideUniformRow = 1U << 5U;
+    static constexpr uint32_t kOverrideRowAdd = 1U << 6U;
+    static constexpr uint32_t kOverrideScaledComponents = 1U << 7U;
+    static constexpr uint32_t kOverrideProjectionRows = 1U << 8U;
+    static constexpr uint32_t kOverrideBlendDim = 1U << 9U;
+    static constexpr uint32_t kOverrideBottomScrim = 1U << 10U;
+    static constexpr uint32_t kOverrideColorTarget = 1U << 11U;
+    static constexpr uint32_t kOverrideGlyphOutline = 1U << 12U;
+    static constexpr uint32_t kOverrideForceSourceClip = 1U << 13U;
+    static constexpr uint32_t kOverrideVertexSlice = 1U << 14U;
+    static constexpr uint32_t kOverrideFramebufferHeight = 1U << 15U;
+    static constexpr uint32_t kOverrideViewportSubpixelShift = 1U << 16U;
+    static constexpr uint32_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
-    static constexpr uint16_t kOverrideStateMask =
+    static constexpr uint32_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
-        kOverrideColorTarget | kOverrideGlyphOutline | kOverrideVertexSlice;
+        kOverrideColorTarget | kOverrideGlyphOutline | kOverrideVertexSlice |
+        kOverrideFramebufferHeight | kOverrideViewportSubpixelShift;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1260,7 +1279,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mDeferGpuBackedDisplayTransfers = false;
     bool mSubRectDisplayTransfers = false;
     bool mGpuRawTextureCopies = true;
-    uint16_t mNextDrawOverrideMask = 0U;
+    uint32_t mNextDrawOverrideMask = 0U;
     Sm3dlPicaViewportState mNextDrawViewport{};
     Sm3dlPicaScissorState mNextDrawSourceClip{};
     Sm3dlPicaScissorState mNextDrawTargetClip{};
@@ -1285,6 +1304,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     uint32_t mNextDrawColorTarget = 0U;
     uint32_t mNextDrawVertexOffsetAdd = 0U;
     uint32_t mNextDrawVertexCount = 0U;
+    uint16_t mNextDrawFramebufferHeight = 0U;
+    float mNextDrawViewportSubpixelShiftX = 0.0F;
+    float mNextDrawViewportSubpixelShiftY = 0.0F;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     uint32_t mNextDisplayTransferInputPhysical = 0U;
@@ -1384,6 +1406,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     TextureSnapshotCacheMap mTextureSnapshotCache;
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
+    static constexpr size_t kTextureSnapshotCacheMaxBytes = 32U << 20;
+    static constexpr size_t kTextureSnapshotCacheMaxEntries = 2048U;
+    size_t mTextureSnapshotCacheBytes = 0U;
+    uint64_t mTextureSnapshotSequence = 0U;
+    void EvictTextureSnapshotCacheIfNeeded();
     static constexpr size_t kVertexSpanMergeGapBytes = 4096U;
     static constexpr size_t kMaxVertexSpanBytes = 6U << 20;
     static constexpr size_t kMaxVertexSpanCacheBytes = 32U << 20;

@@ -246,6 +246,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();
+    lastStepBottomPresents.clear();
     latestVisualTransitionContinuous = false;
     visualSampleCadence.Reset();
     displayTransfersByOutput.clear();
@@ -268,6 +269,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
         error);
   }
   retiredVisualFrame.reset();
+  lastStepBottomPresents.clear();
   previousVisualFrame = state.PreviousFrame.has_value()
                             ? std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
                                   std::move(*state.PreviousFrame))
@@ -768,6 +770,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();
+    lastStepBottomPresents.clear();
     latestVisualTransitionContinuous = false;
     visualFrameSampleScratch = {};
     visualFrameStepViewScratch = {};

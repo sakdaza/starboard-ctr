@@ -419,7 +419,8 @@ bool HasPrecompileExtUtf16Le(std::span<const uint8_t> nameBytes) noexcept {
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcres") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcmdl") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bch") ||
-           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".arc");
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".arc") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bshdat");
 }
 
 bool HasPrecompileExtPath(const std::filesystem::path& path) {
@@ -429,7 +430,7 @@ bool HasPrecompileExtPath(const std::filesystem::path& path) {
     }
     return ext == ".szs" || ext == ".sarc" || ext == ".bsm" || ext == ".shbin" ||
            ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl" ||
-           ext == ".bch" || ext == ".arc";
+           ext == ".bch" || ext == ".arc" || ext == ".bshdat";
 }
 
 struct RomfsSzsExtent {
@@ -1723,6 +1724,14 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     ++acc.Stats.SzsArchivesScanned;
     const std::vector<uint8_t> dec = DecompressYaz0IfNeeded(rawSzs);
     if (dec.empty()) return;
+    // MSHD .bshdat shader containers wrap a standard PICA200 DVLB at
+    // fixed offset 0x80 after the 128-byte MSHD header.
+    if (dec.size() >= 0x84U && std::memcmp(dec.data(), "MSHD", 4U) == 0 &&
+        std::memcmp(dec.data() + 0x80U, "DVLB", 4U) == 0) {
+        EmitVertexJobsFromBytes(std::span<const uint8_t>(dec).subspan(0x80U),
+                                acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
+        return;
+    }
     EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
     std::vector<std::span<const uint8_t>> blobs;
     if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {

@@ -15,14 +15,17 @@ struct GameLanguage {
   uint8_t SystemId;
 };
 
-// Non-throwing RomFS language detector safe to call at boot on Switch.
-// Parses IVFC Level-3 (or bare Level-3) RomFS images and returns detected
-// languages deduplicated by Code in deterministic order (English first when
-// present). Returns an empty vector on failure and populates *error if set.
+// Non-throwing RomFS language and region detector safe to call at boot on
+// Switch. Parses IVFC Level-3 (or bare Level-3) RomFS images and returns
+// detected languages deduplicated by Code in deterministic order (English first
+// when present). When outSystemRegion is non-null, sets it to the 3DS CFG
+// region ID (0=JPN, 1=USA, 2=EUR, 4=CHN, 5=KOR, 6=TWN) whenever a single
+// unambiguous region is detected in the RomFS layout. Returns an empty vector
+// on failure and populates *error if set.
 std::vector<GameLanguage>
 TryDetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset = 0,
-                       uint64_t size = 0,
-                       std::string *error = nullptr) noexcept;
+                       uint64_t size = 0, std::string *error = nullptr,
+                       std::optional<uint8_t> *outSystemRegion = nullptr) noexcept;
 
 // Throwing wrapper around TryDetectGameLanguages for CLI tools.
 std::vector<GameLanguage>

@@ -1866,6 +1866,29 @@ int main() {
                 Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
                 Require(sliceQ.TakePendingDraws().empty(),
                         "out-of-range SetNextDrawVertexSlice should drop empty draw");
+
+                // Combined 32-bit override mask check: FramebufferHeight (bit 15),
+                // ViewportSubpixelShift (bit 16), and VertexSlice (bit 14) must not
+                // collide and must clear cleanly after a single draw.
+                sliceQ.SetNextDrawVertexSlice(6U, 12U);
+                sliceQ.SetNextDrawFramebufferHeight(400U);
+                sliceQ.SetNextDrawViewportSubpixelShift(-0.25F, 0.125F);
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto combined = sliceQ.TakePendingDraws();
+                Require(combined.size() == 1U &&
+                            combined[0].State.VertexInput.VertexOffset == 16U &&
+                            combined[0].State.VertexInput.VertexCount == 12U &&
+                            combined[0].State.Framebuffer.Height == 400U &&
+                            combined[0].State.Viewport.SubpixelShiftX == -0.25F &&
+                            combined[0].State.Viewport.SubpixelShiftY == 0.125F,
+                        "32-bit override bits (VertexSlice + FramebufferHeight + SubpixelShift) must compose without collision");
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto afterCombined = sliceQ.TakePendingDraws();
+                Require(afterCombined.size() == 1U &&
+                            afterCombined[0].State.Framebuffer.Height == 16U &&
+                            afterCombined[0].State.Viewport.SubpixelShiftX == 0.0F &&
+                            afterCombined[0].State.Viewport.SubpixelShiftY == 0.0F,
+                        "FramebufferHeight and ViewportSubpixelShift overrides leaked into subsequent draw");
             }
         }
     }

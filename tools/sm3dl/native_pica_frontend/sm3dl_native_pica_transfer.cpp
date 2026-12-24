@@ -413,10 +413,15 @@ bool ExecuteSm3dlPicaDisplayTransfer(
     const uint32_t verticalScale = scaling == 2U ? 1U : 0U;
     const uint32_t outputWidth = declaredOutputWidth >> horizontalScale;
     const uint32_t outputHeight = declaredOutputHeight >> verticalScale;
-    if (outputWidth == 0 || outputHeight == 0) {
+    const uint32_t copyWidth = std::min(outputWidth, inputWidth >> horizontalScale);
+    const uint32_t copyHeight = std::min(outputHeight, inputHeight >> verticalScale);
+    if (copyWidth == 0U || copyHeight == 0U) {
         SetError(error, "scaled PICA display transfer has zero extent");
         return false;
     }
+    const uint32_t inputTiledHeight = !inputLinear ? ((inputHeight + 7U) & ~7U) : inputHeight;
+    const bool outputTiled = (inputLinear != dontSwizzle);
+    const uint32_t outputTiledHeight = outputTiled ? ((outputHeight + 7U) & ~7U) : outputHeight;
     size_t inputByteCount = 0;
     size_t outputByteCount = 0;
     if (!MultiplyFits(inputWidth, inputHeight, inputBpp, &inputByteCount) ||
@@ -425,6 +430,13 @@ bool ExecuteSm3dlPicaDisplayTransfer(
         !memory.IsMapped(transfer.InputAddress, inputByteCount)) {
         SetError(error, "PICA display transfer input is not mapped");
         return false;
+    }
+    if (inputTiledHeight > inputHeight) {
+        size_t padded = 0;
+        if (MultiplyFits(inputWidth, inputTiledHeight, inputBpp, &padded) &&
+            memory.IsMapped(transfer.InputAddress, padded)) {
+            inputByteCount = padded;
+        }
     }
     uint32_t outputAddress = transfer.OutputAddress;
     if (flipVertically && cropInputLines) {
@@ -445,14 +457,22 @@ bool ExecuteSm3dlPicaDisplayTransfer(
         SetError(error, "PICA display transfer output is not writable");
         return false;
     }
+    if (outputTiledHeight > outputHeight) {
+        size_t padded = 0;
+        if (MultiplyFits(outputWidth, outputTiledHeight, outputBpp, &padded) &&
+            memory.IsWritable(outputAddress, padded)) {
+            outputByteCount = padded;
+        }
+    }
 
     thread_local std::vector<uint8_t> input;
     thread_local std::vector<uint8_t> output;
     input.resize(inputByteCount);
     output.resize(outputByteCount);
     const bool outputCompletelyOverwritten =
-        (inputLinear == dontSwizzle) ||
-        ((outputWidth & 7U) == 0U && (outputHeight & 7U) == 0U);
+        (copyWidth == outputWidth && copyHeight == outputHeight) &&
+        ((inputLinear == dontSwizzle) ||
+         ((outputWidth & 7U) == 0U && (outputHeight & 7U) == 0U));
     if (!memory.ReadBytes(transfer.InputAddress, input) ||
         (!outputCompletelyOverwritten &&
          !memory.ReadBytes(outputAddress, output))) {
@@ -471,8 +491,10 @@ bool ExecuteSm3dlPicaDisplayTransfer(
         inputFormat == 2U && outputFormat == 2U &&
         inputWidth == 256U && inputHeight == 512U &&
         outputWidth == 256U && outputHeight == 512U;
-    for (uint32_t y = 0; y < outputHeight; ++y) {
-        for (uint32_t x = 0; x < outputWidth; ++x) {
+    static std::atomic<uint32_t> sClampLogCount{0U};
+    bool loggedOutOfRange = false;
+    for (uint32_t y = 0; y < copyHeight; ++y) {
+        for (uint32_t x = 0; x < copyWidth; ++x) {
             uint32_t inputX = x << horizontalScale;
             uint32_t inputY = y << verticalScale;
             if (clampPaddedUpperCaptureBorder) {
@@ -504,8 +526,19 @@ bool ExecuteSm3dlPicaDisplayTransfer(
             }
             if (sourceOffset > input.size() - inputBpp ||
                 targetOffset > output.size() - outputBpp) {
-                SetError(error, "PICA display transfer pixel exceeds buffer");
-                return false;
+                if (!loggedOutOfRange) {
+                    loggedOutOfRange = true;
+                    if (sClampLogCount.load(std::memory_order_relaxed) < 3U &&
+                        sClampLogCount.fetch_add(1U, std::memory_order_relaxed) < 3U) {
+                        std::fprintf(stderr,
+                                     "SM3DL_PICA_TRANSFER_CLAMP in=%ux%u(0x%08x) out=%ux%u(0x%08x) flags=0x%08x copy=%ux%u src=%u/%zu dst=%u/%zu\n",
+                                     inputWidth, inputHeight, transfer.InputAddress,
+                                     outputWidth, outputHeight, outputAddress, transfer.Flags,
+                                     copyWidth, copyHeight, sourceOffset, input.size(),
+                                     targetOffset, output.size());
+                    }
+                }
+                continue;
             }
             Color color = DecodeColor(inputFormat, input.data() + sourceOffset);
             if (scaling == 1U) {

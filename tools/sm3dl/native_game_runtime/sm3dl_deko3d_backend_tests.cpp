@@ -1104,6 +1104,25 @@ void TestTransferAndScanout() {
             "240x320 target is only tier 1 for offset 80 + 320");
     Require(PicaTransferTargetMatchTier(240, 80, 240, 400, 80, 320) == 0U,
             "target shorter than InputLineOffset is tier 0");
+    // Shared-address lower-screen transfer (InputSize=240x400 stride, OutputSize=240x320, unscaled):
+    // both 240x400 and 240x320 rank tier 2 so WriteSerial recency breaks the tie safely.
+    Require(PicaTransferTargetMatchTier(240, 320, 240, 400, 0, 320, 0U) == 2U,
+            "unscaled 240x320 target on 240x400->240x320 transfer ranks tier 2");
+    Require(PicaTransferTargetMatchTier(480, 400, 480, 800, 0, 400, 2U) == 0U,
+            "scaled downscale must not rank half-height target as exact match");
+    {
+      Fast::Renderer3ds::PicaDisplayTransferView strideLower{};
+      strideLower.InputPhysicalAddress = 0x18000000U;
+      strideLower.OutputPhysicalAddress = 0x18200000U;
+      strideLower.InputWidth = 240U;
+      strideLower.InputHeight = 400U;
+      strideLower.OutputWidth = 240U;
+      strideLower.OutputHeight = 320U;
+      const auto stridePlan = PlanPicaTransfer(strideLower, 240U, 320U, 3.0F, 3.0F, 720U, 960U);
+      Require(stridePlan.Valid && stridePlan.OutputWidth == 240U && stridePlan.OutputHeight == 320U &&
+                  stridePlan.SourceY == 0U && stridePlan.SourceHeight == 960U,
+              "unscaled 240x320 target on 240x400 stride transfer plans full 240x320 output");
+    }
   }
   // Shared-VRAM pending memory fills: serial-tracked so multiple targets sharing
   // a depth or colour range all observe every fill without one consuming it first.

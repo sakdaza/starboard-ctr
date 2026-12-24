@@ -8,6 +8,8 @@ void CtrWidescreenFilter::ApplyProfileLayout(const CtrTitleProfile& profile) noe
     SetLowerHudRequiresUpper3dScene(profile.LowerHudRequiresUpper3dScene);
     SetLowerHudSuppressOnFullscreenFade(profile.LowerHudSuppressOnFullscreenFade);
     SetLowerHudSuppressOnLowerDimOverlay(profile.LowerHudSuppressOnLowerDimOverlay);
+    SetAllowPassthroughUpper2d(profile.AllowPassthroughUpper2d);
+    SetStretchDepthTestedOrthoDraws(profile.StretchDepthTestedOrthoDraws);
     SetUpperDimModalScale(profile.UpperDimModalScale);
     SetUpperHudRegions(profile.UpperHudRegions.data(), profile.UpperHudRegionCount);
     SetLowerPopupTransform(profile.PopupTransform);
@@ -109,6 +111,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mLowerBaseCornerY = 0;
     mUpperBaseCornerX = 0;
     mUpperBaseCornerY = 0;
+    mLastUpperFramebufferHeight = static_cast<uint16_t>(kCtrUpperScreenWidth);
     mLastUpperColorPhys.reset();
     mLowerPassColorPhys.reset();
     mSawLowerPassToSameTarget = false;
@@ -174,6 +177,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     const auto prevLowerRegionLeft = mLastLowerRegionLeft;
     const uint8_t prevLowerRegionLeftValid = mLastLowerRegionLeftValid;
     const float prevLastUpperXScale = mLastUpperXScale;
+    const uint16_t prevLastUpperFbH = mLastUpperFramebufferHeight;
     Reset();
     mUpperTransfersPerFrame = prevUpperTransfersPerFrame;
     mSawLowerPassToSameTarget = prevSameTarget;
@@ -185,6 +189,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     mLastLowerRegionLeft = prevLowerRegionLeft;
     mLastLowerRegionLeftValid = prevLowerRegionLeftValid;
     mLastUpperXScale = prevLastUpperXScale;
+    mLastUpperFramebufferHeight = prevLastUpperFbH;
 }
 
 bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
@@ -193,19 +198,32 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
     if (transfer.TextureCopyBytes != 0U) {
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
     }
-    const uint32_t outHeight = transfer.OutputSize >> 16U;
-    const bool isUpperTransfer = (outHeight == static_cast<uint32_t>(kCtrUpperScreenWidth) || outHeight == 416U);
-    const bool isLowerTransfer = (outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth));
+    const bool dontSwizzle = (transfer.Flags & 0x20U) != 0U;
+    const uint32_t scaling = (transfer.Flags >> 24U) & 3U;
+    const uint32_t horizShift = (scaling != 0U) ? 1U : 0U;
+    const uint32_t vertShift = (scaling == 2U) ? 1U : 0U;
+    const uint32_t outWidth = (transfer.OutputSize & 0xFFFFU) >> horizShift;
+    const uint32_t outHeight = (transfer.OutputSize >> 16U) >> vertShift;
+    const bool isLcdScanoutTransfer =
+        !dontSwizzle && scaling <= 1U && (outWidth == 240U || outWidth == 256U);
+    const bool isUpperTransfer =
+        isLcdScanoutTransfer &&
+        (outHeight == static_cast<uint32_t>(kCtrUpperScreenWidth) || outHeight == 416U);
+    const bool isLowerTransfer =
+        isLcdScanoutTransfer &&
+        outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth);
 
     if (mDebugLog && mDebugDumpThisPass) {
         std::fprintf(stderr,
                      "SM3DL_LOWER_HUD_DEBUG xfer in=0x%08x out=0x%08x size=%ux%u flags=0x%08x "
-                     "up_idx=%u/%u en=%d same=%d last_draws=%u\n",
+                     "up_idx=%u/%u en=%d same=%d fade=%d dim=%u last_draws=%u\n",
                      transfer.InputAddress, transfer.OutputAddress,
-                     transfer.OutputSize & 0xFFFFU, outHeight, transfer.Flags,
+                     transfer.OutputSize & 0xFFFFU, transfer.OutputSize >> 16U, transfer.Flags,
                      mUpperTransfersThisFrame, mUpperTransfersPerFrame,
                      mLowerHudComposeEnabled.load(std::memory_order_relaxed) ? 1 : 0,
                      mSawLowerPassToSameTarget ? 1 : 0,
+                     mUpperFullscreenFadeCoverSeenThisPass ? 1 : 0,
+                     static_cast<unsigned>(mUpperPauseDimStreak),
                      mLastLowerTexturedDraws.load(std::memory_order_relaxed));
     }
 
@@ -250,8 +268,10 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mSkippingRightEye = false;
         mRightEyeSkipInputAddr = 0U;
         ++mUpperTransfersThisFrame;
-        mLastUpperColorPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
         const bool isFirstUpperPass = (mUpperTransfersThisFrame == 1U);
+        if (isFirstUpperPass) {
+            mLastUpperColorPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+        }
         if (isFirstUpperPass) {
             ++mMemoFrameCounter;
             mPrevUpper3dProjections = mCurrentUpper3dProjections;
@@ -1133,6 +1153,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     viewport.HalfWidth = vpHalfW * scale * subXScale;
                     viewport.HalfHeight = vpHalfH * scale;
                     mQueue.SetNextDrawViewport(viewport);
+                    if (fbH == static_cast<uint32_t>(kCtrLowerScreenWidth)) {
+                        mQueue.SetNextDrawFramebufferHeight(mLastUpperFramebufferHeight);
+                    }
                     if (mWideFactor > 1.0F) {
                         mQueue.SetNextDrawWidescreen(2U, 0.0F);
                     }
@@ -1306,6 +1329,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 viewport.HalfWidth = vpHalfW * scale * xScale;
                 viewport.HalfHeight = vpHalfH * scale;
                 mQueue.SetNextDrawViewport(viewport);
+                if (fbH == static_cast<uint32_t>(kCtrLowerScreenWidth)) {
+                    mQueue.SetNextDrawFramebufferHeight(mLastUpperFramebufferHeight);
+                }
                 {
                     const auto lowerFloatAt = [&](float s) noexcept {
                         const CtrScreenPoint t = ScaleCtrHudCornerTarget(
@@ -1356,6 +1382,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
                 if (mWideFactor > 1.0F) {
                     mQueue.SetNextDrawWidescreen(2U, -matched->WideSide);
+                }
+                if (matched->OutlinePixels > 0.0F) {
+                    mQueue.SetNextDrawGlyphOutline(matched->OutlinePixels * scale);
                 }
                 if (mUiDrawDumper.FrameActive()) {
                     const int32_t rIdx = static_cast<int32_t>(matched - mLowerHudRegions.data());
@@ -1429,6 +1458,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     if (!IsUpperFramebufferDims(fbW, fbH)) {
         return true;
     }
+    mLastUpperFramebufferHeight = static_cast<uint16_t>(fbH);
     // 2x-SSAA upper targets (480x400 active viewport inside 480x400 or 512x400)
     // double the PICA X axis relative to logical 240px screen height.
     mCurrentUpperXScale = (fbW >= 480U && vpHalfW >= 200.0F) ? 2.0F : 1.0F;
@@ -1464,7 +1494,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         const uint32_t dcm = registers[0x107U];
         const bool depthlessColor = ((dcm & 0x0001U) == 0U) && ((dcm & 0x0F00U) != 0U);
         bool constW = false;
-        if (mUpperTargetWidth >= 480U && depthlessColor &&
+        if ((mUpperTargetWidth >= 480U || mAllowPassthroughUpper2d) &&
+            (mAllowPassthroughUpper2d || depthlessColor) &&
             MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                      indexed, pagedRegisters, posInfo,
                                      passthroughLeft, passthroughRight,
@@ -1711,6 +1742,24 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             if (mWideFactor > 1.0F) {
                 mQueue.SetNextDrawWidescreen(1U, 0.0F);
             }
+            // Some engines pre-offset fullscreen 2D unit quads by ~0.125-0.25
+            // native pixels for 1x PICA rasterization. At high internal scales
+            // (>=3x), that subpixel nudge crosses 0.5 output pixels and leaves
+            // uncovered 1-3 px edge strips on post-process passes and dim quads.
+            // Recenter exact fullscreen 400x240 quads back onto [0..240] x [0..400].
+            if (isDepthlessColorOverlay && vpCornerX == 0 && vpCornerY == 0 &&
+                std::abs(vpHalfW - 120.0F) <= 0.5F && std::abs(vpHalfH - 200.0F) <= 0.5F) {
+                const float spanW = right - left;
+                const float spanH = bottom - top;
+                if (std::abs(spanW - 400.0F) <= 0.5F && std::abs(spanH - 240.0F) <= 0.5F) {
+                    const float shiftX = 0.5F * (top + bottom) - 120.0F;
+                    const float shiftY = 0.5F * (left + right) - 200.0F;
+                    if (std::abs(shiftX) <= 0.5F && std::abs(shiftY) <= 0.5F &&
+                        (std::abs(shiftX) > 1.0e-3F || std::abs(shiftY) > 1.0e-3F)) {
+                        mQueue.SetNextDrawViewportSubpixelShift(shiftX, shiftY);
+                    }
+                }
+            }
             ++mStats.UpperOrthoStretchedDraws;
         } else {
             RecordUpperDrawProbes(registers, left, right, top, bottom, isDepthlessColorOverlay);
@@ -1795,6 +1844,20 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                                left, right, top, bottom, 0U, false)) {
                 if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                     EmitUiDrawDump(registers, "upper", "dialog", -4, left, top, right, bottom);
+                }
+                return true;
+            }
+            if (mStretchDepthTestedOrthoDraws && !isDepthlessColorOverlay) {
+                // Depth-tested world/skybox/cloud planes with ortho or constant-W
+                // shaders belong to the 3D scene and must stretch edge-to-edge in
+                // 16:9 rather than anchoring or clipping at 5:3 edges.
+                if (mWideFactor > 1.0F) {
+                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                }
+                ++mStats.UpperOrthoStretchedDraws;
+                if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
+                    EmitUiDrawDump(registers, "upper", "keep", -1, left, top, right, bottom,
+                                   true, left, top, right, bottom, 0.0F, true);
                 }
                 return true;
             }
@@ -2633,7 +2696,8 @@ void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint8_t matched
             const bool needsProbe = rule.HasProbeRect() || rule.RequiredTextureWidth != 0U ||
                                     rule.RequiredTextureHeight != 0U;
             const bool probeOk = !needsProbe || ((autoProbeHits & static_cast<uint8_t>(1U << i)) != 0U);
-            const bool hudOk = !rule.RequireNoLowerHudMatch || (matchedHudMask == 0U);
+            const bool hudOk = (!rule.RequireNoLowerHudMatch || (matchedHudMask == 0U)) &&
+                               (!rule.RequireLowerHudMatch || (matchedHudMask != 0U));
             const bool upperOverlayOk =
                 !rule.RequireNoUpperOverlay ||
                 (!mUpperWideOverlayActive.load(std::memory_order_relaxed) &&
@@ -2662,7 +2726,8 @@ void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint8_t matched
         if (active >= 0 && active < static_cast<int>(mLowerAutoModeRuleCount)) {
             const auto& activeRule = mLowerAutoModeRules[active];
             const bool fastHudExit =
-                activeRule.RequireNoLowerHudMatch && matchedHudMask != 0U;
+                (activeRule.RequireNoLowerHudMatch && matchedHudMask != 0U) ||
+                (activeRule.RequireLowerHudMatch && matchedHudMask == 0U && draws > 0U);
             const bool fastFullMenuExit =
                 activeRule.Action == LowerScreenAutoAction::SubtitleStrip &&
                 !activeRule.HoldsOffAutoModal &&
@@ -2720,7 +2785,8 @@ void CtrWidescreenFilter::UpdateLowerClassifiers(uint32_t draws, uint8_t matched
         for (uint8_t i = 0U; i < mLowerQuickTapRuleCount; ++i) {
             const auto& rule = mLowerQuickTapRules[i];
             const bool probeOk = !rule.HasProbeRect() || ((quickTapProbeHits & static_cast<uint8_t>(1U << i)) != 0U);
-            const bool hudOk = !rule.RequireNoLowerHudMatch || (matchedHudMask == 0U);
+            const bool hudOk = (!rule.RequireNoLowerHudMatch || (matchedHudMask == 0U)) &&
+                               (!rule.RequireLowerHudMatch || (matchedHudMask != 0U));
             const bool countOk = draws >= rule.MinTotalDraws && draws <= rule.MaxTotalDraws;
             if (rule.Valid() && probeOk && hudOk && countOk) {
                 rawWinner = static_cast<int>(i);

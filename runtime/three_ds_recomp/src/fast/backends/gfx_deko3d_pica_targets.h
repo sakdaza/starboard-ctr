@@ -185,7 +185,8 @@ class PicaTargets {
     std::pair<const PicaColorTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress,
                                                                 uint32_t inputWidth = 0U, uint32_t inputHeight = 0U,
                                                                 uint32_t inputLineOffset = 0U,
-                                                                uint32_t outputHeight = 0U);
+                                                                uint32_t outputHeight = 0U,
+                                                                uint32_t scaling = 0U);
     template <typename F> void ForEach(F&& visit) {
         for (auto& [key, target] : mTargets) {
             visit(key, target);
@@ -262,6 +263,9 @@ class PicaTargets {
     [[nodiscard]] float Scale() const noexcept { return mScale; }
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWidescreenFactor; }
     [[nodiscard]] size_t LiveTargets() const noexcept { return mTargets.size(); }
+    [[nodiscard]] size_t LiveCopySurfaces() const noexcept { return mCopySurfaces.size(); }
+    [[nodiscard]] size_t LiveDerivedCopies() const noexcept { return mDerivedCopies.size(); }
+    [[nodiscard]] size_t RetiredBlocks() const noexcept { return mRetired.size(); }
     [[nodiscard]] size_t LiveDisplays() const noexcept { return mDisplays.size(); }
     [[nodiscard]] const PicaTargetStats& Stats() const noexcept { return mStats; }
 
@@ -306,6 +310,7 @@ class PicaTargets {
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
+    void ReclaimRetiredCopies();
     void InvalidateTargetL1() noexcept {
         mLastTargetValid = false;
         mLastTarget = nullptr;

@@ -211,7 +211,12 @@ class PicaResources {
     static constexpr uint32_t kMaxImages = 4096U;
     static constexpr uint32_t kMaxSamplers = 512U;
     static constexpr uint32_t kImageSlabBytes = 16U << 20;
-    static constexpr uint32_t kImageSlabMaxAlloc = 8U << 20;
+    static constexpr uint32_t kHugeImageSlabBytes = 24U << 20;
+    // Keep >12 MiB images (e.g. 4K texture sheets) on exact-size dedicated
+    // DkMemBlocks so a single >12 MiB allocation never strands half a 24 MiB slab.
+    static constexpr uint32_t kImageSlabMaxAlloc = kHugeImageSlabBytes / 2U;
+    static constexpr uint32_t kLargeImageThreshold = 1U << 20;
+    static constexpr uint32_t kHugeImageThreshold = 8U << 20;
     static constexpr uint32_t kGeometrySlabBytes = 16U << 20;
     static constexpr uint32_t kGeometrySlabMaxAlloc = 8U << 20;
     // Fixed image slots.
@@ -223,6 +228,7 @@ class PicaResources {
     struct ImageSlabBlock {
         DkMemBlock Memory = nullptr;
         SlabAllocation Slab;
+        uint8_t PoolTier = 0U; // 0: small (<1 MiB), 1: large (1..8 MiB), 2: huge (8..12 MiB)
         [[nodiscard]] uint32_t Offset() const noexcept { return Slab.Valid() ? Slab.Offset : 0U; }
         [[nodiscard]] bool Valid() const noexcept { return Memory != nullptr; }
     };
@@ -278,10 +284,19 @@ class PicaResources {
     [[nodiscard]] const PicaResourceStats& Stats() const noexcept { return mStats; }
     // Image and geometry slabs: made on demand; completely empty slabs beyond
     // the warm reserve are reclaimed after idle hysteresis.
-    [[nodiscard]] size_t ImageSlabCount() const noexcept { return mImageSlabPool.ActiveSlabCount(); }
+    [[nodiscard]] size_t ImageSlabCount() const noexcept {
+        return mImageSlabPool.ActiveSlabCount() + mLargeImageSlabPool.ActiveSlabCount() +
+               mHugeImageSlabPool.ActiveSlabCount();
+    }
+    [[nodiscard]] size_t SmallImageSlabCount() const noexcept { return mImageSlabPool.ActiveSlabCount(); }
+    [[nodiscard]] size_t LargeImageSlabCount() const noexcept {
+        return mLargeImageSlabPool.ActiveSlabCount() + mHugeImageSlabPool.ActiveSlabCount();
+    }
     [[nodiscard]] size_t GeometrySlabCount() const noexcept { return mGeometrySlabPool.ActiveSlabCount(); }
     [[nodiscard]] uint64_t SlabBytes() const noexcept {
-        return static_cast<uint64_t>(mImageSlabPool.ActiveSlabCount()) * kImageSlabBytes +
+        return static_cast<uint64_t>(mImageSlabPool.ActiveSlabCount() + mLargeImageSlabPool.ActiveSlabCount()) *
+                   kImageSlabBytes +
+               static_cast<uint64_t>(mHugeImageSlabPool.ActiveSlabCount()) * kHugeImageSlabBytes +
                static_cast<uint64_t>(mGeometrySlabPool.ActiveSlabCount()) * kGeometrySlabBytes;
     }
     [[nodiscard]] Sm3dl::PicaGeometryRegistryStats GeometryStats() const { return mGeometryRegistry.Stats(); }
@@ -539,6 +554,14 @@ class PicaResources {
     std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
     size_t mWarmImageSlabs = 2U;
+    std::vector<DkMemBlock> mLargeImageSlabs;
+    std::vector<uint64_t> mLargeImageSlabEmptySince;
+    SlabPool mLargeImageSlabPool{kImageSlabBytes};
+    size_t mWarmLargeImageSlabs = 1U;
+    std::vector<DkMemBlock> mHugeImageSlabs;
+    std::vector<uint64_t> mHugeImageSlabEmptySince;
+    SlabPool mHugeImageSlabPool{kHugeImageSlabBytes};
+    static constexpr size_t kWarmHugeImageSlabs = 0U;
     static void PreSubmitFlushCallback(void* user) noexcept;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
