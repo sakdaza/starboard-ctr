@@ -2601,6 +2601,7 @@ Sm3dlWholeAotFlow sm3dl_native_mtx33_mult_fast_c(
                                  state->R[2], faultAddress)) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
     }
+    state->R[2] += 24U;
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
@@ -5344,6 +5345,8 @@ __asm__(
     "  mov  x3, x13\n"
     "  stur x3, [x22, #-32]\n"
     "  str  x3, [x14, #16]\n"
+    "  add  w10, w10, #24\n"
+    "  str  w10, [x21, #8]\n"
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lm33m_slow, sm3dl_native_mtx33_mult_fast_c\n"
     ".size sm3dl_fast_mtx33_mult_entry, .-sm3dl_fast_mtx33_mult_entry\n"

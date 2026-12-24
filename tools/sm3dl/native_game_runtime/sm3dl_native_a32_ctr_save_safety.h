@@ -369,7 +369,8 @@ class CtrSaveJournal {
     bool WriteDiskStreamLocked(const std::filesystem::path& target, bool truncateTarget,
                                uint64_t offset, std::span<const uint8_t> data,
                                uint64_t* outNewSize);
-    bool Backup(const std::filesystem::path& file, bool beforeDelete);
+    bool Backup(const std::filesystem::path& file, bool beforeDelete,
+                std::optional<std::vector<uint8_t>>* outCopiedBytes = nullptr);
     std::filesystem::path Generation();
     // Commits the transaction (or, if it failed, puts the temporary aside).
     bool CommitNow(const std::string& key);

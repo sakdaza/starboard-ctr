@@ -204,7 +204,9 @@ bool ReadUint8Bytes(const std::filesystem::path& path, std::vector<uint8_t>& byt
 // checksum): a full SD card writes a truncated copy without a visible error
 // everywhere. A copy that does not match is deleted (it is a copy of an
 // original that stays intact).
-bool CopyBytes(const std::filesystem::path& source, const std::filesystem::path& destination) {
+bool CopyBytes(const std::filesystem::path& source, const std::filesystem::path& destination,
+               std::optional<std::vector<uint8_t>>* outSourceBytes = nullptr) {
+    if (outSourceBytes != nullptr) outSourceBytes->reset();
     std::vector<char> bytes;
     if (!ReadBytes(source, bytes)) return false;
     std::error_code error;
@@ -222,8 +224,16 @@ bool CopyBytes(const std::filesystem::path& source, const std::filesystem::path&
         std::fprintf(stderr, "SM3DL_SAVE_COPY_MISMATCH %s -> %s (%zu of %zu bytes; copy discarded)\n",
                      source.string().c_str(), destination.string().c_str(), copy.size(), bytes.size());
         std::filesystem::remove(destination, error);
+        return false;
     }
-    return verified;
+    if (outSourceBytes != nullptr) {
+        std::vector<uint8_t> cached(bytes.size());
+        if (!bytes.empty()) {
+            std::memcpy(cached.data(), bytes.data(), bytes.size());
+        }
+        *outSourceBytes = std::move(cached);
+    }
+    return true;
 }
 
 // fsync before the swap. On the Switch there is nothing to call beyond what
@@ -247,14 +257,17 @@ bool SyncToDisk(const std::filesystem::path& path, bool directory) {
 // Backup copy: writes <destination>.sm3dl-tmp, verifies it and only then
 // gives it the final name. A crash in the middle leaves only the
 // .sm3dl-tmp, which the prune does not count.
-bool CopyBackup(const std::filesystem::path& source, std::filesystem::path destination) {
+bool CopyBackup(const std::filesystem::path& source, std::filesystem::path destination,
+                std::optional<std::vector<uint8_t>>* outSourceBytes = nullptr) {
+    if (outSourceBytes != nullptr) outSourceBytes->reset();
     std::error_code error;
     if (std::filesystem::exists(destination, error))
         destination = UnusedPath(destination.parent_path(), destination.filename().string());
     const auto partial = WithSuffix(destination, kCtrSaveJournalTemporarySuffix);
-    if (!CopyBytes(source, partial)) return false;
+    if (!CopyBytes(source, partial, outSourceBytes)) return false;
     RenamePath(partial, destination, error);
     if (error) {
+        if (outSourceBytes != nullptr) outSourceBytes->reset();
         std::filesystem::remove(partial, error);
         return false;
     }
@@ -1061,7 +1074,11 @@ void CtrSaveJournal::PrepareSessionBackup() {
                     }
                 }
             }
-            Backup(file, false);
+            std::optional<std::vector<uint8_t>> copiedBytes;
+            if (Backup(file, false, &copiedBytes) && copiedBytes.has_value() &&
+                copiedBytes->size() <= kMaxCachedSaveFileBytes && !mPending.contains(key)) {
+                StoreCleanCacheLocked(key, std::move(*copiedBytes));
+            }
         }
     }
     mPreparedSaveRoot = mDirectory;
@@ -1645,7 +1662,9 @@ std::filesystem::path CtrSaveJournal::Generation() {
     return mGeneration;
 }
 
-bool CtrSaveJournal::Backup(const std::filesystem::path& file, bool beforeDelete) {
+bool CtrSaveJournal::Backup(const std::filesystem::path& file, bool beforeDelete,
+                            std::optional<std::vector<uint8_t>>* outCopiedBytes) {
+    if (outCopiedBytes != nullptr) outCopiedBytes->reset();
     std::scoped_lock lock(mMutex);
     const auto key = Key(file);
     const bool already = mBackedUp.contains(key);
@@ -1680,7 +1699,7 @@ bool CtrSaveJournal::Backup(const std::filesystem::path& file, bool beforeDelete
             mBackedUp.insert(key);  // file new in this run: nothing to keep
             return true;
         }
-        if (!CopyBackup(source, destination)) {
+        if (!CopyBackup(source, destination, outCopiedBytes)) {
             std::fprintf(stderr, "SM3DL_SAVE_BACKUP_FAILED %s -> %s\n", source.string().c_str(),
                          destination.string().c_str());
             if (std::filesystem::is_empty(mGeneration, error) && !error)

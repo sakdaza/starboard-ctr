@@ -2020,10 +2020,6 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     uint32_t channel, uint32_t& jumpCount,
     std::span<const uint32_t>& commandListWords, uint32_t& commandListAddress,
     std::string* error) {
-    if (!mCommandBufferViewReader && !mCommandBufferReader) {
-        SetError(error, "PICA command buffer jump has no memory reader");
-        return false;
-    }
     const uint64_t jumpSize =
         uint64_t{mPicaRegisters[kPicaCommandBufferSize0 + channel] &
                  0x000FFFFFU} *
@@ -2036,6 +2032,27 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
                      jumpCount, channel, jumpAddress,
                      static_cast<unsigned long long>(jumpSize), commandListAddress);
         SetError(error, "PICA command buffer jump limit exceeded");
+        return false;
+    }
+    if (jumpSize == 0U) {
+        static std::atomic<uint32_t> sZeroJumpLogged{0U};
+        if (sZeroJumpLogged.fetch_add(1U, std::memory_order_relaxed) < 8U) {
+            std::fprintf(
+                stderr,
+                "SM3DL_PICA_JUMP_ZERO ch=%u addr=0x%08X from=0x%08X jumps=%u "
+                "sz0=0x%08X sz1=0x%08X a0=0x%08X a1=0x%08X\n",
+                channel, jumpAddress, commandListAddress, jumpCount,
+                mPicaRegisters[kPicaCommandBufferSize0],
+                mPicaRegisters[kPicaCommandBufferSize0 + 1U],
+                mPicaRegisters[kPicaCommandBufferAddress0],
+                mPicaRegisters[kPicaCommandBufferAddress0 + 1U]);
+        }
+        commandListWords = {};
+        commandListAddress = jumpAddress;
+        return true;
+    }
+    if (!mCommandBufferViewReader && !mCommandBufferReader) {
+        SetError(error, "PICA command buffer jump has no memory reader");
         return false;
     }
     uint32_t nextGuestAddress = 0;
@@ -2052,7 +2069,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         SetError(error, buf);
         return false;
     };
-    if (jumpSize == 0U || jumpSize > kMaximumCommandListBytes) {
+    if (jumpSize > kMaximumCommandListBytes) {
         return failJump("bad-size");
     }
     std::span<const uint32_t> nextSpan;
