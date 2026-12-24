@@ -1073,9 +1073,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     void InvalidateExtDataCachePath(const std::filesystem::path& path);
     void InvalidateExtDataCacheDirectory(const std::filesystem::path& directory);
     bool PreloadSmallExtDataFileToCache(const std::filesystem::path& path);
+    void SyncHostSaveMemosWithJournal(const CtrSaveJournal* journal) noexcept;
     std::shared_ptr<ExtDataSmallFileCache> mExtDataFileCache;
     // Host-session boot prewarm memos (intentionally excluded from savestate
     // serialization so restored savestates re-validate save/extdata cleanly).
+    uint64_t mObservedSaveRestoreGen = 0U;
     bool mSaveRootConfirmed = false;
     bool mSaveSlotMiisSyncedFromBoot = false;
     bool mPlayCoinsExtDataReady = false;

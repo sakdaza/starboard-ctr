@@ -269,6 +269,9 @@ class CtrSaveJournal {
     uint64_t SessionBackupScanCount() const noexcept {
         return mSessionBackupScans.load(std::memory_order_acquire);
     }
+    uint64_t ExternalRestoreGeneration() const noexcept {
+        return mExternalRestoreGeneration.load(std::memory_order_acquire);
+    }
     // Where to read/write now: the temporary if there is a pending write; the
     // .sm3dl-new if this run's swap could not install it.
     std::filesystem::path ActivePath(const std::filesystem::path& file) const;
@@ -393,6 +396,7 @@ class CtrSaveJournal {
     std::atomic<bool> mSessionBackupPrepared{false};
     std::filesystem::path mPreparedSaveRoot;
     std::atomic<uint64_t> mSessionBackupScans{0U};
+    std::atomic<uint64_t> mExternalRestoreGeneration{0U};
 
     // Background commit queue for RAM-buffered transactions. Lock ordering:
     // mMutex -> mAsyncMutex (never reversed); DrainAsyncCommits() is always

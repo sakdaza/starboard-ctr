@@ -2077,6 +2077,7 @@ void CtrSaveJournal::ResetAfterExternalRestore() {
     mGenerationRegistered = false;
     mPreparedSaveRoot.clear();
     mSessionBackupPrepared.store(false, std::memory_order_release);
+    mExternalRestoreGeneration.fetch_add(1U, std::memory_order_release);
     mRecovered = true;
 }
 
