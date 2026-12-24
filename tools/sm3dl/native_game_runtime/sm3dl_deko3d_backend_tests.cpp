@@ -2821,9 +2821,44 @@ void TestPostTuneLooks() {
           "post look: neutral params take the shader's identity fast paths, MM3D keeps the full grade");
 }
 
+// Wave 21: Tegra X1 early-out of scanout_post_fsh.glsl's depth crease AO.
+void TestScanoutPostAoEarlyOut() {
+  // AO early-out (scanout_post_fsh.glsl CreaseAo): skipping the 8 taps where the
+  // far weight is 0 gives exactly the full computation's result.
+  {
+    const float pivot = 1.0F;
+    const float far = Fast::Deko3d::kPicaAoFarFade;
+    const float gain = Fast::Deko3d::kPicaAoGain * Fast::Deko3d::kPicaAoGainScale;
+    const float maxRel = Fast::Deko3d::kPicaAoMaxRelative;
+    int skipped = 0;
+    int checked = 0;
+    for (int i = 0; i <= 200; ++i) {
+      const float d0 = 0.95F + 0.05F * static_cast<float>(i) / 200.0F;
+      for (int k = 0; k < 4; ++k) {
+        std::array<float, 8> taps{};
+        for (size_t t = 0; t < taps.size(); ++t) {
+          const float wobble = 0.0004F * static_cast<float>(((t * 7U + static_cast<size_t>(k) * 3U) % 5U)) - 0.0008F;
+          taps[t] = std::min(1.0F, d0 + wobble);
+        }
+        float sum = 0.0F;
+        for (size_t p = 0; p < 4U; ++p) {
+          sum += Fast::Deko3d::PicaAoPairOcclusion(d0, taps[2U * p], taps[2U * p + 1U], pivot, 1.0F, gain, maxRel);
+        }
+        const float full = std::clamp(sum * (1.0F / 3.0F), 0.0F, 1.0F) * Fast::Deko3d::PicaAoFarWeight(d0, pivot, far);
+        const float fast = Fast::Deko3d::PicaAoCreaseOcclusion(d0, taps, pivot, 1.0F, gain, maxRel, far);
+        Require(fast == full, "AO early-out: identical to the full crease AO");
+        skipped += Fast::Deko3d::PicaAoFarWeight(d0, pivot, far) <= 0.0F ? 1 : 0;
+        ++checked;
+      }
+    }
+    Require(skipped > 0 && skipped < checked, "AO early-out: the sweep covers skipped (far) and computed pixels");
+  }
+}
+
 int main() {
   TestPostPassSceneComposite();
   TestPostTuneLooks();
+  TestScanoutPostAoEarlyOut();
   TestGlyphOutlinePlan();
   TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();
