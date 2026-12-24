@@ -1,4 +1,5 @@
 #include "starboard_title_overlay.h"
+#include <cstdio>
 
 #include "ctr_game_font.h"
 #include "ctr_layout_image.h"
@@ -39,6 +40,29 @@ void UnregisterTitleOverlayTexture(uint32_t key) {
 }
 
 std::optional<std::vector<uint8_t>> ReadTitleGameFile(std::string_view path) {
+    if (path.empty()) {
+        return std::nullopt;
+    }
+#if defined(__SWITCH__)
+    {
+        std::string rel(path);
+        while (!rel.empty() && rel.front() == '/') rel.erase(0U, 1U);
+        const std::string modPath = "sdmc:/switch/albw/mods/albw_thai_fix/romfs/" + rel;
+        if (std::FILE* mf = std::fopen(modPath.c_str(), "rb")) {
+            std::fseek(mf, 0, SEEK_END);
+            const long sz = std::ftell(mf);
+            if (sz > 0) {
+                std::fseek(mf, 0, SEEK_SET);
+                std::vector<uint8_t> buf(static_cast<size_t>(sz));
+                if (std::fread(buf.data(), 1U, buf.size(), mf) == buf.size()) {
+                    std::fclose(mf);
+                    return buf;
+                }
+            }
+            std::fclose(mf);
+        }
+    }
+#endif
     std::filesystem::path image;
     uint64_t offset = 0U;
     uint64_t size = 0U;

@@ -1,4 +1,5 @@
 #include "sm3dl_native_settings_menu_state_internal.h"
+#include "sm3dl_native_settings_menu_overlay_internal.h"
 
 #if defined(__SWITCH__)
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -2051,6 +2052,11 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas->GetGlyphRangesDefault());
+        if (std::string_view(source) == "config/menu_font.ttf") {
+            Detail::ThaiMenuFontLoaded() = true;
+            static constexpr ImWchar kThaiRanges[] = {0x0E00, 0x0E7F, 0x2010, 0x2026, 0x2190, 0x2193, 0};
+            builder.AddRanges(kThaiRanges);
+        }
         if (needCyrillic) {
             builder.AddRanges(atlas->GetGlyphRangesCyrillic());
         }
@@ -4687,6 +4693,11 @@ std::string ActiveUiLanguageCode() {
 
 
 namespace Detail {
+
+bool& ThaiMenuFontLoaded() noexcept {
+    static bool loaded = false;
+    return loaded;
+}
 
 OverlayRuntimeSnapshot SnapshotForOverlay() noexcept {
     const State& state = Get();
