@@ -262,6 +262,13 @@ void GfxRenderingAPIDeko3d::InitPica() {
                     static_cast<double>(mPostTuning.AoRadius), static_cast<double>(mPostTuning.AoGain),
                     static_cast<double>(mPostTuning.AoMaxRelative), static_cast<double>(mPostTuning.AoLightReduce),
                     mPostTuning.AoDepthMode, mPostTuning.Debug);
+        Deko3d::Log("pica: post tune grade: exposure %.4f gamma %.3f sat %.3f vib %.3f cas %.2f/%.3f bloom %.3f "
+                    "bloomth %.2f lightroom %.2f",
+                    static_cast<double>(mPostTuning.Exposure), static_cast<double>(mPostTuning.Gamma),
+                    static_cast<double>(mPostTuning.Saturation), static_cast<double>(mPostTuning.Vibrance),
+                    static_cast<double>(mPostTuning.SharpenStrength), static_cast<double>(mPostTuning.SharpenLimit),
+                    static_cast<double>(mPostTuning.BloomMix), static_cast<double>(mPostTuning.BloomThreshold),
+                    static_cast<double>(mPostTuning.LightroomStrength));
     }
     Deko3d::Log("pica: remaster depth AO configured %d (strength %.2f, radius %.2f native px)", mAo ? 1 : 0,
                 static_cast<double>(mPostTuning.Ao), static_cast<double>(mPostTuning.AoRadius));
@@ -2273,7 +2280,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     }
     const auto contentW = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleU / sourceUv.RcpTexU)));
     const auto contentH = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleV / sourceUv.RcpTexV)));
-    const PicaBloomPlan plan = PlanPicaBloom(contentW, contentH);
+    PicaBloomPlan plan = PlanPicaBloom(contentW, contentH);
+    ApplyPicaBloomTuning(plan, mPostTuning);
     if (plan.Width == 0U || !mTargets.EnsureBloom(plan.Width, plan.Height)) {
         return false;
     }

@@ -1010,6 +1010,72 @@ void TestTransferAndScanout() {
                 tunedPost.GiBlackFade == 0.2F && tunedDown.Lift == 1.08F &&
                 BuildPicaScanoutPostParams(drsUv, true, true, false, tuned).Lift == 1.15F,
             "post tune: carried into the post pass and the bloom down pass grade; grade-only look unchanged");
+    // Grade keys (a title's own look, e.g. SM3DL's bright palette). Defaults
+    // are the MM3D constants, so no config/post_tune means no change.
+    Require(tuneDefault.Exposure == Fast::Deko3d::kPicaGradeExposure && tuneDefault.Gamma == 1.271F &&
+                tuneDefault.Saturation == -0.12F && tuneDefault.Vibrance == 0.15F &&
+                tuneDefault.SharpenStrength == 0.75F && tuneDefault.SharpenLimit == 0.10F &&
+                tuneDefault.BloomMix == Fast::Deko3d::kPicaBloomMix && tuneDefault.LightroomStrength == 1.0F,
+            "post tune: grade keys default to the Henriko Ultra v8 constants");
+    const auto defaultPost = BuildPicaScanoutPostParams(drsUv, true, true, true, tuneDefault);
+    Require(defaultPost.Exposure == bloomed.Exposure && defaultPost.Gamma == bloomed.Gamma &&
+                defaultPost.Saturation == bloomed.Saturation && defaultPost.Vibrance == bloomed.Vibrance &&
+                defaultPost.SharpenStrength == bloomed.SharpenStrength &&
+                defaultPost.SharpenLimit == bloomed.SharpenLimit && defaultPost.BloomMix == bloomed.BloomMix &&
+                defaultPost.Lightroom == 1.0F && bloomed.Exposure == 1.0792F && bloomed.Gamma == 1.271F &&
+                bloomed.SharpenStrength == 0.75F && bloomed.BloomMix == Fast::Deko3d::kPicaBloomMix,
+            "post tune: an empty tune builds the same post params as before the grade keys");
+    const auto mario =
+        Fast::Deko3d::ParsePicaPostTuning("ev=-0.5 gamma=1.05 sat=0.08 vib=-0.2 cas=0.5 casmax=0.06 bloom=0.2 lr=0");
+    Require(std::fabs(mario.Exposure - std::exp2(-0.5F)) < 1e-6F && mario.Gamma == 1.05F &&
+                mario.Saturation == 0.08F && mario.Vibrance == -0.2F && mario.SharpenStrength == 0.5F &&
+                mario.SharpenLimit == 0.06F && mario.BloomMix == 0.2F && mario.LightroomStrength == 0.0F &&
+                mario.Lift == tuneDefault.Lift && mario.Ao == tuneDefault.Ao,
+            "post tune: grade keys parsed (signed ev/sat/vib), the rest of the look untouched");
+    const auto marioPost = BuildPicaScanoutPostParams(drsUv, true, true, true, mario);
+    const auto marioGradeOnly = BuildPicaScanoutPostParams(drsUv, true, true, false, mario);
+    const auto marioDown =
+        Fast::Deko3d::BuildPicaBloomPassParams(drsUv, false, Fast::Deko3d::PlanPicaBloom(640U, 384U), 0, mario);
+    Require(marioPost.Gamma == 1.05F && marioPost.Saturation == 0.08F && marioPost.BloomMix == 0.2F &&
+                marioPost.Lightroom == 0.0F && marioPost.SharpenStrength == 0.5F && marioGradeOnly.Gamma == 1.05F &&
+                marioGradeOnly.BloomMix == 0.0F && marioGradeOnly.Lift == 1.15F && marioDown.Gamma == 1.05F &&
+                marioDown.Saturation == 0.08F,
+            "post tune: grade keys reach the post pass, the grade-only look and the bloom down pass");
+    const auto gradeRejected =
+        Fast::Deko3d::ParsePicaPostTuning("ev=3 gamma=0.1 sat=-1 vib=2 cas=1.5 casmax=0.9 bloom=2 lr=-1 lift=-1 gi=-0.5");
+    Require(gradeRejected.Exposure == tuneDefault.Exposure && gradeRejected.Gamma == tuneDefault.Gamma &&
+                gradeRejected.Saturation == tuneDefault.Saturation &&
+                gradeRejected.Vibrance == tuneDefault.Vibrance &&
+                gradeRejected.SharpenStrength == tuneDefault.SharpenStrength &&
+                gradeRejected.SharpenLimit == tuneDefault.SharpenLimit &&
+                gradeRejected.BloomMix == tuneDefault.BloomMix &&
+                gradeRejected.LightroomStrength == tuneDefault.LightroomStrength &&
+                gradeRejected.Lift == tuneDefault.Lift && gradeRejected.GiStrength == tuneDefault.GiStrength,
+            "post tune: out-of-range grade values, and negative values of the unsigned keys, keep the defaults");
+    {
+        auto plan = Fast::Deko3d::PlanPicaBloom(640U, 384U);
+        const auto shipped = plan;
+        Fast::Deko3d::ApplyPicaBloomTuning(plan, tuneDefault);
+        Require(plan.Threshold == shipped.Threshold && plan.Gain == shipped.Gain && shipped.Threshold == 0.30F,
+                "bloom tune: no bloomth keeps the 0.30 threshold and its gain");
+        const auto bright = Fast::Deko3d::ParsePicaPostTuning("bloomth=0.6");
+        Fast::Deko3d::ApplyPicaBloomTuning(plan, bright);
+        Require(plan.Threshold == 0.6F &&
+                    std::fabs(plan.Gain - Fast::Deko3d::kPicaBloomGreyValue / 0.6F / 0.4F) < 1e-5F &&
+                    plan.Width == shipped.Width && plan.SigmaU == shipped.SigmaU &&
+                    Fast::Deko3d::ParsePicaPostTuning("bloomth=0.05 bloomth=0.99").BloomThreshold == 0.0F,
+                "bloom tune: bloomth moves the threshold and gain only, within [0.1, 0.95]");
+    }
+    constexpr auto neutral = Fast::Deko3d::BuildPicaLightroomBands(0.0F);
+    constexpr float kCentres[7] = {0.0F, 1.0F / 12.0F, 2.0F / 12.0F, 4.0F / 12.0F, 0.5F, 8.0F / 12.0F, 10.0F / 12.0F};
+    bool neutralOk = true;
+    for (int i = 0; i < 7; ++i) {
+        neutralOk = neutralOk && std::fabs(neutral.Hue[i] - kCentres[i]) < 1e-6F && neutral.Sat[i] == 1.0F;
+    }
+    const auto half = Fast::Deko3d::BuildPicaLightroomBands(0.5F);
+    Require(neutralOk && std::fabs(half.Hue[5] - (8.0F / 12.0F - 0.125F * 2.0F / 12.0F)) < 1e-6F &&
+                std::fabs(half.Sat[1] - 1.025F) < 1e-6F,
+            "lightroom: strength 0 gives the band centres (identity), 0.5 halves the shifts and offsets");
     // qUINT Lightroom huefactors of HenrikoMagnifico_Ultra_v8.ini.
     constexpr auto bands = Fast::Deko3d::BuildPicaLightroomBands();
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5F; };
@@ -2714,8 +2780,50 @@ void TestPostPassSceneComposite() {
   }
 }
 
+// Wave 21: the named looks of config/post_tune (look=mm3d|neutral|msr).
+void TestPostTuneLooks() {
+  // Named looks. No look key, look=mm3d and an unknown look keep the verified MM3D look.
+  using Fast::Deko3d::ParsePicaPostTuning;
+  const auto mm3d = ParsePicaPostTuning("");
+  const auto same = [](const Fast::Deko3d::PicaPostTuning& a, const Fast::Deko3d::PicaPostTuning& b) {
+    return a.Lift == b.Lift && a.GiStrength == b.GiStrength && a.Ao == b.Ao && a.AoRadius == b.AoRadius &&
+           a.AoGain == b.AoGain && a.Exposure == b.Exposure && a.Gamma == b.Gamma &&
+           a.Saturation == b.Saturation && a.Vibrance == b.Vibrance && a.SharpenStrength == b.SharpenStrength &&
+           a.BloomMix == b.BloomMix && a.LightroomStrength == b.LightroomStrength && a.AoFar == b.AoFar;
+  };
+  Require(same(ParsePicaPostTuning("look=mm3d"), mm3d) && same(ParsePicaPostTuning("look=default"), mm3d) &&
+              same(ParsePicaPostTuning("look=vibrant"), mm3d) &&
+              same(Fast::Deko3d::PicaPostTuningForLook(Fast::Deko3d::PicaPostLook::Mm3d), mm3d) &&
+              mm3d.Gamma == 1.271F && mm3d.LightroomStrength == 1.0F,
+          "post look: the default, look=mm3d and unknown looks are the Wave 18-20 MM3D look");
+  const auto neutral = ParsePicaPostTuning("look=neutral");
+  Require(neutral.Exposure == 1.0F && neutral.Gamma == 1.0F && neutral.Saturation == 0.0F &&
+              neutral.LightroomStrength == 0.0F && neutral.Lift == 1.0F &&
+              neutral.Vibrance == mm3d.Vibrance && neutral.SharpenStrength == mm3d.SharpenStrength &&
+              neutral.BloomMix == mm3d.BloomMix && neutral.Ao == mm3d.Ao && neutral.GiStrength == mm3d.GiStrength,
+          "post look: neutral drops the tone and hue shifts only");
+  const auto msr = ParsePicaPostTuning("look=msr");
+  Require(msr.Gamma == 1.0F && msr.LightroomStrength == 0.0F && msr.GiStrength == 0.25F && msr.Ao == 0.9F &&
+              msr.AoRadius == 3.5F && msr.AoGain == 0.4F && msr.BloomMix == 0.2F,
+          "post look: msr is neutral plus its GI, AO and bloom values");
+  const auto overridden = ParsePicaPostTuning("gamma=1.1 look=neutral bloom=0");
+  Require(overridden.Gamma == 1.1F && overridden.BloomMix == 0.0F && overridden.Saturation == 0.0F,
+          "post look: keys override the look wherever they stand in the line");
+  // The neutral look's post params are what the shader's uniform skips test for
+  // (gamma 1, saturation 0, lift 1: no pow(), no divides).
+  const auto uv = Fast::Deko3d::PlanPicaScanoutUv(true, 1080U, 1920U, 1088U, 1920U);
+  const auto neutralPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, neutral);
+  const auto mm3dPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, mm3d);
+  Require(neutralPost.Gamma == 1.0F && neutralPost.Saturation == 0.0F && neutralPost.Lift == 1.0F &&
+              neutralPost.Lightroom == 0.0F && neutralPost.Exposure == 1.0F && mm3dPost.Gamma == 1.271F &&
+              mm3dPost.Saturation == -0.12F && mm3dPost.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+              mm3dPost.Lightroom == 1.0F,
+          "post look: neutral params take the shader's identity fast paths, MM3D keeps the full grade");
+}
+
 int main() {
   TestPostPassSceneComposite();
+  TestPostTuneLooks();
   TestGlyphOutlinePlan();
   TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();

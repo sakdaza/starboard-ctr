@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1077,9 +1078,25 @@ inline constexpr float kPicaAoLightReduce = 0.5F;
 inline constexpr float kPicaAoFarFade = 0.010F;
 inline constexpr float kPicaAoGainScale = 100.0F;
 
-// Look values that config/post_tune can override for A/B sweeps
-// ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset, unknown keys ignored).
-// Defaults are the shipping constants above.
+// The Tonemap.fx grade and Glamarye sharpening of HenrikoMagnifico_Ultra_v8
+// (MM3D): Exposure 0.11 EV, Gamma 1.271, Saturation -0.12, sharp_strength
+// 0.75 / max_sharp_diff 0.1, plus the vibrance stand-in. These are the
+// defaults of the post_tune grade keys below, so a title without a
+// config/post_tune keeps exactly this look.
+inline constexpr float kPicaGradeExposureEv = 0.11F;
+inline constexpr float kPicaGradeExposure = 1.0792F; // 2^0.11
+inline constexpr float kPicaGradeGamma = 1.271F;
+inline constexpr float kPicaGradeSaturation = -0.12F;
+inline constexpr float kPicaGradeVibrance = 0.15F;
+inline constexpr float kPicaSharpenStrength = 0.75F;
+inline constexpr float kPicaSharpenLimit = 0.10F;
+
+// Look values that config/post_tune can override, for A/B sweeps and for a
+// title's own look ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset,
+// unknown keys ignored). Defaults are the shipping constants above. The grade
+// keys (ev, gamma, sat, vib, bloom, lr, cas, casmax) let a bright title (SM3DL)
+// keep its primaries: MM3D's gamma 1.271 darkens mid-tones and its Lightroom
+// bands turn blue toward aqua and red toward orange.
 struct PicaPostTuning {
     float Lift = kPicaBloomGradeLift;
     float GiStrength = kPicaFakeGiStrength;
@@ -1094,10 +1111,107 @@ struct PicaPostTuning {
     // 0: z/w with far at 1 (default), 1: reversed z/w (far at 0), 2: w-buffer (linear, far at 1 from 0)
     uint32_t AoDepthMode = 0U;
     uint32_t Debug = 0U; // 1: AO term, 2: depth
+    // Grade (both the grade-only and the bloom look). ev: exposure in EV
+    // [-2, 2]; gamma (0.25, 4]; sat: Tonemap.fx saturation [-0.9, 0.9];
+    // vib: vibrance [-1, 1]; cas: sharpen strength [0, 1] (0 = off); casmax:
+    // max per-channel sharpen change [0, 0.5].
+    float Exposure = kPicaGradeExposure;
+    float Gamma = kPicaGradeGamma;
+    float Saturation = kPicaGradeSaturation;
+    float Vibrance = kPicaGradeVibrance;
+    float SharpenStrength = kPicaSharpenStrength;
+    float SharpenLimit = kPicaSharpenLimit;
+    // Bloom look only. bloom: PD80 BloomMix [0, 1] (0 = no glow; the bloom
+    // image is still made for the fake GI); lr: Lightroom palette strength
+    // [0, 1] (0 = off, 1 = the preset's bands, between = the band shifts and
+    // saturation offsets scaled).
+    float BloomMix = kPicaBloomMix;
+    float LightroomStrength = 1.0F;
+    // bloomth: the bloom threshold luma [0.1, 0.95]. 0 keeps the shipping
+    // max(kPicaBloomSceneLuma, kPicaBloomLimit) = 0.30, which suits MM3D's
+    // dark scenes; a bright title needs a higher one or the glow covers most
+    // of the picture.
+    float BloomThreshold = 0.0F;
 };
+
+// Named looks for config/post_tune ("look=NAME", then any key overrides it,
+// wherever it stands in the line):
+// - mm3d (the default, no look key): HenrikoMagnifico_Ultra_v8 as verified
+//   on MM3D in Waves 18-20; every constant above.
+// - neutral: the same pass without its tone and hue shifts (exposure 0 EV,
+//   gamma 1, saturation 0, Lightroom off, lift 1): sharpening, vibrance,
+//   bloom, fake GI and AO stay. For titles whose palette must stay their own
+//   (SM3DL, ALBW, NSMB2).
+// - msr: neutral plus the MSR proposal of Wave 21 (Metroid Dread look): GI
+//   0.25, AO 0.9 / radius 3.5 / gain 0.4, bloom mix 0.2 (Mercury Engine
+//   already composites its own bloom). Not yet judged on MSR's picture.
+enum class PicaPostLook : uint8_t { Mm3d, Neutral, Msr };
+
+[[nodiscard]] inline std::optional<PicaPostLook> ParsePicaPostLook(std::string_view name) noexcept {
+    if (name == "mm3d" || name == "default") {
+        return PicaPostLook::Mm3d;
+    }
+    if (name == "neutral") {
+        return PicaPostLook::Neutral;
+    }
+    if (name == "msr") {
+        return PicaPostLook::Msr;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline PicaPostTuning PicaPostTuningForLook(PicaPostLook look) noexcept {
+    PicaPostTuning tuning;
+    if (look == PicaPostLook::Mm3d) {
+        return tuning;
+    }
+    tuning.Exposure = 1.0F;
+    tuning.Gamma = 1.0F;
+    tuning.Saturation = 0.0F;
+    tuning.LightroomStrength = 0.0F;
+    tuning.Lift = 1.0F;
+    if (look == PicaPostLook::Msr) {
+        tuning.GiStrength = 0.25F;
+        tuning.Ao = 0.9F;
+        tuning.AoRadius = 3.5F;
+        tuning.AoGain = 0.4F;
+        tuning.BloomMix = 0.2F;
+    }
+    return tuning;
+}
+
+// Calls visit(key, value) for each "key=value" item of a config/post_tune
+// line (items split at spaces, tabs, line breaks and commas).
+template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view text, Visit&& visit) {
+    size_t pos = 0U;
+    while (pos < text.size()) {
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
+                                     text[pos] == '\r' || text[pos] == ',')) {
+            ++pos;
+        }
+        const size_t start = pos;
+        while (pos < text.size() && text[pos] != ' ' && text[pos] != '\t' && text[pos] != '\n' &&
+               text[pos] != '\r' && text[pos] != ',') {
+            ++pos;
+        }
+        const std::string_view item = text.substr(start, pos - start);
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos || eq + 1U >= item.size()) {
+            continue;
+        }
+        visit(item.substr(0U, eq), item.substr(eq + 1U));
+    }
+}
 
 [[nodiscard]] inline PicaPostTuning ParsePicaPostTuning(std::string_view text) noexcept {
     PicaPostTuning tuning;
+    ForEachPicaPostTuningItem(text, [&](std::string_view key, std::string_view value) {
+        if (key == "look") {
+            if (const auto look = ParsePicaPostLook(value)) {
+                tuning = PicaPostTuningForLook(*look);
+            }
+        }
+    });
     size_t pos = 0U;
     while (pos < text.size()) {
         while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
@@ -1118,7 +1232,23 @@ struct PicaPostTuning {
         const std::string value(item.substr(eq + 1U));
         char* end = nullptr;
         const float v = std::strtof(value.c_str(), &end);
-        if (end == value.c_str() || !(v >= 0.0F && v <= 4.0F)) {
+        if (end == value.c_str() || !(v >= -4.0F && v <= 4.0F)) {
+            continue;
+        }
+        // Signed keys first; every other key keeps the [0, 4] range it had.
+        if (key == "ev" && v >= -2.0F && v <= 2.0F) {
+            tuning.Exposure = std::exp2(v);
+            continue;
+        }
+        if (key == "sat" && v >= -0.9F && v <= 0.9F) {
+            tuning.Saturation = v;
+            continue;
+        }
+        if (key == "vib" && v >= -1.0F && v <= 1.0F) {
+            tuning.Vibrance = v;
+            continue;
+        }
+        if (!(v >= 0.0F)) {
             continue;
         }
         if (key == "lift" && v > 0.0F) {
@@ -1145,6 +1275,18 @@ struct PicaPostTuning {
             tuning.AoDepthMode = static_cast<uint32_t>(v);
         } else if (key == "debug" && v <= 2.0F) {
             tuning.Debug = static_cast<uint32_t>(v);
+        } else if (key == "gamma" && v >= 0.25F) {
+            tuning.Gamma = v;
+        } else if (key == "cas" && v <= 1.0F) {
+            tuning.SharpenStrength = v;
+        } else if (key == "casmax" && v <= 0.5F) {
+            tuning.SharpenLimit = v;
+        } else if (key == "bloom" && v <= 1.0F) {
+            tuning.BloomMix = v;
+        } else if (key == "lr" && v <= 1.0F) {
+            tuning.LightroomStrength = v;
+        } else if (key == "bloomth" && v >= 0.1F && v <= 0.95F) {
+            tuning.BloomThreshold = v;
         }
     }
     return tuning;
@@ -1182,6 +1324,16 @@ struct PicaBloomPlan {
     return plan;
 }
 
+// config/post_tune bloomth: moves the bloom threshold (and the PS_BloomIn
+// gain that goes with it) of a plan made by PlanPicaBloom.
+inline void ApplyPicaBloomTuning(PicaBloomPlan& plan, const PicaPostTuning& tuning) noexcept {
+    if (!(tuning.BloomThreshold > 0.0F)) {
+        return;
+    }
+    plan.Threshold = tuning.BloomThreshold;
+    plan.Gain = kPicaBloomGreyValue / plan.Threshold / (1.0F - plan.Threshold);
+}
+
 // The qUINT_lightroom.fx palette of HenrikoMagnifico_Ultra_v8.ini: per-band
 // hue controls and saturation controls (exposures are all 0).
 inline constexpr float kPicaLightroomHueShift[7] = {0.05F, -0.019F, -0.10F, 0.0F, 0.0F, -0.25F, 0.0F};
@@ -1194,21 +1346,24 @@ struct PicaLightroomBands {
 
 // VS_Lightroom huefactors: a positive control moves a band toward the next
 // band centre, a negative one toward the previous (red wraps through 1).
-[[nodiscard]] constexpr PicaLightroomBands BuildPicaLightroomBands() noexcept {
+// strength scales every band's hue shift and saturation offset (1: the
+// preset's bands; 0: neutral bands, the identity palette).
+[[nodiscard]] constexpr PicaLightroomBands BuildPicaLightroomBands(float strength = 1.0F) noexcept {
     constexpr float kCentre[8] = {0.0F,        1.0F / 12.0F, 2.0F / 12.0F,  4.0F / 12.0F,
                                   6.0F / 12.0F, 8.0F / 12.0F, 10.0F / 12.0F, 1.0F};
     PicaLightroomBands bands;
     for (int i = 0; i < 7; ++i) {
-        const float shift = kPicaLightroomHueShift[i];
+        const float shift = kPicaLightroomHueShift[i] * strength;
         float from = kCentre[i];
         float to = kCentre[i + 1];
-        if (shift <= 0.0F) {
+        // A zero shift keeps the band centre itself (red at 0, not 1).
+        if (shift < 0.0F) {
             from = (i == 0) ? kCentre[7] : kCentre[i];
             to = (i == 0) ? kCentre[6] : kCentre[i - 1];
         }
         const float t = shift < 0.0F ? -shift : shift;
         bands.Hue[i] = from + (to - from) * t;
-        bands.Sat[i] = 1.0F + kPicaLightroomSaturation[i];
+        bands.Sat[i] = 1.0F + kPicaLightroomSaturation[i] * strength;
     }
     return bands;
 }
@@ -1231,22 +1386,22 @@ struct PicaLightroomBands {
     params.Fxaa = fxaa ? 1.0F : 0.0F;
     params.Grade = grade ? 1.0F : 0.0F;
     if (grade) {
-        params.SharpenStrength = 0.75F;
-        params.SharpenLimit = 0.10F;
-        params.Exposure = 1.0792F; // 2^0.11
-        params.Gamma = 1.271F;
-        params.Saturation = -0.12F;
-        params.Vibrance = 0.15F;
+        params.SharpenStrength = tuning.SharpenStrength;
+        params.SharpenLimit = tuning.SharpenLimit;
+        params.Exposure = tuning.Exposure;
+        params.Gamma = tuning.Gamma;
+        params.Saturation = tuning.Saturation;
+        params.Vibrance = tuning.Vibrance;
         params.Lift = 1.15F;
         if (bloom) {
             params.Lift = tuning.Lift;
-            params.BloomMix = kPicaBloomMix;
+            params.BloomMix = tuning.BloomMix;
             params.GiStrength = tuning.GiStrength;
             params.GiSaturation = tuning.GiSaturation;
             params.GiBlackFade = tuning.GiBlackFade;
             params.AoDebug = static_cast<float>(tuning.Debug);
-            params.Lightroom = 1.0F;
-            const PicaLightroomBands bands = BuildPicaLightroomBands();
+            params.Lightroom = tuning.LightroomStrength > 0.0F ? 1.0F : 0.0F;
+            const PicaLightroomBands bands = BuildPicaLightroomBands(tuning.LightroomStrength);
             for (int i = 0; i < 8; ++i) {
                 params.LightroomHue[i] = bands.Hue[i];
                 params.LightroomSat[i] = bands.Sat[i];
