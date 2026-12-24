@@ -373,6 +373,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // A/B sweeps without a rebuild; the defaults are the shipping constants.
     Deko3d::PicaPostTuning mPostTuning;
     bool mFrameBloomActive = false;
+    bool mFrameAoActive = false;  // mAo turned by PicaAbCycle::kAo, only with the grade
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;

@@ -2388,7 +2388,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     // Depth crease AO: the scene depth is sampled where it lies (same
     // allocation size as the colour target, so the colour UVs address it).
     uint32_t aoSlot = PicaResources::kMaxImages;
-    if (grade && mAo && mPostTuning.Ao > 0.0F && sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
+    if (grade && mFrameAoActive && mPostTuning.Ao > 0.0F && sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
         sceneDepth->Alloc.Height == allocH) {
         aoSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
     }
@@ -2617,7 +2617,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                            (pip || centeredOverlay);
     bool scanoutBloom = false;
     if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
-        mScanoutPostFragment != nullptr && mBloom && (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade))) {
+        mScanoutPostFragment != nullptr && PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Bloom) {
         const PicaScanoutUvParams bloomUv = PlanPicaScanoutUv(
             plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight,
             plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
@@ -2734,7 +2734,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool postEligible = !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied;
     const bool fxaaOn = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
     const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
-                              (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade));
+                              PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Grade;
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (gradeEnabled) {
         const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom, mPostTuning);

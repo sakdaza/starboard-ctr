@@ -6,6 +6,7 @@
 #include "starboard_title_hooks.h"
 #include "starboard_ui_i18n.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
+#include "../../../runtime/three_ds_recomp/include/fast/backends/pica_ab_cycle.h"
 
 #include <array>
 #include <cstdio>
@@ -2027,6 +2028,73 @@ int main() {
                         !aimMenu.FileText(chBoth->RowIndex).has_value(),
                     "ResetActiveCategory must reset Invert aim to Off and remove config file");
         }
+    }
+
+    {
+        // Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
+        // config/post_ao): read as the deko3d renderer reads them, persisted
+        // as "0" / "1", and turned live through the comparison-cycle bits.
+        namespace Ab = Fast::PicaAbCycle;
+        Require(Ab::kBloom != Ab::kAo && (Ab::kBloom & Ab::kGrade) == 0U && (Ab::kAo & Ab::kGrade) == 0U,
+                "remaster: bloom and AO have their own cycle bits");
+        const Row noFile = MakeRemasterPartRow("post_ao", "Depth AO", std::nullopt, Ab::kAo, true);
+        Require(noFile.File == "post_ao" && noFile.Current == 1 && noFile.Configured == 1 &&
+                    noFile.DefaultValue == 1 && noFile.CanReset() && noFile.When == Applies::Now,
+                "remaster: no post_ao file is on (renderer default), live, resettable");
+        Require(MakeRemasterPartRow("post_ao", "Depth AO", std::string(""), Ab::kAo, true).Current == 1 &&
+                    MakeRemasterPartRow("post_ao", "Depth AO", std::string("1\n"), Ab::kAo, true).Current == 1,
+                "remaster: empty and '1' files are on");
+        // SM3DL ships config/post_ao "0\n" in its default_config.
+        const Row sm3dl = MakeRemasterPartRow("post_ao", "Depth AO", std::string("0\n"), Ab::kAo, false);
+        Require(sm3dl.Current == 0 && sm3dl.Configured == 0 && sm3dl.DefaultValue == 0,
+                "remaster: SM3DL's post_ao 0 reads off and resets to off with DefaultPostAoOff");
+        Require(noFile.Values.size() == 2U && noFile.Values[0].FileText == std::optional<std::string>("0") &&
+                    noFile.Values[1].FileText == std::optional<std::string>("1") &&
+                    noFile.Values[0].CycleState == 0U && noFile.Values[1].CycleState == Ab::kAo,
+                "remaster: off writes 0, on writes 1 and carries the AO bit");
+
+        std::vector<Row> rows;
+        rows.push_back(MakeRemasterPartRow("post_bloom", "Soft bloom", std::nullopt, Ab::kBloom, true));
+        rows.push_back(MakeRemasterPartRow("post_ao", "Depth AO", std::string("0\n"), Ab::kAo, false));
+        Menu menu(std::move(rows));
+        Require(menu.MenuBits() == 0U, "remaster: no live bits before a change");
+        const auto bloomOff = menu.SetRowValue("post_bloom", 0);
+        Require(bloomOff.has_value() && menu.FileText(bloomOff->RowIndex) == std::optional<std::string>("0") &&
+                    menu.MenuBits() == Ab::kBloom,
+                "remaster: Soft bloom off persists 0 and turns the bloom bit");
+        const auto aoOn = menu.SetRowValue("post_ao", 1);
+        Require(aoOn.has_value() && menu.FileText(aoOn->RowIndex) == std::optional<std::string>("1") &&
+                    menu.MenuBits() == (Ab::kBloom | Ab::kAo),
+                "remaster: Depth AO on over a '0' file persists 1 and turns the AO bit");
+
+        // The renderer's per-frame view (gfx_deko3d.cpp EnsureFrame): boot
+        // values grade on, bloom on, AO off (SM3DL), turned by the menu bits.
+        auto sw = Ab::ResolveRemasterSwitches(true, true, false, menu.MenuBits());
+        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: live bits give bloom off, AO on with the grade");
+        sw = Ab::ResolveRemasterSwitches(true, true, false, 0U);
+        Require(sw.Grade && sw.Bloom && !sw.Ao, "remaster: boot values without menu changes");
+        sw = Ab::ResolveRemasterSwitches(true, true, true, Ab::kGrade | Ab::kAo);
+        Require(!sw.Grade && !sw.Bloom && !sw.Ao, "remaster: bloom and AO never run without the grade");
+        sw = Ab::ResolveRemasterSwitches(false, true, true, Ab::kGrade);
+        Require(sw.Grade && sw.Bloom && sw.Ao, "remaster: Remaster look turned on live brings its parts");
+
+        // Through the global state the renderer reads.
+        Ab::gState.MenuBits.store(menu.MenuBits());
+        Ab::gState.MenuTouched.store(menu.TouchedBits());
+        sw = Ab::CurrentRemasterSwitches(true, true, false);
+        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: CurrentRemasterSwitches reads the menu's live bits");
+        Ab::gState.MenuBits.store(0U);
+        Ab::gState.MenuTouched.store(0U);
+
+        // Reset restores the title defaults (bloom on, SM3DL AO off).
+        const auto resets = menu.ResetAllVisible();
+        Require(!resets.empty() && menu.Find("post_bloom")->Current == 1 && menu.Find("post_ao")->Current == 0 &&
+                    menu.MenuBits() == 0U,
+                "remaster: Reset all restores bloom on and SM3DL's AO off");
+        Require(std::string_view(Ab::kKnownVariants[26].Name) == "bloom" &&
+                    std::string_view(Ab::kKnownVariants[27].Name) == "ao" &&
+                    Ab::ParseConfig("4 bloom ao").Variants.size() == 2U,
+                "remaster: comparison-cycle variants bloom and ao");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

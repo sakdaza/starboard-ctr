@@ -334,6 +334,11 @@ struct TitleHooks {
     // created a config/depth_prepass override file (for low-overdraw titles
     // where doubling opaque draws for a depth prepass always costs CPU time).
     bool DefaultDepthPrepassOff = false;
+    // Reset defaults of Settings > Display "Soft bloom" (config/post_bloom) and
+    // "Depth AO" (config/post_ao) for titles whose default_config ships them
+    // off (SM3DL: post_ao 0). Without a file the renderer keeps both on.
+    bool DefaultPostBloomOff = false;
+    bool DefaultPostAoOff = false;
     // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
     MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.

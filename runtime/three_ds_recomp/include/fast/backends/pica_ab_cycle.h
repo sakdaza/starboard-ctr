@@ -90,6 +90,10 @@ enum Bit : uint32_t {
     kDisableFog = 1U << 24,
     // 3D-only remaster post pass: CAS sharpening + filmic grade (config/post_grade).
     kGrade = 1U << 25,
+    // Soft bloom of the remaster pass (config/post_bloom; only with kGrade's look on).
+    kBloom = 1U << 26,
+    // Depth crease AO of the remaster pass (config/post_ao; only with kGrade's look on).
+    kAo = 1U << 27,
 };
 
 struct Variant {
@@ -97,7 +101,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 26> kKnownVariants{{
+inline constexpr std::array<Variant, 28> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -124,6 +128,8 @@ inline constexpr std::array<Variant, 26> kKnownVariants{{
     {"hdtextures", kHdTextures},
     {"nofog", kDisableFog},
     {"grade", kGrade},
+    {"bloom", kBloom},
+    {"ao", kAo},
 }};
 
 struct Config {
@@ -201,6 +207,38 @@ inline State gState;
     const uint32_t cycle = gState.Bits.load(std::memory_order_relaxed) &
                            ~gState.MenuTouched.load(std::memory_order_relaxed);
     return ((cycle ^ gState.MenuBits.load(std::memory_order_relaxed)) & bit) != 0U;
+}
+
+// The remaster pass's three switches as one frame sees them: each configured
+// value (config/post_grade, config/post_bloom, config/post_ao, read at boot)
+// turned by its bit in `toggled` (the settings menu's live choice or a
+// comparison-cycle variant). Bloom and AO never run without the grade.
+struct RemasterSwitches {
+    bool Grade = false;
+    bool Bloom = false;
+    bool Ao = false;
+};
+
+[[nodiscard]] constexpr RemasterSwitches ResolveRemasterSwitches(bool gradeConfigured, bool bloomConfigured,
+                                                                 bool aoConfigured, uint32_t toggled) noexcept {
+    RemasterSwitches out;
+    out.Grade = gradeConfigured != ((toggled & kGrade) != 0U);
+    out.Bloom = out.Grade && (bloomConfigured != ((toggled & kBloom) != 0U));
+    out.Ao = out.Grade && (aoConfigured != ((toggled & kAo) != 0U));
+    return out;
+}
+
+// The bits of `mask` turned now (cycle variant or settings menu), as Toggled().
+[[nodiscard]] inline uint32_t ToggledBits(uint32_t mask) noexcept {
+    const uint32_t cycle = gState.Bits.load(std::memory_order_relaxed) &
+                           ~gState.MenuTouched.load(std::memory_order_relaxed);
+    return (cycle ^ gState.MenuBits.load(std::memory_order_relaxed)) & mask;
+}
+
+[[nodiscard]] inline RemasterSwitches CurrentRemasterSwitches(bool gradeConfigured, bool bloomConfigured,
+                                                              bool aoConfigured) noexcept {
+    return ResolveRemasterSwitches(gradeConfigured, bloomConfigured, aoConfigured,
+                                   ToggledBits(kGrade | kBloom | kAo));
 }
 
 // True when the widened/multi-slot render, plan, and submission caches are
