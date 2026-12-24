@@ -200,7 +200,7 @@ constexpr CtrLowerScreenRect kWindowRegion{-12.0F, -kWindowDrop - 12.0F, 332.0F,
 constexpr float kTitleGuideFrameMinimumSize = 70.0F;
 constexpr float kTitleGuideFrameMaximumSize = 78.0F;
 constexpr unsigned kTitleMinimumGuideFrames = 3U;
-constexpr CtrLowerScreenRect kTitlePromptRegion{80.0F, 96.0F, 240.0F, 144.0F};
+constexpr CtrLowerScreenRect kTitlePromptRegion{32.0F, 88.0F, 288.0F, 152.0F};
 constexpr float kTitlePromptScale = 0.58F;
 constexpr CtrScreenPoint kTitlePromptLowerCenter{160.0F, 120.0F};
 constexpr CtrScreenPoint kTitlePromptUpperCenter{130.0F, 224.5F};

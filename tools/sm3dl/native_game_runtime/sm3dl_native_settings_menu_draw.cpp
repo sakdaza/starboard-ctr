@@ -184,11 +184,19 @@ const char* NativeLanguageDisplayName(ImFont* font, std::string_view code, const
 
 // --- Drawing ---------------------------------------------------------------
 
+float ThaiScaledSize(float size, std::string_view tr) noexcept {
+    if (Detail::ThaiMenuFontLoaded() && Detail::ContainsThaiUtf8(tr)) {
+        return std::round(size * 1.24F);
+    }
+    return size;
+}
+
 float TextWidth(ImFont* font, float size, const char* text) {
     if (text == nullptr) return 0.0F;
     std::string scratch;
     const std::string_view tr = Detail::TranslateThaiUiView(std::string_view(text), scratch);
-    return Detail::MeasureThaiAwareTextWidth(font, size, tr);
+    const float effSize = ThaiScaledSize(size, tr);
+    return Detail::MeasureThaiAwareTextWidth(font, effSize, tr);
 }
 
 void DrawText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32 colour, const char* text) {
@@ -196,8 +204,10 @@ void DrawText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32
     std::string scratch;
     const std::string_view tr = Detail::TranslateThaiUiView(std::string_view(text), scratch);
     ImFont* used = font != nullptr ? font : ImGui::GetFont();
-    const ImVec2 snapped(std::round(position.x), std::round(position.y));
-    Detail::AddThaiAwareText(list, used, size, snapped, colour, tr, 0.0F);
+    const float effSize = ThaiScaledSize(size, tr);
+    const float yAdj = (effSize - size) * 0.45F;
+    const ImVec2 snapped(std::round(position.x), std::round(position.y - yAdj));
+    Detail::AddThaiAwareText(list, used, effSize, snapped, colour, tr, 0.0F);
 }
 
 // The message font's strokes are thin at the menu's sizes (the owner found
