@@ -973,6 +973,49 @@ struct PicaScanoutUvParams {
 };
 static_assert(sizeof(PicaScanoutUvParams) == 48);
 
+// Uniform payload for tools/sm3dl/deko3d_scanout/scanout_post_fsh.glsl (the
+// 3D-only remaster pass, config/post_grade): the scanout UV block, then the
+// post parameters as three std140 vec4s.
+struct PicaScanoutPostParams {
+    PicaScanoutUvParams Uv;
+    float Fxaa = 0.0F;             // 1: FXAA on edge pixels
+    float SharpenStrength = 0.0F;  // CAS sharpness [0, 1]
+    float SharpenLimit = 0.0F;     // max per-channel sharpening change
+    float Grade = 0.0F;            // 1: filmic grade
+    float Exposure = 1.0F;         // linear multiplier
+    float Gamma = 1.0F;
+    float Saturation = 0.0F;       // Tonemap.fx saturation, (-1, 1)
+    float Vibrance = 0.0F;
+    float Lift = 1.0F;             // mid-tone lift k, 0 and 1 stay fixed; 1 = off
+    float Reserved[3] = {0.0F, 0.0F, 0.0F};
+};
+static_assert(sizeof(PicaScanoutPostParams) == 96);
+
+// The remaster look. Grade = the Tonemap.fx stage of Henriko Magnifico's
+// ReShade preset HenrikoMagnifico_Ultra_v8.ini shipped with his MM3D 4K pack
+// (Exposure 0.11 EV, Gamma 1.271, Saturation -0.12); sharpening = Glamarye's
+// sharp_strength 0.75 / max_sharp_diff 0.1. A small vibrance term stands in
+// for the colour his Fake GI and bloom stages add back, and the mid-tone lift
+// (k 1.15) for their brightening: measured on the Clock Tower flower room the
+// 3D area lands at luma ~65 like his reference shot instead of 60.
+[[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(const PicaScanoutUvParams& uv, bool fxaa,
+                                                                      bool grade) noexcept {
+    PicaScanoutPostParams params;
+    params.Uv = uv;
+    params.Fxaa = fxaa ? 1.0F : 0.0F;
+    params.Grade = grade ? 1.0F : 0.0F;
+    if (grade) {
+        params.SharpenStrength = 0.75F;
+        params.SharpenLimit = 0.10F;
+        params.Exposure = 1.0792F; // 2^0.11
+        params.Gamma = 1.271F;
+        params.Saturation = -0.12F;
+        params.Vibrance = 0.15F;
+        params.Lift = 1.15F;
+    }
+    return params;
+}
+
 // Uniform payload for tools/sm3dl/deko3d_scanout/scanout_fsh.glsl: scales [0,1]
 // into the rendered sub-rectangle (and optional LCD crop inside a padded
 // display transfer) and clamps at the centers of the outer valid texels so

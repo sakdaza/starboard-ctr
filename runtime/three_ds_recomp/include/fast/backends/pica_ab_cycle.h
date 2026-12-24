@@ -88,6 +88,8 @@ enum Bit : uint32_t {
     kHdTextures = 1U << 23,
     // Live toggle to disable PICA distance fog without shader recompilation (config/distance_fog).
     kDisableFog = 1U << 24,
+    // 3D-only remaster post pass: CAS sharpening + filmic grade (config/post_grade).
+    kGrade = 1U << 25,
 };
 
 struct Variant {
@@ -95,7 +97,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 25> kKnownVariants{{
+inline constexpr std::array<Variant, 26> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -121,6 +123,7 @@ inline constexpr std::array<Variant, 25> kKnownVariants{{
     {"fxaa", kFxaa},
     {"hdtextures", kHdTextures},
     {"nofog", kDisableFog},
+    {"grade", kGrade},
 }};
 
 struct Config {

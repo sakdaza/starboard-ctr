@@ -245,6 +245,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
                         bool needFxaaClass, bool is2dUi, bool noColorShader = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target);
+    // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
+    [[nodiscard]] bool FramePostPassActive() const noexcept {
+        return mScanoutVertex != nullptr &&
+               ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
+                (mFrameGradeActive && mScanoutPostFragment != nullptr));
+    }
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
                          const Deko3d::PicaTransferPlan& plan, float allocScale);
@@ -318,6 +324,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutFragment = nullptr;
     const DkShader* mScanoutFxaaFragment = nullptr;
     const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
+    const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     bool mCullInvert = false;    // config/deko3d_cull_invert
@@ -340,10 +347,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
     bool mFxaa = false;          // config/fxaa ("1": FXAA edge smoothing in scanout)
+    bool mGrade = false;         // config/post_grade ("1": 3D-only sharpen + filmic grade)
     // Per-frame snapshots of atomic / A/B toggle states so the per-draw hot
     // path avoids repeated atomic loads on every draw call.
     bool mFrameGrassEnabled = false;
     bool mFrameFxaaActive = false;
+    bool mFrameGradeActive = false;
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;

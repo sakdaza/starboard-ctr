@@ -749,6 +749,13 @@ std::vector<Row> MakeRows() {
                              OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA")), Ab::kFxaa));
     }
     {
+        // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
+        // grade under the HUD (off by default: no file = off, 1 = on; titles opt
+        // in through their default_config).
+        rows.push_back(OnOff("post_grade", "Remaster look", Applies::Now,
+                             OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE")), Ab::kGrade));
+    }
+    {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
         // Persisted cleanly to config/hd_textures ("0" when Off, deleted when On)
         // and config/hd_texture_scale ("half" when Half, deleted when Full) for
@@ -1596,6 +1603,7 @@ std::vector<Row> MakeRows() {
         placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
+    placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image"});
     if (titleHooks.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
     }
@@ -2803,7 +2811,7 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "fxaa" || row.Key == "ui_upscale") {
+    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {

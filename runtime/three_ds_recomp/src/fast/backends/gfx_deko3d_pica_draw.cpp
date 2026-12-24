@@ -62,6 +62,7 @@ constexpr uint64_t kScanoutFragmentKey = 0xDE0C3D5CA0000002ULL;
 constexpr uint64_t kDepthOnlyFragmentKey = 0xDE0C3D5CA0000003ULL;
 constexpr uint64_t kScanoutFxaaFragmentKey = 0xDE0C3D5CA0000004ULL;
 constexpr uint64_t kScanoutRoundFragmentKey = 0xDE0C3D5CA0000006ULL;
+constexpr uint64_t kScanoutPostFragmentKey = 0xDE0C3D5CA0000008ULL;
 
 std::optional<std::string> ReadFirstLine(const std::string& path) {
     std::ifstream file(path);
@@ -237,6 +238,9 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto fxaa = ReadFirstLine(SwitchPath("config/fxaa"))) {
         mFxaa = fxaa->empty() || (*fxaa)[0] != '0';
     }
+    if (const auto grade = ReadFirstLine(SwitchPath("config/post_grade"))) {
+        mGrade = grade->empty() || (*grade)[0] != '0';
+    }
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
@@ -248,9 +252,13 @@ void GfxRenderingAPIDeko3d::InitPica() {
     mDepthOnlyFragment = mShaders.Embedded(kDepthOnlyFragmentKey, std::span<const uint8_t>(kDepthOnlyFragmentDksh));
     mScanoutRoundFragment =
         mShaders.Embedded(kScanoutRoundFragmentKey, std::span<const uint8_t>(kScanoutRoundFragmentDksh));
-    Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d), cull invert %d, flip y %d, lean %d",
+    mScanoutPostFragment =
+        mShaders.Embedded(kScanoutPostFragmentKey, std::span<const uint8_t>(kScanoutPostFragmentDksh));
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d; post grade %s, configured %d), cull invert %d, "
+                "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING", mFxaa ? 1 : 0,
+                mScanoutPostFragment != nullptr ? "ready" : "MISSING", mGrade ? 1 : 0,
                 mCullInvert ? 1 : 0, mFlipY ? 1 : 0, mPicaLean ? 1 : 0);
 }
 
@@ -852,11 +860,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
+    // The 3D-only post pass (FXAA / remaster grade) runs on the top-screen
+    // target: portrait on most titles; a widescreen-widened target is the top
+    // screen by construction even when it is landscape (MM3D renders a 2x
+    // horizontal AA buffer, native 512x400 -> 2304x1920 docked).
     const bool needFxaaClass =
-        !draw.DepthOnly && draw.ColorWriteMask != 0U && target->Extent.Height > target->Extent.Width &&
-        (!target->Saw3dDrawSinceClear ||
-         (!target->FxaaAppliedSinceClear && mFrameFxaaActive && mScanoutVertex != nullptr &&
-          mScanoutFxaaFragment != nullptr));
+        !draw.DepthOnly && draw.ColorWriteMask != 0U &&
+        (target->Extent.Height > target->Extent.Width || target->Extent.Wide) &&
+        (!target->Saw3dDrawSinceClear || (!target->FxaaAppliedSinceClear && FramePostPassActive()));
     bool is2dUi = false;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
                             mGeometryCacheEnabled, program.VertexUsedBytes, program.FragmentUsedBytes, needFxaaClass,
@@ -1072,7 +1083,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         if (is3dWorld) {
             target.Saw3dDrawSinceClear = true;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
-                   mScanoutVertex != nullptr && mScanoutFxaaFragment != nullptr && mFrameFxaaActive) {
+                   FramePostPassActive()) {
             ApplyTargetFxaa(target);
         }
     }
@@ -2243,9 +2254,15 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     uvParams.MaxV = std::max(0.5F * rcpH, scaleV - 0.5F * rcpH);
     uvParams.RcpTexU = rcpW;
     uvParams.RcpTexV = rcpH;
-    std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
+    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
+    if (grade) {
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true);
+        std::memcpy(params.Cpu, &post, sizeof(post));
+    } else {
+        std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
+    }
 
-    const DkShader* shaders[] = {mScanoutVertex, mScanoutFxaaFragment};
+    const DkShader* shaders[] = {mScanoutVertex, grade ? mScanoutPostFragment : mScanoutFxaaFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
@@ -2519,13 +2536,21 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         uvParams.Reserved = 4.0F / static_cast<float>(std::max(8, std::min(placement.Viewport.Width,
                                                                           placement.Viewport.Height)));
     }
-    std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
-    const bool fxaaEnabled = !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied &&
-                             mScanoutFxaaFragment != nullptr &&
-                             (mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa));
-    const DkShader* shaders[] = {mScanoutVertex, roundMask     ? mScanoutRoundFragment
-                                                 : fxaaEnabled ? mScanoutFxaaFragment
-                                                               : mScanoutFragment};
+    const bool postEligible = !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied;
+    const bool fxaaOn = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
+    const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
+                              (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade));
+    const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
+    if (gradeEnabled) {
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true);
+        std::memcpy(params.Cpu, &post, sizeof(post));
+    } else {
+        std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
+    }
+    const DkShader* shaders[] = {mScanoutVertex, roundMask      ? mScanoutRoundFragment
+                                                 : gradeEnabled ? mScanoutPostFragment
+                                                 : fxaaEnabled  ? mScanoutFxaaFragment
+                                                                : mScanoutFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));
