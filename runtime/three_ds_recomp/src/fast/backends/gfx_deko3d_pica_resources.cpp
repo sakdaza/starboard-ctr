@@ -1,6 +1,7 @@
 // deko3d PICA resources (Switch). See gfx_deko3d_pica_resources.h.
 #if defined(__SWITCH__)
 #include "gfx_deko3d_pica_resources.h"
+#include "fast/backends/gfx_deko3d_memory_policy.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
 
@@ -267,13 +268,19 @@ bool PicaResources::Init(Device& device) {
     // = 64 MiB, 9 CpuCached geometry slabs = 144 MiB, covering the 128 MiB live
     // budget with headroom so overworld transitions never trigger mid-frame
     // 16 MiB dkMemBlockCreate kernel stalls) while applet mode stays lean.
-    uint64_t totalProcessMemory = 0U;
-    const bool fullTitleOverrideRam =
-        R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-        totalProcessMemory >= (2560ULL << 20);
-    mWarmImageSlabs = fullTitleOverrideRam ? 4U : 2U;
-    mWarmLargeImageSlabs = fullTitleOverrideRam ? 2U : 1U;
-    mWarmGeometrySlabs = fullTitleOverrideRam ? 9U : 1U;
+    // The reserve is memalign()ed from the newlib heap, so the tier follows
+    // the heap capacity, not the process total (gfx_deko3d_memory_policy.h:
+    // a 1536 MiB heap in a 3285 MiB process ran docked 1080p out of memory).
+    const uint64_t heapCapacity = MemoryPolicy::QueryHeapCapacityBytes();
+    const uint64_t totalProcessMemory = MemoryPolicy::QueryProcessTotalBytes();
+    const bool fullTitleOverrideRam = MemoryPolicy::IsFullRam(totalProcessMemory, heapCapacity);
+    const MemoryPolicy::WarmReserve warmReserve = MemoryPolicy::ComputeWarmReserve(fullTitleOverrideRam);
+    mWarmImageSlabs = warmReserve.ImageSlabs;
+    mWarmLargeImageSlabs = warmReserve.LargeImageSlabs;
+    mWarmGeometrySlabs = warmReserve.GeometrySlabs;
+    Log("resources: warm reserve %s (heap %llu MiB, process %llu MiB)", fullTitleOverrideRam ? "full" : "lean",
+        static_cast<unsigned long long>(heapCapacity >> 20),
+        static_cast<unsigned long long>(totalProcessMemory >> 20));
 
     // Pre-warm one 8 MiB + one 4 MiB CPU-cached staging block at boot (12 MiB
     // total, within the 16 MiB permanent warm budget) so 2048x1024 UI icon
@@ -378,8 +385,8 @@ bool PicaResources::Init(Device& device) {
         // pre-warm the full 10-slab (160 MiB) image reserve plus an extra 8 MiB
         // staging block during boot so mid-gameplay area loads never stall the
         // render thread on 8-10 ms Horizon dkMemBlockCreate kernel ioctls.
-        if (fullTitleOverrideRam && mTexturePack && mTexturePackConfigured) {
-            constexpr size_t kHdPackWarmImageSlabs = 10U;
+        if (warmReserve.HdPackImageSlabs != 0U && mTexturePack && mTexturePackConfigured) {
+            const size_t kHdPackWarmImageSlabs = warmReserve.HdPackImageSlabs;
             if (mWarmImageSlabs < kHdPackWarmImageSlabs) {
                 mWarmImageSlabs = kHdPackWarmImageSlabs;
             }
@@ -398,9 +405,9 @@ bool PicaResources::Init(Device& device) {
                     mImageSlabEmptySince.push_back(~0ULL);
                 }
             }
-            if (DkMemBlock extraStaging = device.MakeBlock(
+            if (DkMemBlock extraStaging = warmReserve.HdPackExtraStaging ? device.MakeBlock(
                     8U << 20, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
-                    "prewarm hd large staging");
+                    "prewarm hd large staging") : nullptr;
                 extraStaging != nullptr) {
                 mLargeStagingPool.push_back({extraStaging, 8U << 20, kLargeStagingNeverUsedFrame});
             }
@@ -420,13 +427,10 @@ bool PicaResources::Init(Device& device) {
     }
     std::ifstream budget(SwitchPath("config/gl_texture_budget_mb"));
     const std::string text((std::istreambuf_iterator<char>(budget)), std::istreambuf_iterator<char>());
-    uint64_t packDefaultBudgetBytes = 256ULL << 20;
-    if (mTexturePack && fullTitleOverrideRam) {
-        // Full title-override RAM (~3.2 GiB): give HD texture packs a 512 MiB
-        // residency budget so large overworld packs stay resident across area
-        // transitions instead of evicting and re-uploading every region change.
-        packDefaultBudgetBytes = 512ULL << 20;
-    }
+    // Full title-override heap (~3.2 GiB): HD texture packs get a 512 MiB
+    // residency budget so large overworld packs stay resident across area
+    // transitions; smaller heaps keep 256 MiB (gfx_deko3d_memory_policy.h).
+    const uint64_t packDefaultBudgetBytes = warmReserve.PackBudgetBytes;
     const uint64_t defaultBudgetBytes = mTexturePack ? packDefaultBudgetBytes : PicaGlResidency::Policy{}.BudgetBytes;
     mBudgetBytes = PicaGlResidency::ParseBudgetBytes(text, defaultBudgetBytes);
     if (std::ifstream trim(SwitchPath("config/gl_uniform_trim")); trim) {

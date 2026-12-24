@@ -1,6 +1,7 @@
 // deko3d device layer (Switch). See gfx_deko3d_device.h.
 #if defined(__SWITCH__)
 #include "gfx_deko3d_device.h"
+#include "fast/backends/gfx_deko3d_memory_policy.h"
 
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -440,11 +441,10 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     // Title Override RAM, 4 MiB in applet mode) so heavy overworld burst frames
     // never stall the render thread on a CpuUncached dkMemBlockCreate remap.
     {
-        uint64_t totalProcessMemory = 0U;
-        const bool fullTitleOverrideRam =
-            R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-            totalProcessMemory >= (2560ULL << 20);
-        mStreamBlockBytes = fullTitleOverrideRam ? (10U << 20) : kStreamBlockBytes;
+        // Sized from the newlib heap the blocks come from (gfx_deko3d_memory_policy.h).
+        const uint32_t reserveStreamBytes =
+            MemoryPolicy::ComputeWarmReserve(MemoryPolicy::QueryFullRam()).StreamBlockBytes;
+        mStreamBlockBytes = reserveStreamBytes != 0U ? reserveStreamBytes : kStreamBlockBytes;
         for (FrameSlot& slot : mSlots) {
             DkMemBlock block =
                 MakeBlock(mStreamBlockBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "prewarm stream");

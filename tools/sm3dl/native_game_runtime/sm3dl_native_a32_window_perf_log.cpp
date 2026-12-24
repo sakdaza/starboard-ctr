@@ -32,6 +32,8 @@ unsigned mesa_switch_get_stats(uint64_t* out, unsigned count) __attribute__((wea
 const char* mesa_switch_shader_cache_status(void) __attribute__((weak));
 extern struct mallinfo __malloc_current_mallinfo __attribute__((weak));
 extern size_t __malloc_max_sbrked_mem __attribute__((weak));
+extern char* fake_heap_start;
+extern char* fake_heap_end;
 }
 
 namespace Sm3dlA32Window {
@@ -591,6 +593,11 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
         if (&__malloc_max_sbrked_mem != nullptr) {
           const volatile size_t& peak = __malloc_max_sbrked_mem;
           perf << " heap_arena_peak_mb=" << (static_cast<double>(peak) / kMb);
+        }
+        // The newlib heap's hard cap: arena reaching it is std::bad_alloc.
+        if (fake_heap_end > fake_heap_start) {
+          perf << " heap_cap_mb="
+               << (static_cast<double>(fake_heap_end - fake_heap_start) / kMb);
         }
         const uint32_t heapEvery =
             switchHeapCheckWindows != 0U ? switchHeapCheckWindows : 20U;
