@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <vector>
@@ -26,6 +27,11 @@ void WritePngFromRgb8Framebuffer(
 // Same bytes, in memory (tests).
 std::vector<uint8_t> EncodePngFromRgb8(uint32_t width, uint32_t height,
                                        const std::vector<uint8_t>& rgb);
+
+// The checksums of that encoder, continued over `size` more bytes (as zlib's
+// crc32()/adler32(): start from 0 and 1).
+uint32_t PngCrc32Update(uint32_t crc, const uint8_t* data, size_t size);
+uint32_t PngAdler32Update(uint32_t adler, const uint8_t* data, size_t size);
 
 // The path asks for PNG (.png extension, case-insensitive).
 bool ScreenshotPathIsPng(const std::filesystem::path& path);

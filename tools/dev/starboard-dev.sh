@@ -151,7 +151,8 @@ run_tests() {
           sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
           sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
           sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
-          sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests
+          sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests \
+          sm3dl_demo_host_png_tests
         for t in ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
                  ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
                  starboard_coop_tests starboard_coop_input_tests \
@@ -164,7 +165,8 @@ run_tests() {
                  sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
                  sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
                  sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
-                 sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests; do
+                 sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests \
+                 sm3dl_demo_host_png_tests; do
           echo "--- $t ---"
           "/devbuild/build-starboard-host/$t"
         done
