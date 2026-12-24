@@ -147,7 +147,7 @@ run_tests() {
           sm3dl_native_pica_visual_frame_equivalence_tests \
           sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
           starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
+          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
           sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
           sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
           sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
@@ -161,7 +161,7 @@ run_tests() {
                  sm3dl_native_pica_visual_frame_equivalence_tests \
                  sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
                  starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
+                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
                  sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
                  sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
                  sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
