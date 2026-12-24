@@ -6881,6 +6881,78 @@ int main() {
     std::filesystem::remove_all(saveDataPath, removeError);
     std::filesystem::remove_all(saveDataPath.string() + "-backups", removeError);
 
+    // OpenProcess (0x33) + ControlProcessMemory (0x70) protect path used by
+    // Luma3DS/Magikoopa code patches.
+    {
+        NativeA32CtrHostServices procHost(MakeConfig());
+        const sm3dl::recomp::a32::Registry procRegistry{};
+        NativeA32Process procProcess(procRegistry, procHost);
+        MakeGuestThreads(procProcess);
+        GuestThreads procGuest{procHost, procProcess};
+        constexpr uint32_t kPatchAddr = 0x007CF000U;
+        constexpr uint32_t kPatchSize = 0x00004000U;
+        std::vector<uint8_t> patchBytes(kPatchSize, 0U);
+        Require(procProcess.Memory().MapRegion(
+                    {"patch_data", kPatchAddr, kPatchSize, true, false, patchBytes}),
+                "cannot map patch data region for ControlProcessMemory test");
+
+        // GetProcessId(CUR_PROCESS) -> OpenProcess(pid) -> ControlProcessMemory(RWX) -> QueryMemory -> CloseHandle.
+        procGuest.State(0).r[1] = 0xFFFF8001U;
+        Require(procGuest.Svc(0, 0x35) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] == 0U && procGuest.State(0).r[1] != 0U,
+                "GetProcessId(CUR_PROCESS) failed");
+        const uint32_t pid = procGuest.State(0).r[1];
+
+        procGuest.State(0).r[1] = pid + 1U;
+        Require(procGuest.Svc(0, 0x33) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] != 0U && procGuest.State(0).r[1] == 0U,
+                "OpenProcess accepted an unknown pid");
+
+        procGuest.State(0).r[1] = pid;
+        Require(procGuest.Svc(0, 0x33) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] == 0U && procGuest.State(0).r[1] != 0U,
+                "OpenProcess(self) failed");
+        const uint32_t procHandle = procGuest.State(0).r[1];
+
+        procGuest.State(0).r[1] = procHandle;
+        Require(procGuest.Svc(0, 0x35) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] == 0U && procGuest.State(0).r[1] == pid,
+                "GetProcessId(opened process handle) failed");
+
+        auto callControlProcMem = [&](uint32_t handle, uint32_t addr, uint32_t sz,
+                                      uint32_t op, uint32_t perm) {
+            auto& s = procGuest.State(0);
+            s.r[0] = handle;
+            s.r[1] = addr;
+            s.r[2] = 0U;
+            s.r[3] = sz;
+            s.r[4] = op;
+            s.r[5] = perm;
+            Require(procGuest.Svc(0, 0x70) == NativeA32HostAction::Resume,
+                    "ControlProcessMemory did not resume");
+            return s.r[0];
+        };
+        Require(callControlProcMem(0x12345678U, kPatchAddr, kPatchSize, 6U, 7U) != 0U,
+                "ControlProcessMemory accepted invalid process handle");
+        Require(callControlProcMem(procHandle, kPatchAddr + 4U, kPatchSize, 6U, 7U) != 0U,
+                "ControlProcessMemory accepted misaligned address");
+        Require(callControlProcMem(procHandle, kPatchAddr, kPatchSize, 6U, 0x10U) != 0U,
+                "ControlProcessMemory accepted invalid permission bits");
+        Require(callControlProcMem(procHandle, kPatchAddr, kPatchSize, 6U, 7U) == 0U,
+                "ControlProcessMemory(MEMOP_PROT, RWX) failed");
+
+        // Verify QueryMemory now reports RWX (7) for the protected region.
+        procGuest.State(0).r[2] = kPatchAddr;
+        Require(procGuest.Svc(0, 0x02) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] == 0U && procGuest.State(0).r[3] == 7U,
+                "QueryMemory did not report updated RWX permissions");
+
+        procGuest.State(0).r[0] = procHandle;
+        Require(procGuest.Svc(0, 0x23) == NativeA32HostAction::Resume &&
+                    procGuest.State(0).r[0] == 0U,
+                "CloseHandle(process) failed");
+    }
+
     std::cout << "sm3dl_native_a32_ctr_host_tests: ok\n";
     return 0;
 }

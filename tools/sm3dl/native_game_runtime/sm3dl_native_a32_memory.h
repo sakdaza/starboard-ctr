@@ -178,6 +178,7 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     // the next region is mapped.
     std::vector<NativeA32MemoryRegionInfo> Regions() const;
     uint64_t WriteGeneration() const;
+    uint64_t ExclusiveTokenForAddress(uint32_t address) const noexcept;
     // Fast global snapshot certificate: returns non-zero mRangeGeneration when
     // per-page write versions are valid and no writable pointers have escaped.
     // Two equal non-zero tokens prove zero writes occurred anywhere in guest RAM
