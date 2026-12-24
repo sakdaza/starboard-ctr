@@ -649,17 +649,34 @@ inline uint64_t UpsertPendingPicaFill(std::vector<PendingPicaFill>& pending, uin
 // ---- display transfer -------------------------------------------------------
 
 // Ranks render targets sharing a colour VRAM address with a display transfer:
-//   2 = exact native dimension match (or exact width covering offset + output)
+//   2 = exact native dimension match (or exact width covering offset + output,
+//       or exact OutputHeight match when scaling == 0 at offset 0 so WriteSerial
+//       breaks the tie between a shared 240x400 upper target and a 240x320 lower target)
 //   1 = containing target (sub-rectangle transfer inside a larger target)
 //   0 = fallback (mismatched dimensions before the matching target exists)
 [[nodiscard]] constexpr uint32_t PicaTransferTargetMatchTier(
     uint32_t targetWidth, uint32_t targetHeight, uint32_t inputWidth, uint32_t inputHeight,
-    uint32_t inputLineOffset, uint32_t outputHeight) noexcept {
+    uint32_t inputLineOffset, uint32_t outputHeight, uint32_t scaling = 0U) noexcept {
     if (inputLineOffset == 0U) {
         if (targetWidth == inputWidth && targetHeight == inputHeight) {
             return 2U;
         }
+        // Titles sharing a 240x400 colour buffer across top and bottom screens
+        // may issue the lower-screen display transfer with InputSize=240x400
+        // (stride height) and OutputSize=240x320 while drawing the lower screen
+        // into a 240x320 render target at the same address. Rank it at tier 2
+        // (only when unscaled) so WriteSerial recency selects whichever target
+        // was drawn most recently without letting a stale short target beat a
+        // live full-height target.
+        if (scaling == 0U && outputHeight != 0U && outputHeight < inputHeight &&
+            targetWidth == inputWidth && targetHeight == outputHeight) {
+            return 2U;
+        }
         if (targetWidth >= inputWidth && targetHeight >= inputHeight) {
+            return 1U;
+        }
+        if (scaling == 0U && outputHeight != 0U && outputHeight < inputHeight &&
+            targetWidth >= inputWidth && targetHeight == outputHeight) {
             return 1U;
         }
         return 0U;
@@ -732,7 +749,11 @@ struct PicaTransferPlan {
     // [sourceNativeHeight - InputLineOffset - readRows, sourceNativeHeight - InputLineOffset).
     uint32_t effectiveSourceHeight = sourceNativeHeight;
     uint32_t effectiveInputHeight = transfer.InputHeight;
-    const bool subRect = transfer.InputLineOffset != 0U || transfer.InputHeight < sourceNativeHeight;
+    if (transfer.InputLineOffset == 0U && scaling == 0U &&
+        sourceNativeHeight == transfer.OutputHeight && transfer.InputHeight > sourceNativeHeight) {
+        effectiveInputHeight = sourceNativeHeight;
+    }
+    const bool subRect = transfer.InputLineOffset != 0U || effectiveInputHeight < sourceNativeHeight;
     if (subRect) {
         if (transfer.InputLineOffset >= sourceNativeHeight) {
             return fail("PICA display transfer starts past its target");

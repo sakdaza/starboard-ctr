@@ -9720,6 +9720,64 @@ int main() {
                     wf.Stats().ComposedLowerHudFrames == composedBeforeClear + 1U &&
                     wf.Stats().LiftedLowerHudDraws == liftedBeforeClear + 2U,
                 "LowerHudSuppressOnLowerDimOverlay must restore lifted lower HUD once dim scrim clears");
+
+        // Verify unified display-transfer classification & OutlinePixels / RequireLowerHudMatch:
+        // (1) Tiled (dontSwizzle=1, bit 5) and 2:1 XY bloom (scaling=2, bits 24..25) transfers
+        //     must NOT be misclassified as LCD upper/lower scanouts.
+        // (2) 2x-SSAA 480x400 transfers with scaling=1 (2:1 X -> 240x400) MUST still be
+        //     classified as upper LCD transfers so 2x-SSAA composition works cleanly.
+        // (3) LowerHudRegion::OutlinePixels forwards scaled glyph outline, and
+        //     RequireLowerHudMatch activates only while a lower HUD region matches.
+        prof.LowerHudRegions[0].OutlinePixels = 1.5F;
+        CtrTitleProfile::LowerScreenAutoModeRule cardRule{};
+        cardRule.Action = LowerScreenAutoAction::AutoCornerCard;
+        cardRule.MinTexturedDraws = 1U;
+        cardRule.MaxTexturedDraws = 16U;
+        cardRule.RequireNoLowerHudMatch = false;
+        cardRule.RequireLowerHudMatch = true;
+        cardRule.EnterStreak = 1U;
+        cardRule.ExitStreak = 4U;
+        prof.AddLowerAutoModeRule(cardRule);
+        wf.ApplyProfileLayout(prof);
+        wf.SetLowerAutoModeRules(prof.LowerAutoModeRules.data(), prof.LowerAutoModeRuleCount);
+
+        Sm3dlPicaDisplayTransfer tiledAuxXfer = lowerXfer;
+        tiledAuxXfer.Flags = 0x20U; // dontSwizzle=1 (tiled internal copy)
+        Sm3dlPicaDisplayTransfer bloomXfer = upperXfer;
+        bloomXfer.InputSize = (400U << 16U) | 240U;
+        bloomXfer.OutputSize = (400U << 16U) | 240U;
+        bloomXfer.Flags = (2U << 24U); // scaling=2 (2:1 XY -> 120x200)
+        Sm3dlPicaDisplayTransfer ssaaUpperXfer = upperXfer;
+        ssaaUpperXfer.InputSize = (400U << 16U) | 480U;
+        ssaaUpperXfer.OutputSize = (400U << 16U) | 480U;
+        ssaaUpperXfer.Flags = (1U << 24U); // scaling=1 (2:1 X -> 240x400)
+
+        const uint64_t composedBeforeAux = wf.Stats().ComposedLowerHudFrames;
+        Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+        Require(wf.SubmitDisplayTransfer(tiledAuxXfer, nullptr, &err, nullptr), err);
+        Require(wf.SubmitDisplayTransfer(bloomXfer, nullptr, &err, nullptr), err);
+        Require(wf.SubmitDisplayTransfer(ssaaUpperXfer, nullptr, &err, nullptr), err);
+        Require(wf.SubmitDrawPacket(standaloneGem, &err), err);
+        Require(wf.SubmitDrawPacket(digit1, &err), err);
+        Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+        const auto auxDraws = q.TakePendingDraws();
+        Require(auxDraws.size() == 3U &&
+                    wf.Stats().ComposedLowerHudFrames == composedBeforeAux + 1U,
+                "2x-SSAA scaling=1 upper transfer must compose while tiled/bloom aux transfers are ignored");
+        Require(auxDraws[2].State.Viewport.GlyphOutline > 0.5F,
+                "LowerHudRegion::OutlinePixels must set GlyphOutline on lifted HUD draws");
+        Require(wf.ActiveAutoModeIndex() == 0,
+                "RequireLowerHudMatch auto-mode rule must activate when lower HUD matches");
+        // A 0-draw lower pass must NOT fast-exit RequireLowerHudMatch (prevents
+        // single-frame flicker on blank/half-rate lower passes), while a real
+        // non-HUD screen (draws > 0, no HUD match) fast-exits immediately.
+        (void)runCustomLower({});
+        Require(wf.ActiveAutoModeIndex() == 0,
+                "0-draw lower pass must not fast-exit RequireLowerHudMatch");
+        const auto noHudDraws = runCustomLower({opaqueOverlay});
+        (void)noHudDraws;
+        Require(wf.ActiveAutoModeIndex() == -1,
+                "RequireLowerHudMatch auto-mode rule must fast-exit when lower HUD stops matching");
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

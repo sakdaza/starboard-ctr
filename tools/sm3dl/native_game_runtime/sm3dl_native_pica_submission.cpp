@@ -562,6 +562,7 @@ void Sm3dlNativePicaSubmissionQueue::SetTexturePayloadTransform(
     BatchAwareQueueLock guard(this, mQueueMutex);
     mTexturePayloadTransform = std::move(transform);
     mTextureSnapshotCache.clear();
+    mTextureSnapshotCacheBytes = 0U;
     mTextureSnapshotL1.clear();
 }
 
@@ -670,6 +671,58 @@ void Sm3dlNativePicaSubmissionQueue::RebuildGeometryLru() {
             });
   for (auto* node : nodes) {
     AppendGeometryLruTail(node);
+  }
+}
+
+void Sm3dlNativePicaSubmissionQueue::EvictTextureSnapshotCacheIfNeeded() {
+  constexpr size_t kTargetBytes = (kTextureSnapshotCacheMaxBytes * 3U) / 4U;
+  constexpr size_t kTargetEntries = (kTextureSnapshotCacheMaxEntries * 3U) / 4U;
+  if ((mTextureSnapshotCacheBytes <= kTextureSnapshotCacheMaxBytes &&
+       mTextureSnapshotCache.size() <= kTextureSnapshotCacheMaxEntries) ||
+      mTextureSnapshotCache.empty()) {
+    return;
+  }
+  struct Candidate {
+    uint64_t LastUsedSequence = 0U;
+    size_t Bytes = 0U;
+    TextureSnapshotCacheMap::iterator Iterator;
+  };
+  std::vector<Candidate> candidates;
+  candidates.reserve(mTextureSnapshotCache.size());
+  size_t totalBytes = 0U;
+  for (auto it = mTextureSnapshotCache.begin();
+       it != mTextureSnapshotCache.end(); ++it) {
+    size_t bytes =
+        it->second.SourceBytes != nullptr ? it->second.SourceBytes->size() : 0U;
+    if (it->second.ResolvedBytes != nullptr &&
+        it->second.ResolvedBytes != it->second.SourceBytes) {
+      bytes += it->second.ResolvedBytes->size();
+    }
+    totalBytes += bytes;
+    candidates.push_back({it->second.LastUsedSequence, bytes, it});
+  }
+  mTextureSnapshotCacheBytes = totalBytes;
+  if (mTextureSnapshotCacheBytes <= kTextureSnapshotCacheMaxBytes &&
+      mTextureSnapshotCache.size() <= kTextureSnapshotCacheMaxEntries) {
+    return;
+  }
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& lhs, const Candidate& rhs) {
+              return lhs.LastUsedSequence < rhs.LastUsedSequence;
+            });
+  for (const Candidate& candidate : candidates) {
+    if (mTextureSnapshotCacheBytes <= kTargetBytes &&
+        mTextureSnapshotCache.size() <= kTargetEntries) {
+      break;
+    }
+    const size_t hash = TextureSnapshotKeyHash{}(candidate.Iterator->first);
+    mTextureSnapshotL1.Erase(hash, &*candidate.Iterator);
+    if (mTextureSnapshotCacheBytes >= candidate.Bytes) {
+      mTextureSnapshotCacheBytes -= candidate.Bytes;
+    } else {
+      mTextureSnapshotCacheBytes = 0U;
+    }
+    mTextureSnapshotCache.erase(candidate.Iterator);
   }
 }
 
@@ -2104,6 +2157,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                         }
                     }
                     if (verified) {
+                        cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
                         if (mRuntimeProfilingEnabled) {
                             ++mRuntimeProfile.TextureSnapshotCacheHits;
                         }
@@ -2230,6 +2284,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             cachedNode->second.ResolvedBytes != nullptr &&
             cachedNode->second.SourceBytes->size() == *byteCount &&
             cachedNode->second.SourceWriteGeneration == *sourceWriteGeneration) {
+            cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
             if (mRuntimeProfilingEnabled) {
                 ++mRuntimeProfile.TextureSnapshotCacheHits;
             }
@@ -2355,14 +2410,33 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             if (*baseLevelBytes != entry.ResolvedBytes->size())
                 mCounters.HashedBytes += *baseLevelBytes;
             }
+            const auto textureEntryBytes = [](const TextureSnapshotCacheEntry& e) noexcept -> size_t {
+                size_t bytes = e.SourceBytes != nullptr ? e.SourceBytes->size() : 0U;
+                if (e.ResolvedBytes != nullptr && e.ResolvedBytes != e.SourceBytes) {
+                    bytes += e.ResolvedBytes->size();
+                }
+                return bytes;
+            };
+            entry.LastUsedSequence = ++mTextureSnapshotSequence;
+            const size_t newBytes = textureEntryBytes(entry);
             if (cachedNode != nullptr) {
+                const size_t oldBytes = textureEntryBytes(cachedNode->second);
+                if (mTextureSnapshotCacheBytes >= oldBytes) {
+                    mTextureSnapshotCacheBytes -= oldBytes;
+                } else {
+                    mTextureSnapshotCacheBytes = 0U;
+                }
+                mTextureSnapshotCacheBytes += newBytes;
                 cachedNode->second = std::move(entry);
             } else {
+                mTextureSnapshotCacheBytes += newBytes;
                 auto [inserted, _] =
                     mTextureSnapshotCache.emplace(key, std::move(entry));
                 cachedNode = &*inserted;
                 mTextureSnapshotL1.Insert(l1Set, cachedNode);
             }
+        } else if (cachedNode != nullptr) {
+            cachedNode->second.LastUsedSequence = ++mTextureSnapshotSequence;
         }
         cachedNode->second.SourceWriteGeneration = sourceWriteGeneration.value_or(0U);
         cachedNode->second.LastVerifiedGlobalCert = 0U;
@@ -2627,8 +2701,8 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         mRuntimeProfilingEnabled ? RuntimeProfileClock::now()
                                  : RuntimeProfileClock::time_point{};
     // One-shot per-draw overrides cover this draw only, also when it is rejected.
-    const uint16_t overrideMask =
-        std::exchange(mNextDrawOverrideMask, uint16_t{0U});
+    const uint32_t overrideMask =
+        std::exchange(mNextDrawOverrideMask, uint32_t{0U});
     if ((overrideMask & kOverrideUniformMask) != 0U) {
         if ((overrideMask & kOverrideRowAdd) != 0U &&
             static_cast<size_t>(mNextDrawRowAddFirst) + mNextDrawRowAdd.size() <=
@@ -2910,6 +2984,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             if ((overrideMask & kOverrideGlyphOutline) == 0U) {
                 submission.State.Viewport.GlyphOutline = 0.0F;
             }
+            if ((overrideMask & kOverrideViewportSubpixelShift) == 0U) {
+                submission.State.Viewport.SubpixelShiftX = 0.0F;
+                submission.State.Viewport.SubpixelShiftY = 0.0F;
+            }
             if (moved.Mode == Sm3dlPicaScissorMode::Include) {
                 submission.State.Scissor = moved;
 #if !defined(__SWITCH__)
@@ -2964,6 +3042,16 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         if ((overrideMask & kOverrideColorTarget) != 0U && mNextDrawColorTarget != 0U) {
             submission.State.Framebuffer.ColorPhysicalAddress = mNextDrawColorTarget;
         }
+        if ((overrideMask & kOverrideFramebufferHeight) != 0U && mNextDrawFramebufferHeight != 0U) {
+            submission.State.Framebuffer.Height = mNextDrawFramebufferHeight;
+        }
+        if ((overrideMask & kOverrideViewportSubpixelShift) != 0U) {
+            submission.State.Viewport.SubpixelShiftX = mNextDrawViewportSubpixelShiftX;
+            submission.State.Viewport.SubpixelShiftY = mNextDrawViewportSubpixelShiftY;
+        } else {
+            submission.State.Viewport.SubpixelShiftX = 0.0F;
+            submission.State.Viewport.SubpixelShiftY = 0.0F;
+        }
         if ((overrideMask & kOverrideVertexSlice) != 0U && !submission.State.VertexInput.Indexed) {
             const uint32_t origCount = submission.State.VertexInput.VertexCount;
             if (mNextDrawVertexOffsetAdd >= origCount || mNextDrawVertexCount == 0U) {
@@ -3017,6 +3105,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         for (uint8_t i = 0U; i < certStamps.Count; ++i) {
             *certStamps.Targets[i] = drawGlobalCert;
         }
+    }
+    if (mTextureSnapshotCacheBytes > kTextureSnapshotCacheMaxBytes ||
+        mTextureSnapshotCache.size() > kTextureSnapshotCacheMaxEntries) {
+        EvictTextureSnapshotCacheIfNeeded();
     }
     if (mRuntimeProfilingEnabled) {
         mRuntimeProfile.TextureCaptureNanoseconds +=
@@ -4036,6 +4128,18 @@ bool Sm3dlNativePicaSubmissionQueue::RestoreState(
         mRestoredDisplayTransfersAwaitingTarget =
             std::move(restoredTransfers);
         mTextureSnapshotCache = std::move(textureSnapshotCache);
+        mTextureSnapshotCacheBytes = 0U;
+        mTextureSnapshotSequence = 0U;
+        for (auto& [k, e] : mTextureSnapshotCache) {
+            (void)k;
+            e.LastUsedSequence = ++mTextureSnapshotSequence;
+            if (e.SourceBytes != nullptr) {
+                mTextureSnapshotCacheBytes += e.SourceBytes->size();
+            }
+            if (e.ResolvedBytes != nullptr && e.ResolvedBytes != e.SourceBytes) {
+                mTextureSnapshotCacheBytes += e.ResolvedBytes->size();
+            }
+        }
         mGeometrySnapshotCache = std::move(geometrySnapshotCache);
         RebuildGeometryLru();
         mTextureSnapshotL1.clear();

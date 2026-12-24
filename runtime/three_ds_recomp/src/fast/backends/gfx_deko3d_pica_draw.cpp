@@ -432,7 +432,8 @@ void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
         const auto [key, source] = mTargets.FindColor(
             direct.TargetNamespace, direct.InputAddress,
             direct.InputWidth, direct.InputHeight,
-            direct.InputLineOffset, direct.OutputHeight);
+            direct.InputLineOffset, direct.OutputHeight,
+            direct.Plan.Linear ? 1U : 0U);
         if (source == nullptr) {
             return;
         }
@@ -1771,7 +1772,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     EnsureFrame();
     const auto [key, source] =
         mTargets.FindColor(transfer.RenderTargetNamespace, transfer.InputPhysicalAddress, transfer.InputWidth,
-                           transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight);
+                           transfer.InputHeight, transfer.InputLineOffset, transfer.OutputHeight,
+                           (transfer.Flags >> 24U) & 3U);
     if (source == nullptr) {
         if (transfer.Present) {
             if (PicaDisplay* preserved = mTargets.FindDisplay(transfer.RenderTargetNamespace,
@@ -2411,6 +2413,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     dkCmdBufBindColorState(cmd, &colorState);
     DkColorWriteState writeState;
     dkColorWriteStateDefaults(&writeState);
+    if (!overlay && !roundMask && !(mPicaLean && placement.CoversWindow)) {
+        dkColorWriteStateSetMask(&writeState, 0, DkColorMask_RGB);
+    }
     dkCmdBufBindColorWriteState(cmd, &writeState);
 
     ApplyDkViewport(cmd, static_cast<float>(placement.Viewport.X), static_cast<float>(placement.Viewport.Y),

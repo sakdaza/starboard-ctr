@@ -818,6 +818,17 @@ private:
   std::optional<std::pair<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission,
                           uint64_t>>
       lastPresentedVisual;
+  // Render-thread record of the step picture's lower-screen PiP/minimap/modal
+  // overlay presentations, replayed on paired 60 FPS in-between frames before
+  // deferred ImGui chrome so lower overlays never flicker away on odd frames.
+  struct LastStepBottomPresent {
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission Selection{};
+    uint64_t Namespace = 0U;
+    Sm3dl::Renderer::PicaPresentationMode Mode =
+        Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay;
+  };
+  std::vector<LastStepBottomPresent> lastStepBottomPresents;
+  std::atomic<bool> settingsMenuOpenForRender{false};
   // Cumulative counters for logs/perf.txt (written by the render thread,
   // read by the guest thread under the mutex).
   struct VisualUnmatchedTotals {

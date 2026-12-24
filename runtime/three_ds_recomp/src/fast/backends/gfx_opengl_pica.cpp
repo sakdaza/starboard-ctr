@@ -5684,7 +5684,7 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             }
             const uint32_t tier = Fast::Deko3d::PicaTransferTargetMatchTier(
                 it->first.Width, it->first.Height, transfer.InputWidth, transfer.InputHeight,
-                transfer.InputLineOffset, transfer.OutputHeight);
+                transfer.InputLineOffset, transfer.OutputHeight, scaling);
             if (source == mNativePica->Targets.end() || tier > bestTier ||
                 (tier == bestTier && it->second.WriteSerial > source->second.WriteSerial)) {
                 source = it;
@@ -5702,8 +5702,13 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
 
         uint32_t effectiveSourceHeight = source->first.Height;
         uint32_t effectiveInputHeight = transfer.InputHeight;
+        if (transfer.InputLineOffset == 0U && scaling == 0U &&
+            source->first.Height == transfer.OutputHeight &&
+            transfer.InputHeight > source->first.Height) {
+            effectiveInputHeight = source->first.Height;
+        }
         const bool subRect =
-            transfer.InputLineOffset != 0U || transfer.InputHeight < source->first.Height;
+            transfer.InputLineOffset != 0U || effectiveInputHeight < source->first.Height;
         if (subRect) {
             if (transfer.InputLineOffset >= source->first.Height) {
                 throw std::runtime_error("PICA display transfer starts past its target");

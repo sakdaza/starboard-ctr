@@ -324,9 +324,10 @@ void NativeA32WindowSession::Setup() {
   // system language unless overridden by config/language (or SM3DL_LANGUAGE),
   // skipping system-language lookup on deterministic benchmarks/timelines.
   std::string langDetectError;
+  std::optional<uint8_t> detectedSystemRegion;
   auto detectedLanguages = Sm3dlNativeGame::TryDetectGameLanguages(
       manifest->RomFsImagePath, manifest->RomFsImageOffset,
-      manifest->RomFsImageSize, &langDetectError);
+      manifest->RomFsImageSize, &langDetectError, &detectedSystemRegion);
   if (detectedLanguages.empty()) {
     detectedLanguages.push_back({"en", "English", 1U});
   }
@@ -378,9 +379,13 @@ void NativeA32WindowSession::Setup() {
       languageJsonPath, detectedLanguages, legacyLanguageJsonPath,
       activeLanguage.SystemId);
   hostConfig.SystemLanguage = activeLanguage.SystemId;
+  if (detectedSystemRegion.has_value()) {
+    hostConfig.SystemRegion = *detectedSystemRegion;
+  }
   std::fprintf(stderr,
-               "SM3DL_LANGUAGE detected=%zu configured=%s active=%s(%u) ui=%s switch_sys=%d\n",
+               "SM3DL_LANGUAGE detected=%zu region=%u configured=%s active=%s(%u) ui=%s switch_sys=%d\n",
                detectedLanguages.size(),
+               static_cast<unsigned>(hostConfig.SystemRegion),
                configuredLanguageCode.empty() ? "auto" : configuredLanguageCode.c_str(),
                activeLanguage.Code.c_str(),
                static_cast<unsigned>(activeLanguage.SystemId),
@@ -1281,6 +1286,8 @@ void NativeA32WindowSession::Setup() {
         }
         filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
         filter.SetWidenDepthTestedOrthoDraws(titleProfile.WidenDepthTestedOrthoDraws);
+        filter.SetAllowPassthroughUpper2d(titleProfile.AllowPassthroughUpper2d);
+        filter.SetStretchDepthTestedOrthoDraws(titleProfile.StretchDepthTestedOrthoDraws);
         bool hudDebug = false;
 #if defined(__SWITCH__)
         hudDebug = static_cast<bool>(OpenSwitchBootConfig("widescreen_hud_debug"));

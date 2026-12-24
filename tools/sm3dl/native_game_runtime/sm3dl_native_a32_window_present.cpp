@@ -445,6 +445,31 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       }
       presented = true;
     }
+    // Replay the step picture's lower-screen PiP/minimap/modal overlay(s)
+    // before replaying ImGui chrome so paired 60 FPS in-between frames never
+    // show an empty minimap or modal frame.
+    if (presented) {
+      const bool hideCornerForSettings =
+          settingsMenuOpenForRender.load(std::memory_order_acquire);
+      for (const auto &bottomPresent : lastStepBottomPresents) {
+        if (hideCornerForSettings &&
+            (bottomPresent.Mode ==
+                 Sm3dl::Renderer::PicaPresentationMode::PictureInPicture ||
+             bottomPresent.Mode ==
+                 Sm3dl::Renderer::PicaPresentationMode::PictureInPictureTopRight)) {
+          continue;
+        }
+        if (picaPresentationScheduler.HasSnapshot(bottomPresent.Selection,
+                                                  bottomPresent.Namespace)) {
+          if (!picaPresentationScheduler.PresentExisting(
+                  api, bottomPresent.Selection, bottomPresent.Namespace,
+                  &renderError, bottomPresent.Mode)) {
+            throw std::runtime_error(
+                "native lower-screen paired scanout failed: " + renderError);
+          }
+        }
+      }
+    }
     // The overlay of the step picture (a frame counter) again.
     Fast::ReplayDeferredGui();
     renderFrameCpuMs += FastSecondsSince(started) * 1000.0;
@@ -622,8 +647,14 @@ void NativeA32WindowSession::PresentVisualFrame(
     const bool lowerOverlayPrewarm =
         bottomScreenBootMenuReadyFrames > 0U ||
         (widescreenFilterStorage.has_value() && widescreenFilterStorage->LowerAutoModalPending());
+    const bool settingsMenuOpenNow =
+        Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
+    settingsMenuOpenForRender.store(settingsMenuOpenNow,
+                                    std::memory_order_release);
+    const bool presentCornerNow =
+        ovPresent.CornerVisible && !settingsMenuOpenNow;
     const bool bottomDisplayNeeded =
-        ovPresent.ModalOpen || ovPresent.CornerVisible || titleOverlayWantsLowerScreen ||
+        ovPresent.ModalOpen || presentCornerNow || titleOverlayWantsLowerScreen ||
         lowerOverlayPrewarm;
     const bool skipUnframedSwitchModalFrame =
         ovPresent.ModalOpen &&
@@ -724,6 +755,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             splitPresent.LowerRect, guestFrameBeginWidth, guestFrameBeginHeight);
       }
     }
+    bool clearedStepBottomPresents = false;
     if (topFramebuffer.has_value()) {
       auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressLeft);
@@ -838,6 +870,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
         const bool liveHideHud =
             Sm3dlNativeGame::SettingsMenuRuntime::HideHudOn();
+        clearedStepBottomPresents = true;
         renderStream.Submit([&, topSelection, topPresentRect, completedFrame, supersededFrames,
                              frameActors,
                              bottomDisplayNeeded, holdLowerPicture,
@@ -852,6 +885,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             bottomDisplayNeeded);
         picaPresentationScheduler.SetBottomDisplayHeld(holdLowerPicture);
         gLastStepTopPresentRect = topPresentRect;
+        lastStepBottomPresents.clear();
         ScopedTopPresentRect topRectScope(topPresentRect);
         struct RenderCost {
           double &Total;
@@ -936,6 +970,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                 return false;
               };
           if (completedFrame != nullptr && supersededFrames != nullptr) {
+            bool executedSupersededInPresentation = false;
             for (auto &superseded : *supersededFrames) {
               if (skipNativeReplay) {
                 if (frameHasUncapturedRawCopy(superseded)) {
@@ -956,6 +991,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                             CurrentFrame,
                         false, temporalSample,
                         presentationRenderTargetNamespace);
+                    executedSupersededInPresentation = true;
                   }
                 } else {
                   ++nativeReplaysSkippedThisFrame;
@@ -987,6 +1023,10 @@ void NativeA32WindowSession::PresentVisualFrame(
                     std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
                         std::move(superseded));
               }
+            }
+            if (executedSupersededInPresentation) {
+              picaPresentationScheduler.ClearExecutedDraws(
+                  presentationRenderTargetNamespace);
             }
           }
           if (completedFrame != nullptr) {
@@ -1076,6 +1116,12 @@ void NativeA32WindowSession::PresentVisualFrame(
               PublishAsyncLatestFrame(latestVisualFrame);
               latestVisualTransitionContinuous = false;
             } else {
+              // Retire S-2 before ExecuteVisualSample so PinGpuCopyResources
+              // does not keep the superseded frame's raw-copy surfaces pinned
+              // while this step allocates new ones.
+              if (latestVisualFrame != nullptr && previousVisualFrame != nullptr) {
+                retiredVisualFrame = std::move(previousVisualFrame);
+              }
               bool resynchronizeVisualNamespace =
                   latestVisualFrame == nullptr;
               if (latestVisualFrame != nullptr) {
@@ -1286,7 +1332,9 @@ void NativeA32WindowSession::PresentVisualFrame(
                 presentedVisualSample = true;
               }
               if (latestVisualFrame != nullptr) {
-                retiredVisualFrame = std::move(previousVisualFrame);
+                if (previousVisualFrame != nullptr) {
+                  retiredVisualFrame = std::move(previousVisualFrame);
+                }
                 previousVisualFrame = std::move(latestVisualFrame);
               } else {
                 latestVisualTransitionContinuous = false;
@@ -1769,6 +1817,13 @@ void NativeA32WindowSession::PresentVisualFrame(
         }
       }
     }
+    if (!clearedStepBottomPresents) {
+      renderStream.Submit([&] {
+        if (!rendererFrameSkipped) {
+          lastStepBottomPresents.clear();
+        }
+      });
+    }
 
     // Parts of the lower screen the title's native overlay shows
     // (starboard_title_overlay.h), under the host interface.
@@ -1905,6 +1960,9 @@ void NativeA32WindowSession::PresentVisualFrame(
                       "title overlay lower-screen region presentation "
                       "failed: " + renderError);
                 }
+                lastStepBottomPresents.push_back(
+                    {regionSelection, presentationRenderTargetNamespace,
+                     Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay});
               });
         }
       }
@@ -1912,7 +1970,7 @@ void NativeA32WindowSession::PresentVisualFrame(
 
     // A dual-screen title's lower screen goes over the top one, either as a
     // modal/drawer or in a corner (ctr_title_profile.h).
-    if ((presentModalNow || ovPresent.CornerVisible) &&
+    if ((presentModalNow || presentCornerNow) &&
         bottomFramebuffer.has_value()) {
       uint32_t matchedBottomAddress = 0U;
       const auto selectedBottom = findBottomTransfer(&matchedBottomAddress);
@@ -1996,18 +2054,23 @@ void NativeA32WindowSession::PresentVisualFrame(
                 return;
               }
               bottomSelection.CompletionId = *executed;
+              const auto bottomPresentMode =
+                  presentCenteredOverlay
+                      ? Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay
+                  : cornerTopRight
+                      ? Sm3dl::Renderer::PicaPresentationMode::PictureInPictureTopRight
+                      : Sm3dl::Renderer::PicaPresentationMode::PictureInPicture;
               if (!picaPresentationScheduler.PresentExisting(
                       api, bottomSelection,
                       presentationRenderTargetNamespace, &renderError,
-                      presentCenteredOverlay
-                          ? Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay
-                      : cornerTopRight
-                          ? Sm3dl::Renderer::PicaPresentationMode::PictureInPictureTopRight
-                          : Sm3dl::Renderer::PicaPresentationMode::PictureInPicture)) {
+                      bottomPresentMode)) {
                 throw std::runtime_error(
                     "lower-screen picture-in-picture presentation "
                     "failed: " + renderError);
               }
+              lastStepBottomPresents.push_back(
+                  {bottomSelection, presentationRenderTargetNamespace,
+                   bottomPresentMode});
               ++picaStats.BottomScreenPictureInPictureCount;
             });
       }
