@@ -1628,19 +1628,19 @@ constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
-constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
+constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live gameplay frames must never synchronously block waiting for texture-pack
-// PNG decoding. During boot/title/file-select transitions (preferSyncPack), allow
-// a generous per-frame wait so high-res logos and intro sheets land on their first
-// frame instead of flashing the native 3DS texture.
+// PNG decoding. During boot/title/file-select transitions (preferSyncPack), keep
+// per-frame wait and upload budgets tight enough to avoid multi-frame hitches on
+// live 3D title animations while still upgrading boot-prewarmed UI promptly.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 45U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 60'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 8'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
-constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {

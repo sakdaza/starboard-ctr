@@ -2155,6 +2155,10 @@ class AzaharTexturePackRuntime::Impl {
 #endif
     }
     ~Impl() {
+        Shutdown();
+    }
+
+    void Shutdown() {
         std::filesystem::path prewarmPathToFlush;
         std::vector<BootPrewarmEntry> prewarmEntriesToFlush;
         {
@@ -2172,7 +2176,9 @@ class AzaharTexturePackRuntime::Impl {
         if (mDecodeWorker.joinable()) {
             mDecodeWorker.join();
         }
-        mWorker.join();
+        if (mWorker.joinable()) {
+            mWorker.join();
+        }
         if (!prewarmPathToFlush.empty() && !prewarmEntriesToFlush.empty()) {
             WriteBootPrewarmManifest(prewarmPathToFlush, prewarmEntriesToFlush);
         }
@@ -3838,6 +3844,10 @@ void AzaharTexturePackRuntime::WaitForPendingDumps() {
 
 void AzaharTexturePackRuntime::WaitForPendingLoads() {
     mImpl->WaitForPendingLoads();
+}
+
+void AzaharTexturePackRuntime::Shutdown() {
+    mImpl->Shutdown();
 }
 
 std::vector<AzaharMaterialCatalogEntry> AzaharTexturePackRuntime::MaterialCatalog() const {

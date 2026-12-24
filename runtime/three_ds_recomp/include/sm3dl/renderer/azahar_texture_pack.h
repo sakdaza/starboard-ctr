@@ -375,6 +375,7 @@ class AzaharTexturePackRuntime final {
     // Intended for deterministic tests and orderly shutdown, not frame code.
     void WaitForPendingDumps();
     void WaitForPendingLoads();
+    void Shutdown();
 
   private:
     class Impl;

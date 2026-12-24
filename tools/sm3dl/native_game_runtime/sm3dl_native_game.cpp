@@ -56,10 +56,13 @@
 #include "sm3dl_switch_shader_precompile.h"
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include "sm3dl_whole_aot_gcov.h"
+#include "starboard_mii_bridge.h"
+#include "starboard_mii_model_renderer.h"
 #include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
 #include "sm3dl_native_settings_menu_runtime.h"
+#include "sm3dl_switch_updater.h"
 #endif
 void PlaceSwitchMainThread(); // sm3dl_switch_threads.cpp
 #endif
@@ -109,11 +112,25 @@ struct ScopedSwitchApm {
 };
 
 struct ScopedSwitchExitTeardown {
+    bool VideoCaptureActive = false;
     ~ScopedSwitchExitTeardown() {
+        // Stop background worker threads and release Switch resources in reverse
+        // dependency order before unloading the AOT plugin so nx-hbloader sees
+        // a clean heap with no pinned transfer memory or CodeOut pages.
+        StarboardCtr::MiiBridge::Shutdown();
+        StarboardCtr::MiiModelRenderer::Shutdown();
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Shutdown();
         Fast::Deko3dShutdownPrefetchShaderPack();
         Sm3dlNativeGame::ClearPreloadedCodeBin();
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
         Sm3dlNativeGame::ShutdownSwitchClockReader();
+        if (VideoCaptureActive) {
+            (void)appletSetGamePlayRecordingState(false);
+            VideoCaptureActive = false;
+        }
+#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        Sm3dlNativeGame::ShutdownSwitchSockets();
+#endif
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
         Sm3dlNativeGame::UnloadTitlePlugin();
 #endif
@@ -488,6 +505,9 @@ int main(int argc, char** argv) {
                 init = appletInitializeGamePlayRecording();
                 if (R_SUCCEEDED(init)) {
                     state = appletSetGamePlayRecordingState(true);
+                    if (R_SUCCEEDED(state)) {
+                        switchExitTeardown.VideoCaptureActive = true;
+                    }
                 }
             }
             std::fprintf(stderr,

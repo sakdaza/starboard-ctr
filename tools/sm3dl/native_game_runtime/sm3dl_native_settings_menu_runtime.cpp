@@ -2462,7 +2462,7 @@ void ApplySelectedTargetVersion(State& state, int chosenIndex) {
     (void)state.TheMenu.OverrideAtStart("update_version", chosenIndex);
     state.SelectedReleaseManifestUrl = selectedUrl;
     if (state.Updater != nullptr) {
-        state.Updater->SetAllowDowngrade(true);
+        state.Updater->SetAllowDowngrade(!selectedUrl.empty());
         if (!selectedUrl.empty()) {
             state.Updater->SetManifestUrl(selectedUrl);
         } else {
@@ -2497,7 +2497,7 @@ void Apply(State& state, const Change& change) {
                     {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
                 state.TheMenu.SetRowHidden("update_version", false);
                 if (state.Updater != nullptr) {
-                    state.Updater->SetAllowDowngrade(true);
+                    state.Updater->SetAllowDowngrade(false);
                 }
                 StartReleaseListFetch(state);
                 state.LogLines.push_back("dev_mode=unlocked");
@@ -2513,7 +2513,7 @@ void Apply(State& state, const Change& change) {
             WriteSettingFile(state.ConfigDirectory + "update_url", std::nullopt);
         }
         if (state.Updater != nullptr) {
-            state.Updater->SetAllowDowngrade(true);
+            state.Updater->SetAllowDowngrade(false);
             state.Updater->SetManifestUrl(ResolveUpdaterManifestUrl(row.Current == 1, true));
         }
     }
@@ -2535,7 +2535,7 @@ void Apply(State& state, const Change& change) {
         }
         state.SelectedReleaseManifestUrl = selectedUrl;
         if (state.Updater != nullptr) {
-            state.Updater->SetAllowDowngrade(true);
+            state.Updater->SetAllowDowngrade(!selectedUrl.empty());
             if (!selectedUrl.empty()) {
                 state.Updater->SetManifestUrl(selectedUrl);
             } else {
@@ -3308,9 +3308,10 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             SwitchInstalledVersion{appVersion, kSm3dlWholeAotPluginAbiV2,
                                    NativeA32Memory::WriteObservationAbiVersion()},
             manifestUrl);
-        if (state.DevModeUnlocked) {
-            state.Updater->SetAllowDowngrade(true);
-        }
+        // Only allow downgrades when the player explicitly selects an older
+        // target release in the developer Release Picker; Stable and Pre-release
+        // channels remain strictly upgrade-only.
+        state.Updater->SetAllowDowngrade(false);
         // Optional silent background update check at launch (default ON).
         const Row* autoRow = state.TheMenu.Find("auto_update_check");
         const bool autoCheckEnabled = autoRow != nullptr && autoRow->Current == 1;

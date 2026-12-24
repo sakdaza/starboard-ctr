@@ -754,6 +754,24 @@ int main(int argc, char** argv) {
                     "second rotation should shift stderr.1.log -> stderr.2.log");
             std::filesystem::remove_all(tmpDir, ec);
         }
+
+        // Per-segment Horizon svcUnmapProcessCodeMemory span planner (prevents 0xD401 on mixed Code/CodeData).
+        {
+            SwitchElfLayout unmapLayout{};
+            unmapLayout.Segments.push_back(SwitchElfSegment{0U, 0U, 0U, 0U, 0x0000U, 0x4000U, SwitchElfLayout::kPfR | SwitchElfLayout::kPfX});
+            unmapLayout.Segments.push_back(SwitchElfSegment{0U, 0U, 0U, 0U, 0x4000U, 0x6000U, SwitchElfLayout::kPfR});
+            unmapLayout.Segments.push_back(SwitchElfSegment{0U, 0U, 0U, 0U, 0x8000U, 0xB000U, SwitchElfLayout::kPfR | SwitchElfLayout::kPfW});
+            const auto spans = PlanSwitchElfUnmapSpans(unmapLayout, 0xC000U);
+            Require(spans.size() == 5U, "expected 3 segments + 1 middle gap + 1 tail gap");
+            Require(spans[0].Offset == 0x0000U && spans[0].Size == 0x4000U &&
+                        spans[1].Offset == 0x4000U && spans[1].Size == 0x2000U &&
+                        spans[2].Offset == 0x6000U && spans[2].Size == 0x2000U &&
+                        spans[3].Offset == 0x8000U && spans[3].Size == 0x3000U &&
+                        spans[4].Offset == 0xB000U && spans[4].Size == 0x1000U,
+                    "unmap spans must partition [0, totalSize) without crossing segment boundaries");
+            Require(PlanSwitchElfUnmapSpans(unmapLayout, 0U).empty(),
+                    "zero totalSize produces empty unmap span list");
+        }
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: " << ex.what() << '\n';
         return 1;

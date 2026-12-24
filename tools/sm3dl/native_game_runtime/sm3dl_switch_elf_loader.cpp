@@ -1214,6 +1214,49 @@ size_t ApplySwitchElfAotImm32Patches(
     return appliedSpecs;
 }
 
+std::vector<SwitchElfUnmapSpan> PlanSwitchElfUnmapSpans(
+    const SwitchElfLayout& layout,
+    uint64_t totalSize) {
+    std::vector<SwitchElfUnmapSpan> spans;
+    if (totalSize == 0U) {
+        return spans;
+    }
+    struct SegRange {
+        uint64_t Start = 0U;
+        uint64_t End = 0U;
+    };
+    std::vector<SegRange> segs;
+    segs.reserve(layout.Segments.size());
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.PageStart >= totalSize || seg.PageEnd <= seg.PageStart) {
+            continue;
+        }
+        const uint64_t clampedEnd = std::min(seg.PageEnd, totalSize);
+        if (clampedEnd > seg.PageStart) {
+            segs.push_back(SegRange{seg.PageStart, clampedEnd});
+        }
+    }
+    std::sort(segs.begin(), segs.end(), [](const SegRange& a, const SegRange& b) {
+        return a.Start < b.Start || (a.Start == b.Start && a.End < b.End);
+    });
+    uint64_t cursor = 0U;
+    for (const SegRange& seg : segs) {
+        if (seg.End <= cursor) {
+            continue;
+        }
+        const uint64_t start = std::max(seg.Start, cursor);
+        if (start > cursor) {
+            spans.push_back(SwitchElfUnmapSpan{cursor, start - cursor});
+        }
+        spans.push_back(SwitchElfUnmapSpan{start, seg.End - start});
+        cursor = seg.End;
+    }
+    if (cursor < totalSize) {
+        spans.push_back(SwitchElfUnmapSpan{cursor, totalSize - cursor});
+    }
+    return spans;
+}
+
 #if defined(__SWITCH__)
 namespace {
 
@@ -1891,8 +1934,22 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                                                    static_cast<u64>(loadBias + seg.PageStart),
                                                    seg.PageEnd - seg.PageStart, perm);
                 if (R_FAILED(rc)) {
-                    svcUnmapProcessCodeMemory(ownProc, static_cast<u64>(loadBias),
-                                              reinterpret_cast<u64>(backing), totalSize);
+                    const auto unmapSpans = PlanSwitchElfUnmapSpans(layout, totalSize);
+                    for (auto it = unmapSpans.rbegin(); it != unmapSpans.rend(); ++it) {
+                        const Result unmapRc = svcUnmapProcessCodeMemory(
+                            ownProc,
+                            static_cast<u64>(loadBias + it->Offset),
+                            reinterpret_cast<u64>(static_cast<uint8_t*>(backing) + it->Offset),
+                            it->Size);
+                        if (R_FAILED(unmapRc)) {
+                            std::fprintf(
+                                stderr,
+                                "SM3DL_SWITCH_ELF rollback svcUnmapProcessCodeMemory off=0x%llx size=0x%llx rc=0x%x\n",
+                                static_cast<unsigned long long>(it->Offset),
+                                static_cast<unsigned long long>(it->Size),
+                                static_cast<unsigned>(unmapRc));
+                        }
+                    }
                     permsOk = false;
                     break;
                 }
@@ -2093,9 +2150,29 @@ void SwitchElfModule::Unload() noexcept {
         mEhFramePtr = nullptr;
     }
     if (mUsedProcessCodeMem) {
-        svcUnmapProcessCodeMemory(envGetOwnProcessHandle(), static_cast<u64>(mBase),
-                                  reinterpret_cast<u64>(mRxBacking), mRxSize);
-        std::free(mRxBacking);
+        const Handle ownProc = envGetOwnProcessHandle();
+        const auto unmapSpans = PlanSwitchElfUnmapSpans(mLayout, mRxSize);
+        bool allUnmapped = !unmapSpans.empty();
+        // Unmap each segment/gap individually in reverse order so no call
+        // crosses Horizon OS's Code vs CodeData memory-state boundary (0xD401).
+        for (auto it = unmapSpans.rbegin(); it != unmapSpans.rend(); ++it) {
+            const Result rc = svcUnmapProcessCodeMemory(
+                ownProc,
+                static_cast<u64>(mBase + it->Offset),
+                reinterpret_cast<u64>(static_cast<uint8_t*>(mRxBacking) + it->Offset),
+                it->Size);
+            if (R_FAILED(rc)) {
+                allUnmapped = false;
+                std::fprintf(stderr,
+                             "SM3DL_SWITCH_ELF unload svcUnmapProcessCodeMemory off=0x%llx size=0x%llx rc=0x%x\n",
+                             static_cast<unsigned long long>(it->Offset),
+                             static_cast<unsigned long long>(it->Size),
+                             static_cast<unsigned>(rc));
+            }
+        }
+        if (allUnmapped) {
+            std::free(mRxBacking);
+        }
     } else {
         if (mRwHandle != 0U && mRwHandle != INVALID_HANDLE) {
             svcControlCodeMemory(mRwHandle, CodeMapOperation_UnmapOwner,

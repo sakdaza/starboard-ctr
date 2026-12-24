@@ -48,6 +48,9 @@ namespace MiiModelRenderer {
 // and `NXTextureMidSRGB.dat` (or clear override when empty).
 void SetArchiveDirectoryForTesting(const std::filesystem::path& dir);
 
+// Unmounts the Horizon OS `miimodel` RomFS archive (if mounted) on process exit.
+void Shutdown() noexcept;
+
 } // namespace MiiModelRenderer
 
 } // namespace StarboardCtr

@@ -330,4 +330,8 @@ using SwitchUpdateProgressCallback = void (*)(uint64_t downloadedBytes,
                                            std::string* error = nullptr) noexcept;
 #endif
 
+// Releases libnx's bsd:u socket transfer memory cleanly during process exit
+// after all worker threads have joined so nx-hbloader can reclaim the heap.
+void ShutdownSwitchSockets() noexcept;
+
 } // namespace Sm3dlNativeGame

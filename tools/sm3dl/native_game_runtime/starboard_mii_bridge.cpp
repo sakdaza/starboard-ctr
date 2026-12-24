@@ -1355,15 +1355,18 @@ void SetEntriesForTesting(std::vector<StarboardMiiEntry> entries, size_t activeI
     st.InProcessSyncedRevision = 0U;
 }
 
+void Shutdown() noexcept {
+    auto& st = State();
+    std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
+    st.PrewarmGeneration.fetch_add(1ULL, std::memory_order_acq_rel);
+    if (st.PrewarmThread.joinable()) {
+        st.PrewarmThread.join();
+    }
+}
+
 void ResetForTesting() {
     auto& st = State();
-    {
-        std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
-        st.PrewarmGeneration.fetch_add(1ULL, std::memory_order_acq_rel);
-        if (st.PrewarmThread.joinable()) {
-            st.PrewarmThread.join();
-        }
-    }
+    Shutdown();
     {
         std::lock_guard lock(st.Mutex);
         st.TestingOverride = false;

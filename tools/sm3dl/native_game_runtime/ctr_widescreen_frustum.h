@@ -54,10 +54,27 @@ class CtrShadowMarginGate {
 public:
     static constexpr uint32_t kWindowRefreshes = 8U;
     static constexpr uint32_t kMinimumHoldRefreshes = 60U;
+    static constexpr uint32_t kCourseEntryHoldRefreshes = 24U;
     static constexpr float kDisableAboveDrawsPerRefresh = 220.0F;
     static constexpr float kEnableBelowDrawsPerRefresh = 160.0F;
+    // Reduced far-clip expansion cap when a heavy opening vista exceeds the
+    // draw-pressure budget (>440 draws/step) or during the opening 0.4s of a
+    // course entry: still 3.25x stock 3DS far-clip (6500 vs 2000) so nothing
+    // visible pops in, while avoiding 600-draw CPU/render-thread spikes.
+    static constexpr float kHeavyVistaFarFactorCap = 3.25F;
 
     void Reset() noexcept { *this = CtrShadowMarginGate{}; }
+
+    // Called when transitioning into a course so heavy opening flyovers (like
+    // W1-1 FirstStage at ~600 draws/step) start lean on frame 0 instead of
+    // paying +14% vertical overscan and 6.5x far-clip for the first 8 refreshes.
+    // Light courses smoothly re-enable the margin after kCourseEntryHoldRefreshes.
+    void NotifyCourseEntry() noexcept {
+        mEnabled = false;
+        mHold = kCourseEntryHoldRefreshes;
+        mWindowDraws = 0U;
+        mWindowRefreshes = 0U;
+    }
 
     // `totalDraws`: draws captured since launch (monotonic; a smaller value
     // than the last one restarts the window, e.g. after a state load).
