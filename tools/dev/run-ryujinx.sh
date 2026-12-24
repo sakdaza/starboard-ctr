@@ -138,7 +138,8 @@ fi
 
 if [ "$SD_SRC" != "$SD_DST" ] && [ -d "$SD_SRC/game" ]; then
   for f in "${GAME}_title_aot.so" sm3dl_title_aot.so code.bin exheader.bin romfs.bin \
-           "${GAME}_native_process_manifest.json" sm3dl_native_process_manifest.json; do
+           "${GAME}_native_process_manifest.json" sm3dl_native_process_manifest.json \
+           icon.jpg title.txt .extract-stamp.rust; do
     if [ -f "$SD_SRC/game/$f" ]; then
       cmp -s "$SD_SRC/game/$f" "$SD_DST/game/$f" 2>/dev/null || install -m 0644 "$SD_SRC/game/$f" "$SD_DST/game/$f"
     fi
@@ -149,6 +150,14 @@ if [ "$SD_SRC" != "$SD_DST" ] && [ -d "$SD_SRC/game" ]; then
     cmp -s "$ef" "$SD_DST/game/exefs/$bn" 2>/dev/null || install -m 0644 "$ef" "$SD_DST/game/exefs/$bn"
   done
   [ -f "$SD_SRC/resources.o2r" ] && install -m 0644 "$SD_SRC/resources.o2r" "$SD_DST/resources.o2r"
+fi
+
+# The NRO carries the placeholder res/switch/icon.jpg; splice the game's own
+# icon (game/icon.jpg, or one made from game/exefs/icon) into the SD copy, as the
+# setup tool and the OTA updater do. Only the copy on the virtual SD changes.
+if [ -f "$SD_DST/${GAME}.nro" ]; then
+  python3 "$SCRIPT_DIR/nro_icon.py" auto "$SD_DST/${GAME}.nro" "$SD_DST/game" "$SD_SRC/game" ||
+    echo "warning: could not splice the game icon into $SD_DST/${GAME}.nro" >&2
 fi
 
 if [ -n "$SAVEDATA" ] && [ -d "$SAVEDATA" ]; then
