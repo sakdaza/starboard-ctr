@@ -79,6 +79,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
+    uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -365,6 +366,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mFrameGradeActive = false;
     bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
     bool mAo = true;                 // config/post_ao ("0": no depth crease AO in the remaster pass)
+    bool mPostNoHud = true;          // config/post_nohud ("0": HUD-less frames keep the depthless scanout grade)
     // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
     // A/B sweeps without a rebuild; the defaults are the shipping constants.
     Deko3d::PicaPostTuning mPostTuning;
