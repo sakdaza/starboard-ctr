@@ -41,7 +41,7 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_clamp;  // xy: max uv clamp, zw: (1/allocW, 1/allocH)
     vec4 pica_post0;  // x: fxaa (0/1), y: sharpen strength [0,1], z: sharpen max change, w: grade (0/1)
     vec4 pica_post1;  // x: exposure multiplier, y: gamma, z: saturation, w: vibrance
-    vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off, y: bloom mix (0 = off), z: lightroom (0/1)
+    vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off, y: bloom mix (0 = off), z: lightroom (0/1), w: AO distance fade (0 = off)
     vec4 pica_lr_hue[2]; // target hue of the bands red, orange, yellow, green, aqua, blue, magenta
     vec4 pica_lr_sat[2]; // saturation scale (1 + LIGHTROOM_*_SATURATION) of the same bands
     vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: debug view (0 off, 1 AO, 2 depth)
@@ -144,7 +144,9 @@ float CreaseAo(vec2 uv) {
                 AoPair(d0, invE0, uv, vec2(0.0, r.y)) +
                 AoPair(d0, invE0, uv, d) +
                 AoPair(d0, invE0, uv, vec2(d.x, -d.y));
-    return clamp(sum * (1.0 / 3.0), 0.0, 1.0);
+    // Distance fade (PicaAoFarWeight): the sky dome and the far town get none.
+    float farW = pica_post2.w > 0.0 ? smoothstep(pica_post2.w * 0.4, pica_post2.w, abs(d0 - pica_post5.z)) : 1.0;
+    return clamp(sum * (1.0 / 3.0), 0.0, 1.0) * farW;
 }
 
 void main() {
