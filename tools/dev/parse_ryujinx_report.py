@@ -20,7 +20,7 @@ _BOOT_MAIN_RE = re.compile(
     r"\bSM3DL_BOOT_MAIN\s+patch_cache=([^\s]+)\s+patch_ms=([0-9.]+)\s+plugin_ms=([0-9.]+)"
 )
 _LANG_RE = re.compile(
-    r"\bSM3DL_LANGUAGE\s+detected=(\d+)\s+configured=([^\s]+)\s+active=([^\s(]+)\((\d+)\)\s+switch_sys=(-?\d+)"
+    r"\bSM3DL_LANGUAGE\s+detected=(\d+)\s+configured=([^\s]+)\s+active=([^\s(]+)\((\d+)\)\s+(?:ui=([^\s]+)\s+)?switch_sys=(-?\d+)"
 )
 _FATAL_RE = re.compile(
     r"(SIGSEGV|SIGABRT|SIGBUS|FATAL|Assertion\s+.*failed|sm3dl_fatal|"
@@ -116,8 +116,10 @@ def parse_telemetry(out_dir: str) -> dict[str, Any]:
                         "configured": m_lang.group(2),
                         "active": m_lang.group(3),
                         "system_id": int(m_lang.group(4)),
-                        "switch_sys": int(m_lang.group(5)),
+                        "switch_sys": int(m_lang.group(6)),
                     }
+                    if m_lang.group(5) is not None:
+                        language_info["ui"] = m_lang.group(5)
                 m_stage = _STAGE_RE.search(line)
                 if m_stage:
                     entry = m_stage.group(0)

@@ -9451,6 +9451,276 @@ int main() {
     TestLowerPassSpecialCases();
     TestTitleParallaxConfigAndModes();
     TestCtrWidescreenFilter();
+
+    // Verify FilterQuadsByBounds (non-indexed backdrop quad stripping via
+    // SetNextDrawVertexSlice) and FollowRegionLeftIndex (dynamic counter icon
+    // spacing tracking 1-digit vs 3-digit widths).
+    {
+        gSection = "ctr-widescreen-quad-filter-and-left-follower";
+        NativeA32Memory mem;
+        std::string mapErr;
+        Require(mem.MapRegion({"linear", kGuestBase, kMemorySize, true, false, {}}, &mapErr), mapErr);
+        Sm3dlPicaPhysicalMemoryView view(
+            mem, std::vector<Sm3dlPicaPhysicalMemoryRegion>{{kPhysicalBase, kGuestBase, kMemorySize}});
+        Sm3dlNativePicaSubmissionQueue q(view, true);
+        CtrWidescreenFilter wf(q, view, 16.0F / 15.0F);
+
+        Sm3dlPicaShaderState sh;
+        sh.Swizzles[0] = Asm::Descriptor("x");
+        sh.Swizzles[1] = Asm::Descriptor("y");
+        sh.Swizzles[2] = Asm::Descriptor("z");
+        sh.Swizzles[3] = Asm::Descriptor("w");
+        sh.SwizzleWordCount = 4U;
+        sh.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(86U), Asm::V(0), 0);
+        sh.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(87U), Asm::V(0), 1);
+        sh.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(88U), Asm::V(0), 2);
+        sh.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(89U), Asm::V(0), 3);
+        sh.Program[4] = Asm::F2(Asm::END, 0, 0);
+        sh.ProgramWordCount = 5U;
+
+        auto encF24 = [](float v) -> uint32_t {
+            const uint32_t bits = std::bit_cast<uint32_t>(v);
+            if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+            return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+        };
+        auto appendLowerQuad = [](std::vector<float>& out, float l, float t, float r, float b) {
+            // Lower screen 320x240 rotated: ndcX = 1 - y/120, ndcY = 1 - x/160.
+            const float xTop = 1.0F - t / 120.0F;
+            const float xBot = 1.0F - b / 120.0F;
+            const float yLeft = 1.0F - l / 160.0F;
+            const float yRight = 1.0F - r / 160.0F;
+            const float tri[24] = {
+                xTop, yLeft, 0.0F, 1.0F,  xTop, yRight, 0.0F, 1.0F,  xBot, yRight, 0.0F, 1.0F,
+                xTop, yLeft, 0.0F, 1.0F,  xBot, yRight, 0.0F, 1.0F,  xBot, yLeft,  0.0F, 1.0F,
+            };
+            out.insert(out.end(), std::begin(tri), std::end(tri));
+        };
+        uint32_t vboCursor = kVertexOffset;
+        auto makeLowerQuads = [&](const std::vector<std::array<float, 4>>& quads,
+                                  uint16_t texW, uint16_t texH) {
+            std::vector<float> verts;
+            verts.reserve(quads.size() * 24U);
+            for (const auto& r : quads) appendLowerQuad(verts, r[0], r[1], r[2], r[3]);
+            const uint32_t off = vboCursor;
+            vboCursor += static_cast<uint32_t>(verts.size() * sizeof(float));
+            Require(mem.WriteBytes(kGuestBase + off,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                            verts.size() * sizeof(float))),
+                    "write quad batch verts");
+            Sm3dlPicaDrawPacket pkt;
+            pkt.VertexShader = sh;
+            pkt.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+            pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+            pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+            pkt.Registers[0x11EU] = 240U | (319U << 12U) | (1U << 24U);
+            pkt.Registers[0x041U] = encF24(120.0F);
+            pkt.Registers[0x043U] = encF24(160.0F);
+            pkt.Registers[0x2BDU] = 1U;
+            pkt.Registers[0x050U] = 0x03020100U;
+            pkt.Registers[0x080U] = 1U;
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | texH;
+            pkt.Registers[0x107U] = 0x0F00U;
+            pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+            pkt.Registers[0x201U] = 0x0000000FU;
+            pkt.Registers[0x203U] = off;
+            pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            pkt.Registers[0x228U] = static_cast<uint32_t>(quads.size() * 6U);
+            return pkt;
+        };
+        auto makeUpper3d = [&]() {
+            const float verts[12] = {-0.5F, -0.5F, 0.0F, 1.0F, 0.5F, -0.5F, 0.0F, 1.0F, 0.0F, 0.5F, 0.0F, 1.0F};
+            const uint32_t off = vboCursor;
+            vboCursor += sizeof(verts);
+            Require(mem.WriteBytes(kGuestBase + off,
+                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                    "write upper 3d verts");
+            Sm3dlPicaDrawPacket pkt;
+            pkt.VertexShader = sh;
+            pkt.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 0.0F};
+            pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+            pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+            pkt.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U);
+            pkt.Registers[0x041U] = encF24(120.0F);
+            pkt.Registers[0x043U] = encF24(200.0F);
+            pkt.Registers[0x2BDU] = 1U;
+            pkt.Registers[0x050U] = 0x03020100U;
+            pkt.Registers[0x107U] = 0x1F01U;
+            pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+            pkt.Registers[0x201U] = 0x0000000FU;
+            pkt.Registers[0x203U] = off;
+            pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            pkt.Registers[0x228U] = 3U;
+            return pkt;
+        };
+
+        CtrTitleProfile prof{};
+        prof.LowerHudMinLowerDraws = 1U;
+        prof.LowerHudRequiresUpper3dScene = true;
+        // Region 0: Counter digits (right-anchored at 54 -> 346 at scale 0.66).
+        CtrTitleProfile::LowerHudRegion digits{};
+        digits.SrcLeft = 8.0F; digits.SrcTop = 64.0F; digits.SrcRight = 58.0F; digits.SrcBottom = 98.0F;
+        digits.MaxDrawWidth = 52.0F; digits.MaxDrawHeight = 36.0F;
+        digits.RequiredTextureWidth = 128U; digits.RequiredTextureHeight = 128U;
+        digits.AnchorX = 54.0F; digits.AnchorY = 70.0F;
+        digits.TargetX = 346.0F; digits.TargetY = 10.0F;
+        digits.Scale = 0.66F; digits.WideSide = 1.0F;
+        prof.AddLowerHudRegion(digits);
+        // Region 1: Counter icon (q0=icon, q1=unrelated sprite) following Region 0 left by 2.5px.
+        CtrTitleProfile::LowerHudRegion icon{};
+        icon.SrcLeft = 0.0F; icon.SrcTop = 0.0F; icon.SrcRight = 58.0F; icon.SrcBottom = 96.0F;
+        icon.MinDrawHeight = 60.0F; icon.MaxDrawWidth = 58.0F; icon.MaxDrawHeight = 98.0F;
+        icon.RequiredTextureWidth = 512U; icon.RequiredTextureHeight = 256U;
+        icon.AnchorX = 20.0F; icon.AnchorY = 71.0F;
+        icon.TargetX = 335.5F; icon.TargetY = 11.3F;
+        icon.Scale = 0.66F; icon.WideSide = 1.0F;
+        icon.FilterQuadsByBounds = true;
+        icon.QuadKeepLeft = 0.0F; icon.QuadKeepTop = 64.0F; icon.QuadKeepRight = 30.0F; icon.QuadKeepBottom = 96.0F;
+        icon.QuadKeepMaxWidth = 26.0F; icon.QuadKeepMaxHeight = 26.0F;
+        icon.FollowRegionLeftIndex = 0;
+        icon.FollowRegionGap = 2.5F;
+        prof.AddLowerHudRegion(icon);
+        // Region 2: Right item rail (q0..q2 backdrop, q3..q4 sockets).
+        CtrTitleProfile::LowerHudRegion rail{};
+        rail.SrcLeft = 236.0F; rail.SrcTop = -4.0F; rail.SrcRight = 324.0F; rail.SrcBottom = 244.0F;
+        rail.MinDrawWidth = 68.0F; rail.MaxDrawWidth = 88.0F;
+        rail.MinDrawHeight = 180.0F; rail.MaxDrawHeight = 248.0F;
+        rail.RequiredTextureWidth = 256U; rail.RequiredTextureHeight = 128U;
+        rail.AnchorX = 320.0F; rail.AnchorY = 0.0F;
+        rail.TargetX = 384.0F; rail.TargetY = 9.0F;
+        rail.Scale = 0.52F; rail.WideSide = 1.0F;
+        rail.FilterQuadsByBounds = true;
+        rail.QuadKeepLeft = 258.0F; rail.QuadKeepTop = -2.0F; rail.QuadKeepRight = 322.0F; rail.QuadKeepBottom = 242.0F;
+        rail.QuadKeepMaxWidth = 58.0F; rail.QuadKeepMaxHeight = 58.0F;
+        prof.AddLowerHudRegion(rail);
+
+        wf.ApplyProfileLayout(prof);
+        wf.SetLowerHudComposeEnabled(true);
+
+        const auto upperDraw = makeUpper3d();
+        const auto iconBatch = makeLowerQuads({{2.0F, 71.0F, 20.0F, 89.0F}, {4.0F, 3.0F, 52.0F, 51.0F}}, 512U, 256U);
+        const auto digit1 = makeLowerQuads({{42.0F, 70.0F, 54.0F, 92.0F}}, 128U, 128U);
+        const auto digit3 = makeLowerQuads({{18.0F, 70.0F, 54.0F, 92.0F}}, 128U, 128U);
+        const auto railBatch = makeLowerQuads(
+            {{240.0F, 0.0F, 256.0F, 240.0F},
+             {256.0F, 0.0F, 320.0F, 120.0F},
+             {256.0F, 120.0F, 320.0F, 240.0F},
+             {264.0F, 0.0F, 320.0F, 56.0F},
+             {264.0F, 184.0F, 320.0F, 240.0F}},
+            256U, 128U);
+        Sm3dlPicaDisplayTransfer upperXfer{};
+        upperXfer.InputAddress = kGuestBase + kColorOffset;
+        upperXfer.OutputAddress = kGuestBase + kColorOffset + 0x10000U;
+        upperXfer.InputSize = (400U << 16U) | 240U;
+        upperXfer.OutputSize = (400U << 16U) | 240U;
+        Sm3dlPicaDisplayTransfer lowerXfer{};
+        lowerXfer.InputAddress = kGuestBase + kColorOffset;
+        lowerXfer.OutputAddress = kGuestBase + kColorOffset + 0x20000U;
+        lowerXfer.InputSize = (320U << 16U) | 240U;
+        lowerXfer.OutputSize = (320U << 16U) | 240U;
+
+        std::string err;
+        auto runFrame = [&](const Sm3dlPicaDrawPacket& digitsPkt) {
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            Require(wf.SubmitDrawPacket(iconBatch, &err), err);
+            Require(wf.SubmitDrawPacket(digitsPkt, &err), err);
+            Require(wf.SubmitDrawPacket(railBatch, &err), err);
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+            return q.TakePendingDraws();
+        };
+        // Frame 1 calibrates upper/lower same-target & records 1-digit left=42.
+        (void)runFrame(digit1);
+        // Frame 2 composes with 1-digit left=42; switches digits to 3-digit left=18 for frame 3.
+        const auto f2 = runFrame(digit3);
+        Require(f2.size() == 4U, "expected 1 upper + 3 lifted lower draws on composed frame 2");
+        Require(f2[1].State.VertexInput.VertexOffset == 0U && f2[1].State.VertexInput.VertexCount == 6U,
+                "counterIcon FilterQuadsByBounds must keep only q0 (6 vertices) and drop unrelated quad");
+        Require(f2[3].State.VertexInput.VertexOffset == 18U && f2[3].State.VertexInput.VertexCount == 12U,
+                "itemFrames FilterQuadsByBounds must drop 3 backdrop quads (18 vtx) and keep 2 socket quads (12 vtx)");
+        const int16_t iconCornerY1Digit = f2[1].State.Viewport.CornerY;
+        // Frame 3 composes with 3-digit left=18 -> counter icon must shift left (higher CornerY in rotated CTR).
+        const auto f3 = runFrame(digit3);
+        Require(f3.size() == 4U, "expected 1 upper + 3 lifted lower draws on composed frame 3");
+        const int16_t iconCornerY3Digit = f3[1].State.Viewport.CornerY;
+        const int16_t expectedShift = static_cast<int16_t>(std::lround((42.0F - 18.0F) * 0.66F));
+        Require(std::abs((iconCornerY3Digit - iconCornerY1Digit) - expectedShift) <= 1,
+                "FollowRegionLeftIndex did not shift counter icon cleanly when digits widened from 1 to 3");
+
+        // Verify AnchorToMeasuredLeft, FilterQuadsByBounds keptCount==0 (no viewport leak),
+        // and LowerHudSuppressOnLowerDimOverlay (cutscene/dialogue HUD suppression).
+        prof.LowerHudSuppressOnLowerDimOverlay = true;
+        prof.LowerHudRegions[0].AnchorToMeasuredLeft = true;
+        prof.LowerHudRegions[0].AnchorX = 18.0F;
+        prof.LowerHudRegions[0].TargetX = 28.5F;
+        prof.LowerHudRegions[0].WideSide = -1.0F;
+        prof.LowerHudRegions[1].MinDrawHeight = 14.0F;
+        prof.LowerHudRegions[1].FollowRegionLeftIndex = -1;
+        wf.ApplyProfileLayout(prof);
+
+        const auto standaloneEye = makeLowerQuads({{4.0F, 3.0F, 52.0F, 51.0F}}, 512U, 256U);
+        const auto standaloneGem = makeLowerQuads({{2.0F, 71.0F, 20.0F, 89.0F}}, 512U, 256U);
+        Sm3dlPicaDrawPacket opaqueOverlay = makeLowerQuads({{0.0F, 0.0F, 320.0F, 240.0F}}, 512U, 256U);
+        opaqueOverlay.Registers[0x100U] = 0x0100U; // blend mode bit set, but DstRgb=0 (Zero -> opaque)
+        opaqueOverlay.Registers[0x101U] = (1U << 16U); // Src=One, Dst=Zero
+        Sm3dlPicaDrawPacket dimOverlay = makeLowerQuads({{0.0F, 0.0F, 320.0F, 240.0F}}, 512U, 256U);
+        dimOverlay.Registers[0x100U] = 0x0100U; // blend enabled
+        dimOverlay.Registers[0x101U] = (7U << 20U) | (6U << 16U); // SrcAlpha, OneMinusSrcAlpha
+
+        auto runCustomLower = [&](const std::vector<Sm3dlPicaDrawPacket>& lowers) {
+            Require(wf.SubmitDrawPacket(upperDraw, &err), err);
+            Require(wf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+            for (const auto& lp : lowers) Require(wf.SubmitDrawPacket(lp, &err), err);
+            Require(wf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+            return q.TakePendingDraws();
+        };
+
+        // Prime 1-digit frame (left=42) with standalone Eye (0 kept quads) + standalone Gem + 1-digit.
+        const auto a1 = runCustomLower({standaloneEye, standaloneGem, digit1});
+        // Prime 3-digit frame (left=18) and check 1-digit vs 3-digit screen-left parity.
+        const auto a2 = runCustomLower({standaloneEye, standaloneGem, digit3});
+        const auto a3 = runCustomLower({standaloneEye, standaloneGem, digit3});
+        Require(a1.size() == 3U && a2.size() == 3U && a3.size() == 3U,
+                "standalone filtered quad (keptCount==0) must be dropped without breaking icon or digits");
+        // In rotated CTR coordinates, screenX = 400 - (CornerY + HalfHeight * (1 - srcX / 160)).
+        auto mapLeftX = [](const Sm3dlPicaViewportState& vp, float srcX) {
+            const float ndcY = 1.0F - srcX / 160.0F;
+            const float rotY = static_cast<float>(vp.CornerY) + vp.HalfHeight * (ndcY + 1.0F);
+            return 400.0F - rotY;
+        };
+        const float left1 = mapLeftX(a1[2].State.Viewport, 42.0F);
+        const float left3 = mapLeftX(a2[2].State.Viewport, 18.0F);
+        Require(std::abs(left1 - left3) <= 1.5F,
+                "AnchorToMeasuredLeft must pin the measured left edge across 1-digit and 3-digit counts");
+        // An opaque blend-mode quad (Src=One, Dst=Zero) must NOT falsely trigger lower-dim suppression.
+        const uint64_t composedBeforeOpaque = wf.Stats().ComposedLowerHudFrames;
+        (void)runCustomLower({standaloneGem, digit1, opaqueOverlay});
+        (void)runCustomLower({standaloneGem, digit1, opaqueOverlay});
+        Require(wf.Stats().ComposedLowerHudFrames == composedBeforeOpaque + 2U,
+                "opaque Dst=Zero quad must not falsely trigger LowerHudSuppressOnLowerDimOverlay");
+        // Now submit a real alpha-blended lower dim scrim -> next frame must suppress lower HUD composition.
+        (void)runCustomLower({standaloneGem, digit1, dimOverlay});
+        const uint64_t composedBeforeDim = wf.Stats().ComposedLowerHudFrames;
+        const uint64_t liftedBeforeDim = wf.Stats().LiftedLowerHudDraws;
+        (void)runCustomLower({standaloneGem, digit1, dimOverlay});
+        Require(wf.Stats().ComposedLowerHudFrames == composedBeforeDim &&
+                    wf.Stats().LiftedLowerHudDraws == liftedBeforeDim,
+                "LowerHudSuppressOnLowerDimOverlay must suppress lifted lower HUD while dim scrim is active");
+        // Once dim scrim disappears, HUD composition resumes cleanly on the next frame.
+        (void)runCustomLower({standaloneGem, digit1});
+        const uint64_t composedBeforeClear = wf.Stats().ComposedLowerHudFrames;
+        const uint64_t liftedBeforeClear = wf.Stats().LiftedLowerHudDraws;
+        const auto dimCleared = runCustomLower({standaloneGem, digit1});
+        Require(dimCleared.size() == 3U &&
+                    wf.Stats().ComposedLowerHudFrames == composedBeforeClear + 1U &&
+                    wf.Stats().LiftedLowerHudDraws == liftedBeforeClear + 2U,
+                "LowerHudSuppressOnLowerDimOverlay must restore lifted lower HUD once dim scrim clears");
+    }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;
 }

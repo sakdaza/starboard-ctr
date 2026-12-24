@@ -431,9 +431,35 @@ bool Sm3dlPicaPhysicalMemoryView::ReadWithGuest(
         return true;
     }
     if (mNativeMemory != nullptr) {
-        const auto guestAddress = Translate(physicalAddress, output.size());
-        if (guestAddress.has_value() && NativeReadBytes(*guestAddress, output)) {
+        if (const auto guestAddress = Translate(physicalAddress, output.size());
+            guestAddress.has_value() && NativeReadBytes(*guestAddress, output)) {
             guestAddressOut = *guestAddress;
+            return true;
+        }
+        // Cold fallback: when a physical range spans adjacent NativeA32Memory
+        // regions or adjacent physical mappings, read page-by-page so each chunk
+        // lies within a single mapped page.
+        size_t offset = 0U;
+        uint32_t firstGuest = 0U;
+        bool ok = true;
+        while (offset < output.size()) {
+            const uint32_t curPhys =
+                physicalAddress + static_cast<uint32_t>(offset);
+            const size_t pageRem = 0x1000U - static_cast<size_t>(curPhys & 0xFFFU);
+            const size_t chunk = std::min(output.size() - offset, pageRem);
+            const auto chunkGuest = Translate(curPhys, chunk);
+            if (!chunkGuest.has_value() ||
+                !NativeReadBytes(*chunkGuest, output.subspan(offset, chunk))) {
+                ok = false;
+                break;
+            }
+            if (offset == 0U) {
+                firstGuest = *chunkGuest;
+            }
+            offset += chunk;
+        }
+        if (ok) {
+            guestAddressOut = firstGuest;
             return true;
         }
     }
@@ -1293,7 +1319,7 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
       const size_t clusterCount = clusterEndIdx - clusterBegin;
       bool promoteToSpanCache = (clusterCount > 1U);
       const bool isDynamicBase = IsDynamicVertexBaseLocked(baseAddr);
-      if (!isDynamicBase && clusterCount == 1U) {
+      if (!isDynamicBase && (groupEnd - groupBegin) == 1U) {
         // Static VBOs whose frustum-culled sub-range shifts across frames
         // (e.g. L3 BVH chunk culling on a fixed H3D mesh) hit clusterCount==1
         // on every frame. Once a second distinct sub-range is observed on the
@@ -2853,8 +2879,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
                 guestClip.Y2 = static_cast<uint16_t>(submission.State.Framebuffer.Height - 1U);
             }
             // The comparison cycle (pica_ab_cycle.h) turns the switch around.
-            const bool clipNow = clipMoved != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kClip);
-            if (clipNow && tightNow && (overrideMask & kOverrideSourceClip) != 0U &&
+            const bool forceSourceClip = (overrideMask & kOverrideForceSourceClip) != 0U;
+            const bool clipNow =
+                forceSourceClip || (clipMoved != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kClip));
+            if (clipNow && (tightNow || forceSourceClip) && (overrideMask & kOverrideSourceClip) != 0U &&
                 mNextDrawSourceClip.Mode == Sm3dlPicaScissorMode::Include &&
                 guestClip.Mode == Sm3dlPicaScissorMode::Include) {
                 guestClip.X1 = std::max(guestClip.X1, mNextDrawSourceClip.X1);
@@ -2935,6 +2963,16 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         }
         if ((overrideMask & kOverrideColorTarget) != 0U && mNextDrawColorTarget != 0U) {
             submission.State.Framebuffer.ColorPhysicalAddress = mNextDrawColorTarget;
+        }
+        if ((overrideMask & kOverrideVertexSlice) != 0U && !submission.State.VertexInput.Indexed) {
+            const uint32_t origCount = submission.State.VertexInput.VertexCount;
+            if (mNextDrawVertexOffsetAdd >= origCount || mNextDrawVertexCount == 0U) {
+                submission.State.VertexInput.VertexCount = 0U;
+            } else {
+                const uint32_t maxAvail = origCount - mNextDrawVertexOffsetAdd;
+                submission.State.VertexInput.VertexOffset += mNextDrawVertexOffsetAdd;
+                submission.State.VertexInput.VertexCount = std::min(mNextDrawVertexCount, maxAvail);
+            }
         }
     }
     if (submission.State.VertexInput.VertexCount == 0U) {

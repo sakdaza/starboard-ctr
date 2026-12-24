@@ -148,7 +148,8 @@ run_tests() {
           sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
           starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
           sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
-          sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+          sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
+          sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
           sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
           sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests
         for t in ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
@@ -160,7 +161,8 @@ run_tests() {
                  sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
                  starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
                  sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
-                 sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+                 sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
+                 sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
                  sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
                  sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests; do
           echo "--- $t ---"
