@@ -987,9 +987,97 @@ struct PicaScanoutPostParams {
     float Saturation = 0.0F;       // Tonemap.fx saturation, (-1, 1)
     float Vibrance = 0.0F;
     float Lift = 1.0F;             // mid-tone lift k, 0 and 1 stay fixed; 1 = off
-    float Reserved[3] = {0.0F, 0.0F, 0.0F};
+    float BloomMix = 0.0F;         // PD80 BloomMix of the screen-blended bloom image (0 = off)
+    float Lightroom = 0.0F;        // 1: qUINT Lightroom palette
+    float Reserved = 0.0F;
+    float LightroomHue[8] = {};    // band target hues (red, orange, yellow, green, aqua, blue, magenta)
+    float LightroomSat[8] = {};    // band saturation scales
 };
-static_assert(sizeof(PicaScanoutPostParams) == 96);
+static_assert(sizeof(PicaScanoutPostParams) == 160);
+
+// The PD80_02_Bloom.fx stage of HenrikoMagnifico_Ultra_v8.ini (BloomMix 0.377,
+// BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
+// pixels of his 1080p buffer). PD80 thresholds at the adapted scene luma
+// max(log-average, BloomLimit); MM3D's scenes sit at that floor (most pixels
+// under 0.28 linear), so a fixed 0.30 stands in for the adaptation and saves
+// the luma mip chain and its feedback texture.
+inline constexpr float kPicaBloomMix = 0.377F;
+inline constexpr float kPicaBloomLimit = 0.28F;
+inline constexpr float kPicaBloomGreyValue = 0.333F;
+inline constexpr float kPicaBloomSceneLuma = 0.30F;
+inline constexpr float kPicaBloomSigmaScreen = 30.0F / 1080.0F; // of the screen height
+// Top-screen targets store the screen's vertical axis along X: Y spans the
+// screen width, 400 / 240 of the height.
+inline constexpr float kPicaBloomScreenAspect = 240.0F / 400.0F;
+inline constexpr uint32_t kPicaBloomDownscale = 8U;
+inline constexpr float kPicaBloomMaxSigmaTexels = 8.0F; // the blur shader reaches 24 texels = 3 sigma
+// Mid-tone lift with bloom on. Measured on near_last_flower docked: without
+// the lift the bloom + Lightroom look lands at luma 59.3 (his shot 65.1), so
+// the 1.15 lift stays (it stands in for his Fake GI, which we do not port).
+inline constexpr float kPicaBloomGradeLift = 1.15F;
+
+// The small bloom image for a 3D target with contentWidth x contentHeight
+// texels: about 1/8 per axis, capped where the blur sigma reaches 8 texels.
+struct PicaBloomPlan {
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    float SigmaU = 0.0F; // texels of the bloom image
+    float SigmaV = 0.0F;
+    float Threshold = 0.0F;
+    float Gain = 0.0F;
+};
+
+[[nodiscard]] inline PicaBloomPlan PlanPicaBloom(uint32_t contentWidth, uint32_t contentHeight) noexcept {
+    PicaBloomPlan plan;
+    if (contentWidth == 0U || contentHeight == 0U) {
+        return plan;
+    }
+    const auto axis = [](uint32_t content, float sigmaFrac) noexcept {
+        const uint32_t down = (content + kPicaBloomDownscale - 1U) / kPicaBloomDownscale;
+        const auto cap = static_cast<uint32_t>(kPicaBloomMaxSigmaTexels / sigmaFrac);
+        return std::max<uint32_t>(1U, std::min(down, cap));
+    };
+    const float sigmaV = kPicaBloomSigmaScreen * kPicaBloomScreenAspect;
+    plan.Width = axis(contentWidth, kPicaBloomSigmaScreen);
+    plan.Height = axis(contentHeight, sigmaV);
+    plan.SigmaU = kPicaBloomSigmaScreen * static_cast<float>(plan.Width);
+    plan.SigmaV = sigmaV * static_cast<float>(plan.Height);
+    plan.Threshold = std::max(kPicaBloomSceneLuma, kPicaBloomLimit);
+    // PS_BloomIn: (c - avg) / (1 - avg), then exposed by GreyValue / avg.
+    plan.Gain = kPicaBloomGreyValue / plan.Threshold / (1.0F - plan.Threshold);
+    return plan;
+}
+
+// The qUINT_lightroom.fx palette of HenrikoMagnifico_Ultra_v8.ini: per-band
+// hue controls and saturation controls (exposures are all 0).
+inline constexpr float kPicaLightroomHueShift[7] = {0.05F, -0.019F, -0.10F, 0.0F, 0.0F, -0.25F, 0.0F};
+inline constexpr float kPicaLightroomSaturation[7] = {0.0F, 0.05F, 0.0F, 0.0F, 0.05F, 0.0F, 0.0F};
+
+struct PicaLightroomBands {
+    float Hue[8] = {};
+    float Sat[8] = {};
+};
+
+// VS_Lightroom huefactors: a positive control moves a band toward the next
+// band centre, a negative one toward the previous (red wraps through 1).
+[[nodiscard]] constexpr PicaLightroomBands BuildPicaLightroomBands() noexcept {
+    constexpr float kCentre[8] = {0.0F,        1.0F / 12.0F, 2.0F / 12.0F,  4.0F / 12.0F,
+                                  6.0F / 12.0F, 8.0F / 12.0F, 10.0F / 12.0F, 1.0F};
+    PicaLightroomBands bands;
+    for (int i = 0; i < 7; ++i) {
+        const float shift = kPicaLightroomHueShift[i];
+        float from = kCentre[i];
+        float to = kCentre[i + 1];
+        if (shift <= 0.0F) {
+            from = (i == 0) ? kCentre[7] : kCentre[i];
+            to = (i == 0) ? kCentre[6] : kCentre[i - 1];
+        }
+        const float t = shift < 0.0F ? -shift : shift;
+        bands.Hue[i] = from + (to - from) * t;
+        bands.Sat[i] = 1.0F + kPicaLightroomSaturation[i];
+    }
+    return bands;
+}
 
 // The remaster look. Grade = the Tonemap.fx stage of Henriko Magnifico's
 // ReShade preset HenrikoMagnifico_Ultra_v8.ini shipped with his MM3D 4K pack
@@ -998,8 +1086,11 @@ static_assert(sizeof(PicaScanoutPostParams) == 96);
 // for the colour his Fake GI and bloom stages add back, and the mid-tone lift
 // (k 1.15) for their brightening: measured on the Clock Tower flower room the
 // 3D area lands at luma ~65 like his reference shot instead of 60.
+// bloom: the PD80 bloom image is bound at binding 1 (it brings the qUINT
+// Lightroom palette and drops the stand-in lift); grade only = the
+// 47731ef8 look.
 [[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(const PicaScanoutUvParams& uv, bool fxaa,
-                                                                      bool grade) noexcept {
+                                                                      bool grade, bool bloom = false) noexcept {
     PicaScanoutPostParams params;
     params.Uv = uv;
     params.Fxaa = fxaa ? 1.0F : 0.0F;
@@ -1012,7 +1103,74 @@ static_assert(sizeof(PicaScanoutPostParams) == 96);
         params.Saturation = -0.12F;
         params.Vibrance = 0.15F;
         params.Lift = 1.15F;
+        if (bloom) {
+            params.Lift = kPicaBloomGradeLift;
+            params.BloomMix = kPicaBloomMix;
+            params.Lightroom = 1.0F;
+            const PicaLightroomBands bands = BuildPicaLightroomBands();
+            for (int i = 0; i < 8; ++i) {
+                params.LightroomHue[i] = bands.Hue[i];
+                params.LightroomSat[i] = bands.Sat[i];
+            }
+        }
     }
+    return params;
+}
+
+// Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, six vec4s).
+struct PicaBloomPassParams {
+    PicaScanoutUvParams Uv;
+    float Threshold = 0.0F;
+    float Gain = 0.0F;
+    float Sigma = 0.0F;  // texels (blur passes)
+    float Grade = 0.0F;  // 1: grade the taps like the post pass (down pass)
+    float Exposure = 1.0F;
+    float Gamma = 1.0F;
+    float Saturation = 0.0F;
+    float Vibrance = 0.0F;
+    float Lift = 1.0F;
+    float StepU = 0.0F;  // blur step (uv per texel along the pass axis)
+    float StepV = 0.0F;
+    float Reserved = 0.0F;
+};
+static_assert(sizeof(PicaBloomPassParams) == 96);
+
+// pass 0: threshold + 1/8 downsample of the source content rect (identity
+// orientation, flip as the in-target post pass); 1: horizontal (U) blur;
+// 2: vertical (V) blur of the bloom image.
+[[nodiscard]] inline PicaBloomPassParams BuildPicaBloomPassParams(const PicaScanoutUvParams& source, bool flip,
+                                                                  const PicaBloomPlan& plan, int pass) noexcept {
+    PicaBloomPassParams params;
+    params.Threshold = plan.Threshold;
+    params.Gain = plan.Gain;
+    if (pass == 0) {
+        params.Uv = source;
+        params.Uv.Flip = flip ? 1.0F : 0.0F;
+        params.Uv.Reserved = 1.0F;
+        const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true);
+        params.Grade = 1.0F;
+        params.Exposure = grade.Exposure;
+        params.Gamma = grade.Gamma;
+        params.Saturation = grade.Saturation;
+        params.Vibrance = grade.Vibrance;
+        params.Lift = grade.Lift;
+        return params;
+    }
+    const float rcpW = 1.0F / static_cast<float>(std::max<uint32_t>(1U, plan.Width));
+    const float rcpH = 1.0F / static_cast<float>(std::max<uint32_t>(1U, plan.Height));
+    params.Uv.Flip = flip ? 1.0F : 0.0F;
+    params.Uv.Reserved = 1.0F;
+    params.Uv.ScaleU = 1.0F;
+    params.Uv.ScaleV = 1.0F;
+    params.Uv.MinU = 0.5F * rcpW;
+    params.Uv.MinV = 0.5F * rcpH;
+    params.Uv.MaxU = 1.0F - 0.5F * rcpW;
+    params.Uv.MaxV = 1.0F - 0.5F * rcpH;
+    params.Uv.RcpTexU = rcpW;
+    params.Uv.RcpTexV = rcpH;
+    params.Sigma = pass == 1 ? plan.SigmaU : plan.SigmaV;
+    params.StepU = pass == 1 ? rcpW : 0.0F;
+    params.StepV = pass == 1 ? 0.0F : rcpH;
     return params;
 }
 

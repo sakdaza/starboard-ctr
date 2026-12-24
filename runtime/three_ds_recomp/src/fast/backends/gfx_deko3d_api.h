@@ -77,6 +77,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaDrawsAlphaZeroDrop = 0; // draws issued with the alpha test "greater than zero"
     uint64_t PicaTransfersRejected = 0;
     uint64_t PicaScanouts = 0;
+    uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -245,6 +246,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
                         bool needFxaaClass, bool is2dUi, bool noColorShader = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target);
+    // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
+    // + 1/8 downsample of the source content rect, then a separable Gaussian,
+    // into mTargets.Bloom() image 0. Records three small passes; false (no
+    // bloom this frame) when a shader or the images are missing.
+    bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv);
     // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
@@ -325,6 +331,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutFxaaFragment = nullptr;
     const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
     const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
+    const DkShader* mScanoutBloomDownFragment = nullptr;
+    const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     bool mCullInvert = false;    // config/deko3d_cull_invert
@@ -353,6 +361,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mFrameGrassEnabled = false;
     bool mFrameFxaaActive = false;
     bool mFrameGradeActive = false;
+    bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
+    bool mFrameBloomActive = false;
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;

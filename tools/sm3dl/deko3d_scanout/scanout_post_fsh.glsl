@@ -9,17 +9,25 @@
 //   3. the filmic grade of the Tonemap.fx stage in HenrikoMagnifico_Ultra_v8
 //      (exposure, gamma, saturation) plus a vibrance term and a mid-tone
 //      lift that keeps 0 and 1 fixed (stands in for the brightening of his
-//      bloom / Fake GI stages without clipping highlights).
+//      bloom / Fake GI stages without clipping highlights),
+//   4. the PD80_02_Bloom.fx composite: screen blend of the small blurred
+//      bloom image (scanout_bloom_{down,blur}_fsh.glsl) mixed by BloomMix,
+//   5. the qUINT_lightroom.fx palette of the same preset (per-hue-band hue
+//      targets and saturation scales, evaluated on the two bands a hue sits
+//      between, which is exactly what its 7-band weighted sum reduces to).
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
 // targets never bleed outside valid pixels.
 layout(binding = 0) uniform sampler2D pica_scanout;
+layout(binding = 1) uniform sampler2D pica_bloom;
 layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_params; // x: flip (0/1), y: 0=transpose scanout, 1=in-target identity UV, zw: uv scale
     vec4 pica_offset; // xy: uv offset, zw: min uv clamp
     vec4 pica_clamp;  // xy: max uv clamp, zw: (1/allocW, 1/allocH)
     vec4 pica_post0;  // x: fxaa (0/1), y: sharpen strength [0,1], z: sharpen max change, w: grade (0/1)
     vec4 pica_post1;  // x: exposure multiplier, y: gamma, z: saturation, w: vibrance
-    vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off
+    vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off, y: bloom mix (0 = off), z: lightroom (0/1)
+    vec4 pica_lr_hue[2]; // target hue of the bands red, orange, yellow, green, aqua, blue, magenta
+    vec4 pica_lr_sat[2]; // saturation scale (1 + LIGHTROOM_*_SATURATION) of the same bands
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -44,6 +52,54 @@ vec3 Grade(vec3 c) {
     c = clamp(mix(vec3(luma), c, 1.0 + pica_post1.w * (1.0 - sat)), 0.0, 1.0);
     float k = pica_post2.x;
     return c * k / (vec3(1.0) + (k - 1.0) * c);
+}
+
+// No dynamic vec4 component indexing: uam drops the component of v[i][j]
+// on uniform arrays (every band read .x), so select with a lane mask.
+float Pick(vec4 lo, vec4 hi, int i) {
+    vec4 v = (i < 4) ? lo : hi;
+    vec4 lane = vec4(equal(ivec4(i & 3), ivec4(0, 1, 2, 3)));
+    return dot(v, lane);
+}
+
+float BandHue(int i) {
+    return Pick(pica_lr_hue[0], pica_lr_hue[1], i);
+}
+
+float BandSat(int i) {
+    return Pick(pica_lr_sat[0], pica_lr_sat[1], i);
+}
+
+vec3 HslToRgb(float h, float s, float l) {
+    vec3 rgb = clamp(vec3(abs(h * 6.0 - 3.0) - 1.0, 2.0 - abs(h * 6.0 - 2.0), 2.0 - abs(h * 6.0 - 4.0)), 0.0, 1.0);
+    return (rgb - 0.5) * ((1.0 - abs(2.0 * l - 1.0)) * s) + l;
+}
+
+vec3 Lightroom(vec3 c) {
+    // RGB -> HSL (branch-free HCV form used by the PD80/qUINT shaders).
+    vec4 p = (c.g < c.b) ? vec4(c.bg, -1.0, 2.0 / 3.0) : vec4(c.gb, 0.0, -1.0 / 3.0);
+    vec4 q = (c.r < p.x) ? vec4(p.xyw, c.r) : vec4(c.r, p.yzx);
+    float chroma = q.x - min(q.w, q.y);
+    float h = abs((q.w - q.y) / (6.0 * chroma + 1e-6) + q.z);
+    float l = q.x - chroma * 0.5;
+    float s = chroma / (1.0 - abs(l * 2.0 - 1.0) + 1e-6);
+    // Band centres 0, 1/12, 2/12, 4/12, 6/12, 8/12, 10/12 (then red again).
+    float seg;
+    float t;
+    if (h < 2.0 / 12.0) {
+        float x = h * 12.0;
+        seg = floor(x);
+        t = x - seg;
+    } else {
+        float x = (h - 2.0 / 12.0) * 6.0;
+        seg = min(2.0 + floor(x), 6.0);
+        t = x - (seg - 2.0);
+    }
+    int a = int(seg);
+    int b = (a == 6) ? 0 : a + 1;
+    vec3 ca = HslToRgb(BandHue(a), clamp(s * BandSat(a), 0.0, 1.0), l);
+    vec3 cb = HslToRgb(BandHue(b), clamp(s * BandSat(b), 0.0, 1.0), l);
+    return mix(ca, cb, clamp(t, 0.0, 1.0));
 }
 
 void main() {
@@ -101,6 +157,15 @@ void main() {
     }
     if (pica_post0.w != 0.0) {
         color = Grade(color);
+    }
+    if (pica_post2.y > 0.0) {
+        vec2 bloomUv = (baseUv - pica_offset.xy) / pica_params.zw;
+        vec3 bloom = texture(pica_bloom, bloomUv).rgb;
+        vec3 screened = vec3(1.0) - (vec3(1.0) - color) * (vec3(1.0) - bloom);
+        color = mix(color, screened, pica_post2.y);
+    }
+    if (pica_post2.z != 0.0) {
+        color = Lightroom(clamp(color, 0.0, 1.0));
     }
     pica_color = vec4(color, rgbaM.a);
 }

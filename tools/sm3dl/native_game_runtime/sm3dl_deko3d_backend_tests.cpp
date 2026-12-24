@@ -908,8 +908,10 @@ void TestTransferAndScanout() {
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFxaaFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)) &&
-              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)),
-          "embedded deko3d scanout, FXAA and post-grade DKSH blobs pass layout validation");
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomBlurFragmentDksh)),
+          "embedded deko3d scanout, FXAA, post-grade and bloom DKSH blobs pass layout validation");
   {
     // config/post_grade: the UV block is carried unchanged at offset 0 and the
     // post vec4s follow it (scanout_post_fsh.glsl std140 layout).
@@ -927,6 +929,79 @@ void TestTransferAndScanout() {
     Require(offsetof(PicaScanoutPostParams, Fxaa) == 48 && offsetof(PicaScanoutPostParams, Exposure) == 64 &&
                 offsetof(PicaScanoutPostParams, Lift) == 80,
             "post params: post vec4s start right after the 48-byte UV block");
+    // Grade only (config/post_bloom 0) stays the 47731ef8 look.
+    Require(on.BloomMix == 0.0F && on.Lightroom == 0.0F && on.Lift == 1.15F,
+            "post params: grade without bloom keeps the grade-only look (lift 1.15, no bloom, no Lightroom)");
+    const auto bloomed = BuildPicaScanoutPostParams(drsUv, true, true, true);
+    Require(bloomed.BloomMix == Fast::Deko3d::kPicaBloomMix && bloomed.BloomMix == 0.377F &&
+                bloomed.Lightroom == 1.0F && bloomed.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+                bloomed.Gamma == on.Gamma && bloomed.Exposure == on.Exposure && bloomed.SharpenLimit == 0.10F,
+            "post params: bloom adds the PD80 mix 0.377 and Lightroom, keeps the Tonemap grade and CAS cap");
+    const auto bloomOff = BuildPicaScanoutPostParams(drsUv, true, false, true);
+    Require(bloomOff.BloomMix == 0.0F && bloomOff.Lightroom == 0.0F && bloomOff.Grade == 0.0F,
+            "post params: bloom never runs without the Remaster look");
+    Require(offsetof(PicaScanoutPostParams, BloomMix) == 84 && offsetof(PicaScanoutPostParams, Lightroom) == 88 &&
+                offsetof(PicaScanoutPostParams, LightroomHue) == 96 &&
+                offsetof(PicaScanoutPostParams, LightroomSat) == 128 && sizeof(PicaScanoutPostParams) == 160 &&
+                sizeof(PicaScanoutPostParams) <= 256U,
+            "post params: bloom/Lightroom fields match the scanout_post_fsh.glsl std140 layout");
+    // qUINT Lightroom huefactors of HenrikoMagnifico_Ultra_v8.ini.
+    constexpr auto bands = Fast::Deko3d::BuildPicaLightroomBands();
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5F; };
+    Require(near(bands.Hue[0], 0.05F / 12.0F) && near(bands.Hue[1], (1.0F - 0.019F) / 12.0F) &&
+                near(bands.Hue[2], 2.0F / 12.0F - 0.1F / 12.0F) && near(bands.Hue[3], 4.0F / 12.0F) &&
+                near(bands.Hue[4], 0.5F) && near(bands.Hue[5], 8.0F / 12.0F - 0.25F * 2.0F / 12.0F) &&
+                near(bands.Hue[6], 10.0F / 12.0F),
+            "lightroom: band hues follow red +0.05, orange -0.019, yellow -0.1, blue -0.25");
+    Require(near(bands.Sat[0], 1.0F) && near(bands.Sat[1], 1.05F) && near(bands.Sat[4], 1.05F) &&
+                near(bands.Sat[5], 1.0F) && bloomed.LightroomHue[5] == bands.Hue[5] &&
+                bloomed.LightroomSat[1] == bands.Sat[1],
+            "lightroom: orange and aqua saturation +0.05, the rest unchanged, carried into the post params");
+  }
+  {
+    // PD80 bloom plan: docked MM3D top target 2304x1920 (2x AA along X).
+    const auto docked = Fast::Deko3d::PlanPicaBloom(2304U, 1920U);
+    Require(docked.Width == 288U && docked.Height == 240U && docked.SigmaU > 7.9F && docked.SigmaU <= 8.0F &&
+                docked.SigmaV > 3.9F && docked.SigmaV < 4.1F,
+            "bloom plan: docked 2304x1920 -> 288x240, sigma 8 x 4 texels (30 px of 1080p)");
+    const auto handheld = Fast::Deko3d::PlanPicaBloom(1536U, 1280U);
+    Require(handheld.Width == 192U && handheld.Height == 160U && handheld.SigmaU < 8.0F,
+            "bloom plan: handheld 1536x1280 -> 192x160");
+    const auto huge = Fast::Deko3d::PlanPicaBloom(4608U, 3840U);
+    Require(huge.Width <= 288U && huge.Width >= 287U && huge.Height >= 479U && huge.Height <= 480U &&
+                huge.SigmaU <= 8.001F && huge.SigmaV <= 8.001F,
+            "bloom plan: sigma capped at 8 texels (the 24-texel blur reach) on large targets");
+    Require(Fast::Deko3d::PlanPicaBloom(0U, 100U).Width == 0U && Fast::Deko3d::PlanPicaBloom(3U, 3U).Width == 1U,
+            "bloom plan: empty content plans nothing, tiny content one texel");
+    Require(docked.Threshold == 0.30F && docked.Threshold >= Fast::Deko3d::kPicaBloomLimit &&
+                std::fabs(docked.Gain - 0.333F / 0.30F / 0.70F) < 1e-5F,
+            "bloom plan: PD80 BloomIn threshold max(scene luma, BloomLimit) and GreyValue exposure gain");
+    // 2304x1920 bloom images: 2 x 288x240 RGBA16F = 1.05 MiB (0.25% of the 2304x1920 RGBA8 target pair).
+    Require(2ULL * docked.Width * docked.Height * 8ULL < (5ULL << 20) / 4ULL,
+            "bloom plan: docked bloom images stay under 1.25 MiB");
+    Fast::Deko3d::PicaScanoutUvParams src{};
+    src.ScaleU = 2304.0F / 2560.0F;
+    src.ScaleV = 1.0F;
+    src.RcpTexU = 1.0F / 2560.0F;
+    src.RcpTexV = 1.0F / 1920.0F;
+    src.MaxU = src.ScaleU;
+    const auto down = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 0);
+    Require(down.Uv.Flip == 1.0F && down.Uv.Reserved == 1.0F && down.Uv.ScaleU == src.ScaleU &&
+                down.Uv.RcpTexU == src.RcpTexU && down.Grade == 1.0F && down.Gamma > 1.2F &&
+                down.Threshold == docked.Threshold && down.Lift == Fast::Deko3d::kPicaBloomGradeLift,
+            "bloom pass 0: identity orientation over the source rect, graded like the post pass");
+    const auto blurU = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 1);
+    const auto blurV = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 2);
+    Require(blurU.Uv.ScaleU == 1.0F && blurU.Uv.RcpTexU == 1.0F / 288.0F && blurU.StepU == 1.0F / 288.0F &&
+                blurU.StepV == 0.0F && blurU.Sigma == docked.SigmaU && blurV.StepU == 0.0F &&
+                blurV.StepV == 1.0F / 240.0F && blurV.Sigma == docked.SigmaV && blurV.Uv.MaxV < 1.0F &&
+                blurV.Uv.MinV > 0.0F,
+            "bloom passes 1/2: separable U then V blur of the bloom image, clamped to texel centres");
+    Require(sizeof(Fast::Deko3d::PicaBloomPassParams) == 96 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Threshold) == 48 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Exposure) == 64 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Lift) == 80,
+            "bloom params: std140 layout of scanout_bloom_{down,blur}_fsh.glsl");
   }
   Fast::Deko3d::SetTexturePackDetected(true);
   Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");
