@@ -2107,10 +2107,10 @@ TEST_F(Sm3dlAzaharTexturePackTest, AlphaOnlyCompactToleratesFringeAndChromaJitte
     EXPECT_EQ(resolved.Replacement->Width, 32U);
     EXPECT_GE(resolved.Replacement->MipLevelCount(), 3U);
 
-    // Switch texture-pack workers must stay strictly below Render (0x2D) even
-    // during boot prewarm, and at time-sliced 0x3B during live menus/gameplay.
-    EXPECT_GT(ResolveSwitchTexturePackWorkerPriority(true), 0x2D);
-    EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(true), 0x2E);
+    // Switch texture-pack workers must stay strictly below StepPrePrepare/PicaPlan (0x2E)
+    // even during boot prewarm, and at time-sliced 0x3B during live menus/gameplay.
+    EXPECT_GT(ResolveSwitchTexturePackWorkerPriority(true), 0x2E);
+    EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(true), 0x32);
     EXPECT_EQ(ResolveSwitchTexturePackWorkerPriority(false), 0x3B);
 }
 

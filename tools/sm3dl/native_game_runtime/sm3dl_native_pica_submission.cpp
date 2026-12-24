@@ -417,15 +417,33 @@ Sm3dlPicaPhysicalMemoryView::ViewWithGuest(uint32_t physicalAddress,
     return std::pair<std::span<const uint8_t>, uint32_t>{bytes, *guestAddress};
 }
 
-bool Sm3dlPicaPhysicalMemoryView::Read(
-    uint32_t physicalAddress, std::span<uint8_t> output) const {
+bool Sm3dlPicaPhysicalMemoryView::ReadWithGuest(
+    uint32_t physicalAddress, std::span<uint8_t> output,
+    uint32_t& guestAddressOut) const {
     if (output.empty()) {
+        guestAddressOut = 0U;
         return true;
     }
-    const auto source = View(physicalAddress, output.size());
-    if (!source.has_value()) return false;
-    std::memcpy(output.data(), source->data(), output.size());
-    return true;
+    const auto resolved = ViewWithGuest(physicalAddress, output.size());
+    if (resolved.has_value()) {
+        std::memcpy(output.data(), resolved->first.data(), output.size());
+        guestAddressOut = resolved->second;
+        return true;
+    }
+    if (mNativeMemory != nullptr) {
+        const auto guestAddress = Translate(physicalAddress, output.size());
+        if (guestAddress.has_value() && NativeReadBytes(*guestAddress, output)) {
+            guestAddressOut = *guestAddress;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Sm3dlPicaPhysicalMemoryView::Read(
+    uint32_t physicalAddress, std::span<uint8_t> output) const {
+    uint32_t ignoredGuest = 0U;
+    return ReadWithGuest(physicalAddress, output, ignoredGuest);
 }
 
 Sm3dlPicaCommandBufferReader MakeSm3dlPicaCommandBufferReader(
@@ -433,21 +451,32 @@ Sm3dlPicaCommandBufferReader MakeSm3dlPicaCommandBufferReader(
     return [&view](uint32_t physicalAddress, uint32_t byteSize,
                    std::vector<uint32_t>& words, uint32_t& guestAddress) {
         if ((byteSize & 3U) != 0U) return false;
-        const auto resolved = view.ViewWithGuest(physicalAddress, byteSize);
-        if (!resolved.has_value()) return false;
-        const auto source = resolved->first;
         const size_t wordCount = byteSize / 4U;
-        if ((reinterpret_cast<uintptr_t>(source.data()) &
-             (alignof(uint32_t) - 1U)) == 0U) {
-            const auto* wordPtr =
-                reinterpret_cast<const uint32_t*>(source.data());
-            words.assign(wordPtr, wordPtr + wordCount);
-        } else {
-            words.resize(wordCount);
-            std::memcpy(words.data(), source.data(), byteSize);
+        const auto resolved = view.ViewWithGuest(physicalAddress, byteSize);
+        if (resolved.has_value()) {
+            const auto source = resolved->first;
+            if ((reinterpret_cast<uintptr_t>(source.data()) &
+                 (alignof(uint32_t) - 1U)) == 0U) {
+                const auto* wordPtr =
+                    reinterpret_cast<const uint32_t*>(source.data());
+                words.assign(wordPtr, wordPtr + wordCount);
+            } else {
+                words.resize(wordCount);
+                std::memcpy(words.data(), source.data(), byteSize);
+            }
+            guestAddress = resolved->second;
+            return true;
         }
-        guestAddress = resolved->second;
-        return true;
+        words.resize(wordCount);
+        if (view.ReadWithGuest(
+                physicalAddress,
+                std::span<uint8_t>(reinterpret_cast<uint8_t*>(words.data()),
+                                   byteSize),
+                guestAddress)) {
+            return true;
+        }
+        words.clear();
+        return false;
     };
 }
 
@@ -474,9 +503,11 @@ bool Sm3dlPicaPhysicalMemoryView::ReadGuest(
     uint32_t guestAddress, std::span<uint8_t> output) const {
     if (output.empty()) return true;
     const auto source = ViewGuest(guestAddress, output.size());
-    if (source.size() != output.size()) return false;
-    std::memcpy(output.data(), source.data(), output.size());
-    return true;
+    if (source.size() == output.size()) {
+        std::memcpy(output.data(), source.data(), output.size());
+        return true;
+    }
+    return mNativeMemory != nullptr && NativeReadBytes(guestAddress, output);
 }
 
 Sm3dlNativePicaSubmissionQueue::Sm3dlNativePicaSubmissionQueue(

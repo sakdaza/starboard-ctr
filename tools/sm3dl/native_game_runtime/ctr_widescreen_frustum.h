@@ -40,21 +40,22 @@ namespace Sm3dlNativeGame {
 // Decides whether a scene is light enough for the vertical shadow margin
 // (CtrWidescreenFrustum::kVerticalShadowOverscanFactor). The margin makes the
 // game draw actors just above and below the screen, which costs render-thread
-// time in proportion to the draws it adds. The widest vistas already sit close
-// to the frame budget on the console (about 518 draws per refresh at 14.6 ms
-// of 16.7 ms), so there the margin is dropped and culling is the game's own;
-// everywhere else floor shadows of actors just off screen stay drawn.
+// time in proportion to the draws it adds. Heavy opening vistas already sit
+// close to the frame budget on the console (~595 draws per 30 Hz step = ~297
+// draws per 60 Hz refresh), so above 220 draws/refresh (440 draws/step) the
+// margin is dropped and culling is the game's own; normal gameplay (~70-140
+// draws/refresh) keeps floor shadows of actors just off screen drawn.
 //
-// Fed once per guest refresh with the running total of captured draws. It
-// looks at the mean over a short window and switches with a wide gap between
-// the two thresholds (the margin itself adds up to ~14% draws, far less than
-// the gap) and a minimum time between switches, so it cannot flutter.
+// Fed once per 60 Hz guest refresh with the running total of captured draws.
+// It looks at the mean over a short window and switches with a wide gap
+// between the two thresholds (220 vs 160 = 37.5%, far wider than the ~14%
+// draws the margin adds) and a minimum hold time, so it cannot flutter.
 class CtrShadowMarginGate {
 public:
     static constexpr uint32_t kWindowRefreshes = 8U;
     static constexpr uint32_t kMinimumHoldRefreshes = 60U;
-    static constexpr float kDisableAboveDrawsPerRefresh = 400.0F;
-    static constexpr float kEnableBelowDrawsPerRefresh = 300.0F;
+    static constexpr float kDisableAboveDrawsPerRefresh = 220.0F;
+    static constexpr float kEnableBelowDrawsPerRefresh = 160.0F;
 
     void Reset() noexcept { *this = CtrShadowMarginGate{}; }
 

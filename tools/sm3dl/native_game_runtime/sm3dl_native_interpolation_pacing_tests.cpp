@@ -779,6 +779,27 @@ void TestGpuVariantTuner() {
     tuner.Observe(true, 15.8);
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Idle && !tuner.ChosenB());
   }
+  // HeldVariant() stays constant during Trial/Idle/Hold without advancing the
+  // trial block counter (prevents World Map A/B thrashing while GPU samples
+  // are suppressed).
+  {
+    GpuVariantTuner tuner(config);
+    CHECK(!tuner.HeldVariant());
+    // Enter Trial state by feeding 2 over-budget plain frames.
+    tuner.Observe(false, 15.0);
+    tuner.Observe(false, 15.0);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Trial);
+    for (int i = 0; i < 40; ++i) {
+      CHECK(!tuner.HeldVariant());
+    }
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Trial);
+    // Complete trial preferring B -> Hold(B) keeps HeldVariant() == true.
+    run(15.0, 11.0, 120, tuner);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    for (int i = 0; i < 40; ++i) {
+      CHECK(tuner.HeldVariant());
+    }
+  }
 }
 
 int main() {

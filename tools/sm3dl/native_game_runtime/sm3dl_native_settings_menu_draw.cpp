@@ -3300,7 +3300,7 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 
 float DrawUpdateToastImpl(State& state, float width, float height, float bottomHudLift,
-                          bool overlayTopLeft, float shortcutStackOffset) {
+                          bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
     if (state.TheMenu.Open() || state.MiiPickerOpen) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -3336,16 +3336,22 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     const float dotR = textSize * 0.24F;
     const float dotGap = textSize * 0.48F;
     const float textW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
-    const float pillW = std::min(width - textSize * 2.0F, padX * 2.0F + dotR * 2.0F + dotGap + textW);
-    const float pillH = textSize + padY * 2.0F;
     const auto hud = ComputeCornerHudPillMetrics(height);
-    float stack = overlayTopLeft ? 0.0F : (bottomHudLift + shortcutStackOffset);
-    if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
-    if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
+    const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
+    const float pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
+                                 padX * 2.0F + dotR * 2.0F + dotGap + textW);
+    const float pillH = textSize + padY * 2.0F;
+    float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
+                  (shiftRightOfBottomLeft ? 0.0F : shortcutStackOffset);
+    if (!shiftRightOfBottomLeft) {
+        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
+        if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    }
     const float pMinY = overlayTopLeft
         ? std::round(hud.MarginY + stack)
         : std::round(height - hud.MarginY - stack - pillH);
-    const ImVec2 pMin(hud.MarginX, pMinY);
+    const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
@@ -3450,8 +3456,9 @@ void DrawMiiPicker(State& state, float width, float height) {
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
-                      bool overlayTopLeft, float shortcutStackOffset) {
-    return DrawUpdateToastImpl(state, width, height, bottomHudLift, overlayTopLeft, shortcutStackOffset);
+                      bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
+    return DrawUpdateToastImpl(state, width, height, bottomHudLift, overlayTopLeft,
+                               shortcutStackOffset, offsetX);
 }
 #endif
 

@@ -4301,7 +4301,7 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                       IM_COL32(0, 0, 0, 200), text);
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
-    const float shortcutStack = overlayTopLeft ? 0.0F : Detail::ShortcutHintBottomLeftStackRef();
+    const float shortcutStack = Detail::ShortcutHintBottomLeftStackRef();
     float extraToastStack = shortcutStack;
     if (state.MiiPickerOpen) {
         state.MenuAnim.Active = false;
@@ -4311,7 +4311,8 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
     } else if (state.Initialised) {
         state.MenuAnim.Active = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        extraToastStack += Detail::DrawUpdateToast(state, w, h, bottomHudLift, overlayTopLeft, shortcutStack);
+        extraToastStack += Detail::DrawUpdateToast(
+            state, w, h, bottomHudLift, overlayTopLeft, shortcutStack, statusToastOffsetX);
 #endif
     }
     if (state.Initialised) {

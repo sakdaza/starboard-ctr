@@ -1088,6 +1088,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
                 return answer(kResultInvalidAddressState, 0U, name);
             }
             if (size != 0U) {
+                SynchronizePicaAsync(memory);
                 AddMemoryOverride({requestedAddress, size, 0U, kCtrMemoryFree});
                 auto& commit = mConfig.ResourceCurrentValues[kResourceCommit];
                 commit -= std::min<uint64_t>(commit, size);
@@ -1147,6 +1148,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
         if (alias == mMemoryAliases.end()) {
             return answer(kResultInvalidAddressState, 0U, name);
         }
+        SynchronizePicaAsync(memory);
         if (!CopyCtrPages(memory, target, source, size)) {
             return unserved();
         }
@@ -1190,11 +1192,14 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
     bool reused = false;
     if (!CtrMemoryAll(CtrMemoryMap(memory.Regions(), mMemoryOverrides), address, size, isFree) ||
         !EnsureCtrBacking(memory, address, size, linear ? "ctr_linear_heap_" : "ctr_heap_",
-                          (permissions & 2U) != 0, mAllocationIndex, reused) ||
-        (reused && !ZeroCtrPages(memory, address, size))) {
+                          (permissions & 2U) != 0, mAllocationIndex, reused)) {
         return unserved();
     }
     if (reused) {
+        SynchronizePicaAsync(memory);
+        if (!ZeroCtrPages(memory, address, size)) {
+            return unserved();
+        }
         AddMemoryOverride({address, size, permissions, linear ? kCtrMemoryContinuous : kCtrMemoryPrivate});
     }
     if (linear) {

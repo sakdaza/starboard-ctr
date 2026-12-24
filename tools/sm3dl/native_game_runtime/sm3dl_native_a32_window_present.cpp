@@ -811,6 +811,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                              guestReferences =
                                  CollectGuestCopyReferences()] {
         if (rendererFrameSkipped) return;
+        lastStepPrePrepareWaitMs = 0.0;
         picaPresentationScheduler.SetBottomDisplayTransferNeeded(
             bottomDisplayNeeded);
         picaPresentationScheduler.SetBottomDisplayHeld(holdLowerPicture);
