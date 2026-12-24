@@ -264,8 +264,10 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     const ShortcutCombo combo = snap.ActiveShortcutCombo;
     const bool isStickClick = (combo == ShortcutCombo::L3R3);
     const std::string uiLang = ActiveUiLanguageCode();
-    const char* settingsText = TranslateUiCStr("Settings", uiLang);
-    const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
+    const char* rawSettingsText = TranslateUiCStr("Settings", uiLang);
+    std::string settingsThaiScratch;
+    const std::string_view settingsView = Detail::TranslateThaiUiView(std::string_view(rawSettingsText), settingsThaiScratch);
+    const ImVec2 settingsSz(Detail::MeasureThaiAwareTextWidth(font, hud.FontSize, settingsView), hud.FontSize);
 
     const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
     const ImVec2 plusTxtSz = font->CalcTextSizeA(plusSz, FLT_MAX, 0.0F, "+");
@@ -494,8 +496,8 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 
     const float sx = std::round(x);
     const float textY = std::round(midY - hud.FontSize * 0.50F);
-    list->AddText(font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
-    list->AddText(font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsText);
+    Detail::AddThaiAwareText(list, font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsView, 0.0F);
+    Detail::AddThaiAwareText(list, font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsView, 0.0F);
 }
 
 
@@ -549,21 +551,26 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
                                                              std::string_view text) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return {0.0F, size};
-        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
-        return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
+        if (text.empty()) return {0.0F, size};
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return {0.0F, size};
+        const float w = Detail::MeasureThaiAwareTextWidth(used, size, tr);
+        return {w + (HeadingInBodyFont(font, tr) ? HeadingShift(size) : 0.0F), size};
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
-        ImFont* used = Font(font, size, text);
-        if (used == nullptr || text.empty()) return;
-        mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
-                       text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
-        if (HeadingInBodyFont(font, text)) {
-            // The body face has one weight: a second pass makes the heading.
-            mList->AddText(used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
-                           text.data(), text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+        if (text.empty()) return;
+        std::string scratch;
+        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
+        ImFont* used = Font(font, size, tr);
+        if (used == nullptr) return;
+        const float w = wrapWidth > 0.0F ? wrapWidth : 0.0F;
+        Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x), std::round(y)), colour, tr, w);
+        if (HeadingInBodyFont(font, tr)) {
+            Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
+                                     tr, w);
         }
     }
 

@@ -1,4 +1,5 @@
 #include "sm3dl_native_settings_menu_state_internal.h"
+#include "sm3dl_native_settings_menu_overlay_internal.h"
 #include "starboard_controller_diagram.h"
 #include "starboard_ui_i18n.h"
 
@@ -88,9 +89,12 @@ bool HasAllNativeTitleGlyphs(const GameFonts& fonts, std::string_view text) noex
 
 void ResolveSettingsTitleHeading(const GameFonts& fonts, bool wantGameTitleFont, std::string_view rawTitle,
                                  std::string& outTitle, ImFont*& outFont) {
-    outTitle.assign(rawTitle);
-    if (wantGameTitleFont && fonts.Title != nullptr) {
-        if (HasAllNativeTitleGlyphs(fonts, rawTitle)) {
+    std::string thaiScratch;
+    const std::string_view effectiveTitle = Detail::TranslateThaiUiView(rawTitle, thaiScratch);
+    outTitle.assign(effectiveTitle);
+    const bool isThaiHeading = Detail::ThaiMenuFontLoaded() && Detail::ContainsThaiUtf8(effectiveTitle);
+    if (!isThaiHeading && wantGameTitleFont && fonts.Title != nullptr) {
+        if (HasAllNativeTitleGlyphs(fonts, effectiveTitle)) {
             outFont = fonts.Title;
             return;
         }
@@ -181,13 +185,19 @@ const char* NativeLanguageDisplayName(ImFont* font, std::string_view code, const
 // --- Drawing ---------------------------------------------------------------
 
 float TextWidth(ImFont* font, float size, const char* text) {
-    ImFont* used = font != nullptr ? font : ImGui::GetFont();
-    return used->CalcTextSizeA(size, 1.0e9F, 0.0F, text).x;
+    if (text == nullptr) return 0.0F;
+    std::string scratch;
+    const std::string_view tr = Detail::TranslateThaiUiView(std::string_view(text), scratch);
+    return Detail::MeasureThaiAwareTextWidth(font, size, tr);
 }
 
 void DrawText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32 colour, const char* text) {
+    if (text == nullptr) return;
+    std::string scratch;
+    const std::string_view tr = Detail::TranslateThaiUiView(std::string_view(text), scratch);
+    ImFont* used = font != nullptr ? font : ImGui::GetFont();
     const ImVec2 snapped(std::round(position.x), std::round(position.y));
-    list->AddText(font != nullptr ? font : ImGui::GetFont(), size, snapped, colour, text);
+    Detail::AddThaiAwareText(list, used, size, snapped, colour, tr, 0.0F);
 }
 
 // The message font's strokes are thin at the menu's sizes (the owner found
