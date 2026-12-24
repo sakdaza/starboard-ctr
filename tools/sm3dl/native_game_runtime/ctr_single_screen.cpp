@@ -2114,6 +2114,25 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             if (wide) ++mWidePerspectiveDraws;
             return;
         }
+        if (!CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow)) {
+            // Orthographic draw through a 3D-scene projection shader (c86+,
+            // e.g. SM3DL's multi-hundred-draw TitleStage shader/model warmup
+            // pass or an orthographic 3D mesh): not a 2D nw::lyt UI element.
+            // Small <= 12-vertex quads still fall through to the 2D path in
+            // case a 3D shader draws a fullscreen post-process quad.
+            constexpr uint16_t kVertexCountRegister = 0x228U;
+            constexpr uint32_t kMaximumOrtho3dQuadVertices = 12U;
+            if (registers[kVertexCountRegister] > kMaximumOrtho3dQuadVertices) {
+                mUpperFlatCandidate = false;
+                if (wide) {
+                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    mQueue.ScaleNextDrawVertexUniformRow(
+                        static_cast<uint8_t>(rows.FirstRow + 1U), 1.0F / mWideFactor);
+                    ++mWidePerspectiveDraws;
+                }
+                return;
+            }
+        }
     } else if (wide) {
         ++mWideUnknownProgramDraws;
     }

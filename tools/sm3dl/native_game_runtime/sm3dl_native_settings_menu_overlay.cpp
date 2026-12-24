@@ -332,7 +332,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     if (topLeft) {
         pMinX = hud.MarginX;
         pMinY = hud.MarginY;
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHintBottomLeftStack = pillH + hud.Gap;
     } else if (snap.FpsCounterPosition == 2) {
         pMinX = std::round(w - hud.MarginX - pillW);
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);

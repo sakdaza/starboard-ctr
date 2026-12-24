@@ -683,34 +683,20 @@ inline void FindCtrFastLibcFunctions(uint32_t baseAddress,
         }
 
         // Standard CTR SDK ARMv6 MTX34Copy Variant A (3 words: vldmia/vstmia 12 floats).
+        // Note: Variant B (vldmia r1!, r2 = r0, vstmia r2!) writes back r1/r2 and is
+        // intentionally not matched under the non-writeback Mtx34Copy trampoline.
         if (w0 == 0xEC910A0CU && i + 3U <= nWords &&
             W(i + 1U) == 0xEC800A0CU && W(i + 2U) == 0xE12FFF1EU) {
             out.Mtx34CopyPcs.Add(pc);
             continue;
         }
 
-        // Standard CTR SDK ARMv6 MTX34Copy Variant B (8 words: self-copy guard + 2x6 floats).
-        if (w0 == 0xE1510000U && i + 8U <= nWords &&
-            W(i + 1U) == 0x012FFF1EU && W(i + 2U) == 0xECB10A06U &&
-            W(i + 3U) == 0xE1A02000U && W(i + 4U) == 0xEC913A06U &&
-            W(i + 5U) == 0xECA20A06U && W(i + 6U) == 0xEC823A06U &&
-            W(i + 7U) == 0xE12FFF1EU) {
-            out.Mtx34CopyPcs.Add(pc);
-            continue;
-        }
-
         // Standard CTR SDK ARMv6 MTX44Copy (5 words, with self-copy guard).
+        // Note: Variant B (vldmia r1!, vstmia r0!) writes back r0/r1 and is
+        // intentionally not matched under the non-writeback Mtx44Copy trampoline.
         if (w0 == 0xE1510000U && W(i + 1U) == 0x012FFF1EU &&
             W(i + 2U) == 0xEC910A10U && W(i + 3U) == 0xEC800A10U &&
             W(i + 4U) == 0xE12FFF1EU) {
-            out.Mtx44CopyPcs.Add(pc);
-            continue;
-        }
-
-        // Standard CTR SDK ARMv6 MTX44Copy Variant B (4 words: 12+4 floats).
-        if (w0 == 0xECB10A0CU && i + 4U <= nWords &&
-            W(i + 1U) == 0xEC916A04U && W(i + 2U) == 0xECA00A10U &&
-            W(i + 3U) == 0xE12FFF1EU) {
             out.Mtx44CopyPcs.Add(pc);
             continue;
         }

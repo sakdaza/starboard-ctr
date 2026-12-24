@@ -1563,13 +1563,15 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdcUncached(
     // If compact active inputs were not supplied (e.g. >64-vertex text lines
     // or direct MeasureNdcUncached calls) and the output slice is statically
     // affine-eligible, gather compact active inputs once so large draws also
-    // benefit from the affine shortcut and live-register deduplication.
+    // benefit from the affine shortcut and live-register deduplication. Defer
+    // gathering for fixed-addr MOVA shaders until after tryFarProbe so parked
+    // off-screen draws do not fetch every vertex only to sample 1/6 of them.
     const CompactActiveInputsView* activeCompact = hasCompactIn ? compactInputs : nullptr;
     std::array<std::array<float, 4>, 256> stackCompactBuf;
     std::vector<std::array<float, 4>> heapCompactBuf;
     CompactActiveInputsView localCompactView{};
-    if (!farProbeOnly && activeCompact == nullptr && !cornersOnly && points == nullptr &&
-        input.VertexCount >= 4U && (canAffine || canFixedAddrAffine)) {
+    const auto ensureLocalCompact = [&]() {
+        if (activeCompact != nullptr) return;
         const size_t regCount = fetcher.ActiveRegCount;
         const size_t totalVecs = static_cast<size_t>(input.VertexCount) * regCount;
         std::array<float, 4>* dstPtr = nullptr;
@@ -1601,6 +1603,10 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdcUncached(
             activeCompact = &localCompactView;
             liveRegCount = buildLiveMap(*activeCompact, liveRegs, liveSlots);
         }
+    };
+    if (!farProbeOnly && activeCompact == nullptr && !cornersOnly && points == nullptr &&
+        input.VertexCount >= 4U && canAffine) {
+        ensureLocalCompact();
     }
 
     const auto evalIndicesExact = [&](const uint32_t* indices, size_t count,
@@ -2021,6 +2027,13 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdcUncached(
                 sampled.MinY = std::min(sampled.MinY, (*point)[1]);
                 sampled.MaxY = std::max(sampled.MaxY, (*point)[1]);
             }
+            // Monotonic early-out: once the running box intersects the view
+            // band on both axes, no subsequent vertex can make it FarOutside.
+            if (sampled.MinX <= kFarOutsideView && sampled.MaxX >= -kFarOutsideView &&
+                sampled.MinY <= kFarOutsideView && sampled.MaxY >= -kFarOutsideView) {
+                all = false;
+                break;
+            }
         }
         if (all && !perspective && (sampled.MinX > kFarOutsideView || sampled.MaxX < -kFarOutsideView ||
                                     sampled.MinY > kFarOutsideView || sampled.MaxY < -kFarOutsideView)) {
@@ -2034,6 +2047,11 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdcUncached(
         }
     }
     if (farProbeOnly) return NdcBounds{};
+
+    if (activeCompact == nullptr && !cornersOnly && points == nullptr &&
+        input.VertexCount >= 4U && canFixedAddrAffine) {
+        ensureLocalCompact();
+    }
 
     // Grouped affine shortcut for input-driven MOVA sprite shaders (e.g.
     // corner-selector + quad-index draws): vertices sharing identical
@@ -2364,8 +2382,8 @@ CtrSingleScreenComposer::NdcBounds CtrSingleScreenComposer::MeasureNdcUncached(
     return bounds;
 }
 
-// config/fade_memo (desktop SM3DL_FADE_MEMO): off unless it starts with 1
-// (an empty file on Switch also turns it on). Deduplicates repeated quad
+// config/fade_memo (Switch: on by default unless it starts with '0'; desktop
+// SM3DL_FADE_MEMO: off unless it starts with '1'). Deduplicates repeated quad
 // vertices in AlphaColorComponents and caches its result per (program,
 // deduplicated inputs, all read float uniform rows including index rows).
 static bool FadeMemoEnabled() {
@@ -2376,7 +2394,7 @@ static bool FadeMemoEnabled() {
             std::fclose(file);
             return first == EOF || first != '0';
         }
-        return false;
+        return true;
     }();
     return enabled;
 #else

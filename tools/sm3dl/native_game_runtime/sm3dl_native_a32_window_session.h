@@ -614,6 +614,8 @@ private:
   std::condition_variable prePrepareDoneCv;
   bool prePrepareClosed = false;
   bool asyncPrePrepareRunning = false;
+  std::atomic<uint32_t> asyncPrePrepareThreadHandle{0U};
+  double lastStepPrePrepareWaitMs = 0.0;
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;
   std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> asyncPrePrepareLatestFrame;
   Sm3dlNativeGame::Sm3dlPicaPreparedVisualTransition asyncPreparedTransition;

@@ -2187,9 +2187,8 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                 Require(d6a.Vec3DivScalarPcs.First() == pDivS &&
                             d6a.Vec3MulAddPcs.First() == pMulAdd &&
                             d6a.Vec3CrossPcs.First() == pCross &&
-                            d6a.Mtx34CopyPcs.Count == 2U &&
+                            d6a.Mtx34CopyPcs.Count == 1U &&
                             d6a.Mtx34CopyPcs.Pcs[0] == pM34CopyA &&
-                            d6a.Mtx34CopyPcs.Pcs[1] == pM34CopyB &&
                             d6a.CritSecEnterPc == pCsEnter &&
                             d6a.CritSecEnterOffset16Pc == pCsOff16 &&
                             d6a.ThumbPtrNullOrZeroPc == pThumbPtrNull &&
@@ -2513,7 +2512,7 @@ void TestNativeFastLibcDiscoveryAndExecution() {
 
                 Sm3dlNativeGame::CtrFastLibcFunctions d6b{};
                 Sm3dlNativeGame::FindCtrFastLibcFunctions(0x00100000U, code6b, d6b);
-                Require(d6b.Mtx44CopyPcs.First() == pM44B &&
+                Require(d6b.Mtx44CopyPcs.Count == 0U &&
                             d6b.Mtx33CopyPcs.First() == pM33Copy &&
                             d6b.Mtx34FromMtx33Vec3Pcs.First() == pM34From &&
                             d6b.Mtx33MultPcs.First() == pM33Mult &&
@@ -2571,7 +2570,8 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                     const float exp[12] = {1, 2, 3, 10, 4, 5, 6, 20, 7, 8, 9, 30};
                     bool eq = true;
                     for (uint32_t k = 0U; k < 12U; ++k) eq = eq && (out[k] == exp[k]);
-                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq,
+                    Require((fl & 0xFFU) == 0U && (fl >> 32U) == kLr && bud == 9U && eq &&
+                                s.R[1] == kBase + mOff + 36U,
                             "mtx34_from_m33_v3 alias");
                 }
 
@@ -2658,10 +2658,11 @@ void TestNativeFastLibcDiscoveryAndExecution() {
                     Require(mem.ReadBytes(arr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(w), 12U)) &&
                                 w[0] == 7U,
                             "ptr_arr null buf noop");
-                    s.R[0] = arr; s.R[1] = 32U; s.R[2] = kBase + 0x100U; s.R[14] = kLr;
+                    s.R[0] = arr; s.R[1] = 32U; s.R[2] = kBase + 0x100U; s.R[3] = 0xDEADBEEFU; s.R[14] = kLr;
                     (void)callThumbLeaf(&sm3dl_fast_ptr_array_set_buffer_entry, gs, s, bud);
                     Require(mem.ReadBytes(arr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(w), 12U)) &&
-                                w[0] == 0U && w[1] == 32U && w[2] == kBase + 0x100U,
+                                w[0] == 0U && w[1] == 32U && w[2] == kBase + 0x100U &&
+                                s.R[0] == arr + 4U && s.R[3] == 0U,
                             "ptr_arr setBuffer valid");
                 }
 

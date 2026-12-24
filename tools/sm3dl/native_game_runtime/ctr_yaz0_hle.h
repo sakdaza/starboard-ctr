@@ -222,11 +222,54 @@ struct Yaz0ResumableDecompCursor {
     uint32_t Mask = 0U;
     uint8_t Flags = 0U;
     uint64_t SrcHead64 = 0U;
-    const Yaz0LruCacheEntry* CacheEntry = nullptr;
+    uint64_t CacheDigestLo = 0U;
+    uint64_t CacheDigestHi = 0U;
+    uint64_t LastUse = 0U;
 };
 
 inline thread_local Yaz0LruCache gYaz0LruCache;
-inline thread_local Yaz0ResumableDecompCursor gYaz0ResumableCursor;
+inline thread_local std::array<Yaz0ResumableDecompCursor, 4U> gYaz0ResumableCursors;
+inline thread_local uint64_t gYaz0ResumableClock = 0U;
+
+inline void ClearYaz0ResumableCursorFor(uint32_t dstAddr, uint32_t srcAddr) noexcept {
+    for (auto& c : gYaz0ResumableCursors) {
+        if (c.Active && c.DstAddr == dstAddr && c.SrcAddr == srcAddr) {
+            c = {};
+        }
+    }
+}
+
+inline Yaz0ResumableDecompCursor& SelectYaz0ResumableCursor(
+    uint32_t dstAddr, uint32_t srcAddr, uint32_t decompSize, uint64_t srcHead64,
+    bool allowResume, bool& outResuming) noexcept {
+    outResuming = false;
+    if (allowResume) {
+        for (auto& c : gYaz0ResumableCursors) {
+            if (c.Active && c.DstAddr == dstAddr && c.SrcAddr == srcAddr &&
+                c.DecompSize == decompSize && c.SrcHead64 == srcHead64 &&
+                c.OutPos < decompSize) {
+                c.LastUse = ++gYaz0ResumableClock;
+                outResuming = true;
+                return c;
+            }
+        }
+    }
+    size_t slot = 0U;
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0U; i < gYaz0ResumableCursors.size(); ++i) {
+        if (!gYaz0ResumableCursors[i].Active) {
+            slot = i;
+            break;
+        }
+        if (gYaz0ResumableCursors[i].LastUse < oldest) {
+            oldest = gYaz0ResumableCursors[i].LastUse;
+            slot = i;
+        }
+    }
+    gYaz0ResumableCursors[slot] = {};
+    gYaz0ResumableCursors[slot].LastUse = ++gYaz0ResumableClock;
+    return gYaz0ResumableCursors[slot];
+}
 
 inline uint32_t ReadLe32(const uint8_t* p) noexcept {
     uint32_t v = 0U;
@@ -515,7 +558,10 @@ inline void SetCtrYaz0FunctionPcs(const CtrYaz0Functions& fns) noexcept {
 }
 
 inline void ResetCtrYaz0ResumableState() noexcept {
-    detail::gYaz0ResumableCursor = {};
+    for (auto& c : detail::gYaz0ResumableCursors) {
+        c = {};
+    }
+    detail::gYaz0ResumableClock = 0U;
 }
 
 // Generic ARM32 code-segment scanner for standard CTR SZS/Yaz0 decompressor
@@ -604,14 +650,14 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
 
     uint32_t sizeBe = 0U;
     if (!memory.ReadFast<uint32_t>(srcAddr + 4U, &sizeBe, &outFaultAddress)) {
-        detail::gYaz0ResumableCursor = {};
+        detail::ClearYaz0ResumableCursorFor(dstAddr, srcAddr);
         return CtrYaz0ExecStatus::Faulted;
     }
     const uint32_t decompSize =
         ((sizeBe & 0x000000FFU) << 24U) | ((sizeBe & 0x0000FF00U) << 8U) |
         ((sizeBe & 0x00FF0000U) >> 8U) | ((sizeBe & 0xFF000000U) >> 24U);
     if (decompSize == 0U) {
-        detail::gYaz0ResumableCursor = {};
+        detail::ClearYaz0ResumableCursorFor(dstAddr, srcAddr);
         detail::gCtrYaz0DecompCalls.fetch_add(1U, std::memory_order_relaxed);
         return CtrYaz0ExecStatus::Completed;
     }
@@ -651,23 +697,29 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
             std::memcpy(&srcHead64, srcPtr, sizeof(srcHead64));
         }
 
-        auto& cursor = detail::gYaz0ResumableCursor;
-        const bool resuming =
-            cursor.Active && directWrite && !srcDstOverlap &&
-            cursor.DstAddr == dstAddr && cursor.SrcAddr == srcAddr &&
-            cursor.DecompSize == decompSize && cursor.SrcHead64 == srcHead64 &&
-            cursor.OutPos < decompSize;
-        if (!resuming) {
-            cursor = {};
-        }
+        bool resuming = false;
+        auto& cursor = detail::SelectYaz0ResumableCursor(
+            dstAddr, srcAddr, decompSize, srcHead64,
+            directWrite && !srcDstOverlap, resuming);
 
         // Fast decompressed-SZS LRU cache path (chunk-preemptable when canYield).
-        const detail::Yaz0LruCacheEntry* cacheHit =
-            (resuming && cursor.CacheCopyMode)
-                ? cursor.CacheEntry
-                : ((!resuming && !srcDstOverlap)
-                       ? detail::gYaz0LruCache.Find(decompSize, srcPtr, srcSize)
-                       : nullptr);
+        // Always re-lookup in gYaz0LruCache instead of keeping a raw pointer
+        // across yields so LRU eviction on another guest thread cannot alias.
+        const detail::Yaz0LruCacheEntry* cacheHit = nullptr;
+        if (resuming && cursor.CacheCopyMode) {
+            const detail::Yaz0LruCacheEntry* lookedUp =
+                detail::gYaz0LruCache.Find(decompSize, srcPtr, srcSize);
+            if (lookedUp != nullptr &&
+                lookedUp->DigestLo == cursor.CacheDigestLo &&
+                lookedUp->DigestHi == cursor.CacheDigestHi) {
+                cacheHit = lookedUp;
+            } else {
+                cursor = {};
+                resuming = false;
+            }
+        } else if (!resuming && !srcDstOverlap) {
+            cacheHit = detail::gYaz0LruCache.Find(decompSize, srcPtr, srcSize);
+        }
         if (cacheHit != nullptr && cacheHit->DecompSize == decompSize &&
             cacheHit->Data.size() == decompSize) {
             uint8_t* const outData = directWrite ? directDst.data() : nullptr;
@@ -680,6 +732,7 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                     copied += step;
                     if (canYield && copied < decompSize &&
                         detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                        memory.CommitSynchronousWrite(dstAddr, copied);
                         cursor.Active = true;
                         cursor.CacheCopyMode = true;
                         cursor.DstAddr = dstAddr;
@@ -687,7 +740,9 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                         cursor.DecompSize = decompSize;
                         cursor.OutPos = copied;
                         cursor.SrcHead64 = srcHead64;
-                        cursor.CacheEntry = cacheHit;
+                        cursor.CacheDigestLo = cacheHit->DigestLo;
+                        cursor.CacheDigestHi = cacheHit->DigestHi;
+                        cursor.LastUse = ++detail::gYaz0ResumableClock;
                         detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
                         return CtrYaz0ExecStatus::Yielded;
                     }
@@ -758,6 +813,7 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                 outPos += 8U;
                 if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
                     if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                        memory.CommitSynchronousWrite(dstAddr, outPos);
                         cursor.Active = true;
                         cursor.CacheCopyMode = false;
                         cursor.DstAddr = dstAddr;
@@ -768,7 +824,9 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                         cursor.Mask = 0U;
                         cursor.Flags = 0U;
                         cursor.SrcHead64 = srcHead64;
-                        cursor.CacheEntry = nullptr;
+                        cursor.CacheDigestLo = 0U;
+                        cursor.CacheDigestHi = 0U;
+                        cursor.LastUse = ++detail::gYaz0ResumableClock;
                         detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
                         return CtrYaz0ExecStatus::Yielded;
                     }
@@ -811,6 +869,7 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
             }
             if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
                 if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                    memory.CommitSynchronousWrite(dstAddr, outPos);
                     cursor.Active = true;
                     cursor.CacheCopyMode = false;
                     cursor.DstAddr = dstAddr;
@@ -821,7 +880,9 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                     cursor.Mask = 0U;
                     cursor.Flags = 0U;
                     cursor.SrcHead64 = srcHead64;
-                    cursor.CacheEntry = nullptr;
+                    cursor.CacheDigestLo = 0U;
+                    cursor.CacheDigestHi = 0U;
+                    cursor.LastUse = ++detail::gYaz0ResumableClock;
                     detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
                     return CtrYaz0ExecStatus::Yielded;
                 }
@@ -842,6 +903,7 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                     outPos += 8U;
                     if (canYield && outPos >= nextYieldCheckOut && outPos < decompSize) {
                         if (detail::Yaz0SteadyNowNs() >= yieldDeadlineNs) {
+                            memory.CommitSynchronousWrite(dstAddr, outPos);
                             cursor.Active = true;
                             cursor.CacheCopyMode = false;
                             cursor.DstAddr = dstAddr;
@@ -852,7 +914,9 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
                             cursor.Mask = 0U;
                             cursor.Flags = 0U;
                             cursor.SrcHead64 = srcHead64;
-                            cursor.CacheEntry = nullptr;
+                            cursor.CacheDigestLo = 0U;
+                            cursor.CacheDigestHi = 0U;
+                            cursor.LastUse = ++detail::gYaz0ResumableClock;
                             detail::gCtrYaz0CooperativeYields.fetch_add(1U, std::memory_order_relaxed);
                             return CtrYaz0ExecStatus::Yielded;
                         }
@@ -942,7 +1006,7 @@ inline CtrYaz0ExecStatus ExecuteCtrYaz0DecompEx(NativeA32Memory& memory,
         return CtrYaz0ExecStatus::Completed;
     }
 
-    detail::gYaz0ResumableCursor = {};
+    detail::ClearYaz0ResumableCursorFor(dstAddr, srcAddr);
     // Exact byte-by-byte fallback for cross-region or oversized buffers.
     uint32_t srcCur = dataStart;
     uint32_t dstCur = dstAddr;

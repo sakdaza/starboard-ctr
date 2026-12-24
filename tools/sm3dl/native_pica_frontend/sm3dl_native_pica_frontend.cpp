@@ -2038,9 +2038,21 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         return false;
     }
     uint32_t nextGuestAddress = 0;
-    if (jumpSize == 0U || jumpSize > kMaximumCommandListBytes) {
-        SetError(error, "PICA command buffer jump target is not readable");
+    auto failJump = [&](const char* reason) -> bool {
+        char buf[192];
+        std::snprintf(
+            buf, sizeof(buf),
+            "PICA command buffer jump target is not readable "
+            "(ch=%u addr=0x%08X size=0x%llX from=0x%08X jumps=%u reason=%s)",
+            channel, jumpAddress,
+            static_cast<unsigned long long>(jumpSize), commandListAddress,
+            jumpCount, reason);
+        std::fprintf(stderr, "SM3DL_PICA_JUMP_FAIL %s\n", buf);
+        SetError(error, buf);
         return false;
+    };
+    if (jumpSize == 0U || jumpSize > kMaximumCommandListBytes) {
+        return failJump("bad-size");
     }
     std::span<const uint32_t> nextSpan;
     if (mCommandBufferViewReader &&
@@ -2052,8 +2064,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         return true;
     }
     if (!mCommandBufferReader) {
-        SetError(error, "PICA command buffer jump target is not readable");
-        return false;
+        return failJump("no-reader");
     }
     // Two buffers in turn: the list being read stays valid while
     // the next one is read, and neither is allocated per jump.
@@ -2062,8 +2073,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     if (!mCommandBufferReader(jumpAddress, static_cast<uint32_t>(jumpSize),
                               nextWords, nextGuestAddress) ||
         nextWords.size() * 4U != jumpSize) {
-        SetError(error, "PICA command buffer jump target is not readable");
-        return false;
+        return failJump("unmapped");
     }
     commandListWords = nextWords;
     commandListAddress = nextGuestAddress;

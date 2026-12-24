@@ -1695,30 +1695,35 @@ int main() {
                 gate.Observe(total);
             }
         };
-        run(240U, 180U);
+        run(240U, 120U);
         Require(gate.Enabled() && gate.Switches() == 0U, "light scene keeps the margin");
-        // 30 fps game: draws arrive every other refresh; the window mean is what counts.
+        // 30 fps game: draws arrive every other 60 Hz refresh; the window mean is what counts.
+        // 360 draws/step = 180 draws/refresh stays under the 220/refresh disable threshold.
         for (uint32_t i = 0U; i < 240U; ++i) {
-            total += (i & 1U) != 0U ? 700U : 0U;
+            total += (i & 1U) != 0U ? 360U : 0U;
             gate.Observe(total);
         }
-        Require(gate.Enabled(), "350 draws per refresh on average stays under the off threshold");
-        run(64U, 520U);
-        Require(!gate.Enabled() && gate.Switches() == 1U, "heavy vista drops the margin");
-        // Without the margin the same view draws ~14% less: still above the on threshold.
-        run(600U, 450U);
+        Require(gate.Enabled(), "180 draws per refresh on average stays under the off threshold");
+        // World 1-1 opening vista (~595 draws/step = 297.5 draws/refresh) drops the margin.
+        for (uint32_t i = 0U; i < 64U; ++i) {
+            total += (i & 1U) != 0U ? 595U : 0U;
+            gate.Observe(total);
+        }
+        Require(!gate.Enabled() && gate.Switches() == 1U, "heavy 595-draw/step vista drops the margin");
+        // Without the margin the same view draws ~14% less (~255/refresh): still above 160/refresh.
+        run(600U, 255U);
         Require(!gate.Enabled() && gate.Switches() == 1U, "no flutter: the lighter picture does not re-enable it");
         run(16U, 100U);
         Require(gate.Enabled() && gate.Switches() == 2U, "a light picture re-enables the margin");
-        run(16U, 520U);
+        run(16U, 300U);
         Require(gate.Enabled() && gate.Switches() == 2U, "no second switch inside the hold time");
-        run(120U, 520U);
+        run(120U, 300U);
         Require(!gate.Enabled() && gate.Switches() == 3U, "a lasting heavy picture drops it again");
-        run(600U, 250U);
+        run(600U, 140U);
         Require(gate.Enabled(), "a light scene gets the margin back");
         const uint64_t switchesBefore = gate.Switches();
-        // With the margin the same view draws ~14% more: still under the off threshold.
-        run(600U, 290U);
+        // With the margin the same view draws ~14% more (~160->182/refresh): still under 220/refresh.
+        run(600U, 182U);
         Require(gate.Enabled() && gate.Switches() == switchesBefore, "no flutter after re-enabling");
         // A state load rewinds the counter: the window restarts, nothing switches.
         gate.Observe(5U);

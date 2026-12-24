@@ -28,6 +28,11 @@ std::span<const uint8_t> Sm3dlPicaPhysicalMemoryView::NativeReadView(
     return mNativeMemory->SynchronousReadView(guestAddress, size);
 }
 
+bool Sm3dlPicaPhysicalMemoryView::NativeReadBytes(
+    uint32_t guestAddress, std::span<uint8_t> output) const {
+    return mNativeMemory->ReadBytes(guestAddress, output);
+}
+
 std::optional<uint64_t>
 Sm3dlPicaPhysicalMemoryView::NativeRangeWriteGeneration(
     uint32_t guestAddress, size_t size) const noexcept {

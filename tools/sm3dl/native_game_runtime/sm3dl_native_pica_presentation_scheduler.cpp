@@ -497,6 +497,7 @@ std::atomic<uint64_t> gLastObservedShaderCompileEvents{0U};
 // express, so the row sets the mode itself; the comparison cycle then leaves
 // the pass alone.
 std::atomic<int> gDepthPrepassMenuMode{-1};
+std::atomic<bool> gDepthPrepassSamplingSuppressed{false};
 
 // Once per presented picture.
 bool DepthPrepassEnabled() {
@@ -505,6 +506,9 @@ bool DepthPrepassEnabled() {
   if (menu < 0 && Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDepthPrepass)) return mode == DepthPrepassMode::Off;
   if (mode == DepthPrepassMode::On) return true;
   if (mode == DepthPrepassMode::Off) return false;
+  if (gDepthPrepassSamplingSuppressed.load(std::memory_order_relaxed)) {
+    return DepthPrepassTuner().HeldVariant();
+  }
   return DepthPrepassTuner().NextPicture();
 }
 
@@ -1498,6 +1502,10 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
   snapshot.ChecksConfirmed.store(tuner.ChecksConfirmed(), std::memory_order_relaxed);
   snapshot.LastMeanA.store(tuner.LastMeanA(), std::memory_order_relaxed);
   snapshot.LastMeanB.store(tuner.LastMeanB(), std::memory_order_relaxed);
+}
+
+void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept {
+  gDepthPrepassSamplingSuppressed.store(suppressed, std::memory_order_relaxed);
 }
 
 void NotifySm3dlPicaDepthPrepassSceneChange() noexcept {

@@ -1345,6 +1345,64 @@ void TestFarOutsideUpperDraws() {
                     "a draw with GeometryShaderEnabled == true took the far-outside sample shortcut");
         }
     }
+
+    // Orthographic 3D-scene projection shader (c86+, >12 vertices, e.g. SM3DL
+    // TitleStage warmup draws): must bypass MeasureNdc completely (0 CPU vertex
+    // evaluations) and widen c87 directly when widescreen is active, while
+    // <=12-vertex quads still take the normal 2D measurement path.
+    {
+        Fixture orthoFixture;
+        auto& orthoComposer = *orthoFixture.Composer;
+        orthoComposer.SetWidescreenFactor(16.0F / 15.0F);
+        Stream orthoStream(orthoComposer);
+        FrameSpec menuSpec;
+        menuSpec.LowerSprites = kMenuSprites;
+        FeedFrame(orthoStream, menuSpec, 0U);
+        (void)orthoFixture.Queue->TakePendingBatch();
+
+        const auto makeOrtho3dPacket = [](uint32_t vertexCount) {
+            Sm3dlPicaDrawPacket pkt = MakePerspectiveUpperDraw({0.0F, 0.0F, 400.0F, 240.0F}, 2.0F);
+            pkt.VertexShader.FloatUniforms[86U] = {1.0F, 0.0F, 0.0F, 1000.0F};
+            pkt.VertexShader.FloatUniforms[87U] = {0.0F, 2.0F, 0.0F, 1000.0F};
+            pkt.VertexShader.FloatUniforms[88U] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[89U] = {0.0F, 0.0F, 0.0F, 1.0F}; // orthographic (w = 1)
+            pkt.Registers[0x228] = vertexCount;
+            return pkt;
+        };
+
+        const uint64_t evalBefore = CtrSingleScreenMeasureTestHook::MeasureEvaluations(orthoComposer);
+        const uint64_t farBefore = orthoComposer.FarSampledDraws();
+        orthoStream.Fill();
+        orthoStream.Draw(makeOrtho3dPacket(72U));
+        orthoStream.Interrupt();
+        orthoStream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+        orthoStream.Fill();
+        for (const uint32_t sprite : kMenuSprites) orthoStream.Draw(MakeDraw(sprite, Pass::Lower));
+        orthoStream.Interrupt();
+        orthoStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        const auto batch = orthoFixture.Queue->TakePendingBatch();
+        Require(CtrSingleScreenMeasureTestHook::MeasureEvaluations(orthoComposer) == evalBefore,
+                "orthographic 3D-shader draw (>12 vertices) must not evaluate vertices on CPU");
+        Require(orthoComposer.FarSampledDraws() == farBefore,
+                "orthographic 3D-shader draw (>12 vertices) must not enter MeasureNdc far probe");
+        Require(!batch.Draws.empty() && batch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                    std::fabs(batch.Draws[0].Packet.VertexShader.FloatUniforms[87U][1] - 2.0F * 15.0F / 16.0F) < 1e-4F,
+                "orthographic 3D-shader draw (>12 vertices) must widen c87 by 1/wideFactor");
+
+        // Small <=12-vertex orthographic c86 quad still goes through 2D measurement.
+        const uint64_t evalBeforeSmall = CtrSingleScreenMeasureTestHook::MeasureEvaluations(orthoComposer);
+        orthoStream.Fill();
+        orthoStream.Draw(makeOrtho3dPacket(6U));
+        orthoStream.Interrupt();
+        orthoStream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+        orthoStream.Fill();
+        for (const uint32_t sprite : kMenuSprites) orthoStream.Draw(MakeDraw(sprite, Pass::Lower));
+        orthoStream.Interrupt();
+        orthoStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        (void)orthoFixture.Queue->TakePendingBatch();
+        Require(CtrSingleScreenMeasureTestHook::MeasureEvaluations(orthoComposer) > evalBeforeSmall,
+                "small <=12-vertex orthographic c86 quad should still measure through the 2D path");
+    }
 }
 
 // The upper screen's PAUSE title: moved up by the pause scene's rule once the

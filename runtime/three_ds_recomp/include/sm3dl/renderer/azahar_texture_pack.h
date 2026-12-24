@@ -277,10 +277,11 @@ void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelForm
                           std::vector<uint8_t>& out);
 
 [[nodiscard]] constexpr int ResolveSwitchTexturePackWorkerPriority(bool bootPrewarmActive) noexcept {
-    // Horizon OS does not time-slice below 0x3B. Render runs at 0x2D, so
-    // texture-pack workers must stay strictly below Render (>= 0x2E): 0x2E
-    // during boot prewarm only, and 0x3B during live menus and gameplay.
-    return bootPrewarmActive ? 0x2E : 0x3B;
+    // Horizon OS does not time-slice below 0x3B. Render runs at 0x2C,
+    // PicaFrontend at 0x2D, and PicaPlan / StepPrePrepare at 0x2E, so
+    // texture-pack workers must stay strictly below 0x2E (>= 0x32) even
+    // during boot prewarm, and at time-sliced 0x3B during live menus/gameplay.
+    return bootPrewarmActive ? 0x32 : 0x3B;
 }
 
 class AzaharTexturePackRuntime final {

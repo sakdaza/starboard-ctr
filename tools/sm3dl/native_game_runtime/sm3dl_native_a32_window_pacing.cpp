@@ -344,6 +344,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
                                                 : nullptr;
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr, drsStageName);
+  Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {
     const uint8_t variant =
@@ -857,6 +858,10 @@ void NativeA32WindowSession::StartAsyncPrePrepareWorker() {
 void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
   Sm3dlNativeGame::PlaceSwitchThread(
       Sm3dlNativeGame::SwitchThreadRole::StepPrePrepare);
+#if defined(__SWITCH__)
+  asyncPrePrepareThreadHandle.store(static_cast<uint32_t>(threadGetCurHandle()),
+                                    std::memory_order_release);
+#endif
   for (;;) {
     std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> prev;
     std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> cur;
@@ -931,6 +936,9 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
     }
     prePrepareDoneCv.notify_all();
   }
+#if defined(__SWITCH__)
+  asyncPrePrepareThreadHandle.store(0U, std::memory_order_release);
+#endif
 }
 
 void NativeA32WindowSession::PublishAsyncLatestFrame(
@@ -973,9 +981,19 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
   // Wait for any in-flight Core-1 Resolve+Prepare+Sample to finish before Core 2
   // accesses completedFrame, latestVisualFrame, or swaps transition scratch.
   if (asyncPrePrepareRunning) {
+    const auto waitStart = FastClockNow();
+    const uint32_t handle =
+        asyncPrePrepareThreadHandle.load(std::memory_order_acquire);
+    if (handle != 0U) {
+      Sm3dlNativeGame::BoostSwitchStepPrePreparePriority(handle, true);
+    }
     prePrepareDoneCv.wait(lock, [&] {
       return !asyncPrePrepareRunning || prePrepareClosed;
     });
+    if (handle != 0U && !prePrepareClosed) {
+      Sm3dlNativeGame::BoostSwitchStepPrePreparePriority(handle, false);
+    }
+    lastStepPrePrepareWaitMs += FastSecondsSince(waitStart) * 1000.0;
   }
   if (completedFrame != nullptr &&
       pendingPrePrepareFrame != nullptr &&
@@ -1044,9 +1062,17 @@ void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
   pendingPrePrepareFrame.reset();
   asyncPrePrepareLatestFrame.reset();
   if (asyncPrePrepareRunning) {
+    const uint32_t handle =
+        asyncPrePrepareThreadHandle.load(std::memory_order_acquire);
+    if (handle != 0U) {
+      Sm3dlNativeGame::BoostSwitchStepPrePreparePriority(handle, true);
+    }
     prePrepareDoneCv.wait(lock, [&] {
       return !asyncPrePrepareRunning || prePrepareClosed;
     });
+    if (handle != 0U && !prePrepareClosed) {
+      Sm3dlNativeGame::BoostSwitchStepPrePreparePriority(handle, false);
+    }
   }
   asyncCompletedStep = {};
   asyncPreparedTransition.Reset();

@@ -262,6 +262,8 @@ struct MiiRuntimeState {
     std::mutex PrewarmLifecycleMutex;
     std::thread PrewarmThread;
     std::atomic<uint64_t> PrewarmGeneration{0ULL};
+    std::atomic<bool> PrewarmRunning{false};
+    std::set<uint64_t> PrewarmPendingKeys;
 };
 
 MiiRuntimeState& State() noexcept {
@@ -1148,10 +1150,16 @@ void PrewarmSaveSlotPortraitsAsync() {
     if (targets.empty()) return;
 
     std::lock_guard lifeLock(st.PrewarmLifecycleMutex);
+    if (st.PrewarmRunning.load(std::memory_order_acquire) &&
+        st.PrewarmPendingKeys == seenKeys) {
+        return;
+    }
     const uint64_t gen = st.PrewarmGeneration.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
     if (st.PrewarmThread.joinable()) {
         st.PrewarmThread.join();
     }
+    st.PrewarmPendingKeys = std::move(seenKeys);
+    st.PrewarmRunning.store(true, std::memory_order_release);
     st.PrewarmThread = std::thread([targets = std::move(targets), gen]() {
 #if defined(__SWITCH__)
         const Handle self = threadGetCurHandle();
@@ -1159,6 +1167,15 @@ void PrewarmSaveSlotPortraitsAsync() {
         (void)svcSetThreadPriority(self, 0x39);
 #endif
         auto& state = State();
+        struct RunningGuard {
+            MiiRuntimeState& S;
+            uint64_t Gen;
+            ~RunningGuard() {
+                if (S.PrewarmGeneration.load(std::memory_order_acquire) == Gen) {
+                    S.PrewarmRunning.store(false, std::memory_order_release);
+                }
+            }
+        } runningGuard{state, gen};
         std::vector<uint8_t> scratch;
         for (const auto& swInfo : targets) {
             if (state.PrewarmGeneration.load(std::memory_order_acquire) != gen) {

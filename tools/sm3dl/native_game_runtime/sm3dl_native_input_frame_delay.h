@@ -78,6 +78,7 @@ class InputFrameDelay {
         double GpuWallSlackMs = 0.0;
         bool GpuFinishedBeforeSwap = false;
         bool DeadlineMissed = false;
+        double PrePrepareWaitMs = 0.0;
     };
 
     static constexpr size_t kBucketCount = 4U;
@@ -226,13 +227,18 @@ class InputFrameDelay {
         const bool invalid =
             !std::isfinite(sample.RenderIdleMs) ||
             !std::isfinite(sample.PacerWaitMs) ||
-            !std::isfinite(sample.GpuWallSlackMs);
+            !std::isfinite(sample.GpuWallSlackMs) ||
+            !std::isfinite(sample.PrePrepareWaitMs);
+        const double prePrepareWaitMs =
+            (!invalid && sample.PrePrepareWaitMs > 0.0) ? sample.PrePrepareWaitMs : 0.0;
+        const bool prePrepareStarved = sample.DeadlineMissed && prePrepareWaitMs > 0.25;
         const bool gpuOrDeadlineLate =
             invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
         const bool stage1CausalLate =
             invalid ||
             ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
-             sample.RenderIdleMs > 0.25);
+             sample.RenderIdleMs > 0.25) ||
+            prePrepareStarved;
         const bool tightSlack =
             !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
                          sample.GpuWallSlackMs < kRenderMinSafeSlackMs);
@@ -243,10 +249,13 @@ class InputFrameDelay {
             state.RenderCount = 0U;
             if (stage1CausalLate) {
                 state.Stage1RenderCleanStreak = 0U;
-                if (stage2AlreadyOff) {
+                if (stage2AlreadyOff || prePrepareStarved) {
+                    const double stepDown = prePrepareStarved
+                        ? std::max(kStage1RenderStepDownMs, prePrepareWaitMs)
+                        : kStage1RenderStepDownMs;
                     state.Stage1RenderPenaltyMs = std::min(
                         CapMsForBucket(bucket),
-                        state.Stage1RenderPenaltyMs + kStage1RenderStepDownMs);
+                        state.Stage1RenderPenaltyMs + stepDown);
                 }
             } else if (!sample.DeadlineMissed) {
                 // Pure GPU-bound or transient FIFO-2 !GpuFinishedBeforeSwap
@@ -335,6 +344,20 @@ class InputFrameDelay {
     // Backwards-compatible query (defaults to CadenceBucket::Pair).
     [[nodiscard]] double NextDelayMs(CadenceBucket bucket = CadenceBucket::Pair) const noexcept {
         return DelayMs(bucket);
+    }
+
+    // Clears accumulated slack across a stage transition (e.g. exiting a light
+    // loading card into a heavy 3D level) so the previous light scene's delay
+    // never slams the first frames of the new stage.
+    void CoolForSceneTransition() noexcept {
+        for (auto& state : mBuckets) {
+            state.Count = 0U;
+            state.RenderCount = 0U;
+            state.Cooldown = std::max(state.Cooldown, kCooldownPasses);
+            state.RenderCooldown = std::max(state.RenderCooldown, kRenderCooldownPasses);
+            state.Stage1RenderPenaltyMs = 0.0;
+            state.Stage1RenderCleanStreak = 0U;
+        }
     }
 
     // Clears all cadence buckets (e.g. on focus resume or presentation mode switch).

@@ -293,6 +293,7 @@ int main(int argc, char** argv) {
         (!Sm3dlNativeGame::SwitchBootConfigFilePresent("extra_args.txt") ||
          !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good());
 #endif
+    bool runtimeEntered = false;
     try {
 #if defined(__ANDROID__)
         InitializeAndroidGameHost();
@@ -945,6 +946,7 @@ int main(int argc, char** argv) {
 #endif
         ConfigurePicaAotShaders(launch);
 #ifdef SM3DL_NATIVE_A32_WINDOW_AVAILABLE
+        runtimeEntered = true;
         RunSm3dlNativeA32Window(launch);
         ClearLaunchMarkerForDemo();
         // The A32 window owns objects that refer back to the host context.
@@ -969,7 +971,7 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
         if (switchInteractiveLaunch) {
             Sm3dlNativeGame::ShowSwitchStartupNotice(
-                "Could not start",
+                runtimeEntered ? "Runtime error" : "Could not start",
                 ex.what(),
                 "Press + or B to return to the Homebrew Menu",
                 true);

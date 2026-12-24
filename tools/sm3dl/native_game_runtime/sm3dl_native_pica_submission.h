@@ -210,6 +210,8 @@ class Sm3dlPicaPhysicalMemoryView {
     uint64_t GlobalWriteCertificate() const noexcept;
     uint64_t GlobalWriteCertificateAcquire() const noexcept;
     bool Read(uint32_t physicalAddress, std::span<uint8_t> output) const;
+    bool ReadWithGuest(uint32_t physicalAddress, std::span<uint8_t> output,
+                       uint32_t& guestAddressOut) const;
     bool ReadGuest(uint32_t guestAddress,
                    std::span<uint8_t> output) const;
     std::span<const uint8_t> ViewGuest(uint32_t address, size_t size) const {
@@ -225,6 +227,8 @@ class Sm3dlPicaPhysicalMemoryView {
   private:
     std::span<const uint8_t> NativeReadView(uint32_t guestAddress,
                                             size_t size) const;
+    bool NativeReadBytes(uint32_t guestAddress,
+                         std::span<uint8_t> output) const;
     std::optional<uint64_t> NativeRangeWriteGeneration(
         uint32_t guestAddress, size_t size) const noexcept;
     bool NativeIsMapped(uint32_t guestAddress, size_t size) const noexcept;

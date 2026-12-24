@@ -1745,6 +1745,41 @@ int main() {
         }
     }
 
+    // Cross-region PICA command buffer jump reader fallback: when a guest linear
+    // buffer spans two adjacent NativeA32Memory regions, ViewWithGuest cannot
+    // return a single contiguous span, so MakeSm3dlPicaCommandBufferReader must
+    // fall back to ReadWithGuest / NativeA32Memory::ReadBytes cleanly.
+    {
+        Sm3dlNativeGame::NativeA32Memory splitMem;
+        std::string mapError;
+        Require(splitMem.MapRegion({"split_lo", 0x14000000U, 0x1000U, true, true, false}, &mapError),
+                "map split_lo");
+        Require(splitMem.MapRegion({"split_hi", 0x14001000U, 0x1000U, true, true, false}, &mapError),
+                "map split_hi");
+        const std::array<uint32_t, 4> expectedWords{
+            0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U};
+        Require(splitMem.WriteBytes(
+                    0x14000FF8U,
+                    std::span<const uint8_t>(
+                        reinterpret_cast<const uint8_t*>(expectedWords.data()),
+                        sizeof(expectedWords))),
+                "write cross-region command list words");
+        Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView splitView(
+            splitMem, {{0x20000000U, 0x14000000U, 0x2000U}});
+        const auto viewReader = Sm3dlNativeGame::MakeSm3dlPicaCommandBufferViewReader(splitView);
+        const auto copyReader = Sm3dlNativeGame::MakeSm3dlPicaCommandBufferReader(splitView);
+        std::span<const uint32_t> viewSpan;
+        uint32_t guestOut = 0U;
+        Require(!viewReader(0x20000FF8U, 16U, viewSpan, guestOut),
+                "contiguous view reader should decline cross-region range");
+        std::vector<uint32_t> copiedWords;
+        Require(copyReader(0x20000FF8U, 16U, copiedWords, guestOut),
+                "copy reader should read across adjacent linear regions");
+        Require(guestOut == 0x14000FF8U && copiedWords.size() == 4U &&
+                    std::equal(copiedWords.begin(), copiedWords.end(), expectedWords.begin()),
+                "cross-region command buffer words must match exactly");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

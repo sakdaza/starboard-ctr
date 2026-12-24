@@ -1551,6 +1551,8 @@ Sm3dlWholeAotFlow sm3dl_native_mtx34_mult_fast_c(
                                  faultAddr)) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddr);
     }
+    state->R[1] = state->R[0] + 16U;
+    state->R[2] += 32U;
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
@@ -2583,6 +2585,7 @@ Sm3dlWholeAotFlow sm3dl_native_mtx34_from_m33_v3_fast_c(
                                           faultAddress)) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
     }
+    state->R[1] += 36U;
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
 
@@ -2643,6 +2646,10 @@ Sm3dlWholeAotFlow sm3dl_native_ptr_array_set_buffer_fast_c(
                                          state->R[1], state->R[2],
                                          faultAddress)) {
         return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    if (static_cast<int32_t>(state->R[1]) > 0 && state->R[2] != 0U) {
+        state->R[0] += 4U;
+        state->R[3] = 0U;
     }
     return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
 }
@@ -3872,6 +3879,11 @@ __asm__(
     "  mov  x3, x15\n"
     "  stur x3, [x22, #-32]\n"
     "  str  x3, [x14, #16]\n"
+    "  ldr  w11, [x21]\n"
+    "  ldr  w12, [x21, #8]\n"
+    "  add  w11, w11, #16\n"
+    "  add  w12, w12, #32\n"
+    "  stp  w11, w12, [x21, #4]\n"
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lm34m_slow, sm3dl_native_mtx34_mult_fast_c\n"
     ".size sm3dl_fast_mtx34_mult_entry, .-sm3dl_fast_mtx34_mult_entry\n"
@@ -5246,6 +5258,8 @@ __asm__(
     "  mov  x3, x13\n"
     "  stur x3, [x22, #-32]\n"
     "  str  x3, [x14, #16]\n"
+    "  add  w9, w9, #36\n"
+    "  str  w9, [x21, #4]\n"
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lm34f_slow, sm3dl_native_mtx34_from_m33_v3_fast_c\n"
     ".size sm3dl_fast_mtx34_from_m33_v3_entry, .-sm3dl_fast_mtx34_from_m33_v3_entry\n"
@@ -5496,6 +5510,9 @@ __asm__(
     "  mov  x3, x15\n"
     "  stur x3, [x22, #-32]\n"
     "  str  x3, [x14, #16]\n"
+    "  add  w8, w8, #4\n"
+    "  str  w8, [x21]\n"
+    "  str  wzr, [x21, #12]\n"
     "  b    .Lfast_libc_leaf_ret\n"
     "SM3DL_FAST_SLOW_TRAMP .Lpasb_slow, sm3dl_native_ptr_array_set_buffer_fast_c\n"
     ".size sm3dl_fast_ptr_array_set_buffer_entry, .-sm3dl_fast_ptr_array_set_buffer_entry\n"

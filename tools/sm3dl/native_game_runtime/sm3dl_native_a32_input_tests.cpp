@@ -608,6 +608,23 @@ void TestSingleScreenInput() {
                 Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
                             fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "Stage 1 penalty fully unwinds under sustained non-causal GPU-bound frames while Stage 2 stays off");
+
+                // PrePrepare starvation: when Render misses deadline while blocked on
+                // StepPrePrepare (PrePrepareWaitMs > 0.25) even with RenderIdleMs == 0,
+                // Stage 1 steps down immediately by max(1.0, PrePrepareWaitMs) and recovers
+                // cleanly once headroom returns.
+                InputFrameDelay prePrep = cross;
+                const Headroom prePrepStarved{0.0, 0.0, 2.0, true, true, 5.5};
+                prePrep.ObserveRenderHeadroom(Bucket::SingleStep, prePrepStarved);
+                Require(prePrep.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(prePrep.Stage1DelayMs(Bucket::SingleStep) - 3.5) < 1e-9,
+                        "StepPrePrepare starvation with DeadlineMissed immediately trims Stage 1 by PrePrepareWaitMs");
+                // CoolForSceneTransition clears accumulated slack and cools both stages.
+                InputFrameDelay cooled = cross;
+                cooled.CoolForSceneTransition();
+                Require(cooled.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
+                            cooled.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
+                        "CoolForSceneTransition clears Stage 1 and Stage 2 across stage boundaries");
             }
         }
 

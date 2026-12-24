@@ -1439,8 +1439,21 @@ bool NativeA32WindowSession::RunFrame() {
 #endif
   }();
   static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
+  static std::string lastDelayStageName;
   if (runFrameCount == 0U || resumeDiscontinuity) {
     inputFrameDelay.Reset();
+    lastDelayStageName.clear();
+  }
+  if (const auto stageFn = StarboardCtr::GetTitleHooks().Cheats.CurrentStageName;
+      stageFn != nullptr) {
+    const char *stageNow = stageFn();
+    const std::string_view stageView =
+        stageNow != nullptr ? std::string_view(stageNow) : std::string_view{};
+    if (stageView != lastDelayStageName) {
+      lastDelayStageName.assign(stageView);
+      inputFrameDelay.CoolForSceneTransition();
+      Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+    }
   }
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
@@ -1461,6 +1474,7 @@ bool NativeA32WindowSession::RunFrame() {
       StarboardCtr::GetTitleHooks().SuppressInputFrameDelay;
   const bool delayEligible =
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
+      !Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
       !resumeDiscontinuity && guestRefreshesDue > 0U &&
       hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
       (suppressFrameDelayFn == nullptr || !suppressFrameDelayFn());
@@ -3288,11 +3302,13 @@ bool NativeA32WindowSession::RunFrame() {
       if (leadMode == 0) inputLatency.InBetweenPresented(pollTime, pairSwappedAt);
       if (leadMode == 1) inputLatency.FullPresented(pollTime, pairSwappedAt);
     }
+    const double stepPrePrepareWaitMs = std::exchange(lastStepPrePrepareWaitMs, 0.0);
     if (recordHeadroom && realtimePacer.Enabled()) {
       Sm3dlNativeGame::InputFrameDelay::RenderHeadroomSample sample{};
       sample.RenderIdleMs = renderIdleMs;
       sample.PacerWaitMs = pacerWaitMs;
       sample.GpuWallSlackMs = gpuWallSlackMs;
+      sample.PrePrepareWaitMs = stepPrePrepareWaitMs;
       sample.GpuFinishedBeforeSwap = gpuOnTime;
       sample.DeadlineMissed = headroomDeadlineMissed;
       if (pairing && LastPairedPictureHeadroom().Valid) {

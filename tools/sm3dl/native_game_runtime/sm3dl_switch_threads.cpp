@@ -222,6 +222,17 @@ void ApplySwitchPicaPlanAbToggle(bool toggled) {
     }
 }
 
+void BoostSwitchStepPrePreparePriority(uint32_t threadHandle, bool boost) noexcept {
+    if (threadHandle == INVALID_HANDLE) {
+        return;
+    }
+    if (Layout().Layout == SwitchThreadLayout::Legacy) {
+        return;
+    }
+    svcSetThreadPriority(static_cast<Handle>(threadHandle),
+                         boost ? kSwitchRenderPriority : kSwitchPicaPlanPriority);
+}
+
 void NoteSwitchThreadCore() {
     ThreadRecord* const record = tRecord;
     if (record == nullptr) {

@@ -1763,17 +1763,19 @@ size_t CurlWriteFileCallback(char* ptr, size_t size, size_t nmemb, void* userdat
     return chunk;
 }
 
-struct ScopedSwitchSockets {
-    bool Active = false;
-    ScopedSwitchSockets() noexcept {
-        Active = R_SUCCEEDED(socketInitializeDefault());
+bool EnsureSwitchSocketsInitialized() noexcept {
+    static std::mutex sSocketsMutex;
+    static bool sSocketsActive = false;
+    std::lock_guard<std::mutex> lock(sSocketsMutex);
+    if (!sSocketsActive) {
+        // Initialize bsd:u once per process and keep it active until process exit.
+        // Calling socketExit() mid-session tears down libnx's transfer memory and
+        // returns those pages to the heap while other threads (e.g. Mii prewarm)
+        // are allocating, which can trigger Perm_None write faults in _malloc_r.
+        sSocketsActive = R_SUCCEEDED(socketInitializeDefault());
     }
-    ~ScopedSwitchSockets() noexcept {
-        if (Active) {
-            socketExit();
-        }
-    }
-};
+    return sSocketsActive;
+}
 
 // Player-facing text for a transfer that curl ended (at most 68 characters).
 std::string DescribeSwitchCurlFailure(CURLcode rc, std::string_view fallbackPrefix) {
@@ -1910,8 +1912,7 @@ bool FetchGitHubHttpsBytes(std::string_view url,
     if (silentBackground && !isLocalTestUrl && !SwitchHasInternetConnection()) {
         return SetError(error, "offline");
     }
-    ScopedSwitchSockets sockets;
-    if (!sockets.Active) {
+    if (!EnsureSwitchSocketsInitialized()) {
         return SetError(error, "could not initialise Switch network sockets (is Wi-Fi connected?)");
     }
     if (!InitSwitchCurlGlobal(error)) {
@@ -2015,8 +2016,7 @@ bool DownloadGitHubHttpsToFile(std::string_view url,
     if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
         return SetError(error, "update cancelled");
     }
-    ScopedSwitchSockets sockets;
-    if (!sockets.Active) {
+    if (!EnsureSwitchSocketsInitialized()) {
         return SetError(error, "could not initialise Switch network sockets (is Wi-Fi connected?)");
     }
     if (!InitSwitchCurlGlobal(error)) {

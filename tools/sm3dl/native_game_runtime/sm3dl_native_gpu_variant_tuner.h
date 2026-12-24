@@ -98,6 +98,12 @@ class GpuVariantTuner {
         return false;
     }
 
+    // Returns the held variant without advancing Trial/Check blocks (used while
+    // GPU timing observations are suppressed on menus / World Map).
+    [[nodiscard]] bool HeldVariant() const noexcept {
+        return mState == State::Hold ? mChosenB : false;
+    }
+
     // The measured GPU time of a picture drawn the way `usedB` says.
     void Observe(bool usedB, double gpuMs) noexcept {
         if (!(gpuMs > 0.0) || gpuMs > 1000.0) return;

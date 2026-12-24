@@ -32,6 +32,10 @@ std::string SwitchThreadPerfSummary();
 // Updates the registered PicaPlan worker thread's core mask at runtime when
 // the comparison cycle toggles `plan0`.
 void ApplySwitchPicaPlanAbToggle(bool toggled);
+// Priority inheritance for StepPrePrepare while Render (0x2C) blocks on its
+// completion: temporarily raises the worker from 0x2E to 0x2C so it preempts
+// PicaFrontend (0x2D) and background workers, then restores 0x2E on wake.
+void BoostSwitchStepPrePreparePriority(uint32_t threadHandle, bool boost) noexcept;
 // Hang watchdog: handles and roles of the registered threads, without
 // blocking (try_lock; 0 if the registry is busy) and without allocating.
 size_t SnapshotSwitchThreads(uint32_t* handles, SwitchThreadRole* roles, size_t capacity) noexcept;
@@ -41,6 +45,7 @@ inline void NoteSwitchThreadCore() {}
 inline SwitchThreadLayoutConfig ActiveSwitchThreadLayout() { return {}; }
 inline std::string SwitchThreadPerfSummary() { return {}; }
 inline void ApplySwitchPicaPlanAbToggle(bool) {}
+inline void BoostSwitchStepPrePreparePriority(uint32_t, bool) noexcept {}
 #endif
 
 } // namespace Sm3dlNativeGame
