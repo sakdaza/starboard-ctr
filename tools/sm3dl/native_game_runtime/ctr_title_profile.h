@@ -263,6 +263,11 @@ struct CtrTitleProfile {
         float MaxDrawHeight = 120.0F;
         float MinDrawWidth = 0.0F;
         float MinDrawHeight = 0.0F;
+        // Optional minimum right edge of the draw in upper-screen pixels
+        // (0 = any). Lets a corner cluster whose source box overlaps a
+        // centred widget's box (rules match first-come) leave that widget's
+        // pieces to the later rule.
+        float MinRight = 0.0F;
         // Upper-screen anchor (AnchorX, AnchorY) lands on (TargetX, TargetY)
         // at Scale, anchored to WideSide (-1 = left, 0 = centre, +1 = right).
         float AnchorX = 0.0F;

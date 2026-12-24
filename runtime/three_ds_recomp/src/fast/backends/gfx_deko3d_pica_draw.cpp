@@ -249,6 +249,9 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto ao = ReadFirstLine(SwitchPath("config/post_ao"))) {
         mAo = ao->empty() || (*ao)[0] != '0';
     }
+    if (const auto noHud = ReadFirstLine(SwitchPath("config/post_nohud"))) {
+        mPostNoHud = noHud->empty() || (*noHud)[0] != '0';
+    }
     if (const auto tune = ReadFirstLine(SwitchPath("config/post_tune"))) {
         mPostTuning = ParsePicaPostTuning(*tune);
         Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f ao %.3f r %.2f k %.2f max %.3f "
@@ -262,6 +265,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
     }
     Deko3d::Log("pica: remaster depth AO configured %d (strength %.2f, radius %.2f native px)", mAo ? 1 : 0,
                 static_cast<double>(mPostTuning.Ao), static_cast<double>(mPostTuning.AoRadius));
+    Deko3d::Log("pica: remaster pass at HUD-less transfers %d", mPostNoHud ? 1 : 0);
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
@@ -1920,6 +1924,21 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
             BindWindowTarget();
         }
         return reject(plan.Error, key);
+    }
+    // A frame without 2D HUD draws (cutscenes, the title's attract demo over
+    // Clock Town) never reaches the HUD split that runs the 3D-only remaster
+    // pass, and the scanout's fallback grade has no depth (no AO), so the AO
+    // would pop in and out as the HUD shows and hides. Run the HUD-split pass
+    // here while the scene's depth is still bound (config/post_nohud "0": off).
+    if (mPostNoHud && source->Saw3dDrawSinceClear && !source->FxaaAppliedSinceClear &&
+        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && FramePostPassActive() &&
+        mBoundTarget == source && mBoundDepth != nullptr) {
+        if (source->PendingDirectSnapshot.has_value()) [[unlikely]] {
+            PreservePicaDirectSnapshot(*source);
+        }
+        // mBoundDepth only ever holds a PicaDepthTarget (BindPicaTarget, BindPicaDepthOnly).
+        ApplyTargetFxaa(*source, const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth)));
+        ++mCounters.PicaNoHudPostPasses;
     }
     if (ShouldLatchSharedOutputTarget(transfer.PresentationMode, transfer.InputLineOffset)) {
         source->SharedOutput = true;

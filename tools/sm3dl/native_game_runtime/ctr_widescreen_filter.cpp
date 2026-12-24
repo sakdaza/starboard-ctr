@@ -2252,7 +2252,8 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
         if (left < r.SrcLeft - kTol - padL || right > r.SrcRight + kTol + padR ||
             top < topLimit || bottom > r.SrcBottom + kTol + padB ||
             drawW > r.MaxDrawWidth || drawH > r.MaxDrawHeight ||
-            drawW < r.MinDrawWidth || drawH < r.MinDrawHeight) {
+            drawW < r.MinDrawWidth || drawH < r.MinDrawHeight ||
+            (r.MinRight > 0.0F && right < r.MinRight)) {
             continue;
         }
         if (modalHideHud && r.HideWithHud) {

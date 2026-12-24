@@ -4396,6 +4396,65 @@ void TestCtrWidescreenFilter() {
     Require(yieldClearBatch.Draws.size() == 4U,
             "full-screen fade must not suppress YieldToUpperUi, and region must resume once banner clears");
 
+    // 8b. UpperHudRegion::MinRight: a bottom-right button cluster whose source
+    // box [276..408, 144..244] overlaps a bottom-centre bar [74..326, 204..242]
+    // (rules match first-come) must leave every piece that ends left of
+    // MinRight to the later bar rule, and still take its own buttons.
+    {
+        CtrWidescreenFilter minRightFilter(queue, mem, kWide);
+        minRightFilter.SetFilterSkipsRightEye(true);
+        CtrTitleProfile::UpperHudRegion mr[2]{};
+        mr[0].SrcLeft = 276.0F;
+        mr[0].SrcTop = 144.0F;
+        mr[0].SrcRight = 408.0F;
+        mr[0].SrcBottom = 244.0F;
+        mr[0].MaxDrawWidth = 136.0F;
+        mr[0].MaxDrawHeight = 102.0F;
+        mr[0].MinRight = 340.0F;
+        mr[0].AnchorX = 387.0F;
+        mr[0].AnchorY = 236.0F;
+        mr[0].TargetX = 347.0F;
+        mr[0].TargetY = 58.0F;
+        mr[0].WideSide = 1.0F;
+        mr[0].DepthlessOnly = false;
+        mr[0].TexturedOnly = false;
+        mr[0].SuppressDuringWideOverlay = false;
+        mr[1] = mr[0];
+        mr[1].SrcLeft = 74.0F;
+        mr[1].SrcTop = 204.0F;
+        mr[1].SrcRight = 326.0F;
+        mr[1].SrcBottom = 242.0F;
+        mr[1].MaxDrawWidth = 256.0F;
+        mr[1].MaxDrawHeight = 38.0F;
+        mr[1].MinRight = 0.0F;
+        mr[1].AnchorX = 200.0F;
+        mr[1].AnchorY = 238.0F;
+        mr[1].TargetX = 200.0F;
+        mr[1].TargetY = 231.5F;
+        mr[1].WideSide = 0.0F;
+        minRightFilter.SetUpperHudRegions(mr, 1U);
+        // Cluster rule alone: a bar piece at the bar's right end (the time
+        // marker late on the third day) is not taken by the cluster...
+        Require(minRightFilter.SubmitDrawPacket(makeUpperOrthoRect(290.0F, 206.0F, 324.0F, 228.0F)),
+                "MinRight bar piece");
+        Require(minRightFilter.Stats().RelocatedUpperHudDraws == 0U,
+                "UpperHudRegion MinRight must skip a draw whose right edge is left of MinRight");
+        // ...while the A cluster [336..400] and the B cluster [289..353] still are.
+        Require(minRightFilter.SubmitDrawPacket(makeUpperOrthoRect(336.0F, 159.0F, 400.0F, 236.0F)),
+                "MinRight A cluster");
+        Require(minRightFilter.SubmitDrawPacket(makeUpperOrthoRect(289.0F, 170.0F, 353.0F, 236.0F)),
+                "MinRight B cluster");
+        Require(minRightFilter.Stats().RelocatedUpperHudDraws == 2U,
+                "UpperHudRegion MinRight must keep relocating draws that reach MinRight");
+        // Both rules: the bar piece now falls through to the bar rule.
+        minRightFilter.SetUpperHudRegions(mr, 2U);
+        Require(minRightFilter.SubmitDrawPacket(makeUpperOrthoRect(290.0F, 206.0F, 324.0F, 228.0F)),
+                "MinRight bar piece, both rules");
+        Require(minRightFilter.Stats().RelocatedUpperHudDraws == 3U,
+                "a bar piece skipped by the cluster's MinRight must be relocated by the later bar rule");
+        (void)queue.TakePendingBatch();
+    }
+
     // 9. UpperHudRegions relocation (both stereo perspective depthless overlays
     // and orthographic 2D overlays), wide dialogue suppression,
     // UpperBottomDialogActive() signalling, SetUpperHudRelocateEnabled(false),
