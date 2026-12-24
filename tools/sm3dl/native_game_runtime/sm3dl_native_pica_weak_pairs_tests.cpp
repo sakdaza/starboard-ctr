@@ -51,8 +51,8 @@ void Check(bool condition, const std::string& message) {
     if (!condition) ++gFailures;
 }
 
-bool Near(float a, float b) {
-    return std::fabs(a - b) < 1.0e-4F;
+bool Near(float a, float b, float tol = 1.0e-4F) {
+    return std::fabs(a - b) < tol;
 }
 
 std::shared_ptr<Sm3dlPicaTemporalVertexProgram> Program(bool worldProjection, bool addressRegister) {
@@ -5074,22 +5074,22 @@ int main() {
 
         constexpr uint32_t kEyeOpen = 0x22100000U;
         constexpr uint32_t kEyeClosed = 0x22200000U;
-        Sm3dlPicaVisualFrame f0, f1, f2;
+        Sm3dlPicaVisualFrame f0, f1Frame, f2;
         f0.Sequence = 17000U;
-        f1.Sequence = 17001U;
+        f1Frame.Sequence = 17001U;
         f2.Sequence = 17002U;
         f0.TopTransfer.InputPhysicalAddress = kTopColor;
-        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1Frame.TopTransfer.InputPhysicalAddress = kTopColor;
         f2.TopTransfer.InputPhysicalAddress = kTopColor;
 
-        // Warmup f0 -> f1 (hovering +0.5u): Top=open, Mid=closed, Bot=open.
+        // Warmup f0 -> f1Frame (hovering +0.5u): Top=open, Mid=closed, Bot=open.
         f0.Draws.push_back(makeBody(1U, 260.0F, kEyeOpen));
         f0.Draws.push_back(makeBody(2U, 130.0F, kEyeClosed));
         f0.Draws.push_back(makeBody(3U, 0.0F, kEyeOpen));
 
-        f1.Draws.push_back(makeBody(11U, 260.5F, kEyeOpen));
-        f1.Draws.push_back(makeBody(12U, 130.5F, kEyeClosed));
-        f1.Draws.push_back(makeBody(13U, 0.5F, kEyeOpen));
+        f1Frame.Draws.push_back(makeBody(11U, 260.5F, kEyeOpen));
+        f1Frame.Draws.push_back(makeBody(12U, 130.5F, kEyeClosed));
+        f1Frame.Draws.push_back(makeBody(13U, 0.5F, kEyeOpen));
 
         // Simultaneous blink swap on f2: Mid opens while Bot closes.
         f2.Draws.push_back(makeBody(21U, 261.0F, kEyeOpen));
@@ -5098,9 +5098,9 @@ int main() {
 
         Sm3dlPicaVisualTransitionStats warmStats, swapStats;
         Sm3dlPicaVisualFrameViewSample warmSample, swapSample;
-        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, warmStats, warmSample),
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1Frame, 0.5F, warmStats, warmSample),
               "stacked Paragoomba warmup transition prepares");
-        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f1, f2, 0.5F, swapStats, swapSample) &&
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f1Frame, f2, 0.5F, swapStats, swapSample) &&
                   swapSample.Draws.size() == 3U,
               "stacked Paragoomba simultaneous blink swap prepares");
         const auto posYOf = [&](size_t idx) {
@@ -5270,6 +5270,182 @@ int main() {
         // If falsely demoted to camera_only, ty would snap to 18.0 instead of interpolating to 16.0.
         Check(Near(staleSample.Draws[0].VertexUniforms->Floats[26][3], 16.0F, 0.05F),
               "rigid NW4C model spinning around X stays 60 FPS interpolated despite 5000u stale c28/c50 jump");
+    }
+
+    // 4. FlatPositionRows basis sign-flip guard (WipeCurtain horizontal flip):
+    //    Flipping a 2D flat quad's X scale from +0.005 to -0.005 in one guest
+    //    step must snap cleanly to current instead of linearly interpolating
+    //    through 0.0 at alpha=0.5 (which caused a 1-frame black flash before
+    //    level start).
+    {
+        auto makeWipeDraw = [&](uint64_t sub, float scaleX, float tx) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 6U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = 0x77001ULL;
+            plan.FragmentShader.StateKey = 0x77002ULL;
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {scaleX, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 0.008F, 0.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 17300U;
+        f1.Sequence = 17301U;
+        f0.Draws.push_back(makeWipeDraw(1U, 0.005F, 0.0F));
+        f1.Draws.push_back(makeWipeDraw(2U, -0.005F, 0.0F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                  sample.Draws.size() == 1U,
+              "flat basis flip transition prepares");
+        const float sampledScaleX = sample.Draws[0].VertexUniforms.has_value()
+                                        ? sample.Draws[0].VertexUniforms->Floats[4][0]
+                                        : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][0];
+        Check(Near(sampledScaleX, -0.005F),
+              "flat basis sign-flip (+scale -> -scale) snaps to current instead of collapsing to 0 at alpha=0.5");
+    }
+
+    // 5. FlatPerVertexPositionOnly mirror-flip midpoint collapse guard:
+    //    Reversing vertex X order [0..800] -> [800..0] in one step must not
+    //    per-vertex interpolate through a zero-width degenerate quad at 0.5,
+    //    while a normal non-inverting shrink [0..800] -> [100..700] still blends.
+    {
+        auto makePerVertQuad = [&](uint64_t sub, uint64_t key, float x0, float x1) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 4U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 100U;
+            plan.VertexBindings.clear();
+            plan.VertexAttributes.clear();
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.ByteStride = 8U;
+            vb.Bytes.resize(4U * 8U);
+            const float verts[4][2] = {{x0, 0.0F}, {x1, 0.0F}, {x0, 240.0F}, {x1, 240.0F}};
+            std::memcpy(vb.Bytes.data(), verts, sizeof(verts));
+            plan.VertexBindings.push_back(std::move(vb));
+            Sm3dlPicaVulkanVertexAttribute attr;
+            attr.Location = 0U;
+            attr.Binding = 0U;
+            attr.ByteOffset = 0U;
+            attr.ComponentCount = 2U;
+            attr.Format = Sm3dlPicaVertexFormat::Float;
+            plan.VertexAttributes.push_back(attr);
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 17310U;
+        f1.Sequence = 17311U;
+        // Draw 0: mirror flip [0..800] -> [800..0] -> midpoint collapses to width 0 -> must snap.
+        f0.Draws.push_back(makePerVertQuad(1U, 0x77100ULL, 0.0F, 800.0F));
+        f1.Draws.push_back(makePerVertQuad(11U, 0x77100ULL, 800.0F, 0.0F));
+        // Draw 1: smooth shrink [0..800] -> [100..700] -> midpoint width 700 -> blends cleanly.
+        f0.Draws.push_back(makePerVertQuad(2U, 0x77200ULL, 0.0F, 800.0F));
+        f1.Draws.push_back(makePerVertQuad(12U, 0x77200ULL, 100.0F, 700.0F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                  sample.Draws.size() == 2U,
+              "flat per-vertex mirror vs shrink transition prepares");
+        const auto readVert0X = [](const Sm3dlPicaVisualFrameViewSample& s, size_t drawIdx) {
+            const auto& bytes = !s.Draws[drawIdx].VertexBindings.empty()
+                                    ? s.Draws[drawIdx].VertexBindings[0].ResolvedBytes()
+                                    : s.Draws[drawIdx].BasePlan->VertexBindings[0].ResolvedBytes();
+            float x = 0.0F;
+            std::memcpy(&x, bytes.data(), sizeof(x));
+            return x;
+        };
+        Check(Near(readVert0X(sample, 0U), 800.0F),
+              "flat per-vertex mirror flip snaps to current instead of collapsing to zero width");
+        Check(Near(readVert0X(sample, 1U), 50.0F),
+              "flat per-vertex smooth shrink still interpolates to midpoint");
+    }
+
+    // 6. Coupled stencil shadow-volume pair enforcement:
+    //    Complementary Front (KeepClockwise, Incr) and Back (KeepCounterClockwise,
+    //    Decr) shadow-volume write passes sharing identical mesh + uniforms must
+    //    never diverge at alpha=0.5 when only one pass matches previous or when
+    //    the two passes match mismatched previous volumes.
+    {
+        auto makeShadowPass = [&](uint64_t sub, Sm3dlPicaCullMode cull,
+                                  Sm3dlPicaStencilAction passOp, float tx, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 48U, model, tx, camX, 1.0F);
+            plan.VertexShader.StateKey = 0x77300ULL;
+            plan.FragmentShader.StateKey = 0x77301ULL;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.CullMode = cull;
+            plan.State.OutputMerger.ColorWriteMask = 0U;
+            plan.State.OutputMerger.Depth.TestEnabled = true;
+            plan.State.OutputMerger.Depth.WriteEnabled = false;
+            plan.State.OutputMerger.Stencil.Enabled = true;
+            plan.State.OutputMerger.Stencil.WriteMask = 0xFFU;
+            plan.State.OutputMerger.Stencil.Pass = passOp;
+            plan.VertexShader.Uniforms.Floats[25] = {1.0F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[26] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[90] = {1.0F, 0.0F, 0.0F, camX};
+            plan.VertexShader.Uniforms.Floats[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+        // Subcase A: previous only has Front pass (tx=10), current has Front+Back pair (tx=30).
+        // Half-matching Front while Back is unmatched would create a stencil ribbon;
+        // both passes MUST stay coupled with identical sampled transforms!
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 17320U;
+        f1.Sequence = 17321U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeShadowPass(1U, Sm3dlPicaCullMode::KeepClockwise,
+                                          Sm3dlPicaStencilAction::Increment, 10.0F, 0.0F));
+        f1.Draws.push_back(makeShadowPass(11U, Sm3dlPicaCullMode::KeepClockwise,
+                                          Sm3dlPicaStencilAction::Increment, 30.0F, 2.0F));
+        f1.Draws.push_back(makeShadowPass(12U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                          Sm3dlPicaStencilAction::Decrement, 30.0F, 2.0F));
+        Sm3dlPicaVisualTransitionStats statsA;
+        Sm3dlPicaVisualFrameViewSample sampleA;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, statsA, sampleA) &&
+                  sampleA.Draws.size() == 2U,
+              "half-matched stencil shadow-volume transition prepares");
+        const auto& uFrontA = sampleA.Draws[0].VertexUniforms.has_value()
+                                  ? sampleA.Draws[0].VertexUniforms->Floats
+                                  : sampleA.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+        const auto& uBackA = sampleA.Draws[1].VertexUniforms.has_value()
+                                 ? sampleA.Draws[1].VertexUniforms->Floats
+                                 : sampleA.Draws[1].BasePlan->VertexShader.Uniforms.Floats;
+        Check(std::memcmp(uFrontA.data(), uBackA.data(), sizeof(uFrontA)) == 0,
+              "half-matched stencil shadow-volume front and back passes must share identical uniforms at alpha=0.5");
+
+        // Subcase B: previous has Front at tx=10 and Back at tx=80 (mismatched volumes);
+        // current has coupled Front+Back pair at tx=30. Both must reset together!
+        Sm3dlPicaVisualFrame f2, f3;
+        f2.Sequence = 17322U;
+        f3.Sequence = 17323U;
+        f2.TopTransfer.InputPhysicalAddress = kTopColor;
+        f3.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2.Draws.push_back(makeShadowPass(21U, Sm3dlPicaCullMode::KeepClockwise,
+                                          Sm3dlPicaStencilAction::Increment, 10.0F, 0.0F));
+        f2.Draws.push_back(makeShadowPass(22U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                          Sm3dlPicaStencilAction::Decrement, 80.0F, 0.0F));
+        f3.Draws.push_back(makeShadowPass(31U, Sm3dlPicaCullMode::KeepClockwise,
+                                          Sm3dlPicaStencilAction::Increment, 30.0F, 2.0F));
+        f3.Draws.push_back(makeShadowPass(32U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                          Sm3dlPicaStencilAction::Decrement, 30.0F, 2.0F));
+        Sm3dlPicaVisualTransitionStats statsB;
+        Sm3dlPicaVisualFrameViewSample sampleB;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f2, f3, 0.5F, statsB, sampleB) &&
+                  sampleB.Draws.size() == 2U,
+              "mismatched-previous stencil shadow-volume transition prepares");
+        const auto& uFrontB = sampleB.Draws[0].VertexUniforms.has_value()
+                                  ? sampleB.Draws[0].VertexUniforms->Floats
+                                  : sampleB.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+        const auto& uBackB = sampleB.Draws[1].VertexUniforms.has_value()
+                                 ? sampleB.Draws[1].VertexUniforms->Floats
+                                 : sampleB.Draws[1].BasePlan->VertexShader.Uniforms.Floats;
+        Check(std::memcmp(uFrontB.data(), uBackB.data(), sizeof(uFrontB)) == 0,
+              "cross-matched stencil shadow-volume front and back passes must stay coupled with identical uniforms");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");

@@ -696,11 +696,25 @@ void TestMapLayout() {
             const auto moved = UpperRect(scene, sliding);
             Require(Near(moved.Bottom, arrow.Bottom - shift * 0.45F, 0.6F), "the sliding tab arrow is not where its rule puts it");
         }
-        // The wide bar with the same texture size stays hidden.
-        CtrLowerScreenElement bar = Element(21.0F, 2.0F, 317.0F, 18.0F);
+        // The wide tab bar background (PicBase 320x40, PicLine 280x30) stays
+        // hidden even with a 16x16 texture, while batched 16x16 world
+        // completion stars (PicMedalW1..W8, 296x16 at y=2..18) stay visible on
+        // the map_tabs rule!
+        CtrLowerScreenElement bar = Element(0.0F, 0.0F, 320.0F, 40.0F);
         bar.TextureWidth = 16U;
         bar.TextureHeight = 16U;
         Require(RuleName(scene, bar) == "map_tab_bar", "the tab bar was taken for the arrow");
+        CtrLowerScreenElement slidingShadow = Element(0.0F, 10.0F, 320.0F, 18.0F);
+        slidingShadow.TextureWidth = 32U;
+        slidingShadow.TextureHeight = 8U;
+        Require(RuleName(scene, slidingShadow) == "map_tab_bar" &&
+                    PlaceCtrLowerScreenElement(scene, slidingShadow).Hidden,
+                "sliding ShaBase tab-bar shadow must remain hidden by map_tab_bar");
+        CtrLowerScreenElement worldStars = Element(21.0F, 2.0F, 317.0F, 18.0F);
+        worldStars.TextureWidth = 16U;
+        worldStars.TextureHeight = 16U;
+        Require(RuleName(scene, worldStars) == "map_tabs" && !PlaceCtrLowerScreenElement(scene, worldStars).Hidden,
+                "batched world completion stars (PicMedalW1..W8) were hidden by map_tab_bar");
         // A tab's "new" badge (a 16x16 texture, 16 by 16 at the tab's corner)
         // stays with the tabs.
         CtrLowerScreenElement badge = kMapTabBadge;
@@ -1105,6 +1119,19 @@ void TestTitleLayout() {
     // stays hidden.
     Require(PlaceCtrLowerScreenElement(scene, Element(100.0F, 104.0F, 200.0F, 136.0F)).Hidden,
             "a guide piece in the prompt's place is shown");
+    // Wide localized start prompts (e.g. French "Appuyez sur A", spanning
+    // lower x=31..287 across multiple glyph draws on layer 2) must all match
+    // title_prompt and land cleanly between the settings hint and the logo.
+    for (const auto& glyph : {Element(31.0F, 102.0F, 56.0F, 138.0F, 2),
+                              Element(53.0F, 102.0F, 247.0F, 138.0F, 2),
+                              Element(156.0F, 102.0F, 177.0F, 138.0F, 2),
+                              Element(185.0F, 102.0F, 287.0F, 138.0F, 2)}) {
+        Require(RuleName(scene, glyph) == "title_prompt",
+                "wide localized title prompt glyph was dropped by narrow title_prompt region");
+        const auto placed = UpperRect(scene, glyph);
+        Require(placed.Left >= 60.0F && placed.Right <= 250.0F,
+                "wide localized title prompt glyph overlaps settings hint or logo");
+    }
 }
 
 // File select: the logo on the left, the three files on the right.

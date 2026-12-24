@@ -485,6 +485,20 @@ bool WeakParticleDraw(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
 bool StencilDraw(const Sm3dlPicaVulkanDrawPlan& current) {
     return gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && current.State.OutputMerger.Stencil.Enabled;
 }
+bool IsStencilWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    const auto& s = draw.State.OutputMerger.Stencil;
+    if (!s.Enabled || s.WriteMask == 0U) return false;
+    return !(s.Fail == Sm3dlPicaStencilAction::Keep &&
+             s.DepthFail == Sm3dlPicaStencilAction::Keep &&
+             s.Pass == Sm3dlPicaStencilAction::Keep);
+}
+bool IsStencilShadowVolumeWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    return IsStencilWriteDraw(draw) &&
+           draw.State.OutputMerger.ColorWriteMask == 0U &&
+           !draw.State.OutputMerger.Depth.WriteEnabled;
+}
+bool AreCoupledStencilVolumePair(const Sm3dlPicaVulkanDrawPlan& a,
+                                 const Sm3dlPicaVulkanDrawPlan& b);
 bool StencilBlendEnabled();
 // A stencil draw that keeps the weak rule: with config/interp_stencil on
 // (the default) only when it is not paired by identity.
@@ -979,6 +993,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             const size_t transComp = wzyxLayoutRow ? 0U : 3U;
             float basisSqFrom = 0.0F;
             float basisSqTo = 0.0F;
+            float basisDot = 0.0F;
             float basisDeltaSq = 0.0F;
             for (size_t c = 0U; c < 4U; ++c) {
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
@@ -987,9 +1002,16 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                 if (c != transComp) {
                     basisSqFrom += from[row][c] * from[row][c];
                     basisSqTo += to[row][c] * to[row][c];
+                    basisDot += from[row][c] * to[row][c];
                     const float bd = to[row][c] - from[row][c];
                     basisDeltaSq += bd * bd;
                 }
+            }
+            // Reject orientation/mirror flips (such as WipeCurtain flipping +scale
+            // to -scale before wiping out): linear row blending passes through
+            // zero at alpha=0.5, collapsing the quad for 1 frame.
+            if (basisSqFrom > 1.0e-10F && basisSqTo > 1.0e-10F && basisDot < 0.0F) {
+                return reject();
             }
             const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
             if (isPictureFont20 && basis > 1.0e-5F) {
@@ -1287,6 +1309,56 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
                      !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                          current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
                     return false;
+                }
+                if (attr.ComponentCount >= 2U &&
+                    (attr.Format == Sm3dlPicaVertexFormat::Float ||
+                     attr.Format == Sm3dlPicaVertexFormat::SignedShort)) {
+                    float prevMinX = std::numeric_limits<float>::infinity();
+                    float prevMaxX = -std::numeric_limits<float>::infinity();
+                    float curMinX = std::numeric_limits<float>::infinity();
+                    float curMaxX = -std::numeric_limits<float>::infinity();
+                    float midMinX = std::numeric_limits<float>::infinity();
+                    float midMaxX = -std::numeric_limits<float>::infinity();
+                    float prevMinY = std::numeric_limits<float>::infinity();
+                    float prevMaxY = -std::numeric_limits<float>::infinity();
+                    float curMinY = std::numeric_limits<float>::infinity();
+                    float curMaxY = -std::numeric_limits<float>::infinity();
+                    float midMinY = std::numeric_limits<float>::infinity();
+                    float midMaxY = -std::numeric_limits<float>::infinity();
+                    for (size_t off = attr.ByteOffset; off + attrBytes <= leftBytes.size(); off += left->ByteStride) {
+                        float lx = 0.0F, ly = 0.0F, rx = 0.0F, ry = 0.0F;
+                        if (attr.Format == Sm3dlPicaVertexFormat::Float) {
+                            float lxy[2], rxy[2];
+                            std::memcpy(lxy, leftBytes.data() + off, sizeof(lxy));
+                            std::memcpy(rxy, rightBytes.data() + off, sizeof(rxy));
+                            lx = lxy[0]; ly = lxy[1];
+                            rx = rxy[0]; ry = rxy[1];
+                        } else {
+                            int16_t lxy[2], rxy[2];
+                            std::memcpy(lxy, leftBytes.data() + off, sizeof(lxy));
+                            std::memcpy(rxy, rightBytes.data() + off, sizeof(rxy));
+                            lx = static_cast<float>(lxy[0]); ly = static_cast<float>(lxy[1]);
+                            rx = static_cast<float>(rxy[0]); ry = static_cast<float>(rxy[1]);
+                        }
+                        if (!std::isfinite(lx) || !std::isfinite(ly) ||
+                            !std::isfinite(rx) || !std::isfinite(ry)) {
+                            return false;
+                        }
+                        const float mx = 0.5F * (lx + rx);
+                        const float my = 0.5F * (ly + ry);
+                        prevMinX = std::min(prevMinX, lx); prevMaxX = std::max(prevMaxX, lx);
+                        curMinX = std::min(curMinX, rx); curMaxX = std::max(curMaxX, rx);
+                        midMinX = std::min(midMinX, mx); midMaxX = std::max(midMaxX, mx);
+                        prevMinY = std::min(prevMinY, ly); prevMaxY = std::max(prevMaxY, ly);
+                        curMinY = std::min(curMinY, ry); curMaxY = std::max(curMaxY, ry);
+                        midMinY = std::min(midMinY, my); midMaxY = std::max(midMaxY, my);
+                    }
+                    const float minSpanX = std::min(prevMaxX - prevMinX, curMaxX - curMinX);
+                    const float minSpanY = std::min(prevMaxY - prevMinY, curMaxY - curMinY);
+                    if ((minSpanX > 1.0e-3F && (midMaxX - midMinX) < 0.1F * minSpanX) ||
+                        (minSpanY > 1.0e-3F && (midMaxY - midMinY) < 0.1F * minSpanY)) {
+                        return false;
+                    }
                 }
                 anyPosDiff = true;
             }
@@ -5128,12 +5200,173 @@ void BuildVisualDrawMatching(
             if (drop) match.reset();
         }
     }
+    // Keep complementary front/back stencil shadow-volume write pairs strictly
+    // coupled: if the two passes diverge in match presence, previous partner
+    // transform, or match strength, one pass blends while the other snaps or
+    // drifts, leaving an uncancelled stencil ribbon across the screen.
+    {
+        static thread_local std::vector<size_t> stencilWrites;
+        static thread_local std::vector<uint8_t> stencilPaired;
+        stencilWrites.clear();
+        for (size_t c = 0U; c < current.Draws.size(); ++c) {
+            if (IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
+                stencilWrites.push_back(c);
+            }
+        }
+        if (stencilWrites.size() >= 2U) {
+            stencilPaired.assign(stencilWrites.size(), 0U);
+            const auto adjustCount = [&](VisualDrawMatchKind kind, int delta) noexcept {
+                size_t* counter = nullptr;
+                switch (kind) {
+                    case VisualDrawMatchKind::StrictUnique: counter = &matching.StrictUniqueMatches; break;
+                    case VisualDrawMatchKind::StrictOrdinal: counter = &matching.StrictOrdinalMatches; break;
+                    case VisualDrawMatchKind::StructuralOrdinal: counter = &matching.StructuralOrdinalMatches; break;
+                    case VisualDrawMatchKind::PipelineOrdinal: counter = &matching.PipelineOrdinalMatches; break;
+                }
+                if (counter == nullptr) return;
+                if (delta < 0) {
+                    if (*counter > 0U) --(*counter);
+                } else if (delta > 0) {
+                    ++(*counter);
+                }
+            };
+            const auto kindRank = [](VisualDrawMatchKind kind) noexcept -> int {
+                switch (kind) {
+                    case VisualDrawMatchKind::PipelineOrdinal: return 0;
+                    case VisualDrawMatchKind::StructuralOrdinal: return 1;
+                    case VisualDrawMatchKind::StrictOrdinal: return 2;
+                    case VisualDrawMatchKind::StrictUnique: return 3;
+                }
+                return 0;
+            };
+            const auto resetMatch = [&](size_t idx) noexcept {
+                auto& slot = matching.PreviousByCurrent[idx];
+                if (slot.has_value()) {
+                    adjustCount(slot->Kind, -1);
+                    slot.reset();
+                }
+                if (idx < activeMoveState->Building.Known.size()) {
+                    activeMoveState->Building.Known[idx] = 0U;
+                }
+            };
+            const auto setMatchKind = [&](size_t idx, VisualDrawMatchKind newKind) noexcept {
+                auto& slot = matching.PreviousByCurrent[idx];
+                if (slot.has_value() && slot->Kind != newKind) {
+                    adjustCount(slot->Kind, -1);
+                    slot->Kind = newKind;
+                    adjustCount(newKind, 1);
+                }
+            };
+            for (size_t i = 0U; i < stencilWrites.size(); ++i) {
+                if (stencilPaired[i] != 0U) continue;
+                const size_t a = stencilWrites[i];
+                size_t partnerPos = stencilWrites.size();
+                for (size_t j = i + 1U; j < stencilWrites.size(); ++j) {
+                    if (stencilPaired[j] != 0U) continue;
+                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[stencilWrites[j]])) {
+                        partnerPos = j;
+                        break;
+                    }
+                }
+                if (partnerPos == stencilWrites.size()) continue;
+                stencilPaired[i] = 1U;
+                stencilPaired[partnerPos] = 1U;
+                const size_t b = stencilWrites[partnerPos];
+                auto& ma = matching.PreviousByCurrent[a];
+                auto& mb = matching.PreviousByCurrent[b];
+                if (!ma.has_value() && !mb.has_value()) {
+                    continue;
+                }
+                if (!ma.has_value() || !mb.has_value() ||
+                    !AreCoupledStencilVolumePair(previous.Draws[ma->PreviousIndex],
+                                                 previous.Draws[mb->PreviousIndex])) {
+                    resetMatch(a);
+                    resetMatch(b);
+                    continue;
+                }
+                VisualDrawMatchKind unified =
+                    kindRank(ma->Kind) <= kindRank(mb->Kind) ? ma->Kind : mb->Kind;
+                if (unified == VisualDrawMatchKind::StructuralOrdinal &&
+                    SameTextureAddresses(previous.Draws[ma->PreviousIndex], current.Draws[a]) !=
+                        SameTextureAddresses(previous.Draws[mb->PreviousIndex], current.Draws[b])) {
+                    unified = VisualDrawMatchKind::PipelineOrdinal;
+                }
+                setMatchKind(a, unified);
+                setMatchKind(b, unified);
+                const bool eqCard = ma->EqualCardinality && mb->EqualCardinality;
+                ma->EqualCardinality = eqCard;
+                mb->EqualCardinality = eqCard;
+                if (a < activeMoveState->Building.Known.size() && b < activeMoveState->Building.Known.size()) {
+                    if (activeMoveState->Building.Known[a] != activeMoveState->Building.Known[b]) {
+                        activeMoveState->Building.Known[a] = 0U;
+                        activeMoveState->Building.Known[b] = 0U;
+                    }
+                }
+            }
+        }
+    }
     ReportMonotonicAlignment();
     const auto actualMatches = static_cast<size_t>(std::count_if(
         matching.PreviousByCurrent.begin(), matching.PreviousByCurrent.end(),
         [](const auto& match) { return match.has_value(); }));
     matching.UnmatchedPrevious = previous.Draws.size() - actualMatches;
     matching.UnmatchedCurrent = current.Draws.size() - actualMatches;
+}
+
+bool AreCoupledStencilVolumePair(const Sm3dlPicaVulkanDrawPlan& a,
+                                 const Sm3dlPicaVulkanDrawPlan& b) {
+    if (!IsStencilShadowVolumeWriteDraw(a) || !IsStencilShadowVolumeWriteDraw(b)) {
+        return false;
+    }
+    const auto& sa = a.State.OutputMerger.Stencil;
+    const auto& sb = b.State.OutputMerger.Stencil;
+    const bool complementary =
+        a.State.CullMode != b.State.CullMode ||
+        sa.Pass != sb.Pass ||
+        sa.DepthFail != sb.DepthFail;
+    if (!complementary) {
+        return false;
+    }
+    if (a.State.Framebuffer.ColorPhysicalAddress != b.State.Framebuffer.ColorPhysicalAddress ||
+        a.State.Framebuffer.DepthPhysicalAddress != b.State.Framebuffer.DepthPhysicalAddress ||
+        a.VertexShader.StateKey != b.VertexShader.StateKey ||
+        a.VertexCount != b.VertexCount ||
+        a.BaseVertex != b.BaseVertex ||
+        a.Indexed != b.Indexed ||
+        (a.Indexed && !EqualIndexBytes(a, b)) ||
+        a.VertexBindings.size() != b.VertexBindings.size() ||
+        a.VertexShader.Uniforms.BooleanMask != b.VertexShader.Uniforms.BooleanMask) {
+        return false;
+    }
+    for (size_t i = 0U; i < a.VertexBindings.size(); ++i) {
+        if (a.VertexBindings[i].Binding != b.VertexBindings[i].Binding ||
+            a.VertexBindings[i].SourcePhysicalAddress != b.VertexBindings[i].SourcePhysicalAddress ||
+            a.VertexBindings[i].ByteStride != b.VertexBindings[i].ByteStride) {
+            return false;
+        }
+    }
+    const auto& fa = a.VertexShader.Uniforms.Floats;
+    const auto& fb = b.VertexShader.Uniforms.Floats;
+    const DrawUniformReads reads = UniformReadsByDraw(a);
+    const std::array<uint64_t, 2> activeMask{
+        reads.Direct[0] | reads.Indexed[0],
+        reads.Direct[1] | reads.Indexed[1],
+    };
+    if ((activeMask[0] | activeMask[1]) == 0ULL) {
+        return std::memcmp(fa.data(), fb.data(), sizeof(fa)) == 0;
+    }
+    for (size_t w = 0U; w < 2U; ++w) {
+        uint64_t bits = activeMask[w];
+        while (bits != 0ULL) {
+            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+            bits &= (bits - 1ULL);
+            const size_t row = w * 64U + bit;
+            if (row < fa.size() && std::memcmp(fa[row].data(), fb[row].data(), sizeof(fa[row])) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 VisualDrawMatching BuildVisualDrawMatching(
@@ -13324,14 +13557,6 @@ bool IsNw4cViewModelC3C5Draw(const Sm3dlPicaVulkanDrawPlan& draw) {
     return InvertAffine(ReadAffine(floats, 3U)).has_value();
 }
 
-bool IsStencilWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
-    const auto& s = draw.State.OutputMerger.Stencil;
-    if (!s.Enabled || s.WriteMask == 0U) return false;
-    return !(s.Fail == Sm3dlPicaStencilAction::Keep &&
-             s.DepthFail == Sm3dlPicaStencilAction::Keep &&
-             s.Pass == Sm3dlPicaStencilAction::Keep);
-}
-
 // Extracts an approximate world-space anchor position for linking rigid
 // character attachments (cap, eyes, held items, shadow) to a blinking
 // skeletal character on the same transition.
@@ -13736,6 +13961,44 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 carry.CarryCurrent[c] = 2U;
                 carry.ParticleCurrent.push_back({static_cast<uint32_t>(c), bases, *projPerm});
                 ++carry.Stats.CarriedCurrent;
+            }
+        }
+    }
+    // Keep CarryCurrent identical across complementary stencil shadow-volume
+    // write pairs so one half never camera-carries while its partner snaps.
+    {
+        static thread_local std::vector<size_t> carryStencilWrites;
+        static thread_local std::vector<uint8_t> carryStencilPaired;
+        carryStencilWrites.clear();
+        for (size_t c = 0U; c < current.Draws.size(); ++c) {
+            if (!matching.PreviousByCurrent[c] && IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
+                carryStencilWrites.push_back(c);
+            }
+        }
+        if (carryStencilWrites.size() >= 2U) {
+            carryStencilPaired.assign(carryStencilWrites.size(), 0U);
+            for (size_t i = 0U; i < carryStencilWrites.size(); ++i) {
+                if (carryStencilPaired[i] != 0U) continue;
+                const size_t a = carryStencilWrites[i];
+                for (size_t j = i + 1U; j < carryStencilWrites.size(); ++j) {
+                    if (carryStencilPaired[j] != 0U) continue;
+                    const size_t b = carryStencilWrites[j];
+                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[b])) {
+                        carryStencilPaired[i] = 1U;
+                        carryStencilPaired[j] = 1U;
+                        if (carry.CarryCurrent[a] != carry.CarryCurrent[b]) {
+                            if (carry.CarryCurrent[a] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                --carry.Stats.CarriedCurrent;
+                            }
+                            if (carry.CarryCurrent[b] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                --carry.Stats.CarriedCurrent;
+                            }
+                            carry.CarryCurrent[a] = 0U;
+                            carry.CarryCurrent[b] = 0U;
+                        }
+                        break;
+                    }
+                }
             }
         }
     }

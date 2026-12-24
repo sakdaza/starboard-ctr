@@ -8874,6 +8874,15 @@ void TestStarMedalPulseAndSlots() {
                     ComputeCtrStarMedalSlots(38.1F).Count == 2U &&
                     ComputeCtrStarMedalSlots(38.0F).Count == 1U,
                 "medal count width thresholds mismatch");
+        // Split filled/empty draws must resolve the full course slot count via
+        // union bounds and CounterCollectCoinD symmetry invariants.
+        Require(ComputeCtrStarMedalSlotsForBounds(115.0F, 205.0F, 145.0F, 175.0F).Count == 3U &&
+                    ComputeCtrStarMedalSlotsForBounds(320.0F, 0.0F, 115.0F, 145.0F).Count == 3U &&
+                    ComputeCtrStarMedalSlotsForBounds(320.0F, 0.0F, 175.0F, 205.0F).Count == 3U &&
+                    ComputeCtrStarMedalSlotsForBounds(320.0F, 0.0F, 130.0F, 160.0F).Count == 2U &&
+                    ComputeCtrStarMedalSlotsForBounds(320.0F, 0.0F, 160.0F, 190.0F).Count == 2U &&
+                    ComputeCtrStarMedalSlotsForBounds(320.0F, 0.0F, 145.0F, 175.0F).Count == 1U,
+                "ComputeCtrStarMedalSlotsForBounds split-draw slot counts mismatch");
     }
 
     // 3. End-to-end composer test: DP4 Star Medals draw stays single-submit when idle,
@@ -9027,6 +9036,41 @@ void TestStarMedalPulseAndSlots() {
             const auto restoredBatch = fixture.Queue->TakePendingBatch();
             Require(restoredBatch.Draws.size() == 5U,
                     "Reset() must sync mLastStarMedalEvent so unchanged seq does not re-trigger pulse");
+        }
+
+        // Split filled/empty draw regression ([FILLED(0), EMPTY(1), FILLED(2)]):
+        // Draw A covers [115..205] (filled slots 0 & 2) and Draw B covers [145..175]
+        // (empty slot 1 only). Picking up repeat Star Medal 0 must pulse slot 0 on
+        // Draw A and leave Draw B (empty slot 1) unsplit and unscaled at 1.0x!
+        {
+            Sm3dlPicaDrawPacket emptySlot1Draw = medalDraw;
+            emptySlot1Draw.VertexShader.FloatUniforms[kSpriteUniformBase + StarMedals] = {
+                145.0F, 6.0F, 30.0F, 32.0F};
+            std::vector<Sm3dlPicaDrawPacket> splitLower;
+            for (const uint32_t sprite : kCourseSprites) {
+                if (sprite == StarMedals) {
+                    splitLower.push_back(medalDraw);
+                    splitLower.push_back(emptySlot1Draw);
+                } else {
+                    splitLower.push_back(MakeDraw(sprite, Pass::Lower));
+                }
+            }
+            FeedCustomLowerFrame(stream, splitLower, 8U);
+            (void)fixture.Queue->TakePendingBatch();
+            gTestRepeatStarMedalEvent.store((3ULL << 2U) | 0U, std::memory_order_relaxed);
+            FeedCustomLowerFrame(stream, splitLower, 9U);
+            (void)fixture.Queue->TakePendingBatch();
+            std::this_thread::sleep_for(std::chrono::milliseconds(65));
+            FeedCustomLowerFrame(stream, splitLower, 10U);
+            const auto splitBatch = fixture.Queue->TakePendingBatch();
+            // 2 upper + 3 split draws from Draw A + 1 unsplit Draw B + lives + reserve = 8 draws.
+            Require(splitBatch.Draws.size() == 8U,
+                    "split [filled 0&2] + [empty 1] pulse on slot 0 must not split or pulse empty slot 1");
+            // Draw A's pulsing slot 0 is Draws[4]; Draw B (empty slot 1) is Draws[5] and must stay at 1.0x!
+            const auto& uEmpty = splitBatch.Draws[5].Packet.VertexShader.FloatUniforms;
+            Require(Near(uEmpty[4][1], -1.0F / 120.0F, 1e-5F) && Near(uEmpty[4][3], 1.0F, 1e-5F) &&
+                        Near(uEmpty[5][0], -1.0F / 160.0F, 1e-5F) && Near(uEmpty[5][3], 1.0F, 1e-5F),
+                    "empty Star Medal slot 1 draw must remain unscaled when slot 0 pulses");
         }
     }
 }
