@@ -1166,8 +1166,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         } else if (repaintsPassedScene) {
             // The repaint is the scene itself (config/post_repaint): the
             // re-armed pass runs after it, at the next HUD draw.
-        } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
-                   FramePostPassActive()) {
+        } else if (is2dUi &&
+                   PicaPostPassDue(target.Saw3dDrawSinceClear, target.FxaaAppliedSinceClear, FramePostPassActive())) {
             // The scene's depth: what the last 3D draws into this target bound
             // (this HUD draw's own depth when nothing is bound).
             // mBoundDepth only ever holds a PicaDepthTarget (BindPicaTarget, BindPicaDepthOnly).
@@ -2304,6 +2304,10 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     }
     const auto contentW = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleU / sourceUv.RcpTexU)));
     const auto contentH = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleV / sourceUv.RcpTexV)));
+    // TODO(drs): bloom images follow the content size, so each dynamic-scale
+    // step destroys and recreates both blocks. Sizing them from target.Alloc
+    // needs the down pass and the composite to address a content sub-rect
+    // (UV scale = content / alloc, sigma in sub-rect texels); not done here.
     PicaBloomPlan plan = PlanPicaBloom(contentW, contentH);
     ApplyPicaBloomTuning(plan, mPostTuning);
     if (plan.Width == 0U || !mTargets.EnsureBloom(plan.Width, plan.Height)) {
@@ -2387,6 +2391,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         return;
     }
     if (!mTargets.EnsureFxaaAlt(target)) {
+        // Settled for this clear: later HUD draws do not retry the allocation.
+        target.FxaaAppliedSinceClear = true;
         return;
     }
     PicaScanoutUvParams uvParams{};
@@ -2418,6 +2424,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     }
     const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
+        target.FxaaAppliedSinceClear = true; // settled: no retry this clear
         return;
     }
     DkCmdBuf cmd = mDevice.Cmd();

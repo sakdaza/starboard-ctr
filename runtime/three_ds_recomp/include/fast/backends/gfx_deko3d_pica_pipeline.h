@@ -1334,6 +1334,29 @@ inline void ApplyPicaBloomTuning(PicaBloomPlan& plan, const PicaPostTuning& tuni
     plan.Gain = kPicaBloomGreyValue / plan.Threshold / (1.0F - plan.Threshold);
 }
 
+// Live-target byte accounting of an image group (the two bloom images): the
+// group's bytes are added to the live total only once every image of it
+// exists, so a release after a partial failure takes back nothing it did not
+// add (and never eats into other targets' bytes).
+inline void CommitPicaGroupBytes(uint64_t& live, uint64_t& peak, uint64_t& owned, uint64_t pending) noexcept {
+    owned = pending;
+    live += pending;
+    peak = std::max(peak, live);
+}
+
+inline void ReleasePicaGroupBytes(uint64_t& live, uint64_t& owned) noexcept {
+    live -= std::min(live, owned);
+    owned = 0U;
+}
+
+// The 3D-only post pass is due on a target that saw 3D draws since its clear
+// and has not settled it yet. Settled = the pass ran, or it failed to get its
+// images or uniforms (no retry on every later HUD draw of the same frame).
+[[nodiscard]] constexpr bool PicaPostPassDue(bool saw3dSinceClear, bool settledSinceClear,
+                                             bool passActive) noexcept {
+    return saw3dSinceClear && !settledSinceClear && passActive;
+}
+
 // The qUINT_lightroom.fx palette of HenrikoMagnifico_Ultra_v8.ini: per-band
 // hue controls and saturation controls (exposures are all 0).
 inline constexpr float kPicaLightroomHueShift[7] = {0.05F, -0.019F, -0.10F, 0.0F, 0.0F, -0.25F, 0.0F};
