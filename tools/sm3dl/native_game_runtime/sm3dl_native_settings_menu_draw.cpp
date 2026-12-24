@@ -3380,6 +3380,7 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
         startedAt = state.StatusToastStartedAt;
         expiresAt = state.StatusToastExpiresAt;
     }
+    const std::string rawEnglish = text;
     text = TranslateUiDynamic(text, state.SelectedUiLanguageCode);
     const auto now = std::chrono::steady_clock::now();
     const float remaining = std::chrono::duration<float>(expiresAt - now).count();
@@ -3403,11 +3404,15 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     };
     const auto hud = ComputeCornerHudPillMetrics(height);
     const float textSize = std::max(16.0F, std::round(height * 0.025F));
+    ImFont* toastFont = BodyFont(state.Fonts, textSize);
+    if (!HasAllFontGlyphs(toastFont, text.c_str())) {
+        text = rawEnglish;
+    }
     const float padX = textSize * 0.80F;
     const float padY = textSize * 0.42F;
     const float dotR = textSize * 0.22F;
     const float dotGap = textSize * 0.46F;
-    const float rawTextW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
+    const float rawTextW = TextWidth(toastFont, textSize, text.c_str());
     const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
     const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
     const float pillW =

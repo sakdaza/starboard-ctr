@@ -265,6 +265,44 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     const bool isStickClick = (combo == ShortcutCombo::L3R3);
     const std::string uiLang = ActiveUiLanguageCode();
     const char* settingsText = TranslateUiCStr("Settings", uiLang);
+    // Avoid rendering "??" on CJK/Cyrillic builds when neither a game font nor
+    // a Switch shared system font covers the translated word (e.g. headless emu).
+    if (settingsText != nullptr) {
+        bool allGlyphsPresent = true;
+        const auto* p = reinterpret_cast<const unsigned char*>(settingsText);
+        while (*p != 0U) {
+            uint32_t cp = 0U;
+            if (*p < 0x80U) {
+                cp = *p++;
+            } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                     (static_cast<uint32_t>(p[1]) & 0x3FU);
+                p += 2;
+            } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[2]) & 0x3FU);
+                p += 3;
+            } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                     ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[3]) & 0x3FU);
+                p += 4;
+            } else {
+                allGlyphsPresent = false;
+                break;
+            }
+            if (cp <= 0x20U) continue;
+            if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+                allGlyphsPresent = false;
+                break;
+            }
+        }
+        if (!allGlyphsPresent) {
+            settingsText = "Settings";
+        }
+    }
     const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
 
     const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
