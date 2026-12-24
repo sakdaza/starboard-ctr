@@ -1710,6 +1710,12 @@ bool NativeA32Memory::CopyGuestBytes(uint32_t dst, uint32_t src, size_t size,
                    offsetof(NativeA32Memory, mRangeGeneration)) == 32U);
     static_assert(sizeof(void*) != 8U ||
                   (offsetof(NativeA32Memory, mFastPageGroups) -
+                   offsetof(NativeA32Memory, mRangeGenerationBias)) == 24U);
+    static_assert(sizeof(void*) != 8U ||
+                  (offsetof(NativeA32Memory, mFastPageGroups) -
+                   offsetof(NativeA32Memory, mRangeVersionsValid)) == 16U);
+    static_assert(sizeof(void*) != 8U ||
+                  (offsetof(NativeA32Memory, mFastPageGroups) -
                    offsetof(NativeA32Memory, mFlatRead)) == 8U);
     if (size == 0U) {
         return true;
@@ -2048,20 +2054,36 @@ bool NativeA32Memory::Write64(uint32_t address, uint64_t value,
     return WriteFast(address, value, faultAddress);
 }
 
+uint64_t NativeA32Memory::ExclusiveTokenForAddress(uint32_t address) const noexcept {
+    if (mRangeVersionsValid) {
+        const FastPage* pages =
+            mFastPageGroups[size_t{address} >> FastGroupShift].get();
+        if (pages != nullptr) {
+            const uint64_t wg =
+                pages[(size_t{address} >> PageShift) & FastGroupPageMask]
+                    .WriteGeneration;
+            if (wg != 0U) {
+                return wg - mRangeGenerationBias;
+            }
+        }
+    }
+    return WriteGeneration();
+}
+
 bool NativeA32Memory::LoadExclusive(uint32_t address, uint8_t size,
                                     uint64_t* value, uint64_t* token,
                                     uint32_t* faultAddress) {
     if (token == nullptr || !ReadSized(address, size, value, faultAddress)) {
         return false;
     }
-    *token = WriteGeneration();
+    *token = ExclusiveTokenForAddress(address);
     return true;
 }
 
 sm3dl::recomp::a32::ExclusiveStoreResult NativeA32Memory::StoreExclusive(
     uint32_t address, uint8_t size, uint64_t value, uint64_t token,
     uint32_t* faultAddress) {
-    if (token != WriteGeneration()) {
+    if (token != ExclusiveTokenForAddress(address)) {
         return sm3dl::recomp::a32::ExclusiveStoreResult::ReservationLost;
     }
     if (!WriteSized(address, size, value, faultAddress)) {

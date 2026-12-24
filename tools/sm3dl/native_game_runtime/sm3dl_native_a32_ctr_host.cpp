@@ -1844,7 +1844,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             threadId = record->Object->ThreadId;
         }
         if (immediate == 0x35U) {
-            if (handle != kCurrentProcessHandle) {
+            if (handle != kCurrentProcessHandle && !IsHandleType(handle, "process")) {
                 mSvcEvents.push_back(std::move(event));
                 return {NativeA32HostAction::Wait};
             }
@@ -2203,6 +2203,79 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             state.r[2] = static_cast<uint32_t>(static_cast<uint64_t>(value) >> 32U);
         }
         event.Handled = true;
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x33: {
+        // OpenProcess(out r1, processId r1). Only the single application process exists.
+        event.Name = "OpenProcess";
+        const uint32_t processId = state.r[1];
+        event.Detail = processId;
+        event.Handled = true;
+        if (processId != kApplicationProcessId) {
+            state.r[0] = kResultOutOfRangeKernel;
+            state.r[1] = 0U;
+        } else {
+            state.r[0] = kResultSuccess;
+            state.r[1] = CreateHandle("process");
+        }
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x70: {
+        // ControlProcessMemory(process r0, addr0 r1, addr1 r2, size r3, type r4, perm r5).
+        // Used by Luma3DS/Magikoopa code patches to apply RWX permissions
+        // (MEMOP_PROT = 6, perm <= 7) to extended code regions.
+        event.Name = "ControlProcessMemory";
+        const uint32_t processHandle = state.r[0];
+        const uint32_t addr0 = state.r[1];
+        const uint32_t addr1 = state.r[2];
+        const uint32_t size = state.r[3];
+        const uint32_t type = state.r[4];
+        const uint32_t perm = state.r[5];
+        const uint32_t kind = type & kMemoryOperationMask;
+        event.Detail = size;
+        if (processHandle != kCurrentProcessHandle &&
+            !IsHandleType(processHandle, "process")) {
+            state.r[0] = kResultInvalidHandleKernel;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        if (kind != kMemoryOperationProtect) {
+            std::ostringstream arguments;
+            arguments << ":op=0x" << std::hex << type << ":addr0=0x" << addr0
+                      << ":addr1=0x" << addr1 << ":size=0x" << size << ":perm=0x" << perm;
+            event.Name += arguments.str();
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Wait};
+        }
+        event.Name += ":protect";
+        event.Handled = true;
+        if ((addr0 | addr1) % kCtrPageSize != 0U) {
+            state.r[0] = kResultMisalignedAddress;
+        } else if (size % kCtrPageSize != 0U) {
+            state.r[0] = kResultMisalignedSize;
+        } else if ((perm & 7U) != perm) {
+            state.r[0] = kResultInvalidCombinationKernel;
+        } else if (static_cast<uint64_t>(addr0) + size > 0x100000000ULL) {
+            state.r[0] = kResultInvalidAddress;
+        } else if (size == 0U) {
+            state.r[0] = kResultSuccess;
+        } else {
+            const auto map = CtrMemoryMap(memory.Regions(), mMemoryOverrides);
+            if (!CtrMemoryAll(map, addr0, size, [](const CtrMemoryRange& range) {
+                    return range.State != kCtrMemoryFree;
+                })) {
+                state.r[0] = kResultInvalidAddressState;
+            } else {
+                for (auto piece : CtrMemoryPieces(map, addr0, size)) {
+                    piece.Permissions = perm;
+                    AddMemoryOverride(piece);
+                }
+                state.r[0] = kResultSuccess;
+            }
+        }
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     }
