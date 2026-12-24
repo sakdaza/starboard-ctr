@@ -2063,9 +2063,18 @@ void NativeA32WindowSession::Setup() {
                    process.Memory().WatchedRangeCount());
     }
   }
-  // Ensure background session save backup finished before any initial
-  // savestate load or guest execution can access hostServices.SaveJournal().
+  // Ensure background session save backup and Switch Mii refresh finished
+  // before prewarming extdata/Mii caches, loading an initial savestate, or
+  // dispatching guest code that accesses SaveJournal() / SharedExtSaveData.
   saveBackupThread.Join();
+#if defined(__SWITCH__)
+  earlySwitchIoThread.Join();
+  hostServices.PrewarmExtDataAndMiiSync(
+      titleHooks.ShowMiiSettings && !throughputRepeatable);
+#else
+  hostServices.PrewarmExtDataAndMiiSync(
+      titleHooks.ShowMiiSettings && !launch.Host.ThroughputBenchmark);
+#endif
   if (!launch.LoadStatePath.empty()) {
 #if defined(__SWITCH__)
     WriteSwitchBootStage("initial_savestate_loading");

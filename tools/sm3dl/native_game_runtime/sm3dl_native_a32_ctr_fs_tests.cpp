@@ -3005,6 +3005,177 @@ void TestExtDataRamCacheAndInvalidation() {
     fs::remove_all(root, ec);
 }
 
+void TestPrewarmExtDataAndMiiSync() {
+    namespace fs = std::filesystem;
+    const auto root = FreshRoot("prewarm_extdata_mii");
+    const auto directory = root / "savedata";
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    Require(!ec, "prewarm create savedata");
+
+    // Seed savedata.format and a GameData.bin before host creation.
+    {
+        std::ofstream fmt(CtrSaveFormatPath(directory), std::ios::trunc);
+        fmt << "16384 1 1 0\n";
+    }
+    const std::vector<uint8_t> gameDataPayload = {'S', 'M', '3', 'D', 'L', '!', 0x11U, 0x22U};
+    {
+        std::ofstream gd(directory / "GameData.bin", std::ios::binary | std::ios::trunc);
+        gd.write(reinterpret_cast<const char*>(gameDataPayload.data()),
+                 static_cast<std::streamsize>(gameDataPayload.size()));
+    }
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+    StarboardCtr::SwitchCharInfoRaw raw{};
+    raw.CreateId[0] = 0x5AU;
+    raw.Name[0] = 'P';
+    raw.Name[1] = 'r';
+    raw.Name[2] = 'e';
+    StarboardCtr::StarboardMiiEntry mii{};
+    mii.DisplayName = "Pre";
+    mii.SourceTag = "switch";
+    mii.StableId = "pre-5a";
+    mii.Cfsd = StarboardCtr::ConvertSwitchCharInfoToCtrMii(raw, 0U);
+    mii.SwitchInfo = raw;
+    StarboardCtr::MiiBridge::SetEntriesForTesting({mii}, 0U);
+
+    auto config = MakeConfig();
+    config.SaveDataDirectory = directory;
+    config.BackupSaveDataOnOpen = true;
+    NativeA32CtrHostServices host(config);
+
+    // Boot prewarm populates SaveJournal RAM cache (even on first backup),
+    // savedata.format memo, and SharedExtSaveData 0xF000000B (gamecoin.dat + CFL_DB.dat).
+    host.PrepareSessionSaveBackup();
+    host.PrewarmExtDataAndMiiSync(true);
+
+    const fs::path extDir = root / "extdata" / "0" / "00000000" / "f000000b";
+    const fs::path cflPath = extDir / "CFL_DB.dat";
+    const fs::path coinPath = extDir / "gamecoin.dat";
+    Require(fs::file_size(cflPath, ec) == StarboardCtr::kCflDatabaseFileSize && !ec,
+            "PrewarmExtDataAndMiiSync created CFL_DB.dat");
+    Require(fs::file_size(coinPath, ec) == 0x14U && !ec,
+            "PrewarmExtDataAndMiiSync created gamecoin.dat");
+    Require(host.SaveJournal()->HasCachedFile(directory / "GameData.bin"),
+            "PrepareSessionSaveBackup caches first-backup GameData.bin in RAM");
+
+    // Delete on-disk files behind the host's back: title-screen GetFormatInfo,
+    // OpenArchive, OpenFile, and Read MUST hit RAM without touching disk!
+    fs::remove(cflPath, ec);
+    fs::remove(coinPath, ec);
+    fs::remove(CtrSaveFormatPath(directory), ec);
+    fs::remove(directory / "GameData.bin", ec);
+
+    const sm3dl::recomp::a32::Registry registry{};
+    NativeA32Process process(registry, host);
+    NativeA32Memory memory;
+    GuestState state{};
+    constexpr uint32_t tls = FsFixture::Tls;
+    constexpr uint32_t cmd = FsFixture::Cmd;
+    constexpr uint32_t pathBuf = FsFixture::Buffer;
+    constexpr uint32_t dataBuf = 0x08000000U;
+    std::string error;
+    Require(memory.MapRegion({"tls", tls, 0x1000U, true, false, {}}, &error), error);
+    Require(memory.MapRegion({"data", dataBuf, 0x100000U, true, false, {}}, &error), error);
+    state.thread_pointer = tls;
+    NativeA32HostContext context{process, 0U};
+
+    const auto call = [&](uint32_t handle, std::initializer_list<uint32_t> words) {
+        uint32_t address = cmd;
+        for (const uint32_t w : words) {
+            Require(memory.Write32(address, w), "ipc word");
+            address += 4U;
+        }
+        state.r[0] = handle;
+        Require(host.HandleSvc(0x32U, state, memory, context).Action == NativeA32HostAction::Resume,
+                "FS IPC resume");
+    };
+    const auto word = [&](unsigned index) {
+        uint32_t v = 0U;
+        Require(memory.Read32(cmd + index * 4U, &v), "ipc reply word");
+        return v;
+    };
+    const auto writeAsciiPath = [&](uint32_t addr, std::string_view p) -> uint32_t {
+        std::vector<uint8_t> bytes(p.begin(), p.end());
+        bytes.push_back(0U);
+        Require(memory.WriteBytes(addr, bytes), "path write");
+        return static_cast<uint32_t>(bytes.size());
+    };
+
+    const std::array<uint8_t, 5> port{'s', 'r', 'v', ':', 0};
+    Require(memory.WriteBytes(pathBuf, port), "srv port");
+    state.r[1] = pathBuf;
+    Require(host.HandleSvc(0x2DU, state, memory, context).Action == NativeA32HostAction::Resume, "srv");
+    call(state.r[1], {0x00050100U, 0x553A7366U, 0x00524553U, 7U});
+    const uint32_t fsHandle = word(3);
+    Require(fsHandle != 0U, "fs:USER handle");
+
+    // 1. GetFormatInfo(SaveData) served from boot memo even after .format removed.
+    call(fsHandle, {0x084500C2U, 4U, 1U, 1U, (1U << 14U) | 2U, pathBuf});
+    Require(word(1) == 0U && word(2) == 16384U && word(3) == 1U && word(4) == 1U,
+            "GetFormatInfo served from prewarmed RAM memo");
+
+    // 2. OpenArchive(SharedExtSaveData, 0xF000000B) + CFL_DB.dat + gamecoin.dat served from RAM.
+    Require(memory.Write32(pathBuf, 0U) && memory.Write32(pathBuf + 4U, 0xF000000BU) &&
+                memory.Write32(pathBuf + 8U, 0U),
+            "extdata lowpath");
+    call(fsHandle, {0x080C00C2U, 7U, 2U, 12U, (12U << 14U) | 2U, pathBuf});
+    const uint32_t extArchive = word(2);
+    Require(word(1) == 0U && extArchive != 0U, "prewarmed SharedExtSaveData open");
+
+    const uint32_t cflPathSz = writeAsciiPath(pathBuf, "/CFL_DB.dat");
+    call(fsHandle, {0x080201C2U, 0U, extArchive, 0U, 3U, cflPathSz, 1U, 0U,
+                    (cflPathSz << 14U) | 2U, pathBuf});
+    const uint32_t cflHandle = word(3);
+    Require(word(1) == 0U && cflHandle != 0U, "prewarmed CFL_DB.dat open served from RAM");
+    call(cflHandle, {0x080200C2U, 0U, 0U, static_cast<uint32_t>(StarboardCtr::kCflDatabaseFileSize),
+                     (static_cast<uint32_t>(StarboardCtr::kCflDatabaseFileSize) << 4U) | 0xCU, dataBuf});
+    Require(word(1) == 0U && word(2) == StarboardCtr::kCflDatabaseFileSize,
+            "prewarmed CFL_DB.dat read served from RAM");
+    std::vector<uint8_t> cflRead(StarboardCtr::kCflDatabaseFileSize, 0U);
+    Require(memory.ReadBytes(dataBuf, cflRead), "read prewarmed CFL_DB.dat bytes");
+    const auto parsed = StarboardCtr::LoadMiisFromBytes(cflRead, "file");
+    Require(!parsed.empty() && parsed[0].DisplayName == "Pre", "prewarmed CFL_DB.dat contains Pre");
+    call(cflHandle, {0x08080000U});
+
+    const uint32_t coinPathSz = writeAsciiPath(pathBuf, "/gamecoin.dat");
+    call(fsHandle, {0x080201C2U, 0U, extArchive, 0U, 3U, coinPathSz, 1U, 0U,
+                    (coinPathSz << 14U) | 2U, pathBuf});
+    const uint32_t coinHandle = word(3);
+    Require(word(1) == 0U && coinHandle != 0U, "prewarmed gamecoin.dat open served from RAM");
+    call(coinHandle, {0x080200C2U, 0U, 0U, 0x14U, (0x14U << 4U) | 0xCU, dataBuf});
+    Require(word(1) == 0U && word(2) == 0x14U, "prewarmed gamecoin.dat read served from RAM");
+    call(coinHandle, {0x08080000U});
+
+    // 3. OpenArchive(SaveData) + GameData.bin served from RAM cache.
+    Require(memory.WriteBytes(pathBuf, std::array<uint8_t, 1>{0}), "empty lowpath");
+    call(fsHandle, {0x080C00C2U, 4U, 1U, 1U, (1U << 14U) | 2U, pathBuf});
+    const uint32_t saveArchive = word(2);
+    Require(word(1) == 0U && saveArchive != 0U, "prewarmed SaveData open");
+    const uint32_t gdPathSz = writeAsciiPath(pathBuf, "/GameData.bin");
+    call(fsHandle, {0x080201C2U, 0U, saveArchive, 0U, 3U, gdPathSz, 1U, 0U,
+                    (gdPathSz << 14U) | 2U, pathBuf});
+    const uint32_t gdHandle = word(3);
+    Require(word(1) == 0U && gdHandle != 0U, "prewarmed GameData.bin open served from RAM");
+    call(gdHandle, {0x080200C2U, 0U, 0U, static_cast<uint32_t>(gameDataPayload.size()),
+                    (static_cast<uint32_t>(gameDataPayload.size()) << 4U) | 0xCU, dataBuf});
+    Require(word(1) == 0U && word(2) == gameDataPayload.size(), "prewarmed GameData.bin read");
+    std::vector<uint8_t> gdRead(gameDataPayload.size(), 0U);
+    Require(memory.ReadBytes(dataBuf, gdRead) && gdRead == gameDataPayload,
+            "prewarmed GameData.bin payload matches");
+    call(gdHandle, {0x08080000U});
+
+    // 4. DeleteExtSaveData clears mPlayCoinsExtDataReady and RAM cache.
+    call(fsHandle, {0x08520100U, 0U, 0xF000000BU, 0U, 0U});
+    Require(word(1) == 0U, "DeleteExtSaveData ok");
+    call(fsHandle, {0x080201C2U, 0U, extArchive, 0U, 3U, coinPathSz, 1U, 0U,
+                    (coinPathSz << 14U) | 2U, pathBuf});
+    Require(word(1) != 0U, "deleted extdata no longer hits prewarmed RAM cache");
+
+    StarboardCtr::MiiBridge::ResetForTesting();
+    fs::remove_all(root, ec);
+}
+
 int main(int argc, char** argv) {
     // No argument: all. With names: only those (to see one test fail alone).
     const std::vector<std::pair<std::string_view, void (*)()>> tests{
@@ -3047,6 +3218,7 @@ int main(int argc, char** argv) {
         {"TestSaveDataRamCacheCoherenceAndInvalidation", TestSaveDataRamCacheCoherenceAndInvalidation},
         {"TestAsyncBufferedSaveCommit", TestAsyncBufferedSaveCommit},
         {"TestExtDataRamCacheAndInvalidation", TestExtDataRamCacheAndInvalidation},
+        {"TestPrewarmExtDataAndMiiSync", TestPrewarmExtDataAndMiiSync},
     };
     for (const auto& [name, test] : tests) {
         bool selected = argc <= 1;

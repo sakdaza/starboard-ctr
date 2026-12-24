@@ -22,7 +22,9 @@ namespace {
 // steps 0/0, date 2014-12-29. 0x14 bytes, little-endian.
 constexpr uint16_t kDefaultPlayCoins = 42U;
 
-bool CreateDefaultPlayCoinsExtData(const std::filesystem::path& directory) {
+bool CreateDefaultPlayCoinsExtData(const std::filesystem::path& directory,
+                                   std::vector<uint8_t>* outGameCoinBytes = nullptr) {
+    if (outGameCoinBytes != nullptr) outGameCoinBytes->clear();
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     if (error) return false;
@@ -41,7 +43,11 @@ bool CreateDefaultPlayCoinsExtData(const std::filesystem::path& directory) {
     data[0x13] = 29U;                // day
     std::ofstream output(directory / "gamecoin.dat", std::ios::binary | std::ios::trunc);
     output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    return static_cast<bool>(output);
+    if (!output) return false;
+    if (outGameCoinBytes != nullptr) {
+        outGameCoinBytes->assign(data.begin(), data.end());
+    }
+    return true;
 }
 
 // Binary path of ExtSaveData/SharedExtSaveData: u32 media, u32 low id, u32 high id.
@@ -379,6 +385,31 @@ void NativeA32CtrHostServices::InvalidateExtDataCacheDirectory(
     }
 }
 
+bool NativeA32CtrHostServices::PreloadSmallExtDataFileToCache(const std::filesystem::path& path) {
+    if (!IsCacheableExtDataPath(path)) return false;
+    uint64_t cachedSize = 0U;
+    if (TryGetExtDataCachedSize(path, &cachedSize)) return true;
+    const uint64_t miiGenBeforeRead = StarboardCtr::MiiBridge::DatabaseWriteGeneration();
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    const std::streampos endPos = stream ? stream.tellg() : std::streampos(-1);
+    if (!stream || endPos < std::streampos(0) ||
+        static_cast<uint64_t>(endPos) > kMaxExtDataRamCacheFileBytes) {
+        return false;
+    }
+    const size_t fullSize = static_cast<size_t>(endPos);
+    std::vector<uint8_t> fullBytes(fullSize);
+    stream.seekg(0, std::ios::beg);
+    if (fullSize > 0U) {
+        stream.read(reinterpret_cast<char*>(fullBytes.data()),
+                    static_cast<std::streamsize>(fullSize));
+    }
+    if (stream.bad() || (fullSize > 0U && static_cast<size_t>(stream.gcount()) != fullSize)) {
+        return false;
+    }
+    StoreExtDataCacheEntry(path, std::move(fullBytes), miiGenBeforeRead);
+    return true;
+}
+
 void NativeA32CtrHostServices::CompleteParkedFileRead(ParkedFileRead& read) {
     auto* state = read.Process->ThreadState(read.ThreadId);
     const auto status = read.Process->ThreadStatus(read.ThreadId);
@@ -512,6 +543,78 @@ CtrSaveJournal* NativeA32CtrHostServices::SaveJournal() {
 void NativeA32CtrHostServices::PrepareSessionSaveBackup() {
     if (auto* journal = SaveJournal(); journal != nullptr) {
         journal->PrepareSessionBackup();
+    }
+}
+
+void NativeA32CtrHostServices::PrewarmExtDataAndMiiSync(bool warmMiiBridge) {
+    if (mConfig.Filesystem != nullptr || mConfig.SaveDataDirectory.empty()) {
+        return;
+    }
+    // 1. Confirm SaveData root, cache savedata.format, and parse GameData.bin
+    //    from SaveJournal's RAM cache so Mii portrait pre-rendering starts
+    //    before frame 0 (seconds before the title screen displays save slots).
+    std::error_code ec;
+    std::filesystem::create_directories(mConfig.SaveDataDirectory, ec);
+    if (!ec) {
+        mSaveRootConfirmed = true;
+        if (auto* journal = SaveJournal(); journal != nullptr) {
+            journal->RecoverOnce();
+            if (mConfig.BackupSaveDataOnOpen) journal->PrepareSessionBackup();
+            if (warmMiiBridge) {
+                const auto gameDataPath = mConfig.SaveDataDirectory / "GameData.bin";
+                std::vector<uint8_t> cachedGameData;
+                if (journal->TryReadCachedBytes(gameDataPath, &cachedGameData)) {
+                    StarboardCtr::MiiBridge::SyncSaveSlotMiisFromBytes(cachedGameData);
+                } else {
+                    StarboardCtr::MiiBridge::SyncSaveSlotMiisFromFile(gameDataPath);
+                }
+                mSaveSlotMiisSyncedFromBoot = true;
+            }
+        }
+        const std::filesystem::path formatPath = CtrSaveFormatPath(mConfig.SaveDataDirectory);
+        std::array<uint32_t, 4> formatInfo{};
+        if (std::ifstream input(formatPath);
+            input >> formatInfo[0] >> formatInfo[1] >> formatInfo[2] >> formatInfo[3]) {
+            mCachedSaveFormatInfo = formatInfo;
+        }
+    }
+
+    // 2. Ensure SharedExtSaveData 0xF000000B (Play Coins + CFL_DB.dat) exists,
+    //    sync active Switch Miis into CFL_DB.dat off the gameplay loop, and
+    //    populate the in-RAM extdata cache so title-screen OpenArchive/OpenFile/
+    //    Read calls avoid synchronous microSD stalls.
+    const auto playCoinsDir = CtrExtDataDirectory(mConfig.SaveDataDirectory, 0U, kPlayCoinsExtDataLow, 0U);
+    const auto gameCoinPath = playCoinsDir / "gamecoin.dat";
+    const auto cflPath = playCoinsDir / "CFL_DB.dat";
+    ec.clear();
+    if (!std::filesystem::exists(playCoinsDir, ec) && !ec) {
+        std::vector<uint8_t> defaultGameCoin;
+        if (CreateDefaultPlayCoinsExtData(playCoinsDir, &defaultGameCoin)) {
+            StoreExtDataCacheEntry(gameCoinPath, std::move(defaultGameCoin),
+                                   StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+        }
+    }
+    ec.clear();
+    if (std::filesystem::is_directory(playCoinsDir, ec) && !ec) {
+        mPlayCoinsExtDataReady = true;
+        (void)PreloadSmallExtDataFileToCache(gameCoinPath);
+        if (warmMiiBridge) {
+            StarboardCtr::MiiBridge::SetDatabasePath(cflPath);
+            if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
+                std::vector<uint8_t> cflBytes;
+                if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(cflPath, nullptr, &cflBytes) &&
+                    !cflBytes.empty()) {
+                    StoreExtDataCacheEntry(cflPath, std::move(cflBytes),
+                                           StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                } else {
+                    (void)PreloadSmallExtDataFileToCache(cflPath);
+                }
+            } else {
+                (void)PreloadSmallExtDataFileToCache(cflPath);
+            }
+        } else {
+            (void)PreloadSmallExtDataFileToCache(cflPath);
+        }
     }
 }
 
@@ -1585,6 +1688,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                                 if (journal->PrepareDelete(target)) {
                                     removed = true;
                                     success = true;
+                                    if (archive->Id == kFsSaveDataArchiveId) {
+                                        mSaveSlotMiisSyncedFromBoot = false;
+                                    }
                                 }
                             } else {
                                 success = true;
@@ -1596,6 +1702,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             success = !error;
                             if (IsCtrExtDataArchiveId(archive->Id)) {
                                 InvalidateExtDataCachePath(target);
+                            } else if (archive->Id == kFsSaveDataArchiveId) {
+                                mSaveSlotMiisSyncedFromBoot = false;
                             }
                         }
                     }
@@ -1809,7 +1917,14 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                         if (leaf == "CFL_DB.DAT") {
                             StarboardCtr::MiiBridge::SetDatabasePath(filePath);
                             if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
-                                (void)StarboardCtr::MiiBridge::SyncActiveDatabaseFile(filePath);
+                                std::vector<uint8_t> cflBytes;
+                                if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(
+                                        filePath, nullptr, &cflBytes) &&
+                                    !cflBytes.empty()) {
+                                    StoreExtDataCacheEntry(
+                                        filePath, std::move(cflBytes),
+                                        StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                                }
                             }
                         }
                     }
@@ -1959,21 +2074,32 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             }
             const auto directory = CtrExtDataDirectory(mConfig.SaveDataDirectory, media, low, high);
             std::error_code error;
-            if (shared && media == 0U && low == kPlayCoinsExtDataLow && high == 0U) {
+            const bool isPlayCoinsShared =
+                shared && media == 0U && low == kPlayCoinsExtDataLow && high == 0U;
+            if (isPlayCoinsShared) {
                 const auto cflPath = directory / "CFL_DB.dat";
                 StarboardCtr::MiiBridge::SetDatabasePath(cflPath);
-                if (!std::filesystem::exists(directory, error) && !error) {
-                    if (!CreateDefaultPlayCoinsExtData(directory)) {
+                if (!mPlayCoinsExtDataReady && !std::filesystem::exists(directory, error) && !error) {
+                    std::vector<uint8_t> defaultGameCoin;
+                    if (!CreateDefaultPlayCoinsExtData(directory, &defaultGameCoin)) {
                         return FailFsRequest(state, memory, commandBuffer, sessionType, event,
                                              kFsBackendFailure, "play-coins-extdata-create-failed");
                     }
-                    InvalidateExtDataCachePath(directory / "gamecoin.dat");
+                    StoreExtDataCacheEntry(directory / "gamecoin.dat", std::move(defaultGameCoin),
+                                           StarboardCtr::MiiBridge::DatabaseWriteGeneration());
                 }
                 if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
-                    (void)StarboardCtr::MiiBridge::SyncActiveDatabaseFile(cflPath);
+                    std::vector<uint8_t> cflBytes;
+                    if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(
+                            cflPath, nullptr, &cflBytes) &&
+                        !cflBytes.empty()) {
+                        StoreExtDataCacheEntry(cflPath, std::move(cflBytes),
+                                               StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                    }
                 }
             }
-            const bool exists = std::filesystem::is_directory(directory, error) && !error;
+            const bool exists = (isPlayCoinsShared && mPlayCoinsExtDataReady) ||
+                                (std::filesystem::is_directory(directory, error) && !error);
             const uint32_t result = exists ? kResultSuccess : kFsExtDataNotFound;
             const uint64_t archiveHandle = exists ? mNextArchiveHandle++ : 0U;
             if (exists) mArchives.push_back({archiveHandle, archiveId, directory});
@@ -2050,18 +2176,29 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             if (mConfig.Filesystem != nullptr) {
                 openedSaveRoot = mConfig.Filesystem->EnsureSaveRoot();
             } else {
-                std::error_code directoryError;
-                std::filesystem::create_directories(
-                    mConfig.SaveDataDirectory, directoryError);
-                openedSaveRoot = !directoryError;
+                if (mSaveRootConfirmed) {
+                    openedSaveRoot = true;
+                } else {
+                    std::error_code directoryError;
+                    std::filesystem::create_directories(
+                        mConfig.SaveDataDirectory, directoryError);
+                    openedSaveRoot = !directoryError;
+                }
                 // First open in this run: finishes an interrupted swap and
                 // moves the uncommitted write out of the save.
                 if (openedSaveRoot) {
                     auto* journal = SaveJournal();
                     journal->RecoverOnce();
                     if (mConfig.BackupSaveDataOnOpen) journal->PrepareSessionBackup();
-                    StarboardCtr::MiiBridge::SyncSaveSlotMiisFromFile(
-                        mConfig.SaveDataDirectory / "GameData.bin");
+                    if (!mSaveSlotMiisSyncedFromBoot) {
+                        const auto gameDataPath = mConfig.SaveDataDirectory / "GameData.bin";
+                        std::vector<uint8_t> cachedGameData;
+                        if (journal->TryReadCachedBytes(gameDataPath, &cachedGameData)) {
+                            StarboardCtr::MiiBridge::SyncSaveSlotMiisFromBytes(cachedGameData);
+                        } else {
+                            StarboardCtr::MiiBridge::SyncSaveSlotMiisFromFile(gameDataPath);
+                        }
+                    }
                 }
             }
             if (openedSaveRoot) {
@@ -2345,6 +2482,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                                                                  {".format", ".icon"}, &aside);
             if (ok) {
                 InvalidateExtDataCacheDirectory(directory);
+                if (media == 0U && low == kPlayCoinsExtDataLow && high == 0U) {
+                    mPlayCoinsExtDataReady = false;
+                }
             }
             if (!aside.empty())
                 std::fprintf(stderr, "SM3DL_EXTDATA_DELETE extdata moved to %s\n", aside.string().c_str());
@@ -2390,6 +2530,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             std::array<uint32_t, 4> info{};  // total size, dirs, files, duplicate
             std::error_code error;
             if (format) {
+                mCachedSaveFormatInfo.reset();
+                mSaveRootConfirmed = false;
+                mSaveSlotMiisSyncedFromBoot = false;
                 info = {values[0] * 512U, values[1], values[2], values[5] & 0xFFU};
                 if (!journal->MoveSaveAsideForFormat()) {
                     result = kFsBackendFailure;  // no safe copy, does not format
@@ -2397,8 +2540,15 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     std::filesystem::create_directories(mConfig.SaveDataDirectory, error);
                     std::ofstream output(formatPath, std::ios::trunc);
                     output << info[0] << ' ' << info[1] << ' ' << info[2] << ' ' << info[3] << '\n';
-                    if (error || !output) result = kFsBackendFailure;
+                    if (error || !output) {
+                        result = kFsBackendFailure;
+                    } else {
+                        mSaveRootConfirmed = true;
+                        mCachedSaveFormatInfo = info;
+                    }
                 }
+            } else if (mCachedSaveFormatInfo.has_value()) {
+                info = *mCachedSaveFormatInfo;
             } else if (std::ifstream input(formatPath);
                        !(input >> info[0] >> info[1] >> info[2] >> info[3])) {
                 if (const auto legacy = CtrLegacySaveFormatInfo(mConfig.SaveDataDirectory)) {

@@ -1536,6 +1536,85 @@ int main(int argc, char** argv) {
                     jumpWrite->CommandListAddress == 0x14002000U,
                 "a jumped buffer write is not attributed to its own address");
 
+        // Zero-size CMDBUF_JUMP1 (e.g. a subroutine return when the caller list
+        // ends right after the jump packet) terminates the command list cleanly
+        // like Azahar/PICA200 on both slow and fast paths without invoking the reader.
+        {
+            const std::vector<uint32_t> subToZero{
+                0x00000045U, 0x000F0045U,
+                0x00000001U, 0x000F023DU,
+                0xDEADBEEFU, 0x000F0046U};
+            const std::array<uint32_t, 8> zeroReturnCall{
+                static_cast<uint32_t>(subToZero.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x18001000U / 8U,
+                0x20500D30U / 8U, 0x00000001U,
+                0xDEADBEEFU, 0x000F0047U};
+            Sm3dlNativeGame::Sm3dlGspCommandPacket zeroSubmit{};
+            zeroSubmit.Control = 1;
+            zeroSubmit.Parameters[0] = 0x14500D18U;
+            zeroSubmit.Parameters[1] = static_cast<uint32_t>(zeroReturnCall.size() * 4U);
+
+            // Slow diagnostic path
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend slowZero;
+                uint32_t zeroReads = 0U;
+                slowZero.SetCommandBufferReader(
+                    [&](uint32_t physicalAddress, uint32_t byteSize,
+                        std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                        ++zeroReads;
+                        if (physicalAddress != 0x18001000U || byteSize != subToZero.size() * 4U) {
+                            return false;
+                        }
+                        words = subToZero;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    });
+                Require(slowZero.SubmitGspCommand(zeroSubmit, zeroReturnCall, &error),
+                        "zero-size CMDBUF_JUMP1 must terminate cleanly on slow path: " + error);
+                Require(zeroReads == 1U &&
+                            slowZero.ReadPicaRegister(0x45U) == 0x45U &&
+                            slowZero.ReadPicaRegister(0x46U) == 0U &&
+                            slowZero.ReadPicaRegister(0x47U) == 0U,
+                        "zero-size CMDBUF_JUMP1 slow path ran trailing words or called reader");
+            }
+
+            // Fast in-place path (ExecuteCommandListFast)
+            {
+                struct NullSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+                    bool SubmitHardwareRegisterWrite(const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                                                     std::string*) override {
+                        return true;
+                    }
+                    bool SubmitDrawPacket(const Sm3dlNativeGame::Sm3dlPicaDrawPacket&, std::string*) override {
+                        return true;
+                    }
+                } sink;
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend fastZero;
+                fastZero.SetDiagnosticHistoryEnabled(false);
+                fastZero.SetInPlaceDrawPackets(true);
+                fastZero.SetPacketSink(&sink);
+                uint32_t zeroReads = 0U;
+                fastZero.SetCommandBufferReader(
+                    [&](uint32_t physicalAddress, uint32_t byteSize,
+                        std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                        ++zeroReads;
+                        if (physicalAddress != 0x18001000U || byteSize != subToZero.size() * 4U) {
+                            return false;
+                        }
+                        words = subToZero;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    });
+                Require(fastZero.SubmitGspCommand(zeroSubmit, zeroReturnCall, &error),
+                        "zero-size CMDBUF_JUMP1 must terminate cleanly on fast path: " + error);
+                Require(zeroReads == 1U &&
+                            fastZero.ReadPicaRegister(0x45U) == 0x45U &&
+                            fastZero.ReadPicaRegister(0x46U) == 0U &&
+                            fastZero.ReadPicaRegister(0x47U) == 0U,
+                        "zero-size CMDBUF_JUMP1 fast path ran trailing words or called reader");
+            }
+        }
+
         // Without a reader the jump is an explicit error (before: silently
         // ignored, and the game waited forever for a P3D that never came).
         Sm3dlNativeGame::Sm3dlNativePicaFrontend noReader;

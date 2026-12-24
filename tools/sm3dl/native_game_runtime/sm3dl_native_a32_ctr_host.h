@@ -432,6 +432,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // Prepare the session's verified save backup ahead of the game's first
     // save write (no-op when SaveDataDirectory is unset or uses a backend).
     void PrepareSessionSaveBackup();
+    // Boot-time prewarm of SaveData format/Mii slot portraits and Play Coins
+    // SharedExtSaveData (0xF000000B: gamecoin.dat + CFL_DB.dat) into RAM caches
+    // so title-screen archive/file opens and Mii portraits do not stall on
+    // synchronous microSD I/O or render-thread CPU portrait rasterization.
+    void PrewarmExtDataAndMiiSync(bool warmMiiBridge = true);
     CtrSaveJournal* SaveJournal();
     NativeA32HostResult HandleSvc(uint32_t immediate,
                                   sm3dl::recomp::a32::GuestState& state,
@@ -1067,7 +1072,14 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                                     uint64_t newFileSize);
     void InvalidateExtDataCachePath(const std::filesystem::path& path);
     void InvalidateExtDataCacheDirectory(const std::filesystem::path& directory);
+    bool PreloadSmallExtDataFileToCache(const std::filesystem::path& path);
     std::shared_ptr<ExtDataSmallFileCache> mExtDataFileCache;
+    // Host-session boot prewarm memos (intentionally excluded from savestate
+    // serialization so restored savestates re-validate save/extdata cleanly).
+    bool mSaveRootConfirmed = false;
+    bool mSaveSlotMiisSyncedFromBoot = false;
+    bool mPlayCoinsExtDataReady = false;
+    std::optional<std::array<uint32_t, 4>> mCachedSaveFormatInfo;
 };
 
 // Commands of services without HLE that return an event handle; the stub
