@@ -2269,4 +2269,38 @@ TEST_F(Sm3dlAzaharTexturePackTest, DownscalesOddDimensionsWithBothFlipModes) {
     }
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, FindsDeepNestedZipPackJsonAndSkipsReshadeShaders) {
+    using namespace Sm3dl::Renderer;
+    const auto packRoot = Root / "textures_deep";
+    const auto nested = packRoot / "PackZip" / "PackInner" / "user" / "load" / "textures" / "0004000000125500";
+    const auto reshade = packRoot / "PackZip" / "PackInner" / "reshade-shaders" / "Textures";
+    std::filesystem::create_directories(nested);
+    std::filesystem::create_directories(reshade);
+
+    const std::vector<uint8_t> native(8U * 8U * 4U, 0x2DU);
+    const uint64_t hash = AzaharCityHash64(native);
+    const std::string pngName = MakeAzaharTextureFilename(8U, 8U, hash, 0U, 0U);
+    WriteAzaharTexturePng(nested / pngName, 8U, 8U, native);
+    {
+        std::ofstream packJson(nested / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    // Bogus PNG inside reshade-shaders must be ignored completely.
+    {
+        std::ofstream lut(reshade / pngName);
+        lut << "not a png";
+    }
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
+    runtime.WaitForPendingLoads();
+    EXPECT_TRUE(runtime.IsIndexReady());
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+    EXPECT_EQ(runtime.Snapshot().IndexedTextures, 1U);
+    const auto repl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, native, {}});
+    ASSERT_NE(repl, nullptr);
+    EXPECT_EQ(repl->Width, 8U);
+    EXPECT_EQ(repl->Height, 8U);
+}
+
 } // namespace

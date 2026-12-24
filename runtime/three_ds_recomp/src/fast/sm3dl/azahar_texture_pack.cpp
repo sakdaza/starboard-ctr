@@ -509,7 +509,27 @@ std::string LowercaseView(std::string_view value) {
 }
 
 bool IsIgnoredPackEntryName(std::string_view name) noexcept {
-    return name.empty() || name[0] == '.' || name == "__MACOSX";
+    if (name.empty() || name[0] == '.' || name == "__MACOSX") {
+        return true;
+    }
+    constexpr std::string_view kReshade = "reshade-shaders";
+    if (name.size() == kReshade.size()) {
+        bool eq = true;
+        for (size_t i = 0U; i < kReshade.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(name[i]);
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<unsigned char>(ch + ('a' - 'A'));
+            }
+            if (static_cast<char>(ch) != kReshade[i]) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool IsSupportedTextureExtension(std::string_view lowerExt) noexcept {
@@ -842,9 +862,10 @@ std::optional<std::filesystem::path> FindExistingPackJsonPath(const std::filesys
     }
     // Many Citra/Azahar HD texture packs are unpacked with their Title ID
     // directory intact (e.g. textures/0004000000054000/pack.json or
-    // textures/user/load/textures/<TitleID>/pack.json). Locate the shallowest
-    // nested pack.json (up to depth 4) so dropping the pack folder directly
-    // into textures/ preserves options like use_new_hash and flip_png_files.
+    // textures/<zipRoot>/user/load/textures/<TitleID>/pack.json). Locate the
+    // shallowest nested pack.json (up to depth 6) so dropping an extracted
+    // pack folder directly into textures/ preserves options like use_new_hash
+    // and flip_png_files.
     std::vector<std::pair<int, std::filesystem::path>> candidates;
     std::error_code scanEc;
     for (std::filesystem::recursive_directory_iterator
@@ -860,7 +881,7 @@ std::optional<std::filesystem::path> FindExistingPackJsonPath(const std::filesys
         }
         const int depth = it.depth();
         if (it->is_directory(ec)) {
-            if (depth >= 4) {
+            if (depth >= 6) {
                 it.disable_recursion_pending();
             }
             continue;
@@ -1523,6 +1544,10 @@ bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
     if (totalBytes > std::numeric_limits<size_t>::max()) {
         return false;
     }
+    if (maxDim > 0U && totalBytes > (64ULL << 20)) {
+        // Interlaced PNGs cannot be row-streamed; refuse >64 MiB full-frame allocations on Switch.
+        return false;
+    }
     outPixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(totalBytes));
     rows.resize(h);
     const size_t stride = static_cast<size_t>(w) * 4U;
@@ -1627,6 +1652,20 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
 #endif
     if (!decodedWithLibPng) {
         const auto input = ReadBinaryFile(indexed.Path);
+#if defined(__SWITCH__)
+        int infoW = 0;
+        int infoH = 0;
+        int infoComp = 0;
+        if (stbi_info_from_memory(input.data(), static_cast<int>(input.size()), &infoW, &infoH, &infoComp) != 0 &&
+            infoW > 0 && infoH > 0) {
+            const uint64_t fallbackBytes = static_cast<uint64_t>(infoW) * static_cast<uint64_t>(infoH) * 4U;
+            if (fallbackBytes > (64ULL << 20)) {
+                throw std::runtime_error(
+                    "custom texture exceeds Switch fallback memory budget (" +
+                    std::to_string(infoW) + "x" + std::to_string(infoH) + "): " + indexed.Path.string());
+            }
+        }
+#endif
         decoded.reset(
             stbi_load_from_memory(input.data(), static_cast<int>(input.size()), &width, &height, &channels, 4));
         if (decoded == nullptr || width <= 0 || height <= 0) {
@@ -2297,6 +2336,7 @@ class AzaharTexturePackRuntime::Impl {
             }
         }
         mWorkAvailable.notify_all();
+        mIdle.notify_all();
         if (mDecodeWorker.joinable()) {
             mDecodeWorker.join();
         }
@@ -3118,11 +3158,11 @@ class AzaharTexturePackRuntime::Impl {
     }
     void WaitForPendingDumps() {
         std::unique_lock lock(mMutex);
-        mIdle.wait(lock, [&] { return !mBuilding && !mRebuildRequested && mPendingDumps == 0U; });
+        mIdle.wait(lock, [&] { return mStopping || (!mBuilding && !mRebuildRequested && mPendingDumps == 0U); });
     }
     void WaitForPendingLoads() {
         std::unique_lock lock(mMutex);
-        mIdle.wait(lock, [&] { return !mBuilding && !mRebuildRequested && mPendingLoads == 0U; });
+        mIdle.wait(lock, [&] { return mStopping || (!mBuilding && !mRebuildRequested && mPendingLoads == 0U); });
     }
 
   private:
