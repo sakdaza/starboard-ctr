@@ -1039,6 +1039,12 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
     // without stale L2 lines on block reuse or L2 cache pollution.
     DkMemBlock block =
         mDevice->MakeBlock(alignedBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, what);
+    if (block == nullptr && ReleaseGpuFreeLargeStaging() != 0U) {
+        // The heap is full (Henriko pack uploads on a 1536 MiB heap): give the
+        // pool's idle blocks back and try once more before the caller draws
+        // the native texture this frame and retries in a later one.
+        block = mDevice->MakeBlock(alignedBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, what);
+    }
     if (block == nullptr) {
         return false;
     }
@@ -1059,6 +1065,27 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
     outGpu = dkMemBlockGetGpuAddr(block);
     outBlock = block;
     return true;
+}
+
+size_t PicaResources::ReleaseGpuFreeLargeStaging() {
+    size_t released = 0U;
+    auto keep = mLargeStagingPool.begin();
+    for (auto it = mLargeStagingPool.begin(); it != mLargeStagingPool.end(); ++it) {
+        if (IsLargeStagingSlotGpuFree(it->LastUsedFrame, mFrame, kFramesInFlight)) {
+            if (it->Block != nullptr) {
+                dkMemBlockDestroy(it->Block);
+            }
+            ++released;
+        } else {
+            *keep++ = *it;
+        }
+    }
+    mLargeStagingPool.erase(keep, mLargeStagingPool.end());
+    mLargeStagingMetaScratch.clear();
+    for (const LargeStagingEntry& entry : mLargeStagingPool) {
+        mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame});
+    }
+    return released;
 }
 
 void PicaResources::CollectRetiredImages(uint64_t frame) {
