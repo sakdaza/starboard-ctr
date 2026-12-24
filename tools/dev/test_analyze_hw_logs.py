@@ -75,6 +75,29 @@ class AnalyzeHwLogsTest(unittest.TestCase):
             self.assertEqual(rep["perf"]["windows"], 1)
             self.assertEqual(rep["perf"]["drs_enabled"], 1)
             self.assertAlmostEqual(rep["perf"]["gpu_max_ms"], 5.0)
+            self.assertFalse(rep["perf"]["pictures_fps_present"])
+            self.assertIn("pictures_fps=n/a", triage.format_report(rep))
+
+    def test_pictures_fps_reported_alongside_loop_fps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = pathlib.Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "perf.txt").write_text(
+                "host_frames=150 fps=40.0 pictures=30 pictures_fps=30.0 micro_17=0\n"
+                "host_frames=300 fps=48.5 pictures=60 pictures_fps=59.5 micro_17=0\n"
+                "host_frames=450 fps=47.5 pictures=60 pictures_fps=60.1 micro_17=0\n"
+            )
+            rep = triage.analyze_logs_dir(logs)
+            perf = rep["perf"]
+            self.assertTrue(perf["pictures_fps_present"])
+            self.assertAlmostEqual(perf["pictures_fps_last"], 60.1)
+            # Warmup window (30.0) is excluded from steady-state stats.
+            self.assertAlmostEqual(perf["pictures_fps_avg"], 59.8)
+            self.assertAlmostEqual(perf["pictures_fps_min"], 59.5)
+            self.assertAlmostEqual(perf["loop_fps_avg"], 48.0)
+            text = triage.format_report(rep)
+            self.assertIn("pictures_fps last=60.10 avg=59.80 min=59.50", text)
+            self.assertIn("fps: loop last=47.50 avg=48.00", text)
 
     def test_locked_60_visual_and_coop_jitter_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

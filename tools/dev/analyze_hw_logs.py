@@ -72,6 +72,15 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         return {"present": True, "windows": 0}
 
     last = perf_rows[-1]
+    # Loop fps= counts host iterations; pictures_fps= counts frames actually
+    # presented to the display, which is the number that matters for 60 FPS.
+    # The first window includes boot/savestate warmup, so steady-state stats
+    # skip it whenever later windows exist.
+    pic_rows = [r for r in perf_rows if "pictures_fps" in r]
+    pic_steady = pic_rows[1:] if len(pic_rows) > 1 else pic_rows
+    pic_vals = [as_float(r, "pictures_fps") for r in pic_steady]
+    loop_steady = perf_rows[1:] if len(perf_rows) > 1 else perf_rows
+    loop_vals = [as_float(r, "fps") for r in loop_steady]
     prev_m = (0, 0, 0, 0)
     worst_windows: list[dict[str, Any]] = []
     vsync_unlocked_windows = 0
@@ -184,6 +193,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
                 "late_steps": w_late_st,
                 "unmatched_cur": round(w_unm_cur, 2),
                 "fps": as_float(row, "fps"),
+                "pictures_fps": as_float(row, "pictures_fps", -1.0),
             })
 
         dk = dk_by_hf.get(hf, {})
@@ -205,6 +215,7 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
                 "dm20": dm[2],
                 "dm25": dm[3],
                 "fps": as_float(row, "fps"),
+                "pictures_fps": as_float(row, "pictures_fps", -1.0),
                 "guest_ms": as_float(row, "guest"),
                 "gpu_avg_ms": as_float(dk, "gpu_ms", as_float(row, "gpu_ms_step")),
                 "gpu_max_ms": gmax,
@@ -222,6 +233,12 @@ def parse_perf(path: pathlib.Path) -> dict[str, Any]:
         "present": True,
         "windows": len(perf_rows),
         "host_frames": as_int(last, "host_frames"),
+        "loop_fps_last": as_float(last, "fps"),
+        "loop_fps_avg": round(sum(loop_vals) / len(loop_vals), 2) if loop_vals else 0.0,
+        "pictures_fps_present": bool(pic_vals),
+        "pictures_fps_last": as_float(last, "pictures_fps", -1.0),
+        "pictures_fps_avg": round(sum(pic_vals) / len(pic_vals), 2) if pic_vals else -1.0,
+        "pictures_fps_min": round(min(pic_vals), 2) if pic_vals else -1.0,
         "micro_17": as_int(last, "micro_17"),
         "micro_18_5": as_int(last, "micro_18_5"),
         "micro_20": as_int(last, "micro_20"),
@@ -712,6 +729,15 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
             f"micro>=17={p['micro_17']} >=18.5={p['micro_18_5']} >=20={p['micro_20']} >=25={p['micro_25']} | "
             f"gpu_max={p['gpu_max_ms']:.2f}ms late_sc={p['total_late_scenes']} tail_late={p['total_tail_late']}"
         )
+        fps_line = f"fps: loop last={p.get('loop_fps_last', 0.0):.2f} avg={p.get('loop_fps_avg', 0.0):.2f}"
+        if p.get("pictures_fps_present"):
+            fps_line += (
+                f" | pictures_fps last={p['pictures_fps_last']:.2f} "
+                f"avg={p['pictures_fps_avg']:.2f} min={p['pictures_fps_min']:.2f}"
+            )
+        else:
+            fps_line += " | pictures_fps=n/a"
+        lines.append(fps_line)
         lines.append(
             f"state: drs={p['drs_enabled']} ({p['drs_min_seen']:.2f}..{p['drs_max_seen']:.2f} downs={p['drs_downs']} ups={p['drs_ups']}) | "
             f"vsync_last={p['vsync_clock_last']} resets={p['vsync_resets']} unlocked_win={p['vsync_unlocked_windows']} snap_max={p['vsync_snap_max_us']}us | "
@@ -814,7 +840,7 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
         for w in p["worst_windows"][:top_n]:
             lines.append(
                 f"  hf={w['hf']:6d} +m17={w['dm17']:2d} +m20={w['dm20']:2d} +m25={w['dm25']:2d} "
-                f"fps={w['fps']:5.2f} gpu={w['gpu_avg_ms']:5.2f}/{w['gpu_max_ms']:5.2f}ms "
+                f"fps={w['fps']:5.2f} pic={w.get('pictures_fps', -1.0):5.2f} gpu={w['gpu_avg_ms']:5.2f}/{w['gpu_max_ms']:5.2f}ms "
                 f"late_sc={w['late_sc']:3d} tail_late={w['tail_late']:3d} rt={w['rt_ms']:4.2f} plan_w={w['plan_w_ms']:4.2f} drs={w['drs']:.2f}"
             )
 
@@ -851,7 +877,7 @@ def format_report(report: dict[str, Any], top_n: int = 8) -> str:
             )
         for jw in vj["worst_windows"][:top_n]:
             lines.append(
-                f"  hf={jw['hf']:6d} fps={jw['fps']:5.2f} hold2p={jw['hold_2p']:3d} "
+                f"  hf={jw['hf']:6d} fps={jw['fps']:5.2f} pic={jw.get('pictures_fps', -1.0):5.2f} hold2p={jw['hold_2p']:3d} "
                 f"rep={jw['repeats']:3d} rfb={jw['repeat_fallbacks']:2d} drop={jw['interp_dropped']:2d} "
                 f"disc={jw['discontinuities']:2d} sup={jw['superseded_frames']:2d} "
                 f"late_st={jw['late_steps']:2d} unm_cur={jw['unmatched_cur']:.2f}"
