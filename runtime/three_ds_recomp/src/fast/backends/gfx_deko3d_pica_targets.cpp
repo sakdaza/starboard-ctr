@@ -136,8 +136,9 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
     for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
         if (it->first.Namespace == targetNamespace) {
             if (it->second.Memory != nullptr) {
-                mRetired.push_back({{it->second.Memory, {}}, PicaResources::kMaxImages, mFrame});
+                mRetired.push_back({{it->second.Memory, {}}, it->second.SampleSlot, mFrame});
                 it->second.Memory = nullptr;
+                it->second.SampleSlot = PicaResources::kMaxImages;
             }
             mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, it->second.Bytes);
             it = mDepthTargets.erase(it);
@@ -231,10 +232,31 @@ uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
 }
 
 void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
+    if (depth.SampleSlot != PicaResources::kMaxImages && mResources != nullptr) {
+        mResources->FreeImageSlot(depth.SampleSlot);
+    }
+    depth.SampleSlot = PicaResources::kMaxImages;
     if (depth.Memory != nullptr) {
         dkMemBlockDestroy(depth.Memory);
         depth.Memory = nullptr;
     }
+}
+
+uint32_t PicaTargets::EnsureDepthSampleSlot(PicaDepthTarget& depth) {
+    if (depth.SampleSlot != PicaResources::kMaxImages) {
+        return depth.SampleSlot;
+    }
+    if (mResources == nullptr || depth.Memory == nullptr) {
+        return PicaResources::kMaxImages;
+    }
+    const uint32_t slot = mResources->AllocateImageSlot();
+    if (slot >= PicaResources::kMaxImages) {
+        return PicaResources::kMaxImages;
+    }
+    // Z24S8 sampled as a colour texture: .r is the depth in [0, 1].
+    mResources->WriteImageDescriptor(slot, depth.DepthStencil);
+    depth.SampleSlot = slot;
+    return slot;
 }
 
 void PicaTargets::RebuildColorAddressFilter() noexcept {
@@ -440,8 +462,9 @@ void PicaTargets::EvictIdleTargets() {
             continue;
         }
         if (found->second.Memory != nullptr) {
-            mRetired.push_back({{found->second.Memory, {}}, PicaResources::kMaxImages, mFrame});
+            mRetired.push_back({{found->second.Memory, {}}, found->second.SampleSlot, mFrame});
             found->second.Memory = nullptr;
+            found->second.SampleSlot = PicaResources::kMaxImages;
         }
         freedBytes += found->second.Bytes;
         mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, found->second.Bytes);

@@ -997,9 +997,18 @@ struct PicaScanoutPostParams {
     float GiStrength = 0.0F;       // fake GI shadow fill from the bloom image's local luma (0 = off)
     float GiSaturation = 0.0F;     // 0: neutral fill, 1: fill in the pixel's own hue
     float GiBlackFade = 1.0F;      // luma under which the fill fades to 0 (keeps the black point)
-    float Reserved2 = 0.0F;
+    float AoDebug = 0.0F;          // 0: off; 1: show the AO term; 2: show the depth (dev views)
+    // Depth crease AO (pica_post4 / pica_post5): the scene depth bound at binding 2.
+    float AoStrength = 0.0F;       // 0 = off
+    float AoGain = 0.0F;           // relative crease depth -> occlusion
+    float AoMaxRelative = 0.0F;    // relative depth gap at which a tap pair is ignored (no halos)
+    float AoLightReduce = 0.0F;    // AO fades by this much at luma 1 (Glamarye reduce_ao_in_light_areas)
+    float AoStepU = 0.0F;          // tap radius in uv along the target's X
+    float AoStepV = 0.0F;          // and Y
+    float AoPivot = 1.0F;          // depth value of the far side (1: z/w with far at 1; 0: reversed or w-buffer)
+    float AoSign = 1.0F;           // +1 when larger depth values are farther
 };
-static_assert(sizeof(PicaScanoutPostParams) == 176);
+static_assert(sizeof(PicaScanoutPostParams) == 208);
 
 // The PD80_02_Bloom.fx stage of HenrikoMagnifico_Ultra_v8.ini (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1036,6 +1045,28 @@ inline constexpr float kPicaBloomGradeLift = 0.9F;
 inline constexpr float kPicaFakeGiStrength = 0.5F;
 inline constexpr float kPicaFakeGiSaturation = 0.5F;
 inline constexpr float kPicaFakeGiBlackFade = 0.10F;
+// Depth crease AO (stands in for Glamarye's depth AO of the same preset:
+// ao_strength 0.83, ao_max_depth_diff 0.5, reduce_ao_in_light_areas 1). The
+// 3D-only pass runs before the first HUD draw, so the scene's depth target is
+// still intact: it is sampled at binding 2 (no copy, no readback). For each of
+// four opposite tap pairs at the radius, the centre's depth against the mean
+// of the pair, in the depth buffer's own z/w (affine in screen space across a
+// plane, so flat floors and walls of any slope give exactly 0) and divided by
+// the distance to the far pivot (relative depth, about dz/z, so the look is the
+// same near and far). A pair whose taps differ from the centre by more than
+// AoMaxRelative is dropped (a character in front of a far wall gets no halo);
+// the sky and the far clear give no AO. 9 depth fetches per pixel.
+// Wave 19 sweep (near_last_flower, deku_cave, clock_tower_in; 6 variants and
+// the AO/depth debug views): radius 1.5 / gain 100 drew thin hard lines like
+// outlines; 3.5 native pixels at gain 40 gives soft contact shading under the
+// flower petals, grass clumps, the box and wall bases, and stays off flat
+// ground and off silhouettes (no halo round Link at gap 0.08).
+inline constexpr float kPicaAoStrength = 0.9F;
+inline constexpr float kPicaAoRadiusNative = 3.5F; // native 3DS pixels
+inline constexpr float kPicaAoGain = 0.4F;          // x100 (ParsePicaPostTuning's range is [0, 4])
+inline constexpr float kPicaAoMaxRelative = 0.08F;
+inline constexpr float kPicaAoLightReduce = 0.5F;
+inline constexpr float kPicaAoGainScale = 100.0F;
 
 // Look values that config/post_tune can override for A/B sweeps
 // ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset, unknown keys ignored).
@@ -1045,6 +1076,14 @@ struct PicaPostTuning {
     float GiStrength = kPicaFakeGiStrength;
     float GiSaturation = kPicaFakeGiSaturation;
     float GiBlackFade = kPicaFakeGiBlackFade;
+    float Ao = kPicaAoStrength;
+    float AoRadius = kPicaAoRadiusNative;
+    float AoGain = kPicaAoGain;
+    float AoMaxRelative = kPicaAoMaxRelative;
+    float AoLightReduce = kPicaAoLightReduce;
+    // 0: z/w with far at 1 (default), 1: reversed z/w (far at 0), 2: w-buffer (linear, far at 1 from 0)
+    uint32_t AoDepthMode = 0U;
+    uint32_t Debug = 0U; // 1: AO term, 2: depth
 };
 
 [[nodiscard]] inline PicaPostTuning ParsePicaPostTuning(std::string_view text) noexcept {
@@ -1080,6 +1119,20 @@ struct PicaPostTuning {
             tuning.GiSaturation = v;
         } else if (key == "gifade" && v > 0.0F && v <= 1.0F) {
             tuning.GiBlackFade = v;
+        } else if (key == "ao" && v <= 1.0F) {
+            tuning.Ao = v;
+        } else if (key == "aor" && v >= 0.25F) {
+            tuning.AoRadius = v;
+        } else if (key == "aok" && v > 0.0F) {
+            tuning.AoGain = v;
+        } else if (key == "aomax" && v > 0.0F) {
+            tuning.AoMaxRelative = v;
+        } else if (key == "aolight" && v <= 1.0F) {
+            tuning.AoLightReduce = v;
+        } else if (key == "aodepth" && v <= 2.0F) {
+            tuning.AoDepthMode = static_cast<uint32_t>(v);
+        } else if (key == "debug" && v <= 2.0F) {
+            tuning.Debug = static_cast<uint32_t>(v);
         }
     }
     return tuning;
@@ -1179,6 +1232,7 @@ struct PicaLightroomBands {
             params.GiStrength = tuning.GiStrength;
             params.GiSaturation = tuning.GiSaturation;
             params.GiBlackFade = tuning.GiBlackFade;
+            params.AoDebug = static_cast<float>(tuning.Debug);
             params.Lightroom = 1.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands();
             for (int i = 0; i < 8; ++i) {
@@ -1188,6 +1242,42 @@ struct PicaLightroomBands {
         }
     }
     return params;
+}
+
+// Turns the depth crease AO on in params built by BuildPicaScanoutPostParams
+// for a 3D target whose depth is bound at binding 2. stepU / stepV: the tap
+// radius in uv (tuning.AoRadius native pixels times the target's host pixels
+// per native pixel, over the allocated size). Off unless the grade is on.
+inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPostTuning& tuning, float stepU,
+                                    float stepV) noexcept {
+    if (params.Grade == 0.0F || !(tuning.Ao > 0.0F) || !(stepU > 0.0F) || !(stepV > 0.0F)) {
+        return;
+    }
+    params.AoStrength = tuning.Ao;
+    params.AoGain = tuning.AoGain * kPicaAoGainScale;
+    params.AoMaxRelative = tuning.AoMaxRelative;
+    params.AoLightReduce = tuning.AoLightReduce;
+    params.AoStepU = stepU;
+    params.AoStepV = stepV;
+    params.AoPivot = tuning.AoDepthMode == 0U ? 1.0F : 0.0F;
+    params.AoSign = tuning.AoDepthMode == 1U ? -1.0F : 1.0F;
+}
+
+// CPU reference of one tap pair of the AO in scanout_post_fsh.glsl (the
+// shader must match it): the occlusion [0, 1] the pair (da, db) around the
+// centre depth d0 gives, before the strength.
+[[nodiscard]] inline float PicaAoPairOcclusion(float d0, float da, float db, float pivot, float sign, float gain,
+                                               float maxRelative) noexcept {
+    const float e0 = std::max(std::fabs(d0 - pivot), 1.0e-6F);
+    const float ra = (da - d0) * sign / e0;
+    const float rb = (db - d0) * sign / e0;
+    const float crease = -(ra + rb) * 0.5F;
+    const float gap = std::max(std::fabs(ra), std::fabs(rb));
+    const float lo = maxRelative * 0.5F;
+    float t = (gap - lo) / std::max(maxRelative - lo, 1.0e-6F);
+    t = std::clamp(t, 0.0F, 1.0F);
+    const float range = 1.0F - t * t * (3.0F - 2.0F * t);
+    return std::clamp(crease * gain, 0.0F, 1.0F) * range;
 }
 
 // Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, six vec4s).
