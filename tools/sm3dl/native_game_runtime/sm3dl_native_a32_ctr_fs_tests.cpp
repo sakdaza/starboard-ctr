@@ -3172,6 +3172,17 @@ void TestPrewarmExtDataAndMiiSync() {
                     (coinPathSz << 14U) | 2U, pathBuf});
     Require(word(1) != 0U, "deleted extdata no longer hits prewarmed RAM cache");
 
+    // 5. External save restore invalidates host save memos (GetFormatInfo reloads).
+    {
+        std::ofstream fmtOut(CtrSaveFormatPath(directory), std::ios::trunc);
+        fmtOut << "32768 4 5 1\n";
+    }
+    host.SaveJournal()->ResetAfterExternalRestore();
+    Require(memory.WriteBytes(pathBuf, std::array<uint8_t, 1>{0}), "empty lowpath");
+    call(fsHandle, {0x084500C2U, 4U, 1U, 1U, (1U << 14U) | 2U, pathBuf});
+    Require(word(1) == 0U && word(2) == 32768U && word(3) == 4U && word(4) == 5U,
+            "ResetAfterExternalRestore invalidates prewarmed GetFormatInfo memo");
+
     StarboardCtr::MiiBridge::ResetForTesting();
     fs::remove_all(root, ec);
 }

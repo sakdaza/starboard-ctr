@@ -546,9 +546,24 @@ void NativeA32CtrHostServices::PrepareSessionSaveBackup() {
     }
 }
 
+void NativeA32CtrHostServices::SyncHostSaveMemosWithJournal(
+    const CtrSaveJournal* journal) noexcept {
+    if (journal == nullptr) return;
+    const uint64_t gen = journal->ExternalRestoreGeneration();
+    if (gen != mObservedSaveRestoreGen) {
+        mObservedSaveRestoreGen = gen;
+        mSaveRootConfirmed = false;
+        mSaveSlotMiisSyncedFromBoot = false;
+        mCachedSaveFormatInfo.reset();
+    }
+}
+
 void NativeA32CtrHostServices::PrewarmExtDataAndMiiSync(bool warmMiiBridge) {
     if (mConfig.Filesystem != nullptr || mConfig.SaveDataDirectory.empty()) {
         return;
+    }
+    if (auto* journal = SaveJournal(); journal != nullptr) {
+        SyncHostSaveMemosWithJournal(journal);
     }
     // 1. Confirm SaveData root, cache savedata.format, and parse GameData.bin
     //    from SaveJournal's RAM cache so Mii portrait pre-rendering starts
@@ -602,10 +617,11 @@ void NativeA32CtrHostServices::PrewarmExtDataAndMiiSync(bool warmMiiBridge) {
             StarboardCtr::MiiBridge::SetDatabasePath(cflPath);
             if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
                 std::vector<uint8_t> cflBytes;
-                if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(cflPath, nullptr, &cflBytes) &&
+                uint64_t cflGen = 0U;
+                if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(
+                        cflPath, nullptr, &cflBytes, &cflGen) &&
                     !cflBytes.empty()) {
-                    StoreExtDataCacheEntry(cflPath, std::move(cflBytes),
-                                           StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                    StoreExtDataCacheEntry(cflPath, std::move(cflBytes), cflGen);
                 } else {
                     (void)PreloadSmallExtDataFileToCache(cflPath);
                 }
@@ -1918,12 +1934,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             StarboardCtr::MiiBridge::SetDatabasePath(filePath);
                             if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
                                 std::vector<uint8_t> cflBytes;
+                                uint64_t cflGen = 0U;
                                 if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(
-                                        filePath, nullptr, &cflBytes) &&
+                                        filePath, nullptr, &cflBytes, &cflGen) &&
                                     !cflBytes.empty()) {
-                                    StoreExtDataCacheEntry(
-                                        filePath, std::move(cflBytes),
-                                        StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                                    StoreExtDataCacheEntry(filePath, std::move(cflBytes), cflGen);
                                 }
                             }
                         }
@@ -2090,11 +2105,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                 }
                 if (StarboardCtr::MiiBridge::HasBridgeMiis()) {
                     std::vector<uint8_t> cflBytes;
+                    uint64_t cflGen = 0U;
                     if (StarboardCtr::MiiBridge::SyncActiveDatabaseFile(
-                            cflPath, nullptr, &cflBytes) &&
+                            cflPath, nullptr, &cflBytes, &cflGen) &&
                         !cflBytes.empty()) {
-                        StoreExtDataCacheEntry(cflPath, std::move(cflBytes),
-                                               StarboardCtr::MiiBridge::DatabaseWriteGeneration());
+                        StoreExtDataCacheEntry(cflPath, std::move(cflBytes), cflGen);
                     }
                 }
             }
@@ -2176,6 +2191,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
             if (mConfig.Filesystem != nullptr) {
                 openedSaveRoot = mConfig.Filesystem->EnsureSaveRoot();
             } else {
+                auto* journal = SaveJournal();
+                SyncHostSaveMemosWithJournal(journal);
                 if (mSaveRootConfirmed) {
                     openedSaveRoot = true;
                 } else {
@@ -2187,10 +2204,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                 // First open in this run: finishes an interrupted swap and
                 // moves the uncommitted write out of the save.
                 if (openedSaveRoot) {
-                    auto* journal = SaveJournal();
                     journal->RecoverOnce();
                     if (mConfig.BackupSaveDataOnOpen) journal->PrepareSessionBackup();
-                    if (!mSaveSlotMiisSyncedFromBoot) {
+                    if (mSaveSlotMiisSyncedFromBoot) {
+                        // Boot prewarm already synced GameData.bin before frame 0;
+                        // consume once so subsequent in-session opens re-sync writes.
+                        mSaveSlotMiisSyncedFromBoot = false;
+                    } else {
                         const auto gameDataPath = mConfig.SaveDataDirectory / "GameData.bin";
                         std::vector<uint8_t> cachedGameData;
                         if (journal->TryReadCachedBytes(gameDataPath, &cachedGameData)) {
@@ -2526,6 +2546,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
         if (readable && archiveId == kFsSaveDataArchiveId && pathType == 1U) {
             const std::filesystem::path formatPath = CtrSaveFormatPath(mConfig.SaveDataDirectory);
             auto* journal = SaveJournal();
+            SyncHostSaveMemosWithJournal(journal);
             uint32_t result = kResultSuccess;
             std::array<uint32_t, 4> info{};  // total size, dirs, files, duplicate
             std::error_code error;
