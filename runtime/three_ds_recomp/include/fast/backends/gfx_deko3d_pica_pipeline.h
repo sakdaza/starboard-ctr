@@ -991,7 +991,7 @@ struct PicaScanoutPostParams {
     float Lift = 1.0F;             // mid-tone lift k, 0 and 1 stay fixed; 1 = off
     float BloomMix = 0.0F;         // PD80 BloomMix of the screen-blended bloom image (0 = off)
     float Lightroom = 0.0F;        // 1: qUINT Lightroom palette
-    float Reserved = 0.0F;
+    float AoFarFade = 0.0F;        // AO fades out as |depth - far pivot| drops from this to 0.4x it (0 = off)
     float LightroomHue[8] = {};    // band target hues (red, orange, yellow, green, aqua, blue, magenta)
     float LightroomSat[8] = {};    // band saturation scales
     float GiStrength = 0.0F;       // fake GI shadow fill from the bloom image's local luma (0 = off)
@@ -1066,6 +1066,15 @@ inline constexpr float kPicaAoRadiusNative = 3.5F; // native 3DS pixels
 inline constexpr float kPicaAoGain = 0.4F;          // x100 (ParsePicaPostTuning's range is [0, 4])
 inline constexpr float kPicaAoMaxRelative = 0.08F;
 inline constexpr float kPicaAoLightReduce = 0.5F;
+// Wave 20 (South Clock Town, outdoors): MM3D's sky is a dome mesh at about
+// the depth of the Clock Tower (1 - z/w = 0.0012..0.003 against 0.0025 for
+// the tower, 0.004..0.005 for the plaza walls, 0.010 for an NPC near the
+// camera, 0.034..0.041 for the intro's platforms; measured with debug=2).
+// Seen from inside, the dome's facets meet at concave edges that the crease
+// AO darkened into lines across the sky. The AO fades out between 1 - z/w =
+// 0.010 (full) and 0.004 (none): contact shadows near the camera stay, the
+// sky and the far town get none (SSAO's usual distance fade).
+inline constexpr float kPicaAoFarFade = 0.010F;
 inline constexpr float kPicaAoGainScale = 100.0F;
 
 // Look values that config/post_tune can override for A/B sweeps
@@ -1081,6 +1090,7 @@ struct PicaPostTuning {
     float AoGain = kPicaAoGain;
     float AoMaxRelative = kPicaAoMaxRelative;
     float AoLightReduce = kPicaAoLightReduce;
+    float AoFar = kPicaAoFarFade; // distance fade of the AO in |depth - far pivot| (0 = off)
     // 0: z/w with far at 1 (default), 1: reversed z/w (far at 0), 2: w-buffer (linear, far at 1 from 0)
     uint32_t AoDepthMode = 0U;
     uint32_t Debug = 0U; // 1: AO term, 2: depth
@@ -1129,6 +1139,8 @@ struct PicaPostTuning {
             tuning.AoMaxRelative = v;
         } else if (key == "aolight" && v <= 1.0F) {
             tuning.AoLightReduce = v;
+        } else if (key == "aofar" && v <= 0.5F) {
+            tuning.AoFar = v;
         } else if (key == "aodepth" && v <= 2.0F) {
             tuning.AoDepthMode = static_cast<uint32_t>(v);
         } else if (key == "debug" && v <= 2.0F) {
@@ -1261,6 +1273,21 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     params.AoStepV = stepV;
     params.AoPivot = tuning.AoDepthMode == 0U ? 1.0F : 0.0F;
     params.AoSign = tuning.AoDepthMode == 1U ? -1.0F : 1.0F;
+    // The pivot is the far plane only for z/w (mode 0) and reversed z/w (mode
+    // 1); a w-buffer's pivot (0) is the near plane, so no distance fade there.
+    params.AoFarFade = tuning.AoDepthMode <= 1U ? tuning.AoFar : 0.0F;
+}
+
+// CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):
+// 1 at |d0 - pivot| >= farFade, 0 at <= 0.4 * farFade, smoothstep between.
+[[nodiscard]] inline float PicaAoFarWeight(float d0, float pivot, float farFade) noexcept {
+    if (!(farFade > 0.0F)) {
+        return 1.0F;
+    }
+    const float lo = farFade * 0.4F;
+    float t = (std::fabs(d0 - pivot) - lo) / std::max(farFade - lo, 1.0e-6F);
+    t = std::clamp(t, 0.0F, 1.0F);
+    return t * t * (3.0F - 2.0F * t);
 }
 
 // CPU reference of one tap pair of the AO in scanout_post_fsh.glsl (the

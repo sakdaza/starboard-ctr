@@ -1100,6 +1100,39 @@ void TestTransferAndScanout() {
     Require(PicaAoPairOcclusion(1.0F, 0.95F, 0.95F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
                 PicaAoPairOcclusion(zwOf(10.0F), 1.0F, zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
             "AO pair: the far clear neither receives nor casts AO");
+    // Wave 20 distance fade, at depths measured in South Clock Town (1 - z/w):
+    // the sky dome / Clock Tower (0.002) gets none, an NPC near the camera
+    // (0.010) and the intro's platforms (0.034) get the full AO.
+    {
+        using Fast::Deko3d::PicaAoFarWeight;
+        const float far = tuning.AoFar;
+        Require(far == Fast::Deko3d::kPicaAoFarFade && far == 0.010F,
+                "AO far fade: shipping distance 0.010 in 1 - z/w");
+        Require(PicaAoFarWeight(1.0F - 0.002F, 1.0F, far) == 0.0F &&
+                    PicaAoFarWeight(1.0F - 0.0035F, 1.0F, far) == 0.0F,
+                "AO far fade: the sky dome and the far town get no AO");
+        Require(PicaAoFarWeight(1.0F - 0.010F, 1.0F, far) > 0.999F &&
+                    PicaAoFarWeight(1.0F - 0.034F, 1.0F, far) == 1.0F,
+                "AO far fade: near-camera and intro-platform depths keep the full AO");
+        const float mid = PicaAoFarWeight(1.0F - 0.007F, 1.0F, far);
+        Require(mid > 0.3F && mid < 0.7F, "AO far fade: smooth between 0.004 and 0.010");
+        Require(PicaAoFarWeight(0.002F, 0.0F, far) == 0.0F && PicaAoFarWeight(0.5F, 1.0F, 0.0F) == 1.0F,
+                "AO far fade: reversed z/w mirrors it, 0 turns it off");
+        Require(Fast::Deko3d::ParsePicaPostTuning("aofar=0").AoFar == 0.0F &&
+                    Fast::Deko3d::ParsePicaPostTuning("aofar=0.02").AoFar == 0.02F &&
+                    Fast::Deko3d::ParsePicaPostTuning("aofar=0.9").AoFar == far,
+                "AO far fade: post_tune aofar parsed, out of range ignored");
+        Fast::Deko3d::PicaScanoutPostParams w{};
+        w.Grade = 1.0F;
+        auto wbuf = tuning;
+        wbuf.AoDepthMode = 2U;
+        Fast::Deko3d::EnablePicaScanoutPostAo(w, wbuf, 0.001F, 0.001F);
+        Fast::Deko3d::PicaScanoutPostParams z{};
+        z.Grade = 1.0F;
+        Fast::Deko3d::EnablePicaScanoutPostAo(z, tuning, 0.001F, 0.001F);
+        Require(z.AoFarFade == far && w.AoFarFade == 0.0F,
+                "AO far fade: on for z/w, off for a w-buffer (its pivot is the near plane)");
+    }
     // Reversed z/w (pivot 0, sign -1) mirrors the z/w result.
     const float rev = PicaAoPairOcclusion(1.0F - dc, 1.0F - dt, 1.0F - dt, 0.0F, -1.0F, gain, maxRel);
     Require(std::fabs(rev - crease) < 1e-4F, "AO pair: reversed depth gives the same occlusion");
