@@ -2223,4 +2223,50 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSyncWaitGatingAndManifestUnionPers
     }
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, DownscalesOddDimensionsWithBothFlipModes) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "odd_downscale_pack";
+    std::filesystem::create_directories(packDir);
+
+    const std::vector<uint8_t> native(8U * 8U * 4U, 0x61U);
+    const uint64_t hash = AzaharCityHash64(native);
+    constexpr uint32_t kOddW = 65U;
+    constexpr uint32_t kOddH = 35U;
+    std::vector<uint8_t> rgba(kOddW * kOddH * 4U, 0U);
+    for (size_t i = 0U; i < rgba.size(); i += 4U) {
+        rgba[i + 0U] = 120U;
+        rgba[i + 1U] = 160U;
+        rgba[i + 2U] = 200U;
+        rgba[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, hash, 0U, 0U), kOddW, kOddH, rgba);
+
+    for (const bool flipPng : {true, false}) {
+        {
+            std::ofstream packJson(packDir / "pack.json");
+            packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", flipPng}}}};
+        }
+        AzaharTexturePackRuntime runtime;
+        runtime.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .DownscaleShift = 2U,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+        });
+        const auto repl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, native, {}});
+        ASSERT_NE(repl, nullptr);
+        ASSERT_NE(repl->Rgba8, nullptr);
+        EXPECT_EQ(repl->Width, 16U);
+        EXPECT_EQ(repl->Height, 8U);
+        ASSERT_EQ(repl->Rgba8->size(), 16U * 8U * 4U);
+        for (size_t i = 0U; i < repl->Rgba8->size(); i += 4U) {
+            EXPECT_EQ((*repl->Rgba8)[i + 0U], 120U);
+            EXPECT_EQ((*repl->Rgba8)[i + 1U], 160U);
+            EXPECT_EQ((*repl->Rgba8)[i + 2U], 200U);
+            EXPECT_EQ((*repl->Rgba8)[i + 3U], 255U);
+        }
+    }
+}
+
 } // namespace
