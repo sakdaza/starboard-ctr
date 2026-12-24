@@ -582,6 +582,7 @@ bool DecodeSm3dlPicaDrawStateImpl(const RegisterSource& registers,
         viewport.BottomScrimAlpha = 0.0F;
         viewport.BottomScrimHeightFrac = 0.0F;
         viewport.GlyphOutline = 0.0F;
+        viewport.GlyphOutlineGain = 1.0F;
         viewport.SubpixelShiftX = 0.0F;
         viewport.SubpixelShiftY = 0.0F;
 

@@ -2315,6 +2315,19 @@ void TestGlyphOutlinePlan() {
   const auto merger = PlanPicaOutputMerger(alphaBlend, Fast::Renderer3ds::PicaLogicOperation::Copy, 0xFU);
 
   const auto normal = PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false);
+  Require(normal.GainDoublings == 0U, "glyph outline: default gain adds no doubling pass");
+  {
+    const auto boosted = PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 2.0F);
+    Require(boosted.Active && boosted.GainDoublings == 1U &&
+                boosted.InnerWeight == normal.InnerWeight && boosted.ReachPixels == normal.ReachPixels,
+            "glyph outline: gain 2 adds exactly one saturating doubling, weights/reach unchanged");
+    Require(PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 4.0F).GainDoublings == 2U,
+            "glyph outline: gain 4 adds two doublings");
+    Require(PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 1.5F).GainDoublings == 0U,
+            "glyph outline: sub-2 gain stays off");
+    Require(!PlanPicaGlyphOutline(0.0F, 3.0F, merger, alphaBlend, false, 4.0F).Active,
+            "glyph outline: gain never enables an outline by itself");
+  }
   Require(normal.Active && std::fabs(normal.ReachPixels - 4.5F) < 1e-4F &&
               std::fabs(normal.OuterWeight - 0.48F) < 1e-4F &&
               std::fabs(normal.InnerWeight - 0.88F) < 1e-4F &&

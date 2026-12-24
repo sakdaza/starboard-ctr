@@ -830,8 +830,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     }
     // The next submitted draw gets a dark outline of `guestPixels` drawn
     // under it from its own alpha (see Sm3dlPicaViewportState::GlyphOutline).
-    void SetNextDrawGlyphOutline(float guestPixels) noexcept {
+    void SetNextDrawGlyphOutline(float guestPixels, float gain = 1.0F) noexcept {
         mNextDrawGlyphOutline = guestPixels;
+        mNextDrawGlyphOutlineGain = gain;
         mNextDrawOverrideMask |= kOverrideGlyphOutline;
     }
     // Redirects the next submitted draw to write into a different physical
@@ -1318,6 +1319,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawBottomScrimAlpha = 0.0F;
     float mNextDrawBottomScrimHeightFrac = 0.0F;
     float mNextDrawGlyphOutline = 0.0F;
+    float mNextDrawGlyphOutlineGain = 1.0F;
     uint32_t mNextDrawColorTarget = 0U;
     uint32_t mNextDrawVertexOffsetAdd = 0U;
     uint32_t mNextDrawVertexCount = 0U;

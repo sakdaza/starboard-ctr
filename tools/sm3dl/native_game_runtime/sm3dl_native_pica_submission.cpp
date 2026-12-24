@@ -2983,6 +2983,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             }
             if ((overrideMask & kOverrideGlyphOutline) == 0U) {
                 submission.State.Viewport.GlyphOutline = 0.0F;
+                submission.State.Viewport.GlyphOutlineGain = 1.0F;
             }
             if ((overrideMask & kOverrideViewportSubpixelShift) == 0U) {
                 submission.State.Viewport.SubpixelShiftX = 0.0F;
@@ -3019,6 +3020,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
         }
         if ((overrideMask & kOverrideGlyphOutline) != 0U) {
             submission.State.Viewport.GlyphOutline = mNextDrawGlyphOutline;
+            submission.State.Viewport.GlyphOutlineGain = mNextDrawGlyphOutlineGain;
         }
         if ((overrideMask & kOverrideFlatRows) != 0U) {
             submission.State.FlatRows = mNextDrawFlatRows;
