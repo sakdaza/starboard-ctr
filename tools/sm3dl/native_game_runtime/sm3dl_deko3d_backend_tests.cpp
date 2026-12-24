@@ -2279,6 +2279,28 @@ void TestIs2dUiOrArtworkDrawPlan() {
     Require(IsPica3dWorldDrawForFxaa(d, false, false), "explicit OpaqueWorld layer triggers FXAA");
     Require(!IsPica3dWorldDrawForFxaa(d, false, true), "copy reference suppresses explicit layer FXAA");
 
+    // config/post_repaint (MSR): a full-viewport single-copy repaint over a
+    // picture the pass already ran on re-arms it; HUD pieces, 2D layers,
+    // multi-texture composites and pre-pass repaints do not.
+    Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "full-viewport copy repaint over a passed 3D picture re-arms the pass");
+    Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.1F, 400.2F, 240U, 400U, true, true),
+            "float24-rounded full viewport (MSR: 240.1x400.2) re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 238.0F, 400.0F, 240U, 400U, true, true),
+            "viewport two pixels short of the target is not a full repaint");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, false),
+            "repaint before the pass ran changes nothing");
+    Require(!RepaintsPassedPicaScene(true, 1U, 117.0F, 256.0F, 120.0F, 160.0F, 240U, 400U, true, true),
+            "partial-viewport copy (HUD, minimap) never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(false, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "full-screen 2D layer without a copy never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 2U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "multi-texture composite is not a plain repaint");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, false, true),
+            "target without 3D never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 0U, 0U, true, true),
+            "unknown framebuffer never re-arms the pass");
+
     d.Composition.Layer = Layer::Ui;
     d.DepthTestEnabled = true;
     d.DepthCompare = Compare::Less;

@@ -252,6 +252,9 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto noHud = ReadFirstLine(SwitchPath("config/post_nohud"))) {
         mPostNoHud = noHud->empty() || (*noHud)[0] != '0';
     }
+    if (const auto repaint = ReadFirstLine(SwitchPath("config/post_repaint"))) {
+        mPostRepaint = repaint->empty() || (*repaint)[0] != '0';
+    }
     if (const auto tune = ReadFirstLine(SwitchPath("config/post_tune"))) {
         mPostTuning = ParsePicaPostTuning(*tune);
         Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f ao %.3f r %.2f k %.2f max %.3f "
@@ -273,6 +276,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
     Deko3d::Log("pica: remaster depth AO configured %d (strength %.2f, radius %.2f native px)", mAo ? 1 : 0,
                 static_cast<double>(mPostTuning.Ao), static_cast<double>(mPostTuning.AoRadius));
     Deko3d::Log("pica: remaster pass at HUD-less transfers %d", mPostNoHud ? 1 : 0);
+    Deko3d::Log("pica: remaster pass re-armed by full-viewport copy repaints %d", mPostRepaint ? 1 : 0);
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
@@ -909,6 +913,23 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundDepth = nullptr;
         mDrawState.ScissorValid = false;
     }
+    // config/post_repaint: a full-viewport copy repaint over a picture that
+    // already had the pass hides the pass (MSR); re-arm it so it runs on the
+    // repainted picture at the next HUD draw (or at the HUD-less transfer).
+    const bool repaintScene =
+        mPostRepaint && hasCopiedTextures && FramePostPassActive() &&
+        Deko3d::RepaintsPassedPicaScene(anyCopyReference, draw.Textures.size(), draw.ViewportX, draw.ViewportY,
+                                        draw.ViewportWidth, draw.ViewportHeight, draw.FramebufferWidth,
+                                        draw.FramebufferHeight, target->Saw3dDrawSinceClear,
+                                        target->FxaaAppliedSinceClear);
+    if (repaintScene) {
+        target->FxaaAppliedSinceClear = false;
+        if (mPostRepaintLogs < 2U) [[unlikely]] {
+            ++mPostRepaintLogs;
+            Deko3d::Log("pica: remaster pass re-armed by a full-viewport copy repaint (target %ux%u)",
+                        target->Extent.Width, target->Extent.Height);
+        }
+    }
     // The 3D-only post pass (FXAA / remaster grade) runs on the top-screen
     // target: portrait on most titles; a widescreen-widened target is the top
     // screen by construction even when it is landscape (MM3D renders a 2x
@@ -929,7 +950,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
     if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, copySourceUnprocessed3d,
-                       needFxaaClass, is2dUi, noColorShader)) {
+                       needFxaaClass, is2dUi, noColorShader, repaintScene)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -944,7 +965,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                            const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
                                            bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
-                                           bool noColorShader) {
+                                           bool noColorShader, bool repaintsPassedScene) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
@@ -1142,6 +1163,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             target.Saw3dDrawSinceClear = true;
             target.PostArmedByComposite = true;
             ++mCounters.PicaPostCompositeArms;
+        } else if (repaintsPassedScene) {
+            // The repaint is the scene itself (config/post_repaint): the
+            // re-armed pass runs after it, at the next HUD draw.
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
                    FramePostPassActive()) {
             // The scene's depth: what the last 3D draws into this target bound
