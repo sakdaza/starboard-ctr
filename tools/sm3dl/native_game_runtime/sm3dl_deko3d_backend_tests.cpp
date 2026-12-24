@@ -14,6 +14,7 @@
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 
+#include <cstddef>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -906,8 +907,27 @@ void TestTransferAndScanout() {
   Require(DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutVertexDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFxaaFragmentDksh)) &&
-              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)),
-          "embedded deko3d scanout and FXAA DKSH blobs pass layout validation");
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)),
+          "embedded deko3d scanout, FXAA and post-grade DKSH blobs pass layout validation");
+  {
+    // config/post_grade: the UV block is carried unchanged at offset 0 and the
+    // post vec4s follow it (scanout_post_fsh.glsl std140 layout).
+    const auto off = BuildPicaScanoutPostParams(drsUv, false, false);
+    Require(off.Uv.ScaleU == drsUv.ScaleU && off.Uv.MaxV == drsUv.MaxV && off.Uv.RcpTexU == drsUv.RcpTexU &&
+                off.Fxaa == 0.0F && off.Grade == 0.0F && off.SharpenStrength == 0.0F && off.Exposure == 1.0F &&
+                off.Gamma == 1.0F && off.Saturation == 0.0F && off.Lift == 1.0F,
+            "post params: grade off is an identity grade with no sharpening");
+    const auto on = BuildPicaScanoutPostParams(drsUv, true, true);
+    Require(on.Fxaa == 1.0F && on.Grade == 1.0F && on.Gamma > 1.2F && on.Gamma < 1.3F && on.Exposure > 1.0F &&
+                on.Saturation < 0.0F && on.Saturation > -1.0F && on.SharpenStrength > 0.0F &&
+                on.SharpenStrength <= 1.0F && on.SharpenLimit > 0.0F && on.SharpenLimit <= 0.15F &&
+                on.Lift >= 1.0F && on.Lift < 1.5F,
+            "post params: grade on uses the Henriko Ultra v8 Tonemap stage with bounded sharpening");
+    Require(offsetof(PicaScanoutPostParams, Fxaa) == 48 && offsetof(PicaScanoutPostParams, Exposure) == 64 &&
+                offsetof(PicaScanoutPostParams, Lift) == 80,
+            "post params: post vec4s start right after the 48-byte UV block");
+  }
   Fast::Deko3d::SetTexturePackDetected(true);
   Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");
   Fast::Deko3d::SetTexturePackDetected(false);
