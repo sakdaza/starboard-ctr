@@ -264,9 +264,9 @@ SHOT_EVERY="${SHOT_EVERY:-60}"
   fi
 } > "$SD_DST/config/extra_args.txt"
 
-# Wait for any previous Ryujinx instance to exit cleanly.
+# Wait for any previous Ryujinx instance for this same game to exit cleanly.
 for _ in $(seq 1 20); do
-  pgrep -x Ryujinx >/dev/null 2>&1 || break
+  pgrep -f "$SD_DST/${GAME}\.nro" >/dev/null 2>&1 || break
   sleep 0.5
 done
 
@@ -291,7 +291,7 @@ OPEN_PID=$!
 
 RYU_PID=""
 for _ in $(seq 1 50); do
-  RYU_PID=$(pgrep -nx Ryujinx 2>/dev/null || true)
+  RYU_PID=$(pgrep -nf "$SD_DST/${GAME}\.nro" 2>/dev/null || true)
   [ -n "$RYU_PID" ] && break
   kill -0 "$OPEN_PID" 2>/dev/null || break
   sleep 0.2
