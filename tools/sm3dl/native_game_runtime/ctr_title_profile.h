@@ -519,6 +519,12 @@ struct CtrTitleProfile {
         // When true, skip matching/lifting this region unless at least one
         // CountsForHudPresence region was observed on the current or previous pass.
         bool RequireHudPresence = false;
+        // Optional layout gate (0 = off): skip matching/lifting this region unless
+        // every LowerHudRegion bit in RequireMatchedRegionMask matched a textured
+        // draw on the current or previous pass. Lets a full-screen backdrop clip
+        // lift only while a layout-specific element (e.g. 1P Score digits) is on
+        // screen, so sibling layouts sharing the same backdrop size stay clear.
+        uint8_t RequireMatchedRegionMask = 0U;
         // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
         // is sliding partly off the 320x240 lower screen edge.
         float OffscreenSlideMargin = 0.0F;

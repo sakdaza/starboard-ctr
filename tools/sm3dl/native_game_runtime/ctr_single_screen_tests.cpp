@@ -6192,6 +6192,54 @@ void TestCtrWidescreenFilter() {
             return pkt;
         };
 
+        // RequireMatchedRegionMask: a full-screen backdrop clip lifts only while
+        // the layout-specific region it names matched on this or the previous pass
+        // (NSMB2 1P Star Coin slots vs the same-sized Coin Rush backdrop).
+        {
+            CtrWidescreenFilter maskFilter(queue, mem, kWide);
+            CtrTitleProfile::LowerHudRegion maskRegs[2]{};
+            maskRegs[0].SrcLeft = 0.0F; maskRegs[0].SrcTop = 0.0F;
+            maskRegs[0].SrcRight = 320.0F; maskRegs[0].SrcBottom = 240.0F;
+            maskRegs[0].MinDrawWidth = 300.0F; maskRegs[0].MinDrawHeight = 220.0F;
+            maskRegs[0].MaxDrawWidth = 330.0F; maskRegs[0].MaxDrawHeight = 250.0F;
+            maskRegs[0].AnchorX = 172.0F; maskRegs[0].AnchorY = 99.0F;
+            maskRegs[0].TargetX = 392.0F; maskRegs[0].TargetY = 24.0F;
+            maskRegs[0].Scale = 0.30F; maskRegs[0].WideSide = 1.0F;
+            maskRegs[0].CountsForHudPresence = false;
+            maskRegs[0].RequireMatchedRegionMask = 0x02U;
+            maskRegs[1].SrcLeft = 20.0F; maskRegs[1].SrcTop = 160.0F;
+            maskRegs[1].SrcRight = 170.0F; maskRegs[1].SrcBottom = 200.0F;
+            maskRegs[1].MaxDrawWidth = 160.0F; maskRegs[1].MaxDrawHeight = 40.0F;
+            maskRegs[1].AnchorX = 20.0F; maskRegs[1].AnchorY = 160.0F;
+            maskRegs[1].TargetX = 8.0F; maskRegs[1].TargetY = 23.0F;
+            maskRegs[1].Scale = 0.40F; maskRegs[1].WideSide = -1.0F;
+            maskRegs[1].CountsForHudPresence = true;
+            maskFilter.SetLowerHudRegions(maskRegs, 2U, 0U);
+            maskFilter.SetLowerHudComposeEnabled(true);
+            const auto maskPass = [&](bool withScore, const char* label) {
+                Require(maskFilter.SubmitDisplayTransfer(upperXfer, &deferred), label);
+                Require(maskFilter.SubmitDrawPacket(makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F)), label);
+                if (withScore) {
+                    Require(maskFilter.SubmitDrawPacket(makeLowerRect(31.0F, 169.0F, 165.0F, 197.0F)), label);
+                }
+                Require(maskFilter.SubmitDisplayTransfer(lowerXfer, &deferred), label);
+                (void)queue.TakePendingBatch();
+                return maskFilter.Stats().LiftedLowerHudDraws;
+            };
+            const uint64_t m0 = maskFilter.Stats().LiftedLowerHudDraws;
+            const uint64_t m1 = maskPass(false, "mask backdrop only");
+            Require(m1 == m0, "RequireMatchedRegionMask must block a backdrop without its layout region");
+            const uint64_t m2 = maskPass(true, "mask first score pass");
+            Require(m2 == m1 + 1U,
+                    "backdrop drawn before the first Score pass must stay hidden; Score itself lifts");
+            const uint64_t m3 = maskPass(true, "mask steady score pass");
+            Require(m3 == m2 + 2U, "backdrop must lift once the masked region matched on the previous pass");
+            const uint64_t m4 = maskPass(false, "mask lag pass");
+            Require(m4 == m3 + 1U, "previous-pass match keeps the backdrop for exactly one pass");
+            const uint64_t m5 = maskPass(false, "mask sibling layout");
+            Require(m5 == m4, "sibling layout without the masked region must never lift the backdrop");
+        }
+
         // 0. A rule with RequireUpperOverlay (a prompt that belongs to the
         //    title logo) is active only while the wide upper overlay is up.
         {
