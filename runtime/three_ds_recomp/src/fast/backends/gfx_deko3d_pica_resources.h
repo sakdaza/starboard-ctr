@@ -37,6 +37,7 @@ struct PicaResourceStats {
     uint64_t TexturesCreated = 0;
     uint64_t TexturesEvicted = 0;
     uint64_t TexturePackUnchangedKeeps = 0; // pack images kept across a pack toggle/reorder (same source file)
+    uint64_t TexturePackLegacyFallbackHits = 0; // legacy-named files found in a use_new_hash pack
     uint64_t TextureBytes = 0;     // live
     uint64_t TextureUploadBytes = 0;
     uint64_t TexturesPredecoded = 0; // mips from the plan worker
@@ -635,6 +636,17 @@ class PicaResources {
     // config/dump_textures writes Azahar-compatible native dumps.
     bool mTexturePackTrace = false;
     bool mDumpTextures = false;
+    // config/texture_pack_legacy_fallback ("0": off): after a modern-hash
+    // miss, also try the legacy hash in use_new_hash packs (Henriko's SM3DL
+    // pack names some UI files that way). One extra lookup per missed
+    // texture; formats >= 5 need the base level decoded on the CPU, done only
+    // for 2D UI textures and textures of at most kPackLegacyFallbackMaxTexels.
+    bool mTexturePackLegacyFallback = true;
+    ::Sm3dl::Renderer::AzaharTextureResolveResult RetryPackWithLegacyHash(
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime,
+        const ::Sm3dl::Renderer::AzaharTextureRequest& firstRequest, const Renderer3ds::PicaTextureView& view,
+        bool uiTexture, std::span<const uint8_t> decodedBaseRgba8,
+        const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed);
     std::unordered_set<uint64_t> mTexturePackTraced;
     std::unordered_set<uint64_t> mTexturePackUploadTraced;
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames

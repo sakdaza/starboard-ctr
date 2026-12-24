@@ -2304,6 +2304,120 @@ TEST_F(Sm3dlAzaharTexturePackTest, FindsDeepNestedZipPackJsonAndSkipsReshadeShad
     EXPECT_EQ(repl->Height, 8U);
 }
 
+TEST_F(Sm3dlAzaharTexturePackTest, SameHashInVariantSubfolderDoesNotShadowShallowerFile) {
+    using namespace Sm3dl::Renderer;
+    // Layout of Henriko's MM3D pack: the default (English) sheet in UI/ and a
+    // German variant with the same hash in UI/PAL/GER/. "PAL" sorts before
+    // "tex1_", so plain path order picked the German file.
+    const auto packRoot = Root / "textures_variants";
+    const auto title = packRoot / "Pack" / "user" / "load" / "textures" / "0004000000125500";
+    const auto ui = title / "UI";
+    const auto german = ui / "PAL" / "GER";
+    std::filesystem::create_directories(german);
+    {
+        std::ofstream packJson(title / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    const std::vector<uint8_t> native(8U * 8U * 4U, 0x4BU);
+    const uint64_t hash = AzaharCityHash64(native);
+    const std::string pngName = MakeAzaharTextureFilename(8U, 8U, hash, 0U, 0U);
+    WriteAzaharTexturePng(ui / pngName, 16U, 16U, std::vector<uint8_t>(16U * 16U * 4U, 0x20U));
+    WriteAzaharTexturePng(german / pngName, 32U, 32U, std::vector<uint8_t>(32U * 32U * 4U, 0xC0U));
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
+    runtime.WaitForPendingLoads();
+    EXPECT_EQ(runtime.Snapshot().IndexedTextures, 1U);
+    const auto repl = runtime.ResolveAndMaybeDump({8U, 8U, 0U, 0U, native, {}});
+    ASSERT_NE(repl, nullptr);
+    EXPECT_EQ(repl->Width, 16U);
+    EXPECT_EQ(repl->Height, 16U);
+    EXPECT_EQ(repl->SourcePath.filename().string(), pngName);
+    EXPECT_EQ(repl->SourcePath.parent_path().filename().string(), "UI");
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, LegacyNamedFileInUseNewHashPackResolvesThroughFallbackOnly) {
+    using namespace Sm3dl::Renderer;
+    // Henriko's SM3DL 4K pack: its pack.json says use_new_hash, yet 14 of the
+    // textures the game shows exist in it only under their legacy (decoded
+    // RGBA8) hash. The deko3d backend asks again with LegacyHashFallback after
+    // a modern miss; a plain request must keep missing them, and a texture
+    // with a modern-named file must keep that file.
+    const auto packRoot = Root / "textures_legacy_fallback";
+    const auto title = packRoot / "0004000000054000";
+    std::filesystem::create_directories(title / "UI");
+    {
+        std::ofstream packJson(title / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    const auto pattern = [](size_t bytes, uint32_t mul, uint32_t add) {
+        std::vector<uint8_t> out(bytes, 0U);
+        for (size_t i = 0U; i < out.size(); ++i) {
+            out[i] = static_cast<uint8_t>((i * mul + add) & 0xFFU);
+        }
+        return out;
+    };
+    // T1 (8x8 RGBA8 format 0): only a legacy-named file.
+    const auto t1Native = pattern(8U * 8U * 4U, 17U, 3U);
+    const auto t1Rgba = pattern(8U * 8U * 4U, 11U, 9U);
+    AzaharTextureRequest t1Req{8U, 8U, 0U, 0U, t1Native, t1Rgba};
+    const uint64_t t1Modern = ComputeAzaharTextureHash(t1Req, true);
+    const uint64_t t1Legacy = ComputeAzaharTextureHash(t1Req, false);
+    ASSERT_NE(t1Modern, t1Legacy);
+    // T2 (8x8 RGBA8 format 0): a modern-named file and a legacy-named one.
+    const auto t2Native = pattern(8U * 8U * 4U, 23U, 1U);
+    const auto t2Rgba = pattern(8U * 8U * 4U, 5U, 77U);
+    AzaharTextureRequest t2Req{8U, 8U, 0U, 0U, t2Native, t2Rgba};
+    const uint64_t t2Modern = ComputeAzaharTextureHash(t2Req, true);
+    const uint64_t t2Legacy = ComputeAzaharTextureHash(t2Req, false);
+    // T3 (8x8 ETC1 format 12): legacy-named; the legacy hash needs the decoded RGBA8.
+    const std::vector<uint8_t> t3Native(32U, 0xA5U);
+    const auto t3Rgba = pattern(8U * 8U * 4U, 29U, 7U);
+    AzaharTextureRequest t3Req{8U, 8U, 12U, 0U, t3Native, t3Rgba};
+    const uint64_t t3Legacy = ComputeAzaharTextureHash(t3Req, false);
+
+    WriteAzaharTexturePng(title / "UI" / MakeAzaharTextureFilename(8U, 8U, t1Legacy, 0U, 0U), 16U, 16U,
+                          std::vector<uint8_t>(16U * 16U * 4U, 0x31U));
+    WriteAzaharTexturePng(title / "UI" / MakeAzaharTextureFilename(8U, 8U, t2Modern, 0U, 0U), 16U, 16U,
+                          std::vector<uint8_t>(16U * 16U * 4U, 0x62U));
+    WriteAzaharTexturePng(title / "UI" / MakeAzaharTextureFilename(8U, 8U, t2Legacy, 0U, 0U), 32U, 32U,
+                          std::vector<uint8_t>(32U * 32U * 4U, 0x93U));
+    WriteAzaharTexturePng(title / "UI" / MakeAzaharTextureFilename(8U, 8U, t3Legacy, 12U, 0U), 32U, 32U,
+                          std::vector<uint8_t>(32U * 32U * 4U, 0xC4U));
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
+    runtime.WaitForPendingLoads();
+    ASSERT_TRUE(runtime.IsIndexReady());
+    EXPECT_TRUE(runtime.PackUsesNewHash());
+    EXPECT_EQ(runtime.Snapshot().IndexedTextures, 4U);
+
+    // Without the fallback the legacy-named files stay unmatched (the old behaviour).
+    EXPECT_EQ(runtime.ResolveAndMaybeDump(t1Req), nullptr);
+    EXPECT_EQ(runtime.ResolveOrQueue(t1Req).State, AzaharTextureResolveState::Missing);
+
+    t1Req.LegacyHashFallback = true;
+    const auto t1Repl = runtime.ResolveAndMaybeDump(t1Req);
+    ASSERT_NE(t1Repl, nullptr);
+    EXPECT_EQ(t1Repl->Width, 16U);
+    EXPECT_EQ(t1Repl->Height, 16U);
+
+    // A modern-named file wins over a legacy-named one, fallback or not.
+    t2Req.LegacyHashFallback = true;
+    const auto t2Repl = runtime.ResolveAndMaybeDump(t2Req);
+    ASSERT_NE(t2Repl, nullptr);
+    EXPECT_EQ(t2Repl->Width, 16U);
+
+    // ETC1: no decoded RGBA8, no legacy hash (a miss, not a failure); with it, a hit.
+    AzaharTextureRequest t3Probe{8U, 8U, 12U, 0U, t3Native, {}};
+    t3Probe.LegacyHashFallback = true;
+    EXPECT_EQ(runtime.ResolveOrQueue(t3Probe).State, AzaharTextureResolveState::Missing);
+    t3Req.LegacyHashFallback = true;
+    const auto t3Repl = runtime.ResolveAndMaybeDump(t3Req);
+    ASSERT_NE(t3Repl, nullptr);
+    EXPECT_EQ(t3Repl->Width, 32U);
+}
+
 } // namespace
 
 TEST(Sm3dlAzaharTexturePack, AlphaWeightedDownscaleKeepsVisibleColourAndMatchesPlainForUniformAlpha) {

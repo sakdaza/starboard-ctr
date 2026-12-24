@@ -1159,8 +1159,22 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         }
 
         candidate.Materials = IndexAzaharPbrMaterials(candidate.Root, candidate.Files, candidate.State.MappedHashes);
-        std::unordered_set<uint64_t> seenHashes;
+        // When two files of one pack name the same hash, the one nearer the
+        // pack root wins, then path order (Files is sorted). Language or
+        // region variant folders must not shadow the default file only
+        // because their name sorts first: Henriko's MM3D pack keeps German
+        // map names in UI/PAL/GER/ under the same hash as the English sheet
+        // in UI/, and "PAL" sorts before "tex1_".
+        std::vector<std::pair<size_t, const std::filesystem::path*>> byDepth;
+        byDepth.reserve(candidate.Files.size());
         for (const auto& path : candidate.Files) {
+            byDepth.emplace_back(static_cast<size_t>(std::distance(path.begin(), path.end())), &path);
+        }
+        std::stable_sort(byDepth.begin(), byDepth.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::unordered_set<uint64_t> seenHashes;
+        for (const auto& entry : byDepth) {
+            const std::filesystem::path& path = *entry.second;
             const std::string filename = Lowercase(path.filename().string());
             if (filename.empty() || filename[0] == '.') {
                 continue;
@@ -2949,7 +2963,8 @@ class AzaharTexturePackRuntime::Impl {
 
         const bool needModern = hasModern || hasAutoHash || (!hasLegacy && defaultUseNewHash);
         const bool canLegacy = !(request.NativeFormat >= 5U && request.NativeRgba8.empty());
-        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash));
+        const bool legacyInModern = request.LegacyHashFallback && hasModern;
+        const bool needLegacy = canLegacy && (hasLegacy || (!hasModern && !defaultUseNewHash) || legacyInModern);
         if (needModern) {
             (void)computeHash(true, &error);
             if (!error.empty()) {
@@ -3001,6 +3016,13 @@ class AzaharTexturePackRuntime::Impl {
             }
         }
 
+        // A legacy-named file inside a use_new_hash pack, tried only when the
+        // modern hash found nothing (the file is decoded as the pack's own).
+        LookupMatch legacyInModernMatch;
+        if (legacyInModern && modernMatch.Indexed == nullptr && legacy.has_value()) {
+            legacyInModernMatch = lookupIn(mModernIndex, legacy);
+        }
+
         LookupMatch chosen;
         bool chosenUseNewHash = defaultUseNewHash;
         const auto consider = [&](const LookupMatch& candidate, bool useNewHash) noexcept {
@@ -3013,6 +3035,7 @@ class AzaharTexturePackRuntime::Impl {
         consider(legacyMatch, false);
         consider(modernMatch, true);
         consider(autoModernMatch, true);
+        consider(legacyInModernMatch, true);
 
         if (chosen.Indexed == nullptr) {
             if (defaultUseNewHash && modern.has_value()) {
