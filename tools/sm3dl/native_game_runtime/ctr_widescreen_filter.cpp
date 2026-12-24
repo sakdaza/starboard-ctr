@@ -100,6 +100,8 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperTransfersPerFrame = 0U;
     mLowerBaseCornerX = 0;
     mLowerBaseCornerY = 0;
+    mUpperBaseCornerX = 0;
+    mUpperBaseCornerY = 0;
     mLastUpperColorPhys.reset();
     mLowerPassColorPhys.reset();
     mSawLowerPassToSameTarget = false;
@@ -175,7 +177,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
     }
     const uint32_t outHeight = transfer.OutputSize >> 16U;
-    const bool isUpperTransfer = (outHeight == static_cast<uint32_t>(kCtrUpperScreenWidth));
+    const bool isUpperTransfer = (outHeight == static_cast<uint32_t>(kCtrUpperScreenWidth) || outHeight == 416U);
     const bool isLowerTransfer = (outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth));
 
     if (mDebugLog && mDebugDumpThisPass) {
@@ -717,10 +719,25 @@ bool CtrWidescreenFilter::MeasureOrthoScreenBounds(const std::array<uint32_t, 0x
                               pagedRegisters, posInfo, minX, maxX, minY, maxY, outConstantW)) {
         return false;
     }
-    outLeft = (1.0F - maxY) * 200.0F;
-    outRight = (1.0F - minY) * 200.0F;
-    outTop = (1.0F - maxX) * 120.0F;
-    outBottom = (1.0F - minX) * 120.0F;
+    const float vpHalfW = Float24(registers[0x041U]);
+    const float vpHalfH = Float24(registers[0x043U]);
+    if (vpHalfW > 0.0F && vpHalfH > 0.0F) {
+        const int32_t vpCornerX = static_cast<int32_t>(registers[0x068U] & 0x3FFU);
+        const int32_t vpCornerY = static_cast<int32_t>((registers[0x068U] >> 16U) & 0x3FFU);
+        outTop = kCtrUpperScreenHeight -
+                 (static_cast<float>(vpCornerX - mUpperBaseCornerX) + (maxX + 1.0F) * vpHalfW);
+        outBottom = kCtrUpperScreenHeight -
+                    (static_cast<float>(vpCornerX - mUpperBaseCornerX) + (minX + 1.0F) * vpHalfW);
+        outLeft = kCtrUpperScreenWidth -
+                  (static_cast<float>(vpCornerY - mUpperBaseCornerY) + (maxY + 1.0F) * vpHalfH);
+        outRight = kCtrUpperScreenWidth -
+                   (static_cast<float>(vpCornerY - mUpperBaseCornerY) + (minY + 1.0F) * vpHalfH);
+    } else {
+        outLeft = (1.0F - maxY) * 200.0F;
+        outRight = (1.0F - minY) * 200.0F;
+        outTop = (1.0F - maxX) * 120.0F;
+        outBottom = (1.0F - minX) * 120.0F;
+    }
     return true;
 }
 
@@ -741,10 +758,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     const int32_t vpCornerY = static_cast<int32_t>((registers[0x068U] >> 16U) & 0x3FFU);
     const uint32_t colorPhys = (registers[0x11DU] & 0x0FFFFFFFU) * 8U;
 
-    // Track lower-screen draws whether into a dedicated 240x320 target or
-    // a shared 240x400 target (viewport height <= 322).
-    const bool isLowerDraw = (fbW == 240U && fbH == 320U) ||
-                             (fbW == 240U && fbH == 400U && vpHeight > 0.0F && vpHeight <= 322.0F);
+    // Track lower-screen draws whether into a dedicated 240x320 / 256x320
+    // target or a shared 240x400 / 256x416 target (viewport height <= 322).
+    const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight);
     if (isLowerDraw) {
         if (mHeldFillActive && !mWithheldUpperTransfer.has_value()) {
             mQueue.RestoreHeldColorFill();
@@ -894,11 +910,20 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 measured && drawW > 0.0F && drawH > 0.0F) {
                 const bool topDialog = mUpperTopDialogActive.load(std::memory_order_relaxed);
                 const bool bottomDialog = mUpperBottomDialogActive.load(std::memory_order_relaxed);
+                const uint32_t lowerTex0Dim = registers[0x082U];
+                const uint16_t lowerTex0W = static_cast<uint16_t>((lowerTex0Dim >> 16U) & 0x7FFU);
+                const uint16_t lowerTex0H = static_cast<uint16_t>(lowerTex0Dim & 0x7FFU);
                 constexpr float kTol = 2.5F;
                 for (uint8_t ri = 0U; ri < mLowerHudRegionCount; ++ri) {
                     const auto& r = mLowerHudRegions[ri];
                     if (r.RequireHudPresence && mCurrentLowerHudPresenceMask == 0U &&
                         mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U) {
+                        continue;
+                    }
+                    if (r.RequiredTextureWidth != 0U && lowerTex0W != r.RequiredTextureWidth) {
+                        continue;
+                    }
+                    if (r.RequiredTextureHeight != 0U && lowerTex0H != r.RequiredTextureHeight) {
                         continue;
                     }
                     const float padL = (r.OffscreenSlideMargin > 0.0F && left < 0.0F)
@@ -1007,10 +1032,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         registers, indexed, pagedRegisters);
                     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
                     viewport.CornerX = static_cast<int16_t>(std::lround(
-                        static_cast<float>(placed.CornerX) +
+                        static_cast<float>(mUpperBaseCornerX + placed.CornerX) +
                         scale * static_cast<float>(vpCornerX - mLowerBaseCornerX)));
                     viewport.CornerY = static_cast<int16_t>(std::lround(
-                        static_cast<float>(placed.CornerY) +
+                        static_cast<float>(mUpperBaseCornerY + placed.CornerY) +
                         scale * static_cast<float>(vpCornerY - mLowerBaseCornerY)));
                     viewport.HalfWidth = vpHalfW * scale;
                     viewport.HalfHeight = vpHalfH * scale;
@@ -1055,7 +1080,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                                         left, top, right, bottom,
                                                         vpHalfW, vpHalfH, vpCornerX, vpCornerY, true);
                         }
-                        if (mWideFactor > 1.0F && fbH == 400U) {
+                        if (mWideFactor > 1.0F && (fbH == 400U || fbH == 416U)) {
                             mQueue.SetNextDrawWidescreen(1U, 0.0F);
                         }
                         mComposedLowerScratchDrawn = true;
@@ -1084,10 +1109,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     registers, indexed, pagedRegisters);
                 Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
                 viewport.CornerX = static_cast<int16_t>(std::lround(
-                    static_cast<float>(placed.CornerX) +
+                    static_cast<float>(mUpperBaseCornerX + placed.CornerX) +
                     scale * static_cast<float>(vpCornerX - mLowerBaseCornerX)));
                 viewport.CornerY = static_cast<int16_t>(std::lround(
-                    static_cast<float>(placed.CornerY) +
+                    static_cast<float>(mUpperBaseCornerY + placed.CornerY) +
                     scale * static_cast<float>(vpCornerY - mLowerBaseCornerY)));
                 viewport.HalfWidth = vpHalfW * scale;
                 viewport.HalfHeight = vpHalfH * scale;
@@ -1098,10 +1123,12 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             baseTargetX + lowerNudgeX, baseTargetY + lowerNudgeY,
                             matched->WideSide, s);
                         const float sc = matched->Scale * s;
-                        const float cx = kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
+                        const float cx = static_cast<float>(mUpperBaseCornerX) +
+                                         kCtrUpperScreenHeight - kCtrLowerScreenHeight * sc - t.Y +
                                          sc * matched->AnchorY +
                                          sc * static_cast<float>(vpCornerX - mLowerBaseCornerX);
-                        const float cy = kCtrUpperScreenWidth - kCtrLowerScreenWidth * sc - t.X +
+                        const float cy = static_cast<float>(mUpperBaseCornerY) +
+                                         kCtrUpperScreenWidth - kCtrLowerScreenWidth * sc - t.X +
                                          sc * matched->AnchorX +
                                          sc * static_cast<float>(vpCornerY - mLowerBaseCornerY);
                         return std::array<float, 4>{vpHalfW * sc, vpHalfH * sc, cx, cy};
@@ -1146,7 +1173,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
         }
 
-        if (mWideFactor > 1.0F && fbH == 400U) {
+        if (mWideFactor > 1.0F && (fbH == 400U || fbH == 416U)) {
             // Keep lower-screen draws scaled proportionally across the widened
             // shared target so sub-rect display transfers blit exact 4:3.
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
@@ -1193,19 +1220,27 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         mUpperTransfersThisFrame = 0U;
     }
 
-    if (mWideFactor <= 1.0F || fbW != 240U || fbH != 400U) {
+    if (!IsUpperFramebufferDims(fbW, fbH)) {
         return true;
+    }
+    if (vpHalfW >= 118.0F && vpHalfW <= 122.0F && vpHalfH >= 198.0F && vpHalfH <= 202.0F) {
+        mUpperBaseCornerX = vpCornerX;
+        mUpperBaseCornerY = vpCornerY;
     }
 
     const PositionRegInfo posInfo = FindPositionOutput(registers);
     if (!posInfo.Found) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+        }
         ++mStats.UnknownProjectionDraws;
         return true;
     }
     const CtrProjectionRows& rows = LookupProjectionRows(shader, posInfo.Register);
     if (!rows.Found || static_cast<size_t>(rows.FirstRow) + 3U >= floatUniforms.size()) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+        }
         ++mStats.UnknownProjectionDraws;
         return true;
     }
@@ -1235,7 +1270,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                          indexed, pagedRegisters, posInfo,
                                          left, right, top, bottom, &constantW) &&
                 constantW) {
-                if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
+                if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
+                    left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                     if (mUpperTransfersThisFrame == 0U && IsAlphaBlendedDimQuad(registers)) {
                         mUpperDimScrimSeenThisPass = true;
                     }
@@ -1253,7 +1289,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             mUpperFullscreenFadeCoverSeenThisPass = true;
                         }
                     }
-                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    if (mWideFactor > 1.0F) {
+                        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    }
                     ++mStats.UpperOrthoStretchedDraws;
                     return true;
                 }
@@ -1364,13 +1402,32 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
             }
         }
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
-                                             1.0F / mWideFactor);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
+                                                 1.0F / mWideFactor);
+        }
         if (!isDepthlessColorOverlay) {
             mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
             mCurrentUpper3dSceneSeen = true;
         }
+        ++mStats.UpperPerspectiveDraws;
+        return true;
+    }
+
+    // Orthographic upper-screen world draws (depth-tested 2.5D sidescrollers
+    // such as NSMB2): widen horizontally via 1/mWideFactor on the projection's
+    // presented-X row (portrait row 1) over the full 16:9 viewport so 2.5D tiles,
+    // parallax backdrops, and actors fill 16:9 edge-to-edge at exact 1:1 square
+    // proportions without stretching or clipping at the 5:3 edges.
+    if (mWidenDepthTestedOrthoDraws && !isDepthlessColorOverlay) {
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
+                                                 1.0F / mWideFactor);
+        }
+        mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
+        mCurrentUpper3dSceneSeen = true;
         ++mStats.UpperPerspectiveDraws;
         return true;
     }
@@ -1382,7 +1439,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                  indexed, pagedRegisters, posInfo,
                                  left, right, top, bottom)) {
-        if (left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
+        if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
+            left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
             if (mUpperTransfersThisFrame == 0U && isDepthlessColorOverlay &&
                 IsAlphaBlendedDimQuad(registers)) {
                 mUpperDimScrimSeenThisPass = true;
@@ -1405,7 +1463,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     mUpperFullscreenFadeCoverSeenThisPass = true;
                 }
             }
-            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            if (mWideFactor > 1.0F) {
+                mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            }
             ++mStats.UpperOrthoStretchedDraws;
         } else {
             RecordUpperDrawProbes(registers, left, right, top, bottom, isDepthlessColorOverlay);
@@ -1481,20 +1541,27 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
                 return true;
             }
+            const bool allowEdgeAnchor = !mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay;
             const bool inUpperDimModal = isDepthlessColorOverlay && IsUpperDimModalActive();
             float upperWideSide = 0.0F;
-            if (!inUpperDimModal && right <= 170.0F && left >= -20.0F) {
+            if (allowEdgeAnchor && !inUpperDimModal && right <= 170.0F && left >= -20.0F) {
                 // High-Y end of rotated 240x400 target = presented left edge (+1).
                 upperWideSide = -1.0F;
-                mQueue.SetNextDrawWidescreen(2U, 1.0F);
+                if (mWideFactor > 1.0F) {
+                    mQueue.SetNextDrawWidescreen(2U, 1.0F);
+                }
                 ++mStats.UpperOrthoLeftDraws;
-            } else if (!inUpperDimModal && left >= 230.0F && right <= 420.0F) {
+            } else if (allowEdgeAnchor && !inUpperDimModal && left >= 230.0F && right <= 420.0F) {
                 // Low-Y end of rotated 240x400 target = presented right edge (-1).
                 upperWideSide = 1.0F;
-                mQueue.SetNextDrawWidescreen(2U, -1.0F);
+                if (mWideFactor > 1.0F) {
+                    mQueue.SetNextDrawWidescreen(2U, -1.0F);
+                }
                 ++mStats.UpperOrthoRightDraws;
             } else {
-                mQueue.SetNextDrawWidescreen(2U, 0.0F);
+                if (mWideFactor > 1.0F) {
+                    mQueue.SetNextDrawWidescreen(2U, 0.0F);
+                }
                 ++mStats.UpperOrthoCenteredDraws;
             }
             if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
@@ -1506,7 +1573,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
         }
     } else {
-        mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        }
         ++mStats.UpperOrthoCenteredDraws;
     }
     return true;
@@ -1834,7 +1903,8 @@ CtrWidescreenFilter::UpperHudMatch CtrWidescreenFilter::MatchUpperHudRegion(
             continue;
         }
         if (r.RequireLowerHudPresent &&
-            (mLowerHudSuppressed.load(std::memory_order_relaxed) ||
+            (!lowerComposed ||
+             mLowerHudSuppressed.load(std::memory_order_relaxed) ||
              (mLastLowerHudPresenceMask.load(std::memory_order_relaxed) == 0U &&
               lowerAbsentFrames > r.LowerHudGraceFrames))) {
             continue;
@@ -1909,8 +1979,8 @@ void CtrWidescreenFilter::ApplyUpperHudRelocation(const CtrTitleProfile::UpperHu
     const auto placed = CtrUpperScreenViewportFor(
         placement, isPerspective ? mWideFactor : 1.0F);
     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
-    viewport.CornerX = placed.CornerX;
-    viewport.CornerY = placed.CornerY;
+    viewport.CornerX = static_cast<int16_t>(mUpperBaseCornerX + placed.CornerX);
+    viewport.CornerY = static_cast<int16_t>(mUpperBaseCornerY + placed.CornerY);
     viewport.HalfWidth = placed.HalfWidth;
     viewport.HalfHeight = placed.HalfHeight;
     mQueue.SetNextDrawViewport(viewport);
@@ -1923,18 +1993,22 @@ void CtrWidescreenFilter::ApplyUpperHudRelocation(const CtrTitleProfile::UpperHu
                 r.TargetX + nudgeX, r.TargetY + nudgeY, r.WideSide, s);
             const float sc = r.Scale * s;
             const float effTx = t.X + r.WideSide * (effFactor - 1.0F) * halfUpper;
-            const float cx = kCtrUpperScreenHeight - t.Y - sc * (kCtrUpperScreenHeight - r.AnchorY);
-            const float cy = (halfUpper - effTx - sc * (halfUpper - r.AnchorX)) / effFactor +
+            const float cx = static_cast<float>(mUpperBaseCornerX) +
+                             kCtrUpperScreenHeight - t.Y - sc * (kCtrUpperScreenHeight - r.AnchorY);
+            const float cy = static_cast<float>(mUpperBaseCornerY) +
+                             (halfUpper - effTx - sc * (halfUpper - r.AnchorX)) / effFactor +
                              halfUpper * (1.0F - sc);
             return std::array<float, 4>{kCtrTargetHalfWidth * sc, kCtrUpperTargetHalfHeight * sc, cx, cy};
         };
         StageHudViewportLinear(viewport, upperFloatAt(1.0F), upperFloatAt(0.75F), true);
     }
-    if (isPerspective) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
-    } else {
-        mQueue.SetNextDrawWidescreen(2U, -r.WideSide);
+    if (mWideFactor > 1.0F) {
+        if (isPerspective) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        } else {
+            mQueue.SetNextDrawWidescreen(2U, -r.WideSide);
+        }
     }
     if (r.ClipToSourceRegion) {
         const auto clampPx = [](float v, float limit) -> uint16_t {
@@ -2011,16 +2085,18 @@ CtrWidescreenFilter::UpperModalPanelOutcome CtrWidescreenFilter::TryApplyUpperMo
         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
         registers, indexed, pagedRegisters);
     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
-    viewport.CornerX = placed.CornerX;
-    viewport.CornerY = placed.CornerY;
+    viewport.CornerX = static_cast<int16_t>(mUpperBaseCornerX + placed.CornerX);
+    viewport.CornerY = static_cast<int16_t>(mUpperBaseCornerY + placed.CornerY);
     viewport.HalfWidth = placed.HalfWidth;
     viewport.HalfHeight = placed.HalfHeight;
     mQueue.SetNextDrawViewport(viewport);
-    if (isPerspective) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
-    } else {
-        mQueue.SetNextDrawWidescreen(2U, -cfg.WideSide);
+    if (mWideFactor > 1.0F) {
+        if (isPerspective) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        } else {
+            mQueue.SetNextDrawWidescreen(2U, -cfg.WideSide);
+        }
     }
     ++mStats.TransformedUpperDialogDraws;
     return UpperModalPanelOutcome::Relocated;
@@ -2146,16 +2222,18 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
         registers, indexed, pagedRegisters);
     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
-    viewport.CornerX = placed.CornerX;
-    viewport.CornerY = placed.CornerY;
+    viewport.CornerX = static_cast<int16_t>(mUpperBaseCornerX + placed.CornerX);
+    viewport.CornerY = static_cast<int16_t>(mUpperBaseCornerY + placed.CornerY);
     viewport.HalfWidth = placed.HalfWidth;
     viewport.HalfHeight = placed.HalfHeight;
     mQueue.SetNextDrawViewport(viewport);
-    if (isPerspective) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
-    } else {
-        mQueue.SetNextDrawWidescreen(2U, 0.0F);
+    if (mWideFactor > 1.0F) {
+        if (isPerspective) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        } else {
+            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        }
     }
     const float tLeft = cfg.TargetX + (left - cfg.AnchorX) * cfg.Scale;
     const float tRight = cfg.TargetX + (right - cfg.AnchorX) * cfg.Scale;
@@ -2201,17 +2279,21 @@ bool CtrWidescreenFilter::TryApplyUpperDimModalTransform(const std::array<uint32
         CtrWidescreenMeasureDetail::kDirtyViewportScissor,
         registers, indexed, pagedRegisters);
     Sm3dlPicaViewportState viewport = mDecodedTracker.State().Viewport;
-    viewport.CornerX = placed.CornerX;
-    viewport.CornerY = placed.CornerY;
+    viewport.CornerX = static_cast<int16_t>(mUpperBaseCornerX + placed.CornerX);
+    viewport.CornerY = static_cast<int16_t>(mUpperBaseCornerY + placed.CornerY);
     viewport.HalfWidth = placed.HalfWidth;
     viewport.HalfHeight = placed.HalfHeight;
     mQueue.SetNextDrawViewport(viewport);
     if (isPerspective) {
-        mQueue.SetNextDrawWidescreen(1U, 0.0F);
-        mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(1U, 0.0F);
+            mQueue.ScaleNextDrawVertexUniformRow(projWideRow, 1.0F / mWideFactor);
+        }
         ++mStats.UpperPerspectiveDraws;
     } else {
-        mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        if (mWideFactor > 1.0F) {
+            mQueue.SetNextDrawWidescreen(2U, 0.0F);
+        }
         ++mStats.UpperOrthoCenteredDraws;
     }
     NoteUpperUiBounds(cx + (left - cx) * s, cx + (right - cx) * s,

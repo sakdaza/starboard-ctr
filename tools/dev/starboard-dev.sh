@@ -102,7 +102,7 @@ run_port_tests() {
     name="$(basename "$tf" .cpp)"
     local link_srcs=()
     # Link port src/*.cpp only for tests that pull in out-of-line runtime/overlay TUs.
-    if grep -q "RegisterTitleOverlayTexture\|TitleOverlay" "$tf" 2>/dev/null; then
+    if grep -q "RegisterTitleOverlayTexture\|TitleOverlay\|RegisterTitleHooks" "$tf" 2>/dev/null; then
       link_srcs=("${extra_srcs[@]:-}")
     else
       if grep -q 'include "sm3dl_coop\.h"' "$tf" 2>/dev/null && [ -f "$repo/src/sm3dl_coop_runtime.cpp" ]; then

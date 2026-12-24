@@ -636,6 +636,10 @@ struct Sm3dlPicaMemoryFillSubmission {
     uint32_t Value = 0;
     uint16_t Control = 0;
     std::optional<Sm3dlPicaInterruptId> Interrupt;
+    // Monotonic completion-stream watermark captured when this fill was
+    // submitted, used to preserve exact fill vs. display-transfer ordering when
+    // zero draws occur between them (e.g. a cleared blank screen sharing VRAM).
+    uint64_t OrderCompletionId = 0;
 };
 
 struct Sm3dlPicaSubmissionBatch {

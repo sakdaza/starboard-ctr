@@ -1206,15 +1206,42 @@ void NativeA32WindowSession::Setup() {
       titleProfile.BottomScreenPictureInPicture = false;
       titleProfile.SubRectDisplayTransfers = false;
       std::fprintf(stderr, "SM3DL_SINGLE_SCREEN enabled=1 drop_right_eye=%d\n", dropRightEye ? 1 : 0);
-    } else if (titleProfile.WidescreenUpperScreen && launch.Host.Renderer == "opengl" &&
-               Fast::Sm3dl::GlWidescreenEnabled()) {
+    } else if (launch.Host.Renderer == "opengl") {
+      std::string dumpSpec;
+      std::string dumpOutPath;
 #if defined(__SWITCH__)
-      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(16U, 9U);
+      if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
+        std::getline(dumpIn, dumpSpec);
+      }
+      dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
 #else
-      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
+      if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
+        dumpSpec = envSpec;
+        dumpOutPath = "ui_draws.jsonl";
+      }
 #endif
-      if (wideFactor > 1.0F) {
-        Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+      const bool wantWide = titleProfile.WidescreenUpperScreen && Fast::Sm3dl::GlWidescreenEnabled();
+      float wideFactor = 1.0F;
+      if (wantWide) {
+#if defined(__SWITCH__)
+        wideFactor = Fast::Sm3dl::GlWidescreenFactor(16U, 9U);
+#else
+        wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
+#endif
+        if (wideFactor < 1.0F) {
+          wideFactor = 1.0F;
+        }
+      }
+      const bool wantFilter =
+          wideFactor > 1.0F || titleProfile.HasLowerHudRegions() ||
+          titleProfile.HasUpperHudRegions() || titleProfile.HasLowerAutoModes() ||
+          titleProfile.HasLowerQuickTapRules() || titleProfile.PopupTransform.Valid() ||
+          titleProfile.DialogTransform.Valid() || titleProfile.ModalPanelTransform.Valid() ||
+          titleProfile.FilterSkipsRightEye || !dumpSpec.empty();
+      if (wantFilter) {
+        if (wideFactor > 1.0F) {
+          Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+        }
         auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
         if (titleProfile.HasLowerHudRegions()) {
           filter.SetLowerHudRegions(titleProfile.LowerHudRegions.data(),
@@ -1250,6 +1277,7 @@ void NativeA32WindowSession::Setup() {
                                        titleProfile.LowerQuickTapRuleCount);
         }
         filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
+        filter.SetWidenDepthTestedOrthoDraws(titleProfile.WidenDepthTestedOrthoDraws);
         bool hudDebug = false;
 #if defined(__SWITCH__)
         hudDebug = static_cast<bool>(OpenSwitchBootConfig("widescreen_hud_debug"));
@@ -1261,24 +1289,9 @@ void NativeA32WindowSession::Setup() {
         if (hudDebug) {
           filter.SetDebugLog(true);
         }
-        {
-          std::string dumpSpec;
-          std::string dumpOutPath;
-#if defined(__SWITCH__)
-          if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
-            std::getline(dumpIn, dumpSpec);
-          }
-          dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
-#else
-          if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
-            dumpSpec = envSpec;
-            dumpOutPath = "ui_draws.jsonl";
-          }
-#endif
-          if (!dumpSpec.empty() && filter.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
-            std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
-                         dumpSpec.c_str(), dumpOutPath.c_str());
-          }
+        if (!dumpSpec.empty() && filter.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
+          std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
+                       dumpSpec.c_str(), dumpOutPath.c_str());
         }
         {
           std::string tunePath;

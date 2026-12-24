@@ -302,8 +302,21 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
             draw.State.Framebuffer.Width == 0U || draw.State.Framebuffer.Height == 0U) {
             return true;
         }
-        return draw.State.Framebuffer.Width == topInputWidth &&
-               draw.State.Framebuffer.Height == topInputHeight;
+        if (draw.State.Framebuffer.Width != topInputWidth ||
+            draw.State.Framebuffer.Height != topInputHeight) {
+            return false;
+        }
+        // Titles sharing a 240x400 or padded 256x416 render target between top
+        // and bottom screens render the lower screen with a <=320-column
+        // viewport inside the same framebuffer; keep those lower-screen draws
+        // in the current frame rather than splitting them into the next frame.
+        if (topInputHeight >= 400U) {
+            const float vpHeight = draw.State.Viewport.HalfHeight * 2.0F;
+            if (vpHeight > 0.0F && vpHeight <= 322.0F) {
+                return false;
+            }
+        }
+        return true;
     };
     const auto hasOtherGeometryInSegment = [&](uint64_t afterId, uint64_t throughId) {
         if (topInputWidth == 0U || topInputHeight == 0U) {
@@ -370,8 +383,24 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
         nextDraws.insert(nextDraws.end(), std::make_move_iterator(next),
                          std::make_move_iterator(mPendingDraws.end()));
         mPendingDraws.erase(next, mPendingDraws.end());
+        const auto fillOrder = [](const Sm3dlPicaMemoryFillSubmission& item) noexcept -> uint64_t {
+            return item.OrderCompletionId != 0U ? item.OrderCompletionId : item.CompletionId;
+        };
         const auto fill = std::find_if(mPendingMemoryFills.begin(), mPendingMemoryFills.end(),
-                                       [&](const auto& item) { return item.BeforeDrawSubmissionId >= nextStart; });
+                                       [&](const auto& item) {
+                                           if (item.BeforeDrawSubmissionId < nextStart) {
+                                               return false;
+                                           }
+                                           if (item.BeforeDrawSubmissionId == nextStart &&
+                                               nextStart == topTransfer.AfterDrawSubmissionId + 1U &&
+                                               topTransfer.CompletionId != 0U) {
+                                               const uint64_t orderId = fillOrder(item);
+                                               if (orderId != 0U && orderId <= topTransfer.CompletionId) {
+                                                   return false;
+                                               }
+                                           }
+                                           return true;
+                                       });
         nextFills.assign(fill, mPendingMemoryFills.end());
         mPendingMemoryFills.erase(fill, mPendingMemoryFills.end());
         const auto transfer = std::find_if(mPendingDisplayTransfers.begin(), mPendingDisplayTransfers.end(),
@@ -468,9 +497,24 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
                 frame.StrictDrawIdentities.push_back(ComputeSm3dlPicaVisualDrawIdentity(plan));
             }
         }
-        // A fill precedes its draw; a transfer follows its draw.
+        // A fill precedes its draw; a transfer follows its draw. A fill with no
+        // intervening draw before this segment's snapshot also belongs here.
+        const auto fillOrder = [](const Sm3dlPicaMemoryFillSubmission& item) noexcept -> uint64_t {
+            return item.OrderCompletionId != 0U ? item.OrderCompletionId : item.CompletionId;
+        };
         const size_t firstFill = fill;
-        while (fill < mPendingMemoryFills.size() && mPendingMemoryFills[fill].BeforeDrawSubmissionId <= end) ++fill;
+        while (fill < mPendingMemoryFills.size()) {
+            const auto& f = mPendingMemoryFills[fill];
+            const bool beforeEnd = f.BeforeDrawSubmissionId <= end;
+            const bool beforeBoundaryTransfer =
+                end != UINT64_MAX && f.BeforeDrawSubmissionId == end + 1U &&
+                tops[segment].CompletionId != 0U &&
+                fillOrder(f) != 0U && fillOrder(f) <= tops[segment].CompletionId;
+            if (!beforeEnd && !beforeBoundaryTransfer) {
+                break;
+            }
+            ++fill;
+        }
         frame.MemoryFills.assign(mPendingMemoryFills.begin() + firstFill, mPendingMemoryFills.begin() + fill);
         const size_t firstTransfer = transfer;
         while (transfer < mPendingDisplayTransfers.size() &&
