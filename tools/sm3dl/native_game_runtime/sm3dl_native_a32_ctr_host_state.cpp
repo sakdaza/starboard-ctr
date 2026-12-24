@@ -3,6 +3,7 @@
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 
+#include <cstdio>
 #include <set>
 
 namespace Sm3dlNativeGame {
@@ -147,6 +148,19 @@ std::shared_ptr<NativeA32CtrFile> ResolveRestoredRomFsBinding(
             return legacy;
         }
     }
+    // The state's RomFS is the layered one of the build that wrote it (mods
+    // plus the title's virtual files): a size that no current layout gives
+    // means another build's overlay, not a damaged file. Name the sizes so
+    // the mismatch can be traced without decoding the state.
+    std::fprintf(stderr,
+                 "SM3DL_SAVESTATE romfs_mismatch state_offset=%llu state_size=%llu image_offset=%llu "
+                 "image_size=%llu base_file_size=%llu override_size=%llu legacy_resolver=%d\n",
+                 static_cast<unsigned long long>(fileOffset), static_cast<unsigned long long>(fileSize),
+                 static_cast<unsigned long long>(config.RomFsImageOffset),
+                 static_cast<unsigned long long>(config.RomFsImageSize),
+                 static_cast<unsigned long long>(QueryBaseRomFsFileSize(config)),
+                 static_cast<unsigned long long>(config.RomFsOverride != nullptr ? config.RomFsOverride->Size() : 0U),
+                 config.ResolveLegacyRomFsOverride != nullptr ? 1 : 0);
     throw ConciseRestoreError(kIncompatibleRomFsSavestateMessage);
 }
 
