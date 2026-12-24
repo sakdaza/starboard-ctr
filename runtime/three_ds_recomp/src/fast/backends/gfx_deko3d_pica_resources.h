@@ -315,6 +315,9 @@ class PicaResources {
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
     bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
                              DkMemBlock& outBlock);
+    // Destroys the pooled staging blocks no frame in flight can still read;
+    // returns how many (AcquireLargeStaging's retry when the heap is full).
+    size_t ReleaseGpuFreeLargeStaging();
     void FreeImageBlock(const ImageSlabBlock& block) noexcept;
 
     // Image descriptors owned by others (display images of package 5).

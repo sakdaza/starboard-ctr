@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <condition_variable>
@@ -212,6 +213,34 @@ void DebugCallback(void*, const char* context, DkResult result, const char* mess
     Log("deko3d debug: %s: result %d: %s", context != nullptr ? context : "?", static_cast<int>(result),
         message != nullptr ? message : "");
 }
+
+// The allocations Device::MakeBlock reserved for the dkMemBlockCreate in
+// flight on this thread (gfx_deko3d_memory_policy.h: deko3d aborts when its
+// allocator fails, so a block must never depend on it).
+thread_local MemoryPolicy::BlockAllocHandoff tBlockAllocHandoff;
+
+void* AlignedAllocOrNull(size_t alignment, size_t size) noexcept {
+    return std::aligned_alloc(alignment, MemoryPolicy::AlignAllocationBytes(size, alignment));
+}
+
+void FreeAllocation(void* mem) noexcept {
+    std::free(mem);
+}
+
+DkResult AllocCallback(void*, size_t alignment, size_t size, void** out) {
+    void* mem = tBlockAllocHandoff.Take(alignment, size);
+    if (mem == nullptr) {
+        mem = AlignedAllocOrNull(alignment, size);
+    }
+    *out = mem;
+    return mem != nullptr ? DkResult_Success : DkResult_OutOfMemory;
+}
+
+void FreeCallback(void*, void* mem) {
+    FreeAllocation(mem);
+}
+
+std::atomic<uint32_t> gBlockFailures{0U};
 } // namespace
 
 // Lines are written by the caller itself (no writer thread) until the 60th
@@ -263,12 +292,28 @@ Device::~Device() {
 }
 
 DkMemBlock Device::MakeBlock(uint32_t size, uint32_t flags, const char* what) {
+    static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
+    const uint32_t bytes = AlignUp(size, DK_MEMBLOCK_ALIGNMENT);
+    // Reserve the object and the storage first: a heap that cannot give them
+    // fails here as a nullptr; inside dkMemBlockCreate it would end the program.
+    tBlockAllocHandoff = MemoryPolicy::ReserveBlockAlloc(bytes, AlignedAllocOrNull, FreeAllocation);
+    if (!tBlockAllocHandoff.Armed()) {
+        const uint32_t failures = gBlockFailures.fetch_add(1U, std::memory_order_relaxed);
+        if (failures < 16U || (failures & 255U) == 0U) {
+            Log("memory block for %s (%u KiB) failed: heap exhausted (%u failures)", what != nullptr ? what : "?",
+                bytes >> 10, failures + 1U);
+        }
+        return nullptr;
+    }
     DkMemBlockMaker maker;
-    dkMemBlockMakerDefaults(&maker, mDevice, AlignUp(size, DK_MEMBLOCK_ALIGNMENT));
+    dkMemBlockMakerDefaults(&maker, mDevice, bytes);
     maker.flags = flags;
     DkMemBlock block = dkMemBlockCreate(&maker);
-    if (block == nullptr) {
-        Log("memory block for %s (%u KiB) failed", what, size >> 10);
+    if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
+        static std::atomic<bool> sLogged{false};
+        if (!sLogged.exchange(true, std::memory_order_relaxed)) {
+            Log("memory block for %s: deko3d did not take the reserved storage", what != nullptr ? what : "?");
+        }
     }
     return block;
 }
@@ -289,6 +334,8 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     DkDeviceMaker deviceMaker;
     dkDeviceMakerDefaults(&deviceMaker);
     deviceMaker.cbDebug = &DebugCallback;
+    deviceMaker.cbAlloc = &AllocCallback;
+    deviceMaker.cbFree = &FreeCallback;
     deviceMaker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft;
     mDevice = dkDeviceCreate(&deviceMaker);
     if (mDevice == nullptr) {

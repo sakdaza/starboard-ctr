@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -85,6 +86,89 @@ struct WarmReserve {
         static_cast<uint64_t>(frameSlots) *
         (reserve.StreamBlockBytes != 0U ? reserve.StreamBlockBytes : defaultStreamBlockBytes);
     return slabs + staging + stream;
+}
+
+// ---- Non-fatal memory block creation ---------------------------------------
+//
+// deko3d 0.5.0 ends the program when its allocator fails inside
+// dkMemBlockCreate: Device::allocMem and dkMemBlockCreate call
+// dk::detail::RaiseError -> diagAbortWithResult -> svcBreak, and cbDebug is
+// not called, so dkMemBlockCreate never returns nullptr. It allocates twice:
+// the MemBlock object (16-byte aligned) and, without a storage pointer, the
+// block's storage (DK_MEMBLOCK_ALIGNMENT). On the 1536 MiB Ryujinx heap the
+// Henriko pack's title-screen uploads (heap arena 1488 to 1531 MiB) left no
+// room for a 16 to 24 MiB replacement staging block in 2 of 5 boots to the
+// title, and in 2 more of the boots before them ("The guest program broke
+// execution", 33 to 45 s in, inside AcquireLargeStaging).
+// Device::MakeBlock reserves both allocations itself, where a failure is the
+// nullptr every caller already handles, and the device's cbAlloc hands them
+// to deko3d, which owns them from then on and frees them through cbFree.
+inline constexpr size_t kBlockObjectReserveBytes = 256U;
+inline constexpr size_t kBlockObjectReserveAlignment = 16U;
+inline constexpr size_t kBlockStorageAlignment = 0x1000U; // DK_MEMBLOCK_ALIGNMENT
+
+// deko3d's default allocator: aligned_alloc(alignment, size rounded up).
+[[nodiscard]] constexpr size_t AlignAllocationBytes(size_t size, size_t alignment) noexcept {
+    return alignment <= 1U ? size : (size + alignment - 1U) & ~(alignment - 1U);
+}
+
+struct BlockAllocHandoff {
+    void* Object = nullptr;
+    void* Storage = nullptr;
+    size_t StorageBytes = 0U;
+
+    [[nodiscard]] bool Armed() const noexcept { return Object != nullptr && Storage != nullptr; }
+
+    // The reserved pointer for a request it covers (each is handed over
+    // once), or nullptr for any other request (the caller allocates it).
+    [[nodiscard]] void* Take(size_t alignment, size_t size) noexcept {
+        // MemBlock::initialize asks for its storage with exactly
+        // DK_MEMBLOCK_ALIGNMENT (deko3d 0.5.0 disassembly: mov x2, #0x1000).
+        if (Storage != nullptr && alignment == kBlockStorageAlignment && size != 0U && size <= StorageBytes) {
+            return std::exchange(Storage, nullptr);
+        }
+        if (Object != nullptr && size <= kBlockObjectReserveBytes && alignment <= kBlockObjectReserveAlignment) {
+            return std::exchange(Object, nullptr);
+        }
+        return nullptr;
+    }
+};
+
+// Reserves the object and `storageBytes` of storage through
+// `alloc(alignment, size)`; when either fails, frees what it got through
+// `release(ptr)` and returns a handoff that is not Armed().
+template <typename Alloc, typename Release>
+[[nodiscard]] BlockAllocHandoff ReserveBlockAlloc(size_t storageBytes, Alloc&& alloc, Release&& release) {
+    BlockAllocHandoff handoff;
+    if (storageBytes == 0U) {
+        return handoff;
+    }
+    handoff.Object = alloc(kBlockObjectReserveAlignment, kBlockObjectReserveBytes);
+    if (handoff.Object == nullptr) {
+        return handoff;
+    }
+    handoff.Storage = alloc(kBlockStorageAlignment, AlignAllocationBytes(storageBytes, kBlockStorageAlignment));
+    if (handoff.Storage == nullptr) {
+        release(std::exchange(handoff.Object, nullptr));
+        return handoff;
+    }
+    handoff.StorageBytes = AlignAllocationBytes(storageBytes, kBlockStorageAlignment);
+    return handoff;
+}
+
+// Frees what deko3d did not take; returns true when the storage was among it
+// (dkMemBlockCreate succeeded without using the reserve).
+template <typename Release>
+bool ReleaseBlockAllocLeftovers(BlockAllocHandoff& handoff, Release&& release) {
+    const bool storageLeft = handoff.Storage != nullptr;
+    if (handoff.Object != nullptr) {
+        release(handoff.Object);
+    }
+    if (handoff.Storage != nullptr) {
+        release(handoff.Storage);
+    }
+    handoff = {};
+    return storageLeft;
 }
 
 #if defined(__SWITCH__)
