@@ -487,6 +487,41 @@ int main() {
             Require(!sched.LatestNonPrimaryTransfer(2U).has_value(),
                     "purging non-primary snapshots must clear LatestNonPrimaryTransfer");
             sched.SetBottomDisplayTransferNeeded(true);
+
+            // Non-primary 240x400 linear upper LCD transfers (e.g. auxiliary/other-buffer
+            // SM3DL top transfers not read by any draw) must be skipped during presentation
+            // so they never allocate rogue DisplayImages that shadow 60 FPS direct scanout,
+            // whereas tiled dontSwizzle copies must still execute.
+            auto auxUpper = topXfer;
+            auxUpper.CompletionId = 220U;
+            auxUpper.OutputPhysicalAddress = 0x20803D90U;
+            auxUpper.Transfer.Flags = 0x00002000U;
+            auto tiledCopy = topXfer;
+            tiledCopy.CompletionId = 221U;
+            tiledCopy.OutputPhysicalAddress = 0x20904000U;
+            tiledCopy.Transfer.Flags = 0x00002020U; // dontSwizzle
+            auto mainUpper = topXfer;
+            mainUpper.CompletionId = 222U;
+            mainUpper.OutputPhysicalAddress = 0x20832BA0U;
+            mainUpper.Transfer.Flags = 0x00002000U;
+            Sm3dlPicaVisualFrame fAux{};
+            fAux.Sequence = 3U;
+            fAux.Draws.push_back(drawA);
+            fAux.DisplayTransfers.push_back(auxUpper);
+            fAux.DisplayTransfers.push_back(tiledCopy);
+            fAux.DisplayTransfers.push_back(mainUpper);
+            fAux.TopTransfer = mainUpper;
+            Sm3dlPicaVisualFrameViewSample sAux;
+            Require(ViewSm3dlPicaVisualFrame(fAux, sAux), "view fAux");
+            sched.SetBottomDisplayTransferNeeded(false);
+            sched.BeginPresentation(9U);
+            Require(sched.Execute(backend, sAux, 2U, Sm3dlPicaPresentationExecutionKind::CurrentFrame, true, &error),
+                    error);
+            Require(!sched.HasSnapshot(auxUpper, 2U) &&
+                        sched.HasSnapshot(tiledCopy, 2U) &&
+                        sched.HasSnapshot(mainUpper, 2U),
+                    "non-primary linear upper LCD transfer must be skipped while tiled copy and primary upper run");
+            sched.SetBottomDisplayTransferNeeded(true);
         }
 
         // Verify CompleteDeferredDependencyWork discharges PPF obligations

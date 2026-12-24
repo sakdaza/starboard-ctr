@@ -1081,6 +1081,20 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         !transferDontSwizzle && transferScaling <= 1U &&
         (transferOutWidth == 240U || transferOutWidth == 256U) &&
         transferOutHeight > 0U && transferOutHeight <= 320U;
+    const bool isUpperLcdTransfer =
+        transfer.Transfer.TextureCopyBytes == 0U &&
+        !transferDontSwizzle && transferScaling <= 2U &&
+        (transferOutWidth == 240U || transferOutWidth == 256U) &&
+        (transferOutHeight == 400U || transferOutHeight == 416U);
+    if (presentation && isUpperLcdTransfer &&
+        !SameTransfer(transfer, sample.TopTransfer) &&
+        !TransferOutputRead(sample, transfer)) {
+      // Skip non-primary upper LCD transfers (e.g. auxiliary/other-buffer
+      // 240x400 transfers that are not presented and not read by any draw) so
+      // they never allocate unused full-screen DisplayImages or shadow direct
+      // 60 FPS scanout.
+      return true;
+    }
     if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
         isLowerLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
