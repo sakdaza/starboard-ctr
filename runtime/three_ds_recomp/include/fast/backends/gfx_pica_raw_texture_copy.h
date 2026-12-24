@@ -356,6 +356,75 @@ inline bool PlanRawTextureCopy(const Renderer3ds::PicaDisplayTransferView& trans
     return true;
 }
 
+// GSP DisplayTransfer formats swap 2 and 3 against GPUREG_COLORBUFFER_FORMAT.
+[[nodiscard]] constexpr uint8_t FramebufferFormatFromTransferFormat(uint8_t transferFormat) noexcept {
+    return transferFormat == 2U ? 3U : (transferFormat == 3U ? 2U : transferFormat);
+}
+
+// A tiled -> tiled display transfer whose source bytes are owned by copy
+// producers (PicaDisplayTransferView::InputCopyReferences): the sampled view
+// the copy-consumer resolver derives the source picture from, and the output
+// copy surface (an optional 2x1 / 2x2 box downscale, run as a linear 2:1 GPU
+// blit). The output surface describes itself: its tiled source is the
+// transfer's output range, so consumers map onto it 1:1.
+struct CopyDisplayTransferPlan {
+    Renderer3ds::PicaTextureView Source;
+    uint8_t FramebufferFormat = 0;
+    uint32_t HorizontalShift = 0;
+    uint32_t VerticalShift = 0;
+    uint16_t OutputWidth = 0;
+    uint16_t OutputHeight = 0;
+    Renderer3ds::PicaRawCopySpan OutputSpan;
+    bool Linear = false;
+};
+
+inline bool PlanCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& transfer,
+                                    CopyDisplayTransferPlan& out, std::string* error = nullptr) {
+    out = {};
+    const auto fail = [&](const char* message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    if (transfer.InputCopyReferences.empty()) {
+        return fail("display transfer carries no input copy references");
+    }
+    const uint32_t flags = transfer.Flags;
+    const uint32_t inputFormat = (flags >> 8U) & 7U;
+    const uint32_t outputFormat = (flags >> 12U) & 7U;
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    if ((flags & 0x0FU) != 0U || (flags & 0x20U) == 0U || scaling > 2U || inputFormat > 4U ||
+        inputFormat != outputFormat) {
+        return fail("only an unflipped tiled -> tiled same-format transfer runs from copy producers");
+    }
+    out.HorizontalShift = scaling != 0U ? 1U : 0U;
+    out.VerticalShift = scaling == 2U ? 1U : 0U;
+    const uint32_t inputWidth = transfer.InputWidth;
+    const uint32_t inputHeight = transfer.InputHeight;
+    const uint32_t outputWidth = inputWidth >> out.HorizontalShift;
+    const uint32_t outputHeight = inputHeight >> out.VerticalShift;
+    if (inputWidth == 0U || inputHeight == 0U || (inputWidth & 7U) != 0U || (inputHeight & 7U) != 0U ||
+        outputWidth == 0U || outputHeight == 0U || (outputWidth & 7U) != 0U || (outputHeight & 7U) != 0U) {
+        return fail("copy display transfer extent is not tile aligned");
+    }
+    out.FramebufferFormat = FramebufferFormatFromTransferFormat(static_cast<uint8_t>(inputFormat));
+    out.Source.Width = static_cast<uint16_t>(inputWidth);
+    out.Source.Height = static_cast<uint16_t>(inputHeight);
+    out.Source.NativeFormat = TextureFormatFromFramebufferFormat(out.FramebufferFormat);
+    out.Source.PhysicalAddress = transfer.InputPhysicalAddress;
+    out.Source.CopyReferences = transfer.InputCopyReferences;
+    out.OutputWidth = static_cast<uint16_t>(outputWidth);
+    out.OutputHeight = static_cast<uint16_t>(outputHeight);
+    out.OutputSpan = {transfer.OutputPhysicalAddress, transfer.OutputPhysicalAddress,
+                      outputWidth * outputHeight * ColorBytesPerPixel(out.FramebufferFormat)};
+    out.Linear = scaling != 0U;
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
 struct ProducerKey {
     uint64_t Namespace = 0;
     uint64_t CompletionId = 0;

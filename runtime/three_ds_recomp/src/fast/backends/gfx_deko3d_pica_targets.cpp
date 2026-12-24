@@ -1067,11 +1067,25 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     }
     mDevice->Checkpoint("rawcopy", stored.Meta.ImageWidth, stored.Meta.ImageHeight);
 
-    const PicaRawCopy::ProducerKey producerKey{
-        transfer.RenderTargetNamespace,
-        transfer.CompletionId,
-        transfer.AfterDrawSubmissionId,
-    };
+    RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
+                         identity);
+    mHandledRawCopies.insert_or_assign({transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
+                                       std::pair{transfer.CompletionId, transfer.MaterializeGuest});
+    ++mStats.RawCopiesCaptured;
+    if (mStats.RawCopiesCaptured <= 8U || !targets.DestinationUpdates.empty() || !targets.RetiredTargets.empty()) {
+        static uint32_t aliasLogs = 0U;
+        if (mStats.RawCopiesCaptured <= 8U || aliasLogs++ < 8U) {
+            Log("targets: raw copy %llu (%ux%u, native %ux%u, ns %llu, %08x -> %08x, dst_updates=%zu, retired=%zu)",
+                static_cast<unsigned long long>(transfer.CompletionId), stored.Meta.ImageWidth, stored.Meta.ImageHeight,
+                sourceKey.Width, sourceKey.Height, static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress, targets.DestinationUpdates.size(),
+                targets.RetiredTargets.size());
+        }
+    }
+    return true;
+}
+
+void PicaTargets::RegisterCopyProducer(const PicaRawCopy::ProducerKey& producerKey, uint64_t identity) {
     if (const auto existing = mCopyProducers.find(producerKey);
         existing != mCopyProducers.end() && existing->second != identity) {
         const uint64_t oldIdentity = existing->second;
@@ -1090,18 +1104,120 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     } else {
         mCopyProducers[producerKey] = identity;
     }
+}
+
+bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
+                                             std::string* error) {
+    const auto fail = [&](const std::string& message) {
+        ++mStats.Failures;
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    PicaRawCopy::CopyDisplayTransferPlan plan;
+    std::string why;
+    if (!PicaRawCopy::PlanCopyDisplayTransfer(transfer, plan, &why)) {
+        return fail(why);
+    }
+    PicaRawCopy::CopyConsumerResolution resolution;
+    const auto findSurface = [&](const PicaRawCopy::ProducerKey& key) -> const PicaRawCopy::CopySurfaceMeta* {
+        return PicaRawCopy::FindCopyProducerSurface(mCopyProducers, mCopySurfaces, key);
+    };
+    if (!PicaRawCopy::ResolveCopyConsumer(plan.Source, transfer.RenderTargetNamespace, 1U, findSurface, resolution,
+                                          &why)) {
+        return fail("copy display transfer source: " + why);
+    }
+    // Builds (or reuses) the derived source picture, edge-padded like a
+    // sampled bloom source; a direct bind reuses the producer surface itself.
+    if (ResolveCopyTexture(plan.Source, transfer.RenderTargetNamespace, targetRebound) == 0U) {
+        return fail("copy display transfer source image");
+    }
+    const DkImageView* sourceView = nullptr;
+    uint32_t sourceImageWidth = 0U;
+    uint32_t sourceImageHeight = 0U;
+    if (resolution.DirectBind) {
+        const auto hit = mCopySurfaces.find(resolution.DirectSurfaceIdentity);
+        if (hit == mCopySurfaces.end()) {
+            return fail("copy display transfer lost its direct source");
+        }
+        sourceView = &hit->second.View;
+        sourceImageWidth = hit->second.Meta.ImageWidth;
+        sourceImageHeight = hit->second.Meta.ImageHeight;
+    } else {
+        const auto hit = mDerivedCopies.find(resolution.ReferenceIdentity);
+        if (hit == mDerivedCopies.end()) {
+            return fail("copy display transfer lost its derived source");
+        }
+        sourceView = &hit->second.View;
+        sourceImageWidth = resolution.ImageWidth;
+        sourceImageHeight = resolution.ImageHeight;
+    }
+    const uint32_t imageWidth = std::max<uint32_t>(1U, sourceImageWidth >> plan.HorizontalShift);
+    const uint32_t imageHeight = std::max<uint32_t>(1U, sourceImageHeight >> plan.VerticalShift);
+
+    const DkImageLayout layout =
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, imageWidth, imageHeight);
+    const uint64_t bytes = dkImageLayoutGetSize(&layout);
+    const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+    const uint32_t slot = mResources->AllocateImageSlot();
+    PicaResources::ImageSlabBlock alloc;
+    if (slot >= PicaResources::kMaxImages || bytes > 0x7FFFFFFFULL ||
+        !(alloc = mResources->AllocateImageBlock(static_cast<uint32_t>(bytes), alignment, "copy transfer")).Valid()) {
+        if (slot < PicaResources::kMaxImages) {
+            mResources->FreeImageSlot(slot);
+        }
+        return fail("deko3d copy transfer memory");
+    }
+    const uint64_t identity = mNextCopyIdentity++;
+    PicaCopySurface local;
+    local.Allocation = alloc;
+    local.ImageSlot = slot;
+    local.Meta.Identity = identity;
+    local.Meta.Namespace = transfer.RenderTargetNamespace;
+    local.Meta.CompletionId = transfer.CompletionId;
+    local.Meta.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
+    local.Meta.DestinationAddress = transfer.OutputPhysicalAddress;
+    local.Meta.SourceAddress = transfer.OutputPhysicalAddress;
+    local.Meta.SourceWidth = plan.OutputWidth;
+    local.Meta.SourceHeight = plan.OutputHeight;
+    local.Meta.SourceFormat = plan.FramebufferFormat;
+    local.Meta.ImageWidth = imageWidth;
+    local.Meta.ImageHeight = imageHeight;
+    local.Meta.CapturedFrame = mFrame;
+    local.Meta.LastUsedFrame = mFrame;
+    local.Meta.Spans.push_back(plan.OutputSpan);
+    auto& stored = mCopySurfaces.emplace(identity, std::move(local)).first->second;
+    dkImageInitialize(&stored.Image, &layout, stored.Allocation.Memory, stored.Allocation.Offset());
+    dkImageViewDefaults(&stored.View, &stored.Image);
+    mResources->WriteImageDescriptor(slot, stored.Image,
+                                     !PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat));
+
+    // The 2:1 linear blit samples each output texel between a 2x2 (or 2x1)
+    // source quad, i.e. the PICA box filter, at the upscaled resolution.
+    DkCmdBuf cmd = mDevice->Cmd();
+    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+    const DkImageRect srcRect = {0U, 0U, 0U, imageWidth << plan.HorizontalShift, imageHeight << plan.VerticalShift,
+                                 1U};
+    const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
+    dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
+                      plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
+
+    RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
+                         identity);
     mHandledRawCopies.insert_or_assign({transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
                                        std::pair{transfer.CompletionId, transfer.MaterializeGuest});
     ++mStats.RawCopiesCaptured;
-    if (mStats.RawCopiesCaptured <= 8U || !targets.DestinationUpdates.empty() || !targets.RetiredTargets.empty()) {
-        static uint32_t aliasLogs = 0U;
-        if (mStats.RawCopiesCaptured <= 8U || aliasLogs++ < 8U) {
-            Log("targets: raw copy %llu (%ux%u, native %ux%u, ns %llu, %08x -> %08x, dst_updates=%zu, retired=%zu)",
-                static_cast<unsigned long long>(transfer.CompletionId), stored.Meta.ImageWidth, stored.Meta.ImageHeight,
-                sourceKey.Width, sourceKey.Height, static_cast<unsigned long long>(transfer.RenderTargetNamespace),
-                transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress, targets.DestinationUpdates.size(),
-                targets.RetiredTargets.size());
-        }
+    static uint32_t logs = 0U;
+    if (logs++ < 4U) {
+        Log("targets: copy transfer %llu (%08x %ux%u -> %08x %ux%u, image %ux%u -> %ux%u, %s)",
+            static_cast<unsigned long long>(transfer.CompletionId), transfer.InputPhysicalAddress,
+            static_cast<unsigned>(plan.Source.Width), static_cast<unsigned>(plan.Source.Height),
+            transfer.OutputPhysicalAddress, static_cast<unsigned>(plan.OutputWidth),
+            static_cast<unsigned>(plan.OutputHeight), sourceImageWidth, sourceImageHeight, imageWidth, imageHeight,
+            resolution.DirectBind ? "direct" : "derived");
     }
     return true;
 }

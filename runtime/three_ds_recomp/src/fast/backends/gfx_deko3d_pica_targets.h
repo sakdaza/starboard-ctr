@@ -247,6 +247,12 @@ class PicaTargets {
                      std::string* error);
     bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
                         PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    // A tiled -> tiled display transfer whose source is owned by copy
+    // producers: derives the source with the copy-consumer resolver, runs the
+    // optional 2:1 box downscale as a linear GPU blit into a new copy surface
+    // and registers it as the transfer's copy producer (no CPU readback).
+    bool CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
+                                    std::string* error);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
@@ -310,6 +316,7 @@ class PicaTargets {
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
+    void RegisterCopyProducer(const PicaRawCopy::ProducerKey& key, uint64_t identity);
     void ReclaimRetiredCopies();
     void InvalidateTargetL1() noexcept {
         mLastTargetValid = false;

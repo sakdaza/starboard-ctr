@@ -3333,6 +3333,36 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
     if (transfer.TextureCopyBytes != 0U && !mGpuRawTextureCopies) {
         return true;
     }
+    if (transfer.TextureCopyBytes == 0U && inputPhysical.has_value() && !mRawCopyProducers.empty() &&
+        OverlapsAnyRawCopyProducer(*inputPhysical, 16U)) {
+        static uint32_t outerLogs = 0U;
+        const char* why = !mGpuRawCopyDisplayTransfers ? "disabled"
+                          : silent                      ? "silent"
+                          : inputPhysicalOverride != 0U ? "input override"
+                          : mKnownColorRenderTargets.contains(inputTarget) ? "known color target"
+                                                                           : nullptr;
+        if (why != nullptr && outerLogs < 6U) {
+            ++outerLogs;
+            std::fprintf(stderr, "SM3DL_RAW_COPY_TRANSFER skip(%s): %08x size=%08x->%08x flags=%08x\n", why,
+                         *inputPhysical, transfer.InputSize, transfer.OutputSize, transfer.Flags);
+        }
+    }
+    if (mGpuRawCopyDisplayTransfers && !silent && transfer.TextureCopyBytes == 0U &&
+        inputPhysicalOverride == 0U && inputPhysical.has_value() &&
+        !mKnownColorRenderTargets.contains(inputTarget)) {
+        bool handled = false;
+        if (!TrySubmitRawCopyDisplayTransfer(transfer, *inputPhysical, handled, error)) {
+            return false;
+        }
+        if (handled) {
+            // The guest sees an ordinary completed transfer (PPF from the GSP
+            // path at once); the bytes stay owned by the GPU producer.
+            if (cpuCopySuppressed != nullptr) {
+                *cpuCopySuppressed = true;
+            }
+            return true;
+        }
+    }
     if (!mDeferGpuBackedDisplayTransfers || !inputPhysical.has_value() ||
         (!mKnownColorRenderTargets.contains(inputTarget) &&
          !(transfer.TextureCopyBytes != 0U && mInvalidatedColorRenderTargets.contains(*inputPhysical)))) {
@@ -3382,6 +3412,128 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
     if (deferredToGpu != nullptr) {
         *deferredToGpu = true;
     }
+    return true;
+}
+
+bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
+    const Sm3dlPicaDisplayTransfer& transfer, uint32_t inputPhysical,
+    bool& handled, std::string* error) {
+    handled = false;
+    static uint32_t rejectLogs = 0U;
+    const auto reject = [&](const char* why) {
+        if (rejectLogs < 10U && std::strcmp(why, "not copy owned") != 0) {
+            ++rejectLogs;
+            std::fprintf(stderr, "SM3DL_RAW_COPY_TRANSFER reject(%s): %08x size=%08x->%08x flags=%08x\n", why,
+                         inputPhysical, transfer.InputSize, transfer.OutputSize, transfer.Flags);
+        }
+        return true;
+    };
+    if (!mGpuRawTextureCopies || !mDeferGpuBackedDisplayTransfers ||
+        !mGuestWriteRegistrar || mNextSubmissionId == 1U ||
+        mRawCopyProducers.empty()) {
+        return reject("setup");
+    }
+    const uint32_t flags = transfer.Flags;
+    const bool flipVertically = (flags & 1U) != 0U;
+    const bool inputLinear = (flags & 2U) != 0U;
+    const bool cropInputLines = (flags & 4U) != 0U;
+    const bool textureCopy = (flags & 8U) != 0U;
+    const bool dontSwizzle = (flags & 0x20U) != 0U;
+    const uint32_t inputFormat = (flags >> 8U) & 7U;
+    const uint32_t outputFormat = (flags >> 12U) & 7U;
+    const uint32_t scaling = (flags >> 24U) & 3U;
+    // Only the tiled -> tiled form (no flip, no format change) is the same
+    // picture as a sampled copy surface; everything else keeps the CPU path.
+    if (flipVertically || inputLinear || cropInputLines || textureCopy ||
+        !dontSwizzle || scaling > 2U || inputFormat > 4U ||
+        inputFormat != outputFormat) {
+        return reject("shape");
+    }
+    const uint32_t horizontalShift = scaling != 0U ? 1U : 0U;
+    const uint32_t verticalShift = scaling == 2U ? 1U : 0U;
+    const uint32_t inputWidth = transfer.InputSize & 0xFFFFU;
+    const uint32_t inputHeight = transfer.InputSize >> 16U;
+    const uint32_t outputWidth = (transfer.OutputSize & 0xFFFFU) >> horizontalShift;
+    const uint32_t outputHeight = (transfer.OutputSize >> 16U) >> verticalShift;
+    if (inputWidth == 0U || inputHeight == 0U || (inputWidth & 7U) != 0U ||
+        (inputHeight & 7U) != 0U || outputWidth != (inputWidth >> horizontalShift) ||
+        outputHeight != (inputHeight >> verticalShift) || (outputWidth & 7U) != 0U ||
+        (outputHeight & 7U) != 0U) {
+        return reject("extent");
+    }
+    const uint64_t bytesPerPixel =
+        inputFormat == 0U ? 4U : (inputFormat == 1U ? 3U : 2U);
+    const uint64_t inputBytes = uint64_t{inputWidth} * inputHeight * bytesPerPixel;
+    const uint64_t outputBytes = uint64_t{outputWidth} * outputHeight * bytesPerPixel;
+    if (inputBytes > 0x7FFFFFFFULL || outputBytes > 0x7FFFFFFFULL ||
+        !OverlapsAnyRawCopyProducer(inputPhysical, static_cast<size_t>(inputBytes))) {
+        return reject("not copy owned");
+    }
+    if (!mMemory.TranslateGuest(transfer.InputAddress, static_cast<size_t>(inputBytes))
+             .has_value()) {
+        return reject("input unmapped");
+    }
+    const auto outputPhysical =
+        mMemory.TranslateGuest(transfer.OutputAddress, static_cast<size_t>(outputBytes));
+    if (!outputPhysical.has_value() ||
+        mKnownColorRenderTargets.contains(*outputPhysical) ||
+        (uint64_t{*outputPhysical} < uint64_t{inputPhysical} + inputBytes &&
+         uint64_t{inputPhysical} < uint64_t{*outputPhysical} + outputBytes)) {
+        return reject("output");
+    }
+    std::vector<Fast::Renderer3ds::PicaTextureCopyReference> references;
+    CollectCopyReferences(mNextSubmissionId, inputPhysical,
+                          static_cast<size_t>(inputBytes), references);
+    uint64_t coveredBytes = 0U;
+    for (const auto& reference : references) {
+        coveredBytes += reference.ByteCount;
+    }
+    // The uncovered rest is the padding around a copied picture (a 240x400
+    // target inside a 256x512 texture); the backend repeats the picture's
+    // edges into it. A source owned mostly by the CPU keeps the CPU path.
+    if (references.empty() || coveredBytes * 2U < inputBytes) {
+        return reject("coverage");
+    }
+    std::sort(references.begin(), references.end(),
+              [](const auto& a, const auto& b) { return a.PhysicalAddress < b.PhysicalAddress; });
+    const uint64_t completionId = mNextCompletionId;
+    const uint64_t afterDrawSubmissionId = mNextSubmissionId - 1U;
+    const RawCopySpan destination{*outputPhysical, static_cast<uint32_t>(outputBytes)};
+    std::string registerError;
+    if (!RegisterRawCopyProducer(completionId, afterDrawSubmissionId,
+                                 std::span<const RawCopySpan>(&destination, 1U),
+                                 &registerError)) {
+        // An unobservable destination cannot be promised to the GPU: the
+        // portable CPU path stays authoritative for this transfer.
+        return reject("register");
+    }
+    ++mNextCompletionId;
+    {
+        std::lock_guard pendingGuard(mPendingMutex);
+        MoveStagedDrawsToPendingLocked();
+        Sm3dlPicaDisplayTransferSubmission submission;
+        submission.CompletionId = completionId;
+        submission.AfterDrawSubmissionId = afterDrawSubmissionId;
+        submission.InputPhysicalAddress = inputPhysical;
+        submission.OutputPhysicalAddress = *outputPhysical;
+        submission.Transfer = transfer;
+        // The GSP path signals PPF now; the replay never completes twice.
+        submission.SignalInterrupt = false;
+        submission.InputCopyReferences = std::move(references);
+        mPendingDisplayTransfers.push_back(std::move(submission));
+        mHasPending.store(true, std::memory_order_release);
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        std::fprintf(stderr,
+                     "SM3DL_RAW_COPY_TRANSFER first: %08x %ux%u -> %08x %ux%u flags=%08x covered=%llu/%llu\n",
+                     inputPhysical, inputWidth, inputHeight, *outputPhysical, outputWidth,
+                     outputHeight, flags, static_cast<unsigned long long>(coveredBytes),
+                     static_cast<unsigned long long>(inputBytes));
+    }
+    (void)error;
+    handled = true;
     return true;
 }
 

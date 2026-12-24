@@ -227,6 +227,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
+    bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
     void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth);
     bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);

@@ -754,6 +754,43 @@ int main() {
                 rawTransfers[0].Transfer.InputSize == 0U && rawTransfers[0].Transfer.OutputSize == 0x00010002U &&
                 rawTransfers[0].AfterDrawSubmissionId == copyQueue.PendingDraws().front().Id,
             "raw copy lost its operation or command ordering");
+    // --- a 2x1 tiled display transfer out of a raw-copy-owned source stays on the GPU ---
+    for (const bool gpuCopyTransfers : {false, true}) {
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue bloomQueue(
+            Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView(memory, {{0x20000000U, 0x14000000U, 0x2000U}}), true);
+        bloomQueue.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+        bloomQueue.SetGpuRawCopyDisplayTransfers(gpuCopyTransfers);
+        Require(bloomQueue.SubmitDrawPacket(packet, &error), error);
+        bool bloomDeferred = false;
+        Require(bloomQueue.SubmitDisplayTransfer({0x14000200U, 0x14000C00U, 0U, 0x00000020U, 12U, 512U},
+                                                 &bloomDeferred, &error) &&
+                    bloomDeferred,
+                error);
+        bloomDeferred = false;
+        bool cpuSuppressed = false;
+        Require(bloomQueue.SubmitDisplayTransfer({0x14000C00U, 0x14001400U, 0x00080010U, 0x00080010U, 0x01000020U, 0U},
+                                                 &bloomDeferred, &error, &cpuSuppressed),
+                error);
+        const auto bloomTransfers = bloomQueue.TakePendingDisplayTransfers();
+        const auto gpuTransfer =
+            std::find_if(bloomTransfers.begin(), bloomTransfers.end(),
+                         [](const auto& t) { return !t.InputCopyReferences.empty(); });
+        if (!gpuCopyTransfers) {
+            Require(gpuTransfer == bloomTransfers.end() && !cpuSuppressed,
+                    "a copy-owned display transfer ran on the GPU while disabled");
+            continue;
+        }
+        Require(gpuTransfer != bloomTransfers.end() && cpuSuppressed,
+                "a copy-owned 2x1 display transfer kept the CPU readback path");
+        uint64_t covered = 0U;
+        for (const auto& reference : gpuTransfer->InputCopyReferences) {
+            covered += reference.ByteCount;
+        }
+        Require(gpuTransfer->InputPhysicalAddress == 0x20000C00U &&
+                    gpuTransfer->OutputPhysicalAddress == 0x20001400U && !gpuTransfer->SignalInterrupt &&
+                    covered == 512U && gpuTransfer->InputCopyReferences.front().CompletionId == 1U,
+                "GPU copy transfer lost its source producers or signalled twice");
+    }
     // --- raw copy provenance: explicit producers through snapshot and restore ---
     const auto textureReferences =
         [](const Sm3dlNativeGame::Sm3dlPicaDrawSubmission& draw) {
