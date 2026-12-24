@@ -165,11 +165,15 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       drsConfig.TailLateImmediateAboveDown = true;
     } else {
       // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
-      // scanout tail (no 3 ms hidden GL swap overhead). Require sustained or
-      // repeated GPU-bound frames before dropping handheld 720p (3x) to a
-      // non-integer scale so single stage-entry frames never blur the HUD.
+      // scanout tail (no 3 ms hidden GL swap overhead). Keep normal stages at
+      // full 720p (3x) on stock handheld clocks while stepping down smoothly on
+      // sustained GPU-bound scenes (e.g. S4-5 FlashTeresaStage) instead of
+      // dropping to 48-57 FPS.
       drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 3.0;
       drsConfig.GpuBoundFraction = 0.65;
+      drsConfig.DownFraction = 0.82;
+      drsConfig.UpFraction = 0.74;
+      drsConfig.DownAfter = 2U;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.96;
       drsConfig.SevereDownFraction = 1.08;

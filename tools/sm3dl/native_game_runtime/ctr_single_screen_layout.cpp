@@ -200,10 +200,10 @@ constexpr CtrLowerScreenRect kWindowRegion{-12.0F, -kWindowDrop - 12.0F, 332.0F,
 constexpr float kTitleGuideFrameMinimumSize = 70.0F;
 constexpr float kTitleGuideFrameMaximumSize = 78.0F;
 constexpr unsigned kTitleMinimumGuideFrames = 3U;
-constexpr CtrLowerScreenRect kTitlePromptRegion{80.0F, 96.0F, 240.0F, 144.0F};
+constexpr CtrLowerScreenRect kTitlePromptRegion{0.0F, 96.0F, 320.0F, 144.0F};
 constexpr float kTitlePromptScale = 0.58F;
 constexpr CtrScreenPoint kTitlePromptLowerCenter{160.0F, 120.0F};
-constexpr CtrScreenPoint kTitlePromptUpperCenter{130.0F, 224.5F};
+constexpr CtrScreenPoint kTitlePromptUpperCenter{148.0F, 224.5F};
 
 // --- file select (FileSelect in the layout data) --------------------------------------
 // Lower screen: three file rows of 288 x 64 at (36, 8), (36, 72) and
@@ -432,6 +432,7 @@ constexpr CtrScreenPoint kMapMedalTotalTarget{kCtrUpperScreenWidth - kHudMarginX
 // World tabs: centred cleanly in the bottom white strip once the total Star
 // Medal count moves to the top-right HUD column.
 constexpr float kMapTabBarMinimumWidth = 200.0F;
+constexpr float kMapTabBadgeStripMaximumHeight = 18.0F;
 constexpr float kMapTabsScale = 0.45F;
 constexpr float kMapTabsMaxScale = 0.50F;
 constexpr float kMapTabsLowerLeftX = 0.0F;
@@ -548,12 +549,19 @@ constexpr std::array<CtrSingleScreenRegionRule, 4> kPauseRegions{{
     {"pause_panel", kPausePanelRegion, kPausePanelPlacement, kPausePanelLayer},
 }};
 
-constexpr std::array<CtrSingleScreenRegionRule, 7> kMapRegions{{
+constexpr std::array<CtrSingleScreenRegionRule, 8> kMapRegions{{
     {"home_line", kMapHomeLineRegion, Hidden()},
-    {"map_tab_bar", kMapTabsRegion, Hidden(), 0, false, kMapTabBarMinimumWidth},
     {"map_tab_pointer", kMapTabPointerSlideRegion,
      Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabArrowLowerBottomY, kMapTabsLeftX, kMapTabArrowBottomY), 0, false,
      kMapTabPointerMinimumWidth, false, 0.0F, kMapTabPointerMaximumWidth, kMapTabPointerMaximumHeight, 16U, 16U},
+    // Batched 16x16 world-tab badges (PicMedalW1..W8 completion stars,
+    // PicNewW1..W8, PicBoxW1..W8) span up to 296x16 across the tab row; match
+    // them before map_tab_bar so PicBase (320x40), PicLine (280x30), and
+    // sliding ShaBase (320x8, non-16x16 texture) remain hidden.
+    {"map_tabs", kMapTabsRegion,
+     Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabsLowerCenterY, kMapTabsLeftX, kMapTabsCenterY), 0, false,
+     kMapTabBarMinimumWidth, false, 0.0F, 0.0F, kMapTabBadgeStripMaximumHeight, 16U, 16U},
+    {"map_tab_bar", kMapTabsRegion, Hidden(), 0, false, kMapTabBarMinimumWidth},
     {"map_tabs", kMapTabsRegion,
      Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabsLowerCenterY, kMapTabsLeftX, kMapTabsCenterY)},
     {"map_tab_line", kMapTabPointerRegion, Hidden(), 0, false, kMapTabLineMinimumWidth},
@@ -571,7 +579,7 @@ constexpr CtrSingleScreenPlacement kTwoRowPanelPlacement =
 // Map pause: the panel's rows (drawn after the panel's own backdrop) first,
 // because they lie inside the track's region; then the map's own rules, so the
 // map's pieces stay where they are while paused.
-constexpr std::array<CtrSingleScreenRegionRule, 8> kMapPauseRegions{{
+constexpr std::array<CtrSingleScreenRegionRule, 9> kMapPauseRegions{{
     {"pause_panel", kTwoRowPanelRegion, kTwoRowPanelPlacement, kPausePanelLayer},
     kMapRegions[0],
     kMapRegions[1],
@@ -580,6 +588,7 @@ constexpr std::array<CtrSingleScreenRegionRule, 8> kMapPauseRegions{{
     kMapRegions[4],
     kMapRegions[5],
     kMapRegions[6],
+    kMapRegions[7],
 }};
 
 constexpr std::array<CtrSingleScreenRegionRule, 1> kWindowRegions{{

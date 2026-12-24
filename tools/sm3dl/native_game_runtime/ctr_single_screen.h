@@ -130,6 +130,27 @@ struct CtrStarMedalSlots {
     return out;
 }
 
+// Computes Star Medal slots using the union of all star_medals draws seen in
+// the Course lower pass plus CounterCollectCoinD.bclyt horizontal symmetry
+// bounds (3 medals: 130/160/190, 2 medals: 145/175, 1 medal: 160), so split
+// filled/empty draws never collapse to a wrong 1-slot layout.
+[[nodiscard]] constexpr CtrStarMedalSlots ComputeCtrStarMedalSlotsForBounds(
+    float unionLeft, float unionRight, float drawLeft, float drawRight) noexcept {
+    float effLeft = drawLeft;
+    float effRight = drawRight;
+    if (unionLeft < unionRight) {
+        if (unionLeft < effLeft) effLeft = unionLeft;
+        if (unionRight > effRight) effRight = unionRight;
+    }
+    float effWidth = effRight - effLeft;
+    if (effLeft < 124.0F || effRight > 196.0F) {
+        if (effWidth < 88.0F) effWidth = 88.0F;
+    } else if (effLeft < 139.0F || effRight > 181.0F) {
+        if (effWidth < 58.0F) effWidth = 58.0F;
+    }
+    return ComputeCtrStarMedalSlots(effWidth);
+}
+
 struct CtrHudViewportLinear {
     bool Active = false;
     bool Hideable = false;
@@ -519,6 +540,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // 1/2/3/4-digit lives stay flush-left in the top-left HUD stack.
     float mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
     float mCourseLivesAnchorX = 220.0F;
+    // Live horizontal span (lower pixels) across split filled/empty Course
+    // Star Medal draws so each draw resolves the true 1/2/3-medal slot layout.
+    float mCourseStarMedalsMinLeftThisFrame = kCtrLowerScreenWidth;
+    float mCourseStarMedalsMaxRightThisFrame = 0.0F;
+    float mCourseStarMedalsMinLeft = kCtrLowerScreenWidth;
+    float mCourseStarMedalsMaxRight = 0.0F;
     // Live horizontal edge anchors (upper pixels) for World Map HUD counters so
     // W1-1 aligns flush-left with the course track, and Lives + Total Star
     // Medals share one right-docked left rail (Mario directly above Star, x above x).

@@ -366,6 +366,10 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mUpperWhiteFadeApplied = 0.0F;
     mPublishedUpperFadeAlpha.store(0.0F, std::memory_order_relaxed);
     mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
+    mCourseStarMedalsMinLeftThisFrame = kCtrLowerScreenWidth;
+    mCourseStarMedalsMaxRightThisFrame = 0.0F;
+    mCourseStarMedalsMinLeft = kCtrLowerScreenWidth;
+    mCourseStarMedalsMaxRight = 0.0F;
     mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapLivesMaxRightThisFrame = 0.0F;
@@ -472,6 +476,10 @@ void CtrSingleScreenComposer::Reset() {
 
     mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
     mCourseLivesAnchorX = 220.0F;
+    mCourseStarMedalsMinLeftThisFrame = kCtrLowerScreenWidth;
+    mCourseStarMedalsMaxRightThisFrame = 0.0F;
+    mCourseStarMedalsMinLeft = kCtrLowerScreenWidth;
+    mCourseStarMedalsMaxRight = 0.0F;
     mMapWorldLabelMinLeftThisFrame = kCtrUpperScreenWidth;
     mMapWorldLabelAnchorX = 11.0F;
     mMapLivesMinLeftThisFrame = kCtrUpperScreenWidth;
@@ -2686,11 +2694,34 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     }
     if (mScene == CtrSingleScreenScene::Course && !frameCapture &&
         rule != nullptr && rule->Name == "star_medals" && element.BoundsKnown) {
-        const CtrStarMedalSlots slots = ComputeCtrStarMedalSlots(element.Bounds.Width());
+        if (element.Bounds.Left >= 96.0F && element.Bounds.Right <= 224.0F) {
+            mCourseStarMedalsMinLeftThisFrame =
+                std::min(mCourseStarMedalsMinLeftThisFrame, element.Bounds.Left);
+            mCourseStarMedalsMaxRightThisFrame =
+                std::max(mCourseStarMedalsMaxRightThisFrame, element.Bounds.Right);
+        }
+        float unionLeft = mCourseStarMedalsMinLeft;
+        float unionRight = mCourseStarMedalsMaxRight;
+        if (mCourseStarMedalsMinLeftThisFrame < mCourseStarMedalsMaxRightThisFrame) {
+            if (unionLeft >= unionRight) {
+                unionLeft = mCourseStarMedalsMinLeftThisFrame;
+                unionRight = mCourseStarMedalsMaxRightThisFrame;
+            } else {
+                unionLeft = std::min(unionLeft, mCourseStarMedalsMinLeftThisFrame);
+                unionRight = std::max(unionRight, mCourseStarMedalsMaxRightThisFrame);
+            }
+        }
+        const CtrStarMedalSlots slots = ComputeCtrStarMedalSlotsForBounds(
+            unionLeft, unionRight, element.Bounds.Left, element.Bounds.Right);
+        constexpr float kSlotOverlapMargin = 2.0F;
+        const auto slotOverlapsDraw = [&](const CtrStarMedalSlotRect& slot) noexcept {
+            return element.Bounds.Right > slot.ClipLeft + kSlotOverlapMargin &&
+                   element.Bounds.Left < slot.ClipRight - kSlotOverlapMargin;
+        };
         bool anySlotActive = false;
         std::array<float, 3> slotScale{1.0F, 1.0F, 1.0F};
         for (uint8_t s = 0U; s < slots.Count; ++s) {
-            if (mStarMedalPulseActive[s]) {
+            if (mStarMedalPulseActive[s] && slotOverlapsDraw(slots.Slots[s])) {
                 const float elapsedMs =
                     std::chrono::duration<float, std::milli>(mStarMedalPassNow - mStarMedalPulseStart[s]).count();
                 slotScale[s] = ComputeStarMedalPulseScale(elapsedMs);
@@ -2782,10 +2813,13 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             };
             // Emit non-pulsing slots first, then pulsing slot(s) last so an
             // enlarged pulsing medal renders cleanly over adjacent medals.
+            // Skip slots that do not overlap this draw (split filled/empty draws).
             for (uint8_t s = 0U; s < slots.Count; ++s) {
+                if (!slotOverlapsDraw(slots.Slots[s])) continue;
                 if (!mStarMedalPulseActive[s] && !emitSlot(s, false)) return false;
             }
             for (uint8_t s = 0U; s < slots.Count; ++s) {
+                if (!slotOverlapsDraw(slots.Slots[s])) continue;
                 if (mStarMedalPulseActive[s] && !emitSlot(s, true)) return false;
             }
             mPlaced.push_back({element.Bounds, placed, rule->Name, presentedShift});
@@ -3372,6 +3406,15 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mCourseLivesAnchorX = mCourseLivesMinLeftThisFrame;
     }
     mCourseLivesMinLeftThisFrame = kCtrLowerScreenWidth;
+    if (mCourseStarMedalsMinLeftThisFrame < mCourseStarMedalsMaxRightThisFrame) {
+        mCourseStarMedalsMinLeft = mCourseStarMedalsMinLeftThisFrame;
+        mCourseStarMedalsMaxRight = mCourseStarMedalsMaxRightThisFrame;
+    } else if (nextSceneForScope != CtrSingleScreenScene::Course) {
+        mCourseStarMedalsMinLeft = kCtrLowerScreenWidth;
+        mCourseStarMedalsMaxRight = 0.0F;
+    }
+    mCourseStarMedalsMinLeftThisFrame = kCtrLowerScreenWidth;
+    mCourseStarMedalsMaxRightThisFrame = 0.0F;
     if (mMapWorldLabelMinLeftThisFrame < 120.0F && mMapWorldLabelMinLeftThisFrame >= -4.0F) {
         mMapWorldLabelAnchorX = mMapWorldLabelMinLeftThisFrame;
     }
