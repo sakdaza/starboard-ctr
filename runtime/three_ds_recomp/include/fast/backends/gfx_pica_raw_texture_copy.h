@@ -451,6 +451,10 @@ struct CopySurfaceMeta {
     uint32_t ImageHeight = 0;
     uint64_t CapturedFrame = 0;
     uint64_t LastUsedFrame = 0;
+    // The source held a 3D scene that the 3D-only post pass had not run on
+    // yet when this copy was taken (its target saw 3D draws and no post pass;
+    // or, for a copy of a copy, its source surface was such a copy).
+    bool Unprocessed3d = false;
     std::vector<Renderer3ds::PicaRawCopySpan> Spans;
 };
 
@@ -567,6 +571,24 @@ struct CopyConsumerResolution {
     bool CoversDeclaredLayout = false;
     std::vector<CopyRegionGroup> Groups;
 };
+
+// True when any copy surface a resolved consumer reads holds an unprocessed
+// 3D scene (CopySurfaceMeta::Unprocessed3d). surfaces maps a surface identity
+// to an object with a CopySurfaceMeta member Meta; missing surfaces count as
+// processed.
+template <typename SurfaceMap>
+[[nodiscard]] inline bool CopyResolutionCarriesUnprocessed3d(const CopyConsumerResolution& resolution,
+                                                             const SurfaceMap& surfaces) {
+    const auto unprocessed = [&](uint64_t identity) {
+        const auto hit = surfaces.find(identity);
+        return hit != surfaces.end() && hit->second.Meta.Unprocessed3d;
+    };
+    if (resolution.DirectBind) {
+        return unprocessed(resolution.DirectSurfaceIdentity);
+    }
+    return std::any_of(resolution.Groups.begin(), resolution.Groups.end(),
+                       [&](const CopyRegionGroup& group) { return unprocessed(group.SurfaceIdentity); });
+}
 
 struct ScaledBlitRect {
     uint32_t SourceX0 = 0;

@@ -525,8 +525,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
     mDrawState.ScissorValid = false;
     const auto color = DecodePicaClearColor(fill, key.ColorFormat);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, color[0], color[1], color[2], color[3]);
-    target.Saw3dDrawSinceClear = false;
-    target.FxaaAppliedSinceClear = false;
+    Deko3d::RearmPicaTargetPostPass(target);
     mTargets.BumpTargetWrite(target);
     ++mCounters.PicaFills;
     mDevice.Mark(Deko3d::Device::GpuMark::Fill);
@@ -866,26 +865,34 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     std::array<DkResHandle, 3> copiedTextures{};
     bool hasCopiedTextures = false;
     bool anyCopyReference = false;
+    // Any sampled copy holds a 3D scene the post pass has not run on yet
+    // (IsPicaSceneCompositeDrawForPost).
+    bool copySourceUnprocessed3d = false;
     bool targetRebound = false;
     if (!noColorShader && !draw.Textures.empty()) {
         for (const auto& texture : draw.Textures) {
             if (!texture.CopyReferences.empty()) {
                 anyCopyReference = true;
                 if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color) {
+                    bool unprocessed = false;
                     const DkResHandle resolved = mTargets.ResolveCopyTexture(texture, draw.RenderTargetNamespace,
-                                                                             &targetRebound);
+                                                                             &targetRebound, &unprocessed);
                     if (resolved != 0U) {
                         copiedTextures[texture.Slot] = resolved;
                         hasCopiedTextures = true;
+                        copySourceUnprocessed3d = copySourceUnprocessed3d || unprocessed;
                     }
                 }
             } else if (texture.Slot < copiedTextures.size() && ClassifyPicaTexture(texture) == PicaTextureUse::Color &&
                        mTargets.MayHaveColorAddress(texture.PhysicalAddress)) {
-                const DkResHandle resolved = mTargets.ResolveDirectTargetTexture(texture, draw.RenderTargetNamespace);
+                bool unprocessed = false;
+                const DkResHandle resolved =
+                    mTargets.ResolveDirectTargetTexture(texture, draw.RenderTargetNamespace, &unprocessed);
                 if (resolved != 0U) {
                     copiedTextures[texture.Slot] = resolved;
                     hasCopiedTextures = true;
                     anyCopyReference = true;
+                    copySourceUnprocessed3d = copySourceUnprocessed3d || unprocessed;
                 }
             }
         }
@@ -914,8 +921,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
-    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, needFxaaClass, is2dUi,
-                       noColorShader)) {
+    if (RecordPicaDraw(draw, program, merger, *target, *depth, anyCopyReference, copySourceUnprocessed3d,
+                       needFxaaClass, is2dUi, noColorShader)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -929,7 +936,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
 bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                                            const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget& depth, bool anyCopyReference,
-                                           bool needFxaaClass, bool is2dUi, bool noColorShader) {
+                                           bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
+                                           bool noColorShader) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
@@ -1117,6 +1125,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
             target.Saw3dDrawSinceClear = true;
+            target.PostArmedByComposite = false;
+        } else if (!target.Saw3dDrawSinceClear &&
+                   Deko3d::IsPicaSceneCompositeDrawForPost(anyCopyReference, copySourceUnprocessed3d, draw.DepthOnly,
+                                                           viewport.X, viewport.Y, viewport.Width, viewport.Height,
+                                                           target.Extent.Width, target.Extent.Height)) {
+            // A fullscreen composite of a scene rendered elsewhere (MSR): the
+            // pass runs on the next HUD draw (or at the transfer, post_nohud).
+            target.Saw3dDrawSinceClear = true;
+            target.PostArmedByComposite = true;
+            ++mCounters.PicaPostCompositeArms;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
                    FramePostPassActive()) {
             // The scene's depth: what the last 3D draws into this target bound
@@ -2325,6 +2343,10 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
 }
 
 void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget* sceneDepth) {
+    if (target.PostArmedByComposite) {
+        // The bound depth belongs to the composite, not to the scene it shows.
+        sceneDepth = nullptr;
+    }
     const uint32_t contentW = target.Extent.Width;
     const uint32_t contentH = target.Extent.Height;
     const uint32_t allocW = target.Alloc.Width;
@@ -2764,8 +2786,7 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         mDrawState.ScissorValid = false;
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
-        target.Saw3dDrawSinceClear = false;
-        target.FxaaAppliedSinceClear = false;
+        Deko3d::RearmPicaTargetPostPass(target);
         if (depth != nullptr) {
             dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
             depth->DepthClearValid = false;

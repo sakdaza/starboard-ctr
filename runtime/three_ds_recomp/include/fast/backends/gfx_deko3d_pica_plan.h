@@ -1921,6 +1921,34 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
            effectiveDepthTest;
 }
 
+// A scene composite: a copy-referencing draw that samples a 3D scene the
+// 3D-only post pass has not run on yet (copySourceUnprocessed3d: a raw copy
+// of, or a direct sample of, a target that saw 3D draws and no post pass) and
+// whose viewport covers at least 90% of the target in both axes. Engines that
+// render the world into one target and composite it into the presented one
+// (MSR's Mercury Engine) draw only this over the presented target; it arms the
+// post pass like a 3D draw. Partial copies (wipe patches, picture-in-picture,
+// icons) and copies of already post-processed pictures do not, so the pass
+// still runs at most once on any pixel.
+inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
+
+[[nodiscard]] inline bool IsPicaSceneCompositeDrawForPost(bool anyCopyReference, bool copySourceUnprocessed3d,
+                                                          bool depthOnly, int32_t viewportX, int32_t viewportY,
+                                                          int32_t viewportWidth, int32_t viewportHeight,
+                                                          uint32_t targetWidth, uint32_t targetHeight) noexcept {
+    if (!anyCopyReference || !copySourceUnprocessed3d || depthOnly || targetWidth == 0U || targetHeight == 0U ||
+        viewportWidth <= 0 || viewportHeight <= 0) {
+        return false;
+    }
+    const auto covered = [](int64_t begin, int64_t size, int64_t extent) {
+        const int64_t lo = std::max<int64_t>(begin, 0);
+        const int64_t hi = std::min<int64_t>(begin + size, extent);
+        return hi > lo ? static_cast<float>(hi - lo) / static_cast<float>(extent) : 0.0F;
+    };
+    return covered(viewportX, viewportWidth, targetWidth) >= kPicaSceneCompositeMinCoverage &&
+           covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
+}
+
 // ---- compiled DKSH RAM preload cache --------------------------------------
 
 // Thread-safe bounded in-memory cache for precompiled shadercache/compiled/*.dksh

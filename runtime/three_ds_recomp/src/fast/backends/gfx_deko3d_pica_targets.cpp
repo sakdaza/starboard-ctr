@@ -1085,6 +1085,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     local.Meta.SourceFormat = sourceKey.ColorFormat;
     local.Meta.ImageWidth = sourceTarget.Extent.Width;
     local.Meta.ImageHeight = sourceTarget.Extent.Height;
+    local.Meta.Unprocessed3d = sourceTarget.Saw3dDrawSinceClear && !sourceTarget.FxaaAppliedSinceClear;
     local.Meta.CapturedFrame = mFrame;
     local.Meta.LastUsedFrame = mFrame;
     local.Meta.Spans = std::move(plan.Spans);
@@ -1281,6 +1282,7 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
     local.Meta.CapturedFrame = mFrame;
     local.Meta.LastUsedFrame = mFrame;
     local.Meta.Spans.push_back(plan.OutputSpan);
+    local.Meta.Unprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
     auto& stored = mCopySurfaces.emplace(identity, std::move(local)).first->second;
     dkImageInitialize(&stored.Image, &layout, stored.Allocation.Memory, stored.Allocation.Offset());
     dkImageViewDefaults(&stored.View, &stored.Image);
@@ -1396,7 +1398,7 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
 }
 
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                            bool* targetRebound) {
+                                            bool* targetRebound, bool* unprocessed3d) {
     const uint32_t mipLevels = Sm3dl::PicaTextureMipCount(texture.Width, texture.Height, texture.MaxMipLevel);
     PicaRawCopy::CopyConsumerResolution resolution;
     std::string resolveError;
@@ -1411,6 +1413,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             Log("targets: copy consumer miss: %s", resolveError.c_str());
         }
         return 0U;
+    }
+    if (unprocessed3d != nullptr) {
+        *unprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
     }
 
     const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
@@ -1642,7 +1647,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
 }
 
 DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture,
-                                                    uint64_t renderTargetNamespace) {
+                                                    uint64_t renderTargetNamespace, bool* unprocessed3d) {
     const PicaColorTargetKey* bestKey = nullptr;
     PicaTarget* best = nullptr;
     const auto order = [](const PicaColorTargetKey& key) {
@@ -1662,6 +1667,9 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
     }
     if (best == nullptr || best->Extent.Width == 0U || best->Extent.Height == 0U || best->Memory == nullptr) {
         return 0U;
+    }
+    if (unprocessed3d != nullptr) {
+        *unprocessed3d = best->Saw3dDrawSinceClear && !best->FxaaAppliedSinceClear;
     }
     best->LastUsedFrame = mFrame;
     const uint32_t width = best->Extent.Width;
