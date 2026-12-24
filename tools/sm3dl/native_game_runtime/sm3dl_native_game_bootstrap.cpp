@@ -364,7 +364,12 @@ bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& laun
     bool configuredGameplayTimingAvailable = false;
     const std::filesystem::path runtimeConfigPath(
         launch.Host.ConfigurationPath);
-    if (std::filesystem::is_regular_file(runtimeConfigPath)) {
+    std::error_code runtimeConfigEc;
+    if (std::filesystem::is_regular_file(runtimeConfigPath, runtimeConfigEc) &&
+        !runtimeConfigEc) {
+#if defined(__SWITCH__)
+        try {
+#endif
         const auto runtimeConfig = ReadJson(runtimeConfigPath);
         const auto timing = runtimeConfig.find("gameplay_timing");
         if (timing != runtimeConfig.end()) {
@@ -378,6 +383,14 @@ bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& laun
             }
             configuredGameplayTimingAvailable = true;
         }
+#if defined(__SWITCH__)
+        } catch (const std::exception& e) {
+            std::cerr << "warning: ignoring unreadable runtime config "
+                      << runtimeConfigPath.string() << ": " << e.what()
+                      << '\n';
+            configuredGameplayTimingAvailable = false;
+        }
+#endif
     }
     if (!gameplayTimingExplicit && configuredGameplayTimingAvailable) {
         launch.GameplayTiming = configuredGameplayTiming;
@@ -448,16 +461,33 @@ bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& laun
         if (runtimePath.empty()) {
             runtimePath = std::string(titleId.ConfigFilename);
         }
-        runtimePath = std::filesystem::absolute(runtimePath).lexically_normal();
+        std::error_code absEc;
+        if (const auto absPath = std::filesystem::absolute(runtimePath, absEc);
+            !absEc) {
+            runtimePath = absPath.lexically_normal();
+        } else {
+            runtimePath = runtimePath.lexically_normal();
+        }
         launch.ControlConfigPath =
             runtimePath.parent_path() / std::string(titleId.ControlsConfigFilename);
     }
-    if (std::filesystem::is_regular_file(launch.ControlConfigPath)) {
+    std::error_code controlConfigEc;
+    if (std::filesystem::is_regular_file(launch.ControlConfigPath,
+                                         controlConfigEc) &&
+        !controlConfigEc) {
         std::string configError;
         if (!Sm3dlNativeGame::LoadNativeControlConfig(
                 launch.ControlConfigPath, &launch.ControlConfig,
                 &configError)) {
+#if defined(__SWITCH__)
+            std::cerr << "warning: ignoring unreadable control config "
+                      << launch.ControlConfigPath.string() << ": "
+                      << configError << "; using default controller preset\n";
+            launch.ControlConfig = Sm3dlNativeGame::NativeControlPreset(
+                Sm3dlNativeGame::NativeControlProfile::Controller);
+#else
             throw std::runtime_error(configError);
+#endif
         }
     }
 
