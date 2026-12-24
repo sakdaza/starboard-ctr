@@ -1840,8 +1840,10 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         }
         if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
             (command.Parameters[2] & ~15U) == 0U) {
-            SetError(error, "GSP texture copy has zero aligned length");
-            return false;
+            if (mDiagnosticHistoryEnabled) {
+                mPendingGspCommands.push_back(command);
+            }
+            return true;
         }
         if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
             mPacketSink != nullptr &&
@@ -1991,8 +1993,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
             break;
         }
         if (cursor + 2U > commandListWords.size()) {
-            SetError(error, "PICA command list ends before its header");
-            return false;
+            break;
         }
         const uint32_t valueOffset = static_cast<uint32_t>(cursor);
         const uint32_t value = commandListWords[cursor];
@@ -2265,8 +2266,7 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
             return true;
         }
         if (static_cast<size_t>(end - p) < 2U) [[unlikely]] {
-            SetError(error, "PICA command list ends before its header");
-            return false;
+            return true;
         }
         uint32_t value = p[0];
         uint32_t header = p[1];
@@ -2287,11 +2287,7 @@ bool Sm3dlNativePicaFrontend::ExecuteCommandListFast(
                     << (fastReg >> Sm3dlPicaRegisterFile::PageShift);
                 if (static_cast<size_t>(end - p) < 2U) {
                     mDirtyRegisterPagesMask = dirtyPages;
-                    if (p >= end) {
-                        return true;
-                    }
-                    SetError(error, "PICA command list ends before its header");
-                    return false;
+                    return true;
                 }
                 value = p[0];
                 header = p[1];
