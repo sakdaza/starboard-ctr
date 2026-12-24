@@ -763,6 +763,28 @@ struct TitleRowPlacement {
     bool Placed = false;
 };
 
+// Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
+// config/post_ao): on unless the file starts with '0' (no file or an empty
+// file = on, as the deko3d renderer reads them at boot); "off" writes "0",
+// "on" writes "1". The "on" value carries the comparison-cycle bit (Ab::kBloom
+// / Ab::kAo), so MenuBits() turns the renderer's boot value live on the next
+// frame. `defaultOn` is the title's default, restored by Reset.
+[[nodiscard]] inline Row MakeRemasterPartRow(std::string key, std::string label,
+                                             const std::optional<std::string>& savedText, uint32_t bit,
+                                             bool defaultOn) {
+    Row row;
+    row.Key = key;
+    row.File = std::move(key);
+    row.Label = std::move(label);
+    row.When = Applies::Now;
+    row.Values = {{"off", std::string("0"), 0U}, {"on", std::string("1"), bit}};
+    const bool on = !savedText.has_value() || savedText->empty() || (*savedText)[0] != '0';
+    row.Configured = row.Current = on ? 1 : 0;
+    row.DefaultValue = defaultOn ? 1 : 0;
+    row.Resettable = true;
+    return row;
+}
+
 // Builds a SettingsMenu::Row from a per-title TitleSettingRowSpec and optional
 // persisted setting text (config file line or environment variable value).
 [[nodiscard]] inline Row BuildTitleSettingRow(const StarboardCtr::TitleSettingRowSpec& spec,

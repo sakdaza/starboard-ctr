@@ -261,8 +261,14 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mVertexWaitSpentNs = 0;
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
-        mFrameGradeActive = mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade);
-        mFrameBloomActive = mFrameGradeActive && mBloom;
+        {
+            // Remaster look, soft bloom and depth AO: the boot values turned by
+            // the settings menu's live rows (or a comparison-cycle variant).
+            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo);
+            mFrameGradeActive = remaster.Grade;
+            mFrameBloomActive = remaster.Bloom;
+            mFrameAoActive = remaster.Ao;
+        }
         mFrameAlphaZeroDropActive = mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero);
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));

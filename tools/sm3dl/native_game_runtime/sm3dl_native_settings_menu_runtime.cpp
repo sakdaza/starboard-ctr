@@ -756,6 +756,19 @@ std::vector<Row> MakeRows() {
                              OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE")), Ab::kGrade));
     }
     {
+        // The remaster pass's soft bloom and depth crease AO, live on the next
+        // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with
+        // the look by default (no file = on, 0 = off, as the renderer reads
+        // them); a title's default_config may ship either off (SM3DL: post_ao 0)
+        // and TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
+        // restore that. Neither runs while Remaster look is off.
+        const auto& hooks = StarboardCtr::GetTitleHooks();
+        rows.push_back(MakeRemasterPartRow("post_bloom", "Soft bloom", ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
+                                           Ab::kBloom, !hooks.DefaultPostBloomOff));
+        rows.push_back(MakeRemasterPartRow("post_ao", "Depth AO", ReadSetting("post_ao", "SM3DL_POST_AO"), Ab::kAo,
+                                           !hooks.DefaultPostAoOff));
+    }
+    {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
         // Persisted cleanly to config/hd_textures ("0" when Off, deleted when On)
         // and config/hd_texture_scale ("half" when Half, deleted when Full) for
@@ -1604,6 +1617,8 @@ std::vector<Row> MakeRows() {
     }
     placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
     placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image"});
+    placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (Remaster look)"});
+    placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (Remaster look)"});
     if (titleHooks.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
     }
@@ -2811,7 +2826,8 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "ui_upscale") {
+    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao" ||
+        row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
