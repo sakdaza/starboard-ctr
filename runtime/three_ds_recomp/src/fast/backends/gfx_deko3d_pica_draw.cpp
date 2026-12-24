@@ -63,6 +63,8 @@ constexpr uint64_t kDepthOnlyFragmentKey = 0xDE0C3D5CA0000003ULL;
 constexpr uint64_t kScanoutFxaaFragmentKey = 0xDE0C3D5CA0000004ULL;
 constexpr uint64_t kScanoutRoundFragmentKey = 0xDE0C3D5CA0000006ULL;
 constexpr uint64_t kScanoutPostFragmentKey = 0xDE0C3D5CA0000008ULL;
+constexpr uint64_t kScanoutBloomDownFragmentKey = 0xDE0C3D5CA0000009ULL;
+constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 
 std::optional<std::string> ReadFirstLine(const std::string& path) {
     std::ifstream file(path);
@@ -241,6 +243,9 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto grade = ReadFirstLine(SwitchPath("config/post_grade"))) {
         mGrade = grade->empty() || (*grade)[0] != '0';
     }
+    if (const auto bloom = ReadFirstLine(SwitchPath("config/post_bloom"))) {
+        mBloom = bloom->empty() || (*bloom)[0] != '0';
+    }
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
@@ -254,6 +259,15 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutRoundFragmentKey, std::span<const uint8_t>(kScanoutRoundFragmentDksh));
     mScanoutPostFragment =
         mShaders.Embedded(kScanoutPostFragmentKey, std::span<const uint8_t>(kScanoutPostFragmentDksh));
+    mScanoutBloomDownFragment =
+        mShaders.Embedded(kScanoutBloomDownFragmentKey, std::span<const uint8_t>(kScanoutBloomDownFragmentDksh));
+    mScanoutBloomBlurFragment =
+        mShaders.Embedded(kScanoutBloomBlurFragmentKey, std::span<const uint8_t>(kScanoutBloomBlurFragmentDksh));
+    Deko3d::Log("pica: remaster bloom %s, configured %d", (mScanoutBloomDownFragment != nullptr &&
+                                                            mScanoutBloomBlurFragment != nullptr)
+                                                               ? "ready"
+                                                               : "MISSING",
+                mBloom ? 1 : 0);
     Deko3d::Log("pica: scanout shaders %s (fxaa %s, configured %d; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
@@ -2191,6 +2205,82 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     return true;
 }
 
+bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv) {
+    if (mScanoutVertex == nullptr || mScanoutBloomDownFragment == nullptr || mScanoutBloomBlurFragment == nullptr ||
+        sourceSlot >= PicaResources::kMaxImages || sourceUv.RcpTexU <= 0.0F || sourceUv.RcpTexV <= 0.0F) {
+        return false;
+    }
+    const auto contentW = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleU / sourceUv.RcpTexU)));
+    const auto contentH = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleV / sourceUv.RcpTexV)));
+    const PicaBloomPlan plan = PlanPicaBloom(contentW, contentH);
+    if (plan.Width == 0U || !mTargets.EnsureBloom(plan.Width, plan.Height)) {
+        return false;
+    }
+    const StreamSpan params = mDevice.Stream(3U * DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+    if (params.Cpu == nullptr) {
+        return false;
+    }
+    PicaBloomImages& images = mTargets.Bloom();
+    const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
+    for (int pass = 0; pass < 3; ++pass) {
+        const PicaBloomPassParams pp = BuildPicaBloomPassParams(sourceUv, flip, plan, pass);
+        std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(pass) * DK_UNIFORM_BUF_ALIGNMENT, &pp,
+                    sizeof(pp));
+    }
+    DkCmdBuf cmd = mDevice.Cmd();
+    const bool descriptorWritten = mResources.TakeDescriptorWritten();
+    const uint32_t barrierFlags =
+        DkInvalidateFlags_Image | (descriptorWritten ? static_cast<uint32_t>(DkInvalidateFlags_Descriptors) : 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Fragments, barrierFlags);
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+    const DkScissor whole = {0, 0, plan.Width, plan.Height};
+    // down: source -> image 0; blur U: 0 -> 1; blur V: 1 -> 0.
+    const uint32_t outputs[3] = {0U, 1U, 0U};
+    const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass > 0) {
+            dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+        }
+        const DkImageView* colors[] = {&images.View[outputs[pass]]};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        dkCmdBufSetScissors(cmd, 0, &whole, 1);
+        ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
+        const DkShader* shaders[] = {mScanoutVertex,
+                                     pass == 0 ? mScanoutBloomDownFragment : mScanoutBloomBlurFragment};
+        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0,
+                                  params.Gpu + static_cast<DkGpuAddr>(pass) * DK_UNIFORM_BUF_ALIGNMENT,
+                                  DK_UNIFORM_BUF_ALIGNMENT);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(inputs[pass], mLinearClampSampler));
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    }
+    ++mCounters.PicaBloomPasses;
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+    return true;
+}
+
 void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     const uint32_t contentW = target.Extent.Width;
     const uint32_t contentH = target.Extent.Height;
@@ -2202,6 +2292,26 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     if (!mTargets.EnsureFxaaAlt(target)) {
         return;
     }
+    PicaScanoutUvParams uvParams{};
+    const float rcpW = 1.0F / static_cast<float>(allocW);
+    const float rcpH = 1.0F / static_cast<float>(allocH);
+    const float scaleU = static_cast<float>(contentW) * rcpW;
+    const float scaleV = static_cast<float>(contentH) * rcpH;
+    // Identity orientation inside target->Color (Reserved=1 disables portrait/landscape transpose).
+    uvParams.Flip = Deko3d::ClipYSwizzleNegates(mFlipY) ? 1.0F : 0.0F;
+    uvParams.Reserved = 1.0F;
+    uvParams.ScaleU = scaleU;
+    uvParams.ScaleV = scaleV;
+    uvParams.OffsetU = 0.0F;
+    uvParams.OffsetV = 0.0F;
+    uvParams.MinU = 0.5F * rcpW;
+    uvParams.MinV = 0.5F * rcpH;
+    uvParams.MaxU = std::max(0.5F * rcpW, scaleU - 0.5F * rcpW);
+    uvParams.MaxV = std::max(0.5F * rcpH, scaleV - 0.5F * rcpH);
+    uvParams.RcpTexU = rcpW;
+    uvParams.RcpTexV = rcpH;
+    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
+    const bool bloom = grade && mFrameBloomActive && RenderPicaBloom(target.ColorSlot, uvParams);
     const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
         return;
@@ -2236,27 +2346,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
-    PicaScanoutUvParams uvParams{};
-    const float rcpW = 1.0F / static_cast<float>(allocW);
-    const float rcpH = 1.0F / static_cast<float>(allocH);
-    const float scaleU = static_cast<float>(contentW) * rcpW;
-    const float scaleV = static_cast<float>(contentH) * rcpH;
-    // Identity orientation inside target->Color (Reserved=1 disables portrait/landscape transpose).
-    uvParams.Flip = Deko3d::ClipYSwizzleNegates(mFlipY) ? 1.0F : 0.0F;
-    uvParams.Reserved = 1.0F;
-    uvParams.ScaleU = scaleU;
-    uvParams.ScaleV = scaleV;
-    uvParams.OffsetU = 0.0F;
-    uvParams.OffsetV = 0.0F;
-    uvParams.MinU = 0.5F * rcpW;
-    uvParams.MinV = 0.5F * rcpH;
-    uvParams.MaxU = std::max(0.5F * rcpW, scaleU - 0.5F * rcpW);
-    uvParams.MaxV = std::max(0.5F * rcpH, scaleV - 0.5F * rcpH);
-    uvParams.RcpTexU = rcpW;
-    uvParams.RcpTexV = rcpH;
-    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
     if (grade) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true);
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom);
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
@@ -2266,6 +2357,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
+    if (grade) {
+        const uint32_t bloomSlot = bloom ? mTargets.Bloom().Slot[0] : target.ColorSlot;
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
+    }
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
@@ -2433,6 +2528,19 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     // Shown through a circle (PresentRoundMask): blended, never the frame's base.
     const bool roundMask = transfer.PresentRoundMask > 0.0F && mScanoutRoundFragment != nullptr &&
                            (pip || centeredOverlay);
+    bool scanoutBloom = false;
+    if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
+        mScanoutPostFragment != nullptr && mBloom && (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade))) {
+        const PicaScanoutUvParams bloomUv = PlanPicaScanoutUv(
+            plan.Flip, display.ContentWidth, display.ContentHeight, display.AllocWidth, display.AllocHeight,
+            plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
+            transfer.ScanoutCropWidth, transfer.ScanoutCropHeight, transfer.ScanoutSourceX,
+            transfer.ScanoutSourceY, transfer.ScanoutSourceWidth, transfer.ScanoutSourceHeight);
+        scanoutBloom = RenderPicaBloom(display.ImageSlot, bloomUv);
+        if (scanoutBloom) {
+            BindWindowTarget(); // the bloom passes unbound the window
+        }
+    }
     const bool hasCrop =
         transfer.ScanoutCropWidth > 0U && transfer.ScanoutCropHeight > 0U &&
         static_cast<uint32_t>(transfer.ScanoutCropX) + transfer.ScanoutCropWidth <= plan.OutputWidth &&
@@ -2542,7 +2650,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                               (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade));
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (gradeEnabled) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true);
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom);
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
@@ -2554,6 +2662,10 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(display.ImageSlot, mLinearClampSampler));
+    if (gradeEnabled) {
+        const uint32_t bloomSlot = scanoutBloom ? mTargets.Bloom().Slot[0] : display.ImageSlot;
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
+    }
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);

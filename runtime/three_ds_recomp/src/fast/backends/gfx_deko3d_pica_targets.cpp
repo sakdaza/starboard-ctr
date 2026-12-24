@@ -274,6 +274,7 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
 }
 
 void PicaTargets::Reset(bool preserveDisplays) noexcept {
+    DestroyBloom(false);
     for (auto& [key, target] : mTargets) {
         DestroyTarget(target);
     }
@@ -531,6 +532,76 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         *created = true;
     }
     return &stored;
+}
+
+void PicaTargets::DestroyBloom(bool retire) noexcept {
+    for (int i = 0; i < 2; ++i) {
+        if (retire) {
+            if (mBloom.Memory[i] != nullptr || mBloom.Slot[i] < PicaResources::kMaxImages) {
+                mRetired.push_back({{mBloom.Memory[i], {}}, mBloom.Slot[i], mFrame});
+            }
+        } else {
+            if (mBloom.Memory[i] != nullptr) {
+                dkMemBlockDestroy(mBloom.Memory[i]);
+            }
+            if (mResources != nullptr) {
+                mResources->FreeImageSlot(mBloom.Slot[i]);
+            }
+        }
+        mBloom.Memory[i] = nullptr;
+        mBloom.Slot[i] = PicaResources::kMaxImages;
+    }
+    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, mBloom.Bytes);
+    mBloom.Bytes = 0U;
+    mBloom.Width = 0U;
+    mBloom.Height = 0U;
+}
+
+bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    if (mBloom.Memory[0] != nullptr && mBloom.Memory[1] != nullptr && mBloom.Width == width &&
+        mBloom.Height == height) {
+        return true;
+    }
+    DestroyBloom(true);
+    for (int i = 0; i < 2; ++i) {
+        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
+                                        height)};
+        uint64_t bytes = 0U;
+        if (!Place({&image}, bytes)) {
+            DestroyBloom(true);
+            ++mStats.Failures;
+            return false;
+        }
+        const uint32_t slot = mResources->AllocateImageSlot();
+        DkMemBlock memory = slot < PicaResources::kMaxImages
+                                ? mDevice->MakeBlock(static_cast<uint32_t>(bytes),
+                                                     DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "bloom")
+                                : nullptr;
+        if (memory == nullptr) {
+            mResources->FreeImageSlot(slot);
+            DestroyBloom(true);
+            if (mStats.Failures++ < 10U) {
+                Log("targets: no memory or slot for a %ux%u bloom image", width, height);
+            }
+            return false;
+        }
+        mBloom.Memory[i] = memory;
+        mBloom.Slot[i] = slot;
+        dkImageInitialize(&mBloom.Image[i], &image.Layout, memory, image.Offset);
+        dkImageViewDefaults(&mBloom.View[i], &mBloom.Image[i]);
+        mResources->WriteImageDescriptor(slot, mBloom.Image[i]);
+        mBloom.Bytes += bytes;
+    }
+    mBloom.Width = width;
+    mBloom.Height = height;
+    mStats.LiveTargetBytes += mBloom.Bytes;
+    mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+    Log("targets: bloom images 2x %ux%u RGBA16F (%llu KiB)", width, height,
+        static_cast<unsigned long long>(mBloom.Bytes >> 10));
+    return true;
 }
 
 bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {

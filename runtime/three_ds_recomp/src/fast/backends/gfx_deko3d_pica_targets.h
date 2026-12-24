@@ -158,6 +158,18 @@ struct PicaTargetStats {
     uint64_t Failures = 0;
 };
 
+// The two small RGBA16F images of the remaster pass bloom (shared by every
+// target: only the top screen's 3D target blooms once per frame).
+struct PicaBloomImages {
+    DkMemBlock Memory[2] = {nullptr, nullptr};
+    DkImage Image[2]{};
+    DkImageView View[2]{};
+    uint32_t Slot[2] = {PicaResources::kMaxImages, PicaResources::kMaxImages};
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint64_t Bytes = 0;
+};
+
 class PicaTargets {
   public:
     // scale: config/resolution_scale(_docked); widescreenFactor: > 1 widens
@@ -173,6 +185,8 @@ class PicaTargets {
     // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
     PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
     bool EnsureFxaaAlt(PicaTarget& target);
+    bool EnsureBloom(uint32_t width, uint32_t height);
+    [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
@@ -359,6 +373,8 @@ class PicaTargets {
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;
     PicaTargetStats mStats{};
+    PicaBloomImages mBloom{};
+    void DestroyBloom(bool retire) noexcept;
 };
 
 } // namespace Fast::Deko3d

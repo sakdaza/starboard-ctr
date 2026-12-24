@@ -262,6 +262,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
         mFrameGradeActive = mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade);
+        mFrameBloomActive = mFrameGradeActive && mBloom;
         mFrameAlphaZeroDropActive = mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero);
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
