@@ -1929,6 +1929,9 @@ class Sm3dlNativePicaFrontend {
         Sm3dlPicaCompositionDomain::Unknown;
     uint32_t mCompositionSpanCommandListAddress = 0;
     uint32_t mCompositionSpanCommandListSize = 0;
+    uint32_t mSubmittedCommandListAddress = 0;
+    uint32_t mSubmittedResumeFloorAddress = 0;
+    std::span<const uint32_t> mSubmittedCommandListWords;
     std::vector<Sm3dlPicaCommandListCompositionSpan>
         mNextCommandListCompositionSpans;
     std::vector<Sm3dlPicaCommandListCompositionSpan>

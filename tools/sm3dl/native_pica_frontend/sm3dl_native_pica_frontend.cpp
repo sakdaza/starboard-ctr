@@ -1,6 +1,7 @@
 #include "sm3dl_native_pica_frontend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -1900,6 +1901,24 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
         return false;
     }
 
+    struct SubmittedCommandListGuard {
+        Sm3dlNativePicaFrontend* Frontend = nullptr;
+        uint32_t PrevAddress = 0U;
+        uint32_t PrevFloor = 0U;
+        std::span<const uint32_t> PrevWords;
+        ~SubmittedCommandListGuard() {
+            Frontend->mSubmittedCommandListAddress = PrevAddress;
+            Frontend->mSubmittedResumeFloorAddress = PrevFloor;
+            Frontend->mSubmittedCommandListWords = PrevWords;
+        }
+    };
+    const SubmittedCommandListGuard submittedGuard{
+        this, mSubmittedCommandListAddress, mSubmittedResumeFloorAddress,
+        mSubmittedCommandListWords};
+    mSubmittedCommandListAddress = commandListAddress;
+    mSubmittedResumeFloorAddress = commandListAddress;
+    mSubmittedCommandListWords = submittedListWords;
+
     if (!mDiagnosticHistoryEnabled && mInPlaceDrawPackets &&
         mPacketSink != nullptr) {
         struct FastBatchGuard {
@@ -2020,7 +2039,7 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
     uint32_t channel, uint32_t& jumpCount,
     std::span<const uint32_t>& commandListWords, uint32_t& commandListAddress,
     std::string* error) {
-    const uint64_t jumpSize =
+    uint64_t jumpSize =
         uint64_t{mPicaRegisters[kPicaCommandBufferSize0 + channel] &
                  0x000FFFFFU} *
         8U;
@@ -2033,6 +2052,127 @@ bool Sm3dlNativePicaFrontend::SubmitGspCommand(
                      static_cast<unsigned long long>(jumpSize), commandListAddress);
         SetError(error, "PICA command buffer jump limit exceeded");
         return false;
+    }
+    if (jumpSize == 0U) {
+        // CTR SDK's CFL/nngx can leave a command list marked running across
+        // nngxClearFillCmdlist() without calling nngxStopCmdlist(), causing
+        // nngxAdd3DCommand() to stream-submit a command buffer containing an
+        // AddSubJump packet before the title's FinalizeSubJumps() splits the
+        // request or patches CMDBUF_SIZE1. When the sub-buffer returns via
+        // CMDBUF_JUMP1 with SIZE1 == 0 to an address strictly inside the
+        // unsplit submitted command buffer, resume the remaining words of the
+        // submitted buffer so trailing draws and the P3D IRQ execute cleanly
+        // instead of deadlocking nngxWaitCmdlistDone().
+        if (channel == 1U && !mSubmittedCommandListWords.empty()) {
+            uint32_t resolvedGuestAddress = 0U;
+            bool resolved = false;
+            if (jumpAddress >= 0x20000000U && jumpAddress < 0x28000000U) {
+                resolvedGuestAddress = jumpAddress - 0x0C000000U;
+                resolved = true;
+            } else if (jumpAddress >= 0x18000000U && jumpAddress < 0x18600000U) {
+                resolvedGuestAddress = jumpAddress + 0x07000000U;
+                resolved = true;
+            }
+            const uint64_t submittedBegin = mSubmittedCommandListAddress;
+            const uint64_t submittedEnd =
+                submittedBegin + mSubmittedCommandListWords.size_bytes();
+            if ((!resolved ||
+                 static_cast<uint64_t>(resolvedGuestAddress) <= submittedBegin ||
+                 static_cast<uint64_t>(resolvedGuestAddress) >= submittedEnd) &&
+                mCommandBufferViewReader) {
+                std::span<const uint32_t> probeSpan;
+                uint32_t viewGuestAddress = 0U;
+                if (mCommandBufferViewReader(jumpAddress, 4U, probeSpan,
+                                             viewGuestAddress)) {
+                    resolvedGuestAddress = viewGuestAddress;
+                    resolved = true;
+                }
+            }
+            if (resolved &&
+                static_cast<uint64_t>(resolvedGuestAddress) >
+                    static_cast<uint64_t>(mSubmittedResumeFloorAddress) &&
+                static_cast<uint64_t>(resolvedGuestAddress) < submittedEnd &&
+                ((resolvedGuestAddress - mSubmittedCommandListAddress) & 3U) == 0U) {
+                const size_t wordOffset =
+                    static_cast<size_t>(resolvedGuestAddress -
+                                        mSubmittedCommandListAddress) /
+                    4U;
+                const uint32_t previousAddress = commandListAddress;
+                mSubmittedResumeFloorAddress = resolvedGuestAddress;
+                commandListWords = mSubmittedCommandListWords.subspan(wordOffset);
+                commandListAddress = resolvedGuestAddress;
+                static std::atomic<uint32_t> sZeroResumeLogged{0U};
+                if (sZeroResumeLogged.fetch_add(1U, std::memory_order_relaxed) < 8U) {
+                    std::fprintf(
+                        stderr,
+                        "SM3DL_PICA_JUMP_ZERO_RESUME ch=%u addr=0x%08X guest=0x%08X "
+                        "from=0x%08X rem_bytes=0x%zX jumps=%u\n",
+                        channel, jumpAddress, resolvedGuestAddress,
+                        previousAddress, commandListWords.size_bytes(),
+                        jumpCount);
+                }
+                return true;
+            }
+        }
+        // If SplitReq already shrank the submitted request to end at the
+        // 0x804F0238 AddSubJump packet just before PatchSize1 wrote SIZE1
+        // into guest RAM (jumpAddress - 16), perform a single non-blocking
+        // check of the 4-word packet [header, size1, addr0, addr1] in live
+        // memory and verify both the 0x804F0238 header and ADDR1 == jumpAddress >> 3.
+        if (channel == 1U && jumpAddress >= 20U &&
+            (mCommandBufferViewReader || mCommandBufferReader)) {
+            constexpr uint32_t kAddSubJumpHeader = 0x804F0238U;
+            const uint32_t expectedAddr1 = jumpAddress >> 3U;
+            uint32_t liveHeader = 0U;
+            uint32_t liveSize1 = 0U;
+            uint32_t liveAddr1 = 0U;
+            bool readOk = false;
+            if (mCommandBufferViewReader) {
+                std::span<const uint32_t> liveSpan;
+                uint32_t liveGuest = 0U;
+                if (mCommandBufferViewReader(jumpAddress - 20U, 16U, liveSpan,
+                                             liveGuest) &&
+                    liveSpan.size() == 4U) {
+                    liveHeader = liveSpan[0];
+                    liveSize1 = liveSpan[1];
+                    liveAddr1 = liveSpan[3];
+                    readOk = true;
+                }
+            } else if (mCommandBufferReader) {
+                std::vector<uint32_t> liveWords;
+                uint32_t liveGuest = 0U;
+                if (mCommandBufferReader(jumpAddress - 20U, 16U, liveWords,
+                                         liveGuest) &&
+                    liveWords.size() == 4U) {
+                    liveHeader = liveWords[0];
+                    liveSize1 = liveWords[1];
+                    liveAddr1 = liveWords[3];
+                    readOk = true;
+                }
+            }
+            if (readOk && liveHeader == kAddSubJumpHeader &&
+                (liveAddr1 & 0x0FFFFFFFU) == expectedAddr1) {
+                const uint64_t recoveredSize =
+                    uint64_t{liveSize1 & 0x000FFFFFU} * 8U;
+                if (recoveredSize > 0U &&
+                    recoveredSize <= kMaximumCommandListBytes) {
+                    jumpSize = recoveredSize;
+                    SetPicaRegister(
+                        static_cast<uint16_t>(kPicaCommandBufferSize0 + channel),
+                        liveSize1);
+                    static std::atomic<uint32_t> sZeroLiveLogged{0U};
+                    if (sZeroLiveLogged.fetch_add(1U, std::memory_order_relaxed) < 8U) {
+                        std::fprintf(
+                            stderr,
+                            "SM3DL_PICA_JUMP_ZERO_LIVE_RECOVER ch=%u addr=0x%08X "
+                            "size=0x%llX from=0x%08X jumps=%u\n",
+                            channel, jumpAddress,
+                            static_cast<unsigned long long>(jumpSize),
+                            commandListAddress, jumpCount);
+                    }
+                }
+            }
+        }
     }
     if (jumpSize == 0U) {
         static std::atomic<uint32_t> sZeroJumpLogged{0U};
