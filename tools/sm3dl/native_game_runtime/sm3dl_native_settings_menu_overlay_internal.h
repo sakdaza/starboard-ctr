@@ -462,6 +462,127 @@ inline const std::unordered_map<std::string_view, const char*>& ThaiUiDictionary
     return kMap;
 }
 
+inline const char* LookupExtendedThaiComboUtf8(uint32_t cp) noexcept {
+    switch (cp) {
+    case 0x00C0U: return "\xE0\xB8\x81\xE0\xB8\xB4\xE0\xB9\x8A";
+    case 0x00C1U: return "\xE0\xB8\x81\xE0\xB8\xB5\xE0\xB9\x89";
+    case 0x00C2U: return "\xE0\xB8\x81\xE0\xB8\xB8\xE0\xB9\x8A";
+    case 0x00C3U: return "\xE0\xB8\x81\xE0\xB8\xB9";
+    case 0x00C4U: return "\xE0\xB8\x81\xE0\xB9\x8B";
+    case 0x00C5U: return "\xE0\xB8\x81\xE0\xB9\x8C";
+    case 0x00C6U: return "\xE0\xB8\x82\xE0\xB8\xB6";
+    case 0x00C7U: return "\xE0\xB8\x82\xE0\xB8\xB7";
+    case 0x00C8U: return "\xE0\xB8\x84\xE0\xB8\xB1\xE0\xB9\x89";
+    case 0x00C9U: return "\xE0\xB8\x87\xE0\xB9\x87";
+    case 0x00CAU: return "\xE0\xB8\x88\xE0\xB8\xB5";
+    case 0x00CBU: return "\xE0\xB8\x88\xE0\xB8\xB8\xE0\xB9\x8B";
+    case 0x00CCU: return "\xE0\xB8\x89\xE0\xB8\xB5";
+    case 0x00CDU: return "\xE0\xB8\x89\xE0\xB8\xB9";
+    case 0x00CEU: return "\xE0\xB8\x8A\xE0\xB8\xB5\xE0\xB9\x88";
+    case 0x00CFU: return "\xE0\xB8\x8A\xE0\xB8\xB5\xE0\xB9\x89";
+    case 0x00D0U: return "\xE0\xB8\x8B\xE0\xB8\xB5";
+    case 0x00D1U: return "\xE0\xB8\x8B\xE0\xB8\xB5\xE0\xB9\x89";
+    case 0x00D2U: return "\xE0\xB8\x8B\xE0\xB8\xB8\xE0\xB9\x88";
+    case 0x00D3U: return "\xE0\xB8\x8B\xE0\xB8\xB9";
+    case 0x00D4U: return "\xE0\xB8\x8B\xE0\xB9\x8C";
+    case 0x00D5U: return "\xE0\xB8\x94\xE0\xB8\xB1\xE0\xB9\x8B";
+    case 0x00D6U: return "\xE0\xB8\x94\xE0\xB8\xB4\xE0\xB9\x8A";
+    case 0x00D7U: return "\xE0\xB8\x94\xE0\xB8\xB6\xE0\xB9\x8B";
+    case 0x00D8U: return "\xE0\xB8\x94\xE0\xB8\xB9\xE0\xB9\x8A";
+    case 0x00D9U: return "\xE0\xB8\x95\xE0\xB8\xB7\xE0\xB9\x8A";
+    case 0x00DAU: return "\xE0\xB8\x95\xE0\xB8\xB8\xE0\xB9\x89";
+    case 0x00DBU: return "\xE0\xB8\x96\xE0\xB8\xB5";
+    case 0x00DCU: return "\xE0\xB8\x96\xE0\xB8\xB5\xE0\xB9\x88";
+    case 0x00DDU: return "\xE0\xB8\x97\xE0\xB8\xB4\xE0\xB9\x88";
+    case 0x00DEU: return "\xE0\xB8\x99\xE0\xB8\xB6";
+    case 0x00DFU: return "\xE0\xB8\x99\xE0\xB8\xB9\xE0\xB9\x88";
+    case 0x00E0U: return "\xE0\xB8\x9A\xE0\xB8\xB1\xE0\xB9\x8A";
+    case 0x00E1U: return "\xE0\xB8\x9A\xE0\xB8\xB5\xE0\xB9\x89";
+    case 0x00E2U: return "\xE0\xB8\x9A\xE0\xB8\xB6\xE0\xB9\x89";
+    case 0x00E3U: return "\xE0\xB8\x9A\xE0\xB8\xB9\xE0\xB9\x8A";
+    case 0x00E4U: return "\xE0\xB8\x9B\xE0\xB8\xB1\xE0\xB9\x8A";
+    case 0x00E5U: return "\xE0\xB8\x9B\xE0\xB8\xB1\xE0\xB9\x8B";
+    case 0x00E6U: return "\xE0\xB8\x9B\xE0\xB8\xB4\xE0\xB9\x8A";
+    case 0x00E7U: return "\xE0\xB8\x9B\xE0\xB8\xB5\xE0\xB9\x89";
+    case 0x00E8U: return "\xE0\xB8\x9B\xE0\xB8\xB7\xE0\xB9\x88";
+    case 0x00E9U: return "\xE0\xB8\x9B\xE0\xB8\xB8\xE0\xB9\x8A";
+    case 0x00EAU: return "\xE0\xB8\x9C\xE0\xB8\xB8";
+    case 0x00EBU: return "\xE0\xB8\x9E\xE0\xB8\xB9\xE0\xB9\x88";
+    case 0x00ECU: return "\xE0\xB8\x9F\xE0\xB8\xB7";
+    case 0x00EDU: return "\xE0\xB8\x9F\xE0\xB8\xB8";
+    case 0x00EEU: return "\xE0\xB8\x9F\xE0\xB8\xB8\xE0\xB9\x89";
+    case 0x00EFU: return "\xE0\xB8\xA2\xE0\xB9\x8D";
+    case 0x00F0U: return "\xE0\xB8\xA5\xE0\xB8\xB7\xE0\xB9\x89";
+    case 0x00F1U: return "\xE0\xB8\xA5\xE0\xB8\xB9\xE0\xB9\x88";
+    case 0x00F2U: return "\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB9\x88";
+    case 0x00F3U: return "\xE0\xB8\xA7\xE0\xB8\xB4\xE0\xB9\x88";
+    case 0x00F4U: return "\xE0\xB8\xAA\xE0\xB8\xB7\xE0\xB9\x89";
+    case 0x00F5U: return "\xE0\xB8\xAA\xE0\xB9\x8D\xE0\xB9\x88";
+    case 0x00F6U: return "\xE0\xB8\xAD\xE0\xB8\xB5\xE0\xB9\x8A";
+    case 0x00F7U: return "\xE0\xB8\xAD\xE0\xB8\xB5\xE0\xB9\x8B";
+    case 0x00F8U: return "\xE0\xB8\xAD\xE0\xB8\xB6\xE0\xB9\x88";
+    case 0x00F9U: return "\xE0\xB8\xAD\xE0\xB8\xB6\xE0\xB9\x8B";
+    case 0x00FAU: return "\xE0\xB8\xAD\xE0\xB8\xB9\xE0\xB9\x8A";
+    case 0x00FBU: return "\xE0\xB8\xAE\xE0\xB8\xB6";
+    case 0x00FCU: return "\xE0\xB8\xAE\xE0\xB8\xB6\xE0\xB9\x88";
+    case 0x00FDU: return "\xE0\xB8\xAE\xE0\xB8\xB7";
+    default: return nullptr;
+    }
+}
+
+inline bool DecodeExtendedThaiInPlace(std::string_view text, std::string& out) {
+    // Only decode extended Latin slots (0x00C0..0x024F) & normalize Sara Am when text already contains Thai UTF-8
+    bool hasThai = false;
+    for (size_t i = 0U; i + 2U < text.size(); ++i) {
+        const unsigned char b0 = static_cast<unsigned char>(text[i]);
+        const unsigned char b1 = static_cast<unsigned char>(text[i + 1U]);
+        if (b0 == 0xE0U && (b1 == 0xB8U || b1 == 0xB9U)) { hasThai = true; break; }
+    }
+    if (!hasThai) return false;
+    bool changed = false;
+    out.clear();
+    out.reserve(text.size() + 16U);
+    const char* p = text.data();
+    const char* const end = text.data() + text.size();
+    while (p < end) {
+        const char* prev = p;
+        const unsigned char c0 = static_cast<unsigned char>(*p++);
+        uint32_t cp = c0;
+        if (c0 < 0x80U) {
+            cp = c0;
+        } else if ((c0 & 0xE0U) == 0xC0U && p < end) {
+            const unsigned char c1 = static_cast<unsigned char>(*p++);
+            cp = ((c0 & 0x1FU) << 6U) | (c1 & 0x3FU);
+        } else if ((c0 & 0xF0U) == 0xE0U && p + 1 < end) {
+            const unsigned char c1 = static_cast<unsigned char>(*p++);
+            const unsigned char c2 = static_cast<unsigned char>(*p++);
+            cp = ((c0 & 0x0FU) << 12U) | ((c1 & 0x3FU) << 6U) | (c2 & 0x3FU);
+        } else if ((c0 & 0xF8U) == 0xF0U && p + 2 < end) {
+            const unsigned char c1 = static_cast<unsigned char>(*p++);
+            const unsigned char c2 = static_cast<unsigned char>(*p++);
+            const unsigned char c3 = static_cast<unsigned char>(*p++);
+            cp = ((c0 & 0x07U) << 18U) | ((c1 & 0x3FU) << 12U) | ((c2 & 0x3FU) << 6U) | (c3 & 0x3FU);
+        }
+        if (cp >= 0x00C0U && cp <= 0x024FU) {
+            if (const char* th = LookupExtendedThaiComboUtf8(cp); th != nullptr) {
+                out.append(th);
+                changed = true;
+                continue;
+            }
+        }
+        out.append(prev, static_cast<size_t>(p - prev));
+    }
+    // Normalize Nikhahit + Sara Aa (à¹à¸²) -> Sara Am (à¸³)
+    const std::string_view nikhahitAa("\xE0\xB9\x8D\xE0\xB8\xB2", 6U);
+    size_t pos = 0U;
+    while ((pos = out.find(nikhahitAa, pos)) != std::string::npos) {
+        out.replace(pos, 6U, "\xE0\xB8\xB3", 3U);
+        changed = true;
+        pos += 3U;
+    }
+    return changed;
+}
+
 inline std::string_view TranslateThaiUiView(std::string_view text, std::string& scratch) {
     if (text.empty() || !ThaiMenuFontLoaded()) return text;
     const auto& dict = ThaiUiDictionary();
@@ -481,6 +602,9 @@ inline std::string_view TranslateThaiUiView(std::string_view text, std::string& 
     if (text.size() > 11U && text.compare(text.size() - 11U, 11U, " / 100 Found") == 0) {
         scratch.assign(text.substr(0U, text.size() - 11U));
         scratch.append(" / 100 \xE0\xB8\x95\xE0\xB8\xB1\xE0\xB8\xA7");
+        return scratch;
+    }
+    if (DecodeExtendedThaiInPlace(text, scratch)) {
         return scratch;
     }
     return text;
