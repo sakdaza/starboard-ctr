@@ -129,6 +129,7 @@ struct ScopedSwitchExitTeardown {
             VideoCaptureActive = false;
         }
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
         Sm3dlNativeGame::ShutdownSwitchSockets();
 #endif
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)

@@ -1923,6 +1923,7 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                                             reinterpret_cast<u64>(backing), totalSize);
         if (R_SUCCEEDED(rc)) {
             bool permsOk = true;
+            bool allRollbackUnmapped = true;
             for (const SwitchElfSegment& seg : layout.Segments) {
                 u32 perm = Perm_R;
                 if ((seg.Flags & SwitchElfLayout::kPfX) != 0U) {
@@ -1942,6 +1943,7 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                             reinterpret_cast<u64>(static_cast<uint8_t*>(backing) + it->Offset),
                             it->Size);
                         if (R_FAILED(unmapRc)) {
+                            allRollbackUnmapped = false;
                             std::fprintf(
                                 stderr,
                                 "SM3DL_SWITCH_ELF rollback svcUnmapProcessCodeMemory off=0x%llx size=0x%llx rc=0x%x\n",
@@ -1962,6 +1964,15 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                 mMappingMode = "process-code-memory";
                 backing = nullptr;
                 mappedProcessCodeMem = true;
+            } else if (!allRollbackUnmapped) {
+                // Keep backing and the code-region reservation pinned rather than
+                // freeing still-mapped pages or reusing the same loadBias.
+                char buf[128];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "svcSetProcessMemoryPermission failed rc=0x%x and rollback unmap was incomplete",
+                    static_cast<unsigned>(rc));
+                return SetError(error, buf);
             } else if (!hasCodeMemory) {
                 std::free(backing);
                 cleanupReservation();
