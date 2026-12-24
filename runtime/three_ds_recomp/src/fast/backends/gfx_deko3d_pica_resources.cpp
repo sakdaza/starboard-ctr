@@ -77,6 +77,11 @@ size_t PicaBaseLevelBytes(uint8_t format, uint32_t width, uint32_t height) {
     return format < std::size(kBits) ? static_cast<size_t>(width) * height * kBits[format] / 8U : 0U;
 }
 
+// Largest non-UI texture (texels) whose base level is decoded on the CPU just
+// to compute its legacy pack hash after a modern miss (64x64: a few tens of
+// microseconds, once per texture).
+constexpr uint32_t kPackLegacyFallbackMaxTexels = 64U * 64U;
+
 struct ColorTransformMatch {
     uint64_t NativeHash = 0U;
     uint64_t LegacyHash = 0U;
@@ -455,6 +460,11 @@ bool PicaResources::Init(Device& device) {
         std::fclose(dump);
         mDumpTextures = first != '0';
     }
+    if (std::FILE* legacy = std::fopen(SwitchPath("config/texture_pack_legacy_fallback").c_str(), "rb")) {
+        const int first = std::fgetc(legacy);
+        std::fclose(legacy);
+        mTexturePackLegacyFallback = first != '0';
+    }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
     Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %ux",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20), mUniformTrim ? 1 : 0,
@@ -681,6 +691,47 @@ void PicaResources::EnsureTexturePackConfigured() {
     packRuntime.Configure(configuration);
     mTexturePackRuntimeConfigured = true;
     mLastTexturePackDownscaleShift = configuration.DownscaleShift;
+}
+
+::Sm3dl::Renderer::AzaharTextureResolveResult PicaResources::RetryPackWithLegacyHash(
+    ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime,
+    const ::Sm3dl::Renderer::AzaharTextureRequest& firstRequest, const Renderer3ds::PicaTextureView& view,
+    bool uiTexture, std::span<const uint8_t> decodedBaseRgba8,
+    const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed) {
+    if (!mTexturePackLegacyFallback || missed.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing ||
+        !packRuntime.PackUsesNewHash()) {
+        return missed;
+    }
+    const uint32_t texels = static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height);
+    std::shared_ptr<Sm3dl::PicaPredecodedTexture> decoded;
+    std::span<const uint8_t> rgba = decodedBaseRgba8;
+    if (view.NativeFormat >= 5U && rgba.empty()) {
+        if (!uiTexture && texels > kPackLegacyFallbackMaxTexels) {
+            return missed;
+        }
+        decoded = Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
+        if (decoded == nullptr || decoded->Mips.empty() ||
+            decoded->Mips[0].size() != static_cast<size_t>(texels) * 4U) {
+            return missed;
+        }
+        rgba = std::span<const uint8_t>(decoded->Mips[0]);
+    }
+    ::Sm3dl::Renderer::AzaharTextureRequest request = firstRequest;
+    request.NativeRgba8 = rgba;
+    request.LegacyHashFallback = true;
+    const auto retried = packRuntime.ResolveOrQueue(request);
+    if (retried.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Missing ||
+        retried.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Failed ||
+        retried.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Disabled) {
+        return missed;
+    }
+    ++mStats.TexturePackLegacyFallbackHits;
+    if (mTexturePackTrace) {
+        Log("texpack-legacy: %ux%u fmt=%u ui=%d modern=%016llX legacy=%016llX", view.Width, view.Height,
+            view.NativeFormat, uiTexture ? 1 : 0, static_cast<unsigned long long>(missed.NativeHash),
+            static_cast<unsigned long long>(retried.NativeHash));
+    }
+    return retried;
 }
 
 void PicaResources::TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
@@ -1552,7 +1603,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
             if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures) {
-                resolved = packRuntime.ResolveOrQueue({
+                const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
                     .Width = static_cast<uint16_t>(view.Width),
                     .Height = static_cast<uint16_t>(view.Height),
                     .NativeFormat = view.NativeFormat,
@@ -1564,12 +1615,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .UiTexture = allowUiUpscale,
                     .SyncWaitMs = syncWaitMs,
                     .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
-                });
+                };
+                resolved = packRuntime.ResolveOrQueue(packRequest);
+                resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, resolved);
             } else {
                 auto baseDecoded =
                     Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
                 if (baseDecoded != nullptr && !baseDecoded->Mips.empty()) {
-                    resolved = packRuntime.ResolveOrQueue({
+                    const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
                         .Width = static_cast<uint16_t>(view.Width),
                         .Height = static_cast<uint16_t>(view.Height),
                         .NativeFormat = view.NativeFormat,
@@ -1581,7 +1634,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         .UiTexture = allowUiUpscale,
                         .SyncWaitMs = syncWaitMs,
                         .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
-                    });
+                    };
+                    resolved = packRuntime.ResolveOrQueue(packRequest);
+                    resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale,
+                                                       packRequest.NativeRgba8, resolved);
                 }
             }
             if (syncWaitMs != 0U) {
@@ -1878,7 +1934,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                    : kLiveFrameSyncPackWaitBudgetMs;
                 const auto waitStart =
                     syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                pack = packRuntime.ResolveOrQueue({
+                const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
                     .Width = static_cast<uint16_t>(view.Width),
                     .Height = static_cast<uint16_t>(view.Height),
                     .NativeFormat = view.NativeFormat,
@@ -1889,7 +1945,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .UiTexture = allowUiUpscale,
                     .SyncWaitMs = syncWaitMs,
                     .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
-                });
+                };
+                pack = packRuntime.ResolveOrQueue(packRequest);
+                pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, pack);
                 if (syncWaitMs != 0U) {
                     mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1979,7 +2037,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                : kLiveFrameSyncPackWaitBudgetMs;
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            pack = packRuntime.ResolveOrQueue({
+            const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
                 .Width = static_cast<uint16_t>(view.Width),
                 .Height = static_cast<uint16_t>(view.Height),
                 .NativeFormat = view.NativeFormat,
@@ -1990,7 +2048,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 .UiTexture = allowUiUpscale,
                 .SyncWaitMs = syncWaitMs,
                 .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
-            });
+            };
+            pack = packRuntime.ResolveOrQueue(packRequest);
+            pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, packRequest.NativeRgba8, pack);
             if (syncWaitMs != 0U) {
                 mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
