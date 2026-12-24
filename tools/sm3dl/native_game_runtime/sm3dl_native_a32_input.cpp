@@ -416,10 +416,19 @@ NativeA32TouchMapping MapHostPointerToNativeA32Touch(
                     validUpper ? upperLogicalWidth : static_cast<float>(hostWidth);
                 const float upH =
                     validUpper ? upperLogicalHeight : static_cast<float>(hostHeight);
-                return Sm3dl::Renderer::MapUiOverlayLayoutPoint(
-                    hostWidth, hostHeight, presentationWidth, presentationHeight,
+                const bool hasCrop =
+                    pipCropRight > pipCropLeft && pipCropBottom > pipCropTop;
+                const float logicalW = hasCrop ? (pipCropRight - pipCropLeft) : presentationWidth;
+                const float logicalH = hasCrop ? (pipCropBottom - pipCropTop) : presentationHeight;
+                auto mapped = Sm3dl::Renderer::MapUiOverlayLayoutPoint(
+                    hostWidth, hostHeight, logicalW, logicalH,
                     upW, upH, static_cast<float>(pointerX),
                     static_cast<float>(pointerY), *overlayLayout);
+                if (hasCrop && mapped.Inside) {
+                    mapped.X += pipCropLeft;
+                    mapped.Y += pipCropTop;
+                }
+                return mapped;
             }
             return Sm3dl::Renderer::MapUiCenteredOverlayPoint(
                 hostWidth, hostHeight, presentationWidth, presentationHeight,

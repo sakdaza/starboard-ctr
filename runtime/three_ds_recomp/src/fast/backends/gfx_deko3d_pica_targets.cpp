@@ -387,7 +387,8 @@ void PicaTargets::BeginFrame(uint64_t frame) {
         mRenderFlags ^= DkImageFlags_HwCompression;
         InvalidateTargetL1();
         for (auto it = mTargets.begin(); it != mTargets.end();) {
-            if (it->first.Width == Sm3dl::NativeTopScreenTargetWidth() && it->first.Height == kTopScreenPhysicalHeight) {
+            if (IsPicaTopScreenTargetExtent(it->first.Width, it->first.Height,
+                                            Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
                 (void)RetireTarget(it->second);
                 it = mTargets.erase(it);
             } else {
@@ -484,7 +485,8 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     }
     target.Alloc = target.Extent;
     target.DynamicEligible =
-        key.Width == Sm3dl::NativeTopScreenTargetWidth() && key.Height == kTopScreenPhysicalHeight;
+        IsPicaTopScreenTargetExtent(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                    kTopScreenPhysicalHeight);
     target.Id = mNextId++;
     target.Bytes = bytes;
     target.LastUsedFrame = mFrame;

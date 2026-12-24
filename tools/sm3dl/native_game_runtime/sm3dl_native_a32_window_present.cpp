@@ -688,6 +688,12 @@ void NativeA32WindowSession::PresentVisualFrame(
     ::Sm3dl::Renderer::UiSplitPresentation splitPresent{};
     NormalizedPresentRect topPresentRect{};
     NormalizedPresentRect bottomModalPresentRect{};
+    const auto *modalCropSpecPresent =
+        (presentModalNow && ovPresent.AutoModalActive &&
+         ovPresent.AutoModeRule != nullptr &&
+         ovPresent.AutoModeRule->CardSpec.HasCrop())
+            ? &ovPresent.AutoModeRule->CardSpec
+            : nullptr;
     if (presentModalNow) {
       const bool sidePanelDockedPresent =
           widescreenFilterStorage.has_value() && widescreenFilterStorage->UpperModalPanelActive();
@@ -695,9 +701,19 @@ void NativeA32WindowSession::PresentVisualFrame(
           Sm3dlNativeGame::ResolveActiveOverlayLayout(
               titleProfile, bottomScreenOverlayTabs, ovPresent.BootPhase,
               ovPresent.AutoModeRule, sidePanelDockedPresent);
+      const float modalLogicalW =
+          modalCropSpecPresent != nullptr
+              ? static_cast<float>(modalCropSpecPresent->CropRight -
+                                   modalCropSpecPresent->CropLeft)
+              : 320.0F;
+      const float modalLogicalH =
+          modalCropSpecPresent != nullptr
+              ? static_cast<float>(modalCropSpecPresent->CropBottom -
+                                   modalCropSpecPresent->CropTop)
+              : 240.0F;
       splitPresent = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
           guestFrameBeginWidth, guestFrameBeginHeight,
-          320.0F, 240.0F, upperLogicalW, upperLogicalH,
+          modalLogicalW, modalLogicalH, upperLogicalW, upperLogicalH,
           activeLayoutPresent);
       if (splitPresent.SplitsUpper && splitPresent.UpperRect.Valid()) {
         topPresentRect = NormalizeUiRect(
@@ -1892,6 +1908,14 @@ void NativeA32WindowSession::PresentVisualFrame(
                 : titleProfile.CornerMinimap;
         if (presentModalNow) {
           ApplyPresentRect(bottomTransfer, bottomModalPresentRect);
+          if (modalCropSpecPresent != nullptr) {
+            Sm3dlNativeGame::ApplyCornerMinimapScanoutCrop(
+                bottomTransfer,
+                modalCropSpecPresent->CropLeft,
+                modalCropSpecPresent->CropTop,
+                modalCropSpecPresent->CropRight,
+                modalCropSpecPresent->CropBottom);
+          }
         } else {
           ApplyPresentRect(bottomTransfer, {});
           if (activeCornerSpec.HasCrop()) {

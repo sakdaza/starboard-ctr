@@ -6644,6 +6644,51 @@ void TestCtrWidescreenFilter() {
         Require(xCorner == yCornerWhenXAbsent && yCornerWhenXPresent > xCorner + 20,
                 "Y slot must sit flush at 384 when X is absent and shift cleanly left of X (356) once X unlocks");
     }
+
+    // 15. Title-gated depth-tested ortho widening (WidenDepthTestedOrthoDraws)
+    //     and wideFactor == 1.0F filter operation (single-screen HUD without 16:9).
+    {
+        // (a) Default (WidenDepthTestedOrthoDraws=false): depth-tested fullscreen ortho
+        //     quad takes the 2D stretch path and does not set SawUpper3dSceneDraw.
+        CtrWidescreenFilter defaultFilter(queue, mem, kWide);
+        auto depthOrthoFull = makeUpperOrthoRect(0.0F, 0.0F, 400.0F, 240.0F);
+        depthOrthoFull.Registers[0x107U] = 0x1F01U; // depth test enabled + RGBA write
+        Require(defaultFilter.SubmitDrawPacket(depthOrthoFull), "default depth-tested ortho");
+        const auto defaultBatch = queue.TakePendingBatch();
+        Require(defaultBatch.Draws.size() == 1U &&
+                    defaultBatch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                    defaultFilter.Stats().UpperOrthoStretchedDraws == 1U &&
+                    defaultFilter.Stats().UpperPerspectiveDraws == 0U &&
+                    !defaultFilter.SawUpper3dSceneDraw(),
+                "WidenDepthTestedOrthoDraws=false must keep depth-tested fullscreen ortho on 2D stretch path");
+
+        // (b) Opt-in (WidenDepthTestedOrthoDraws=true, wideFactor > 1.0F): depth-tested
+        //     ortho world draw widens projection row 1 by 1/wideFactor and sets SawUpper3dSceneDraw.
+        CtrWidescreenFilter sideFilter(queue, mem, kWide);
+        sideFilter.SetWidenDepthTestedOrthoDraws(true);
+        auto depthOrthoWorld = makeUpperOrthoRect(40.0F, 20.0F, 360.0F, 220.0F);
+        depthOrthoWorld.Registers[0x107U] = 0x1F01U;
+        Require(sideFilter.SubmitDrawPacket(depthOrthoWorld), "nsmb2 depth-tested ortho world");
+        const auto sideBatch = queue.TakePendingBatch();
+        Require(sideBatch.Draws.size() == 1U &&
+                    sideBatch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                    Near(sideBatch.Draws[0].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F) &&
+                    sideFilter.Stats().UpperPerspectiveDraws == 1U &&
+                    sideFilter.SawUpper3dSceneDraw(),
+                "WidenDepthTestedOrthoDraws=true must widen depth-tested ortho draws and mark 3D scene seen");
+
+        // (c) wideFactor == 1.0F (config/widescreen=0): never emits widescreen placement
+        //     override, while still setting SawUpper3dSceneDraw for depth-tested ortho world.
+        CtrWidescreenFilter narrowFilter(queue, mem, 1.0F);
+        narrowFilter.SetWidenDepthTestedOrthoDraws(true);
+        Require(narrowFilter.SubmitDrawPacket(depthOrthoWorld), "wide=1.0 depth-tested ortho");
+        const auto narrowBatch = queue.TakePendingBatch();
+        Require(narrowBatch.Draws.size() == 1U &&
+                    narrowBatch.Draws[0].State.Viewport.WidePlacement == 0U &&
+                    Near(narrowBatch.Draws[0].Packet.VertexShader.FloatUniforms[87][1], 1.0F, 1e-4F) &&
+                    narrowFilter.SawUpper3dSceneDraw(),
+                "wideFactor=1.0 must skip widescreen overrides while tracking upper world draws");
+    }
 }
 
 void TestMapRevealWipeAndFileSelectFade() {

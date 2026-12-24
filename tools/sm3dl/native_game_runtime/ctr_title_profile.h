@@ -120,6 +120,10 @@ struct CtrTitleProfile {
     // Widen the 5:3 (240x400) upper screen to 16:9 via CtrWidescreenFilter when
     // SingleScreen is false (title keeps its own separate lower screen pass).
     bool WidescreenUpperScreen = false;
+    // Widen depth-tested orthographic upper-screen world draws (2.5D sidescrollers
+    // such as NSMB2) across 16:9 by scaling the presented-X projection row by
+    // 1/wideFactor instead of treating them as 2D HUD overlays.
+    bool WidenDepthTestedOrthoDraws = false;
     // Present the toggled lower screen as a large centered overlay (~76% height)
     // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
     bool BottomScreenCenteredOverlay = false;
@@ -504,6 +508,9 @@ struct CtrTitleProfile {
         // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
         // is sliding partly off the 320x240 lower screen edge.
         float OffscreenSlideMargin = 0.0F;
+        // Optional texture0 dimension filter (0 = any).
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }

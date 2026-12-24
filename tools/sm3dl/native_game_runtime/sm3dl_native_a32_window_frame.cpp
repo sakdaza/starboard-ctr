@@ -978,7 +978,6 @@ bool NativeA32WindowSession::RunFrame() {
       const bool preTitleOnlyDialog =
           widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
           !widescreenFilterStorage->LowerSubtitleStripActive() &&
-          titleProfile.WidescreenUpperScreen &&
           !widescreenFilterStorage->SawUpper3dSceneDraw();
       if (preTitleOnlyDialog) {
         // A pre-title boot dialog (such as first-run save creation) closed
@@ -1673,8 +1672,17 @@ bool NativeA32WindowSession::RunFrame() {
   const bool lowerScreenPictureInPicture =
       ovPreInput.ModalOpen || ovPreInput.CornerVisible;
   const bool lowerScreenCenteredOverlay = ovPreInput.ModalOpen;
+  const auto *modalCropSpecPre =
+      (lowerScreenCenteredOverlay && ovPreInput.AutoModalActive &&
+       ovPreInput.AutoModeRule != nullptr &&
+       ovPreInput.AutoModeRule->CardSpec.HasCrop())
+          ? &ovPreInput.AutoModeRule->CardSpec
+          : nullptr;
+  const auto &inputCropSpecPre =
+      modalCropSpecPre != nullptr ? *modalCropSpecPre : activeCornerSpecPre;
   const bool useCornerCropForInput =
-      !lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop();
+      modalCropSpecPre != nullptr ||
+      (!lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop());
   const bool sidePanelDockedPre =
       widescreenFilterStorage.has_value() && widescreenFilterStorage->UpperModalPanelActive();
   const auto activeOverlayLayoutPre =
@@ -1714,10 +1722,10 @@ bool NativeA32WindowSession::RunFrame() {
                          guestMotionActive,
                          cornerTopRight,
                          lowerScreenCenteredOverlay ? 0.0F : activeCornerSpecPre.HeightFraction,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropLeft) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropTop) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropRight) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropBottom) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropLeft) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropTop) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropRight) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropBottom) : 0.0F,
                          lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
                          upperScreenLogicalW,
                          upperScreenLogicalH);
@@ -2833,8 +2841,23 @@ bool NativeA32WindowSession::RunFrame() {
         const auto activeLayoutPost = Sm3dlNativeGame::ResolveActiveOverlayLayout(
             titleProfile, bottomScreenOverlayTabs, ovPost.BootPhase,
             ovPost.AutoModeRule, upperModalPanelNow);
+        const auto *modalCropSpecPost =
+            (ovPost.AutoModalActive && ovPost.AutoModeRule != nullptr &&
+             ovPost.AutoModeRule->CardSpec.HasCrop())
+                ? &ovPost.AutoModeRule->CardSpec
+                : nullptr;
+        const float modalLogicalWPost =
+            modalCropSpecPost != nullptr
+                ? static_cast<float>(modalCropSpecPost->CropRight -
+                                     modalCropSpecPost->CropLeft)
+                : 320.0F;
+        const float modalLogicalHPost =
+            modalCropSpecPost != nullptr
+                ? static_cast<float>(modalCropSpecPost->CropBottom -
+                                     modalCropSpecPost->CropTop)
+                : 240.0F;
         const auto splitLayout = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
-            width, height, 320.0F, 240.0F,
+            width, height, modalLogicalWPost, modalLogicalHPost,
             upperScreenLogicalW, upperScreenLogicalH, activeLayoutPost);
         const auto &overlayRect = splitLayout.LowerRect;
         if (overlayRect.Valid()) {

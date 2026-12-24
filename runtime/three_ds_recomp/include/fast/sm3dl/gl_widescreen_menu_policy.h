@@ -371,7 +371,9 @@ struct GlWidescreenPresentedAxisInput {
     bool GuestScissor = false;
     std::uint16_t ScissorY1 = 0;
     std::uint16_t ScissorY2 = 0;
-    std::uint16_t FramebufferHeight = 0; // 400 on the top screen
+    std::uint16_t FramebufferHeight = 0; // 400 (or padded 416) on the top screen
+    std::uint16_t ActiveContentHeight = 0; // 0 = use FramebufferHeight; 400 for padded 416
+    float ActiveContentOriginY = 0.0F;     // native Y of active LCD start inside padded target
     std::uint32_t TargetHeight = 0;      // widened target (pixels)
     float ResolutionScale = 1.0F;        // pixels per native pixel (canvas)
     float TargetScaleY = 1.0F;           // pixels per native pixel (stretched)
@@ -391,12 +393,19 @@ struct GlWidescreenPresentedAxis {
     const GlWidescreenPresentedAxisInput& input) noexcept {
     const bool canvas = placement.Canvas && !placement.FillTarget;
     const float scale = canvas ? input.ResolutionScale : input.TargetScaleY;
+    const bool paddedContent = input.ActiveContentHeight > 0U &&
+                               input.ActiveContentHeight < input.FramebufferHeight;
+    const float contentH = paddedContent ? static_cast<float>(input.ActiveContentHeight)
+                                         : static_cast<float>(input.FramebufferHeight);
+    const float originY = paddedContent ? input.ActiveContentOriginY : 0.0F;
+    const float visibleBegin = paddedContent ? (originY * input.TargetScaleY) : 0.0F;
+    const float visibleSpan =
+        paddedContent ? (contentH * input.TargetScaleY) : static_cast<float>(input.TargetHeight);
     const float offset =
-        canvas ? std::floor((static_cast<float>(input.TargetHeight) -
-                             static_cast<float>(input.FramebufferHeight) *
-                                 input.ResolutionScale) *
-                            0.5F *
-                            (1.0F + std::clamp(placement.CanvasShift, -1.0F, 1.0F)))
+        canvas ? (visibleBegin +
+                  std::floor((visibleSpan - contentH * input.ResolutionScale) * 0.5F *
+                             (1.0F + std::clamp(placement.CanvasShift, -1.0F, 1.0F))) -
+                  originY * input.ResolutionScale)
                : 0.0F;
     const auto edge = [&](float native) {
         return static_cast<std::int32_t>(std::lround(offset + native * scale));
@@ -407,8 +416,8 @@ struct GlWidescreenPresentedAxis {
     if (placement.FillTarget) {
         // The geometry reaches FillHorizontalExtent of the viewport: that extent is mapped to
         // the whole presented width of the target.
-        const float centre = static_cast<float>(input.TargetHeight) * 0.5F;
-        const float half = centre / std::max(placement.FillHorizontalExtent, 1.0e-3F);
+        const float centre = visibleBegin + visibleSpan * 0.5F;
+        const float half = (visibleSpan * 0.5F) / std::max(placement.FillHorizontalExtent, 1.0e-3F);
         axis.ViewportBegin = static_cast<std::int32_t>(std::floor(centre - half));
         axis.ViewportEnd = static_cast<std::int32_t>(std::ceil(centre + half));
     } else if (placement.CompensateWidening) {
@@ -430,10 +439,10 @@ struct GlWidescreenPresentedAxis {
     }
     if (canvas) {
         // What goes into the canvas never goes past it.
-        const auto canvasBegin = static_cast<std::int32_t>(offset);
+        const auto canvasBegin =
+            static_cast<std::int32_t>(std::lround(offset + originY * input.ResolutionScale));
         const auto canvasEnd = canvasBegin + static_cast<std::int32_t>(std::llround(
-            static_cast<double>(input.FramebufferHeight) *
-            static_cast<double>(input.ResolutionScale)));
+            static_cast<double>(contentH) * static_cast<double>(input.ResolutionScale)));
         axis.ScissorBegin = std::max(axis.ScissorBegin, canvasBegin);
         axis.ScissorEnd = std::min(axis.ScissorEnd, canvasEnd);
     }

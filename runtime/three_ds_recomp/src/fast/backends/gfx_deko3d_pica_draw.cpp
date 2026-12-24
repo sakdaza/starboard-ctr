@@ -893,6 +893,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         scissor = PlanPicaScissor(draw.ScissorMode, draw.ScissorX1, draw.ScissorY1, draw.ScissorX2, draw.ScissorY2,
                                   scale, target.Extent.Width, target.Extent.Height);
     } else {
+        if (draw.FramebufferHeight == 416U && draw.ViewportHeight >= 398.0F && draw.ViewportHeight <= 402.0F &&
+            draw.ViewportY >= 0.0F && draw.ViewportY <= 16.0F) {
+            mLastPaddedTopViewportY = draw.ViewportY;
+        }
+        const float activeOriginY = draw.FramebufferHeight == 416U ? mLastPaddedTopViewportY : 0.0F;
         const bool uniformsAvailable =
             draw.VertexUniformBytes.size() >= Sm3dl::kPicaPackedVertexFloatOffset + 4U * Sm3dl::kPicaPackedVec4Bytes;
         const bool hasProj = mWidescreenMenus && uniformsAvailable && draw.WidescreenPlacement == 0U;
@@ -906,7 +911,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                    entry.AnyCopyReference == anyCopyReference && entry.TexturesEmpty == texturesEmpty &&
                    entry.WidescreenPlacement == draw.WidescreenPlacement && entry.CompositionDomain == compDomain &&
                    entry.CompositionLayer == compLayer && entry.ScissorMode == draw.ScissorMode &&
-                   entry.WidescreenCanvasShift == draw.WidescreenCanvasShift && entry.ViewportX == draw.ViewportX &&
+                   entry.WidescreenCanvasShift == draw.WidescreenCanvasShift &&
+                   entry.ActiveContentOriginY == activeOriginY && entry.ViewportX == draw.ViewportX &&
                    entry.ViewportY == draw.ViewportY && entry.ViewportWidth == draw.ViewportWidth &&
                    entry.ViewportHeight == draw.ViewportHeight &&
                    (draw.ScissorMode != 3U ||
@@ -978,6 +984,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             axisInput.ScissorY1 = draw.ScissorY1;
             axisInput.ScissorY2 = draw.ScissorY2;
             axisInput.FramebufferHeight = draw.FramebufferHeight;
+            axisInput.ActiveContentHeight = draw.FramebufferHeight == 416U ? 400U : draw.FramebufferHeight;
+            axisInput.ActiveContentOriginY = activeOriginY;
             axisInput.TargetHeight = target.Extent.Height;
             axisInput.ResolutionScale = scale;
             axisInput.TargetScaleY = target.Extent.ScaleY;
@@ -1014,6 +1022,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 dst.CompositionLayer = compLayer;
                 dst.ScissorMode = draw.ScissorMode;
                 dst.WidescreenCanvasShift = draw.WidescreenCanvasShift;
+                dst.ActiveContentOriginY = activeOriginY;
                 dst.ViewportX = draw.ViewportX;
                 dst.ViewportY = draw.ViewportY;
                 dst.ViewportWidth = draw.ViewportWidth;

@@ -399,6 +399,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         void Reset() noexcept { *this = Deko3dDrawStateCache{}; }
     };
     bool mWidescreenMenus = true;
+    float mLastPaddedTopViewportY = 0.0F;
     bool mLastProjectionValid = false;
     std::array<uint8_t, 64> mLastProjectionBytes{};
     Sm3dl::GlProjectionScales mLastProjectionScales{};
@@ -414,6 +415,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t CompositionLayer = 0;
         uint8_t ScissorMode = 0;
         float WidescreenCanvasShift = 0.0F;
+        float ActiveContentOriginY = 0.0F;
         float ViewportX = 0.0F;
         float ViewportY = 0.0F;
         float ViewportWidth = 0.0F;

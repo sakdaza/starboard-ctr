@@ -411,6 +411,15 @@ struct PicaTargetExtent {
     float WideFactor = 1.0F;
 };
 
+[[nodiscard]] constexpr bool IsPicaTopScreenTargetExtent(uint32_t width, uint32_t height,
+                                                         uint32_t topWidth, uint32_t topHeight) noexcept {
+    if (width == topWidth && height == topHeight) {
+        return true;
+    }
+    // Padded single-eye top render targets (e.g. 256x416 for a 240x400 LCD).
+    return topWidth == 240U && topHeight == 400U && width == 256U && height == 416U;
+}
+
 // GetPicaGlTarget's extent: the native extent times the scale; a top-screen
 // target taller by the widescreen factor (> 1 only when enabled and the
 // window is wider than 5:3). Small auxiliary offscreen targets (<= 128x128,
@@ -420,8 +429,9 @@ struct PicaTargetExtent {
                                                            float widescreenFactor, uint32_t topWidth,
                                                            uint32_t topHeight) noexcept {
     constexpr float kMaxSmallOffscreenScale = 2.0F;
+    const bool isTopTarget = IsPicaTopScreenTargetExtent(width, height, topWidth, topHeight);
     const float effectiveScale =
-        (width <= 128U && height <= 128U && !(width == topWidth && height == topHeight))
+        (width <= 128U && height <= 128U && !isTopTarget)
             ? std::min(scale, kMaxSmallOffscreenScale)
             : scale;
     PicaTargetExtent extent;
@@ -429,7 +439,7 @@ struct PicaTargetExtent {
     extent.Width = ScaledExtent(width, effectiveScale);
     extent.Height = ScaledExtent(height, effectiveScale);
     extent.ScaleY = effectiveScale;
-    if (width == topWidth && height == topHeight && widescreenFactor > 1.0F) {
+    if (isTopTarget && widescreenFactor > 1.0F) {
         extent.Height = static_cast<uint32_t>(std::lround(static_cast<float>(extent.Height) * widescreenFactor));
         extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(height);
         extent.Wide = true;
@@ -968,14 +978,24 @@ static_assert(sizeof(PicaScanoutUvParams) == 48);
                 (static_cast<float>(vFirst) / static_cast<float>(outputHeight)) * contentH;
             const float endTexelV =
                 (static_cast<float>(vFirst + cropHeight) / static_cast<float>(outputHeight)) * contentH;
+            const auto ceilNonNeg = [](float v) constexpr noexcept {
+                if (v <= 0.0F) return 0.0F;
+                const float trunc = static_cast<float>(static_cast<uint32_t>(v));
+                return v > trunc + 1.0e-5F ? trunc + 1.0F : trunc;
+            };
+            const auto floorNonNeg = [](float v) constexpr noexcept {
+                if (v <= 0.0F) return 0.0F;
+                const float trunc = static_cast<float>(static_cast<uint32_t>(v));
+                return v >= trunc + 1.0F - 1.0e-5F ? trunc + 1.0F : trunc;
+            };
             out.OffsetU = startTexelU / allocW;
             out.OffsetV = startTexelV / allocH;
             out.ScaleU = (endTexelU - startTexelU) / allocW;
             out.ScaleV = (endTexelV - startTexelV) / allocH;
-            out.MinU = (startTexelU + 0.5F) / allocW;
-            out.MinV = (startTexelV + 0.5F) / allocH;
-            out.MaxU = (endTexelU - 0.5F) / allocW;
-            out.MaxV = (endTexelV - 0.5F) / allocH;
+            out.MinU = (ceilNonNeg(startTexelU) + 0.5F) / allocW;
+            out.MinV = (ceilNonNeg(startTexelV) + 0.5F) / allocH;
+            out.MaxU = (floorNonNeg(endTexelU) - 0.5F) / allocW;
+            out.MaxV = (floorNonNeg(endTexelV) - 0.5F) / allocH;
         } else {
             out.OffsetU = 0.0F;
             out.OffsetV = 0.0F;

@@ -1187,21 +1187,54 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
   }
 
+  const auto drainFillsAndTransfers = [&](uint64_t limitDrawId, size_t nextDrawPos,
+                                          bool trailing) -> bool {
+    while (true) {
+      const bool hasTransfer =
+          transferIndex < transfers.size() &&
+          (trailing || transfers[transferIndex].AfterDrawSubmissionId < limitDrawId);
+      const bool hasFill =
+          fillIndex < fills.size() &&
+          (trailing || fills[fillIndex].BeforeDrawSubmissionId <= limitDrawId);
+      if (!hasTransfer && !hasFill) {
+        return true;
+      }
+      bool runFillFirst = false;
+      if (hasFill && !hasTransfer) {
+        runFillFirst = true;
+      } else if (hasFill && hasTransfer) {
+        const auto &f = fills[fillIndex];
+        const auto &t = transfers[transferIndex];
+        if (f.BeforeDrawSubmissionId <= t.AfterDrawSubmissionId) {
+          runFillFirst = true;
+        } else if (f.BeforeDrawSubmissionId == t.AfterDrawSubmissionId + 1U) {
+          const uint64_t fOrder =
+              f.OrderCompletionId != 0U ? f.OrderCompletionId : f.CompletionId;
+          if (fOrder != 0U && t.CompletionId != 0U) {
+            runFillFirst = (fOrder <= t.CompletionId);
+          } else {
+            runFillFirst = trailing;
+          }
+        }
+      }
+      if (runFillFirst) {
+        if (!submitFill(fills[fillIndex++])) {
+          return false;
+        }
+      } else {
+        if (!submitTransfer(transfers[transferIndex++], nextDrawPos, fillIndex)) {
+          return false;
+        }
+      }
+    }
+  };
+
   for (size_t position = 0; position < sample.Draws.size(); ++position) {
     const size_t drawIndex = order[position];
     const auto &drawView = sample.Draws[drawIndex];
     const auto &draw = *drawView.BasePlan;
-    while (transferIndex < transfers.size() &&
-           transfers[transferIndex].AfterDrawSubmissionId < draw.SubmissionId) {
-      if (!submitTransfer(transfers[transferIndex++], position, fillIndex)) {
-        return false;
-      }
-    }
-    while (fillIndex < fills.size() &&
-           fills[fillIndex].BeforeDrawSubmissionId <= draw.SubmissionId) {
-      if (!submitFill(fills[fillIndex++])) {
-        return false;
-      }
+    if (!drainFillsAndTransfers(draw.SubmissionId, position, false)) {
+      return false;
     }
     if (drawIndex == depthPrepassAt) {
       // The depth-only copies, right before the picture's first draw (its
@@ -1263,7 +1296,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (draw.State.Framebuffer.ColorWriteEnabled && draw.State.Framebuffer.ColorPhysicalAddress != 0U) {
       const float drawVpHeight = draw.State.Viewport.HalfHeight * 2.0F;
       const bool upperOnlyDraw =
-          draw.State.Framebuffer.Width == 240U && draw.State.Framebuffer.Height == 400U &&
+          (draw.State.Framebuffer.Width == 240U || draw.State.Framebuffer.Width == 256U) &&
+          (draw.State.Framebuffer.Height == 400U || draw.State.Framebuffer.Height == 416U) &&
           drawVpHeight > 322.0F;
       setColorTargetUpperOnly(draw.State.Framebuffer.ColorPhysicalAddress, upperOnlyDraw);
     }
@@ -1277,15 +1311,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       }
     }
   }
-  while (fillIndex < fills.size()) {
-    if (!submitFill(fills[fillIndex++])) {
-      return false;
-    }
-  }
-  while (transferIndex < transfers.size()) {
-    if (!submitTransfer(transfers[transferIndex++], sample.Draws.size(), fills.size())) {
-      return false;
-    }
+  if (!drainFillsAndTransfers(UINT64_MAX, sample.Draws.size(), true)) {
+    return false;
   }
 
   if (kind == Sm3dlPicaPresentationExecutionKind::DependencyFlush) {

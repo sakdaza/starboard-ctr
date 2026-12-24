@@ -107,6 +107,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerHudMinLowerDraws = minLowerDraws;
     }
 
+    void SetWidenDepthTestedOrthoDraws(bool enabled) noexcept {
+        mWidenDepthTestedOrthoDraws = enabled;
+    }
+
     void SetLowerDrawProbes(const CtrTitleProfile::LowerDrawProbe* probes, size_t count) noexcept {
         mLowerDrawProbeCount = 0U;
         if (probes != nullptr) {
@@ -465,8 +469,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const uint32_t fbW = fbDims & 0x7FFU;
         const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
         const float vpHeight = Float24(registers[0x043U]) * 2.0F;
-        const bool isLowerDraw = (fbW == 240U && fbH == 320U) ||
-                                 (fbW == 240U && fbH == 400U && vpHeight > 0.0F && vpHeight <= 322.0F);
+        const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight);
         if (isLowerDraw) {
             return false;
         }
@@ -1005,6 +1008,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mLowerHudRegionCount = 0U;
     uint32_t mLowerHudMinLowerDraws = 0U;
     bool mLowerHudRequiresUpper3dScene = false;
+    bool mWidenDepthTestedOrthoDraws = false;
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};
     std::atomic<bool> mLowerHudSuppressed{false};
@@ -1060,8 +1064,20 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint64_t mLowerTransferCount = 0U;
     uint32_t mUpperTransfersThisFrame = 0U;
     uint32_t mUpperTransfersPerFrame = 0U;
+    [[nodiscard]] static constexpr bool IsUpperFramebufferDims(uint32_t fbW, uint32_t fbH) noexcept {
+        return (fbW == 240U || fbW == 256U) && (fbH == 400U || fbH == 416U);
+    }
+
+    [[nodiscard]] static constexpr bool IsLowerFramebufferDims(uint32_t fbW, uint32_t fbH,
+                                                               float vpHeight) noexcept {
+        return ((fbW == 240U || fbW == 256U) && fbH == 320U) ||
+               (IsUpperFramebufferDims(fbW, fbH) && vpHeight > 0.0F && vpHeight <= 322.0F);
+    }
+
     int32_t mLowerBaseCornerX = 0;
     int32_t mLowerBaseCornerY = 0;
+    int32_t mUpperBaseCornerX = 0;
+    int32_t mUpperBaseCornerY = 0;
     std::optional<uint32_t> mLastUpperColorPhys;
     std::optional<uint32_t> mLowerPassColorPhys;
     bool mSawLowerPassToSameTarget = false;

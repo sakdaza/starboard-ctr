@@ -3303,6 +3303,7 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
     {
         std::lock_guard pendingGuard(mPendingMutex);
         MoveStagedDrawsToPendingLocked();
+        const uint64_t batchOrderCompletionId = mNextCompletionId;
         for (const auto& item : translated) {
             const auto& fill = command.Fills[item.Index];
             std::optional<Sm3dlPicaInterruptId> interrupt;
@@ -3327,14 +3328,15 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
                     mHasPending.store(true, std::memory_order_release);
                 }
                 mHeldColorFill = Sm3dlPicaMemoryFillSubmission{
-                    0U, mNextSubmissionId, item.Start, item.End, fill.Value, fill.Control, std::nullopt};
+                    0U, mNextSubmissionId, item.Start, item.End, fill.Value, fill.Control,
+                    std::nullopt, batchOrderCompletionId};
                 continue;
             }
             const uint64_t completionId =
                 interrupt.has_value() ? mNextCompletionId++ : 0U;
             mPendingMemoryFills.push_back(
                 {completionId, mNextSubmissionId, item.Start, item.End,
-                 fill.Value, fill.Control, interrupt});
+                 fill.Value, fill.Control, interrupt, batchOrderCompletionId});
             mHasPending.store(true, std::memory_order_release);
             if (mHasRawCopyProducers.load(std::memory_order_acquire)) [[unlikely]] {
                 const size_t fillBytes = static_cast<size_t>(item.End - item.Start);
@@ -3370,6 +3372,7 @@ void Sm3dlNativePicaSubmissionQueue::RestoreHeldColorFill() {
     mHeldColorFill->BeforeDrawSubmissionId = mNextSubmissionId;
     {
         std::lock_guard pendingGuard(mPendingMutex);
+        mHeldColorFill->OrderCompletionId = mNextCompletionId;
         MoveStagedDrawsToPendingLocked();
         mPendingMemoryFills.push_back(*mHeldColorFill);
         mHasPending.store(true, std::memory_order_release);
@@ -3394,6 +3397,7 @@ void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
     fill.EndPhysicalAddress = newStartPhysicalAddress + length;
     {
         std::lock_guard pendingGuard(mPendingMutex);
+        fill.OrderCompletionId = mNextCompletionId;
         MoveStagedDrawsToPendingLocked();
         mPendingMemoryFills.push_back(fill);
         mHasPending.store(true, std::memory_order_release);
