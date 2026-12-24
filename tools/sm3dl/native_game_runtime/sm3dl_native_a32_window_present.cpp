@@ -740,8 +740,28 @@ void NativeA32WindowSession::PresentVisualFrame(
         // guest-memory reads the renderer needs. The rest runs as one
         // render command, in renderer order.
         auto topSelection = selected->second;
+        const uint32_t rawTopOffset =
+            matchedTopAddress >= topSelection.Transfer.OutputAddress
+                ? (matchedTopAddress - topSelection.Transfer.OutputAddress)
+                : 0U;
+        const uint32_t excludeTopAddress =
+            (topFramebuffer->AddressRight != 0U &&
+             topFramebuffer->AddressRight != topFramebuffer->AddressLeft)
+                ? ((matchedTopAddress == topFramebuffer->AddressLeft)
+                       ? topFramebuffer->AddressRight
+                       : topFramebuffer->AddressLeft)
+                : 0U;
         Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(
             topSelection, matchedTopAddress, 240U, 400U);
+        const bool candidateTopWithheld =
+            widescreenFilterStorage.has_value() &&
+            widescreenFilterStorage->HasWithheldUpperTransferFor(matchedTopAddress);
+        auto resolvedTop = Sm3dlNativeGame::ResolveMonotonicTopTransferSelection(
+            displayTransfersByOutput, matchedTopAddress, topSelection,
+            candidateTopWithheld, picaPresentationScheduler.PendingDrawCount(),
+            lastSelectedTopTransferCompletionId, lastSelectedTopTransfer,
+            topDisplayOutputs, excludeTopAddress, rawTopOffset);
+        topSelection = std::move(resolvedTop.Selection);
         std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>
             completedFrame;
         // Guest frames completed before the selected one while the host
@@ -749,10 +769,10 @@ void NativeA32WindowSession::PresentVisualFrame(
         std::shared_ptr<std::vector<Sm3dlNativeGame::Sm3dlPicaVisualFrame>>
             supersededFrames;
         std::vector<Fast::Sm3dl::GrassInteractor> frameActors;
-        if (topSelection.CompletionId !=
-            lastSelectedTopTransferCompletionId) {
+        if (resolvedTop.ShouldFinishFrame) {
           lastSelectedTopTransferCompletionId =
               topSelection.CompletionId;
+          lastSelectedTopTransfer = topSelection;
           ++picaStats.SelectedTopTransferCount;
           auto finishedFrames = picaPresentationScheduler.FinishFrames(
               topSelection, topDisplayOutputs,

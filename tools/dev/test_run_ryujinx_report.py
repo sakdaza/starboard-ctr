@@ -45,7 +45,7 @@ class ParseRyujinxReportTests(unittest.TestCase):
             with open(os.path.join(tmp, "logs", "stderr.log"), "w") as fh:
                 fh.write(
                     "SM3DL_BOOT_MAIN patch_cache=hit patch_ms=1.8 plugin_ms=94.2\n"
-                    "SM3DL_LANGUAGE detected=5 configured=auto active=de(3) switch_sys=3\n"
+                    "SM3DL_LANGUAGE detected=5 configured=auto active=de(3) ui=de switch_sys=3\n"
                     "SM3DL_BOOT stage=runtime_loop ms=420\n"
                     "SM3DL_BOOT stage=preparation_done ms=485\n"
                     "SM3DL_STAGE: enter stage=FirstStage (world=W1 idx=1 course=1)\n"

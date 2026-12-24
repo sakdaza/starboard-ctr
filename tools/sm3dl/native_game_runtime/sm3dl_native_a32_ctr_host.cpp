@@ -537,6 +537,8 @@ void NativeA32CtrHostServices::ClassifyKernelObject(
             object.Service = KernelServiceKind::AptU;
         } else if (suffix == "ir:rst") {
             object.Service = KernelServiceKind::IrRst;
+        } else if (suffix == "ir:USER") {
+            object.Service = KernelServiceKind::IrUser;
         } else if (suffix == "y2r:u") {
             object.Service = KernelServiceKind::Y2rU;
         } else if (suffix == "cfg:u") {
@@ -1998,6 +2000,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             return HandleIrRstRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
         }
+        case KernelServiceKind::IrUser: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleIrUserRequest(state, memory, context, sessionType,
+                                       commandBuffer, std::move(event));
+        }
         case KernelServiceKind::Y2rU: {
             const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleY2rRequest(state, memory, context, sessionType,
@@ -2091,7 +2098,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                 if (isAptAlias || serviceName == "fs:USER" ||
                     serviceName == "gsp::Gpu" || serviceName == "dsp::DSP" ||
                     serviceName == "cfg:u" || serviceName == "hid:USER" ||
-                    serviceName == "ir:rst" || serviceName == "ndm:u" || serviceName == "y2r:u" ||
+                    serviceName == "ir:rst" || serviceName == "ir:USER" ||
+                    serviceName == "ndm:u" || serviceName == "y2r:u" ||
                     serviceName == "frd:u" || serviceName == "frd:a" ||
                     serviceName == "ptm:u") {
                     const uint32_t session = CreateHandle(
@@ -2219,6 +2227,42 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             state.r[0] = kResultSuccess;
             state.r[1] = CreateHandle("process");
         }
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x3D: {
+        // OutputDebugString(const char* str r0, s32 size r1).
+        // Used by guest code and mod patches for diagnostic debug output.
+        event.Name = "OutputDebugString";
+        const uint32_t strAddr = state.r[0];
+        const int32_t rawLen = static_cast<int32_t>(state.r[1]);
+        event.Detail = static_cast<uint32_t>(rawLen > 0 ? rawLen : 0);
+        if (rawLen > 0 && strAddr != 0U) {
+            static std::atomic<uint32_t> sDebugStringCount{0U};
+            if (sDebugStringCount.load(std::memory_order_relaxed) < 64U &&
+                sDebugStringCount.fetch_add(1U, std::memory_order_relaxed) < 64U) {
+                const size_t copyLen =
+                    std::min<size_t>(static_cast<size_t>(rawLen), 255U);
+                std::array<uint8_t, 256U> raw{};
+                if (memory.ReadBytes(strAddr, std::span<uint8_t>(raw.data(), copyLen))) {
+                    char clean[256U];
+                    size_t outLen = 0U;
+                    for (size_t i = 0U; i < copyLen; ++i) {
+                        const uint8_t ch = raw[i];
+                        if (ch == 0U) {
+                            break;
+                        }
+                        clean[outLen++] = (ch >= 0x20U && ch <= 0x7EU) ? static_cast<char>(ch) : ' ';
+                    }
+                    clean[outLen] = '\0';
+                    if (outLen > 0U) {
+                        std::fprintf(stderr, "SM3DL_GUEST_DEBUG %s\n", clean);
+                    }
+                }
+            }
+        }
+        state.r[0] = kResultSuccess;
+        event.Handled = true;
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     }

@@ -1239,16 +1239,19 @@ void NativeA32WindowSession::Setup() {
           titleProfile.DialogTransform.Valid() || titleProfile.ModalPanelTransform.Valid() ||
           titleProfile.FilterSkipsRightEye || !dumpSpec.empty();
       if (wantFilter) {
-        if (wideFactor > 1.0F) {
-          Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+        if (wideFactor > 1.0F || titleProfile.TopScreenTargetWidth != 240U) {
+          Fast::Sm3dl::SetNativeTopScreenTargetWidth(titleProfile.TopScreenTargetWidth);
         }
         auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
+        filter.SetUpperTargetWidth(titleProfile.TopScreenTargetWidth);
         if (titleProfile.HasLowerHudRegions()) {
           filter.SetLowerHudRegions(titleProfile.LowerHudRegions.data(),
                                     titleProfile.LowerHudRegionCount,
                                     titleProfile.LowerHudMinLowerDraws);
         }
         filter.SetLowerHudRequiresUpper3dScene(titleProfile.LowerHudRequiresUpper3dScene);
+        filter.SetLowerHudSuppressOnFullscreenFade(titleProfile.LowerHudSuppressOnFullscreenFade);
+        filter.SetLowerHudSuppressOnLowerDimOverlay(titleProfile.LowerHudSuppressOnLowerDimOverlay);
         filter.SetUpperDimModalScale(titleProfile.UpperDimModalScale);
         filter.SetLowerDrawProbes(titleProfile.LowerDrawProbes.data(), titleProfile.LowerDrawProbeCount);
         if (titleProfile.HasUpperHudRegions()) {

@@ -1086,6 +1086,10 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPre =
+          ovPre.CornerVisible && titleProfile.CornerMinimap.HasCrop() &&
+          (!ovPre.AutoCornerCardActive ||
+           (ovPre.AutoModeRule != nullptr && ovPre.AutoModeRule->CoexistsWithLowerHud));
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -1093,10 +1097,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPre.ModalOpen &&
-          !ovPre.CornerVisible;
+          (!ovPre.CornerVisible || cornerMinimapCoexistPre);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPre));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPre.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
@@ -2163,6 +2167,10 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPost =
+          ovPostInput.CornerVisible && titleProfile.CornerMinimap.HasCrop() &&
+          (!ovPostInput.AutoCornerCardActive ||
+           (ovPostInput.AutoModeRule != nullptr && ovPostInput.AutoModeRule->CoexistsWithLowerHud));
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2170,10 +2178,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPostInput.ModalOpen &&
-          !ovPostInput.CornerVisible;
+          (!ovPostInput.CornerVisible || cornerMinimapCoexistPost);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPost));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPostInput.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
@@ -2458,14 +2466,30 @@ bool NativeA32WindowSession::RunFrame() {
     if (!hostServicesStorage.has_value() || hostServicesStorage->LcdForceBlack()) return 0U;
     const auto topFramebuffer = hostServicesStorage->TopFramebuffer();
     if (!topFramebuffer.has_value()) return 0U;
+    uint32_t matchedTopAddress = topFramebuffer->AddressLeft;
     auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
         displayTransfersByOutput, topFramebuffer->AddressLeft);
     if (selected == displayTransfersByOutput.end() &&
         topFramebuffer->AddressRight != topFramebuffer->AddressLeft) {
       selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressRight);
+      matchedTopAddress = topFramebuffer->AddressRight;
     }
-    return selected != displayTransfersByOutput.end() ? selected->second.CompletionId : 0U;
+    if (selected == displayTransfersByOutput.end()) return 0U;
+    const uint32_t excludeTopAddress =
+        (topFramebuffer->AddressRight != 0U &&
+         topFramebuffer->AddressRight != topFramebuffer->AddressLeft)
+            ? ((matchedTopAddress == topFramebuffer->AddressLeft)
+                   ? topFramebuffer->AddressRight
+                   : topFramebuffer->AddressLeft)
+            : 0U;
+    const bool candidateTopWithheld =
+        widescreenFilterStorage.has_value() &&
+        widescreenFilterStorage->HasWithheldUpperTransferFor(matchedTopAddress);
+    return Sm3dlNativeGame::ResolveMonotonicTopTransferCompletionId(
+        displayTransfersByOutput, matchedTopAddress, selected->second,
+        candidateTopWithheld, lastSelectedTopTransferCompletionId,
+        topDisplayOutputs, excludeTopAddress);
   };
   if (continuedGuestRefresh) {
     ++guestRefreshesRunThisPass;
@@ -2473,7 +2497,7 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
     RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true);
     const uint64_t completionAfter = currentTopTransferCompletionId();
-    lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
+    lastRefreshCompletedStep = completionAfter > completionBefore;
     if (lastRefreshCompletedStep) ++stepsCompletedThisPass;
     ++frameCount;
   }
@@ -2550,7 +2574,7 @@ bool NativeA32WindowSession::RunFrame() {
       RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active);
       halfStepArmed = false;
       const uint64_t completionAfter = currentTopTransferCompletionId();
-      lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
+      lastRefreshCompletedStep = completionAfter > completionBefore;
       if (lastRefreshCompletedStep) {
         ++stepsCompletedThisPass;
         Sm3dlA32Window::CommitCoopExtraPortSteps();
