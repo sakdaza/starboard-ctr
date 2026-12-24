@@ -10,9 +10,15 @@
 //      (exposure, gamma, saturation) plus a vibrance term and a mid-tone
 //      lift that keeps 0 and 1 fixed (stands in for the brightening of his
 //      bloom / Fake GI stages without clipping highlights),
-//   4. the PD80_02_Bloom.fx composite: screen blend of the small blurred
+//   4. a depth-free fake GI shadow fill (stands in for Glamarye's Fake GI of
+//      the same preset): the bloom image's alpha is the blurred local luma
+//      of the graded scene, and dark pixels next to lit areas get
+//      strength * local * (1 - luma)^2 of fill in a mix of neutral grey and
+//      their own hue; the fill fades out under the black-fade luma so blacks
+//      stay black (no extra texture fetch: the bloom tap is shared),
+//   5. the PD80_02_Bloom.fx composite: screen blend of the small blurred
 //      bloom image (scanout_bloom_{down,blur}_fsh.glsl) mixed by BloomMix,
-//   5. the qUINT_lightroom.fx palette of the same preset (per-hue-band hue
+//   6. the qUINT_lightroom.fx palette of the same preset (per-hue-band hue
 //      targets and saturation scales, evaluated on the two bands a hue sits
 //      between, which is exactly what its 7-band weighted sum reduces to).
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
@@ -28,6 +34,7 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off, y: bloom mix (0 = off), z: lightroom (0/1)
     vec4 pica_lr_hue[2]; // target hue of the bands red, orange, yellow, green, aqua, blue, magenta
     vec4 pica_lr_sat[2]; // saturation scale (1 + LIGHTROOM_*_SATURATION) of the same bands
+    vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: unused
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -158,11 +165,23 @@ void main() {
     if (pica_post0.w != 0.0) {
         color = Grade(color);
     }
-    if (pica_post2.y > 0.0) {
+    if (pica_post2.y > 0.0 || pica_post3.x > 0.0) {
         vec2 bloomUv = (baseUv - pica_offset.xy) / pica_params.zw;
-        vec3 bloom = texture(pica_bloom, bloomUv).rgb;
-        vec3 screened = vec3(1.0) - (vec3(1.0) - color) * (vec3(1.0) - bloom);
-        color = mix(color, screened, pica_post2.y);
+        vec4 bloom = texture(pica_bloom, bloomUv);
+        if (pica_post3.x > 0.0) {
+            color = clamp(color, 0.0, 1.0);
+            float luma = Luma(color);
+            float shadow = (1.0 - luma) * (1.0 - luma);
+            float fade = smoothstep(0.0, max(pica_post3.z, 1.0 / 256.0), luma);
+            float fill = pica_post3.x * clamp(bloom.a, 0.0, 1.0) * shadow * fade;
+            float peak = max(color.r, max(color.g, color.b));
+            vec3 hue = color / max(peak, 1.0 / 256.0);
+            color += fill * mix(vec3(1.0), hue, clamp(pica_post3.y, 0.0, 1.0));
+        }
+        if (pica_post2.y > 0.0) {
+            vec3 screened = vec3(1.0) - (vec3(1.0) - color) * (vec3(1.0) - bloom.rgb);
+            color = mix(color, screened, pica_post2.y);
+        }
     }
     if (pica_post2.z != 0.0) {
         color = Lightroom(clamp(color, 0.0, 1.0));

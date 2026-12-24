@@ -100,6 +100,45 @@ struct PicaSamplerKeyHash {
 
 constexpr uint32_t kMaxPicaMipLevels = 16U;
 
+// Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
+// "16" a level, anything else the default). Only filtered samplers with a
+// mip chain get it: surfaces seen at an angle (ground, walls, the texture
+// pack's 4K mip chains) stay sharp instead of blurring to a lower level.
+// Point-sampled and single-level samplers (pixel art, render-target copies,
+// UI without a chain) keep 1x, and a screen-aligned 2D quad samples the
+// same texels with or without it (its footprint is isotropic).
+inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
+
+[[nodiscard]] constexpr float ParsePicaAnisotropyLevel(std::string_view text) noexcept {
+    if (text.empty()) {
+        return kPicaDefaultMaxAnisotropy;
+    }
+    if (text[0] == '0') {
+        return 1.0F;
+    }
+    if (text.starts_with("16")) {
+        return 16.0F;
+    }
+    switch (text[0]) {
+    case '2':
+        return 2.0F;
+    case '4':
+        return 4.0F;
+    case '8':
+        return 8.0F;
+    default:
+        return kPicaDefaultMaxAnisotropy;
+    }
+}
+
+[[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(const PicaSamplerKey& key, float level) noexcept {
+    if (level <= 1.0F || !key.MinLinear || !key.MagLinear || key.Mip == PicaMipFilter::None ||
+        key.MaxLevel <= key.MinLevel) {
+        return 1.0F;
+    }
+    return level < 16.0F ? level : 16.0F;
+}
+
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
 [[nodiscard]] constexpr PicaSamplerKey MakePicaSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint32_t mipLevels) noexcept {

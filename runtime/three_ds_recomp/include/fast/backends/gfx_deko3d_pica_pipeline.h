@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -992,8 +994,12 @@ struct PicaScanoutPostParams {
     float Reserved = 0.0F;
     float LightroomHue[8] = {};    // band target hues (red, orange, yellow, green, aqua, blue, magenta)
     float LightroomSat[8] = {};    // band saturation scales
+    float GiStrength = 0.0F;       // fake GI shadow fill from the bloom image's local luma (0 = off)
+    float GiSaturation = 0.0F;     // 0: neutral fill, 1: fill in the pixel's own hue
+    float GiBlackFade = 1.0F;      // luma under which the fill fades to 0 (keeps the black point)
+    float Reserved2 = 0.0F;
 };
-static_assert(sizeof(PicaScanoutPostParams) == 160);
+static_assert(sizeof(PicaScanoutPostParams) == 176);
 
 // The PD80_02_Bloom.fx stage of HenrikoMagnifico_Ultra_v8.ini (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1011,10 +1017,73 @@ inline constexpr float kPicaBloomSigmaScreen = 30.0F / 1080.0F; // of the screen
 inline constexpr float kPicaBloomScreenAspect = 240.0F / 400.0F;
 inline constexpr uint32_t kPicaBloomDownscale = 8U;
 inline constexpr float kPicaBloomMaxSigmaTexels = 8.0F; // the blur shader reaches 24 texels = 3 sigma
-// Mid-tone lift with bloom on. Measured on near_last_flower docked: without
-// the lift the bloom + Lightroom look lands at luma 59.3 (his shot 65.1), so
-// the 1.15 lift stays (it stands in for his Fake GI, which we do not port).
-inline constexpr float kPicaBloomGradeLift = 1.15F;
+// Mid-tone lift with bloom on (1 = off). Wave 17 kept 1.15 here; with the
+// fake GI fill below the 1.15 lift overshot Henriko's brightness. Wave 18's
+// sweep (near_last_flower, deku_cave, clock_tower_in against Henriko's
+// near_last_flower shot) settled on 0.9 with GI 0.5: the stronger fill opens
+// the shadows and the lower lift keeps the mid-tones as rich as his
+// (saturation 38.4 vs 38.5, detail 17.9 vs 17.9, fewer crushed blacks than
+// Wave 17 in all three scenes).
+inline constexpr float kPicaBloomGradeLift = 0.9F;
+// Fake GI (Glamarye Fast Effects "Fake GI" of the same preset: gi_strength
+// 0.58, gi_saturation 0.5), screen-space and depth-free: the bloom down pass
+// also writes the local mean luma of the graded scene into the bloom image's
+// alpha, the blur passes spread it at the bloom sigma, and the post pass adds
+// strength * localLuma * (1 - luma)^2 of fill to each pixel (in a mix of
+// neutral grey and the pixel's own hue), fading out under GiBlackFade so
+// blacks stay black. Dark pixels next to lit areas brighten, lit areas and
+// dark rooms barely change: softer contrast at no extra texture fetch.
+inline constexpr float kPicaFakeGiStrength = 0.5F;
+inline constexpr float kPicaFakeGiSaturation = 0.5F;
+inline constexpr float kPicaFakeGiBlackFade = 0.10F;
+
+// Look values that config/post_tune can override for A/B sweeps
+// ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset, unknown keys ignored).
+// Defaults are the shipping constants above.
+struct PicaPostTuning {
+    float Lift = kPicaBloomGradeLift;
+    float GiStrength = kPicaFakeGiStrength;
+    float GiSaturation = kPicaFakeGiSaturation;
+    float GiBlackFade = kPicaFakeGiBlackFade;
+};
+
+[[nodiscard]] inline PicaPostTuning ParsePicaPostTuning(std::string_view text) noexcept {
+    PicaPostTuning tuning;
+    size_t pos = 0U;
+    while (pos < text.size()) {
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
+                                     text[pos] == '\r' || text[pos] == ',')) {
+            ++pos;
+        }
+        const size_t start = pos;
+        while (pos < text.size() && text[pos] != ' ' && text[pos] != '\t' && text[pos] != '\n' &&
+               text[pos] != '\r' && text[pos] != ',') {
+            ++pos;
+        }
+        const std::string_view item = text.substr(start, pos - start);
+        const size_t eq = item.find('=');
+        if (eq == std::string_view::npos || eq + 1U >= item.size()) {
+            continue;
+        }
+        const std::string_view key = item.substr(0U, eq);
+        const std::string value(item.substr(eq + 1U));
+        char* end = nullptr;
+        const float v = std::strtof(value.c_str(), &end);
+        if (end == value.c_str() || !(v >= 0.0F && v <= 4.0F)) {
+            continue;
+        }
+        if (key == "lift" && v > 0.0F) {
+            tuning.Lift = v;
+        } else if (key == "gi") {
+            tuning.GiStrength = v;
+        } else if (key == "gisat" && v <= 1.0F) {
+            tuning.GiSaturation = v;
+        } else if (key == "gifade" && v > 0.0F && v <= 1.0F) {
+            tuning.GiBlackFade = v;
+        }
+    }
+    return tuning;
+}
 
 // The small bloom image for a 3D target with contentWidth x contentHeight
 // texels: about 1/8 per axis, capped where the blur sigma reaches 8 texels.
@@ -1090,7 +1159,8 @@ struct PicaLightroomBands {
 // Lightroom palette and drops the stand-in lift); grade only = the
 // 47731ef8 look.
 [[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(const PicaScanoutUvParams& uv, bool fxaa,
-                                                                      bool grade, bool bloom = false) noexcept {
+                                                                      bool grade, bool bloom = false,
+                                                                      const PicaPostTuning& tuning = {}) noexcept {
     PicaScanoutPostParams params;
     params.Uv = uv;
     params.Fxaa = fxaa ? 1.0F : 0.0F;
@@ -1104,8 +1174,11 @@ struct PicaLightroomBands {
         params.Vibrance = 0.15F;
         params.Lift = 1.15F;
         if (bloom) {
-            params.Lift = kPicaBloomGradeLift;
+            params.Lift = tuning.Lift;
             params.BloomMix = kPicaBloomMix;
+            params.GiStrength = tuning.GiStrength;
+            params.GiSaturation = tuning.GiSaturation;
+            params.GiBlackFade = tuning.GiBlackFade;
             params.Lightroom = 1.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands();
             for (int i = 0; i < 8; ++i) {
@@ -1139,7 +1212,8 @@ static_assert(sizeof(PicaBloomPassParams) == 96);
 // orientation, flip as the in-target post pass); 1: horizontal (U) blur;
 // 2: vertical (V) blur of the bloom image.
 [[nodiscard]] inline PicaBloomPassParams BuildPicaBloomPassParams(const PicaScanoutUvParams& source, bool flip,
-                                                                  const PicaBloomPlan& plan, int pass) noexcept {
+                                                                  const PicaBloomPlan& plan, int pass,
+                                                                  const PicaPostTuning& tuning = {}) noexcept {
     PicaBloomPassParams params;
     params.Threshold = plan.Threshold;
     params.Gain = plan.Gain;
@@ -1147,7 +1221,7 @@ static_assert(sizeof(PicaBloomPassParams) == 96);
         params.Uv = source;
         params.Uv.Flip = flip ? 1.0F : 0.0F;
         params.Uv.Reserved = 1.0F;
-        const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true);
+        const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true, tuning);
         params.Grade = 1.0F;
         params.Exposure = grade.Exposure;
         params.Gamma = grade.Gamma;
