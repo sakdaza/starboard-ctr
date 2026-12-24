@@ -574,8 +574,7 @@ void PicaTargets::DestroyBloom(bool retire) noexcept {
         mBloom.Memory[i] = nullptr;
         mBloom.Slot[i] = PicaResources::kMaxImages;
     }
-    mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, mBloom.Bytes);
-    mBloom.Bytes = 0U;
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, mBloom.Bytes);
     mBloom.Width = 0U;
     mBloom.Height = 0U;
 }
@@ -589,6 +588,8 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
         return true;
     }
     DestroyBloom(true);
+    // Counted into LiveTargetBytes only when both images exist (CommitPicaGroupBytes).
+    uint64_t pendingBytes = 0U;
     for (int i = 0; i < 2; ++i) {
         ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
                                         height)};
@@ -616,12 +617,11 @@ bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
         dkImageInitialize(&mBloom.Image[i], &image.Layout, memory, image.Offset);
         dkImageViewDefaults(&mBloom.View[i], &mBloom.Image[i]);
         mResources->WriteImageDescriptor(slot, mBloom.Image[i]);
-        mBloom.Bytes += bytes;
+        pendingBytes += bytes;
     }
     mBloom.Width = width;
     mBloom.Height = height;
-    mStats.LiveTargetBytes += mBloom.Bytes;
-    mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mBloom.Bytes, pendingBytes);
     Log("targets: bloom images 2x %ux%u RGBA16F (%llu KiB)", width, height,
         static_cast<unsigned long long>(mBloom.Bytes >> 10));
     return true;

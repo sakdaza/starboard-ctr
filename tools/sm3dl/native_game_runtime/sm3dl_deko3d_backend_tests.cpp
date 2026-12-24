@@ -2877,7 +2877,38 @@ void TestScanoutPostAoEarlyOut() {
   }
 }
 
+static void TestBloomBytesAndPostSettle() {
+  // Bloom bytes join LiveTargetBytes only once both images exist: a failure
+  // of the second image releases nothing and leaves other targets' bytes.
+  uint64_t live = 1000U;
+  uint64_t peak = 1000U;
+  uint64_t owned = 0U;
+  uint64_t pending = 300U; // image 0 placed; image 1 fails before the commit
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U && owned == 0U && pending == 300U,
+          "bloom bytes: a partial failure's release keeps the other targets' live bytes");
+  pending += 300U;
+  Fast::Deko3d::CommitPicaGroupBytes(live, peak, owned, pending);
+  Require(live == 1600U && peak == 1600U && owned == 600U, "bloom bytes: both images commit 600 bytes at once");
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U && peak == 1600U && owned == 0U, "bloom bytes: a release takes back exactly the commit");
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U, "bloom bytes: a second release is a no-op");
+  uint64_t small = 100U;
+  uint64_t big = 600U;
+  Fast::Deko3d::ReleasePicaGroupBytes(small, big);
+  Require(small == 0U && big == 0U, "bloom bytes: a release never wraps the live total");
+
+  // A failed post pass settles the target (FxaaAppliedSinceClear = true): no
+  // retry on later HUD draws of the same clear.
+  Require(Fast::Deko3d::PicaPostPassDue(true, false, true), "post pass: due after 3D draws");
+  Require(!Fast::Deko3d::PicaPostPassDue(true, true, true), "post pass: settled (ran or failed) is not retried");
+  Require(!Fast::Deko3d::PicaPostPassDue(false, false, true) && !Fast::Deko3d::PicaPostPassDue(true, false, false),
+          "post pass: not due without 3D draws or with the pass off");
+}
+
 int main() {
+  TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();
   TestPostTuneLooks();
   TestScanoutPostAoEarlyOut();
