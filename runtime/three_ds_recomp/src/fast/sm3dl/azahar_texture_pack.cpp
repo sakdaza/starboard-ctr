@@ -1385,48 +1385,29 @@ struct StbiImageDeleter {
 };
 
 #if defined(SM3DL_HAVE_LIBPNG)
-struct LibPngMemReader {
-    const uint8_t* Data = nullptr;
-    size_t Size = 0U;
-    size_t Offset = 0U;
-};
-
-void LibPngReadCallback(png_structp png, png_bytep dst, png_size_t len) {
-    auto* reader = static_cast<LibPngMemReader*>(png_get_io_ptr(png));
-    if (reader == nullptr || len > reader->Size - reader->Offset) {
-        png_error(png, "truncated PNG stream");
-        return;
-    }
-    std::memcpy(dst, reader->Data + reader->Offset, len);
-    reader->Offset += len;
-}
-
-bool DecodePngRgba8LibPngRaw(const uint8_t* inputData, size_t inputSize, int& outW, int& outH,
-                             std::shared_ptr<std::vector<uint8_t>>& outPixels,
-                             std::vector<png_bytep>& rows) {
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (png == nullptr) {
-        return false;
-    }
-    png_infop info = png_create_info_struct(png);
-    if (info == nullptr) {
-        png_destroy_read_struct(&png, nullptr, nullptr);
-        return false;
-    }
+// All C++ objects and FILE* live in DecodePngRgba8LibPngFile so no non-trivial
+// destructors exist in this stack frame across libpng's setjmp/longjmp.
+bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
+                                uint32_t maxDim, uint8_t downscaleShift,
+                                uint32_t minW, uint32_t minH, int& outW, int& outH,
+                                bool& outShiftApplied,
+                                std::shared_ptr<std::vector<uint8_t>>& outPixels,
+                                std::vector<png_bytep>& rows,
+                                std::vector<uint8_t>& rowBuf,
+                                std::vector<uint32_t>& accum) {
     if (setjmp(png_jmpbuf(png))) {
-        png_destroy_read_struct(&png, &info, nullptr);
         return false;
     }
-    LibPngMemReader reader{inputData, inputSize, 0U};
-    png_set_read_fn(png, &reader, LibPngReadCallback);
+    png_init_io(png, fp);
+    png_set_sig_bytes(png, 8);
     png_read_info(png, info);
 
     const png_uint_32 w = png_get_image_width(png, info);
     const png_uint_32 h = png_get_image_height(png, info);
     const png_byte colorType = png_get_color_type(png, info);
     const png_byte bitDepth = png_get_bit_depth(png, info);
+    const int interlaceType = png_get_interlace_type(png, info);
     if (w == 0U || h == 0U || w > 16384U || h > 16384U) {
-        png_destroy_read_struct(&png, &info, nullptr);
         return false;
     }
     if (bitDepth == 16) {
@@ -1449,10 +1430,97 @@ bool DecodePngRgba8LibPngRaw(const uint8_t* inputData, size_t inputSize, int& ou
         png_set_filler(png, 0xFFU, PNG_FILLER_AFTER);
     }
     png_read_update_info(png, info);
+    if (png_get_rowbytes(png, info) != static_cast<size_t>(w) * 4U) {
+        return false;
+    }
+
+    // Compute exact power-of-two downscale shift to stream row-by-row for
+    // non-interlaced PNGs (cuts peak RAM for 8192x8192 HD pack textures from
+    // 380+ MiB to <=16 MiB on Switch while matching DownscaleRgba8Half box filtering).
+    uint32_t curW = w;
+    uint32_t curH = h;
+    uint32_t shift = 0U;
+    if (interlaceType == PNG_INTERLACE_NONE) {
+        const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
+        for (uint32_t pass = 0U; pass < clampedShift; ++pass) {
+            if (curW <= 1U || curH <= 1U || (curW / 2U) < minW || (curH / 2U) < minH) {
+                break;
+            }
+            curW >>= 1U;
+            curH >>= 1U;
+            ++shift;
+        }
+        if (maxDim != 0U) {
+            while ((curW > maxDim || curH > maxDim) && curW >= 2U && curH >= 2U) {
+                curW >>= 1U;
+                curH >>= 1U;
+                ++shift;
+            }
+        }
+    }
+
+    if (shift > 0U && interlaceType == PNG_INTERLACE_NONE && shift <= 4U) {
+        const uint32_t scale = 1U << shift;
+        const uint32_t dstW = curW;
+        const uint32_t dstH = curH;
+        const uint64_t dstBytes = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4U;
+        if (dstBytes > std::numeric_limits<size_t>::max()) {
+            return false;
+        }
+        outPixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(dstBytes));
+        rowBuf.resize(static_cast<size_t>(w) * 4U);
+        accum.resize(static_cast<size_t>(dstW) * 4U);
+        const uint32_t area = scale * scale;
+        const uint32_t halfArea = area >> 1U;
+        const uint32_t areaShift = shift * 2U;
+        uint32_t rowsRead = 0U;
+        for (uint32_t dy = 0U; dy < dstH; ++dy) {
+            std::fill(accum.begin(), accum.end(), 0U);
+            for (uint32_t sy = 0U; sy < scale; ++sy) {
+                png_read_row(png, rowBuf.data(), nullptr);
+                ++rowsRead;
+                const uint8_t* src = rowBuf.data();
+                uint32_t* acc = accum.data();
+                for (uint32_t dx = 0U; dx < dstW; ++dx) {
+                    uint32_t r = 0U, g = 0U, b = 0U, a = 0U;
+                    for (uint32_t sx = 0U; sx < scale; ++sx) {
+                        r += src[0];
+                        g += src[1];
+                        b += src[2];
+                        a += src[3];
+                        src += 4;
+                    }
+                    acc[0] += r;
+                    acc[1] += g;
+                    acc[2] += b;
+                    acc[3] += a;
+                    acc += 4;
+                }
+            }
+            uint8_t* dst = outPixels->data() + static_cast<size_t>(dy) * dstW * 4U;
+            const uint32_t* acc = accum.data();
+            for (uint32_t dx = 0U; dx < dstW; ++dx) {
+                dst[0] = static_cast<uint8_t>((acc[0] + halfArea) >> areaShift);
+                dst[1] = static_cast<uint8_t>((acc[1] + halfArea) >> areaShift);
+                dst[2] = static_cast<uint8_t>((acc[2] + halfArea) >> areaShift);
+                dst[3] = static_cast<uint8_t>((acc[3] + halfArea) >> areaShift);
+                dst += 4;
+                acc += 4;
+            }
+        }
+        while (rowsRead < h) {
+            png_read_row(png, rowBuf.data(), nullptr);
+            ++rowsRead;
+        }
+        png_read_end(png, nullptr);
+        outW = static_cast<int>(dstW);
+        outH = static_cast<int>(dstH);
+        outShiftApplied = true;
+        return true;
+    }
 
     const uint64_t totalBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4U;
     if (totalBytes > std::numeric_limits<size_t>::max()) {
-        png_destroy_read_struct(&png, &info, nullptr);
         return false;
     }
     outPixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(totalBytes));
@@ -1463,20 +1531,66 @@ bool DecodePngRgba8LibPngRaw(const uint8_t* inputData, size_t inputSize, int& ou
     }
     png_read_image(png, rows.data());
     png_read_end(png, nullptr);
-    png_destroy_read_struct(&png, &info, nullptr);
     outW = static_cast<int>(w);
     outH = static_cast<int>(h);
+    outShiftApplied = false;
     return true;
 }
 
-bool DecodePngRgba8LibPng(const std::vector<uint8_t>& input, int& outW, int& outH,
-                          std::shared_ptr<std::vector<uint8_t>>& outPixels) {
-    if (input.size() < 8U || png_sig_cmp(input.data(), 0, 8) != 0) {
+bool DecodePngRgba8LibPngFile(const std::filesystem::path& path,
+                              uint32_t maxDim, uint8_t downscaleShift,
+                              uint32_t minW, uint32_t minH, int& outW, int& outH,
+                              bool& outShiftApplied,
+                              std::shared_ptr<std::vector<uint8_t>>& outPixels) {
+    struct FileCloser {
+        FILE* Fp = nullptr;
+        ~FileCloser() {
+            if (Fp != nullptr) {
+                std::fclose(Fp);
+            }
+        }
+    };
+    std::vector<char> ioBuf(64U * 1024U);
+#if defined(_WIN32)
+    FileCloser file{ _wfopen(path.c_str(), L"rb") };
+#else
+    FileCloser file{ std::fopen(path.c_str(), "rb") };
+#endif
+    if (file.Fp == nullptr) {
         return false;
     }
+    std::setvbuf(file.Fp, ioBuf.data(), _IOFBF, ioBuf.size());
+
+    png_byte sig[8]{};
+    if (std::fread(sig, 1U, sizeof(sig), file.Fp) != sizeof(sig) || png_sig_cmp(sig, 0, 8) != 0) {
+        return false;
+    }
+    struct PngGuard {
+        png_structp Png = nullptr;
+        png_infop Info = nullptr;
+        ~PngGuard() {
+            if (Png != nullptr) {
+                png_destroy_read_struct(&Png, Info != nullptr ? &Info : nullptr, nullptr);
+            }
+        }
+    };
+    PngGuard guard{};
+    guard.Png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (guard.Png == nullptr) {
+        return false;
+    }
+    guard.Info = png_create_info_struct(guard.Png);
+    if (guard.Info == nullptr) {
+        return false;
+    }
+
     std::shared_ptr<std::vector<uint8_t>> pixels;
     std::vector<png_bytep> rows;
-    if (!DecodePngRgba8LibPngRaw(input.data(), input.size(), outW, outH, pixels, rows)) {
+    std::vector<uint8_t> rowBuf;
+    std::vector<uint32_t> accum;
+    if (!DecodePngRgba8LibPngStream(file.Fp, guard.Png, guard.Info, maxDim, downscaleShift,
+                                    minW, minH, outW, outH, outShiftApplied, pixels, rows,
+                                    rowBuf, accum)) {
         return false;
     }
     outPixels = std::move(pixels);
@@ -1489,18 +1603,30 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
     bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
     std::span<const uint8_t> nativeBytes = {}) {
-    const auto input = ReadBinaryFile(indexed.Path);
     int width = 0;
     int height = 0;
     int channels = 0;
+    const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
+    const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
+#if defined(__SWITCH__)
+    constexpr uint32_t kSwitchMaxDim = 2048U;
+    constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
+    constexpr uint32_t kStreamMaxDim = kSwitchMaxDim;
+#else
+    constexpr uint32_t kStreamMaxDim = 0U;
+#endif
     std::shared_ptr<std::vector<uint8_t>> pixels;
     std::unique_ptr<stbi_uc, StbiImageDeleter> decoded;
+    bool streamShiftApplied = false;
 #if defined(SM3DL_HAVE_LIBPNG)
-    const bool decodedWithLibPng = DecodePngRgba8LibPng(input, width, height, pixels);
+    const bool decodedWithLibPng = DecodePngRgba8LibPngFile(
+        indexed.Path, kStreamMaxDim, downscaleShift, minWidth, minHeight,
+        width, height, streamShiftApplied, pixels);
 #else
     constexpr bool decodedWithLibPng = false;
 #endif
     if (!decodedWithLibPng) {
+        const auto input = ReadBinaryFile(indexed.Path);
         decoded.reset(
             stbi_load_from_memory(input.data(), static_cast<int>(input.size()), &width, &height, &channels, 4));
         if (decoded == nullptr || width <= 0 || height <= 0) {
@@ -1536,22 +1662,20 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
 
     // User-requested downscale (0 = Full, 1 = Half, 2 = Quarter). Never shrink
     // a replacement below the native 3DS texture dimensions.
-    const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
-    const uint32_t minWidth = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeWidth));
-    const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
-    for (uint32_t pass = 0U; pass < clampedShift; ++pass) {
-        if (curW <= 1U || curH <= 1U || (curW / 2U) < minWidth || (curH / 2U) < minHeight) {
-            break;
+    if (!streamShiftApplied) {
+        const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
+        for (uint32_t pass = 0U; pass < clampedShift; ++pass) {
+            if (curW <= 1U || curH <= 1U || (curW / 2U) < minWidth || (curH / 2U) < minHeight) {
+                break;
+            }
+            downscaleHalfOnce();
         }
-        downscaleHalfOnce();
     }
 
 #if defined(__SWITCH__)
     // Cap oversized HD pack PNG dimensions first (e.g. 4096x8192 -> 1024x2048)
     // before compact format classification so pure-alpha / greyscale sheets
     // keep sharper detail at 2x-4x lower VRAM and upload cost.
-    constexpr uint32_t kSwitchMaxDim = 2048U;
-    constexpr uint64_t kSwitchMaxBytes = 8ULL << 20;
     while ((curW > kSwitchMaxDim || curH > kSwitchMaxDim) && curW >= 2U && curH >= 2U) {
         downscaleHalfOnce();
     }
