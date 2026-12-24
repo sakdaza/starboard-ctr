@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -2304,3 +2305,265 @@ TEST_F(Sm3dlAzaharTexturePackTest, FindsDeepNestedZipPackJsonAndSkipsReshadeShad
 }
 
 } // namespace
+
+TEST(Sm3dlAzaharTexturePack, AlphaWeightedDownscaleKeepsVisibleColourAndMatchesPlainForUniformAlpha) {
+    using namespace Sm3dl::Renderer;
+    // Uniform alpha per 2x2 block: identical to the plain box filter.
+    constexpr uint32_t kW = 16U;
+    constexpr uint32_t kH = 4U;
+    std::vector<uint8_t> src(kW * kH * 4U, 0U);
+    for (uint32_t y = 0U; y < kH; ++y) {
+        for (uint32_t x = 0U; x < kW; ++x) {
+            const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+            src[off + 0U] = static_cast<uint8_t>((x * 13U + y * 29U) & 0xFFU);
+            src[off + 1U] = static_cast<uint8_t>((x * 7U + y * 53U + 1U) & 0xFFU);
+            src[off + 2U] = static_cast<uint8_t>((x * 19U + y * 11U + 2U) & 0xFFU);
+            src[off + 3U] = static_cast<uint8_t>(((x / 2U) * 37U + (y / 2U) * 71U) & 0xFFU);
+        }
+    }
+    std::vector<uint8_t> plain((kW / 2U) * (kH / 2U) * 4U, 0U);
+    std::vector<uint8_t> weighted(plain.size(), 0U);
+    DownscaleRgba8Half(src.data(), kW, kH, plain.data());
+    DownscaleRgba8HalfAlphaWeighted(src.data(), kW, kH, weighted.data());
+    EXPECT_EQ(weighted, plain);
+
+    // Black opaque glyph texel next to transparent white texels: the plain
+    // filter greys the glyph edge, the weighted filter keeps it black.
+    const std::array<uint8_t, 16> glyphEdge{
+        255U, 255U, 255U, 0U, 0U,   0U,   0U,   255U,
+        255U, 255U, 255U, 0U, 255U, 255U, 255U, 0U,
+    };
+    std::array<uint8_t, 4> out{};
+    DownscaleRgba8Half(glyphEdge.data(), 2U, 2U, out.data());
+    EXPECT_EQ(out[0], 191U);
+    EXPECT_EQ(out[3], 64U);
+    DownscaleRgba8HalfAlphaWeighted(glyphEdge.data(), 2U, 2U, out.data());
+    EXPECT_EQ(out[0], 0U);
+    EXPECT_EQ(out[1], 0U);
+    EXPECT_EQ(out[2], 0U);
+    EXPECT_EQ(out[3], 64U);
+
+    // Partial alphas weigh colour by coverage: (200*192 + 40*64) / 256 = 160.
+    const std::array<uint8_t, 16> partial{
+        200U, 0U, 0U, 192U, 40U, 0U, 0U, 64U,
+        9U,   9U, 9U, 0U,   9U,  9U, 9U, 0U,
+    };
+    DownscaleRgba8HalfAlphaWeighted(partial.data(), 2U, 2U, out.data());
+    EXPECT_EQ(out[0], 160U);
+    EXPECT_EQ(out[1], 0U);
+    EXPECT_EQ(out[3], 64U);
+
+    // Fully transparent blocks fall back to the plain colour average.
+    const std::array<uint8_t, 16> clear{
+        10U, 20U, 30U, 0U, 30U, 40U, 50U, 0U,
+        50U, 60U, 70U, 0U, 70U, 80U, 90U, 0U,
+    };
+    DownscaleRgba8HalfAlphaWeighted(clear.data(), 2U, 2U, out.data());
+    EXPECT_EQ(out[0], 40U);
+    EXPECT_EQ(out[1], 50U);
+    EXPECT_EQ(out[2], 60U);
+    EXPECT_EQ(out[3], 0U);
+
+    // 1x4 strip duplicates the missing column like DownscaleRgba8Half.
+    const std::array<uint8_t, 16> strip{
+        0U, 0U, 0U, 255U, 255U, 255U, 255U, 0U,
+        8U, 8U, 8U, 100U, 16U,  16U,  16U,  100U,
+    };
+    std::array<uint8_t, 8> stripOut{};
+    DownscaleRgba8HalfAlphaWeighted(strip.data(), 1U, 4U, stripOut.data());
+    EXPECT_EQ(stripOut[0], 0U);
+    EXPECT_EQ(stripOut[3], 128U);
+    EXPECT_EQ(stripOut[4], 12U);
+    EXPECT_EQ(stripOut[7], 100U);
+
+    // RG8 luminance/alpha: luminance weighs by alpha.
+    const std::array<uint8_t, 8> la{0U, 255U, 255U, 0U, 255U, 0U, 255U, 0U};
+    std::array<uint8_t, 2> laOut{};
+    DownscaleRg8HalfAlphaWeighted(la.data(), 2U, 2U, laOut.data());
+    EXPECT_EQ(laOut[0], 0U);
+    EXPECT_EQ(laOut[1], 64U);
+    DownscaleRg8Half(la.data(), 2U, 2U, laOut.data());
+    EXPECT_EQ(laOut[0], 191U);
+}
+
+TEST(Sm3dlAzaharTexturePack, BleedTransparentRgba8ExtendsEdgeColourWithoutTouchingAlpha) {
+    using Sm3dl::Renderer::BleedTransparentRgba8;
+    // 6x1 row: opaque red, then transparent white texels.
+    std::vector<uint8_t> row = {
+        200U, 10U, 10U, 255U,
+        255U, 255U, 255U, 0U,
+        255U, 255U, 255U, 0U,
+        255U, 255U, 255U, 0U,
+        255U, 255U, 255U, 0U,
+        255U, 255U, 255U, 0U,
+    };
+    EXPECT_TRUE(BleedTransparentRgba8(row.data(), 6U, 1U, 2U));
+    for (uint32_t x = 1U; x <= 2U; ++x) {
+        EXPECT_EQ(row[x * 4U + 0U], 200U) << x;
+        EXPECT_EQ(row[x * 4U + 1U], 10U) << x;
+        EXPECT_EQ(row[x * 4U + 2U], 10U) << x;
+    }
+    for (uint32_t x = 3U; x < 6U; ++x) {
+        EXPECT_EQ(row[x * 4U + 0U], 255U) << x;
+        EXPECT_EQ(row[x * 4U + 1U], 255U) << x;
+    }
+    for (uint32_t x = 0U; x < 6U; ++x) {
+        EXPECT_EQ(row[x * 4U + 3U], x == 0U ? 255U : 0U) << x;
+    }
+
+    // Visible neighbours weigh by alpha: R = 100*255/340 = 75, B = 100*85/340 = 25.
+    std::vector<uint8_t> mix = {
+        100U, 0U, 0U, 255U,
+        7U,   7U, 7U, 0U,
+        0U,   0U, 100U, 85U,
+    };
+    EXPECT_TRUE(BleedTransparentRgba8(mix.data(), 3U, 1U, 1U));
+    EXPECT_EQ(mix[4], 75U);
+    EXPECT_EQ(mix[5], 0U);
+    EXPECT_EQ(mix[6], 25U);
+    EXPECT_EQ(mix[7], 0U);
+    EXPECT_EQ(mix[8], 0U);
+    EXPECT_EQ(mix[10], 100U);
+
+    // Nothing to do on fully opaque or fully transparent images.
+    std::vector<uint8_t> opaque(4U * 4U * 4U, 255U);
+    EXPECT_FALSE(BleedTransparentRgba8(opaque.data(), 4U, 4U));
+    std::vector<uint8_t> empty(4U * 4U * 4U, 0U);
+    EXPECT_FALSE(BleedTransparentRgba8(empty.data(), 4U, 4U));
+}
+
+TEST(Sm3dlAzaharTexturePack, ResolveTexturePackDirSettingAcceptsPackNamesAndPaths) {
+    using Sm3dl::Renderer::ResolveTexturePackDirSetting;
+    const std::filesystem::path root("sdmc:/switch/game");
+    const auto dirs = [&](std::initializer_list<const char*> existing) {
+        std::vector<std::filesystem::path> list;
+        for (const char* d : existing) {
+            list.emplace_back(d);
+        }
+        return [list](const std::filesystem::path& p) {
+            return std::find(list.begin(), list.end(), p) != list.end();
+        };
+    };
+    const auto none = dirs({});
+    EXPECT_FALSE(ResolveTexturePackDirSetting("0", "sdmc:/switch/game", none).Enabled);
+    EXPECT_FALSE(ResolveTexturePackDirSetting(" 0\n", "sdmc:/switch/game", none).Enabled);
+
+    auto s = ResolveTexturePackDirSetting("", "sdmc:/switch/game/", none);
+    EXPECT_TRUE(s.Enabled);
+    EXPECT_EQ(s.Directory, root / "textures");
+    s = ResolveTexturePackDirSetting("1\r\n", "sdmc:/switch/game", none);
+    EXPECT_EQ(s.Directory, root / "textures");
+
+    // A bare pack folder name resolves under <root>/textures (the bug: it
+    // used to be taken relative to the process working directory).
+    const auto packInTextures = dirs({"sdmc:/switch/game/textures/My_Pack"});
+    s = ResolveTexturePackDirSetting("My_Pack\n", "sdmc:/switch/game", packInTextures);
+    EXPECT_TRUE(s.Enabled);
+    EXPECT_EQ(s.Directory, root / "textures" / "My_Pack");
+    s = ResolveTexturePackDirSetting("./textures/My_Pack/", "sdmc:/switch/game", packInTextures);
+    EXPECT_EQ(s.Directory, root / "textures" / "My_Pack");
+
+    const auto packInRoot = dirs({"sdmc:/switch/game/packs/HD"});
+    s = ResolveTexturePackDirSetting("packs/HD", "sdmc:/switch/game", packInRoot);
+    EXPECT_EQ(s.Directory, root / "packs" / "HD");
+
+    // Unknown names fall back to scanning <root>/textures.
+    s = ResolveTexturePackDirSetting("Missing", "sdmc:/switch/game", none);
+    EXPECT_TRUE(s.Enabled);
+    EXPECT_EQ(s.Directory, root / "textures");
+
+    s = ResolveTexturePackDirSetting("sdmc:/elsewhere/pack", "sdmc:/switch/game", none);
+    EXPECT_EQ(s.Directory, std::filesystem::path("sdmc:/elsewhere/pack"));
+    s = ResolveTexturePackDirSetting("/abs/pack", "sdmc:/switch/game", none);
+    EXPECT_EQ(s.Directory, std::filesystem::path("/abs/pack"));
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCachedWorldDecodes) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "ui_pack";
+    std::filesystem::create_directories(packDir);
+    std::vector<uint8_t> nativeBytes(16U * 16U * 4U, 0x5AU);
+    const uint64_t hash = AzaharCityHash64(nativeBytes);
+    // 32x32 HD: left half opaque red, right half transparent white.
+    std::vector<uint8_t> hd(32U * 32U * 4U, 0U);
+    for (uint32_t y = 0U; y < 32U; ++y) {
+        for (uint32_t x = 0U; x < 32U; ++x) {
+            uint8_t* px = hd.data() + (static_cast<size_t>(y) * 32U + x) * 4U;
+            if (x < 16U) {
+                px[0] = 220U; px[1] = 20U; px[2] = 20U; px[3] = 255U;
+            } else {
+                px[0] = 255U; px[1] = 255U; px[2] = 255U; px[3] = 0U;
+            }
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, hash, 0U, 0U), 32U, 32U, hd);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+    const auto texel = [](const AzaharTextureReplacement& r, uint32_t x, uint32_t y) {
+        return r.Rgba8->data() + (static_cast<size_t>(y) * r.Width + x) * 4U;
+    };
+
+    // World-class request first: plain decode, transparent texels untouched.
+    const auto world = runtime.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes, .PrioritizeFront = true, .SyncWaitMs = 1000U,
+    });
+    ASSERT_EQ(world.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(world.Replacement, nullptr);
+    EXPECT_FALSE(world.Replacement->UiTexture);
+    EXPECT_EQ(texel(*world.Replacement, 16U, 5U)[0], 255U);
+    EXPECT_EQ(texel(*world.Replacement, 16U, 5U)[1], 255U);
+
+    // The UI request for the same file upgrades the cached world decode.
+    const auto ui = runtime.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes, .PrioritizeFront = true, .UiTexture = true, .SyncWaitMs = 1000U,
+    });
+    ASSERT_EQ(ui.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(ui.Replacement, nullptr);
+    EXPECT_TRUE(ui.Replacement->UiTexture);
+    EXPECT_NE(ui.Replacement->SourceId, world.Replacement->SourceId);
+    for (uint32_t x = 16U; x < 20U; ++x) {
+        const uint8_t* px = texel(*ui.Replacement, x, 5U);
+        EXPECT_EQ(px[0], 220U) << x;
+        EXPECT_EQ(px[1], 20U) << x;
+        EXPECT_EQ(px[3], 0U) << x;
+    }
+    EXPECT_EQ(texel(*ui.Replacement, 24U, 5U)[1], 255U);
+    // Opaque texels are unchanged and the first mip keeps the clean edge.
+    EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[0], 220U);
+    EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[3], 255U);
+    ASSERT_NE(ui.Replacement->ExtraMipsRgba8, nullptr);
+    ASSERT_FALSE(ui.Replacement->ExtraMipsRgba8->empty());
+    const auto& mip1 = ui.Replacement->ExtraMipsRgba8->front();
+    ASSERT_EQ(mip1.size(), 16U * 16U * 4U);
+    const uint8_t* edge = mip1.data() + (static_cast<size_t>(2U) * 16U + 8U) * 4U;
+    EXPECT_EQ(edge[0], 220U);
+    EXPECT_EQ(edge[1], 20U);
+    EXPECT_EQ(edge[3], 0U);
+
+    // A world request that already shows the UI decode stays Unchanged.
+    const auto again = runtime.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes, .LoadedSourceId = ui.Replacement->SourceId,
+    });
+    EXPECT_EQ(again.State, AzaharTextureResolveState::Unchanged);
+    // And a fresh world request accepts the cached UI decode as is.
+    const auto reuse = runtime.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes,
+    });
+    ASSERT_EQ(reuse.State, AzaharTextureResolveState::Ready);
+    EXPECT_EQ(reuse.Replacement, ui.Replacement);
+}

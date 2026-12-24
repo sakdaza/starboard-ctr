@@ -880,6 +880,25 @@ enum class PicaDirectSnapshotAction : uint8_t {
     return PicaDirectSnapshotAction::CopyToDisplay;
 }
 
+// A deferred (unpresented) direct transfer repeats a CompletionId whose
+// copy-on-write snapshot was already captured, but the live colour target has
+// since been written again (newer Version). Discard that snapshot so Present
+// scans out the newer live picture (a replayed/interpolated 60 FPS pass of an
+// exclusive upper target) ONLY when the live target can still be trusted to
+// hold this screen's picture. When the target has been latched as a shared output
+// (one VRAM colour buffer feeding both the upper LCD and a lower/overlay
+// output, e.g. NSMB2's World Map) or is overwritten again later in the same
+// sample, the newer Version is the OTHER screen's pass: keep the captured
+// snapshot, which is the only correct copy of this CompletionId.
+[[nodiscard]] constexpr bool ShouldDiscardStaleDirectSnapshot(
+    uint64_t transferCompletionId, bool hasCapturedDisplay, uint64_t capturedDisplayCompletionId,
+    bool capturedCopyMatchesLiveVersion, bool multiScreenTarget,
+    bool overwrittenLaterInSample) noexcept {
+    return transferCompletionId != 0U && hasCapturedDisplay &&
+           capturedDisplayCompletionId == transferCompletionId &&
+           !capturedCopyMatchesLiveVersion && !multiScreenTarget && !overwrittenLaterInSample;
+}
+
 // Non-primary presentations (PiP / overlay) and targets sharing a colour VRAM
 // address may be overwritten before or between PresentExisting calls (e.g.
 // when another screen clears a shared VRAM address). Arm the copy-on-write
@@ -917,6 +936,20 @@ constexpr uint64_t kSharedOutputTargetExpiryFrames = 2U;
     bool latched, uint64_t currentFrame, uint64_t lastSharedFrame) noexcept {
     return latched && currentFrame >= lastSharedFrame &&
            (currentFrame - lastSharedFrame) <= kSharedOutputTargetExpiryFrames;
+}
+
+// Snapshot-preservation decisions (keep a captured display snapshot instead of
+// scanning the live target out) need to recognise a multi-screen target across
+// sub-60 Hz scenes, where the second output is fed less often than the 2-frame
+// CoW window above (NSMB2's World Map renders every 3rd refresh). This longer
+// window still lets a title that returns to exclusive single-screen output
+// regain live 60 FPS scanout within half a second.
+constexpr uint64_t kSharedOutputMultiScreenExpiryFrames = 30U;
+
+[[nodiscard]] constexpr bool IsMultiScreenOutputTarget(
+    bool latched, uint64_t currentFrame, uint64_t lastSharedFrame) noexcept {
+    return latched && currentFrame >= lastSharedFrame &&
+           (currentFrame - lastSharedFrame) <= kSharedOutputMultiScreenExpiryFrames;
 }
 
 struct PicaScanoutUvParams {

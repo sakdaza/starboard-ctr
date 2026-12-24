@@ -989,6 +989,21 @@ void TestTransferAndScanout() {
           "zero CompletionId never aliases an older captured display image");
   Require(PlanPicaDirectSnapshot(false, true, 42, false, 0) == PicaDirectSnapshotAction::CopyToDisplay,
           "non-direct transfers use the display copy path");
+  // Stale CoW snapshot discard on a repeated unpresented CompletionId:
+  Require(ShouldDiscardStaleDirectSnapshot(42, true, 42, false, false, false),
+          "exclusive upper target re-rendered for the same CompletionId discards the older step snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, false, true, false),
+          "shared multi-screen output keeps the captured snapshot (newer version is the other screen's pass)");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, false, false, true),
+          "target overwritten later in the same sample keeps the captured snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, true, false, false),
+          "snapshot that already matches the live version is kept");
+  Require(!ShouldDiscardStaleDirectSnapshot(43, true, 42, false, false, false),
+          "a different CompletionId never discards another frame's snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(0, true, 0, false, false, false),
+          "zero CompletionId never discards a snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, false, 0, false, false, false),
+          "no captured display: nothing to discard");
   Require(!ShouldArmDirectSnapshot(false, Fast::Renderer3ds::PicaPresentationMode::Replace),
           "exclusive primary screen does not arm CoW display snapshot on unpresented transfers");
   Require(ShouldArmDirectSnapshot(true, Fast::Renderer3ds::PicaPresentationMode::Replace),
@@ -1021,6 +1036,15 @@ void TestTransferAndScanout() {
           "latched SharedOutput auto-expires after 2 primary-only frames");
   Require(!IsSharedOutputTargetActive(true, 99U, 100U),
           "SharedOutput rejects non-monotonic frame stamps");
+  Require(IsMultiScreenOutputTarget(true, 103U, 100U),
+          "multi-screen target survives a 20 Hz scene's 3-refresh gap past the CoW window");
+  Require(IsMultiScreenOutputTarget(true, 130U, 100U),
+          "multi-screen target holds for 30 frames");
+  Require(!IsMultiScreenOutputTarget(true, 131U, 100U),
+          "multi-screen target expires once the title returns to exclusive output");
+  Require(!IsMultiScreenOutputTarget(false, 100U, 100U) &&
+              !IsMultiScreenOutputTarget(true, 99U, 100U),
+          "multi-screen target requires a latch and monotonic frame stamps");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);

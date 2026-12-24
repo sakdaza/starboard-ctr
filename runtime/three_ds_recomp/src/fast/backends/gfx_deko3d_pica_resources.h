@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Fast::Deko3d {
@@ -627,6 +628,15 @@ class PicaResources {
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
     bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
+    void TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
+                                 const ::Sm3dl::Renderer::AzaharTextureResolveResult& resolved);
+    // Dev diagnostics: config/texture_pack_trace logs one line per native
+    // texture hash (size, format, UI class, pack hit/miss, replacement size);
+    // config/dump_textures writes Azahar-compatible native dumps.
+    bool mTexturePackTrace = false;
+    bool mDumpTextures = false;
+    std::unordered_set<uint64_t> mTexturePackTraced;
+    std::unordered_set<uint64_t> mTexturePackUploadTraced;
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     uint64_t mReplacementUploadNsThisFrame = 0; // cumulative render-thread upload ns this frame

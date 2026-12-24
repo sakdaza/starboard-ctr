@@ -55,6 +55,12 @@ struct AzaharTextureRequest {
     uint64_t LoadedSourceId = 0;
     // Place newly queued loads ahead of background 3D textures (used for 2D UI).
     bool PrioritizeFront = false;
+    // The texture is sampled by a 2D UI / artwork draw, where alpha is always
+    // opacity: the replacement is downscaled with alpha-weighted filtering,
+    // its fully transparent texels take the colour of their visible
+    // neighbours (no bilinear fringes), and large atlases keep at least 4x
+    // the native resolution (up to 16 MiB) on Switch.
+    bool UiTexture = false;
     // Optional bounded wait (ms) for a newly queued or pending decode to finish
     // on the worker thread (used only on non-gameplay title/menu screens).
     uint32_t SyncWaitMs = 0;
@@ -76,6 +82,8 @@ struct AzaharTextureReplacement {
     bool PendingAlphaGlyphPatch = false;
     bool GenerateMipmaps = false;
     bool CompactFormats = false;
+    // Decoded with the 2D UI policy (see AzaharTextureRequest::UiTexture).
+    bool UiTexture = false;
     AzaharTexturePixelFormat Format = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).
@@ -138,6 +146,75 @@ struct AzaharTexturePackPreference {
 
     bool operator==(const AzaharTexturePackPreference&) const = default;
 };
+
+// Selection made by the first line of config/texture_pack (surrounding
+// blanks ignored): "0..." disables packs; an empty line or "1" loads every
+// pack under <root>/textures; an absolute path ("sdmc:/...", "/...") is used
+// as is. Anything else is a pack folder name or a path relative to the title
+// root: <root>/textures/<value> is tried first, then <root>/<value>; when
+// neither is a directory the whole <root>/textures folder is loaded instead of
+// a path relative to the process working directory (which silently loads
+// nothing). `isDirectory` is injected so the rule stays host-testable.
+struct TexturePackDirSetting {
+    bool Enabled = false;
+    std::filesystem::path Directory;
+};
+template <typename IsDirectory>
+[[nodiscard]] TexturePackDirSetting ResolveTexturePackDirSetting(std::string_view firstLine,
+                                                                 std::string_view switchRoot,
+                                                                 IsDirectory&& isDirectory) {
+    while (!firstLine.empty() && (firstLine.back() == '\r' || firstLine.back() == '\n' ||
+                                  firstLine.back() == ' ' || firstLine.back() == '\t')) {
+        firstLine.remove_suffix(1U);
+    }
+    while (!firstLine.empty() && (firstLine.front() == ' ' || firstLine.front() == '\t')) {
+        firstLine.remove_prefix(1U);
+    }
+    TexturePackDirSetting out;
+    if (!firstLine.empty() && firstLine.front() == '0') {
+        return out;
+    }
+    std::string root(switchRoot);
+    while (!root.empty() && root.back() == '/') {
+        root.pop_back();
+    }
+    const std::filesystem::path texturesRoot(root + "/textures");
+    out.Enabled = true;
+    if (firstLine.empty() || firstLine == "1") {
+        out.Directory = texturesRoot;
+        return out;
+    }
+    if (firstLine.front() == '/' || firstLine.starts_with("sdmc:")) {
+        out.Directory = std::filesystem::path(std::string(firstLine));
+        return out;
+    }
+    std::string_view rel = firstLine;
+    while (rel.starts_with("./")) {
+        rel.remove_prefix(2U);
+    }
+    if (rel.starts_with("textures/")) {
+        rel.remove_prefix(9U);
+    }
+    while (!rel.empty() && rel.back() == '/') {
+        rel.remove_suffix(1U);
+    }
+    if (rel.empty() || rel == "textures") {
+        out.Directory = texturesRoot;
+        return out;
+    }
+    const std::filesystem::path inTextures = texturesRoot / std::string(rel);
+    if (isDirectory(inTextures)) {
+        out.Directory = inTextures;
+        return out;
+    }
+    const std::filesystem::path inRoot = std::filesystem::path(root) / std::string(rel);
+    if (isDirectory(inRoot)) {
+        out.Directory = inRoot;
+        return out;
+    }
+    out.Directory = texturesRoot;
+    return out;
+}
 
 // Parses/serializes config/texture_packs (one entry per line, highest priority
 // first: "+id" or "id" = enabled, "-id" = disabled).
@@ -268,6 +345,18 @@ void WriteAzaharTexturePng(const std::filesystem::path& path, uint32_t width,
 void DownscaleRgba8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 void DownscaleR8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
 void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+// Alpha-weighted (premultiplied-correct) variants for textures whose alpha is
+// opacity: colour = sum(c * a) / sum(a), alpha = rounded mean; a fully
+// transparent block keeps the plain mean of its colours. Blocks of uniform
+// alpha give exactly the plain box filter result.
+void DownscaleRgba8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+void DownscaleRg8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept;
+// Gives fully transparent texels next to visible ones (up to `passes` texels
+// away) the alpha-weighted mean colour of their visible / already filled
+// 8-neighbours, so bilinear filtering and mip levels never pull the arbitrary
+// colour of invisible texels into the edges of UI art. Alpha is unchanged.
+// Returns true when any texel changed.
+bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t passes = 2U);
 
 // Classifies an RGBA8 buffer for lossless compact GPU storage (early-exits on
 // the first coloured pixel).
