@@ -1855,9 +1855,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
     PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
+    // A target that recently fed a second (lower/overlay) output shares its
+    // VRAM colour buffer between screens: the other screen's pass can land in
+    // it at any later point (often in another sample, after the 2-frame
+    // SharedOutput recency window lapsed on sub-60 Hz scenes such as NSMB2's
+    // 20 Hz World Map), so never scan its live target out for an unpresented
+    // transfer whose display snapshot was invalidated.
+    const bool multiScreenTarget =
+        IsMultiScreenOutputTarget(source->SharedOutput, mDevice.Frame(), source->SharedOutputLastFrame);
     const bool displayInvalidated =
         capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U &&
-        (sharedColorTarget ||
+        (sharedColorTarget || multiScreenTarget ||
          transfer.PresentationMode != GfxNativePicaPresentationMode::Replace ||
          plan.OutputHeight <= 320U);
     const bool canDirect =
@@ -1893,14 +1901,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (action == PicaDirectSnapshotAction::ScanoutLiveTarget) {
         if (!transfer.Present) {
-            if (capturedDisplay != nullptr && transfer.CompletionId != 0U &&
-                capturedDisplay->LastCompletionId == transfer.CompletionId &&
-                (!capturedDisplay->LastCopy.Valid() ||
-                 capturedDisplay->LastCopy.Target != source->Id ||
-                 capturedDisplay->LastCopy.Version != source->Version)) {
+            const bool capturedCopyMatchesLive =
+                capturedDisplay != nullptr && capturedDisplay->LastCopy.Valid() &&
+                capturedDisplay->LastCopy.Target == source->Id &&
+                capturedDisplay->LastCopy.Version == source->Version;
+            if (ShouldDiscardStaleDirectSnapshot(
+                    transfer.CompletionId, capturedDisplay != nullptr,
+                    capturedDisplay != nullptr ? capturedDisplay->LastCompletionId : 0U,
+                    capturedCopyMatchesLive, multiScreenTarget,
+                    transfer.SharedColorTarget)) {
                 // A replayed/interpolated 60 FPS pass rendered a newer source
-                // version for the same guest CompletionId; clear the older step
-                // snapshot so Present scans out the fresh interpolated frame.
+                // version of an exclusive upper target for the same guest
+                // CompletionId; clear the older step snapshot so Present scans
+                // out the fresh interpolated frame. Shared multi-screen targets
+                // keep their snapshot (the newer version is the other screen).
                 capturedDisplay->LastCompletionId = 0U;
                 capturedDisplay->LastCopy = {};
             }

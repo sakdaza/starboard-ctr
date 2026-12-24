@@ -1088,11 +1088,16 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         (transferOutHeight == 400U || transferOutHeight == 416U);
     if (presentation && isUpperLcdTransfer &&
         !SameTransfer(transfer, sample.TopTransfer) &&
-        !TransferOutputRead(sample, transfer)) {
+        !TransferOutputRead(sample, transfer) &&
+        !transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx)) {
       // Skip non-primary upper LCD transfers (e.g. auxiliary/other-buffer
       // 240x400 transfers that are not presented and not read by any draw) so
       // they never allocate unused full-screen DisplayImages or shadow direct
-      // 60 FPS scanout.
+      // 60 FPS scanout. Never skip one whose colour target is overwritten
+      // later in this sample (e.g. NSMB2's World Map: upper pass -> upper
+      // transfer into a triple-buffered LCD framebuffer that GSP presents one
+      // frame later -> lower pass into the same VRAM colour buffer): this
+      // in-order execution is the only point its picture can be snapshotted.
       return true;
     }
     if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&

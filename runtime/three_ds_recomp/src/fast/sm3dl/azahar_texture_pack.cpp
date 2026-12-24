@@ -412,9 +412,9 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
             std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
             if (bpp == 4U) {
-                DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
+                DownscaleRgba8HalfAlphaWeighted(prevData, prevW, prevH, mip.data());
             } else if (bpp == 2U) {
-                DownscaleRg8Half(prevData, prevW, prevH, mip.data());
+                DownscaleRg8HalfAlphaWeighted(prevData, prevW, prevH, mip.data());
             } else {
                 DownscaleR8Half(prevData, prevW, prevH, mip.data());
             }
@@ -1384,7 +1384,7 @@ MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDire
 // AzaharTextureReplacement::SourceId: never 0.
 uint64_t ReplacementSourceId(const std::filesystem::path& path, bool flipPng, bool useNewHash,
                              bool generateMipmaps, bool compactFormats, uint8_t downscaleShift,
-                             uint64_t scanEpoch) noexcept {
+                             uint64_t scanEpoch, bool uiTexture = false) noexcept {
     uint64_t hash = 0xCBF29CE484222325ULL;
     const auto mix = [&hash](uint64_t value, unsigned bytes) noexcept {
         for (unsigned index = 0U; index < bytes; ++index) {
@@ -1394,7 +1394,8 @@ uint64_t ReplacementSourceId(const std::filesystem::path& path, bool flipPng, bo
     for (const auto unit : path.native()) {
         mix(static_cast<uint64_t>(unit), static_cast<unsigned>(sizeof(unit)));
     }
-    mix((flipPng ? 1U : 0U) | (useNewHash ? 2U : 0U) | (generateMipmaps ? 4U : 0U) | (compactFormats ? 8U : 0U),
+    mix((flipPng ? 1U : 0U) | (useNewHash ? 2U : 0U) | (generateMipmaps ? 4U : 0U) | (compactFormats ? 8U : 0U) |
+            (uiTexture ? 16U : 0U),
         1U);
     mix(downscaleShift, 1U);
     mix(scanEpoch, 8U);
@@ -1409,7 +1410,7 @@ struct StbiImageDeleter {
 // All C++ objects and FILE* live in DecodePngRgba8LibPngFile so no non-trivial
 // destructors exist in this stack frame across libpng's setjmp/longjmp.
 bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
-                                uint32_t maxDim, uint8_t downscaleShift,
+                                uint32_t maxDim, uint8_t downscaleShift, bool alphaWeighted,
                                 uint32_t minW, uint32_t minH, int& outW, int& outH,
                                 bool& outShiftApplied,
                                 std::shared_ptr<std::vector<uint8_t>>& outPixels,
@@ -1490,7 +1491,11 @@ bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
         }
         outPixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(dstBytes));
         rowBuf.resize(static_cast<size_t>(w) * 4U);
-        accum.resize(static_cast<size_t>(dstW) * 4U);
+        // Alpha-weighted mode (2D UI art, alpha atlases) also accumulates
+        // r*a, g*a, b*a so transparent texels cannot tint visible edges.
+        // 255 * 255 * 256 (shift 4) still fits in uint32_t.
+        const uint32_t accStride = alphaWeighted ? 7U : 4U;
+        accum.resize(static_cast<size_t>(dstW) * accStride);
         const uint32_t area = scale * scale;
         const uint32_t halfArea = area >> 1U;
         const uint32_t areaShift = shift * 2U;
@@ -1502,6 +1507,31 @@ bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
                 ++rowsRead;
                 const uint8_t* src = rowBuf.data();
                 uint32_t* acc = accum.data();
+                if (alphaWeighted) {
+                    for (uint32_t dx = 0U; dx < dstW; ++dx) {
+                        uint32_t r = 0U, g = 0U, b = 0U, a = 0U, wr = 0U, wg = 0U, wb = 0U;
+                        for (uint32_t sx = 0U; sx < scale; ++sx) {
+                            const uint32_t sa = src[3];
+                            r += src[0];
+                            g += src[1];
+                            b += src[2];
+                            a += sa;
+                            wr += src[0] * sa;
+                            wg += src[1] * sa;
+                            wb += src[2] * sa;
+                            src += 4;
+                        }
+                        acc[0] += r;
+                        acc[1] += g;
+                        acc[2] += b;
+                        acc[3] += a;
+                        acc[4] += wr;
+                        acc[5] += wg;
+                        acc[6] += wb;
+                        acc += 7;
+                    }
+                    continue;
+                }
                 for (uint32_t dx = 0U; dx < dstW; ++dx) {
                     uint32_t r = 0U, g = 0U, b = 0U, a = 0U;
                     for (uint32_t sx = 0U; sx < scale; ++sx) {
@@ -1521,12 +1551,20 @@ bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
             uint8_t* dst = outPixels->data() + static_cast<size_t>(dy) * dstW * 4U;
             const uint32_t* acc = accum.data();
             for (uint32_t dx = 0U; dx < dstW; ++dx) {
-                dst[0] = static_cast<uint8_t>((acc[0] + halfArea) >> areaShift);
-                dst[1] = static_cast<uint8_t>((acc[1] + halfArea) >> areaShift);
-                dst[2] = static_cast<uint8_t>((acc[2] + halfArea) >> areaShift);
-                dst[3] = static_cast<uint8_t>((acc[3] + halfArea) >> areaShift);
+                const uint32_t sumA = acc[3];
+                if (alphaWeighted && sumA != 0U) {
+                    const uint32_t halfA = sumA >> 1U;
+                    dst[0] = static_cast<uint8_t>((acc[4] + halfA) / sumA);
+                    dst[1] = static_cast<uint8_t>((acc[5] + halfA) / sumA);
+                    dst[2] = static_cast<uint8_t>((acc[6] + halfA) / sumA);
+                } else {
+                    dst[0] = static_cast<uint8_t>((acc[0] + halfArea) >> areaShift);
+                    dst[1] = static_cast<uint8_t>((acc[1] + halfArea) >> areaShift);
+                    dst[2] = static_cast<uint8_t>((acc[2] + halfArea) >> areaShift);
+                }
+                dst[3] = static_cast<uint8_t>((sumA + halfArea) >> areaShift);
                 dst += 4;
-                acc += 4;
+                acc += accStride;
             }
         }
         while (rowsRead < h) {
@@ -1563,7 +1601,7 @@ bool DecodePngRgba8LibPngStream(FILE* fp, png_structp png, png_infop info,
 }
 
 bool DecodePngRgba8LibPngFile(const std::filesystem::path& path,
-                              uint32_t maxDim, uint8_t downscaleShift,
+                              uint32_t maxDim, uint8_t downscaleShift, bool alphaWeighted,
                               uint32_t minW, uint32_t minH, int& outW, int& outH,
                               bool& outShiftApplied,
                               std::shared_ptr<std::vector<uint8_t>>& outPixels) {
@@ -1613,7 +1651,7 @@ bool DecodePngRgba8LibPngFile(const std::filesystem::path& path,
     std::vector<png_bytep> rows;
     std::vector<uint8_t> rowBuf;
     std::vector<uint32_t> accum;
-    if (!DecodePngRgba8LibPngStream(file.Fp, guard.Png, guard.Info, maxDim, downscaleShift,
+    if (!DecodePngRgba8LibPngStream(file.Fp, guard.Png, guard.Info, maxDim, downscaleShift, alphaWeighted,
                                     minW, minH, outW, outH, outShiftApplied, pixels, rows,
                                     rowBuf, accum)) {
         return false;
@@ -1627,7 +1665,26 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
     bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
-    std::span<const uint8_t> nativeBytes = {}) {
+    std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false) {
+    // 2D UI art and alpha/luminance atlases use opacity-correct filtering:
+    // alpha-weighted box filters, plus colour bleed into fully transparent
+    // texels, so HD UI keeps clean edges at every mip level. 3D textures keep
+    // the plain filter because their alpha may not mean coverage.
+    const bool alphaAware = uiTexture || IsAlphaAtlasNativeFormat(nativeFormat);
+    const auto downscaleRgba8 = [alphaAware](const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst) noexcept {
+        if (alphaAware) {
+            DownscaleRgba8HalfAlphaWeighted(src, w, h, dst);
+        } else {
+            DownscaleRgba8Half(src, w, h, dst);
+        }
+    };
+    const auto downscaleRg8 = [alphaAware](const uint8_t* src, uint32_t w, uint32_t h, uint8_t* dst) noexcept {
+        if (alphaAware) {
+            DownscaleRg8HalfAlphaWeighted(src, w, h, dst);
+        } else {
+            DownscaleRg8Half(src, w, h, dst);
+        }
+    };
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -1645,7 +1702,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     bool streamShiftApplied = false;
 #if defined(SM3DL_HAVE_LIBPNG)
     const bool decodedWithLibPng = DecodePngRgba8LibPngFile(
-        indexed.Path, kStreamMaxDim, downscaleShift, minWidth, minHeight,
+        indexed.Path, kStreamMaxDim, downscaleShift, alphaAware, minWidth, minHeight,
         width, height, streamShiftApplied, pixels);
 #else
     constexpr bool decodedWithLibPng = false;
@@ -1688,11 +1745,11 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         const uint32_t nextH = curH >> 1U;
         if (decoded != nullptr) {
             pixels = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(nextW) * nextH * 4U);
-            DownscaleRgba8Half(decoded.get(), curW, curH, pixels->data());
+            downscaleRgba8(decoded.get(), curW, curH, pixels->data());
             decoded.reset();
         } else {
             std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
-            DownscaleRgba8Half(pixels->data(), curW, curH, down.data());
+            downscaleRgba8(pixels->data(), curW, curH, down.data());
             *pixels = std::move(down);
         }
         curW = nextW;
@@ -1725,15 +1782,22 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         PatchMissingAlphaAtlasGlyphs(hdPtr, curW, curH, nativeFormat, nativeWidth, nativeHeight,
                                      nativeBytes, indexed.FlipPngFiles);
     }
+    const bool alphaOnlyNativeFormat = (nativeFormat == 8U || nativeFormat == 11U);
+    if (uiTexture && !alphaOnlyNativeFormat) {
+        // Bilinear filtering and mips blend RGB from fully transparent texels
+        // (often stray white/black in pack PNGs) into visible edges. Extend
+        // edge colours a few texels into the transparent area first.
+        uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
+        (void)BleedTransparentRgba8(rgbaPtr, curW, curH, 4U);
+    }
 
     AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<std::vector<uint8_t>> compactPixels;
     if (compactFormats) {
         const size_t curRgbaBytes = static_cast<size_t>(curW) * curH * 4U;
         const uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
-        const bool alphaOnlyNative = (nativeFormat == 8U || nativeFormat == 11U);
         pixelFormat = ClassifyRgba8CompactFormat(
-            std::span<const uint8_t>(rgbaPtr, curRgbaBytes), alphaOnlyNative);
+            std::span<const uint8_t>(rgbaPtr, curRgbaBytes), alphaOnlyNativeFormat);
         if (pixelFormat != AzaharTexturePixelFormat::Rgba8) {
             compactPixels = std::make_shared<std::vector<uint8_t>>();
             CompactRgba8ToFormat(std::span<const uint8_t>(rgbaPtr, curRgbaBytes), pixelFormat, *compactPixels);
@@ -1747,7 +1811,23 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
                              : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
 
 #if defined(__SWITCH__)
-    while (static_cast<uint64_t>(curW) * curH * bpp > kSwitchMaxBytes && curW >= 2U && curH >= 2U) {
+    // 2D UI is magnified far more than world textures on a 1080p single
+    // screen (icon atlases reach ~4 output px per native texel), so UI keeps
+    // up to 4x native detail within a 16 MiB level-0 cap.
+    constexpr uint64_t kSwitchUiMaxBytes = 16ULL << 20;
+    constexpr uint32_t kSwitchUiKeepScale = 4U;
+    const auto overByteCap = [&]() noexcept {
+        const uint64_t bytes = static_cast<uint64_t>(curW) * curH * bpp;
+        if (bytes <= kSwitchMaxBytes) {
+            return false;
+        }
+        if (uiTexture && bytes <= kSwitchUiMaxBytes &&
+            ((curW >> 1U) < minWidth * kSwitchUiKeepScale || (curH >> 1U) < minHeight * kSwitchUiKeepScale)) {
+            return false;
+        }
+        return true;
+    };
+    while (overByteCap() && curW >= 2U && curH >= 2U) {
         if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
             downscaleHalfOnce();
         } else {
@@ -1757,7 +1837,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
             if (bpp == 1U) {
                 DownscaleR8Half(compactPixels->data(), curW, curH, down.data());
             } else {
-                DownscaleRg8Half(compactPixels->data(), curW, curH, down.data());
+                downscaleRg8(compactPixels->data(), curW, curH, down.data());
             }
             *compactPixels = std::move(down);
             curW = nextW;
@@ -1797,9 +1877,9 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
             std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
             if (bpp == 4U) {
-                DownscaleRgba8Half(prevData, prevW, prevH, mip.data());
+                downscaleRgba8(prevData, prevW, prevH, mip.data());
             } else if (bpp == 2U) {
-                DownscaleRg8Half(prevData, prevW, prevH, mip.data());
+                downscaleRg8(prevData, prevW, prevH, mip.data());
             } else {
                 DownscaleR8Half(prevData, prevW, prevH, mip.data());
             }
@@ -1833,6 +1913,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->PendingAlphaGlyphPatch = IsAlphaAtlasNativeFormat(nativeFormat) && nativeBytes.empty();
     replacement->GenerateMipmaps = generateMipmaps;
     replacement->CompactFormats = compactFormats;
+    replacement->UiTexture = uiTexture;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->CompactPixels = std::move(compactPixels);
@@ -1869,6 +1950,7 @@ struct LoadJob {
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
     std::shared_ptr<const AzaharTextureReplacement> DeferredPatchBase;
     bool IsBootPrewarm = false;
+    bool UiTexture = false;
 };
 
 struct BootPrewarmEntry {
@@ -1877,6 +1959,7 @@ struct BootPrewarmEntry {
     uint16_t Width = 0U;
     uint16_t Height = 0U;
     uint8_t NativeFormat = 0xFFU;
+    bool UiTexture = false;
 
     bool operator==(const BootPrewarmEntry&) const = default;
 };
@@ -1905,9 +1988,11 @@ std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::pat
             unsigned width = 0U;
             unsigned height = 0U;
             unsigned fmt = 0xFFU;
-            if (std::sscanf(line.c_str(), "%llx %u %u %u %u",
+            unsigned ui = 0U;
+            // Optional 6th field (UI texture class); older manifests have 5.
+            if (std::sscanf(line.c_str(), "%llx %u %u %u %u %u",
                             reinterpret_cast<unsigned long long*>(&hash),
-                            &useNew, &width, &height, &fmt) == 5 &&
+                            &useNew, &width, &height, &fmt, &ui) >= 5 &&
                 hash != 0U && seen.insert(hash).second) {
                 entries.push_back({
                     hash,
@@ -1915,6 +2000,7 @@ std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::pat
                     static_cast<uint16_t>(std::min<unsigned>(width, 65535U)),
                     static_cast<uint16_t>(std::min<unsigned>(height, 65535U)),
                     static_cast<uint8_t>(std::min<unsigned>(fmt, 255U)),
+                    ui != 0U,
                 });
             }
         }
@@ -1944,12 +2030,13 @@ void WriteBootPrewarmManifest(const std::filesystem::path& path,
             out << "v1\n";
             char buf[96];
             for (const BootPrewarmEntry& e : entries) {
-                const int n = std::snprintf(buf, sizeof(buf), "%016llx %u %u %u %u\n",
+                const int n = std::snprintf(buf, sizeof(buf), "%016llx %u %u %u %u %u\n",
                                             static_cast<unsigned long long>(e.Hash),
                                             e.UseNewHash ? 1U : 0U,
                                             static_cast<unsigned>(e.Width),
                                             static_cast<unsigned>(e.Height),
-                                            static_cast<unsigned>(e.NativeFormat));
+                                            static_cast<unsigned>(e.NativeFormat),
+                                            e.UiTexture ? 1U : 0U);
                 if (n > 0) {
                     out.write(buf, n);
                 }
@@ -2113,6 +2200,145 @@ void DownscaleRg8Half(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t*
                 (static_cast<uint32_t>(p00[1]) + p10[1] + p01[1] + p11[1] + 2U) >> 2U);
         }
     }
+}
+
+namespace {
+// One alpha-weighted 2x2 (or 2x1 / 1x2 with duplicated texels) average of
+// `channels`-byte texels whose last channel is alpha.
+inline void AlphaWeightedAverage4(const uint8_t* p00, const uint8_t* p10, const uint8_t* p01,
+                                  const uint8_t* p11, uint32_t channels, uint8_t* out) noexcept {
+    const uint32_t alphaIndex = channels - 1U;
+    const uint32_t a0 = p00[alphaIndex];
+    const uint32_t a1 = p10[alphaIndex];
+    const uint32_t a2 = p01[alphaIndex];
+    const uint32_t a3 = p11[alphaIndex];
+    const uint32_t sumA = a0 + a1 + a2 + a3;
+    const bool uniform = a0 == a1 && a1 == a2 && a2 == a3;
+    for (uint32_t c = 0U; c < alphaIndex; ++c) {
+        if (uniform || sumA == 0U) {
+            out[c] = static_cast<uint8_t>(
+                (static_cast<uint32_t>(p00[c]) + p10[c] + p01[c] + p11[c] + 2U) >> 2U);
+        } else {
+            const uint32_t weighted = static_cast<uint32_t>(p00[c]) * a0 + static_cast<uint32_t>(p10[c]) * a1 +
+                                      static_cast<uint32_t>(p01[c]) * a2 + static_cast<uint32_t>(p11[c]) * a3;
+            out[c] = static_cast<uint8_t>((weighted + (sumA >> 1U)) / sumA);
+        }
+    }
+    out[alphaIndex] = static_cast<uint8_t>((sumA + 2U) >> 2U);
+}
+
+void DownscaleHalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint32_t channels,
+                                uint8_t* dst) noexcept {
+    if (src == nullptr || dst == nullptr || srcW == 0U || srcH == 0U) {
+        return;
+    }
+    const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+    const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+    const size_t srcRowBytes = static_cast<size_t>(srcW) * channels;
+    const size_t dstRowBytes = static_cast<size_t>(dstW) * channels;
+    for (uint32_t y = 0U; y < dstH; ++y) {
+        const uint32_t sy0 = std::min(y * 2U, srcH - 1U);
+        const uint32_t sy1 = std::min(y * 2U + 1U, srcH - 1U);
+        const uint8_t* row0 = src + static_cast<size_t>(sy0) * srcRowBytes;
+        const uint8_t* row1 = src + static_cast<size_t>(sy1) * srcRowBytes;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * dstRowBytes;
+        for (uint32_t x = 0U; x < dstW; ++x) {
+            const uint32_t sx0 = std::min(x * 2U, srcW - 1U);
+            const uint32_t sx1 = std::min(x * 2U + 1U, srcW - 1U);
+            AlphaWeightedAverage4(row0 + static_cast<size_t>(sx0) * channels,
+                                  row0 + static_cast<size_t>(sx1) * channels,
+                                  row1 + static_cast<size_t>(sx0) * channels,
+                                  row1 + static_cast<size_t>(sx1) * channels, channels,
+                                  dstRow + static_cast<size_t>(x) * channels);
+        }
+    }
+}
+} // namespace
+
+void DownscaleRgba8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    DownscaleHalfAlphaWeighted(src, srcW, srcH, 4U, dst);
+}
+
+void DownscaleRg8HalfAlphaWeighted(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) noexcept {
+    DownscaleHalfAlphaWeighted(src, srcW, srcH, 2U, dst);
+}
+
+bool BleedTransparentRgba8(uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t passes) {
+    if (rgba8 == nullptr || width == 0U || height == 0U || passes == 0U) {
+        return false;
+    }
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    // Cheap reject: nothing to do unless some texel is fully transparent and
+    // some texel is visible.
+    bool anyTransparent = false;
+    bool anyVisible = false;
+    for (size_t i = 0U; i < pixelCount && !(anyTransparent && anyVisible); ++i) {
+        if (rgba8[i * 4U + 3U] == 0U) {
+            anyTransparent = true;
+        } else {
+            anyVisible = true;
+        }
+    }
+    if (!anyTransparent || !anyVisible) {
+        return false;
+    }
+    // state: 0 = transparent and unfilled; 255 = source (visible); k = filled
+    // during pass k (a source only for later passes).
+    std::vector<uint8_t> state(pixelCount);
+    for (size_t i = 0U; i < pixelCount; ++i) {
+        state[i] = rgba8[i * 4U + 3U] != 0U ? 255U : 0U;
+    }
+    bool changed = false;
+    const uint32_t clampedPasses = std::min<uint32_t>(passes, 254U);
+    for (uint32_t pass = 1U; pass <= clampedPasses; ++pass) {
+        bool passChanged = false;
+        for (uint32_t y = 0U; y < height; ++y) {
+            const uint32_t y0 = y > 0U ? y - 1U : 0U;
+            const uint32_t y1 = std::min(y + 1U, height - 1U);
+            for (uint32_t x = 0U; x < width; ++x) {
+                const size_t idx = static_cast<size_t>(y) * width + x;
+                if (state[idx] != 0U) {
+                    continue;
+                }
+                const uint32_t x0 = x > 0U ? x - 1U : 0U;
+                const uint32_t x1 = std::min(x + 1U, width - 1U);
+                uint32_t sumW = 0U;
+                uint32_t sumR = 0U;
+                uint32_t sumG = 0U;
+                uint32_t sumB = 0U;
+                for (uint32_t ny = y0; ny <= y1; ++ny) {
+                    for (uint32_t nx = x0; nx <= x1; ++nx) {
+                        const size_t n = static_cast<size_t>(ny) * width + nx;
+                        const uint8_t st = state[n];
+                        if (st == 0U || st == pass) {
+                            continue;
+                        }
+                        // Visible neighbours weigh by their alpha; previously
+                        // filled ones count like a faint visible texel.
+                        const uint32_t w = st == 255U ? rgba8[n * 4U + 3U] : 1U;
+                        sumW += w;
+                        sumR += rgba8[n * 4U + 0U] * w;
+                        sumG += rgba8[n * 4U + 1U] * w;
+                        sumB += rgba8[n * 4U + 2U] * w;
+                    }
+                }
+                if (sumW == 0U) {
+                    continue;
+                }
+                uint8_t* px = rgba8 + idx * 4U;
+                px[0] = static_cast<uint8_t>((sumR + (sumW >> 1U)) / sumW);
+                px[1] = static_cast<uint8_t>((sumG + (sumW >> 1U)) / sumW);
+                px[2] = static_cast<uint8_t>((sumB + (sumW >> 1U)) / sumW);
+                state[idx] = static_cast<uint8_t>(pass);
+                passChanged = true;
+            }
+        }
+        if (!passChanged) {
+            break;
+        }
+        changed = true;
+    }
+    return changed;
 }
 
 AzaharTexturePixelFormat ClassifyRgba8CompactFormat(std::span<const uint8_t> rgba8,
@@ -2810,9 +3036,10 @@ class AzaharTexturePackRuntime::Impl {
             !mPrewarmCachePath.empty() &&
             mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
             bool alreadySeen = false;
-            for (const BootPrewarmEntry& existing : mObservedBootPrewarm) {
+            for (BootPrewarmEntry& existing : mObservedBootPrewarm) {
                 if (existing.Hash == lookupHash) {
                     alreadySeen = true;
+                    existing.UiTexture = existing.UiTexture || request.UiTexture;
                     break;
                 }
             }
@@ -2823,13 +3050,21 @@ class AzaharTexturePackRuntime::Impl {
                     request.Width,
                     request.Height,
                     request.NativeFormat,
+                    request.UiTexture,
                 });
             }
         }
         const uint64_t sourceId = ReplacementSourceId(
             chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
-            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch);
-        if (request.LoadedSourceId != 0U && request.LoadedSourceId == sourceId) {
+            mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, request.UiTexture);
+        // A UI-quality decode also satisfies a non-UI request for the same file.
+        const uint64_t uiSourceId =
+            request.UiTexture ? sourceId
+                              : ReplacementSourceId(chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash,
+                                                    mConfiguration.GenerateMipmaps, mConfiguration.CompactFormats,
+                                                    mConfiguration.DownscaleShift, mScanEpoch, true);
+        if (request.LoadedSourceId != 0U &&
+            (request.LoadedSourceId == sourceId || request.LoadedSourceId == uiSourceId)) {
             // The packs were reordered or toggled, and this texture still
             // comes from the file the caller shows: nothing to decode.
             return {AzaharTextureResolveState::Unchanged, lookupHash, nullptr, true, chosenUseNewHash};
@@ -2837,7 +3072,8 @@ class AzaharTexturePackRuntime::Impl {
         const auto cached = mReplacementCache.find(lookupHash);
         if ((cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
              cached->second->UseNewHash != chosenUseNewHash ||
-             cached->second->SourcePath != chosenTexture.Path) &&
+             cached->second->SourcePath != chosenTexture.Path ||
+             (request.UiTexture && !cached->second->UiTexture)) &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
             mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
             LoadJob job;
@@ -2850,6 +3086,7 @@ class AzaharTexturePackRuntime::Impl {
             job.NativeWidth = request.Width;
             job.NativeHeight = request.Height;
             job.NativeFormat = request.NativeFormat;
+            job.UiTexture = request.UiTexture;
             if (request.MipLevel == 0U && request.Width >= 32U && request.Height >= 32U &&
                 IsAlphaAtlasNativeFormat(request.NativeFormat) && !request.NativeBytes.empty() &&
                 request.NativeBytes.size() <= (2U << 20U)) {
@@ -2866,6 +3103,18 @@ class AzaharTexturePackRuntime::Impl {
             ++mPendingLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_all();
+        } else if (request.UiTexture && mPendingLoadGenerations.contains(lookupHash)) {
+            // A 3D-class (or boot prewarm) decode of this file is still
+            // queued: upgrade it to UI quality before a worker takes it.
+            for (LoadJob& queued : mLoadJobs) {
+                if (queued.Hash == lookupHash && queued.Generation == mGeneration && !queued.UiTexture &&
+                    !queued.Material.has_value() && queued.DeferredPatchBase == nullptr &&
+                    queued.EditorImage == nullptr && queued.Texture.Path == chosenTexture.Path) {
+                    queued.UiTexture = true;
+                    queued.SourceId = sourceId;
+                    break;
+                }
+            }
         }
         const bool allowSyncWait =
             request.SyncWaitMs > 0U &&
@@ -3406,7 +3655,8 @@ class AzaharTexturePackRuntime::Impl {
                             const IndexedTexture& tex = *foundTex;
                             const uint64_t srcId = ReplacementSourceId(
                                 tex.Path, tex.FlipPngFiles, e.UseNewHash, mConfiguration.GenerateMipmaps,
-                                mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch);
+                                mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch,
+                                e.UiTexture);
                             mPendingLoadGenerations.emplace(e.Hash, PendingLoadInfo{mGeneration, e.UseNewHash});
                             LoadJob job;
                             job.Hash = e.Hash;
@@ -3418,6 +3668,7 @@ class AzaharTexturePackRuntime::Impl {
                             job.NativeWidth = e.Width;
                             job.NativeHeight = e.Height;
                             job.NativeFormat = e.NativeFormat;
+                            job.UiTexture = e.UiTexture;
                             job.SourceId = srcId;
                             job.Texture = tex;
                             job.Texture.UseNewHash = e.UseNewHash;
@@ -3537,7 +3788,7 @@ class AzaharTexturePackRuntime::Impl {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
-                                                job.NativeBytes);
+                                                job.NativeBytes, job.UiTexture);
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
