@@ -246,6 +246,12 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto bloom = ReadFirstLine(SwitchPath("config/post_bloom"))) {
         mBloom = bloom->empty() || (*bloom)[0] != '0';
     }
+    if (const auto tune = ReadFirstLine(SwitchPath("config/post_tune"))) {
+        mPostTuning = ParsePicaPostTuning(*tune);
+        Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f", tune->c_str(),
+                    static_cast<double>(mPostTuning.Lift), static_cast<double>(mPostTuning.GiStrength),
+                    static_cast<double>(mPostTuning.GiSaturation), static_cast<double>(mPostTuning.GiBlackFade));
+    }
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
@@ -2223,7 +2229,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     PicaBloomImages& images = mTargets.Bloom();
     const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
     for (int pass = 0; pass < 3; ++pass) {
-        const PicaBloomPassParams pp = BuildPicaBloomPassParams(sourceUv, flip, plan, pass);
+        const PicaBloomPassParams pp = BuildPicaBloomPassParams(sourceUv, flip, plan, pass, mPostTuning);
         std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(pass) * DK_UNIFORM_BUF_ALIGNMENT, &pp,
                     sizeof(pp));
     }
@@ -2347,7 +2353,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
     if (grade) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom);
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom, mPostTuning);
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
@@ -2650,7 +2656,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                               (mGrade != PicaAbCycle::Toggled(PicaAbCycle::kGrade));
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (gradeEnabled) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom);
+        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom, mPostTuning);
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));

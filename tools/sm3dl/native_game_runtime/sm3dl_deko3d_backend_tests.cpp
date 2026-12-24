@@ -402,6 +402,30 @@ void TestSamplerAndTextureKeys() {
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0,
           "HD replacement with mip chain enables linear mip filtering and clamps positive LOD bias");
+  // Anisotropic filtering: filtered mipmapped samplers only.
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, Fast::Deko3d::kPicaDefaultMaxAnisotropy) == 8.0F &&
+              Fast::Deko3d::kPicaDefaultMaxAnisotropy == 8.0F,
+          "aniso: a linear pack mip chain gets the 8x default");
+  auto nearestMip = hdPackMips;
+  nearestMip.Mip = PicaMipFilter::Nearest;
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(nearestMip, 8.0F) == 8.0F,
+          "aniso: a bilinear sampler with a nearest-mip chain also gets it");
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(sameSizePack, 8.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPack, 8.0F) == 1.0F,
+          "aniso: point-sampled and single-level samplers (UI, pixel art, copies) stay 1x");
+  auto pinned = hdPackMips;
+  pinned.MinLevel = 2;
+  pinned.MaxLevel = 2;
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(pinned, 8.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 1.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 32.0F) == 16.0F,
+          "aniso: a sampler pinned to one level stays 1x, off is 1x, the level caps at 16x");
+  Require(Fast::Deko3d::ParsePicaAnisotropyLevel("0") == 1.0F && Fast::Deko3d::ParsePicaAnisotropyLevel("2") == 2.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("4\n") == 4.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("16") == 16.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("1") == 8.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("") == 8.0F,
+          "aniso: config/deko3d_aniso 0 = off, 2/4/8/16 = level, legacy 1 or empty = default");
   PicaSamplerKeyHash samplerHash;
   Require(samplerHash(key) == samplerHash(MakePicaSamplerKey(view, 4)), "stable hash");
   const auto textureKey = MakePicaTextureKey(view, 0x1234);
@@ -942,9 +966,47 @@ void TestTransferAndScanout() {
             "post params: bloom never runs without the Remaster look");
     Require(offsetof(PicaScanoutPostParams, BloomMix) == 84 && offsetof(PicaScanoutPostParams, Lightroom) == 88 &&
                 offsetof(PicaScanoutPostParams, LightroomHue) == 96 &&
-                offsetof(PicaScanoutPostParams, LightroomSat) == 128 && sizeof(PicaScanoutPostParams) == 160 &&
+                offsetof(PicaScanoutPostParams, LightroomSat) == 128 &&
+                offsetof(PicaScanoutPostParams, GiStrength) == 160 &&
+                offsetof(PicaScanoutPostParams, GiBlackFade) == 168 && sizeof(PicaScanoutPostParams) == 176 &&
                 sizeof(PicaScanoutPostParams) <= 256U,
-            "post params: bloom/Lightroom fields match the scanout_post_fsh.glsl std140 layout");
+            "post params: bloom/Lightroom/fake GI fields match the scanout_post_fsh.glsl std140 layout");
+    // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
+    Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
+                bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
+                bloomed.GiBlackFade == Fast::Deko3d::kPicaFakeGiBlackFade && bloomed.GiBlackFade > 0.0F &&
+                bloomed.GiBlackFade < 0.5F && on.GiStrength == 0.0F && off.GiStrength == 0.0F &&
+                bloomOff.GiStrength == 0.0F,
+            "post params: fake GI fill only with bloom (it reads the bloom image's local luma)");
+    // Wave 18 sweep winner (lift 0.9, GI 0.5; 8x AF, 16x looked the same).
+    Require(Fast::Deko3d::kPicaBloomGradeLift == 0.9F && Fast::Deko3d::kPicaFakeGiStrength == 0.5F &&
+                bloomed.Lift == 0.9F && bloomed.GiStrength == 0.5F,
+            "post params: shipping look is the Wave 18 sweep winner (lift 0.9, fake GI 0.5)");
+    // config/post_tune overrides for A/B sweeps.
+    const auto tuneDefault = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuneDefault.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+                tuneDefault.GiStrength == Fast::Deko3d::kPicaFakeGiStrength &&
+                tuneDefault.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
+                tuneDefault.GiBlackFade == Fast::Deko3d::kPicaFakeGiBlackFade,
+            "post tune: empty text keeps the shipping constants");
+    const auto tuned = Fast::Deko3d::ParsePicaPostTuning("lift=1.08, gi=0.6\tgisat=0.25 gifade=0.2 junk foo=1\n");
+    Require(tuned.Lift == 1.08F && tuned.GiStrength == 0.6F && tuned.GiSaturation == 0.25F &&
+                tuned.GiBlackFade == 0.2F,
+            "post tune: lift/gi/gisat/gifade parsed, separators and unknown keys skipped");
+    const auto rejected = Fast::Deko3d::ParsePicaPostTuning("lift=0 gi=-1 gisat=2 gifade=0 gi=x lift=9");
+    Require(rejected.Lift == tuneDefault.Lift && rejected.GiStrength == tuneDefault.GiStrength &&
+                rejected.GiSaturation == tuneDefault.GiSaturation &&
+                rejected.GiBlackFade == tuneDefault.GiBlackFade,
+            "post tune: out-of-range or malformed values keep the defaults");
+    Require(Fast::Deko3d::ParsePicaPostTuning("gi=0").GiStrength == 0.0F,
+            "post tune: gi=0 turns the fill off");
+    const auto tunedPost = BuildPicaScanoutPostParams(drsUv, true, true, true, tuned);
+    const auto tunedDown = Fast::Deko3d::BuildPicaBloomPassParams(drsUv, false, Fast::Deko3d::PlanPicaBloom(640U, 384U),
+                                                                  0, tuned);
+    Require(tunedPost.Lift == 1.08F && tunedPost.GiStrength == 0.6F && tunedPost.GiSaturation == 0.25F &&
+                tunedPost.GiBlackFade == 0.2F && tunedDown.Lift == 1.08F &&
+                BuildPicaScanoutPostParams(drsUv, true, true, false, tuned).Lift == 1.15F,
+            "post tune: carried into the post pass and the bloom down pass grade; grade-only look unchanged");
     // qUINT Lightroom huefactors of HenrikoMagnifico_Ultra_v8.ini.
     constexpr auto bands = Fast::Deko3d::BuildPicaLightroomBands();
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5F; };

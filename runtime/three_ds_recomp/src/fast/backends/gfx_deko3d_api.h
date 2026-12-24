@@ -362,6 +362,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mFrameFxaaActive = false;
     bool mFrameGradeActive = false;
     bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
+    // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
+    // A/B sweeps without a rebuild; the defaults are the shipping constants.
+    Deko3d::PicaPostTuning mPostTuning;
     bool mFrameBloomActive = false;
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;

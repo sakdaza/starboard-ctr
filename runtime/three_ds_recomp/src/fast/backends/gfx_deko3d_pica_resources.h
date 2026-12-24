@@ -627,7 +627,7 @@ class PicaResources {
     uint64_t mLastColorTransformRevision = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
-    bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
+    float mMaxAnisotropy = kPicaDefaultMaxAnisotropy; // config/deko3d_aniso ("0" off, "2"/"4"/"8"/"16")
     void TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
                                  const ::Sm3dl::Renderer::AzaharTextureResolveResult& resolved);
     // Dev diagnostics: config/texture_pack_trace logs one line per native

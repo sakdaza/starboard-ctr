@@ -440,9 +440,10 @@ bool PicaResources::Init(Device& device) {
         }
     }
     if (std::FILE* aniso = std::fopen(SwitchPath("config/deko3d_aniso").c_str(), "rb")) {
-        const int first = std::fgetc(aniso);
+        char text[4] = {};
+        const size_t got = std::fread(text, 1, sizeof(text), aniso);
         std::fclose(aniso);
-        mAnisotropic = first != '0';
+        mMaxAnisotropy = ParsePicaAnisotropyLevel(std::string_view(text, got));
     }
     if (std::FILE* trace = std::fopen(SwitchPath("config/texture_pack_trace").c_str(), "rb")) {
         const int first = std::fgetc(trace);
@@ -455,9 +456,9 @@ bool PicaResources::Init(Device& device) {
         mDumpTextures = first != '0';
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
-    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %s",
+    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB, uniform trim %d, aniso %ux",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20), mUniformTrim ? 1 : 0,
-        mAnisotropic ? "4x" : "off");
+        static_cast<unsigned>(mMaxAnisotropy));
     return true;
 }
 
@@ -858,12 +859,7 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
             sampler.borderColor[i].value_f = border[i];
         }
     }
-    if (mAnisotropic && key.MinLinear && key.MagLinear && key.Mip == PicaMipFilter::Linear &&
-        key.MaxLevel > key.MinLevel) {
-        sampler.maxAnisotropy = 4.0F;
-    } else {
-        sampler.maxAnisotropy = 1.0F;
-    }
+    sampler.maxAnisotropy = PicaSamplerMaxAnisotropy(key, mMaxAnisotropy);
     // The image view starts at MinLevel (GL_TEXTURE_BASE_LEVEL), so the LOD
     // range is relative to it, as in GL.
     sampler.lodClampMin = 0.0F;
