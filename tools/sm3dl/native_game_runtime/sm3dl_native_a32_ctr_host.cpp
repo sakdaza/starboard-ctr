@@ -1132,8 +1132,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
                 return answer(kResultInvalidAddressState, 0U, name);
             }
             bool reused = false;
-            if (!EnsureCtrBacking(memory, target, size, "ctr_alias_", true, mAllocationIndex, reused) ||
-                !CopyCtrPages(memory, source, target, size)) {
+            if (!EnsureCtrBacking(memory, target, size, "ctr_alias_", true, mAllocationIndex, reused)) {
+                return unserved();
+            }
+            if (reused) {
+                SynchronizePicaAsync(memory);
+            }
+            if (!CopyCtrPages(memory, source, target, size)) {
                 return unserved();
             }
             AddMemoryOverride({source, size, 3U, kCtrMemoryAliased});
@@ -1615,6 +1620,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             // The same block keeps its bytes; another block starts from zero
             // (and its initial image), as a fresh mapping would.
             if (dormant->Object.lock() != memoryBlock->Object) {
+                SynchronizePicaAsync(memory);
                 std::vector<uint8_t> bytes(static_cast<size_t>(memoryBlock->Object->FileSize), 0U);
                 std::copy(initialBytes.begin(), initialBytes.end(), bytes.begin());
                 if (!memory.WriteBytes(address, bytes)) {
@@ -1668,6 +1674,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                                 memoryBlock->Object->Type != "shared_memory:application" &&
                                 memoryBlock->Object->MappedAddress == state.r[1];
         if (mappedHere) {
+            SynchronizePicaAsync(memory);
             mDormantMappings.push_back(
                 {state.r[1], memoryBlock->Object->FileSize, memoryBlock->Object});
             // QueryMemory lists the dormant range as free, as after an unmap.

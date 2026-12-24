@@ -174,6 +174,12 @@ class MemoryFillSink final : public Sm3dlNativeGame::Sm3dlPicaPacketSink {
         ++DrawCount;
         return true;
     }
+    bool SubmitDisplayTransfer(
+        const Sm3dlNativeGame::Sm3dlPicaDisplayTransfer&,
+        bool*, std::string*, bool*) override {
+        ++TransferCount;
+        return true;
+    }
     bool SubmitMemoryFill(
         const Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand& command,
         bool* deferredToGpu, std::string*) override {
@@ -183,6 +189,7 @@ class MemoryFillSink final : public Sm3dlNativeGame::Sm3dlPicaPacketSink {
     }
     Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand Fill;
     size_t DrawCount = 0;
+    size_t TransferCount = 0;
 };
 
 } // namespace
@@ -1554,6 +1561,35 @@ int main(int argc, char** argv) {
         Require(!loopFrontend.SubmitGspCommand(callSubmit, loopList, &error) &&
                     error.find("jump") != std::string::npos,
                 "a self-jumping PICA command buffer did not stop");
+
+        // Benign hardware edge cases: a TextureCopy with zero 16-byte blocks
+        // is a no-op, and a trailing odd word cannot form an 8-byte (value,
+        // header) pair and terminates cleanly in both slow and fast paths.
+        MemoryFillSink edgeSink;
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend edgeSlow(&edgeSink);
+        Sm3dlNativeGame::Sm3dlGspCommandPacket zeroCopy{};
+        zeroCopy.Control =
+            static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::TextureCopy);
+        zeroCopy.Parameters[2] = 12U;  // aligns down to 0 bytes
+        Require(edgeSlow.SubmitGspCommand(zeroCopy, {}, &error) &&
+                    edgeSink.TransferCount == 0U,
+                "zero-aligned-length TextureCopy should be a benign no-op: " + error);
+
+        const std::array<uint32_t, 3> oddList{0x00000055U, 0x000F0041U, 0xDEADBEEFU};
+        Sm3dlNativeGame::Sm3dlGspCommandPacket oddSubmit{};
+        oddSubmit.Control =
+            static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::SubmitCommandList);
+        oddSubmit.Parameters[0] = 0x14006000U;
+        oddSubmit.Parameters[1] = static_cast<uint32_t>(oddList.size() * 4U);
+        Require(edgeSlow.SubmitGspCommand(oddSubmit, oddList, &error) &&
+                    edgeSlow.ReadPicaRegister(0x41U) == 0x55U,
+                "slow PICA command list with trailing odd word should succeed: " + error);
+
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend edgeFast(&edgeSink);
+        edgeFast.SetDiagnosticHistoryEnabled(false);
+        Require(edgeFast.SubmitGspCommand(oddSubmit, oddList, &error) &&
+                    edgeFast.ReadPicaRegister(0x41U) == 0x55U,
+                "fast PICA command list with trailing odd word should succeed: " + error);
     }
 
     MemoryFillSink runtimeSink;
