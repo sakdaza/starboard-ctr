@@ -2203,12 +2203,47 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     cache.Attempted = true;
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     const std::vector<std::string_view> archives = titleId.GameFontArchives();
-    if (image.empty() || archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+    const bool looseRomFsFonts =
+        archives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
+        (titleId.TitleFontName.find('/') != std::string_view::npos ||
+         titleId.TitleFontName.ends_with(".bcfnt"));
+    if (image.empty() || (!looseRomFsFonts && archives.empty()) ||
+        titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
         return;
     }
     const std::string titleFontName(titleId.TitleFontName);
     const std::string textFontName(titleId.TextFontName);
     const std::string smallFontName(titleId.SmallFontName);
+    if (looseRomFsFonts) {
+        const auto loadLoose = [&](const std::string& rawPath) -> std::optional<CtrFont> {
+            const std::string path =
+                (!rawPath.empty() && rawPath.front() == '/') ? rawPath.substr(1U) : rawPath;
+            const auto raw = ReadCtrRomFsFile(image, offset, size, path, &cache.Error);
+            if (!raw.has_value()) {
+                return std::nullopt;
+            }
+            if (raw->size() >= 4U && raw->data()[0] == 'Y' && raw->data()[1] == 'a' &&
+                raw->data()[2] == 'z' && raw->data()[3] == '0') {
+                const auto unpacked = DecompressCtrYaz0(*raw);
+                if (!unpacked.has_value()) {
+                    cache.Error = "bad Yaz0 data";
+                    return std::nullopt;
+                }
+                return ParseCtrFont(*unpacked, &cache.Error);
+            }
+            return ParseCtrFont(*raw, &cache.Error);
+        };
+        cache.Archive = titleFontName;
+        cache.Title = loadLoose(titleFontName);
+        if (!cache.Title.has_value()) {
+            return;
+        }
+        cache.Text = loadLoose(textFontName);
+        if (!smallFontName.empty()) {
+            cache.Small = loadLoose(smallFontName);
+        }
+        return;
+    }
     // Read and Yaz0-decompress the winning font archive once instead of
     // re-reading RomFS tables and re-decompressing the same SARC 2-3 times.
     std::optional<std::vector<uint8_t>> decompressedArchive;
@@ -2249,7 +2284,11 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
 void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     const std::vector<std::string_view> archives = titleId.GameFontArchives();
-    if (archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+    const bool looseRomFsFonts =
+        archives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
+        (titleId.TitleFontName.find('/') != std::string_view::npos ||
+         titleId.TitleFontName.ends_with(".bcfnt"));
+    const auto buildSystemOnlyAtlas = []() {
         ImGuiIO& io = ImGui::GetIO();
         if (!io.Fonts->Locked) {
             AddSystemBodyFonts(Get().Fonts);
@@ -2261,6 +2300,9 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
             }
             ReleaseBodyFontTempData(io.Fonts);
         }
+    };
+    if ((!looseRomFsFonts && archives.empty()) || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+        buildSystemOnlyAtlas();
         return;
     }
     const std::string titleFontName(titleId.TitleFontName);
@@ -2275,13 +2317,15 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     cache = {};
     if (!title.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", titleFontName.c_str(), error.c_str());
+        buildSystemOnlyAtlas();
         return;
     }
-    if (archive != titleId.GameFontArchive) {
+    if (!looseRomFsFonts && archive != titleId.GameFontArchive) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font archive %s\n", archive.c_str());
     }
     if (!text.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", textFontName.c_str(), error.c_str());
+        buildSystemOnlyAtlas();
         return;
     }
     ImGuiIO& io = ImGui::GetIO();
