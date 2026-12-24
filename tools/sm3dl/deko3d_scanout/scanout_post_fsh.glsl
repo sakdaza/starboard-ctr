@@ -59,18 +59,28 @@ vec4 SampleClamped(vec2 uv) {
     return texture(pica_scanout, clamp(uv, pica_offset.zw, pica_clamp.xy));
 }
 
+// The stages whose uniform makes them the identity (gamma 1, saturation 0,
+// lift 1: config/post_tune look=neutral) are skipped on a uniform branch:
+// no warp divergence, and the three pow() (6 MUFU) and the divides go away.
 vec3 Grade(vec3 c) {
     c = clamp(c * pica_post1.x, 0.0, 1.0);
-    c = pow(c, vec3(pica_post1.y));
-    // Tonemap.fx saturation: (c + d * s) / (1 + d * s), d = c - mean(c).
-    vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_post1.z;
-    c = (c + diff) / (vec3(1.0) + diff);
+    if (pica_post1.y != 1.0) {
+        c = pow(c, vec3(pica_post1.y));
+    }
+    if (pica_post1.z != 0.0) {
+        // Tonemap.fx saturation: (c + d * s) / (1 + d * s), d = c - mean(c).
+        vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_post1.z;
+        c = (c + diff) / (vec3(1.0) + diff);
+    }
     // Vibrance: lift the saturation of muted colours more than vivid ones.
     float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
     float luma = Luma(c);
     c = clamp(mix(vec3(luma), c, 1.0 + pica_post1.w * (1.0 - sat)), 0.0, 1.0);
     float k = pica_post2.x;
-    return c * k / (vec3(1.0) + (k - 1.0) * c);
+    if (k != 1.0) {
+        c = c * k / (vec3(1.0) + (k - 1.0) * c);
+    }
+    return c;
 }
 
 // No dynamic vec4 component indexing: uam drops the component of v[i][j]
@@ -137,15 +147,21 @@ float AoPair(float d0, float invE0, vec2 uv, vec2 off) {
 // Occlusion [0, 1] before the strength.
 float CreaseAo(vec2 uv) {
     float d0 = DepthAt(uv);
-    float invE0 = 1.0 / max(abs(d0 - pica_post5.z), 1.0e-6);
+    float e0 = abs(d0 - pica_post5.z);
+    // Distance fade (PicaAoFarWeight): the sky dome and the far town get none.
+    // Where it is 0 the result is 0 whatever the taps say, so the 8 depth
+    // fetches and their ALU are skipped there (most of a sky picture).
+    float farW = pica_post2.w > 0.0 ? smoothstep(pica_post2.w * 0.4, pica_post2.w, e0) : 1.0;
+    if (farW <= 0.0) {
+        return 0.0;
+    }
+    float invE0 = 1.0 / max(e0, 1.0e-6);
     vec2 r = pica_post5.xy;
     vec2 d = r * 0.70710678;
     float sum = AoPair(d0, invE0, uv, vec2(r.x, 0.0)) +
                 AoPair(d0, invE0, uv, vec2(0.0, r.y)) +
                 AoPair(d0, invE0, uv, d) +
                 AoPair(d0, invE0, uv, vec2(d.x, -d.y));
-    // Distance fade (PicaAoFarWeight): the sky dome and the far town get none.
-    float farW = pica_post2.w > 0.0 ? smoothstep(pica_post2.w * 0.4, pica_post2.w, abs(d0 - pica_post5.z)) : 1.0;
     return clamp(sum * (1.0 / 3.0), 0.0, 1.0) * farW;
 }
 
@@ -155,7 +171,8 @@ void main() {
     vec2 baseUv = clamp(uv * pica_params.zw + pica_offset.xy, pica_offset.zw, pica_clamp.xy);
     vec2 rcp = pica_clamp.zw;
 
-    vec4 rgbaM = SampleClamped(baseUv);
+    // baseUv is already inside [minUv, maxUv]: no second clamp.
+    vec4 rgbaM = texture(pica_scanout, baseUv);
     vec3 color = rgbaM.rgb;
     if (rcp.x > 0.0 && rcp.y > 0.0) {
         vec3 cN = SampleClamped(baseUv + vec2(0.0, -rcp.y)).rgb;

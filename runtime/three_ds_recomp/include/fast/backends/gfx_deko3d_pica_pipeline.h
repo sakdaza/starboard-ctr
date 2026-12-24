@@ -1462,6 +1462,24 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     return std::clamp(crease * gain, 0.0F, 1.0F) * range;
 }
 
+// CPU reference of CreaseAo in scanout_post_fsh.glsl: the occlusion [0, 1]
+// of the four opposite tap pairs taps[2i], taps[2i + 1] around d0, before the
+// strength, faded by PicaAoFarWeight. Where that weight is 0 the shader
+// returns before its 8 depth fetches (Wave 21, Tegra X1); the result is the
+// same, since the sum is finite and multiplied by the weight.
+[[nodiscard]] inline float PicaAoCreaseOcclusion(float d0, const std::array<float, 8>& taps, float pivot, float sign,
+                                                 float gain, float maxRelative, float farFade) noexcept {
+    const float farW = PicaAoFarWeight(d0, pivot, farFade);
+    if (farW <= 0.0F) {
+        return 0.0F;
+    }
+    float sum = 0.0F;
+    for (size_t i = 0U; i < 4U; ++i) {
+        sum += PicaAoPairOcclusion(d0, taps[2U * i], taps[2U * i + 1U], pivot, sign, gain, maxRelative);
+    }
+    return std::clamp(sum * (1.0F / 3.0F), 0.0F, 1.0F) * farW;
+}
+
 // Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, six vec4s).
 struct PicaBloomPassParams {
     PicaScanoutUvParams Uv;
