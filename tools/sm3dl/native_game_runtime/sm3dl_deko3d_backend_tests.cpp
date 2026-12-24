@@ -21,6 +21,7 @@
 #include <fstream>
 #include <string>
 #include <deque>
+#include <map>
 #include <unordered_map>
 #include <cstring>
 #include <string_view>
@@ -2662,7 +2663,59 @@ void TestGlyphOutlinePlan() {
           "glyph outline plan: disabled without blend or colour write mask");
 }
 
+// Wave 21: the 3D-only post pass of titles that composite a scene rendered
+// elsewhere (MSR's Mercury Engine).
+void TestPostPassSceneComposite() {
+  using Fast::Deko3d::IsPicaSceneCompositeDrawForPost;
+  // Composite: a copy of an unprocessed 3D scene over (nearly) the whole target.
+  Require(IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              IsPicaSceneCompositeDrawForPost(true, true, false, -40, -60, 1200, 2040, 1080U, 1920U) &&
+              IsPicaSceneCompositeDrawForPost(true, true, false, 54, 96, 1026, 1824, 1080U, 1920U),
+          "scene composite: a fullscreen copy of an unprocessed 3D scene arms the post pass");
+  Require(!IsPicaSceneCompositeDrawForPost(true, false, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(false, true, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, true, 0, 0, 1080, 1920, 1080U, 1920U),
+          "scene composite: a processed copy, no copy, or a depth-only draw never arms it");
+  Require(!IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 540, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 200, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1700, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 0, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1920, 0U, 1920U),
+          "scene composite: partial copies (wipe patches, icons) and empty viewports do not");
+  {
+    struct Surface {
+      Fast::PicaRawCopy::CopySurfaceMeta Meta;
+    };
+    std::map<uint64_t, Surface> surfaces;
+    surfaces[1].Meta.Unprocessed3d = true;
+    surfaces[2].Meta.Unprocessed3d = false;
+    Fast::PicaRawCopy::CopyConsumerResolution direct;
+    direct.DirectBind = true;
+    direct.DirectSurfaceIdentity = 1;
+    Fast::PicaRawCopy::CopyConsumerResolution processed = direct;
+    processed.DirectSurfaceIdentity = 2;
+    Fast::PicaRawCopy::CopyConsumerResolution lost = direct;
+    lost.DirectSurfaceIdentity = 9;
+    Fast::PicaRawCopy::CopyConsumerResolution groups;
+    groups.Groups.resize(2);
+    groups.Groups[0].SurfaceIdentity = 2;
+    groups.Groups[1].SurfaceIdentity = 1;
+    Fast::PicaRawCopy::CopyConsumerResolution groupsProcessed;
+    groupsProcessed.Groups.resize(1);
+    groupsProcessed.Groups[0].SurfaceIdentity = 2;
+    using Fast::PicaRawCopy::CopyResolutionCarriesUnprocessed3d;
+    Require(CopyResolutionCarriesUnprocessed3d(direct, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(processed, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(lost, surfaces) &&
+                CopyResolutionCarriesUnprocessed3d(groups, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(groupsProcessed, surfaces) &&
+                !Fast::PicaRawCopy::CopySurfaceMeta{}.Unprocessed3d,
+            "raw copy: unprocessed 3D is carried through direct binds and region groups, lost surfaces count as processed");
+  }
+}
+
 int main() {
+  TestPostPassSceneComposite();
   TestGlyphOutlinePlan();
   TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();

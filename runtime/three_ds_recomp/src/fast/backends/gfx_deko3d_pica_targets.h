@@ -87,6 +87,11 @@ struct PicaTarget {
     // runs strictly on 3D geometry before 2D HUD/menus/text are drawn on top.
     bool Saw3dDrawSinceClear = false;
     bool FxaaAppliedSinceClear = false;
+    // Set when the post pass was armed by a scene composite (a fullscreen draw
+    // of a copy of a 3D scene nobody had post-processed yet, MSR's Mercury
+    // Engine) and not by 3D draws: this target's depth is not that scene's, so
+    // the pass runs without the depth AO.
+    bool PostArmedByComposite = false;
     // Lazily allocated alternate colour surface for zero-blit ping-pong FXAA.
     DkMemBlock FxaaAltMemory = nullptr;
     DkImage FxaaAltColor{};
@@ -96,6 +101,17 @@ struct PicaTarget {
     uint32_t FxaaAltWidth = 0U;
     uint32_t FxaaAltHeight = 0U;
 };
+
+// Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
+// colour clear or fill does this, and so does the start of every device
+// frame: titles that never clear their top-screen target (NSMB2 and MSR
+// cover it with background layers every frame) otherwise got the pass on
+// their first frame only.
+inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
+    target.Saw3dDrawSinceClear = false;
+    target.FxaaAppliedSinceClear = false;
+    target.PostArmedByComposite = false;
+}
 
 struct PicaDepthTarget {
     DkMemBlock Memory = nullptr;
@@ -274,8 +290,10 @@ class PicaTargets {
                                     std::string* error);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
+    // unprocessed3d (optional): set to whether the copy holds a 3D scene the
+    // post pass has not run on (PicaRawCopy::CopySurfaceMeta::Unprocessed3d).
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                   bool* targetRebound);
+                                   bool* targetRebound, bool* unprocessed3d = nullptr);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
         if (colorAddress == 0U || mColorAddressFilter == 0U) {
             return false;
@@ -283,7 +301,8 @@ class PicaTargets {
         const uint64_t mask = PicaColorAddressBloomMask(colorAddress);
         return (mColorAddressFilter & mask) == mask;
     }
-    DkResHandle ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace);
+    DkResHandle ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
+                                           bool* unprocessed3d = nullptr);
 
     [[nodiscard]] float Scale() const noexcept { return mScale; }
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWidescreenFactor; }

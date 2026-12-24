@@ -80,6 +80,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
+    uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -246,7 +247,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
-                        bool needFxaaClass, bool is2dUi, bool noColorShader = false);
+                        bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
+                        bool noColorShader = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
     // + 1/8 downsample of the source content rect, then a separable Gaussian,
