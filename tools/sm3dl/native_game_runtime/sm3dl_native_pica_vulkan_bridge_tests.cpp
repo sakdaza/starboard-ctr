@@ -1970,6 +1970,50 @@ int main() {
                     skipScheduler.FreshNonPrimaryTransferCount() == 3U,
                 "fresh non-primary display tracking must ignore raw texture copies and record triple-buffered lower outputs");
 
+        // 3d) Non-primary 240x400 linear upper LCD transfers (e.g. auxiliary/other-buffer
+        //     upper transfers not read by any draw) must be skipped during presentation
+        //     so they never allocate rogue DisplayImages that shadow 60 FPS direct scanout,
+        //     whereas tiled dontSwizzle copies must still execute.
+        {
+            const uint64_t subId = 920U;
+            auto drawAux = MakeDrawPlan(subId, 0x18000000U);
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission auxUpperTr = topTr;
+            auxUpperTr.CompletionId = 980U;
+            auxUpperTr.AfterDrawSubmissionId = subId;
+            auxUpperTr.OutputPhysicalAddress = 0x20803D90U;
+            auxUpperTr.Transfer.Flags = 0x00002000U;
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission tiledTr = topTr;
+            tiledTr.CompletionId = 981U;
+            tiledTr.AfterDrawSubmissionId = subId;
+            tiledTr.OutputPhysicalAddress = 0x20904000U;
+            tiledTr.Transfer.Flags = 0x00002020U; // dontSwizzle (tiled RTT blit)
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission mainUpperTr = topTr;
+            mainUpperTr.CompletionId = 982U;
+            mainUpperTr.AfterDrawSubmissionId = subId;
+            mainUpperTr.OutputPhysicalAddress = 0x20832BA0U;
+            mainUpperTr.Transfer.Flags = 0x00002000U;
+            skipScheduler.Capture(drawAux);
+            skipScheduler.Capture(auxUpperTr);
+            skipScheduler.Capture(tiledTr);
+            skipScheduler.Capture(mainUpperTr);
+            auto frameAux = skipScheduler.FinishFrame(mainUpperTr);
+            Require(frameAux.has_value(), "aux upper frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sampleAux;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frameAux, sampleAux),
+                    "aux upper sample missing");
+            skipScheduler.SetBottomDisplayTransferNeeded(false);
+            skipScheduler.BeginPresentation(920U);
+            Require(skipScheduler.Execute(
+                        skipBackend, sampleAux, 11U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(!skipScheduler.HasSnapshot(auxUpperTr, 11U) &&
+                        skipScheduler.HasSnapshot(tiledTr, 11U) &&
+                        skipScheduler.HasSnapshot(mainUpperTr, 11U),
+                    "non-primary linear upper LCD transfer must be skipped while tiled RTT copy and primary upper execute");
+        }
+
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite
         //    the lower display snapshot with the upper screen.

@@ -1856,7 +1856,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;
     PicaDisplay* capturedDisplay = mTargets.FindDisplay(transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress);
     const bool displayInvalidated =
-        capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U;
+        capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U &&
+        (sharedColorTarget ||
+         transfer.PresentationMode != GfxNativePicaPresentationMode::Replace ||
+         plan.OutputHeight <= 320U);
     const bool canDirect =
         !(!transfer.Present && displayInvalidated) &&
         CanDirectScanoutPicaTransfer(mDirectScanout, source->ColorSlot < PicaResources::kMaxImages, plan,
@@ -1890,6 +1893,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     }
     if (action == PicaDirectSnapshotAction::ScanoutLiveTarget) {
         if (!transfer.Present) {
+            if (capturedDisplay != nullptr && transfer.CompletionId != 0U &&
+                capturedDisplay->LastCompletionId == transfer.CompletionId &&
+                (!capturedDisplay->LastCopy.Valid() ||
+                 capturedDisplay->LastCopy.Target != source->Id ||
+                 capturedDisplay->LastCopy.Version != source->Version)) {
+                // A replayed/interpolated 60 FPS pass rendered a newer source
+                // version for the same guest CompletionId; clear the older step
+                // snapshot so Present scans out the fresh interpolated frame.
+                capturedDisplay->LastCompletionId = 0U;
+                capturedDisplay->LastCopy = {};
+            }
             if (transfer.CompletionId != 0U &&
                 ShouldArmDirectSnapshot(sharedColorTarget, transfer.PresentationMode)) {
                 if (source->PendingDirectSnapshot.has_value() &&
