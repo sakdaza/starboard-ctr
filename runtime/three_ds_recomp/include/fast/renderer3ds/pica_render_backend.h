@@ -95,6 +95,8 @@ struct PicaDrawView {
     // Dark outline, in guest pixels, drawn under the draw from its own alpha
     // (0 = none).
     float GlyphOutline = 0.0F;
+    // Outline coverage gain (1 = off); >= 2 doubles gathered glyph alpha once.
+    float GlyphOutlineGain = 1.0F;
     float DepthRange = 0.0F;
     float NearPlane = 0.0F;
     bool WBuffering = false;

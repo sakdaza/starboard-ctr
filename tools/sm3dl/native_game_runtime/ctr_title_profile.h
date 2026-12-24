@@ -557,6 +557,10 @@ struct CtrTitleProfile {
         // Dark outline (lower-screen pixels, before Scale) drawn under lifted
         // glyphs from their own alpha coverage; 0 = none.
         float OutlinePixels = 0.0F;
+        // Outline coverage gain (1 = off, 2 = one doubling, 4 = two). Lets
+        // semi-transparent glyphs (e.g. a dimmed counter row) cast a full
+        // strength outline over bright backgrounds.
+        float OutlineGain = 1.0F;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }

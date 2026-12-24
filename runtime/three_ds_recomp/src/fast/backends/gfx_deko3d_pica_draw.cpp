@@ -1371,7 +1371,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
     };
     const PicaGlyphOutlinePlan outlinePlan =
-        PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly);
+        PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly,
+                             draw.GlyphOutlineGain);
     if (outlinePlan.Active) [[unlikely]] {
         // Two-tier feathered outline: DkBlendOp_Max ignores ConstAlpha blend
         // factors on Maxwell hardware, so gather outer coverage (max_outer)
@@ -1562,6 +1563,22 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             }
             bindSolidPipeline();
             dkCmdBufBindColorWriteState(cmd, &alphaOnly);
+            if (outlinePlan.GainDoublings != 0U) {
+                // Saturating gain: dstA = min(1, dstA + 1 * dstA) per pass (the
+                // solid triangle outputs alpha 1), so dim glyphs outline fully.
+                DkBlendState doubleAlpha{};
+                dkBlendStateDefaults(&doubleAlpha);
+                doubleAlpha.colorBlendOp = DkBlendOp_Add;
+                doubleAlpha.srcColorBlendFactor = DkBlendFactor_Zero;
+                doubleAlpha.dstColorBlendFactor = DkBlendFactor_One;
+                doubleAlpha.alphaBlendOp = DkBlendOp_Add;
+                doubleAlpha.srcAlphaBlendFactor = DkBlendFactor_DstAlpha;
+                doubleAlpha.dstAlphaBlendFactor = DkBlendFactor_One;
+                dkCmdBufBindBlendState(cmd, 0, &doubleAlpha);
+                for (uint8_t pass = 0U; pass < outlinePlan.GainDoublings; ++pass) {
+                    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+                }
+            }
             dkCmdBufBindBlendState(cmd, 0, &scaleAlpha);
             dkCmdBufSetBlendConst(cmd, 0.0F, 0.0F, 0.0F, outlinePlan.InnerWeight);
             dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);

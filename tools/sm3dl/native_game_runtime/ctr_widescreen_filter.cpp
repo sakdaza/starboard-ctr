@@ -1384,7 +1384,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     mQueue.SetNextDrawWidescreen(2U, -matched->WideSide);
                 }
                 if (matched->OutlinePixels > 0.0F) {
-                    mQueue.SetNextDrawGlyphOutline(matched->OutlinePixels * scale);
+                    mQueue.SetNextDrawGlyphOutline(matched->OutlinePixels * scale, matched->OutlineGain);
                 }
                 if (mUiDrawDumper.FrameActive()) {
                     const int32_t rIdx = static_cast<int32_t>(matched - mLowerHudRegions.data());

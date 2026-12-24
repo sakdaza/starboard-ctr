@@ -245,6 +245,7 @@ struct Sm3dlPicaViewportState {
           BottomScrimAlpha(0.0F),
           BottomScrimHeightFrac(0.0F),
           GlyphOutline(0.0F),
+          GlyphOutlineGain(1.0F),
           SubpixelShiftX(0.0F),
           SubpixelShiftY(0.0F) {}
     explicit Sm3dlPicaViewportState(Sm3dlPicaUninitializedTag) noexcept {}
@@ -273,6 +274,7 @@ struct Sm3dlPicaViewportState {
     // darkening the target by its alpha. For alpha-blended text lifted onto
     // a picture it was not designed to sit on.
     float GlyphOutline;
+    float GlyphOutlineGain;
     // Fractional native-pixel viewport origin adjustment (added to CornerX /
     // CornerY when converting to float draw viewports) so fullscreen quads
     // pre-shifted by <=0.5 native pixels for 1x PICA rasterization still cover

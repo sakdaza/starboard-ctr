@@ -208,6 +208,9 @@ struct PicaGlyphOutlinePlan {
     float OuterWeight = 0.0F;
     float InnerWeight = 0.0F;
     float OuterToInnerRatio = 0.0F;
+    // Saturating doublings of the gathered coverage before the InnerWeight
+    // scale (0..2), so dim glyphs still cast a full-strength outline.
+    uint8_t GainDoublings = 0U;
 };
 
 [[nodiscard]] constexpr float PicaBlendConstantFadeFactor(
@@ -236,7 +239,8 @@ struct PicaGlyphOutlinePlan {
 [[nodiscard]] constexpr PicaGlyphOutlinePlan PlanPicaGlyphOutline(
     float glyphOutlineGuestPixels, float targetScale,
     const PicaOutputMergerPlan& merger,
-    const Renderer3ds::NativeBlendState& blend, bool depthOnly) noexcept {
+    const Renderer3ds::NativeBlendState& blend, bool depthOnly,
+    float gain = 1.0F) noexcept {
     PicaGlyphOutlinePlan plan;
     if (!(glyphOutlineGuestPixels > 0.0F) || !merger.BlendEnable ||
         merger.ColorMask == 0U || depthOnly) {
@@ -255,6 +259,7 @@ struct PicaGlyphOutlinePlan {
     plan.OuterWeight = outerWeight;
     plan.InnerWeight = innerWeight;
     plan.OuterToInnerRatio = outerWeight / innerWeight;
+    plan.GainDoublings = gain >= 3.99F ? 2U : (gain >= 1.99F ? 1U : 0U);
     return plan;
 }
 
