@@ -968,8 +968,10 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, LightroomHue) == 96 &&
                 offsetof(PicaScanoutPostParams, LightroomSat) == 128 &&
                 offsetof(PicaScanoutPostParams, GiStrength) == 160 &&
-                offsetof(PicaScanoutPostParams, GiBlackFade) == 168 && sizeof(PicaScanoutPostParams) == 176 &&
-                sizeof(PicaScanoutPostParams) <= 256U,
+                offsetof(PicaScanoutPostParams, GiBlackFade) == 168 && offsetof(PicaScanoutPostParams, AoDebug) == 172 &&
+                offsetof(PicaScanoutPostParams, AoStrength) == 176 &&
+                offsetof(PicaScanoutPostParams, AoStepU) == 192 && offsetof(PicaScanoutPostParams, AoSign) == 204 &&
+                sizeof(PicaScanoutPostParams) == 208 && sizeof(PicaScanoutPostParams) <= 256U,
             "post params: bloom/Lightroom/fake GI fields match the scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
@@ -1019,6 +1021,88 @@ void TestTransferAndScanout() {
                 near(bands.Sat[5], 1.0F) && bloomed.LightroomHue[5] == bands.Hue[5] &&
                 bloomed.LightroomSat[1] == bands.Sat[1],
             "lightroom: orange and aqua saturation +0.05, the rest unchanged, carried into the post params");
+  }
+  {
+    // Wave 19 depth crease AO (config/post_ao, post_tune ao/aor/aok/aomax/aolight/aodepth/debug).
+    using Fast::Deko3d::PicaAoPairOcclusion;
+    const auto uv = Fast::Deko3d::PicaScanoutUvParams{};
+    const auto tuning = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuning.Ao == Fast::Deko3d::kPicaAoStrength && tuning.AoRadius == Fast::Deko3d::kPicaAoRadiusNative &&
+                tuning.AoGain == Fast::Deko3d::kPicaAoGain && tuning.AoMaxRelative == Fast::Deko3d::kPicaAoMaxRelative &&
+                tuning.AoLightReduce == Fast::Deko3d::kPicaAoLightReduce && tuning.AoDepthMode == 0U &&
+                tuning.Debug == 0U,
+            "AO tune: empty text keeps the shipping AO constants (z/w depth, no debug view)");
+    const auto aoTuned =
+        Fast::Deko3d::ParsePicaPostTuning("ao=0.5 aor=3 aok=0.4 aomax=0.07 aolight=0.25 aodepth=1 debug=1");
+    Require(aoTuned.Ao == 0.5F && aoTuned.AoRadius == 3.0F && aoTuned.AoGain == 0.4F &&
+                aoTuned.AoMaxRelative == 0.07F && aoTuned.AoLightReduce == 0.25F && aoTuned.AoDepthMode == 1U &&
+                aoTuned.Debug == 1U && aoTuned.Lift == tuning.Lift,
+            "AO tune: every AO key parsed, the rest of the look untouched");
+    const auto aoRejected = Fast::Deko3d::ParsePicaPostTuning("ao=2 aor=0.1 aok=0 aomax=0 aolight=3 aodepth=3 debug=3");
+    Require(aoRejected.Ao == tuning.Ao && aoRejected.AoRadius == tuning.AoRadius &&
+                aoRejected.AoGain == tuning.AoGain && aoRejected.AoMaxRelative == tuning.AoMaxRelative &&
+                aoRejected.AoLightReduce == tuning.AoLightReduce && aoRejected.AoDepthMode == 0U &&
+                aoRejected.Debug == 0U,
+            "AO tune: out-of-range AO values keep the defaults");
+    Require(Fast::Deko3d::ParsePicaPostTuning("ao=0").Ao == 0.0F, "AO tune: ao=0 turns the AO off");
+    // Wave 19 sweep winner (variant F: strength 0.9, radius 3.5 native px, gain 40, gap 0.08).
+    Require(tuning.Ao == 0.9F && tuning.AoRadius == 3.5F && tuning.AoGain == 0.4F && tuning.AoMaxRelative == 0.08F &&
+                tuning.AoLightReduce == 0.5F,
+            "AO tune: shipping AO is the Wave 19 sweep winner (0.9, 3.5 px, gain 40, gap 0.08)");
+    // Enabling: only on graded params, only with a positive strength and radius.
+    auto graded = BuildPicaScanoutPostParams(uv, true, true, true, aoTuned);
+    Require(graded.AoStrength == 0.0F && graded.AoStepU == 0.0F && graded.AoDebug == 1.0F,
+            "AO params: BuildPicaScanoutPostParams leaves AO off until a depth target is bound");
+    Fast::Deko3d::EnablePicaScanoutPostAo(graded, aoTuned, 0.01F, 0.02F);
+    Require(graded.AoStrength == 0.5F && graded.AoGain == 0.4F * Fast::Deko3d::kPicaAoGainScale &&
+                graded.AoMaxRelative == 0.07F && graded.AoLightReduce == 0.25F && graded.AoStepU == 0.01F &&
+                graded.AoStepV == 0.02F && graded.AoPivot == 0.0F && graded.AoSign == -1.0F,
+            "AO params: reversed z/w puts the far pivot at 0 with a negative sign");
+    auto zw = BuildPicaScanoutPostParams(uv, true, true, true, Fast::Deko3d::ParsePicaPostTuning("ao=0.7"));
+    Fast::Deko3d::EnablePicaScanoutPostAo(zw, Fast::Deko3d::ParsePicaPostTuning("ao=0.7"), 0.01F, 0.01F);
+    auto wbuf = zw;
+    Fast::Deko3d::EnablePicaScanoutPostAo(wbuf, Fast::Deko3d::ParsePicaPostTuning("ao=0.7 aodepth=2"), 0.01F, 0.01F);
+    Require(zw.AoPivot == 1.0F && zw.AoSign == 1.0F && wbuf.AoPivot == 0.0F && wbuf.AoSign == 1.0F,
+            "AO params: z/w (far at 1, seen in MM3D's depth) and w-buffer conventions");
+    auto ungraded = BuildPicaScanoutPostParams(uv, true, false, false);
+    Fast::Deko3d::EnablePicaScanoutPostAo(ungraded, aoTuned, 0.01F, 0.01F);
+    auto noRadius = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(noRadius, aoTuned, 0.0F, 0.01F);
+    auto noStrength = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(noStrength, Fast::Deko3d::ParsePicaPostTuning("ao=0"), 0.01F, 0.01F);
+    Require(ungraded.AoStrength == 0.0F && noRadius.AoStrength == 0.0F && noStrength.AoStrength == 0.0F,
+            "AO params: never without the Remaster grade, a radius, or a strength");
+    // The pair occlusion (mirrors scanout_post_fsh.glsl AoPair) in MM3D's z/w depth.
+    const float gain = 100.0F;
+    const float maxRel = 0.1F;
+    // d = 1 - n/z with n = 1: a plane is affine in z/w, so a symmetric pair averages to the centre.
+    const auto zwOf = [](float z) { return 1.0F - 1.0F / z; };
+    const float dPlane0 = 0.9F;
+    Require(PicaAoPairOcclusion(dPlane0, dPlane0 - 0.004F, dPlane0 + 0.004F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(dPlane0, dPlane0, dPlane0, 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: a sloped or facing plane gives no occlusion (no self-shadowing on floors)");
+    // A crease: the centre 1% farther than both taps (a wall-floor corner at z = 10).
+    const float dc = zwOf(10.1F);
+    const float dt = zwOf(10.0F);
+    const float crease = PicaAoPairOcclusion(dc, dt, dt, 1.0F, 1.0F, gain, maxRel);
+    Require(crease > 0.9F && crease <= 1.0F, "AO pair: a concave corner is occluded");
+    // The same relative crease far away (z = 100) gives the same occlusion: relative depth.
+    const float creaseFar = PicaAoPairOcclusion(zwOf(101.0F), zwOf(100.0F), zwOf(100.0F), 1.0F, 1.0F, gain, maxRel);
+    Require(std::fabs(creaseFar - crease) < 0.05F, "AO pair: relative depth keeps the look the same near and far");
+    // A convex edge (centre nearer than its taps) is never darkened.
+    Require(PicaAoPairOcclusion(dt, dc, dc, 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: convex edges are not darkened");
+    // A wall pixel next to a character 30% nearer: the pair straddles a large gap and is dropped (no halo).
+    Require(PicaAoPairOcclusion(zwOf(10.0F), zwOf(7.0F), zwOf(7.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(zwOf(10.0F), zwOf(7.0F), zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: taps across a large depth gap are dropped, so silhouettes get no halo");
+    // The sky / far clear (depth 1): no AO, and a surface next to the sky is not darkened by it.
+    Require(PicaAoPairOcclusion(1.0F, 0.95F, 0.95F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(zwOf(10.0F), 1.0F, zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: the far clear neither receives nor casts AO");
+    // Reversed z/w (pivot 0, sign -1) mirrors the z/w result.
+    const float rev = PicaAoPairOcclusion(1.0F - dc, 1.0F - dt, 1.0F - dt, 0.0F, -1.0F, gain, maxRel);
+    Require(std::fabs(rev - crease) < 1e-4F, "AO pair: reversed depth gives the same occlusion");
   }
   {
     // PD80 bloom plan: docked MM3D top target 2304x1920 (2x AA along X).

@@ -78,6 +78,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaTransfersRejected = 0;
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
+    uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -245,7 +246,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
                         bool needFxaaClass, bool is2dUi, bool noColorShader = false);
-    void ApplyTargetFxaa(Deko3d::PicaTarget& target);
+    void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
     // + 1/8 downsample of the source content rect, then a separable Gaussian,
     // into mTargets.Bloom() image 0. Records three small passes; false (no
@@ -335,6 +336,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
+    uint32_t mNearestClampSampler = 0; // the post pass's depth taps
     bool mCullInvert = false;    // config/deko3d_cull_invert
     // config/deko3d_barrier (diagnosis): the barrier after new images, as
     // words "full|primitives|fragments|none image descriptors shader l2".
@@ -362,6 +364,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mFrameFxaaActive = false;
     bool mFrameGradeActive = false;
     bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
+    bool mAo = true;                 // config/post_ao ("0": no depth crease AO in the remaster pass)
     // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
     // A/B sweeps without a rebuild; the defaults are the shipping constants.
     Deko3d::PicaPostTuning mPostTuning;

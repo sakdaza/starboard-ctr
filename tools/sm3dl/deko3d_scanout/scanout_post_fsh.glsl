@@ -21,10 +21,20 @@
 //   6. the qUINT_lightroom.fx palette of the same preset (per-hue-band hue
 //      targets and saturation scales, evaluated on the two bands a hue sits
 //      between, which is exactly what its 7-band weighted sum reduces to).
+//   7. (in the 3D target only, pica_post4.x > 0) a depth crease AO standing
+//      in for Glamarye's depth AO: the scene depth (still intact before the
+//      first HUD draw) at binding 2, four opposite tap pairs; a pair darkens
+//      the centre by how far the centre lies behind the pair's mean, in the
+//      buffer's own z/w (affine across a plane: flat surfaces give 0) over
+//      the distance to the far pivot; pairs that straddle a large depth gap
+//      are dropped so silhouettes get no halo. Applied after the GI fill and
+//      before the bloom, like the preset's order (Glamarye, then PD80).
+//      Must match PicaAoPairOcclusion in gfx_deko3d_pica_pipeline.h.
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
 // targets never bleed outside valid pixels.
 layout(binding = 0) uniform sampler2D pica_scanout;
 layout(binding = 1) uniform sampler2D pica_bloom;
+layout(binding = 2) uniform sampler2D pica_depth;
 layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_params; // x: flip (0/1), y: 0=transpose scanout, 1=in-target identity UV, zw: uv scale
     vec4 pica_offset; // xy: uv offset, zw: min uv clamp
@@ -34,7 +44,9 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_post2;  // x: mid-tone lift k (c * k / (1 + (k - 1) * c)), 1 = off, y: bloom mix (0 = off), z: lightroom (0/1)
     vec4 pica_lr_hue[2]; // target hue of the bands red, orange, yellow, green, aqua, blue, magenta
     vec4 pica_lr_sat[2]; // saturation scale (1 + LIGHTROOM_*_SATURATION) of the same bands
-    vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: unused
+    vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: debug view (0 off, 1 AO, 2 depth)
+    vec4 pica_post4;  // x: AO strength (0 = off), y: crease gain, z: max relative depth gap, w: AO reduction at luma 1
+    vec4 pica_post5;  // xy: AO tap radius in uv, z: far depth pivot, w: depth sign (+1: larger is farther)
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -109,6 +121,32 @@ vec3 Lightroom(vec3 c) {
     return mix(ca, cb, clamp(t, 0.0, 1.0));
 }
 
+float DepthAt(vec2 uv) {
+    return texture(pica_depth, clamp(uv, pica_offset.zw, pica_clamp.xy)).r;
+}
+
+float AoPair(float d0, float invE0, vec2 uv, vec2 off) {
+    float ra = (DepthAt(uv + off) - d0) * pica_post5.w * invE0;
+    float rb = (DepthAt(uv - off) - d0) * pica_post5.w * invE0;
+    float crease = -(ra + rb) * 0.5;
+    float gap = max(abs(ra), abs(rb));
+    float range = 1.0 - smoothstep(pica_post4.z * 0.5, pica_post4.z, gap);
+    return clamp(crease * pica_post4.y, 0.0, 1.0) * range;
+}
+
+// Occlusion [0, 1] before the strength.
+float CreaseAo(vec2 uv) {
+    float d0 = DepthAt(uv);
+    float invE0 = 1.0 / max(abs(d0 - pica_post5.z), 1.0e-6);
+    vec2 r = pica_post5.xy;
+    vec2 d = r * 0.70710678;
+    float sum = AoPair(d0, invE0, uv, vec2(r.x, 0.0)) +
+                AoPair(d0, invE0, uv, vec2(0.0, r.y)) +
+                AoPair(d0, invE0, uv, d) +
+                AoPair(d0, invE0, uv, vec2(d.x, -d.y));
+    return clamp(sum * (1.0 / 3.0), 0.0, 1.0);
+}
+
 void main() {
     vec2 uv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
     if (pica_params.x != 0.0) uv.y = 1.0 - uv.y;
@@ -165,7 +203,7 @@ void main() {
     if (pica_post0.w != 0.0) {
         color = Grade(color);
     }
-    if (pica_post2.y > 0.0 || pica_post3.x > 0.0) {
+    if (pica_post2.y > 0.0 || pica_post3.x > 0.0 || pica_post4.x > 0.0) {
         vec2 bloomUv = (baseUv - pica_offset.xy) / pica_params.zw;
         vec4 bloom = texture(pica_bloom, bloomUv);
         if (pica_post3.x > 0.0) {
@@ -177,6 +215,21 @@ void main() {
             float peak = max(color.r, max(color.g, color.b));
             vec3 hue = color / max(peak, 1.0 / 256.0);
             color += fill * mix(vec3(1.0), hue, clamp(pica_post3.y, 0.0, 1.0));
+        }
+        if (pica_post4.x > 0.0) {
+            float occ = CreaseAo(baseUv);
+            if (pica_post3.w == 1.0) {
+                pica_color = vec4(vec3(1.0 - occ), rgbaM.a);
+                return;
+            }
+            if (pica_post3.w == 2.0) {
+                float dv = DepthAt(baseUv);
+                pica_color = vec4(dv, fract(dv * 32.0), clamp(abs(dv - pica_post5.z) * 16.0, 0.0, 1.0), rgbaM.a);
+                return;
+            }
+            color = clamp(color, 0.0, 1.0);
+            float ao = pica_post4.x * occ * (1.0 - pica_post4.w * Luma(color));
+            color *= 1.0 - clamp(ao, 0.0, 1.0);
         }
         if (pica_post2.y > 0.0) {
             vec3 screened = vec3(1.0) - (vec3(1.0) - color) * (vec3(1.0) - bloom.rgb);

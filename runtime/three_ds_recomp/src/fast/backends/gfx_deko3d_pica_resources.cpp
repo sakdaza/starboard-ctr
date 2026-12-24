@@ -666,6 +666,14 @@ void PicaResources::EnsureTexturePackConfigured() {
     configuration.DownscaleShift = TexturePackDownscaleShift();
     configuration.LoadDirectory = mTexturePackDir;
     configuration.PrewarmCachePath = SwitchPath("shadercache/pack_boot_prewarm.txt");
+    // Init reaches here before it reads config/dump_textures further down;
+    // read it now, or this Configure() would turn off the dumps the early
+    // pack init (Deko3dBeginEarlyTexturePackInit) had turned on.
+    if (std::FILE* dump = std::fopen(SwitchPath("config/dump_textures").c_str(), "rb")) {
+        const int first = std::fgetc(dump);
+        std::fclose(dump);
+        mDumpTextures = first != '0';
+    }
     if (mDumpTextures) {
         configuration.DumpTextures = true;
         configuration.DumpDirectory = SwitchPath("dump/textures");

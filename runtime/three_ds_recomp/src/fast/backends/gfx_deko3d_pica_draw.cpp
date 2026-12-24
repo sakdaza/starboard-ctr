@@ -246,16 +246,27 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto bloom = ReadFirstLine(SwitchPath("config/post_bloom"))) {
         mBloom = bloom->empty() || (*bloom)[0] != '0';
     }
+    if (const auto ao = ReadFirstLine(SwitchPath("config/post_ao"))) {
+        mAo = ao->empty() || (*ao)[0] != '0';
+    }
     if (const auto tune = ReadFirstLine(SwitchPath("config/post_tune"))) {
         mPostTuning = ParsePicaPostTuning(*tune);
-        Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f", tune->c_str(),
-                    static_cast<double>(mPostTuning.Lift), static_cast<double>(mPostTuning.GiStrength),
-                    static_cast<double>(mPostTuning.GiSaturation), static_cast<double>(mPostTuning.GiBlackFade));
+        Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f ao %.3f r %.2f k %.2f max %.3f "
+                    "light %.2f depth %u debug %u",
+                    tune->c_str(), static_cast<double>(mPostTuning.Lift),
+                    static_cast<double>(mPostTuning.GiStrength), static_cast<double>(mPostTuning.GiSaturation),
+                    static_cast<double>(mPostTuning.GiBlackFade), static_cast<double>(mPostTuning.Ao),
+                    static_cast<double>(mPostTuning.AoRadius), static_cast<double>(mPostTuning.AoGain),
+                    static_cast<double>(mPostTuning.AoMaxRelative), static_cast<double>(mPostTuning.AoLightReduce),
+                    mPostTuning.AoDepthMode, mPostTuning.Debug);
     }
+    Deko3d::Log("pica: remaster depth AO configured %d (strength %.2f, radius %.2f native px)", mAo ? 1 : 0,
+                static_cast<double>(mPostTuning.Ao), static_cast<double>(mPostTuning.AoRadius));
     PicaSamplerKey linear;
     linear.MinLinear = true;
     linear.MagLinear = true;
     mLinearClampSampler = mResources.SamplerSlot(linear);
+    mNearestClampSampler = mResources.SamplerSlot(PicaSamplerKey{});
     mScanoutVertex = mShaders.Embedded(kScanoutVertexKey, std::span<const uint8_t>(kScanoutVertexDksh));
     mScanoutFragment = mShaders.Embedded(kScanoutFragmentKey, std::span<const uint8_t>(kScanoutFragmentDksh));
     mScanoutFxaaFragment =
@@ -1104,7 +1115,14 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             target.Saw3dDrawSinceClear = true;
         } else if (is2dUi && target.Saw3dDrawSinceClear && !target.FxaaAppliedSinceClear &&
                    FramePostPassActive()) {
-            ApplyTargetFxaa(target);
+            // The scene's depth: what the last 3D draws into this target bound
+            // (this HUD draw's own depth when nothing is bound).
+            // mBoundDepth only ever holds a PicaDepthTarget (BindPicaTarget, BindPicaDepthOnly).
+            PicaDepthTarget* sceneDepth =
+                (mBoundTarget == &target && mBoundDepth != nullptr)
+                    ? const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth))
+                    : &depth;
+            ApplyTargetFxaa(target, sceneDepth);
         }
     }
     if (merger.ColorMask != 0U && !draw.DepthOnly &&
@@ -2287,7 +2305,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     return true;
 }
 
-void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
+void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget* sceneDepth) {
     const uint32_t contentW = target.Extent.Width;
     const uint32_t contentH = target.Extent.Height;
     const uint32_t allocW = target.Alloc.Width;
@@ -2318,6 +2336,13 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     uvParams.RcpTexV = rcpH;
     const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
     const bool bloom = grade && mFrameBloomActive && RenderPicaBloom(target.ColorSlot, uvParams);
+    // Depth crease AO: the scene depth is sampled where it lies (same
+    // allocation size as the colour target, so the colour UVs address it).
+    uint32_t aoSlot = PicaResources::kMaxImages;
+    if (grade && mAo && mPostTuning.Ao > 0.0F && sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
+        sceneDepth->Alloc.Height == allocH) {
+        aoSlot = mTargets.EnsureDepthSampleSlot(*sceneDepth);
+    }
     const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
         return;
@@ -2353,7 +2378,12 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
     if (grade) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom, mPostTuning);
+        PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom, mPostTuning);
+        if (aoSlot != PicaResources::kMaxImages) {
+            EnablePicaScanoutPostAo(post, mPostTuning, mPostTuning.AoRadius * target.Extent.Scale * rcpW,
+                                    mPostTuning.AoRadius * target.Extent.ScaleY * rcpH);
+            ++mCounters.PicaAoPasses;
+        }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
@@ -2366,6 +2396,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target) {
     if (grade) {
         const uint32_t bloomSlot = bloom ? mTargets.Bloom().Slot[0] : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
+        const uint32_t depthSlot = aoSlot != PicaResources::kMaxImages ? aoSlot : target.ColorSlot;
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
     }
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
@@ -2671,6 +2703,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     if (gradeEnabled) {
         const uint32_t bloomSlot = scanoutBloom ? mTargets.Bloom().Slot[0] : display.ImageSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
+        // No depth at scanout: AO stays off, binding 2 only gets a valid image.
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(display.ImageSlot, mNearestClampSampler));
     }
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);

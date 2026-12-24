@@ -115,6 +115,9 @@ struct PicaDepthTarget {
     uint8_t DepthClearStencil = 0;
     uint32_t DepthClearWidth = 0;
     uint32_t DepthClearHeight = 0;
+    // Image descriptor of DepthStencil for the remaster pass's depth AO
+    // (kMaxImages: none yet; made on first use by EnsureDepthSampleSlot).
+    uint32_t SampleSlot = PicaResources::kMaxImages;
 };
 
 struct PicaDisplayCopy {
@@ -185,6 +188,8 @@ class PicaTargets {
     // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
     PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
     bool EnsureFxaaAlt(PicaTarget& target);
+    // Image slot through which the post pass samples a depth target (kMaxImages: none free).
+    uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
     bool EnsureBloom(uint32_t width, uint32_t height);
     [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
