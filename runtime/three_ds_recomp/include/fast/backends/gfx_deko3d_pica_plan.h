@@ -1949,6 +1949,26 @@ inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
            covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
 }
 
+// config/post_repaint (MSR): whether a draw repaints a target that already
+// had the post pass with a copy of its picture. After its bloom composite,
+// Mercury Engine redraws the whole top screen from one copy-assembled texture
+// (a 256x512 copy over the full 240x400 native viewport; float24 rounding
+// gives 240.1x400.2, hence the half-pixel tolerance) whose producers predate
+// the pass, so the pass output is painted over and never shown (a magenta
+// clear after the pass never reaches the screen). Such a repaint owes the
+// pass again to the repainted picture; the HUD after it stays out of it.
+[[nodiscard]] constexpr bool RepaintsPassedPicaScene(bool copySampled, size_t textureCount, float viewportX,
+                                                     float viewportY, float viewportWidth, float viewportHeight,
+                                                     uint32_t framebufferWidth, uint32_t framebufferHeight,
+                                                     bool targetSaw3d, bool targetPassed) noexcept {
+    return copySampled && textureCount == 1U && targetSaw3d && targetPassed && framebufferWidth != 0U &&
+           framebufferHeight != 0U && viewportX > -0.5F && viewportX < 0.5F && viewportY > -0.5F &&
+           viewportY < 0.5F && viewportWidth > static_cast<float>(framebufferWidth) - 0.5F &&
+           viewportWidth < static_cast<float>(framebufferWidth) + 1.0F &&
+           viewportHeight > static_cast<float>(framebufferHeight) - 0.5F &&
+           viewportHeight < static_cast<float>(framebufferHeight) + 1.0F;
+}
+
 // ---- compiled DKSH RAM preload cache --------------------------------------
 
 // Thread-safe bounded in-memory cache for precompiled shadercache/compiled/*.dksh

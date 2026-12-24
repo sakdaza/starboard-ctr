@@ -248,7 +248,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
-                        bool noColorShader = false);
+                        bool noColorShader = false, bool repaintsPassedScene = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
     // + 1/8 downsample of the source content rect, then a separable Gaussian,
@@ -369,6 +369,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
     bool mAo = true;                 // config/post_ao ("0": no depth crease AO in the remaster pass)
     bool mPostNoHud = true;          // config/post_nohud ("0": HUD-less frames keep the depthless scanout grade)
+    bool mPostRepaint = false;       // config/post_repaint ("1": a full-viewport copy repaint re-arms the pass, MSR)
+    uint32_t mPostRepaintLogs = 0;
     // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
     // A/B sweeps without a rebuild; the defaults are the shipping constants.
     Deko3d::PicaPostTuning mPostTuning;
