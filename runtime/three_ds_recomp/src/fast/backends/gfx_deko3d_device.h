@@ -69,6 +69,18 @@ constexpr uint32_t AlignUp(uint32_t value, uint32_t alignment) {
 
 // sdmc:/switch/sm3dl/logs/deko3d.txt (truncated by Device::Create).
 void Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+// Batches direct startup log writes across multi-line init phases into single
+// SD fopen/fwrite/fclose calls unless config/deko3d_log_sync is present.
+void BeginLogBatch() noexcept;
+void FlushDirectLog() noexcept;
+void EndLogBatch() noexcept;
+class ScopedLogBatch {
+  public:
+    ScopedLogBatch() noexcept { BeginLogBatch(); }
+    ~ScopedLogBatch() { EndLogBatch(); }
+    ScopedLogBatch(const ScopedLogBatch&) = delete;
+    ScopedLogBatch& operator=(const ScopedLogBatch&) = delete;
+};
 // Writes the queued log lines and stops the writer thread (Device::Destroy).
 void FlushLog();
 

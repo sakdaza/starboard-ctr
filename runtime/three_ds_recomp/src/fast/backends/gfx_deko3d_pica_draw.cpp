@@ -66,8 +66,13 @@ constexpr uint64_t kScanoutPostFragmentKey = 0xDE0C3D5CA0000008ULL;
 constexpr uint64_t kScanoutBloomDownFragmentKey = 0xDE0C3D5CA0000009ULL;
 constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 
-std::optional<std::string> ReadFirstLine(const std::string& path) {
-    std::ifstream file(path);
+std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
+    if (!ConfigFilePresent(configName)) {
+        return std::nullopt;
+    }
+    std::string rel("config/");
+    rel.append(configName.data(), configName.size());
+    std::ifstream file(SwitchPath(rel));
     std::string text;
     if (!file || !std::getline(file, text)) {
         return std::nullopt;
@@ -77,8 +82,8 @@ std::optional<std::string> ReadFirstLine(const std::string& path) {
 
 // Same files and limits as the GL backend's ReadPicaGlResolutionScale.
 float ReadResolutionScale() {
-    const auto docked = ReadFirstLine(SwitchPath("config/resolution_scale_docked"));
-    const auto common = ReadFirstLine(SwitchPath("config/resolution_scale"));
+    const auto docked = ReadConfigFirstLine("resolution_scale_docked");
+    const auto common = ReadConfigFirstLine("resolution_scale");
     const float scale = PicaGlScale::SelectDeko3dResolutionScale(
         docked ? &*docked : nullptr, common ? &*common : nullptr,
         appletGetOperationMode() == AppletOperationMode_Console);
@@ -154,34 +159,34 @@ void GfxRenderingAPIDeko3d::InitPica() {
     }
     mTargets.Init(mDevice, mResources, ReadResolutionScale(), widescreen);
     mTargets.SetDocked(appletGetOperationMode() == AppletOperationMode_Console);
-    if (const auto lean = ReadFirstLine(SwitchPath("config/gl_lean"))) {
+    if (const auto lean = ReadConfigFirstLine("gl_lean")) {
         mPicaLean = PicaGlScale::ParseLeanSetting(*lean, true);
     }
-    if (const auto invert = ReadFirstLine(SwitchPath("config/deko3d_cull_invert"))) {
+    if (const auto invert = ReadConfigFirstLine("deko3d_cull_invert")) {
         mCullInvert = invert->empty() || (*invert)[0] != '0';
     }
-    if (const auto flip = ReadFirstLine(SwitchPath("config/deko3d_flip_y"))) {
+    if (const auto flip = ReadConfigFirstLine("deko3d_flip_y")) {
         mFlipY = flip->empty() || (*flip)[0] != '0';
     }
-    if (const auto dock = ReadFirstLine(SwitchPath("config/deko3d_dynamic_dock"))) {
+    if (const auto dock = ReadConfigFirstLine("deko3d_dynamic_dock")) {
         mDynamicDock = dock->empty() || (*dock)[0] != '0';
     }
-    if (const auto leanBar = ReadFirstLine(SwitchPath("config/deko3d_lean_barriers"))) {
+    if (const auto leanBar = ReadConfigFirstLine("deko3d_lean_barriers")) {
         mLeanBarriers = leanBar->empty() || (*leanBar)[0] != '0';
     }
-    if (const auto blitBar = ReadFirstLine(SwitchPath("config/deko3d_blit_barrier"))) {
+    if (const auto blitBar = ReadConfigFirstLine("deko3d_blit_barrier")) {
         mBlitBarrier = blitBar->empty() || (*blitBar)[0] != '0';
     }
-    if (const auto direct = ReadFirstLine(SwitchPath("config/deko3d_direct_scanout"))) {
+    if (const auto direct = ReadConfigFirstLine("deko3d_direct_scanout")) {
         mDirectScanout = direct->empty() || (*direct)[0] != '0';
     }
-    if (const auto dedupe = ReadFirstLine(SwitchPath("config/deko3d_depth_fill_dedupe"))) {
+    if (const auto dedupe = ReadConfigFirstLine("deko3d_depth_fill_dedupe")) {
         mDepthFillDedupe = dedupe->empty() || (*dedupe)[0] != '0';
     }
-    if (const auto barrier = ReadFirstLine(SwitchPath("config/deko3d_scanout_barrier"))) {
+    if (const auto barrier = ReadConfigFirstLine("deko3d_scanout_barrier")) {
         mScanoutBarrier = barrier->find("full") != std::string::npos ? DkBarrier_Full : DkBarrier_Fragments;
     }
-    if (const auto vertexMode = ReadFirstLine(SwitchPath("config/shader_compile_vertex"))) {
+    if (const auto vertexMode = ReadConfigFirstLine("shader_compile_vertex")) {
         mVertexCompile = Deko3d::ParseVertexCompilePolicy(*vertexMode);
     }
     switch (mVertexCompile.Mode) {
@@ -197,7 +202,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
         Deko3d::Log("programs: vertex stages the console compiles: the picture waits");
         break;
     }
-    if (const auto drop = ReadFirstLine(SwitchPath("config/deko3d_alpha_zero_drop"))) {
+    if (const auto drop = ReadConfigFirstLine("deko3d_alpha_zero_drop")) {
         mAlphaZeroDrop = Deko3d::ResolveDeko3dAlphaZeroDrop(true, *drop);
     } else if (const char* envDrop = std::getenv("SM3DL_GL_ALPHA_ZERO_DROP");
                envDrop != nullptr && *envDrop != '\0') {
@@ -206,12 +211,12 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mAlphaZeroDrop = Deko3d::ResolveDeko3dAlphaZeroDrop(false, {});
     }
     {
-        // ReadFirstLine gives nothing for an empty file (the switches above
+        // ReadConfigFirstLine gives nothing for an empty file (the switches above
         // need content; port/stage-switch.sh writes "1"). This one counts an
         // empty file as on, as the guide says of it.
-        const std::string earlyPath = SwitchPath("config/deko3d_early_submit");
-        const bool present = std::ifstream(earlyPath).good();
-        const auto early = ReadFirstLine(earlyPath);
+        const bool present = ConfigFilePresent("deko3d_early_submit") &&
+                             std::ifstream(SwitchPath("config/deko3d_early_submit")).good();
+        const auto early = present ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt;
         mEarlySubmitDraws = Deko3d::ParseEarlySubmitDraws(present, early.has_value() ? *early : std::string());
         Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece)",
                     mEarlySubmitDraws);
@@ -219,7 +224,7 @@ void GfxRenderingAPIDeko3d::InitPica() {
     Deko3d::Log("pica: direct scanout %d (barrier %d), depth fill dedupe %d, alpha zero drop %d",
                 mDirectScanout ? 1 : 0, static_cast<int>(mScanoutBarrier), mDepthFillDedupe ? 1 : 0,
                 mAlphaZeroDrop ? 1 : 0);
-    if (const auto barrier = ReadFirstLine(SwitchPath("config/deko3d_barrier"))) {
+    if (const auto barrier = ReadConfigFirstLine("deko3d_barrier")) {
         mImageBarrierMode = DkBarrier_None;
         mImageBarrierFlags = 0U;
         const auto has = [&](const char* word) { return barrier->find(word) != std::string::npos; };
@@ -237,25 +242,25 @@ void GfxRenderingAPIDeko3d::InitPica() {
         Deko3d::Log("pica: image barrier \"%s\" (mode %d, flags %x)", barrier->c_str(),
                     static_cast<int>(mImageBarrierMode), mImageBarrierFlags);
     }
-    if (const auto fxaa = ReadFirstLine(SwitchPath("config/fxaa"))) {
+    if (const auto fxaa = ReadConfigFirstLine("fxaa")) {
         mFxaa = fxaa->empty() || (*fxaa)[0] != '0';
     }
-    if (const auto grade = ReadFirstLine(SwitchPath("config/post_grade"))) {
+    if (const auto grade = ReadConfigFirstLine("post_grade")) {
         mGrade = grade->empty() || (*grade)[0] != '0';
     }
-    if (const auto bloom = ReadFirstLine(SwitchPath("config/post_bloom"))) {
+    if (const auto bloom = ReadConfigFirstLine("post_bloom")) {
         mBloom = bloom->empty() || (*bloom)[0] != '0';
     }
-    if (const auto ao = ReadFirstLine(SwitchPath("config/post_ao"))) {
+    if (const auto ao = ReadConfigFirstLine("post_ao")) {
         mAo = ao->empty() || (*ao)[0] != '0';
     }
-    if (const auto noHud = ReadFirstLine(SwitchPath("config/post_nohud"))) {
+    if (const auto noHud = ReadConfigFirstLine("post_nohud")) {
         mPostNoHud = noHud->empty() || (*noHud)[0] != '0';
     }
-    if (const auto repaint = ReadFirstLine(SwitchPath("config/post_repaint"))) {
+    if (const auto repaint = ReadConfigFirstLine("post_repaint")) {
         mPostRepaint = repaint->empty() || (*repaint)[0] != '0';
     }
-    if (const auto tune = ReadFirstLine(SwitchPath("config/post_tune"))) {
+    if (const auto tune = ReadConfigFirstLine("post_tune")) {
         mPostTuning = ParsePicaPostTuning(*tune);
         Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f ao %.3f r %.2f k %.2f max %.3f "
                     "light %.2f depth %u debug %u",

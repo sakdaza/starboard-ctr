@@ -40,6 +40,8 @@ std::thread gLogThread;
 bool gLogStop = false;
 bool gLogTruncated = false;  // writer thread (or FlushLog with it stopped)
 uint64_t gLogBytesWritten = 0U;
+uint32_t gLogBatchDepth = 0U;
+bool gLogAlwaysSyncDirect = false;
 constexpr uint64_t kMaxDeko3dLogBytes = 4ULL * 1024ULL * 1024ULL;
 
 void WriteLogLines(std::deque<std::string>& lines) {
@@ -259,7 +261,9 @@ void Log(const char* format, ...) {
         const std::lock_guard lock(gLogMutex);
         if (!gLogThread.joinable()) {
             gLogQueue.emplace_back(line);
-            WriteLogLines(gLogQueue);
+            if (gLogBatchDepth == 0U || gLogAlwaysSyncDirect) {
+                WriteLogLines(gLogQueue);
+            }
             return;
         }
     }
@@ -271,6 +275,28 @@ void Log(const char* format, ...) {
         }
     }
     gLogReady.notify_one();
+}
+
+void BeginLogBatch() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    ++gLogBatchDepth;
+}
+
+void FlushDirectLog() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    if (!gLogThread.joinable() && !gLogQueue.empty()) {
+        WriteLogLines(gLogQueue);
+    }
+}
+
+void EndLogBatch() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    if (gLogBatchDepth > 0U) {
+        --gLogBatchDepth;
+    }
+    if (gLogBatchDepth == 0U && !gLogThread.joinable() && !gLogQueue.empty()) {
+        WriteLogLines(gLogQueue);
+    }
 }
 
 void FlushLog() {
@@ -341,25 +367,39 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     if (mDevice == nullptr) {
         return fail("dkDeviceCreate");
     }
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_log_sync").c_str(), "rb")) {
-        std::fclose(file);
-        mLogAlwaysDirect = true;
+    if (ConfigFilePresent("deko3d_log_sync")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_log_sync").c_str(), "rb")) {
+            std::fclose(file);
+            mLogAlwaysDirect = true;
+            {
+                const std::lock_guard lock(gLogMutex);
+                gLogAlwaysSyncDirect = true;
+            }
+            FlushDirectLog();
+        }
     }
     Log("deko3d: device created");
 
     // Window images: render target + present, compressed (not on the
     // present thread: dkQueuePresentImage decompresses them, nwindow alone
     // does not).
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_present_thread").c_str(), "rb")) {
-        std::fclose(file);
-        mPresentThreaded = true;
-        if (std::FILE* mailbox = std::fopen(SwitchPath("config/deko3d_present_mailbox").c_str(), "rb")) {
-            std::fclose(mailbox);
-            mMailbox = true;
+    if (ConfigFilePresent("deko3d_present_thread")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_present_thread").c_str(), "rb")) {
+            std::fclose(file);
+            mPresentThreaded = true;
+            if (ConfigFilePresent("deko3d_present_mailbox")) {
+                if (std::FILE* mailbox = std::fopen(SwitchPath("config/deko3d_present_mailbox").c_str(), "rb")) {
+                    std::fclose(mailbox);
+                    mMailbox = true;
+                }
+            }
         }
     }
     const auto readShortConfig = [](const char* relativePath, std::string* contentOut) -> bool {
         contentOut->clear();
+        if (!ConfigFilePresent(relativePath)) {
+            return false;
+        }
         std::FILE* file = std::fopen(SwitchPath(relativePath).c_str(), "rb");
         if (file == nullptr) {
             return false;
@@ -448,10 +488,12 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     // One queue; zcull off by default (it lost tiles of decals in Aurora's
     // renderer; config/deko3d_zcull opts in on console).
     bool enableZcull = false;
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_zcull").c_str(), "rb")) {
-        const int first = std::fgetc(file);
-        std::fclose(file);
-        enableZcull = first != '0';
+    if (ConfigFilePresent("deko3d_zcull")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_zcull").c_str(), "rb")) {
+            const int first = std::fgetc(file);
+            std::fclose(file);
+            enableZcull = first != '0';
+        }
     }
     DkQueueMaker queueMaker;
     dkQueueMakerDefaults(&queueMaker, mDevice);
@@ -503,29 +545,31 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
             ++mStats.StreamBlocks;
         }
     }
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
-        char word[64];
-        while (std::fscanf(file, "%63s", word) == 1) {
-            if (std::strcmp(word, "nowait") == 0) {
-                mSyncNoWait = true;
-            } else if (std::strncmp(word, "trace_from=", 11) == 0) {
-                // Name each checkpoint in the log before waiting on it, from
-                // this frame on: a wait that never returns leaves its name as
-                // the last line.
-                mSyncTraceFrom = std::strtoull(word + 11, nullptr, 10);
-            } else {
-                mSyncPoints.emplace_back(word);
+    if (ConfigFilePresent("deko3d_sync_check")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
+            char word[64];
+            while (std::fscanf(file, "%63s", word) == 1) {
+                if (std::strcmp(word, "nowait") == 0) {
+                    mSyncNoWait = true;
+                } else if (std::strncmp(word, "trace_from=", 11) == 0) {
+                    // Name each checkpoint in the log before waiting on it, from
+                    // this frame on: a wait that never returns leaves its name as
+                    // the last line.
+                    mSyncTraceFrom = std::strtoull(word + 11, nullptr, 10);
+                } else {
+                    mSyncPoints.emplace_back(word);
+                }
             }
+            std::fclose(file);
+            mSyncCheck = true;
+            std::string points;
+            for (const std::string& point : mSyncPoints) {
+                points += ' ';
+                points += point;
+            }
+            Log("sync check on (slow; diagnosis only): %s at%s%s", mSyncNoWait ? "submit only" : "submit and wait",
+                points.empty() ? " every operation" : points.c_str(), "");
         }
-        std::fclose(file);
-        mSyncCheck = true;
-        std::string points;
-        for (const std::string& point : mSyncPoints) {
-            points += ' ';
-            points += point;
-        }
-        Log("sync check on (slow; diagnosis only): %s at%s%s", mSyncNoWait ? "submit only" : "submit and wait",
-            points.empty() ? " every operation" : points.c_str(), "");
     }
     if (mMailbox && !CreateMailbox(layoutMaker)) {
         return fail("present mailbox");
@@ -1169,11 +1213,13 @@ void Device::QueuePresent(int windowSlot) {
 bool Device::CreateMailbox(const DkImageLayoutMaker& windowLayout) {
     DkImageLayoutMaker maker = windowLayout;
     maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
-    if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-        const int first = std::fgetc(comp);
-        std::fclose(comp);
-        if (first != '0') {
-            maker.flags |= DkImageFlags_HwCompression;
+    if (ConfigFilePresent("deko3d_fb_compression")) {
+        if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
+            const int first = std::fgetc(comp);
+            std::fclose(comp);
+            if (first != '0') {
+                maker.flags |= DkImageFlags_HwCompression;
+            }
         }
     }
     DkImageLayout layout;

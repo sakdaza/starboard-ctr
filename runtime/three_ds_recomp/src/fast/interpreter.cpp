@@ -1158,6 +1158,7 @@ void Interpreter::ImportTextureRaw(int tile, bool importReplacement) {
 }
 
 void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
+    EnsureTexUploadBuffer();
     uint8_t fmt = mRdp->texture_tile[tile].fmt;
     uint8_t siz = mRdp->texture_tile[tile].siz;
     uint32_t texFlags = mRdp->loaded_texture[mRdp->texture_tile[tile].tmem_index].tex_flags;
@@ -1301,6 +1302,7 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
 }
 
 void Interpreter::ImportTextureMask(int i, int tile) {
+    EnsureTexUploadBuffer();
     uint32_t tmemIndex = mRdp->texture_tile[tile].tmem_index;
     RawTexMetadata metadata = mRdp->loaded_texture[tmemIndex].raw_tex_metadata;
 
@@ -4845,11 +4847,9 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
         mSegmentPointers[i] = 0;
     }
 
-    if (mTexUploadBuffer == nullptr) {
-        // We cap texture max to 8k, because why would you need more?
-        int max_tex_size = std::min(8192, mRapi->GetMaxTextureSize());
-        mTexUploadBuffer = (uint8_t*)malloc(max_tex_size * max_tex_size * 4);
-    }
+    // mTexUploadBuffer (up to 256 MiB for legacy N64 Fast3D texture uploads)
+    // is allocated lazily in EnsureTexUploadBuffer() on first ImportTexture*
+    // call so native 3DS PICA titles pay zero startup heap/allocation cost.
 
     ucode_handler_index = UcodeHandlers::ucode_f3dex2;
 
@@ -4857,8 +4857,17 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
     mTextureCache.map.reserve(TEXTURE_CACHE_MAX_SIZE);
 }
 
+void Interpreter::EnsureTexUploadBuffer() {
+    if (mTexUploadBuffer == nullptr) {
+        // We cap texture max to 8k, because why would you need more?
+        const int max_tex_size = std::min(8192, mRapi != nullptr ? mRapi->GetMaxTextureSize() : 8192);
+        mTexUploadBuffer = (uint8_t*)malloc(static_cast<size_t>(max_tex_size) * static_cast<size_t>(max_tex_size) * 4U);
+    }
+}
+
 void Interpreter::Destroy() {
     free(mTexUploadBuffer);
+    mTexUploadBuffer = nullptr;
 
     // Texture cache and loaded textures store references to Resources which need to be unreferenced.
     TextureCacheClear();

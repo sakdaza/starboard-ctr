@@ -7,10 +7,17 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
 
 struct ImDrawData;
 
@@ -22,6 +29,17 @@ namespace detail {
 inline std::string& MutableSwitchRootDir() {
     static std::string root = "sdmc:/switch/sm3dl";
     return root;
+}
+struct ConfigDirIndexState {
+    std::mutex Mutex;
+    std::string RootDir;
+    bool Populated = false;
+    bool Valid = false;
+    std::unordered_set<std::string> Entries;
+};
+inline ConfigDirIndexState& SharedConfigDirIndex() noexcept {
+    static ConfigDirIndexState state;
+    return state;
 }
 inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
     static std::atomic<bool> detected{false};
@@ -150,9 +168,41 @@ inline void SetTexturePackDownscaleShift(uint8_t shift) noexcept {
 // Switch SD root directory (e.g. "sdmc:/switch/sm3dl"). Set once at startup
 // from StarboardCtr::GetTitleHooks().Identity.SwitchRootDir so the shared
 // deko3d backend has zero hardcoded title folder names.
+inline void InvalidateConfigDirIndex() noexcept {
+    auto& state = detail::SharedConfigDirIndex();
+    std::lock_guard<std::mutex> lock(state.Mutex);
+    state.Populated = false;
+    state.Valid = false;
+    state.RootDir.clear();
+    state.Entries.clear();
+}
+
+inline void NoteConfigFileChange(std::string_view pathOrName, bool exists) noexcept {
+    try {
+        auto& state = detail::SharedConfigDirIndex();
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        if (!state.Populated || !state.Valid) {
+            return;
+        }
+        const size_t slash = pathOrName.find_last_of("/\\");
+        const std::string_view base =
+            (slash == std::string_view::npos) ? pathOrName : pathOrName.substr(slash + 1U);
+        if (base.empty()) {
+            return;
+        }
+        if (exists) {
+            state.Entries.emplace(base.data(), base.size());
+        } else {
+            state.Entries.erase(std::string(base));
+        }
+    } catch (...) {
+    }
+}
+
 inline void SetSwitchRootDir(std::string_view rootDir) {
     if (!rootDir.empty()) {
         detail::MutableSwitchRootDir().assign(rootDir.data(), rootDir.size());
+        InvalidateConfigDirIndex();
     }
 }
 
@@ -168,6 +218,59 @@ inline void SetSwitchRootDir(std::string_view rootDir) {
     out.push_back('/');
     out.append(rel);
     return out;
+}
+
+// Single-scan cached membership check for files under <SwitchRootDir>/config/.
+// Eliminates ~50 redundant microSD open-miss IPCs during Deko3D startup while
+// falling back conservatively to true if the directory could not be read.
+[[nodiscard]] inline bool ConfigFilePresent(std::string_view name) noexcept {
+    if (name.starts_with("config/")) {
+        name.remove_prefix(7U);
+    }
+    if (name.empty()) {
+        return false;
+    }
+    try {
+        auto& state = detail::SharedConfigDirIndex();
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        const std::string_view root = SwitchRootDir();
+        if (!state.Populated || state.RootDir != root) {
+            state.Entries.clear();
+            state.RootDir.assign(root.data(), root.size());
+            state.Populated = true;
+            state.Valid = false;
+            const std::string configDir = SwitchPath("config");
+#if !defined(_WIN32)
+            DIR* dir = ::opendir(configDir.c_str());
+            if (dir != nullptr) {
+                while (const dirent* ent = ::readdir(dir)) {
+                    const char* raw = ent->d_name;
+                    if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                        continue;
+                    }
+                    state.Entries.emplace(raw);
+                }
+                ::closedir(dir);
+                state.Valid = true;
+            } else if (errno == ENOENT) {
+                state.Valid = true;
+            }
+#else
+            std::error_code ec;
+            if (std::filesystem::is_directory(configDir, ec) && !ec) {
+                for (std::filesystem::directory_iterator it(configDir, ec), end; !ec && it != end; it.increment(ec)) {
+                    state.Entries.insert(it->path().filename().string());
+                }
+                state.Valid = !ec;
+            } else if (!ec) {
+                state.Valid = true;
+            }
+#endif
+        }
+        return !state.Valid || state.Entries.contains(std::string(name));
+    } catch (...) {
+        return true;
+    }
 }
 } // namespace Deko3d
 

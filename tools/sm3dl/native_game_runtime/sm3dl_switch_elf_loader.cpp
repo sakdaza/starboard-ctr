@@ -16,11 +16,16 @@
 #include <new>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 
 #if defined(__SWITCH__)
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include <cxxabi.h>
+#include <fcntl.h>
 #include <switch.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__has_include)
 #if __has_include(<zstd.h>)
@@ -252,6 +257,7 @@ bool ResolveSymbolAddress(const SwitchElfLayout& layout,
                           uintptr_t runtimeLoadBias,
                           uint32_t symIndex,
                           std::span<const SwitchElfImport> imports,
+                          const std::unordered_map<std::string_view, uintptr_t>* importMap,
                           uintptr_t& outAddr,
                           std::string* error) {
     if (layout.SymTabVaddr == 0U || layout.SymEnt < sizeof(Elf64Sym) ||
@@ -282,10 +288,17 @@ bool ResolveSymbolAddress(const SwitchElfLayout& layout,
     if (name.empty()) {
         return SetError(error, "ELF undefined symbol has invalid name");
     }
-    for (const SwitchElfImport& imp : imports) {
-        if (imp.Name != nullptr && name == imp.Name) {
-            outAddr = imp.Address;
+    if (importMap != nullptr) {
+        if (const auto it = importMap->find(name); it != importMap->end()) {
+            outAddr = it->second;
             return true;
+        }
+    } else {
+        for (const SwitchElfImport& imp : imports) {
+            if (imp.Name != nullptr && name == imp.Name) {
+                outAddr = imp.Address;
+                return true;
+            }
         }
     }
     const uint8_t bind = static_cast<uint8_t>(sym.st_info >> 4U);
@@ -313,36 +326,54 @@ bool ApplyRelaTable(const SwitchElfLayout& layout,
     if (!CheckSpanInRange(tableVaddr, tableSize, materializedImage.size())) {
         return SetError(error, "ELF relocation table lies outside mapped image");
     }
+    const size_t imageSize = materializedImage.size();
+    if (imageSize < sizeof(uint64_t)) {
+        return SetError(error, "ELF relocation target offset lies outside mapped image");
+    }
+    const uint64_t maxTargetOffset = static_cast<uint64_t>(imageSize - sizeof(uint64_t));
+    const uint8_t* const tableBase = materializedImage.data() + static_cast<size_t>(tableVaddr);
+    uint8_t* const imageBase = materializedImage.data();
+    const uint64_t loadBiasU64 = static_cast<uint64_t>(runtimeLoadBias);
     const uint64_t count = tableSize / entrySize;
+    std::unordered_map<std::string_view, uintptr_t> importMap;
+    bool importMapBuilt = false;
     for (uint64_t i = 0U; i < count; ++i) {
         Elf64Rela rela{};
-        if (!ReadStruct(std::span<const uint8_t>(materializedImage.data(), materializedImage.size()),
-                        tableVaddr + i * entrySize, rela)) {
-            return SetError(error, "failed to read ELF relocation entry");
-        }
+        std::memcpy(&rela, tableBase + static_cast<size_t>(i * entrySize), sizeof(rela));
         const uint32_t type = static_cast<uint32_t>(rela.r_info & 0xFFFFFFFFULL);
-        const uint32_t symIndex = static_cast<uint32_t>(rela.r_info >> 32U);
         if (type == kRAArch64None) {
             continue;
         }
-        if (!CheckSpanInRange(rela.r_offset, sizeof(uint64_t), materializedImage.size())) {
+        if (rela.r_offset > maxTargetOffset) {
             return SetError(error, "ELF relocation target offset lies outside mapped image");
         }
         uint64_t value = 0U;
         if (type == kRAArch64Relative) {
-            value = static_cast<uint64_t>(runtimeLoadBias) + static_cast<uint64_t>(rela.r_addend);
+            value = loadBiasU64 + static_cast<uint64_t>(rela.r_addend);
         } else if (type == kRAArch64Abs64 || type == kRAArch64GlobDat || type == kRAArch64JumpSlot) {
+            if (!importMapBuilt && imports.size() > 8U) {
+                importMap.reserve(imports.size() * 2U);
+                for (const SwitchElfImport& imp : imports) {
+                    if (imp.Name != nullptr) {
+                        importMap.try_emplace(std::string_view(imp.Name), imp.Address);
+                    }
+                }
+                importMapBuilt = true;
+            }
+            const uint32_t symIndex = static_cast<uint32_t>(rela.r_info >> 32U);
             uintptr_t symAddr = 0U;
             if (!ResolveSymbolAddress(layout,
-                                      std::span<const uint8_t>(materializedImage.data(), materializedImage.size()),
-                                      runtimeLoadBias, symIndex, imports, symAddr, error)) {
+                                      std::span<const uint8_t>(imageBase, imageSize),
+                                      runtimeLoadBias, symIndex, imports,
+                                      importMapBuilt ? &importMap : nullptr,
+                                      symAddr, error)) {
                 return false;
             }
             value = static_cast<uint64_t>(symAddr) + static_cast<uint64_t>(rela.r_addend);
         } else {
             return SetError(error, "unsupported AArch64 ELF relocation type " + std::to_string(type));
         }
-        std::memcpy(materializedImage.data() + rela.r_offset, &value, sizeof(value));
+        std::memcpy(imageBase + static_cast<size_t>(rela.r_offset), &value, sizeof(value));
     }
     return true;
 }
@@ -1013,24 +1044,34 @@ size_t ApplySwitchElfAotProloguePatches(
     // function tail-branching into a shared block and resuming after a block
     // limit), so PatchAtEntry must preserve the `tbnz w0, #0` resume path.
     std::vector<uint8_t> hasSubEntries(patches.size(), 0U);
-    bool anyPatchAtEntry = false;
+    std::unordered_set<uint32_t> patchEntryOwners;
+    uint32_t minPatchPc = std::numeric_limits<uint32_t>::max();
+    uint32_t maxPatchPc = 0U;
     for (const SwitchElfAotProloguePatch& patch : patches) {
         if (patch.PatchAtEntry && patch.GuestPc != 0U && patch.TargetHostAddress != 0U) {
-            anyPatchAtEntry = true;
-            break;
+            patchEntryOwners.insert(patch.GuestPc);
+            if (patch.GuestPc < minPatchPc) minPatchPc = patch.GuestPc;
+            if (patch.GuestPc > maxPatchPc) maxPatchPc = patch.GuestPc;
         }
     }
-    if (anyPatchAtEntry) {
+    if (!patchEntryOwners.empty()) {
+        std::unordered_set<uint32_t> ownersWithSubEntries;
+        ownersWithSubEntries.reserve(patchEntryOwners.size());
+        const uint8_t* const dispBase = materializedImage.data() + table.DispOff;
         for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
-            const uint8_t* const ep =
-                materializedImage.data() + table.DispOff + static_cast<uint64_t>(entryIdx) * 12U;
+            const uint8_t* const ep = dispBase + static_cast<uint64_t>(entryIdx) * 12U;
             const uint32_t entryPc = ReadPatchLe32(ep + 0U);
             const uint32_t entryOwner = ReadPatchLe32(ep + 4U);
-            if (entryPc == entryOwner) {
+            if (entryPc == entryOwner || entryOwner < minPatchPc || entryOwner > maxPatchPc) {
                 continue;
             }
+            if (patchEntryOwners.contains(entryOwner)) {
+                ownersWithSubEntries.insert(entryOwner);
+            }
+        }
+        if (!ownersWithSubEntries.empty()) {
             for (size_t pIdx = 0U; pIdx < patches.size(); ++pIdx) {
-                if (patches[pIdx].PatchAtEntry && patches[pIdx].GuestPc == entryOwner) {
+                if (patches[pIdx].PatchAtEntry && ownersWithSubEntries.contains(patches[pIdx].GuestPc)) {
                     hasSubEntries[pIdx] = 1U;
                 }
             }
@@ -1865,30 +1906,69 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     if (path == nullptr || path[0] == '\0') {
         return SetError(error, "empty module path");
     }
-    std::vector<char> readBuf(512U * 1024U);
-    std::ifstream file;
-    file.rdbuf()->pubsetbuf(readBuf.data(), static_cast<std::streamsize>(readBuf.size()));
+    // Use direct POSIX file descriptors (open/fstat/lseek/read) so small random
+    // header/phdr/shdr reads never discard 512 KiB ifstream buffers on microSD,
+    // and PT_LOAD segments stream directly into `backing` in 2 MiB chunks.
     std::string openedPath(path);
-    file.open(openedPath, std::ios::binary | std::ios::ate);
-    if (!file) {
+    int fd = ::open(openedPath.c_str(), O_RDONLY);
+    if (fd < 0) {
         const std::string_view sv(openedPath);
         if (!sv.ends_with(".zst")) {
             const std::string zstPath = openedPath + ".zst";
-            file.clear();
-            file.open(zstPath, std::ios::binary | std::ios::ate);
-            if (file) {
+            fd = ::open(zstPath.c_str(), O_RDONLY);
+            if (fd >= 0) {
                 openedPath = zstPath;
             }
         }
     }
-    if (!file) {
+    if (fd < 0) {
         return SetError(error, std::string("could not open module: ") + path);
     }
-    const std::streamoff size = file.tellg();
-    if (size <= 0 || static_cast<uint64_t>(size) > kMaxModuleBytes) {
+    struct FdGuard {
+        int Fd = -1;
+        ~FdGuard() {
+            if (Fd >= 0) {
+                ::close(Fd);
+            }
+        }
+        void Close() noexcept {
+            if (Fd >= 0) {
+                ::close(Fd);
+                Fd = -1;
+            }
+        }
+    } fdGuard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > kMaxModuleBytes) {
         return SetError(error, "module file is empty or exceeds size limit");
     }
-    const uint64_t fileSize = static_cast<uint64_t>(size);
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    auto fdReadExactAt = [&](uint64_t offset, void* dst, size_t len) -> bool {
+        if (!CheckSpanInRange(offset, len, fileSize)) {
+            return false;
+        }
+        if (len == 0U) {
+            return true;
+        }
+        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) != static_cast<off_t>(offset)) {
+            return false;
+        }
+        auto* outPtr = static_cast<uint8_t*>(dst);
+        size_t done = 0U;
+        constexpr size_t kChunkBytes = 2U * 1024U * 1024U;
+        while (done < len) {
+            const size_t toRead = std::min(kChunkBytes, len - done);
+            const ssize_t got = ::read(fd, outPtr + done, toRead);
+            if (got <= 0) {
+                return false;
+            }
+            done += static_cast<size_t>(got);
+        }
+        return true;
+    };
 
     // Transparent ZSTD support: detect ZSTD frame magic (0xFD2FB528 LE) on
     // either an in-place compressed .so or a sibling .so.zst file, decompress
@@ -1896,9 +1976,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     constexpr uint32_t kZstdFrameMagic = 0xFD2FB528U;
     std::array<uint8_t, 18> probeBytes{};
     const size_t probeLen = static_cast<size_t>(std::min<uint64_t>(fileSize, probeBytes.size()));
-    file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(probeBytes.data()),
-                   static_cast<std::streamsize>(probeLen))) {
+    if (!fdReadExactAt(0U, probeBytes.data(), probeLen)) {
         return SetError(error, std::string("could not read module header: ") + openedPath);
     }
     uint32_t magicLe = 0U;
@@ -1933,10 +2011,11 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             }
         } dctxGuard{dctx};
 
-        file.clear();
-        file.seekg(0, std::ios::beg);
-        constexpr size_t kZstdInChunk = 256U * 1024U;
-        constexpr size_t kZstdOutChunk = 256U * 1024U;
+        if (::lseek(fd, 0, SEEK_SET) != 0) {
+            return SetError(error, std::string("could not rewind ZSTD module: ") + openedPath);
+        }
+        constexpr size_t kZstdInChunk = 1024U * 1024U;
+        constexpr size_t kZstdOutChunk = 512U * 1024U;
         std::vector<uint8_t> inChunk(kZstdInChunk);
         std::vector<uint8_t> decompressed;
         size_t decompressedPos = 0U;
@@ -1955,9 +2034,13 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             if (inBuf.pos == inBuf.size && bytesRead < fileSize) {
                 const size_t toRead = static_cast<size_t>(
                     std::min<uint64_t>(inChunk.size(), fileSize - bytesRead));
-                if (!file.read(reinterpret_cast<char*>(inChunk.data()),
-                               static_cast<std::streamsize>(toRead))) {
-                    return SetError(error, std::string("could not read ZSTD module: ") + openedPath);
+                size_t chunkGot = 0U;
+                while (chunkGot < toRead) {
+                    const ssize_t n = ::read(fd, inChunk.data() + chunkGot, toRead - chunkGot);
+                    if (n <= 0) {
+                        return SetError(error, std::string("could not read ZSTD module: ") + openedPath);
+                    }
+                    chunkGot += static_cast<size_t>(n);
                 }
                 inBuf.src = inChunk.data();
                 inBuf.size = toRead;
@@ -2006,8 +2089,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             (hasKnownSize && decompressedPos != static_cast<size_t>(contentSize))) {
             return SetError(error, "ZSTD module decompression ended incomplete");
         }
-        file.close();
-        std::vector<char>().swap(readBuf);
+        fdGuard.Close();
         std::vector<uint8_t>().swap(inChunk);
         std::vector<uint8_t>().swap(outScratch);
         return LoadFromBytes(
@@ -2016,15 +2098,14 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     }
 
     SwitchElfLayout layout{};
-    if (!ParseAArch64SharedElfStream(file, fileSize, layout, error)) {
+    if (!ParseAArch64SharedElfImpl(fileSize, fdReadExactAt, layout, error)) {
         return false;
     }
 
     std::vector<uint8_t> tlsInitData;
     if (layout.HasTls && layout.TlsFileSize != 0U) {
         tlsInitData.resize(static_cast<size_t>(layout.TlsFileSize));
-        if (!StreamReadExactAt(file, fileSize, layout.TlsFileOffset,
-                               tlsInitData.data(), tlsInitData.size())) {
+        if (!fdReadExactAt(layout.TlsFileOffset, tlsInitData.data(), tlsInitData.size())) {
             return SetError(error, std::string("could not read PT_TLS init data: ") + path);
         }
     }
@@ -2035,12 +2116,26 @@ bool SwitchElfModule::LoadFromFile(const char* path,
         return SetError(error, "aligned_alloc failed for module backing");
     }
     std::span<uint8_t> backingSpan(static_cast<uint8_t*>(backing), totalSize);
-    if (!MaterializeAArch64ElfFromStream(file, fileSize, layout, backingSpan, error)) {
-        std::free(backing);
-        return false;
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.FileSize > seg.MemorySize ||
+            !CheckSpanInRange(seg.FileOffset, seg.FileSize, fileSize) ||
+            !CheckSpanInRange(seg.VirtualAddress, seg.MemorySize, layout.TotalMemorySize)) {
+            std::free(backing);
+            return SetError(error, "ELF segment bounds check failed during materialization");
+        }
     }
-    file.close();
-    std::vector<char>().swap(readBuf);
+    ZeroMaterializeGaps(backingSpan, layout);
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.FileSize != 0U) {
+            if (!fdReadExactAt(seg.FileOffset,
+                               backingSpan.data() + seg.VirtualAddress,
+                               static_cast<size_t>(seg.FileSize))) {
+                std::free(backing);
+                return SetError(error, "failed reading ELF PT_LOAD segment from file");
+            }
+        }
+    }
+    fdGuard.Close();
     return MapAndFinalizeModule(std::move(layout), backing, std::move(tlsInitData), imports, error);
 }
 

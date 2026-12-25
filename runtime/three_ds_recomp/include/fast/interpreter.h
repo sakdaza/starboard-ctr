@@ -401,6 +401,7 @@ class Interpreter {
 
     void SpReset();
     void* SegAddr(uintptr_t w1);
+    void EnsureTexUploadBuffer();
 
     static const char* CCMUXtoStr(uint32_t ccmux);
     static const char* ACMUXtoStr(uint32_t acmux);

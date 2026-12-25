@@ -89,6 +89,9 @@ struct DockTest {
 const DockTest& ConfiguredDockTest() {
     static const DockTest test = [] {
         DockTest read;
+        if (!Deko3d::ConfigFilePresent("deko3d_dock_test")) {
+            return read;
+        }
         std::ifstream file(Deko3d::SwitchPath("config/deko3d_dock_test"));
         unsigned long long from = 0;
         unsigned long long to = 0;
@@ -115,27 +118,47 @@ bool ReadDocked(uint64_t frame) {
 } // namespace
 
 void GfxRenderingAPIDeko3d::Init() {
+    const auto initStart = std::chrono::steady_clock::now();
+    const auto elapsedMs = [](auto since) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+    };
+    Deko3d::ScopedLogBatch logBatch;
     const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
     mLastDocked = docked;
     const uint32_t width = docked ? 1920U : 1280U;
     const uint32_t height = docked ? 1080U : 720U;
     std::string error;
+    const auto tDev = std::chrono::steady_clock::now();
     if (!mDevice.Create(width, height, &error)) {
         throw std::runtime_error(error);
     }
+    const double devMs = elapsedMs(tDev);
     Deko3d::Log("backend %s (built %s %s)", kDeko3dBuildTag, __DATE__, __TIME__);
+    Deko3d::FlushDirectLog();
+    const auto tShaders = std::chrono::steady_clock::now();
     if (!mShaders.Init(mDevice)) {
         throw std::runtime_error("deko3d: shader code memory");
     }
+    const double shadersMs = elapsedMs(tShaders);
+    Deko3d::FlushDirectLog();
+    const auto tRes = std::chrono::steady_clock::now();
     if (!mResources.Init(mDevice)) {
         Deko3d::Log("init failed: descriptor/fallback memory");
         throw std::runtime_error("deko3d: descriptor/fallback memory");
     }
+    const double resMs = elapsedMs(tRes);
+    Deko3d::FlushDirectLog();
     mDeviceReady = true;
     gDeko3dWindowWidth.store(width, std::memory_order_release);
     gDeko3dWindowHeight.store(height, std::memory_order_release);
+    const auto tPica = std::chrono::steady_clock::now();
     InitPica();
+    const double picaMs = elapsedMs(tPica);
+    const auto tUi = std::chrono::steady_clock::now();
     InitUi();
+    const double uiMs = elapsedMs(tUi);
+    Deko3d::Log("init phases: device=%.1fms shaders=%.1fms resources=%.1fms pica=%.1fms ui=%.1fms total=%.1fms",
+                devMs, shadersMs, resMs, picaMs, uiMs, elapsedMs(initStart));
     if (mFramebuffers.empty()) {
         mFramebuffers.push_back({width, height, false, true});
     }
@@ -199,14 +222,17 @@ void GfxRenderingAPIDeko3d::OnResize() {
             mFramebuffers[0].Width = width;
             mFramebuffers[0].Height = height;
         }
-        const auto readLine = [](const std::string& path) -> std::optional<std::string> {
-            std::ifstream f(path);
+        const auto readLine = [](const char* configName) -> std::optional<std::string> {
+            if (!Deko3d::ConfigFilePresent(configName)) {
+                return std::nullopt;
+            }
+            std::ifstream f(Deko3d::SwitchPath(std::string("config/") + configName));
             std::string line;
             if (!f || !std::getline(f, line)) return std::nullopt;
             return line;
         };
-        const auto dockedCfg = readLine(Deko3d::SwitchPath("config/resolution_scale_docked"));
-        const auto commonCfg = readLine(Deko3d::SwitchPath("config/resolution_scale"));
+        const auto dockedCfg = readLine("resolution_scale_docked");
+        const auto commonCfg = readLine("resolution_scale");
         const float newScale = PicaGlScale::FitResolutionScale(
             PicaGlScale::SelectDeko3dResolutionScale(dockedCfg ? &*dockedCfg : nullptr,
                                                      commonCfg ? &*commonCfg : nullptr, docked),

@@ -37,6 +37,10 @@
 #include <iterator>
 #include <sstream>
 #include <utility>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <dirent.h>
+#endif
 
 namespace Sm3dlNativeGame::SettingsMenuRuntime {
 namespace {
@@ -181,6 +185,7 @@ void WriteSettingFile(const std::string& path, const std::optional<std::string>&
     }
 #if defined(__SWITCH__)
     Sm3dlNativeGame::NoteSwitchBootConfigFileChange(path, text.has_value());
+    Fast::Deko3d::NoteConfigFileChange(path, text.has_value());
 #endif
 }
 
@@ -259,7 +264,32 @@ void RefreshSavestateSlotCache(State& state) {
         info.StatusText = "Empty";
     }
     if (state.Savestates == nullptr) return;
+    std::unordered_set<std::string> dirFiles;
+    bool haveDirListing = false;
+#if !defined(_WIN32)
+    if (!state.Savestates->Directory().empty()) {
+        if (DIR* dir = ::opendir(state.Savestates->Directory().c_str())) {
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                dirFiles.emplace(raw);
+            }
+            ::closedir(dir);
+            haveDirListing = true;
+        } else if (errno == ENOENT) {
+            // Directory does not exist yet: all non-fixed slots are empty.
+            haveDirListing = true;
+        }
+    }
+#endif
     for (int i = 0; i < kSavestateSlotCount; ++i) {
+        const bool usesFixedSlot = (i == 0 && !state.Savestates->FixedSlot().empty());
+        if (haveDirListing && !usesFixedSlot &&
+            !dirFiles.contains(std::string(kSavestateSlotFiles[static_cast<size_t>(i)]))) {
+            continue;
+        }
         const auto path = SavestateSlotPath(*state.Savestates, i);
         std::error_code ec;
         const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
@@ -3195,9 +3225,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         (void)titleId;
         std::filesystem::path cheatsDir;
         std::filesystem::path rootFallback;
+        bool mayHaveCheats = true;
 #if defined(__SWITCH__)
         cheatsDir = titleId.SwitchPath("cheats");
         rootFallback = titleId.SwitchPath("cheats.txt");
+        mayHaveCheats = Sm3dlNativeGame::SwitchBootRootEntryPresent("cheats") ||
+                        Sm3dlNativeGame::SwitchBootRootEntryPresent("cheats.txt");
 #else
         if (const char* envDir = std::getenv("STARBOARD_CHEATS_DIR"); envDir != nullptr && envDir[0] != '\0') {
             cheatsDir = envDir;
@@ -3208,7 +3241,8 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             rootFallback = parent / "cheats.txt";
         }
 #endif
-        if (state.GatewayCheats.LoadFromDiscovery(cheatsDir, rootFallback, state.GatewayTitleId,
+        if (mayHaveCheats &&
+            state.GatewayCheats.LoadFromDiscovery(cheatsDir, rootFallback, state.GatewayTitleId,
                                                   state.GatewayCodeStart, state.GatewayCodeEnd)) {
             if (const auto saved = ReadMultilineSetting("gateway_cheats", "SM3DL_GATEWAY_CHEATS");
                 saved.has_value() && !saved->empty()) {
