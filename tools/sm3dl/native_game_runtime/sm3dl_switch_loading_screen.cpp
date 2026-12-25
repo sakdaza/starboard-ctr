@@ -755,9 +755,14 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
     const bool haveCustomMenuFont = mImpl->HasTtf;
+    const auto customCoversSlot = [&](BodyFontSlot slot) noexcept {
+        return haveCustomMenuFont && Impl::ValidateLoadedFontForSlot(mImpl->FontInfo, slot);
+    };
     const bool needCjkFallback =
-        earlyLang == "ja" || earlyLang == "ko" ||
-        earlyLang == "zh-Hans" || earlyLang == "zh-Hant";
+        (earlyLang == "ja" && !customCoversSlot(BodyFontSlot::SystemStandard)) ||
+        (earlyLang == "ko" && !customCoversSlot(BodyFontSlot::Korean)) ||
+        (earlyLang == "zh-Hans" && !customCoversSlot(BodyFontSlot::ZhHans)) ||
+        (earlyLang == "zh-Hant" && !customCoversSlot(BodyFontSlot::ZhHant));
     if (systemFontWanted && (!haveCustomMenuFont || needCjkFallback)) {
         std::lock_guard<std::mutex> plLock(SwitchSharedFontServiceMutex());
         if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {

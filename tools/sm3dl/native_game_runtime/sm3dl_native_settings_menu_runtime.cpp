@@ -861,15 +861,18 @@ std::vector<Row> MakeRows() {
         const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
 
-        // Lightweight scanout FXAA edge smoothing (off by default: no file = off, 1 = on).
-        const bool fxaaOn = OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA"));
-        rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa));
+        // Lightweight scanout FXAA edge smoothing (on by default: no file = on, 0 = off;
+        // matches Deko3D mFxaa = true so OTA upgraders stay in sync).
+        const auto fxaaText = ReadSetting("fxaa", "SM3DL_FXAA");
+        const bool fxaaOn = !fxaaText.has_value() || fxaaText->empty() || (*fxaaText)[0] != '0';
+        rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa, std::string("0")));
 
         // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
-        // grade under the HUD (off by default: no file = off, 1 = on; titles opt
-        // in through their default_config).
-        const bool postGradeOn = OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE"));
-        rows.push_back(OnOff("post_grade", "Remaster grading", Applies::Now, postGradeOn, Ab::kGrade));
+        // grade under the HUD (on by default: no file = on, 0 = off; matches
+        // Deko3D mGrade = true so OTA upgraders stay in sync).
+        const auto postGradeText = ReadSetting("post_grade", "SM3DL_POST_GRADE");
+        const bool postGradeOn = !postGradeText.has_value() || postGradeText->empty() || (*postGradeText)[0] != '0';
+        rows.push_back(OnOff("post_grade", "Remaster grading", Applies::Now, postGradeOn, Ab::kGrade, std::string("0")));
 
         // The remaster pass's soft bloom and depth crease AO, live on the next
         // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with

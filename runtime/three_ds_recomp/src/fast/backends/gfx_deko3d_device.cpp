@@ -845,6 +845,11 @@ bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
     }
     outRgba.resize(kDeko3dAsyncThumbRgbaBytes);
     std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mThumbStaging), kDeko3dAsyncThumbRgbaBytes);
+    // Swapchain color targets can leave auxiliary/zero alpha in sky pixels;
+    // force full opacity so Rewind UI thumbnails never bleed card backing.
+    for (size_t i = 3U; i < outRgba.size(); i += 4U) {
+        outRgba[i] = 0xFFU;
+    }
     outWidth = kDeko3dAsyncThumbWidth;
     outHeight = kDeko3dAsyncThumbHeight;
     mThumbInFlight.store(false, std::memory_order_release);
