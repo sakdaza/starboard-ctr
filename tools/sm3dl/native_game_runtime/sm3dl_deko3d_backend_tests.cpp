@@ -1065,7 +1065,7 @@ void TestTransferAndScanout() {
                 on.Saturation < 0.0F && on.Saturation > -1.0F && on.SharpenStrength > 0.0F &&
                 on.SharpenStrength <= 1.0F && on.SharpenLimit > 0.0F && on.SharpenLimit <= 0.15F &&
                 on.Lift >= 1.0F && on.Lift < 1.5F,
-            "post params: grade on uses the Henriko Ultra v8 Tonemap stage with bounded sharpening");
+            "post params: grade on uses the cinematic tone-map stage with bounded sharpening");
     Require(offsetof(PicaScanoutPostParams, Fxaa) == 48 && offsetof(PicaScanoutPostParams, Exposure) == 64 &&
                 offsetof(PicaScanoutPostParams, Lift) == 80,
             "post params: post vec4s start right after the 48-byte UV block");
@@ -1131,13 +1131,13 @@ void TestTransferAndScanout() {
                 tunedPost.GiBlackFade == 0.2F && tunedDown.Lift == 1.08F &&
                 BuildPicaScanoutPostParams(drsUv, true, true, false, tuned).Lift == 1.15F,
             "post tune: carried into the post pass and the bloom down pass grade; grade-only look unchanged");
-    // Grade keys (a title's own look, e.g. SM3DL's bright palette). Defaults
-    // are the MM3D constants, so no config/post_tune means no change.
+    // Grade keys (a title's own look, e.g. a bright palette). Defaults
+    // are the cinematic look constants, so no config/post_tune means no change.
     Require(tuneDefault.Exposure == Fast::Deko3d::kPicaGradeExposure && tuneDefault.Gamma == 1.271F &&
                 tuneDefault.Saturation == -0.12F && tuneDefault.Vibrance == 0.15F &&
                 tuneDefault.SharpenStrength == 0.75F && tuneDefault.SharpenLimit == 0.10F &&
                 tuneDefault.BloomMix == Fast::Deko3d::kPicaBloomMix && tuneDefault.LightroomStrength == 1.0F,
-            "post tune: grade keys default to the Henriko Ultra v8 constants");
+            "post tune: grade keys default to the cinematic look constants");
     const auto defaultPost = BuildPicaScanoutPostParams(drsUv, true, true, true, tuneDefault);
     Require(defaultPost.Exposure == bloomed.Exposure && defaultPost.Gamma == bloomed.Gamma &&
                 defaultPost.Saturation == bloomed.Saturation && defaultPost.Vibrance == bloomed.Vibrance &&
@@ -1197,7 +1197,7 @@ void TestTransferAndScanout() {
     Require(neutralOk && std::fabs(half.Hue[5] - (8.0F / 12.0F - 0.125F * 2.0F / 12.0F)) < 1e-6F &&
                 std::fabs(half.Sat[1] - 1.025F) < 1e-6F,
             "lightroom: strength 0 gives the band centres (identity), 0.5 halves the shifts and offsets");
-    // qUINT Lightroom huefactors of HenrikoMagnifico_Ultra_v8.ini.
+    // 7-band Lightroom huefactors of the default cinematic look.
     constexpr auto bands = Fast::Deko3d::BuildPicaLightroomBands();
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5F; };
     Require(near(bands.Hue[0], 0.05F / 12.0F) && near(bands.Hue[1], (1.0F - 0.019F) / 12.0F) &&
@@ -1251,7 +1251,7 @@ void TestTransferAndScanout() {
     auto wbuf = zw;
     Fast::Deko3d::EnablePicaScanoutPostAo(wbuf, Fast::Deko3d::ParsePicaPostTuning("ao=0.7 aodepth=2"), 0.01F, 0.01F);
     Require(zw.AoPivot == 1.0F && zw.AoSign == 1.0F && wbuf.AoPivot == 0.0F && wbuf.AoSign == 1.0F,
-            "AO params: z/w (far at 1, seen in MM3D's depth) and w-buffer conventions");
+            "AO params: z/w (far at 1) and w-buffer conventions");
     auto ungraded = BuildPicaScanoutPostParams(uv, true, false, false);
     Fast::Deko3d::EnablePicaScanoutPostAo(ungraded, aoTuned, 0.01F, 0.01F);
     auto noRadius = BuildPicaScanoutPostParams(uv, true, true, true);
@@ -1260,7 +1260,7 @@ void TestTransferAndScanout() {
     Fast::Deko3d::EnablePicaScanoutPostAo(noStrength, Fast::Deko3d::ParsePicaPostTuning("ao=0"), 0.01F, 0.01F);
     Require(ungraded.AoStrength == 0.0F && noRadius.AoStrength == 0.0F && noStrength.AoStrength == 0.0F,
             "AO params: never without the Remaster grade, a radius, or a strength");
-    // The pair occlusion (mirrors scanout_post_fsh.glsl AoPair) in MM3D's z/w depth.
+    // The pair occlusion (mirrors scanout_post_fsh.glsl AoPair) in z/w depth.
     const float gain = 100.0F;
     const float maxRel = 0.1F;
     // d = 1 - n/z with n = 1: a plane is affine in z/w, so a symmetric pair averages to the centre.
@@ -1288,9 +1288,9 @@ void TestTransferAndScanout() {
     Require(PicaAoPairOcclusion(1.0F, 0.95F, 0.95F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
                 PicaAoPairOcclusion(zwOf(10.0F), 1.0F, zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
             "AO pair: the far clear neither receives nor casts AO");
-    // Wave 20 distance fade, at depths measured in South Clock Town (1 - z/w):
-    // the sky dome / Clock Tower (0.002) gets none, an NPC near the camera
-    // (0.010) and the intro's platforms (0.034) get the full AO.
+    // Distance fade at typical outdoor scene depths (1 - z/w): the sky dome
+    // and far background (0.002) get none, nearby geometry (0.010) and
+    // foreground platforms (0.034) get the full AO.
     {
         using Fast::Deko3d::PicaAoFarWeight;
         const float far = tuning.AoFar;
@@ -1326,7 +1326,7 @@ void TestTransferAndScanout() {
     Require(std::fabs(rev - crease) < 1e-4F, "AO pair: reversed depth gives the same occlusion");
   }
   {
-    // PD80 bloom plan: docked MM3D top target 2304x1920 (2x AA along X).
+    // PD80 bloom plan: docked 2x horizontal AA top target 2304x1920.
     const auto docked = Fast::Deko3d::PlanPicaBloom(2304U, 1920U);
     Require(docked.Width == 288U && docked.Height == 240U && docked.SigmaU > 7.9F && docked.SigmaU <= 8.0F &&
                 docked.SigmaV > 3.9F && docked.SigmaV < 4.1F,
@@ -2969,8 +2969,7 @@ void TestGlyphOutlinePlan() {
           "glyph outline plan: disabled without blend or colour write mask");
 }
 
-// Wave 21: the 3D-only post pass of titles that composite a scene rendered
-// elsewhere (MSR's Mercury Engine).
+// The 3D-only post pass of titles that composite a scene rendered elsewhere.
 void TestPostPassSceneComposite() {
   using Fast::Deko3d::IsPicaSceneCompositeDrawForPost;
   // Composite: a copy of an unprocessed 3D scene over (nearly) the whole target.
@@ -3020,32 +3019,34 @@ void TestPostPassSceneComposite() {
   }
 }
 
-// Wave 21: the named looks of config/post_tune (look=mm3d|neutral|msr).
+// The named looks of config/post_tune (look=cinematic|neutral|scifi).
 void TestPostTuneLooks() {
-  // Named looks. No look key, look=mm3d and an unknown look keep the verified MM3D look.
+  // Named looks. No look key, look=cinematic, look=default and an unknown look keep the cinematic look.
   using Fast::Deko3d::ParsePicaPostTuning;
-  const auto mm3d = ParsePicaPostTuning("");
+  const auto cinematic = ParsePicaPostTuning("");
   const auto same = [](const Fast::Deko3d::PicaPostTuning& a, const Fast::Deko3d::PicaPostTuning& b) {
     return a.Lift == b.Lift && a.GiStrength == b.GiStrength && a.Ao == b.Ao && a.AoRadius == b.AoRadius &&
            a.AoGain == b.AoGain && a.Exposure == b.Exposure && a.Gamma == b.Gamma &&
            a.Saturation == b.Saturation && a.Vibrance == b.Vibrance && a.SharpenStrength == b.SharpenStrength &&
            a.BloomMix == b.BloomMix && a.LightroomStrength == b.LightroomStrength && a.AoFar == b.AoFar;
   };
-  Require(same(ParsePicaPostTuning("look=mm3d"), mm3d) && same(ParsePicaPostTuning("look=default"), mm3d) &&
-              same(ParsePicaPostTuning("look=vibrant"), mm3d) &&
-              same(Fast::Deko3d::PicaPostTuningForLook(Fast::Deko3d::PicaPostLook::Mm3d), mm3d) &&
-              mm3d.Gamma == 1.271F && mm3d.LightroomStrength == 1.0F,
-          "post look: the default, look=mm3d and unknown looks are the Wave 18-20 MM3D look");
+  Require(same(ParsePicaPostTuning("look=cinematic"), cinematic) &&
+              same(ParsePicaPostTuning("look=default"), cinematic) &&
+              same(ParsePicaPostTuning("look=vibrant"), cinematic) &&
+              same(Fast::Deko3d::PicaPostTuningForLook(Fast::Deko3d::PicaPostLook::Cinematic), cinematic) &&
+              cinematic.Gamma == 1.271F && cinematic.LightroomStrength == 1.0F,
+          "post look: the default, look=cinematic and unknown looks use the cinematic preset");
   const auto neutral = ParsePicaPostTuning("look=neutral");
   Require(neutral.Exposure == 1.0F && neutral.Gamma == 1.0F && neutral.Saturation == 0.0F &&
               neutral.LightroomStrength == 0.0F && neutral.Lift == 1.0F &&
-              neutral.Vibrance == mm3d.Vibrance && neutral.SharpenStrength == mm3d.SharpenStrength &&
-              neutral.BloomMix == mm3d.BloomMix && neutral.Ao == mm3d.Ao && neutral.GiStrength == mm3d.GiStrength,
+              neutral.Vibrance == cinematic.Vibrance && neutral.SharpenStrength == cinematic.SharpenStrength &&
+              neutral.BloomMix == cinematic.BloomMix && neutral.Ao == cinematic.Ao &&
+              neutral.GiStrength == cinematic.GiStrength,
           "post look: neutral drops the tone and hue shifts only");
-  const auto msr = ParsePicaPostTuning("look=msr");
-  Require(msr.Gamma == 1.0F && msr.LightroomStrength == 0.0F && msr.GiStrength == 0.25F && msr.Ao == 0.9F &&
-              msr.AoRadius == 3.5F && msr.AoGain == 0.4F && msr.BloomMix == 0.2F,
-          "post look: msr is neutral plus its GI, AO and bloom values");
+  const auto scifi = ParsePicaPostTuning("look=scifi");
+  Require(scifi.Gamma == 1.0F && scifi.LightroomStrength == 0.0F && scifi.GiStrength == 0.25F && scifi.Ao == 0.9F &&
+              scifi.AoRadius == 3.5F && scifi.AoGain == 0.4F && scifi.BloomMix == 0.2F,
+          "post look: scifi is neutral plus its GI, AO and bloom values");
   const auto overridden = ParsePicaPostTuning("gamma=1.1 look=neutral bloom=0");
   Require(overridden.Gamma == 1.1F && overridden.BloomMix == 0.0F && overridden.Saturation == 0.0F,
           "post look: keys override the look wherever they stand in the line");
@@ -3053,12 +3054,12 @@ void TestPostTuneLooks() {
   // (gamma 1, saturation 0, lift 1: no pow(), no divides).
   const auto uv = Fast::Deko3d::PlanPicaScanoutUv(true, 1080U, 1920U, 1088U, 1920U);
   const auto neutralPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, neutral);
-  const auto mm3dPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, mm3d);
+  const auto cinematicPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, cinematic);
   Require(neutralPost.Gamma == 1.0F && neutralPost.Saturation == 0.0F && neutralPost.Lift == 1.0F &&
-              neutralPost.Lightroom == 0.0F && neutralPost.Exposure == 1.0F && mm3dPost.Gamma == 1.271F &&
-              mm3dPost.Saturation == -0.12F && mm3dPost.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
-              mm3dPost.Lightroom == 1.0F,
-          "post look: neutral params take the shader's identity fast paths, MM3D keeps the full grade");
+              neutralPost.Lightroom == 0.0F && neutralPost.Exposure == 1.0F && cinematicPost.Gamma == 1.271F &&
+              cinematicPost.Saturation == -0.12F && cinematicPost.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+              cinematicPost.Lightroom == 1.0F,
+          "post look: neutral params take the shader's identity fast paths, cinematic keeps the full grade");
 }
 
 // Wave 21: Tegra X1 early-out of scanout_post_fsh.glsl's depth crease AO.

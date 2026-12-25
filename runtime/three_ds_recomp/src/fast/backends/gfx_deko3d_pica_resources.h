@@ -658,8 +658,8 @@ class PicaResources {
     bool mTexturePackTrace = false;
     bool mDumpTextures = false;
     // config/texture_pack_legacy_fallback ("0": off): after a modern-hash
-    // miss, also try the legacy hash in use_new_hash packs (Henriko's SM3DL
-    // pack names some UI files that way). One extra lookup per missed
+    // miss, also try the legacy hash in use_new_hash packs (some 4K packs
+    // name UI files that way). One extra lookup per missed
     // texture; formats >= 5 need the base level decoded on the CPU, done only
     // for 2D UI textures and textures of at most kPackLegacyFallbackMaxTexels.
     bool mTexturePackLegacyFallback = true;

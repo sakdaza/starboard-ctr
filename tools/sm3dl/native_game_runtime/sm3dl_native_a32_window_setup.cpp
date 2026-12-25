@@ -2140,7 +2140,7 @@ void NativeA32WindowSession::Setup() {
     if (titleRenderBackend != nullptr &&
         !titleRenderBackend->ResetTitleState(&error)) {
       throw std::runtime_error(
-          "SM3DL renderer reset before initial savestate restore failed: " +
+          "Starboard renderer reset before initial savestate restore failed: " +
           error);
     }
     RestoreSavestatePicaTextureCache(restoredRuntime);

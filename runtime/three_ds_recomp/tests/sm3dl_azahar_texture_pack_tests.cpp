@@ -2273,7 +2273,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, DownscalesOddDimensionsWithBothFlipModes) {
 TEST_F(Sm3dlAzaharTexturePackTest, FindsDeepNestedZipPackJsonAndSkipsReshadeShaders) {
     using namespace Sm3dl::Renderer;
     const auto packRoot = Root / "textures_deep";
-    const auto nested = packRoot / "PackZip" / "PackInner" / "user" / "load" / "textures" / "0004000000125500";
+    const auto nested = packRoot / "PackZip" / "PackInner" / "user" / "load" / "textures" / "0004000000000045";
     const auto reshade = packRoot / "PackZip" / "PackInner" / "reshade-shaders" / "Textures";
     std::filesystem::create_directories(nested);
     std::filesystem::create_directories(reshade);
@@ -2306,11 +2306,11 @@ TEST_F(Sm3dlAzaharTexturePackTest, FindsDeepNestedZipPackJsonAndSkipsReshadeShad
 
 TEST_F(Sm3dlAzaharTexturePackTest, SameHashInVariantSubfolderDoesNotShadowShallowerFile) {
     using namespace Sm3dl::Renderer;
-    // Layout of Henriko's MM3D pack: the default (English) sheet in UI/ and a
+    // Layout of a multi-region HD pack: the default (English) sheet in UI/ and a
     // German variant with the same hash in UI/PAL/GER/. "PAL" sorts before
     // "tex1_", so plain path order picked the German file.
     const auto packRoot = Root / "textures_variants";
-    const auto title = packRoot / "Pack" / "user" / "load" / "textures" / "0004000000125500";
+    const auto title = packRoot / "Pack" / "user" / "load" / "textures" / "0004000000000046";
     const auto ui = title / "UI";
     const auto german = ui / "PAL" / "GER";
     std::filesystem::create_directories(german);
@@ -2338,7 +2338,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, SameHashInVariantSubfolderDoesNotShadowShallo
 
 TEST_F(Sm3dlAzaharTexturePackTest, LegacyNamedFileInUseNewHashPackResolvesThroughFallbackOnly) {
     using namespace Sm3dl::Renderer;
-    // Henriko's SM3DL 4K pack: its pack.json says use_new_hash, yet 14 of the
+    // Mixed-hash 4K pack: its pack.json says use_new_hash, yet 14 of the
     // textures the game shows exist in it only under their legacy (decoded
     // RGBA8) hash. The deko3d backend asks again with LegacyHashFallback after
     // a modern miss; a plain request must keep missing them, and a texture
@@ -2692,7 +2692,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, ResolveOverlayRgba8SupportsLegacyFallbackUiBl
     }
 
     // 1. Legacy-named 128x128 ETC1 texture inside a use_new_hash pack
-    // (mirrors Henriko SM3DL MarioFlag / SkyScrollBlack and Font sheets).
+    // (mirrors mixed-hash 4K pack UI, sky, and font sheets).
     std::vector<uint8_t> etc1Native((128U * 128U) / 2U, 0x3AU);
     std::vector<uint8_t> etc1Decoded(128U * 128U * 4U, 0x77U);
     const AzaharTextureRequest etc1Req{128U, 128U, 12U, 0U, etc1Native, etc1Decoded};
@@ -2811,7 +2811,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, SkipMipmapAndMip0PriorityAndDeepNestedPackJso
 
     // 3. Deeply nested pack.json (8 levels below load dir) is still discovered.
     const auto deepRoot = Root / "deep_nested_root";
-    const auto deepPack = deepRoot / "wrap1" / "wrap2" / "pack" / "user" / "load" / "textures" / "0004000000125500";
+    const auto deepPack = deepRoot / "wrap1" / "wrap2" / "pack" / "user" / "load" / "textures" / "0004000000000047";
     std::filesystem::create_directories(deepPack);
     {
         std::ofstream packJson(deepPack / "pack.json");

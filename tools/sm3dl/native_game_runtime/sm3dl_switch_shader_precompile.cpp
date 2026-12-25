@@ -1724,8 +1724,8 @@ inline float ReadLeF32(std::span<const uint8_t> d, size_t at) noexcept {
     return v;
 }
 
-// Decompresses Grezzo's LzS\x01 container (used by OOT3D / MM3D .gar.lzs /
-// .zsi.lzs / .cmb.lzs archives), or returns the input unchanged if uncompressed.
+// Decompresses LzS\x01 compressed containers (e.g. .gar.lzs / .zsi.lzs /
+// .cmb.lzs archives), or returns an empty buffer if uncompressed.
 std::vector<uint8_t> DecompressLzsIfNeeded(std::span<const uint8_t> data) {
     if (data.size() < 16U || std::memcmp(data.data(), "LzS\x01", 4U) != 0) {
         return {};
@@ -1865,7 +1865,7 @@ uint64_t HashDeferredCmbMaterial(const DeferredCmbMaterial& mat) noexcept {
     return h;
 }
 
-bool ExtractGrezzoCmbMaterials(std::span<const uint8_t> dec,
+bool ExtractCmbMaterials(std::span<const uint8_t> dec,
                                std::vector<DeferredCmbMaterial>& outMaterials,
                                StaticPrecompileExtractionStats& stats) {
     bool foundAny = false;
@@ -2106,7 +2106,7 @@ void FinalizeCmbMaterials(const std::vector<DeferredCmbMaterial>& materials,
     }
 }
 
-void CollectGrezzoCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
+void CollectCmbCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
                                            UniqueRegCollector& collector) {
     // 1. Scan code.bin for hardcoded PICA TEV command blocks starting with 0x804F00C0.
     for (size_t off = 4U; off + 24U <= codeBytes.size(); off += 4U) {
@@ -2143,15 +2143,15 @@ void CollectGrezzoCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
         }
     }
 
-    // 2. Canonical Grezzo 2D UI / HUD / screen-fade / sprite combiners.
-    struct GrezzoUiTemplate {
+    // 2. Canonical CMB-engine 2D UI / HUD / screen-fade / sprite combiners.
+    struct CmbUiTemplate {
         uint32_t TexMask;
         uint32_t C0;
         uint32_t Op0;
         uint32_t C1;
         uint32_t Op1;
     };
-    static constexpr std::array<GrezzoUiTemplate, 12> kGrezzoUiTemplates = {{
+    static constexpr std::array<CmbUiTemplate, 12> kCmbUiTemplates = {{
         {0U, 0x0FE00FE0U, 0x00010001U, 0x0FFF0FFFU, 0U}, // primary * const0 (solid/fade quad)
         {0U, 0x0FE00FF0U, 0x00010000U, 0x0FFF0FFFU, 0U}, // rgb=primary, a=primary*const0
         {0U, 0x0FF00FF0U, 0x00000000U, 0x0FFF0FFFU, 0U}, // primary pass-through
@@ -2165,7 +2165,7 @@ void CollectGrezzoCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
         {1U, 0x0F300F30U, 0x00010001U, 0x0FEF0FEFU, 0x00010001U}, // (primary*tex0) * const1
         {1U, 0x0F3E0F3EU, 0x00000001U, 0x0FEF0FEFU, 0x00010000U}, // rgb=const0*tex0, a=const0*const1
     }};
-    for (const auto& t : kGrezzoUiTemplates) {
+    for (const auto& t : kCmbUiTemplates) {
         for (uint32_t atVal : {0U, 0x61U}) {
             for (uint32_t fog : {0U, 5U}) {
                 RegMap r = MakeBlankTev(t.TexMask);
@@ -2217,7 +2217,7 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         return;
     }
     EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
-    if (ExtractGrezzoCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
+    if (ExtractCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
         acc.SawCmb = true;
     }
     std::vector<std::span<const uint8_t>> blobs;
@@ -2488,11 +2488,11 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
         CollectNw4fFlytFragmentRegs(fragRegs);
     }
     if (sawCmb) {
-        CollectGrezzoCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
+        CollectCmbCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
     }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.
-    // H3D/BCH, NW4F/FLYT, and Grezzo CMB titles commonly draw materials and 2D
+    // H3D/BCH, NW4F/FLYT, and CMB titles commonly draw materials and 2D
     // overlays with non-default viewport depth offsets/ranges (e.g. polygon
     // offset, decals, or 2D UI draws with ZBuffering disabled), which triggers
     // the explicit `gl_FragDepth` specialized shader form in addition to

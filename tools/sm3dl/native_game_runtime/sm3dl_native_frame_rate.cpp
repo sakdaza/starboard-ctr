@@ -25,7 +25,7 @@ uint32_t SimulationRateForMode(GameplayTimingMode mode) {
     case GameplayTimingMode::Enhanced60:
         return kSm3dlNativeTimeUnitsPerSecond;
     }
-    throw std::invalid_argument("unknown SM3DL gameplay timing mode");
+    throw std::invalid_argument("unknown gameplay timing mode");
 }
 
 } // namespace

@@ -678,7 +678,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
       if (!titleResetOk) {
         error = std::move(resetError);
         throw std::runtime_error(
-            "SM3DL renderer reset after savestate load failed: " + error);
+            "Starboard renderer reset after savestate load failed: " + error);
       }
     }
     Sm3dlNativeGame::HangWatch::Advance();

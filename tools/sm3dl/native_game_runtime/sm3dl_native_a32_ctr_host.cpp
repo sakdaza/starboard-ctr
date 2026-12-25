@@ -1330,7 +1330,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcDispatch(
             // Only a registered/intentional wait may park a guest. Unsupported
             // host emulation must produce a named fault, not an orphan waiter.
             std::ostringstream error;
-            error << "SM3DL_HOST_REQUEST_UNSERVED svc=0x" << std::hex << immediate
+            error << "STARBOARD_HOST_REQUEST_UNSERVED svc=0x" << std::hex << immediate
                   << " pc=0x" << state.r[15] << std::dec << " thread=" << context.ThreadId;
             if (event) error << " request=" << std::quoted(event->Name)
                              << " detail=0x" << std::hex << event->Detail;

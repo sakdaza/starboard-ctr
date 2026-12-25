@@ -666,20 +666,20 @@ void TestSingleScreenInput() {
                         "unified warmup converges smoothly to standard 2.0 ms margin at pass 12");
 
                 // Continuous double-margin elimination across heavy, medium, and light GPU:
-                // 1) Heavy docked ALBW profile (S_g = 8.8 ms, H_r = 4.0 ms):
+                // 1) Heavy docked GPU profile (S_g = 8.8 ms, H_r = 4.0 ms):
                 //    Legacy gives (8.8-2.0) + (4.0-2.5) = 8.3 ms (still pre-boundary!).
                 //    Unified gives 8.8 + 4.0 - 2.75 = 10.05 ms (+1.75 ms saved, 2.75 ms GPU margin).
-                InputFrameDelay albw;
-                albw.SetUnifiedAdaptiveEnabled(true);
+                InputFrameDelay heavyDocked;
+                heavyDocked.SetUnifiedAdaptiveEnabled(true);
                 for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
-                    albw.Observe(Bucket::SingleStep, 8.8, 0.0);
-                    albw.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 12.0, 4.0, true, false});
+                    heavyDocked.Observe(Bucket::SingleStep, 8.8, 0.0);
+                    heavyDocked.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 12.0, 4.0, true, false});
                 }
-                Require(std::fabs(albw.Stage1DelayMs(Bucket::SingleStep) - 6.8) < 1e-9 &&
-                            std::fabs(albw.DelayMs(Bucket::SingleStep) - 10.05) < 1e-9,
+                Require(std::fabs(heavyDocked.Stage1DelayMs(Bucket::SingleStep) - 6.8) < 1e-9 &&
+                            std::fabs(heavyDocked.DelayMs(Bucket::SingleStep) - 10.05) < 1e-9,
                         "unified mode eliminates double-margin penalty on heavy docked GPU frames");
 
-                // 2) Light docked MM3D profile (S_g = 12.5 ms, H_r = 10.8 ms):
+                // 2) Light docked GPU profile (S_g = 12.5 ms, H_r = 10.8 ms):
                 //    Legacy caps at 16.0 ms; unified reaches 12.5 + 10.8 - 2.75 = 20.55 ms
                 //    (sub-frame ~12.8 ms input-to-swap with 2.75 ms GPU safety margin).
                 InputFrameDelay lightDocked;

@@ -1204,9 +1204,9 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         // When two files of one pack name the same hash, the one nearer the
         // pack root wins, then path order (Files is sorted). Language or
         // region variant folders must not shadow the default file only
-        // because their name sorts first: Henriko's MM3D pack keeps German
-        // map names in UI/PAL/GER/ under the same hash as the English sheet
-        // in UI/, and "PAL" sorts before "tex1_".
+        // because their name sorts first: multi-region HD packs may keep
+        // localized sheets in UI/PAL/GER/ under the same hash as the default
+        // sheet in UI/, and "PAL" sorts before "tex1_".
         struct CandidateFileEntry {
             uint32_t MipLevel = 0U;
             size_t Depth = 0U;

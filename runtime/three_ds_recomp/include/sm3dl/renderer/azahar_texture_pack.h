@@ -69,7 +69,7 @@ struct AzaharTextureRequest {
     // return immediately while keeping PrioritizeFront ordering.
     bool SyncWaitBootPrewarmOnly = false;
     // Also look the legacy hash (needs NativeRgba8 for formats >= 5) up in
-    // use_new_hash packs. Some packs (Henriko's SM3DL 4K pack) hold files
+    // use_new_hash packs. Some third-party 4K packs hold files
     // named by the legacy hash next to modern ones although their pack.json
     // says use_new_hash; the caller sets this only after a modern-hash miss.
     bool LegacyHashFallback = false;

@@ -104,8 +104,8 @@ struct PicaTarget {
 
 // Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
 // colour clear or fill does this, and so does the start of every device
-// frame: titles that never clear their top-screen target (NSMB2 and MSR
-// cover it with background layers every frame) otherwise got the pass on
+// frame: titles that never clear their top-screen target (covering it with
+// full-screen background layers every frame) otherwise got the pass on
 // their first frame only.
 inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
     target.Saw3dDrawSinceClear = false;

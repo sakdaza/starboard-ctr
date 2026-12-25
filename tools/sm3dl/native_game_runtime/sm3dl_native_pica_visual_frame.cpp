@@ -363,11 +363,227 @@ int WeakPairPolicy() {
     return chosen >= 0 ? chosen : ConfiguredWeakPairPolicyValue();
 }
 
-// A draw of the 2D layer on titles of the generic profile.
+// Detects a 4x4 orthographic projection matrix at uniform rows [firstRow..firstRow+3]
+// (standard XYZW: w-row = {0, 0, 0, w > 0} with non-zero finite X/Y scale in rows 0-1;
+// or WZYX: w-row = {w > 0, 0, 0, 0} with non-zero finite X/Y scale in columns 2-3).
+bool HasOrthographicProjectionAt(const std::array<std::array<float, 4>, 96>& floats,
+                                 size_t firstRow) noexcept {
+    if (firstRow + 3U >= floats.size()) {
+        return false;
+    }
+    const auto& r0 = floats[firstRow + 0U];
+    const auto& r1 = floats[firstRow + 1U];
+    const auto& r2 = floats[firstRow + 2U];
+    const auto& r3 = floats[firstRow + 3U];
+    constexpr float kEpsilon = 1.0e-6F;
+    const auto isZero = [](float v) noexcept { return std::abs(v) <= kEpsilon; };
+    for (size_t c = 0U; c < 4U; ++c) {
+        if (!std::isfinite(r0[c]) || !std::isfinite(r1[c]) ||
+            !std::isfinite(r2[c]) || !std::isfinite(r3[c])) {
+            return false;
+        }
+    }
+    if (isZero(r3[0]) && isZero(r3[1]) && isZero(r3[2]) && r3[3] > kEpsilon) {
+        const float vertical = std::hypot(r0[0], r0[1]) / r3[3];
+        const float horizontal = std::hypot(r1[0], r1[1]) / r3[3];
+        return vertical > kEpsilon && horizontal > kEpsilon &&
+               std::isfinite(vertical) && std::isfinite(horizontal);
+    }
+    if (r3[0] > kEpsilon && isZero(r3[1]) && isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[3], r0[2]) / r3[0];
+        const float horizontal = std::hypot(r1[3], r1[2]) / r3[0];
+        return vertical > kEpsilon && horizontal > kEpsilon &&
+               std::isfinite(vertical) && std::isfinite(horizontal);
+    }
+    return false;
+}
+
+// Detects a 4x4 perspective projection matrix at uniform rows [firstRow..firstRow+3]
+// (standard XYZW: w-row = {0, 0, !=0, 0}; or WZYX: w-row = {*, !=0, 0, 0}).
+bool HasPerspectiveProjectionAt(const std::array<std::array<float, 4>, 96>& floats,
+                                size_t firstRow) noexcept {
+    if (firstRow + 3U >= floats.size()) {
+        return false;
+    }
+    const auto& r0 = floats[firstRow + 0U];
+    const auto& r1 = floats[firstRow + 1U];
+    const auto& r2 = floats[firstRow + 2U];
+    const auto& r3 = floats[firstRow + 3U];
+    constexpr float kEpsilon = 1.0e-6F;
+    const auto isZero = [](float v) noexcept { return std::abs(v) <= kEpsilon; };
+    for (size_t c = 0U; c < 4U; ++c) {
+        if (!std::isfinite(r0[c]) || !std::isfinite(r1[c]) ||
+            !std::isfinite(r2[c]) || !std::isfinite(r3[c])) {
+            return false;
+        }
+    }
+    if (isZero(r3[0]) && isZero(r3[1]) && !isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[0], r0[1]);
+        const float horizontal = std::hypot(r1[0], r1[1]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    if (!isZero(r3[1]) && isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[3], r0[2]);
+        const float horizontal = std::hypot(r1[3], r1[2]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    return false;
+}
+
+// Scans a PICA vertex shader for 4 consecutive DP4 instructions writing a
+// 4-row projection matrix (c[firstRow..firstRow+3]) into the clip-position
+// output register (or a temporary moved directly into it).
+std::optional<size_t> FindDp4ProjectionFirstRow(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+    if (!program.ProgramWords || program.ProgramWords->size() < 4U) {
+        return std::nullopt;
+    }
+    const uint8_t posReg = program.OutputSemantics[0][0];
+    if (posReg >= 16U || program.OutputSemantics[1][0] != posReg ||
+        program.OutputSemantics[2][0] != posReg || program.OutputSemantics[3][0] != posReg) {
+        return std::nullopt;
+    }
+    const auto& words = *program.ProgramWords;
+    struct Dp4Run {
+        uint32_t Dest = 0U;
+        size_t FirstRow = 0U;
+    };
+    Dp4Run tempCandidate{};
+    bool hasTempCandidate = false;
+    for (size_t at = 0U; at + 4U <= words.size(); ++at) {
+        const uint32_t w0 = words[at];
+        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+            continue;
+        }
+        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
+        if (src10 < 0x20U || src10 - 0x20U + 3U >= 96U) {
+            continue;
+        }
+        const uint32_t dest = (w0 >> 21U) & 0x1FU;
+        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
+        bool consecutive = true;
+        for (uint32_t row = 1U; row < 4U; ++row) {
+            const uint32_t wi = words[at + row];
+            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
+                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
+                ((wi >> 12U) & 0x7FU) != src10 + row) {
+                consecutive = false;
+                break;
+            }
+        }
+        if (!consecutive) {
+            continue;
+        }
+        const size_t firstRow = static_cast<size_t>(src10 - 0x20U);
+        if (dest == posReg) {
+            return firstRow;
+        }
+        if (dest >= 0x10U && !hasTempCandidate) {
+            tempCandidate = {dest, firstRow};
+            hasTempCandidate = true;
+        }
+    }
+    if (hasTempCandidate) {
+        for (const uint32_t w : words) {
+            if ((w >> 26U) == 0x13U && ((w >> 21U) & 0x1FU) == posReg &&
+                ((w >> 12U) & 0x7FU) == tempCandidate.Dest) {
+                return tempCandidate.FirstRow;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Detects a depthless 2D orthographic / UI overlay draw on titles that do not
+// use the NW4C c86..c92 view-matrix convention (UseNw4cViewMatrixUniforms ==
+// false). Treating these 2D ortho/HUD draws as flat prevents 60 Hz visual
+// interpolation from linearly half-blending discrete sprite-sheet UV jumps
+// (e.g. scrolling clock digits, timers, counters, action verb tiles) across
+// adjacent glyphs, while leaving all 3D perspective camera/world/character
+// draws and depth-tested 2.5D orthographic world draws at full 60 FPS.
+bool NonNw4cFlatOrthoDraw(const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    if (current.CompositionDomain == Sm3dlPicaCompositionDomain::Ui ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::Ui) {
+        return true;
+    }
+    if (current.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
+        return false;
+    }
+    const auto& om = current.State.OutputMerger;
+    if (om.ColorWriteMask == 0U || om.Stencil.Enabled) {
+        return false;
+    }
+    // PICA reg 0x107 with depth_test=0 and leftover depth_write=1 decodes as
+    // TestEnabled=true with Compare=Always; only Compare != Always is an
+    // active 3D / 2.5D depth test.
+    const bool effectiveDepthTest =
+        om.Depth.TestEnabled && om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+    if (effectiveDepthTest) {
+        return false;
+    }
+    if (current.State.Framebuffer.Width < 240U || current.State.Framebuffer.Height < 320U) {
+        return false;
+    }
+    // Native-aspect 2D HUD / UI / dialogue / lifted-lower canvas tagged by
+    // CtrWidescreenFilter (always orthographic or pass-through 2D NDC).
+    if (current.State.Viewport.WidePlacement == 2U) {
+        return true;
+    }
+    const auto& floats = current.VertexShader.Uniforms.Floats;
+    if (current.VertexShader.TemporalProgram &&
+        current.VertexShader.TemporalProgram->Hooks.Transform.Available()) {
+        const size_t projRow = current.VertexShader.TemporalProgram->Hooks.Transform.ProjectionFirstUniform;
+        if (HasPerspectiveProjectionAt(floats, projRow)) {
+            return false;
+        }
+        if (HasOrthographicProjectionAt(floats, projRow)) {
+            return true;
+        }
+    }
+    // Check common projection slots (rejecting perspective before probing
+    // fallback slots so a 3x4 modelview at c4..c6 plus constant c7 is never
+    // mistaken for an orthographic matrix when c0..c3 is perspective).
+    if (HasPerspectiveProjectionAt(floats, 0U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 0U)) {
+        return true;
+    }
+    if (HasPerspectiveProjectionAt(floats, 4U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 4U)) {
+        return true;
+    }
+    if (HasPerspectiveProjectionAt(floats, 86U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 86U)) {
+        return true;
+    }
+    if (current.VertexShader.TemporalProgram) {
+        if (const auto projRow = FindDp4ProjectionFirstRow(*current.VertexShader.TemporalProgram)) {
+            if (HasPerspectiveProjectionAt(floats, *projRow)) {
+                return false;
+            }
+            if (HasOrthographicProjectionAt(floats, *projRow)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A draw of the 2D layer: on NW4C titles (UseNw4cViewMatrixUniforms == true)
+// any program without world projection rows; on non-NW4C titles any depthless
+// 2D orthographic / UI draw (NonNw4cFlatOrthoDraw).
 bool FlatLayerDraw(const Sm3dlPicaVulkanDrawPlan& current) {
-    return gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
-           current.VertexShader.TemporalProgram &&
-           !current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
+    if (gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return current.VertexShader.TemporalProgram &&
+               !current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
+    }
+    return NonNw4cFlatOrthoDraw(current);
 }
 
 bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw);
@@ -550,20 +766,23 @@ bool PerVertexBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
         return value != nullptr && value[0] == '1';
     }();
     if (off) return false;
-    return !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
-           (current.VertexShader.TemporalProgram &&
-            current.VertexShader.TemporalProgram->Hooks.Transform.Available());
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return !NonNw4cFlatOrthoDraw(current);
+    }
+    return current.VertexShader.TemporalProgram &&
+           current.VertexShader.TemporalProgram->Hooks.Transform.Available();
 }
 
 // Float uniforms of a draw may be blended between two game steps. Titles of
 // the generic profile: only for a program of the 3D scene (it uses the
-// projection rows c86-c89). The 2D layer's programs take a glyph's rectangle
-// in the font texture and matrix indices from uniforms, and a digit of the
-// timer that changed was drawn from a rectangle between two glyphs in the
-// in-between frame. Those draws take the newer step's uniforms as they are.
+// projection rows c86-c89). Non-NW4C titles: skip depthless 2D orthographic /
+// UI draws so sprite-sheet UV scrolls (digits, timers, counters, verb tiles)
+// never half-blend across adjacent glyphs in the in-between frame.
 bool VertexUniformBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
-    return !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
-           !current.VertexShader.TemporalProgram ||
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return !NonNw4cFlatOrthoDraw(current);
+    }
+    return !current.VertexShader.TemporalProgram ||
            current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
 }
 

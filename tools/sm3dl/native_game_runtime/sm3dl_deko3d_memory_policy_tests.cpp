@@ -117,7 +117,7 @@ static_assert(AlignAllocationBytes(7U, 0U) == 7U && AlignAllocationBytes(7U, 1U)
 // served from the reserve; nothing is left for the leftover release.
 void HandoffServesTheObjectAndTheStorage() {
     FakeHeap heap;
-    const size_t bytes = 24U << 20; // a Henriko replacement staging block
+    const size_t bytes = 24U << 20; // a large HD pack replacement staging block
     BlockAllocHandoff handoff = ReserveBlockAlloc(bytes, AllocOf(heap), ReleaseOf(heap));
     CHECK(handoff.Armed());
     CHECK(heap.Live == 2);

@@ -1052,7 +1052,7 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
     DkMemBlock block =
         mDevice->MakeBlock(alignedBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, what);
     if (block == nullptr && ReleaseGpuFreeLargeStaging() != 0U) {
-        // The heap is full (Henriko pack uploads on a 1536 MiB heap): give the
+        // The heap is full (large HD pack uploads on a 1536 MiB heap): give the
         // pool's idle blocks back and try once more before the caller draws
         // the native texture this frame and retries in a later one.
         block = mDevice->MakeBlock(alignedBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, what);

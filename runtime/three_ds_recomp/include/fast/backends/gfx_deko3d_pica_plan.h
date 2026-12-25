@@ -2073,8 +2073,8 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
 // of, or a direct sample of, a target that saw 3D draws and no post pass) and
 // whose viewport covers at least 90% of the target in both axes. Engines that
 // render the world into one target and composite it into the presented one
-// (MSR's Mercury Engine) draw only this over the presented target; it arms the
-// post pass like a 3D draw. Partial copies (wipe patches, picture-in-picture,
+// (deferred/post-composite engines) draw only this over the presented target;
+// it arms the post pass like a 3D draw. Partial copies (wipe patches,
 // icons) and copies of already post-processed pictures do not, so the pass
 // still runs at most once on any pixel.
 inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
@@ -2096,9 +2096,9 @@ inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
            covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
 }
 
-// config/post_repaint (MSR): whether a draw repaints a target that already
-// had the post pass with a copy of its picture. After its bloom composite,
-// Mercury Engine redraws the whole top screen from one copy-assembled texture
+// config/post_repaint: whether a draw repaints a target that already had the
+// post pass with a copy of its picture. Some engines redraw the whole top
+// screen after their own bloom composite from one copy-assembled texture
 // (a 256x512 copy over the full 240x400 native viewport; float24 rounding
 // gives 240.1x400.2, hence the half-pixel tolerance) whose producers predate
 // the pass, so the pass output is painted over and never shown (a magenta

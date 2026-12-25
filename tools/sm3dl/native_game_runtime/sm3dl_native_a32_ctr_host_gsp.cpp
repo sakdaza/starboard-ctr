@@ -1027,6 +1027,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 nullptr &&
             interruptEvent->Object->Type.starts_with("event:") &&
             !mGspInterruptEvent) {
+            const auto interruptEventObject = interruptEvent->Object;
             if (!mGspSharedMemory) {
                 mGspSharedMemory = std::make_shared<KernelObject>();
                 mGspSharedMemory->Type = "shared_memory:gsp";
@@ -1043,7 +1044,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                 memory.Write32(commandBuffer + 12U,
                                kCopyHandleDescriptor) &&
                 memory.Write32(commandBuffer + 16U, sharedMemory)) {
-                mGspInterruptEvent = interruptEvent->Object;
+                mGspInterruptEvent = interruptEventObject;
                 mGspThreadId = 0U;
                 state.r[0] = kResultSuccess;
                 event.Name += ":RegisterInterruptRelayQueue";
