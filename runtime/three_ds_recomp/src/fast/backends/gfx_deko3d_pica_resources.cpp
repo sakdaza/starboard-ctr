@@ -587,6 +587,7 @@ void PicaResources::Shutdown() noexcept {
         Destroy(texture);
     }
     mTextures.clear();
+    mAddressVersions.clear();
     for (auto& [key, lut] : mLuts) {
         Destroy(lut);
     }
@@ -1547,6 +1548,66 @@ void PicaResources::Evict() {
             }
         }
     }
+    if (mAddressVersions.size() > mTextures.size() * 2U + 256U) {
+        for (auto it = mAddressVersions.begin(); it != mAddressVersions.end();) {
+            auto& history = it->second;
+            history.erase(std::remove_if(history.begin(), history.end(),
+                                         [&](const PicaImageKey& k) { return mTextures.find(k) == mTextures.end(); }),
+                          history.end());
+            if (history.empty()) {
+                it = mAddressVersions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    mStats.TextureBytes = mTextureBytes;
+}
+
+void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
+                                                    uint64_t entryBytes) {
+    if (addrKey.PhysicalAddress == 0U || imageKey.IsReplacement || imageKey.IsUpscaled) {
+        return;
+    }
+    auto& history = mAddressVersions[addrKey];
+    history.erase(std::remove_if(history.begin(), history.end(),
+                                 [&](const PicaImageKey& k) {
+                                     return k == imageKey || mTextures.find(k) == mTextures.end();
+                                 }),
+                  history.end());
+    const uint32_t maxKeep = PicaDynamicAddressMaxVersions(entryBytes);
+    while (history.size() >= maxKeep) {
+        size_t victimIdx = history.size();
+        for (size_t i = 0U; i < history.size(); ++i) {
+            const auto found = mTextures.find(history[i]);
+            if (found == mTextures.end()) {
+                victimIdx = i;
+                break;
+            }
+            if (CanSupersedeDynamicTextureVersion(found->first.IsReplacement, found->first.IsUpscaled,
+                                                  found->second.LastPhysicalAddress, addrKey.PhysicalAddress,
+                                                  found->second.LastUsedFrame, mFrame)) {
+                victimIdx = i;
+                break;
+            }
+        }
+        if (victimIdx >= history.size()) {
+            break;
+        }
+        const PicaImageKey victimKey = history[victimIdx];
+        history.erase(history.begin() + static_cast<std::ptrdiff_t>(victimIdx));
+        if (const auto found = mTextures.find(victimKey); found != mTextures.end()) {
+            mTextureBytes -= std::min(mTextureBytes, found->second.Bytes);
+            InvalidateTextureL1ForEntry(&found->second);
+            RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
+            if (!victimKey.IsReplacement && !victimKey.IsUpscaled && victimKey.Levels != 0U) {
+                Sm3dl::SharedPicaPredecodeCache().Forget(
+                    {victimKey.ContentHash, victimKey.Width, victimKey.Height, victimKey.Format, victimKey.Levels});
+            }
+            mTextures.erase(found);
+        }
+    }
+    history.push_back(imageKey);
     mStats.TextureBytes = mTextureBytes;
 }
 
@@ -1880,6 +1941,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     if (const auto found = mTextures.find(imageKey); found != mTextures.end()) {
         Texture& native = found->second;
         native.LastUsedFrame = mFrame;
+        native.LastPhysicalAddress = view.PhysicalAddress;
         if (const DkResHandle replaced = tryResolvePendingPack(native)) {
             return replaced;
         }
@@ -2223,14 +2285,19 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
+    texture.LastPhysicalAddress = view.PhysicalAddress;
     mTextureBytes += texture.Bytes;
     mStats.TextureBytes = mTextureBytes;
     mStats.TextureUploadBytes += stagingBytes;
     ++mStats.TexturesCreated;
     const auto inserted = mTextures.emplace(imageKey, texture).first;
-    const DkResHandle handle = dkMakeTextureHandle(inserted->second.ImageSlot, samplerSlot);
-    if (!inserted->second.PackPending && !wantUpscale) {
-        InsertTextureL1(l1Slot, contentHash, key, handle, &inserted->second);
+    Texture* insertedTex = &inserted->second;
+    TrackAndSupersedeDynamicAddress(
+        MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel), imageKey,
+        insertedTex->Bytes);
+    const DkResHandle handle = dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
+    if (!insertedTex->PackPending && !wantUpscale) {
+        InsertTextureL1(l1Slot, contentHash, key, handle, insertedTex);
     }
     return handle;
 }
@@ -2295,16 +2362,21 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
+    texture.LastPhysicalAddress = view.PhysicalAddress;
     mTextureBytes += texture.Bytes;
     mStats.TextureBytes = mTextureBytes;
     mStats.TextureUploadBytes += total;
     ++mStats.TexturesCreated;
     ++mStats.TexturesEtc2;
     const auto inserted = mTextures.emplace(key, texture).first;
+    Texture* insertedTex = &inserted->second;
+    TrackAndSupersedeDynamicAddress(
+        MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel), key,
+        insertedTex->Bytes);
     if (storedOut != nullptr) {
-        *storedOut = &inserted->second;
+        *storedOut = insertedTex;
     }
-    return dkMakeTextureHandle(inserted->second.ImageSlot, samplerSlot);
+    return dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
 }
 
 DkResHandle PicaResources::UploadReplacement(

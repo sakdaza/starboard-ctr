@@ -344,6 +344,7 @@ class PicaResources {
         uint8_t ReplacementLevels = 1;
         uint64_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
+        uint32_t LastPhysicalAddress = 0;
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
         bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
@@ -496,6 +497,21 @@ class PicaResources {
         }
     }
 
+    void InvalidateTextureL1ForEntry(const Texture* target) noexcept {
+        if (target == nullptr) {
+            return;
+        }
+        for (auto& set : mTextureL1) {
+            for (size_t w = 0U; w < kTextureL1Ways; ++w) {
+                if (set.Ways[w].Entry == target) {
+                    set.Hashes[w] = 0U;
+                    set.Ways[w].Valid = false;
+                    set.Ways[w].Entry = nullptr;
+                }
+            }
+        }
+    }
+
     void InvalidateLutL1() noexcept {
         for (auto& set : mLutL1) {
             for (auto& entry : set.Ways) {
@@ -533,6 +549,8 @@ class PicaResources {
                                   bool is2dUi, bool alreadyTimed = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
+    void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
+                                         uint64_t entryBytes);
     void Evict();
     [[nodiscard]] bool TexturePackActive() const noexcept {
         return mTexturePack && (mTexturePackConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kHdTextures));
@@ -662,6 +680,7 @@ class PicaResources {
     bool mOptionalUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
+    std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
     std::array<LutL1Set, kLutL1Sets> mLutL1{};

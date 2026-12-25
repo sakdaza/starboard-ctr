@@ -354,6 +354,85 @@ struct PicaImageKeyHash {
             1U,          0U,            0U,             false,                true};
 }
 
+// Identity of one guest VRAM/FCRAM texture slot independent of its pixel bytes.
+// Used to recognize in-place animated/rewritten textures (such as NSMB2's 4 MiB
+// 1024x1024 course tileset atlas) so stale previous frames can be retired
+// immediately rather than accumulating dead copies until the 96 MiB LRU budget
+// fills up and evicts live scene textures.
+struct PicaTextureAddressKey {
+    uint32_t PhysicalAddress = 0;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t Format = 0;
+    uint8_t Type = 0;
+    uint8_t Levels = 0;
+    uint8_t MinLevel = 0;
+    uint8_t MaxLevel = 0;
+
+    bool operator==(const PicaTextureAddressKey&) const = default;
+};
+
+struct PicaTextureAddressKeyHash {
+    size_t operator()(const PicaTextureAddressKey& key) const noexcept {
+        uint64_t value = static_cast<uint64_t>(key.PhysicalAddress) * 0x9E3779B97F4A7C15ULL;
+        const auto mix = [&](uint64_t part) {
+            value ^= part + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
+        };
+        mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
+        mix((static_cast<uint64_t>(key.Format) << 32U) | (static_cast<uint64_t>(key.Type) << 24U) |
+            (static_cast<uint64_t>(key.Levels) << 16U) | (static_cast<uint64_t>(key.MinLevel) << 8U) |
+            static_cast<uint64_t>(key.MaxLevel));
+        return static_cast<size_t>(value ^ (value >> 32U));
+    }
+};
+
+[[nodiscard]] constexpr PicaTextureAddressKey MakePicaTextureAddressKey(const Renderer3ds::PicaTextureView& texture,
+                                                                        uint32_t levels, uint8_t minLevel,
+                                                                        uint8_t maxLevel) noexcept {
+    return {texture.PhysicalAddress,
+            texture.Width,
+            texture.Height,
+            texture.NativeFormat,
+            texture.NativeType,
+            static_cast<uint8_t>(levels),
+            minLevel,
+            maxLevel};
+}
+
+// Per-address version budget for native textures rewritten in place:
+// - Small animated textures (e.g. 32x32..256x256 cycling over a few frames)
+//   keep up to 8 distinct hashes within 2 MiB so short animation loops stay
+//   100% cache-resident with zero re-decodes.
+// - Large dynamic textures (>= 2 MiB, e.g. 1024x1024 RGBA8 = 4 MiB) keep only
+//   the latest version so rewritten frames retire as soon as their GPU slot
+//   completes instead of bloating VRAM and thrashing LRU eviction.
+inline constexpr uint64_t kPicaDynamicAddressKeepBytes = 2ULL << 20;
+inline constexpr uint32_t kPicaDynamicAddressMaxVersions = 8U;
+
+[[nodiscard]] constexpr uint32_t PicaDynamicAddressMaxVersions(uint64_t entryBytes) noexcept {
+    if (entryBytes == 0U) {
+        return kPicaDynamicAddressMaxVersions;
+    }
+    if (entryBytes >= kPicaDynamicAddressKeepBytes) {
+        return 1U;
+    }
+    const uint64_t fit = kPicaDynamicAddressKeepBytes / entryBytes;
+    return static_cast<uint32_t>(std::min<uint64_t>(fit, kPicaDynamicAddressMaxVersions));
+}
+
+// A cached native image at `entryPhysicalAddress` may be superseded by a newer
+// version at `targetPhysicalAddress` only if it is a native image, has not been
+// shared/claimed by another guest address, and was not already used in the
+// current frame (older frames remain GPU-safe via RetireImage + kFramesInFlight).
+[[nodiscard]] constexpr bool CanSupersedeDynamicTextureVersion(bool isReplacement, bool isUpscaled,
+                                                               uint32_t entryPhysicalAddress,
+                                                               uint32_t targetPhysicalAddress,
+                                                               uint64_t lastUsedFrame,
+                                                               uint64_t currentFrame) noexcept {
+    return !isReplacement && !isUpscaled && targetPhysicalAddress != 0U &&
+           entryPhysicalAddress == targetPhysicalAddress && lastUsedFrame < currentFrame;
+}
+
 enum class PicaTextureUse : uint8_t {
     Color,       // RGBA8 image from the decoded mips
     Shadow2D,    // integer Shadow2D image: not in the first version (fallback)

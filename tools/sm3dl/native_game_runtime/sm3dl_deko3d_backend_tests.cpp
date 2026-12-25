@@ -582,6 +582,52 @@ void TestSamplerAndTextureKeys() {
   view.Slot = 1;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Unsupported, "type 2 outside slot 0 = rejected");
   view.Slot = 0;
+
+  // Per-address dynamic texture key and superseding policy (e.g. NSMB2's 4 MiB
+  // 1024x1024 animated course tileset atlas rewritten in-place at 0x18461D00).
+  {
+    auto animA = view;
+    animA.PhysicalAddress = 0x18461D00U;
+    animA.Width = 1024U;
+    animA.Height = 1024U;
+    animA.NativeFormat = 13U;
+    auto animB = animA;
+    animB.PhysicalAddress = 0x18561D00U;
+    const auto addrA = MakePicaTextureAddressKey(animA, 1U, 0U, 0U);
+    const auto addrB = MakePicaTextureAddressKey(animB, 1U, 0U, 0U);
+    PicaTextureAddressKeyHash addrHash;
+    Require(addrA == MakePicaTextureAddressKey(animA, 1U, 0U, 0U) &&
+                addrHash(addrA) == addrHash(MakePicaTextureAddressKey(animA, 1U, 0U, 0U)),
+            "PicaTextureAddressKey matches identical slot and hashes stably");
+    Require(!(addrA == addrB), "distinct physical addresses have distinct PicaTextureAddressKey");
+    Require(!(addrA == MakePicaTextureAddressKey(animA, 1U, 0U, 1U)),
+            "distinct mip ranges have distinct PicaTextureAddressKey");
+    // Small animated textures stay multi-version cached (up to 8 versions / 2 MiB);
+    // large >= 2 MiB dynamic atlases keep only the latest version.
+    Require(PicaDynamicAddressMaxVersions(4U << 10) == kPicaDynamicAddressMaxVersions,
+            "4 KiB animated texture keeps max 8 versions");
+    Require(PicaDynamicAddressMaxVersions(256U << 10) == 8U,
+            "256 KiB animated texture keeps 8 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(512U << 10) == 4U,
+            "512 KiB animated texture keeps 4 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(1U << 20) == 2U,
+            "1 MiB animated texture keeps 2 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(2U << 20) == 1U &&
+                PicaDynamicAddressMaxVersions(4U << 20) == 1U,
+            "2 MiB and 4 MiB dynamic textures keep only 1 live version");
+    // Safety guard: never supersede replacements, upscales, another address's
+    // shared texture, or an entry still used in the current frame.
+    Require(CanSupersedeDynamicTextureVersion(false, false, 0x18461D00U, 0x18461D00U, 4U, 5U),
+            "prior-frame native image at matching address can be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(false, false, 0x18461D00U, 0x18461D00U, 5U, 5U),
+            "same-frame image must not be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(true, false, 0x18461D00U, 0x18461D00U, 4U, 5U) &&
+                !CanSupersedeDynamicTextureVersion(false, true, 0x18461D00U, 0x18461D00U, 4U, 5U),
+            "replacement and upscaled entries must not be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(false, false, 0x18561D00U, 0x18461D00U, 4U, 5U) &&
+                !CanSupersedeDynamicTextureVersion(false, false, 0U, 0U, 4U, 5U),
+            "re-homed or zero-address entries must not be superseded");
+  }
   view.NativeType = 3;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Color, "type 3 in slot 0 = color");
   for (uint8_t disabledType : {uint8_t{5}, uint8_t{6}, uint8_t{7}}) {
