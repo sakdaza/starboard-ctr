@@ -380,6 +380,11 @@ class PicaTargets {
     uint64_t mNextCopyIdentity = 1;
     uint64_t mFrame = 0;
     std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> mTargets;
+    // Written render-to-texture targets kept, read-only, across a dock change
+    // (PicaKeepRttAcrossScaleChange). Map nodes are moved, never copied:
+    // ColorView points at the node's own Color image.
+    std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> mCarriedRttTargets;
+    bool mCarriedHitLogged = false;
     std::unordered_map<PicaDepthTargetKey, PicaDepthTarget, PicaDepthTargetKeyHash> mDepthTargets;
     bool mLastTargetValid = false;
     PicaColorTargetKey mLastTargetKey{};

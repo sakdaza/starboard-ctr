@@ -4340,7 +4340,8 @@ bool HoldsGame() {
 }
 
 void Draw(uint32_t width, uint32_t height, float bottomHudLift,
-          bool overlayTopLeft, float statusToastOffsetX) {
+          bool overlayTopLeft, float statusToastOffsetX,
+          float statusToastAvoidHeight) {
     State& state = Get();
     if (!state.Initialised && !state.MiiPickerOpen) return;
     const float w = static_cast<float>(width);
@@ -4386,7 +4387,7 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
     }
     if (state.Initialised) {
         Detail::DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft,
-                                extraToastStack, statusToastOffsetX);
+                                extraToastStack, statusToastOffsetX, statusToastAvoidHeight);
     }
     Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
 }

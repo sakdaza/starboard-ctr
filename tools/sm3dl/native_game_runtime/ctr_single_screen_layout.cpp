@@ -1365,7 +1365,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
     const CtrLowerScreenRect& upperBounds,
     const CtrLowerScreenRect& modalFrameBounds,
     uint16_t textureWidth, uint16_t textureHeight,
-    bool textureEnabled, uint32_t vertexCount) noexcept {
+    bool textureEnabled, uint32_t vertexCount,
+    float bannerScale) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid() || !modalFrameBounds.Valid()) {
         return placement;
@@ -1412,7 +1413,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
         }
     }
     placement.Moves = true;
-    placement.Scale = kWindowScale;
+    placement.Scale = (bannerScale >= 0.5F && bannerScale < 0.999F) ? bannerScale : kWindowScale;
     placement.AnchorX = kWindowUpperCenter.X;
     placement.AnchorY = kWindowUpperCenter.Y;
     placement.TargetX = kWindowUpperCenter.X;
@@ -1451,9 +1452,17 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    bool courseResultTransition,
                                                    float hudScale,
                                                    bool hideHud,
-                                                   uint32_t vertexCount) noexcept {
+                                                   uint32_t vertexCount,
+                                                   const CtrUpperPanelScaleConfig* panelScale,
+                                                   bool titleCenteredLogo,
+                                                   bool upperCurtainActive,
+                                                   float upperCurtainCenterX) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
+    const float titleLogoScale =
+        panelScale != nullptr ? std::clamp(panelScale->TitleLogo, 0.5F, 1.0F) : 1.0F;
+    const float introCounterScale =
+        panelScale != nullptr ? std::clamp(panelScale->IntroCounter, 0.5F, 1.0F) : 1.0F;
     const bool hideUpperHud = hideHud && !coveredByWindow;
     const float hud = ClampCtrHudScale(hudScale);
     const float row1Y = HudRow1Y(hud);
@@ -1475,6 +1484,25 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     const bool gyroIconTexture = textureWidth == 64U && textureHeight == 64U &&
                                  upperBounds.Width() >= 48.0F && upperBounds.Width() <= 72.0F &&
                                  upperBounds.Height() >= 48.0F && upperBounds.Height() <= 72.0F;
+    if (upperCurtainActive && introCounterScale < 0.999F &&
+        upperBounds.Width() < 340.0F &&
+        std::fabs(upperBounds.CenterX() - upperCurtainCenterX) <= 340.0F &&
+        upperBounds.Top >= 98.0F && upperBounds.Bottom <= 224.0F &&
+        (((!textureKnown || hudFontTexture) && upperBounds.Bottom <= 184.0F) ||
+         (upperBounds.Top >= 180.0F && upperBounds.Height() <= 42.0F))) {
+        // Akokoo rc.9 item 8 (WipeCurtain.bclyt): keep "World ?-?" / "MONDE ?-?"
+        // bold at 1.0x (y 55..107, 128x128 MarioFont) while scaling the lives row
+        // (y 105..136), Star Medals / Coins row (y 140..178), and Best Time pill
+        // (y 187..213) compactly around the curtain's moving horizontal centre.
+        placement.Moves = true;
+        placement.Scale = introCounterScale;
+        placement.AnchorX = upperCurtainCenterX;
+        placement.AnchorY = 134.0F;
+        placement.TargetX = upperCurtainCenterX;
+        placement.TargetY = 134.0F;
+        placement.WideSide = 0.0F;
+        return placement;
+    }
     if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
         ((kCourse3dHintRightRegion.Contains(upperBounds, 0.0F) && (!textureKnown || wideIconTexture)) ||
          (kCourse3dHintLeftRegion.Contains(upperBounds, 0.0F) && (!textureKnown || hintTexture)))) {
@@ -1529,7 +1557,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseCoinsScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (1.0F - startScale) * ease;
+            placement.Scale = startScale + (introCounterScale - startScale) * ease;
             placement.AnchorX = kCourseCoinsAnchor.X;
             placement.AnchorY = kCourseCoinsAnchor.Y;
             placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * ease;
@@ -1541,7 +1569,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseTimerScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (1.0F - startScale) * ease;
+            placement.Scale = startScale + (introCounterScale - startScale) * ease;
             placement.AnchorX = kCourseTimerAnchor.X;
             placement.AnchorY = kCourseTimerAnchor.Y;
             placement.TargetX = (kCtrUpperScreenWidth - kHudMarginX) +
@@ -1549,6 +1577,34 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             placement.TargetY = row1Y + (kCourseTimerAnchor.Y - row1Y) * ease;
             placement.WideSide = 1.0F - ease;
         }
+    } else if (scene == CtrSingleScreenScene::Unknown && !courseResultTransition &&
+               introCounterScale < 0.999F && (!textureKnown || hudFontTexture) &&
+               upperBounds.Left >= 136.0F && upperBounds.Right <= 264.0F &&
+               upperBounds.Top >= 98.0F && upperBounds.Bottom <= 144.0F) {
+        // Respawn lives splash (CounterMarioInfo.bclyt: 148..252, 105.5..137.5).
+        placement.Moves = true;
+        placement.Scale = introCounterScale;
+        placement.AnchorX = kCtrUpperPanelPivotX;
+        placement.AnchorY = kCtrUpperPanelPivotY;
+        placement.TargetX = kCtrUpperPanelPivotX;
+        placement.TargetY = kCtrUpperPanelPivotY;
+    } else if (scene == CtrSingleScreenScene::Title && titleLogoScale < 0.999F &&
+               titleCenteredLogo &&
+               (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
+                (upperBounds.Left >= 50.0F && upperBounds.Right <= 355.0F &&
+                 upperBounds.Top >= 210.0F && upperBounds.Bottom <= 240.0F &&
+                 upperBounds.Width() >= 200.0F) ||
+                (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&
+                 kFileLogoShadowUpperRegion.Contains(upperBounds, 0.0F)))) {
+        // Akokoo rc.9 item 8: Switch-proportioned centered TitleLogo.bclyt (~0.75x)
+        // including its soft shadow (ShaTitle) and PicDepth1, leaving TxtNintendo
+        // and Press A untouched at native crispness.
+        placement.Moves = true;
+        placement.Scale = titleLogoScale;
+        placement.AnchorX = kFileLogoAnchor.X;
+        placement.AnchorY = kFileLogoAnchor.Y;
+        placement.TargetX = kFileLogoAnchor.X;
+        placement.TargetY = 94.0F;
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
             placement.Hidden = true;

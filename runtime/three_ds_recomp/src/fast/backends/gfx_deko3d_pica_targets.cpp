@@ -146,6 +146,14 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
             ++it;
         }
     }
+    for (auto it = mCarriedRttTargets.begin(); it != mCarriedRttTargets.end();) {
+        if (it->first.Namespace == targetNamespace) {
+            (void)RetireTarget(it->second);
+            it = mCarriedRttTargets.erase(it);
+        } else {
+            ++it;
+        }
+    }
     for (auto it = mDirectRttSnapshots.begin(); it != mDirectRttSnapshots.end();) {
         if (it->first.Namespace == targetNamespace) {
             if (it->second.Allocation.Valid()) {
@@ -266,6 +274,11 @@ void PicaTargets::RebuildColorAddressFilter() noexcept {
             mask |= PicaColorAddressBloomMask(key.ColorAddress);
         }
     }
+    for (const auto& [key, target] : mCarriedRttTargets) {
+        if (key.ColorAddress != 0U) {
+            mask |= PicaColorAddressBloomMask(key.ColorAddress);
+        }
+    }
     mColorAddressFilter = mask;
 }
 
@@ -297,10 +310,84 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
 
 void PicaTargets::Reset(bool preserveDisplays) noexcept {
     DestroyBloom(false);
-    for (auto& [key, target] : mTargets) {
-        DestroyTarget(target);
+    uint64_t carriedBytes = 0U;
+    if (!preserveDisplays) {
+        for (auto& [key, target] : mCarriedRttTargets) {
+            DestroyTarget(target);
+        }
+        mCarriedRttTargets.clear();
+        for (auto& [key, target] : mTargets) {
+            DestroyTarget(target);
+        }
+        mTargets.clear();
+    } else {
+        // Live targets supersede any carried target at the exact same key.
+        for (const auto& [key, target] : mTargets) {
+            if (const auto old = mCarriedRttTargets.find(key); old != mCarriedRttTargets.end()) {
+                DestroyTarget(old->second);
+                mCarriedRttTargets.erase(old);
+            }
+        }
+        struct EntryRef {
+            PicaColorTargetKey Key{};
+            bool FromLive = false;
+        };
+        std::vector<EntryRef> refs;
+        std::vector<PicaCarriedRttCandidate> candidates;
+        refs.reserve(mTargets.size() + mCarriedRttTargets.size());
+        candidates.reserve(mTargets.size() + mCarriedRttTargets.size());
+        auto pushCandidates = [&](const auto& map, bool fromLive) {
+            for (const auto& [key, target] : map) {
+                const size_t idx = refs.size();
+                refs.push_back({key, fromLive});
+                candidates.push_back({
+                    idx,
+                    key.Width,
+                    key.Height,
+                    target.WriteSerial,
+                    target.Memory != nullptr,
+                    target.Bytes + target.FxaaAltBytes,
+                    target.LastUsedFrame,
+                });
+            }
+        };
+        pushCandidates(mTargets, true);
+        pushCandidates(mCarriedRttTargets, false);
+
+        const std::vector<size_t> selected = SelectPicaCarriedRttCandidates(candidates, mFrame);
+        std::vector<uint8_t> keepMask(refs.size(), 0U);
+        for (const size_t idx : selected) {
+            keepMask[idx] = 1U;
+        }
+
+        // Move selected nodes into a fresh map via node extract so every kept
+        // element keeps its address and ColorView's image pointer stays valid.
+        std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> nextCarried;
+        nextCarried.reserve(selected.size());
+        for (size_t i = 0U; i < refs.size(); ++i) {
+            if (keepMask[i] == 0U) {
+                continue;
+            }
+            auto& src = refs[i].FromLive ? mTargets : mCarriedRttTargets;
+            if (auto it = src.find(refs[i].Key); it != src.end()) {
+                carriedBytes += it->second.Bytes + it->second.FxaaAltBytes;
+                nextCarried.insert(src.extract(it));
+            }
+        }
+        for (auto& [key, target] : mTargets) {
+            DestroyTarget(target);
+        }
+        mTargets.clear();
+        for (auto& [key, target] : mCarriedRttTargets) {
+            DestroyTarget(target);
+        }
+        mCarriedRttTargets = std::move(nextCarried);
     }
-    mTargets.clear();
+    mCarriedHitLogged = false;
+    if (preserveDisplays && !mCarriedRttTargets.empty()) {
+        Log("targets: scale change keeps %zu written RTTs readable (%llu KiB)", mCarriedRttTargets.size(),
+            static_cast<unsigned long long>(carriedBytes >> 10U));
+    }
     for (auto& [key, depth] : mDepthTargets) {
         DestroyDepthTarget(depth);
     }
@@ -343,7 +430,7 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
     }
     mDirectRttSnapshots.clear();
-    mColorAddressFilter = 0U;
+    RebuildColorAddressFilter();
     for (const Retired& retired : mRetired) {
         if (mResources != nullptr) {
             mResources->FreeImageBlock(retired.Allocation);
@@ -351,8 +438,8 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
     }
     mRetired.clear();
-    mStats.TargetBytes = 0;
-    mStats.LiveTargetBytes = 0;
+    mStats.TargetBytes = carriedBytes;
+    mStats.LiveTargetBytes = carriedBytes;
 }
 
 void PicaTargets::Shutdown() noexcept {
@@ -399,6 +486,22 @@ void PicaTargets::BeginFrame(uint64_t frame) {
             snap = mDirectRttSnapshots.erase(snap);
         } else {
             ++snap;
+        }
+    }
+    // Age out stale carried RTTs that have not been sampled for kPicaCarriedRttMaxIdleFrames.
+    if (!mCarriedRttTargets.empty()) {
+        bool agedOutAny = false;
+        for (auto it = mCarriedRttTargets.begin(); it != mCarriedRttTargets.end();) {
+            if (PicaCarriedRttShouldAgeOut(frame, it->second.LastUsedFrame)) {
+                (void)RetireTarget(it->second);
+                it = mCarriedRttTargets.erase(it);
+                agedOutAny = true;
+            } else {
+                ++it;
+            }
+        }
+        if (agedOutAny) {
+            RebuildColorAddressFilter();
         }
     }
     // BeginFrame waited for the slot of frame - kFramesInFlight: anything
@@ -1665,6 +1768,34 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
             best = &target;
         }
     }
+    if (best != nullptr) {
+        // The game wrote this address again after a dock change: the live
+        // target wins and the carried copy is no longer needed.
+        if (const auto carried = mCarriedRttTargets.find(*bestKey); carried != mCarriedRttTargets.end()) {
+            (void)RetireTarget(carried->second);
+            mCarriedRttTargets.erase(carried);
+            RebuildColorAddressFilter();
+        }
+    } else {
+        for (auto& [key, target] : mCarriedRttTargets) {
+            if (!PicaDirectRttTargetMatches(key.Namespace, key.ColorAddress, key.Width, key.Height,
+                                            key.ColorFormat, target.WriteSerial, renderTargetNamespace,
+                                            texture.PhysicalAddress, texture.Width, texture.Height,
+                                            texture.NativeFormat)) {
+                continue;
+            }
+            if (bestKey == nullptr || target.WriteSerial > best->WriteSerial ||
+                (target.WriteSerial == best->WriteSerial && order(key) < order(*bestKey))) {
+                bestKey = &key;
+                best = &target;
+            }
+        }
+        if (best != nullptr && !mCarriedHitLogged) {
+            mCarriedHitLogged = true;
+            Log("targets: carried RTT %08x %ux%u sampled after a scale change", bestKey->ColorAddress,
+                static_cast<unsigned>(bestKey->Width), static_cast<unsigned>(bestKey->Height));
+        }
+    }
     if (best == nullptr || best->Extent.Width == 0U || best->Extent.Height == 0U || best->Memory == nullptr) {
         return 0U;
     }
@@ -1682,18 +1813,22 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
         if (const auto overrideFn = GetDirectRttPortraitOverride(); overrideFn != nullptr) {
             std::vector<uint32_t> addrs64;
             addrs64.reserve(4U);
-            for (const auto& [k, t] : mTargets) {
-                if (k.Width == 64U && k.Height == 64U && k.Namespace == bestKey->Namespace &&
-                    t.WriteSerial != 0U) {
-                    const uint32_t dist = (k.ColorAddress >= bestKey->ColorAddress)
-                                              ? (k.ColorAddress - bestKey->ColorAddress)
-                                              : (bestKey->ColorAddress - k.ColorAddress);
-                    if (dist <= 0x10000U &&
-                        std::find(addrs64.begin(), addrs64.end(), k.ColorAddress) == addrs64.end()) {
-                        addrs64.push_back(k.ColorAddress);
+            const auto collect64 = [&](const auto& targets) {
+                for (const auto& [k, t] : targets) {
+                    if (k.Width == 64U && k.Height == 64U && k.Namespace == bestKey->Namespace &&
+                        t.WriteSerial != 0U) {
+                        const uint32_t dist = (k.ColorAddress >= bestKey->ColorAddress)
+                                                  ? (k.ColorAddress - bestKey->ColorAddress)
+                                                  : (bestKey->ColorAddress - k.ColorAddress);
+                        if (dist <= 0x10000U &&
+                            std::find(addrs64.begin(), addrs64.end(), k.ColorAddress) == addrs64.end()) {
+                            addrs64.push_back(k.ColorAddress);
+                        }
                     }
                 }
-            }
+            };
+            collect64(mTargets);
+            collect64(mCarriedRttTargets);
             std::sort(addrs64.begin(), addrs64.end());
             uint32_t sortedSlot = 0U;
             for (size_t i = 0U; i < addrs64.size(); ++i) {

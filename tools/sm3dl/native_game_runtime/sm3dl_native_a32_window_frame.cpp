@@ -1434,13 +1434,19 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
     }
     if (guiFrameActive) {
+      const float scale720 = static_cast<float>(height) / 720.0F;
       const float statusToastOffsetX =
           (titleOverlayVisibleNow && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
-              ? (titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+              ? (titleOverlayLastResult.BottomLeftAvoidWidth * scale720)
+              : 0.0F;
+      const float statusToastAvoidHeight =
+          (titleOverlayLastResult.BottomLeftAvoidHeight > 0.0F)
+              ? (titleOverlayLastResult.BottomLeftAvoidHeight * scale720)
               : 0.0F;
       Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
                                                  titleProfile.FpsCounterTopLeft,
-                                                 statusToastOffsetX);
+                                                 statusToastOffsetX,
+                                                 statusToastAvoidHeight);
     }
     hitchLastUiOverlayMs.store(
         guiFrameActive ? (postOverlayStartSeconds + FastSecondsSince(overlayStart)) * 1000.0 : 0.0,
@@ -1935,6 +1941,7 @@ bool NativeA32WindowSession::RunFrame() {
       overlayInput.LivesIconCenterYFrac = livesSlot.CenterYFrac;
       overlayInput.LivesIconHeightFrac = livesSlot.HeightFrac;
     }
+    overlayInput.HudScale = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
     if (widescreenFilterStorage.has_value()) {
       std::array<Sm3dlNativeGame::CtrTitleProfile::LowerProbeQuad,
                  StarboardCtr::TitleOverlayInput::kMaxLowerMarks> probeQuads{};

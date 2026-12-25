@@ -1287,6 +1287,128 @@ void TestFileSelectRowAlignmentAndTouchSync() {
     }
 }
 
+void TestFileSelectSfxLatchAndBackFromSlot() {
+    gSection = "FileSelect SFX latch & B-from-slot tick";
+    CtrDockedTouchNav nav;
+    const auto placed = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/0);
+    // Enter FileSelect at Row 0.
+    {
+        InputFrame idle;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, idle, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "starts on FileRow0");
+    }
+    // Press Left onto [i] during an interrupted refresh (guestRefreshWillConsume=false):
+    // SFX pulse stays latched and is delivered on the next consumed refresh.
+    {
+        InputFrame pressLeft;
+        pressLeft.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, pressLeft, 1.0F / 30.0F, false);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0, "moves to FileSlot0");
+        Require((pressLeft.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
+                "SFX pulse set on unconsumed frame");
+        InputFrame nextConsumed;
+        nextConsumed.Hid.Buttons = Mask(Button::DpadLeft); // still held
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, nextConsumed, 1.0F / 30.0F, true);
+        Require((nextConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
+                "SFX pulse retained until guest refresh consumes it");
+        InputFrame afterConsumed;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, afterConsumed, 1.0F / 30.0F, true);
+        Require((afterConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) == 0U,
+                "SFX pulse clears once consumed (no duplicate SFX)");
+    }
+    // Press B on FileSlot0: steps back to FileRow0, swallows B, and emits one native Up/Down SFX tick.
+    {
+        InputFrame pressB;
+        pressB.Hid.Buttons = Mask(Button::B);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, pressB, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "B from [i] returns to FileRow0");
+        Require((pressB.Hid.Buttons & Mask(Button::B)) == 0U, "B from [i] is swallowed");
+        Require((pressB.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) != 0U,
+                "B from [i] emits a native cursor tick SFX and resyncs native slot");
+    }
+    // Analog stick Schmitt-trigger hysteresis: dithering around threshold (48 -> 43 -> 50)
+    // must NOT fire a duplicate step or duplicate cursor SFX while staying inside [40..48].
+    {
+        InputFrame release;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, release, 1.0F / 30.0F, true);
+        InputFrame leftToSlot;
+        leftToSlot.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, leftToSlot, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0, "focused on FileSlot0");
+        InputFrame relLeft;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, relLeft, 1.0F / 30.0F, true);
+
+        InputFrame stickDown1;
+        stickDown1.Hid.CirclePadY = -50;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickDown1, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1, "stick -50 moves FileSlot0 -> FileSlot1");
+
+        // Stick dithers slightly to -43 (still above release deadzone 40) then back to -50:
+        // must stay latched as held and NOT trigger a second step or second SFX!
+        InputFrame stickDitherLow;
+        stickDitherLow.Hid.CirclePadY = -43;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickDitherLow, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1,
+                "dither to -43 stays on FileSlot1");
+        Require((stickDitherLow.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) == 0U,
+                "dither to -43 emits no duplicate SFX");
+
+        InputFrame stickDitherHigh;
+        stickDitherHigh.Hid.CirclePadY = -50;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickDitherHigh, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1,
+                "dither back to -50 must not double-step to FileSlot2");
+        Require((stickDitherHigh.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) == 0U,
+                "dither back to -50 must not emit duplicate SFX");
+
+        // Releasing below deadzone (-35) then pushing -50 steps cleanly to FileSlot2.
+        InputFrame stickRelease;
+        stickRelease.Hid.CirclePadY = -35;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickRelease, 1.0F / 30.0F, true);
+        InputFrame stickDown2;
+        stickDown2.Hid.CirclePadY = -50;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickDown2, 1.0F / 30.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2,
+                "release below deadzone then -50 steps cleanly to FileSlot2");
+    }
+    // Consecutive same-direction SFX pulses (e.g. Down Row0->Row1, immediately
+    // followed by Left onto [i] where native cursor also steps Down 1->2):
+    // must insert a 1-refresh 0 gap so hid:USER sees a true 0->1 rising edge.
+    {
+        CtrDockedTouchNav nav2;
+        InputFrame enter;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, enter, 1.0F / 60.0F, true);
+        Require(nav2.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "starts on FileRow0");
+
+        InputFrame stepDown;
+        stepDown.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stepDown, 1.0F / 60.0F, true);
+        Require(nav2.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1 &&
+                    (stepDown.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "Row0->Row1 emits DpadDown pulse on refresh 1");
+
+        // Immediately press Left on refresh 2 (native slot steps 1->2 via DpadDown):
+        // refresh 2 must drop DpadDown low (gap), and refresh 3 must assert it high!
+        InputFrame stepLeft;
+        stepLeft.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stepLeft, 1.0F / 60.0F, true);
+        Require(nav2.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1,
+                "immediate Left moves to FileSlot1");
+        Require((stepLeft.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
+                "same-direction back-to-back pulse inserts 1-refresh low gap");
+
+        InputFrame refresh3;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, refresh3, 1.0F / 60.0F, true);
+        Require((refresh3.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "rising edge DpadDown pulse emits cleanly after 1-refresh gap");
+
+        InputFrame refresh4;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, refresh4, 1.0F / 60.0F, true);
+        Require((refresh4.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
+                "pulse clears after emitting");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1297,6 +1419,7 @@ int main() {
     TestFileInfoCardOnlyFallback();
     TestFileInfoPolishAndGuards();
     TestFileSelectRowAlignmentAndTouchSync();
+    TestFileSelectSfxLatchAndBackFromSlot();
     TestPhotoAlbumNavigation();
     TestRealTouchDismissal();
     std::cout << "ctr_docked_touch_nav_tests: ok\n";

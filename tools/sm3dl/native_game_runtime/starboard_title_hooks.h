@@ -339,6 +339,11 @@ struct TitleHooks {
     // off (SM3DL: post_ao 0). Without a file the renderer keeps both on.
     bool DefaultPostBloomOff = false;
     bool DefaultPostAoOff = false;
+    // Optional per-title Switch-proportion scale defaults for single-screen
+    // upper-screen 2D panels (Title logo and Level Intro/Result counters).
+    // 1.0 leaves every panel untouched (default for all titles).
+    float DefaultTitleLogoScale = 1.0F;
+    float DefaultIntroCounterScale = 1.0F;
     // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
     MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.

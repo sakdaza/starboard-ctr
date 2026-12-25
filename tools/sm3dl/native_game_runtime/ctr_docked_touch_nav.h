@@ -84,6 +84,8 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
+        mPendingFileSelectSfxMask = 0U;
+        mLastEmittedFileSelectSfxMask = 0U;
         mReturnFileSelectSlot = -1;
         mReturningFromFileInfo = false;
         mTouchOriginTarget = Target::None;
@@ -285,14 +287,21 @@ class CtrDockedTouchNav {
         constexpr uint32_t kMaskDirections = kMaskUp | kMaskDown | kMaskLeft | kMaskRight;
 
         const uint32_t buttons = input.Hid.Buttons;
+        // Schmitt-trigger stick hysteresis (48 engage / 40 release) prevents
+        // 1-LSB Joy-Con / Pro Controller analog jitter from firing duplicate
+        // File Select / File Info focus steps and doubled cursor SFX.
+        const int16_t leftThresh = mPrevLeft ? kStickReleaseDeadzone : kStickThreshold;
+        const int16_t rightThresh = mPrevRight ? kStickReleaseDeadzone : kStickThreshold;
+        const int16_t upThresh = mPrevUp ? kStickReleaseDeadzone : kStickThreshold;
+        const int16_t downThresh = mPrevDown ? kStickReleaseDeadzone : kStickThreshold;
         const bool leftHeld =
-            ((buttons & kMaskLeft) != 0U) || (input.Hid.CirclePadX < -kStickThreshold);
+            ((buttons & kMaskLeft) != 0U) || (input.Hid.CirclePadX < -leftThresh);
         const bool rightHeld =
-            ((buttons & kMaskRight) != 0U) || (input.Hid.CirclePadX > kStickThreshold);
+            ((buttons & kMaskRight) != 0U) || (input.Hid.CirclePadX > rightThresh);
         const bool upHeld =
-            ((buttons & kMaskUp) != 0U) || (input.Hid.CirclePadY > kStickThreshold);
+            ((buttons & kMaskUp) != 0U) || (input.Hid.CirclePadY > upThresh);
         const bool downHeld =
-            ((buttons & kMaskDown) != 0U) || (input.Hid.CirclePadY < -kStickThreshold);
+            ((buttons & kMaskDown) != 0U) || (input.Hid.CirclePadY < -downThresh);
         const bool aHeld = (buttons & kMaskA) != 0U;
         const bool bHeld = (buttons & kMaskB) != 0U;
         const bool lHeld = (buttons & kMaskL) != 0U;
@@ -493,6 +502,8 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
+        mPendingFileSelectSfxMask = 0U;
+        mLastEmittedFileSelectSfxMask = 0U;
         mTouchOriginTarget = Target::None;
         mReturningFromFileInfo = returningFromFileInfo && (mReturnFileSelectSlot >= 0);
         if (!fileMenuTransition) {
@@ -944,16 +955,62 @@ class CtrDockedTouchNav {
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
+        // Step SM3DL's hidden native row cursor by one Up/Down pulse so every
+        // valid File Select focus move plays one crisp native menu-tick SFX,
+        // and latch the pulse until a guest refresh actually consumes it so
+        // interrupted refreshes never drop SFX or desync mFileSelectNativeSlot.
+        const auto queueNativeSfxStep = [&](int targetRow) noexcept {
+            uint32_t mask = 0U;
+            if (mFileSelectNativeSlot < targetRow && mFileSelectNativeSlot < 2) {
+                mask = maskDown;
+                ++mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot > targetRow && mFileSelectNativeSlot > 0) {
+                mask = maskUp;
+                --mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot < 2) {
+                mask = maskDown;
+                ++mFileSelectNativeSlot;
+            } else if (mFileSelectNativeSlot > 0) {
+                mask = maskUp;
+                --mFileSelectNativeSlot;
+            }
+            if (mask != 0U) {
+                mPendingFileSelectSfxMask = mask;
+            }
+        };
+        const auto emitPendingSfx = [&]() noexcept {
+            if (mPendingFileSelectSfxMask != 0U) {
+                // Guarantee a true 0 -> 1 rising edge in hid:USER when two
+                // adjacent moves pick the same direction bit by holding one
+                // low gap refresh before re-asserting the pulse.
+                if (mPendingFileSelectSfxMask == mLastEmittedFileSelectSfxMask) {
+                    if (guestRefreshWillConsume) {
+                        mLastEmittedFileSelectSfxMask = 0U;
+                    }
+                    return;
+                }
+                input.Hid.Buttons |= mPendingFileSelectSfxMask;
+                if (guestRefreshWillConsume) {
+                    mLastEmittedFileSelectSfxMask = mPendingFileSelectSfxMask;
+                    mPendingFileSelectSfxMask = 0U;
+                }
+            } else if (guestRefreshWillConsume) {
+                mLastEmittedFileSelectSfxMask = 0U;
+            }
+        };
+
         // B on Column 0 ([i] edit icon): step strictly horizontally right to the
-        // same row's Save Bar and swallow B until released so it never exits to Title.
-        // B on Column 1 (Save Bar): pass B straight through to SM3DL (back to Title).
+        // same row's Save Bar, swallow B until released so it never exits to Title,
+        // and play one native cursor tick while resyncing mFileSelectNativeSlot.
         if (currentCol == 0 && bEdge) {
             currentCol = 1;
             mTarget = FileRowTarget(currentRow);
             mSwallowBUntilRelease = true;
             mFocusRect = rectForGrid(currentRow, currentCol);
             mPulseSeconds = 0.0F;
+            queueNativeSfxStep(currentRow);
             consumeNav(0U);
+            emitPendingSfx();
             AdvancePulse(dtSeconds);
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
@@ -1005,28 +1062,13 @@ class CtrDockedTouchNav {
         }
 
         const bool moved = (nextRow != currentRow) || (nextCol != currentCol);
-        uint32_t sfxMask = 0U;
         if (moved) {
             currentRow = nextRow;
             currentCol = nextCol;
             mTarget = (currentCol == 0) ? FileSlotTarget(currentRow) : FileRowTarget(currentRow);
             mLastKnownFileSelectSlot = currentRow;
             mDesiredNativeSlot = currentRow;
-            // Forward one native Up/Down pulse while SM3DL's native brackets stay
-            // hidden so every valid grid step plays one crisp native menu-tick SFX.
-            if (mFileSelectNativeSlot < currentRow && mFileSelectNativeSlot < 2) {
-                sfxMask = maskDown;
-                ++mFileSelectNativeSlot;
-            } else if (mFileSelectNativeSlot > currentRow && mFileSelectNativeSlot > 0) {
-                sfxMask = maskUp;
-                --mFileSelectNativeSlot;
-            } else if (mFileSelectNativeSlot < 2) {
-                sfxMask = maskDown;
-                ++mFileSelectNativeSlot;
-            } else if (mFileSelectNativeSlot > 0) {
-                sfxMask = maskUp;
-                --mFileSelectNativeSlot;
-            }
+            queueNativeSfxStep(currentRow);
         }
 
         if (aEdge) {
@@ -1046,9 +1088,7 @@ class CtrDockedTouchNav {
         }
 
         consumeNav(0U);
-        if (sfxMask != 0U) {
-            input.Hid.Buttons |= sfxMask;
-        }
+        emitPendingSfx();
         mFocusRect = rectForGrid(currentRow, currentCol);
         AdvancePulse(dtSeconds);
         return EmitPendingTap(input, guestRefreshWillConsume);
@@ -1396,6 +1436,8 @@ class CtrDockedTouchNav {
     int mLastKnownFileSelectSlot = -1;
     int mFileSelectNativeSlot = -1;
     int mDesiredNativeSlot = -1;
+    uint32_t mPendingFileSelectSfxMask = 0U;
+    uint32_t mLastEmittedFileSelectSfxMask = 0U;
     int mReturnFileSelectSlot = -1;
     bool mReturningFromFileInfo = false;
     Target mTouchOriginTarget = Target::None;

@@ -164,6 +164,136 @@ std::vector<CtrLowerScreenElement> WindowOverPauseElements() {
     return elements;
 }
 
+void TestUpperPanelScale() {
+    CtrUpperPanelScaleConfig cfg{};
+    // Defaults change nothing.
+    auto r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Title, 256U, 128U, 9U, false, 60.9F, 48.7F, 342.5F,
+                                   189.5F, false, false);
+    Require(r.Kind == CtrUpperPanelKind::TitleLogo && r.Scale == 1.0F, "logo found, default scale 1");
+    cfg.TitleLogo = 0.75F;
+    cfg.Banner = 0.7F;
+    cfg.IntroCounter = 0.8F;
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Title, 256U, 16U, 13U, false, 60.5F, 218.3F, 342.1F,
+                              235.9F, false, false);
+    Require(r.Kind == CtrUpperPanelKind::TitleLogo && r.Scale == 0.75F, "PicDepth1 scales with the logo");
+    Require(r.PivotX > 209.0F && r.PivotX < 210.0F && r.PivotY > 124.0F && r.PivotY < 125.0F,
+            "logo pivot is the centre of the .bclyt logo union");
+    // The same textures outside the title, and the curtain wipe (32x32), are not the logo.
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Course, 256U, 128U, 9U, false, 60.9F, 48.7F, 342.5F,
+                                  189.5F, false, false).Kind == CtrUpperPanelKind::None,
+            "logo textures in a course are left alone");
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Title, 32U, 32U, 13U, false, -810.0F, -16.0F,
+                                  -10.0F, 256.0F, false, false).Kind == CtrUpperPanelKind::None,
+            "title curtain wipe is not the logo");
+    // "Game saved" window quads and shadow, "take a break" window.
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Map, 16U, 16U, 2U, false, -11.2F, 14.4F, 200.0F, 120.0F,
+                              false, false);
+    Require(r.Kind == CtrUpperPanelKind::None, "one quarter of the window alone is off-centre: not a banner");
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Map, 16U, 16U, 2U, false, -11.2F, 14.4F, 411.2F, 225.6F,
+                              false, false);
+    Require(r.Kind == CtrUpperPanelKind::Banner && r.Scale == 0.7F && r.PivotX == 200.0F && r.PivotY == 120.0F,
+            "WindowSave frame scales around (200,120)");
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Course, 16U, 16U, 13U, false, -19.65F, 7.84F, 419.65F,
+                              240.16F, false, false);
+    Require(r.Kind == CtrUpperPanelKind::Banner, "WindowSave shadow scales with the frame");
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Course, 16U, 16U, 2U, false, 8.0F, 24.0F, 392.0F, 216.0F,
+                              false, false);
+    Require(r.Kind == CtrUpperPanelKind::Banner, "WindowInterval frame is a banner");
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Course, 256U, 512U, 8U, true, 53.7F, 95.0F, 346.3F,
+                                  145.0F, true, false).Kind == CtrUpperPanelKind::Banner,
+            "banner text follows a frame seen this frame");
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Course, 256U, 512U, 8U, true, 53.7F, 95.0F, 346.3F,
+                                  145.0F, false, false).Kind == CtrUpperPanelKind::None,
+            "the same text without a frame stays at 1");
+    // Intro/result lives counter only while the caller says the intro is up.
+    r = CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Unknown, 32U, 256U, 0U, true, 148.0F, 105.5F, 252.0F,
+                              134.5F, false, true);
+    Require(r.Kind == CtrUpperPanelKind::IntroCounter && r.Scale == 0.8F, "intro counter scales");
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Unknown, 32U, 256U, 0U, true, 148.0F, 105.5F, 252.0F,
+                                  134.5F, false, false).Kind == CtrUpperPanelKind::None,
+            "counter-sized text elsewhere stays at 1");
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Unknown, 256U, 512U, 0U, true, 60.0F, 60.0F, 340.0F,
+                                  100.0F, false, true).Kind == CtrUpperPanelKind::None,
+            "the bold 'World ?-?' title of the intro keeps its size");
+    cfg.TitleLogo = 0.1F;
+    Require(CtrUpperPanelScaleFor(cfg, CtrSingleScreenScene::Title, 64U, 64U, 8U, false, 292.5F, 110.0F, 363.6F,
+                                  181.1F, false, false).Scale == 0.5F, "scales are kept within 0.5..1");
+
+    // ParseCtrUpperPanelScale clamping and percent parsing.
+    Require(Near(ParseCtrUpperPanelScale("0.75", 1.0F), 0.75F, 1e-4F) &&
+                Near(ParseCtrUpperPanelScale("80%", 1.0F), 0.80F, 1e-4F) &&
+                Near(ParseCtrUpperPanelScale("0.20", 1.0F), 0.50F, 1e-4F) &&
+                Near(ParseCtrUpperPanelScale("1.50", 1.0F), 1.00F, 1e-4F) &&
+                Near(ParseCtrUpperPanelScale("bad", 0.75F), 0.75F, 1e-4F),
+            "ParseCtrUpperPanelScale failed to parse/clamp overrides");
+
+    // Live PlaceCtrUpperScreenElement wiring for Switch-proportioned Title logo (0.75x),
+    // WipeCurtain Level Intro counters (0.80x keeping MONDE ?-? bold at 1.0x), respawn
+    // CounterMarioInfo, and PlaceCtrUpperScreenModalElement bannerScale override.
+    CtrUpperPanelScaleConfig liveCfg{0.75F, 0.70F, 0.80F};
+    // Centered TitleLogo + ShaTitle scale to 0.75x; TxtNintendo & shrunk demo corner logo stay untouched.
+    const CtrLowerScreenRect shaTitle{-34.31F, 13.28F, 411.11F, 236.0F};
+    const CtrLowerScreenRect logoPiece{53.71F, 21.25F, 339.68F, 164.9F};
+    const CtrLowerScreenRect tailPiece{291.21F, 109.7F, 363.56F, 181.89F};
+    const CtrLowerScreenRect txtNintendo{264.43F, 215.62F, 387.75F, 233.04F};
+    const CtrLowerScreenRect demoCornerLogo{253.0F, 140.0F, 393.0F, 235.0F};
+    const auto pSha = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, shaTitle, 256U, 128U,
+                                                 false, false, false, 1.0F, false, 6U, &liveCfg, true);
+    const auto pLogo = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, logoPiece, 256U, 128U,
+                                                  false, false, false, 1.0F, false, 6U, &liveCfg, true);
+    const auto pTail = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, tailPiece, 64U, 64U,
+                                                  false, false, false, 1.0F, false, 6U, &liveCfg, true);
+    const auto pCopy = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, txtNintendo, 64U, 128U,
+                                                  false, false, false, 1.0F, false, 36U, &liveCfg, true);
+    const auto pDemo = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, demoCornerLogo, 256U, 128U,
+                                                  false, false, false, 1.0F, false, 6U, &liveCfg, false);
+    Require(pSha.Moves && Near(pSha.Scale, 0.75F, 1e-4F) &&
+                pLogo.Moves && Near(pLogo.Scale, 0.75F, 1e-4F) &&
+                pTail.Moves && Near(pTail.Scale, 0.75F, 1e-4F),
+            "TitleLogo pieces and ShaTitle must scale together to 0.75x when centered");
+    Require(!pCopy.Moves && !pCopy.Hidden && !pDemo.Moves && !pDemo.Hidden,
+            "TxtNintendo copyright and demo corner logo must stay untouched at 1.0x");
+
+    // WipeCurtain Level Intro (Akokoo mockup): MONDE 2-1 stays bold 1.0x, while Lives,
+    // Star Medals, and Best Time pill scale to 0.80x around the curtain's moving centre.
+    const CtrLowerScreenRect introWorld{83.54F, 57.60F, 317.21F, 103.07F};
+    const CtrLowerScreenRect introLives{167.67F, 104.84F, 236.38F, 136.17F};
+    const CtrLowerScreenRect introMedals{145.43F, 140.01F, 255.78F, 177.60F};
+    const CtrLowerScreenRect introBestTime{120.0F, 187.2F, 280.0F, 212.8F};
+    const auto pWorld = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, introWorld, 128U, 128U,
+                                                   false, false, false, 1.0F, false, 24U, &liveCfg, false, true, 200.0F);
+    const auto pLives = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, introLives, 32U, 256U,
+                                                   false, false, false, 1.0F, false, 12U, &liveCfg, false, true, 200.0F);
+    const auto pMedals = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, introMedals, 32U, 256U,
+                                                    false, false, false, 1.0F, false, 18U, &liveCfg, false, true, 200.0F);
+    const auto pBest = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, introBestTime, 64U, 128U,
+                                                  false, false, false, 1.0F, false, 36U, &liveCfg, false, true, 200.0F);
+    Require(!pWorld.Moves && !pWorld.Hidden, "WipeCurtain bold MONDE/WORLD title must stay 1.0x");
+    Require(pLives.Moves && Near(pLives.Scale, 0.80F, 1e-4F) &&
+                pMedals.Moves && Near(pMedals.Scale, 0.80F, 1e-4F) &&
+                pBest.Moves && Near(pBest.Scale, 0.80F, 1e-4F),
+            "WipeCurtain lives, Star Medals, and Best Time pill must scale compactly to 0.80x");
+    // Sliding curtain tracks its horizontal centre smoothly.
+    const CtrLowerScreenRect slidingLives{480.0F, 104.84F, 548.0F, 136.17F};
+    const auto pSlide = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, slidingLives, 32U, 256U,
+                                                   false, false, false, 1.0F, false, 12U, &liveCfg, false, true, 320.0F);
+    Require(pSlide.Moves && Near(pSlide.AnchorX, 320.0F, 1e-3F) && Near(pSlide.Scale, 0.80F, 1e-4F),
+            "sliding WipeCurtain counter must track curtain centre cleanly");
+    // Respawn CounterMarioInfo (without curtain) also scales to 0.80x.
+    const CtrLowerScreenRect respawnLives{148.0F, 105.5F, 252.0F, 134.5F};
+    const auto pRespawn = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, respawnLives, 32U, 256U,
+                                                     false, false, false, 1.0F, false, 12U, &liveCfg, false, false, 200.0F);
+    Require(pRespawn.Moves && Near(pRespawn.Scale, 0.80F, 1e-4F),
+            "respawn CounterMarioInfo must scale to IntroCounter");
+    // PlaceCtrUpperScreenModalElement honours bannerScale override when in [0.5, 1.0).
+    const CtrLowerScreenRect saveFrame{-11.2F, 14.4F, 411.2F, 225.6F};
+    const auto pSaveOverride = PlaceCtrUpperScreenModalElement(saveFrame, saveFrame, 16U, 16U, true, 24U, 0.72F);
+    const auto pSaveDefault = PlaceCtrUpperScreenModalElement(saveFrame, saveFrame, 16U, 16U, true, 24U, 1.0F);
+    Require(pSaveOverride.Moves && Near(pSaveOverride.Scale, 0.72F, 1e-4F) &&
+                pSaveDefault.Moves && Near(pSaveDefault.Scale, 0.60F, 1e-4F),
+            "modal bannerScale override failed");
+}
+
 void TestSceneNames() {
     for (const auto scene : {CtrSingleScreenScene::Unknown, CtrSingleScreenScene::Menu, CtrSingleScreenScene::Course,
                              CtrSingleScreenScene::Pause, CtrSingleScreenScene::Map, CtrSingleScreenScene::Dialog,
@@ -1515,6 +1645,39 @@ void TestUpperPlacementMath() {
     }
 }
 
+// Akokoo rc.9 item 7: the 3D slider (and with it the game's 3D indicator)
+// goes down for good once any post-title scene is seen, even without a Title.
+void TestTitleSliderLatch() {
+    {
+        CtrTitleSliderLatch latch;
+        Require(latch.Update(CtrSingleScreenScene::Unknown, true, false), "slider up at boot (parallax on)");
+        Require(latch.Update(CtrSingleScreenScene::Dialog, true, false), "boot notice keeps the slider up");
+        Require(latch.Update(CtrSingleScreenScene::Title, true, true), "slider up while the title sways");
+        Require(!latch.Update(CtrSingleScreenScene::FileSelect, true, false), "slider down after the title");
+        Require(!latch.Update(CtrSingleScreenScene::Unknown, true, false), "slider stays down on transitions");
+        Require(latch.Update(CtrSingleScreenScene::Title, true, true), "title shown again sways again");
+    }
+    {
+        // A session that never shows a recognised Title (quick resume / save state).
+        CtrTitleSliderLatch latch;
+        Require(latch.Update(CtrSingleScreenScene::Unknown, true, false), "boot window open");
+        Require(!latch.Update(CtrSingleScreenScene::Course, true, false),
+                "a course without a recognised title ends the boot window (no 3D indicator)");
+        Require(!latch.Update(CtrSingleScreenScene::Unknown, true, false), "and it stays down");
+        Require(!latch.Update(CtrSingleScreenScene::Pause, true, false), "pause keeps it down");
+    }
+    {
+        CtrTitleSliderLatch latch;
+        Require(!latch.Update(CtrSingleScreenScene::Map, true, false), "world map ends the boot window");
+        CtrTitleSliderLatch off;
+        Require(!off.Update(CtrSingleScreenScene::Unknown, false, false), "parallax off: slider never up");
+    }
+    for (const auto scene : {CtrSingleScreenScene::Unknown, CtrSingleScreenScene::Menu,
+                             CtrSingleScreenScene::Dialog, CtrSingleScreenScene::Window}) {
+        Require(!CtrSceneEndsTitleSliderBootWindow(scene), "pre-title scenes keep the boot window open");
+    }
+}
+
 } // namespace
 
 void TestWidescreenPlacement() {
@@ -2298,6 +2461,7 @@ void TestHardwarePolishLayout() {
 }
 
 int main() {
+    TestTitleSliderLatch();
     TestButtonHints();
     TestRc5HudPolish();
     TestHudScale();
@@ -2305,6 +2469,7 @@ int main() {
     TestHardwarePolishLayout();
     TestWidescreenPlacement();
     TestSceneNames();
+    TestUpperPanelScale();
     TestClassification();
     TestBackdropAndUnknown();
     TestFadeCapture();
