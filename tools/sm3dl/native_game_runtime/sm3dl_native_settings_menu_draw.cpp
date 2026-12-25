@@ -1619,8 +1619,12 @@ void DrawMenuImpl(State& state, float width, float height) {
                         const size_t dstOff =
                             (static_cast<size_t>(dstRow * kThumbH + y) * atlasW +
                              dstCol * kThumbW) * 4U;
-                        std::memcpy(atlas.data() + dstOff, decoded.data() + srcOff,
+                        uint8_t* dstPx = atlas.data() + dstOff;
+                        std::memcpy(dstPx, decoded.data() + srcOff,
                                     static_cast<size_t>(kThumbW) * 4U);
+                        for (uint32_t x = 0U; x < kThumbW; ++x) {
+                            dstPx[static_cast<size_t>(x) * 4U + 3U] = 0xFFU;
+                        }
                     }
                 }
                 if (!anyValid) {
