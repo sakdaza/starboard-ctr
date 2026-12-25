@@ -276,7 +276,12 @@ bool NativeA32DspHle::ProcessFrame(
     const bool observeHaptics = StarboardCtr::HdRumble::ShouldObserveDspVoices();
     const auto musicWaveHashes = StarboardCtr::GetTitleHooks().DspMusicWaveHashes;
     constexpr float kMinHapticGainPeak = 0.025F;
-    constexpr uint8_t kDeferredHapticTtlTicks = 4U;
+    // Hold newly queued zero-gain voices for up to ~78 ms (16 DSP ticks at
+    // 4.89 ms/tick) so 30 Hz engines (such as Mercury Engine, which starts SFX
+    // voices click-free at 0 gain on frame N and writes spatialized stereo gain
+    // on frame N+1 ~33 ms / ~7 DSP ticks later) do not expire before gain
+    // arrives. 60 Hz engines still emit immediately on the first non-zero tick.
+    constexpr uint8_t kDeferredHapticTtlTicks = 16U;
     const auto computeVoiceHash = [&](size_t sourceIndex,
                                       uint32_t physicalAddress,
                                       uint32_t sampleLength,
