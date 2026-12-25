@@ -283,6 +283,82 @@ void TestUpperPanelScale() {
                                   false, false).Kind == CtrUpperPanelKind::None,
             "TxtNintendo 64x128 must remain untouched during Unknown splash");
 
+    // TitleLogo_Appear.bclan shrink animation (pan1 Title scaling 1.0 -> 0.5
+    // toward bottom-right pivot (435, 260)): PicDepth5B ("3D LAND", bottom 210.3
+    // at 1.0x) crosses kFileLogoUpperRegion.Bottom (214.0) on the very first
+    // animation frame, and PicDepth4A/4B (tail) crosses Width < 55 / Right > 375
+    // mid-shrink. EstimateCtrTitleLogoNativeScale + ComputeCtrTitleLogoScaleBlend
+    // must keep every TitleLogo piece locked to the exact same Scale and TargetY
+    // across the entire shrink while keeping combined on-screen scale strictly
+    // monotonic (0.75 -> 0.50) with zero split and TxtNintendo untouched.
+    {
+        auto scaleFromPivot = [](const CtrLowerScreenRect& r, float s) {
+            constexpr float kPivotX = 435.0F;
+            constexpr float kPivotY = 260.0F;
+            return CtrLowerScreenRect{
+                kPivotX - s * (kPivotX - r.Left),
+                kPivotY - s * (kPivotY - r.Top),
+                kPivotX - s * (kPivotX - r.Right),
+                kPivotY - s * (kPivotY - r.Bottom),
+            };
+        };
+        const CtrLowerScreenRect staticTail{292.5F, 110.0F, 363.6F, 181.1F};
+        const CtrLowerScreenRect staticDepth5A{55.5F, 22.5F, 339.9F, 164.7F};
+        const CtrLowerScreenRect staticDepth5B{55.5F, 139.2F, 339.9F, 210.3F};
+        const CtrLowerScreenRect staticDepth2B{59.8F, 175.2F, 341.4F, 210.4F};
+        const CtrLowerScreenRect staticDepth1{59.3F, 188.0F, 340.6F, 244.6F};
+        const CtrLowerScreenRect staticTm{303.1F, 117.0F, 321.7F, 128.2F};
+        float prevTotalSize = 1.0F;
+        for (float s : {1.00F, 0.90F, 0.80F, 0.70F, 0.60F, 0.50F}) {
+            const auto rTail = scaleFromPivot(staticTail, s);
+            const auto r5A = scaleFromPivot(staticDepth5A, s);
+            const auto r5B = scaleFromPivot(staticDepth5B, s);
+            const auto r2B = scaleFromPivot(staticDepth2B, s);
+            const auto r1 = scaleFromPivot(staticDepth1, s);
+            const auto rTm = scaleFromPivot(staticTm, s);
+            const float estTail = EstimateCtrTitleLogoNativeScale(rTail, 64U, 64U);
+            const float est5A = EstimateCtrTitleLogoNativeScale(r5A, 256U, 128U);
+            const float est5B = EstimateCtrTitleLogoNativeScale(r5B, 256U, 64U);
+            const float est2B = EstimateCtrTitleLogoNativeScale(r2B, 256U, 32U);
+            const float est1 = EstimateCtrTitleLogoNativeScale(r1, 256U, 16U);
+            const float estTm = EstimateCtrTitleLogoNativeScale(rTm, 16U, 8U);
+            Require(Near(estTail, s, 0.02F) && Near(est5A, s, 0.02F) && Near(est5B, s, 0.02F) &&
+                        Near(est2B, s, 0.02F) && Near(est1, s, 0.02F) && Near(estTm, s, 0.02F),
+                    "EstimateCtrTitleLogoNativeScale must match pan1 Title scale for all TitleLogo pieces");
+            const float blend = ComputeCtrTitleLogoScaleBlend(estTail);
+            const bool active = blend > 0.001F;
+            const auto pT = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, rTail, 64U, 64U,
+                                                       false, false, false, 1.0F, false, 6U, &liveCfg,
+                                                       active, false, 200.0F, blend, true);
+            const auto p5A = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, r5A, 256U, 128U,
+                                                        false, false, false, 1.0F, false, 6U, &liveCfg,
+                                                        active, false, 200.0F, blend, true);
+            const auto p5B = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, r5B, 256U, 64U,
+                                                        false, false, false, 1.0F, false, 6U, &liveCfg,
+                                                        active, false, 200.0F, blend, true);
+            const auto p2B = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, r2B, 256U, 32U,
+                                                        false, false, false, 1.0F, false, 6U, &liveCfg,
+                                                        active, false, 200.0F, blend, true);
+            const auto pCopyMid = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title, txtNintendo, 64U, 128U,
+                                                             false, false, false, 1.0F, false, 36U, &liveCfg,
+                                                             false, false, 200.0F, blend, false);
+            Require(pT.Moves == active && p5A.Moves == active && p5B.Moves == active && p2B.Moves == active,
+                    "all TitleLogo pieces must move together without mid-shrink horizontal split");
+            Require(Near(pT.Scale, p5A.Scale, 1e-4F) && Near(p5A.Scale, p5B.Scale, 1e-4F) &&
+                        Near(p5B.Scale, p2B.Scale, 1e-4F) && Near(p5A.TargetY, p5B.TargetY, 1e-4F),
+                    "all TitleLogo pieces must share exact Scale and TargetY at every shrink frame");
+            Require(!pCopyMid.Moves && !pCopyMid.Hidden,
+                    "TxtNintendo must stay untouched during TitleLogo shrink");
+            const float totalSize = s * (p5A.Moves ? p5A.Scale : 1.0F);
+            Require(totalSize <= prevTotalSize + 1e-4F,
+                    "TitleLogo combined on-screen size must shrink monotonically with zero scale pop");
+            prevTotalSize = totalSize;
+        }
+        // Unrelated top-left 64x64 gyro icon must not match EstimateCtrTitleLogoNativeScale.
+        Require(EstimateCtrTitleLogoNativeScale({12.0F, 12.0F, 68.0F, 68.0F}, 64U, 64U) == 0.0F,
+                "unrelated 64x64 top-left icon must not match TitleLogo tail estimator");
+    }
+
     // WipeCurtain Level Intro (Akokoo mockup): MONDE 2-1 stays bold 1.0x, while Lives,
     // Star Medals, and Best Time pill scale to 0.80x around the curtain's moving centre.
     const CtrLowerScreenRect introWorld{83.54F, 57.60F, 317.21F, 103.07F};
