@@ -527,7 +527,8 @@ class PicaResources {
         InvalidateLutL1();
     }
 
-    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool allowUiUpscale = false);
+    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool is2dUi = false,
+                              bool allowWorldUpscale = false);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
@@ -646,6 +647,7 @@ class PicaResources {
     bool mLastTexturePackActive = false;
     bool mFrameUseNewCaches = true;            // per-frame snapshot of PicaAbCycle::UseNewCaches()
     bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
+    bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()
     uint8_t mLastTexturePackDownscaleShift = 0U;
     uint64_t mLastTexturePackGeneration = 0U;
@@ -685,6 +687,7 @@ class PicaResources {
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
+    std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
     std::array<LutL1Set, kLutL1Sets> mLutL1{};

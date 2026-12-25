@@ -414,6 +414,12 @@ struct TitleHooks {
     // Optional load-time AArch64 AOT immediate-constant patches applied to
     // validated compiled guest functions before RX mapping.
     std::span<const TitleAotImm32Patch> AotImm32Patches{};
+    // Opt in to async built-in upscaling for static unmipmapped (mipLevels == 1)
+    // world/background/tileset textures (<= 512x512, capped at 1024x1024) in
+    // addition to 2D UI/HUD artwork. Off by default for 3D titles; 2D/2.5D
+    // sidescrollers can opt in with true. Active HD texture packs always win,
+    // and dynamically rewritten VRAM atlases are excluded automatically.
+    bool UpscaleUnmipmappedWorldTextures = false;
 };
 
 namespace detail {

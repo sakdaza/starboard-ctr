@@ -588,6 +588,7 @@ void PicaResources::Shutdown() noexcept {
     }
     mTextures.clear();
     mAddressVersions.clear();
+    mAddressStability.clear();
     for (auto& [key, lut] : mLuts) {
         Destroy(lut);
     }
@@ -1356,6 +1357,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mPackResolvesThisFrame = 0U;
     mFrameUseNewCaches = PicaAbCycle::UseNewCaches();
     mFrameUiUpscaleActive = UiUpscaleActive();
+    mFrameWorldUpscaleActive = mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures();
     const bool packActive = TexturePackActive();
     mFrameTexturePackActive = packActive;
     if (packActive != mLastTexturePackActive) {
@@ -1638,6 +1640,15 @@ void PicaResources::Evict() {
             }
         }
     }
+    if (mAddressStability.size() > mTextures.size() * 2U + 256U) {
+        for (auto it = mAddressStability.begin(); it != mAddressStability.end();) {
+            if (mFrame >= it->second.LastSeenFrame + 1800U) {
+                it = mAddressStability.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     mStats.TextureBytes = mTextureBytes;
 }
 
@@ -1688,18 +1699,28 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
     mStats.TextureBytes = mTextureBytes;
 }
 
-DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool allowUiUpscale) {
+DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
+                                         bool allowWorldUpscale) {
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
-    const bool mirroredWrap =
-        MapPicaWrap(view.NativeWrapS) == PicaWrap::MirroredRepeat ||
-        MapPicaWrap(view.NativeWrapT) == PicaWrap::MirroredRepeat;
-    const uint32_t upscaleFactor = (allowUiUpscale && mFrameUiUpscaleActive && !mirroredWrap)
-                                       ? Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat)
-                                       : 1U;
+    const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
+    const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
+    const bool unsupportedWrap = (wrapS == PicaWrap::Unsupported || wrapT == PicaWrap::Unsupported);
+    uint32_t upscaleFactor = 1U;
+    bool isWorldUpscale = false;
+    if (mFrameUiUpscaleActive && !unsupportedWrap) {
+        if (is2dUi) {
+            upscaleFactor = Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
+        } else if (allowWorldUpscale && view.PhysicalAddress != 0U) {
+            upscaleFactor = Sm3dl::PicaWorldUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
+            isWorldUpscale = upscaleFactor > 1U;
+        }
+    }
     const bool wantUpscale = upscaleFactor > 1U;
-    const PicaTextureKey key = MakePicaTextureKey(view, contentHash, wantUpscale);
+    const bool wantUiUpscale = wantUpscale && !isWorldUpscale;
+    const uint8_t textureKeyUpscaleMode = wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U;
+    const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
         TextureL1Set& set = mTextureL1[l1Slot];
@@ -1713,6 +1734,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool packActive = mFrameTexturePackActive;
     const PicaSamplerKey samplerKey = MakePicaSamplerKey(view, levels);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
+    const PicaTextureAddressKey addrKey =
+        MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
+    bool worldAddrDynamic = false;
+    bool worldAddrStable = false;
+    if (isWorldUpscale) {
+        auto& stability = mAddressStability[addrKey];
+        ObservePicaAddressStability(stability, contentHash, mFrame);
+        worldAddrDynamic = IsPicaAddressDynamic(stability, mFrame);
+        worldAddrStable = IsPicaAddressStableForWorldUpscale(stability, contentHash, mFrame);
+    }
     // The handle of an entry that already holds a pack replacement.
     auto replacementEntryHandle = [&](Texture& entry) -> DkResHandle {
         const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
@@ -1735,7 +1766,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool transitionSync = packRuntime.SceneTransitionSync();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !allowUiUpscale;
+        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
                 return 0U;
@@ -1786,13 +1817,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .NativeBytes = view.NativeBytes.first(baseBytes),
                     .NativeRgba8 = {},
                     .LoadedSourceId = entry.PackSourceId,
-                    .PrioritizeFront = allowUiUpscale || preferSyncPack || transitionSync,
-                    .UiTexture = allowUiUpscale,
+                    .PrioritizeFront = is2dUi || preferSyncPack || transitionSync,
+                    .UiTexture = is2dUi,
                     .SyncWaitMs = syncWaitMs,
                     .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                 };
                 resolved = packRuntime.ResolveOrQueue(packRequest);
-                resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, resolved);
+                resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi, {}, resolved);
             } else {
                 auto baseDecoded =
                     Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
@@ -1805,13 +1836,13 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         .NativeBytes = view.NativeBytes.first(baseBytes),
                         .NativeRgba8 = std::span<const uint8_t>(baseDecoded->Mips[0]),
                         .LoadedSourceId = entry.PackSourceId,
-                        .PrioritizeFront = allowUiUpscale || preferSyncPack || transitionSync,
-                        .UiTexture = allowUiUpscale,
+                        .PrioritizeFront = is2dUi || preferSyncPack || transitionSync,
+                        .UiTexture = is2dUi,
                         .SyncWaitMs = syncWaitMs,
                         .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                     };
                     resolved = packRuntime.ResolveOrQueue(packRequest);
-                    resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale,
+                    resolved = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi,
                                                        packRequest.NativeRgba8, resolved);
                 }
             }
@@ -1823,7 +1854,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             entry.PackNeedsResolve = false;
             entry.PackHash = resolved.NativeHash;
-            TraceTexturePackResolve(view, allowUiUpscale, resolved);
+            TraceTexturePackResolve(view, is2dUi, resolved);
             if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Unchanged) {
                 // Packs were toggled or reordered and this texture still comes
                 // from the file this image was made from: keep the image.
@@ -1835,7 +1866,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 resolved.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
-                        UploadReplacement(view, replacementKey, resolved.Replacement, allowUiUpscale)) {
+                        UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi)) {
                     entry.PackPending = false;
                     return handle;
                 }
@@ -1851,7 +1882,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool allowSyncPoll =
             !alreadyHasReplacement &&
             (transitionSync ||
-             (preferSyncPack && (allowUiUpscale || packRuntime.IsBootPrewarmHash(entry.PackHash))));
+             (preferSyncPack && (is2dUi || packRuntime.IsBootPrewarmHash(entry.PackHash))));
         const uint32_t pollWaitMs =
             allowSyncPoll
                 ? (transitionSync ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
@@ -1877,7 +1908,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
             const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
             if (const DkResHandle handle =
-                    UploadReplacement(view, replacementKey, polled.Replacement, allowUiUpscale)) {
+                    UploadReplacement(view, replacementKey, polled.Replacement, is2dUi)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
                 }
@@ -1946,10 +1977,21 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
     }
-    const PicaImageKey upscaledKey = MakePicaUpscaledImageKey(view, contentHash);
+    const auto toUpscaleWrap = [](PicaWrap wrap) noexcept -> Sm3dl::PicaUiWrapMode {
+        if (wrap == PicaWrap::Repeat) {
+            return Sm3dl::PicaUiWrapMode::Repeat;
+        }
+        if (wrap == PicaWrap::MirroredRepeat) {
+            return Sm3dl::PicaUiWrapMode::MirroredRepeat;
+        }
+        return Sm3dl::PicaUiWrapMode::Clamp;
+    };
+    const Sm3dl::PicaUiUpscaleMode upscaleMode =
+        isWorldUpscale ? Sm3dl::PicaUiUpscaleMode::WorldArtwork : Sm3dl::PicaUiUpscaleMode::Ui;
     const uint8_t upscaleWrapFlags =
-        static_cast<uint8_t>((MapPicaWrap(view.NativeWrapS) == PicaWrap::Repeat ? 1U : 0U) |
-                             (MapPicaWrap(view.NativeWrapT) == PicaWrap::Repeat ? 2U : 0U));
+        Sm3dl::MakePicaUiUpscaleFlags(toUpscaleWrap(wrapS), toUpscaleWrap(wrapT), upscaleMode);
+    const PicaImageKey upscaledKey =
+        MakePicaUpscaledImageKey(view, contentHash, upscaleWrapFlags, static_cast<uint8_t>(upscaleFactor));
     const Sm3dl::PicaUiUpscaleKey upscaleJobKey{
         contentHash,
         static_cast<uint16_t>(view.Width),
@@ -1990,7 +2032,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         return 0U;
     };
-    if (wantUpscale) {
+    if (wantUpscale && !worldAddrDynamic) {
         if (const auto found = mTextures.find(upscaledKey); found != mTextures.end()) {
             Texture& upscaled = found->second;
             upscaled.LastUsedFrame = mFrame;
@@ -2022,10 +2064,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (const DkResHandle replaced = tryResolvePendingPack(native)) {
             return replaced;
         }
-        // Poll or enqueue the background 2D UI upscaler at most once per frame
-        // so the render thread never stalls on CPU upscaling or decoding.
-        if (wantUpscale && !native.UpscaleFailed && !(packActive && native.PackPending) &&
-            native.ImageSlot != kFallbackColorImage && native.UpscalePollFrame != mFrame) {
+        // Poll or enqueue the background upscaler at most once per frame so
+        // the render thread never stalls on CPU upscaling or decoding. World
+        // textures additionally wait until their guest address has settled
+        // unchanged across multiple frames, excluding dynamic VRAM atlases.
+        const bool upscaleReadyToQueue = !isWorldUpscale || worldAddrStable;
+        if (wantUpscale && !worldAddrDynamic && upscaleReadyToQueue && !native.UpscaleFailed &&
+            !(packActive && native.PackPending) && native.ImageSlot != kFallbackColorImage &&
+            native.UpscalePollFrame != mFrame) {
             native.UpscalePollFrame = mFrame;
             if (const DkResHandle handle = tryTakeReadyUpscale()) {
                 return handle;
@@ -2054,7 +2100,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
         const DkResHandle handle = dkMakeTextureHandle(native.ImageSlot, samplerSlot);
-        if (!(packActive && native.PackPending) && (!wantUpscale || native.UpscaleFailed)) {
+        if (!(packActive && native.PackPending) && (!wantUpscale || native.UpscaleFailed || worldAddrDynamic)) {
             InsertTextureL1(l1Slot, contentHash, key, handle, &native);
         }
         return handle;
@@ -2101,7 +2147,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool transitionSync = packRuntime.SceneTransitionSync();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !allowUiUpscale;
+        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
         if (!packRuntime.IsIndexReady()) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Pending;
             packChecked = true;
@@ -2126,16 +2172,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .MipLevel = 0U,
                     .NativeBytes = view.NativeBytes.first(baseBytes),
                     .NativeRgba8 = {},
-                    .PrioritizeFront = allowUiUpscale || preferSyncPack || transitionSync,
-                    .UiTexture = allowUiUpscale,
+                    .PrioritizeFront = is2dUi || preferSyncPack || transitionSync,
+                    .UiTexture = is2dUi,
                     .SyncWaitMs = syncWaitMs,
                     .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                 };
                 const bool mayBypassCpuDecodeViaEtc2 =
-                    !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
+                    !wantUiUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
                     Sm3dl::PicaEtc2UploadEnabled();
                 pack = packRuntime.ResolveOrQueue(packRequest);
-                pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, pack,
+                pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi, {}, pack,
                                                !mayBypassCpuDecodeViaEtc2, &packLegacyDeferred);
                 if (packLegacyDeferred) {
                     deferredPackRequest = packRequest;
@@ -2147,11 +2193,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                             .count());
                 }
                 packChecked = true;
-                TraceTexturePackResolve(view, allowUiUpscale, pack);
+                TraceTexturePackResolve(view, is2dUi, pack);
                 if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                     const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                     if (const DkResHandle handle =
-                            UploadReplacement(view, replacementKey, pack.Replacement, allowUiUpscale,
+                            UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                               /*alreadyTimed=*/true)) {
                         return handle;
                     }
@@ -2188,7 +2234,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     // config/gl_etc2 without a legacy-hash pack check pending: transcode
     // directly to ETC2 before decoding RGBA8 on the CPU; refused textures fall
     // through to RGBA8 below.
-    if ((!packActive || packChecked) && !wantUpscale && !ctMatch.Matched && !ctNeedsPostDecodeMatch &&
+    if ((!packActive || packChecked) && !wantUiUpscale && !ctMatch.Matched && !ctNeedsPostDecodeMatch &&
         (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled()) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
@@ -2196,7 +2242,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 stored->PackHash = pack.NativeHash;
                 stored->PackPending = preDecodePackPending;
                 stored->PackNeedsResolve = packNeedsResolve;
-                if (!stored->PackPending) {
+                if (!stored->PackPending && (!wantUpscale || worldAddrDynamic)) {
                     InsertTextureL1(l1Slot, contentHash, key, handle, stored);
                 }
             }
@@ -2223,15 +2269,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const auto retried = RetryPackWithLegacyHash(
-            packRuntime, deferredPackRequest, view, allowUiUpscale,
+            packRuntime, deferredPackRequest, view, is2dUi,
             std::span<const uint8_t>(decoded->Mips[0]), pack);
         if (retried.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing) {
             pack = retried;
-            TraceTexturePackResolve(view, allowUiUpscale, pack);
+            TraceTexturePackResolve(view, is2dUi, pack);
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
-                        UploadReplacement(view, replacementKey, pack.Replacement, allowUiUpscale,
+                        UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true)) {
                     return handle;
                 }
@@ -2244,7 +2290,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             const bool transitionSync = packRuntime.SceneTransitionSync();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-            const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !allowUiUpscale;
+            const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
             const uint32_t syncWaitMs =
                 transitionSync
                     ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
@@ -2259,27 +2305,27 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 .MipLevel = 0U,
                 .NativeBytes = view.NativeBytes.first(baseBytes),
                 .NativeRgba8 = std::span<const uint8_t>(decoded->Mips[0]),
-                .PrioritizeFront = allowUiUpscale || preferSyncPack || transitionSync,
-                .UiTexture = allowUiUpscale,
+                .PrioritizeFront = is2dUi || preferSyncPack || transitionSync,
+                .UiTexture = is2dUi,
                 .SyncWaitMs = syncWaitMs,
                 .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
             };
             pack = packRuntime.ResolveOrQueue(packRequest);
-            pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, packRequest.NativeRgba8, pack);
+            pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi, packRequest.NativeRgba8, pack);
             if (syncWaitMs != 0U) {
                 mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - waitStart)
                         .count());
             }
-            TraceTexturePackResolve(view, allowUiUpscale, pack);
+            TraceTexturePackResolve(view, is2dUi, pack);
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending && !pack.NativeHashAvailable) {
                 packNeedsResolve = true;
             }
             if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
                 const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
                 if (const DkResHandle handle =
-                        UploadReplacement(view, replacementKey, pack.Replacement, allowUiUpscale,
+                        UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true)) {
                     return handle;
                 }
@@ -2307,10 +2353,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         ctMatch = MatchColorTransform(view, std::span<const uint8_t>(decoded->Mips[0]),
                                       knownModern, knownLegacy, extraHash);
     }
-    // Built-in 2D UI & artwork upscaler: runs asynchronously off the render
-    // thread when no user HD texture pack supplies a ready or pending
-    // replacement. Frame 0 draws native immediately and swaps in once ready.
-    if (wantUpscale && !finalPackPending) {
+    // Built-in 2D UI & opt-in static world-artwork upscaler: runs
+    // asynchronously off the render thread when no user HD texture pack
+    // supplies a ready or pending replacement. Frame 0 draws native immediately
+    // and swaps in once ready; world textures wait for address stability first.
+    if (wantUpscale && !worldAddrDynamic && (!isWorldUpscale || worldAddrStable) && !finalPackPending) {
         if (const DkResHandle handle = tryTakeReadyUpscale()) {
             return handle;
         }
@@ -2318,12 +2365,12 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
     // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
-    if (((packActive && !packChecked) || ctNeedsPostDecodeMatch) && !wantUpscale && !ctMatch.Matched &&
+    if (((packActive && !packChecked) || ctNeedsPostDecodeMatch) && !wantUiUpscale && !ctMatch.Matched &&
         (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled() &&
         !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
-            if (stored != nullptr) {
+            if (stored != nullptr && (!wantUpscale || worldAddrDynamic)) {
                 InsertTextureL1(l1Slot, contentHash, key, handle, stored);
             }
             return handle;
@@ -2398,11 +2445,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     ++mStats.TexturesCreated;
     const auto inserted = mTextures.emplace(imageKey, texture).first;
     Texture* insertedTex = &inserted->second;
-    TrackAndSupersedeDynamicAddress(
-        MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel), imageKey,
-        insertedTex->Bytes);
+    TrackAndSupersedeDynamicAddress(addrKey, imageKey, insertedTex->Bytes);
     const DkResHandle handle = dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
-    if (!insertedTex->PackPending && !wantUpscale) {
+    if (!insertedTex->PackPending && (!wantUpscale || worldAddrDynamic)) {
         InsertTextureL1(l1Slot, contentHash, key, handle, insertedTex);
     }
     return handle;
@@ -3546,12 +3591,14 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     if (!noFragment) {
         // Classify 2D UI draws whenever UI upscaling or an HD pack is live: pack
         // replacements for UI use opacity-correct filtering (UiTexture).
-        const bool allowUiUpscale =
+        const bool is2dUi =
             (need2dUiClass || ((mFrameUiUpscaleActive || mFrameTexturePackActive) && !draw.Textures.empty()))
                 ? Is2dUiOrArtworkDraw(draw)
                 : false;
+        const bool allowWorldUpscale =
+            !draw.Textures.empty() && IsPicaWorldUpscaleDrawPlan(draw, is2dUi, mFrameWorldUpscaleActive);
         if (is2dUiOut != nullptr) {
-            *is2dUiOut = allowUiUpscale;
+            *is2dUiOut = is2dUi;
         }
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
         for (const auto& texture : draw.Textures) {
@@ -3570,7 +3617,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     out.Textures[texture.Slot] = dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler);
                     break;
                 case PicaTextureUse::Color:
-                    out.Textures[texture.Slot] = TextureHandle(texture, allowUiUpscale);
+                    out.Textures[texture.Slot] = TextureHandle(texture, is2dUi, allowWorldUpscale);
                     break;
             }
         }
