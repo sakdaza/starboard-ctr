@@ -1822,6 +1822,22 @@ void DrawMenuImpl(State& state, float width, float height) {
                 }
             }
 
+            // Soft horizontal panel edge fades so outer peeking cards dissolve
+            // smoothly instead of hard-clipping with square outer corners.
+            if (snapCount > 1U) {
+                const float fadeW = std::max(18.0F, std::round((clipMax.x - clipMin.x) * 0.045F));
+                const ImU32 fadeSolid = kPanel;
+                const ImU32 fadeClear = WithAlpha(kPanel, 0);
+                list->AddRectFilledMultiColor(
+                    ImVec2(clipMin.x, rewindLayout.HeroTop),
+                    ImVec2(clipMin.x + fadeW, rewindLayout.HeroCardY + rewindLayout.HeroCardH + 10.0F),
+                    fadeSolid, fadeClear, fadeClear, fadeSolid);
+                list->AddRectFilledMultiColor(
+                    ImVec2(clipMax.x - fadeW, rewindLayout.HeroTop),
+                    ImVec2(clipMax.x, rewindLayout.HeroCardY + rewindLayout.HeroCardH + 10.0F),
+                    fadeClear, fadeSolid, fadeSolid, fadeClear);
+            }
+
             // Directional scrub chevrons flanking the hero card.
             if (snapCount > 1U) {
                 const float arrowH = std::round(rewindLayout.HeroCardH * 0.14F);

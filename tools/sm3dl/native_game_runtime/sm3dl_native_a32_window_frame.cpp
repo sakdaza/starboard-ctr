@@ -1457,7 +1457,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (guiFrameActive) {
       const float scale720 = static_cast<float>(height) / 720.0F;
       const float statusToastOffsetX =
-          (titleOverlayVisibleForFrame && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+          (titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
               ? (titleOverlayLastResult.BottomLeftAvoidWidth * scale720)
               : 0.0F;
       const float statusToastAvoidHeight =

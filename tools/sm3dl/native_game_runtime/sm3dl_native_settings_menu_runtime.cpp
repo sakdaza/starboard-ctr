@@ -2145,7 +2145,13 @@ void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
         }
     }
     const bool haveCustomMenuFont = !data.empty();
-    if (wanted && ShouldLoadSwitchSharedFonts(haveCustomMenuFont, needed)) {
+    const bool customCoversNeededCjk =
+        haveCustomMenuFont &&
+        (!needed.Korean || ValidateTtfBufferForSlot(data, BodyFontSlot::Korean)) &&
+        (!needed.ZhHans || ValidateTtfBufferForSlot(data, BodyFontSlot::ZhHans)) &&
+        (!needed.ZhHant || ValidateTtfBufferForSlot(data, BodyFontSlot::ZhHant)) &&
+        (!needed.Japanese || ValidateTtfBufferForSlot(data, BodyFontSlot::SystemStandard));
+    if (wanted && ShouldLoadSwitchSharedFonts(haveCustomMenuFont, needed, customCoversNeededCjk)) {
         std::lock_guard<std::mutex> plLock(Sm3dlNativeGame::SwitchSharedFontServiceMutex());
         if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
             const auto fetchSharedFont = [](PlSharedFontType type, BodyFontSlot slot,

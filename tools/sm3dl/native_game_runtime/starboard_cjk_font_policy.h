@@ -1637,8 +1637,9 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
 // Switch OS CJK shared fonts instead of falling back to missing glyphs.
 [[nodiscard]] constexpr bool ShouldLoadSwitchSharedFonts(
     bool haveCustomMenuFont,
-    const BodyFontScriptNeeds& needs) noexcept {
-    return !haveCustomMenuFont || needs.AnyCjk();
+    const BodyFontScriptNeeds& needs,
+    bool customCoversNeededCjk = false) noexcept {
+    return !haveCustomMenuFont || (needs.AnyCjk() && !customCoversNeededCjk);
 }
 
 // Defer Japanese from baseRanges when a Chinese UI is active so authentic
