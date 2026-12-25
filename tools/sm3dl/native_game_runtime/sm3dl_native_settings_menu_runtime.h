@@ -170,6 +170,8 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] uint8_t HdTextureScaleShift();
 // Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.
 [[nodiscard]] bool SavestateShortcutsOn();
+// Rolling background auto-savestate interval in minutes (0 = Off, 1, 3, 5, 10).
+[[nodiscard]] int AutoSaveIntervalMinutes() noexcept;
 // Human-readable label of the currently configured Settings menu shortcut combo.
 [[nodiscard]] const char* MenuShortcutLabel();
 // True while every button of the configured Settings menu shortcut combo is held.

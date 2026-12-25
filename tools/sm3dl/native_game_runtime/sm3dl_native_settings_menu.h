@@ -145,6 +145,50 @@ enum class ShortcutCombo : uint8_t {
     return 2; // Full (default)
 }
 
+// Rolling background auto-savestate interval presets (minutes; 0 = Off).
+// Persisted in config/autosave_interval_min (desktop: SM3DL_AUTOSAVE_INTERVAL_MIN).
+inline constexpr std::array<int, 5> kAutoSaveIntervalMinutes{0, 1, 3, 5, 10};
+
+[[nodiscard]] constexpr int AutoSaveIntervalMinutesForIndex(int index) noexcept {
+    if (index <= 0) return 0;
+    if (index >= static_cast<int>(kAutoSaveIntervalMinutes.size())) {
+        return kAutoSaveIntervalMinutes.back();
+    }
+    return kAutoSaveIntervalMinutes[static_cast<size_t>(index)];
+}
+
+[[nodiscard]] inline int ParseAutoSaveIntervalIndex(
+    std::optional<std::string_view> text) noexcept {
+    if (!text.has_value()) return 0;
+    std::string_view sv = *text;
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) return 0;
+    std::string lower;
+    lower.reserve(sv.size());
+    for (const char ch : sv) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "0" || lower == "off" || lower == "false" || lower == "none") {
+        return 0;
+    }
+    char* endPtr = nullptr;
+    const long mins = std::strtol(lower.c_str(), &endPtr, 10);
+    if (endPtr == lower.c_str() || mins <= 0L) {
+        return 0;
+    }
+    if (mins <= 1L) return 1;
+    if (mins <= 3L) return 2;
+    if (mins <= 5L) return 3;
+    return 4;
+}
+
 struct Value {
     std::string Name;                    // shown
     std::optional<std::string> FileText; // nullopt: the file is deleted
@@ -215,6 +259,8 @@ enum class ConfirmKind : uint8_t {
     OverwriteSavestate,
     DeleteSavestate,
     CopyQuickToSlot,
+    CopyAutoToSlot,
+    DeleteAutoSavestate,
 };
 
 // Reusable centered modal confirmation state machine (shared across Reset row,

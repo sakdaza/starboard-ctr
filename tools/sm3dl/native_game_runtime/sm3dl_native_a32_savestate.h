@@ -246,6 +246,169 @@ bool SaveNativeA32StateFastStreamingAsync(
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
                                     std::string* outError = nullptr) noexcept;
 
+enum class AutoSavestateStatus : uint8_t {
+    Started = 0,
+    SkippedBusy,
+    SkippedLowMemory,
+    Failed,
+};
+
+struct AutoSavestateOptions {
+    // Upper cap on reusable raw staging buffer bytes (0 = default 96 MiB).
+    size_t MaxStagingBytes = 0U;
+    // Minimum free RAM headroom required on Switch before allocating/growing
+    // the staging buffer (0 = default 96 MiB).
+    uint64_t MinFreeHeadroomBytes = 0U;
+    // Keep and reuse a single staging buffer across periodic auto-saves so
+    // steady-state captures avoid multi-megabyte malloc/free stalls.
+    bool ReuseStagingBuffers = true;
+    // Test hook: optional worker sleep (ms) to deterministically verify
+    // busy-skip and safe shutdown join without flaky timing.
+    uint32_t TestWorkerDelayMs = 0U;
+};
+
+struct AutoSavestateMetrics {
+    double LastCaptureSeconds = 0.0;
+    double LastEncodeSeconds = 0.0;
+    double LastIoSeconds = 0.0;
+    uint64_t LastFileBytes = 0U;
+    uint64_t LastPayloadBytes = 0U;
+    uint64_t CompletedCount = 0U;
+    uint64_t SkippedBusyCount = 0U;
+    uint64_t SkippedLowMemoryCount = 0U;
+    uint64_t StagingAllocations = 0U;
+    bool LastSuccess = true;
+    std::string LastError;
+};
+
+// Zero-stutter rolling background auto-savestate capture. Never blocks the
+// game thread waiting on a previous async save: returns SkippedBusy if either
+// a manual or automatic background save is still flushing, or SkippedLowMemory
+// if RAM headroom is below budget. Captures sparse raw pages into a reusable
+// staging buffer and hands compression + atomic SD write to a dedicated
+// low-priority background worker pinned off Core 0 on Switch.
+AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    const AutoSavestateOptions& options = {},
+    NativeA32SavestateIoResult* result = nullptr,
+    std::string* error = nullptr);
+
+// Waits for any in-flight background auto-save flush to finish atomically
+// (boosting worker priority on Switch so shutdown/load never priority-inverts).
+bool JoinPendingAutoSavestate(std::string* error = nullptr) noexcept;
+
+// Non-blocking completion poll for rolling auto-save UI refresh.
+bool ConsumeAutoSavestateCompleted(bool* outSuccess = nullptr,
+                                   std::filesystem::path* outPath = nullptr,
+                                   std::string* outError = nullptr) noexcept;
+
+[[nodiscard]] AutoSavestateMetrics GetAutoSavestateMetrics() noexcept;
+void ResetAutoSavestateMetricsForTest() noexcept;
+
+// Safe gameplay boundary signals for periodic rolling auto-savestates.
+struct AutoSavestateGateSignals {
+    int IntervalMinutes = 0; // 0 = disabled
+    bool BootOrTitlePhase = false;
+    bool LoadingPhase = false;
+    bool MenuOrPaused = false;
+    bool AppletOrModalOpen = false;
+    bool FatalOrShuttingDown = false;
+    bool GuestRefreshInterrupted = false;
+    bool ParkedFileReadInFlight = false;
+    bool SaveJournalCommitPending = false;
+    bool AsyncSaveInFlight = false;
+    bool PicaQuiescent = true;
+    bool ScriptedSession = false;
+};
+
+// Pure frame-loop scheduler for periodic rolling auto-savestates. Accumulates
+// only active, safe gameplay time and returns true strictly at a quiescent
+// gameplay frame boundary when an auto-save should be captured.
+class AutoSavestateScheduler {
+  public:
+    void Reset() noexcept {
+        mElapsedGameplaySeconds = 0.0;
+        mBackoffSeconds = 0.0;
+    }
+
+    void NoteStarted() noexcept {
+        mElapsedGameplaySeconds = 0.0;
+        mBackoffSeconds = 0.0;
+    }
+
+    void NoteBackoff(double seconds) noexcept {
+        if (seconds > mBackoffSeconds) {
+            mBackoffSeconds = seconds;
+        }
+    }
+
+    [[nodiscard]] double ElapsedGameplaySeconds() const noexcept {
+        return mElapsedGameplaySeconds;
+    }
+
+    [[nodiscard]] bool Tick(double dtSeconds,
+                            const AutoSavestateGateSignals& signals) noexcept {
+        if (signals.IntervalMinutes <= 0 || signals.ScriptedSession ||
+            signals.FatalOrShuttingDown) {
+            if (signals.IntervalMinutes != mLastIntervalMinutes ||
+                signals.IntervalMinutes <= 0) {
+                mElapsedGameplaySeconds = 0.0;
+                mBackoffSeconds = 0.0;
+            }
+            mLastIntervalMinutes = signals.IntervalMinutes;
+            return false;
+        }
+        if (signals.IntervalMinutes != mLastIntervalMinutes) {
+            if (mLastIntervalMinutes <= 0) {
+                mElapsedGameplaySeconds = 0.0;
+                mBackoffSeconds = 0.0;
+            }
+            mLastIntervalMinutes = signals.IntervalMinutes;
+        }
+        const double clampedDt =
+            (dtSeconds > 0.0 && dtSeconds < 1.0) ? dtSeconds : 0.0;
+        if (mBackoffSeconds > 0.0) {
+            mBackoffSeconds =
+                clampedDt >= mBackoffSeconds ? 0.0 : (mBackoffSeconds - clampedDt);
+        }
+        // Only accumulate active gameplay time (never count boot, loading,
+        // menus, pause screens, or modal applets toward the interval).
+        const bool activeGameplay =
+            !signals.BootOrTitlePhase && !signals.LoadingPhase &&
+            !signals.MenuOrPaused && !signals.AppletOrModalOpen;
+        if (!activeGameplay) {
+            return false;
+        }
+        const double targetSeconds =
+            static_cast<double>(signals.IntervalMinutes) * 60.0;
+        if (mElapsedGameplaySeconds < targetSeconds) {
+            mElapsedGameplaySeconds += clampedDt;
+        }
+        if (mElapsedGameplaySeconds < targetSeconds || mBackoffSeconds > 0.0) {
+            return false;
+        }
+        // Armed: fire only when the boundary is completely quiescent and zero
+        // blocking host/async I/O is in flight.
+        return !signals.GuestRefreshInterrupted &&
+               !signals.ParkedFileReadInFlight &&
+               !signals.SaveJournalCommitPending &&
+               !signals.AsyncSaveInFlight &&
+               signals.PicaQuiescent;
+    }
+
+  private:
+    int mLastIntervalMinutes = 0;
+    double mElapsedGameplaySeconds = 0.0;
+    double mBackoffSeconds = 0.0;
+};
+
 // Test hook for the v4 capture's page packing: the page bitset and the packed
 // non-zero 4 KiB pages of `bytes`, by the serial pass or by the pass that
 // large regions take on the calling thread plus `helpers` threads. Both must

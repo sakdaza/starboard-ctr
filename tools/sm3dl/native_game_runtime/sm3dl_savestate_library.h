@@ -6,6 +6,7 @@
 // mailbox between the F1 tab and the frame loop. No ImGui and no game state: the window session performs
 // the saves and loads at a frame boundary.
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +18,22 @@
 namespace Sm3dlNativeGame {
 
 inline constexpr const char* kSavestateExtension = ".sm3dlsav";
+inline constexpr int kAutoSavestateRingSlotCount = 3;
+inline constexpr std::array<const char*, kAutoSavestateRingSlotCount>
+    kAutoSavestateRingFiles{
+        "auto1.sm3dlsav",
+        "auto2.sm3dlsav",
+        "auto3.sm3dlsav",
+    };
+
+struct AutoSavestateRingEntry {
+  int RingIndex = 0; // 0..kAutoSavestateRingSlotCount-1
+  std::filesystem::path Path;
+  bool Occupied = false;
+  std::uintmax_t Bytes = 0U;
+  std::filesystem::file_time_type Modified{};
+  uint64_t WriteSequence = 0U;
+};
 
 // The default save-state folder. The portable Windows layout keeps it next to
 // the executable. The Linux packages run from a read-only image (the AppImage
@@ -86,6 +103,27 @@ class SavestateLibrary final {
   [[nodiscard]] std::vector<SavestateEntry> List(
       std::string* error = nullptr) const;
 
+  // Rolling auto-save ring (auto1..auto3.sm3dlsav) inside the savestate folder.
+  [[nodiscard]] std::filesystem::path AutoSavePathForRingIndex(
+      int ringIndex) const;
+  // Picks the next target slot in the rolling ring: first empty slot if any,
+  // otherwise the oldest slot (advancing round-robin when mtimes tie).
+  [[nodiscard]] std::filesystem::path NextAutoSavePath(
+      int* outRingIndex = nullptr);
+  // Records that `ringIndex` completed an atomic auto-save write so newest-first
+  // ordering remains strictly monotonic even within 1-second mtime granularity.
+  void NoteAutoSaveWritten(int ringIndex);
+  // Returns all kAutoSavestateRingSlotCount entries sorted newest-first
+  // (occupied slots first, newest to oldest; empty slots trailing).
+  [[nodiscard]] std::vector<AutoSavestateRingEntry> ListAutoSavesNewestFirst()
+      const;
+  // Crash-safe atomic copy of a savestate file into a destination manual slot
+  // via <dst>.copy-tmp + ReplaceCtrSaveFile().
+  [[nodiscard]] static bool CopySavestateFileAtomically(
+      const std::filesystem::path& source,
+      const std::filesystem::path& destination,
+      std::string* error = nullptr);
+
   void Request(SavestateRequest request);
   [[nodiscard]] std::optional<SavestateRequest> TakeRequest();
 
@@ -108,6 +146,9 @@ class SavestateLibrary final {
   std::optional<SavestateRequest> mPendingRequest;
   std::optional<SavestateOutcome> mLastOutcome;
   std::string mPreferencesError;
+  int mLastAutoRingIndex = -1;
+  uint64_t mAutoWriteSequenceCounter = 0U;
+  std::array<uint64_t, kAutoSavestateRingSlotCount> mAutoRingWriteSequence{};
 };
 
 } // namespace Sm3dlNativeGame

@@ -232,9 +232,28 @@ constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotKeys{
     "savestate_slot_4",
 };
 
+constexpr int kAutoSavestateSlotCount = kAutoSavestateRingSlotCount;
+constexpr std::array<const char*, kAutoSavestateSlotCount> kAutoSavestateSlotLabels{
+    "Auto 1", "Auto 2", "Auto 3",
+};
+constexpr std::array<const char*, kAutoSavestateSlotCount> kAutoSavestateSlotKeys{
+    "savestate_auto_0",
+    "savestate_auto_1",
+    "savestate_auto_2",
+};
+
 inline int SavestateSlotIndexFromKey(std::string_view key) noexcept {
     for (int i = 0; i < kSavestateSlotCount; ++i) {
         if (key == kSavestateSlotKeys[static_cast<size_t>(i)]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+inline int AutoSavestateSlotIndexFromKey(std::string_view key) noexcept {
+    for (int i = 0; i < kAutoSavestateSlotCount; ++i) {
+        if (key == kAutoSavestateSlotKeys[static_cast<size_t>(i)]) {
             return i;
         }
     }
@@ -378,7 +397,14 @@ struct State {
         bool Occupied = false;
         std::string StatusText = "Empty";
     };
+    struct AutoSavestateSlotInfo {
+        bool Occupied = false;
+        std::filesystem::path FilePath;
+        std::string StatusText = "Empty";
+    };
     std::array<SavestateSlotInfo, kSavestateSlotCount> SavestateSlotInfos{};
+    std::array<AutoSavestateSlotInfo, kAutoSavestateSlotCount> AutoSavestateSlotInfos{};
+    int AutoSaveIntervalMinutes = 0;
     bool SavestateShortcuts = false;
     std::optional<SavestateRequest> PendingSavestateRequest;
     int PendingSavestateFrames = 0;
@@ -397,7 +423,8 @@ struct State {
     bool PrevMenuY = false;
     bool PrevMenuR = false;
     bool CopyQuickModalOpen = false;
-    int CopyQuickModalCursor = 1; // target slot 1..4
+    int CopyQuickModalCursor = 1; // target manual slot (0..4 for Auto, 1..4 for Quick)
+    int CopyModalSourceAutoIndex = -1; // -1 = Quick slot, 0..2 = Auto 1..3
     bool CopyQuickModalWaitRelease = false;
     bool CopyQuickModalPrevUp = false;
     bool CopyQuickModalPrevDown = false;

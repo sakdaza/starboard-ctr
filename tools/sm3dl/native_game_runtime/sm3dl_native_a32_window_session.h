@@ -362,6 +362,8 @@ private:
                                     bool applySettings);
   // F5/F8 and the F1 Save states tab: one request per frame boundary.
   void ServiceSavestateRequests();
+  // Periodic zero-stutter rolling background auto-savestate tick.
+  void ServiceAutoSavestate(double dtSeconds, bool hostGuiVisible);
   Sm3dlNativeGame::SavestateSettingsOwners SavestateSettingsOwners() const;
 
   // The former locals, in declaration order: construction (in Setup()), lifetime and destruction order are
@@ -535,6 +537,11 @@ private:
   uint64_t lateVblankDeadlineCount = 0;
   uint64_t maximumVblankDeadlineOvershootTicks = 0;
   NativeA32SavestateStats savestateStats;
+  Sm3dlNativeGame::AutoSavestateScheduler autoSavestateScheduler;
+  int inFlightAutoSaveRingIndex = -1;
+  bool lastFrameSceneTransitionActive = false;
+  bool lastFrameUpperFadeActive = false;
+  bool lastFrameOverlayModalOpen = false;
   std::optional<Sm3dlNativeGame::NativePresentationScheduler> presentationSchedulerStorage;
   Sm3dlNativeGame::NativeVisualSampleCadence visualSampleCadence;
   Sm3dlNativeGame::Sm3dlPicaPresentationScheduler picaPresentationScheduler;

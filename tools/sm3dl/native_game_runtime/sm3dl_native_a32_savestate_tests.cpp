@@ -2847,6 +2847,264 @@ int main() {
                             !badInstantIo.HotCacheHit,
                         "modified on-disk file must invalidate raw hot savestate cache");
             }
+
+            // 7. Rolling Zero-Stutter Async Auto-Savestate Engine:
+            //    - reusable staging buffer (0 re-allocs on captures #2/#3),
+            //    - non-blocking busy-skip while worker is flushing,
+            //    - low-RAM budget skip without corrupting state,
+            //    - safe completion on JoinPendingAsyncSavestate / ReleaseAutoSavestateResources,
+            //    - rolling ring rotation (Auto 1..3) + newest-first ordering,
+            //    - atomic CopySavestateFileAtomically to manual slots (including Horizon EEXIST rename).
+            {
+                ReleaseAutoSavestateResources();
+                ResetAutoSavestateMetricsForTest();
+
+                const auto autoDir = root / "auto_ring";
+                SavestateLibrary autoLib(root / "auto_prefs.json", autoDir);
+                std::filesystem::create_directories(autoDir, cleanupError);
+
+                // First auto-save allocates the reusable staging slab once.
+                Require(roProcess.Memory().Write32(0x00200100U, 0x10101010U),
+                        "seed auto-save #1");
+                roProcess.PrimaryThreadState().r[4] = 0xAAA10001U;
+                roRuntime.FrameCount = 1001U;
+                int ring0 = -1;
+                const auto autoPath0 = autoLib.NextAutoSavePath(&ring0);
+                Require(ring0 == 0 && autoPath0.filename() == "auto1.sm3dlsav",
+                        "rolling ring starts at auto1.sm3dlsav");
+
+                NativeA32SavestateIoResult autoIo0;
+                AutoSavestateOptions firstOpts;
+                firstOpts.TestWorkerDelayMs = 40U;
+                const auto st0 = TrySaveNativeA32StateAutoAsync(
+                    autoPath0, compatibility, roRuntime, roProcess, roHost,
+                    roFrontend, roSubmission, roDsp, firstOpts, &autoIo0,
+                    &error);
+                Require(st0 == AutoSavestateStatus::Started,
+                        "auto-save #1 failed to start: " + error);
+
+                // While worker is still flushing (TestWorkerDelayMs=40),
+                // a second attempt must immediately return SkippedBusy without blocking!
+                Require(IsAutoSavestatePending(),
+                        "IsAutoSavestatePending must report true while worker is flushing");
+                const auto busyStart = std::chrono::steady_clock::now();
+                const auto stBusy = TrySaveNativeA32StateAutoAsync(
+                    autoLib.AutoSavePathForRingIndex(1), compatibility,
+                    roRuntime, roProcess, roHost, roFrontend, roSubmission,
+                    roDsp, {}, nullptr, &error);
+                const double busyElapsedMs =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - busyStart)
+                        .count();
+                Require(stBusy == AutoSavestateStatus::SkippedBusy &&
+                            busyElapsedMs < 20.0,
+                        "concurrent auto-save must skip immediately without blocking");
+
+                // Mutate live RAM immediately while auto-save #1 flushes in background.
+                Require(roProcess.Memory().Write32(0x00200100U, 0x20202020U),
+                        "mutate RAM while auto-save #1 flushes");
+                roProcess.PrimaryThreadState().r[4] = 0xBBB20002U;
+
+                // Safe join guarantees atomic on-disk completion.
+                Require(JoinPendingAsyncSavestate(&joinErr),
+                        "JoinPendingAsyncSavestate must flush pending auto-save cleanly: " + joinErr);
+                bool autoDoneOk = false;
+                std::filesystem::path autoDonePath;
+                std::string autoDoneErr;
+                Require(ConsumeAutoSavestateCompleted(&autoDoneOk, &autoDonePath, &autoDoneErr) &&
+                            autoDoneOk && autoDonePath == autoPath0 &&
+                            !ConsumeAutoSavestateCompleted(),
+                        "ConsumeAutoSavestateCompleted must fire once with path");
+                autoLib.NoteAutoSaveWritten(ring0);
+
+                const auto metricsAfter1 = GetAutoSavestateMetrics();
+                const uint64_t allocsAfter1 = metricsAfter1.StagingAllocations;
+                Require(allocsAfter1 >= 1U &&
+                            metricsAfter1.CompletedCount == 1U &&
+                            metricsAfter1.SkippedBusyCount >= 1U &&
+                            metricsAfter1.LastFileBytes > 0U,
+                        "auto-save #1 metrics must record initial staging alloc, busy skip, and file size");
+
+                // Low-RAM headroom cap skip must skip cleanly without corrupting files.
+                {
+                    AutoSavestateOptions tinyBudget;
+                    tinyBudget.MaxStagingBytes = 1024U; // smaller than 64 KiB rw_heap
+                    std::string lowRamErr;
+                    const auto stLowRam = TrySaveNativeA32StateAutoAsync(
+                        autoLib.AutoSavePathForRingIndex(1), compatibility,
+                        roRuntime, roProcess, roHost, roFrontend, roSubmission,
+                        roDsp, tinyBudget, nullptr, &lowRamErr);
+                    Require(stLowRam == AutoSavestateStatus::SkippedLowMemory &&
+                                GetAutoSavestateMetrics().SkippedLowMemoryCount >= 1U,
+                            "auto-save exceeding MaxStagingBytes must return SkippedLowMemory");
+                }
+
+                // Captures #2, #3, #4, #5 rotate across auto1..auto3 with ZERO new slab allocations!
+                for (int wave = 1; wave <= 4; ++wave) {
+                    const uint32_t wordVal = 0x10101010U + static_cast<uint32_t>(wave) * 0x11111111U;
+                    const uint32_t r4Val = 0xAAA10001U + static_cast<uint32_t>(wave);
+                    Require(roProcess.Memory().Write32(0x00200100U, wordVal),
+                            "seed auto-save wave");
+                    roProcess.PrimaryThreadState().r[4] = r4Val;
+                    roRuntime.FrameCount = 1001U + static_cast<uint32_t>(wave);
+
+                    int ringIdx = -1;
+                    const auto target = autoLib.NextAutoSavePath(&ringIdx);
+                    const int expectedRing = wave % kAutoSavestateRingSlotCount;
+                    Require(ringIdx == expectedRing &&
+                                target.filename() ==
+                                    kAutoSavestateRingFiles[static_cast<size_t>(expectedRing)],
+                            "rolling ring rotation must cycle auto1 -> auto2 -> auto3 -> auto1 -> auto2");
+
+                    NativeA32SavestateIoResult waveIo;
+                    Require(TrySaveNativeA32StateAutoAsync(
+                                target, compatibility, roRuntime, roProcess,
+                                roHost, roFrontend, roSubmission, roDsp, {},
+                                &waveIo, &error) == AutoSavestateStatus::Started,
+                            "auto-save wave start failed: " + error);
+                    Require(JoinPendingAutoSavestate(&joinErr),
+                            "auto-save wave join failed: " + joinErr);
+                    bool waveOk = false;
+                    Require(ConsumeAutoSavestateCompleted(&waveOk) && waveOk,
+                            "auto-save wave completion status failed");
+                    autoLib.NoteAutoSaveWritten(ringIdx);
+                }
+
+                const auto metricsAfter5 = GetAutoSavestateMetrics();
+                Require(metricsAfter5.StagingAllocations == allocsAfter1 &&
+                            metricsAfter5.CompletedCount == 5U,
+                        "steady-state auto-saves #2..#5 must reuse staging buffer with 0 extra slab allocations");
+                std::cout << "sm3dl_native_a32_savestate_tests: auto-save host timings "
+                          << "capture_ms=" << (metricsAfter5.LastCaptureSeconds * 1000.0)
+                          << " encode_ms=" << (metricsAfter5.LastEncodeSeconds * 1000.0)
+                          << " io_ms=" << (metricsAfter5.LastIoSeconds * 1000.0)
+                          << " file_bytes=" << metricsAfter5.LastFileBytes
+                          << " staging_allocs=" << metricsAfter5.StagingAllocations << '\n';
+
+                // Verify newest-first ordering: after 5 writes (0,1,2,0,1),
+                // newest is ring 1 (wave 4 -> FrameCount 1005),
+                // 2nd is ring 0 (wave 3 -> FrameCount 1004),
+                // 3rd is ring 2 (wave 2 -> FrameCount 1003).
+                const auto listed = autoLib.ListAutoSavesNewestFirst();
+                Require(listed.size() == 3U &&
+                            listed[0].Occupied && listed[0].RingIndex == 1 &&
+                            listed[1].Occupied && listed[1].RingIndex == 0 &&
+                            listed[2].Occupied && listed[2].RingIndex == 2,
+                        "ListAutoSavesNewestFirst must return Auto 1..3 in strictly newest-first order");
+
+                // Load newest Auto 1 directly and verify bit-exact restore.
+                Require(roProcess.Memory().Write32(0x00200100U, 0U), "clear word before Auto 1 load");
+                NativeA32SavestateRuntimeState loadedAutoRt;
+                Require(LoadNativeA32State(
+                            listed[0].Path, compatibility, loadedAutoRt,
+                            roProcess, roHost, roFrontend, roSubmission, roDsp,
+                            nullptr, &error),
+                        "loading Auto 1 failed: " + error);
+                Require(loadedAutoRt.FrameCount == 1005U &&
+                            roProcess.PrimaryThreadState().r[4] == 0xAAA10005U &&
+                            roProcess.Memory().Read32(0x00200100U, &rwWord) &&
+                            rwWord == (0x10101010U + 4U * 0x11111111U),
+                        "Auto 1 load did not restore bit-exact guest state");
+
+                // Copy Auto 2 (wave 3 -> FrameCount 1004) atomically into manual slot1.sm3dlsav
+                // (first creating a pre-existing slot1 and testing Horizon EEXIST rename path!).
+                const auto manualSlot1 = autoDir / "slot1.sm3dlsav";
+                writeBin(manualSlot1, {1U, 2U, 3U, 4U});
+                SetCtrSaveRenameFailsOnExistingForTesting(true);
+                std::string copyErr;
+                const bool copiedOk = SavestateLibrary::CopySavestateFileAtomically(
+                    listed[1].Path, manualSlot1, &copyErr);
+                SetCtrSaveRenameFailsOnExistingForTesting(false);
+                Require(copiedOk && readBin(manualSlot1) == readBin(listed[1].Path),
+                        "CopySavestateFileAtomically must atomically copy Auto 2 into manual Slot 1: " + copyErr);
+
+                // Verify copied manual Slot 1 loads bit-exact even after Auto 2 is later overwritten.
+                NativeA32SavestateRuntimeState copiedRt;
+                Require(LoadNativeA32State(
+                            manualSlot1, compatibility, copiedRt, roProcess,
+                            roHost, roFrontend, roSubmission, roDsp, nullptr,
+                            &error) &&
+                            copiedRt.FrameCount == 1004U &&
+                            roProcess.PrimaryThreadState().r[4] == 0xAAA10004U,
+                        "copied Auto 2 manual slot did not load bit-exact");
+
+                // Safe shutdown while an auto-save is actively in flight must wait cleanly
+                // and leave an intact, loadable file on disk (zero corruption!).
+                const auto shutdownPath = autoDir / "auto_shutdown.sm3dlsav";
+                roRuntime.FrameCount = 2025U;
+                roProcess.PrimaryThreadState().r[4] = 0x55AA55AAU;
+                AutoSavestateOptions shutdownOpts;
+                shutdownOpts.TestWorkerDelayMs = 30U;
+                Require(TrySaveNativeA32StateAutoAsync(
+                            shutdownPath, compatibility, roRuntime, roProcess,
+                            roHost, roFrontend, roSubmission, roDsp,
+                            shutdownOpts, nullptr, &error) ==
+                            AutoSavestateStatus::Started,
+                        "shutdown auto-save start failed");
+                ReleaseAutoSavestateResources();
+                Require(!IsAutoSavestatePending(),
+                        "ReleaseAutoSavestateResources must drain and stop background worker");
+                NativeA32SavestateRuntimeState shutdownRt;
+                Require(LoadNativeA32State(
+                            shutdownPath, compatibility, shutdownRt, roProcess,
+                            roHost, roFrontend, roSubmission, roDsp, nullptr,
+                            &error) &&
+                            shutdownRt.FrameCount == 2025U &&
+                            roProcess.PrimaryThreadState().r[4] == 0x55AA55AAU,
+                        "auto-save in flight during ReleaseAutoSavestateResources must finish intact on disk");
+
+                // AutoSavestateScheduler gating tests: disabled, boot, loading, paused,
+                // modal/applet, fatal, parked read, save-journal commit, async in-flight,
+                // non-quiescent PICA, scripted run, active accumulation, and backoff.
+                AutoSavestateScheduler sched;
+                AutoSavestateGateSignals sig;
+                sig.IntervalMinutes = 0;
+                Require(!sched.Tick(1.0 / 60.0, sig) && sched.ElapsedGameplaySeconds() == 0.0,
+                        "disabled auto-save scheduler must not accumulate time");
+
+                sig.IntervalMinutes = 1; // 60 seconds
+                // Unsafe phases must NOT accumulate active gameplay time.
+                for (int i = 0; i < 60; ++i) {
+                    auto bootSig = sig; bootSig.BootOrTitlePhase = true;
+                    Require(!sched.Tick(0.5, bootSig), "must not fire or accumulate during boot");
+                    auto loadSig = sig; loadSig.LoadingPhase = true;
+                    Require(!sched.Tick(0.5, loadSig), "must not fire or accumulate during loading");
+                    auto menuSig = sig; menuSig.MenuOrPaused = true;
+                    Require(!sched.Tick(0.5, menuSig), "must not fire or accumulate while paused/menu");
+                    auto modalSig = sig; modalSig.AppletOrModalOpen = true;
+                    Require(!sched.Tick(0.5, modalSig), "must not fire or accumulate during applet/modal");
+                    auto scriptSig = sig; scriptSig.ScriptedSession = true;
+                    Require(!sched.Tick(0.5, scriptSig), "must not fire in scripted session");
+                }
+                Require(sched.ElapsedGameplaySeconds() == 0.0,
+                        "unsafe phases must not advance active gameplay timer");
+
+                // Accumulate 59.5s of clean gameplay: not due yet.
+                for (int i = 0; i < 119; ++i) {
+                    Require(!sched.Tick(0.5, sig), "must not fire before full interval");
+                }
+                // Cross 60.0s while transient blockers are set: must defer safely!
+                {
+                    auto s1 = sig; s1.AsyncSaveInFlight = true;
+                    Require(!sched.Tick(0.5, s1), "must defer while async save is in flight");
+                    auto s2 = sig; s2.ParkedFileReadInFlight = true;
+                    Require(!sched.Tick(0.016, s2), "must defer while parked file read is in flight");
+                    auto s3 = sig; s3.SaveJournalCommitPending = true;
+                    Require(!sched.Tick(0.016, s3), "must defer while save journal commit is pending");
+                    auto s4 = sig; s4.PicaQuiescent = false;
+                    Require(!sched.Tick(0.016, s4), "must defer while PICA is not quiescent");
+                    auto s5 = sig; s5.GuestRefreshInterrupted = true;
+                    Require(!sched.Tick(0.016, s5), "must defer while guest refresh is interrupted");
+                    auto s6 = sig; s6.FatalOrShuttingDown = true;
+                    Require(!sched.Tick(0.016, s6), "must never fire during shutdown/fatal");
+                }
+                // Next clean quiescent gameplay frame fires immediately!
+                Require(sched.Tick(0.016, sig),
+                        "armed auto-save must fire on first quiescent gameplay boundary");
+                sched.NoteStarted();
+                Require(sched.ElapsedGameplaySeconds() == 0.0 && !sched.Tick(0.016, sig),
+                        "NoteStarted must reset active gameplay timer");
+            }
         }
     }
 
