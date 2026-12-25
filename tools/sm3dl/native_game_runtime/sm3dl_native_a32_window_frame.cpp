@@ -1937,6 +1937,11 @@ bool NativeA32WindowSession::RunFrame() {
     StarboardCtr::TitleOverlayInput overlayInput{};
     overlayInput.Held = StarboardCtr::TitleOverlayButtonsFromGuestPad(
         overlayPad.Buttons, overlayPad.CirclePadX, overlayPad.CirclePadY);
+    const uint32_t overlayDpadHeld =
+        StarboardCtr::TitleOverlayButtonsFromGuestPad(overlayPad.Buttons, 0, 0) &
+        StarboardCtr::TitleOverlayButton::Directions;
+    overlayInput.DpadHeld = overlayDpadHeld;
+    overlayInput.DpadPressed = overlayDpadHeld & ~titleOverlayPrevDpadHeld;
     // What the guest pad itself still holds (a tap can outlast the finger):
     // a swallowed button stays swallowed until both have let go.
     const uint32_t overlayGuestHeld = overlayInput.Held;
@@ -2046,6 +2051,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
     titleOverlayPrevHeld = overlayInput.Held;
     titleOverlayPrevGuestHeld = overlayGuestHeld;
+    titleOverlayPrevDpadHeld = overlayDpadHeld;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayLastResult = overlayResult;
     if (overlayResult.SoundEffect != StarboardCtr::UiSfxEvent::None) {

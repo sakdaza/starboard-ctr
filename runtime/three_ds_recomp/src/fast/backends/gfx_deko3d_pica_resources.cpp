@@ -73,8 +73,7 @@ bool DecodeBaseLevelForUpscale(uint8_t nativeFormat, uint32_t width, uint32_t he
 
 // Bytes of the base level in the native PICA encoding (the pack hashes only these).
 size_t PicaBaseLevelBytes(uint8_t format, uint32_t width, uint32_t height) {
-    static constexpr uint8_t kBits[] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8};
-    return format < std::size(kBits) ? static_cast<size_t>(width) * height * kBits[format] / 8U : 0U;
+    return Sm3dl::PicaTextureEncodedMipSize(format, width, height).value_or(0U);
 }
 
 // Largest non-UI texture (texels) whose base level is decoded on the CPU just
@@ -698,7 +697,11 @@ void PicaResources::EnsureTexturePackConfigured() {
     ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime,
     const ::Sm3dl::Renderer::AzaharTextureRequest& firstRequest, const Renderer3ds::PicaTextureView& view,
     bool uiTexture, std::span<const uint8_t> decodedBaseRgba8,
-    const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed) {
+    const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed,
+    bool deferLargeNonUiDecode, bool* outDeferred) {
+    if (outDeferred != nullptr) {
+        *outDeferred = false;
+    }
     if (!mTexturePackLegacyFallback || missed.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing ||
         !packRuntime.PackUsesNewHash()) {
         return missed;
@@ -707,7 +710,15 @@ void PicaResources::EnsureTexturePackConfigured() {
     std::shared_ptr<Sm3dl::PicaPredecodedTexture> decoded;
     std::span<const uint8_t> rgba = decodedBaseRgba8;
     if (view.NativeFormat >= 5U && rgba.empty()) {
-        if (!uiTexture && texels > kPackLegacyFallbackMaxTexels) {
+        if (!packRuntime.MayHaveModernTexture(static_cast<uint16_t>(view.Width),
+                                              static_cast<uint16_t>(view.Height),
+                                              view.NativeFormat)) {
+            return missed;
+        }
+        if (!uiTexture && texels > kPackLegacyFallbackMaxTexels && deferLargeNonUiDecode) {
+            if (outDeferred != nullptr) {
+                *outDeferred = true;
+            }
             return missed;
         }
         decoded = Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
@@ -2018,6 +2029,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     ::Sm3dl::Renderer::AzaharTextureResolveResult pack;
     bool packChecked = false;
     bool packNeedsResolve = false;
+    bool packLegacyDeferred = false;
+    ::Sm3dl::Renderer::AzaharTextureRequest deferredPackRequest{};
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool transitionSync = packRuntime.SceneTransitionSync();
@@ -2052,8 +2065,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     .SyncWaitMs = syncWaitMs,
                     .SyncWaitBootPrewarmOnly = syncWaitBootPrewarmOnly,
                 };
+                const bool mayBypassCpuDecodeViaEtc2 =
+                    !wantUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
+                    Sm3dl::PicaEtc2UploadEnabled();
                 pack = packRuntime.ResolveOrQueue(packRequest);
-                pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, pack);
+                pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, allowUiUpscale, {}, pack,
+                                               !mayBypassCpuDecodeViaEtc2, &packLegacyDeferred);
+                if (packLegacyDeferred) {
+                    deferredPackRequest = packRequest;
+                }
                 if (syncWaitMs != 0U) {
                     mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2131,6 +2151,26 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             Log("resources: texture %ux%u format %u did not decode", view.Width, view.Height, view.NativeFormat);
         }
         return rememberFallback();
+    }
+    if (packActive && packChecked && packLegacyDeferred &&
+        pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Missing &&
+        ClassifyPicaTexture(view) == PicaTextureUse::Color) {
+        auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const auto retried = RetryPackWithLegacyHash(
+            packRuntime, deferredPackRequest, view, allowUiUpscale,
+            std::span<const uint8_t>(decoded->Mips[0]), pack);
+        if (retried.State != ::Sm3dl::Renderer::AzaharTextureResolveState::Missing) {
+            pack = retried;
+            TraceTexturePackResolve(view, allowUiUpscale, pack);
+            if (pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && pack.Replacement != nullptr) {
+                const PicaImageKey replacementKey = MakePicaReplacementImageKey(view, contentHash);
+                if (const DkResHandle handle =
+                        UploadReplacement(view, replacementKey, pack.Replacement, allowUiUpscale,
+                                          /*alreadyTimed=*/true)) {
+                    return handle;
+                }
+            }
+        }
     }
     if (packActive && !packChecked && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
