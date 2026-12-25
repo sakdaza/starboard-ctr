@@ -359,6 +359,42 @@ void TestRomFsDetection(const std::filesystem::path& root) {
         Require(MatchesExpectedLanguages(detected, expected), "CN/TW/KR RomFS: dedup/order mismatch");
     }
 
+    {  // Taiwan SM3DL layout: TwTradChinese + TwEnglish folders both map to region 6 (TW).
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("LocalizedData/TwTradChinese/LayoutData/Font.szs", 16U);
+        rom.AddFile("LocalizedData/TwEnglish/LayoutData/Font.szs", 16U);
+        const auto twPath = root / "tw_dual_romfs.bin";
+        WriteBytes(twPath, rom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        std::optional<uint8_t> region;
+        const auto detected = TryDetectGameLanguages(twPath, 0U, 0U, &error, &region);
+        const std::vector<GameLanguage> expected{
+            {"en", "English", 1U},
+            {"zh-Hant", "Traditional Chinese", 11U},
+        };
+        Require(error.empty(), "TW dual RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected), "TW dual RomFS: en + zh-Hant mismatch");
+        Require(region.has_value() && *region == 6U, "TW dual RomFS: expected TW region id 6");
+    }
+
+    {  // Regional Chinese folder aliases (TwChinese, CnChinese).
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("LocalizedData/TwChinese/MessageData/SystemMessage.szs", 16U);
+        rom.AddFile("LocalizedData/CnChinese/MessageData/SystemMessage.szs", 16U);
+        const auto aliasPath = root / "zh_alias_romfs.bin";
+        WriteBytes(aliasPath, rom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        const auto detected = TryDetectGameLanguages(aliasPath, 0U, 0U, &error);
+        const std::vector<GameLanguage> expected{
+            {"zh-Hans", "Chinese", 6U},
+            {"zh-Hant", "Traditional Chinese", 11U},
+        };
+        Require(error.empty(), "ZH alias RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected), "ZH alias RomFS: zh-Hans + zh-Hant mismatch");
+    }
+
     {  // Generic <Region>/<Region>_<Language> fallback layout.
         SyntheticRomFsBuilder rom;
         rom.AddFile("EU/EU_Common/shared.bin", 32U);

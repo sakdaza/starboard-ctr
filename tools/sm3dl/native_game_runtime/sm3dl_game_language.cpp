@@ -158,9 +158,10 @@ struct LocalizedDirEntry {
 };
 
 // Layout 1: SM3DL LocalizedData/<Dir> language directories.
-constexpr std::array<LocalizedDirEntry, 15> kLocalizedDataDirs{{
+constexpr std::array<LocalizedDirEntry, 20> kLocalizedDataDirs{{
     {"EuEnglish", kLangEn, 2U},
     {"UsEnglish", kLangEn, 1U},
+    {"TwEnglish", kLangEn, 6U},
     {"EuFrench", kLangFr, 2U},
     {"UsFrench", kLangFr, 1U},
     {"EuGerman", kLangDe, 2U},
@@ -172,7 +173,11 @@ constexpr std::array<LocalizedDirEntry, 15> kLocalizedDataDirs{{
     {"EuRussian", kLangRu, 2U},
     {"JpJapanese", kLangJa, 0U},
     {"CnSimpChinese", kLangZhHans, 4U},
+    {"CnChinese", kLangZhHans, 4U},
+    {"CnTradChinese", kLangZhHant, 4U},
     {"TwTradChinese", kLangZhHant, 6U},
+    {"TwChinese", kLangZhHant, 6U},
+    {"AsTradChinese", kLangZhHant, 6U},
     {"KrKorean", kLangKo, 5U},
 }};
 

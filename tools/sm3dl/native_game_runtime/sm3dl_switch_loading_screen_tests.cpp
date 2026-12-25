@@ -1,4 +1,5 @@
 #include "sm3dl_switch_loading_screen.h"
+#include "starboard_cjk_font_policy.h"
 
 #include <atomic>
 #include <cmath>
@@ -329,6 +330,18 @@ int main() {
         (void)RecordBootTimelineStage("");
         Require(SnapshotBootTimeline() == firstSnap,
                 "boot timeline ignores empty stage keys");
+    }
+
+    // Loading screen CJK font priority prefers regional font for ko/zh-Hans/zh-Hant.
+    {
+        using namespace Sm3dlNativeGame;
+        Require(ResolveLoadingScreenPreferCjkFirst("zh-Hant") &&
+                    ResolveLoadingScreenPreferCjkFirst("zh-Hans") &&
+                    ResolveLoadingScreenPreferCjkFirst("ko") &&
+                    !ResolveLoadingScreenPreferCjkFirst("en") &&
+                    !ResolveLoadingScreenPreferCjkFirst("ja") &&
+                    !ResolveLoadingScreenPreferCjkFirst("de"),
+                "loading screen CJK priority must prefer regional font for ko/zh-Hans/zh-Hant only");
     }
 
     std::cout << "sm3dl_switch_loading_screen_tests: ok (ttf="

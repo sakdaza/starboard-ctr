@@ -3,6 +3,7 @@
 // changing a value, the comparison-cycle bits and the file action, closing.
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_title_hooks.h"
 #include "starboard_ui_i18n.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
@@ -2114,6 +2115,231 @@ int main() {
                 "toast stack: horizontal shift ignores bottom-left vertical lift");
         Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, true, false) == 72.0F,
                 "toast stack: top-left overlay ignores bottom-left lift");
+    }
+
+    {
+        // CJK / TW (zh-Hant) & full GB2312 (zh-Hans) font ranges & Switch pl:u fallback policy.
+        using namespace Sm3dlNativeGame;
+        const auto validateRangeTable = [](const uint16_t* ranges, size_t& outCodepoints,
+                                           size_t& outHanzi) -> bool {
+            if (ranges == nullptr) return false;
+            outCodepoints = 0U;
+            outHanzi = 0U;
+            uint32_t prevHi = 0U;
+            for (size_t i = 0U; ranges[i] != 0U; i += 2U) {
+                const uint16_t lo = ranges[i];
+                const uint16_t hi = ranges[i + 1U];
+                if (hi == 0U || lo > hi) return false;
+                if (prevHi != 0U && lo <= prevHi) return false;
+                outCodepoints += static_cast<size_t>(hi - lo) + 1U;
+                for (uint32_t cp = lo; cp <= hi; ++cp) {
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++outHanzi;
+                    }
+                }
+                prevHi = hi;
+            }
+            return outCodepoints > 0U;
+        };
+
+        // 1. Full GB2312-80 (zh-Hans): 6,763 hanzi including U+956F and U+7A9F.
+        size_t gbTotal = 0U;
+        size_t gbHanzi = 0U;
+        const uint16_t* gbRanges = Gb2312SimplifiedChineseRanges();
+        Require(validateRangeTable(gbRanges, gbTotal, gbHanzi),
+                "cjk: GB2312 range table must be strictly sorted, non-overlapping, and zero-terminated");
+        Require(gbHanzi >= 6763U, "cjk: GB2312 table must cover all 6,763 Level 1+2 Simplified Chinese hanzi");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x956FU), "cjk: GB2312 must cover U+956F");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x7A9FU), "cjk: GB2312 must cover U+7A9F");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x7B80U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x4F53U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x4E2DU) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x6587U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x3001U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0xFF08U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0xFF09U),
+                "cjk: GB2312 must cover Simplified Chinese UI strings and CJK punctuation");
+
+        // 2. Full Big5 Level 1 common Traditional Chinese (zh-Hant): 5,401 common hanzi.
+        size_t b5Total = 0U;
+        size_t b5Hanzi = 0U;
+        const uint16_t* b5Ranges = Big5CommonTraditionalChineseRanges();
+        Require(validateRangeTable(b5Ranges, b5Total, b5Hanzi),
+                "cjk: Big5 L1 range table must be strictly sorted, non-overlapping, and zero-terminated");
+        Require(b5Hanzi >= 5401U, "cjk: Big5 L1 table must cover all 5,401 common Traditional Chinese hanzi");
+        const uint32_t kTwRequiredGlyphs[] = {
+            0x8A2DU, 0x5B9AU, // Settings
+            0x64CDU, 0x4F5CU, // Controls
+            0x96D9U, 0x5BE6U, 0x9A57U, // 2P Co-op (Experimental)
+            0x9707U, 0x52D5U, // HD Rumble
+            0x50B7U, 0x5BB3U, // 2P Damage
+            0x6416U, 0x687FU, // Stick
+            0x6A94U, 0x9AD4U, 0x88E1U, 0x55CEU, // Common TW UI chars
+            0x3001U, 0xFF08U, 0xFF09U, // CJK punctuation
+        };
+        for (const uint32_t cp : kTwRequiredGlyphs) {
+            Require(CjkRangeContainsCodepoint(b5Ranges, cp),
+                    "cjk: Big5 L1 table must cover SM3DL TW zh-Hant UI glyphs");
+        }
+
+        // 3. Shared UI translation corpora for zh-Hant, zh-Hans, ko, ja are non-empty and covered.
+        const auto checkAllNonAsciiCovered = [](std::string_view utf8, const uint16_t* ranges) -> bool {
+            const auto* p = reinterpret_cast<const unsigned char*>(utf8.data());
+            const auto* end = p + utf8.size();
+            size_t checked = 0U;
+            while (p < end) {
+                uint32_t cp = 0U;
+                if (*p < 0x80U) {
+                    cp = *p++;
+                } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
+                    p += 2;
+                } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                         ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                         (static_cast<uint32_t>(p[2]) & 0x3FU);
+                    p += 3;
+                } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                         ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                         ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                         (static_cast<uint32_t>(p[3]) & 0x3FU);
+                    p += 4;
+                } else {
+                    return false;
+                }
+                if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                    ++checked;
+                    if (!CjkRangeContainsCodepoint(ranges, cp)) {
+                        return false;
+                    }
+                }
+            }
+            return checked > 50U;
+        };
+        const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+        const std::string cnCorpus = CollectUiGlyphCorpus("zh-Hans");
+        const std::string koCorpus = CollectUiGlyphCorpus("ko");
+        const std::string jaCorpus = CollectUiGlyphCorpus("ja");
+        Require(!twCorpus.empty() && !cnCorpus.empty() && !koCorpus.empty() && !jaCorpus.empty(),
+                "cjk: UI glyph corpora must be non-empty for zh-Hant, zh-Hans, ko, ja");
+        Require(checkAllNonAsciiCovered(twCorpus, b5Ranges),
+                "cjk: every hanzi in zh-Hant shared UI corpus must be covered by Big5 L1 ranges");
+        Require(checkAllNonAsciiCovered(cnCorpus, gbRanges),
+                "cjk: every hanzi in zh-Hans shared UI corpus must be covered by GB2312 ranges");
+
+        // 4. Required body font script detection includes AutoLanguageCode and rejects stale cache.
+        {
+            const std::array<std::string_view, 1> enOnly{"en"};
+            const BodyFontScriptNeeds twAuto =
+                ComputeRequiredBodyFontScripts("en", "en", "zh-Hant", enOnly);
+            Require(twAuto.ZhHant && twAuto.AnyCjk() && !twAuto.ZhHans && !twAuto.Korean && !twAuto.Japanese,
+                    "cjk: AutoLanguageCode=zh-Hant must mark ZhHant required even when boot/selected=en");
+            const BodyFontScriptNeeds cachedEn =
+                ComputeRequiredBodyFontScripts("en", "en", "en", enOnly);
+            Require(!cachedEn.Satisfies(twAuto),
+                    "cjk: stale preloaded script set must not satisfy newly required zh-Hant");
+            Require(twAuto.Satisfies(cachedEn) && twAuto.Satisfies(twAuto),
+                    "cjk: superset preloaded script set satisfies subset requirement");
+            const std::array<std::string_view, 4> multiCjk{"ja", "ko", "zh-Hans", "zh-Hant"};
+            const BodyFontScriptNeeds allCjk =
+                ComputeRequiredBodyFontScripts("en", "zh-Hant", "zh-Hant", multiCjk);
+            Require(allCjk.Japanese && allCjk.Korean && allCjk.ZhHans && allCjk.ZhHant,
+                    "cjk: AvailableLanguages marks all four CJK scripts required");
+            Require(RequiresSystemScriptBodyFont(twAuto, "en"),
+                    "cjk: zh-Hant requires Switch system body font");
+        }
+
+        // 5. Switch pl:u merge priority and guaranteed Standard trailing fallback rules.
+        {
+            // Stock Switch TW dump (zh-Hant active): ZhHant -> ZhHansExt -> Standard fallback.
+            const BodyFontScriptNeeds twOnly{false, false, false, false, true};
+            const BodyFontSlotAvailability stockTw{true, false, false, true, true};
+            const auto twPlan = BuildCjkMergePlan(twOnly, "zh-Hant", stockTw);
+            Require(twPlan.size() == 3U &&
+                        twPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        twPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        twPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: stock Switch TW must merge ZhHant first, then ZhHansExt, then Standard fallback");
+
+            // Missing/corrupt TW font with CN fallback + Standard: ZhHans -> ZhHansExt -> Standard.
+            const BodyFontSlotAvailability fallbackTw{true, false, true, true, false};
+            const auto twFallbackPlan = BuildCjkMergePlan(twOnly, "zh-Hant", fallbackTw);
+            Require(twFallbackPlan.size() == 3U &&
+                        twFallbackPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHans, BodyFontRangeGroup::ZhHant} &&
+                        twFallbackPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        twFallbackPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: missing Switch TW font must fall back through ZhHans -> ZhHansExt -> Standard");
+
+            // Unified TTF (desktop / config/menu_font.ttf): Standard alone still receives ZhHant & ZhHans.
+            const BodyFontScriptNeeds cnAndTw{false, false, false, true, true};
+            const BodyFontSlotAvailability unifiedOnly{true, false, false, false, false};
+            const auto unifiedPlan = BuildCjkMergePlan(cnAndTw, "zh-Hans", unifiedOnly);
+            Require(unifiedPlan.size() == 2U &&
+                        unifiedPlan[0] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHans} &&
+                        unifiedPlan[1] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: unified TTF must still receive full GB2312 and Big5 L1 ranges");
+
+            // Stock Switch CN (zh-Hans active): ZhHans -> ZhHansExt -> Standard.
+            const BodyFontScriptNeeds cnOnly{false, false, false, true, false};
+            const BodyFontSlotAvailability stockCn{true, false, true, true, false};
+            const auto cnPlan = BuildCjkMergePlan(cnOnly, "zh-Hans", stockCn);
+            Require(cnPlan.size() == 3U &&
+                        cnPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHans, BodyFontRangeGroup::ZhHans} &&
+                        cnPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHans} &&
+                        cnPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHans},
+                    "cjk: stock Switch CN must merge ZhHans -> ZhHansExt -> Standard");
+
+            // Multi-language build with ja + zh-Hant while zh-Hant is active: defer ja so TW glyphs win first.
+            const BodyFontScriptNeeds jaAndTw{true, false, false, false, true};
+            Require(ShouldDeferJapaneseBaseRange(jaAndTw, "zh-Hant") &&
+                        !ShouldDeferJapaneseBaseRange(jaAndTw, "ja") &&
+                        !ShouldDeferJapaneseBaseRange(jaAndTw, "en"),
+                    "cjk: defer Japanese base range only when Chinese UI is active");
+            const auto jaTwPlan = BuildCjkMergePlan(jaAndTw, "zh-Hant", stockTw);
+            Require(jaTwPlan.size() == 4U &&
+                        jaTwPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        jaTwPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::Japanese} &&
+                        jaTwPlan[3] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: active zh-Hant must claim Traditional glyphs before deferred Standard Japanese pass");
+
+            // Stock Switch KR (ko active): Korean -> Standard fallback.
+            const BodyFontScriptNeeds koOnly{false, false, true, false, false};
+            const BodyFontSlotAvailability stockKo{true, true, false, false, false};
+            const auto koPlan = BuildCjkMergePlan(koOnly, "ko", stockKo);
+            Require(koPlan.size() == 2U &&
+                        koPlan[0] == BodyFontMergePass{BodyFontSlot::Korean, BodyFontRangeGroup::Korean} &&
+                        koPlan[1] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::Korean},
+                    "cjk: stock Switch KR must merge Korean -> Standard fallback");
+
+            // Script probe codepoints: non-empty for primary scripts, empty for ExtChineseSimplified symbol font.
+            Require(!ScriptProbeCodepoints(BodyFontSlot::Standard).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::Korean).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::ZhHans).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::ZhHant).empty() &&
+                        ScriptProbeCodepoints(BodyFontSlot::ZhHansExt).empty(),
+                    "cjk: script probe codepoint policy matches Switch shared font contents");
+        }
+
+        // 6. Regional game-font archive and message-font fallback candidates.
+        {
+            const auto configured = StarboardCtr::TitleIdentity{}.GameFontArchives();
+            const auto expanded = ExpandGameFontArchiveCandidates(configured);
+            Require(expanded.size() == configured.size() + 3U &&
+                        expanded[0] == configured[0] &&
+                        expanded[expanded.size() - 3U] == "LocalizedData/TwEnglish/LayoutData/Font.szs" &&
+                        expanded[expanded.size() - 2U] == "LocalizedData/TwChinese/LayoutData/Font.szs" &&
+                        expanded[expanded.size() - 1U] == "LocalizedData/CnChinese/LayoutData/Font.szs",
+                    "cjk: SM3DL archive expansion preserves configured order and adds TW/CN regional fallbacks");
+            const auto textNames = BuildTextFontNameCandidates("MessageFont18.bcfnt");
+            Require(textNames.size() == 5U &&
+                        textNames[0] == "MessageFont18.bcfnt" &&
+                        textNames[1] == "MessageFont16.bcfnt" &&
+                        textNames[2] == "MessageFont20.bcfnt" &&
+                        textNames[3] == "MessageFont14.bcfnt" &&
+                        textNames[4] == "@largest-font",
+                    "cjk: message font candidate chain handles regional MessageFont16/20/14/@largest-font fallbacks");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
