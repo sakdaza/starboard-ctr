@@ -2342,6 +2342,105 @@ int main() {
         }
     }
 
+    // Rolling Auto-Savestate Settings row persistence, reset, and 12-language UI i18n.
+    {
+        Require(ParseAutoSaveIntervalIndex(std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalIndex("0") == 0 &&
+                    ParseAutoSaveIntervalIndex("off") == 0 &&
+                    ParseAutoSaveIntervalIndex("1") == 1 &&
+                    ParseAutoSaveIntervalIndex("3") == 2 &&
+                    ParseAutoSaveIntervalIndex("5") == 3 &&
+                    ParseAutoSaveIntervalIndex("10") == 4 &&
+                    ParseAutoSaveIntervalIndex(" 5\n") == 3 &&
+                    ParseAutoSaveIntervalIndex("15") == 4,
+                "autosave: ParseAutoSaveIntervalIndex parses config/autosave_interval_min cleanly");
+        Require(AutoSaveIntervalMinutesForIndex(0) == 0 &&
+                    AutoSaveIntervalMinutesForIndex(1) == 1 &&
+                    AutoSaveIntervalMinutesForIndex(2) == 3 &&
+                    AutoSaveIntervalMinutesForIndex(3) == 5 &&
+                    AutoSaveIntervalMinutesForIndex(4) == 10,
+                "autosave: AutoSaveIntervalMinutesForIndex maps Off/1/3/5/10 min");
+
+        std::vector<Row> rows;
+        {
+            Row r;
+            r.Key = r.File = "autosave_interval_min";
+            r.Label = "Auto-save interval";
+            r.Category = "Save states";
+            r.When = Applies::Now;
+            r.Values = {
+                {"Off", std::nullopt, 0U},
+                {"1 min", std::string("1"), 0U},
+                {"3 min", std::string("3"), 0U},
+                {"5 min", std::string("5"), 0U},
+                {"10 min", std::string("10"), 0U},
+            };
+            r.Configured = r.Current = 0;
+            r.DefaultValue = 0;
+            r.Resettable = true;
+            rows.push_back(std::move(r));
+        }
+        Menu menu(std::move(rows));
+        const auto ch1 = menu.SetRowValue("autosave_interval_min", 1);
+        const auto ch2 = menu.SetRowValue("autosave_interval_min", 2);
+        const auto ch3 = menu.SetRowValue("autosave_interval_min", 3);
+        const auto ch4 = menu.SetRowValue("autosave_interval_min", 4);
+        Require(ch1.has_value() && ch2.has_value() && ch3.has_value() && ch4.has_value() &&
+                    menu.Find("autosave_interval_min")->Values[1].FileText == std::optional<std::string>("1") &&
+                    menu.Find("autosave_interval_min")->Values[2].FileText == std::optional<std::string>("3") &&
+                    menu.Find("autosave_interval_min")->Values[3].FileText == std::optional<std::string>("5") &&
+                    menu.Find("autosave_interval_min")->Values[4].FileText == std::optional<std::string>("10") &&
+                    menu.FileText(ch4->RowIndex) == std::optional<std::string>("10"),
+                "autosave: autosave_interval_min row persists 1/3/5/10");
+        const auto resetChanges = menu.ResetActiveCategory();
+        Require(resetChanges.size() == 1U &&
+                    menu.Find("autosave_interval_min")->Current == 0 &&
+                    !menu.FileText(ch4->RowIndex).has_value(),
+                "autosave: ResetActiveCategory resets autosave_interval_min to Off and deletes config file");
+
+        using namespace Sm3dlNativeGame;
+        constexpr std::array<const char*, 11> kNonEnLangs{
+            "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+        };
+        constexpr std::array<const char*, 11> kRequiredKeys{
+            "Auto-save interval",
+            "Auto-saved",
+            "Periodically save in the background to rolling Auto 1-3 slots",
+            "Rolling auto-save slot - enable Auto-save interval below",
+            "Waiting for next background auto-save",
+            "Press A or X to load, R to copy to a slot, or Y to delete",
+            "Copy Auto save to slot",
+            "Copy Auto save",
+            "Auto slot is empty",
+            "Could not copy Auto save",
+            "1 min",
+        };
+        for (const char* lang : kNonEnLangs) {
+            for (const char* key : kRequiredKeys) {
+                const char* tr = TranslateUiText(key, lang);
+                const std::string msg =
+                    std::string("autosave i18n missing static key '") + key + "' for " + lang;
+                Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+            }
+            const std::string copied = TranslateUiDynamic("Copied Auto 1 to Slot 1", lang);
+            const std::string overwrite = TranslateUiDynamic("Overwrite Slot 2 with Auto 1?", lang);
+            const std::string justNow = TranslateUiDynamic("Just now  14:32", lang);
+            const std::string minsAgo = TranslateUiDynamic("3m ago  14:29", lang);
+            const std::string hrsAgo = TranslateUiDynamic("2h ago  12:32", lang);
+            const std::string dynMsg =
+                std::string("autosave i18n dynamic templates must translate for ") + lang;
+            Require(copied != "Copied Auto 1 to Slot 1" &&
+                        overwrite != "Overwrite Slot 2 with Auto 1?" &&
+                        justNow != "Just now  14:32" &&
+                        minsAgo != "3m ago  14:29" &&
+                        hrsAgo != "2h ago  12:32",
+                    dynMsg.c_str());
+        }
+        Require(TranslateUiText("Auto-save interval", "en") == nullptr &&
+                    TranslateUiDynamic("Auto-save interval", "en") == "Auto-save interval",
+                "autosave i18n keeps English source text verbatim for en");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

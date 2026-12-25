@@ -171,6 +171,45 @@ std::string FormatSavestateTimestamp(std::filesystem::file_time_type ftime) {
     return std::string(buf);
 }
 
+std::string FormatAutoSavestateTimestamp(std::filesystem::file_time_type ftime) {
+    using namespace std::chrono;
+    const auto nowSys = system_clock::now();
+    const auto sctp = time_point_cast<system_clock::duration>(
+        ftime - std::filesystem::file_time_type::clock::now() + nowSys);
+    const std::time_t tt = system_clock::to_time_t(sctp);
+    const std::time_t nowTt = system_clock::to_time_t(nowSys);
+    std::tm fileTm{};
+    std::tm nowTm{};
+#if defined(_WIN32)
+    if (localtime_s(&fileTm, &tt) != 0 || localtime_s(&nowTm, &nowTt) != 0) {
+        return "Saved";
+    }
+#else
+    if (localtime_r(&tt, &fileTm) == nullptr || localtime_r(&nowTt, &nowTm) == nullptr) {
+        return "Saved";
+    }
+#endif
+    char timeBuf[16]{};
+    std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", fileTm.tm_hour, fileTm.tm_min);
+    const int64_t ageSec = static_cast<int64_t>(nowTt - tt);
+    char buf[48]{};
+    if (ageSec >= 0 && ageSec < 60) {
+        std::snprintf(buf, sizeof(buf), "Just now  %s", timeBuf);
+    } else if (ageSec >= 60 && ageSec < 3600) {
+        std::snprintf(buf, sizeof(buf), "%dm ago  %s", static_cast<int>(ageSec / 60), timeBuf);
+    } else if (ageSec >= 3600 && ageSec < 86400 &&
+               fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday) {
+        std::snprintf(buf, sizeof(buf), "%dh ago  %s", static_cast<int>(ageSec / 3600), timeBuf);
+    } else {
+        static constexpr const char* kMonths[12]{
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        const char* mon = (fileTm.tm_mon >= 0 && fileTm.tm_mon < 12) ? kMonths[fileTm.tm_mon] : "???";
+        std::snprintf(buf, sizeof(buf), "Saved  %s %02d", mon, fileTm.tm_mday);
+    }
+    return std::string(buf);
+}
+
 Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, uint32_t bit,
           std::optional<std::string> offText = std::nullopt, std::string onText = "1") {
     Row row;
@@ -277,6 +316,11 @@ void RefreshSavestateSlotCache(State& state) {
         info.Occupied = false;
         info.StatusText = "Empty";
     }
+    for (auto& autoInfo : state.AutoSavestateSlotInfos) {
+        autoInfo.Occupied = false;
+        autoInfo.FilePath.clear();
+        autoInfo.StatusText = "Empty";
+    }
     if (state.Savestates == nullptr) return;
     std::unordered_set<std::string> dirFiles;
     bool haveDirListing = false;
@@ -317,17 +361,38 @@ void RefreshSavestateSlotCache(State& state) {
             slot.StatusText = "Empty";
         }
     }
+    bool anyAutoFilePresent = !haveDirListing;
+    if (haveDirListing) {
+        for (const char* name : kAutoSavestateRingFiles) {
+            if (dirFiles.contains(std::string(name))) {
+                anyAutoFilePresent = true;
+                break;
+            }
+        }
+    }
+    if (anyAutoFilePresent) {
+        const auto autoEntries = state.Savestates->ListAutoSavesNewestFirst();
+        const size_t count = std::min(autoEntries.size(), state.AutoSavestateSlotInfos.size());
+        for (size_t i = 0U; i < count; ++i) {
+            auto& dst = state.AutoSavestateSlotInfos[i];
+            dst.Occupied = autoEntries[i].Occupied;
+            dst.FilePath = autoEntries[i].Path;
+            dst.StatusText = autoEntries[i].Occupied
+                                 ? FormatAutoSavestateTimestamp(autoEntries[i].Modified)
+                                 : std::string("Empty");
+        }
+    }
 }
 
 void BumpLiveDisplayRevision(State& state) noexcept {
     state.LiveDisplayRevision.fetch_add(1U, std::memory_order_release);
 }
 
-void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slotIndex,
-                               bool fromMenu = true) {
-    if (state.Savestates == nullptr) return;
-    const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
-    const auto path = SavestateSlotPath(*state.Savestates, slot);
+void QueueInteractiveSavestatePath(State& state, SavestateRequestKind kind,
+                                   const std::filesystem::path& path,
+                                   std::string logTag,
+                                   bool fromMenu = true) {
+    if (state.Savestates == nullptr || path.empty()) return;
     const bool hotCacheLoad =
         kind == SavestateRequestKind::Load && Sm3dlNativeGame::HasHotSavestateCache(path);
     if (hotCacheLoad) {
@@ -346,58 +411,62 @@ void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slot
         state.TheMenu.SetOpen(false);
         state.CloseWaitButtonRelease = true;
     }
-    state.LogLines.push_back(
-        std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
-                                                       : "savestate_load=slot_") +
-        std::to_string(slot));
+    state.LogLines.push_back(std::move(logTag));
 }
 
-bool CopyQuickSavestateToSlot(State& state, int targetSlot) {
-    if (state.Savestates == nullptr || targetSlot < 1 || targetSlot >= kSavestateSlotCount) {
+void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slotIndex,
+                               bool fromMenu = true) {
+    if (state.Savestates == nullptr) return;
+    const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
+    const auto path = SavestateSlotPath(*state.Savestates, slot);
+    QueueInteractiveSavestatePath(
+        state, kind, path,
+        std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
+                                                       : "savestate_load=slot_") +
+            std::to_string(slot),
+        fromMenu);
+}
+
+bool CopySavestateToManualSlot(State& state, int sourceAutoIdx, int targetSlot) {
+    const bool fromAuto = (sourceAutoIdx >= 0 && sourceAutoIdx < kAutoSavestateSlotCount);
+    const int minTarget = fromAuto ? 0 : 1;
+    if (state.Savestates == nullptr || targetSlot < minTarget || targetSlot >= kSavestateSlotCount) {
         return false;
     }
     (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
-    const auto srcPath = SavestateSlotPath(*state.Savestates, 0);
+    const auto srcPath = fromAuto
+                             ? state.AutoSavestateSlotInfos[static_cast<size_t>(sourceAutoIdx)].FilePath
+                             : SavestateSlotPath(*state.Savestates, 0);
     const auto dstPath = SavestateSlotPath(*state.Savestates, targetSlot);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(srcPath, ec) || ec) {
-        SetStatusToast(state, "Quick slot is empty", 2.4F);
+    if (srcPath.empty() || !std::filesystem::is_regular_file(srcPath, ec) || ec) {
+        SetStatusToast(state, fromAuto ? "Auto slot is empty" : "Quick slot is empty", 2.4F);
         return false;
     }
-    if (!dstPath.parent_path().empty()) {
-        std::filesystem::create_directories(dstPath.parent_path(), ec);
-    }
-    auto tmpPath = dstPath;
-    tmpPath += ".copy-tmp";
-    std::filesystem::remove(tmpPath, ec);
-    ec.clear();
-    std::filesystem::copy_file(srcPath, tmpPath, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
-        std::filesystem::remove(tmpPath, ec);
-        SetStatusToast(state, "Could not copy Quick save", 2.6F);
-        return false;
-    }
-    std::filesystem::rename(tmpPath, dstPath, ec);
-    if (ec) {
-        std::error_code rmEc;
-        std::filesystem::remove(dstPath, rmEc);
-        ec.clear();
-        std::filesystem::rename(tmpPath, dstPath, ec);
-    }
-    if (ec) {
-        std::error_code rmEc;
-        std::filesystem::remove(tmpPath, rmEc);
-        SetStatusToast(state, "Could not copy Quick save", 2.6F);
+    std::string copyErr;
+    if (!SavestateLibrary::CopySavestateFileAtomically(srcPath, dstPath, &copyErr)) {
+        SetStatusToast(state,
+                       fromAuto ? "Could not copy Auto save" : "Could not copy Quick save",
+                       2.6F);
         return false;
     }
     Sm3dlNativeGame::ClearHotSavestateCache();
     RefreshSavestateSlotCache(state);
     StarboardCtr::HdRumble::TriggerPreset(
         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-    SetStatusToast(state,
-                   std::string("Copied Quick to ") + kSavestateSlotLabels[static_cast<size_t>(targetSlot)],
-                   2.6F);
-    state.LogLines.push_back("savestate_copy_quick=slot_" + std::to_string(targetSlot));
+    const char* dstLabel = kSavestateSlotLabels[static_cast<size_t>(targetSlot)];
+    if (fromAuto) {
+        SetStatusToast(state,
+                       std::string("Copied ") +
+                           kAutoSavestateSlotLabels[static_cast<size_t>(sourceAutoIdx)] +
+                           " to " + dstLabel,
+                       2.6F);
+        state.LogLines.push_back("savestate_copy_auto_" + std::to_string(sourceAutoIdx) +
+                                 "=slot_" + std::to_string(targetSlot));
+    } else {
+        SetStatusToast(state, std::string("Copied Quick to ") + dstLabel, 2.6F);
+        state.LogLines.push_back("savestate_copy_quick=slot_" + std::to_string(targetSlot));
+    }
     return true;
 }
 
@@ -927,9 +996,10 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // Dedicated Save states tab: 5 direct slot rows (Quick, Slot 1..4) plus
-        // default-off Quick shortcuts toggle (L3 + L / R). Hidden automatically
-        // when no SavestateLibrary is injected.
+        // Dedicated Save states tab: 5 direct slot rows (Quick, Slot 1..4),
+        // 3 rolling background auto-save slots (Auto 1..3), Auto-save interval,
+        // and default-off Quick shortcuts toggle (L3 + L / R). Hidden
+        // automatically when no SavestateLibrary is injected.
         const bool hasSavestates = Get().Savestates != nullptr;
         for (int s = 0; s < kSavestateSlotCount; ++s) {
             Row slotRow;
@@ -941,6 +1011,38 @@ std::vector<Row> MakeRows() {
             slotRow.Values = {{"Empty", std::nullopt, 0U}};
             slotRow.Resettable = false;
             rows.push_back(std::move(slotRow));
+        }
+        for (int a = 0; a < kAutoSavestateSlotCount; ++a) {
+            Row autoRow;
+            autoRow.Key = kAutoSavestateSlotKeys[static_cast<size_t>(a)];
+            autoRow.File.clear();
+            autoRow.Label = kAutoSavestateSlotLabels[static_cast<size_t>(a)];
+            autoRow.When = Applies::Now;
+            autoRow.Hidden = !hasSavestates;
+            autoRow.Values = {{"Empty", std::nullopt, 0U}};
+            autoRow.Resettable = false;
+            rows.push_back(std::move(autoRow));
+        }
+        {
+            Row intervalRow;
+            intervalRow.Key = intervalRow.File = "autosave_interval_min";
+            intervalRow.Label = "Auto-save interval";
+            intervalRow.When = Applies::Now;
+            intervalRow.Hidden = !hasSavestates;
+            intervalRow.Values = {
+                {"Off", std::nullopt, 0U},
+                {"1 min", std::string("1"), 0U},
+                {"3 min", std::string("3"), 0U},
+                {"5 min", std::string("5"), 0U},
+                {"10 min", std::string("10"), 0U},
+            };
+            const auto text = ReadSetting("autosave_interval_min", "SM3DL_AUTOSAVE_INTERVAL_MIN");
+            const int idx = ParseAutoSaveIntervalIndex(
+                text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt);
+            intervalRow.Configured = intervalRow.Current = idx;
+            intervalRow.DefaultValue = 0;
+            intervalRow.Resettable = true;
+            rows.push_back(std::move(intervalRow));
         }
         Row shortcutsRow;
         shortcutsRow.Key = shortcutsRow.File = "savestate_shortcuts";
@@ -1740,6 +1842,11 @@ std::vector<Row> MakeRows() {
     for (int s = 0; s < kSavestateSlotCount; ++s) {
         placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
     }
+    for (int a = 0; a < kAutoSavestateSlotCount; ++a) {
+        placements.push_back({kAutoSavestateSlotKeys[static_cast<size_t>(a)], "Save states", ""});
+    }
+    placements.push_back({"autosave_interval_min", "Save states",
+                          "Periodically save in the background to rolling Auto 1-3 slots"});
     placements.push_back({"savestate_shortcuts", "Save states",
                           "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
 
@@ -2969,6 +3076,17 @@ void Apply(State& state, const Change& change) {
         }
         return;
     }
+    if (const int autoIdx = AutoSavestateSlotIndexFromKey(row.Key); autoIdx >= 0) {
+        if (state.Savestates != nullptr) {
+            const auto& info = state.AutoSavestateSlotInfos[static_cast<size_t>(autoIdx)];
+            if (info.Occupied && !info.FilePath.empty()) {
+                QueueInteractiveSavestatePath(
+                    state, SavestateRequestKind::Load, info.FilePath,
+                    "savestate_load=auto_" + std::to_string(autoIdx));
+            }
+        }
+        return;
+    }
     if (row.Key == "language") {
         const Value& chosen = row.Values[static_cast<size_t>(row.Current)];
         if (row.Current == 0 || !chosen.FileText.has_value() || chosen.FileText->empty()) {
@@ -2977,6 +3095,12 @@ void Apply(State& state, const Change& change) {
                                                : state.AutoLanguageCode;
         } else {
             state.SelectedUiLanguageCode = *chosen.FileText;
+        }
+    }
+    if (row.Key == "autosave_interval_min") {
+        state.AutoSaveIntervalMinutes = AutoSaveIntervalMinutesForIndex(row.Current);
+        if (state.AutoSaveIntervalMinutes <= 0) {
+            Sm3dlNativeGame::ReleaseAutoSavestateResources();
         }
     }
     if (row.Key == "savestate_shortcuts") {
@@ -3485,6 +3609,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences(
             Sm3dl::Renderer::ParseTexturePackPreferences(*packPrefsText));
     }
+    if (const Row* row = state.TheMenu.Find("autosave_interval_min")) {
+        state.AutoSaveIntervalMinutes = AutoSaveIntervalMinutesForIndex(row->Current);
+    }
     if (const Row* row = state.TheMenu.Find("savestate_shortcuts")) {
         state.SavestateShortcuts = row->Current == 1;
     }
@@ -3876,7 +4003,9 @@ bool Sample(Buttons buttons) {
             } else if (kind == ConfirmKind::OverwriteSavestate) {
                 QueueInteractiveSavestate(state, SavestateRequestKind::Save, targetSlot);
             } else if (kind == ConfirmKind::CopyQuickToSlot) {
-                (void)CopyQuickSavestateToSlot(state, targetSlot);
+                (void)CopySavestateToManualSlot(state, -1, targetSlot);
+            } else if (kind == ConfirmKind::CopyAutoToSlot) {
+                (void)CopySavestateToManualSlot(state, state.CopyModalSourceAutoIndex, targetSlot);
             } else if (kind == ConfirmKind::DeleteSavestate) {
                 if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kSavestateSlotCount) {
                     (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
@@ -3893,6 +4022,23 @@ bool Sample(Buttons buttons) {
                                        : std::string("Could not delete slot"),
                                    2.6F);
                     state.LogLines.push_back("savestate_delete=slot_" + std::to_string(targetSlot));
+                }
+            } else if (kind == ConfirmKind::DeleteAutoSavestate) {
+                if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kAutoSavestateSlotCount) {
+                    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+                    const auto path = state.AutoSavestateSlotInfos[static_cast<size_t>(targetSlot)].FilePath;
+                    std::error_code ec;
+                    const bool removed = !path.empty() && std::filesystem::remove(path, ec);
+                    Sm3dlNativeGame::ClearHotSavestateCache();
+                    RefreshSavestateSlotCache(state);
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                    SetStatusToast(state,
+                                   (removed && !ec)
+                                       ? (std::string("Deleted ") + kAutoSavestateSlotLabels[static_cast<size_t>(targetSlot)])
+                                       : std::string("Could not delete slot"),
+                                   2.6F);
+                    state.LogLines.push_back("savestate_delete=auto_" + std::to_string(targetSlot));
                 }
             }
         }
@@ -3926,27 +4072,40 @@ bool Sample(Buttons buttons) {
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
+        const bool fromAuto =
+            (state.CopyModalSourceAutoIndex >= 0 &&
+             state.CopyModalSourceAutoIndex < kAutoSavestateSlotCount);
+        const int minTarget = fromAuto ? 0 : 1;
         if (upEdge && !downEdge) {
             state.CopyQuickModalCursor =
-                (state.CopyQuickModalCursor <= 1) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
+                (state.CopyQuickModalCursor <= minTarget) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (downEdge && !upEdge) {
             state.CopyQuickModalCursor =
-                (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? 1 : (state.CopyQuickModalCursor + 1);
+                (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? minTarget : (state.CopyQuickModalCursor + 1);
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (aEdge) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
-            const int targetSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
+            const int targetSlot = std::clamp(state.CopyQuickModalCursor, minTarget, kSavestateSlotCount - 1);
             state.CopyQuickModalOpen = false;
             state.ConfirmWaitRelease = true;
             if (state.SavestateSlotInfos[static_cast<size_t>(targetSlot)].Occupied) {
                 const char* slotName = kSavestateSlotLabels[static_cast<size_t>(targetSlot)];
-                state.ConfirmModal.Show(
-                    ConfirmKind::CopyQuickToSlot, "Copy Quick save",
-                    std::string("Overwrite ") + slotName + " with Quick save?", "Copy", true,
-                    state.TheMenu.Selected(), targetSlot);
+                if (fromAuto) {
+                    const char* autoName =
+                        kAutoSavestateSlotLabels[static_cast<size_t>(state.CopyModalSourceAutoIndex)];
+                    state.ConfirmModal.Show(
+                        ConfirmKind::CopyAutoToSlot, "Copy Auto save",
+                        std::string("Overwrite ") + slotName + " with " + autoName + "?",
+                        "Copy", true, state.TheMenu.Selected(), targetSlot);
+                } else {
+                    state.ConfirmModal.Show(
+                        ConfirmKind::CopyQuickToSlot, "Copy Quick save",
+                        std::string("Overwrite ") + slotName + " with Quick save?", "Copy", true,
+                        state.TheMenu.Selected(), targetSlot);
+                }
             } else {
-                (void)CopyQuickSavestateToSlot(state, targetSlot);
+                (void)CopySavestateToManualSlot(state, state.CopyModalSourceAutoIndex, targetSlot);
             }
         } else if (bEdge || buttons.Key) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
@@ -4283,6 +4442,7 @@ bool Sample(Buttons buttons) {
                         }
                         if (rEdge && slotIdx == 0) {
                             state.CopyQuickModalOpen = true;
+                            state.CopyModalSourceAutoIndex = -1;
                             state.CopyQuickModalCursor = 1;
                             // Default-highlight the first empty target slot when available.
                             for (int s = 1; s < kSavestateSlotCount; ++s) {
@@ -4302,6 +4462,46 @@ bool Sample(Buttons buttons) {
                             state.ConfirmModal.Show(
                                 ConfirmKind::DeleteSavestate, "Delete save state",
                                 std::string("Delete ") + slotName + "?", "Delete", true, sel, slotIdx);
+                            return true;
+                        }
+                    }
+                } else if (const int autoIdx = AutoSavestateSlotIndexFromKey(rows[sel].Key); autoIdx >= 0) {
+                    const auto& info = state.AutoSavestateSlotInfos[static_cast<size_t>(autoIdx)];
+                    if (info.Occupied && !info.FilePath.empty()) {
+                        const char* autoName = kAutoSavestateSlotLabels[static_cast<size_t>(autoIdx)];
+                        if (xEdge) {
+                            QueueInteractiveSavestatePath(
+                                state, SavestateRequestKind::Load, info.FilePath,
+                                "savestate_load=auto_" + std::to_string(autoIdx));
+                            return true;
+                        }
+                        if (rEdge) {
+                            state.CopyQuickModalOpen = true;
+                            state.CopyModalSourceAutoIndex = autoIdx;
+                            state.CopyQuickModalCursor = 1;
+                            // Prefer the first empty permanent slot (Slot 1..4, then Quick).
+                            bool foundEmpty = false;
+                            for (int s = 1; s < kSavestateSlotCount; ++s) {
+                                if (!state.SavestateSlotInfos[static_cast<size_t>(s)].Occupied) {
+                                    state.CopyQuickModalCursor = s;
+                                    foundEmpty = true;
+                                    break;
+                                }
+                            }
+                            if (!foundEmpty && !state.SavestateSlotInfos[0].Occupied) {
+                                state.CopyQuickModalCursor = 0;
+                            }
+                            state.CopyQuickModalWaitRelease = true;
+                            state.CopyQuickModalPrevUp = buttons.Up;
+                            state.CopyQuickModalPrevDown = buttons.Down;
+                            state.CopyQuickModalPrevA = buttons.A;
+                            state.CopyQuickModalPrevB = buttons.B;
+                            return true;
+                        }
+                        if (yEdge) {
+                            state.ConfirmModal.Show(
+                                ConfirmKind::DeleteAutoSavestate, "Delete save state",
+                                std::string("Delete ") + autoName + "?", "Delete", true, sel, autoIdx);
                             return true;
                         }
                     }
@@ -4635,11 +4835,16 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
         for (const char* slotKey : kSavestateSlotKeys) {
             (void)state.TheMenu.SetRowHidden(slotKey, hidden);
         }
+        for (const char* autoKey : kAutoSavestateSlotKeys) {
+            (void)state.TheMenu.SetRowHidden(autoKey, hidden);
+        }
+        (void)state.TheMenu.SetRowHidden("autosave_interval_min", hidden);
         (void)state.TheMenu.SetRowHidden("savestate_shortcuts", hidden);
         RefreshSavestateSlotCache(state);
     }
 }
 bool SavestateShortcutsOn() { return Get().SavestateShortcuts; }
+int AutoSaveIntervalMinutes() noexcept { return Get().AutoSaveIntervalMinutes; }
 const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
 bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons) {
     return Get().TheMenu.IsComboHeld(buttons);
@@ -4855,6 +5060,7 @@ std::optional<MiiPickerResult> ConsumeMiiPickerResult() {
 
 void Shutdown() {
     State& state = Get();
+    Sm3dlNativeGame::ReleaseAutoSavestateResources();
     FlushPendingTexturePackFile(state);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     state.UpdaterCancel.store(true, std::memory_order_release);

@@ -491,6 +491,7 @@ void NativeA32WindowSession::Run() {
 
 NativeA32WindowSession::~NativeA32WindowSession() {
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+  Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
@@ -535,6 +536,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 
 void NativeA32WindowSession::Finish() {
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+  Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();

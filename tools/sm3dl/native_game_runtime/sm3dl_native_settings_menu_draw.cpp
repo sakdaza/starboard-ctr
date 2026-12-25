@@ -1690,10 +1690,24 @@ void DrawMenuImpl(State& state, float width, float height) {
                 btnBorder = selected ? dangerCol : WithAlpha(dangerCol, 150);
                 btnText = selected ? IM_COL32(255, 255, 255, 255) : dangerCol;
             }
+            std::string dynamicBtnLabel;
             if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
                 const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
                 btnLabel = TranslateUiCStr(slotInfo.StatusText.c_str(), uiLang);
                 if (slotInfo.Occupied) {
+                    btnFill = selected ? kOn : kControlSurface;
+                    btnBorder = selected ? kOn : WithAlpha(kOn, 165);
+                    btnText = selected ? ContrastTextOn(kOn) : kOn;
+                } else {
+                    btnFill = kControlSurface;
+                    btnBorder = selected ? WithAlpha(kSelectRim, 170) : kDivider;
+                    btnText = kNoteText;
+                }
+            } else if (const int autoIdx = AutoSavestateSlotIndexFromKey(row.Key); autoIdx >= 0) {
+                const auto& autoInfo = state.AutoSavestateSlotInfos[static_cast<size_t>(autoIdx)];
+                dynamicBtnLabel = TranslateUiDynamic(autoInfo.StatusText, uiLang);
+                btnLabel = dynamicBtnLabel.c_str();
+                if (autoInfo.Occupied) {
                     btnFill = selected ? kOn : kControlSurface;
                     btnBorder = selected ? kOn : WithAlpha(kOn, 165);
                     btnText = selected ? ContrastTextOn(kOn) : kOn;
@@ -1906,6 +1920,13 @@ void DrawMenuImpl(State& state, float width, float height) {
                               ? "Press A to overwrite, X to load, R to copy to a slot, or Y to delete"
                               : "Press A to overwrite, X to load, or Y to delete this slot")
                        : "Empty slot - press A to save current gameplay and save data";
+        } else if (const int autoIdx = AutoSavestateSlotIndexFromKey(rows[selected].Key); autoIdx >= 0) {
+            const auto& autoInfo = state.AutoSavestateSlotInfos[static_cast<size_t>(autoIdx)];
+            note = autoInfo.Occupied
+                       ? "Press A or X to load, R to copy to a slot, or Y to delete"
+                       : (state.AutoSaveIntervalMinutes > 0
+                              ? "Waiting for next background auto-save"
+                              : "Rolling auto-save slot - enable Auto-save interval below");
         }
         if (rows[selected].Key == "menu_combo") {
             dynamicNote = std::string("Hold ") +
@@ -2019,6 +2040,7 @@ void DrawMenuImpl(State& state, float width, float height) {
     const char* change = sidebarFocused ? "Open" : "Change";
     const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
     bool isSavestateSlotRow = false;
+    bool isAutoSavestateSlotRow = false;
     bool savestateSlotOccupied = false;
     bool savestateSlotIsQuick = false;
     bool isHdTexturesManageRow = false;
@@ -2032,6 +2054,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                 savestateSlotOccupied = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)].Occupied;
                 savestateSlotIsQuick = (slotIdx == 0);
                 change = savestateSlotOccupied ? "Overwrite" : "Save";
+            } else if (const int autoIdx = AutoSavestateSlotIndexFromKey(rows[selected].Key); autoIdx >= 0) {
+                isAutoSavestateSlotRow = true;
+                savestateSlotOccupied = state.AutoSavestateSlotInfos[static_cast<size_t>(autoIdx)].Occupied;
+                change = "Load";
             } else if (rows[selected].Key == "hd_textures" && !discoveredTexturePacks.empty()) {
                 isHdTexturesManageRow = true;
             } else if (rows[selected].Key == "edit_miis") {
@@ -2078,6 +2104,13 @@ void DrawMenuImpl(State& state, float width, float height) {
             if (savestateSlotIsQuick) {
                 prompts[promptCount++] = {"R", "Copy", false};
             }
+            prompts[promptCount++] = {"Y", "Delete", false};
+        }
+        prompts[promptCount++] = {"B", close, false};
+    } else if (isAutoSavestateSlotRow) {
+        if (savestateSlotOccupied) {
+            prompts[promptCount++] = {"A", "Load", false};
+            prompts[promptCount++] = {"R", "Copy", false};
             prompts[promptCount++] = {"Y", "Delete", false};
         }
         prompts[promptCount++] = {"B", close, false};
@@ -2728,8 +2761,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawTexturePacksScreen(state, width, height);
     }
 
-    // --- Centered Copy Quick Save to Slot 1..4 Picker Modal ---
+    // --- Centered Copy Quick / Auto Save to Manual Slot Picker Modal ---
     if (state.CopyQuickModalOpen) {
+        const bool fromAuto =
+            (state.CopyModalSourceAutoIndex >= 0 &&
+             state.CopyModalSourceAutoIndex < kAutoSavestateSlotCount);
+        const int minTarget = fromAuto ? 0 : 1;
+        const int copyTargetCount = kSavestateSlotCount - minTarget;
         list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 148), rounding);
         const float modalW = std::clamp(std::round(panelWidth * 0.50F), 320.0F, std::round(panelWidth * 0.72F));
         const float modalHdrH = std::round(height * 0.060F);
@@ -2737,9 +2775,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float slotRowH = std::round(height * 0.056F);
         const float slotGap = std::max(4.0F, std::round(height * 0.008F));
         const float modalFootH = std::round(height * 0.048F);
-        constexpr int kCopyTargetCount = kSavestateSlotCount - 1; // Slot 1..4
-        const float listH = static_cast<float>(kCopyTargetCount) * slotRowH +
-                            static_cast<float>(kCopyTargetCount - 1) * slotGap;
+        const float listH = static_cast<float>(copyTargetCount) * slotRowH +
+                            static_cast<float>(std::max(0, copyTargetCount - 1)) * slotGap;
         const float modalH = modalHdrH + modalPad + listH + modalPad + modalFootH;
         const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
                           std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
@@ -2761,7 +2798,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawBodyText(list, fonts, hdrSz,
                      ImVec2(std::round(mMin.x + modalPad * 1.15F),
                             std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
-                     kSelectedText, TranslateUiCStr("Copy Quick save to slot", uiLang));
+                     kSelectedText,
+                     TranslateUiCStr(fromAuto ? "Copy Auto save to slot" : "Copy Quick save to slot", uiLang));
 
         const float itemLeft = mMin.x + modalPad * 1.15F;
         const float itemRight = mMax.x - modalPad * 1.15F;
@@ -2769,8 +2807,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float statusSz = std::round(height * 0.0195F);
         const float itemRad = std::round(slotRowH * 0.24F);
         float sy = mMin.y + modalHdrH + modalPad;
-        const int chosenSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
-        for (int s = 1; s < kSavestateSlotCount; ++s) {
+        const int chosenSlot = std::clamp(state.CopyQuickModalCursor, minTarget, kSavestateSlotCount - 1);
+        for (int s = minTarget; s < kSavestateSlotCount; ++s) {
             const bool sel = (s == chosenSlot);
             const auto& info = state.SavestateSlotInfos[static_cast<size_t>(s)];
             const ImVec2 rMin(itemLeft, std::round(sy));

@@ -1064,6 +1064,8 @@ bool NativeA32WindowSession::RunFrame() {
           .FsReadCallsDelta = fsCallsDelta,
       };
       const bool sceneTransitionSync = sceneTransitionSyncTracker.Observe(signals);
+      lastFrameSceneTransitionActive = sceneTransitionSync;
+      lastFrameUpperFadeActive = upperFadeActive;
       ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetSceneTransitionSync(
           sceneTransitionSync);
     }
@@ -1118,6 +1120,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (widescreenFilterStorage.has_value()) {
       const auto ovPre = computeOverlayVisibility();
+      lastFrameOverlayModalOpen = ovPre.ModalOpen;
       const bool hideUpperHudForGameplayModal =
           ovPre.ModalOpen && !ovPre.BootPhase && !ovPre.AutoModalActive;
       const uint8_t activeModalTabPre =
@@ -3822,6 +3825,7 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(std::move(toast));
       }
     }
+    ServiceAutoSavestate(presentationElapsedSeconds, hostGuiVisible);
   }
   {
     if (Sm3dlNativeGame::ShouldCaptureNativeA32AutomatedState(

@@ -247,6 +247,9 @@ class CtrSaveJournal {
     [[nodiscard]] bool AsyncBufferedCommitEnabled() const noexcept {
         return mAsyncBufferedCommit.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool HasPendingAsyncCommits() const noexcept {
+        return mAsyncPendingCount.load(std::memory_order_acquire) != 0U;
+    }
     void DrainAsyncCommits() noexcept;
 
     const std::filesystem::path& Directory() const noexcept { return mDirectory; }

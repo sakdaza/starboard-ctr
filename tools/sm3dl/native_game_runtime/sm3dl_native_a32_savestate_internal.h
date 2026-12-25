@@ -310,23 +310,27 @@ inline double SecondsSince(std::chrono::steady_clock::time_point start) {
 struct UninitializedByteSlab {
     uint8_t* Ptr = nullptr;
     size_t Size = 0U;
+    size_t Capacity = 0U;
 
     UninitializedByteSlab() noexcept = default;
     ~UninitializedByteSlab() noexcept { Reset(); }
     UninitializedByteSlab(const UninitializedByteSlab&) = delete;
     UninitializedByteSlab& operator=(const UninitializedByteSlab&) = delete;
     UninitializedByteSlab(UninitializedByteSlab&& other) noexcept
-        : Ptr(other.Ptr), Size(other.Size) {
+        : Ptr(other.Ptr), Size(other.Size), Capacity(other.Capacity) {
         other.Ptr = nullptr;
         other.Size = 0U;
+        other.Capacity = 0U;
     }
     UninitializedByteSlab& operator=(UninitializedByteSlab&& other) noexcept {
         if (this != &other) {
             Reset();
             Ptr = other.Ptr;
             Size = other.Size;
+            Capacity = other.Capacity;
             other.Ptr = nullptr;
             other.Size = 0U;
+            other.Capacity = 0U;
         }
         return *this;
     }
@@ -341,7 +345,42 @@ struct UninitializedByteSlab {
             return false;
         }
         Size = bytes;
+        Capacity = bytes;
         return true;
+    }
+
+    // Reuses the existing heap allocation whenever capacity already fits so
+    // periodic auto-savestate captures avoid repeated multi-MiB malloc/free.
+    bool ReserveAndResize(size_t bytes, bool* outAllocated = nullptr) noexcept {
+        if (outAllocated != nullptr) {
+            *outAllocated = false;
+        }
+        if (bytes == 0U) {
+            Size = 0U;
+            return true;
+        }
+        if (Ptr != nullptr && bytes <= Capacity) {
+            Size = bytes;
+            return true;
+        }
+        uint8_t* fresh = static_cast<uint8_t*>(std::malloc(bytes));
+        if (fresh == nullptr) {
+            return false;
+        }
+        if (Ptr != nullptr) {
+            std::free(Ptr);
+        }
+        Ptr = fresh;
+        Size = bytes;
+        Capacity = bytes;
+        if (outAllocated != nullptr) {
+            *outAllocated = true;
+        }
+        return true;
+    }
+
+    void SetSizeWithoutRealloc(size_t usedBytes) noexcept {
+        Size = std::min(usedBytes, Capacity);
     }
 
     void Truncate(size_t usedBytes) noexcept {
@@ -352,6 +391,7 @@ struct UninitializedByteSlab {
         if (usedBytes < Size && Ptr != nullptr) {
             if (void* shrunk = std::realloc(Ptr, usedBytes); shrunk != nullptr) {
                 Ptr = static_cast<uint8_t*>(shrunk);
+                Capacity = usedBytes;
             }
             Size = usedBytes;
         }
@@ -363,11 +403,13 @@ struct UninitializedByteSlab {
             Ptr = nullptr;
         }
         Size = 0U;
+        Capacity = 0U;
     }
 
     [[nodiscard]] const uint8_t* data() const noexcept { return Ptr; }
     [[nodiscard]] uint8_t* data() noexcept { return Ptr; }
     [[nodiscard]] size_t size() const noexcept { return Size; }
+    [[nodiscard]] size_t capacity() const noexcept { return Capacity; }
 };
 
 struct CapturedV4RegionSnapshot {
