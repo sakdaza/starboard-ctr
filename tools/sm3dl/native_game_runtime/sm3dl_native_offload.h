@@ -36,7 +36,7 @@
 #include <string_view>
 #include <thread>
 #if defined(__SWITCH__)
-#include <switch/kernel/svc.h>
+#include <switch.h>
 #endif
 
 #include "starboard_title_identity.h"

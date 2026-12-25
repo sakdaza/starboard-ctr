@@ -34,7 +34,7 @@
 
 #include <nlohmann/json.hpp>
 #if defined(__SWITCH__)
-#include <switch/kernel/svc.h>
+#include <switch.h>
 #endif
 
 namespace Sm3dlNativeGame {
