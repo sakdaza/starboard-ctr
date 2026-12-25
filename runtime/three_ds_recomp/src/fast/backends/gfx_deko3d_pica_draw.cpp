@@ -1171,7 +1171,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         } else if (repaintsPassedScene) {
             // The repaint is the scene itself (config/post_repaint): the
             // re-armed pass runs after it, at the next HUD draw.
-        } else if (is2dUi &&
+        } else if (is2dUi && !(mPostRepaint && anyCopyReference) &&
                    PicaPostPassDue(target.Saw3dDrawSinceClear, target.FxaaAppliedSinceClear, FramePostPassActive())) {
             // The scene's depth: what the last 3D draws into this target bound
             // (this HUD draw's own depth when nothing is bound).
@@ -1984,13 +1984,19 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // would pop in and out as the HUD shows and hides. Run the HUD-split pass
     // here while the scene's depth is still bound (config/post_nohud "0": off).
     if (mPostNoHud && source->Saw3dDrawSinceClear && !source->FxaaAppliedSinceClear &&
-        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && FramePostPassActive() &&
-        mBoundTarget == source && mBoundDepth != nullptr) {
+        transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && FramePostPassActive()) {
         if (source->PendingDirectSnapshot.has_value()) [[unlikely]] {
             PreservePicaDirectSnapshot(*source);
         }
-        // mBoundDepth only ever holds a PicaDepthTarget (BindPicaTarget, BindPicaDepthOnly).
-        ApplyTargetFxaa(*source, const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth)));
+        // Resolve scene depth even when an intervening depthless copy-repaint
+        // or lower-screen pass unbound the target, so the remaster pass still
+        // runs once at internal target resolution instead of falling back to
+        // full-window scanout post-processing on every step and repeat frame.
+        PicaDepthTarget* sceneDepth =
+            (mBoundTarget == source && mBoundDepth != nullptr)
+                ? const_cast<PicaDepthTarget*>(static_cast<const PicaDepthTarget*>(mBoundDepth))
+                : (source->LastDepthKey.has_value() ? mTargets.FindDepth(*source->LastDepthKey) : nullptr);
+        ApplyTargetFxaa(*source, sceneDepth);
         ++mCounters.PicaNoHudPostPasses;
     }
     if (ShouldLatchSharedOutputTarget(transfer.PresentationMode, transfer.InputLineOffset)) {

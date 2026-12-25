@@ -1332,33 +1332,53 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
                                           &why)) {
         return fail("copy display transfer source: " + why);
     }
-    // Builds (or reuses) the derived source picture, edge-padded like a
-    // sampled bloom source; a direct bind reuses the producer surface itself.
-    if (ResolveCopyTexture(plan.Source, transfer.RenderTargetNamespace, targetRebound) == 0U) {
-        return fail("copy display transfer source image");
-    }
+    const bool isDownsample = (plan.HorizontalShift > 0U || plan.VerticalShift > 0U);
+    const bool directFromProducerDownsample =
+        isDownsample && !resolution.DirectBind && resolution.Groups.size() == 1U &&
+        mCopySurfaces.find(resolution.Groups.front().SurfaceIdentity) != mCopySurfaces.end();
     const DkImageView* sourceView = nullptr;
     uint32_t sourceImageWidth = 0U;
     uint32_t sourceImageHeight = 0U;
-    if (resolution.DirectBind) {
-        const auto hit = mCopySurfaces.find(resolution.DirectSurfaceIdentity);
-        if (hit == mCopySurfaces.end()) {
-            return fail("copy display transfer lost its direct source");
+    if (!directFromProducerDownsample) {
+        // Builds (or reuses) the derived source picture, edge-padded like a
+        // sampled bloom source; a direct bind reuses the producer surface itself.
+        if (ResolveCopyTexture(plan.Source, transfer.RenderTargetNamespace, targetRebound) == 0U) {
+            return fail("copy display transfer source image");
         }
-        sourceView = &hit->second.View;
-        sourceImageWidth = hit->second.Meta.ImageWidth;
-        sourceImageHeight = hit->second.Meta.ImageHeight;
+        if (resolution.DirectBind) {
+            const auto hit = mCopySurfaces.find(resolution.DirectSurfaceIdentity);
+            if (hit == mCopySurfaces.end()) {
+                return fail("copy display transfer lost its direct source");
+            }
+            sourceView = &hit->second.View;
+            sourceImageWidth = hit->second.Meta.ImageWidth;
+            sourceImageHeight = hit->second.Meta.ImageHeight;
+        } else {
+            const auto hit = mDerivedCopies.find(resolution.ReferenceIdentity);
+            if (hit == mDerivedCopies.end()) {
+                return fail("copy display transfer lost its derived source");
+            }
+            sourceView = &hit->second.View;
+            sourceImageWidth = resolution.ImageWidth;
+            sourceImageHeight = resolution.ImageHeight;
+        }
     } else {
-        const auto hit = mDerivedCopies.find(resolution.ReferenceIdentity);
-        if (hit == mDerivedCopies.end()) {
-            return fail("copy display transfer lost its derived source");
-        }
-        sourceView = &hit->second.View;
+        auto& producer = mCopySurfaces.at(resolution.Groups.front().SurfaceIdentity);
+        producer.Meta.LastUsedFrame = mFrame;
         sourceImageWidth = resolution.ImageWidth;
         sourceImageHeight = resolution.ImageHeight;
     }
-    const uint32_t imageWidth = std::max<uint32_t>(1U, sourceImageWidth >> plan.HorizontalShift);
-    const uint32_t imageHeight = std::max<uint32_t>(1U, sourceImageHeight >> plan.VerticalShift);
+    // Cap 2:1 box-filter downsample chains (bloom mips) to native PICA
+    // output dimensions so 256x512 -> 128x256 -> 64x128 -> 32x64 stays
+    // 1x instead of allocating upscaled multi-megapixel surfaces every frame.
+    const uint32_t scaledWidth = std::max<uint32_t>(1U, sourceImageWidth >> plan.HorizontalShift);
+    const uint32_t scaledHeight = std::max<uint32_t>(1U, sourceImageHeight >> plan.VerticalShift);
+    const uint32_t imageWidth = isDownsample
+                                    ? std::min(scaledWidth, std::max<uint32_t>(1U, plan.OutputWidth))
+                                    : scaledWidth;
+    const uint32_t imageHeight = isDownsample
+                                     ? std::min(scaledHeight, std::max<uint32_t>(1U, plan.OutputHeight))
+                                     : scaledHeight;
 
     const DkImageLayout layout =
         MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, imageWidth, imageHeight);
@@ -1399,14 +1419,87 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
                                      !PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat));
 
     // The 2:1 linear blit samples each output texel between a 2x2 (or 2x1)
-    // source quad, i.e. the PICA box filter, at the upscaled resolution.
+    // source quad, i.e. the PICA box filter. For single-producer downsamples
+    // inside a padded PoT source, blit directly from the producer into the
+    // compact native-resolution target without materializing an upscaled
+    // intermediate derived copy.
     DkCmdBuf cmd = mDevice->Cmd();
-    dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
-    const DkImageRect srcRect = {0U, 0U, 0U, imageWidth << plan.HorizontalShift, imageHeight << plan.VerticalShift,
-                                 1U};
-    const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
-    dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
-                      plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    if (directFromProducerDownsample) {
+        if (targetRebound != nullptr) {
+            *targetRebound = true;
+        }
+        const DkImageView* colors[] = {&stored.View};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        const DkScissor scissor = {0U, 0U, imageWidth, imageHeight};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
+                                PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        const auto& group = resolution.Groups.front();
+        const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
+        const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
+        for (const auto& region : group.Regions) {
+            const auto rect = PicaRawCopy::ScaleCopyRegion(region, producer.Meta, plan.Source.Width,
+                                                           plan.Source.Height, imageWidth, imageHeight);
+            if (rect.SourceX1 <= rect.SourceX0 || rect.SourceY1 <= rect.SourceY0 ||
+                rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
+                continue;
+            }
+            const DkImageRect srcR = {rect.SourceX0, rect.SourceY0, 0U,
+                                      rect.SourceX1 - rect.SourceX0, rect.SourceY1 - rect.SourceY0, 1U};
+            const DkImageRect dstR = {rect.DestinationX0, rect.DestinationY0, 0U,
+                                      rect.DestinationX1 - rect.DestinationX0,
+                                      rect.DestinationY1 - rect.DestinationY0, 1U};
+            dkCmdBufBlitImage(cmd, &producer.View, &srcR, &stored.View, &dstR, blitFlags, 0);
+            const uint32_t padL = std::min<uint32_t>(4U, rect.DestinationX0);
+            const uint32_t padR = (rect.DestinationX1 < imageWidth)
+                                      ? std::min<uint32_t>(4U, imageWidth - rect.DestinationX1)
+                                      : 0U;
+            const uint32_t padT = std::min<uint32_t>(4U, rect.DestinationY0);
+            const uint32_t padB = (rect.DestinationY1 < imageHeight)
+                                      ? std::min<uint32_t>(4U, imageHeight - rect.DestinationY1)
+                                      : 0U;
+            if (padL > 0U) {
+                const DkImageRect sL = {rect.SourceX0, rect.SourceY0, 0U, 1U,
+                                        rect.SourceY1 - rect.SourceY0, 1U};
+                const DkImageRect dL = {rect.DestinationX0 - padL, rect.DestinationY0, 0U, padL,
+                                        rect.DestinationY1 - rect.DestinationY0, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sL, &stored.View, &dL, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padR > 0U) {
+                const DkImageRect sR = {rect.SourceX1 - 1U, rect.SourceY0, 0U, 1U,
+                                        rect.SourceY1 - rect.SourceY0, 1U};
+                const DkImageRect dR = {rect.DestinationX1, rect.DestinationY0, 0U, padR,
+                                        rect.DestinationY1 - rect.DestinationY0, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sR, &stored.View, &dR, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padT > 0U) {
+                const DkImageRect sT = {rect.SourceX0, rect.SourceY0, 0U,
+                                        rect.SourceX1 - rect.SourceX0, 1U, 1U};
+                const DkImageRect dT = {rect.DestinationX0, rect.DestinationY0 - padT, 0U,
+                                        rect.DestinationX1 - rect.DestinationX0, padT, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sT, &stored.View, &dT, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padB > 0U) {
+                const DkImageRect sB = {rect.SourceX0, rect.SourceY1 - 1U, 0U,
+                                        rect.SourceX1 - rect.SourceX0, 1U, 1U};
+                const DkImageRect dB = {rect.DestinationX0, rect.DestinationY1, 0U,
+                                        rect.DestinationX1 - rect.DestinationX0, padB, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sB, &stored.View, &dB, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padR > 0U && padB > 0U) {
+                const DkImageRect sRB = {rect.SourceX1 - 1U, rect.SourceY1 - 1U, 0U, 1U, 1U, 1U};
+                const DkImageRect dRB = {rect.DestinationX1, rect.DestinationY1, 0U, padR, padB, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sRB, &stored.View, &dRB, DkBlitFlag_FilterNearest, 0);
+            }
+        }
+    } else {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        const DkImageRect srcRect = {0U, 0U, 0U, sourceImageWidth, sourceImageHeight, 1U};
+        const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
+        dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
+                          plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    }
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
     mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
 

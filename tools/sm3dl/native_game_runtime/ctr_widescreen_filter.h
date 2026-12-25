@@ -486,6 +486,21 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override {
+        if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+            mInterleavedRightEyeColorPhys != 0U) {
+            const uint32_t colorPhys = (registers[0x11DU] & 0x0FFFFFFFU) * 8U;
+            if (colorPhys == mInterleavedRightEyeColorPhys) {
+                const uint32_t fbDims = registers[0x11EU];
+                const uint32_t fbW = fbDims & 0x7FFU;
+                const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
+                const float vpHalfW = Float24(registers[0x041U]);
+                const float vpHeight = Float24(registers[0x043U]) * 2.0F;
+                if (!IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW)) {
+                    ++mStats.DroppedRightEyeDraws;
+                    return true;
+                }
+            }
+        }
         if (!mSkippingRightEye) {
             return false;
         }
@@ -703,7 +718,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
                               float& outMinY, float& outMaxY,
-                              bool* outConstantW = nullptr);
+                              bool* outConstantW = nullptr,
+                              bool requireConstantW = false);
 
     // The NDC position of each vertex of a small draw, in draw order.
     bool MeasureDrawNdcPoints(const std::array<uint32_t, 0x300>& registers,
@@ -774,7 +790,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                   const PositionRegInfo& posInfo,
                                   float& outLeft, float& outRight,
                                   float& outTop, float& outBottom,
-                                  bool* outConstantW = nullptr);
+                                  bool* outConstantW = nullptr,
+                                  bool requireConstantW = false);
 
     // Returns true if the draw should be forwarded to mQueue, false if dropped.
     bool PrepareDraw(const std::array<uint32_t, 0x300>& registers,
@@ -1222,6 +1239,63 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mSubtitleScrimFade = 0.0F;
     bool mSkippingRightEye = false;
     uint32_t mRightEyeSkipInputAddr = 0U;
+    // Interleaved stereo right-eye detection: engines that draw both upper
+    // eyes into separate colour targets before emitting either LCD transfer.
+    struct TaintedRightEyeRange {
+        uint32_t Begin = 0U;
+        uint32_t End = 0U;
+    };
+    uint32_t mInterleavedRightEyeColorPhys = 0U;
+    uint32_t mInterleavedRightEyeCandidatePhys = 0U;
+    uint8_t mInterleavedRightEyeConfirmStreak = 0U;
+    bool mInterleavedRightEyeUnsafe = false;
+    std::array<TaintedRightEyeRange, 8> mTaintedRightEyeRanges{};
+    uint8_t mTaintedRightEyeRangeCount = 0U;
+    void AddTaintedRightEyeRange(uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            if (mTaintedRightEyeRanges[i].Begin == begin && mTaintedRightEyeRanges[i].End == end) {
+                return;
+            }
+        }
+        if (mTaintedRightEyeRangeCount < mTaintedRightEyeRanges.size()) {
+            mTaintedRightEyeRanges[mTaintedRightEyeRangeCount++] = {begin, end};
+        }
+    }
+    void ClearTaintedRightEyeOverlapping(uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        uint8_t kept = 0U;
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            const auto& r = mTaintedRightEyeRanges[i];
+            if (!(begin < r.End && r.Begin < end)) {
+                mTaintedRightEyeRanges[kept++] = r;
+            }
+        }
+        mTaintedRightEyeRangeCount = kept;
+    }
+    [[nodiscard]] bool OverlapsTaintedRightEye(uint32_t begin, uint32_t size) const noexcept {
+        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return false;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            const auto& r = mTaintedRightEyeRanges[i];
+            if (begin < r.End && r.Begin < end) return true;
+        }
+        return false;
+    }
+    void DisarmInterleavedRightEyeSkip(bool markUnsafe) noexcept {
+        mInterleavedRightEyeColorPhys = 0U;
+        mInterleavedRightEyeCandidatePhys = 0U;
+        mInterleavedRightEyeConfirmStreak = 0U;
+        mTaintedRightEyeRangeCount = 0U;
+        if (markUnsafe) {
+            mInterleavedRightEyeUnsafe = true;
+        }
+    }
     bool mUpperWideOverlaySeenThisPass = false;
     bool mUpperBottomDialogSeenThisPass = false;
     bool mUpperTopDialogSeenThisPass = false;

@@ -1833,10 +1833,21 @@ void NativeA32WindowSession::RunGuestRefresh(
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
   // 76.8 MHz (10x slower when docked), so only activate it during dark
   // zero-draw loading refreshes, never during visible transitions or scenes.
+  bool gpuDrawsInFlight =
+      activeRefreshTraceDraws > 0U || !submissionQueue.PendingDraws().empty() ||
+      (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending()));
+  if (!gpuDrawsInFlight) {
+    Sm3dlNativeGame::NativeRenderCommandStream::SyncSnapshot renderSnap{};
+    if (!renderStream.TryGetSyncSnapshot(renderSnap) || renderSnap.Busy ||
+        renderSnap.Queued > 0U || renderSnap.FramesQueued > 0U) {
+      gpuDrawsInFlight = true;
+    }
+  }
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
           activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
-          loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
+          loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0,
+          gpuDrawsInFlight);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();

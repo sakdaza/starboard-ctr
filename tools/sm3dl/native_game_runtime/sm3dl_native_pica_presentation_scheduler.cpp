@@ -288,6 +288,125 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
   CountBottomSkip(mBottomSkip.Reason);
 }
 
+void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
+    const Sm3dlPicaVisualFrameViewSample &sample, bool presentation) {
+  mDeadUpperSkip.Active = false;
+  if (!presentation || sample.Draws.empty() ||
+      sample.DisplayTransfers.empty() ||
+      sample.TopTransfer.InputPhysicalAddress == 0U) {
+    return;
+  }
+  const auto extent = [](uint32_t address, uint32_t size,
+                         uint32_t textureCopyBytes) -> BottomSkipRange {
+    if (address == 0U) return {};
+    const uint64_t bytes =
+        textureCopyBytes != 0U
+            ? textureCopyBytes
+            : static_cast<uint64_t>(size & 0xFFFFU) * (size >> 16U) * 4U;
+    return {address, BottomSkipEnd(address, bytes == 0U ? 1U : bytes)};
+  };
+  mDeadUpperTransfers.clear();
+  mDeadUpperTransfers.reserve(sample.DisplayTransfers.size() + 1U);
+  bool hasUnpresentedUpper = false;
+  bool topAmongTransfers = false;
+  for (const auto &transfer : sample.DisplayTransfers) {
+    const bool isTop = SameTransfer(transfer, sample.TopTransfer);
+    topAmongTransfers = topAmongTransfers || isTop;
+    const bool dontSwizzle = (transfer.Transfer.Flags & 0x20U) != 0U;
+    const uint32_t scaling = (transfer.Transfer.Flags >> 24U) & 3U;
+    const uint32_t hShift = scaling != 0U ? 1U : 0U;
+    const uint32_t vShift = scaling == 2U ? 1U : 0U;
+    const uint32_t outW = (transfer.Transfer.OutputSize & 0xFFFFU) >> hShift;
+    const uint32_t outH = (transfer.Transfer.OutputSize >> 16U) >> vShift;
+    const bool isRaw = transfer.Transfer.TextureCopyBytes != 0U;
+    const bool isUpperLcd =
+        !isRaw && !dontSwizzle && scaling <= 2U &&
+        (outW == 240U || outW == 256U) && (outH == 400U || outH == 416U);
+    const bool isLowerLcd =
+        !isRaw && !dontSwizzle && scaling <= 1U &&
+        (outW == 240U || outW == 256U) && outH > 0U && outH <= 320U;
+    if (isUpperLcd && !isTop &&
+        transfer.InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
+      hasUnpresentedUpper = true;
+    }
+    DeadUpperTransfer rec{};
+    rec.CompletionId = transfer.CompletionId;
+    rec.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
+    rec.Input = extent(transfer.InputPhysicalAddress, transfer.Transfer.InputSize,
+                       transfer.Transfer.TextureCopyBytes);
+    rec.Output = extent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
+                        transfer.Transfer.TextureCopyBytes);
+    for (const auto &ref : transfer.InputCopyReferences) {
+      if (rec.InputCopyRefCount < rec.InputCopyRefIds.size()) {
+        rec.InputCopyRefIds[rec.InputCopyRefCount++] = ref.CompletionId;
+      }
+    }
+    rec.IsTop = isTop;
+    rec.IsUpperLcd = isUpperLcd;
+    rec.IsLowerLcd = isLowerLcd;
+    rec.IsRawCopy = isRaw;
+    rec.MaterializeGuest = false;
+    mDeadUpperTransfers.push_back(rec);
+  }
+  if (!hasUnpresentedUpper) {
+    return;
+  }
+  if (!topAmongTransfers) {
+    const auto &top = sample.TopTransfer;
+    DeadUpperTransfer rec{};
+    rec.CompletionId = top.CompletionId;
+    rec.AfterDrawSubmissionId = top.AfterDrawSubmissionId;
+    rec.Input = extent(top.InputPhysicalAddress, top.Transfer.InputSize,
+                       top.Transfer.TextureCopyBytes);
+    rec.Output = extent(top.OutputPhysicalAddress, top.Transfer.OutputSize,
+                        top.Transfer.TextureCopyBytes);
+    rec.IsTop = true;
+    rec.IsUpperLcd = true;
+    mDeadUpperTransfers.push_back(rec);
+  }
+  mDeadUpperDraws.clear();
+  mDeadUpperDraws.reserve(sample.Draws.size());
+  for (const auto &view : sample.Draws) {
+    const auto &plan = *view.BasePlan;
+    const BottomSkipDraw base = BottomSkipDrawOf(plan);
+    DeadUpperDraw rec{};
+    rec.SubmissionId = plan.SubmissionId;
+    rec.FramebufferWidth = base.FramebufferWidth;
+    rec.FramebufferHeight = base.FramebufferHeight;
+    rec.Color = base.Color;
+    rec.Depth = base.Depth;
+    rec.Textures = base.Textures;
+    uint8_t copyTexMask = 0U;
+    for (const auto &tex : plan.Textures) {
+      if (!tex.CopyReferences.empty()) {
+        if (tex.Slot < 3U) copyTexMask |= static_cast<uint8_t>(1U << tex.Slot);
+        for (const auto &ref : tex.CopyReferences) {
+          if (rec.CopyRefCount < rec.CopyRefIds.size()) {
+            rec.CopyRefIds[rec.CopyRefCount++] = ref.CompletionId;
+          }
+        }
+      }
+    }
+    for (uint8_t u = 0U; u < 3U; ++u) {
+      if (!rec.Textures[u].Empty() && (copyTexMask & (1U << u)) == 0U) {
+        rec.PlainTextureMask |= static_cast<uint8_t>(1U << u);
+      }
+    }
+    mDeadUpperDraws.push_back(rec);
+  }
+  mDeadUpperFills.clear();
+  mDeadUpperFills.reserve(sample.MemoryFills.size());
+  for (const auto &fill : sample.MemoryFills) {
+    mDeadUpperFills.push_back(
+        {fill.BeforeDrawSubmissionId,
+         {fill.StartPhysicalAddress, fill.EndPhysicalAddress}});
+  }
+  PlanDeadUpperTargetSkip(mDeadUpperDraws, mDeadUpperFills,
+                          mDeadUpperTransfers,
+                          sample.TopTransfer.InputPhysicalAddress,
+                          mBottomDisplayTransferNeeded, mDeadUpperSkip);
+}
+
 namespace {
 
 // config/sky_last (SM3DL_SKY_LAST=1 on the desktop), turned by the
@@ -766,8 +885,10 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       kind != Sm3dlPicaPresentationExecutionKind::DependencyFlush &&
       kind != Sm3dlPicaPresentationExecutionKind::NativeFrame;
   PlanBottomSkip(sample, renderTargetNamespace, presentation);
+  PlanDeadUpperSkip(sample, presentation);
   const auto skipDraw = [&](size_t index) {
-    return mBottomSkip.Active && mBottomSkip.SkipDraw[index] != 0U;
+    return (mBottomSkip.Active && mBottomSkip.SkipDraw[index] != 0U) ||
+           (mDeadUpperSkip.Active && mDeadUpperSkip.SkipDraw[index] != 0U);
   };
 
   // The order the draws are issued in: native order, or with the sky moved
@@ -1005,8 +1126,9 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     return false;
   };
   const auto submitFill = [&](const Sm3dlPicaMemoryFillSubmission &fill) {
-    if (mBottomSkip.Active &&
-        mBottomSkip.SkipFill[static_cast<size_t>(&fill - fills.data())] != 0U)
+    const size_t fillIdx = static_cast<size_t>(&fill - fills.data());
+    if ((mBottomSkip.Active && mBottomSkip.SkipFill[fillIdx] != 0U) ||
+        (mDeadUpperSkip.Active && mDeadUpperSkip.SkipFill[fillIdx] != 0U))
       return true;
     OptionalTimer timer(mTimings.Enabled, mTimings.MemoryFillSeconds);
     if (!SubmitSm3dlPicaVulkanMemoryFill(backend, fill, error,
@@ -1038,12 +1160,14 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   };
   const auto submitTransfer = [&](const Sm3dlPicaDisplayTransferSubmission& transfer,
                                   size_t nextDrawPos, size_t nextFillIdx) {
-    // A lower-screen transfer (only ever one of the sample's own).
-    if (mBottomSkip.Active && &transfer >= transfers.data() &&
-        &transfer < transfers.data() + transfers.size() &&
-        mBottomSkip.SkipTransfer[static_cast<size_t>(&transfer -
-                                                     transfers.data())] != 0U)
-      return true;
+    // A lower-screen or dead secondary-upper transfer (only ever one of the sample's own).
+    if (&transfer >= transfers.data() &&
+        &transfer < transfers.data() + transfers.size()) {
+      const size_t xferIdx = static_cast<size_t>(&transfer - transfers.data());
+      if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[xferIdx] != 0U) ||
+          (mDeadUpperSkip.Active && mDeadUpperSkip.SkipTransfer[xferIdx] != 0U))
+        return true;
+    }
     // Out of a lower target skipped in an earlier sample: no GPU image to
     // copy (the backend threw "source is missing"). Left out, and that
     // target is drawn from now on.

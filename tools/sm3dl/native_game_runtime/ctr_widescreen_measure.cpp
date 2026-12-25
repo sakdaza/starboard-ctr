@@ -37,7 +37,8 @@ bool CtrWidescreenFilter::MeasureDrawNdcBounds(const std::array<uint32_t, 0x300>
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
                               float& outMinY, float& outMaxY,
-                              bool* outConstantW) {
+                              bool* outConstantW,
+                              bool requireConstantW) {
     const uint32_t rawVertexCount = registers[0x228U];
     if (rawVertexCount == 0U ||
         rawVertexCount > CtrWidescreenMeasureDetail::kMaxMeasuredVertices) {
@@ -69,7 +70,8 @@ bool CtrWidescreenFilter::MeasureDrawNdcBounds(const std::array<uint32_t, 0x300>
     shaderView.BooleanUniforms = &shader.BooleanUniforms;
 
     const auto bounds = mMeasureMemo->Measure(
-        registers, state, mMemory, shaderView, defaultAttrs, posInfo, mMemoFrameCounter);
+        registers, state, mMemory, shaderView, defaultAttrs, posInfo, mMemoFrameCounter,
+        nullptr, requireConstantW);
     if (!bounds.Valid) {
         return false;
     }
