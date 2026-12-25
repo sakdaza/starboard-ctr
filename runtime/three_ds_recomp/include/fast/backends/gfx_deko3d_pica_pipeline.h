@@ -644,6 +644,93 @@ inline uint64_t UpsertPendingPicaFill(std::vector<PendingPicaFill>& pending, uin
     return (uint64_t{1} << h1) | (uint64_t{1} << h2);
 }
 
+// Render-to-texture targets carried across a resolution-scale change (dock /
+// undock; Akokoo rc.9 item 1). PicaTargets::Reset used to free every target
+// on a dock change. A texture the game rendered ONCE and keeps sampling (the
+// Mii portraits and CFL face textures, 64x64 .. 256x256) then had no live
+// target: ResolveDirectTargetTexture found nothing and the draw sampled the
+// guest's own VRAM bytes, which the GPU path never wrote, so the Mii faces
+// turned to garbage until the game happened to render them again. Written
+// targets up to 256x256 texels (the per-frame screen targets, 240x400,
+// 240x320 and 256x512, are larger) stay readable after the change at their
+// old scale until the game writes that address again.
+inline constexpr uint64_t kPicaCarriedRttMaxTexels = 256ULL * 256ULL;
+inline constexpr uint64_t kPicaCarriedRttMaxBytes = 24ULL << 20U;
+// Stale carried RTTs that have not been sampled for 30s (at 60 Hz) age out so
+// dock flips do not retain unused VRAM indefinitely (Fable P2 review).
+inline constexpr uint64_t kPicaCarriedRttMaxIdleFrames = 1800ULL;
+
+[[nodiscard]] constexpr bool PicaCarriedRttShouldAgeOut(
+    uint64_t currentFrame, uint64_t lastUsedFrame,
+    uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames) noexcept {
+    return currentFrame > lastUsedFrame && (currentFrame - lastUsedFrame) >= maxIdleFrames;
+}
+
+[[nodiscard]] constexpr bool PicaKeepRttAcrossScaleChange(uint32_t width, uint32_t height,
+                                                          uint64_t writeSerial, bool hasMemory,
+                                                          uint64_t carriedBytes,
+                                                          uint64_t targetBytes) noexcept {
+    if (writeSerial == 0U || !hasMemory || width == 0U || height == 0U) {
+        return false;
+    }
+    if (static_cast<uint64_t>(width) * height > kPicaCarriedRttMaxTexels) {
+        return false;
+    }
+    return carriedBytes <= kPicaCarriedRttMaxBytes && targetBytes <= kPicaCarriedRttMaxBytes - carriedBytes;
+}
+
+struct PicaCarriedRttCandidate {
+    size_t Index = 0U;
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    uint64_t WriteSerial = 0U;
+    bool HasMemory = false;
+    uint64_t Bytes = 0U;
+    uint64_t LastUsedFrame = 0U;
+};
+
+// Selects which written <=256x256 targets survive a dock/undock scale change
+// within `maxBytes`, sorting by `Bytes` ascending first so small 64x64 Mii
+// portraits always win over large 5.3 MiB 256x256 RTTs under the 24 MiB cap,
+// breaking ties by most-recent `LastUsedFrame` then `WriteSerial`, and skipping
+// targets that already aged out by `LastUsedFrame` (Fable P2 review).
+[[nodiscard]] inline std::vector<size_t> SelectPicaCarriedRttCandidates(
+    const std::vector<PicaCarriedRttCandidate>& candidates, uint64_t currentFrame,
+    uint64_t maxBytes = kPicaCarriedRttMaxBytes,
+    uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames) {
+    std::vector<PicaCarriedRttCandidate> eligible;
+    eligible.reserve(candidates.size());
+    for (const PicaCarriedRttCandidate& c : candidates) {
+        if (c.WriteSerial == 0U || !c.HasMemory || c.Width == 0U || c.Height == 0U) {
+            continue;
+        }
+        if (static_cast<uint64_t>(c.Width) * c.Height > kPicaCarriedRttMaxTexels) {
+            continue;
+        }
+        if (PicaCarriedRttShouldAgeOut(currentFrame, c.LastUsedFrame, maxIdleFrames)) {
+            continue;
+        }
+        eligible.push_back(c);
+    }
+    std::sort(eligible.begin(), eligible.end(),
+              [](const PicaCarriedRttCandidate& a, const PicaCarriedRttCandidate& b) noexcept {
+                  if (a.Bytes != b.Bytes) return a.Bytes < b.Bytes;
+                  if (a.LastUsedFrame != b.LastUsedFrame) return a.LastUsedFrame > b.LastUsedFrame;
+                  if (a.WriteSerial != b.WriteSerial) return a.WriteSerial > b.WriteSerial;
+                  return a.Index < b.Index;
+              });
+    std::vector<size_t> selected;
+    selected.reserve(eligible.size());
+    uint64_t carriedBytes = 0U;
+    for (const PicaCarriedRttCandidate& c : eligible) {
+        if (carriedBytes <= maxBytes && c.Bytes <= maxBytes - carriedBytes) {
+            carriedBytes += c.Bytes;
+            selected.push_back(c.Index);
+        }
+    }
+    return selected;
+}
+
 // True when a live GPU render target matches a direct 2D texture sample (a
 // draw reading a rendered framebuffer without an intervening TextureCopy).
 [[nodiscard]] constexpr bool PicaDirectRttTargetMatches(

@@ -357,6 +357,16 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] float ComputeTitleParallaxWeight(double seconds) const noexcept;
     // Test / runtime hook to override parallax mode without touching config files.
     void SetTitleParallaxConfig(CtrTitleParallaxConfig cfg) noexcept;
+    void SetUpperPanelScaleConfig(CtrUpperPanelScaleConfig cfg) noexcept {
+        mUpperPanelScale = {
+            std::clamp(cfg.TitleLogo, 0.5F, 1.0F),
+            std::clamp(cfg.Banner, 0.5F, 1.0F),
+            std::clamp(cfg.IntroCounter, 0.5F, 1.0F),
+        };
+    }
+    [[nodiscard]] CtrUpperPanelScaleConfig UpperPanelScaleConfig() const noexcept {
+        return mUpperPanelScale;
+    }
     // The map's lower screen showed the Mario/Luigi button in the last frame.
     [[nodiscard]] bool CharacterButtonShown() const noexcept { return mCharacterButtonShown.load(std::memory_order_relaxed); }
     // The last frame had a cutscene's black bars (the map's pieces are hidden).
@@ -511,6 +521,15 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
             return texW == 32U && texH == 256U;
         }
+        if (mUpperScene == CtrSingleScreenScene::Title && mUpperPanelScale.TitleLogo < 0.999F) {
+            return true;
+        }
+        if (mUpperPanelScale.IntroCounter < 0.999F &&
+            (mUpperCurtain.Active ||
+             (mUpperScene == CtrSingleScreenScene::Unknown &&
+              ((texW == 32U && texH == 32U) || (texW == 32U && texH == 256U))))) {
+            return true;
+        }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition) {
             return true;
         }
@@ -626,9 +645,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         bool Active = false;
         float Left = 0.0F;
         float Right = 0.0F;
+        float RawCenterX = kCtrUpperScreenWidth * 0.5F;
     };
     UpperCurtain mUpperCurtain;
     UpperCurtain mPublishedUpperCurtain;
+    CtrUpperPanelScaleConfig mUpperPanelScale{};
+    bool mTitleCenteredLogoThisFrame = false;
     std::vector<std::array<float, 2>> mUpperIrisPoints;
     void NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper) noexcept;
     void NoteUpperFade(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,
@@ -865,6 +887,9 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         bool Known = false;
         CtrWidescreenPlacement Placement;
         uint32_t VertexCount = 0;
+        uint16_t Tex0Width = 0;
+        uint16_t Tex0Height = 0;
+        uint32_t Tex0Addr = 0;
     };
     std::vector<UpperPlaced> mUpperPlaced;
     // Recent measured draws (MeasureNdc): what the result depends on, and

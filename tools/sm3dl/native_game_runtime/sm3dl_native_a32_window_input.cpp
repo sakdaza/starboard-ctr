@@ -1483,6 +1483,28 @@ void ResetCoopPortEdgeState(CoopExtraPortsState &state, uint32_t port) noexcept 
 #endif
 }
 
+#if defined(__SWITCH__)
+// Offers the console's controller screens exactly as many Npad player slots
+// as the game has players (StarboardCtr::CoopSupportedNpadPlayers): Player 1
+// plus the co-op ports while co-op is on, all eight otherwise. Applied only
+// when the count changes; a failed call is retried on the next poll.
+void ApplySwitchNpadPlayerLimit(uint32_t players) noexcept {
+  static uint32_t applied = 0U;
+  if (players == applied || players == 0U ||
+      players > StarboardCtr::kSwitchNpadMaxPlayers) {
+    return;
+  }
+  std::array<HidNpadIdType, StarboardCtr::kSwitchNpadMaxPlayers + 1U> ids{};
+  for (uint32_t i = 0U; i < players; ++i) {
+    ids[i] = static_cast<HidNpadIdType>(HidNpadIdType_No1 + i);
+  }
+  ids[players] = HidNpadIdType_Handheld;
+  if (R_SUCCEEDED(hidSetSupportedNpadIdType(ids.data(), players + 1U))) {
+    applied = players;
+  }
+}
+#endif
+
 void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
                         uint64_t deviceRevision, int32_t primaryInstance,
                         const Sm3dlNativeGame::NativeControlConfig &baseConfig,
@@ -1490,6 +1512,9 @@ void PollCoopExtraPorts(Ship::ConnectedPhysicalDeviceManager *devices,
                         double samplePeriodSeconds) {
   auto &state = CoopExtraPorts();
   const uint32_t wanted = StarboardCtr::CoopExtraPorts();
+#if defined(__SWITCH__)
+  ApplySwitchNpadPlayerLimit(StarboardCtr::CoopSupportedNpadPlayers(wanted));
+#endif
   const bool firstPoll = !state.Initialized;
   state.Initialized = true;
   if (firstPoll && wanted > 0U) {

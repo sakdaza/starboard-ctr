@@ -2097,6 +2097,25 @@ int main() {
                 "remaster: comparison-cycle variants bloom and ao");
     }
 
+    {
+        // Fable P2 review (Akokoo rc.9 item 3): bottom-left status toast stack
+        // clears Reserve Item ring height without double-adding FPS pill height.
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, 0.0F, false, false) == 0.0F,
+                "toast stack: plain bottom-left corner");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, 0.0F, false, false) == 32.0F,
+                "toast stack: stacks above FPS pill when no avoid height");
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 149.0F, 0.0F, false, false) == 149.0F,
+                "toast stack: lifts above in-course Reserve Item ring with FPS off");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, 0.0F, false, false) == 149.0F,
+                "toast stack: clears Reserve Item ring without redundant extra FPS lift");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, 40.0F, false, false) == 189.0F,
+                "toast stack: stacks update toast cleanly above lifted base");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, false, true) == 10.0F,
+                "toast stack: horizontal shift ignores bottom-left vertical lift");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, true, false) == 72.0F,
+                "toast stack: top-left overlay ignores bottom-left lift");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

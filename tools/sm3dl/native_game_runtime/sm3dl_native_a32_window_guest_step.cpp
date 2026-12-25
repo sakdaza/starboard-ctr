@@ -299,12 +299,10 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   // 2026-12-04: the title's eye offset 0 before, 28.9 after).
   if (singleScreenComposerStorage.has_value()) {
     static bool sliderUp = false;
-    static bool titleSeen = false;
-    if (singleScreenComposerStorage->Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Title) {
-      titleSeen = true;
-    }
-    const bool wanted = singleScreenComposerStorage->TitleParallaxActive() ||
-                        (singleScreenComposerStorage->TitleParallaxEnabled() && !titleSeen);
+    static Sm3dlNativeGame::CtrTitleSliderLatch sliderLatch{};
+    const bool wanted = sliderLatch.Update(singleScreenComposerStorage->Scene(),
+                                           singleScreenComposerStorage->TitleParallaxEnabled(),
+                                           singleScreenComposerStorage->TitleParallaxActive());
     if (wanted != sliderUp) {
       sliderUp = wanted;
       Sm3dlNativeGame::SetNativeA32CtrHost3dSlider(wanted ? 1.0F : 0.0F);
@@ -477,12 +475,32 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
             Sm3dlNativeGame::NativeA32HidButton::B);
       }
     }
+    const bool dockedNavOwnsInput =
+        singleScreenComposerStorage.has_value() &&
+        (dockedTouchNav.Active() || dockedTouchNav.ShouldSuppressFileSelectCursor());
+    if (dockedNavOwnsInput) {
+      // CtrDockedTouchNav owns FileSelect/FileInfo/PhotoAlbum directions and
+      // action buttons (plus its rising-edge FileSelect SFX pulses): prevent
+      // late mid-step button/stick refreshes and sub-frame re-press injection
+      // from leaking raw physical D-pad or Left Stick input directly to SM3DL
+      // (which caused duplicate and desynced/missing File Select cursor SFX).
+      lockedBits |=
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadUp) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadDown) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadLeft) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadRight) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::A) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::L) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::R);
+    }
     gStepInputTransform.Valid =
         !inputTimeline.Enabled() &&
         !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
     gStepInputTransform.MirrorZlZr = mirrorZlZr;
     gStepInputTransform.CrouchJumpBufferActive = crouchJumpCourseAllowed;
-    gStepInputTransform.AllowLateLeftStick = !titleOverlayLastResult.SwallowSticks;
+    gStepInputTransform.AllowLateLeftStick =
+        !titleOverlayLastResult.SwallowSticks && !dockedNavOwnsInput;
     gStepInputTransform.AllowLateCStick =
         !titleOverlayLastResult.SwallowSticks && !bottomScreenCursorActive;
     gStepInputTransform.LockedBitsMask = lockedBits;

@@ -214,7 +214,8 @@ std::optional<TitleOverlayPixels> ReadTitleLayoutImage(std::string_view archiveP
 std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePath,
                                                      std::string_view fontName,
                                                      uint32_t charCode,
-                                                     uint32_t maxExtent) {
+                                                     uint32_t maxExtent,
+                                                     bool matchGameSheetScale) {
     auto& cache = TitleLayoutArchive();
     std::lock_guard<std::mutex> lock(cache.Mutex);
     if (!EnsureLayoutArchiveCached(cache, archivePath)) {
@@ -258,12 +259,22 @@ std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePat
     }
     if (maxExtent > 0U) {
         const uint32_t maxDim = std::max(image->Width, image->Height);
-        // Always upscale tiny native font icons (<= 32 px, e.g. PictureFont20)
-        // cleanly so partner HUD icons stay crisp at 1080p even when global 3D
-        // UI upscaling is disabled or an HD pack omits the font sheet.
-        if (maxDim < maxExtent && maxDim <= 128U &&
-            (Fast::Sm3dl::PicaUiUpscaleConfigured() || maxDim <= 32U)) {
-            const uint32_t scale = (maxDim * 4U <= maxExtent * 2U && maxDim <= 64U) ? 4U : 2U;
+        // Without matchGameSheetScale tiny native font icons (<= 32 px, e.g.
+        // PictureFont20) are always upscaled. With it the glyph gets the scale
+        // the game's own sheet gets on the GPU, so a partner icon drawn beside
+        // the game's glyph is never sharper or softer than it (Akokoo rc.9
+        // item 4: with UI upscale off Mario's head was 1x and Luigi's 4x).
+        const bool uiUpscaleOn = Fast::Sm3dl::PicaUiUpscaleConfigured();
+        uint32_t sheetFactor = 1U;
+        if (matchGameSheetScale && uiUpscaleOn) {
+            if (const auto sheet = Sm3dlNativeGame::ParseCtrFontGlyphSheet(*file, charCode); sheet.has_value()) {
+                sheetFactor = Fast::Sm3dl::PicaUiUpscaleFactor(sheet->SheetWidth, sheet->SheetHeight, 1U,
+                                                               static_cast<uint8_t>(sheet->PicaFormat));
+            }
+        }
+        if (const uint32_t scale =
+                TitleFontGlyphUpscale(maxDim, maxExtent, uiUpscaleOn, sheetFactor, matchGameSheetScale);
+            scale > 1U) {
             Fast::Sm3dl::PicaUiUpscaleResult upscaled;
             if (Fast::Sm3dl::UpscalePicaUiRgba8(image->Rgba8, image->Width, image->Height,
                                                 scale, false, false, upscaled) &&

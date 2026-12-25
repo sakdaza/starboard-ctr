@@ -763,6 +763,26 @@ struct TitleRowPlacement {
     bool Placed = false;
 };
 
+// Computes vertical stack offset for bottom-left host status toasts (Fable P2
+// review of Akokoo rc.9 item 3). When anchored bottom-left (`!overlayTopLeft`
+// and `!shiftRightOfBottomLeft`), ensures the toast clears at least
+// `avoidHeight` (e.g., SM3DL's in-course Reserve Item ring) without adding
+// redundant FPS-pill height on top of the ring clearance.
+[[nodiscard]] constexpr float ComputeStatusToastBottomStack(float bottomHudLift, float cornerPillStack,
+                                                            float avoidHeight, float extraStackOffset,
+                                                            bool overlayTopLeft,
+                                                            bool shiftRightOfBottomLeft) noexcept {
+    if (overlayTopLeft) {
+        return extraStackOffset + cornerPillStack;
+    }
+    if (shiftRightOfBottomLeft) {
+        return bottomHudLift;
+    }
+    const float base = bottomHudLift + cornerPillStack;
+    const float minLift = avoidHeight > 0.0F ? avoidHeight : 0.0F;
+    return (base > minLift ? base : minLift) + extraStackOffset;
+}
+
 // Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
 // config/post_ao): on unless the file starts with '0' (no file or an empty
 // file = on, as the deko3d renderer reads them at boot); "off" writes "0",

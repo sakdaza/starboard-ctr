@@ -145,10 +145,24 @@ void TestStickAndGuestTouch() {
     Require(touch.X == 319U && touch.Y == 239U, "A point past the lower screen is kept on it");
 }
 
+void TestTitleFontGlyphUpscale() {
+    Require(TitleFontGlyphUpscale(26U, 256U, false, 1U, true) == 1U,
+            "UI upscale off: matched glyph stays 1x like the game's PictureFont20 sheet");
+    Require(TitleFontGlyphUpscale(26U, 256U, true, 4U, true) == 4U, "UI upscale on: 4x like the sheet");
+    Require(TitleFontGlyphUpscale(26U, 256U, true, 2U, true) == 2U, "2x sheet gives a 2x glyph");
+    Require(TitleFontGlyphUpscale(100U, 128U, true, 4U, true) == 2U, "extent limit halves the factor");
+    Require(TitleFontGlyphUpscale(26U, 256U, false, 1U, false) == 4U, "legacy rule: tiny glyphs always 4x");
+    Require(TitleFontGlyphUpscale(48U, 256U, false, 1U, false) == 1U, "legacy rule: 48 px glyph 1x when off");
+    Require(TitleFontGlyphUpscale(48U, 256U, true, 1U, false) == 4U, "legacy rule: 48 px glyph 4x when on");
+    Require(TitleFontGlyphUpscale(100U, 256U, true, 1U, false) == 2U, "legacy rule: 100 px glyph 2x");
+    Require(TitleFontGlyphUpscale(26U, 0U, true, 4U, true) == 1U, "no extent: no upscale");
+}
+
 } // namespace
 
 int main() {
     TestStickAndGuestTouch();
+    TestTitleFontGlyphUpscale();
     TestHostPad();
     TestRepeat();
     TestSwallowLatch();

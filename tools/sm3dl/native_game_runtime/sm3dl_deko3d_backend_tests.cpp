@@ -1715,6 +1715,65 @@ void TestTransferAndScanout() {
             "direct RTT rejects mismatched 16-bit color/texture formats");
     Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 3U, 0x18119400U, 256U, 1024U, 0U),
             "direct RTT isolates namespaces");
+    // Akokoo rc.9 item 1: written Mii-sized RTTs survive a dock change; screen targets do not.
+    Require(PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, 0U, 147456U),
+            "dock change keeps a written 64x64 Mii portrait RTT");
+    Require(PicaKeepRttAcrossScaleChange(256U, 256U, 3U, true, 0U, 5308416U),
+            "dock change keeps a written 256x256 CFL face texture RTT");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 0U, true, 0U, 147456U),
+            "dock change drops an unwritten RTT");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, false, 0U, 147456U),
+            "dock change drops a target without memory");
+    Require(!PicaKeepRttAcrossScaleChange(240U, 400U, 9U, true, 0U, 7776000U),
+            "dock change drops the upper-screen target (rebuilt every frame)");
+    Require(!PicaKeepRttAcrossScaleChange(240U, 320U, 9U, true, 0U, 6220800U),
+            "dock change drops the lower-screen target");
+    Require(!PicaKeepRttAcrossScaleChange(256U, 512U, 9U, true, 0U, 10616832U),
+            "dock change drops the 256x512 frame capture");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, kPicaCarriedRttMaxBytes - 100U, 147456U),
+            "dock change stops carrying RTTs past the byte budget");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, kPicaCarriedRttMaxBytes + 1U, 1U),
+            "dock change budget arithmetic never wraps");
+    // Fable P2 review: sort <=256x256 dock-preserved candidates by Bytes ascending
+    // so 64x64 Mii portraits always beat 5.3 MiB 256x256 RTTs under the 24 MiB cap,
+    // and age out stale carried targets by LastUsedFrame.
+    Require(!PicaCarriedRttShouldAgeOut(1000U, 1000U), "fresh carried RTT does not age out");
+    Require(!PicaCarriedRttShouldAgeOut(1000U + kPicaCarriedRttMaxIdleFrames - 1U, 1000U),
+            "carried RTT one frame before idle threshold stays live");
+    Require(PicaCarriedRttShouldAgeOut(1000U + kPicaCarriedRttMaxIdleFrames, 1000U),
+            "carried RTT at idle threshold ages out");
+    Require(!PicaCarriedRttShouldAgeOut(50U, 100U), "frame wrap/monotonic guard never ages out");
+    {
+        const uint64_t now = 5000U;
+        const uint64_t big256 = 5308416U; // ~5.06 MiB (256x256 @ 4.5x)
+        const uint64_t mii64 = 331776U;   // ~324 KiB (64x64 @ 4.5x)
+        // Put five 5.3 MiB RTTs FIRST (exceeding 24 MiB) and three 64x64 Mii RTTs AFTER them,
+        // plus one aged-out 64x64 target and one oversized screen target.
+        const std::vector<PicaCarriedRttCandidate> cands = {
+            {0U, 256U, 256U, 10U, true, big256, now - 5U},
+            {1U, 256U, 256U, 11U, true, big256, now - 4U},
+            {2U, 256U, 256U, 12U, true, big256, now - 3U},
+            {3U, 256U, 256U, 13U, true, big256, now - 2U},
+            {4U, 256U, 256U, 14U, true, big256, now - 1U},
+            {5U, 64U, 64U, 1U, true, mii64, now - 100U},
+            {6U, 64U, 64U, 2U, true, mii64, now - 20U},
+            {7U, 64U, 64U, 3U, true, mii64, now - 10U},
+            {8U, 64U, 64U, 4U, true, mii64, now - kPicaCarriedRttMaxIdleFrames}, // aged out
+            {9U, 240U, 400U, 99U, true, 7776000U, now},                          // screen target
+        };
+        const auto picked = SelectPicaCarriedRttCandidates(cands, now);
+        const auto has = [&](size_t idx) {
+            return std::find(picked.begin(), picked.end(), idx) != picked.end();
+        };
+        Require(has(5U) && has(6U) && has(7U),
+                "all three live 64x64 Mii RTTs beat five 5.3 MiB 256x256 RTTs under 24 MiB cap");
+        Require(!has(8U), "aged-out 64x64 carried RTT is dropped");
+        Require(!has(9U), "oversized screen target is dropped");
+        // Four of the five 5.3 MiB targets fit after the three Mii portraits (~22.2 MiB <= 24 MiB);
+        // the oldest one (idx 0) is the one dropped by LastUsedFrame tie-break.
+        Require(has(4U) && has(3U) && has(2U) && has(1U) && !has(0U),
+                "remaining budget keeps the most recently used 256x256 RTTs and drops the oldest");
+    }
   }
 }
 
