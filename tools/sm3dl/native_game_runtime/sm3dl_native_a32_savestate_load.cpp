@@ -2675,6 +2675,22 @@ bool LoadNativeA32StateFromRawSnapshot(
         if (regSnap.ReadOnlyOmitted || regSnap.RegionSize == 0U) {
             continue;
         }
+        if (regSnap.RawUnpacked) {
+            if (regSnap.NonZeroPageBytes.size() != regSnap.RegionSize) {
+                SetError(error, "cached savestate raw region size mismatch");
+                rollbackSubsystems();
+                return false;
+            }
+            if (!process.Memory().WriteInPlaceRestoreSlice(
+                    r, 0U,
+                    std::span<const uint8_t>(regSnap.NonZeroPageBytes.data(),
+                                             regSnap.RegionSize),
+                    error)) {
+                rollbackSubsystems();
+                return false;
+            }
+            continue;
+        }
         const size_t pageCount = ((regSnap.RegionSize - 1U) / pageSize) + 1U;
         const size_t expectedBitsetBytes = (pageCount + 7U) / 8U;
         if (regSnap.Bitset.size() != expectedBitsetBytes) {

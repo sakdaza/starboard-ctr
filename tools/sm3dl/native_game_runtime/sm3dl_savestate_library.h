@@ -124,9 +124,15 @@ class SavestateLibrary final {
   // savestate folder, with paired <autoN>.thumb preview sidecars.
   [[nodiscard]] std::filesystem::path AutoSavePathForRingIndex(
       int ringIndex) const;
+  // Pre-populates the in-memory auto-save ring cache from disk once (e.g. at
+  // startup) so subsequent NextAutoSavePath() calls perform zero SD I/O.
+  void WarmAutoSaveRingCache();
+  // Diagnostic count of directory scans performed to refresh the auto-save
+  // ring cache (used by tests to prove zero SD I/O on steady-state captures).
+  [[nodiscard]] uint64_t AutoSaveRingDiskScanCount() const noexcept;
   // Picks the next target slot in the rolling ring of `maxKeep` slots (1..20):
   // first empty slot if any, otherwise the oldest slot (advancing round-robin
-  // when mtimes tie).
+  // when mtimes tie). Uses the in-memory ring cache after initial warm-up.
   [[nodiscard]] std::filesystem::path NextAutoSavePath(
       int maxKeep = kAutoSavestateDefaultRingSlotCount,
       int* outRingIndex = nullptr);
@@ -161,6 +167,7 @@ class SavestateLibrary final {
   void LoadPreferencesLocked();
   void SavePreferencesLocked();
   [[nodiscard]] std::filesystem::path DirectoryLocked() const;
+  void EnsureAutoRingCacheLocked(const std::filesystem::path& directory);
 
   std::filesystem::path mPreferencesPath;
   std::filesystem::path mDefaultDirectory;
@@ -174,6 +181,12 @@ class SavestateLibrary final {
   int mLastAutoRingIndex = -1;
   uint64_t mAutoWriteSequenceCounter = 0U;
   std::array<uint64_t, kAutoSavestateRingSlotCount> mAutoRingWriteSequence{};
+  bool mAutoRingCacheValid = false;
+  std::filesystem::path mAutoRingCacheDirectory;
+  std::array<bool, kAutoSavestateRingSlotCount> mAutoRingOccupied{};
+  std::array<std::filesystem::file_time_type, kAutoSavestateRingSlotCount>
+      mAutoRingMtimes{};
+  uint64_t mAutoRingDiskScanCount = 0U;
 };
 
 } // namespace Sm3dlNativeGame

@@ -533,6 +533,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool NdmSchedulerSuspended() const;
     bool NdmSchedulerRunsInBackground() const;
     NativeA32CtrRuntimeProfile RuntimeProfile() const noexcept;
+    // Monotonic generation combining host save/extdata mutations and save
+    // journal mutations so auto-savestates can reuse an unchanged save snapshot
+    // with zero filesystem I/O.
+    [[nodiscard]] uint64_t SaveDataMutationGeneration() const noexcept;
+    void NoteSaveDataMutation() noexcept { ++mSaveMutationGeneration; }
     void WriteFsRequestSummary() const;
     nlohmann::json CaptureState() const;
     [[nodiscard]] bool ValidateSavestateCompatibility(
@@ -1085,6 +1090,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // Host-session boot prewarm memos (intentionally excluded from savestate
     // serialization so restored savestates re-validate save/extdata cleanly).
     uint64_t mObservedSaveRestoreGen = 0U;
+    uint64_t mSaveMutationGeneration = 1U;
     bool mSaveRootConfirmed = false;
     bool mSaveSlotMiisSyncedFromBoot = false;
     bool mPlayCoinsExtDataReady = false;

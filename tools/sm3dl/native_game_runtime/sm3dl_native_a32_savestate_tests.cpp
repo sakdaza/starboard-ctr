@@ -3318,6 +3318,337 @@ int main() {
                 "parallel page capture of an empty region must be empty");
     }
 
+    // 8. Realistic 64 MiB guest RAM + simulated savedata/ auto-savestate Core-0
+    //    fast-path benchmark & correctness verification:
+    //    - generation-cached savedata snapshot: 0 FS reads on steady-state
+    //      auto-saves, immediate invalidation on guest write/delete/rename or
+    //      savestate load;
+    //    - NextAutoSavePath uses in-memory ring cache (0 SD directory scans on
+    //      Core 0) and PruneAutoSaves runs on Core-2 background worker thread;
+    //    - deferred zero-page scan + deferred DSP/savedata JSON encoding on
+    //      Core 2 restores 64 MiB guest RAM + savedata bit-exact.
+    {
+        ReleaseAutoSavestateResources();
+        ResetAutoSavestateMetricsForTest();
+
+        const auto benchRoot = root / "autosave_64m_bench";
+        const auto benchSaveDir = benchRoot / "savedata";
+        const auto benchAutoDir = benchRoot / "savestates";
+        std::filesystem::create_directories(benchSaveDir, cleanupError);
+        std::filesystem::create_directories(benchAutoDir, cleanupError);
+        const auto writeBenchBin = [](const std::filesystem::path& p,
+                                      const std::vector<uint8_t>& bytes) {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            Require(static_cast<bool>(out), "writeBenchBin failed: " + p.string());
+        };
+
+        // Seed 4 realistic save files totaling 512 KiB + sibling .format.
+        for (int i = 0; i < 4; ++i) {
+            std::vector<uint8_t> saveBytes(128U * 1024U, static_cast<uint8_t>(0x30 + i));
+            for (size_t j = 0U; j < saveBytes.size(); j += 97U) {
+                saveBytes[j] = static_cast<uint8_t>(j ^ static_cast<size_t>(i));
+            }
+            writeBenchBin(benchSaveDir / ("save0" + std::to_string(i) + ".bin"), saveBytes);
+        }
+        {
+            std::ofstream fmtOut(CtrSaveFormatPath(benchSaveDir));
+            fmtOut << "524288 10 10 0\n";
+        }
+
+        sm3dl::recomp::a32::Registry benchRegistry;
+        Sm3dlNativePicaFrontend benchFrontend;
+        NativeA32CtrHostConfig benchHostCfg;
+        benchHostCfg.SaveDataDirectory = benchSaveDir;
+        benchHostCfg.PicaFrontend = &benchFrontend;
+        NativeA32CtrHostServices benchHost(benchHostCfg);
+        NativeA32Process benchProcess(benchRegistry, benchHost);
+        Require(benchProcess.MapRegion(
+                    {"text", 0x00100000U, 4U << 20U, false, true,
+                     std::vector<uint8_t>(4U << 20U, 0xE1U)},
+                    &error),
+                "64 MiB bench map text failed: " + error);
+        std::vector<uint8_t> expectedRam64(64U << 20U, 0U);
+        for (size_t page = 0U; page < (64U << 20U) / 4096U; page += 2U) {
+            uint8_t* p = expectedRam64.data() + page * 4096U;
+            for (size_t k = 0U; k < 4096U; k += 64U) {
+                p[k] = static_cast<uint8_t>(((page + k) & 0xFFU) | 1U);
+            }
+        }
+        Require(benchProcess.MapRegion(
+                    {"fcram", 0x08000000U, expectedRam64.size(), true, false,
+                     expectedRam64},
+                    &error),
+                "64 MiB bench map fcram failed: " + error);
+        Sm3dlPicaPhysicalMemoryView benchPhys(
+            benchProcess.Memory(), {{0x20000000U, 0x08000000U, 64U << 20U}});
+        Sm3dlNativePicaSubmissionQueue benchSubmission(benchPhys, true);
+        NativeA32DspHle benchDsp({{0x20000000U, 0x08000000U, 64U << 20U}});
+        NativeA32SavestateCompatibility benchCompat;
+        benchCompat.CodeBinSha256 =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        benchCompat.ProcessName = "bench64m";
+
+        auto benchLib = std::make_shared<SavestateLibrary>(
+            benchRoot / "prefs.json", benchAutoDir);
+        for (int i = 0; i < 10; ++i) {
+            const auto p = benchLib->AutoSavePathForRingIndex(i);
+            writeBenchBin(p, {static_cast<uint8_t>(i)});
+            writeBenchBin(SavestateThumbnailPath(p), {static_cast<uint8_t>(0xA0 + i)});
+            benchLib->NoteAutoSaveWritten(i);
+        }
+        // Warm ring cache once (as WindowSession::Setup does at boot).
+        benchLib->WarmAutoSaveRingCache();
+        const uint64_t ringScansAfterWarm = benchLib->AutoSaveRingDiskScanCount();
+        Require(ringScansAfterWarm == 1U,
+                "WarmAutoSaveRingCache must perform exactly 1 initial scan");
+
+        std::vector<uint8_t> benchThumb(kAutoSavestateThumbRgbaBytes, 0x7FU);
+        CtrSaveDataSnapshotCache saveCache;
+        auto* benchJournal = benchHost.SaveJournal();
+        Require(benchJournal != nullptr, "64 MiB bench must have CtrSaveJournal");
+
+        const auto msSince = [](std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t)
+                .count();
+        };
+
+        const uint64_t diskCapturesInitial = CtrSaveDataSnapshotDiskCaptureCount();
+        const std::thread::id core0ThreadId = std::this_thread::get_id();
+        std::filesystem::path lastAutoPath;
+        double sumSaveSnapMs = 0.0;
+        double sumNextPathMs = 0.0;
+        double sumCaptureMs = 0.0;
+        double sumCore0TotalMs = 0.0;
+
+        // Iter 0 warms staging slab & savedata cache; iters 1..5 measure steady state.
+        for (int iter = 0; iter < 6; ++iter) {
+            NativeA32SavestateRuntimeState rt;
+            rt.FrameCount = 500U + static_cast<uint32_t>(iter);
+            benchProcess.PrimaryThreadState().r[6] =
+                0xC0000000U + static_cast<uint32_t>(iter);
+
+            const uint64_t diskBeforeIter = CtrSaveDataSnapshotDiskCaptureCount();
+            const auto tSave = std::chrono::steady_clock::now();
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache,
+                        &rt.SharedSaveDataSnapshot, &error,
+                        benchHost.SaveDataMutationGeneration()),
+                    "cached savedata capture failed: " + error);
+            const double saveSnapMs = msSince(tSave);
+            if (iter == 0) {
+                Require(CtrSaveDataSnapshotDiskCaptureCount() == diskBeforeIter + 1U &&
+                            saveCache.MissCount == 1U && saveCache.HitCount == 0U,
+                        "warmup auto-save must populate savedata snapshot cache once");
+            } else {
+                Require(CtrSaveDataSnapshotDiskCaptureCount() == diskBeforeIter &&
+                            saveCache.MissCount == 1U &&
+                            saveCache.HitCount == static_cast<uint64_t>(iter),
+                        "steady-state auto-save must hit savedata cache with 0 FS reads");
+            }
+
+            const auto tPath = std::chrono::steady_clock::now();
+            int ringIdx = -1;
+            const auto targetPath = benchLib->NextAutoSavePath(10, &ringIdx);
+            const double nextPathMs = msSince(tPath);
+            Require(benchLib->AutoSaveRingDiskScanCount() == ringScansAfterWarm,
+                    "NextAutoSavePath must perform 0 SD directory scans after warm-up");
+
+            std::atomic<bool> bgPruneRan{false};
+            std::atomic<bool> bgPruneOffCore0{false};
+            AutoSavestateOptions opts;
+            opts.ThumbnailRgba8 = benchThumb;
+            opts.ThumbnailWidth = kAutoSavestateThumbWidth;
+            opts.ThumbnailHeight = kAutoSavestateThumbHeight;
+            opts.OnWriteSucceededBackground =
+                [benchLib, ringIdx, core0ThreadId, &bgPruneRan, &bgPruneOffCore0]() {
+                    bgPruneOffCore0.store(std::this_thread::get_id() != core0ThreadId,
+                                          std::memory_order_release);
+                    benchLib->NoteAutoSaveWritten(ringIdx);
+                    (void)benchLib->PruneAutoSaves(10);
+                    bgPruneRan.store(true, std::memory_order_release);
+                };
+
+            NativeA32SavestateIoResult io;
+            const auto tCap = std::chrono::steady_clock::now();
+            const auto st = TrySaveNativeA32StateAutoAsync(
+                targetPath, benchCompat, rt, benchProcess, benchHost,
+                benchFrontend, benchSubmission, benchDsp, opts, &io, &error);
+            const double captureMs = msSince(tCap);
+            Require(st == AutoSavestateStatus::Started,
+                    "64 MiB auto-save start failed: " + error);
+
+            std::string joinErr;
+            Require(JoinPendingAutoSavestate(&joinErr),
+                    "64 MiB auto-save join failed: " + joinErr);
+            bool doneOk = false;
+            Require(ConsumeAutoSavestateCompleted(&doneOk) && doneOk,
+                    "64 MiB auto-save completion failed");
+            Require(bgPruneRan.load(std::memory_order_acquire) &&
+                        bgPruneOffCore0.load(std::memory_order_acquire),
+                    "PruneAutoSaves must execute on the background worker thread, off Core 0");
+            lastAutoPath = targetPath;
+
+            if (iter > 0) {
+                sumSaveSnapMs += saveSnapMs;
+                sumNextPathMs += nextPathMs;
+                sumCaptureMs += captureMs;
+                sumCore0TotalMs += (saveSnapMs + nextPathMs + captureMs);
+            }
+        }
+        Require(CtrSaveDataSnapshotDiskCaptureCount() == diskCapturesInitial + 1U,
+                "6 auto-saves with unchanged savedata must perform exactly 1 disk walk total");
+        std::cout << "sm3dl_native_a32_savestate_tests: 64MiB steady-state Core-0 avg "
+                  << "save_snap_ms=" << (sumSaveSnapMs / 5.0)
+                  << " next_path_ms=" << (sumNextPathMs / 5.0)
+                  << " capture_ms=" << (sumCaptureMs / 5.0)
+                  << " total_core0_ms=" << (sumCore0TotalMs / 5.0)
+                  << " save_cache_hits=" << saveCache.HitCount
+                  << " save_disk_walks="
+                  << (CtrSaveDataSnapshotDiskCaptureCount() - diskCapturesInitial)
+                  << " ring_disk_scans_after_warm="
+                  << (benchLib->AutoSaveRingDiskScanCount() - ringScansAfterWarm)
+                  << '\n';
+
+        // Verify background PruneAutoSaves lowers 10 -> 5 slots off Core 0.
+        {
+            int ringIdx = -1;
+            const auto targetPath = benchLib->NextAutoSavePath(5, &ringIdx);
+            NativeA32SavestateRuntimeState rt;
+            rt.FrameCount = 550U;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache,
+                        &rt.SharedSaveDataSnapshot, &error,
+                        benchHost.SaveDataMutationGeneration()),
+                    "savedata cache hit before prune test failed");
+            std::atomic<size_t> prunedCount{0U};
+            std::atomic<bool> prunedOffCore0{false};
+            AutoSavestateOptions opts;
+            opts.OnWriteSucceededBackground =
+                [benchLib, ringIdx, core0ThreadId, &prunedCount, &prunedOffCore0]() {
+                    prunedOffCore0.store(std::this_thread::get_id() != core0ThreadId,
+                                         std::memory_order_release);
+                    benchLib->NoteAutoSaveWritten(ringIdx);
+                    prunedCount.store(benchLib->PruneAutoSaves(5),
+                                      std::memory_order_release);
+                };
+            Require(TrySaveNativeA32StateAutoAsync(
+                        targetPath, benchCompat, rt, benchProcess, benchHost,
+                        benchFrontend, benchSubmission, benchDsp, opts,
+                        nullptr, &error) == AutoSavestateStatus::Started,
+                    "prune-check auto-save start failed");
+            std::string joinErr;
+            Require(JoinPendingAutoSavestate(&joinErr), joinErr);
+            (void)ConsumeAutoSavestateCompleted();
+            Require(prunedOffCore0.load(std::memory_order_acquire) &&
+                        prunedCount.load(std::memory_order_acquire) == 5U &&
+                        benchLib->ListAutoSavesNewestFirst(10).size() == 5U,
+                    "background PruneAutoSaves(5) must prune 5 excess slots off Core 0");
+        }
+
+        // Verify guest save write immediately invalidates cached savedata snapshot!
+        {
+            const uint64_t genBeforeWrite = benchHost.SaveDataMutationGeneration();
+            const uint64_t diskBeforeWrite = CtrSaveDataSnapshotDiskCaptureCount();
+            uint64_t writerId = 0U;
+            const std::array<uint8_t, 8> marker{
+                0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78};
+            const auto save0Path = benchSaveDir / "save00.bin";
+            Require(benchJournal->WriteFile(save0Path, writerId, 0U, marker, nullptr) &&
+                        benchJournal->Close(save0Path, writerId),
+                    "guest save write via CtrSaveJournal failed");
+            Require(benchHost.SaveDataMutationGeneration() > genBeforeWrite,
+                    "guest save write must bump SaveDataMutationGeneration");
+            std::shared_ptr<const CtrSaveDataSnapshot> refreshed;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache, &refreshed,
+                        &error, benchHost.SaveDataMutationGeneration()),
+                    "savedata cache refresh after write failed: " + error);
+            Require(CtrSaveDataSnapshotDiskCaptureCount() == diskBeforeWrite + 1U &&
+                        refreshed != nullptr && refreshed->Present,
+                    "guest save write must invalidate savedata cache and re-read");
+            bool foundMarker = false;
+            for (const auto& f : refreshed->Files) {
+                if (f.RelativePath == "save00.bin" && f.Bytes.size() >= marker.size() &&
+                    std::equal(marker.begin(), marker.end(), f.Bytes.begin())) {
+                    foundMarker = true;
+                }
+            }
+            Require(foundMarker,
+                    "refreshed savedata snapshot must include newly written guest bytes");
+
+            // Steady-state capture right after refresh must hit cache with 0 disk reads.
+            const uint64_t diskAfterRefresh = CtrSaveDataSnapshotDiskCaptureCount();
+            std::shared_ptr<const CtrSaveDataSnapshot> hitAgain;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache, &hitAgain,
+                        &error, benchHost.SaveDataMutationGeneration()) &&
+                        CtrSaveDataSnapshotDiskCaptureCount() == diskAfterRefresh &&
+                        hitAgain.get() == refreshed.get(),
+                    "subsequent capture with no save write must reuse refreshed snapshot");
+
+            // Verify guest rename and delete also invalidate the cache immediately.
+            const auto renamedPath = benchSaveDir / "save03_renamed.bin";
+            std::filesystem::rename(benchSaveDir / "save03.bin", renamedPath, cleanupError);
+            benchJournal->NotifyFileRenamed(benchSaveDir / "save03.bin", renamedPath);
+            std::shared_ptr<const CtrSaveDataSnapshot> afterRename;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache, &afterRename,
+                        &error, benchHost.SaveDataMutationGeneration()) &&
+                        CtrSaveDataSnapshotDiskCaptureCount() == diskAfterRefresh + 1U,
+                    "NotifyFileRenamed must invalidate savedata snapshot cache");
+
+            const uint64_t diskBeforeDel = CtrSaveDataSnapshotDiskCaptureCount();
+            Require(benchJournal->PrepareDelete(renamedPath), "PrepareDelete failed");
+            std::filesystem::remove(renamedPath, cleanupError);
+            std::shared_ptr<const CtrSaveDataSnapshot> afterDelete;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache, &afterDelete,
+                        &error, benchHost.SaveDataMutationGeneration()) &&
+                        CtrSaveDataSnapshotDiskCaptureCount() == diskBeforeDel + 1U,
+                    "PrepareDelete must invalidate savedata snapshot cache");
+        }
+
+        // Verify 64 MiB deferred-scan auto-savestate restores bit-exact AND
+        // invalidates savedata cache generation on load!
+        {
+            const uint64_t genBeforeLoad = benchHost.SaveDataMutationGeneration();
+            Require(benchProcess.Memory().Fill(0x08000000U, 64U << 20U, 0xCCU),
+                    "dirty all 64 MiB before auto-savestate restore");
+            benchProcess.PrimaryThreadState().r[6] = 0U;
+            NativeA32SavestateRuntimeState loadedRt;
+            Require(LoadNativeA32State(
+                        lastAutoPath, benchCompat, loadedRt, benchProcess,
+                        benchHost, benchFrontend, benchSubmission, benchDsp,
+                        nullptr, &error),
+                    "64 MiB deferred-scan auto-savestate load failed: " + error);
+            Require(loadedRt.FrameCount == 505U &&
+                        benchProcess.PrimaryThreadState().r[6] == 0xC0000005U &&
+                        loadedRt.SaveDataSnapshot.Present &&
+                        loadedRt.SaveDataSnapshot.Files.size() == 4U,
+                    "64 MiB auto-savestate metadata/savedata restore mismatch");
+            const auto restoredView =
+                benchProcess.Memory().SynchronousReadView(0x08000000U, 64U << 20U);
+            Require(restoredView.size() == expectedRam64.size() &&
+                        std::memcmp(restoredView.data(), expectedRam64.data(),
+                                    expectedRam64.size()) == 0,
+                    "64 MiB deferred-scan auto-savestate did not restore bit-exact RAM");
+            Require(benchHost.SaveDataMutationGeneration() > genBeforeLoad,
+                    "savestate load must bump SaveDataMutationGeneration to invalidate cache");
+            const uint64_t diskBeforePostLoad = CtrSaveDataSnapshotDiskCaptureCount();
+            std::shared_ptr<const CtrSaveDataSnapshot> afterLoad;
+            Require(CaptureCtrSaveDataSnapshotCached(
+                        benchSaveDir, benchJournal, &saveCache, &afterLoad,
+                        &error, benchHost.SaveDataMutationGeneration()) &&
+                        CtrSaveDataSnapshotDiskCaptureCount() == diskBeforePostLoad + 1U,
+                    "savestate load must invalidate savedata snapshot cache and re-read");
+        }
+
+        ReleaseAutoSavestateResources();
+    }
+
     std::filesystem::remove_all(root, cleanupError);
     std::cout << "sm3dl_native_a32_savestate_tests: ok\n";
     return 0;
