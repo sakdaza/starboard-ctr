@@ -362,8 +362,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // or stencil test run with the alpha test "greater than zero"
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
-    bool mFxaa = false;          // config/fxaa ("1": FXAA edge smoothing in scanout)
-    bool mGrade = false;         // config/post_grade ("1": 3D-only sharpen + filmic grade)
+    bool mFxaa = true;           // config/fxaa ("0": disable FXAA edge smoothing in scanout; matches Settings menu default)
+    bool mGrade = true;          // config/post_grade ("0": disable 3D sharpen + filmic remaster grade; matches Settings menu default)
     // Per-frame snapshots of atomic / A/B toggle states so the per-draw hot
     // path avoids repeated atomic loads on every draw call.
     bool mFrameGrassEnabled = false;
