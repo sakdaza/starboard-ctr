@@ -404,6 +404,8 @@ struct State {
     };
     std::array<SavestateSlotInfo, kSavestateSlotCount> SavestateSlotInfos{};
     std::array<AutoSavestateSlotInfo, kAutoSavestateSlotCount> AutoSavestateSlotInfos{};
+    SavestateSubView ActiveSavestateSubView = SavestateSubView::Manual;
+    bool ListAllSettings = false;
     int AutoSaveIntervalMinutes = 0;
     bool SavestateShortcuts = false;
     std::optional<SavestateRequest> PendingSavestateRequest;
@@ -422,6 +424,10 @@ struct State {
     bool PrevMenuX = false;
     bool PrevMenuY = false;
     bool PrevMenuR = false;
+    bool PrevMenuZL = false;
+    bool PrevMenuZR = false;
+    bool PrevMenuLeft = false;
+    bool PrevMenuRight = false;
     bool CopyQuickModalOpen = false;
     int CopyQuickModalCursor = 1; // target manual slot (0..4 for Auto, 1..4 for Quick)
     int CopyModalSourceAutoIndex = -1; // -1 = Quick slot, 0..2 = Auto 1..3

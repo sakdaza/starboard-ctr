@@ -1112,23 +1112,29 @@ void DrawMenuImpl(State& state, float width, float height) {
     }
 #endif
 
+    // --- Collect listed rows for the active category ---
+    std::vector<size_t> listedRows;
+    listedRows.reserve(rows.size());
+    size_t selectedSlot = 0U;
+    for (size_t i = 0U; i < rows.size(); ++i) {
+        if (!state.TheMenu.Listed(i)) continue;
+        if (i == state.TheMenu.Selected()) selectedSlot = listedRows.size();
+        listedRows.push_back(i);
+    }
+
     // --- Architectural proportions (consistent across 1080p docked & 720p handheld) ---
-    constexpr size_t kMaxVisibleSlots = 9U;
-    const size_t maxCatRows = hasTabs ? std::max<size_t>(5U, state.TheMenu.MaxCategoryRowCount())
-                                      : std::max<size_t>(1U, state.TheMenu.ListedCount());
-    const size_t slotCount = std::min<size_t>(maxCatRows, kMaxVisibleSlots);
-    const float panelWidth = std::round(std::min(width * (hasTabs ? 0.80F : 0.66F), height * (hasTabs ? 1.42F : 1.18F)));
-    const float sidebarW = hasTabs ? std::round(panelWidth * 0.255F) : 0.0F;
-    const float headerH = std::round(height * 0.082F);
-    const float bottomBandH = std::round(height * 0.126F);
-    const float listPadY = std::round(height * 0.015F);
-    const float maxPanelH = std::round(height * 0.860F);
-    const float availRowsH = std::max(120.0F, maxPanelH - headerH - bottomBandH - listPadY * 2.0F);
-    const float idealRowStep = std::round(height * 0.072F);
-    const float rowStep = std::floor(std::min(idealRowStep, availRowsH / static_cast<float>(slotCount)));
-    const float rowGap = std::max(3.0F, std::round(rowStep * 0.095F));
-    const float rowH = std::max(24.0F, rowStep - rowGap);
-    const float panelHeight = headerH + listPadY * 2.0F + static_cast<float>(slotCount) * rowStep + bottomBandH;
+    const MenuLayoutMetrics metrics = ComputeMenuLayoutMetrics(
+        width, height, hasTabs, state.TheMenu.MaxCategoryRowCount(), listedRows.size());
+    const size_t slotCount = metrics.SlotCount;
+    const float panelWidth = metrics.PanelWidth;
+    const float sidebarW = metrics.SidebarWidth;
+    const float headerH = metrics.HeaderHeight;
+    const float bottomBandH = metrics.BottomBandHeight;
+    const float listPadY = metrics.ListPadY;
+    const float rowStep = metrics.RowStep;
+    const float rowGap = metrics.RowGap;
+    const float rowH = metrics.RowHeight;
+    const float panelHeight = metrics.PanelHeight;
 
     const ImVec2 panelMin(std::round((width - panelWidth) * 0.5F), std::round((height - panelHeight) * 0.5F));
     const ImVec2 panelMax(panelMin.x + panelWidth, panelMin.y + panelHeight);
@@ -1334,30 +1340,114 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
     }
 
-    // --- Collect listed rows for the active category ---
-    std::vector<size_t> listedRows;
-    listedRows.reserve(rows.size());
-    size_t selectedSlot = 0U;
-    for (size_t i = 0U; i < rows.size(); ++i) {
-        if (!state.TheMenu.Listed(i)) continue;
-        if (i == state.TheMenu.Selected()) selectedSlot = listedRows.size();
-        listedRows.push_back(i);
-    }
-
-    // --- Right Content Header (Category title + subtle "1 / N" counter) ---
+    // --- Right Content Header (Category title + optional sub-view pill or overflow counter) ---
     const float contentX = hasTabs ? splitX : panelMin.x;
     const float contentW = panelMax.x - contentX;
     const float contentPadX = std::round(contentW * 0.042F);
+    const bool scrollable = metrics.Scrollable;
+    const float barTrackW = std::max(3.5F, std::round(height * 0.0040F));
+    const float scrollReserve = metrics.ShowScrollbar ? std::round(barTrackW + contentPadX * 0.40F) : 0.0F;
     const float rowLeft = contentX + contentPadX;
-    const float rowRight = panelMax.x - contentPadX;
+    const float rowRight = panelMax.x - contentPadX - scrollReserve;
+    const float headerRight = panelMax.x - contentPadX;
 
     if (hasTabs && activeCat < categories.size()) {
         const float catHdrSz = std::round(height * 0.034F);
         const std::string catHeader(StarboardCtr::TitleSettingCategoryLabel(
             StarboardCtr::GetTitleHooks().Settings, categories[activeCat]));
-        DrawBodyText(list, fonts, catHdrSz,
-                     ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
-                     kSelectedText, TranslateUiCStr(catHeader.c_str(), uiLang));
+        const char* hdrText = TranslateUiCStr(catHeader.c_str(), uiLang);
+        const float hdrMidY = panelMin.y + headerH * 0.50F;
+        const bool isSavestatesHeader = (categories[activeCat] == "Save states");
+        float titleMaxW = std::max(80.0F, headerRight - rowLeft);
+
+        if (isSavestatesHeader) {
+            // Segmented [ZL] Manual | Auto [ZR] sub-view switcher right-aligned in the header.
+            const float segH = std::round(headerH * 0.58F);
+            const float segTxtSz = std::round(height * 0.0205F);
+            const float capH = std::round(segH * 0.78F);
+            const float capFontSz = std::round(capH * 0.56F);
+            const float zlW = std::round(std::max(capH * 1.42F,
+                                                  TextWidth(BodyFont(fonts, capFontSz), capFontSz, "ZL") + capH * 0.54F));
+            const float zrW = std::round(std::max(capH * 1.42F,
+                                                  TextWidth(BodyFont(fonts, capFontSz), capFontSz, "ZR") + capH * 0.54F));
+            const float capGap = std::round(segH * 0.24F);
+            const char* manualLbl = TranslateUiCStr("Manual", uiLang);
+            const char* autoLbl = TranslateUiCStr("Auto", uiLang);
+            const float manualW = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, manualLbl);
+            const float autoW = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, autoLbl);
+            const float rawSlotW = std::max(manualW, autoW) + std::round(segH * 0.88F);
+            const float maxTotalPillW = std::max(140.0F, contentW * 0.48F);
+            const float maxCapsuleW = std::max(80.0F, maxTotalPillW - zlW - zrW - capGap * 2.0F);
+            const float segSlotW = std::floor(std::min(rawSlotW, (maxCapsuleW - 6.0F) * 0.5F));
+            const float capsulePad = 3.0F;
+            const float capsuleW = segSlotW * 2.0F + capsulePad * 2.0F;
+            const float totalW = zlW + capGap + capsuleW + capGap + zrW;
+            const float ctrlLeft = std::round(headerRight - totalW);
+            titleMaxW = std::max(80.0F, ctrlLeft - rowLeft - contentPadX * 0.55F);
+
+            auto drawTriggerCap = [&](float xLeft, float wCap, const char* label, bool emphasized) {
+                const ImVec2 cMin(std::round(xLeft), std::round(hdrMidY - capH * 0.5F));
+                const ImVec2 cMax(std::round(xLeft + wCap), std::round(hdrMidY + capH * 0.5F));
+                const float cRad = capH * 0.44F;
+                const float alpha = emphasized ? 1.0F : 0.72F;
+                list->AddRectFilled(cMin, cMax, ScaleAlpha(kBadgeBg, alpha), cRad);
+                list->AddRect(cMin, cMax, ScaleAlpha(kBadgeBorder, alpha), cRad, 0, 1.15F);
+                const float tw = TextWidth(BodyFont(fonts, capFontSz), capFontSz, label);
+                DrawBodyText(list, fonts, capFontSz,
+                             ImVec2(std::round((cMin.x + cMax.x - tw) * 0.5F),
+                                    std::round(hdrMidY - capFontSz * 0.50F)),
+                             ScaleAlpha(ContrastTextOn(kBadgeBg), alpha), label);
+            };
+            const bool manualActive = (state.ActiveSavestateSubView == SavestateSubView::Manual);
+            drawTriggerCap(ctrlLeft, zlW, "ZL", !manualActive);
+            const float capRightX = ctrlLeft + zlW + capGap + capsuleW + capGap;
+            drawTriggerCap(capRightX, zrW, "ZR", manualActive);
+
+            const ImVec2 kMin(std::round(ctrlLeft + zlW + capGap), std::round(hdrMidY - segH * 0.5F));
+            const ImVec2 kMax(std::round(kMin.x + capsuleW), std::round(hdrMidY + segH * 0.5F));
+            const float kRad = segH * 0.48F;
+            list->AddRectFilled(kMin, kMax, kControlSurface, kRad);
+            list->AddRect(kMin, kMax, kDivider, kRad, 0, 1.0F);
+
+            for (int seg = 0; seg < 2; ++seg) {
+                const bool active = (seg == 0) ? manualActive : !manualActive;
+                const char* lbl = (seg == 0) ? manualLbl : autoLbl;
+                const ImVec2 sMin(std::round(kMin.x + capsulePad + static_cast<float>(seg) * segSlotW),
+                                  std::round(kMin.y + capsulePad));
+                const ImVec2 sMax(std::round(sMin.x + segSlotW), std::round(kMax.y - capsulePad));
+                const float sRad = (sMax.y - sMin.y) * 0.48F;
+                if (active) {
+                    list->AddRectFilled(sMin, sMax, kControlSurfaceSel, sRad);
+                    list->AddRect(sMin, sMax, WithAlpha(kSelectRim, 210), sRad, 0, 1.5F);
+                }
+                const float maxLblW = std::max(24.0F, (sMax.x - sMin.x) - segH * 0.36F);
+                const float rw = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, lbl);
+                const float dSz = rw > maxLblW ? std::max(10.0F, segTxtSz * (maxLblW / rw)) : segTxtSz;
+                const float lw = TextWidth(BodyFont(fonts, dSz), dSz, lbl);
+                DrawBodyText(list, fonts, dSz,
+                             ImVec2(std::round((sMin.x + sMax.x - lw) * 0.5F),
+                                    std::round(hdrMidY - dSz * 0.50F)),
+                             active ? kSelectedText : kNoteText, lbl);
+            }
+        } else if (metrics.ShowHeaderCounter && !listedRows.empty()) {
+            // Only show a subtle scroll position indicator when a tab actually overflows.
+            char countBuf[32];
+            std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
+                          selectedSlot + 1U, listedRows.size());
+            const float cntSz = std::round(height * 0.0205F);
+            const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
+            titleMaxW = std::max(80.0F, (headerRight - cntW) - rowLeft - contentPadX * 0.45F);
+            DrawBodyText(list, fonts, cntSz,
+                         ImVec2(std::round(headerRight - cntW), std::round(hdrMidY - cntSz * 0.50F)),
+                         ScaleAlpha(kNoteText, 0.78F), countBuf);
+        }
+
+        const float rawHdrW = TextWidth(BodyFont(fonts, catHdrSz), catHdrSz, hdrText);
+        const float drawHdrSz =
+            rawHdrW > titleMaxW ? std::max(12.0F, catHdrSz * (titleMaxW / rawHdrW)) : catHdrSz;
+        DrawBodyText(list, fonts, drawHdrSz,
+                     ImVec2(rowLeft, std::round(hdrMidY - drawHdrSz * 0.50F)),
+                     kSelectedText, hdrText);
     } else {
         std::string resolvedTitle;
         ImFont* titleFont = nullptr;
@@ -1374,7 +1464,6 @@ void DrawMenuImpl(State& state, float width, float height) {
 
     // --- Smooth 60 FPS animation state & right-pane scrolling ---
     const float rowsTop = headerEndY + listPadY;
-    const bool scrollable = listedRows.size() > slotCount;
     if (!state.MenuAnim.Active || state.MenuAnim.LastCategory != activeCat) {
         state.MenuAnim.ScrollTop = 0U;
     }
@@ -1447,10 +1536,9 @@ void DrawMenuImpl(State& state, float width, float height) {
     const float controlW = std::round(std::clamp(contentW * 0.275F, 155.0F, 308.0F));
     const float controlRight = rowRight;
 
-    // Subtle scrollbar when a category holds more rows than fit on one page.
-    if (scrollable) {
-        const float barTrackW = std::max(3.5F, std::round(height * 0.0040F));
-        const float barTrackX = std::round(panelMax.x - contentPadX * 0.42F - barTrackW * 0.5F);
+    // Subtle scrollbar ONLY when a category genuinely overflows one page.
+    if (metrics.ShowScrollbar) {
+        const float barTrackX = std::round(panelMax.x - contentPadX * 0.50F - barTrackW * 0.5F);
         const float barTrackTop = rowsTop + 2.0F;
         const float barTrackH = std::max(32.0F, static_cast<float>(slotCount) * rowStep - rowGap - 4.0F);
         list->AddRectFilled(ImVec2(barTrackX, barTrackTop), ImVec2(barTrackX + barTrackW, barTrackTop + barTrackH),
@@ -1842,15 +1930,18 @@ void DrawMenuImpl(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = hooks.ShowDistanceFogSetting
-                          ? "Resolution, fog, upscaling, texture packs, and overlays"
-                          : "Resolution, upscaling, texture packs, and overlays";
+            catNote = "Visual style, texture packs, HUD, and overlays";
         } else if (cat == "Appearance") {
             catNote = "Customise character and visual colour presets";
         } else if (cat == "Controls") {
-            catNote = state.ControlConfig != nullptr
-                          ? "Button mapping, menu shortcut, stick deadzones, and rumble"
-                          : "Menu shortcut, button hints, and HD Rumble";
+            const Row* hintsRow = state.TheMenu.Find("button_hints");
+            const bool hasHints = hintsRow != nullptr && !hintsRow->Hidden;
+            if (state.ControlConfig != nullptr) {
+                catNote = hasHints ? "Button mapping, menu shortcut, button hints, and rumble"
+                                   : "Button mapping, menu shortcut, and rumble";
+            } else {
+                catNote = "Menu shortcut, button hints, and HD Rumble";
+            }
         } else if (cat == "Camera") {
             catNote = hooks.ShowMotionSettings
                           ? "Camera distance, axis inversion, and motion aiming"
@@ -1896,6 +1987,15 @@ void DrawMenuImpl(State& state, float width, float height) {
             note = rows[selected].Description.c_str();
         } else if (rows[selected].When == Applies::NextStart) {
             note = "Takes effect the next time the game starts";
+        }
+        if (rows[selected].Key == "visual_style") {
+            if (rows[selected].Current == static_cast<int>(VisualStylePreset::Classic)) {
+                note = "Original 3DS look with post-processing and UI upscaling off";
+            } else if (rows[selected].Current == static_cast<int>(VisualStylePreset::Sharp)) {
+                note = "Crisp upscaled 2D menus and HUD with original 3D colours";
+            } else {
+                note = "Enhanced 3D sharpening, filmic lighting, and crisp 2D UI";
+            }
         }
         if (rows[selected].Key == "hd_textures") {
             if (!HasTexturePacksInstalled(discoveredTexturePacks)) {

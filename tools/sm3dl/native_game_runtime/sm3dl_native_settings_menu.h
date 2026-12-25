@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1214,6 +1215,353 @@ template <typename ButtonT, size_t N>
 [[nodiscard]] constexpr bool ShowRightStickAimInvertRows(
     bool rightStickTurnsCamera, bool showMotionSettings) noexcept {
     return rightStickTurnsCamera || showMotionSettings;
+}
+
+// Unified player-facing Visual style presets (replacing the 5 granular
+// post-FX / UI-upscale checkboxes on Settings > Display while keeping every
+// underlying config/* key 100% functional and exposed in Advanced when
+// config/settings_menu_all is set).
+enum class VisualStylePreset : uint8_t {
+    Classic = 0,    // Original 3DS look (all post-FX and 2D UI upscaling off)
+    Sharp = 1,      // Crisp upscaled 2D UI with original 3D colours
+    Remastered = 2, // Filmic 3D grade, title-tuned bloom/AO, and crisp 2D UI
+};
+
+struct VisualStyleParts {
+    bool PostGrade = false;
+    bool PostBloom = true;
+    bool PostAo = true;
+    bool Fxaa = false;
+    bool UiUpscale = true;
+};
+
+[[nodiscard]] constexpr VisualStyleParts ResolveVisualStyleParts(
+    VisualStylePreset preset, bool defaultPostBloomOff = false,
+    bool defaultPostAoOff = false) noexcept {
+    switch (preset) {
+    case VisualStylePreset::Classic:
+        return VisualStyleParts{false, false, false, false, false};
+    case VisualStylePreset::Sharp:
+        return VisualStyleParts{false, !defaultPostBloomOff, !defaultPostAoOff, false, true};
+    case VisualStylePreset::Remastered:
+    default:
+        return VisualStyleParts{true, !defaultPostBloomOff, !defaultPostAoOff, false, true};
+    }
+}
+
+[[nodiscard]] constexpr VisualStylePreset ClassifyVisualStylePreset(
+    const VisualStyleParts& parts) noexcept {
+    if (parts.PostGrade) {
+        return VisualStylePreset::Remastered;
+    }
+    if (parts.UiUpscale || parts.Fxaa) {
+        return VisualStylePreset::Sharp;
+    }
+    return VisualStylePreset::Classic;
+}
+
+[[nodiscard]] inline Row MakeVisualStyleRow(const VisualStyleParts& configuredParts,
+                                            bool defaultRemastered = true) {
+    Row row;
+    row.Key = "visual_style";
+    row.File.clear(); // Persisted through the 5 canonical underlying config/* files.
+    row.Label = "Visual style";
+    row.When = Applies::Now;
+    row.Values = {
+        {"Classic", std::nullopt, 0U},
+        {"Sharp", std::nullopt, 0U},
+        {"Remastered", std::nullopt, 0U},
+    };
+    row.Configured = row.Current = static_cast<int>(ClassifyVisualStylePreset(configuredParts));
+    row.DefaultValue = static_cast<int>(defaultRemastered ? VisualStylePreset::Remastered
+                                                          : VisualStylePreset::Sharp);
+    row.Resettable = true;
+    return row;
+}
+
+// Updates the 5 underlying graphics rows (post_grade, post_bloom, post_ao,
+// fxaa, ui_upscale) to match `preset`, returning the row indices of all 5
+// underlying rows present in `menu` so the caller can persist every config
+// file cleanly. Uses SetRowValue so MenuBits() and TouchedBits() stay exact.
+inline std::vector<size_t> ApplyVisualStylePresetToMenu(Menu& menu, VisualStylePreset preset,
+                                                        bool defaultPostBloomOff = false,
+                                                        bool defaultPostAoOff = false) {
+    const VisualStyleParts parts =
+        ResolveVisualStyleParts(preset, defaultPostBloomOff, defaultPostAoOff);
+    const std::array<std::pair<std::string_view, int>, 5> targets{{
+        {"post_grade", parts.PostGrade ? 1 : 0},
+        {"post_bloom", parts.PostBloom ? 1 : 0},
+        {"post_ao", parts.PostAo ? 1 : 0},
+        {"fxaa", parts.Fxaa ? 1 : 0},
+        {"ui_upscale", parts.UiUpscale ? 1 : 0},
+    }};
+    std::vector<size_t> affected;
+    affected.reserve(targets.size());
+    const auto& rows = menu.Rows();
+    for (const auto& [key, val] : targets) {
+        (void)menu.SetRowValue(key, val);
+        for (size_t i = 0U; i < rows.size(); ++i) {
+            if (rows[i].Key == key) {
+                affected.push_back(i);
+                break;
+            }
+        }
+    }
+    return affected;
+}
+
+// Synchronises the front-page Visual style row whenever one of the 5 granular
+// Advanced rows changes individually.
+inline void SyncVisualStyleRowFromParts(Menu& menu) noexcept {
+    const Row* grade = menu.Find("post_grade");
+    const Row* bloom = menu.Find("post_bloom");
+    const Row* ao = menu.Find("post_ao");
+    const Row* fxaa = menu.Find("fxaa");
+    const Row* uiUp = menu.Find("ui_upscale");
+    VisualStyleParts parts{};
+    if (grade != nullptr) parts.PostGrade = (grade->Current == 1);
+    if (bloom != nullptr) parts.PostBloom = (bloom->Current == 1);
+    if (ao != nullptr) parts.PostAo = (ao->Current == 1);
+    if (fxaa != nullptr) parts.Fxaa = (fxaa->Current == 1);
+    if (uiUp != nullptr) parts.UiUpscale = (uiUp->Current == 1);
+    (void)menu.SyncRowValue("visual_style", static_cast<int>(ClassifyVisualStylePreset(parts)));
+}
+
+// Progressive disclosure for Camera gyro sub-rows: hides gyro_sensitivity and
+// invert_gyro whenever motion_controls is Off so players only see active controls.
+inline void SyncCameraMotionSubrowVisibility(Menu& menu) {
+    const Row* motion = menu.Find("motion_controls");
+    if (motion == nullptr || motion->Hidden) return;
+    const bool hideSubrows = (motion->Current == 0);
+    (void)menu.SetRowHidden("gyro_sensitivity", hideSubrows);
+    (void)menu.SetRowHidden("invert_gyro", hideSubrows);
+}
+
+// Segmented sub-views inside Save states so Manual (6 rows) and Auto (4 rows)
+// each fit cleanly in the viewport with zero scrollbar.
+enum class SavestateSubView : uint8_t {
+    Manual = 0, // Quick, Slot 1..4, Quick slot shortcuts (6 rows)
+    Auto = 1,   // Auto 1..3, Auto-save interval (4 rows)
+};
+
+// Applies visibility for the active Save states sub-view. Unhides the target
+// sub-view BEFORE hiding the previous sub-view so the Save states category
+// never momentarily empties and loses focus during a sub-view switch.
+inline void ApplySavestateSubViewVisibility(Menu& menu, bool hasSavestates,
+                                            SavestateSubView subView) {
+    static constexpr std::array<const char*, 6> kManualKeys{
+        "savestate_slot_0", "savestate_slot_1", "savestate_slot_2",
+        "savestate_slot_3", "savestate_slot_4", "savestate_shortcuts",
+    };
+    static constexpr std::array<const char*, 4> kAutoKeys{
+        "savestate_auto_0", "savestate_auto_1", "savestate_auto_2",
+        "autosave_interval_min",
+    };
+    if (!hasSavestates) {
+        for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, true);
+        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, true);
+        return;
+    }
+    if (subView == SavestateSubView::Manual) {
+        for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, false);
+        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, true);
+    } else {
+        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, false);
+        for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, true);
+    }
+}
+
+// Profile flags governing the decluttered front-page Settings tab layout.
+// Shared between MakeRows() and unit tests so row counts and zero-overflow
+// guarantees are verified directly against production placement logic.
+struct StandardPlacementProfile {
+    bool Native60Hz = false;
+    bool SingleScreen = false;
+    bool HasLowerHud = false;
+    bool HasHudOverlay = false;
+    bool HasNativeOverlay = false;
+    bool HasCornerMinimapCrop = false;
+    bool BottomScreenCenteredOverlay = false;
+    bool RightStickTurnsCamera = false;
+    bool ShowMotionSettings = true;
+    bool HasRumble = false;
+    bool ShowSystemMii = false;
+    bool HasSwitchMiiEditor = false;
+    bool HasSwitchUpdater = false;
+    bool HasMultiLanguage = false;
+    size_t GatewayCheatCount = 0U;
+    bool GatewayCheatMismatch = false;
+};
+
+[[nodiscard]] inline std::vector<RowPlacement> BuildStandardRowPlacements(
+    const StandardPlacementProfile& p, std::vector<TitleRowPlacement>& titleRows) {
+    std::vector<RowPlacement> placements;
+    const auto pushTitleRowsForCategory = [&](std::string_view category) {
+        PushTitleRowsForCategory(titleRows, category, placements);
+    };
+    const bool titleProvidesHudMode = [&]() {
+        for (const auto& entry : titleRows) {
+            if (entry.Category == "Display" && entry.Key == "hud_mode") {
+                return true;
+            }
+        }
+        return false;
+    }();
+
+    // --- Display (<= 6-7 rows, zero scrollbar) ---
+    if (!p.Native60Hz) {
+        placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
+    }
+    placements.push_back({"visual_style", "Display",
+                          "Choose between Classic, Sharp, and Remastered presentation"});
+    placements.push_back({"hd_textures", "Display", ""});
+    if (p.SingleScreen || p.HasHudOverlay) {
+        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size"});
+    }
+    if (!titleProvidesHudMode) {
+        placements.push_back({"hide_hud", "Display",
+                              p.SingleScreen ? "Hide course and world map HUD (shown when paused)"
+                                             : "Hide in-game HUD during gameplay"});
+    }
+    const bool nativeMapOnly = p.HasNativeOverlay && !p.HasCornerMinimapCrop;
+    if (!nativeMapOnly && (p.Native60Hz || (!p.SingleScreen && p.BottomScreenCenteredOverlay))) {
+        placements.push_back({"bottom_screen_style", "Display",
+                              p.HasLowerHud ? "Choose between modal map or corner minimap"
+                                            : "Choose how the lower screen is shown"});
+    }
+    pushTitleRowsForCategory("Display");
+    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
+
+    // --- Appearance (opt-in per title; hidden automatically when empty) ---
+    pushTitleRowsForCategory("Appearance");
+
+    // --- Controls (<= 5-6 rows, zero scrollbar) ---
+    placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
+    if (p.HasRumble) {
+        placements.push_back({"rumble", "Controls", "Controller vibration strength"});
+    }
+    pushTitleRowsForCategory("Controls");
+    if (p.SingleScreen) {
+        placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
+    }
+    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
+
+    // --- Camera (<= 4-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
+    if (p.SingleScreen) {
+        placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
+        placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
+    }
+    if (ShowRightStickAimInvertRows(p.RightStickTurnsCamera, p.ShowMotionSettings)) {
+        placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
+    }
+    if (p.ShowMotionSettings) {
+        placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
+        placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
+        placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
+    }
+    pushTitleRowsForCategory("Camera");
+
+    // --- Audio (3 rows, zero scrollbar) ---
+    placements.push_back({"audio_volume", "Audio", "Adjust overall volume"});
+    placements.push_back({"audio_music_volume", "Audio", "Adjust background music volume"});
+    placements.push_back({"audio_sfx_volume", "Audio", "Adjust sound effects volume"});
+    pushTitleRowsForCategory("Audio");
+
+    // --- Cheats (opt-in per title / user Gateway .txt; may scroll if unbounded) ---
+    pushTitleRowsForCategory("Cheats");
+    for (size_t idx = 0U; idx < p.GatewayCheatCount; ++idx) {
+        placements.push_back({"gw_cheat_" + std::to_string(idx), "Cheats", ""});
+    }
+    if (p.GatewayCheatCount == 0U && p.GatewayCheatMismatch) {
+        placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
+    }
+
+    // --- Save states (Manual = 6 rows, Auto = 4 rows; zero scrollbar) ---
+    for (int s = 0; s < 5; ++s) {
+        placements.push_back({"savestate_slot_" + std::to_string(s), "Save states", ""});
+    }
+    placements.push_back({"savestate_shortcuts", "Save states",
+                          "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
+    for (int a = 0; a < 3; ++a) {
+        placements.push_back({"savestate_auto_" + std::to_string(a), "Save states", ""});
+    }
+    placements.push_back({"autosave_interval_min", "Save states",
+                          "Periodically save in the background to rolling Auto 1-3 slots"});
+
+    // --- System (<= 5-7 rows, zero scrollbar) ---
+    if (p.HasMultiLanguage) {
+        placements.push_back({"language", "System", "Game language (applies on next launch)"});
+    }
+    if (p.ShowSystemMii) {
+        placements.push_back({"mii", "System", ""});
+        if (p.HasSwitchMiiEditor) {
+            placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
+        }
+    }
+    if (p.HasSwitchUpdater) {
+        placements.push_back({"update_channel", "System", "Receiving stable releases"});
+        placements.push_back({"update_version", "System", "Choose a specific version or follow the active channel"});
+        placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
+    }
+    pushTitleRowsForCategory("System");
+    placements.push_back({"reset_all_settings", "System",
+                          "Reset every setting across all tabs to defaults"});
+
+    // Preserve any additional custom non-empty categories registered by a title
+    // before sweeping unplaced power-user/developer rows into hidden Advanced.
+    PushRemainingCustomTitleCategories(titleRows, placements);
+    return placements;
+}
+
+// Shared layout proportions for the two-pane Settings card (720p handheld and
+// 1080p docked). Caps visible slots at 8 so every standard tab fits at full
+// comfortable row height with zero scrollbar and zero header counter noise.
+struct MenuLayoutMetrics {
+    static constexpr size_t kMinTabbedSlots = 6U;
+    static constexpr size_t kMaxVisibleSlots = 8U;
+
+    size_t SlotCount = kMinTabbedSlots;
+    float PanelWidth = 0.0F;
+    float PanelHeight = 0.0F;
+    float SidebarWidth = 0.0F;
+    float HeaderHeight = 0.0F;
+    float BottomBandHeight = 0.0F;
+    float ListPadY = 0.0F;
+    float RowStep = 0.0F;
+    float RowGap = 0.0F;
+    float RowHeight = 0.0F;
+    bool Scrollable = false;
+    bool ShowScrollbar = false;
+    bool ShowHeaderCounter = false;
+};
+
+[[nodiscard]] inline MenuLayoutMetrics ComputeMenuLayoutMetrics(
+    float width, float height, bool hasTabs, size_t maxCategoryRows,
+    size_t activeTabRows) noexcept {
+    MenuLayoutMetrics m{};
+    const size_t maxCatRows = hasTabs
+                                  ? std::max<size_t>(MenuLayoutMetrics::kMinTabbedSlots, maxCategoryRows)
+                                  : std::max<size_t>(1U, activeTabRows);
+    m.SlotCount = std::min<size_t>(maxCatRows, MenuLayoutMetrics::kMaxVisibleSlots);
+    m.PanelWidth = std::round(std::min(width * (hasTabs ? 0.80F : 0.66F),
+                                       height * (hasTabs ? 1.42F : 1.18F)));
+    m.SidebarWidth = hasTabs ? std::round(m.PanelWidth * 0.255F) : 0.0F;
+    m.HeaderHeight = std::round(height * 0.082F);
+    m.BottomBandHeight = std::round(height * 0.126F);
+    m.ListPadY = std::round(height * 0.015F);
+    const float maxPanelH = std::round(height * 0.860F);
+    const float availRowsH =
+        std::max(120.0F, maxPanelH - m.HeaderHeight - m.BottomBandHeight - m.ListPadY * 2.0F);
+    const float idealRowStep = std::round(height * 0.072F);
+    m.RowStep = std::floor(std::min(idealRowStep, availRowsH / static_cast<float>(m.SlotCount)));
+    m.RowGap = std::max(3.0F, std::round(m.RowStep * 0.095F));
+    m.RowHeight = std::max(24.0F, m.RowStep - m.RowGap);
+    m.PanelHeight = m.HeaderHeight + m.ListPadY * 2.0F +
+                    static_cast<float>(m.SlotCount) * m.RowStep + m.BottomBandHeight;
+    m.Scrollable = activeTabRows > m.SlotCount;
+    m.ShowScrollbar = m.Scrollable;
+    m.ShowHeaderCounter = m.Scrollable;
+    return m;
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenu
