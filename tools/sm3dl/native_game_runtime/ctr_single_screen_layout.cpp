@@ -1456,7 +1456,9 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    const CtrUpperPanelScaleConfig* panelScale,
                                                    bool titleCenteredLogo,
                                                    bool upperCurtainActive,
-                                                   float upperCurtainCenterX) noexcept {
+                                                   float upperCurtainCenterX,
+                                                   float titleLogoBlend,
+                                                   bool titleLogoPiece) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
     const float titleLogoScale =
@@ -1589,22 +1591,30 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.TargetX = kCtrUpperPanelPivotX;
         placement.TargetY = kCtrUpperPanelPivotY;
     } else if (scene == CtrSingleScreenScene::Title && titleLogoScale < 0.999F &&
-               titleCenteredLogo &&
-               (kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
+               titleCenteredLogo && titleLogoBlend > 0.001F &&
+               (titleLogoPiece ||
+                kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
                 (upperBounds.Left >= 50.0F && upperBounds.Right <= 355.0F &&
                  upperBounds.Top >= 210.0F && upperBounds.Bottom <= 240.0F &&
                  upperBounds.Width() >= 200.0F) ||
                 (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&
                  kFileLogoShadowUpperRegion.Contains(upperBounds, 0.0F)))) {
-        // Akokoo rc.9 item 8: Switch-proportioned centered TitleLogo.bclyt (~0.75x)
-        // including its soft shadow (ShaTitle) and PicDepth1, leaving TxtNintendo
-        // and Press A untouched at native crispness.
-        placement.Moves = true;
-        placement.Scale = titleLogoScale;
-        placement.AnchorX = kFileLogoAnchor.X;
-        placement.AnchorY = kFileLogoAnchor.Y;
-        placement.TargetX = kFileLogoAnchor.X;
-        placement.TargetY = 94.0F;
+        // Akokoo rc.9 item 8: Switch-proportioned TitleLogo.bclyt (~0.75x when
+        // centered, smoothly blending to 1.0x as TitleLogo_Appear shrinks pan1
+        // Title from 1.0x to 0.5x into the bottom-right corner) so all pieces
+        // including PicDepth5B ("3D LAND"), PicDepth4A/4B (tail), PicDepth1,
+        // and ShaTitle stay unified with zero horizontal split or scale pop,
+        // leaving TxtNintendo and Press A untouched at native crispness.
+        const float blend = std::clamp(titleLogoBlend, 0.0F, 1.0F);
+        const float effectiveScale = 1.0F + (titleLogoScale - 1.0F) * blend;
+        if (effectiveScale < 0.999F) {
+            placement.Moves = true;
+            placement.Scale = effectiveScale;
+            placement.AnchorX = kFileLogoAnchor.X;
+            placement.AnchorY = kFileLogoAnchor.Y;
+            placement.TargetX = kFileLogoAnchor.X;
+            placement.TargetY = kFileLogoAnchor.Y + (94.0F - kFileLogoAnchor.Y) * blend;
+        }
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {
             placement.Hidden = true;

@@ -654,6 +654,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     UpperCurtain mPublishedUpperCurtain;
     CtrUpperPanelScaleConfig mUpperPanelScale{};
     bool mTitleCenteredLogoThisFrame = false;
+    bool mTitleLogoBlendLatchedThisFrame = false;
+    float mTitleLogoBlendThisFrame = 0.0F;
     std::vector<std::array<float, 2>> mUpperIrisPoints;
     void NoteUpperCurtain(const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper) noexcept;
     void NoteUpperFade(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state,

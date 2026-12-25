@@ -41,6 +41,7 @@ bool gLogStop = false;
 bool gLogTruncated = false;  // writer thread (or FlushLog with it stopped)
 uint64_t gLogBytesWritten = 0U;
 uint32_t gLogBatchDepth = 0U;
+bool gHandoffLogBatchActive = false;
 bool gLogAlwaysSyncDirect = false;
 constexpr uint64_t kMaxDeko3dLogBytes = 4ULL * 1024ULL * 1024ULL;
 
@@ -610,6 +611,10 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
+    }
     if (mSwapchain != nullptr) {
         dkSwapchainDestroy(mSwapchain);
         mSwapchain = nullptr;
@@ -621,10 +626,6 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     mWidth = width;
     mHeight = height;
     mWindowSlot = -1;
-    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
-        preAcquire();
-    }
-    nwindowSetDimensions(nwindowGetDefault(), width, height);
 
     DkImageLayoutMaker layoutMaker;
     dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
@@ -651,10 +652,22 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
         images[index] = &mSwapchainImages[index];
     }
+    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        if (!gHandoffLogBatchActive) {
+            BeginLogBatch();
+            gHandoffLogBatchActive = true;
+        }
+        preAcquire();
+    }
+    nwindowSetDimensions(nwindowGetDefault(), width, height);
     DkSwapchainMaker swapchainMaker;
     dkSwapchainMakerDefaults(&swapchainMaker, mDevice, nwindowGetDefault(), images.data(), mSwapchainCount);
     mSwapchain = dkSwapchainCreate(&swapchainMaker);
     if (mSwapchain == nullptr) {
+        if (gHandoffLogBatchActive) {
+            gHandoffLogBatchActive = false;
+            EndLogBatch();
+        }
         if (error != nullptr) *error = "deko3d: resize dkSwapchainCreate";
         return false;
     }
@@ -887,6 +900,10 @@ void Device::Destroy() noexcept {
         dkQueueDestroy(mQueue);
         mQueue = nullptr;
     }
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
+    }
     if (mSwapchain != nullptr) {
         dkSwapchainDestroy(mSwapchain);
         mSwapchain = nullptr;
@@ -1110,6 +1127,14 @@ bool Device::EnsureSwapchain() {
         return false;
     }
     if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        // Hold startup log writes in RAM until frame 1 finishes presenting so
+        // synchronous SD fopen/fwrite/fclose calls (~9 ms each) never occur
+        // between framebufferClose() (bqDisconnect) and dkQueuePresentImage(),
+        // eliminating the 1-frame black flash across the CPU -> Deko3D handoff.
+        if (!gHandoffLogBatchActive) {
+            BeginLogBatch();
+            gHandoffLogBatchActive = true;
+        }
         preAcquire();
     }
     std::array<const DkImage*, kMaxSwapchainImages> images{};
@@ -1124,6 +1149,10 @@ bool Device::EnsureSwapchain() {
     mSwapchain = dkSwapchainCreate(&swapchainMaker);
     if (mSwapchain == nullptr) {
         Log("deko3d: dkSwapchainCreate failed");
+        if (gHandoffLogBatchActive) {
+            gHandoffLogBatchActive = false;
+            EndLogBatch();
+        }
         return false;
     }
     dkSwapchainSetSwapInterval(mSwapchain, 1);
@@ -1134,16 +1163,31 @@ bool Device::EnsureSwapchain() {
 const DkImageView& Device::AcquireWindow(AcquireHook hook) {
     BeginFrame();
     if (mWindowSlot < 0) {
-        if (!EnsureSwapchain()) {
-            mWindowSlot = 0;
-            return mMailbox ? mMailboxViews[0] : mSwapchainViews[0];
+        if (mSwapchain == nullptr) {
+            // Submit any pre-acquire GPU work (e.g., ImGui font atlas upload on
+            // frame 1) while the CPU loading screen is still scanned out, so
+            // the GPU is completely idle before EnsureSwapchain() tears down
+            // the libnx Framebuffer.
+            if (mTimestamps != nullptr) {
+                dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
+                                      mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
+            }
+            Submit();
+            if (GetPreSwapchainCreateCallback() != nullptr && mQueue != nullptr) {
+                dkQueueWaitIdle(mQueue);
+            }
+            if (!EnsureSwapchain()) {
+                mWindowSlot = 0;
+                return mMailbox ? mMailboxViews[0] : mSwapchainViews[0];
+            }
+        } else {
+            // The scene recorded so far goes to the GPU before the wait.
+            if (mTimestamps != nullptr) {
+                dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
+                                      mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
+            }
+            Submit();
         }
-        // The scene recorded so far goes to the GPU before the wait.
-        if (mTimestamps != nullptr) {
-            dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
-                                  mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
-        }
-        Submit();
         if (hook != nullptr) {
             hook(false);
         }
@@ -1274,6 +1318,10 @@ void Device::EndFrame(AcquireHook hook) {
             static_cast<unsigned long long>(mStats.CommandBytes >> 10),
             static_cast<unsigned long long>(mStats.StreamBytes >> 10),
             static_cast<unsigned long long>(mStats.CommandOverflows));
+    }
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
     }
 }
 

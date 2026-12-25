@@ -431,6 +431,8 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mPublishedScopeHudProgress.store(0.0F, std::memory_order_relaxed);
     mUpperCurtain = {};
     mTitleCenteredLogoThisFrame = false;
+    mTitleLogoBlendLatchedThisFrame = false;
+    mTitleLogoBlendThisFrame = 0.0F;
     mUpperModalWindowActive = false;
     mUpperModalWindowBounds = {};
     mStarMedalPulseActive.fill(false);
@@ -495,6 +497,8 @@ void CtrSingleScreenComposer::Reset() {
     mUpperModalWindowBounds = {};
     mUpperCurtain = {};
     mTitleCenteredLogoThisFrame = false;
+    mTitleLogoBlendLatchedThisFrame = false;
+    mTitleLogoBlendThisFrame = 0.0F;
     mStarMedalPulseActive.fill(false);
     mStarMedalPulseStart = {};
     mStarMedalPolledThisPass = false;
@@ -1689,6 +1693,7 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
                                      state.Textures[0].Enabled)) {
         mScopeOverlayThisFrame = true;
     }
+    bool isTitleLogoPieceThisDraw = false;
     if (isLayoutRow) {
         NoteUpperIris(draw, state, upper);
         NoteUpperCurtain(state, upper);
@@ -1706,14 +1711,29 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
             const bool isCenteredShaTitle =
                 upper.Width() >= 380.0F && upper.Left >= -40.0F && upper.Right <= 416.0F &&
                 upper.Top >= 5.0F && upper.Bottom <= 238.0F;
-            const bool isCenteredLogoSpan =
-                upper.Left >= 40.0F && upper.Right <= 375.0F && upper.Top >= 5.0F && upper.Bottom <= 214.0F &&
-                upper.Left < 180.0F && upper.Right > 220.0F;
-            const bool isCenteredLogoTail =
-                titleLogoTex &&
-                IsCtrCenteredTitleLogoTail(upper, state.Textures[0].Width, state.Textures[0].Height);
-            if (isCenteredShaTitle || isCenteredLogoSpan || isCenteredLogoTail) {
-                mTitleCenteredLogoThisFrame = true;
+            const float estimatedNativeScale =
+                titleLogoTex
+                    ? EstimateCtrTitleLogoNativeScale(upper, state.Textures[0].Width,
+                                                      state.Textures[0].Height)
+                    : 0.0F;
+            if (estimatedNativeScale > 0.0F) {
+                isTitleLogoPieceThisDraw = true;
+                if (!mTitleLogoBlendLatchedThisFrame) {
+                    mTitleLogoBlendThisFrame = ComputeCtrTitleLogoScaleBlend(estimatedNativeScale);
+                    mTitleLogoBlendLatchedThisFrame = true;
+                }
+                if (mTitleLogoBlendThisFrame > 0.001F) {
+                    mTitleCenteredLogoThisFrame = true;
+                }
+            } else if (isCenteredShaTitle) {
+                isTitleLogoPieceThisDraw = true;
+                if (!mTitleLogoBlendLatchedThisFrame) {
+                    mTitleLogoBlendThisFrame = 1.0F;
+                    mTitleLogoBlendLatchedThisFrame = true;
+                }
+                if (mTitleLogoBlendThisFrame > 0.001F) {
+                    mTitleCenteredLogoThisFrame = true;
+                }
             }
         }
         if (IsCtrUpperScreenModalWindowFrame(upper, state.Textures[0].Width, state.Textures[0].Height,
@@ -1775,12 +1795,15 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
          (upper.Left >= 90.0F && upper.Right <= 310.0F && upper.Top >= 200.0F && upper.Bottom <= 256.0F))) {
         effectiveUpperScene = CtrSingleScreenScene::Map;
     }
+    const bool titleLogoDrawActive =
+        isTitleLogoPieceThisDraw && mTitleCenteredLogoThisFrame && mTitleLogoBlendThisFrame > 0.001F;
     auto placement = PlaceCtrUpperScreenElement(effectiveUpperScene, upper, state.Textures[0].Width,
                                                 state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
                                                 mResultTransitionFromCourse, hudScale, hideUpperHud,
                                                 state.VertexInput.VertexCount, &mUpperPanelScale,
-                                                mTitleCenteredLogoThisFrame, mUpperCurtain.Active,
-                                                mUpperCurtain.RawCenterX);
+                                                titleLogoDrawActive, mUpperCurtain.Active,
+                                                mUpperCurtain.RawCenterX, mTitleLogoBlendThisFrame,
+                                                isTitleLogoPieceThisDraw);
     if (isLayoutRow && SamplesRawCopy(state)) {
         mUpperRawCopySeenThisFrame = true;
     }
@@ -3583,6 +3606,8 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     const UpperCurtain publishedUpperCurtain = mUpperCurtain;
     mUpperCurtain = {};
     mTitleCenteredLogoThisFrame = false;
+    mTitleLogoBlendLatchedThisFrame = false;
+    mTitleLogoBlendThisFrame = 0.0F;
     if (mDebug && (mWideFactor > 1.0F || !mUpperPlaced.empty()) && (mStats.Frames % kDebugReportInterval) == 1U) {
         std::fprintf(stderr,
                      "SM3DL_WIDESCREEN frame=%llu factor=%.4f perspective_draws=%llu view_filling_quads=%llu "

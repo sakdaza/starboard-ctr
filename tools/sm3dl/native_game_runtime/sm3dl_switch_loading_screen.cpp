@@ -1418,6 +1418,58 @@ void SwitchLoadingScreen::RenderThreadMain() {
 }
 #endif
 
+#if defined(__SWITCH__)
+namespace {
+
+// Wait for one fresh hardware display VSync edge via an independent vi:u
+// session (without touching libnx's default window session) so
+// framebufferClose() -> nwindowReleaseBuffers() runs immediately after VSync
+// with a full ~16 ms VBlank interval for Deko3D's swapchain creation and
+// frame 1 present to complete before the next scanout latch.
+void WaitForSingleDisplayVsyncBeforeHandoff() noexcept {
+    Service viRoot{};
+    if (R_FAILED(smGetService(&viRoot, "vi:u"))) {
+        return;
+    }
+    Service viAppDisplay{};
+    const u32 policy = 0U; // ViServiceType_Application
+    Result rc = serviceDispatchIn(&viRoot, 0, policy,
+                                  .out_num_objects = 1,
+                                  .out_objects = &viAppDisplay);
+    if (R_FAILED(rc)) {
+        serviceClose(&viRoot);
+        return;
+    }
+    struct {
+        char Name[0x40];
+    } displayName{};
+    std::snprintf(displayName.Name, sizeof(displayName.Name), "Default");
+    uint64_t displayId = 0U;
+    rc = serviceDispatchInOut(&viAppDisplay, 1010, displayName, displayId);
+    if (R_SUCCEEDED(rc)) {
+        Handle evtHandle = INVALID_HANDLE;
+        rc = serviceDispatchIn(&viAppDisplay, 5202, displayId,
+                               .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                               .out_handles = &evtHandle);
+        if (R_SUCCEEDED(rc)) {
+            Event vsync{};
+            eventLoadRemote(&vsync, evtHandle, false);
+            // Clear any previously latched VSync pulse so we synchronize to
+            // the start of a fresh 16.67 ms refresh period (25 ms cap so an
+            // emulator without VSync signals never stalls).
+            eventClear(&vsync);
+            (void)eventWait(&vsync, 25'000'000ULL);
+            eventClose(&vsync);
+        }
+        (void)serviceDispatchIn(&viAppDisplay, 1020, displayId);
+    }
+    serviceClose(&viAppDisplay);
+    serviceClose(&viRoot);
+}
+
+} // namespace
+#endif
+
 void SwitchLoadingScreen::StopAndClose() noexcept {
 #if defined(__SWITCH__)
     bool shouldClose = false;
@@ -1434,17 +1486,24 @@ void SwitchLoadingScreen::StopAndClose() noexcept {
         mRenderThread.join();
     }
     if (shouldClose) {
-        framebufferClose(&mFramebuffer);
+        // Free CPU font memory and log stats while the last CPU loading frame
+        // is still scanning out cleanly on nwindowGetDefault().
+        const std::string fontSource = FontSource();
         mRenderer.ReleaseFontResources();
+        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s\n",
+                     static_cast<unsigned long long>(mFramesPresented.load(std::memory_order_acquire)),
+                     static_cast<unsigned long long>(mDistinctFrameHashes.load(std::memory_order_acquire)),
+                     fontSource.c_str());
+        // Synchronize framebufferClose() right after a hardware VSync edge so
+        // Deko3D's dkSwapchainCreate + frame 1 present completes within the
+        // same 16.67 ms refresh period (zero black VBlank).
+        WaitForSingleDisplayVsyncBeforeHandoff();
+        framebufferClose(&mFramebuffer);
         {
             std::scoped_lock lock(mMutex);
             mFramebufferInitialized = false;
         }
         mFramebufferActive.store(false, std::memory_order_release);
-        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s\n",
-                     static_cast<unsigned long long>(mFramesPresented.load(std::memory_order_acquire)),
-                     static_cast<unsigned long long>(mDistinctFrameHashes.load(std::memory_order_acquire)),
-                     FontSource().c_str());
     }
 #else
     std::scoped_lock lock(mMutex);

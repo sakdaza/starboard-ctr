@@ -514,7 +514,9 @@ struct CtrUpperPanelScaleConfig;
                                                                  const CtrUpperPanelScaleConfig* panelScale = nullptr,
                                                                  bool titleCenteredLogo = false,
                                                                  bool upperCurtainActive = false,
-                                                                 float upperCurtainCenterX = kCtrUpperScreenWidth * 0.5F) noexcept;
+                                                                 float upperCurtainCenterX = kCtrUpperScreenWidth * 0.5F,
+                                                                 float titleLogoBlend = 1.0F,
+                                                                 bool titleLogoPiece = false) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: textured 64x64 MyCannon.bclim stretched past
@@ -786,6 +788,77 @@ inline constexpr float kCtrUpperPanelPivotY = 120.0F;
            upper.Left >= 275.0F && upper.Right <= 375.0F &&
            upper.Top >= 95.0F && upper.Bottom <= 195.0F &&
            upper.Width() >= 55.0F && upper.Height() >= 55.0F;
+}
+
+// Estimate pan1 Title's uniform animation scale [0.5 .. 1.0] from any
+// TitleLogo.bclyt picture piece (PicDepth1/2A/2B/3A/4A/4B/5A/5B and PicTM)
+// using its exact static 1.0x pane bounds in TitleLogo.bclyt. Returns 0.0F
+// if the draw does not match a TitleLogo picture piece's size/aspect/region.
+[[nodiscard]] constexpr float EstimateCtrTitleLogoNativeScale(
+    const CtrLowerScreenRect& upper, uint16_t texW, uint16_t texH) noexcept {
+    const float w = upper.Width();
+    const float h = upper.Height();
+    if (w <= 1.0F || h <= 1.0F) return 0.0F;
+    if (upper.Left < 35.0F || upper.Right > 415.0F || upper.Top < 5.0F || upper.Bottom > 255.0F) {
+        return 0.0F;
+    }
+    float refW = 0.0F;
+    float refH = 0.0F;
+    if (texW == 64U && texH == 64U) {
+        // PicDepth4A / PicDepth4B (tanooki tail): 71.1x71.1 at 1.0x, 35.6x35.6 at 0.5x.
+        if (upper.Left < 270.0F || upper.Top < 90.0F || upper.Bottom > 235.0F) return 0.0F;
+        refW = 71.1F;
+        refH = 71.1F;
+    } else if (texW == 256U && texH == 128U) {
+        // PicDepth5A (284.4x142.2) / PicDepth2A (281.6x140.8).
+        refW = 283.0F;
+        refH = 141.5F;
+    } else if (texW == 256U && texH == 64U) {
+        // PicDepth5B ("3D LAND" lower half): 284.4x71.1.
+        refW = 284.4F;
+        refH = 71.1F;
+    } else if (texW == 128U && texH == 64U) {
+        // PicDepth3A ("SUPER"): 140.8x70.4.
+        refW = 140.8F;
+        refH = 70.4F;
+    } else if (texW == 256U && texH == 32U) {
+        // PicDepth2B: 281.6x35.2.
+        refW = 281.6F;
+        refH = 35.2F;
+    } else if (texW == 256U && texH == 16U) {
+        // PicDepth1: 281.6x17.6 rotated 8 deg in TitleLogo.bclyt -> 281.3x56.6 AABB at 1.0x
+        // (also accept unrotated 281.6x17.6 for synthetic tests).
+        const bool rotatedAabb = h > 22.0F;
+        refW = rotatedAabb ? 281.3F : 281.6F;
+        refH = rotatedAabb ? 56.6F : 17.6F;
+    } else if (texW == 16U && texH == 8U) {
+        // PicTM: 17.6x8.8 rotated 8 deg in TitleLogo.bclyt -> 18.65x11.16 AABB at 1.0x
+        // (also accept unrotated 17.6x8.8 with relaxed height ratio).
+        if (upper.Left < 280.0F || upper.Top < 100.0F || upper.Bottom > 210.0F) return 0.0F;
+        const float sx = w / 18.65F;
+        const float sy = h / 11.16F;
+        if (sx < 0.40F || sx > 1.15F || sy < 0.30F || sy > 1.25F) return 0.0F;
+        return sx;
+    } else {
+        return 0.0F;
+    }
+    const float sx = w / refW;
+    const float sy = h / refH;
+    if (sx < 0.40F || sx > 1.15F || sy < 0.40F || sy > 1.15F) return 0.0F;
+    const float ratio = sx / sy;
+    if (ratio < 0.85F || ratio > 1.18F) return 0.0F;
+    return (sx + sy) * 0.5F;
+}
+
+// Smoothstep blend for Switch-proportioned TitleLogo scaling as pan1 Title
+// animates from centered (nativeScale = 1.0) to the bottom-right corner
+// (nativeScale = 0.5 in TitleLogo_Appear.bclan). Keeps all TitleLogo pieces
+// unified and shrinking monotonically with zero horizontal split or scale pop.
+[[nodiscard]] constexpr float ComputeCtrTitleLogoScaleBlend(float nativeScale) noexcept {
+    if (!(nativeScale > 0.52F)) return 0.0F;
+    if (nativeScale >= 0.98F) return 1.0F;
+    const float u = (nativeScale - 0.52F) / (0.98F - 0.52F);
+    return u * u * (3.0F - 2.0F * u);
 }
 
 [[nodiscard]] constexpr bool IsCtrTitleLogoTextureSize(uint16_t w, uint16_t h) noexcept {
