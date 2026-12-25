@@ -21,16 +21,27 @@ layout(std140, binding = 0) uniform BloomParams {
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
+// Match scanout_post_fsh.glsl uniform identity early-outs so neutral look
+// skips 48 pow() (96 MUFU ops) and 96 divides per bloom texel across the 4x4 tap loop.
 vec3 Grade(vec3 c) {
     c = clamp(c * pica_bloom1.x, 0.0, 1.0);
-    c = pow(c, vec3(pica_bloom1.y));
-    vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_bloom1.z;
-    c = (c + diff) / (vec3(1.0) + diff);
-    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-    float luma = dot(c, vec3(0.299, 0.587, 0.114));
-    c = clamp(mix(vec3(luma), c, 1.0 + pica_bloom1.w * (1.0 - sat)), 0.0, 1.0);
+    if (pica_bloom1.y != 1.0) {
+        c = pow(c, vec3(pica_bloom1.y));
+    }
+    if (pica_bloom1.z != 0.0) {
+        vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_bloom1.z;
+        c = (c + diff) / (vec3(1.0) + diff);
+    }
+    if (pica_bloom1.w != 0.0) {
+        float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        float luma = dot(c, vec3(0.299, 0.587, 0.114));
+        c = clamp(mix(vec3(luma), c, 1.0 + pica_bloom1.w * (1.0 - sat)), 0.0, 1.0);
+    }
     float k = pica_bloom2.x;
-    return c * k / (vec3(1.0) + (k - 1.0) * c);
+    if (k != 1.0) {
+        c = c * k / (vec3(1.0) + (k - 1.0) * c);
+    }
+    return c;
 }
 
 void main() {

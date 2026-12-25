@@ -428,6 +428,14 @@ struct PicaTargetExtent {
     return topWidth == 240U && topHeight == 400U && width == 256U && height == 416U;
 }
 
+// Restores dynamic-resolution eligibility when a primary top-screen transfer
+// promotes a shared framebuffer target that saw a lower-screen transfer first
+// (for example right after a PICA reset). Non-top targets stay ineligible.
+[[nodiscard]] constexpr bool ResolvePicaTargetDynamicEligibleAfterPrimary(
+    uint32_t targetWidth, uint32_t targetHeight, uint32_t topWidth, uint32_t topHeight) noexcept {
+    return IsPicaTopScreenTargetExtent(targetWidth, targetHeight, topWidth, topHeight);
+}
+
 // GetPicaGlTarget's extent: the native extent times the scale; a top-screen
 // target taller by the widescreen factor (> 1 only when enabled and the
 // window is wider than 5:3). Small auxiliary offscreen targets (<= 128x128,
@@ -1008,8 +1016,19 @@ struct PicaScanoutPostParams {
     float AoStepV = 0.0F;          // and Y
     float AoPivot = 1.0F;          // depth value of the far side (1: z/w with far at 1; 0: reversed or w-buffer)
     float AoSign = 1.0F;           // +1 when larger depth values are farther
+    // pica_post6: Tegra X1 AO variants.
+    float AoPairMode = 0.0F;       // 0: four pairs (9 depth fetches); 1: two diagonal pairs (5 fetches)
+    float AoAsymLimit = 0.0F;      // one-sided relative step at which a pair is dropped (silhouette halo; 0 = off)
+    float AoReserved0 = 0.0F;
+    float AoReserved1 = 0.0F;
+    // pica_post7: active sub-rect of the alloc-sized bloom image (DRS-safe).
+    // Default (1, 1, 1, 1) samples the full [0, 1] bloom image.
+    float BloomUvScaleU = 1.0F;    // contentBloomW / allocBloomW
+    float BloomUvScaleV = 1.0F;    // contentBloomH / allocBloomH
+    float BloomUvMaxU = 1.0F;      // (contentBloomW - 0.5) / allocBloomW (MinU = ScaleU - MaxU)
+    float BloomUvMaxV = 1.0F;      // (contentBloomH - 0.5) / allocBloomH (MinV = ScaleV - MaxV)
 };
-static_assert(sizeof(PicaScanoutPostParams) == 208);
+static_assert(sizeof(PicaScanoutPostParams) == 240);
 
 // The PD80_02_Bloom.fx stage of HenrikoMagnifico_Ultra_v8.ini (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
@@ -1077,6 +1096,19 @@ inline constexpr float kPicaAoLightReduce = 0.5F;
 // sky and the far town get none (SSAO's usual distance fade).
 inline constexpr float kPicaAoFarFade = 0.010F;
 inline constexpr float kPicaAoGainScale = 100.0F;
+// Two-pair AO (config/post_tune aopairs=2, Tegra X1 default): the diagonal
+// pairs (r.x, +-r.y) at the full axis step. On a straight crease along a
+// screen axis whose depth is linear in the distance to it, the four pairs give
+// (1 + 0.7071 * 2) / 3 = 0.8047 of one crossing pair and the two diagonals
+// 2 * w; w = (1 + sqrt 2) / 6 keeps that response equal (a 45 degree crease
+// gets 0.71 of the four-pair value). 5 depth fetches per pixel instead of 9
+// (-44.4% AO depth fetches, 0 extra passes).
+inline constexpr float kPicaAoTwoPairWeight = 0.40236893F;
+inline constexpr uint32_t kPicaAoDefaultPairs = 2U;
+// Default one-sided relative step limit (aoasym=0.03): drops 5% foreground
+// block silhouette halos against a background wall while keeping 1% wall-floor
+// corners bit-identical. Overridable via config/post_tune aoasym=0.
+inline constexpr float kPicaAoDefaultAsym = 0.03F;
 
 // The Tonemap.fx grade and Glamarye sharpening of HenrikoMagnifico_Ultra_v8
 // (MM3D): Exposure 0.11 EV, Gamma 1.271, Saturation -0.12, sharp_strength
@@ -1111,6 +1143,11 @@ struct PicaPostTuning {
     // 0: z/w with far at 1 (default), 1: reversed z/w (far at 0), 2: w-buffer (linear, far at 1 from 0)
     uint32_t AoDepthMode = 0U;
     uint32_t Debug = 0U; // 1: AO term, 2: depth
+    // Tegra X1 AO variants: aopairs 2 (default, -44.4% depth fetches) or 4;
+    // aoasym: one-sided relative step [0, 1] at which a tap pair is dropped
+    // (0 = off; 0.03 default drops 5% block silhouette halos while keeping 1% corners).
+    uint32_t AoPairs = kPicaAoDefaultPairs;
+    float AoAsym = kPicaAoDefaultAsym;
     // Grade (both the grade-only and the bloom look). ev: exposure in EV
     // [-2, 2]; gamma (0.25, 4]; sat: Tonemap.fx saturation [-0.9, 0.9];
     // vib: vibrance [-1, 1]; cas: sharpen strength [0, 1] (0 = off); casmax:
@@ -1273,6 +1310,10 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
             tuning.AoFar = v;
         } else if (key == "aodepth" && v <= 2.0F) {
             tuning.AoDepthMode = static_cast<uint32_t>(v);
+        } else if (key == "aopairs" && (v == 2.0F || v == 4.0F)) {
+            tuning.AoPairs = static_cast<uint32_t>(v);
+        } else if (key == "aoasym" && v <= 1.0F) {
+            tuning.AoAsym = v;
         } else if (key == "debug" && v <= 2.0F) {
             tuning.Debug = static_cast<uint32_t>(v);
         } else if (key == "gamma" && v >= 0.25F) {
@@ -1293,35 +1334,66 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
 }
 
 // The small bloom image for a 3D target with contentWidth x contentHeight
-// texels: about 1/8 per axis, capped where the blur sigma reaches 8 texels.
+// texels inside allocWidth x allocHeight: about 1/8 per axis, capped where the
+// blur sigma reaches 8 texels. AllocWidth/AllocHeight follow the target's
+// allocated size so dynamic-resolution steps reuse the same GPU memory blocks
+// and render into the [0, Width) x [0, Height) active sub-rectangle.
 struct PicaBloomPlan {
     uint32_t Width = 0;
     uint32_t Height = 0;
-    float SigmaU = 0.0F; // texels of the bloom image
+    uint32_t AllocWidth = 0;
+    uint32_t AllocHeight = 0;
+    float SigmaU = 0.0F; // texels of the active bloom sub-rect
     float SigmaV = 0.0F;
     float Threshold = 0.0F;
     float Gain = 0.0F;
 };
 
-[[nodiscard]] inline PicaBloomPlan PlanPicaBloom(uint32_t contentWidth, uint32_t contentHeight) noexcept {
+[[nodiscard]] inline PicaBloomPlan PlanPicaBloom(uint32_t contentWidth, uint32_t contentHeight,
+                                                 uint32_t allocWidth = 0U, uint32_t allocHeight = 0U) noexcept {
     PicaBloomPlan plan;
     if (contentWidth == 0U || contentHeight == 0U) {
         return plan;
     }
-    const auto axis = [](uint32_t content, float sigmaFrac) noexcept {
-        const uint32_t down = (content + kPicaBloomDownscale - 1U) / kPicaBloomDownscale;
+    const uint32_t effectiveAllocW = std::max(contentWidth, allocWidth);
+    const uint32_t effectiveAllocH = std::max(contentHeight, allocHeight);
+    const auto axis = [](uint32_t size, float sigmaFrac) noexcept {
+        const uint32_t down = (size + kPicaBloomDownscale - 1U) / kPicaBloomDownscale;
         const auto cap = static_cast<uint32_t>(kPicaBloomMaxSigmaTexels / sigmaFrac);
         return std::max<uint32_t>(1U, std::min(down, cap));
     };
     const float sigmaV = kPicaBloomSigmaScreen * kPicaBloomScreenAspect;
-    plan.Width = axis(contentWidth, kPicaBloomSigmaScreen);
-    plan.Height = axis(contentHeight, sigmaV);
+    plan.AllocWidth = axis(effectiveAllocW, kPicaBloomSigmaScreen);
+    plan.AllocHeight = axis(effectiveAllocH, sigmaV);
+    plan.Width = std::min(axis(contentWidth, kPicaBloomSigmaScreen), plan.AllocWidth);
+    plan.Height = std::min(axis(contentHeight, sigmaV), plan.AllocHeight);
     plan.SigmaU = kPicaBloomSigmaScreen * static_cast<float>(plan.Width);
     plan.SigmaV = sigmaV * static_cast<float>(plan.Height);
     plan.Threshold = std::max(kPicaBloomSceneLuma, kPicaBloomLimit);
     // PS_BloomIn: (c - avg) / (1 - avg), then exposed by GreyValue / avg.
     plan.Gain = kPicaBloomGreyValue / plan.Threshold / (1.0F - plan.Threshold);
     return plan;
+}
+
+// Configures pica_post7 so scanout_post_fsh.glsl samples strictly inside the
+// active [0, plan.Width) x [0, plan.Height) sub-rect of the alloc-sized bloom
+// image (clamped to half-texel centers; MinU = ScaleU - MaxU).
+inline void SetPicaScanoutPostBloomSubrect(PicaScanoutPostParams& params, const PicaBloomPlan& plan) noexcept {
+    const uint32_t allocW = std::max(plan.AllocWidth, plan.Width);
+    const uint32_t allocH = std::max(plan.AllocHeight, plan.Height);
+    if (plan.Width == 0U || plan.Height == 0U || allocW == 0U || allocH == 0U) {
+        params.BloomUvScaleU = 1.0F;
+        params.BloomUvScaleV = 1.0F;
+        params.BloomUvMaxU = 1.0F;
+        params.BloomUvMaxV = 1.0F;
+        return;
+    }
+    const float rcpW = 1.0F / static_cast<float>(allocW);
+    const float rcpH = 1.0F / static_cast<float>(allocH);
+    params.BloomUvScaleU = static_cast<float>(plan.Width) * rcpW;
+    params.BloomUvScaleV = static_cast<float>(plan.Height) * rcpH;
+    params.BloomUvMaxU = std::max(0.5F * rcpW, params.BloomUvScaleU - 0.5F * rcpW);
+    params.BloomUvMaxV = std::max(0.5F * rcpH, params.BloomUvScaleV - 0.5F * rcpH);
 }
 
 // config/post_tune bloomth: moves the bloom threshold (and the PS_BloomIn
@@ -1454,6 +1526,8 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     // The pivot is the far plane only for z/w (mode 0) and reversed z/w (mode
     // 1); a w-buffer's pivot (0) is the near plane, so no distance fade there.
     params.AoFarFade = tuning.AoDepthMode <= 1U ? tuning.AoFar : 0.0F;
+    params.AoPairMode = tuning.AoPairs == 2U ? 1.0F : 0.0F;
+    params.AoAsymLimit = tuning.AoAsym;
 }
 
 // CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):
@@ -1470,9 +1544,15 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
 
 // CPU reference of one tap pair of the AO in scanout_post_fsh.glsl (the
 // shader must match it): the occlusion [0, 1] the pair (da, db) around the
-// centre depth d0 gives, before the strength.
+// centre depth d0 gives, before the strength. asymLimit > 0 (aoasym) also
+// drops a pair by its one-sided step: with na, nb how far each tap stands in
+// front of the centre (relative), step = max(na, nb) - max(min(na, nb), 0).
+// A groove (both taps in front) keeps its full weight up to its asymmetry, a
+// plane has no crease to drop, and a silhouette over a plane (one tap in
+// front, the other on the centre's plane) is dropped from 0.5 * asymLimit on,
+// tighter than the two-sided gap test (maxRelative) that left the halo band.
 [[nodiscard]] inline float PicaAoPairOcclusion(float d0, float da, float db, float pivot, float sign, float gain,
-                                               float maxRelative) noexcept {
+                                               float maxRelative, float asymLimit = 0.0F) noexcept {
     const float e0 = std::max(std::fabs(d0 - pivot), 1.0e-6F);
     const float ra = (da - d0) * sign / e0;
     const float rb = (db - d0) * sign / e0;
@@ -1481,7 +1561,16 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
     const float lo = maxRelative * 0.5F;
     float t = (gap - lo) / std::max(maxRelative - lo, 1.0e-6F);
     t = std::clamp(t, 0.0F, 1.0F);
-    const float range = 1.0F - t * t * (3.0F - 2.0F * t);
+    float range = 1.0F - t * t * (3.0F - 2.0F * t);
+    if (asymLimit > 0.0F) {
+        const float hi = std::max(-ra, -rb);
+        const float nlo = std::min(-ra, -rb);
+        const float step = hi - std::max(nlo, 0.0F);
+        const float alo = asymLimit * 0.5F;
+        float u = (step - alo) / std::max(asymLimit - alo, 1.0e-6F);
+        u = std::clamp(u, 0.0F, 1.0F);
+        range *= 1.0F - u * u * (3.0F - 2.0F * u);
+    }
     return std::clamp(crease * gain, 0.0F, 1.0F) * range;
 }
 
@@ -1491,16 +1580,32 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
 // returns before its 8 depth fetches (Wave 21, Tegra X1); the result is the
 // same, since the sum is finite and multiplied by the weight.
 [[nodiscard]] inline float PicaAoCreaseOcclusion(float d0, const std::array<float, 8>& taps, float pivot, float sign,
-                                                 float gain, float maxRelative, float farFade) noexcept {
+                                                 float gain, float maxRelative, float farFade,
+                                                 float asymLimit = 0.0F) noexcept {
     const float farW = PicaAoFarWeight(d0, pivot, farFade);
     if (farW <= 0.0F) {
         return 0.0F;
     }
     float sum = 0.0F;
     for (size_t i = 0U; i < 4U; ++i) {
-        sum += PicaAoPairOcclusion(d0, taps[2U * i], taps[2U * i + 1U], pivot, sign, gain, maxRelative);
+        sum += PicaAoPairOcclusion(d0, taps[2U * i], taps[2U * i + 1U], pivot, sign, gain, maxRelative, asymLimit);
     }
     return std::clamp(sum * (1.0F / 3.0F), 0.0F, 1.0F) * farW;
+}
+
+// CPU reference of the two-pair CreaseAo (pica_post6.x = 1, aopairs=2):
+// taps[0], taps[1] at uv +-(r.x, r.y), taps[2], taps[3] at uv +-(r.x, -r.y),
+// summed with kPicaAoTwoPairWeight. Same distance fade and early-out.
+[[nodiscard]] inline float PicaAoDiagonalCreaseOcclusion(float d0, const std::array<float, 4>& taps, float pivot,
+                                                         float sign, float gain, float maxRelative, float farFade,
+                                                         float asymLimit = 0.0F) noexcept {
+    const float farW = PicaAoFarWeight(d0, pivot, farFade);
+    if (farW <= 0.0F) {
+        return 0.0F;
+    }
+    const float sum = PicaAoPairOcclusion(d0, taps[0], taps[1], pivot, sign, gain, maxRelative, asymLimit) +
+                      PicaAoPairOcclusion(d0, taps[2], taps[3], pivot, sign, gain, maxRelative, asymLimit);
+    return std::clamp(sum * kPicaAoTwoPairWeight, 0.0F, 1.0F) * farW;
 }
 
 // Uniforms of scanout_bloom_{down,blur}_fsh.glsl (std140, six vec4s).
@@ -1543,16 +1648,20 @@ static_assert(sizeof(PicaBloomPassParams) == 96);
         params.Lift = grade.Lift;
         return params;
     }
-    const float rcpW = 1.0F / static_cast<float>(std::max<uint32_t>(1U, plan.Width));
-    const float rcpH = 1.0F / static_cast<float>(std::max<uint32_t>(1U, plan.Height));
+    const uint32_t allocW = std::max<uint32_t>(1U, std::max(plan.AllocWidth, plan.Width));
+    const uint32_t allocH = std::max<uint32_t>(1U, std::max(plan.AllocHeight, plan.Height));
+    const float rcpW = 1.0F / static_cast<float>(allocW);
+    const float rcpH = 1.0F / static_cast<float>(allocH);
+    const float scaleU = static_cast<float>(std::max<uint32_t>(1U, plan.Width)) * rcpW;
+    const float scaleV = static_cast<float>(std::max<uint32_t>(1U, plan.Height)) * rcpH;
     params.Uv.Flip = flip ? 1.0F : 0.0F;
     params.Uv.Reserved = 1.0F;
-    params.Uv.ScaleU = 1.0F;
-    params.Uv.ScaleV = 1.0F;
+    params.Uv.ScaleU = scaleU;
+    params.Uv.ScaleV = scaleV;
     params.Uv.MinU = 0.5F * rcpW;
     params.Uv.MinV = 0.5F * rcpH;
-    params.Uv.MaxU = 1.0F - 0.5F * rcpW;
-    params.Uv.MaxV = 1.0F - 0.5F * rcpH;
+    params.Uv.MaxU = std::max(params.Uv.MinU, scaleU - 0.5F * rcpW);
+    params.Uv.MaxV = std::max(params.Uv.MinV, scaleV - 0.5F * rcpH);
     params.Uv.RcpTexU = rcpW;
     params.Uv.RcpTexV = rcpH;
     params.Sigma = pass == 1 ? plan.SigmaU : plan.SigmaV;
