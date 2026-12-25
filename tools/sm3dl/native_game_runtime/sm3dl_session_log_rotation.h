@@ -8,6 +8,10 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_set>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 namespace Sm3dlNativeGame {
 
@@ -36,16 +40,26 @@ inline void RemoveFileQuietly(const std::filesystem::path& path) {
 }
 
 // Horizon OS / FAT32 rename fails with EEXIST if `dst` already exists, so
-// always delete `dst` before renaming `src` to `dst`.
+// delete `dst` before renaming `src` to `dst` when `dst` may exist.
 inline bool HorizonSafeRenameFile(const std::filesystem::path& src,
-                                  const std::filesystem::path& dst) {
-    RemoveFileQuietly(dst);
+                                  const std::filesystem::path& dst,
+                                  bool removeDestFirst = true) {
+    if (removeDestFirst) {
+        RemoveFileQuietly(dst);
+    }
 #if defined(_WIN32)
     std::error_code ec;
     std::filesystem::rename(src, dst, ec);
     return !ec;
 #else
-    return std::rename(src.c_str(), dst.c_str()) == 0;
+    if (std::rename(src.c_str(), dst.c_str()) == 0) {
+        return true;
+    }
+    if (!removeDestFirst) {
+        RemoveFileQuietly(dst);
+        return std::rename(src.c_str(), dst.c_str()) == 0;
+    }
+    return false;
 #endif
 }
 
@@ -54,6 +68,16 @@ inline bool IsNonEmptyRegularFile(const std::filesystem::path& path,
     if (path.empty()) {
         return false;
     }
+#if !defined(_WIN32)
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return false;
+    }
+    if (sizeOut != nullptr) {
+        *sizeOut = static_cast<uint64_t>(st.st_size);
+    }
+    return true;
+#else
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
         return false;
@@ -66,12 +90,13 @@ inline bool IsNonEmptyRegularFile(const std::filesystem::path& path,
         *sizeOut = fileSize;
     }
     return true;
+#endif
 }
 
 inline bool RotateFileIntoRing(const std::filesystem::path& sourcePath,
                                const std::filesystem::path& ringBasePath,
                                size_t keepBackups,
-                               const std::unordered_set<std::string>* ringDirEntries = nullptr) {
+                               std::unordered_set<std::string>* ringDirEntries = nullptr) {
     if (keepBackups == 0U || ringBasePath.empty() ||
         !IsNonEmptyRegularFile(sourcePath)) {
         return false;
@@ -93,16 +118,28 @@ inline bool RotateFileIntoRing(const std::filesystem::path& sourcePath,
     const auto oldest = MakeRotatedLogPath(ringBasePath, keepBackups);
     if (hasRingEntry(oldest)) {
         RemoveFileQuietly(oldest);
+        if (ringDirEntries != nullptr) {
+            ringDirEntries->erase(oldest.filename().string());
+        }
     }
     for (size_t i = keepBackups; i >= 2U; --i) {
         const auto prev = MakeRotatedLogPath(ringBasePath, i - 1U);
         if (hasRingEntry(prev)) {
             const auto next = MakeRotatedLogPath(ringBasePath, i);
-            (void)HorizonSafeRenameFile(prev, next);
+            const bool nextExists = ringDirEntries == nullptr || hasRingEntry(next);
+            if (HorizonSafeRenameFile(prev, next, nextExists) && ringDirEntries != nullptr) {
+                ringDirEntries->erase(prev.filename().string());
+                ringDirEntries->insert(next.filename().string());
+            }
         }
     }
     const auto firstBackup = MakeRotatedLogPath(ringBasePath, 1U);
-    if (HorizonSafeRenameFile(sourcePath, firstBackup)) {
+    const bool firstExists = ringDirEntries == nullptr || hasRingEntry(firstBackup);
+    if (HorizonSafeRenameFile(sourcePath, firstBackup, firstExists)) {
+        if (ringDirEntries != nullptr) {
+            ringDirEntries->erase(sourcePath.filename().string());
+            ringDirEntries->insert(firstBackup.filename().string());
+        }
         return true;
     }
     // Cross-device fallback if sourcePath and ringBasePath live on different mounts.
@@ -114,6 +151,9 @@ inline bool RotateFileIntoRing(const std::filesystem::path& sourcePath,
         return false;
     }
     RemoveFileQuietly(sourcePath);
+    if (ringDirEntries != nullptr) {
+        ringDirEntries->insert(firstBackup.filename().string());
+    }
     return true;
 }
 
@@ -137,13 +177,31 @@ inline void RotateSessionLogsAtStartup(
     const std::filesystem::path& logsDir,
     const std::filesystem::path& bootStatusPath,
     std::string_view appLogFilename,
-    size_t keepSessions = 5U) {
+    size_t keepSessions = 5U,
+    std::unordered_set<std::string>* outLogEntries = nullptr) {
     if (keepSessions == 0U) {
         return;
     }
     std::unordered_set<std::string> logEntries;
     bool haveLogEntries = false;
     if (!logsDir.empty()) {
+#if !defined(_WIN32)
+        if (DIR* dir = ::opendir(logsDir.c_str())) {
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                logEntries.emplace(raw);
+            }
+            ::closedir(dir);
+            haveLogEntries = true;
+        } else {
+            std::error_code ec;
+            std::filesystem::create_directories(logsDir, ec);
+            haveLogEntries = !ec;
+        }
+#else
         std::error_code ec;
         if (!std::filesystem::is_directory(logsDir, ec) || ec) {
             ec.clear();
@@ -155,6 +213,7 @@ inline void RotateSessionLogsAtStartup(
             }
             haveLogEntries = !ec;
         }
+#endif
 
         const auto rotateIfPresent = [&](const std::string& name) {
             if (haveLogEntries && !logEntries.contains(name)) {
@@ -184,6 +243,13 @@ inline void RotateSessionLogsAtStartup(
                 : bootStatusPath;
         (void)detail::RotateFileIntoRing(bootStatusPath, archiveBase, keepSessions,
                                          (!logsDir.empty() && haveLogEntries) ? &logEntries : nullptr);
+    }
+    if (outLogEntries != nullptr) {
+        if (haveLogEntries) {
+            *outLogEntries = std::move(logEntries);
+        } else {
+            outLogEntries->clear();
+        }
     }
 }
 

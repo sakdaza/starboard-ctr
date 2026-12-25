@@ -2826,3 +2826,181 @@ TEST_F(Sm3dlAzaharTexturePackTest, SkipMipmapAndMip0PriorityAndDeepNestedPackJso
         EXPECT_EQ(rt.Snapshot().IndexedTextures, 1U);
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, PackIndexDiskCacheHitInvalidationAndReloadBypass) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "disk_cache_pack";
+    const auto cacheDir = Root / "shadercache";
+    const auto prewarmPath = cacheDir / "pack_boot_prewarm.txt";
+    const auto indexCachePath = cacheDir / "pack_index.v1.cache";
+    std::filesystem::create_directories(packDir);
+    std::filesystem::create_directories(cacheDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"name", "CachePack"}, {"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> nativeA(8U * 8U * 4U, 0x31U);
+    const std::vector<uint8_t> nativeB(8U * 8U * 4U, 0x32U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    const std::vector<uint8_t> hdA(16U * 16U * 4U, 0xAAU);
+    const std::vector<uint8_t> hdB(16U * 16U * 4U, 0xBBU);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, hashA, 0U, 0U), 16U, 16U, hdA);
+
+    // Boot 1 (cold): full scan + writes pack_index.v1.cache.
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = prewarmPath,
+        });
+        rt1.WaitForPendingLoads();
+        const auto snap = rt1.Snapshot();
+        EXPECT_EQ(snap.IndexedTextures, 1U);
+        EXPECT_EQ(snap.DiskIndexCacheHits, 0U);
+        EXPECT_TRUE(rt1.MayHaveModernTexture(8U, 8U, 0U));
+        EXPECT_FALSE(rt1.MayHaveModernTexture(16U, 16U, 0U));
+    }
+    ASSERT_TRUE(std::filesystem::exists(indexCachePath));
+
+    // Boot 2 (warm): exact same directory tree hits pack_index.v1.cache.
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = prewarmPath,
+        });
+        rt2.WaitForPendingLoads();
+        const auto snap = rt2.Snapshot();
+        EXPECT_EQ(snap.IndexedTextures, 1U);
+        EXPECT_EQ(snap.DiskIndexCacheHits, 1U);
+        EXPECT_TRUE(rt2.MayHaveModernTexture(8U, 8U, 0U));
+        const auto rep = rt2.ResolveAndMaybeDump({8U, 8U, 0U, 0U, nativeA, {}});
+        ASSERT_NE(rep, nullptr);
+        EXPECT_EQ(*rep->Rgba8, hdA);
+
+        // Explicit Reload() bypasses the disk cache even when unchanged.
+        rt2.Reload();
+        rt2.WaitForPendingLoads();
+        EXPECT_EQ(rt2.Snapshot().DiskIndexCacheHits, 1U);
+    }
+
+    // Boot 3 (invalidation on new PNG added): fingerprint changes -> full rescan.
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, hashB, 0U, 0U), 16U, 16U, hdB);
+    {
+        AzaharTexturePackRuntime rt3;
+        rt3.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = prewarmPath,
+        });
+        rt3.WaitForPendingLoads();
+        const auto snap = rt3.Snapshot();
+        EXPECT_EQ(snap.IndexedTextures, 2U);
+        EXPECT_EQ(snap.DiskIndexCacheHits, 0U);
+    }
+
+    // Boot 4 (warm again with 2 textures): hits updated pack_index.v1.cache.
+    {
+        AzaharTexturePackRuntime rt4;
+        rt4.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = prewarmPath,
+        });
+        rt4.WaitForPendingLoads();
+        const auto snap = rt4.Snapshot();
+        EXPECT_EQ(snap.IndexedTextures, 2U);
+        EXPECT_EQ(snap.DiskIndexCacheHits, 1U);
+    }
+
+    // Boot 5 (pack.json modified -> size change invalidates cache).
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{
+            {"name", "CachePackRenamedForInvalidation"},
+            {"options", {{"use_new_hash", true}, {"flip_png_files", true}}},
+        };
+    }
+    {
+        AzaharTexturePackRuntime rt5;
+        rt5.Configure({
+            .LoadCustomTextures = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = prewarmPath,
+        });
+        rt5.WaitForPendingLoads();
+        EXPECT_EQ(rt5.Snapshot().DiskIndexCacheHits, 0U);
+        const auto packs = rt5.DiscoveredPacks();
+        ASSERT_EQ(packs.size(), 1U);
+        EXPECT_EQ(packs.front().DisplayName, "CachePackRenamedForInvalidation");
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmBlocksOnlyCriticalUiAndSeedsNot3dEntries) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "split_prewarm_pack";
+    const auto manifestPath = Root / "split_pack_boot_prewarm.txt";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    const std::vector<uint8_t> hdRgba(16U * 16U * 4U, 0xCCU);
+    const std::vector<uint8_t> uiNative(8U * 8U * 4U, 0x11U);
+    const std::vector<uint8_t> seedNative(8U * 8U * 4U, 0x22U);
+    const uint64_t uiHash = AzaharCityHash64(uiNative);
+    const uint64_t seedHash = AzaharCityHash64(seedNative);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, uiHash, 0U, 0U), 16U, 16U, hdRgba);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, seedHash, 0U, 0U), 16U, 16U, hdRgba);
+
+    // Write manifest with 1 UI texture + 40 3D (ui=0) textures.
+    std::vector<uint64_t> worldHashes;
+    {
+        std::ofstream mf(manifestPath);
+        mf << "v1\n";
+        mf << std::hex << uiHash << std::dec << " 1 8 8 0 1\n";
+        for (int i = 0; i < 40; ++i) {
+            std::vector<uint8_t> worldNative(8U * 8U * 4U, static_cast<uint8_t>(0x40 + i));
+            const uint64_t wh = AzaharCityHash64(worldNative);
+            worldHashes.push_back(wh);
+            WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(8U, 8U, wh, 0U, 0U), 16U, 16U, hdRgba);
+            mf << std::hex << wh << std::dec << " 1 8 8 0 0\n";
+        }
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetBootPrewarmSeeds({{AzaharBootPrewarmSeed{seedHash, true, 8U, 8U, 0U}}});
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .PrewarmCachePath = manifestPath,
+    });
+    // Wait until index and blocking prewarm complete.
+    rt.WaitForPendingLoads();
+
+    uint32_t done = 0U;
+    uint32_t total = 0U;
+    EXPECT_FALSE(rt.BootPrewarmProgress(done, total));
+    // Only the 1 title seed + 1 UI texture should have counted toward blocking total (2, NOT 42!).
+    EXPECT_EQ(total, 2U);
+    EXPECT_EQ(done, 2U);
+    // All 42 textures (blocking + background 3D) are still decoded and tracked.
+    EXPECT_TRUE(rt.IsBootPrewarmHash(seedHash));
+    EXPECT_TRUE(rt.IsBootPrewarmHash(uiHash));
+    EXPECT_TRUE(rt.IsBootPrewarmHash(worldHashes.front()));
+    EXPECT_TRUE(rt.IsBootPrewarmHash(worldHashes.back()));
+    EXPECT_EQ(rt.LoadedTexturesCount(), 42U);
+}

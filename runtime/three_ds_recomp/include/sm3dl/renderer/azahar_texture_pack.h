@@ -309,6 +309,9 @@ struct AzaharTexturePackStatus {
     // Index rebuilds that merged the previous walk of the load directory
     // (a change of pack order or of enabled packs) instead of walking it.
     size_t IndexScanReuses = 0;
+    // Index rebuilds that loaded a validated pack_index.v1.cache snapshot
+    // from disk instead of parsing pack.json / materials / texture filenames.
+    size_t DiskIndexCacheHits = 0;
     size_t IndexedMaterials = 0;
     size_t LoadedMaterials = 0;
     size_t FailedMaterials = 0;
@@ -423,7 +426,9 @@ class AzaharTexturePackRuntime final {
     // (built-in seeds or the loaded prewarm manifest).
     [[nodiscard]] bool IsBootPrewarmHash(uint64_t hash) const noexcept;
     // Returns true while an active texture pack is indexing or decoding its
-    // initial boot prewarm batch, reporting progress via outDone / outTotal.
+    // critical blocking boot prewarm batch (title seeds and UI textures),
+    // reporting progress via outDone / outTotal. Non-UI 3D prewarm entries
+    // continue decoding asynchronously in the background without blocking boot.
     [[nodiscard]] bool BootPrewarmProgress(uint32_t& outDone, uint32_t& outTotal) const noexcept;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>

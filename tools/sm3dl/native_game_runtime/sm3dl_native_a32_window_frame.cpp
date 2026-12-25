@@ -24,6 +24,7 @@
 #include "fast/renderer3ds/pica_surface_debug.h"
 #include "sm3dl_native_room_shadow_shell.h"
 #include "sm3dl_switch_threads.h"
+#include "sm3dl_switch_loading_screen.h"
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_hang_watchdog.h"
@@ -2543,19 +2544,24 @@ bool NativeA32WindowSession::RunFrame() {
       : Fast::Renderer3ds::PicaPreparationStatus{};
   {
     // Hold the boot loading screen briefly while installed HD texture packs
-    // finish indexing and decoding their initial boot/intro/title prewarm set
-    // on parallel workers (capped at 8 s so a slow card can never hang boot).
+    // finish indexing and decoding their critical blocking boot set (title
+    // seeds + UI sheets; non-UI 3D prewarm entries continue decoding in the
+    // background). Capped at 2.0 s so a slow card can never stall boot.
     static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
+    static bool sPackPrewarmDoneRecorded = false;
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
     uint32_t packDone = 0U;
     uint32_t packTotal = 0U;
-    if (elapsedMs < 8000 &&
+    if (elapsedMs < 2000 &&
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
             packDone, packTotal)) {
       preparationStatus.Parts += static_cast<size_t>(packTotal);
       preparationStatus.PreparedParts += static_cast<size_t>(packDone);
       preparationStatus.ProgramsReady = false;
+    } else if (!sPackPrewarmDoneRecorded) {
+      sPackPrewarmDoneRecorded = true;
+      (void)Sm3dlNativeGame::RecordBootTimelineStage("pack_prewarm_done");
     }
   }
   if (preparationScreen.HoldsGuest(preparationStatus,

@@ -630,6 +630,9 @@ class PicaResources {
     std::vector<RetiredGeometry> mRetiredGeometry;
     std::vector<RetiredImage> mRetiredImages;
     std::vector<LargeStagingEntry> mLargeStagingPool;
+    std::vector<uint32_t> mPendingWarmStagingBytes;
+    bool mWarmTopUpExhausted = false;
+    void TopUpOneWarmSlab() noexcept;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;

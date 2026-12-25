@@ -70,22 +70,28 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
     // across all Switch models; config/deko3d_fb_compression containing "0"
     // disables it explicitly.
     mRenderFlags = kDefaultRenderFlags | DkImageFlags_HwCompression;
-    if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-        const int first = std::fgetc(comp);
-        std::fclose(comp);
-        mCompressionFile = first != '0' ? 1 : 0;
-        if (first == '0') {
-            mRenderFlags &= ~DkImageFlags_HwCompression;
+    if (ConfigFilePresent("deko3d_fb_compression")) {
+        if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
+            const int first = std::fgetc(comp);
+            std::fclose(comp);
+            mCompressionFile = first != '0' ? 1 : 0;
+            if (first == '0') {
+                mRenderFlags &= ~DkImageFlags_HwCompression;
+            }
         }
     }
-    if (std::FILE* blitBar = std::fopen(SwitchPath("config/deko3d_blit_barrier").c_str(), "rb")) {
-        const int first = std::fgetc(blitBar);
-        std::fclose(blitBar);
-        mBlitBarrier = first != '0';
+    if (ConfigFilePresent("deko3d_blit_barrier")) {
+        if (std::FILE* blitBar = std::fopen(SwitchPath("config/deko3d_blit_barrier").c_str(), "rb")) {
+            const int first = std::fgetc(blitBar);
+            std::fclose(blitBar);
+            mBlitBarrier = first != '0';
+        }
     }
-    if (std::FILE* cap = std::fopen(SwitchPath("config/deko3d_target_cap").c_str(), "rb")) {
-        mTargetCap = std::fgetc(cap) != '0';
-        std::fclose(cap);
+    if (ConfigFilePresent("deko3d_target_cap")) {
+        if (std::FILE* cap = std::fopen(SwitchPath("config/deko3d_target_cap").c_str(), "rb")) {
+            mTargetCap = std::fgetc(cap) != '0';
+            std::fclose(cap);
+        }
     }
     {
         const auto policy = PicaGlResidency::RenderTargetPolicy();

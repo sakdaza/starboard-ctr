@@ -143,8 +143,12 @@ void TestRotateSessionLogsAtStartupAndBootStatusArchive() {
 
     // Empty boot-status.txt must not overwrite or shift archived boot-status.1..5.txt.
     WriteText(bootStatusPath, "");
+    WriteText(logsDir / "perf.txt", "perf-data");
+    std::unordered_set<std::string> logEntries;
     Sm3dlNativeGame::RotateSessionLogsAtStartup(logsDir, bootStatusPath,
-                                                "stderr.log", 5U);
+                                                "stderr.log", 5U, &logEntries);
+    Require(logEntries.contains("perf.txt") && !logEntries.contains("hitches.txt"),
+            "RotateSessionLogsAtStartup returns live logs/ entry listing for oversized check");
     Require(ReadText(logsDir / "boot-status.1.txt") == "boot:run-6",
             "Empty boot-status.txt did not clobber archived boot-status.1.txt");
     Require(ReadText(logsDir / "stderr.1.log") == "stderr:run-6",

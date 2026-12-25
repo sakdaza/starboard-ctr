@@ -3269,7 +3269,36 @@ void TestPendingFragmentPolicyAndZeroPopIn() {
           "pending specialized fragment falls back to ready uber instead of dropping the draw");
 }
 
+void TestDeko3dConfigDirIndex() {
+  namespace fs = std::filesystem;
+  const std::string prevRoot(Fast::Deko3d::SwitchRootDir());
+  const fs::path root = fs::temp_directory_path() / "sm3dl_deko3d_config_index_test";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "config", ec);
+  {
+    std::ofstream out(root / "config" / "fxaa");
+    out << "1\n";
+  }
+  Fast::Deko3d::SetSwitchRootDir(root.string());
+  Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "existing config/fxaa detected");
+  Require(Fast::Deko3d::ConfigFilePresent("config/fxaa"), "config/ prefix stripped cleanly");
+  Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "missing config/deko3d_zcull avoided without SD open");
+  // Live file creation tracked via NoteConfigFileChange without rescanning.
+  Fast::Deko3d::NoteConfigFileChange((root / "config" / "deko3d_zcull").string(), true);
+  Require(Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "NoteConfigFileChange adds new config entry");
+  Fast::Deko3d::NoteConfigFileChange("fxaa", false);
+  Require(!Fast::Deko3d::ConfigFilePresent("fxaa"), "NoteConfigFileChange removes deleted config entry");
+  // Explicit invalidation rescans disk state cleanly.
+  Fast::Deko3d::InvalidateConfigDirIndex();
+  Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "InvalidateConfigDirIndex restores actual disk entry");
+  Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "InvalidateConfigDirIndex clears transient entry");
+  fs::remove_all(root, ec);
+  Fast::Deko3d::SetSwitchRootDir(prevRoot);
+}
+
 int main() {
+  TestDeko3dConfigDirIndex();
   TestPendingFragmentPolicyAndZeroPopIn();
   TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();

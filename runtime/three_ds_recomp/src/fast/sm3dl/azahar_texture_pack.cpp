@@ -37,6 +37,10 @@
 #if defined(__SWITCH__)
 #include <switch.h>
 #endif
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 namespace Sm3dl::Renderer {
 namespace {
@@ -851,52 +855,6 @@ std::string ExtractPackDisplayName(std::string_view id, const PackState& packSta
     return "Texture Pack (" + std::string(id) + ")";
 }
 
-std::optional<std::filesystem::path> FindExistingPackJsonPath(const std::filesystem::path& directory) {
-    const auto rootPack = directory / "pack.json";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(rootPack, ec) && !ec) {
-        return rootPack;
-    }
-    if (!std::filesystem::is_directory(directory, ec) || ec) {
-        return std::nullopt;
-    }
-    // Many Citra/Azahar HD texture packs are unpacked with their Title ID
-    // directory intact (e.g. textures/0004000000054000/pack.json or
-    // textures/<zipRoot>/user/load/textures/<TitleID>/pack.json). Locate the
-    // shallowest nested pack.json (up to depth 6) so dropping an extracted
-    // pack folder directly into textures/ preserves options like use_new_hash
-    // and flip_png_files.
-    std::vector<std::pair<int, std::filesystem::path>> candidates;
-    std::error_code scanEc;
-    for (std::filesystem::recursive_directory_iterator
-             it(directory, std::filesystem::directory_options::skip_permission_denied, scanEc),
-         end;
-         it != end && !scanEc; it.increment(scanEc)) {
-        const std::string name = it->path().filename().string();
-        if (IsIgnoredPackEntryName(name)) {
-            if (it->is_directory(ec)) {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
-        const int depth = it.depth();
-        if (it->is_directory(ec)) {
-            if (depth >= 10) {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
-        if (it->is_regular_file(ec) && !ec && Lowercase(name) == "pack.json") {
-            candidates.emplace_back(depth, it->path());
-        }
-    }
-    if (!candidates.empty()) {
-        std::sort(candidates.begin(), candidates.end());
-        return candidates.front().second;
-    }
-    return std::nullopt;
-}
-
 PackState ReadPackState(const std::filesystem::path& packPath, std::string* error) {
     PackState state;
     std::error_code existsError;
@@ -1082,6 +1040,52 @@ struct MultiPackIndexResult {
 void CollectFilesRecursive(const std::filesystem::path& directory,
                            std::vector<std::filesystem::path>& outFiles,
                            std::string* error) {
+#if !defined(_WIN32)
+    std::vector<std::filesystem::path> stack;
+    stack.push_back(directory);
+    while (!stack.empty()) {
+        const std::filesystem::path current = std::move(stack.back());
+        stack.pop_back();
+        DIR* dir = ::opendir(current.c_str());
+        if (dir == nullptr) {
+            continue;
+        }
+        while (const dirent* ent = ::readdir(dir)) {
+            const char* rawName = ent->d_name;
+            if (rawName == nullptr || (rawName[0] == '.' && (rawName[1] == '\0' || (rawName[1] == '.' && rawName[2] == '\0')))) {
+                continue;
+            }
+            const std::string name(rawName);
+            if (IsIgnoredPackEntryName(name)) {
+                continue;
+            }
+            std::filesystem::path childPath = current / name;
+            bool isDir = false;
+            bool isReg = false;
+#if defined(DT_DIR) && defined(DT_REG)
+            if (ent->d_type == DT_DIR) {
+                isDir = true;
+            } else if (ent->d_type == DT_REG) {
+                isReg = true;
+            } else
+#endif
+            {
+                struct stat st{};
+                if (::stat(childPath.c_str(), &st) == 0) {
+                    isDir = S_ISDIR(st.st_mode);
+                    isReg = S_ISREG(st.st_mode);
+                }
+            }
+            if (isDir) {
+                stack.push_back(std::move(childPath));
+            } else if (isReg) {
+                outFiles.push_back(std::move(childPath));
+            }
+        }
+        ::closedir(dir);
+    }
+    (void)error;
+#else
     std::error_code entryEc;
     std::error_code scanEc;
     for (std::filesystem::recursive_directory_iterator
@@ -1102,6 +1106,37 @@ void CollectFilesRecursive(const std::filesystem::path& directory,
     if (scanEc && error != nullptr && error->empty()) {
         *error = "unable to scan Azahar texture pack: " + scanEc.message();
     }
+#endif
+}
+
+std::optional<std::filesystem::path> FindPackJsonInCollectedFiles(
+    const std::filesystem::path& directory,
+    std::span<const std::filesystem::path> files) {
+    const size_t baseComponents = static_cast<size_t>(std::distance(directory.begin(), directory.end()));
+    std::optional<std::pair<int, std::filesystem::path>> best;
+    for (const auto& path : files) {
+        if (Lowercase(path.filename().string()) != "pack.json") {
+            continue;
+        }
+        const size_t pathComponents = static_cast<size_t>(std::distance(path.begin(), path.end()));
+        if (pathComponents <= baseComponents) {
+            continue;
+        }
+        const int depth = static_cast<int>(pathComponents - baseComponents - 1U);
+        if (depth == 0) {
+            return path;
+        }
+        if (depth > 10) {
+            continue;
+        }
+        if (!best.has_value() || depth < best->first || (depth == best->first && path < best->second)) {
+            best = std::make_pair(depth, path);
+        }
+    }
+    if (best.has_value()) {
+        return std::move(best->second);
+    }
+    return std::nullopt;
 }
 
 bool HasPackAssetFiles(std::span<const std::filesystem::path> files) {
@@ -1121,6 +1156,14 @@ bool HasPackAssetFiles(std::span<const std::filesystem::path> files) {
     return false;
 }
 
+struct PackCandidateTexture {
+    uint64_t Hash = 0U;
+    std::filesystem::path Path;
+    uint16_t Width = 0U;
+    uint16_t Height = 0U;
+    uint8_t Format = 0xFFU;
+};
+
 // One pack found in the load directory, with its files read into hashes.
 struct PackCandidate {
     std::string Id;
@@ -1129,7 +1172,7 @@ struct PackCandidate {
     bool HasPackJson = false;
     std::vector<std::filesystem::path> Files;
     PackState State;
-    std::vector<std::pair<uint64_t, std::filesystem::path>> UniqueTextures;
+    std::vector<PackCandidateTexture> UniqueTextures;
     std::unordered_map<uint64_t, IndexedAzaharPbrMaterial> Materials;
     size_t UnsupportedFiles = 0U;
 };
@@ -1142,8 +1185,568 @@ struct PackScan {
     std::string PackWarning;
 };
 
+constexpr uint32_t kPackIndexCacheMagic = 0x58504253U; // "SBPX"
+constexpr uint32_t kPackIndexCacheVersion = 1U;
+
+uint64_t PackCacheFnv1a64Update(uint64_t hash, const void* data, size_t size) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0U; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+void PackCacheHashString(uint64_t& hash, std::string_view text) noexcept {
+    const uint64_t len = static_cast<uint64_t>(text.size());
+    hash = PackCacheFnv1a64Update(hash, &len, sizeof(len));
+    if (!text.empty()) {
+        hash = PackCacheFnv1a64Update(hash, text.data(), text.size());
+    }
+}
+
+bool IsPackFingerprintMetadataFilename(std::string_view lowerName) noexcept {
+    return lowerName == "pack.json" ||
+           lowerName.ends_with(".material.json") ||
+           lowerName == "readme.txt" ||
+           lowerName == "readme.md" ||
+           lowerName == "changelog.txt" ||
+           lowerName == "info.txt";
+}
+
+bool ComputePackTreeFingerprint(const std::filesystem::path& loadDirectory, uint64_t& fingerprintOut) noexcept {
+    fingerprintOut = 0U;
+    if (loadDirectory.empty()) {
+        return false;
+    }
+    try {
+        std::vector<std::string> dirEntries;
+        std::vector<std::string> fileEntries;
+        std::vector<std::pair<std::string, std::filesystem::path>> metaFiles;
+#if !defined(_WIN32)
+        {
+            struct stat rootSt{};
+            if (::stat(loadDirectory.c_str(), &rootSt) != 0 || !S_ISDIR(rootSt.st_mode)) {
+                return false;
+            }
+        }
+        std::vector<std::pair<std::filesystem::path, std::string>> stack;
+        stack.emplace_back(loadDirectory, std::string{});
+        while (!stack.empty()) {
+            auto [current, relPrefix] = std::move(stack.back());
+            stack.pop_back();
+            DIR* dir = ::opendir(current.c_str());
+            if (dir == nullptr) {
+                continue;
+            }
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* rawName = ent->d_name;
+                if (rawName == nullptr || (rawName[0] == '.' && (rawName[1] == '\0' || (rawName[1] == '.' && rawName[2] == '\0')))) {
+                    continue;
+                }
+                const std::string name(rawName);
+                if (IsIgnoredPackEntryName(name)) {
+                    continue;
+                }
+                std::filesystem::path childPath = current / name;
+                std::string relPath = relPrefix.empty() ? name : (relPrefix + "/" + name);
+                bool isDir = false;
+                bool isReg = false;
+#if defined(DT_DIR) && defined(DT_REG)
+                if (ent->d_type == DT_DIR) {
+                    isDir = true;
+                } else if (ent->d_type == DT_REG) {
+                    isReg = true;
+                } else
+#endif
+                {
+                    struct stat st{};
+                    if (::stat(childPath.c_str(), &st) == 0) {
+                        isDir = S_ISDIR(st.st_mode);
+                        isReg = S_ISREG(st.st_mode);
+                    }
+                }
+                if (isDir) {
+                    dirEntries.push_back(relPath);
+                    stack.emplace_back(std::move(childPath), std::move(relPath));
+                } else if (isReg) {
+                    const std::string lowerName = Lowercase(name);
+                    if (IsPackFingerprintMetadataFilename(lowerName)) {
+                        metaFiles.emplace_back(relPath, std::move(childPath));
+                    }
+                    fileEntries.push_back(std::move(relPath));
+                }
+            }
+            ::closedir(dir);
+        }
+#else
+        std::error_code ec;
+        if (!std::filesystem::is_directory(loadDirectory, ec) || ec) {
+            return false;
+        }
+        for (std::filesystem::recursive_directory_iterator
+                 it(loadDirectory, std::filesystem::directory_options::skip_permission_denied, ec),
+             end;
+             it != end && !ec; it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            std::error_code entryEc;
+            if (IsIgnoredPackEntryName(name)) {
+                if (it->is_directory(entryEc)) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            const std::string relPath = it->path().lexically_relative(loadDirectory).generic_string();
+            if (it->is_directory(entryEc) && !entryEc) {
+                dirEntries.push_back(relPath);
+            } else if (it->is_regular_file(entryEc) && !entryEc) {
+                if (IsPackFingerprintMetadataFilename(Lowercase(name))) {
+                    metaFiles.emplace_back(relPath, it->path());
+                }
+                fileEntries.push_back(relPath);
+            }
+        }
+        if (ec) {
+            return false;
+        }
+#endif
+        std::sort(dirEntries.begin(), dirEntries.end());
+        std::sort(fileEntries.begin(), fileEntries.end());
+        std::sort(metaFiles.begin(), metaFiles.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        uint64_t hash = 14695981039346656037ULL;
+        PackCacheHashString(hash, loadDirectory.generic_string());
+        const uint64_t dirCount = static_cast<uint64_t>(dirEntries.size());
+        const uint64_t fileCount = static_cast<uint64_t>(fileEntries.size());
+        hash = PackCacheFnv1a64Update(hash, &dirCount, sizeof(dirCount));
+        for (const auto& d : dirEntries) {
+            PackCacheHashString(hash, d);
+        }
+        hash = PackCacheFnv1a64Update(hash, &fileCount, sizeof(fileCount));
+        for (const auto& f : fileEntries) {
+            PackCacheHashString(hash, f);
+        }
+        const uint64_t metaCount = static_cast<uint64_t>(metaFiles.size());
+        hash = PackCacheFnv1a64Update(hash, &metaCount, sizeof(metaCount));
+        for (const auto& [relPath, fullPath] : metaFiles) {
+            PackCacheHashString(hash, relPath);
+            uint64_t sz = 0U;
+            int64_t mtimeSec = 0;
+            int64_t mtimeNsec = 0;
+#if !defined(_WIN32)
+            struct stat st{};
+            if (::stat(fullPath.c_str(), &st) == 0) {
+                sz = static_cast<uint64_t>(st.st_size);
+                mtimeSec = static_cast<int64_t>(st.st_mtime);
+#if defined(__APPLE__)
+                mtimeNsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#elif defined(__linux__) || defined(__SWITCH__)
+                mtimeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+            }
+#else
+            std::error_code statEc;
+            sz = std::filesystem::file_size(fullPath, statEc);
+            if (statEc) sz = 0U;
+            statEc.clear();
+            const auto wt = std::filesystem::last_write_time(fullPath, statEc);
+            if (!statEc) {
+                mtimeSec = static_cast<int64_t>(wt.time_since_epoch().count());
+            }
+#endif
+            hash = PackCacheFnv1a64Update(hash, &sz, sizeof(sz));
+            hash = PackCacheFnv1a64Update(hash, &mtimeSec, sizeof(mtimeSec));
+            hash = PackCacheFnv1a64Update(hash, &mtimeNsec, sizeof(mtimeNsec));
+        }
+        fingerprintOut = hash;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::filesystem::path DerivePackIndexCachePath(const std::filesystem::path& prewarmCachePath) {
+    if (prewarmCachePath.empty()) {
+        return {};
+    }
+    const auto parent = prewarmCachePath.parent_path();
+    return parent.empty() ? std::filesystem::path("pack_index.v1.cache") : (parent / "pack_index.v1.cache");
+}
+
+struct PackBinaryWriter {
+    std::vector<uint8_t> Data;
+
+    template <typename T>
+    void WritePod(const T& value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const auto* ptr = reinterpret_cast<const uint8_t*>(&value);
+        Data.insert(Data.end(), ptr, ptr + sizeof(T));
+    }
+    void WriteBool(bool value) {
+        const uint8_t b = value ? 1U : 0U;
+        WritePod(b);
+    }
+    void WriteString(std::string_view text) {
+        const uint32_t len = static_cast<uint32_t>(text.size());
+        WritePod(len);
+        if (len > 0U) {
+            const auto* ptr = reinterpret_cast<const uint8_t*>(text.data());
+            Data.insert(Data.end(), ptr, ptr + len);
+        }
+    }
+    void WritePath(const std::filesystem::path& p) {
+        WriteString(p.generic_string());
+    }
+};
+
+struct PackBinaryReader {
+    const uint8_t* Ptr = nullptr;
+    size_t Size = 0U;
+    size_t Pos = 0U;
+
+    template <typename T>
+    bool ReadPod(T& out) noexcept {
+        static_assert(std::is_trivially_copyable_v<T>);
+        if (Pos > Size || sizeof(T) > Size - Pos) {
+            return false;
+        }
+        std::memcpy(&out, Ptr + Pos, sizeof(T));
+        Pos += sizeof(T);
+        return true;
+    }
+    bool ReadBool(bool& out) noexcept {
+        uint8_t b = 0U;
+        if (!ReadPod(b) || b > 1U) {
+            return false;
+        }
+        out = (b != 0U);
+        return true;
+    }
+    bool ReadString(std::string& out, uint32_t maxLen = 1U << 20) {
+        uint32_t len = 0U;
+        if (!ReadPod(len) || len > maxLen || Pos > Size || len > Size - Pos) {
+            return false;
+        }
+        out.assign(reinterpret_cast<const char*>(Ptr + Pos), len);
+        Pos += len;
+        return true;
+    }
+    bool ReadPath(std::filesystem::path& out) {
+        std::string text;
+        if (!ReadString(text, 4096U)) {
+            return false;
+        }
+        out = std::filesystem::path(text);
+        return true;
+    }
+};
+
+bool SavePackScanDiskCache(const std::filesystem::path& cachePath,
+                           uint64_t treeFingerprint,
+                           const PackScan& scan) noexcept {
+    if (cachePath.empty()) {
+        return false;
+    }
+    try {
+        PackBinaryWriter w;
+        w.Data.reserve(64U * 1024U);
+        w.WritePod(kPackIndexCacheMagic);
+        w.WritePod(kPackIndexCacheVersion);
+        w.WritePod(treeFingerprint);
+        w.WriteString(scan.PackWarning);
+        const uint32_t candCount = static_cast<uint32_t>(scan.Candidates.size());
+        w.WritePod(candCount);
+        for (const PackCandidate& cand : scan.Candidates) {
+            w.WriteString(cand.Id);
+            w.WritePath(cand.Root);
+            w.WritePath(cand.PackJsonPath);
+            w.WriteBool(cand.HasPackJson);
+            w.WriteBool(cand.State.ConfigurationFound);
+            w.WriteBool(cand.State.SkipMipmaps);
+            w.WriteBool(cand.State.FlipPngFiles);
+            w.WriteBool(cand.State.UseNewHash);
+            w.WriteString(cand.State.Name);
+            w.WriteString(cand.State.Title);
+            w.WriteString(cand.State.Author);
+            w.WriteString(cand.State.Version);
+            w.WriteString(cand.State.Description);
+            const uint64_t unsup = static_cast<uint64_t>(cand.UnsupportedFiles);
+            w.WritePod(unsup);
+            const uint32_t texCount = static_cast<uint32_t>(cand.UniqueTextures.size());
+            w.WritePod(texCount);
+            for (const PackCandidateTexture& tex : cand.UniqueTextures) {
+                w.WritePod(tex.Hash);
+                w.WritePath(tex.Path);
+                w.WritePod(tex.Width);
+                w.WritePod(tex.Height);
+                w.WritePod(tex.Format);
+            }
+            const uint32_t matCount = static_cast<uint32_t>(cand.Materials.size());
+            w.WritePod(matCount);
+            for (const auto& [matHash, mat] : cand.Materials) {
+                w.WritePod(matHash);
+                const auto& p = mat.Parameters;
+                for (float v : p.BaseColorFactor) w.WritePod(v);
+                for (float v : p.EmissiveFactor) w.WritePod(v);
+                w.WritePod(p.NormalScale);
+                w.WritePod(p.NormalYSign);
+                w.WritePod(p.OcclusionStrength);
+                w.WritePod(p.RoughnessFactor);
+                w.WritePod(p.MetallicFactor);
+                w.WritePod(p.GlossinessStrength);
+                w.WritePod(p.SpecularLevel);
+                w.WritePod(p.SpecularWeight);
+                w.WritePod(p.ScreenSpaceReflectionWeight);
+                w.WriteBool(p.SeamSoftening);
+                w.WritePod(p.SeamStrength);
+                w.WritePod(p.SeamWidth);
+                w.WritePod(p.SeamChannels);
+                w.WritePod(p.MinimumRoughness);
+                const uint8_t dbgView = static_cast<uint8_t>(p.DebugView);
+                w.WritePod(dbgView);
+                w.WritePod(p.HeightScale);
+                w.WritePod(p.TextureSlot);
+                const uint32_t roleCount = static_cast<uint32_t>(mat.Textures.size());
+                w.WritePod(roleCount);
+                for (const auto& rolePath : mat.Textures) {
+                    w.WritePath(rolePath);
+                }
+                w.WritePath(mat.ConfigurationPath);
+                w.WritePath(mat.BaseColorTexture);
+                w.WriteString(mat.Error);
+            }
+        }
+        const uint64_t checksum = PackCacheFnv1a64Update(14695981039346656037ULL, w.Data.data(), w.Data.size());
+        w.WritePod(checksum);
+
+        std::error_code dirEc;
+        if (!cachePath.parent_path().empty()) {
+            std::filesystem::create_directories(cachePath.parent_path(), dirEc);
+        }
+        std::filesystem::path tmp = cachePath;
+        tmp += ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                return false;
+            }
+            out.write(reinterpret_cast<const char*>(w.Data.data()), static_cast<std::streamsize>(w.Data.size()));
+            out.close();
+            if (!out) {
+                std::error_code rmEc;
+                std::filesystem::remove(tmp, rmEc);
+                return false;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(cachePath, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, cachePath, ec);
+        if (ec) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmp, rmEc);
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool LoadPackScanDiskCache(const std::filesystem::path& cachePath,
+                           uint64_t expectedFingerprint,
+                           PackScan& scanOut) noexcept {
+    scanOut = {};
+    if (cachePath.empty()) {
+        return false;
+    }
+    try {
+        std::ifstream in(cachePath, std::ios::binary | std::ios::ate);
+        if (!in) {
+            return false;
+        }
+        const std::streamoff sz = in.tellg();
+        constexpr size_t kMinBytes = sizeof(uint32_t) * 2U + sizeof(uint64_t) * 2U;
+        constexpr size_t kMaxBytes = 32U * 1024U * 1024U;
+        if (sz < static_cast<std::streamoff>(kMinBytes) || static_cast<size_t>(sz) > kMaxBytes) {
+            return false;
+        }
+        std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+            return false;
+        }
+        const size_t payloadSize = bytes.size() - sizeof(uint64_t);
+        uint64_t storedChecksum = 0U;
+        std::memcpy(&storedChecksum, bytes.data() + payloadSize, sizeof(uint64_t));
+        const uint64_t actualChecksum = PackCacheFnv1a64Update(14695981039346656037ULL, bytes.data(), payloadSize);
+        if (storedChecksum != actualChecksum) {
+            return false;
+        }
+        PackBinaryReader r{bytes.data(), payloadSize, 0U};
+        uint32_t magic = 0U;
+        uint32_t version = 0U;
+        uint64_t fp = 0U;
+        if (!r.ReadPod(magic) || !r.ReadPod(version) || !r.ReadPod(fp) ||
+            magic != kPackIndexCacheMagic || version != kPackIndexCacheVersion || fp != expectedFingerprint) {
+            return false;
+        }
+        PackScan parsed;
+        if (!r.ReadString(parsed.PackWarning)) {
+            return false;
+        }
+        uint32_t candCount = 0U;
+        if (!r.ReadPod(candCount) || candCount > 256U) {
+            return false;
+        }
+        parsed.Candidates.reserve(candCount);
+        for (uint32_t c = 0U; c < candCount; ++c) {
+            PackCandidate cand;
+            uint64_t unsup = 0U;
+            if (!r.ReadString(cand.Id, 4096U) ||
+                !r.ReadPath(cand.Root) ||
+                !r.ReadPath(cand.PackJsonPath) ||
+                !r.ReadBool(cand.HasPackJson) ||
+                !r.ReadBool(cand.State.ConfigurationFound) ||
+                !r.ReadBool(cand.State.SkipMipmaps) ||
+                !r.ReadBool(cand.State.FlipPngFiles) ||
+                !r.ReadBool(cand.State.UseNewHash) ||
+                !r.ReadString(cand.State.Name, 4096U) ||
+                !r.ReadString(cand.State.Title, 4096U) ||
+                !r.ReadString(cand.State.Author, 4096U) ||
+                !r.ReadString(cand.State.Version, 4096U) ||
+                !r.ReadString(cand.State.Description, 16384U) ||
+                !r.ReadPod(unsup)) {
+                return false;
+            }
+            cand.UnsupportedFiles = static_cast<size_t>(unsup);
+            uint32_t texCount = 0U;
+            if (!r.ReadPod(texCount) || texCount > 500000U) {
+                return false;
+            }
+            cand.UniqueTextures.reserve(texCount);
+            for (uint32_t t = 0U; t < texCount; ++t) {
+                PackCandidateTexture tex;
+                if (!r.ReadPod(tex.Hash) || !r.ReadPath(tex.Path) ||
+                    !r.ReadPod(tex.Width) || !r.ReadPod(tex.Height) || !r.ReadPod(tex.Format)) {
+                    return false;
+                }
+                cand.UniqueTextures.push_back(std::move(tex));
+            }
+            uint32_t matCount = 0U;
+            if (!r.ReadPod(matCount) || matCount > 100000U) {
+                return false;
+            }
+            cand.Materials.reserve(matCount);
+            for (uint32_t m = 0U; m < matCount; ++m) {
+                uint64_t matHash = 0U;
+                IndexedAzaharPbrMaterial mat;
+                auto& p = mat.Parameters;
+                if (!r.ReadPod(matHash)) {
+                    return false;
+                }
+                for (float& v : p.BaseColorFactor) {
+                    if (!r.ReadPod(v)) return false;
+                }
+                for (float& v : p.EmissiveFactor) {
+                    if (!r.ReadPod(v)) return false;
+                }
+                uint8_t dbgView = 0U;
+                uint32_t roleCount = 0U;
+                if (!r.ReadPod(p.NormalScale) || !r.ReadPod(p.NormalYSign) ||
+                    !r.ReadPod(p.OcclusionStrength) || !r.ReadPod(p.RoughnessFactor) ||
+                    !r.ReadPod(p.MetallicFactor) || !r.ReadPod(p.GlossinessStrength) ||
+                    !r.ReadPod(p.SpecularLevel) || !r.ReadPod(p.SpecularWeight) ||
+                    !r.ReadPod(p.ScreenSpaceReflectionWeight) || !r.ReadBool(p.SeamSoftening) ||
+                    !r.ReadPod(p.SeamStrength) || !r.ReadPod(p.SeamWidth) ||
+                    !r.ReadPod(p.SeamChannels) || !r.ReadPod(p.MinimumRoughness) ||
+                    !r.ReadPod(dbgView) || !r.ReadPod(p.HeightScale) ||
+                    !r.ReadPod(p.TextureSlot) || !r.ReadPod(roleCount) ||
+                    roleCount != mat.Textures.size()) {
+                    return false;
+                }
+                p.DebugView = static_cast<Fast::Renderer3ds::PicaPbrDebugView>(dbgView);
+                for (auto& rolePath : mat.Textures) {
+                    if (!r.ReadPath(rolePath)) return false;
+                }
+                if (!r.ReadPath(mat.ConfigurationPath) || !r.ReadPath(mat.BaseColorTexture) ||
+                    !r.ReadString(mat.Error, 16384U)) {
+                    return false;
+                }
+                cand.Materials.emplace(matHash, std::move(mat));
+            }
+            parsed.Candidates.push_back(std::move(cand));
+        }
+        if (r.Pos != payloadSize) {
+            return false;
+        }
+        scanOut = std::move(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::string* error) {
     PackScan scan;
+    std::vector<std::filesystem::path> directFiles;
+    std::vector<std::filesystem::path> directDirs;
+    std::optional<std::filesystem::path> rootPackJson;
+#if !defined(_WIN32)
+    {
+        struct stat rootSt{};
+        if (::stat(loadDirectory.c_str(), &rootSt) != 0) {
+            return scan;
+        }
+        if (!S_ISDIR(rootSt.st_mode)) {
+            return scan;
+        }
+        DIR* dir = ::opendir(loadDirectory.c_str());
+        if (dir == nullptr) {
+            if (error != nullptr) {
+                *error = "unable to scan Azahar texture pack: opendir failed";
+            }
+            return scan;
+        }
+        while (const dirent* ent = ::readdir(dir)) {
+            const char* rawName = ent->d_name;
+            if (rawName == nullptr || (rawName[0] == '.' && (rawName[1] == '\0' || (rawName[1] == '.' && rawName[2] == '\0')))) {
+                continue;
+            }
+            const std::string entryName(rawName);
+            if (IsIgnoredPackEntryName(entryName)) {
+                continue;
+            }
+            std::filesystem::path entryPath = loadDirectory / entryName;
+            bool isDir = false;
+            bool isReg = false;
+#if defined(DT_DIR) && defined(DT_REG)
+            if (ent->d_type == DT_DIR) {
+                isDir = true;
+            } else if (ent->d_type == DT_REG) {
+                isReg = true;
+            } else
+#endif
+            {
+                struct stat st{};
+                if (::stat(entryPath.c_str(), &st) == 0) {
+                    isDir = S_ISDIR(st.st_mode);
+                    isReg = S_ISREG(st.st_mode);
+                }
+            }
+            if (isDir) {
+                directDirs.push_back(std::move(entryPath));
+            } else if (isReg) {
+                if (!rootPackJson.has_value() && Lowercase(entryName) == "pack.json") {
+                    rootPackJson = entryPath;
+                }
+                directFiles.push_back(std::move(entryPath));
+            }
+        }
+        ::closedir(dir);
+    }
+#else
     std::error_code directoryError;
     if (!std::filesystem::exists(loadDirectory, directoryError) || directoryError) {
         if (directoryError && error != nullptr) {
@@ -1155,9 +1758,6 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         return scan;
     }
 
-    std::vector<std::filesystem::path> directFiles;
-    std::vector<std::filesystem::path> directDirs;
-    std::optional<std::filesystem::path> rootPackJson;
     std::error_code scanError;
     for (std::filesystem::directory_iterator
              iterator(loadDirectory, std::filesystem::directory_options::skip_permission_denied, scanError),
@@ -1183,6 +1783,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         }
         return scan;
     }
+#endif
     std::sort(directFiles.begin(), directFiles.end());
     std::sort(directDirs.begin(), directDirs.end());
 
@@ -1211,6 +1812,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
             uint32_t MipLevel = 0U;
             size_t Depth = 0U;
             const std::filesystem::path* Path = nullptr;
+            std::optional<ParsedAzaharTextureFilename> Parsed;
         };
         std::vector<CandidateFileEntry> orderedFiles;
         orderedFiles.reserve(candidate.Files.size());
@@ -1218,7 +1820,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
             const auto parsed = ParseAzaharTextureFilenameInfo(path);
             const uint32_t mipLevel = parsed.has_value() ? parsed->MipLevel : 0U;
             orderedFiles.push_back(
-                {mipLevel, static_cast<size_t>(std::distance(path.begin(), path.end())), &path});
+                {mipLevel, static_cast<size_t>(std::distance(path.begin(), path.end())), &path, parsed});
         }
         std::stable_sort(orderedFiles.begin(), orderedFiles.end(),
                          [](const CandidateFileEntry& a, const CandidateFileEntry& b) {
@@ -1228,6 +1830,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                              return a.Depth < b.Depth;
                          });
         std::unordered_set<uint64_t> seenHashes;
+        seenHashes.reserve(orderedFiles.size());
         for (const auto& entry : orderedFiles) {
             const std::filesystem::path& path = *entry.Path;
             const std::string filename = Lowercase(path.filename().string());
@@ -1247,7 +1850,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                 mapped != candidate.State.MappedHashes.end()) {
                 hashes = mapped->second;
             }
-            const auto parsedInfo = ParseAzaharTextureFilenameInfo(path);
+            const auto& parsedInfo = entry.Parsed;
             if (parsedInfo.has_value()) {
                 if (!(candidate.State.SkipMipmaps && parsedInfo->MipLevel > 0U) &&
                     std::find(hashes.begin(), hashes.end(), parsedInfo->Hash) == hashes.end()) {
@@ -1264,9 +1867,12 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                 ++candidate.UnsupportedFiles;
                 continue;
             }
+            const uint16_t shapeW = parsedInfo.has_value() ? parsedInfo->Width : 0U;
+            const uint16_t shapeH = parsedInfo.has_value() ? parsedInfo->Height : 0U;
+            const uint8_t shapeFmt = parsedInfo.has_value() ? parsedInfo->Format : 0xFFU;
             for (const uint64_t hash : hashes) {
                 if (seenHashes.insert(hash).second) {
-                    candidate.UniqueTextures.emplace_back(hash, path);
+                    candidate.UniqueTextures.push_back({hash, path, shapeW, shapeH, shapeFmt});
                 }
             }
         }
@@ -1283,19 +1889,23 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
 
         std::vector<PackCandidate> childCandidates;
         for (const auto& childDir : directDirs) {
-            const auto childPackJson = FindExistingPackJsonPath(childDir);
+            std::vector<std::filesystem::path> childFiles;
+            CollectFilesRecursive(childDir, childFiles, error);
+            const auto childPackJson = FindPackJsonInCollectedFiles(childDir, childFiles);
             if (childPackJson.has_value()) {
                 PackCandidate child;
                 child.Id = childDir.filename().string();
                 child.Root = childDir;
                 child.PackJsonPath = *childPackJson;
                 child.HasPackJson = true;
-                CollectFilesRecursive(childDir, child.Files, error);
-                std::sort(child.Files.begin(), child.Files.end());
+                std::sort(childFiles.begin(), childFiles.end());
+                child.Files = std::move(childFiles);
                 indexCandidate(child);
                 childCandidates.push_back(std::move(child));
             } else {
-                CollectFilesRecursive(childDir, rootCandidate.Files, error);
+                rootCandidate.Files.insert(rootCandidate.Files.end(),
+                                           std::make_move_iterator(childFiles.begin()),
+                                           std::make_move_iterator(childFiles.end()));
             }
         }
         std::sort(rootCandidate.Files.begin(), rootCandidate.Files.end());
@@ -1313,7 +1923,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
         for (const auto& childDir : directDirs) {
             std::vector<std::filesystem::path> childFiles;
             CollectFilesRecursive(childDir, childFiles, error);
-            const auto childPackJson = FindExistingPackJsonPath(childDir);
+            const auto childPackJson = FindPackJsonInCollectedFiles(childDir, childFiles);
             if (childPackJson.has_value() || HasPackAssetFiles(childFiles)) {
                 PackCandidate child;
                 child.Id = childDir.filename().string();
@@ -1415,14 +2025,13 @@ MultiPackIndexResult IndexScannedPacks(const PackScan& scan,
             result.HasAutoHashTextures = true;
         }
         auto& targetIndex = pack.State.UseNewHash ? result.ModernIndex : result.LegacyIndex;
-        for (const auto& [hash, path] : pack.UniqueTextures) {
+        for (const auto& tex : pack.UniqueTextures) {
             const auto [it, inserted] = targetIndex.try_emplace(
-                hash, IndexedTexture{path, pack.State.FlipPngFiles, priority, pack.State.UseNewHash, autoHash});
+                tex.Hash, IndexedTexture{tex.Path, pack.State.FlipPngFiles, priority, pack.State.UseNewHash, autoHash});
             if (inserted && pack.State.UseNewHash) {
-                const auto info = ParseAzaharTextureFilenameInfo(path);
-                if (info.has_value() && info->Width > 0U && info->Height > 0U && info->Format <= 13U) {
+                if (tex.Width > 0U && tex.Height > 0U && tex.Format <= 13U) {
                     result.ModernTextureShapes.insert(
-                        PackTextureShapeKey(info->Width, info->Height, info->Format));
+                        PackTextureShapeKey(tex.Width, tex.Height, tex.Format));
                 } else {
                     result.ModernHasUnclassifiedShape = true;
                 }
@@ -1443,20 +2052,46 @@ MultiPackIndexResult IndexScannedPacks(const PackScan& scan,
 }
 
 // Scans the load directory, or reuses *cachedScan when it is set, and merges
-// it under the preferences. A fresh scan is stored into *cachedScan (when
-// given) only if it succeeded.
+// it under the preferences. When a disk cache path is provided and not bypassed,
+// validates a fast zero-stat directory-tree fingerprint against pack_index.v1.cache
+// before falling back to a full scan and rewriting the cache.
 MultiPackIndexResult DiscoverAndIndexPacks(const std::filesystem::path& loadDirectory,
                                            const std::vector<AzaharTexturePackPreference>& preferences,
                                            std::string* error,
-                                           std::shared_ptr<const PackScan>* cachedScan = nullptr) {
+                                           std::shared_ptr<const PackScan>* cachedScan = nullptr,
+                                           const std::filesystem::path& diskCachePath = {},
+                                           bool bypassDiskCache = false,
+                                           bool* outDiskCacheHit = nullptr) {
+    if (outDiskCacheHit != nullptr) {
+        *outDiskCacheHit = false;
+    }
     if (cachedScan != nullptr && *cachedScan != nullptr) {
         return IndexScannedPacks(**cachedScan, preferences);
+    }
+    uint64_t treeFingerprint = 0U;
+    const bool haveFingerprint = !diskCachePath.empty() && ComputePackTreeFingerprint(loadDirectory, treeFingerprint);
+    if (haveFingerprint && !bypassDiskCache) {
+        PackScan cached;
+        if (LoadPackScanDiskCache(diskCachePath, treeFingerprint, cached)) {
+            auto scanPtr = std::make_shared<PackScan>(std::move(cached));
+            MultiPackIndexResult result = IndexScannedPacks(*scanPtr, preferences);
+            if (cachedScan != nullptr) {
+                *cachedScan = std::move(scanPtr);
+            }
+            if (outDiskCacheHit != nullptr) {
+                *outDiskCacheHit = true;
+            }
+            return result;
+        }
     }
     auto scan = std::make_shared<PackScan>(ScanPackCandidates(loadDirectory, error));
     if (error != nullptr && !error->empty()) {
         MultiPackIndexResult failed;
         failed.PackWarning = scan->PackWarning;
         return failed;
+    }
+    if (haveFingerprint) {
+        (void)SavePackScanDiskCache(diskCachePath, treeFingerprint, *scan);
     }
     MultiPackIndexResult result = IndexScannedPacks(*scan, preferences);
     if (cachedScan != nullptr) {
@@ -2034,8 +2669,11 @@ struct LoadJob {
     std::shared_ptr<std::promise<AzaharImageLoadResult>> EditorImage;
     std::shared_ptr<const AzaharTextureReplacement> DeferredPatchBase;
     bool IsBootPrewarm = false;
+    bool IsBootPrewarmBlocking = false;
     bool UiTexture = false;
 };
+
+static constexpr size_t kMaxBlockingBootPrewarmEntries = 24U;
 
 struct BootPrewarmEntry {
     uint64_t Hash = 0U;
@@ -2670,10 +3308,14 @@ class AzaharTexturePackRuntime::Impl {
             mBootPrewarmPendingIndex.store(true, std::memory_order_release);
             mBootPrewarmTotal.store(0U, std::memory_order_release);
             mBootPrewarmDone.store(0U, std::memory_order_release);
+            mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
+            mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
         } else {
             mBootPrewarmPendingIndex.store(false, std::memory_order_release);
             mBootPrewarmTotal.store(0U, std::memory_order_release);
             mBootPrewarmDone.store(0U, std::memory_order_release);
+            mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
+            mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
         }
         BumpGenerationLocked();
         ++mMaterialRevision;
@@ -2719,8 +3361,9 @@ class AzaharTexturePackRuntime::Impl {
     void Reload() {
         std::scoped_lock lock(mMutex);
         if (mConfigured) {
-            // The files may have changed: walk the folder again, and let no
-            // texture pass as unchanged against the scan before.
+            // The files may have changed: walk the folder again, bypass the
+            // persistent disk index cache, and let no texture pass as unchanged.
+            mBypassDiskIndexCache = true;
             InvalidateScanLocked();
             RequestRebuildLocked();
         }
@@ -2831,8 +3474,8 @@ class AzaharTexturePackRuntime::Impl {
             outTotal = 1U;
             return true;
         }
-        const uint32_t total = mBootPrewarmTotal.load(std::memory_order_acquire);
-        const uint32_t done = mBootPrewarmDone.load(std::memory_order_acquire);
+        const uint32_t total = mBootPrewarmBlockingTotal.load(std::memory_order_acquire);
+        const uint32_t done = mBootPrewarmBlockingDone.load(std::memory_order_acquire);
         if (total > 0U && done < total) {
             outDone = done;
             outTotal = total;
@@ -3412,6 +4055,7 @@ class AzaharTexturePackRuntime::Impl {
         status.UnsupportedTextureFiles = mUnsupportedFiles;
         status.IndexPending = mRebuildRequested || mBuilding;
         status.IndexScanReuses = static_cast<size_t>(mScanReuses);
+        status.DiskIndexCacheHits = static_cast<size_t>(mDiskIndexCacheHits);
         status.IndexedMaterials = mMaterialIndex.size();
         status.LoadedMaterials = mMaterialCache.size();
         status.FailedMaterials = mFailedMaterialHashes.size();
@@ -3627,14 +4271,18 @@ class AzaharTexturePackRuntime::Impl {
                  const std::filesystem::path& loadDirectory, const std::filesystem::path& dumpDirectory,
                  const std::vector<AzaharTexturePackPreference>& packPreferences,
                  std::shared_ptr<const PackScan> scan, uint64_t scanEpoch,
-                 const std::filesystem::path& prewarmCachePath, bool shouldLoadPrewarm) {
+                 const std::filesystem::path& prewarmCachePath, bool shouldLoadPrewarm,
+                 bool bypassDiskIndexCache) {
         MultiPackIndexResult indexed;
         bool dumpModern = true;
         std::string error;
         const bool reusedScan = scan != nullptr;
+        bool diskCacheHit = false;
         std::vector<BootPrewarmEntry> prewarmEntries;
         try {
-            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error, &scan);
+            const std::filesystem::path diskCachePath = DerivePackIndexCachePath(prewarmCachePath);
+            indexed = DiscoverAndIndexPacks(loadDirectory, packPreferences, &error, &scan,
+                                            diskCachePath, bypassDiskIndexCache, &diskCacheHit);
             if (!error.empty()) throw std::runtime_error(error);
             if (configuration.DumpTextures) {
                 const auto dumpPack = ReadPackState(dumpDirectory / "pack.json", &error);
@@ -3652,6 +4300,9 @@ class AzaharTexturePackRuntime::Impl {
             ++mScanReuses;
         } else if (error.empty() && scan != nullptr && scanEpoch == mScanEpoch) {
             mCachedScan = std::move(scan);
+        }
+        if (diskCacheHit) {
+            ++mDiskIndexCacheHits;
         }
         if (serial == mRebuildSerial) {
             mLastError = !error.empty() ? error : indexed.PackWarning;
@@ -3730,29 +4381,69 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 if (shouldLoadPrewarm && error.empty() && mConfiguration.LoadCustomTextures && !mBootPrewarmQueued) {
                     mBootPrewarmQueued = true;
-                    // Merge persisted manifest with built-in title seeds so
-                    // Boot #1 prewarms intro/title/File-Select textures too.
-                    std::vector<BootPrewarmEntry> merged;
-                    merged.reserve(std::min(prewarmEntries.size() + mBootPrewarmSeeds.size(), kMaxBootPrewarmEntries));
+                    // Partition boot prewarm into a small critical blocking set
+                    // (built-in title seeds + UI textures, capped at
+                    // kMaxBlockingBootPrewarmEntries) queued first, followed by
+                    // non-blocking background 3D textures that decode while the
+                    // guest runs intro logos/fades instead of stalling boot.
+                    struct QueuedPrewarmItem {
+                        BootPrewarmEntry Entry;
+                        bool Blocking = false;
+                    };
+                    std::vector<QueuedPrewarmItem> blockingItems;
+                    std::vector<QueuedPrewarmItem> backgroundItems;
+                    blockingItems.reserve(kMaxBlockingBootPrewarmEntries);
+                    backgroundItems.reserve(std::min(prewarmEntries.size() + mBootPrewarmSeeds.size(), kMaxBootPrewarmEntries));
                     std::unordered_set<uint64_t> seenHashes;
-                    for (const BootPrewarmEntry& e : prewarmEntries) {
-                        if (merged.size() >= kMaxBootPrewarmEntries) break;
+                    auto totalQueued = [&]() noexcept {
+                        return blockingItems.size() + backgroundItems.size();
+                    };
+                    // 1. Built-in title seeds first (critical intro/title assets).
+                    for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
                         if (e.Hash != 0U && seenHashes.insert(e.Hash).second) {
-                            merged.push_back(e);
+                            if (blockingItems.size() < kMaxBlockingBootPrewarmEntries) {
+                                blockingItems.push_back({e, true});
+                            } else {
+                                backgroundItems.push_back({e, false});
+                            }
                         }
                     }
-                    for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
-                        if (merged.size() >= kMaxBootPrewarmEntries) break;
-                        if (e.Hash != 0U && seenHashes.insert(e.Hash).second) {
-                            merged.push_back(e);
+                    // 2. Persisted manifest UI textures next (critical HUD/title sheets).
+                    for (const BootPrewarmEntry& e : prewarmEntries) {
+                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
+                        if (e.UiTexture && e.Hash != 0U && seenHashes.insert(e.Hash).second) {
+                            if (blockingItems.size() < kMaxBlockingBootPrewarmEntries) {
+                                blockingItems.push_back({e, true});
+                            } else {
+                                backgroundItems.push_back({e, false});
+                            }
                         }
+                    }
+                    // 3. Remaining persisted manifest 3D/world textures decode
+                    //    asynchronously in the background after boot starts.
+                    for (const BootPrewarmEntry& e : prewarmEntries) {
+                        if (totalQueued() >= kMaxBootPrewarmEntries) break;
+                        if (!e.UiTexture && e.Hash != 0U && seenHashes.insert(e.Hash).second) {
+                            backgroundItems.push_back({e, false});
+                        }
+                    }
+                    std::vector<QueuedPrewarmItem> merged;
+                    merged.reserve(totalQueued());
+                    for (auto& item : blockingItems) {
+                        merged.push_back(std::move(item));
+                    }
+                    for (auto& item : backgroundItems) {
+                        merged.push_back(std::move(item));
                     }
                     mSavedBootPrewarm = prewarmEntries;
                     MergeBootPrewarmUnionLocked(prewarmEntries);
                     RebuildBootPrewarmHashSetLocked();
                     uint32_t queuedPrewarm = 0U;
+                    uint32_t queuedBlocking = 0U;
                     if (!merged.empty()) {
-                        for (const BootPrewarmEntry& e : merged) {
+                        for (const QueuedPrewarmItem& item : merged) {
+                            const BootPrewarmEntry& e = item.Entry;
                             const IndexedTexture* foundTex = nullptr;
                             if (e.UseNewHash) {
                                 if (const auto it = mModernIndex.find(e.Hash); it != mModernIndex.end()) {
@@ -3796,14 +4487,20 @@ class AzaharTexturePackRuntime::Impl {
                             job.Texture = tex;
                             job.Texture.UseNewHash = e.UseNewHash;
                             job.IsBootPrewarm = true;
+                            job.IsBootPrewarmBlocking = item.Blocking;
                             mLoadJobs.push_back(std::move(job));
                             ++mPendingLoads;
                             ++queuedPrewarm;
+                            if (item.Blocking) {
+                                ++queuedBlocking;
+                            }
                         }
                         SyncPendingLoadsLocked();
                     }
                     mBootPrewarmTotal.store(queuedPrewarm, std::memory_order_release);
                     mBootPrewarmDone.store(0U, std::memory_order_release);
+                    mBootPrewarmBlockingTotal.store(queuedBlocking, std::memory_order_release);
+                    mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
                     mBootPrewarmPendingIndex.store(false, std::memory_order_release);
                     if (queuedPrewarm > 0U) {
                         mWorkAvailable.notify_all();
@@ -3951,6 +4648,9 @@ class AzaharTexturePackRuntime::Impl {
         }
         if (job.IsBootPrewarm) {
             mBootPrewarmDone.fetch_add(1U, std::memory_order_acq_rel);
+            if (job.IsBootPrewarmBlocking) {
+                mBootPrewarmBlockingDone.fetch_add(1U, std::memory_order_acq_rel);
+            }
         }
         --mPendingLoads;
         SyncPendingLoadsLocked();
@@ -3960,9 +4660,11 @@ class AzaharTexturePackRuntime::Impl {
     void DecodeWorkerMain() {
         int currentPriority = ResolveSwitchTexturePackWorkerPriority(false);
         (void)svcSetThreadPriority(CUR_THREAD_HANDLE, currentPriority);
-        // Prefer core 1 (mask 1|2) away from the pinned render thread on core 2
-        // and core 0 (game), and never raise priority to or above Render (0x2D).
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+        // Spread decode workers across cores 1 (mWorker) and 2 (mDecodeWorker)
+        // with mask 0x6 (cores 1|2) so parallel PNG decoding scales across both
+        // background cores during boot while staying strictly below Render (0x2D)
+        // and off core 0 (game thread).
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x6);
         for (;;) {
             LoadJob load;
             {
@@ -3981,6 +4683,9 @@ class AzaharTexturePackRuntime::Impl {
                 if (!load.EditorImage && load.Generation != mGeneration) {
                     if (load.IsBootPrewarm) {
                         mBootPrewarmDone.fetch_add(1U, std::memory_order_acq_rel);
+                        if (load.IsBootPrewarmBlocking) {
+                            mBootPrewarmBlockingDone.fetch_add(1U, std::memory_order_acq_rel);
+                        }
                     }
                     --mPendingLoads;
                     SyncPendingLoadsLocked();
@@ -3988,12 +4693,12 @@ class AzaharTexturePackRuntime::Impl {
                     continue;
                 }
             }
-            const bool bootActive =
-                mBootPrewarmTotal.load(std::memory_order_acquire) >
-                mBootPrewarmDone.load(std::memory_order_acquire);
+            const bool bootBlockingActive =
+                mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
+                mBootPrewarmBlockingDone.load(std::memory_order_acquire);
             const bool transitionActive =
                 mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
-            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive || transitionActive);
+            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootBlockingActive || transitionActive);
             if (targetPriority != currentPriority) {
                 (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                 currentPriority = targetPriority;
@@ -4022,6 +4727,7 @@ class AzaharTexturePackRuntime::Impl {
             uint64_t scanEpoch = 0;
             uint64_t rebuild = 0;
             bool shouldLoadPrewarm = false;
+            bool bypassDiskIndexCache = false;
             bool writingPrewarm = false;
             bool loading = false;
             {
@@ -4054,6 +4760,8 @@ class AzaharTexturePackRuntime::Impl {
                     dumpDirectory = mDumpDirectory;
                     prewarmCachePath = mPrewarmCachePath;
                     shouldLoadPrewarm = !mBootPrewarmQueued;
+                    bypassDiskIndexCache = mBypassDiskIndexCache;
+                    mBypassDiskIndexCache = false;
                     packPreferences = mPackPreferences;
                     scan = mCachedScan;
                     scanEpoch = mScanEpoch;
@@ -4065,6 +4773,9 @@ class AzaharTexturePackRuntime::Impl {
                     if (!load.EditorImage && load.Generation != mGeneration) {
                         if (load.IsBootPrewarm) {
                             mBootPrewarmDone.fetch_add(1U, std::memory_order_acq_rel);
+                            if (load.IsBootPrewarmBlocking) {
+                                mBootPrewarmBlockingDone.fetch_add(1U, std::memory_order_acq_rel);
+                            }
                         }
                         --mPendingLoads;
                         SyncPendingLoadsLocked();
@@ -4092,13 +4803,13 @@ class AzaharTexturePackRuntime::Impl {
             retired.clear();
 #if defined(__SWITCH__)
             {
-                const bool bootActive =
+                const bool bootBlockingActive =
                     mBootPrewarmPendingIndex.load(std::memory_order_acquire) ||
-                    mBootPrewarmTotal.load(std::memory_order_acquire) >
-                        mBootPrewarmDone.load(std::memory_order_acquire);
+                    mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
+                        mBootPrewarmBlockingDone.load(std::memory_order_acquire);
                 const bool transitionActive =
                     mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
-                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive || transitionActive);
+                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootBlockingActive || transitionActive);
                 if (targetPriority != currentPriority) {
                     (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                     currentPriority = targetPriority;
@@ -4107,7 +4818,7 @@ class AzaharTexturePackRuntime::Impl {
 #endif
             if (rebuild != 0) {
                 Rebuild(configuration, rebuild, loadDirectory, dumpDirectory, packPreferences, std::move(scan),
-                        scanEpoch, prewarmCachePath, shouldLoadPrewarm);
+                        scanEpoch, prewarmCachePath, shouldLoadPrewarm, bypassDiskIndexCache);
                 continue;
             }
             if (loading) { Load(load); continue; }
@@ -4183,11 +4894,15 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mBootPrewarmPendingIndex{false};
     std::atomic<uint32_t> mBootPrewarmTotal{0U};
     std::atomic<uint32_t> mBootPrewarmDone{0U};
+    std::atomic<uint32_t> mBootPrewarmBlockingTotal{0U};
+    std::atomic<uint32_t> mBootPrewarmBlockingDone{0U};
     // The last successful walk of the load directory (null: walk it again),
     // which walk it was, and how many rebuilds merged it without walking.
     std::shared_ptr<const PackScan> mCachedScan;
     uint64_t mScanEpoch = 1U;
     uint64_t mScanReuses = 0U;
+    uint64_t mDiskIndexCacheHits = 0U;
+    bool mBypassDiskIndexCache = false;
     std::atomic<bool> mIndexReadyAtomic{false};
     std::atomic<bool> mUseNewHashAtomic{true};
     std::atomic<bool> mHasModernTexturesAtomic{false};

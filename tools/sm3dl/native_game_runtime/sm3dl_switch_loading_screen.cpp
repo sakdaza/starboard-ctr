@@ -1,6 +1,10 @@
 #include "sm3dl_switch_loading_screen.h"
 #include "starboard_title_identity.h"
 #include "starboard_ui_i18n.h"
+#if defined(__SWITCH__)
+#include <cerrno>
+#include <dirent.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1336,6 +1340,11 @@ SharedSwitchConfigDirIndex& GetSharedSwitchConfigDirIndex() noexcept {
     static SharedSwitchConfigDirIndex index;
     return index;
 }
+
+SharedSwitchConfigDirIndex& GetSharedSwitchRootDirIndex() noexcept {
+    static SharedSwitchConfigDirIndex index;
+    return index;
+}
 #endif
 
 } // namespace
@@ -1419,14 +1428,21 @@ bool SwitchBootConfigFilePresent(std::string_view name) {
     std::lock_guard<std::mutex> lock(index.Mutex);
     if (!index.Populated) {
         index.Populated = true;
-        std::error_code ec;
-        const std::filesystem::path dir(
-            StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash());
-        for (std::filesystem::directory_iterator it(dir, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            index.Entries.insert(it->path().filename().string());
+        index.Valid = false;
+        const std::string dir = StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash();
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* ent = ::readdir(d)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                index.Entries.emplace(raw);
+            }
+            ::closedir(d);
+            index.Valid = true;
+        } else if (errno == ENOENT) {
+            index.Valid = true;
         }
-        index.Valid = !ec;
     }
     return !index.Valid || index.Entries.contains(std::string(name));
 }
@@ -1451,6 +1467,41 @@ void InvalidateSwitchBootConfigDirIndex() {
     index.Populated = false;
     index.Valid = false;
     index.Entries.clear();
+}
+
+void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid) {
+    auto& index = GetSharedSwitchRootDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    index.Entries = std::move(entries);
+    index.Populated = true;
+    index.Valid = valid;
+}
+
+bool SwitchBootRootEntryPresent(std::string_view name) {
+    if (name.empty()) {
+        return false;
+    }
+    auto& index = GetSharedSwitchRootDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated) {
+        index.Populated = true;
+        index.Valid = false;
+        const std::string dir(StarboardCtr::GetTitleIdentity().SwitchRootDir);
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* ent = ::readdir(d)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                index.Entries.emplace(raw);
+            }
+            ::closedir(d);
+            index.Valid = true;
+        } else if (errno == ENOENT) {
+            index.Valid = true;
+        }
+    }
+    return !index.Valid || index.Entries.contains(std::string(name));
 }
 #endif
 

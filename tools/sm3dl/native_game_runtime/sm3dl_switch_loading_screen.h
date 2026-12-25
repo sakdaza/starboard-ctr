@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <thread>
 #include <vector>
 
@@ -257,6 +258,12 @@ void ResetBootTimelineForTest();
 [[nodiscard]] bool SwitchBootConfigFilePresent(std::string_view name);
 void NoteSwitchBootConfigFileChange(std::string_view path, bool exists);
 void InvalidateSwitchBootConfigDirIndex();
+
+// Process-wide single-scan index of top-level entries in sdmc:/switch/<slug>/
+// seeded from main()'s initial directory scan so subsequent checks (cheats/,
+// cheats.txt, resources.o2r) avoid redundant microSD open-miss IPCs.
+void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid = true);
+[[nodiscard]] bool SwitchBootRootEntryPresent(std::string_view name);
 #endif
 
 // RAII guard guaranteeing the framebuffer thread is stopped and closed on any
