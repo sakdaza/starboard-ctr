@@ -1067,7 +1067,7 @@ bool NativeA32WindowSession::RunFrame() {
       lastFrameSceneTransitionActive = sceneTransitionSync;
       lastFrameUpperFadeActive = upperFadeActive;
       ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetSceneTransitionSync(
-          sceneTransitionSync);
+          sceneTransitionSync, sceneTransitionSyncTracker.BlockingWaitActive());
     }
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();

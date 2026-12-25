@@ -9865,6 +9865,18 @@ int main() {
         Require(wf.Stats().ComposedLowerHudFrames == composedBeforeDim &&
                     wf.Stats().LiftedLowerHudDraws == liftedBeforeDim,
                 "LowerHudSuppressOnLowerDimOverlay must suppress lifted lower HUD while dim scrim is active");
+        // Untextured alpha-blended dim scrim (TEXUNIT0 disabled) must stay steadily
+        // suppressed across consecutive frames without a 1-0-1-0 flip-flop loop.
+        {
+            Sm3dlPicaDrawPacket untexturedDim = dimOverlay;
+            untexturedDim.Registers[0x080U] = 0U;
+            const uint64_t composedBeforeUntex = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, untexturedDim});
+            (void)runCustomLower({standaloneGem, digit1, untexturedDim});
+            (void)runCustomLower({standaloneGem, digit1, untexturedDim});
+            Require(wf.Stats().ComposedLowerHudFrames == composedBeforeUntex,
+                    "untextured alpha-blended lower dim scrim must stay suppressed without 1-0-1-0 flicker");
+        }
         // Once dim scrim disappears, HUD composition resumes cleanly on the next frame.
         (void)runCustomLower({standaloneGem, digit1});
         const uint64_t composedBeforeClear = wf.Stats().ComposedLowerHudFrames;

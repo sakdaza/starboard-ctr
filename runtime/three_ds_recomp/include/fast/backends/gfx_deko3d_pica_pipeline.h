@@ -416,8 +416,13 @@ struct PicaTargetExtent {
     float Scale = 1.0F;  // host pixels per native pixel along X
     float ScaleY = 1.0F; // along Y (wider on a widescreen top target)
     bool Wide = false;
+    bool SsaaHalfX = false; // 2x-SSAA top target (480/512 wide) scaled 0.5x on portrait X to avoid redundant 2x oversampling
     float WideFactor = 1.0F;
 };
+
+[[nodiscard]] constexpr float PicaTargetNominalScale(const PicaTargetExtent& extent) noexcept {
+    return extent.SsaaHalfX ? extent.Scale * 2.0F : extent.Scale;
+}
 
 [[nodiscard]] constexpr bool IsPicaTopScreenTargetExtent(uint32_t width, uint32_t height,
                                                          uint32_t topWidth, uint32_t topHeight) noexcept {
@@ -450,11 +455,20 @@ struct PicaTargetExtent {
         (width <= 128U && height <= 128U && !isTopTarget)
             ? std::min(scale, kMaxSmallOffscreenScale)
             : scale;
+    // 2x-SSAA top render targets (512x400 padded single-eye buffers downscaled
+    // 2:1 to 240x400 at display transfer; excludes 480x400 dual-eye stereo
+    // buffers) already double portrait X natively. At >= 2x host scale, halving
+    // portrait X keeps exact 1:1 native display pixels (720x1280 at 3x handheld,
+    // 1080x1920 at 4.5x docked) instead of wasting 2x GPU fillrate and VRAM on
+    // pixels discarded at transfer.
+    const bool ssaaHalfX = isTopTarget && topWidth == 512U && effectiveScale >= 2.0F;
+    const float scaleX = ssaaHalfX ? effectiveScale * 0.5F : effectiveScale;
     PicaTargetExtent extent;
-    extent.Scale = effectiveScale;
-    extent.Width = ScaledExtent(width, effectiveScale);
+    extent.Scale = scaleX;
+    extent.Width = ScaledExtent(width, scaleX);
     extent.Height = ScaledExtent(height, effectiveScale);
     extent.ScaleY = effectiveScale;
+    extent.SsaaHalfX = ssaaHalfX;
     if (isTopTarget && widescreenFactor > 1.0F) {
         extent.Height = static_cast<uint32_t>(std::lround(static_cast<float>(extent.Height) * widescreenFactor));
         extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(height);
@@ -826,7 +840,7 @@ struct PicaTransferPlan {
                                                        uint32_t sourceNativeWidth, uint32_t sourceNativeHeight,
                                                        float scale, float scaleY, uint32_t targetWidth,
                                                        uint32_t targetHeight, float allocScale = 0.0F,
-                                                       float allocScaleY = 0.0F) noexcept {
+                                                       float allocScaleY = 0.0F, bool ssaaHalfX = false) noexcept {
     PicaTransferPlan plan;
     const auto fail = [&](const char* why) {
         plan.Error = why;
@@ -897,10 +911,12 @@ struct PicaTransferPlan {
     if (!(allocScaleY > 0.0F)) {
         allocScaleY = scaleY;
     }
-    plan.AllocWidth = ScaledExtent(plan.OutputWidth, allocScale);
+    const float outScale = ssaaHalfX ? scale * 2.0F : scale;
+    const float outAllocScale = ssaaHalfX ? allocScale * 2.0F : allocScale;
+    plan.AllocWidth = ScaledExtent(plan.OutputWidth, outAllocScale);
     plan.AllocHeight = std::max<uint32_t>(
         1U, static_cast<uint32_t>(std::lround(static_cast<float>(plan.OutputHeight) * allocScaleY)));
-    plan.ContentWidth = std::min(plan.AllocWidth, ScaledExtent(plan.OutputWidth, scale));
+    plan.ContentWidth = std::min(plan.AllocWidth, ScaledExtent(plan.OutputWidth, outScale));
     plan.ContentHeight = std::min(plan.AllocHeight, std::max<uint32_t>(1U, scaledY(plan.OutputHeight)));
     plan.SourceWidth = std::min<uint32_t>(ScaledExtent(plan.OutputWidth * horizontalSamples, scale), targetWidth);
     const uint32_t availHeight = targetHeight > plan.SourceY ? targetHeight - plan.SourceY : 0U;

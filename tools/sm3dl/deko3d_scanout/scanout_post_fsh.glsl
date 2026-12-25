@@ -117,6 +117,10 @@ vec3 Lightroom(vec3 c) {
     vec4 p = (c.g < c.b) ? vec4(c.bg, -1.0, 2.0 / 3.0) : vec4(c.gb, 0.0, -1.0 / 3.0);
     vec4 q = (c.r < p.x) ? vec4(p.xyw, c.r) : vec4(c.r, p.yzx);
     float chroma = q.x - min(q.w, q.y);
+    // Neutral / black / white pixels have zero saturation so hue shifts are identity.
+    if (chroma <= 1.0e-4) {
+        return c;
+    }
     float h = abs((q.w - q.y) / (6.0 * chroma + 1e-6) + q.z);
     float l = q.x - chroma * 0.5;
     float cRange = 1.0 - abs(l * 2.0 - 1.0);

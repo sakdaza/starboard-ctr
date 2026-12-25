@@ -1391,36 +1391,74 @@ void TestTransferAndScanout() {
   Require(Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
               Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
           Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
-              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 10'000'000ULL) == 10U &&
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
           Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
               Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
           "transition sync pack wait budget decays monotonically to zero");
   Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
-          Fast::Deko3d::RemainingTransitionShaderWaitNs(50'000'000ULL) ==
-              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 50'000'000ULL &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(10'000'000ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 10'000'000ULL &&
           Fast::Deko3d::RemainingTransitionShaderWaitNs(
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs) == 0U,
           "transition shader wait budget decays monotonically to zero");
   {
     Fast::Deko3d::SceneTransitionSyncTracker tracker;
-    Require(!tracker.Active(), "transition tracker starts inactive");
-    Require(!tracker.Observe({}), "idle frame stays inactive");
-    Require(tracker.Observe({.UpperFadeActive = true}) &&
+    Require(!tracker.Active() && !tracker.BlockingWaitActive(), "transition tracker starts inactive");
+    Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(), "idle frame stays inactive");
+    Require(tracker.Observe({.UpperFadeActive = true}) && tracker.BlockingWaitActive() &&
                 tracker.RemainingHoldFrames() == Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames,
-            "upper fade triggers full transition sync hold");
+            "upper fade triggers full transition sync hold and allows blocking wait while hidden");
     for (uint32_t f = 1U; f < Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames; ++f) {
-      Require(tracker.Observe({}), "hold remains active across post-transition frames");
+      Require(tracker.Observe({}) && !tracker.BlockingWaitActive(),
+              "post-transition visible hold drains asynchronously without blocking waits");
     }
-    Require(!tracker.Observe({}), "hold expires cleanly after kHoldFrames quiet frames");
-    Require(tracker.Observe({.FsReadBytesDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstBytesThreshold}),
-            "RomFS read burst triggers transition sync");
+    Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(),
+            "hold expires cleanly after kHoldFrames quiet frames");
+    Require(tracker.Observe({.FsReadBytesDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstBytesThreshold}) &&
+                !tracker.BlockingWaitActive(),
+            "RomFS read burst triggers non-blocking transition drain without stalling live frames");
     tracker.Reset();
-    Require(!tracker.Active(), "reset clears hold immediately");
-    Require(tracker.Observe({.StageChanged = true}), "stage change triggers transition sync");
+    Require(!tracker.Active() && !tracker.BlockingWaitActive(), "reset clears hold immediately");
+    Require(tracker.Observe({.StageChanged = true}) && !tracker.BlockingWaitActive(),
+            "stage change triggers non-blocking transition sync");
     tracker.Reset();
-    Require(tracker.Observe({.FsReadCallsDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstCallsThreshold}),
-            "RomFS call burst triggers transition sync");
+    Require(tracker.Observe({.LoadingPhase = true}) && tracker.BlockingWaitActive(),
+            "loading phase allows blocking transition wait while hidden");
+    tracker.Reset();
+    Require(tracker.Observe({.FsReadCallsDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstCallsThreshold}) &&
+                !tracker.BlockingWaitActive(),
+            "RomFS call burst triggers non-blocking transition sync");
+  }
+  {
+    // 2x-SSAA top render targets (512x400) halve portrait-X at >= 2x scale so
+    // handheld 3x produces 768x1280 (720x1280 active) and docked 4.5x produces
+    // 1152x1920 (1080x1920 active), with 1:1 display transfer output dimensions.
+    const auto ssaa3x = Fast::Deko3d::PlanPicaTargetExtent(512U, 400U, 3.0F, 16.0F / 15.0F, 512U, 400U);
+    Require(ssaa3x.SsaaHalfX && ssaa3x.Width == 768U && ssaa3x.Height == 1280U &&
+                std::fabs(ssaa3x.Scale - 1.5F) < 1.0e-4F &&
+                std::fabs(Fast::Deko3d::PicaTargetNominalScale(ssaa3x) - 3.0F) < 1.0e-4F,
+            "512x400 2x-SSAA top target at 3x handheld maps to 768x1280 (nominal 3x)");
+    const auto ssaa45x = Fast::Deko3d::PlanPicaTargetExtent(512U, 400U, 4.5F, 16.0F / 15.0F, 512U, 400U);
+    Require(ssaa45x.SsaaHalfX && ssaa45x.Width == 1152U && ssaa45x.Height == 1920U &&
+                std::fabs(ssaa45x.Scale - 2.25F) < 1.0e-4F &&
+                std::fabs(Fast::Deko3d::PicaTargetNominalScale(ssaa45x) - 4.5F) < 1.0e-4F,
+            "512x400 2x-SSAA top target at 4.5x docked maps to 1152x1920 (nominal 4.5x)");
+    Fast::Renderer3ds::PicaDisplayTransferView xfer{};
+    xfer.InputPhysicalAddress = 0x18237FC0U;
+    xfer.OutputPhysicalAddress = 0x2014F630U;
+    xfer.InputWidth = 512U;
+    xfer.InputHeight = 400U;
+    xfer.OutputWidth = 240U;
+    xfer.OutputHeight = 400U;
+    xfer.Flags = 0x01001004U; // scaling = 1 (2:1 horizontal SSAA box)
+    const auto xferPlan = Fast::Deko3d::PlanPicaTransfer(
+        xfer, 512U, 400U, ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.Width, ssaa3x.Height,
+        ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.SsaaHalfX);
+    Require(xferPlan.Valid && xferPlan.SourceWidth == 720U && xferPlan.ContentWidth == 720U &&
+                xferPlan.AllocWidth == 720U && xferPlan.SourceHeight == 1280U &&
+                xferPlan.ContentHeight == 1280U,
+            "2x-SSAA display transfer matches 720x1280 1:1 without redundant 2x oversampling");
   }
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");

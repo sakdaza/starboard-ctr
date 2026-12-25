@@ -1768,8 +1768,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool transitionSync = packRuntime.SceneTransitionSync();
+        const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
+        const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
         if (entry.PackNeedsResolve) {
             if (!packRuntime.IsIndexReady()) {
                 return 0U;
@@ -1804,7 +1805,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return 0U;
             }
             const uint32_t syncWaitMs =
-                transitionSync
+                transitionBlockingWait
                     ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                     : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                                       : kLiveFrameSyncPackWaitBudgetMs);
@@ -1884,12 +1885,12 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
         const bool allowSyncPoll =
             !alreadyHasReplacement &&
-            (transitionSync ||
+            (transitionBlockingWait ||
              (preferSyncPack && (is2dUi || packRuntime.IsBootPrewarmHash(entry.PackHash))));
         const uint32_t pollWaitMs =
             allowSyncPoll
-                ? (transitionSync ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
-                                  : RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame))
+                ? (transitionBlockingWait ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
+                                          : RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame))
                 : kLiveFrameSyncPackWaitBudgetMs;
         const auto pollWaitStart =
             pollWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2149,8 +2150,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool transitionSync = packRuntime.SceneTransitionSync();
+        const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-        const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
+        const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
         if (!packRuntime.IsIndexReady()) {
             pack.State = ::Sm3dl::Renderer::AzaharTextureResolveState::Pending;
             packChecked = true;
@@ -2162,7 +2164,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
                 const uint32_t syncWaitMs =
-                    transitionSync
+                    transitionBlockingWait
                         ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                         : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                                           : kLiveFrameSyncPackWaitBudgetMs);
@@ -2292,10 +2294,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             const bool transitionSync = packRuntime.SceneTransitionSync();
+            const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
-            const bool syncWaitBootPrewarmOnly = !transitionSync && preferSyncPack && !is2dUi;
+            const bool syncWaitBootPrewarmOnly = !transitionBlockingWait && preferSyncPack && !is2dUi;
             const uint32_t syncWaitMs =
-                transitionSync
+                transitionBlockingWait
                     ? RemainingTransitionSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                     : (preferSyncPack ? RemainingSyncPackWaitBudgetMs(mSyncPackWaitUsedNsThisFrame)
                                       : kLiveFrameSyncPackWaitBudgetMs);

@@ -1056,8 +1056,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 mWideViewportCache[0] = promoted;
             }
         } else {
+            const float nominalScale = PicaTargetNominalScale(target.Extent);
             const auto wideResult = ResolvePicaWidescreenPlacement(
-                draw, target.Extent.ScaleY / scale,
+                draw, target.Extent.WideFactor,
                 {.MenusEnabled = mWidescreenMenus,
                  .AllowSplitCorners = false,
                  .CollectRelocatedBounds = false,
@@ -1075,7 +1076,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             axisInput.ActiveContentHeight = draw.FramebufferHeight == 416U ? 400U : draw.FramebufferHeight;
             axisInput.ActiveContentOriginY = activeOriginY;
             axisInput.TargetHeight = target.Extent.Height;
-            axisInput.ResolutionScale = scale;
+            axisInput.ResolutionScale = nominalScale;
             axisInput.TargetScaleY = target.Extent.ScaleY;
             const auto axis = Sm3dl::ResolveGlWidescreenPresentedAxis(placement, axisInput);
             const auto edgeX = [&](float native) { return static_cast<int32_t>(std::lround(native * scale)); };
@@ -1972,7 +1973,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     const PicaTransferPlan plan = PlanPicaTransfer(transfer, key->Width, key->Height, source->Extent.Scale,
                                                    source->Extent.ScaleY, source->Extent.Width,
                                                    source->Extent.Height, source->Alloc.Scale,
-                                                   source->Alloc.ScaleY);
+                                                   source->Alloc.ScaleY, source->Extent.SsaaHalfX);
+    const float sourceNominalScale = PicaTargetNominalScale(source->Extent);
+    const float sourceNominalAllocScale = PicaTargetNominalScale(source->Alloc);
     if (!plan.Valid) {
         if (transfer.Present) {
             BindWindowTarget();
@@ -2068,9 +2071,9 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
             auto& dynamic = PicaGlDynamicScale::gState;
             dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
             dynamic.PresentedScaleMilli.fetch_add(
-                static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
+                static_cast<uint64_t>(std::lround(sourceNominalScale * 1000.0F)), std::memory_order_relaxed);
         }
-        DrawPicaScanout(transfer, *capturedDisplay, plan, source->Alloc.Scale);
+        DrawPicaScanout(transfer, *capturedDisplay, plan, sourceNominalAllocScale);
         if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
             mLastDirectPrimaryScanout = {};
             mPreservedTopScanout = {
@@ -2078,7 +2081,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.RenderTargetNamespace,
                 transfer.OutputPhysicalAddress,
                 transfer.Flags,
-                source->Alloc.Scale,
+                sourceNominalAllocScale,
             };
         }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
@@ -2129,7 +2132,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
             auto& dynamic = PicaGlDynamicScale::gState;
             dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
             dynamic.PresentedScaleMilli.fetch_add(
-                static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)), std::memory_order_relaxed);
+                static_cast<uint64_t>(std::lround(sourceNominalScale * 1000.0F)), std::memory_order_relaxed);
         }
         if (source->SampledVersion != source->Version) {
             // Rendering into the image ends before it is sampled (the
@@ -2154,7 +2157,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.ContentHeight = plan.ContentHeight;
         view.Saw3dDraws = source->Saw3dDrawSinceClear;
         view.FxaaApplied = source->FxaaAppliedSinceClear;
-        DrawPicaScanout(transfer, view, plan, source->Alloc.Scale);
+        DrawPicaScanout(transfer, view, plan, sourceNominalAllocScale);
         if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
             mLastDirectPrimaryScanout = {
                 true,
@@ -2173,7 +2176,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.RenderTargetNamespace,
                 transfer.OutputPhysicalAddress,
                 transfer.Flags,
-                source->Alloc.Scale,
+                sourceNominalAllocScale,
             };
         } else {
             mLastDirectOverlayScanout = {
@@ -2289,11 +2292,11 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     if (transfer.Present && source->DynamicEligible) {
         auto& dynamic = PicaGlDynamicScale::gState;
         dynamic.PresentedFrames.fetch_add(1U, std::memory_order_relaxed);
-        dynamic.PresentedScaleMilli.fetch_add(static_cast<uint64_t>(std::lround(source->Extent.Scale * 1000.0F)),
+        dynamic.PresentedScaleMilli.fetch_add(static_cast<uint64_t>(std::lround(sourceNominalScale * 1000.0F)),
                                               std::memory_order_relaxed);
     }
     if (transfer.Present) {
-        DrawPicaScanout(transfer, *display, plan, source->Alloc.Scale);
+        DrawPicaScanout(transfer, *display, plan, sourceNominalAllocScale);
         if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
             mLastDirectPrimaryScanout = {};
             mPreservedTopScanout = {
@@ -2301,7 +2304,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 transfer.RenderTargetNamespace,
                 transfer.OutputPhysicalAddress,
                 transfer.Flags,
-                source->Alloc.Scale,
+                sourceNominalAllocScale,
             };
         }
         mDevice.Checkpoint("scanout", transfer.OutputPhysicalAddress, 0);
@@ -2481,7 +2484,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
             SetPicaScanoutPostBloomSubrect(post, bloomPlan);
         }
         if (aoSlot != PicaResources::kMaxImages) {
-            EnablePicaScanoutPostAo(post, mPostTuning, mPostTuning.AoRadius * target.Extent.Scale * rcpW,
+            EnablePicaScanoutPostAo(post, mPostTuning,
+                                    mPostTuning.AoRadius * PicaTargetNominalScale(target.Extent) * rcpW,
                                     mPostTuning.AoRadius * target.Extent.ScaleY * rcpH);
             ++mCounters.PicaAoPasses;
         }
