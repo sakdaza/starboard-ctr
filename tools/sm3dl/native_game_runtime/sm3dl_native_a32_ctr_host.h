@@ -342,6 +342,13 @@ struct NativeA32CtrHostConfig {
     // made in place, as before.
     bool AsyncBackgroundFileReads = false;
     uint32_t AsyncBackgroundFileReadMinimumBytes = 1U;
+    // Non-blocking background RomFS read-ahead prefetch on the warm worker
+    // (never parks guest threads; yields automatically to active sync reads).
+#if defined(__SWITCH__)
+    bool BackgroundRomFsPrefetch = true;
+#else
+    bool BackgroundRomFsPrefetch = false;
+#endif
     // Extra time per card read (diagnostics and tests: a slow card).
     uint32_t FileReadDelayMicroseconds = 0U;
     // IPC count per name without the rest of the runtime profile (the
