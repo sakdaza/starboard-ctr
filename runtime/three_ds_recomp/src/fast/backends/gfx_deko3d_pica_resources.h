@@ -667,7 +667,8 @@ class PicaResources {
         ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime,
         const ::Sm3dl::Renderer::AzaharTextureRequest& firstRequest, const Renderer3ds::PicaTextureView& view,
         bool uiTexture, std::span<const uint8_t> decodedBaseRgba8,
-        const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed);
+        const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed,
+        bool deferLargeNonUiDecode = false, bool* outDeferred = nullptr);
     std::unordered_set<uint64_t> mTexturePackTraced;
     std::unordered_set<uint64_t> mTexturePackUploadTraced;
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames

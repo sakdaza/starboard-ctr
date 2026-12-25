@@ -788,6 +788,7 @@ GfxRenderingAPIVulkan::GetOrCreateNativePicaTexture(
                             .NativeRgba8 =
                                 std::span<const uint8_t>(pixels)
                                     .first(baseDecodedBytes),
+                            .LegacyHashFallback = true,
                         });
             if (baseLevelContentHash && replacementResult.NativeHashAvailable)
                 Sm3dl::TextureCatalogRuntime::Instance().AssociateMaterial(

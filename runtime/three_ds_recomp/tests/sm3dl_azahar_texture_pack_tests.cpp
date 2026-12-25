@@ -2681,3 +2681,148 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
     ASSERT_EQ(reuse.State, AzaharTextureResolveState::Ready);
     EXPECT_EQ(reuse.Replacement, ui.Replacement);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, ResolveOverlayRgba8SupportsLegacyFallbackUiBleedAndShapeFilter) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "overlay_legacy_and_ui_pack";
+    std::filesystem::create_directories(packDir);
+    {
+        std::ofstream packJson(packDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+
+    // 1. Legacy-named 128x128 ETC1 texture inside a use_new_hash pack
+    // (mirrors Henriko SM3DL MarioFlag / SkyScrollBlack and Font sheets).
+    std::vector<uint8_t> etc1Native((128U * 128U) / 2U, 0x3AU);
+    std::vector<uint8_t> etc1Decoded(128U * 128U * 4U, 0x77U);
+    const AzaharTextureRequest etc1Req{128U, 128U, 12U, 0U, etc1Native, etc1Decoded};
+    const uint64_t etc1LegacyHash = ComputeAzaharTextureHash(etc1Req, false);
+    const uint64_t etc1ModernHash = ComputeAzaharTextureHash(etc1Req, true);
+    ASSERT_NE(etc1LegacyHash, etc1ModernHash);
+    std::vector<uint8_t> etc1Hd(16U * 16U * 4U, 0U);
+    for (size_t i = 0U; i < etc1Hd.size(); i += 4U) {
+        etc1Hd[i + 0U] = 40U;
+        etc1Hd[i + 1U] = 190U;
+        etc1Hd[i + 2U] = 90U;
+        etc1Hd[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(128U, 128U, etc1LegacyHash, 12U, 0U), 16U, 16U,
+                          etc1Hd);
+
+    // 2. Modern-hashed 16x16 RGBA8 UI texture with transparent white edge.
+    std::vector<uint8_t> uiNative(16U * 16U * 4U, 0x42U);
+    const uint64_t uiModernHash = ComputeAzaharTextureHash({16U, 16U, 0U, 0U, uiNative, {}}, true);
+    std::vector<uint8_t> uiHd(32U * 32U * 4U, 0U);
+    for (uint32_t y = 0U; y < 32U; ++y) {
+        for (uint32_t x = 0U; x < 32U; ++x) {
+            uint8_t* px = uiHd.data() + (static_cast<size_t>(y) * 32U + x) * 4U;
+            if (x < 16U) {
+                px[0] = 210U; px[1] = 30U; px[2] = 25U; px[3] = 255U;
+            } else {
+                px[0] = 255U; px[1] = 255U; px[2] = 255U; px[3] = 0U;
+            }
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, uiModernHash, 0U, 0U), 32U, 32U, uiHd);
+
+    AzaharTexturePackRuntime runtime;
+    runtime.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    runtime.WaitForPendingLoads();
+
+    EXPECT_TRUE(runtime.MayHaveModernTexture(128U, 128U, 12U));
+    EXPECT_TRUE(runtime.MayHaveModernTexture(16U, 16U, 0U));
+    EXPECT_FALSE(runtime.MayHaveModernTexture(64U, 64U, 12U));
+    EXPECT_FALSE(runtime.MayHaveModernTexture(128U, 128U, 13U));
+
+    // Without LegacyHashFallback, modern-only lookup misses; with it,
+    // ResolveOverlayRgba8 resolves the legacy-named ETC1 PNG.
+    AzaharTextureRequest overlayEtc1Req{128U, 128U, 12U, 0U, etc1Native, etc1Decoded};
+    overlayEtc1Req.UiTexture = true;
+    EXPECT_EQ(runtime.ResolveOverlayRgba8(overlayEtc1Req), nullptr);
+    overlayEtc1Req.LegacyHashFallback = true;
+    const auto etc1Rep = runtime.ResolveOverlayRgba8(overlayEtc1Req);
+    ASSERT_NE(etc1Rep, nullptr);
+    EXPECT_TRUE(etc1Rep->UiTexture);
+    EXPECT_EQ(*etc1Rep->Rgba8, etc1Hd);
+
+    // ResolveOverlayRgba8 must forward UiTexture=true to DecodeReplacement
+    // so transparent border texels receive edge-color bleed.
+    AzaharTextureRequest overlayUiReq{16U, 16U, 0U, 0U, uiNative, {}};
+    overlayUiReq.UiTexture = true;
+    const auto uiRep = runtime.ResolveOverlayRgba8(overlayUiReq);
+    ASSERT_NE(uiRep, nullptr);
+    EXPECT_TRUE(uiRep->UiTexture);
+    const uint8_t* bledPx = uiRep->Rgba8->data() + (static_cast<size_t>(5U) * 32U + 16U) * 4U;
+    EXPECT_EQ(bledPx[0], 210U);
+    EXPECT_EQ(bledPx[1], 30U);
+    EXPECT_EQ(bledPx[3], 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, SkipMipmapAndMip0PriorityAndDeepNestedPackJson) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. skip_mipmap: true ignores _mip1 files while keeping _mip0.
+    const auto skipDir = Root / "skip_mip_pack";
+    std::filesystem::create_directories(skipDir);
+    {
+        std::ofstream packJson(skipDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"skip_mipmap", true}}}};
+    }
+    const std::vector<uint8_t> solidGreen(8U * 8U * 4U, 0x22U);
+    WriteAzaharTexturePng(skipDir / "tex1_256x256_1111222233334444_12_mip0.png", 8U, 8U, solidGreen);
+    WriteAzaharTexturePng(skipDir / "tex1_128x128_5555666677778888_12_mip1.png", 8U, 8U, solidGreen);
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = skipDir});
+        rt.WaitForPendingLoads();
+        EXPECT_EQ(rt.Snapshot().IndexedTextures, 1U);
+    }
+
+    // 2. When skip_mipmap is false and _mip0/_mip1 share a hash, _mip0 wins
+    // even though tex1_128x128_... sorts lexicographically before tex1_256x256_...
+    const auto keepDir = Root / "keep_mip_pack";
+    std::filesystem::create_directories(keepDir);
+    {
+        std::ofstream packJson(keepDir / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"skip_mipmap", false}}}};
+    }
+    std::vector<uint8_t> mipNative(8U * 8U * 4U, 0x99U);
+    const uint64_t sharedHash = ComputeAzaharTextureHash({8U, 8U, 0U, 0U, mipNative, {}}, true);
+    std::vector<uint8_t> redPx(8U * 8U * 4U, 0U);
+    std::vector<uint8_t> bluePx(8U * 8U * 4U, 0U);
+    for (size_t i = 0U; i < redPx.size(); i += 4U) {
+        redPx[i + 0U] = 250U; redPx[i + 3U] = 255U;
+        bluePx[i + 2U] = 240U; bluePx[i + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(128U, 128U, sharedHash, 0U, 1U), 8U, 8U, redPx);
+    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(256U, 256U, sharedHash, 0U, 0U), 8U, 8U, bluePx);
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = keepDir});
+        rt.WaitForPendingLoads();
+        const auto rep = rt.ResolveAndMaybeDump({8U, 8U, 0U, 0U, mipNative, {}});
+        ASSERT_NE(rep, nullptr);
+        EXPECT_EQ(*rep->Rgba8, bluePx);
+    }
+
+    // 3. Deeply nested pack.json (8 levels below load dir) is still discovered.
+    const auto deepRoot = Root / "deep_nested_root";
+    const auto deepPack = deepRoot / "wrap1" / "wrap2" / "pack" / "user" / "load" / "textures" / "0004000000125500";
+    std::filesystem::create_directories(deepPack);
+    {
+        std::ofstream packJson(deepPack / "pack.json");
+        packJson << nlohmann::json{{"options", {{"use_new_hash", true}, {"flip_png_files", true}}}};
+    }
+    WriteAzaharTexturePng(deepPack / MakeAzaharTextureFilename(8U, 8U, sharedHash, 0U, 0U), 8U, 8U, bluePx);
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = deepRoot});
+        rt.WaitForPendingLoads();
+        EXPECT_TRUE(rt.PackUsesNewHash());
+        EXPECT_EQ(rt.Snapshot().IndexedTextures, 1U);
+    }
+}

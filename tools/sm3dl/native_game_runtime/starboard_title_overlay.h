@@ -53,6 +53,11 @@ struct TitleOverlayInput {
     uint32_t Pressed = 0U;
     // Rising edges plus auto-repeat while a direction stays held.
     uint32_t Repeated = 0U;
+    // Pure physical D-Pad direction bits (TitleOverlayButton::Directions)
+    // without Left Stick / Circle Pad deflection merged in, so gameplay D-Pad
+    // shortcuts never misfire while moving with the Left Stick.
+    uint32_t DpadHeld = 0U;
+    uint32_t DpadPressed = 0U;
     // Remapped 3DS guest-pad buttons after Starboard's Button Mapping.
     // Overlays that attach extra Switch actions to spare 3DS buttons (such as
     // ZL / ZR) read these when GuestPadValid is true so player rebinds work

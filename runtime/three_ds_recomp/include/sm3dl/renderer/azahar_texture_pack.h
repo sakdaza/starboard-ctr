@@ -459,6 +459,12 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] bool PackUsesNewHash() const noexcept;
     [[nodiscard]] bool PackHasLegacyTextures() const noexcept;
     [[nodiscard]] bool HasIndexedTextures() const noexcept;
+    // Fast check: returns true if the active modern index contains any
+    // texture whose filename matches (width, height, nativeFormat) or any
+    // custom-mapped entry with an unknown shape. Gates on-demand CPU
+    // decoding for legacy-hash fallback without a fixed texel ceiling.
+    [[nodiscard]] bool MayHaveModernTexture(uint16_t width, uint16_t height,
+                                            uint8_t nativeFormat) const noexcept;
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
     [[nodiscard]] bool HasPendingLoads() const noexcept;

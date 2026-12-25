@@ -950,6 +950,7 @@ private:
   uint32_t titleOverlaySwallowHidMask = 0U;
   uint32_t titleOverlayPrevHeld = 0U;
   uint32_t titleOverlayPrevGuestHeld = 0U;
+  uint32_t titleOverlayPrevDpadHeld = 0U;
   // The overlay's last result, for the input frame the guest gets.
   StarboardCtr::TitleOverlayInputResult titleOverlayLastResult{};
   StarboardCtr::TitleOverlayRepeat titleOverlayRepeat{};
