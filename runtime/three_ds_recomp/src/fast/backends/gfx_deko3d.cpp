@@ -8,6 +8,7 @@
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "gfx_opengl_pica_scale.h"
 #include "gfx_opengl_pica_uniform_trim.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
 
 #include <chrono>
 #include <switch.h>
@@ -259,6 +260,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         // Right after the slot's fence wait: evictions are safe here.
         mResourcesFrame = mDevice.Frame();
         mVertexWaitSpentNs = 0;
+        mTransitionShaderWaitSpentNs = 0;
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
         {
@@ -748,12 +750,32 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // dropping one pass leaves unbalanced stencil bits and renders a solid
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
+    const auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool transitionShaderSync =
+        packRuntime.SceneTransitionSync() || packRuntime.PreferSyncUiPackDecode();
+    const auto resolveWithTransitionWait = [&](Deko3d::ShaderStage stage, std::string_view canonical,
+                                               const Renderer3ds::PicaShaderSourceIdentity& identity,
+                                               std::string_view fallbackCanonical = {}) {
+        const uint64_t waitNs = Deko3d::RemainingTransitionShaderWaitNs(mTransitionShaderWaitSpentNs);
+        if (waitNs == 0U) {
+            return ResolvePicaStage(stage, canonical, identity, false, Deko3d::kUnlimitedWaitNs, fallbackCanonical);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const auto entry = ResolvePicaStage(stage, canonical, identity, true, waitNs, fallbackCanonical);
+        mTransitionShaderWaitSpentNs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        return entry;
+    };
     if (draw.DepthOnly || noColorShader) {
         if (draw.DepthOnly && !mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
             if (!draw.FragmentShaderSource.empty() &&
                 draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) {
-                const auto fragment = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                                       draw.FragmentShaderSourceIdentity, false);
+                const auto fragment =
+                    transitionShaderSync
+                        ? resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                                    draw.FragmentShaderSourceIdentity)
+                        : ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                           draw.FragmentShaderSourceIdentity, false);
                 if (fragment.Pending) {
                     ++mCounters.PicaDrawsSkippedCompiling;
                     gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -773,7 +795,10 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
                 ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                    draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
                                    draw.FallbackVertexShaderSource)
-                : ResolvePicaVertexStage(draw);
+                : (transitionShaderSync
+                       ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                                   draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                       : ResolvePicaVertexStage(draw));
         if (vertex.Pending && vertex.Shader == nullptr) {
             ++mCounters.PicaDrawsSkippedCompiling;
             gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -799,15 +824,25 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     bool specializedResolved = false;
     bool blockVertex = mustComplete || mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
     // B50: When pending fragment shaders skip the draw (default, not "uber"/"block"),
-    // check the fragment stage non-blocking first: if it is still compiling, blocking
-    // on the vertex stage would stall the frame only to skip the draw anyway. Queue
-    // the vertex stage non-blocking instead (compiled ahead of fragments by PickCompileJob).
-    if (!mustComplete && blockVertex && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
-        specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                       draw.FragmentShaderSourceIdentity, false);
-        specializedResolved = true;
-        if (specialized.Pending) {
-            blockVertex = false;
+    // check the fragment stage first: during transitions/boot/room-loads, wait
+    // synchronously (bounded per frame) so newly entered rooms never pop models in
+    // late; during live gameplay, check non-blocking so a pending fragment does not
+    // waste vertex wait budget on a draw that will be skipped.
+    if (!mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
+        if (transitionShaderSync) {
+            specialized = resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                                    draw.FragmentShaderSourceIdentity);
+            specializedResolved = true;
+            if (specialized.Pending) {
+                blockVertex = false;
+            }
+        } else if (blockVertex) {
+            specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                           draw.FragmentShaderSourceIdentity, false);
+            specializedResolved = true;
+            if (specialized.Pending) {
+                blockVertex = false;
+            }
         }
     }
 
@@ -816,10 +851,14 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
             ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
                                draw.FallbackVertexShaderSource)
-            : (blockVertex ? ResolvePicaVertexStage(draw)
-                           : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                              draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
-                                              draw.FallbackVertexShaderSource));
+            : (blockVertex
+                   ? (transitionShaderSync
+                          ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                                      draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                          : ResolvePicaVertexStage(draw))
+                   : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                      draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
+                                      draw.FallbackVertexShaderSource));
     if (vertex.Pending && vertex.Shader == nullptr) {
         if (!specializedResolved) {
             // config/shader_compile_vertex: the vertex stage is compiling; the draw is skipped, and its

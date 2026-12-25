@@ -70,7 +70,10 @@ struct WarmReserve {
         reserve.HdPackImageSlabs = 10U;
         reserve.HdPackExtraStaging = true;
         reserve.StreamBlockBytes = 10U << 20;
-        reserve.PackBudgetBytes = 512ULL << 20;
+        // Full 3.2 GiB Switch title-override heap: hold large 4K texture packs
+        // (~1.1 GiB across overworld + interiors) with zero eviction thrashing
+        // while leaving >300 MiB heap headroom.
+        reserve.PackBudgetBytes = 1152ULL << 20;
     }
     return reserve;
 }

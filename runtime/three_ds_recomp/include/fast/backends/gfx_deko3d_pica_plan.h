@@ -1664,22 +1664,35 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
 }
 
 constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
+// Modern packs (use_new_hash=true, no legacy textures) hash raw PICA bytes in
+// ~5 us without CPU pixel decode, so queueing an entire newly entered room on
+// frame 0 avoids multi-frame trickle pop-in while keeping legacy packs paced.
+constexpr uint32_t kNormalModernPackResolvesPerFrame = 32U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
+constexpr uint32_t kTransitionSyncPackResolvesPerFrame = 64U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
-constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
+constexpr uint64_t kTransitionSyncPackBytesPerFrame = 48ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live gameplay frames must never synchronously block waiting for texture-pack
 // PNG decoding. During boot/title/file-select transitions (preferSyncPack), keep
 // per-frame wait and upload budgets tight enough to avoid multi-frame hitches on
 // live 3D title animations while still upgrading boot-prewarmed UI promptly.
+// During hard scene/room transitions (black fades, RomFS load bursts, stage
+// changes), expand budgets to drain newly loaded 4K textures and missing shader
+// compiles behind the transition before revealing frame 1.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
 constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 8'000'000ULL;
+constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 40U;
+constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 140'000'000ULL;
+constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 200'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
-constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
+constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
+constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 16'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -1690,6 +1703,61 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
     return std::min(remainingMs, kPreferSyncUiPackWaitBudgetMs);
 }
+
+[[nodiscard]] constexpr uint32_t RemainingTransitionSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
+    if (usedWaitNsThisFrame >= kTransitionSyncPackFrameWaitBudgetNs) {
+        return 0U;
+    }
+    const uint64_t remainingNs = kTransitionSyncPackFrameWaitBudgetNs - usedWaitNsThisFrame;
+    const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
+    return std::min(remainingMs, kTransitionSyncPackWaitBudgetMs);
+}
+
+[[nodiscard]] constexpr uint64_t RemainingTransitionShaderWaitNs(uint64_t spentNs) noexcept {
+    return spentNs >= kTransitionShaderCompileWaitBudgetNs ? 0U
+                                                           : (kTransitionShaderCompileWaitBudgetNs - spentNs);
+}
+
+// Tracks scene/room transition windows (opaque fades, RomFS load bursts, stage
+// or mode switches, initial boot/load) so the renderer synchronously drains
+// newly loaded 4K pack textures and missing shader stages behind transitions
+// instead of flashing low-res 3DS assets or invisible models on frame 1.
+struct SceneTransitionSyncSignals {
+    bool UpperFadeActive = false;
+    bool LoadingPhase = false;
+    bool StageChanged = false;
+    bool ModeChanged = false;
+    uint64_t FsReadBytesDelta = 0U;
+    uint64_t FsReadCallsDelta = 0U;
+};
+
+class SceneTransitionSyncTracker {
+  public:
+    static constexpr uint32_t kHoldFrames = 8U;
+    static constexpr uint64_t kFsBurstBytesThreshold = 128ULL << 10;
+    static constexpr uint64_t kFsBurstCallsThreshold = 12U;
+
+    [[nodiscard]] bool Observe(const SceneTransitionSyncSignals& signals) noexcept {
+        const bool fsBurst = signals.FsReadBytesDelta >= kFsBurstBytesThreshold ||
+                             signals.FsReadCallsDelta >= kFsBurstCallsThreshold;
+        const bool triggered = signals.UpperFadeActive || signals.LoadingPhase ||
+                               signals.StageChanged || signals.ModeChanged || fsBurst;
+        if (triggered) {
+            mHoldFrames = kHoldFrames;
+        } else if (mHoldFrames > 0U) {
+            --mHoldFrames;
+        }
+        return mHoldFrames > 0U;
+    }
+
+    void Trigger() noexcept { mHoldFrames = kHoldFrames; }
+    void Reset() noexcept { mHoldFrames = 0U; }
+    [[nodiscard]] bool Active() const noexcept { return mHoldFrames > 0U; }
+    [[nodiscard]] uint32_t RemainingHoldFrames() const noexcept { return mHoldFrames; }
+
+  private:
+    uint32_t mHoldFrames = 0U;
+};
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;

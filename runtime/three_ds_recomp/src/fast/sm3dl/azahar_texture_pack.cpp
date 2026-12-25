@@ -3382,6 +3382,12 @@ class AzaharTexturePackRuntime::Impl {
     bool PreferSyncUiPackDecode() const noexcept {
         return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
     }
+    void SetSceneTransitionSync(bool enabled) noexcept {
+        mSceneTransitionSyncAtomic.store(enabled, std::memory_order_release);
+    }
+    bool SceneTransitionSync() const noexcept {
+        return mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+    }
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
     }
@@ -3891,7 +3897,9 @@ class AzaharTexturePackRuntime::Impl {
             const bool bootActive =
                 mBootPrewarmTotal.load(std::memory_order_acquire) >
                 mBootPrewarmDone.load(std::memory_order_acquire);
-            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive);
+            const bool transitionActive =
+                mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+            const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive || transitionActive);
             if (targetPriority != currentPriority) {
                 (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                 currentPriority = targetPriority;
@@ -3994,7 +4002,9 @@ class AzaharTexturePackRuntime::Impl {
                     mBootPrewarmPendingIndex.load(std::memory_order_acquire) ||
                     mBootPrewarmTotal.load(std::memory_order_acquire) >
                         mBootPrewarmDone.load(std::memory_order_acquire);
-                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive);
+                const bool transitionActive =
+                    mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+                const int targetPriority = ResolveSwitchTexturePackWorkerPriority(bootActive || transitionActive);
                 if (targetPriority != currentPriority) {
                     (void)svcSetThreadPriority(CUR_THREAD_HANDLE, targetPriority);
                     currentPriority = targetPriority;
@@ -4093,6 +4103,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
     std::atomic<bool> mHasPendingLoadsAtomic{false};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
+    std::atomic<bool> mSceneTransitionSyncAtomic{false};
     mutable std::atomic<uint32_t> mSyncWaiters{0U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::atomic<bool> mHasBootPrewarmHashesAtomic{false};
@@ -4165,6 +4176,14 @@ void AzaharTexturePackRuntime::SetPreferSyncUiPackDecode(bool enabled) noexcept 
 
 bool AzaharTexturePackRuntime::PreferSyncUiPackDecode() const noexcept {
     return mImpl->PreferSyncUiPackDecode();
+}
+
+void AzaharTexturePackRuntime::SetSceneTransitionSync(bool enabled) noexcept {
+    mImpl->SetSceneTransitionSync(enabled);
+}
+
+bool AzaharTexturePackRuntime::SceneTransitionSync() const noexcept {
+    return mImpl->SceneTransitionSync();
 }
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {

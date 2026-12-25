@@ -400,6 +400,11 @@ class AzaharTexturePackRuntime final {
     // textures may wait briefly for first-frame HD readiness.
     void SetPreferSyncUiPackDecode(bool enabled) noexcept;
     [[nodiscard]] bool PreferSyncUiPackDecode() const noexcept;
+    // Hints that a scene/room transition (fade, RomFS load burst, stage change)
+    // is active so newly loaded 3D and UI pack textures drain synchronously
+    // behind the transition without polluting pack_boot_prewarm.txt.
+    void SetSceneTransitionSync(bool enabled) noexcept;
+    [[nodiscard]] bool SceneTransitionSync() const noexcept;
     // Sets preferred priority order (highest priority first) and per-pack
     // enabled/disabled flags by pack ID (as returned by DiscoveredPacks()).
     // Unlisted packs default to enabled and follow alphabetically.
