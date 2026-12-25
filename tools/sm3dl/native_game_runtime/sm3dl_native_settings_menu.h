@@ -435,6 +435,11 @@ struct Row {
     // Optional category tab name ("Display", "Appearance", "Controls", "Audio", "System").
     // Empty keeps flat uncategorised menu behaviour.
     std::string Category;
+    // Optional drill-down sub-page ID inside `Category` (empty = top-level row).
+    std::string SubPage;
+    // Non-empty on parent drill-down rows (`Graphics >`, `HUD >`, etc.): pressing
+    // A enters the child sub-page with this ID inside the same category.
+    std::string OpensSubPage;
     // Optional one-line description displayed above the footer when selected.
     std::string Description;
     // Origin of the row (routes TitleHooks::Settings / Cheats callbacks strictly
@@ -448,8 +453,17 @@ struct Row {
     // Left/Right clamp at bounds, A does not jump/wrap, and large ranges (> 15
     // steps) use faster hold-repeat for smooth scrubbing.
     bool IsSlider = false;
+    // True when a dependent control is temporarily inactive (e.g. HUD size /
+    // HUD relocation while Show HUD is Off): rendered dimmed and non-editable.
+    bool Disabled = false;
 
-    [[nodiscard]] bool CanReset() const noexcept { return Resettable && Values.size() > 1U; }
+    [[nodiscard]] bool IsSubPageLink() const noexcept { return !OpensSubPage.empty(); }
+    [[nodiscard]] bool CanReset() const noexcept {
+        return Resettable && !Disabled && !IsSubPageLink() && Values.size() > 1U;
+    }
+    [[nodiscard]] bool CanResetInGroup() const noexcept {
+        return Resettable && !IsSubPageLink() && Values.size() > 1U;
+    }
 };
 
 struct Buttons {
@@ -475,6 +489,7 @@ struct Buttons {
 enum class ConfirmKind : uint8_t {
     None = 0,
     ResetRow,
+    ResetSubPage,
     ResetTab,
     ResetAll,
     OverwriteSavestate,
@@ -493,6 +508,7 @@ struct ConfirmModalState {
     ConfirmKind Kind = ConfirmKind::None;
     size_t TargetRowIndex = 0U;
     int TargetSlotIndex = -1;
+    std::string TargetSubPage;
     std::string Title;
     std::string Body;
     std::string ConfirmLabel = "Confirm";
@@ -507,10 +523,11 @@ struct ConfirmModalState {
     [[nodiscard]] bool Open() const noexcept { return Kind != ConfirmKind::None; }
 
     void Show(ConfirmKind kind, std::string title, std::string body, std::string confirmLabel, bool destructive,
-              size_t rowIndex = 0U, int slotIndex = -1) {
+              size_t rowIndex = 0U, int slotIndex = -1, std::string subPage = {}) {
         Kind = kind;
         TargetRowIndex = rowIndex;
         TargetSlotIndex = slotIndex;
+        TargetSubPage = std::move(subPage);
         Title = std::move(title);
         Body = std::move(body);
         ConfirmLabel = std::move(confirmLabel);
@@ -524,6 +541,7 @@ struct ConfirmModalState {
         Kind = ConfirmKind::None;
         TargetRowIndex = 0U;
         TargetSlotIndex = -1;
+        TargetSubPage.clear();
         FocusedButton = 0;
         WaitRelease = false;
     }
@@ -795,8 +813,10 @@ class Menu {
         if (buttons.Key && !mPrevious.Key) toggle = true;
         if (toggle) {
             mOpen = !mOpen;
+            mActiveSubPage.clear();
             if (mOpen) {
                 mFocusPane = HasCategories() ? FocusPane::Categories : FocusPane::Settings;
+                mSelected = FirstListedInActiveCategory();
                 mMoveDirection = buttons.Up == buttons.Down ? 0 : (buttons.Up ? -1 : 1);
                 mMoveSeconds = 0.0;
                 mMoveRepeats = 0;
@@ -860,6 +880,7 @@ class Menu {
 
             if (SidebarFocused()) {
                 if (move) {
+                    mActiveSubPage.clear();
                     const size_t count = mCategories.size();
                     mActiveCategory = direction > 0 ? (mActiveCategory + 1U) % count
                                                     : (mActiveCategory + count - 1U) % count;
@@ -882,7 +903,7 @@ class Menu {
                 // A direction is held: Left/Right, A and B wait.
             } else if (adjust) {
                 Row& row = mRows[mSelected];
-                if (row.Values.size() > 1U) {
+                if (!row.Disabled && !row.IsSubPageLink() && row.Values.size() > 1U) {
                     const int count = static_cast<int>(row.Values.size());
                     const int maxIndex = count - 1;
                     const int next = row.IsSlider
@@ -896,13 +917,19 @@ class Menu {
                 }
             } else if (buttons.A && !mPrevious.A) {
                 Row& row = mRows[mSelected];
-                if (!row.Values.empty() && !row.IsSlider) {
+                if (row.IsSubPageLink()) {
+                    if (!row.Disabled) {
+                        (void)EnterSubPage(row.OpensSubPage, mSelected);
+                    }
+                } else if (!row.Disabled && !row.Values.empty() && !row.IsSlider) {
                     row.Current = (row.Current + 1) % static_cast<int>(row.Values.size());
                     mTouched |= RowBits(row);
                     change = Change{mSelected, row.Current};
                 }
             } else if (buttons.B && !mPrevious.B) {
-                if (HasCategories()) {
+                if (InSubPage()) {
+                    (void)ExitSubPage();
+                } else if (HasCategories()) {
                     mFocusPane = FocusPane::Categories;
                     mMoveDirection = 0;
                     mAdjustDirection = 0;
@@ -937,12 +964,72 @@ class Menu {
         mFocusPane = HasCategories() ? pane : FocusPane::Settings;
     }
     [[nodiscard]] size_t ActiveCategory() const noexcept { return mActiveCategory; }
+    [[nodiscard]] const std::string& ActiveSubPage() const noexcept { return mActiveSubPage; }
+    [[nodiscard]] bool InSubPage() const noexcept { return !mActiveSubPage.empty(); }
+    [[nodiscard]] std::string ActiveSubPageLabel() const {
+        if (mActiveSubPage.empty()) return {};
+        if (mSubPageReturnRow < mRows.size() && mRows[mSubPageReturnRow].OpensSubPage == mActiveSubPage) {
+            return mRows[mSubPageReturnRow].Label;
+        }
+        for (const auto& row : mRows) {
+            if (row.OpensSubPage == mActiveSubPage) return row.Label;
+        }
+        return mActiveSubPage;
+    }
+    bool EnterSubPage(std::string_view subPageId, size_t parentRowIndex) {
+        if (subPageId.empty()) return false;
+        size_t firstChild = mRows.size();
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (ListedInSubPage(i, mActiveCategory, subPageId)) {
+                firstChild = i;
+                break;
+            }
+        }
+        if (firstChild >= mRows.size()) return false;
+        mActiveSubPage = std::string(subPageId);
+        mSubPageReturnRow = parentRowIndex;
+        mFocusPane = FocusPane::Settings;
+        mSelected = firstChild;
+        mMoveDirection = 0;
+        mAdjustDirection = 0;
+        mAdjustSeconds = 0.0;
+        mAdjustRepeats = 0;
+        return true;
+    }
+    bool ExitSubPage() {
+        if (mActiveSubPage.empty()) return false;
+        mActiveSubPage.clear();
+        mFocusPane = FocusPane::Settings;
+        if (mSubPageReturnRow < mRows.size() && ListedInCategory(mSubPageReturnRow, mActiveCategory)) {
+            mSelected = mSubPageReturnRow;
+        } else {
+            mSelected = FirstListedInActiveCategory();
+        }
+        mMoveDirection = 0;
+        mAdjustDirection = 0;
+        mAdjustSeconds = 0.0;
+        mAdjustRepeats = 0;
+        return true;
+    }
     void SelectCategory(size_t index) noexcept {
         if (mCategories.empty()) return;
+        mActiveSubPage.clear();
         mActiveCategory = index % mCategories.size();
         mSelected = FirstListedInActiveCategory();
     }
     [[nodiscard]] bool ListedInCategory(size_t index, size_t categoryIndex) const noexcept {
+        if (index >= mRows.size() || mRows[index].Hidden || !mRows[index].SubPage.empty()) return false;
+        if (mCategories.empty()) return true;
+        return categoryIndex < mCategories.size() && mRows[index].Category == mCategories[categoryIndex];
+    }
+    [[nodiscard]] bool ListedInSubPage(size_t index, size_t categoryIndex,
+                                       std::string_view subPageId) const noexcept {
+        if (index >= mRows.size() || mRows[index].Hidden || subPageId.empty()) return false;
+        if (mRows[index].SubPage != subPageId) return false;
+        if (mCategories.empty()) return true;
+        return categoryIndex < mCategories.size() && mRows[index].Category == mCategories[categoryIndex];
+    }
+    [[nodiscard]] bool BelongsToCategory(size_t index, size_t categoryIndex) const noexcept {
         if (index >= mRows.size() || mRows[index].Hidden) return false;
         if (mCategories.empty()) return true;
         return categoryIndex < mCategories.size() && mRows[index].Category == mCategories[categoryIndex];
@@ -959,8 +1046,11 @@ class Menu {
         }
         return best;
     }
-    // The row is drawn and can be selected in the active category.
+    // The row is drawn and can be selected in the active view (top-level category or active sub-page).
     [[nodiscard]] bool Listed(size_t index) const noexcept {
+        if (!mActiveSubPage.empty()) {
+            return ListedInSubPage(index, mActiveCategory, mActiveSubPage);
+        }
         return ListedInCategory(index, mActiveCategory);
     }
     [[nodiscard]] size_t ListedCount() const noexcept {
@@ -1001,6 +1091,14 @@ class Menu {
         }
         return false;
     }
+    bool SetRowDisabled(std::string_view key, bool disabled) noexcept {
+        for (auto& row : mRows) {
+            if (row.Key != key) continue;
+            row.Disabled = disabled;
+            return true;
+        }
+        return false;
+    }
     bool SetRowHidden(const std::string& key, bool hidden) {
         for (size_t i = 0U; i < mRows.size(); ++i) {
             if (mRows[i].Key != key) continue;
@@ -1017,8 +1115,20 @@ class Menu {
                     }
                 }
             }
+            if (!mActiveSubPage.empty()) {
+                bool subHasAny = false;
+                for (size_t r = 0U; r < mRows.size(); ++r) {
+                    if (ListedInSubPage(r, mActiveCategory, mActiveSubPage)) {
+                        subHasAny = true;
+                        break;
+                    }
+                }
+                if (!subHasAny) {
+                    mActiveSubPage.clear();
+                }
+            }
             if (mSelected >= mRows.size() || !Listed(mSelected)) {
-                mSelected = FirstListedInActiveCategory();
+                mSelected = FirstListedInActiveView();
             }
             return true;
         }
@@ -1053,7 +1163,7 @@ class Menu {
     std::optional<Change> ResetRow(size_t rowIndex, bool forceEmit = false) noexcept {
         if (rowIndex >= mRows.size()) return std::nullopt;
         Row& row = mRows[rowIndex];
-        if (!row.CanReset()) return std::nullopt;
+        if (!row.CanResetInGroup()) return std::nullopt;
         const int target = std::clamp(row.DefaultValue, 0, static_cast<int>(row.Values.size()) - 1);
         if (row.Current == target && !forceEmit) return std::nullopt;
         row.Current = target;
@@ -1061,19 +1171,46 @@ class Menu {
         return Change{rowIndex, row.Current};
     }
 
-    // True when at least one visible row in the active category is resettable.
+    // True when at least one visible row in the active category (including its
+    // sub-pages) is resettable.
     [[nodiscard]] bool HasResettableInActiveCategory() const noexcept {
         for (size_t i = 0U; i < mRows.size(); ++i) {
-            if (Listed(i) && mRows[i].CanReset()) return true;
+            if (BelongsToCategory(i, mActiveCategory) && mRows[i].CanResetInGroup()) return true;
         }
         return false;
     }
 
-    // Resets every visible resettable row in `categoryIndex` to its default.
+    // True when at least one visible row in the current view (active sub-page if
+    // drilled down, else active category including its sub-pages) is resettable.
+    [[nodiscard]] bool HasResettableInActiveView() const noexcept {
+        if (!mActiveSubPage.empty()) {
+            for (size_t i = 0U; i < mRows.size(); ++i) {
+                if (ListedInSubPage(i, mActiveCategory, mActiveSubPage) && mRows[i].CanResetInGroup()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return HasResettableInActiveCategory();
+    }
+
+    // Resets every visible resettable row inside `subPageId` of `categoryIndex`.
+    [[nodiscard]] std::vector<Change> ResetSubPage(size_t categoryIndex, std::string_view subPageId) {
+        std::vector<Change> changes;
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (!ListedInSubPage(i, categoryIndex, subPageId) || !mRows[i].CanResetInGroup()) continue;
+            if (auto ch = ResetRow(i); ch.has_value()) {
+                changes.push_back(*ch);
+            }
+        }
+        return changes;
+    }
+
+    // Resets every visible resettable row in `categoryIndex` (including its sub-pages).
     [[nodiscard]] std::vector<Change> ResetCategory(size_t categoryIndex) {
         std::vector<Change> changes;
         for (size_t i = 0U; i < mRows.size(); ++i) {
-            if (!ListedInCategory(i, categoryIndex) || !mRows[i].CanReset()) continue;
+            if (!BelongsToCategory(i, categoryIndex) || !mRows[i].CanResetInGroup()) continue;
             if (auto ch = ResetRow(i); ch.has_value()) {
                 changes.push_back(*ch);
             }
@@ -1086,11 +1223,11 @@ class Menu {
         return ResetCategory(mActiveCategory);
     }
 
-    // Resets every visible resettable row across all categories to its default.
+    // Resets every visible resettable row across all categories and sub-pages.
     [[nodiscard]] std::vector<Change> ResetAllVisible() {
         std::vector<Change> changes;
         for (size_t i = 0U; i < mRows.size(); ++i) {
-            if (mRows[i].Hidden || !mRows[i].CanReset()) continue;
+            if (mRows[i].Hidden || !mRows[i].CanResetInGroup()) continue;
             if (auto ch = ResetRow(i); ch.has_value()) {
                 changes.push_back(*ch);
             }
@@ -1123,7 +1260,7 @@ class Menu {
     void RebuildCategories() {
         mCategories.clear();
         for (const auto& row : mRows) {
-            if (row.Hidden || row.Category.empty()) continue;
+            if (row.Hidden || row.Category.empty() || !row.SubPage.empty()) continue;
             bool seen = false;
             for (const auto& existing : mCategories) {
                 if (existing == row.Category) {
@@ -1136,6 +1273,12 @@ class Menu {
         if (mActiveCategory >= mCategories.size()) mActiveCategory = 0U;
     }
     [[nodiscard]] size_t FirstListedInActiveCategory() const noexcept {
+        for (size_t i = 0U; i < mRows.size(); ++i) {
+            if (ListedInCategory(i, mActiveCategory)) return i;
+        }
+        return 0U;
+    }
+    [[nodiscard]] size_t FirstListedInActiveView() const noexcept {
         for (size_t i = 0U; i < mRows.size(); ++i) {
             if (Listed(i)) return i;
         }
@@ -1162,6 +1305,8 @@ class Menu {
     std::vector<Row> mRows;
     std::vector<std::string> mCategories;
     size_t mActiveCategory = 0;
+    std::string mActiveSubPage;
+    size_t mSubPageReturnRow = 0;
     FocusPane mFocusPane = FocusPane::Settings;
     bool mOpen = false;
     size_t mSelected = 0;
@@ -1183,6 +1328,7 @@ struct RowPlacement {
     std::string Key;
     std::string Category;
     std::string Description;
+    std::string SubPage = {};
 };
 
 struct TitleRowPlacement {
@@ -1426,6 +1572,7 @@ inline void PushRemainingCustomTitleCategories(std::vector<TitleRowPlacement>& t
             if (taken[index] || rows[index].Key != place.Key) continue;
             taken[index] = true;
             rows[index].Category = place.Category;
+            rows[index].SubPage = place.SubPage;
             if (!place.Description.empty()) {
                 rows[index].Description = place.Description;
             }
@@ -1436,6 +1583,7 @@ inline void PushRemainingCustomTitleCategories(std::vector<TitleRowPlacement>& t
         if (taken[index]) continue;
         rows[index].Hidden = !listAll;
         rows[index].Category = "Advanced";
+        rows[index].SubPage.clear();
         ordered.push_back(std::move(rows[index]));
     }
     return ordered;
@@ -1599,114 +1747,158 @@ template <typename ButtonT, size_t N>
     return rightStickTurnsCamera || showMotionSettings;
 }
 
-// Unified player-facing Visual style presets (replacing the 5 granular
-// post-FX / UI-upscale checkboxes on Settings > Display while keeping every
-// underlying config/* key 100% functional and exposed in Advanced when
-// config/settings_menu_all is set).
-enum class VisualStylePreset : uint8_t {
-    Classic = 0,    // Original 3DS look (all post-FX and 2D UI upscaling off)
-    Sharp = 1,      // Crisp upscaled 2D UI with original 3D colours
-    Remastered = 2, // Filmic 3D grade, title-tuned bloom/AO, and crisp 2D UI
-};
-
-struct VisualStyleParts {
-    bool PostGrade = false;
-    bool PostBloom = true;
-    bool PostAo = true;
-    bool Fxaa = false;
-    bool UiUpscale = true;
-};
-
-[[nodiscard]] constexpr VisualStyleParts ResolveVisualStyleParts(
-    VisualStylePreset preset, bool defaultPostBloomOff = false,
-    bool defaultPostAoOff = false) noexcept {
-    switch (preset) {
-    case VisualStylePreset::Classic:
-        return VisualStyleParts{false, false, false, false, false};
-    case VisualStylePreset::Sharp:
-        return VisualStyleParts{false, !defaultPostBloomOff, !defaultPostAoOff, false, true};
-    case VisualStylePreset::Remastered:
-    default:
-        return VisualStyleParts{true, !defaultPostBloomOff, !defaultPostAoOff, false, true};
-    }
-}
-
-[[nodiscard]] constexpr VisualStylePreset ClassifyVisualStylePreset(
-    const VisualStyleParts& parts) noexcept {
-    if (parts.PostGrade) {
-        return VisualStylePreset::Remastered;
-    }
-    if (parts.UiUpscale || parts.Fxaa) {
-        return VisualStylePreset::Sharp;
-    }
-    return VisualStylePreset::Classic;
-}
-
-[[nodiscard]] inline Row MakeVisualStyleRow(const VisualStyleParts& configuredParts,
-                                            bool defaultRemastered = true) {
+// Creates a Nintendo Switch / iOS-style drill-down row (`Graphics >`, `HUD >`,
+// `Sticks & latency >`, `Updates >`) that opens a child sub-page inside the
+// right content pane without adding front-page scrollbars.
+[[nodiscard]] inline Row MakeSubPageLinkRow(std::string key, std::string label,
+                                            std::string opensSubPage,
+                                            std::string description = {}) {
     Row row;
-    row.Key = "visual_style";
-    row.File.clear(); // Persisted through the 5 canonical underlying config/* files.
-    row.Label = "Visual style";
+    row.Key = std::move(key);
+    row.File.clear();
+    row.Label = std::move(label);
+    row.OpensSubPage = std::move(opensSubPage);
+    row.Description = std::move(description);
     row.When = Applies::Now;
-    row.Values = {
-        {"Classic", std::nullopt, 0U},
-        {"Sharp", std::nullopt, 0U},
-        {"Remastered", std::nullopt, 0U},
-    };
-    row.Configured = row.Current = static_cast<int>(ClassifyVisualStylePreset(configuredParts));
-    row.DefaultValue = static_cast<int>(defaultRemastered ? VisualStylePreset::Remastered
-                                                          : VisualStylePreset::Sharp);
-    row.Resettable = true;
+    row.Values = {{"", std::nullopt, 0U}};
+    row.Resettable = false;
     return row;
 }
 
-// Updates the 5 underlying graphics rows (post_grade, post_bloom, post_ao,
-// fxaa, ui_upscale) to match `preset`, returning the row indices of all 5
-// underlying rows present in `menu` so the caller can persist every config
-// file cleanly. Uses SetRowValue so MenuBits() and TouchedBits() stay exact.
-inline std::vector<size_t> ApplyVisualStylePresetToMenu(Menu& menu, VisualStylePreset preset,
-                                                        bool defaultPostBloomOff = false,
-                                                        bool defaultPostAoOff = false) {
-    const VisualStyleParts parts =
-        ResolveVisualStyleParts(preset, defaultPostBloomOff, defaultPostAoOff);
-    const std::array<std::pair<std::string_view, int>, 5> targets{{
-        {"post_grade", parts.PostGrade ? 1 : 0},
-        {"post_bloom", parts.PostBloom ? 1 : 0},
-        {"post_ao", parts.PostAo ? 1 : 0},
-        {"fxaa", parts.Fxaa ? 1 : 0},
-        {"ui_upscale", parts.UiUpscale ? 1 : 0},
-    }};
-    std::vector<size_t> affected;
-    affected.reserve(targets.size());
-    const auto& rows = menu.Rows();
-    for (const auto& [key, val] : targets) {
-        (void)menu.SetRowValue(key, val);
-        for (size_t i = 0U; i < rows.size(); ++i) {
-            if (rows[i].Key == key) {
-                affected.push_back(i);
-                break;
-            }
-        }
-    }
-    return affected;
+// Synchronises dependent HUD rows (HUD size and HUD relocation) so they appear
+// cleanly dimmed/inactive whenever Show HUD (`hide_hud`, Current == 0) is Off.
+inline void SyncHudSubrowState(Menu& menu) noexcept {
+    const Row* showHud = menu.Find("hide_hud");
+    const bool hudHidden =
+        (showHud != nullptr && !showHud->Hidden && showHud->Current == 0);
+    (void)menu.SetRowDisabled("hud_scale", hudHidden);
+    (void)menu.SetRowDisabled("hud_overlay", hudHidden);
 }
 
-// Synchronises the front-page Visual style row whenever one of the 5 granular
-// Advanced rows changes individually.
-inline void SyncVisualStyleRowFromParts(Menu& menu) noexcept {
-    const Row* grade = menu.Find("post_grade");
-    const Row* bloom = menu.Find("post_bloom");
-    const Row* ao = menu.Find("post_ao");
-    const Row* fxaa = menu.Find("fxaa");
-    const Row* uiUp = menu.Find("ui_upscale");
-    VisualStyleParts parts{};
-    if (grade != nullptr) parts.PostGrade = (grade->Current == 1);
-    if (bloom != nullptr) parts.PostBloom = (bloom->Current == 1);
-    if (ao != nullptr) parts.PostAo = (ao->Current == 1);
-    if (fxaa != nullptr) parts.Fxaa = (fxaa->Current == 1);
-    if (uiUp != nullptr) parts.UiUpscale = (uiUp->Current == 1);
-    (void)menu.SyncRowValue("visual_style", static_cast<int>(ClassifyVisualStylePreset(parts)));
+// Collects short English tokens for the Graphics sub-page live parent summary
+// (e.g. {"FXAA", "Grade", "Bloom"} or {"2D upscale"} or {"Off"}).
+[[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
+    const auto isOn = [&](std::string_view key) noexcept -> bool {
+        const Row* r = menu.Find(key);
+        return r != nullptr && !r->Hidden && r->Current == 1;
+    };
+    std::vector<std::string> tokens;
+    const bool fxaa = isOn("fxaa");
+    const bool grade = isOn("post_grade");
+    const bool bloom = grade && isOn("post_bloom");
+    const bool ao = grade && isOn("post_ao");
+    const bool uiUp = isOn("ui_upscale");
+    if (fxaa) tokens.emplace_back("FXAA");
+    if (grade) tokens.emplace_back("Grade");
+    if (bloom) tokens.emplace_back("Bloom");
+    if (ao) tokens.emplace_back("AO");
+    if (tokens.empty() && uiUp) {
+        tokens.emplace_back("2D upscale");
+    }
+    if (tokens.empty()) {
+        tokens.emplace_back("Off");
+    }
+    return tokens;
+}
+
+// Formats a concise English summary for `Display -> Graphics >`.
+[[nodiscard]] inline std::string FormatGraphicsSubPageSummary(const Menu& menu) {
+    const auto tokens = CollectGraphicsSummaryTokens(menu);
+    if (tokens.empty()) return "Off";
+    if (tokens.size() <= 3U) {
+        std::string out = tokens[0];
+        for (size_t i = 1U; i < tokens.size(); ++i) {
+            out += ", ";
+            out += tokens[i];
+        }
+        return out;
+    }
+    return tokens[0] + ", " + tokens[1] + ", +" + std::to_string(tokens.size() - 2U);
+}
+
+// Formats a concise English summary for `Display -> HUD >`
+// (e.g. "Hidden", "Compact", "Normal", "Large", "Extra large", "Pro", "Master").
+[[nodiscard]] inline std::string FormatHudSubPageSummary(const Menu& menu) {
+    if (const Row* hudMode = menu.Find("hud_mode");
+        hudMode != nullptr && !hudMode->Hidden && hudMode->SubPage == "hud" &&
+        hudMode->Current >= 0 && static_cast<size_t>(hudMode->Current) < hudMode->Values.size()) {
+        if (hudMode->Current != 0) {
+            return hudMode->Values[static_cast<size_t>(hudMode->Current)].Name;
+        }
+        if (const Row* scale = menu.Find("hud_scale");
+            scale != nullptr && !scale->Hidden && scale->SubPage == "hud" &&
+            scale->Current >= 0 && static_cast<size_t>(scale->Current) < scale->Values.size()) {
+            return scale->Values[static_cast<size_t>(scale->Current)].Name;
+        }
+        return hudMode->Values[static_cast<size_t>(hudMode->Current)].Name;
+    }
+    if (const Row* showHud = menu.Find("hide_hud");
+        showHud != nullptr && !showHud->Hidden && showHud->SubPage == "hud" && showHud->Current == 0) {
+        return "Hidden";
+    }
+    if (const Row* scale = menu.Find("hud_scale");
+        scale != nullptr && !scale->Hidden && scale->SubPage == "hud" &&
+        scale->Current >= 0 && static_cast<size_t>(scale->Current) < scale->Values.size()) {
+        return scale->Values[static_cast<size_t>(scale->Current)].Name;
+    }
+    if (const Row* bottom = menu.Find("bottom_screen_style");
+        bottom != nullptr && !bottom->Hidden && bottom->SubPage == "hud" &&
+        bottom->Current >= 0 && static_cast<size_t>(bottom->Current) < bottom->Values.size()) {
+        return bottom->Values[static_cast<size_t>(bottom->Current)].Name;
+    }
+    return "Shown";
+}
+
+// Formats a concise English summary for `Controls -> Sticks & latency >`
+// (e.g. "Deadzones 15% - Low", "Deadzones 0% - Balanced", "Deadzones 10/15% - Balanced").
+[[nodiscard]] inline std::string FormatControlsTuningSubPageSummary(const Menu& menu) {
+    const Row* leftDz = menu.Find("left_stick_deadzone");
+    const Row* rightDz = menu.Find("right_stick_deadzone");
+    const Row* lead = menu.Find("fps60_lead");
+    const Row* combo = menu.Find("menu_combo");
+
+    std::string head;
+    const bool hasDeadzones =
+        leftDz != nullptr && !leftDz->Hidden && leftDz->SubPage == "controls_tuning" &&
+        rightDz != nullptr && !rightDz->Hidden && rightDz->SubPage == "controls_tuning";
+    if (hasDeadzones) {
+        const int32_t lPct = DeadzonePercentForIndex(leftDz->Current);
+        const int32_t rPct = DeadzonePercentForIndex(rightDz->Current);
+        if (lPct == rPct) {
+            head = "Deadzones " + std::to_string(lPct) + "%";
+        } else {
+            head = "Deadzones " + std::to_string(lPct) + "/" + std::to_string(rPct) + "%";
+        }
+    } else if (combo != nullptr && !combo->Hidden &&
+               combo->Current >= 0 && static_cast<size_t>(combo->Current) < combo->Values.size()) {
+        head = combo->Values[static_cast<size_t>(combo->Current)].Name;
+    }
+
+    std::string latency;
+    if (lead != nullptr && !lead->Hidden && lead->SubPage == "controls_tuning" &&
+        lead->Current >= 0 && static_cast<size_t>(lead->Current) < lead->Values.size()) {
+        latency = lead->Values[static_cast<size_t>(lead->Current)].Name;
+    }
+
+    if (!head.empty() && !latency.empty()) {
+        return head + " - " + latency;
+    }
+    if (!head.empty()) return head;
+    if (!latency.empty()) return latency;
+    return "Default";
+}
+
+// Formats a concise English summary for `System -> Updates >`.
+[[nodiscard]] inline std::string FormatUpdatesSubPageSummary(
+    const Menu& menu, bool updateAvailable = false, bool restartReady = false) {
+    if (restartReady) return "Restart ready";
+    if (updateAvailable) return "Update available";
+    if (const Row* chan = menu.Find("update_channel");
+        chan != nullptr && !chan->Hidden &&
+        chan->Current >= 0 && static_cast<size_t>(chan->Current) < chan->Values.size()) {
+        return chan->Values[static_cast<size_t>(chan->Current)].Name;
+    }
+    return "Stable";
 }
 
 // Progressive disclosure for Camera gyro sub-rows: hides gyro_sensitivity and
@@ -1754,7 +1946,7 @@ inline void ApplySavestateSubViewVisibility(Menu& menu, bool hasSavestates,
     }
 }
 
-// Profile flags governing the decluttered front-page Settings tab layout.
+// Profile flags governing the clean Switch-native Settings tab & sub-page layout.
 // Shared between MakeRows() and unit tests so row counts and zero-overflow
 // guarantees are verified directly against production placement logic.
 struct StandardPlacementProfile {
@@ -1765,6 +1957,7 @@ struct StandardPlacementProfile {
     bool HasNativeOverlay = false;
     bool HasCornerMinimapCrop = false;
     bool BottomScreenCenteredOverlay = false;
+    bool ShowDistanceFogSetting = true;
     bool RightStickTurnsCamera = false;
     bool ShowMotionSettings = true;
     bool HasRumble = false;
@@ -1782,43 +1975,69 @@ struct StandardPlacementProfile {
     const auto pushTitleRowsForCategory = [&](std::string_view category) {
         PushTitleRowsForCategory(titleRows, category, placements);
     };
-    const bool titleProvidesHudMode = [&]() {
-        for (const auto& entry : titleRows) {
-            if (entry.Category == "Display" && entry.Key == "hud_mode") {
-                return true;
-            }
+    TitleRowPlacement* titleHudMode = nullptr;
+    for (auto& entry : titleRows) {
+        if (!entry.Placed && entry.Category == "Display" && entry.Key == "hud_mode") {
+            titleHudMode = &entry;
+            break;
         }
-        return false;
-    }();
+    }
+    const bool titleProvidesHudMode = (titleHudMode != nullptr);
 
-    // --- Display (<= 6-7 rows, zero scrollbar) ---
+    // --- Display (5-6 top-level rows + Graphics & HUD sub-pages, zero scrollbar) ---
     if (!p.Native60Hz) {
-        placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
+        placements.push_back({"fps60", "Display", "Choose between 60 FPS and original 30 FPS (next start)"});
     }
-    placements.push_back({"visual_style", "Display",
-                          "Choose between Classic, Sharp, and Remastered presentation"});
+    placements.push_back({"subpage_graphics", "Display",
+                          "Anti-aliasing, remaster grading, bloom, AO, 2D upscale, and fog"});
     placements.push_back({"hd_textures", "Display", ""});
-    if (p.SingleScreen || p.HasHudOverlay) {
-        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size"});
+    placements.push_back({"subpage_hud", "Display",
+                          "HUD visibility, size, relocation, and bottom-screen layout"});
+    // Place title-provided `hud_mode` inside Display -> HUD so HUD settings stay unified.
+    if (titleProvidesHudMode) {
+        titleHudMode->Placed = true;
     }
-    if (!titleProvidesHudMode) {
+    pushTitleRowsForCategory("Display");
+    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
+
+    // --- Display > Graphics sub-page (5-6 rows, 100% individually customisable, zero scrollbar) ---
+    placements.push_back({"fxaa", "Display", "Smooth jagged 3D edges with fast anti-aliasing", "graphics"});
+    placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image", "graphics"});
+    placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (with Remaster grading)", "graphics"});
+    placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (with Remaster grading)", "graphics"});
+    placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus, text, and HUD artwork", "graphics"});
+    if (p.ShowDistanceFogSetting) {
+        placements.push_back({"distance_fog", "Display", "Adjust in-game 3D distance fog intensity", "graphics"});
+    }
+
+    // --- Display > HUD sub-page (1-4 rows, zero scrollbar) ---
+    if (titleProvidesHudMode) {
+        placements.push_back({titleHudMode->Key, "Display", titleHudMode->Description, "hud"});
+    } else {
         placements.push_back({"hide_hud", "Display",
-                              p.SingleScreen ? "Hide course and world map HUD (shown when paused)"
-                                             : "Hide in-game HUD during gameplay"});
+                              p.SingleScreen ? "Show course and world map HUD during gameplay"
+                                             : "Show in-game HUD during gameplay",
+                              "hud"});
+    }
+    if (p.SingleScreen || p.HasHudOverlay) {
+        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size", "hud"});
+    }
+    if (p.HasHudOverlay) {
+        placements.push_back({"hud_overlay", "Display", "Relocate lower-screen HUD elements onto the main screen",
+                              "hud"});
     }
     const bool nativeMapOnly = p.HasNativeOverlay && !p.HasCornerMinimapCrop;
     if (!nativeMapOnly && (p.Native60Hz || (!p.SingleScreen && p.BottomScreenCenteredOverlay))) {
         placements.push_back({"bottom_screen_style", "Display",
                               p.HasLowerHud ? "Choose between modal map or corner minimap"
-                                            : "Choose how the lower screen is shown"});
+                                            : "Choose how the lower screen is shown",
+                              "hud"});
     }
-    pushTitleRowsForCategory("Display");
-    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
     // --- Appearance (opt-in per title; hidden automatically when empty) ---
     pushTitleRowsForCategory("Appearance");
 
-    // --- Controls (<= 5-6 rows, zero scrollbar) ---
+    // --- Controls (3-5 top-level rows + Sticks & latency sub-page, zero scrollbar) ---
     placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
     if (p.HasRumble) {
         placements.push_back({"rumble", "Controls", "Controller vibration strength"});
@@ -1827,9 +2046,20 @@ struct StandardPlacementProfile {
     if (p.SingleScreen) {
         placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
     }
-    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
+    placements.push_back({"subpage_controls_tuning", "Controls",
+                          "Menu shortcut, stick deadzones, and input latency"});
 
-    // --- Camera (<= 4-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
+    // --- Controls > Sticks & latency sub-page (3-4 rows, zero scrollbar) ---
+    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu", "controls_tuning"});
+    placements.push_back({"left_stick_deadzone", "Controls", "Adjust left stick inner deadzone", "controls_tuning"});
+    placements.push_back({"right_stick_deadzone", "Controls", "Adjust right stick inner deadzone", "controls_tuning"});
+    if (!p.Native60Hz) {
+        placements.push_back({"fps60_lead", "Controls",
+                              "Balance input responsiveness against 60 FPS motion smoothness",
+                              "controls_tuning"});
+    }
+
+    // --- Camera (4-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
     if (p.SingleScreen) {
         placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
         placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
@@ -1871,7 +2101,7 @@ struct StandardPlacementProfile {
     placements.push_back({"autosave_max_keep", "Save states",
                           "Maximum rolling rewind snapshots kept on disk"});
 
-    // --- System (<= 5-7 rows, zero scrollbar) ---
+    // --- System (2-5 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
     }
@@ -1882,9 +2112,15 @@ struct StandardPlacementProfile {
         }
     }
     if (p.HasSwitchUpdater) {
-        placements.push_back({"update_channel", "System", "Receiving stable releases"});
-        placements.push_back({"update_version", "System", "Choose a specific version or follow the active channel"});
-        placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
+        placements.push_back({"subpage_updates", "System",
+                              "Check for updates, auto-check on launch, and update channel"});
+        // --- System > Updates sub-page (3-4 rows, zero scrollbar) ---
+        placements.push_back({"check_updates", "System", "Download and install updates on your Switch", "updates"});
+        placements.push_back({"auto_update_check", "System",
+                              "Silently check for updates when the game launches", "updates"});
+        placements.push_back({"update_channel", "System", "Receiving stable releases", "updates"});
+        placements.push_back({"update_version", "System",
+                              "Choose a specific version or follow the active channel", "updates"});
     }
     pushTitleRowsForCategory("System");
     placements.push_back({"reset_all_settings", "System",
@@ -1897,13 +2133,14 @@ struct StandardPlacementProfile {
 }
 
 // Shared layout proportions for the two-pane Settings card (720p handheld and
-// 1080p docked). Caps visible slots at 8 so every standard tab fits at full
-// comfortable row height with zero scrollbar and zero header counter noise.
+// 1080p docked). Tabbed mode locks to a steady full-height 8-slot card (~82.4%
+// of viewport height) independent of active tab row count so the menu never
+// shrinks or feels squat when switching tabs or drilling into sub-pages.
 struct MenuLayoutMetrics {
-    static constexpr size_t kMinTabbedSlots = 6U;
+    static constexpr size_t kMinTabbedSlots = 8U;
     static constexpr size_t kMaxVisibleSlots = 8U;
 
-    size_t SlotCount = kMinTabbedSlots;
+    size_t SlotCount = kMaxVisibleSlots;
     float PanelWidth = 0.0F;
     float PanelHeight = 0.0F;
     float SidebarWidth = 0.0F;
@@ -1921,17 +2158,18 @@ struct MenuLayoutMetrics {
 [[nodiscard]] inline MenuLayoutMetrics ComputeMenuLayoutMetrics(
     float width, float height, bool hasTabs, size_t maxCategoryRows,
     size_t activeTabRows) noexcept {
+    (void)maxCategoryRows;
     MenuLayoutMetrics m{};
-    const size_t maxCatRows = hasTabs
-                                  ? std::max<size_t>(MenuLayoutMetrics::kMinTabbedSlots, maxCategoryRows)
-                                  : std::max<size_t>(1U, activeTabRows);
-    m.SlotCount = std::min<size_t>(maxCatRows, MenuLayoutMetrics::kMaxVisibleSlots);
+    m.SlotCount = hasTabs
+                      ? MenuLayoutMetrics::kMaxVisibleSlots
+                      : std::min<size_t>(std::max<size_t>(1U, activeTabRows),
+                                         MenuLayoutMetrics::kMaxVisibleSlots);
     m.PanelWidth = std::round(std::min(width * (hasTabs ? 0.80F : 0.66F),
                                        height * (hasTabs ? 1.42F : 1.18F)));
     m.SidebarWidth = hasTabs ? std::round(m.PanelWidth * 0.255F) : 0.0F;
-    m.HeaderHeight = std::round(height * 0.082F);
-    m.BottomBandHeight = std::round(height * 0.126F);
-    m.ListPadY = std::round(height * 0.015F);
+    m.HeaderHeight = std::round(height * 0.085F);
+    m.BottomBandHeight = std::round(height * 0.128F);
+    m.ListPadY = std::round(height * 0.017F);
     const float maxPanelH = std::round(height * 0.860F);
     const float availRowsH =
         std::max(120.0F, maxPanelH - m.HeaderHeight - m.BottomBandHeight - m.ListPadY * 2.0F);

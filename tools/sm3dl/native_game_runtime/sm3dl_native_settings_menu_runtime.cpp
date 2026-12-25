@@ -810,7 +810,7 @@ std::vector<Row> MakeRows() {
         // "0" or absent = Off, "2" or "right" = Bottom right).
         Row row;
         row.Key = row.File = "fps_counter";
-        row.Label = "Show FPS";
+        row.Label = "FPS counter";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::nullopt, 0U},
@@ -859,41 +859,39 @@ std::vector<Row> MakeRows() {
         // skipped automatically per texture whenever a custom HD pack replaces it).
         const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
         const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
+        rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
 
         // Lightweight scanout FXAA edge smoothing (off by default: no file = off, 1 = on).
         const bool fxaaOn = OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA"));
-        rows.push_back(OnOff("fxaa", "Smooth edges (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa));
+        rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa));
 
         // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
         // grade under the HUD (off by default: no file = off, 1 = on; titles opt
         // in through their default_config).
         const bool postGradeOn = OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE"));
-        rows.push_back(OnOff("post_grade", "Remaster look", Applies::Now, postGradeOn, Ab::kGrade));
+        rows.push_back(OnOff("post_grade", "Remaster grading", Applies::Now, postGradeOn, Ab::kGrade));
 
         // The remaster pass's soft bloom and depth crease AO, live on the next
         // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with
         // the look by default (no file = on, 0 = off, as the renderer reads
         // them); a title's default_config may ship either off and
         // TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
-        // restore that. Neither runs while Remaster look is off.
+        // restore that. Neither runs while Remaster grading is off.
         const auto& hooks = StarboardCtr::GetTitleHooks();
-        Row bloomRow = MakeRemasterPartRow("post_bloom", "Soft bloom",
+        Row bloomRow = MakeRemasterPartRow("post_bloom", "Bloom",
                                            ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
                                            Ab::kBloom, !hooks.DefaultPostBloomOff);
-        Row aoRow = MakeRemasterPartRow("post_ao", "Depth AO",
+        Row aoRow = MakeRemasterPartRow("post_ao", "Ambient occlusion",
                                         ReadSetting("post_ao", "SM3DL_POST_AO"),
                                         Ab::kAo, !hooks.DefaultPostAoOff);
-        const bool postBloomOn = (bloomRow.Current == 1);
-        const bool postAoOn = (aoRow.Current == 1);
         rows.push_back(std::move(bloomRow));
         rows.push_back(std::move(aoRow));
 
-        // Unified player-facing Visual style preset (Classic / Sharp / Remastered)
-        // on Display; individual granular switches remain in Advanced when
-        // config/settings_menu_all is set and stay 100% config-compatible.
-        rows.push_back(MakeVisualStyleRow(
-            VisualStyleParts{postGradeOn, postBloomOn, postAoOn, fxaaOn, uiUpscaleOn}, true));
+        // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
+        // Controls > Sticks & latency).
+        rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+        rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+        rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks & latency", "controls_tuning"));
     }
     {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
@@ -903,7 +901,7 @@ std::vector<Row> MakeRows() {
         Row row;
         row.Key = "hd_textures";
         row.File.clear(); // Persisted manually in Apply().
-        row.Label = "Texture packs";
+        row.Label = "HD textures";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::string("0"), 0U},
@@ -961,10 +959,18 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // Hide in-game HUD during gameplay (default off; shown when paused).
+        // Show in-game HUD during gameplay (default On; persisted via
+        // backwards-compatible config/hide_hud where absent = On, "1" = Off).
         const auto text = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
-        const bool on = text.has_value() && !IsExplicitOff(text);
-        Row row = OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U);
+        const bool hideConfigured = text.has_value() && !IsExplicitOff(text);
+        Row row;
+        row.Key = row.File = "hide_hud";
+        row.Label = "Show HUD";
+        row.When = Applies::Now;
+        row.Values = {{"off", std::string("1"), 0U}, {"on", std::nullopt, 0U}};
+        row.Configured = row.Current = hideConfigured ? 0 : 1;
+        row.DefaultValue = 1;
+        row.Resettable = true;
         rows.push_back(std::move(row));
     }
     {
@@ -1279,7 +1285,7 @@ std::vector<Row> MakeRows() {
         // default normal with no file).
         Row row;
         row.Key = row.File = "rumble";
-        row.Label = "HD Rumble";
+        row.Label = "Rumble";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::string("0"), 0U},
@@ -1299,7 +1305,7 @@ std::vector<Row> MakeRows() {
         // Floating HUD relocation/composition toggle (on by default: no file = on, 0 = off).
         const auto text = ReadSetting("hud_overlay", "SM3DL_HUD_OVERLAY");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
+        rows.push_back(OnOff("hud_overlay", "HUD relocation", Applies::Now, on, 0U, std::string("0")));
     }
     {
         // Corner-anchored HUD size multiplier, remembered separately for
@@ -1389,32 +1395,35 @@ std::vector<Row> MakeRows() {
                          OnUnlessZero(ReadSetting("sky_last", "SM3DL_SKY_LAST")), Ab::kSkyLast));
     {
         // 60 FPS visual lead: Smooth (0, pure delay) / Balanced (default, half-step lead,
-        // zero extrapolation) / Low (1, full lead cutting 1 frame of 60 FPS delay).
-        // Hidden from Settings UI so Balanced (HalfLead) is locked globally by default
-        // while still honouring manual config/fps60_lead files for testing.
+        // zero extrapolation) / Low (2 on Switch / 1 on desktop, full lead cutting 1 frame
+        // of 60 FPS delay). Exposed cleanly inside Controls -> Sticks & latency.
         Row row;
         row.Key = row.File = "fps60_lead";
         row.Label = "Input latency";
         row.When = Applies::Now;
-        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file.
+        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file,
+        // and "Low" writes "2" on Switch (matching LeadConfiguredMode) / "1" on desktop.
+#if defined(__SWITCH__)
+        row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("2"), Ab::kLead}};
+#else
         row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("1"), Ab::kLead}};
+#endif
         const auto text = ReadSetting("fps60_lead", "SM3DL_FPS60_LEAD");
         int value = 1;
         if (text.has_value()) {
             const char first = text->empty() ? '1' : (*text)[0];
 #if defined(__SWITCH__)
-            // Migrate legacy v0.2.0 "1" (Low) configs back to Balanced (1) since
-            // this row is hidden from Settings; explicit "2" remains opt-in.
+            // Preserve legacy v0.2.0 "1" -> Balanced migration while honouring explicit "2" (Low).
             value = first == '0' ? 0 : first == '2' ? 2 : 1;
 #else
             value = first == 'h' || first == 'H' ? 1 : first == '0' ? 0 : 2;
             if (text->empty()) value = 1;   // desktop: an empty variable is the default
-            if (first != '1' && value == 2) value = 0;  // desktop: only 0, 1 or h
+            if (first != '1' && first != '2' && value == 2) value = 0;
 #endif
         }
         row.Configured = row.Current = value;
         row.DefaultValue = 1;
-        row.Hidden = true;
+        row.Hidden = false;
         rows.push_back(std::move(row));
     }
     {
@@ -1600,10 +1609,18 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // On without the file since 2026-12-08 (B56, as sm3dl_native_game.cpp reads it); 0 = off.
+        // Frame rate target (60 FPS default when no file, 30 FPS writes "0").
         const auto text = ReadSetting("fps60", nullptr);
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("fps60", "Force 60 FPS", Applies::NextStart, on, 0U, std::string("0")));
+        Row row;
+        row.Key = row.File = "fps60";
+        row.Label = "Frame rate";
+        row.When = Applies::NextStart;
+        row.Values = {{"30 FPS", std::string("0"), 0U}, {"60 FPS", std::nullopt, 0U}};
+        row.Configured = row.Current = on ? 1 : 0;
+        row.DefaultValue = 1;
+        row.Resettable = true;
+        rows.push_back(std::move(row));
     }
     // config/dynamic_resolution (off): the scene is drawn up to three steps
     // of 0.25 smaller while a pair of pictures runs over budget (World 3-2
@@ -1706,12 +1723,13 @@ std::vector<Row> MakeRows() {
     }
 #endif
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
     {
         // Default on: checks GitHub Releases silently in the background on launch
         // and shows a small notification if a newer version is available.
         const auto text = ReadSetting("auto_update_check", nullptr);
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("auto_update_check", "Check for updates on launch", Applies::NextStart,
+        rows.push_back(OnOff("auto_update_check", "Auto-check on launch", Applies::NextStart,
                              on, 0U, std::string("0")));
     }
     {
@@ -1747,7 +1765,7 @@ std::vector<Row> MakeRows() {
         // Never persisted to disk so a test rollback never pins updates permanently.
         Row row;
         row.Key = "update_version";
-        row.Label = "Target version";
+        row.Label = "Version";
         row.When = Applies::Now;
         row.Hidden = !Get().DevModeUnlocked;
         row.Values = {{"Channel latest", std::nullopt, 0U}};
@@ -1758,7 +1776,7 @@ std::vector<Row> MakeRows() {
     {
         Row row;
         row.Key = "check_updates";
-        row.Label = "Update game";
+        row.Label = "Check for updates";
         row.When = Applies::Now;
         row.Values = {{"Update", std::nullopt, 0U}};
         row.Resettable = false;
@@ -1797,6 +1815,7 @@ std::vector<Row> MakeRows() {
     placeProfile.HasNativeOverlay = titleHooks.NativeOverlay.Enabled();
     placeProfile.HasCornerMinimapCrop = profile.CornerMinimap.HasCrop();
     placeProfile.BottomScreenCenteredOverlay = profile.BottomScreenCenteredOverlay;
+    placeProfile.ShowDistanceFogSetting = titleHooks.ShowDistanceFogSetting;
     placeProfile.RightStickTurnsCamera = profile.RightStickTurnsCamera;
     placeProfile.ShowMotionSettings = titleHooks.ShowMotionSettings;
     placeProfile.HasRumble = !titleHooks.DspHaptics.empty();
@@ -3100,7 +3119,8 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "hide_hud") {
-        state.HideHud = row.Current == 1;
+        state.HideHud = (row.Current == 0);
+        SyncHudSubrowState(state.TheMenu);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "distance_fog") {
@@ -3109,31 +3129,8 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "visual_style") {
-        const auto& hooks = StarboardCtr::GetTitleHooks();
-        const auto preset = static_cast<VisualStylePreset>(std::clamp(row.Current, 0, 2));
-        const auto affected = ApplyVisualStylePresetToMenu(
-            state.TheMenu, preset, hooks.DefaultPostBloomOff, hooks.DefaultPostAoOff);
-        Ab::gState.MenuBits.store(state.TheMenu.MenuBits(), std::memory_order_relaxed);
-        Ab::gState.MenuTouched.store(state.TheMenu.TouchedBits(), std::memory_order_relaxed);
-        if (!state.ConfigDirectory.empty()) {
-            const auto& menuRows = state.TheMenu.Rows();
-            for (const size_t idx : affected) {
-                if (idx < menuRows.size() && !menuRows[idx].File.empty()) {
-                    WriteSettingFile(state.ConfigDirectory + menuRows[idx].File,
-                                     state.TheMenu.FileText(idx));
-                }
-            }
-        }
-        BumpLiveDisplayRevision(state);
-        std::string value = row.Values[static_cast<size_t>(row.Current)].Name;
-        std::replace(value.begin(), value.end(), ' ', '_');
-        state.LogLines.push_back(row.Key + "=" + value);
-        return;
-    }
     if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao" ||
         row.Key == "ui_upscale") {
-        SyncVisualStyleRowFromParts(state.TheMenu);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
@@ -3544,10 +3541,11 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     state.TheMenu = Menu(MakeRows());
     {
-        const bool deadzoneHidden = (state.ControlConfig == nullptr) || !state.ListAllSettings;
+        const bool deadzoneHidden = (state.ControlConfig == nullptr);
         (void)state.TheMenu.SetRowHidden("left_stick_deadzone", deadzoneHidden);
         (void)state.TheMenu.SetRowHidden("right_stick_deadzone", deadzoneHidden);
     }
+    SyncHudSubrowState(state.TheMenu);
     SyncCameraMotionSubrowVisibility(state.TheMenu);
     ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr, state.ActiveSavestateSubView);
     if (const Row* row = state.TheMenu.Find("fps_counter")) {
@@ -3598,7 +3596,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             std::clamp(row->Current, 0, 3)));
     }
     if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = (row->Current == 0);
     if (titleHooks.ShowDistanceFogSetting) {
         if (const Row* row = state.TheMenu.Find("distance_fog")) {
             const uint32_t pct = static_cast<uint32_t>(std::clamp(row->Current, 0, 10) * 10);
@@ -3926,6 +3924,7 @@ bool Sample(Buttons buttons) {
             const ConfirmKind kind = state.ConfirmModal.Kind;
             const size_t targetRow = state.ConfirmModal.TargetRowIndex;
             const int targetSlot = state.ConfirmModal.TargetSlotIndex;
+            const std::string targetSubPage = state.ConfirmModal.TargetSubPage;
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = true;
             if (kind == ConfirmKind::ResetRow) {
@@ -3943,6 +3942,42 @@ bool Sample(Buttons buttons) {
                     SetStatusToast(state, "Reset to default", 2.4F);
                     state.LogLines.push_back("reset_row=" + state.TheMenu.Rows()[targetRow].Key);
                 }
+            } else if (kind == ConfirmKind::ResetSubPage) {
+                const size_t catIdx = static_cast<size_t>(std::max(0, targetSlot));
+                const std::string subLabel = state.TheMenu.ActiveSubPage() == targetSubPage
+                                                 ? state.TheMenu.ActiveSubPageLabel()
+                                                 : targetSubPage;
+                bool resetsHudScale = false;
+                const auto& menuRows = state.TheMenu.Rows();
+                for (size_t i = 0U; i < menuRows.size(); ++i) {
+                    if (!state.TheMenu.ListedInSubPage(i, catIdx, targetSubPage)) continue;
+                    if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
+                }
+                const auto changes = state.TheMenu.ResetSubPage(catIdx, targetSubPage);
+                for (const auto& ch : changes) {
+                    try {
+                        Apply(state, ch);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset subpage failed: %s\n", error.what());
+                    }
+                }
+                if (targetSubPage == "hud") {
+                    SyncHudSubrowState(state.TheMenu);
+                }
+                if (resetsHudScale) {
+                    state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    if (!state.ConfigDirectory.empty()) {
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
+                    }
+                    BumpLiveDisplayRevision(state);
+                }
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                SetStatusToast(state, subLabel + " reset to defaults", 2.6F);
+                state.LogLines.push_back("reset_subpage=" + targetSubPage);
             } else if (kind == ConfirmKind::ResetTab) {
                 const size_t catIdx = static_cast<size_t>(std::max(0, targetSlot));
                 const auto& cats = state.TheMenu.Categories();
@@ -3951,7 +3986,7 @@ bool Sample(Buttons buttons) {
                 bool resetsHdTextures = false;
                 const auto& menuRows = state.TheMenu.Rows();
                 for (size_t i = 0U; i < menuRows.size(); ++i) {
-                    if (!state.TheMenu.ListedInCategory(i, catIdx)) continue;
+                    if (!state.TheMenu.BelongsToCategory(i, catIdx)) continue;
                     if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
                     if (menuRows[i].Key == "hd_textures") resetsHdTextures = true;
                 }
@@ -3962,6 +3997,9 @@ bool Sample(Buttons buttons) {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n", error.what());
                     }
+                }
+                if (tabName == "Display") {
+                    SyncHudSubrowState(state.TheMenu);
                 }
                 if (tabName == "Camera") {
                     for (const char* subKey : {"gyro_sensitivity", "invert_gyro"}) {
@@ -4033,7 +4071,8 @@ bool Sample(Buttons buttons) {
                                                 state.ActiveSavestateSubView);
                 // Reset both docked and handheld HUD scales and unhide HUD so neither mode retains an override.
                 state.HideHud = false;
-                (void)state.TheMenu.SyncRowValue("hide_hud", 0);
+                (void)state.TheMenu.SyncRowValue("hide_hud", 1);
+                SyncHudSubrowState(state.TheMenu);
                 state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 if (!state.ConfigDirectory.empty()) {
@@ -4735,15 +4774,24 @@ bool Sample(Buttons buttons) {
                             "Reset '" + rows[sel].Label + "' to default?", "Reset", false, sel);
                         return true;
                     }
-                    if (xEdge && state.TheMenu.HasResettableInActiveCategory()) {
-                        const auto& cats = state.TheMenu.Categories();
+                    if (xEdge && state.TheMenu.HasResettableInActiveView()) {
                         const size_t activeCat = state.TheMenu.ActiveCategory();
-                        const std::string tabName =
-                            activeCat < cats.size() ? cats[activeCat] : std::string("tab");
-                        state.ConfirmModal.Show(
-                            ConfirmKind::ResetTab, "Reset " + tabName,
-                            "Reset all " + tabName + " settings to defaults?", "Reset tab", true, 0U,
-                            static_cast<int>(activeCat));
+                        if (state.TheMenu.InSubPage()) {
+                            const std::string subId = state.TheMenu.ActiveSubPage();
+                            const std::string subLabel = state.TheMenu.ActiveSubPageLabel();
+                            state.ConfirmModal.Show(
+                                ConfirmKind::ResetSubPage, "Reset " + subLabel,
+                                "Reset all " + subLabel + " settings to defaults?", "Reset", true, 0U,
+                                static_cast<int>(activeCat), subId);
+                        } else {
+                            const auto& cats = state.TheMenu.Categories();
+                            const std::string tabName =
+                                activeCat < cats.size() ? cats[activeCat] : std::string("tab");
+                            state.ConfirmModal.Show(
+                                ConfirmKind::ResetTab, "Reset " + tabName,
+                                "Reset all " + tabName + " settings to defaults?", "Reset tab", true, 0U,
+                                static_cast<int>(activeCat));
+                        }
                         return true;
                     }
                 }
@@ -4755,6 +4803,7 @@ bool Sample(Buttons buttons) {
         state.PrevMenuR = buttons.R;
     }
     const size_t prevCategory = state.TheMenu.ActiveCategory();
+    const std::string prevSubPage = state.TheMenu.ActiveSubPage();
     const bool prevSidebarFocused = state.TheMenu.SidebarFocused();
     const size_t prevSelected = state.TheMenu.Selected();
     if (const auto change = state.TheMenu.Update(buttons, std::min(seconds, 0.25)); change.has_value()) {
@@ -4773,6 +4822,9 @@ bool Sample(Buttons buttons) {
     } else if (wasOpen && state.TheMenu.Open()) {
         if (state.TheMenu.ActiveCategory() != prevCategory) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+        } else if (state.TheMenu.ActiveSubPage() != prevSubPage) {
+            StarboardCtr::TriggerUiSfx(prevSubPage.empty() ? StarboardCtr::UiSfxEvent::Confirm
+                                                           : StarboardCtr::UiSfxEvent::Cancel);
         } else if (state.TheMenu.SidebarFocused() != prevSidebarFocused) {
             StarboardCtr::TriggerUiSfx(prevSidebarFocused ? StarboardCtr::UiSfxEvent::Confirm
                                                           : StarboardCtr::UiSfxEvent::Cancel);
@@ -5053,9 +5105,8 @@ void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime
     }
     if (state.Initialised) {
         const bool hidden = (state.ControlConfig == nullptr);
-        const bool deadzoneHidden = hidden || !state.ListAllSettings;
-        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", deadzoneHidden);
-        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", deadzoneHidden);
+        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", hidden);
+        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", hidden);
         (void)state.TheMenu.SetRowHidden("button_mapping", hidden);
         if (!hidden) {
             SyncControlRowsFromRuntime(state);
