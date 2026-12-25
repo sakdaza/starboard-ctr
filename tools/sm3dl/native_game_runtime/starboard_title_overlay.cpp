@@ -3,8 +3,10 @@
 #include "ctr_game_font.h"
 #include "ctr_layout_image.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/sm3dl/pica_texture_predecode.h"
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/pica_texture_decode.h"
 #include "sm3dl_native_settings_menu_runtime.h"
 
 #include <algorithm>
@@ -102,6 +104,22 @@ bool EnsureLayoutArchiveCached(TitleLayoutArchiveCache& cache, std::string_view 
     cache.Archive = std::move(*archive);
     cache.Path.assign(archivePath);
     return true;
+}
+
+void DownscaleOverlayRgba8ToMaxExtent(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height,
+                                      uint32_t maxExtent) {
+    if (maxExtent == 0U || width == 0U || height == 0U) {
+        return;
+    }
+    while ((width > maxExtent || height > maxExtent) && (width > 1U || height > 1U)) {
+        const uint32_t nextW = std::max<uint32_t>(1U, width >> 1U);
+        const uint32_t nextH = std::max<uint32_t>(1U, height >> 1U);
+        std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
+        ::Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted(rgba.data(), width, height, down.data());
+        rgba = std::move(down);
+        width = nextW;
+        height = nextH;
+    }
 }
 
 } // namespace
@@ -265,12 +283,103 @@ std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePat
     return pixels;
 }
 
+std::optional<TitleOverlayPixels> DecodeTitlePicaTexture(std::span<const uint8_t> rawPica,
+                                                         uint32_t width,
+                                                         uint32_t height,
+                                                         uint8_t picaFormat,
+                                                         uint32_t maxExtent) {
+    if (width == 0U || height == 0U || width > 1024U || height > 1024U ||
+        picaFormat > 13U || rawPica.empty()) {
+        return std::nullopt;
+    }
+    const auto expectedBytes = Fast::Sm3dl::PicaTextureEncodedMipSize(picaFormat, width, height);
+    if (!expectedBytes.has_value() || *expectedBytes == 0U || rawPica.size() < *expectedBytes) {
+        return std::nullopt;
+    }
+    const std::span<const uint8_t> baseBytes = rawPica.first(*expectedBytes);
+    std::vector<uint8_t> nativeRgba8;
+    const auto ensureNativeDecoded = [&]() -> bool {
+        if (!nativeRgba8.empty()) {
+            return true;
+        }
+        return ::Sm3dl::Renderer::DecodePicaTextureRgba8(picaFormat, width, height, baseBytes, nativeRgba8) &&
+               nativeRgba8.size() >= static_cast<size_t>(width) * height * 4U;
+    };
+
+    const auto& pack = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    if (pack.IsIndexReady() && pack.HasIndexedTextures()) {
+        ::Sm3dl::Renderer::AzaharTextureRequest req{};
+        req.Width = static_cast<uint16_t>(width);
+        req.Height = static_cast<uint16_t>(height);
+        req.NativeFormat = picaFormat;
+        req.MipLevel = 0U;
+        req.NativeBytes = baseBytes;
+        req.UiTexture = true;
+        if (pack.PackHasLegacyTextures() && picaFormat >= 5U && ensureNativeDecoded()) {
+            req.NativeRgba8 = nativeRgba8;
+        }
+        if (const auto rep = pack.ResolveOverlayRgba8(req);
+            rep != nullptr && rep->Width > 0U && rep->Height > 0U &&
+            rep->Rgba8 != nullptr &&
+            rep->Rgba8->size() >= static_cast<size_t>(rep->Width) * rep->Height * 4U) {
+            TitleOverlayPixels pixels;
+            pixels.Width = rep->Width;
+            pixels.Height = rep->Height;
+            pixels.Rgba8.assign(rep->Rgba8->begin(),
+                                rep->Rgba8->begin() +
+                                    static_cast<std::ptrdiff_t>(static_cast<size_t>(rep->Width) * rep->Height * 4U));
+            DownscaleOverlayRgba8ToMaxExtent(pixels.Rgba8, pixels.Width, pixels.Height, maxExtent);
+            return pixels;
+        }
+    }
+
+    if (!ensureNativeDecoded()) {
+        return std::nullopt;
+    }
+    TitleOverlayPixels pixels;
+    pixels.Width = width;
+    pixels.Height = height;
+    pixels.Rgba8 = std::move(nativeRgba8);
+    if (maxExtent > 0U) {
+        const uint32_t maxDim = std::max(pixels.Width, pixels.Height);
+        if (Fast::Sm3dl::PicaUiUpscaleConfigured() && maxDim < maxExtent && maxDim <= 128U) {
+            const uint32_t scale = (maxDim * 4U <= maxExtent * 2U && maxDim <= 64U) ? 4U : 2U;
+            Fast::Sm3dl::PicaUiUpscaleResult upscaled;
+            if (Fast::Sm3dl::UpscalePicaUiRgba8(pixels.Rgba8, pixels.Width, pixels.Height,
+                                                scale, false, false, upscaled) &&
+                !upscaled.Rgba8.empty()) {
+                pixels.Width = upscaled.Width;
+                pixels.Height = upscaled.Height;
+                pixels.Rgba8 = std::move(upscaled.Rgba8);
+            }
+        }
+        DownscaleOverlayRgba8ToMaxExtent(pixels.Rgba8, pixels.Width, pixels.Height, maxExtent);
+    }
+    return pixels;
+}
+
 void ReleaseTitleLayoutArchive() {
     auto& cache = TitleLayoutArchive();
     std::lock_guard<std::mutex> lock(cache.Mutex);
     cache.Path.clear();
     cache.Archive.clear();
     cache.Archive.shrink_to_fit();
+}
+
+void DownscaleOverlayRgba8ToMaxExtent(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height,
+                                      uint32_t maxExtent) {
+    if (maxExtent == 0U || width == 0U || height == 0U) {
+        return;
+    }
+    while ((width > maxExtent || height > maxExtent) && (width > 1U || height > 1U)) {
+        const uint32_t nextW = std::max<uint32_t>(1U, width >> 1U);
+        const uint32_t nextH = std::max<uint32_t>(1U, height >> 1U);
+        std::vector<uint8_t> down(static_cast<size_t>(nextW) * nextH * 4U);
+        ::Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted(rgba.data(), width, height, down.data());
+        rgba = std::move(down);
+        width = nextW;
+        height = nextH;
+    }
 }
 
 } // namespace StarboardCtr
