@@ -1243,6 +1243,10 @@ bool NativeA32WindowSession::RunFrame() {
   const bool titleOverlayVisible =
       titleNativeOverlay.Enabled() && preparationScreen.Done() &&
       (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
+  const bool cutsceneSkipGuiNeeded =
+      StarboardCtr::GetTitleHooks().CutsceneSkip.Enabled() &&
+      preparationScreen.Done() &&
+      (cutsceneSkipState.Visible || cutsceneSkipState.Active);
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
@@ -1258,6 +1262,7 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
       titleOverlayVisible ||
+      cutsceneSkipGuiNeeded ||
       hostGuiVisiblePre;
   prevShowMenuShortcutHint = showMenuShortcutHint;
   const bool buttonHintsInTransition =
@@ -1464,6 +1469,10 @@ bool NativeA32WindowSession::RunFrame() {
           (titleOverlayLastResult.BottomLeftAvoidHeight > 0.0F)
               ? (titleOverlayLastResult.BottomLeftAvoidHeight * scale720)
               : 0.0F;
+      if (cutsceneSkipState.Visible) {
+        Sm3dlNativeGame::SettingsMenuRuntime::DrawCutsceneSkipOverlay(
+            width, height, cutsceneSkipState, titleOverlaySeconds);
+      }
       Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
                                                  titleProfile.FpsCounterTopLeft,
                                                  statusToastOffsetX,
@@ -2123,6 +2132,64 @@ bool NativeA32WindowSession::RunFrame() {
     }
   } else {
     titleOverlayLastResult = {};
+  }
+  const auto &cutsceneSkipProvider = StarboardCtr::GetTitleHooks().CutsceneSkip;
+  if (cutsceneSkipProvider.Enabled()) {
+    const bool cutsceneSkipSuppressed =
+        !preparationScreen.Done() || hostGuiVisible ||
+        Sm3dlNativeGame::SettingsMenuRuntime::IsOpen() ||
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() ||
+        Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen() ||
+        titleOverlayHoldsGuest || ovPreInput.ModalOpen;
+    const uint32_t cutsceneStartMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start);
+    const auto cutscenePad =
+        inputTimeline.Enabled()
+            ? inputTimeline.Sample(frameCount, runFrameCount).Hid
+            : physicalInputFrame.Hid;
+    const bool hasHostPad =
+        !inputTimeline.Enabled() && nativeControlPollingState.HostPadButtonsValid;
+    const uint16_t hostPadBits =
+        hasHostPad ? nativeControlPollingState.HostPadButtons : uint16_t{0U};
+    const bool lrShortcutHeld =
+        hasHostPad &&
+        Sm3dlNativeGame::SettingsMenuRuntime::MenuShortcutUsesLRStartSelect() &&
+        ((hostPadBits & (StarboardCtr::TitleOverlayHostPad::L |
+                         StarboardCtr::TitleOverlayHostPad::R)) ==
+         (StarboardCtr::TitleOverlayHostPad::L | StarboardCtr::TitleOverlayHostPad::R));
+    const bool rawPlusHeld =
+        ((hostPadBits & StarboardCtr::TitleOverlayHostPad::Plus) != 0U) ||
+        ((cutscenePad.Buttons & cutsceneStartMask) != 0U);
+    const bool pointerDown =
+        !inputTimeline.Enabled() && nativeControlPollingState.HostPointerDown;
+    const bool pointerPressed = pointerDown && !cutsceneSkipPrevPointerDown;
+    cutsceneSkipPrevPointerDown = pointerDown;
+    bool tappedSkipPill = false;
+    if (!cutsceneSkipSuppressed && pointerPressed && cutsceneSkipState.Visible &&
+        cutsceneSkipState.Mode == StarboardCtr::CutsceneSkipTriggerMode::PressPlus) {
+      const auto pillLayout =
+          Sm3dlNativeGame::SettingsMenuRuntime::LastCutsceneSkipPillLayout();
+      tappedSkipPill = pillLayout.ContainsPoint(
+          nativeControlPollingState.HostPointerX * static_cast<float>(width),
+          nativeControlPollingState.HostPointerY * static_cast<float>(height));
+      if (tappedSkipPill) {
+        physicalInputFrame.Hid.TouchPressed = false;
+      }
+    }
+    StarboardCtr::CutsceneSkipFrameInput skipInput{};
+    skipInput.Seconds = titleOverlaySeconds;
+    skipInput.Suppressed = cutsceneSkipSuppressed;
+    skipInput.PlusHeld = rawPlusHeld && !lrShortcutHeld;
+    skipInput.PointerTapped = tappedSkipPill;
+    cutsceneSkipState = cutsceneSkipController.Step(cutsceneSkipProvider, skipInput);
+    if (cutsceneSkipState.TriggerAcceptedThisFrame) {
+      StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+    }
+    StarboardCtr::ApplyCutsceneSkipInputMask(
+        physicalInputFrame.Hid.Buttons, cutsceneStartMask, cutsceneSkipState);
+  } else {
+    cutsceneSkipState = {};
+    cutsceneSkipPrevPointerDown = false;
   }
   const bool hideHudPostInput = userHideHudNow || titleOverlayLastResult.HideHud;
   if (singleScreenComposerStorage.has_value()) {

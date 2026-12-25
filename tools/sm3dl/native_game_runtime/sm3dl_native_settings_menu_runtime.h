@@ -3,6 +3,7 @@
 #include "ctr_gateway_cheats.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_game_language.h"
+#include "starboard_cutscene_skip.h"
 #include "starboard_title_overlay.h"
 
 #include <span>
@@ -270,6 +271,12 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float visualAlpha = 1.0F);
 void ClearTitleOverlayScreenRegions();
 [[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
+// Shared bottom-right cutscene skip Switch pill (starboard_cutscene_skip.h).
+// No-op when state is invisible or Settings / Mii picker is open.
+void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
+                             const StarboardCtr::CutsceneSkipFrameState& state,
+                             double seconds);
+[[nodiscard]] StarboardCtr::CutsceneSkipPillLayout LastCutsceneSkipPillLayout() noexcept;
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
 void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
                             uint32_t windowWidth, uint32_t windowHeight,

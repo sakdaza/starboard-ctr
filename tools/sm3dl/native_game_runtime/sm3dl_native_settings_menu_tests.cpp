@@ -3577,6 +3577,422 @@ int main() {
         }
     }
 
+    // Shared cutscene skip provider, controller state machine, input consumption,
+    // pill geometry (720p/1080p + bottom-right FPS clearance), and 12-language i18n.
+    {
+        using StarboardCtr::ApplyCutsceneSkipInputMask;
+        using StarboardCtr::ComputeCutsceneSkipPillLayout;
+        using StarboardCtr::CutsceneSkipController;
+        using StarboardCtr::CutsceneSkipFrameInput;
+        using StarboardCtr::CutsceneSkipFrameState;
+        using StarboardCtr::CutsceneSkipLabelKey;
+        using StarboardCtr::CutsceneSkipProvider;
+        using StarboardCtr::CutsceneSkipStatus;
+        using StarboardCtr::CutsceneSkipTriggerMode;
+        using StarboardCtr::ShouldConsumeCutsceneSkipPlus;
+
+        struct MockCutscene {
+            CutsceneSkipStatus Status{};
+            int QueryCalls = 0;
+            int TriggerCalls = 0;
+            bool AcceptTrigger = true;
+        };
+
+        const auto makeProvider = [](MockCutscene& mock, bool consumePlus = true) {
+            CutsceneSkipProvider provider{};
+            provider.UserData = &mock;
+            provider.ConsumePlusWhileActive = consumePlus;
+            provider.QueryStatus = [](void* ud) -> CutsceneSkipStatus {
+                auto& m = *static_cast<MockCutscene*>(ud);
+                ++m.QueryCalls;
+                return m.Status;
+            };
+            provider.TriggerSkip = [](void* ud) -> bool {
+                auto& m = *static_cast<MockCutscene*>(ud);
+                ++m.TriggerCalls;
+                return m.AcceptTrigger;
+            };
+            return provider;
+        };
+
+        // 0. Disabled provider is a safe zero-state no-op.
+        {
+            CutsceneSkipController ctrl;
+            CutsceneSkipProvider empty{};
+            Require(!empty.Enabled(), "cutscene skip: default provider is disabled");
+            const auto st = ctrl.Step(empty, {1.0, false, true, true});
+            Require(!st.Active && !st.Visible && !st.ConsumePlus && !st.TriggeredThisFrame,
+                    "cutscene skip: disabled provider stays idle");
+        }
+
+        // 1. PressPlus rising-edge gating: ignores already-held +, respects Waiting,
+        //    fires once on fresh press, never double-fires while held, supports pointer tap.
+        {
+            MockCutscene mock{};
+            mock.Status = {false, false, CutsceneSkipTriggerMode::PressPlus, 0.55F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 1.0;
+            constexpr double kDt = 1.0 / 60.0;
+            // Hold + BEFORE cutscene starts.
+            auto st = ctrl.Step(provider, {t, false, true, false});
+            Require(!st.Active && !st.ConsumePlus && mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: inactive before cutscene");
+
+            // Enter cutscene with Active=true, Waiting=true while + is STILL held.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.Active && st.Waiting && st.ConsumePlus && !st.TriggeredThisFrame &&
+                        mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: ignores + already held when entering cutscene");
+
+            // Continue holding + for several frames: still must NOT trigger.
+            for (int i = 0; i < 6; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+            }
+            Require(mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: continued pre-held + never triggers");
+
+            // Waiting=false suppresses trigger even on fresh press.
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false}); // release
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false}); // press while Waiting=false
+            Require(mock.TriggerCalls == 0 && st.ConsumePlus,
+                    "cutscene skip PressPlus: Waiting=false blocks trigger while consuming +");
+
+            // Transition Waiting false -> true while + is held: still ignored!
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: ignores + held across Waiting false->true");
+
+            // Release +, then fresh press -> fires ONCE and enters Skipping feedback.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(std::string_view(CutsceneSkipLabelKey(st)) == "Skip",
+                    "cutscene skip PressPlus: label key is 'Skip'");
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.TriggeredThisFrame && st.TriggerAcceptedThisFrame &&
+                        mock.TriggerCalls == 1 && st.Skipping &&
+                        std::string_view(CutsceneSkipLabelKey(st)) == "Skipping...",
+                    "cutscene skip PressPlus: fresh press fires once and switches to 'Skipping...'");
+
+            // Holding + after triggering must never double-fire.
+            for (int i = 0; i < 5; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame,
+                        "cutscene skip PressPlus: holding + after fire never double-fires");
+            }
+            Require(mock.TriggerCalls == 1, "cutscene skip PressPlus: exact single trigger call");
+
+            // Release + and verify Start swallow stays latched until release after cutscene ends.
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            constexpr uint32_t kStartMask = 1U << 3U;
+            uint32_t hidBtns = kStartMask | (1U << 0U);
+            ApplyCutsceneSkipInputMask(hidBtns, kStartMask, st);
+            Require(ShouldConsumeCutsceneSkipPlus(st) && (hidBtns & kStartMask) == 0U &&
+                        (hidBtns & (1U << 0U)) != 0U,
+                    "cutscene skip PressPlus: swallow stays latched until + is released");
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(!ShouldConsumeCutsceneSkipPlus(st),
+                    "cutscene skip PressPlus: swallow clears immediately after + release");
+
+            // Pointer tap triggers in PressPlus mode when active and waiting.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, true});
+            Require(st.TriggeredThisFrame && mock.TriggerCalls == 2,
+                    "cutscene skip PressPlus: touch tap triggers skip cleanly");
+        }
+
+        // 2. HoldPlus: smooth accumulation, early release cancel, single fire at 100%,
+        //    re-arm after release, reset on cutscene end, and ConsumePlusWhileActive=false.
+        {
+            MockCutscene mock{};
+            mock.Status = {true, true, CutsceneSkipTriggerMode::HoldPlus, 0.50F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 10.0;
+            constexpr double kDt = 0.05; // 50 ms steps (within 100 ms clamp)
+            auto st = ctrl.Step(provider, {t, false, false, false});
+            Require(std::string_view(CutsceneSkipLabelKey(st)) == "Hold to skip" &&
+                        st.HoldProgress == 0.0F,
+                    "cutscene skip HoldPlus: initial state and 'Hold to skip' label");
+
+            // Hold for 0.25s (50%) -> smooth monotonic progress, no trigger yet.
+            float prevProg = 0.0F;
+            for (int i = 0; i < 5; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(st.HoldProgress > prevProg && st.HoldProgress < 1.0F && !st.TriggeredThisFrame,
+                        "cutscene skip HoldPlus: monotonic progress accumulation before 100%");
+                prevProg = st.HoldProgress;
+            }
+            Require(std::abs(st.HoldProgress - 0.50F) < 0.02F && mock.TriggerCalls == 0,
+                    "cutscene skip HoldPlus: ~50% progress after half hold duration");
+
+            // Early release cancels cleanly back to 0.0 without triggering.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.HoldProgress == 0.0F && mock.TriggerCalls == 0,
+                    "cutscene skip HoldPlus: early release resets progress to 0");
+
+            // Full fresh hold (10 * 0.05s = 0.50s) triggers ONCE at 100%.
+            for (int i = 0; i < 9; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame, "cutscene skip HoldPlus: does not fire before 100%");
+            }
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.TriggeredThisFrame && st.TriggerAcceptedThisFrame &&
+                        st.HoldProgress == 1.0F && mock.TriggerCalls == 1 && st.Skipping,
+                    "cutscene skip HoldPlus: fires once at 100% hold");
+
+            // Keep holding + past 100% for another 1.0s: must NEVER double-fire.
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame && st.HoldProgress == 0.0F,
+                        "cutscene skip HoldPlus: continued hold past 100% never double-fires");
+            }
+            Require(mock.TriggerCalls == 1, "cutscene skip HoldPlus: still 1 trigger while held");
+
+            // Release + -> cleanly re-armed; another full 0.50s hold triggers a second time.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            for (int i = 0; i < 10; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+            }
+            Require(mock.TriggerCalls == 2 && st.TriggeredThisFrame,
+                    "cutscene skip HoldPlus: release cleanly re-arms for next full hold");
+
+            // Cutscene exit mid-hold resets progress cleanly; dt jump is clamped.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false}); // release to re-arm
+            t += 5.0; // huge sleep/resume jump while pressing + -> clamped to 0.10s (20%, NOT 100%)
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.TriggerCalls == 2 && st.HoldProgress > 0.15F && st.HoldProgress < 0.25F,
+                    "cutscene skip HoldPlus: huge dt jump clamped so resume cannot instant-skip");
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.HoldProgress == 0.0F && !st.Active,
+                    "cutscene skip HoldPlus: cutscene end resets hold progress");
+
+            // ConsumePlusWhileActive = false leaves guest Start untouched.
+            const auto passthroughProvider = makeProvider(mock, false);
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(passthroughProvider, {t, false, true, false});
+            constexpr uint32_t kStartMask = 1U << 3U;
+            uint32_t hidBtns = kStartMask;
+            ApplyCutsceneSkipInputMask(hidBtns, kStartMask, st);
+            Require(!st.ConsumePlus && (hidBtns & kStartMask) == kStartMask,
+                    "cutscene skip: ConsumePlusWhileActive=false preserves guest Start bit");
+        }
+
+        // 3. Smooth fade-in/fade-out (zero 1-frame pop on scene cuts) & Settings suppression.
+        {
+            MockCutscene mock{};
+            mock.Status = {false, false, CutsceneSkipTriggerMode::HoldPlus, 0.55F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 20.0;
+            constexpr double kDt = 1.0 / 60.0;
+            (void)ctrl.Step(provider, {t, false, false, false});
+
+            // 1-frame transient Active && Waiting blip on scene cut -> MUST stay invisible!
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            auto st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.Alpha == 0.0F && !st.Visible,
+                    "cutscene skip fade: 1-frame scene-cut blip never pops visibly");
+
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.Alpha == 0.0F && !st.Visible,
+                    "cutscene skip fade: returns cleanly to zero after 1-frame blip");
+
+            // Sustained cutscene ramps alpha smoothly 0 -> 1 over ~0.25s.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            float lastAlpha = 0.0F;
+            bool sawPartialAlpha = false;
+            for (int i = 0; i < 30; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+                Require(st.Alpha >= lastAlpha, "cutscene skip fade: fade-in alpha is monotonic");
+                if (st.Alpha > 0.05F && st.Alpha < 0.95F) sawPartialAlpha = true;
+                lastAlpha = st.Alpha;
+            }
+            Require(sawPartialAlpha && st.Visible && st.Alpha >= 0.99F,
+                    "cutscene skip fade: reaches full alpha smoothly with intermediate frames");
+
+            // Cutscene end fades out smoothly 1 -> 0 while preserving mode/label.
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            bool sawPartialFadeOut = false;
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+                if (st.Alpha > 0.05F && st.Alpha < 0.95F) {
+                    sawPartialFadeOut = true;
+                    Require(st.Visible && st.Mode == CutsceneSkipTriggerMode::HoldPlus,
+                            "cutscene skip fade: preserves last mode while fading out");
+                }
+            }
+            Require(sawPartialFadeOut && !st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip fade: fades out smoothly to 0");
+
+            // Settings / host modal suppression: QueryStatus MUST NOT be called!
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            for (int i = 0; i < 25; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+            }
+            Require(st.Visible && st.Alpha >= 0.99F, "cutscene skip suppress: visible before Settings");
+            const int queriesBeforeSuppress = mock.QueryCalls;
+            t += kDt;
+            st = ctrl.Step(provider, {t, true, true, false}); // Suppressed=true, PlusHeld=true
+            Require(mock.QueryCalls == queriesBeforeSuppress && !st.Visible && st.Alpha == 0.0F &&
+                        !st.ConsumePlus && mock.TriggerCalls == 0,
+                    "cutscene skip suppress: Settings open suppresses pill and skips QueryStatus");
+            t += kDt;
+            st = ctrl.Step(provider, {t, true, true, false});
+            Require(mock.QueryCalls == queriesBeforeSuppress,
+                    "cutscene skip suppress: QueryStatus stays uncalled while suppressed");
+            // Unsuppress while + is still held -> must NOT fire on exit from Settings!
+            mock.Status.Mode = CutsceneSkipTriggerMode::PressPlus;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.QueryCalls == queriesBeforeSuppress + 1 && mock.TriggerCalls == 0,
+                    "cutscene skip suppress: holding + while closing Settings never triggers skip");
+        }
+
+        // 4. Pill geometry at 720p & 1080p: safe margins and bottom-right FPS clearance.
+        {
+            const auto checkGeom = [&](float w, float h) {
+                // Match ComputeCornerHudPillMetrics(h).
+                const float fpsFont = std::max(14.0F, std::round(h / 40.0F));
+                const float fpsPadY = std::round(fpsFont * 0.22F);
+                const float fpsPillH = fpsFont + fpsPadY * 2.0F;
+                const float fpsMarginY = std::round(h * 0.010F);
+                const float fpsGap = std::round(h * 0.008F);
+                const auto plain = ComputeCutsceneSkipPillLayout(w, h, 120.0F * (h / 720.0F), 1.0F, false);
+                const auto withFps = ComputeCutsceneSkipPillLayout(
+                    w, h, 120.0F * (h / 720.0F), 1.0F, true, fpsPillH, fpsMarginY, fpsGap);
+                const auto withFpsDefaults = ComputeCutsceneSkipPillLayout(
+                    w, h, 120.0F * (h / 720.0F), 1.0F, true);
+                const float fpsTop = h - fpsMarginY - fpsPillH;
+                Require(plain.Valid() && plain.X >= 0.0F && plain.Y >= 0.0F &&
+                            plain.X + plain.W <= w && plain.Y + plain.H <= h,
+                        "cutscene skip layout: pill fits cleanly inside viewport");
+                Require(withFps.Valid() && (withFps.Y + withFps.H) < fpsTop &&
+                            withFps.Y < plain.Y &&
+                            withFpsDefaults.Valid() && (withFpsDefaults.Y + withFpsDefaults.H) < fpsTop,
+                        "cutscene skip layout: lifts cleanly above bottom-right FPS pill");
+                Require(plain.ContainsPoint(plain.BadgeCenterX, plain.BadgeCenterY) &&
+                            !plain.ContainsPoint(plain.X - 2.0F, plain.Y),
+                        "cutscene skip layout: ContainsPoint hit-test accurate");
+            };
+            checkGeom(1280.0F, 720.0F);
+            checkGeom(1920.0F, 1080.0F);
+        }
+
+        // 5. Complete 12-language pure-ASCII i18n & GB2312 / Big5 L1 CJK coverage.
+        {
+            using Sm3dlNativeGame::Big5CommonTraditionalChineseRanges;
+            using Sm3dlNativeGame::CjkRangeContainsCodepoint;
+            using Sm3dlNativeGame::CollectUiGlyphCorpus;
+            using Sm3dlNativeGame::Gb2312SimplifiedChineseRanges;
+            using Sm3dlNativeGame::TranslateUiCStr;
+            using Sm3dlNativeGame::TranslateUiText;
+
+            constexpr std::array<const char*, 3> kSkipKeys = {
+                "Skip", "Hold to skip", "Skipping...",
+            };
+            constexpr std::array<const char*, 11> kNonEnLangs = {
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            for (const char* key : kSkipKeys) {
+                Require(TranslateUiText(key, "en") == nullptr &&
+                            std::string_view(TranslateUiCStr(key, "en")) == key,
+                        "cutscene skip i18n: English returns pass-through");
+                for (const char* lang : kNonEnLangs) {
+                    const char* tr = TranslateUiText(key, lang);
+                    Require(tr != nullptr && tr[0] != '\0' && std::string_view(tr) != key,
+                            (std::string("cutscene skip i18n: missing translation for '") + key +
+                             "' in " + lang).c_str());
+                }
+            }
+
+            const auto checkHanziCovered = [](const char* utf8, const uint16_t* ranges) -> bool {
+                if (utf8 == nullptr) return false;
+                const auto* p = reinterpret_cast<const unsigned char*>(utf8);
+                size_t hanzi = 0U;
+                while (*p != 0U) {
+                    uint32_t cp = 0U;
+                    if (*p < 0x80U) {
+                        cp = *p++;
+                    } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                             (static_cast<uint32_t>(p[1]) & 0x3FU);
+                        p += 2;
+                    } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                             ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                             (static_cast<uint32_t>(p[2]) & 0x3FU);
+                        p += 3;
+                    } else {
+                        return false;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++hanzi;
+                        if (!CjkRangeContainsCodepoint(ranges, cp)) return false;
+                    }
+                }
+                return hanzi > 0U;
+            };
+
+            const std::string cnCorpus = CollectUiGlyphCorpus("zh-Hans");
+            const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+            for (const char* key : kSkipKeys) {
+                const char* cn = TranslateUiText(key, "zh-Hans");
+                const char* tw = TranslateUiText(key, "zh-Hant");
+                Require(checkHanziCovered(cn, Gb2312SimplifiedChineseRanges()) &&
+                            cnCorpus.find(cn) != std::string::npos,
+                        "cutscene skip i18n: zh-Hans covered by GB2312 and UI glyph corpus");
+                Require(checkHanziCovered(tw, Big5CommonTraditionalChineseRanges()) &&
+                            twCorpus.find(tw) != std::string::npos,
+                        "cutscene skip i18n: zh-Hant covered by Big5 L1 and UI glyph corpus");
+            }
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

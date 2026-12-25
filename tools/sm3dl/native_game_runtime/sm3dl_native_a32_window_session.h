@@ -968,6 +968,10 @@ private:
   StarboardCtr::TitleOverlayInputResult titleOverlayLastResult{};
   StarboardCtr::TitleOverlayRepeat titleOverlayRepeat{};
   StarboardCtr::TitleOverlaySwallowLatch titleOverlaySwallowLatch{};
+  // Shared cutscene skip controller and latest frame state (starboard_cutscene_skip.h).
+  StarboardCtr::CutsceneSkipController cutsceneSkipController{};
+  StarboardCtr::CutsceneSkipFrameState cutsceneSkipState{};
+  bool cutsceneSkipPrevPointerDown = false;
   bool bottomScreenOverlayConsumeB = false;
   bool bottomScreenOverlaySyntheticTouch = false;
   uint16_t bottomScreenOverlaySyntheticTouchX = 0U;
