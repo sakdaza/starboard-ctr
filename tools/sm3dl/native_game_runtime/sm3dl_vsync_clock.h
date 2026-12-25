@@ -368,13 +368,20 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
          !wasValid && nowValid;
 }
 
-// Detects a sustained 2-deep swapchain FIFO backlog while already anchored on
-// an Acquire VSync source (e.g. after a brief mid-gameplay hitch queues an
-// extra frame into a 3-image swapchain).
-// Only drains Acquire-clock backlogs: DisplayEvent hardware VSync already
-// locks presentation to the display refresh, and firing a +1 period drain on
-// DisplayEvent injects visible 33.3 ms (17.2 ms pill) spikes whenever normal
-// 10-13 ms docked GPU frames pipeline past VBlank.
+// Detects a sustained 2-deep swapchain FIFO backlog while anchored on either
+// an Acquire VSync source or a DisplayEvent hardware VSync source (e.g. after
+// a dock/undock or boot hitch fills a 3-image NVFlinger swapchain to depth 2,
+// locking in +16.67 ms hidden queue latency and starving Stage 2 frame delay).
+//
+// On DisplayEvent, normal heavy 8.5-13 ms docked GPU frames can pipeline past
+// VBlank without being stuck in a 2-deep FIFO, so DisplayEvent only drains on
+// two unmistakable hard-stuck FIFO-2 signatures while !tailFinishedBeforeSwap:
+//  1. Sustained CPU dequeue block (cpuAcquireWaitMs in [1.6, 20.0] ms) with
+//     gpuBusyMs < 12.0 ms for kDisplayEventCpuConsecutiveFrames (30 frames).
+//  2. Sustained light-GPU NVFlinger lock (gpuBusyMs < 8.0 ms,
+//     gpuAcquireWaitMs in [6.0, 20.0] ms, gpuBusyMs + gpuAcquireWaitMs >= 15.0)
+//     for kDisplayEventGpuConsecutiveFrames (60 frames), with a 300-frame
+//     cooldown.
 class SwapchainBacklogDrainTracker {
 public:
   static constexpr double kMinAcquireWaitMs = 1.6;
@@ -383,15 +390,21 @@ public:
   static constexpr uint32_t kConsecutiveFrames = 16U;
   static constexpr uint32_t kCooldownFrames = 120U;
 
+  static constexpr double kDisplayEventMaxCpuBlockGpuBusyMs = 12.0;
+  static constexpr double kDisplayEventMaxGpuLockBusyMs = 8.0;
+  static constexpr double kDisplayEventMinGpuAcquireWaitMs = 6.0;
+  static constexpr double kDisplayEventMinTotalSpanMs = 15.0;
+  static constexpr uint32_t kDisplayEventCpuConsecutiveFrames = 30U;
+  static constexpr uint32_t kDisplayEventGpuConsecutiveFrames = 60U;
+  static constexpr uint32_t kDisplayEventCooldownFrames = 300U;
+
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
                              uint32_t swapchainImages,
                              double cpuAcquireWaitMs,
                              double gpuBusyMs,
                              double gpuAcquireWaitMs = 0.0,
                              bool tailFinishedBeforeSwap = true) noexcept {
-    (void)gpuAcquireWaitMs;
-    (void)tailFinishedBeforeSwap;
-    if (!anchored || source != VsyncClockSource::Acquire ||
+    if (!anchored || source == VsyncClockSource::None ||
         swapchainImages < 3U) {
       mStreak = 0U;
       mCooldown = 0U;
@@ -402,20 +415,53 @@ public:
       mStreak = 0U;
       return false;
     }
-    const bool validAcquire =
+    const bool validCpuAcquire =
         std::isfinite(cpuAcquireWaitMs) &&
         cpuAcquireWaitMs >= kMinAcquireWaitMs &&
         cpuAcquireWaitMs <= kMaxAcquireWaitMs;
-    const bool gpuWithinBudget =
-        std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
-        gpuBusyMs < kMaxGpuBusyMs;
-    if (validAcquire && gpuWithinBudget) {
-      ++mStreak;
-      if (mStreak >= kConsecutiveFrames) {
-        mStreak = 0U;
-        mCooldown = kCooldownFrames;
-        return true;
+    if (source == VsyncClockSource::Acquire) {
+      const bool gpuWithinBudget =
+          std::isfinite(gpuBusyMs) && gpuBusyMs >= 0.0 &&
+          gpuBusyMs < kMaxGpuBusyMs;
+      if (validCpuAcquire && gpuWithinBudget) {
+        ++mStreak;
+        if (mStreak >= kConsecutiveFrames) {
+          mStreak = 0U;
+          mCooldown = kCooldownFrames;
+          return true;
+        }
+        return false;
       }
+      mStreak = 0U;
+      return false;
+    }
+    if (source == VsyncClockSource::DisplayEvent) {
+      if (tailFinishedBeforeSwap || !std::isfinite(gpuBusyMs) ||
+          gpuBusyMs < 0.0) {
+        mStreak = 0U;
+        return false;
+      }
+      const bool cpuBlockedFifo2 =
+          validCpuAcquire && gpuBusyMs < kDisplayEventMaxCpuBlockGpuBusyMs;
+      const bool lightGpuLockedFifo2 =
+          gpuBusyMs < kDisplayEventMaxGpuLockBusyMs &&
+          std::isfinite(gpuAcquireWaitMs) &&
+          gpuAcquireWaitMs >= kDisplayEventMinGpuAcquireWaitMs &&
+          gpuAcquireWaitMs <= kMaxAcquireWaitMs &&
+          (gpuBusyMs + gpuAcquireWaitMs) >= kDisplayEventMinTotalSpanMs;
+      if (cpuBlockedFifo2 || lightGpuLockedFifo2) {
+        ++mStreak;
+        const uint32_t threshold = cpuBlockedFifo2
+                                       ? kDisplayEventCpuConsecutiveFrames
+                                       : kDisplayEventGpuConsecutiveFrames;
+        if (mStreak >= threshold) {
+          mStreak = 0U;
+          mCooldown = kDisplayEventCooldownFrames;
+          return true;
+        }
+        return false;
+      }
+      mStreak = 0U;
       return false;
     }
     mStreak = 0U;

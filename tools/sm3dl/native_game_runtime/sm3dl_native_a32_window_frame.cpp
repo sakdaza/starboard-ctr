@@ -110,15 +110,17 @@ public:
     mWrite.store(next, std::memory_order_release);
   }
 
-  void Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
+  bool Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
     uint32_t read = mRead.load(std::memory_order_relaxed);
     const uint32_t write = mWrite.load(std::memory_order_acquire);
+    const bool drained = read != write;
     while (read != write) {
       const auto &entry = mEntries[read];
       delay.ObserveRenderHeadroom(entry.Bucket, entry.Sample);
       read = (read + 1U) & kMask;
     }
     mRead.store(read, std::memory_order_release);
+    return drained;
   }
 
   void Clear() noexcept {
@@ -1507,6 +1509,22 @@ bool NativeA32WindowSession::RunFrame() {
     return value == nullptr || value[0] != '0';
 #endif
   }();
+  static const bool inputFrameDelayAdaptiveConfigured = [] {
+#if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("input_frame_delay_adaptive")) return true;
+    const std::string adaptivePath =
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_frame_delay_adaptive");
+    if (std::FILE *file = std::fopen(adaptivePath.c_str(), "rb")) {
+      const int first = std::fgetc(file);
+      std::fclose(file);
+      return first != '0';
+    }
+    return true;
+#else
+    const char *value = std::getenv("SM3DL_INPUT_FRAME_DELAY_ADAPTIVE");
+    return value == nullptr || value[0] != '0';
+#endif
+  }();
   static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
   static std::string lastDelayStageName;
   if (runFrameCount == 0U || resumeDiscontinuity) {
@@ -1524,12 +1542,13 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
     }
   }
+  inputFrameDelay.SetUnifiedAdaptiveEnabled(inputFrameDelayAdaptiveConfigured);
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
       renderStream.CurrentMode() ==
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker &&
       renderStream.MaxFramesInFlight() == 1U);
-  gRenderHeadroomQueue.Drain(inputFrameDelay);
+  (void)gRenderHeadroomQueue.Drain(inputFrameDelay);
   using DelayBucket = Sm3dlNativeGame::InputFrameDelay::CadenceBucket;
   const DelayBucket predictedDelayBucket =
       !guestInterpolationEnabled
@@ -1564,9 +1583,30 @@ bool NativeA32WindowSession::RunFrame() {
         std::max(0.0, plannedTotalDelayMs - startOffsetPastBoundaryMs);
     if (targetSleepMs >= 0.5) {
       const auto sleepStart = std::chrono::steady_clock::now();
-      const auto wakeDeadline =
+      auto wakeDeadline =
           sleepStart +
           std::chrono::microseconds(static_cast<int64_t>(targetSleepMs * 1000.0));
+      // When unified Stage 2 sleeps past the previous render completion
+      // boundary D_{K-1} (total delay > 1 display period), check the lock-free
+      // headroom queue once right after D_{K-1} so any sudden GPU/deadline
+      // spike on frame K-1 aborts the remaining Stage 2 sleep in 0 frames.
+      const double singlePeriodMs =
+          realtimePacer.TargetRateHz() > 0U
+              ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
+              : 1000.0 / 60.0;
+      const double expectedPrevRenderEndMs =
+          std::max(0.0,
+                   singlePeriodMs *
+                           (predictedDelayBucket == DelayBucket::Pair ? 2.0 : 1.0) -
+                       startOffsetPastBoundaryMs) +
+          0.35;
+      const bool checkHeadroomMidSleep =
+          plannedStage2DelayMs > 0.0 &&
+          expectedPrevRenderEndMs + 0.75 < targetSleepMs;
+      const auto midSleepCheckAt =
+          sleepStart +
+          std::chrono::microseconds(
+              static_cast<int64_t>(expectedPrevRenderEndMs * 1000.0));
       // Donate idle input-delay sleep time to ready background threads (e.g.
       // async region/asset streamers) using small slices, stopping with >=0.8 ms
       // margin before wakeDeadline so live input polling keeps identical phase.
@@ -1587,7 +1627,11 @@ bool NativeA32WindowSession::RunFrame() {
             gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
         const std::atomic<bool> *const idleGxAttention =
             idleGxWorker != nullptr ? &idleGxWorker->Attention() : nullptr;
-        const auto boostStop = wakeDeadline - std::chrono::microseconds(800);
+        const auto boostStop =
+          checkHeadroomMidSleep
+              ? std::min(wakeDeadline - std::chrono::microseconds(800),
+                         midSleepCheckAt)
+              : (wakeDeadline - std::chrono::microseconds(800));
         constexpr unsigned kMaxIdleSlices = 16U;
         bool ranIdleBoost = false;
         for (unsigned slice = 0U; slice < kMaxIdleSlices; ++slice) {
@@ -1645,14 +1689,39 @@ bool NativeA32WindowSession::RunFrame() {
         }
       }
       const auto nowAfterBoost = std::chrono::steady_clock::now();
-      if (nowAfterBoost < wakeDeadline) {
+      bool abortedStage2MidSleep = false;
+      if (checkHeadroomMidSleep && nowAfterBoost < wakeDeadline) {
+        if (nowAfterBoost < midSleepCheckAt) {
+          std::this_thread::sleep_until(midSleepCheckAt);
+        }
+        if (gRenderHeadroomQueue.Drain(inputFrameDelay)) {
+          const double refreshedStage1Ms =
+              inputFrameDelay.Stage1DelayMs(predictedDelayBucket);
+          const double refreshedTotalMs =
+              inputFrameDelay.DelayMs(predictedDelayBucket);
+          if (refreshedTotalMs + 0.05 < plannedTotalDelayMs) {
+            plannedStage1DelayMs = refreshedStage1Ms;
+            plannedStage2DelayMs =
+                std::max(0.0, refreshedTotalMs - refreshedStage1Ms);
+            const double refreshedSleepMs =
+                std::max(0.0, refreshedTotalMs - startOffsetPastBoundaryMs);
+            wakeDeadline =
+                sleepStart +
+                std::chrono::microseconds(
+                    static_cast<int64_t>(refreshedSleepMs * 1000.0));
+            abortedStage2MidSleep = true;
+          }
+        }
+      }
+      const auto nowBeforeFinalSleep = std::chrono::steady_clock::now();
+      if (nowBeforeFinalSleep < wakeDeadline) {
 #if defined(__SWITCH__)
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(250);
 #else
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(500);
 #endif
         const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
-        if (nowAfterBoost < sleepTarget) {
+        if (nowBeforeFinalSleep < sleepTarget) {
           std::this_thread::sleep_until(sleepTarget);
         }
         while (std::chrono::steady_clock::now() < wakeDeadline) {
@@ -1668,6 +1737,12 @@ bool NativeA32WindowSession::RunFrame() {
           std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - sleepStart)
               .count());
+      if (abortedStage2MidSleep) {
+        plannedStage2DelayMs = std::max(
+            plannedStage2DelayMs,
+            std::max(0.0, (startOffsetPastBoundaryMs + actualSleptDelayMs) -
+                              plannedStage1DelayMs));
+      }
     }
   }
   const double effectiveDelayFromBoundaryMs =
@@ -3403,7 +3478,9 @@ bool NativeA32WindowSession::RunFrame() {
         inputLatency.StepPresented(pollTime, leadMode == 0, swappedAt);
       }
     } else if (stepPicture) {
-      inputLatency.SingleStepPresented(pollTime, leadMode, swappedAt);
+      const int effectiveLeadMode =
+          (leadMode == 1 && !latestVisualTransitionContinuous) ? 2 : leadMode;
+      inputLatency.SingleStepPresented(pollTime, effectiveLeadMode, swappedAt);
     } else if (presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
                presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced)) {
       inputLatency.SingleInBetweenPresented(swappedAt);

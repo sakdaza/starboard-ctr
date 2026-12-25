@@ -578,7 +578,17 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                     CurrentStepPollTime())
           .count();
-  if (liveInputActive && (clockSeconds > 0.00015 || elapsedSincePollSec > 0.00025)) {
+#if defined(__SWITCH__)
+  // SwitchNpadFifoReader reads Horizon's 200 Hz lock-free Npad shared memory
+  // without taking SDL's joystick mutex (~5 us), so a tighter 0.10 ms refresh
+  // window keeps guest hid:USER state sub-0.1 ms fresh right before read.
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00010;
+#else
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00025;
+#endif
+  if (liveInputActive &&
+      (clockSeconds > 0.00015 ||
+       elapsedSincePollSec > kLateHidRefreshElapsedThresholdSec)) {
     uint32_t freshResolved = 0U;
     if (RefreshLivePadButtonsForHid(nativeControlPollingState, &freshResolved)) {
       const uint32_t mutableMask =
