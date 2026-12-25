@@ -4604,10 +4604,13 @@ void TestCtrWidescreenFilter() {
         expectedLeft.WideSide = -1.0F;
         const auto expectedStereoVp = CtrUpperScreenViewportFor(expectedLeft, kWide);
         Require(upperCalBatch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                    upperCalBatch.Draws[3].Packet.CompositionDomain == Sm3dlPicaCompositionDomain::Ui &&
                     upperCalBatch.Draws[3].State.Viewport.CornerX == expectedStereoVp.CornerX &&
                     upperCalBatch.Draws[3].State.Viewport.CornerY == expectedStereoVp.CornerY &&
                     Near(upperCalBatch.Draws[3].Packet.VertexShader.FloatUniforms[87][1], 1.0F / kWide, 1e-4F),
-                "stereo relocated upper HUD must match CtrUpperScreenViewportFor(wide) and scale projection row by 1/kWide");
+                "stereo relocated upper HUD must match CtrUpperScreenViewportFor(wide), tag Ui domain, and scale projection row by 1/kWide");
+        Require(upperCalBatch.Draws[0].Packet.CompositionDomain != Sm3dlPicaCompositionDomain::Ui,
+                "depth-tested 3D perspective world draw must not be tagged with Ui CompositionDomain");
 
         CtrUpperScreenPlacement expectedRight{};
         expectedRight.Moves = true;
@@ -9871,6 +9874,61 @@ int main() {
                     wf.Stats().ComposedLowerHudFrames == composedBeforeClear + 1U &&
                     wf.Stats().LiftedLowerHudDraws == liftedBeforeClear + 2U,
                 "LowerHudSuppressOnLowerDimOverlay must restore lifted lower HUD once dim scrim clears");
+        // Fading post-dialogue dim quads below the opacity threshold (< 0.20) via TEV constant
+        // alpha or blend constant alpha must NOT suppress lifted lower HUD.
+        {
+            auto makeTevDim = [&](uint8_t alphaByte) {
+                Sm3dlPicaDrawPacket p = dimOverlay;
+                p.Registers[0x0C0U] = 0x00EE00EEU; // stage 0 RGB & Alpha = Constant (14)
+                p.Registers[0x0C1U] = 0x00000000U;
+                p.Registers[0x0C2U] = 0x00000000U; // Replace
+                p.Registers[0x0C3U] = (static_cast<uint32_t>(alphaByte) << 24U);
+                constexpr std::array<uint16_t, 5> kPass{0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+                for (uint16_t base : kPass) {
+                    p.Registers[base + 0U] = 0x00FF00FFU; // Previous (15)
+                    p.Registers[base + 2U] = 0x00000000U; // Replace
+                }
+                return p;
+            };
+            // Faint 4% TEV dim tail (10/255 = 0.039 < 0.20): must keep HUD visible.
+            const uint64_t composedBeforeFaintTev = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(10U)});
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(10U)});
+            Require(wf.Stats().ComposedLowerHudFrames == composedBeforeFaintTev + 2U,
+                    "faint TEV dim quad (< 0.20 alpha) must not suppress lifted lower HUD");
+            // Visible 50% TEV dim scrim (128/255 = 0.502 >= 0.20): must suppress on next frame.
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(128U)});
+            const uint64_t composedDuringStrongTev = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(128U)});
+            Require(wf.Stats().ComposedLowerHudFrames == composedDuringStrongTev,
+                    "opaque TEV dim scrim (>= 0.20 alpha) must suppress lifted lower HUD");
+            // As soon as the TEV dim fades below 0.20 (16/255 = 0.063), HUD must restore immediately.
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(16U)});
+            const uint64_t composedBeforeTailRestore = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, makeTevDim(16U)});
+            Require(wf.Stats().ComposedLowerHudFrames == composedBeforeTailRestore + 1U,
+                    "lower HUD must restore immediately when TEV dim fades below 0.20");
+            // Blend-constant alpha dim quad (Dst=OneMinusConstantAlpha, 0x103 alpha):
+            // 16/255 (< 0.20) must not suppress, 128/255 (>= 0.20) must suppress.
+            Sm3dlPicaDrawPacket faintBlendConst = dimOverlay;
+            faintBlendConst.Registers[0x101U] = (13U << 20U) | (12U << 16U);
+            faintBlendConst.Registers[0x103U] = (16U << 24U);
+            const uint64_t composedBeforeFaintConst = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, faintBlendConst});
+            (void)runCustomLower({standaloneGem, digit1, faintBlendConst});
+            Require(wf.Stats().ComposedLowerHudFrames == composedBeforeFaintConst + 2U,
+                    "faint blend-constant dim quad (< 0.20 alpha) must not suppress lifted lower HUD");
+            Sm3dlPicaDrawPacket strongBlendConst = faintBlendConst;
+            strongBlendConst.Registers[0x103U] = (128U << 24U);
+            (void)runCustomLower({standaloneGem, digit1, strongBlendConst});
+            const uint64_t composedDuringStrongConst = wf.Stats().ComposedLowerHudFrames;
+            (void)runCustomLower({standaloneGem, digit1, strongBlendConst});
+            Require(wf.Stats().ComposedLowerHudFrames == composedDuringStrongConst,
+                    "visible blend-constant dim quad (>= 0.20 alpha) must suppress lifted lower HUD");
+            // Clean up lower dim state for subsequent tests.
+            (void)runCustomLower({standaloneGem, digit1});
+            (void)runCustomLower({standaloneGem, digit1});
+        }
 
         // Verify unified display-transfer classification & OutlinePixels / RequireLowerHudMatch:
         // (1) Tiled (dontSwizzle=1, bit 5) and 2:1 XY bloom (scaling=2, bits 24..25) transfers

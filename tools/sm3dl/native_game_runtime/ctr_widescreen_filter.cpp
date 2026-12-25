@@ -1005,7 +1005,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             if (mLowerHudSuppressOnLowerDimOverlay && measured &&
                 drawW >= 316.0F && drawH >= 236.0F &&
                 mCurrentLowerMatchedHudMask != 0U &&
-                IsAlphaBlendedDimQuad(registers)) {
+                IsAlphaBlendedDimQuad(registers) &&
+                EstimateDimOverlayOpacity(registers, shader, floatUniforms, defaultAttrs,
+                                          indexed, pagedRegisters) >= kLowerDimOverlayMinAlpha) {
                 mCurrentLowerDimOverlaySeen = true;
             }
             const CtrTitleProfile::LowerHudRegion* matched = nullptr;
@@ -1562,6 +1564,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     if (mWideFactor > 1.0F) {
                         mQueue.SetNextDrawWidescreen(1U, 0.0F);
                     }
+                    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     ++mStats.UpperOrthoStretchedDraws;
                     return true;
                 }
@@ -1612,6 +1615,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     if (mWideFactor > 1.0F) {
                         mQueue.SetNextDrawWidescreen(1U, 0.0F);
                     }
+                    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     ++mStats.UpperOrthoStretchedDraws;
                     if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                         const int32_t rIdx = static_cast<int32_t>(match.Region - mUpperHudRegions.data());
@@ -1668,6 +1672,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     if (mWideFactor > 1.0F) {
                         mQueue.SetNextDrawWidescreen(1U, 0.0F);
                     }
+                    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     ++mStats.UpperOrthoStretchedDraws;
                     if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                         EmitUiDrawDump(registers, "upper", "stretch", -5, left, top, right, bottom,
@@ -1697,6 +1702,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                    true, left, top, right, bottom, 0.0F, false);
                 }
                 if (!IsAdditiveBlendQuad(registers)) {
+                    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     NoteUpperUiBounds(left, right, top, bottom, 0.0F);
                 }
             }
@@ -2379,6 +2385,7 @@ void CtrWidescreenFilter::ApplyUpperHudRelocation(const CtrTitleProfile::UpperHu
             mQueue.SetNextDrawWidescreen(2U, -r.WideSide);
         }
     }
+    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
     if (r.ClipToSourceRegion) {
         const auto clampPx = [](float v, float limit) -> uint16_t {
             return static_cast<uint16_t>(std::clamp(v, 0.0F, limit));
@@ -2474,6 +2481,7 @@ CtrWidescreenFilter::UpperModalPanelOutcome CtrWidescreenFilter::TryApplyUpperMo
             mQueue.SetNextDrawWidescreen(2U, -cfg.WideSide);
         }
     }
+    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
     ++mStats.TransformedUpperDialogDraws;
     return UpperModalPanelOutcome::Relocated;
 }
@@ -2612,6 +2620,7 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
             mQueue.SetNextDrawWidescreen(2U, 0.0F);
         }
     }
+    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
     const float tLeft = cfg.TargetX + (left - cfg.AnchorX) * cfg.Scale;
     const float tRight = cfg.TargetX + (right - cfg.AnchorX) * cfg.Scale;
     const float tTop = targetY + (top - anchorY) * cfg.Scale;
@@ -2674,6 +2683,7 @@ bool CtrWidescreenFilter::TryApplyUpperDimModalTransform(const std::array<uint32
         }
         ++mStats.UpperOrthoCenteredDraws;
     }
+    mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
     NoteUpperUiBounds(cx + (left - cx) * s, cx + (right - cx) * s,
                       cy + (top - cy) * s, cy + (bottom - cy) * s, 0.0F);
     return true;
@@ -2893,6 +2903,190 @@ void CtrWidescreenFilter::StageHudViewportLinear(const Sm3dlPicaViewportState& e
         tag.Linear.SlopeCornerY = (vpAt1[3] - vpAt075[3]) * kInvDelta;
     }
     mStagedHudViewportTag = tag;
+}
+
+std::array<float, 4> CtrWidescreenFilter::EvaluateDimOverlayTevColor(
+    const std::array<uint32_t, 0x300>& registers,
+    const std::array<float, 4>& vertexColor) noexcept {
+    constexpr std::array<uint16_t, 6> kStageRegs{
+        0x0C0U, 0x0C8U, 0x0D0U, 0x0D8U, 0x0F0U, 0x0F8U};
+    bool anyProgrammed = false;
+    for (const uint16_t base : kStageRegs) {
+        if (registers[base] != 0U || registers[base + 1U] != 0U ||
+            registers[base + 2U] != 0U || registers[base + 3U] != 0U) {
+            anyProgrammed = true;
+            break;
+        }
+    }
+    if (!anyProgrammed) {
+        return vertexColor;
+    }
+    const auto decodeRgba8 = [](uint32_t raw) noexcept -> std::array<float, 4> {
+        return {
+            static_cast<float>(raw & 0xFFU) / 255.0F,
+            static_cast<float>((raw >> 8U) & 0xFFU) / 255.0F,
+            static_cast<float>((raw >> 16U) & 0xFFU) / 255.0F,
+            static_cast<float>((raw >> 24U) & 0xFFU) / 255.0F,
+        };
+    };
+    const auto clamp01 = [](float v) noexcept -> float {
+        return std::clamp(v, 0.0F, 1.0F);
+    };
+    constexpr std::array<float, 4> kWhite{1.0F, 1.0F, 1.0F, 1.0F};
+    std::array<float, 4> combinerBuffer{0.0F, 0.0F, 0.0F, 0.0F};
+    std::array<float, 4> nextBuffer = decodeRgba8(registers[0x0FDU]);
+    std::array<float, 4> previous{0.0F, 0.0F, 0.0F, 0.0F};
+    const uint32_t bufferUpdate = registers[0x0E0U];
+
+    const auto selectSource = [&](uint32_t selector, const std::array<float, 4>& stageConst) noexcept
+        -> std::array<float, 4> {
+        switch (selector) {
+            case 0U: return vertexColor;
+            case 1U: return kWhite;
+            case 2U: return {0.0F, 0.0F, 0.0F, 0.0F};
+            case 3U:
+            case 4U:
+            case 5U:
+            case 6U: return kWhite;
+            case 13U: return combinerBuffer;
+            case 14U: return stageConst;
+            case 15U: return previous;
+            default: return {0.0F, 0.0F, 0.0F, 0.0F};
+        }
+    };
+    const auto colorOp = [](const std::array<float, 4>& v, uint32_t op) noexcept -> std::array<float, 3> {
+        std::array<float, 3> out{v[0], v[1], v[2]};
+        switch (op & 14U) {
+            case 2U: out = {v[3], v[3], v[3]}; break;
+            case 4U: out = {v[0], v[0], v[0]}; break;
+            case 8U: out = {v[1], v[1], v[1]}; break;
+            case 12U: out = {v[2], v[2], v[2]}; break;
+            default: break;
+        }
+        if ((op & 1U) != 0U) {
+            out = {1.0F - out[0], 1.0F - out[1], 1.0F - out[2]};
+        }
+        return out;
+    };
+    const auto alphaOp = [](const std::array<float, 4>& v, uint32_t op) noexcept -> float {
+        const float raw = op < 2U ? v[3] : (op < 4U ? v[0] : (op < 6U ? v[1] : v[2]));
+        return (op & 1U) != 0U ? (1.0F - raw) : raw;
+    };
+    const auto combineScalar = [](uint32_t op, float a, float b, float c) noexcept -> float {
+        switch (op) {
+            case 0U: return a;
+            case 1U: return a * b;
+            case 2U: return a + b;
+            case 3U: return a + b - 0.5F;
+            case 4U: return a * c + b * (1.0F - c);
+            case 5U: return a - b;
+            case 8U: return a * b + c;
+            case 9U: return std::min(a + b, 1.0F) * c;
+            default: return 0.0F;
+        }
+    };
+
+    for (size_t stage = 0U; stage < kStageRegs.size(); ++stage) {
+        const uint16_t base = kStageRegs[stage];
+        const uint32_t srcWord = registers[base + 0U];
+        const uint32_t opWord = registers[base + 1U];
+        const uint32_t combWord = registers[base + 2U];
+        const auto stageConst = decodeRgba8(registers[base + 3U]);
+        const uint32_t scaleWord = registers[base + 4U];
+
+        std::array<std::array<float, 3>, 3> cIn{};
+        std::array<float, 3> aIn{};
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            uint32_t rgbSel = (srcWord >> (i * 4U)) & 15U;
+            uint32_t alphaSel = (srcWord >> (16U + i * 4U)) & 15U;
+            if (stage == 0U && i < 2U) {
+                if (rgbSel == 15U) rgbSel = (srcWord >> 8U) & 15U;
+                if (alphaSel == 15U) alphaSel = (srcWord >> 24U) & 15U;
+            }
+            cIn[i] = colorOp(selectSource(rgbSel, stageConst), (opWord >> (i * 4U)) & 15U);
+            aIn[i] = alphaOp(selectSource(alphaSel, stageConst), (opWord >> (12U + i * 4U)) & 7U);
+        }
+
+        const uint32_t rgbCombine = combWord & 15U;
+        const uint32_t alphaCombine = (combWord >> 16U) & 15U;
+        std::array<float, 3> rgbOut{};
+        if (rgbCombine == 6U || rgbCombine == 7U) {
+            const float dot = ((cIn[0][0] - 0.5F) * (cIn[1][0] - 0.5F) +
+                               (cIn[0][1] - 0.5F) * (cIn[1][1] - 0.5F) +
+                               (cIn[0][2] - 0.5F) * (cIn[1][2] - 0.5F)) * 4.0F;
+            const float clamped = clamp01(dot);
+            rgbOut = {clamped, clamped, clamped};
+        } else {
+            for (size_t k = 0U; k < 3U; ++k) {
+                rgbOut[k] = clamp01(combineScalar(rgbCombine, cIn[0][k], cIn[1][k], cIn[2][k]));
+            }
+        }
+        const float alphaOut =
+            (rgbCombine == 7U) ? rgbOut[0] : clamp01(combineScalar(alphaCombine, aIn[0], aIn[1], aIn[2]));
+        const uint32_t rgbScaleBits = scaleWord & 3U;
+        const uint32_t alphaScaleBits = (scaleWord >> 16U) & 3U;
+        const float rgbScale = static_cast<float>(rgbScaleBits < 3U ? (1U << rgbScaleBits) : 1U);
+        const float alphaScale = static_cast<float>(alphaScaleBits < 3U ? (1U << alphaScaleBits) : 1U);
+        previous = {
+            clamp01(rgbOut[0] * rgbScale),
+            clamp01(rgbOut[1] * rgbScale),
+            clamp01(rgbOut[2] * rgbScale),
+            clamp01(alphaOut * alphaScale),
+        };
+        combinerBuffer = nextBuffer;
+        if (stage < 4U) {
+            if ((bufferUpdate & (1U << (8U + stage))) != 0U) {
+                nextBuffer[0] = previous[0];
+                nextBuffer[1] = previous[1];
+                nextBuffer[2] = previous[2];
+            }
+            if ((bufferUpdate & (1U << (12U + stage))) != 0U) {
+                nextBuffer[3] = previous[3];
+            }
+        }
+    }
+    return previous;
+}
+
+float CtrWidescreenFilter::EstimateDimOverlayOpacity(
+    const std::array<uint32_t, 0x300>& registers,
+    const Sm3dlPicaShaderState& shader,
+    const std::array<std::array<float, 4>, 96>& floatUniforms,
+    const std::array<std::array<float, 4>, 16>& defaultAttrs,
+    bool indexed,
+    const Sm3dlPicaRegisterFile* pagedRegisters) {
+    const uint32_t dstRgb = (registers[0x101U] >> 20U) & 0xFU;
+    const uint32_t blendConst = registers[0x103U];
+    const float constR = static_cast<float>(blendConst & 0xFFU) / 255.0F;
+    const float constG = static_cast<float>((blendConst >> 8U) & 0xFFU) / 255.0F;
+    const float constB = static_cast<float>((blendConst >> 16U) & 0xFFU) / 255.0F;
+    const float constA = static_cast<float>((blendConst >> 24U) & 0xFFU) / 255.0F;
+    if (dstRgb == 13U) { // OneMinusConstantAlpha
+        return constA;
+    }
+    if (dstRgb == 12U) { // ConstantAlpha
+        return 1.0F - constA;
+    }
+    if (dstRgb == 11U) { // OneMinusConstantColor
+        return std::max({constR, constG, constB});
+    }
+    if (dstRgb == 10U) { // ConstantColor (dst * C dimming)
+        return 1.0F - std::min({constR, constG, constB});
+    }
+    std::array<float, 4> vertexColor{1.0F, 1.0F, 1.0F, 1.0F};
+    (void)MeasureDrawVertexColor(registers, shader, floatUniforms, defaultAttrs,
+                                 indexed, pagedRegisters, vertexColor);
+    const auto tevColor = EvaluateDimOverlayTevColor(registers, vertexColor);
+    if (dstRgb == 6U) { // SourceAlpha
+        return 1.0F - tevColor[3];
+    }
+    if (dstRgb == 3U) { // OneMinusSourceColor
+        return std::max({tevColor[0], tevColor[1], tevColor[2]});
+    }
+    if (dstRgb == 2U) { // SourceColor
+        return 1.0F - std::min({tevColor[0], tevColor[1], tevColor[2]});
+    }
+    return tevColor[3];
 }
 
 } // namespace Sm3dlNativeGame

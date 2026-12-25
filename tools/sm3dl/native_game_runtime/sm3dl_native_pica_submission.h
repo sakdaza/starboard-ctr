@@ -768,6 +768,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawWideCanvasShift = canvasShift;
         mNextDrawOverrideMask |= kOverrideWidescreen;
     }
+    void SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain domain) noexcept {
+        mNextDrawCompositionDomain = domain;
+        mNextDrawOverrideMask |= kOverrideCompositionDomain;
+    }
     // The next submitted draw has this row of its vertex shader's float
     // uniforms multiplied by `scale` in the packet the queue keeps (a
     // perspective projection's row of the presented horizontal axis, widened
@@ -1252,6 +1256,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     static constexpr uint32_t kOverrideVertexSlice = 1U << 14U;
     static constexpr uint32_t kOverrideFramebufferHeight = 1U << 15U;
     static constexpr uint32_t kOverrideViewportSubpixelShift = 1U << 16U;
+    static constexpr uint32_t kOverrideCompositionDomain = 1U << 17U;
     static constexpr uint32_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
@@ -1259,7 +1264,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
         kOverrideColorTarget | kOverrideGlyphOutline | kOverrideVertexSlice |
-        kOverrideFramebufferHeight | kOverrideViewportSubpixelShift;
+        kOverrideFramebufferHeight | kOverrideViewportSubpixelShift |
+        kOverrideCompositionDomain;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1326,6 +1332,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     uint16_t mNextDrawFramebufferHeight = 0U;
     float mNextDrawViewportSubpixelShiftX = 0.0F;
     float mNextDrawViewportSubpixelShiftY = 0.0F;
+    Sm3dlPicaCompositionDomain mNextDrawCompositionDomain = Sm3dlPicaCompositionDomain::Unknown;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     uint32_t mNextDisplayTransferInputPhysical = 0U;

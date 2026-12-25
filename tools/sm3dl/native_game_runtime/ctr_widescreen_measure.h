@@ -1733,6 +1733,74 @@ template <typename StateT, typename MemoryT>
     return true;
 }
 
+template <typename StateT, typename MemoryT>
+[[nodiscard]] bool MeasureVertexColorMaxAlphaUncached(
+    const StateT& state,
+    const MemoryT& memory,
+    const ShaderProgramView& shaderView,
+    const std::array<std::array<float, 4>, 16>& defaultAttrs,
+    const PositionRegInfo& colorInfo,
+    std::array<float, 4>& outColor) {
+    const uint32_t vertexCount = state.VertexInput.VertexCount;
+    if (!colorInfo.Found || vertexCount == 0U || vertexCount > kMaxMeasuredVertices ||
+        shaderView.FloatUniforms == nullptr || shaderView.IntegerUniforms == nullptr ||
+        shaderView.BooleanUniforms == nullptr || shaderView.Program.empty()) {
+        return false;
+    }
+    PicaVertexProgramCpuInput cpuIn{};
+    cpuIn.Program = shaderView.Program;
+    cpuIn.Swizzles = shaderView.Swizzles;
+    cpuIn.FloatUniforms = shaderView.FloatUniforms;
+    cpuIn.IntegerUniforms = shaderView.IntegerUniforms;
+    cpuIn.BooleanUniforms = shaderView.BooleanUniforms;
+    cpuIn.EntryPoint = state.ShaderInterface.VertexMainOffset;
+    cpuIn.ProgramIdentity = shaderView.ProgramIdentity;
+    cpuIn.SwizzleIdentity = shaderView.SwizzleIdentity;
+    PicaVertexProgramOutputSession session;
+    if (!session.Init(cpuIn, colorInfo.Register)) {
+        return false;
+    }
+    DrawVertexFetcher fetcher;
+    fetcher.Init(defaultAttrs, state, /*needFullBase=*/true);
+    if (fetcher.InvalidLayout) {
+        return false;
+    }
+    const uint32_t sampleCount = std::min<uint32_t>(vertexCount, 6U);
+    fetcher.PrepareBatch(state, memory, sampleCount);
+    std::array<std::array<float, 4>, 16> evalInputs{};
+    for (auto& reg : evalInputs) reg = {0.0F, 0.0F, 0.0F, 1.0F};
+    bool anyValid = false;
+    std::array<float, 4> best{0.0F, 0.0F, 0.0F, 0.0F};
+    for (uint32_t index = 0U; index < sampleCount; ++index) {
+        uint32_t vertex = 0U;
+        std::array<float, 4> raw{};
+        if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+            !fetcher.Fetch(defaultAttrs, state, memory, vertex, evalInputs) ||
+            !session.Eval(evalInputs, raw)) {
+            continue;
+        }
+        std::array<float, 4> rgba{
+            std::clamp(raw[colorInfo.Component[0]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[1]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[2]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[3]], 0.0F, 1.0F),
+        };
+        if (!std::isfinite(rgba[0]) || !std::isfinite(rgba[1]) ||
+            !std::isfinite(rgba[2]) || !std::isfinite(rgba[3])) {
+            continue;
+        }
+        if (!anyValid || rgba[3] > best[3]) {
+            best = rgba;
+            anyValid = true;
+        }
+    }
+    if (!anyValid) {
+        return false;
+    }
+    outColor = best;
+    return true;
+}
+
 // Bounded, zero-allocation-in-steady-state per-draw NDC bounds cache.
 // Layer 1 (zero-gather version hit): when native memory has no physical aliases
 // and program/swizzle mutation identities are tracked, verifies registers,

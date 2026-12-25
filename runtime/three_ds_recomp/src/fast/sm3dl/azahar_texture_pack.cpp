@@ -405,7 +405,7 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
                              : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    if (base.GenerateMipmaps && (base.Width > 1U || base.Height > 1U)) {
+    if (base.GenerateMipmaps && !base.UiTexture && (base.Width > 1U || base.Height > 1U)) {
         constexpr uint32_t kMaxReplacementMipLevels = 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData = pixelFormat == AzaharTexturePixelFormat::Rgba8 ? rgbaOut->data() : compactOut->data();
@@ -2584,7 +2584,10 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
 
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    if (generateMipmaps && (curW > 1U || curH > 1U)) {
+    // 2D UI textures are sampled near 1:1 with level-0 transparent-edge bleed;
+    // skip multi-level CPU mipmap chains so large UI atlases decode without
+    // stalling the background worker core.
+    if (generateMipmaps && !uiTexture && (curW > 1U || curH > 1U)) {
         constexpr uint32_t kMaxReplacementMipLevels = 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData =

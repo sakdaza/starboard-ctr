@@ -220,15 +220,15 @@ void TestAlwaysReducedNeverDrawsFull() {
 
 void TestProbeRefreshesAStaleEstimate() {
   auto governor = Make();
-  // The full in-between frame once cost far more than the step (an effect
-  // only the in-between frame had), then became as cheap as the step.
+  // The full in-between frame once cost more than the step (within the
+  // clamped ratio range), then became as cheap as the step.
   for (int pair = 0; pair < 20; ++pair)
-    Pair(governor, 10.0, [](auto level) { return Costs(level, 30.0, 30.0); });
+    Pair(governor, 13.0, [](auto level) { return Costs(level, 22.5, 22.5); });
   CHECK(governor.Level() == InterpolatedSampleLevel::Dropped);
   int full = 0;
   for (int pair = 0; pair < 400; ++pair) {
-    full += Pair(governor, 10.0, [](auto level) {
-              return Costs(level, 10.0, 10.0);
+    full += Pair(governor, 13.0, [](auto level) {
+              return Costs(level, 13.0, 13.0);
             }) == InterpolatedSampleLevel::Full
                 ? 1
                 : 0;
@@ -236,6 +236,43 @@ void TestProbeRefreshesAStaleEstimate() {
   CHECK(governor.Stats().Probes >= 1U);
   CHECK(governor.Level() == InterpolatedSampleLevel::Full);
   CHECK(full > 200);
+}
+
+void TestInterpolatedHitchOutlierAndRatioClampPreventDeadlock() {
+  // 1. A 140 ms texture/shader hitch on the very first interpolated frame
+  // must be ignored as an outlier instead of poisoning mRatio to 4+x and
+  // deadlocking 30 FPS for 20 seconds.
+  {
+    auto governor = Make();
+    governor.ObserveStep(11.5);
+    CHECK(governor.Decide() == InterpolatedSampleLevel::Full);
+    governor.ObserveInterpolated(InterpolatedSampleLevel::Full, 140.0);
+    for (int pair = 0; pair < 60; ++pair) {
+      CHECK(Pair(governor, 11.5, [](auto level) {
+              return Costs(level, 11.5, 8.0);
+            }) == InterpolatedSampleLevel::Full);
+    }
+    CHECK(governor.Level() == InterpolatedSampleLevel::Full);
+    CHECK(governor.Stats().DroppedFrames == 0U);
+  }
+  // 2. Sustained elevated interpolated costs clamp mRatio to [0.25, 1.75],
+  // and periodic recovery probes still run whenever mStepCostMs < 0.75 * budget
+  // even if mStepCostMs + Estimate(Full) > 1.25 * budget.
+  {
+    auto governor = Make();
+    for (int pair = 0; pair < 30; ++pair) {
+      Pair(governor, 16.0, [](auto level) { return Costs(level, 50.0, 50.0); });
+    }
+    CHECK(governor.Level() == InterpolatedSampleLevel::Dropped);
+    CHECK(governor.Estimate(InterpolatedSampleLevel::Full) <=
+          1.75 * governor.StepCostMs() + 1.0e-6);
+    const auto probesBefore = governor.Stats().Probes;
+    for (int pair = 0; pair < 200; ++pair) {
+      Pair(governor, 16.0, [](auto level) { return Costs(level, 12.0, 12.0); });
+    }
+    CHECK(governor.Stats().Probes > probesBefore);
+    CHECK(governor.Level() == InterpolatedSampleLevel::Full);
+  }
 }
 
 // The point of dropping: a GPU-bound pair is late; the step frames stay on
@@ -817,6 +854,7 @@ int main() {
   TestNeverDropsWithoutKeepGameSpeed();
   TestAlwaysReducedNeverDrawsFull();
   TestProbeRefreshesAStaleEstimate();
+  TestInterpolatedHitchOutlierAndRatioClampPreventDeadlock();
   TestDroppingKeepsStepFramesOnTime();
   TestDelayedMeasurements();
   TestConsoleStuckAtDroppedComesBackToFull();

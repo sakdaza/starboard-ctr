@@ -2636,6 +2636,8 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
     ASSERT_EQ(world.State, AzaharTextureResolveState::Ready);
     ASSERT_NE(world.Replacement, nullptr);
     EXPECT_FALSE(world.Replacement->UiTexture);
+    ASSERT_NE(world.Replacement->ExtraMipsRgba8, nullptr);
+    ASSERT_FALSE(world.Replacement->ExtraMipsRgba8->empty());
     EXPECT_EQ(texel(*world.Replacement, 16U, 5U)[0], 255U);
     EXPECT_EQ(texel(*world.Replacement, 16U, 5U)[1], 255U);
 
@@ -2655,17 +2657,11 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
         EXPECT_EQ(px[3], 0U) << x;
     }
     EXPECT_EQ(texel(*ui.Replacement, 24U, 5U)[1], 255U);
-    // Opaque texels are unchanged and the first mip keeps the clean edge.
+    // Opaque texels are unchanged, and UI textures skip CPU mipmap chains.
     EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[0], 220U);
     EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[3], 255U);
-    ASSERT_NE(ui.Replacement->ExtraMipsRgba8, nullptr);
-    ASSERT_FALSE(ui.Replacement->ExtraMipsRgba8->empty());
-    const auto& mip1 = ui.Replacement->ExtraMipsRgba8->front();
-    ASSERT_EQ(mip1.size(), 16U * 16U * 4U);
-    const uint8_t* edge = mip1.data() + (static_cast<size_t>(2U) * 16U + 8U) * 4U;
-    EXPECT_EQ(edge[0], 220U);
-    EXPECT_EQ(edge[1], 20U);
-    EXPECT_EQ(edge[3], 0U);
+    EXPECT_EQ(ui.Replacement->ExtraMipsRgba8, nullptr);
+    EXPECT_EQ(ui.Replacement->CompactExtraMips, nullptr);
 
     // A world request that already shows the UI decode stays Unchanged.
     const auto again = runtime.ResolveOrQueue({

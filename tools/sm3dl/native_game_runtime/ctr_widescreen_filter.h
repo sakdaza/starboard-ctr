@@ -643,6 +643,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return result;
     }
 
+    static PositionRegInfo FindColorOutput(const std::array<uint32_t, 0x300>& registers) noexcept {
+        PositionRegInfo result;
+        uint32_t mask = registers[0x2BDU] & 0xFFFFU;
+        unsigned mapIndex = 0U;
+        while (mask != 0U && mapIndex < 7U) {
+            const unsigned reg = static_cast<unsigned>(std::countr_zero(mask));
+            mask &= mask - 1U;
+            const uint32_t map = registers[0x050U + mapIndex++];
+            bool any = false;
+            for (unsigned c = 0U; c < 4U; ++c) {
+                const uint32_t semantic = (map >> (c * 8U)) & 0x1FU;
+                if (semantic >= 8U && semantic < 12U) {
+                    result.Component[semantic - 8U] = static_cast<uint8_t>(c);
+                    any = true;
+                }
+            }
+            if (any) {
+                result.Register = static_cast<uint8_t>(reg);
+                result.Found = true;
+                return result;
+            }
+        }
+        return result;
+    }
+
     static uint64_t HashWords(const uint32_t* words, size_t count) noexcept {
         uint64_t h = 1469598103934665603ULL;
         for (size_t i = 0U; i < count; ++i) {
@@ -689,6 +714,28 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const Sm3dlPicaRegisterFile* pagedRegisters,
                               const PositionRegInfo& posInfo,
                               std::vector<std::array<float, 2>>& points);
+
+    bool MeasureDrawVertexColor(const std::array<uint32_t, 0x300>& registers,
+                                const Sm3dlPicaShaderState& shader,
+                                const std::array<std::array<float, 4>, 96>& floatUniforms,
+                                const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                                bool indexed,
+                                const Sm3dlPicaRegisterFile* pagedRegisters,
+                                std::array<float, 4>& outColor);
+
+    [[nodiscard]] static std::array<float, 4> EvaluateDimOverlayTevColor(
+        const std::array<uint32_t, 0x300>& registers,
+        const std::array<float, 4>& vertexColor) noexcept;
+
+    [[nodiscard]] float EstimateDimOverlayOpacity(
+        const std::array<uint32_t, 0x300>& registers,
+        const Sm3dlPicaShaderState& shader,
+        const std::array<std::array<float, 4>, 96>& floatUniforms,
+        const std::array<std::array<float, 4>, 16>& defaultAttrs,
+        bool indexed,
+        const Sm3dlPicaRegisterFile* pagedRegisters);
+
+    static constexpr float kLowerDimOverlayMinAlpha = 0.20F;
 
     void PushLowerProbeQuad(uint8_t probe, float left, float top, float right, float bottom) noexcept {
         if (mCurrentLowerProbeQuadCount >= mCurrentLowerProbeQuads.size()) {

@@ -1056,7 +1056,7 @@ bool NativeA32WindowSession::RunFrame() {
            widescreenFilterStorage->UpperFullscreenFadeActive());
       const Fast::Deko3d::SceneTransitionSyncSignals signals{
           .UpperFadeActive = upperFadeActive,
-          .LoadingPhase = !inGameplayAutoPhase || !preparationScreen.Done() ||
+          .LoadingPhase = !preparationScreen.Done() ||
                           holdPreservedTopAfterSavestateLoad,
           .StageChanged = stageChanged,
           .ModeChanged = modeChanged,
@@ -1342,8 +1342,10 @@ bool NativeA32WindowSession::RunFrame() {
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
     const bool fpsRight = (fpsPos == 2);
     const float avoidLeftPx =
-        (!fpsRight && !titleProfile.FpsCounterTopLeft && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
-            ? std::round(titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+        (!fpsRight && !titleProfile.FpsCounterTopLeft &&
+         titleOverlayLastResult.BottomLeftFpsAvoidWidth > 0.0F)
+            ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
+                         (static_cast<float>(height) / 720.0F))
             : 0.0F;
     const float fpsMinX = fpsRight
                               ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
