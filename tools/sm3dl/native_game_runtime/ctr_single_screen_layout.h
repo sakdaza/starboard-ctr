@@ -780,6 +780,34 @@ inline constexpr float kCtrUpperPanelPivotY = 120.0F;
 // the previous frame (so the window's text, drawn from a font sheet, follows
 // its frame). `introScreen` is the caller's knowledge that the level
 // intro/result screen is up. Font draws outside a panel stay at 1.
+[[nodiscard]] constexpr bool IsCtrCenteredTitleLogoTail(
+    const CtrLowerScreenRect& upper, uint16_t texW, uint16_t texH) noexcept {
+    return texW == 64U && texH == 64U &&
+           upper.Left >= 275.0F && upper.Right <= 375.0F &&
+           upper.Top >= 95.0F && upper.Bottom <= 195.0F &&
+           upper.Width() >= 55.0F && upper.Height() >= 55.0F;
+}
+
+[[nodiscard]] constexpr bool IsCtrTitleLogoTextureSize(uint16_t w, uint16_t h) noexcept {
+    return (w == 256U && (h == 128U || h == 64U || h == 32U || h == 16U)) ||
+           (w == 128U && h == 64U) || (w == 64U && h == 64U) || (w == 16U && h == 8U);
+}
+
+// PICA200 GPUREG_TEXUNIT0_TYPE (0x08E) format codes for TitleLogo.bclyt pieces
+// (RGBA8=0, RGBA5551=2, RGBA4=4, A4=11, ETC1A4=13). Distinct from BCLIM format
+// codes in IsCtrTitleLogoTexture and never matches MessageFont/PictureFont sheets.
+[[nodiscard]] constexpr bool IsCtrTitleLogoPicaTexture(uint16_t w, uint16_t h, uint8_t picaFmt) noexcept {
+    const bool colorFmt = (picaFmt == 0U || picaFmt == 2U || picaFmt == 4U || picaFmt == 13U);
+    const bool alphaFmt = (picaFmt == 11U || picaFmt == 13U || picaFmt == 0U || picaFmt == 4U);
+    return (w == 256U && h == 16U && alphaFmt) ||
+           (w == 256U && h == 128U && (colorFmt || picaFmt == 11U)) ||
+           (w == 256U && h == 64U && colorFmt) ||
+           (w == 256U && h == 32U && colorFmt) ||
+           (w == 128U && h == 64U && colorFmt) ||
+           (w == 64U && h == 64U && colorFmt) ||
+           (w == 16U && h == 8U && alphaFmt);
+}
+
 [[nodiscard]] constexpr CtrUpperPanelScale CtrUpperPanelScaleFor(
     const CtrUpperPanelScaleConfig& cfg, CtrSingleScreenScene scene, uint16_t texW, uint16_t texH, uint8_t fmt,
     bool fontSheet, float left, float top, float right, float bottom, bool bannerFrameSeen,
@@ -788,7 +816,8 @@ inline constexpr float kCtrUpperPanelPivotY = 120.0F;
     const auto clampScale = [](float v) { return v < 0.5F ? 0.5F : (v > 1.0F ? 1.0F : v); };
     const float cx = (left + right) * 0.5F;
     const float cy = (top + bottom) * 0.5F;
-    if (scene == CtrSingleScreenScene::Title && !fontSheet && IsCtrTitleLogoTexture(texW, texH, fmt) &&
+    if ((scene == CtrSingleScreenScene::Title || scene == CtrSingleScreenScene::Unknown) &&
+        !fontSheet && IsCtrTitleLogoTexture(texW, texH, fmt) &&
         right - left < 400.0F) {
         out = {CtrUpperPanelKind::TitleLogo, clampScale(cfg.TitleLogo), kCtrTitleLogoPivotX, kCtrTitleLogoPivotY};
     } else if (!fontSheet && IsCtrWindowFrameTexture(texW, texH, fmt) && left >= -24.0F && right <= 424.0F &&

@@ -349,8 +349,16 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const char *drsStageName =
       drsStageHooks.CurrentStageName != nullptr ? drsStageHooks.CurrentStageName()
                                                 : nullptr;
+  const auto drsScene =
+      singleScreenComposerStorage.has_value()
+          ? singleScreenComposerStorage->Scene()
+          : Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+  const bool drsActiveNonStageScene =
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause;
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
-      fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr, drsStageName);
+      fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
+      drsStageName, drsActiveNonStageScene);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {

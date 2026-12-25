@@ -555,6 +555,7 @@ target_compile_options(sm3dl_native_game PRIVATE "${WARNING_OVERRIDE}")
 target_link_options(sm3dl_native_game PRIVATE
     -Wl,--wrap=pthread_create -Wl,--wrap=threadCreate
     -Wl,--wrap=SDL_SetThreadPriority
+    -Wl,--wrap=hidLaShowControllerSupport -Wl,--wrap=hidLaShowControllerSupportForSystem
     -Wl,--wrap=_malloc_r -Wl,--wrap=_memalign_r -Wl,--wrap=_free_r -Wl,--wrap=_realloc_r
     -Wl,--wrap=_calloc_r -Wl,--wrap=_malloc_usable_size_r)
 set(_sm3dl_prebuilt_link_libs ${_sm3dl_prebuilt_libs})

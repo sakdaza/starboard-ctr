@@ -1693,14 +1693,26 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
         NoteUpperIris(draw, state, upper);
         NoteUpperCurtain(state, upper);
         NoteUpperFade(draw, state, upper);
-        if (mUpperScene == CtrSingleScreenScene::Title && mUpperPanelScale.TitleLogo < 0.999F) {
+        const bool titleLogoTex =
+            state.Textures[0].Enabled &&
+            IsCtrTitleLogoPicaTexture(state.Textures[0].Width, state.Textures[0].Height,
+                                      state.Textures[0].Format);
+        const bool unknownSplashEligible =
+            mUpperScene == CtrSingleScreenScene::Unknown &&
+            !mResultTransitionFromCourse && !mMapUpperHudTransition &&
+            titleLogoTex;
+        if (mUpperPanelScale.TitleLogo < 0.999F &&
+            (mUpperScene == CtrSingleScreenScene::Title || unknownSplashEligible)) {
             const bool isCenteredShaTitle =
                 upper.Width() >= 380.0F && upper.Left >= -40.0F && upper.Right <= 416.0F &&
                 upper.Top >= 5.0F && upper.Bottom <= 238.0F;
             const bool isCenteredLogoSpan =
                 upper.Left >= 40.0F && upper.Right <= 375.0F && upper.Top >= 5.0F && upper.Bottom <= 214.0F &&
                 upper.Left < 180.0F && upper.Right > 220.0F;
-            if (isCenteredShaTitle || isCenteredLogoSpan) {
+            const bool isCenteredLogoTail =
+                titleLogoTex &&
+                IsCtrCenteredTitleLogoTail(upper, state.Textures[0].Width, state.Textures[0].Height);
+            if (isCenteredShaTitle || isCenteredLogoSpan || isCenteredLogoTail) {
                 mTitleCenteredLogoThisFrame = true;
             }
         }
@@ -1751,7 +1763,13 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     const float hudScale = HudScale();
     const bool hideUpperHud = HideHud() && !coveredByWindow;
     CtrSingleScreenScene effectiveUpperScene = mUpperScene;
-    if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition &&
+    if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mTitleCenteredLogoThisFrame &&
+        !mResultTransitionFromCourse && !mMapUpperHudTransition &&
+        mUpperPanelScale.TitleLogo < 0.999F && state.Textures[0].Enabled &&
+        IsCtrTitleLogoPicaTexture(state.Textures[0].Width, state.Textures[0].Height,
+                                  state.Textures[0].Format)) {
+        effectiveUpperScene = CtrSingleScreenScene::Title;
+    } else if (effectiveUpperScene == CtrSingleScreenScene::Unknown && mMapUpperHudTransition &&
         ((upper.Top >= -4.0F && upper.Bottom <= 46.0F) ||
          (upper.Left >= 318.0F && upper.Top >= 26.0F && upper.Bottom <= 108.0F) ||
          (upper.Left >= 90.0F && upper.Right <= 310.0F && upper.Top >= 200.0F && upper.Bottom <= 256.0F))) {
@@ -2081,7 +2099,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                  mUpperBookWipeSeenThisFrame);
             if (!coinShinePiece &&
                 !(layoutPiece &&
-                  (mUpperModalWindowActive || mUpperScene == CtrSingleScreenScene::Title ||
+                  (mUpperModalWindowActive || mTitleCenteredLogoThisFrame ||
+                   mUpperScene == CtrSingleScreenScene::Title ||
                    mUpperScene == CtrSingleScreenScene::FileSelect ||
                    mUpperScene == CtrSingleScreenScene::FileInfo)) &&
                 (vertexCount <= kMaximumScreenQuadVertices ||

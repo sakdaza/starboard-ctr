@@ -521,7 +521,10 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
             return texW == 32U && texH == 256U;
         }
-        if (mUpperScene == CtrSingleScreenScene::Title && mUpperPanelScale.TitleLogo < 0.999F) {
+        if (mUpperPanelScale.TitleLogo < 0.999F &&
+            (mUpperScene == CtrSingleScreenScene::Title ||
+             (mUpperScene == CtrSingleScreenScene::Unknown &&
+              IsCtrTitleLogoTextureSize(texW, texH)))) {
             return true;
         }
         if (mUpperPanelScale.IntroCounter < 0.999F &&

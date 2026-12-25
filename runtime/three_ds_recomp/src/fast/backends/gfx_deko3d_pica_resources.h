@@ -243,6 +243,7 @@ class PicaResources {
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame);
+    [[nodiscard]] bool ToppedUpWarmSlabThisFrame() const noexcept { return mToppedUpWarmSlabThisFrame; }
     void ClearExternalUniformPointers() noexcept {
         mLastVertexUniforms.ClearExternalPointers();
         mLastFragmentUniforms.ClearExternalPointers();
@@ -633,7 +634,8 @@ class PicaResources {
     std::vector<LargeStagingEntry> mLargeStagingPool;
     std::vector<uint32_t> mPendingWarmStagingBytes;
     bool mWarmTopUpExhausted = false;
-    void TopUpOneWarmSlab() noexcept;
+    bool mToppedUpWarmSlabThisFrame = false;
+    bool TopUpOneWarmSlab() noexcept;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;
