@@ -87,6 +87,7 @@
 
 #include "fast/Fast3dGui.h"
 #include "fast/Fast3dWindow.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/sm3dl/graphics_settings_runtime.h"
 #include "fast/sm3dl/graphics_settings_window.h"
 #include "fast/sm3dl/presentation_pacing_policy.h"
@@ -708,6 +709,9 @@ private:
   // Dynamic resolution of the top-screen scene (render thread).
   Sm3dlNativeGame::DynamicResolutionController dynamicResolution;
   bool dynamicResolutionActive = false;
+  bool dynamicResolutionOptionEnabled = false;
+  std::string dynamicResolutionOptionText;
+  double dynamicResolutionBudgetMs = 0.0;
   // Render-thread busy time per frame (no acquire wait), averaged: a
   // governor that sheds with this above the GPU is CPU-bound and fewer
   // pixels do not help (dynamic resolution ignores that shedding).
@@ -801,6 +805,14 @@ private:
   // perf.txt can expose any live-gameplay main-thread SD I/O regression.
   std::atomic<uint64_t> syncFsReadsAtPrepDone{0U};
   std::atomic<bool> syncFsPrepDoneCaptured{false};
+  // Tracks scene/room transitions (black fades, RomFS load bursts, stage/mode
+  // switches) to drain newly loaded 4K pack textures and shader compiles behind
+  // transitions instead of flashing low-res assets or missing models.
+  Fast::Deko3d::SceneTransitionSyncTracker sceneTransitionSyncTracker{};
+  uint64_t sceneTransitionPrevFsBytes = 0U;
+  uint64_t sceneTransitionPrevFsCalls = 0U;
+  std::string sceneTransitionPrevStage;
+  std::string sceneTransitionPrevMode;
   // DSP HLE frames of one refresh: storage reused across refreshes.
   std::vector<int16_t> refreshAudioSamples;
   // config/audio_deferred (Switch, absent = on, "0" = off): DSP frames of

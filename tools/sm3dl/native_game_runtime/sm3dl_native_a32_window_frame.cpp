@@ -1021,6 +1021,49 @@ bool NativeA32WindowSession::RunFrame() {
     }
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPreferSyncUiPackDecode(
         preferSyncUiPackDecode);
+    {
+      const auto &fsCounters = Sm3dlNativeGame::GetHitchFileReadCounters();
+      const uint64_t fsBytesNow = fsCounters.Bytes.load(std::memory_order_relaxed);
+      const uint64_t fsCallsNow = fsCounters.Calls.load(std::memory_order_relaxed);
+      const uint64_t fsBytesDelta =
+          fsBytesNow >= sceneTransitionPrevFsBytes ? (fsBytesNow - sceneTransitionPrevFsBytes) : 0U;
+      const uint64_t fsCallsDelta =
+          fsCallsNow >= sceneTransitionPrevFsCalls ? (fsCallsNow - sceneTransitionPrevFsCalls) : 0U;
+      sceneTransitionPrevFsBytes = fsBytesNow;
+      sceneTransitionPrevFsCalls = fsCallsNow;
+      const auto &transitionCheats = StarboardCtr::GetTitleHooks().Cheats;
+      const char *stagePtr =
+          transitionCheats.CurrentStageName != nullptr ? transitionCheats.CurrentStageName() : nullptr;
+      const char *modePtr =
+          transitionCheats.CurrentModeMarker != nullptr ? transitionCheats.CurrentModeMarker() : nullptr;
+      const std::string_view stageView = stagePtr != nullptr ? std::string_view(stagePtr) : std::string_view{};
+      const std::string_view modeView = modePtr != nullptr ? std::string_view(modePtr) : std::string_view{};
+      const bool stageChanged = !stageView.empty() && stageView != sceneTransitionPrevStage;
+      const bool modeChanged = !modeView.empty() && modeView != sceneTransitionPrevMode;
+      if (!stageView.empty()) {
+        sceneTransitionPrevStage.assign(stageView);
+      }
+      if (!modeView.empty()) {
+        sceneTransitionPrevMode.assign(modeView);
+      }
+      const bool upperFadeActive =
+          (singleScreenComposerStorage.has_value() &&
+           singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
+          (widescreenFilterStorage.has_value() &&
+           widescreenFilterStorage->UpperFullscreenFadeActive());
+      const Fast::Deko3d::SceneTransitionSyncSignals signals{
+          .UpperFadeActive = upperFadeActive,
+          .LoadingPhase = !inGameplayAutoPhase || !preparationScreen.Done() ||
+                          holdPreservedTopAfterSavestateLoad,
+          .StageChanged = stageChanged,
+          .ModeChanged = modeChanged,
+          .FsReadBytesDelta = fsBytesDelta,
+          .FsReadCallsDelta = fsCallsDelta,
+      };
+      const bool sceneTransitionSync = sceneTransitionSyncTracker.Observe(signals);
+      ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetSceneTransitionSync(
+          sceneTransitionSync);
+    }
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
       if (autoIdx != static_cast<int>(bottomScreenOverlayTabs.ActiveAutoModeRule)) {

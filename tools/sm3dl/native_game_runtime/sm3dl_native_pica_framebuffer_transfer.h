@@ -236,15 +236,20 @@ template <typename Transfers>
     if (candidateWithheld) {
         const Sm3dlPicaDisplayTransferSubmission* newestOther = nullptr;
         for (const auto& [outputAddr, entry] : transfers) {
-            if (entry.Transfer.TextureCopyBytes != 0U) continue;
+            // Never promote raw TextureCopy or swizzled VRAM copies, and only
+            // promote confirmed GSP top-screen display outputs (topDisplayOutputs):
+            // some titles perform internal 240x400 VRAM display transfers
+            // (e.g. 0x18381180) before the real top LCD transfer; promoting those
+            // splits a composed frame into alternating HUD-off / thin_frame HUD-on
+            // frames (15-30 Hz strobe flicker and interpolation discontinuities).
+            if (entry.Transfer.TextureCopyBytes != 0U || (entry.Transfer.Flags & 0x20U) != 0U) continue;
             if (Sm3dlPicaDisplayTransferCovers(entry.Transfer, matchedTopAddress)) continue;
             if (excludeAddress != 0U &&
                 Sm3dlPicaDisplayTransferCovers(entry.Transfer, excludeAddress)) continue;
-            const uint32_t outHeight = entry.Transfer.OutputSize >> 16U;
             const bool knownTop =
                 std::find(topDisplayOutputs.begin(), topDisplayOutputs.end(),
                           entry.OutputPhysicalAddress) != topDisplayOutputs.end();
-            if (outHeight < 400U && !knownTop) continue;
+            if (!knownTop) continue;
             if (newestOther == nullptr || entry.CompletionId > newestOther->CompletionId) {
                 newestOther = &entry;
             }
@@ -284,15 +289,14 @@ template <typename Transfers>
     if (candidateWithheld) {
         uint64_t best = lastSelectedTopTransferCompletionId;
         for (const auto& [outputAddr, entry] : transfers) {
-            if (entry.Transfer.TextureCopyBytes != 0U) continue;
+            if (entry.Transfer.TextureCopyBytes != 0U || (entry.Transfer.Flags & 0x20U) != 0U) continue;
             if (Sm3dlPicaDisplayTransferCovers(entry.Transfer, matchedTopAddress)) continue;
             if (excludeAddress != 0U &&
                 Sm3dlPicaDisplayTransferCovers(entry.Transfer, excludeAddress)) continue;
-            const uint32_t outHeight = entry.Transfer.OutputSize >> 16U;
             const bool knownTop =
                 std::find(topDisplayOutputs.begin(), topDisplayOutputs.end(),
                           entry.OutputPhysicalAddress) != topDisplayOutputs.end();
-            if (outHeight < 400U && !knownTop) continue;
+            if (!knownTop) continue;
             if (entry.CompletionId > best) {
                 best = entry.CompletionId;
             }

@@ -68,6 +68,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperModalSuppressGracePasses = 0U;
     mUpperDimScrimSeenThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
+    mUpperFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperPauseMenuSeenThisPass = false;
     mUpperCenterModalSeenThisPass = false;
     mUpperBandDialogSeenThisPass = false;
@@ -351,6 +352,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperWideOverlaySeenThisPass = false;
         const bool upperFullscreenFadeCover = mUpperFullscreenFadeCoverSeenThisPass;
         mUpperFullscreenFadeCoverSeenThisPass = false;
+        mUpperFullscreenFadeActive.store(upperFullscreenFadeCover, std::memory_order_relaxed);
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
             !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
@@ -1656,6 +1658,23 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     }
                     return true;
                 }
+                const bool isEdgeLetterboxBar =
+                    mCurrentUpper3dSceneSeen && (registers[0x080U] & 0x07U) == 0U &&
+                    !IsAdditiveBlendQuad(registers) &&
+                    left <= 6.0F && right >= 394.0F &&
+                    ((top <= 6.0F && bottom > top && bottom <= 80.0F) ||
+                     (bottom >= 234.0F && top < bottom && top >= 160.0F));
+                if (isEdgeLetterboxBar) {
+                    if (mWideFactor > 1.0F) {
+                        mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                    }
+                    ++mStats.UpperOrthoStretchedDraws;
+                    if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
+                        EmitUiDrawDump(registers, "upper", "stretch", -5, left, top, right, bottom,
+                                       true, left, top, right, bottom, 0.0F, true);
+                    }
+                    return true;
+                }
                 NoteUpperPassOverlayBounds(registers, left, right, top, bottom, true);
                 if (TryApplyUpperDialogTransform(registers, indexed, pagedRegisters,
                                                  left, right, top, bottom,
@@ -1835,6 +1854,21 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     }
                     return true;
                 }
+            }
+            if (isDepthlessColorOverlay && mCurrentUpper3dSceneSeen &&
+                (registers[0x080U] & 0x07U) == 0U && !IsAdditiveBlendQuad(registers) &&
+                left <= 6.0F && right >= 394.0F &&
+                ((top <= 6.0F && bottom > top && bottom <= 80.0F) ||
+                 (bottom >= 234.0F && top < bottom && top >= 160.0F))) {
+                if (mWideFactor > 1.0F) {
+                    mQueue.SetNextDrawWidescreen(1U, 0.0F);
+                }
+                ++mStats.UpperOrthoStretchedDraws;
+                if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
+                    EmitUiDrawDump(registers, "upper", "stretch", -5, left, top, right, bottom,
+                                   true, left, top, right, bottom, 0.0F, true);
+                }
+                return true;
             }
             NoteUpperPassOverlayBounds(registers, left, right, top, bottom, isDepthlessColorOverlay);
             if (isDepthlessColorOverlay &&
