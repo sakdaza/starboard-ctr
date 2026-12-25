@@ -3137,7 +3137,34 @@ void TestScanoutPostAoTwoPairAndAsym() {
   }
 }
 
+void TestPendingFragmentPolicyAndZeroPopIn() {
+  using namespace Fast::Deko3d;
+  Require(ParsePendingFragmentPolicy("") == PendingFragmentPolicy::Uber &&
+              ParsePendingFragmentPolicy("1") == PendingFragmentPolicy::Uber &&
+              ParsePendingFragmentPolicy("uber") == PendingFragmentPolicy::Uber,
+          "default pending fragment policy uses ready uber fallback to prevent invisible models");
+  Require(ParsePendingFragmentPolicy("skip") == PendingFragmentPolicy::Skip,
+          "explicit skip restores legacy skip-while-compiling mode");
+  Require(ParsePendingFragmentPolicy("block") == PendingFragmentPolicy::Block,
+          "explicit block enables synchronous console compilation");
+  Require(ShouldSyncSpecializedFragment(true, false, false, false) &&
+              ShouldSyncSpecializedFragment(false, true, false, false) &&
+              ShouldSyncSpecializedFragment(false, false, true, false) &&
+              ShouldSyncSpecializedFragment(false, false, false, true),
+          "specialized fragment sync engages on stencil, block, transitions, and frame 1 after black cut");
+  Require(!ShouldSyncSpecializedFragment(false, false, false, false),
+          "mid-gameplay frames never block on specialized fragment compiles");
+  Require(IsPostGapFirstSceneFrame(10U, ~uint64_t{0}) && IsPostGapFirstSceneFrame(20U, 15U),
+          "boot/reset and multi-frame zero-draw cuts arm first-scene-frame sync");
+  Require(!IsPostGapFirstSceneFrame(10U, 9U) && !IsPostGapFirstSceneFrame(10U, 8U) &&
+              !IsPostGapFirstSceneFrame(10U, 7U) && !IsPostGapFirstSceneFrame(10U, 6U),
+          "steady 60/30/20/15 Hz gameplay cadences do not false-trigger first-scene-frame sync");
+  Require(PickPicaProgram(true, false, true) == PicaProgramPick::Uber,
+          "pending specialized fragment falls back to ready uber instead of dropping the draw");
+}
+
 int main() {
+  TestPendingFragmentPolicyAndZeroPopIn();
   TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();
   TestPostTuneLooks();

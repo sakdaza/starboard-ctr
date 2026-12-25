@@ -545,6 +545,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     uint64_t mVertexWaitSpentNs = 0;
     // Time this frame waited for synchronous shader compiles during a scene/room transition.
     uint64_t mTransitionShaderWaitSpentNs = 0;
+    // True on the first PICA frame after boot/reset or a multi-frame zero-draw cut/fade.
+    bool mFirstSceneFrame = false;
     // A vertex lookup of this frame: how long it may wait, and the wait added to mVertexWaitSpentNs.
     Deko3d::PicaStageEntry<DkShader> ResolvePicaVertexStage(const GfxNativePicaDrawView& draw);
     void DrainCompletedPendingStages();

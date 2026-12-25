@@ -261,6 +261,7 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mResourcesFrame = mDevice.Frame();
         mVertexWaitSpentNs = 0;
         mTransitionShaderWaitSpentNs = 0;
+        mFirstSceneFrame = Deko3d::IsPostGapFirstSceneFrame(mResourcesFrame, mPartFrame);
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
         {
@@ -751,8 +752,8 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
     const auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-    const bool transitionShaderSync =
-        packRuntime.SceneTransitionSync() || packRuntime.PreferSyncUiPackDecode();
+    const bool transitionShaderSync = Deko3d::ShouldSyncSpecializedFragment(
+        false, false, packRuntime.SceneTransitionSync() || packRuntime.PreferSyncUiPackDecode(), mFirstSceneFrame);
     const auto resolveWithTransitionWait = [&](Deko3d::ShaderStage stage, std::string_view canonical,
                                                const Renderer3ds::PicaShaderSourceIdentity& identity,
                                                std::string_view fallbackCanonical = {}) {
@@ -823,20 +824,23 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     Deko3d::PicaStageEntry<DkShader> specialized;
     bool specializedResolved = false;
     bool blockVertex = mustComplete || mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
-    // B50: When pending fragment shaders skip the draw (default, not "uber"/"block"),
-    // check the fragment stage first: during transitions/boot/room-loads, wait
-    // synchronously (bounded per frame) so newly entered rooms never pop models in
-    // late; during live gameplay, check non-blocking so a pending fragment does not
-    // waste vertex wait budget on a draw that will be skipped.
-    if (!mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
+    // During transitions, black-screen cuts, room loads, and frame 1 after a
+    // 0-draw frame, wait synchronously (bounded per frame) for specialized
+    // fragment stages so newly entered scenes render at full speed without
+    // popping models in late. If the transition wait budget runs out or a miss
+    // happens mid-gameplay, default "uber" mode draws immediately with the
+    // precompiled parametric uber shader while the specialized stage compiles
+    // asynchronously; opt-in "skip" mode checks non-blocking first so a pending
+    // fragment does not waste vertex wait budget on a skipped draw.
+    if (!mustComplete && !mShaders.CompileAlwaysBlocks()) {
         if (transitionShaderSync) {
             specialized = resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                                     draw.FragmentShaderSourceIdentity);
             specializedResolved = true;
-            if (specialized.Pending) {
+            if (specialized.Pending && !mShaders.PendingUsesUber()) {
                 blockVertex = false;
             }
-        } else if (blockVertex) {
+        } else if (!mShaders.PendingUsesUber() && blockVertex) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                            draw.FragmentShaderSourceIdentity, false);
             specializedResolved = true;
@@ -876,10 +880,10 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     program.VertexUsedBytes = vertex.UsedUniformBytes;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
-        // Not blocking (except coupled stencil draws): a specialized stage the
-        // console compiles goes to the worker. Until it is ready the draw is
-        // skipped (config/shader_compile default: a short pop-in the first time
-        // something is drawn) or drawn with the uber program ("uber").
+        // Not blocking (except coupled stencil draws or transition sync above):
+        // a specialized stage the console compiles goes to the worker. Until it
+        // is ready the draw uses the precompiled parametric uber program
+        // (default "uber": zero invisible models) or is skipped (opt-in "skip").
         if (!specializedResolved) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                            draw.FragmentShaderSourceIdentity, mustComplete,
@@ -893,8 +897,15 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
             return program;
         }
         if (specialized.Shader == nullptr) {
+            // Never block mid-gameplay compiling an uber fallback while a
+            // specialized compile is already in flight; precompiled pack ubers
+            // resolve immediately in O(1) without stalling.
             uber = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.UberFragmentShaderSource,
-                                    draw.UberFragmentShaderSourceIdentity);
+                                    draw.UberFragmentShaderSourceIdentity, !specialized.Pending);
+            if (specialized.Pending && uber.Shader == nullptr) {
+                ++mCounters.PicaDrawsSkippedCompiling;
+                gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+            }
         }
     }
     program.Pick =
