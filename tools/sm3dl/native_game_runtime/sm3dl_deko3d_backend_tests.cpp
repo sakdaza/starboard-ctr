@@ -972,7 +972,13 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, GiBlackFade) == 168 && offsetof(PicaScanoutPostParams, AoDebug) == 172 &&
                 offsetof(PicaScanoutPostParams, AoStrength) == 176 &&
                 offsetof(PicaScanoutPostParams, AoStepU) == 192 && offsetof(PicaScanoutPostParams, AoSign) == 204 &&
-                sizeof(PicaScanoutPostParams) == 208 && sizeof(PicaScanoutPostParams) <= 256U,
+                offsetof(PicaScanoutPostParams, AoPairMode) == 208 &&
+                offsetof(PicaScanoutPostParams, AoAsymLimit) == 212 &&
+                offsetof(PicaScanoutPostParams, BloomUvScaleU) == 224 &&
+                offsetof(PicaScanoutPostParams, BloomUvScaleV) == 228 &&
+                offsetof(PicaScanoutPostParams, BloomUvMaxU) == 232 &&
+                offsetof(PicaScanoutPostParams, BloomUvMaxV) == 236 &&
+                sizeof(PicaScanoutPostParams) == 240 && sizeof(PicaScanoutPostParams) <= 256U,
             "post params: bloom/Lightroom/fake GI fields match the scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
@@ -1261,8 +1267,46 @@ void TestTransferAndScanout() {
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
           "cumulative per-frame sync pack wait budget decays monotonically to zero");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
-  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (2ULL << 20), "normal replacement bytes/frame is 2 MiB");
-  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'000'000ULL, "normal replacement time budget is 2 ms");
+  Require(Fast::Deko3d::kNormalModernPackResolvesPerFrame == 32U &&
+              Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,
+          "modern and transition pack resolves/frame are expanded");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "normal replacement bytes/frame is 8 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'500'000ULL,
+          "normal replacement time budget is 2.5 ms");
+  Require(Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
+              Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
+          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 10'000'000ULL) == 10U &&
+          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
+          "transition sync pack wait budget decays monotonically to zero");
+  Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(50'000'000ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 50'000'000ULL &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs) == 0U,
+          "transition shader wait budget decays monotonically to zero");
+  {
+    Fast::Deko3d::SceneTransitionSyncTracker tracker;
+    Require(!tracker.Active(), "transition tracker starts inactive");
+    Require(!tracker.Observe({}), "idle frame stays inactive");
+    Require(tracker.Observe({.UpperFadeActive = true}) &&
+                tracker.RemainingHoldFrames() == Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames,
+            "upper fade triggers full transition sync hold");
+    for (uint32_t f = 1U; f < Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames; ++f) {
+      Require(tracker.Observe({}), "hold remains active across post-transition frames");
+    }
+    Require(!tracker.Observe({}), "hold expires cleanly after kHoldFrames quiet frames");
+    Require(tracker.Observe({.FsReadBytesDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstBytesThreshold}),
+            "RomFS read burst triggers transition sync");
+    tracker.Reset();
+    Require(!tracker.Active(), "reset clears hold immediately");
+    Require(tracker.Observe({.StageChanged = true}), "stage change triggers transition sync");
+    tracker.Reset();
+    Require(tracker.Observe({.FsReadCallsDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstCallsThreshold}),
+            "RomFS call burst triggers transition sync");
+  }
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "boosted pack resolves/frame is 16");
@@ -2907,11 +2951,129 @@ static void TestBloomBytesAndPostSettle() {
           "post pass: not due without 3D draws or with the pass off");
 }
 
+// Tegra X1 two-pair AO, one-sided step rejection (config/post_tune
+// aopairs=2|4 aoasym=X), DRS primary-transfer eligibility restoration, and
+// alloc-sized bloom sub-rect reuse across dynamic-resolution steps.
+void TestScanoutPostAoTwoPairAndAsym() {
+  using Fast::Deko3d::PicaAoPairOcclusion;
+  const float pivot = 1.0F;
+  const float gain = Fast::Deko3d::kPicaAoGain * Fast::Deko3d::kPicaAoGainScale;
+  const float maxRel = Fast::Deko3d::kPicaAoMaxRelative;
+  {
+    const auto tuning = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuning.AoPairs == 2U && tuning.AoAsym == 0.03F,
+            "AO X1: defaults to two diagonal pairs (-44% depth fetches) and aoasym=0.03 halo rejection");
+    const Fast::Deko3d::PicaScanoutUvParams uv{};
+    auto post = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(post, tuning, 0.01F, 0.01F);
+    Require(post.AoStrength > 0.0F && post.AoPairMode == 1.0F && post.AoAsymLimit == 0.03F,
+            "AO X1: default AO uploads pica_post6 = (1, 0.03) for fast two-pair diagonal AO");
+    const auto fourPair = Fast::Deko3d::ParsePicaPostTuning("aopairs=4 aoasym=0");
+    auto post4 = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(post4, fourPair, 0.01F, 0.01F);
+    Require(fourPair.AoPairs == 4U && fourPair.AoAsym == 0.0F && post4.AoPairMode == 0.0F &&
+                post4.AoAsymLimit == 0.0F,
+            "AO X1: explicit aopairs=4 aoasym=0 restores four-pair path for A/B comparison");
+    const auto bad = Fast::Deko3d::ParsePicaPostTuning("aopairs=3 aoasym=2");
+    Require(bad.AoPairs == Fast::Deko3d::kPicaAoDefaultPairs && bad.AoAsym == Fast::Deko3d::kPicaAoDefaultAsym,
+            "AO X1: out-of-range aopairs / aoasym keep defaults");
+  }
+  // asymLimit 0 is the old pair function bit for bit.
+  {
+    int checked = 0;
+    for (int i = 0; i <= 64; ++i) {
+      const float d0 = 0.9F + 0.0015F * static_cast<float>(i);
+      for (int k = -8; k <= 8; ++k) {
+        const float da = std::min(1.0F, d0 + 0.0003F * static_cast<float>(k));
+        const float db = std::min(1.0F, d0 - 0.0002F * static_cast<float>(k) - 0.0004F);
+        Require(PicaAoPairOcclusion(d0, da, db, pivot, 1.0F, gain, maxRel) ==
+                    PicaAoPairOcclusion(d0, da, db, pivot, 1.0F, gain, maxRel, 0.0F),
+                "AO X1: aoasym off leaves the pair occlusion unchanged");
+        ++checked;
+      }
+    }
+    Require(checked > 1000, "AO X1: identity sweep ran");
+  }
+  // Silhouette halo: a wall pixel (z = 10.5) next to a block 5% nearer (z = 10).
+  {
+    const auto zwOf = [](float z) { return 1.0F - 1.0F / z; };
+    const float wall = zwOf(10.5F);
+    const float block = zwOf(10.0F);
+    const float halo = PicaAoPairOcclusion(wall, block, wall, pivot, 1.0F, gain, maxRel);
+    const float haloCut = PicaAoPairOcclusion(wall, block, wall, pivot, 1.0F, gain, maxRel, 0.03F);
+    Require(halo > 0.5F && haloCut == 0.0F, "AO X1: aoasym drops the one-sided step that makes the block halo");
+    const float dc = zwOf(10.1F);
+    const float dt = zwOf(10.0F);
+    Require(PicaAoPairOcclusion(dc, dt, dt, pivot, 1.0F, gain, maxRel, 0.03F) ==
+                    PicaAoPairOcclusion(dc, dt, dt, pivot, 1.0F, gain, maxRel) &&
+                PicaAoPairOcclusion(dc, dt, dc, pivot, 1.0F, gain, maxRel, 0.03F) ==
+                    PicaAoPairOcclusion(dc, dt, dc, pivot, 1.0F, gain, maxRel),
+            "AO X1: aoasym keeps small creases (wall-floor corners)");
+    Require(PicaAoPairOcclusion(0.9F, 0.896F, 0.904F, pivot, 1.0F, gain, maxRel, 0.03F) == 0.0F,
+            "AO X1: aoasym gives planes no occlusion");
+  }
+  // Two diagonal pairs vs four pairs on linear axis and 45-degree creases.
+  {
+    const float d0 = 0.9F;
+    const float e0 = pivot - d0;
+    const float k = 0.01F * e0;
+    const float s = 0.70710678F;
+    const std::array<float, 8> axis4 = {d0, d0, d0 - k, d0 - k, d0 - k * s, d0 - k * s, d0 - k * s, d0 - k * s};
+    const std::array<float, 4> axis2 = {d0 - k, d0 - k, d0 - k, d0 - k};
+    const float a4 = Fast::Deko3d::PicaAoCreaseOcclusion(d0, axis4, pivot, 1.0F, gain, maxRel, 0.0F);
+    const float a2 = Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(d0, axis2, pivot, 1.0F, gain, maxRel, 0.0F);
+    Require(a4 > 0.2F && std::fabs(a2 - a4) < 1.0e-3F,
+            "AO X1: two diagonal pairs match four pairs on an axis-aligned crease");
+    const std::array<float, 8> diag4 = {d0 - k * s, d0 - k * s, d0 - k * s, d0 - k * s, d0, d0, d0 - k, d0 - k};
+    const float q = k * 1.41421356F;
+    const std::array<float, 4> diag2 = {d0, d0, d0 - q, d0 - q};
+    const float g4 = Fast::Deko3d::PicaAoCreaseOcclusion(d0, diag4, pivot, 1.0F, gain, maxRel, 0.0F);
+    const float g2 = Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(d0, diag2, pivot, 1.0F, gain, maxRel, 0.0F);
+    Require(g2 > 0.65F * g4 && g2 <= g4, "AO X1: a 45 degree crease keeps about 0.71 of the four-pair AO");
+    const std::array<float, 4> sky = {1.0F, 1.0F, 1.0F, 1.0F};
+    Require(Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(0.9995F, sky, pivot, 1.0F, gain, maxRel,
+                                                        Fast::Deko3d::kPicaAoFarFade) == 0.0F,
+            "AO X1: two-pair AO keeps the far-fade early-out");
+  }
+  // Shared-target DRS eligibility restoration after primary top-screen transfer.
+  {
+    Require(Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(512U, 400U, 512U, 400U) &&
+                Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(240U, 400U, 240U, 400U) &&
+                !Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(240U, 320U, 240U, 400U) &&
+                !Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(512U, 320U, 512U, 400U),
+            "DRS primary promotion restores DynamicEligible for top targets (shared 512x400, 240x400) only");
+  }
+  // Alloc-sized DRS bloom plan: AllocWidth/AllocHeight stay invariant across DRS steps.
+  {
+    const auto full = Fast::Deko3d::PlanPicaBloom(1536U, 1280U, 1536U, 1280U);
+    const auto drs2 = Fast::Deko3d::PlanPicaBloom(1024U, 854U, 1536U, 1280U);
+    Require(full.AllocWidth == drs2.AllocWidth && full.AllocHeight == drs2.AllocHeight &&
+                drs2.Width < drs2.AllocWidth && drs2.Height < drs2.AllocHeight &&
+                drs2.SigmaU < full.SigmaU && drs2.SigmaV < full.SigmaV,
+            "DRS bloom: alloc size stays invariant while active sub-rect and sigma scale with DRS content");
+    const Fast::Deko3d::PicaScanoutUvParams uv =
+        Fast::Deko3d::PlanPicaScanoutUv(true, 1024U, 854U, 1536U, 1280U);
+    const auto blurU = Fast::Deko3d::BuildPicaBloomPassParams(uv, true, drs2, 1);
+    Require(std::fabs(blurU.Uv.ScaleU - static_cast<float>(drs2.Width) / static_cast<float>(drs2.AllocWidth)) < 1e-5F &&
+                blurU.Uv.MaxU < blurU.Uv.ScaleU && blurU.Uv.MinU > 0.0F &&
+                std::fabs(blurU.StepU - 1.0F / static_cast<float>(drs2.AllocWidth)) < 1e-6F,
+            "DRS bloom blur: UV scale, clamp, and step use alloc size and active sub-rect");
+    auto post = BuildPicaScanoutPostParams(uv, false, true, true);
+    Fast::Deko3d::SetPicaScanoutPostBloomSubrect(post, drs2);
+    const float expectedMinU = 0.5F / static_cast<float>(drs2.AllocWidth);
+    const float expectedMaxU = (static_cast<float>(drs2.Width) - 0.5F) / static_cast<float>(drs2.AllocWidth);
+    Require(std::fabs((post.BloomUvScaleU - post.BloomUvMaxU) - expectedMinU) < 1e-5F &&
+                std::fabs(post.BloomUvMaxU - expectedMaxU) < 1e-5F,
+            "DRS bloom composite: pica_post7 encodes exact sub-rect scale and [min, max] clamp");
+  }
+}
+
 int main() {
   TestBloomBytesAndPostSettle();
   TestPostPassSceneComposite();
   TestPostTuneLooks();
   TestScanoutPostAoEarlyOut();
+  TestScanoutPostAoTwoPairAndAsym();
   TestGlyphOutlinePlan();
   TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();

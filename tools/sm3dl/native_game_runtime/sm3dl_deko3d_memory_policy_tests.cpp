@@ -42,7 +42,7 @@ void FullTitleOverrideHeapKeepsFullTier() {
     const WarmReserve full = ComputeWarmReserve(true);
     CHECK(full.ImageSlabs == 4U && full.LargeImageSlabs == 2U && full.GeometrySlabs == 9U);
     CHECK(full.HdPackImageSlabs == 10U && full.HdPackExtraStaging);
-    CHECK(full.PackBudgetBytes == 512ULL * kMiB);
+    CHECK(full.PackBudgetBytes == 1152ULL * kMiB);
     CHECK(full.StreamBlockBytes == (10U << 20));
 }
 
