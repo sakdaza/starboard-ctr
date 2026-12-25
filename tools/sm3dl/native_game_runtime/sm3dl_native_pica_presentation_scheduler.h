@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sm3dl_native_bottom_screen_skip.h"
+#include "sm3dl_native_dead_upper_skip.h"
 
 #include "sm3dl_native_pica_visual_frame.h"
 #include "sm3dl/renderer/pica_render_backend.h"
@@ -258,6 +259,8 @@ private:
   }
   void PlanBottomSkip(const Sm3dlPicaVisualFrameViewSample &sample,
                       uint64_t renderTargetNamespace, bool presentation);
+  void PlanDeadUpperSkip(const Sm3dlPicaVisualFrameViewSample &sample,
+                         bool presentation);
 
   using SnapshotTarget = std::pair<uint64_t, uint32_t>;
 
@@ -290,6 +293,10 @@ private:
   std::vector<BottomSkipRange> mBottomSkipScratch;
   BottomSkipPlan mBottomSkip;
   BottomSkipTracker mBottomSkipTracker;
+  std::vector<DeadUpperDraw> mDeadUpperDraws;
+  std::vector<DeadUpperFill> mDeadUpperFills;
+  std::vector<DeadUpperTransfer> mDeadUpperTransfers;
+  DeadUpperSkipPlan mDeadUpperSkip;
   BottomSkipMenuGate mBottomSkipMenuGate;
   std::array<std::atomic<uint64_t>, static_cast<size_t>(BottomSkipReason::Count)>
       mBottomSkipSamples{};

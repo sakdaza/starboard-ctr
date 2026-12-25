@@ -614,7 +614,8 @@ template <typename StateT, typename MemoryT>
     const DrawVertexFetcher* prebuiltFetcher = nullptr,
     std::vector<std::array<float, 4>>* scratchActiveInputs = nullptr,
     uint32_t* evalCountOut = nullptr,
-    uint16_t* liveInputMaskOut = nullptr) {
+    uint16_t* liveInputMaskOut = nullptr,
+    bool requireConstantW = false) {
     NdcBoundsResult empty{};
     const auto& input = state.VertexInput;
     const uint32_t vertexCount = input.VertexCount;
@@ -896,6 +897,9 @@ template <typename StateT, typename MemoryT>
                     }
                     return depCount;
                 };
+                if (!wConst && requireConstantW) {
+                    return empty;
+                }
                 if (wConst) {
                     const uint64_t posVaryMask = varyX | varyY;
                     std::array<size_t, 16> varyDepIdx{};
@@ -1615,6 +1619,9 @@ template <typename StateT, typename MemoryT>
                 bounds.MaxY = std::max(bounds.MaxY, ndcY);
                 minW = std::min(minW, w);
                 maxW = std::max(maxW, w);
+                if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                    return empty;
+                }
             }
         }
         bounds.Valid = any;
@@ -1665,6 +1672,9 @@ template <typename StateT, typename MemoryT>
             bounds.MaxY = std::max(bounds.MaxY, ndcY);
             minW = std::min(minW, w);
             maxW = std::max(maxW, w);
+            if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                return empty;
+            }
         }
     }
     bounds.Valid = any;
@@ -1871,7 +1881,8 @@ class NdcBoundsMemoCache {
         const std::array<std::array<float, 4>, 16>& defaultAttrs,
         const PositionRegInfo& posInfo,
         uint64_t currentFrame,
-        uint32_t* evalCountOut = nullptr) {
+        uint32_t* evalCountOut = nullptr,
+        bool requireConstantW = false) {
         using IndexT = MemoBucketIndex<kMemoEntries>;
         const auto& input = state.VertexInput;
         if (!posInfo.Found || input.VertexCount == 0U ||
@@ -2477,8 +2488,10 @@ class NdcBoundsMemoCache {
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
                 canCertifyVersion ? &uniformReads : nullptr,
-                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask);
-            if (canCertifyVersion && bounds.Valid) {
+                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
+                requireConstantW);
+            if (canCertifyVersion && bounds.Valid &&
+                (!requireConstantW || bounds.ConstantW)) {
                 const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {
                     versionKey = mixReadUniforms(baseVersionKey, learnedMask);
@@ -2663,7 +2676,11 @@ class NdcBoundsMemoCache {
         uint16_t learnedLiveMask = 0xFFFFU;
         const NdcBoundsResult bounds = MeasureNdcFastUncached(
             state, memory, shaderView, defaultAttrs, posInfo,
-            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask);
+            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask,
+            requireConstantW);
+        if (requireConstantW && (!bounds.Valid || !bounds.ConstantW)) {
+            return bounds;
+        }
 
         if (hasProgramId && (!hasProgReadMask || (learnedLiveMask != 0xFFFFU && progLiveInputMask == 0xFFFFU))) {
             const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);

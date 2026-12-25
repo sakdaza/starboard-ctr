@@ -61,6 +61,8 @@ void CtrWidescreenFilter::Reset() noexcept {
     mSubtitleScrimFade = 0.0F;
     mSkippingRightEye = false;
     mRightEyeSkipInputAddr = 0U;
+    DisarmInterleavedRightEyeSkip(false);
+    mInterleavedRightEyeUnsafe = false;
     mUpperWideOverlaySeenThisPass = false;
     mUpperBottomDialogSeenThisPass = false;
     mUpperTopDialogSeenThisPass = false;
@@ -197,6 +199,22 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                                std::string* error,
                                bool* cpuCopySuppressed) {
     if (transfer.TextureCopyBytes != 0U) {
+        if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+            mInterleavedRightEyeColorPhys != 0U) {
+            const auto inPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+            const auto outPhys = mMemory.TranslateGuest(transfer.OutputAddress, 1U);
+            if (inPhys.has_value() && *inPhys == mInterleavedRightEyeColorPhys) {
+                if (outPhys.has_value()) {
+                    AddTaintedRightEyeRange(*outPhys, transfer.TextureCopyBytes);
+                }
+                if (deferredToGpu != nullptr) *deferredToGpu = false;
+                if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
+                return true;
+            }
+            if (outPhys.has_value()) {
+                ClearTaintedRightEyeOverlapping(*outPhys, transfer.TextureCopyBytes);
+            }
+        }
         return mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed);
     }
     const bool dontSwizzle = (transfer.Flags & 0x20U) != 0U;
@@ -213,6 +231,30 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
     const bool isLowerTransfer =
         isLcdScanoutTransfer &&
         outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth);
+    if (dontSwizzle && scaling > 0U &&
+        mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+        mInterleavedRightEyeColorPhys != 0U) {
+        const uint32_t inW = transfer.InputSize & 0xFFFFU;
+        const uint32_t inH = transfer.InputSize >> 16U;
+        const uint32_t fmt = (transfer.Flags >> 8U) & 7U;
+        const uint32_t bpp = fmt == 0U ? 4U : (fmt == 1U ? 3U : 2U);
+        const uint32_t inBytes = inW * inH * bpp;
+        const uint32_t outBytes = outWidth * outHeight * bpp;
+        const auto inPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+        const auto outPhys = mMemory.TranslateGuest(transfer.OutputAddress, 1U);
+        if (inPhys.has_value() && inBytes > 0U &&
+            OverlapsTaintedRightEye(*inPhys, inBytes)) {
+            if (outPhys.has_value() && outBytes > 0U) {
+                AddTaintedRightEyeRange(*outPhys, outBytes);
+            }
+            if (deferredToGpu != nullptr) *deferredToGpu = false;
+            if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
+            return true;
+        }
+        if (outPhys.has_value() && outBytes > 0U) {
+            ClearTaintedRightEyeOverlapping(*outPhys, outBytes);
+        }
+    }
 
     if (mDebugLog && mDebugDumpThisPass) {
         std::fprintf(stderr,
@@ -229,6 +271,29 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
     }
 
     if (isUpperTransfer) {
+        const auto upperInPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+        if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+            !mInterleavedRightEyeUnsafe && upperInPhys.has_value()) {
+            if (mInterleavedRightEyeColorPhys != 0U &&
+                *upperInPhys == mInterleavedRightEyeColorPhys) {
+                ++mUpperTransfersThisFrame;
+                if (deferredToGpu != nullptr) *deferredToGpu = false;
+                if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
+                return true;
+            }
+            if (mUpperTransfersThisFrame >= 1U && mLastUpperColorPhys.has_value() &&
+                *upperInPhys != *mLastUpperColorPhys &&
+                (!mLowerPassColorPhys.has_value() || *upperInPhys != *mLowerPassColorPhys)) {
+                if (mInterleavedRightEyeCandidatePhys == *upperInPhys) {
+                    if (++mInterleavedRightEyeConfirmStreak >= 2U) {
+                        mInterleavedRightEyeColorPhys = *upperInPhys;
+                    }
+                } else {
+                    mInterleavedRightEyeCandidatePhys = *upperInPhys;
+                    mInterleavedRightEyeConfirmStreak = 1U;
+                }
+            }
+        }
         const bool skipRightEyeTransfer =
             mSkippingRightEye &&
             (mWithheldUpperTransfer.has_value() ||
@@ -524,6 +589,11 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mEmptyLowerTransferStreak.store(prev < 10000U ? prev + 1U : prev,
                                             std::memory_order_relaxed);
         }
+        if (mLowerPassColorPhys.has_value() && mInterleavedRightEyeColorPhys != 0U &&
+            *mLowerPassColorPhys == mInterleavedRightEyeColorPhys) {
+            DisarmInterleavedRightEyeSkip(true);
+        }
+        mTaintedRightEyeRangeCount = 0U;
         if (mLowerPassColorPhys.has_value() && mLastUpperColorPhys.has_value() &&
             *mLowerPassColorPhys == *mLastUpperColorPhys) {
             mSawLowerPassToSameTarget = true;
@@ -762,10 +832,12 @@ bool CtrWidescreenFilter::MeasureOrthoScreenBounds(const std::array<uint32_t, 0x
                                   const PositionRegInfo& posInfo,
                                   float& outLeft, float& outRight,
                                   float& outTop, float& outBottom,
-                                  bool* outConstantW) {
+                                  bool* outConstantW,
+                                  bool requireConstantW) {
     float minX = 0.0F, maxX = 0.0F, minY = 0.0F, maxY = 0.0F;
     if (!MeasureDrawNdcBounds(registers, shader, floatUniforms, defaultAttrs, indexed,
-                              pagedRegisters, posInfo, minX, maxX, minY, maxY, outConstantW)) {
+                              pagedRegisters, posInfo, minX, maxX, minY, maxY, outConstantW,
+                              requireConstantW)) {
         return false;
     }
     const float vpHalfW = Float24(registers[0x041U]);
@@ -811,6 +883,25 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     // Track lower-screen draws whether into a dedicated 240x320 / 256x320
     // target or a shared 240x400 / 256x416 / 512x400 target (viewport height <= 322).
     const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW);
+    if (mInterleavedRightEyeColorPhys != 0U) {
+        if (!isLowerDraw && colorPhys == mInterleavedRightEyeColorPhys) {
+            ++mStats.DroppedRightEyeDraws;
+            return false;
+        }
+        // Safety tripwire: if any live draw samples the skipped eye target or
+        // a tainted raw copy from it, disarm immediately.
+        const uint32_t texEnable = registers[0x080U];
+        constexpr std::array<uint16_t, 3> kTexAddrRegs{0x085U, 0x095U, 0x09DU};
+        for (size_t u = 0U; u < kTexAddrRegs.size(); ++u) {
+            if ((texEnable & (1U << u)) == 0U) continue;
+            const uint32_t texPhys = (registers[kTexAddrRegs[u]] & 0x0FFFFFFFU) * 8U;
+            if (texPhys == mInterleavedRightEyeColorPhys ||
+                OverlapsTaintedRightEye(texPhys, 16U)) {
+                DisarmInterleavedRightEyeSkip(true);
+                break;
+            }
+        }
+    }
     if (mDebugLog && mDebugDumpThisPass && mUiDumpDrawIdx < 8U) {
         std::fprintf(stderr,
                      "SM3DL_LOWER_HUD_DEBUG draw fb=%ux%u vp_half=%.1fx%.1f vp_corner=%d,%d color=0x%08x lower=%d\n",
@@ -1504,12 +1595,15 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         const uint32_t dcm = registers[0x107U];
         const bool depthlessColor = ((dcm & 0x0001U) == 0U) && ((dcm & 0x0F00U) != 0U);
         bool constW = false;
+        const bool allowDepthTestedSmallPassthrough =
+            mAllowPassthroughUpper2d && (depthlessColor || registers[0x228U] <= 64U);
         if ((mUpperTargetWidth >= 480U || mAllowPassthroughUpper2d) &&
-            (mAllowPassthroughUpper2d || depthlessColor) &&
+            (allowDepthTestedSmallPassthrough || depthlessColor) &&
             MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                      indexed, pagedRegisters, posInfo,
                                      passthroughLeft, passthroughRight,
-                                     passthroughTop, passthroughBottom, &constW) &&
+                                     passthroughTop, passthroughBottom, &constW,
+                                     /*requireConstantW=*/true) &&
             constW) {
             passthroughMeasured = true;
         } else {
@@ -1540,7 +1634,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             bool constantW = false;
             if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
                                          indexed, pagedRegisters, posInfo,
-                                         left, right, top, bottom, &constantW) &&
+                                         left, right, top, bottom, &constantW,
+                                         /*requireConstantW=*/true) &&
                 constantW) {
                 if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
                     left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {

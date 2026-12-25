@@ -26,11 +26,16 @@ class NativeLoadCpuBoost {
     static constexpr double kSlowZeroDrawImmediateSeconds = 0.035;
     // 30 s: longer than any load; then off until a refresh without loading.
     static constexpr uint32_t kMaximumRefreshes = 1800U;
+    // Zero-draw refreshes to wait after in-flight GPU draw work finishes
+    // draining (~133 ms at 60 Hz) before FastLoad may drop GPU clocks to
+    // 76.8 MHz, preventing first-scene uber-shader frames from stalling 10x.
+    static constexpr uint32_t kGpuDrainGraceRefreshes = 8U;
 
     void SetEnabled(bool enabled) noexcept {
         mEnabled = enabled;
         if (!enabled) {
             mRun = 0U;
+            mGpuDrainGrace = 0U;
             mWanted = false;
         }
     }
@@ -61,8 +66,17 @@ class NativeLoadCpuBoost {
     bool ObserveRefresh(bool hadDraws, bool refreshBoosted,
                         bool lowPriorityReady,
                         double refreshElapsedSeconds,
-                        double loadBoostBudgetSeconds) noexcept {
+                        double loadBoostBudgetSeconds,
+                        bool gpuDrawsInFlight = false) noexcept {
+        if (gpuDrawsInFlight) {
+            mGpuDrainGrace = kGpuDrainGraceRefreshes;
+            return Observe(false);
+        }
         if (hadDraws) {
+            return Observe(false);
+        }
+        if (mGpuDrainGrace > 0U) {
+            --mGpuDrainGrace;
             return Observe(false);
         }
         const bool slowZeroDrawStall =
@@ -82,6 +96,7 @@ class NativeLoadCpuBoost {
     bool mEnabled = false;
     bool mWanted = false;
     uint32_t mRun = 0U;
+    uint32_t mGpuDrainGrace = 0U;
 };
 
 } // namespace Sm3dlNativeGame
