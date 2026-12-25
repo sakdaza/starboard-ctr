@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "fast/Fast3dWindow.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_rendering_api.h"
 #include "fast/resource/ResourceType.h"
 #include "fast/resource/factory/TextureFactory.h"
@@ -200,9 +201,23 @@ void InitContextForDemo(const Args& args) {
     if (args.Renderer == "nri" || args.Renderer == "vulkan") {
         window->EnableSm3dlVulkanBackend();
     }
-    // Release the pre-renderer libnx Framebuffer on nwindowGetDefault() before
-    // deko3d or SDL/EGL acquires the native window for its swapchain.
+#if defined(__SWITCH__)
+    if (Fast::Deko3dRendererSelected()) {
+        // Keep the pre-renderer CPU loading screen animating smoothly at 60 Hz
+        // on nwindowGetDefault() through Deko3D device/shader/resource init,
+        // gamepad/audio init, and SettingsMenuRuntime font atlas setup. Deko3D
+        // invokes this callback right before dkSwapchainCreate() on its very
+        // first presented frame so the handoff has no black gap.
+        Fast::Deko3d::SetPreSwapchainCreateCallback(
+            &Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer);
+    } else {
+        // Release the pre-renderer libnx Framebuffer on nwindowGetDefault()
+        // before SDL/EGL acquires the native window for its swapchain.
+        Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
+    }
+#else
     Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
+#endif
     if (!context->InitWindow(window)) {
         throw std::runtime_error("failed to initialize Fast3dWindow");
     }
@@ -238,6 +253,9 @@ void InitContextForDemo(const Args& args) {
 }
 
 void DestroyContextForDemo() noexcept {
+#if defined(__SWITCH__)
+    Fast::Deko3d::SetPreSwapchainCreateCallback(nullptr);
+#endif
     if (auto* context = Ship::Context::GetRawInstance(); context != nullptr && context->GetControlDeck() != nullptr) {
         context->GetControlDeck()->GetConnectedPhysicalDeviceManager()->Shutdown();
     }

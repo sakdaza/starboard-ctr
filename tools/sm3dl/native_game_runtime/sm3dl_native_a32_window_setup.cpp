@@ -2078,6 +2078,8 @@ void NativeA32WindowSession::Setup() {
                    process.Memory().WatchedRangeCount());
     }
   }
+  // Keep the GPU loading screen animating before extdata/Mii prewarm joins.
+  drawStartupLoadingFrame("audio_runtime_initialized");
   // Ensure background session save backup and Switch Mii refresh finished
   // before prewarming extdata/Mii caches, loading an initial savestate, or
   // dispatching guest code that accesses SaveJournal() / SharedExtSaveData.
@@ -2173,8 +2175,10 @@ void NativeA32WindowSession::Setup() {
       drawStartupLoadingFrame("initial_guest_dispatch", "Initialising game engine");
       const auto waitStart = std::chrono::steady_clock::now();
       for (;;) {
+        // Keep slices at ~16 ms so the ImGui loading spinner animates smoothly
+        // at 60 Hz while the guest finishes startup initialization.
         const auto sliceDeadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         processResult = RunUntilGuestWait(process, launch.WholeAotBlockBudget,
                                           nullptr, &sliceDeadline);
         if (processResult.Kind != Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||

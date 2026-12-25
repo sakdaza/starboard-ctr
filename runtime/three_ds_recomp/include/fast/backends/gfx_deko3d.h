@@ -70,6 +70,11 @@ inline std::atomic<GpuAcquireVsyncCallbackFn>& GpuAcquireVsyncCallbackSlot() noe
     static std::atomic<GpuAcquireVsyncCallbackFn> fn{nullptr};
     return fn;
 }
+using PreSwapchainCreateCallbackFn = void (*)() noexcept;
+inline std::atomic<PreSwapchainCreateCallbackFn>& PreSwapchainCreateCallbackSlot() noexcept {
+    static std::atomic<PreSwapchainCreateCallbackFn> fn{nullptr};
+    return fn;
+}
 inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
     static std::atomic<uint32_t> count{3U};
     return count;
@@ -117,6 +122,20 @@ inline void SetGpuAcquireVsyncCallback(GpuAcquireVsyncCallbackFn fn) noexcept {
 
 [[nodiscard]] inline GpuAcquireVsyncCallbackFn GetGpuAcquireVsyncCallback() noexcept {
     return detail::GpuAcquireVsyncCallbackSlot().load(std::memory_order_acquire);
+}
+
+using PreSwapchainCreateCallbackFn = detail::PreSwapchainCreateCallbackFn;
+
+inline void SetPreSwapchainCreateCallback(PreSwapchainCreateCallbackFn fn) noexcept {
+    detail::PreSwapchainCreateCallbackSlot().store(fn, std::memory_order_release);
+}
+
+[[nodiscard]] inline PreSwapchainCreateCallbackFn GetPreSwapchainCreateCallback() noexcept {
+    return detail::PreSwapchainCreateCallbackSlot().load(std::memory_order_acquire);
+}
+
+[[nodiscard]] inline PreSwapchainCreateCallbackFn TakePreSwapchainCreateCallback() noexcept {
+    return detail::PreSwapchainCreateCallbackSlot().exchange(nullptr, std::memory_order_acq_rel);
 }
 
 inline void SetSwapchainImageCount(uint32_t count) noexcept {

@@ -76,6 +76,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
 // config/settings_menu_script on the console: "frame:action,..." with the
 // actions open, close, up, down, a, b).
 void BeginHostFrame(uint64_t hostFrame);
+// Resets per-GUI-frame overlay stacking metrics at ImGui frame start (before
+// DrawMenuShortcutHint runs) so BeginHostFrame never wipes same-frame metrics.
+void BeginGuiOverlayFrame() noexcept;
 // One sample of the controller per host frame (the input poll). True while
 // the menu is open: the game then gets neutral input.
 bool Sample(SettingsMenu::Buttons buttons);

@@ -3338,7 +3338,8 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 
 float DrawUpdateToastImpl(State& state, float width, float height, float bottomHudLift,
-                          bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
+                          bool overlayTopLeft, float shortcutStackOffset, float offsetX,
+                          float shortcutBottomLeftRightX) {
     if (state.TheMenu.Open() || state.MiiPickerOpen) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -3380,9 +3381,13 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     const float pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
                                  padX * 2.0F + dotR * 2.0F + dotGap + textW);
     const float pillH = textSize + padY * 2.0F;
+    const bool collidesWithShortcut =
+        shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
+        pMinX < shortcutBottomLeftRightX + hud.Gap;
+    const bool clearOfLeftCorner = shiftRightOfBottomLeft && !collidesWithShortcut;
     float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
-                  (shiftRightOfBottomLeft ? 0.0F : shortcutStackOffset);
-    if (!shiftRightOfBottomLeft) {
+                  (clearOfLeftCorner ? 0.0F : shortcutStackOffset);
+    if (!clearOfLeftCorner) {
         if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
         if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
     }
@@ -3408,7 +3413,7 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
 
 void DrawStatusToastImpl(State& state, float width, float height, float bottomHudLift,
                          bool overlayTopLeft, float extraStackOffset, float offsetX,
-                         float avoidHeight) {
+                         float avoidHeight, float shortcutBottomLeftRightX) {
     std::string text;
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point expiresAt{};
@@ -3459,13 +3464,17 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
                  padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
     const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
     float cornerPillStack = 0.0F;
-    if (!shiftRightOfBottomLeft) {
+    const bool collidesWithShortcut =
+        shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
+        pMinX < shortcutBottomLeftRightX + hud.Gap;
+    if (!shiftRightOfBottomLeft || collidesWithShortcut) {
         if (state.FpsCounterPosition == 1) cornerPillStack += hud.PillHeight + hud.Gap;
         if (!state.TheMenu.Open() && state.GpuTime) cornerPillStack += hud.PillHeight + hud.Gap;
     }
     const float stack = SettingsMenu::ComputeStatusToastBottomStack(
         bottomHudLift, cornerPillStack, avoidHeight, extraStackOffset,
-        overlayTopLeft, shiftRightOfBottomLeft);
+        overlayTopLeft, shiftRightOfBottomLeft, pMinX,
+        shortcutBottomLeftRightX, hud.Gap);
     const float pMinY = overlayTopLeft
         ? std::round(hud.MarginY + stack)
         : std::round(height - hud.MarginY - stack - pillH);
@@ -3502,17 +3511,18 @@ void DrawMiiPicker(State& state, float width, float height) {
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
-                      bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
+                      bool overlayTopLeft, float shortcutStackOffset, float offsetX,
+                      float shortcutBottomLeftRightX) {
     return DrawUpdateToastImpl(state, width, height, bottomHudLift, overlayTopLeft,
-                               shortcutStackOffset, offsetX);
+                               shortcutStackOffset, offsetX, shortcutBottomLeftRightX);
 }
 #endif
 
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
                      bool overlayTopLeft, float extraStackOffset, float offsetX,
-                     float avoidHeight) {
+                     float avoidHeight, float shortcutBottomLeftRightX) {
     DrawStatusToastImpl(state, width, height, bottomHudLift, overlayTopLeft,
-                        extraStackOffset, offsetX, avoidHeight);
+                        extraStackOffset, offsetX, avoidHeight, shortcutBottomLeftRightX);
 }
 
 ImFont* ResolveBodyFont(const OverlayFonts& fonts, float size) noexcept {

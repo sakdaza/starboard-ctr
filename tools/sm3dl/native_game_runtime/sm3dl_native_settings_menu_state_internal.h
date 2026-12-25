@@ -515,10 +515,11 @@ void DrawMiiPicker(State& state, float width, float height);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
                       bool overlayTopLeft, float shortcutStackOffset = 0.0F,
-                      float offsetX = 0.0F);
+                      float offsetX = 0.0F, float shortcutBottomLeftRightX = 0.0F);
 #endif
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
                      bool overlayTopLeft, float extraStackOffset = 0.0F,
-                     float offsetX = 0.0F, float avoidHeight = 0.0F);
+                     float offsetX = 0.0F, float avoidHeight = 0.0F,
+                     float shortcutBottomLeftRightX = 0.0F);
 
 } // namespace Sm3dlNativeGame::SettingsMenuRuntime::Detail

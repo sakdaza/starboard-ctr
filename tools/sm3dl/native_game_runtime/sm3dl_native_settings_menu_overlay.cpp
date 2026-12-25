@@ -32,7 +32,7 @@ struct OverlayLocalState {
         TitleOverlayRegions{};
     size_t TitleOverlayRegionCount = 0U;
     float TitleOverlayVisualAlpha = 1.0F;
-    float ShortcutHintBottomLeftStack = 0.0F;
+    Detail::ShortcutHintOverlayMetrics ShortcutHint{};
 };
 
 OverlayLocalState& OverlayState() noexcept {
@@ -43,8 +43,8 @@ OverlayLocalState& OverlayState() noexcept {
 } // namespace
 
 namespace Detail {
-float& ShortcutHintBottomLeftStackRef() noexcept {
-    return OverlayState().ShortcutHintBottomLeftStack;
+ShortcutHintOverlayMetrics& ShortcutHintOverlayMetricsRef() noexcept {
+    return OverlayState().ShortcutHint;
 }
 } // namespace Detail
 
@@ -238,12 +238,12 @@ void DrawTouchFocusHighlight(uint32_t width,
 void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft) {
     const auto snap = Detail::SnapshotForOverlay(); auto& ov = OverlayState();
     if (!snap.Initialised || width == 0U || height == 0U || snap.MenuOpen || snap.MiiPickerOpen) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
     strength = std::clamp(strength, 0.0F, 1.0F);
     if (strength <= 0.01F) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
 
@@ -257,7 +257,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     ImFont* font = Detail::ResolveBodyFont(snap.Fonts, hud.FontSize);
     if (font == nullptr) font = ImGui::GetFont();
     if (font == nullptr) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
 
@@ -362,29 +362,35 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
                             : std::max(hud.PillHeight, std::round(capH + hud.PadY * 2.0F));
     const float pillW = std::round(hud.PadX * 2.0F + comboW + chevGap + chevW + chevGap + settingsSz.x);
 
-    // Place cleanly in the bottom corner; stack vertically above any FPS/GPU
-    // pills occupying that corner and record the bottom-left stack height so
-    // update/status toasts always stack cleanly above this pill.
+    // Place cleanly in the corner; stack vertically above any FPS/GPU pills
+    // occupying that corner and record the exact corner stack height and right
+    // edge so update/status toasts always stack cleanly clear of this pill.
     float pMinX = hud.MarginX;
     float pMinY = std::round(h - hud.MarginY - pillH);
+    bool placedBottomLeft = false;
     if (topLeft) {
         pMinX = hud.MarginX;
         pMinY = hud.MarginY;
-        ov.ShortcutHintBottomLeftStack = pillH + hud.Gap;
     } else if (snap.FpsCounterPosition == 2) {
         pMinX = std::round(w - hud.MarginX - pillW);
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
-        ov.ShortcutHintBottomLeftStack = 0.0F;
     } else {
         float blStack = 0.0F;
         if (snap.FpsCounterPosition == 1) blStack += hud.PillHeight + hud.Gap;
         if (snap.GpuTime) blStack += hud.PillHeight + hud.Gap;
         pMinX = hud.MarginX;
         pMinY = std::round(h - hud.MarginY - blStack - pillH);
-        ov.ShortcutHintBottomLeftStack = pillH + hud.Gap;
+        placedBottomLeft = true;
     }
     pMinX = std::clamp(pMinX, hud.MarginX, std::max(hud.MarginX, w - hud.MarginX - pillW));
     pMinY = std::max(hud.MarginY, pMinY);
+    if (topLeft) {
+        ov.ShortcutHint = {0.0F, 0.0F, pillH + hud.Gap};
+    } else if (placedBottomLeft) {
+        ov.ShortcutHint = {pillH + hud.Gap, pMinX + pillW, 0.0F};
+    } else {
+        ov.ShortcutHint = {};
+    }
 
     const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);

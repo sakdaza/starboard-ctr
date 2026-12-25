@@ -2115,6 +2115,33 @@ int main() {
                 "toast stack: horizontal shift ignores bottom-left vertical lift");
         Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, true, false) == 72.0F,
                 "toast stack: top-left overlay ignores bottom-left lift");
+
+        // Co-op / status toast clearance above [L3]+[R3] Settings boot hint pill
+        // (both direct bottom-left stacking and horizontal shift collision check).
+        constexpr float kShortcutStack = 44.0F;
+        constexpr float kShortcutRightX = 248.0F;
+        constexpr float kGap = 6.0F;
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 44.0F,
+                "toast stack: bottom-left co-op toast stacks cleanly above shortcut hint on Title/World Map");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 76.0F,
+                "toast stack: stacks above FPS pill + shortcut hint pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 193.0F,
+                "toast stack: clears both BottomLeftAvoidHeight and shortcut hint pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, kShortcutStack, false, true,
+                                              120.0F, kShortcutRightX, kGap) == 44.0F,
+                "toast stack: shifted toast that overlaps shortcut hint X-span lifts above shortcut pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, true,
+                                              250.0F, kShortcutRightX, kGap) == 76.0F,
+                "toast stack: shifted toast within gap of shortcut hint right edge lifts above pills");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, true,
+                                              260.0F, kShortcutRightX, kGap) == 0.0F,
+                "toast stack: shifted toast completely right of shortcut hint stays at bottomHudLift");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, kShortcutStack, true, false,
+                                              9.0F, 0.0F, kGap) == 76.0F,
+                "toast stack: top-left overlay stacks below top-left corner pill + top-left shortcut hint");
     }
 
     {

@@ -829,6 +829,34 @@ struct TitleRowPlacement {
     return (base > minLift ? base : minLift) + extraStackOffset;
 }
 
+// Overload that also checks horizontal clearance against a bottom-left
+// shortcut hint pill when `shiftRightOfBottomLeft` shifts the toast to `offsetX`.
+// If the shifted X would still overlap [marginX, shortcutBottomLeftRightX],
+// lifts the toast cleanly above the corner pills + shortcut hint stack.
+[[nodiscard]] constexpr float ComputeStatusToastBottomStack(float bottomHudLift, float cornerPillStack,
+                                                            float avoidHeight, float extraStackOffset,
+                                                            bool overlayTopLeft,
+                                                            bool shiftRightOfBottomLeft,
+                                                            float offsetX,
+                                                            float shortcutBottomLeftRightX,
+                                                            float shortcutGap) noexcept {
+    if (overlayTopLeft) {
+        return extraStackOffset + cornerPillStack;
+    }
+    if (shiftRightOfBottomLeft) {
+        const bool collidesWithShortcut =
+            shortcutBottomLeftRightX > 0.0F &&
+            offsetX < shortcutBottomLeftRightX + shortcutGap;
+        if (!collidesWithShortcut) {
+            return bottomHudLift;
+        }
+        return bottomHudLift + cornerPillStack + extraStackOffset;
+    }
+    const float base = bottomHudLift + cornerPillStack;
+    const float minLift = avoidHeight > 0.0F ? avoidHeight : 0.0F;
+    return (base > minLift ? base : minLift) + extraStackOffset;
+}
+
 // Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
 // config/post_ao): on unless the file starts with '0' (no file or an empty
 // file = on, as the deko3d renderer reads them at boot); "off" writes "0",

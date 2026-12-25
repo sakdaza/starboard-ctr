@@ -55,14 +55,34 @@ void DrawLoadingScreenImGui(const char* label, const char* detail, float fractio
 
     const float centerX = origin.x + size.x * 0.5F;
     const float centerY = origin.y + size.y * 0.5F;
+    const float titleTopY = centerY - 56.0F * scale;
+    const float detailTopY = centerY - 14.0F * scale;
+
+    // Matching Starboard tricolor horizon accent above the stage title
+    // (Port Red / Sail White / Starboard Cyan) for a seamless CPU -> GPU handoff.
+    const float accentW = 96.0F * scale;
+    const float accentH = 4.0F * scale;
+    const float accentY0 = titleTopY - 22.0F * scale;
+    const float accentY1 = accentY0 + accentH;
+    const float accentX0 = centerX - accentW * 0.5F;
+    const float segW = accentW / 3.0F;
+    draw->AddRectFilled(ImVec2(accentX0, accentY0), ImVec2(accentX0 + segW, accentY1),
+                        IM_COL32(255, 59, 78, 245), accentH * 0.5F, ImDrawFlags_RoundCornersLeft);
+    draw->AddRectFilled(ImVec2(accentX0 + segW - 1.0F, accentY0),
+                        ImVec2(accentX0 + segW * 2.0F + 1.0F, accentY1),
+                        IM_COL32(248, 250, 252, 255), 0.0F);
+    draw->AddRectFilled(ImVec2(accentX0 + segW * 2.0F, accentY0),
+                        ImVec2(accentX0 + accentW, accentY1),
+                        IM_COL32(0, 195, 227, 245), accentH * 0.5F, ImDrawFlags_RoundCornersRight);
+
     const ImVec2 titleExtent = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0F, safeLabel);
     draw->AddText(font, titleSize,
-                  ImVec2(centerX - titleExtent.x * 0.5F, centerY - 56.0F * scale),
+                  ImVec2(centerX - titleExtent.x * 0.5F, titleTopY),
                   IM_COL32(kLoadingTitleR8, kLoadingTitleG8, kLoadingTitleB8, 255), safeLabel);
     if (safeDetail[0] != '\0') {
         const ImVec2 detailExtent = font->CalcTextSizeA(detailSize, FLT_MAX, 0.0F, safeDetail);
         draw->AddText(font, detailSize,
-                      ImVec2(centerX - detailExtent.x * 0.5F, centerY - 14.0F * scale),
+                      ImVec2(centerX - detailExtent.x * 0.5F, detailTopY),
                       IM_COL32(kLoadingDetailR8, kLoadingDetailG8, kLoadingDetailB8, 255), safeDetail);
     }
 

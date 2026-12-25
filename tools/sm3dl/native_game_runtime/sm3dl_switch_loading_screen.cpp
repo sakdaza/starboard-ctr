@@ -420,6 +420,21 @@ struct LoadingScreenSoftwareRenderer::Impl {
     bool HasSecondaryFallbackTtf = false;
     std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
+    uint64_t FontGeneration = 0U;
+    struct BufferCacheEntry {
+        const uint8_t* Pixels = nullptr;
+        uint64_t StaticKey = 0U;
+        bool Valid = false;
+    };
+    std::array<BufferCacheEntry, 4> BufferCache{};
+    size_t NextCacheEvict = 0U;
+
+    void ClearBufferCache() noexcept {
+        for (auto& entry : BufferCache) {
+            entry = {};
+        }
+        NextCacheEvict = 0U;
+    }
 
     static bool ValidateLoadedFontForSlot(const stbtt_fontinfo& info, BodyFontSlot slot) noexcept {
         if (info.numGlyphs <= 1) {
@@ -461,6 +476,8 @@ struct LoadingScreenSoftwareRenderer::Impl {
         }
         dstReady = true;
         SizeCache.clear();
+        ++FontGeneration;
+        ClearBufferCache();
         return true;
     }
 
@@ -617,6 +634,28 @@ LoadingStageInfo DescribeLoadingStage(std::string_view stageKey) noexcept {
     return {"unknown", "Loading", 0.04F};
 }
 
+LoadingSpinnerBounds ComputeLoadingSpinnerBounds(uint32_t width, uint32_t height) noexcept {
+    LoadingSpinnerBounds bounds{};
+    if (width == 0U || height == 0U) {
+        return bounds;
+    }
+    const float scale = std::max(1.0F, static_cast<float>(height) / 720.0F);
+    const float centerX = static_cast<float>(width) - 56.0F * scale;
+    const float centerY = static_cast<float>(height) - 56.0F * scale;
+    const float ringRadius = 18.0F * scale;
+    const float maxDotRadius = 3.4F * scale * (0.84F + 0.34F);
+    const float pad = ringRadius + maxDotRadius + 2.0F;
+    const int minX = std::clamp(static_cast<int>(std::floor(centerX - pad)), 0, static_cast<int>(width));
+    const int maxX = std::clamp(static_cast<int>(std::ceil(centerX + pad)), 0, static_cast<int>(width));
+    const int minY = std::clamp(static_cast<int>(std::floor(centerY - pad)), 0, static_cast<int>(height));
+    const int maxY = std::clamp(static_cast<int>(std::ceil(centerY + pad)), 0, static_cast<int>(height));
+    bounds.MinX = static_cast<uint32_t>(minX);
+    bounds.MinY = static_cast<uint32_t>(minY);
+    bounds.MaxX = static_cast<uint32_t>(std::max(minX, maxX));
+    bounds.MaxY = static_cast<uint32_t>(std::max(minY, maxY));
+    return bounds;
+}
+
 void ComputeLoadingSpinnerDots(uint32_t width, uint32_t height, double elapsedSeconds,
                                LoadingSpinnerDot outDots[kLoadingSpinnerDotCount]) noexcept {
     const float scale = std::max(1.0F, static_cast<float>(height) / 720.0F);
@@ -682,6 +721,8 @@ bool LoadingScreenSoftwareRenderer::LoadTtfFromMemory(std::vector<uint8_t> ttfBy
     stbtt_InitFont(&mImpl->FontInfo, mImpl->TtfData.data(), offset);
     mImpl->HasTtf = true;
     mImpl->SizeCache.clear();
+    ++mImpl->FontGeneration;
+    mImpl->ClearBufferCache();
     mFontSource = std::move(sourceLabel);
     return true;
 }
@@ -757,6 +798,8 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     }
     if (mImpl->HasTtf) {
         mImpl->UiLang = earlyLang;
+        ++mImpl->FontGeneration;
+        mImpl->ClearBufferCache();
     }
 #endif
 }
@@ -776,6 +819,89 @@ void LoadingScreenSoftwareRenderer::ReleaseFontResources() noexcept {
     mImpl->HasTtf = false;
     mImpl->HasFallbackTtf = false;
     mImpl->HasSecondaryFallbackTtf = false;
+    ++mImpl->FontGeneration;
+    mImpl->ClearBufferCache();
+}
+
+void LoadingScreenSoftwareRenderer::InvalidateIncrementalCache() noexcept {
+    if (mImpl != nullptr) {
+        mImpl->ClearBufferCache();
+    }
+}
+
+bool LoadingScreenSoftwareRenderer::RenderRgba8888Incremental(uint8_t* pixels, uint32_t width,
+                                                              uint32_t height,
+                                                              uint32_t strideBytes,
+                                                              const LoadingScreenSnapshot& snapshot) {
+    if (pixels == nullptr || width == 0U || height == 0U || strideBytes < width * 4U) {
+        return false;
+    }
+    if (mImpl == nullptr || width < 320U || height < 180U) {
+        RenderRgba8888(pixels, width, height, strideBytes, snapshot);
+        return false;
+    }
+
+    uint64_t staticKey = 14695981039346656037ULL;
+    const auto mix = [&staticKey](uint64_t v) noexcept {
+        staticKey ^= v;
+        staticKey *= 1099511628211ULL;
+    };
+    const auto mixStr = [&mix](std::string_view sv) noexcept {
+        mix(sv.size());
+        for (char c : sv) {
+            mix(static_cast<uint8_t>(c));
+        }
+    };
+    mix(width);
+    mix(height);
+    mix(strideBytes);
+    mix(mImpl->FontGeneration);
+    mixStr(mImpl->UiLang);
+    mixStr(snapshot.Label.empty() ? std::string_view("Starting up")
+                                  : std::string_view(snapshot.Label));
+    mixStr(snapshot.Detail);
+    uint32_t fracBits = 0U;
+    const float clampedFrac = std::clamp(snapshot.Fraction, 0.0F, 1.0F);
+    std::memcpy(&fracBits, &clampedFrac, sizeof(fracBits));
+    mix(fracBits);
+
+    for (const auto& entry : mImpl->BufferCache) {
+        if (entry.Valid && entry.Pixels == pixels && entry.StaticKey == staticKey) {
+            const LoadingSpinnerBounds bounds = ComputeLoadingSpinnerBounds(width, height);
+            const uint32_t bg = PackRgba8888(kLoadingBgR8, kLoadingBgG8, kLoadingBgB8, 255U);
+            const uint32_t spanW = bounds.MaxX - bounds.MinX;
+            for (uint32_t y = bounds.MinY; y < bounds.MaxY; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(
+                    pixels + static_cast<size_t>(y) * strideBytes + static_cast<size_t>(bounds.MinX) * 4U);
+                std::fill_n(row, spanW, bg);
+            }
+            LoadingSpinnerDot dots[kLoadingSpinnerDotCount];
+            ComputeLoadingSpinnerDots(width, height, snapshot.ElapsedSeconds, dots);
+            for (uint32_t i = 0U; i < kLoadingSpinnerDotCount; ++i) {
+                DrawCircle(pixels, width, height, strideBytes, dots[i].CenterX, dots[i].CenterY,
+                           dots[i].Radius, dots[i].R, dots[i].G, dots[i].B, dots[i].A);
+            }
+            return true;
+        }
+    }
+
+    RenderRgba8888(pixels, width, height, strideBytes, snapshot);
+    for (auto& entry : mImpl->BufferCache) {
+        if (entry.Valid && entry.Pixels == pixels) {
+            entry.StaticKey = staticKey;
+            return false;
+        }
+    }
+    for (auto& entry : mImpl->BufferCache) {
+        if (!entry.Valid) {
+            entry = {pixels, staticKey, true};
+            return false;
+        }
+    }
+    const size_t evictIdx = mImpl->NextCacheEvict % mImpl->BufferCache.size();
+    mImpl->NextCacheEvict = (evictIdx + 1U) % mImpl->BufferCache.size();
+    mImpl->BufferCache[evictIdx] = {pixels, staticKey, true};
+    return false;
 }
 
 void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height,
@@ -1222,20 +1348,25 @@ void SwitchLoadingScreen::RenderThreadMain() {
         std::scoped_lock lock(mMutex);
         mFontSource = mRenderer.FontSource();
     }
-    // Pace cleanly at 20 Hz and wake immediately on stop (never busy-redrawing on
-    // rapid shader-precompile progress ticks or byte-hashing 3.7 MB of linear RAM
-    // per frame, so UAM keeps full CPU cache and memory bandwidth).
-    constexpr auto kFramePeriod = std::chrono::milliseconds(50);
+    // Animate smoothly at 60 Hz using incremental dirty-rect spinner repaints
+    // (~10 KiB/frame instead of 3.7 MiB/frame, keeping CPU/RAM bandwidth free
+    // for boot I/O and shader precompilation) and wake immediately on stop.
+    constexpr auto kFramePeriod = std::chrono::microseconds(16667);
     uint64_t previousStateHash = mLastFrameHash.load(std::memory_order_acquire);
+    bool firstFrame = true;
+    auto nextFrameAt = Clock::now();
 
     for (;;) {
         LoadingScreenSnapshot snap;
         {
             std::unique_lock lock(mMutex);
-            mWakeCv.wait_for(lock, kFramePeriod, [this] { return mStopRequested; });
+            if (!firstFrame) {
+                mWakeCv.wait_until(lock, nextFrameAt, [this] { return mStopRequested; });
+            }
             if (mStopRequested) {
                 break;
             }
+            firstFrame = false;
             snap.StageKey = mStageKey;
             snap.Label = mLabel;
             snap.Detail = mDetail;
@@ -1243,22 +1374,27 @@ void SwitchLoadingScreen::RenderThreadMain() {
             snap.ElapsedSeconds = std::chrono::duration<double>(Clock::now() - mStartTime).count();
             snap.FramebufferActive = true;
         }
+        const auto frameStart = Clock::now();
 
         u32 stride = 0U;
         void* raw = framebufferBegin(&mFramebuffer, &stride);
         if (raw == nullptr) {
+            nextFrameAt = Clock::now() + kFramePeriod;
             continue;
         }
         auto* pixels = static_cast<uint8_t*>(raw);
-        mRenderer.RenderRgba8888(pixels, kWidth, kHeight, stride, snap);
+        (void)mRenderer.RenderRgba8888Incremental(pixels, kWidth, kHeight, stride, snap);
         framebufferEnd(&mFramebuffer);
+
+        const auto afterPresent = Clock::now();
+        nextFrameAt = std::max(afterPresent, frameStart + kFramePeriod);
 
         uint64_t stateHash = 14695981039346656037ULL;
         auto mix = [&stateHash](uint64_t v) {
             stateHash ^= v;
             stateHash *= 1099511628211ULL;
         };
-        mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 20.0)));
+        mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 60.0)));
         mix(static_cast<uint64_t>(std::lround(snap.Fraction * 1000.0F)));
         mix(snap.StageKey.size());
         mix(snap.Detail.size());
