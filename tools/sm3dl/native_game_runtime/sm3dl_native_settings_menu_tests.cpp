@@ -2541,15 +2541,16 @@ int main() {
                 slot.Resettable = false;
                 rows.push_back(std::move(slot));
             }
-            for (int a = 0; a < 3; ++a) {
-                Row autoSlot;
-                autoSlot.Key = "savestate_auto_" + std::to_string(a);
-                autoSlot.Label = "Auto " + std::to_string(a + 1);
-                autoSlot.Values = {{"Empty", std::nullopt, 0U}};
-                autoSlot.Resettable = false;
-                rows.push_back(std::move(autoSlot));
+            {
+                Row strip;
+                strip.Key = "savestate_rewind_strip";
+                strip.Label = "Rewind";
+                strip.Values = {{"", std::nullopt, 0U}};
+                strip.Resettable = false;
+                rows.push_back(std::move(strip));
             }
-            rows.push_back(makeBoolRow("autosave_interval_min", "Auto-save interval", false, 0U));
+            rows.push_back(makeBoolRow("autosave_interval_sec", "Auto-save interval", false, 0U));
+            rows.push_back(makeBoolRow("autosave_max_keep", "Snapshots kept", false, 0U));
             rows.push_back(makeBoolRow("savestate_shortcuts", "Quick slot shortcuts", false, 0U));
             rows.push_back(makeBoolRow("language", "Language", false, 0U));
             rows.push_back(makeBoolRow("mii", "Active Mii", false, 0U));
@@ -2692,19 +2693,20 @@ int main() {
                         !menu.Find("invert_gyro")->Hidden,
                     "declutter: motion_controls On reveals gyro_sensitivity and invert_gyro");
 
-            // Save states Manual -> Auto switch keeps Save states focused and fits in 4 rows with zero scrollbar.
+            // Save states Manual -> Rewind switch keeps Save states focused with 3 focus stops
+            // (filmstrip + Auto-save interval + Snapshots kept) and zero vertical scrollbar!
             size_t saveCatIdx = 0U;
             for (size_t c = 0U; c < menu.Categories().size(); ++c) {
                 if (menu.Categories()[c] == "Save states") saveCatIdx = c;
             }
             menu.SelectCategory(saveCatIdx);
-            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Auto);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Rewind);
             Require(menu.ActiveCategory() == saveCatIdx &&
                         menu.Categories()[menu.ActiveCategory()] == "Save states" &&
-                        countInCategory(menu, "Save states") == 4U &&
-                        menu.Rows()[menu.Selected()].Key == "savestate_auto_0",
-                    "declutter: switching Save states to Auto keeps category active with 4 rows starting at Auto 1");
-            requireZeroScrollAllTabs(menu, "single-screen-auto");
+                        countInCategory(menu, "Save states") == 3U &&
+                        menu.Rows()[menu.Selected()].Key == "savestate_rewind_strip",
+                    "declutter: switching Save states to Rewind keeps category active with 3 stops starting at filmstrip");
+            requireZeroScrollAllTabs(menu, "single-screen-rewind");
 
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
             Require(menu.ActiveCategory() == saveCatIdx &&
@@ -2929,6 +2931,209 @@ int main() {
                         std::string("declutter i18n missing key '") + key + "' for " + lang;
                     Require(tr != nullptr && tr[0] != '\0', msg.c_str());
                 }
+            }
+        }
+    }
+
+    // Rewind Snapshot Filmstrip: seconds/minutes interval clamping + legacy fallback,
+    // maxKeep default=10, Custom Interval modal state machine, 720p & 1080p filmstrip
+    // layout zero-overflow verification, timestamps, and 12-language CJK i18n.
+    {
+        // 1. Clamping, parsing, legacy autosave_interval_min backwards compatibility, and formatting.
+        Require(ClampAutoSaveIntervalSeconds(-5) == 0 &&
+                    ClampAutoSaveIntervalSeconds(0) == 0 &&
+                    ClampAutoSaveIntervalSeconds(1) == 5 &&
+                    ClampAutoSaveIntervalSeconds(4) == 5 &&
+                    ClampAutoSaveIntervalSeconds(5) == 5 &&
+                    ClampAutoSaveIntervalSeconds(90) == 90 &&
+                    ClampAutoSaveIntervalSeconds(3600) == 3600 &&
+                    ClampAutoSaveIntervalSeconds(9999) == 3600,
+                "rewind: ClampAutoSaveIntervalSeconds enforces 0=Off, 5s floor, 3600s max");
+
+        Require(ParseAutoSaveIntervalSeconds(std::nullopt, std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalSeconds("0", std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalSeconds("off", "5") == 0 &&
+                    ParseAutoSaveIntervalSeconds("1", std::nullopt) == 5 &&
+                    ParseAutoSaveIntervalSeconds("4", std::nullopt) == 5 &&
+                    ParseAutoSaveIntervalSeconds("15", std::nullopt) == 15 &&
+                    ParseAutoSaveIntervalSeconds("90", "5") == 90 &&
+                    ParseAutoSaveIntervalSeconds("4500", std::nullopt) == 3600 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "1") == 60 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "3") == 180 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "5") == 300 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "10") == 600 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "0") == 0 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "99") == 3600,
+                "rewind: ParseAutoSaveIntervalSeconds supports seconds, 5s floor, and legacy autosave_interval_min fallback");
+
+        Require(FormatAutoSaveIntervalShort(0) == "Off" &&
+                    FormatAutoSaveIntervalShort(5) == "5s" &&
+                    FormatAutoSaveIntervalShort(15) == "15s" &&
+                    FormatAutoSaveIntervalShort(60) == "1m" &&
+                    FormatAutoSaveIntervalShort(90) == "1m 30s" &&
+                    FormatAutoSaveIntervalShort(600) == "10m" &&
+                    FormatAutoSaveIntervalShort(3600) == "60m",
+                "rewind: FormatAutoSaveIntervalShort formats clean compact labels");
+
+        // Preset stepping (including stepping cleanly from custom non-preset intervals).
+        Require(StepAutoSaveIntervalPreset(0, 1) == 10 &&
+                    StepAutoSaveIntervalPreset(10, 1) == 15 &&
+                    StepAutoSaveIntervalPreset(15, 1) == 30 &&
+                    StepAutoSaveIntervalPreset(30, 1) == 60 &&
+                    StepAutoSaveIntervalPreset(600, 1) == 0 &&
+                    StepAutoSaveIntervalPreset(0, -1) == 600 &&
+                    StepAutoSaveIntervalPreset(45, 1) == 60 &&
+                    StepAutoSaveIntervalPreset(45, -1) == 30 &&
+                    StepAutoSaveIntervalPreset(90, 1) == 120 &&
+                    StepAutoSaveIntervalPreset(90, -1) == 60,
+                "rewind: StepAutoSaveIntervalPreset cycles presets cleanly from both preset and custom values");
+
+        // 2. Max snapshots kept (1..20, default 10).
+        Require(ParseAutoSaveMaxKeep(std::nullopt) == 10 &&
+                    ParseAutoSaveMaxKeep("") == 10 &&
+                    ParseAutoSaveMaxKeep("abc") == 10 &&
+                    ParseAutoSaveMaxKeep("0") == 10 &&
+                    ParseAutoSaveMaxKeep("1") == 1 &&
+                    ParseAutoSaveMaxKeep("3") == 3 &&
+                    ParseAutoSaveMaxKeep("10") == 10 &&
+                    ParseAutoSaveMaxKeep("20") == 20 &&
+                    ParseAutoSaveMaxKeep("99") == 20 &&
+                    AutoSaveMaxKeepForChoiceIndex(AutoSaveMaxKeepChoiceIndex(10)) == 10 &&
+                    AutoSaveMaxKeepForChoiceIndex(0) == 3 &&
+                    AutoSaveMaxKeepForChoiceIndex(4) == 20,
+                "rewind: ParseAutoSaveMaxKeep defaults to 10 and clamps cleanly to 1..20");
+
+        // 3. Custom Interval modal state machine (Minutes 0..60, Seconds 0..55 in 5s steps, safe 5s floor).
+        {
+            AutoSaveCustomModalState modal;
+            modal.OpenWithSeconds(0);
+            Require(modal.Open() && modal.Minutes == 0 && modal.Seconds == 0 &&
+                        modal.TotalSeconds() == 0,
+                    "custom modal: opens at 0m 00s (Off)");
+            // WaitRelease clears on neutral frame.
+            Buttons neutral{};
+            Require(modal.Update(neutral, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Pending &&
+                        !modal.WaitRelease,
+                    "custom modal: clears WaitRelease on neutral sample");
+            // Switch to Seconds column (Right) and step Up -> 5s, Up -> 10s, Up -> 15s.
+            Buttons rightBtn{}; rightBtn.Right = true;
+            (void)modal.Update(rightBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.FocusedColumn == 1, "custom modal: Right focuses Seconds column");
+            Buttons upBtn{}; upBtn.Up = true;
+            for (int k = 0; k < 3; ++k) {
+                (void)modal.Update(upBtn, 1.0 / 60.0);
+                (void)modal.Update(neutral, 1.0 / 60.0);
+            }
+            Require(modal.Minutes == 0 && modal.Seconds == 15 && modal.TotalSeconds() == 15,
+                    "custom modal: Seconds steps in 5s increments (0 -> 5 -> 10 -> 15)");
+            // Switch back to Minutes (Left) and step Up -> 1m 15s = 75s.
+            Buttons leftBtn{}; leftBtn.Left = true;
+            (void)modal.Update(leftBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            (void)modal.Update(upBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.Minutes == 1 && modal.Seconds == 15 && modal.TotalSeconds() == 75,
+                    "custom modal: Minutes + Seconds combine to 75s (1m 15s)");
+            // Wrap down from 1 -> 0 -> 60 forces Seconds = 0 (max 3600s).
+            Buttons downBtn{}; downBtn.Down = true;
+            (void)modal.Update(downBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            (void)modal.Update(downBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.Minutes == 60 && modal.Seconds == 0 && modal.TotalSeconds() == 3600,
+                    "custom modal: 60 minutes clamps Seconds to 0 (max 3600s)");
+            // Confirm with A.
+            Buttons aBtn{}; aBtn.A = true;
+            Require(modal.Update(aBtn, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Confirmed,
+                    "custom modal: A confirms chosen interval");
+            // Open with 90s and cancel with B.
+            modal.OpenWithSeconds(90);
+            Require(modal.Minutes == 1 && modal.Seconds == 30 && modal.TotalSeconds() == 90,
+                    "custom modal: OpenWithSeconds(90) loads 1m 30s");
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Buttons bBtn{}; bBtn.B = true;
+            Require(modal.Update(bBtn, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Cancelled,
+                    "custom modal: B cancels without applying");
+        }
+
+        // 4. Rewind filmstrip layout geometry & zero-overflow proof at BOTH 720p and 1080p!
+        {
+            for (const size_t maxCatRows : {size_t{6U}, size_t{7U}, size_t{8U}}) {
+                const auto checkRes = [&](float w, float h, const char* tag) {
+                    const auto m = ComputeMenuLayoutMetrics(w, h, true, maxCatRows, 3U);
+                    const float contentX = std::round((w - m.PanelWidth) * 0.5F) + m.SidebarWidth;
+                    const float contentW = m.PanelWidth - m.SidebarWidth;
+                    const float contentPadX = std::round(contentW * 0.042F);
+                    const float rowLeft = contentX + contentPadX;
+                    const float rowRight = contentX + contentW - contentPadX;
+                    const float rowsTop = std::round((h - m.PanelHeight) * 0.5F) + m.HeaderHeight + m.ListPadY;
+                    const auto rw = ComputeRewindFilmstripLayout(rowLeft, rowRight, rowsTop, m, h);
+                    const float aspect = rw.HeroCardH > 0.0F ? (rw.HeroCardW / rw.HeroCardH) : 0.0F;
+                    Require(!m.Scrollable && !m.ShowScrollbar && !m.ShowHeaderCounter &&
+                                rw.FitsWithoutOverflow &&
+                                aspect > 1.75F && aspect < 1.80F &&
+                                rw.HeroBottom <= rw.ControlRowY[0] &&
+                                rw.ControlRowY[1] + rw.ControlRowHeight <= rw.ViewportBottom + 1.0F,
+                            (std::string("rewind layout ") + tag + " must fit with 16:9 hero & zero scrollbar").c_str());
+                    if (maxCatRows == 7U) {
+                        std::printf("sm3dl_native_settings_menu_tests: rewind layout %s hero=%.0fx%.0f side=%.0fx%.0f ctrlH=%.0f overflow=0\n",
+                                    tag, static_cast<double>(rw.HeroCardW), static_cast<double>(rw.HeroCardH),
+                                    static_cast<double>(rw.SideCardW), static_cast<double>(rw.SideCardH),
+                                    static_cast<double>(rw.ControlRowHeight));
+                    }
+                };
+                checkRes(1280.0F, 720.0F, "720p");
+                checkRes(1920.0F, 1080.0F, "1080p");
+            }
+        }
+
+        // 5. Rewind timestamp formatter & 12-language translations (including GB2312 / Big5 L1!).
+        {
+            Require(FormatRewindSnapshotTimestamp(2, 3, 35, 20, 11, 25, true) == "Just now - 03:35:20" &&
+                        FormatRewindSnapshotTimestamp(15, 3, 35, 20, 11, 25, true) == "15s ago - 03:35:20" &&
+                        FormatRewindSnapshotTimestamp(185, 3, 32, 15, 11, 25, true) == "3m ago - 03:32:15" &&
+                        FormatRewindSnapshotTimestamp(7200, 1, 35, 20, 11, 25, true) == "2h ago - 01:35:20",
+                    "rewind: FormatRewindSnapshotTimestamp produces exact relative + HH:MM:SS text");
+
+            using namespace Sm3dlNativeGame;
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 14> kRewindKeys{
+                "Rewind",
+                "Latest",
+                "Custom",
+                "Custom interval",
+                "Minutes",
+                "Seconds",
+                "Apply",
+                "Minimum 5s when enabled",
+                "Snapshots kept",
+                "Maximum rolling rewind snapshots kept on disk",
+                "No rewind snapshots yet",
+                "Delete snapshot",
+                "Copy Rewind snapshot to slot",
+                "Copy Rewind snapshot",
+            };
+            for (const char* lang : kNonEnLangs) {
+                for (const char* key : kRewindKeys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    const std::string msg =
+                        std::string("rewind i18n missing key '") + key + "' for " + lang;
+                    Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+                }
+                const std::string secAgo = TranslateUiDynamic("15s ago - 03:35:20", lang);
+                const std::string justDash = TranslateUiDynamic("Just now - 03:35:20", lang);
+                const std::string every = TranslateUiDynamic("Every 1m 30s", lang);
+                const std::string copiedSnap = TranslateUiDynamic("Copied snapshot to Slot 1", lang);
+                const std::string ovrSnap = TranslateUiDynamic("Overwrite Slot 1 with Rewind snapshot?", lang);
+                Require(secAgo != "15s ago - 03:35:20" &&
+                            justDash != "Just now - 03:35:20" &&
+                            every != "Every 1m 30s" &&
+                            copiedSnap != "Copied snapshot to Slot 1" &&
+                            ovrSnap != "Overwrite Slot 1 with Rewind snapshot?",
+                        (std::string("rewind dynamic i18n failed for ") + lang).c_str());
             }
         }
     }

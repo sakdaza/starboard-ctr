@@ -788,6 +788,10 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     RestoreSavestatePicaVisualReplayState(runtime);
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     autoSavestateScheduler.Reset();
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -974,6 +978,8 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         if (completedRing >= 0) {
           savestateLibrary->NoteAutoSaveWritten(completedRing);
         }
+        (void)savestateLibrary->PruneAutoSaves(
+            Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveMaxKeep());
         Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
         Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Auto-saved",
                                                                 1.8F);
@@ -984,16 +990,21 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     }
   }
 
-  const int intervalMinutes =
-      Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveIntervalMinutes();
-  if (intervalMinutes <= 0) {
+  const int intervalSeconds =
+      Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveIntervalSeconds();
+  if (intervalSeconds <= 0) {
     autoSavestateScheduler.Reset();
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
     return;
   }
 
   auto &hostServices = *hostServicesStorage;
   auto &process = *processStorage;
   auto &submissionQueue = *submissionQueueStorage;
+  auto &api = *apiPointer;
   auto &dspHle = *dspHleStorage;
   auto &frameRatePolicy = *frameRatePolicyStorage;
   auto &presentationScheduler = *presentationSchedulerStorage;
@@ -1021,7 +1032,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
 
   const auto *saveJournal = TryGetSaveJournal(hostServices);
   const Sm3dlNativeGame::AutoSavestateGateSignals signals{
-      .IntervalMinutes = intervalMinutes,
+      .IntervalSeconds = intervalSeconds,
       .BootOrTitlePhase = bootOrTitle,
       .LoadingPhase =
           (preparationScreenStorage.has_value() &&
@@ -1060,7 +1071,39 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   };
 
   if (!autoSavestateScheduler.Tick(dtSeconds, signals)) {
+    if (signals.BootOrTitlePhase || signals.LoadingPhase ||
+        signals.MenuOrPaused || signals.AppletOrModalOpen ||
+        signals.FatalOrShuttingDown) {
+      autoSaveThumbArmed = false;
+      autoSaveThumbWaitFrames = 0;
+    }
     return;
+  }
+
+  // Two-phase zero-stutter capture: arm a 1-frame non-blocking GPU thumbnail
+  // downsample+copy first, then consume it on the very next frame (with a
+  // 4-frame fallback so saves never block even on a busy GPU).
+  constexpr int kMaxThumbWaitFrames = 4;
+  if (!autoSaveThumbArmed) {
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
+    if (api.BeginAsyncThumbnailCapture()) {
+      autoSaveThumbArmed = true;
+      autoSaveThumbWaitFrames = 0;
+      return;
+    }
+  } else {
+    const bool gotThumb = api.TryConsumeAsyncThumbnail(
+        autoSaveThumbScratch, autoSaveThumbWidth, autoSaveThumbHeight);
+    if (!gotThumb && ++autoSaveThumbWaitFrames < kMaxThumbWaitFrames) {
+      return;
+    }
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    if (!gotThumb) {
+      autoSaveThumbWidth = 0U;
+      autoSaveThumbHeight = 0U;
+    }
   }
 
   // Ensure any finished GX worker reply is synced before snapshotting.
@@ -1107,13 +1150,22 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     }
   }
 
+  const int maxKeep = Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveMaxKeep();
   int ringIdx = -1;
-  const auto targetPath = savestateLibrary->NextAutoSavePath(&ringIdx);
+  const auto targetPath = savestateLibrary->NextAutoSavePath(maxKeep, &ringIdx);
+  Sm3dlNativeGame::AutoSavestateOptions autoOpts{};
+  if (autoSaveThumbWidth > 0U && autoSaveThumbHeight > 0U &&
+      autoSaveThumbScratch.size() ==
+          static_cast<size_t>(autoSaveThumbWidth) * autoSaveThumbHeight * 4U) {
+    autoOpts.ThumbnailRgba8 = autoSaveThumbScratch;
+    autoOpts.ThumbnailWidth = autoSaveThumbWidth;
+    autoOpts.ThumbnailHeight = autoSaveThumbHeight;
+  }
   Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
   std::string autoErr;
   const auto status = Sm3dlNativeGame::TrySaveNativeA32StateAutoAsync(
       targetPath, savestateCompatibility, runtime, process, hostServices,
-      picaFrontend, submissionQueue, dspHle, {}, &ioResult, &autoErr);
+      picaFrontend, submissionQueue, dspHle, autoOpts, &ioResult, &autoErr);
   switch (status) {
   case Sm3dlNativeGame::AutoSavestateStatus::Started:
     inFlightAutoSaveRingIndex = ringIdx;

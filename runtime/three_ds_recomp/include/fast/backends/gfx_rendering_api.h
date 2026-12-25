@@ -309,6 +309,21 @@ class GfxRenderingAPI : public ::Fast::Renderer3ds::PicaRenderBackend {
         (void)rgb;
         return false;
     }
+    // Non-blocking async rewind snapshot thumbnail capture (240x135 RGBA8,
+    // top-row-first). BeginAsyncThumbnailCapture arms a single-frame GPU blit
+    // + readback without stalling; TryConsumeAsyncThumbnail polls completion
+    // without waiting on the queue.
+    virtual bool BeginAsyncThumbnailCapture() {
+        return false;
+    }
+    virtual bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                          uint32_t& outWidth,
+                                          uint32_t& outHeight) {
+        (void)outRgba;
+        outWidth = 0U;
+        outHeight = 0U;
+        return false;
+    }
     virtual void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) = 0;
     virtual std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) = 0;

@@ -146,9 +146,26 @@ enum class ShortcutCombo : uint8_t {
     return 2; // Full (default)
 }
 
-// Rolling background auto-savestate interval presets (minutes; 0 = Off).
-// Persisted in config/autosave_interval_min (desktop: SM3DL_AUTOSAVE_INTERVAL_MIN).
+// Rolling background auto-savestate interval settings (seconds; 0 = Off,
+// safe floor 5s, max 3600s = 60m). Persisted in config/autosave_interval_sec
+// (desktop: SM3DL_AUTOSAVE_INTERVAL_SEC), with full backwards-compatible
+// fallback to legacy config/autosave_interval_min (min * 60).
+inline constexpr int kMinAutoSaveIntervalSec = 5;
+inline constexpr int kMaxAutoSaveIntervalSec = 3600;
+inline constexpr int kAutoSaveCustomSecondStep = 5;
+inline constexpr int kAutoSaveCustomMaxMinutes = 60;
+inline constexpr std::array<int, 9> kAutoSaveIntervalPresetsSec{
+    0, 10, 15, 30, 60, 120, 180, 300, 600};
+
+// Legacy minute preset array kept for backwards-compatible helper callers.
 inline constexpr std::array<int, 5> kAutoSaveIntervalMinutes{0, 1, 3, 5, 10};
+
+[[nodiscard]] constexpr int ClampAutoSaveIntervalSeconds(int seconds) noexcept {
+    if (seconds <= 0) return 0;
+    if (seconds < kMinAutoSaveIntervalSec) return kMinAutoSaveIntervalSec;
+    if (seconds > kMaxAutoSaveIntervalSec) return kMaxAutoSaveIntervalSec;
+    return seconds;
+}
 
 [[nodiscard]] constexpr int AutoSaveIntervalMinutesForIndex(int index) noexcept {
     if (index <= 0) return 0;
@@ -188,6 +205,190 @@ inline constexpr std::array<int, 5> kAutoSaveIntervalMinutes{0, 1, 3, 5, 10};
     if (mins <= 3L) return 2;
     if (mins <= 5L) return 3;
     return 4;
+}
+
+[[nodiscard]] inline int ParseAutoSaveIntervalSeconds(
+    std::optional<std::string_view> secText,
+    std::optional<std::string_view> legacyMinText = std::nullopt) noexcept {
+    const auto trimLower = [](std::string_view sv) {
+        while (!sv.empty() &&
+               (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1U);
+        }
+        while (!sv.empty() &&
+               (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1U);
+        }
+        std::string out;
+        out.reserve(sv.size());
+        for (const char ch : sv) {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+        return out;
+    };
+    if (secText.has_value()) {
+        const std::string s = trimLower(*secText);
+        if (s.empty() || s == "0" || s == "off" || s == "false" || s == "none") {
+            return 0;
+        }
+        char* endPtr = nullptr;
+        const long val = std::strtol(s.c_str(), &endPtr, 10);
+        if (endPtr == s.c_str() || val <= 0L) {
+            return 0;
+        }
+        const long scaled = (*endPtr == 'm') ? (val * 60L) : val;
+        if (scaled > static_cast<long>(kMaxAutoSaveIntervalSec)) {
+            return kMaxAutoSaveIntervalSec;
+        }
+        return ClampAutoSaveIntervalSeconds(static_cast<int>(scaled));
+    }
+    if (legacyMinText.has_value()) {
+        const std::string m = trimLower(*legacyMinText);
+        if (m.empty() || m == "0" || m == "off" || m == "false" || m == "none") {
+            return 0;
+        }
+        char* endPtr = nullptr;
+        const long mins = std::strtol(m.c_str(), &endPtr, 10);
+        if (endPtr == m.c_str() || mins <= 0L) {
+            return 0;
+        }
+        if (mins >= 60L) {
+            return kMaxAutoSaveIntervalSec;
+        }
+        return ClampAutoSaveIntervalSeconds(static_cast<int>(mins * 60L));
+    }
+    return 0;
+}
+
+[[nodiscard]] inline std::string FormatAutoSaveIntervalShort(int seconds) {
+    const int clamped = ClampAutoSaveIntervalSeconds(seconds);
+    if (clamped <= 0) return "Off";
+    if (clamped < 60) return std::to_string(clamped) + "s";
+    const int mins = clamped / 60;
+    const int remSec = clamped % 60;
+    if (remSec == 0) return std::to_string(mins) + "m";
+    return std::to_string(mins) + "m " + std::to_string(remSec) + "s";
+}
+
+[[nodiscard]] constexpr int AutoSaveIntervalPresetIndex(int seconds) noexcept {
+    const int clamped = ClampAutoSaveIntervalSeconds(seconds);
+    for (size_t i = 0U; i < kAutoSaveIntervalPresetsSec.size(); ++i) {
+        if (kAutoSaveIntervalPresetsSec[i] == clamped) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+[[nodiscard]] constexpr int StepAutoSaveIntervalPreset(int currentSeconds, int direction) noexcept {
+    const int clamped = ClampAutoSaveIntervalSeconds(currentSeconds);
+    if (direction == 0) return clamped;
+    const int n = static_cast<int>(kAutoSaveIntervalPresetsSec.size());
+    const int exact = AutoSaveIntervalPresetIndex(clamped);
+    if (exact >= 0) {
+        return kAutoSaveIntervalPresetsSec[static_cast<size_t>((exact + direction + n) % n)];
+    }
+    if (direction > 0) {
+        for (int preset : kAutoSaveIntervalPresetsSec) {
+            if (preset > clamped) return preset;
+        }
+        return kAutoSaveIntervalPresetsSec.front();
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        if (kAutoSaveIntervalPresetsSec[static_cast<size_t>(i)] < clamped) {
+            return kAutoSaveIntervalPresetsSec[static_cast<size_t>(i)];
+        }
+    }
+    return kAutoSaveIntervalPresetsSec.back();
+}
+
+// Configurable max rolling rewind snapshots kept on disk (1..20, default 10).
+// Persisted in config/autosave_max_keep (desktop: SM3DL_AUTOSAVE_MAX_KEEP).
+inline constexpr int kMinAutoSaveMaxKeep = 1;
+inline constexpr int kMaxAutoSaveMaxKeep = 20;
+inline constexpr int kDefaultAutoSaveMaxKeep = 10;
+inline constexpr std::array<int, 5> kAutoSaveMaxKeepChoices{3, 5, 10, 15, 20};
+
+[[nodiscard]] constexpr int ClampAutoSaveMaxKeep(int count) noexcept {
+    if (count < kMinAutoSaveMaxKeep) return kMinAutoSaveMaxKeep;
+    if (count > kMaxAutoSaveMaxKeep) return kMaxAutoSaveMaxKeep;
+    return count;
+}
+
+[[nodiscard]] inline int ParseAutoSaveMaxKeep(
+    std::optional<std::string_view> text) noexcept {
+    if (!text.has_value()) return kDefaultAutoSaveMaxKeep;
+    std::string_view sv = *text;
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) return kDefaultAutoSaveMaxKeep;
+    std::string buf(sv);
+    char* endPtr = nullptr;
+    const long val = std::strtol(buf.c_str(), &endPtr, 10);
+    if (endPtr == buf.c_str() || val <= 0L) {
+        return kDefaultAutoSaveMaxKeep;
+    }
+    if (val > static_cast<long>(kMaxAutoSaveMaxKeep)) {
+        return kMaxAutoSaveMaxKeep;
+    }
+    return ClampAutoSaveMaxKeep(static_cast<int>(val));
+}
+
+[[nodiscard]] constexpr int AutoSaveMaxKeepForChoiceIndex(int index) noexcept {
+    if (index <= 0) return kAutoSaveMaxKeepChoices.front();
+    if (index >= static_cast<int>(kAutoSaveMaxKeepChoices.size())) {
+        return kAutoSaveMaxKeepChoices.back();
+    }
+    return kAutoSaveMaxKeepChoices[static_cast<size_t>(index)];
+}
+
+[[nodiscard]] constexpr int AutoSaveMaxKeepChoiceIndex(int keep) noexcept {
+    const int clamped = ClampAutoSaveMaxKeep(keep);
+    int bestIdx = 2; // 10 (default)
+    int bestDiff = 1000;
+    for (size_t i = 0U; i < kAutoSaveMaxKeepChoices.size(); ++i) {
+        const int diff = std::abs(kAutoSaveMaxKeepChoices[i] - clamped);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
+// Formats a Rewind snapshot card timestamp ("15s ago - 03:35:20", etc.).
+[[nodiscard]] inline std::string FormatRewindSnapshotTimestamp(
+    int64_t ageSec, int hour, int minute, int second, int month, int day,
+    bool sameDay) {
+    char clockBuf[16]{};
+    std::snprintf(clockBuf, sizeof(clockBuf), "%02d:%02d:%02d",
+                  std::clamp(hour, 0, 23), std::clamp(minute, 0, 59),
+                  std::clamp(second, 0, 59));
+    char buf[64]{};
+    if (ageSec >= 0 && ageSec < 5) {
+        std::snprintf(buf, sizeof(buf), "Just now - %s", clockBuf);
+    } else if (ageSec >= 5 && ageSec < 60) {
+        std::snprintf(buf, sizeof(buf), "%ds ago - %s", static_cast<int>(ageSec), clockBuf);
+    } else if (ageSec >= 60 && ageSec < 3600) {
+        std::snprintf(buf, sizeof(buf), "%dm ago - %s", static_cast<int>(ageSec / 60), clockBuf);
+    } else if (ageSec >= 3600 && ageSec < 86400 && sameDay) {
+        std::snprintf(buf, sizeof(buf), "%dh ago - %s", static_cast<int>(ageSec / 3600), clockBuf);
+    } else {
+        static constexpr const char* kMonths[12]{
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        const char* mon = (month >= 0 && month < 12) ? kMonths[month] : "???";
+        std::snprintf(buf, sizeof(buf), "Saved - %s %02d %02d:%02d",
+                      mon, std::clamp(day, 1, 31),
+                      std::clamp(hour, 0, 23), std::clamp(minute, 0, 59));
+    }
+    return std::string(buf);
 }
 
 struct Value {
@@ -336,6 +537,168 @@ struct ConfirmModalState {
             return Action::Cancelled;
         } else if (aEdge) {
             return FocusedButton == 1 ? Action::Confirmed : Action::Cancelled;
+        }
+        return Action::Pending;
+    }
+};
+
+// Compact Nintendo Switch-native Custom Auto-Save Interval modal state machine.
+// Left/Right switches between Minutes (0..60) and Seconds (0..55 in 5s steps);
+// Up/Down increments/decrements with hold-repeat (enforcing Off or >= 5s and
+// <= 60m); A confirms and B cancels.
+struct AutoSaveCustomModalState {
+    enum class Action : uint8_t { Pending, Cancelled, Confirmed };
+
+    static constexpr double kRepeatDelay = 0.35;
+    static constexpr double kRepeatPeriod = 0.085;
+
+    bool IsOpen = false;
+    int Minutes = 0;       // 0..60
+    int Seconds = 15;      // 0..55 in 5s steps (0 when Minutes == 60)
+    int FocusedColumn = 0; // 0 = Minutes, 1 = Seconds
+    bool WaitRelease = false;
+    bool PrevLeft = false;
+    bool PrevRight = false;
+    bool PrevA = false;
+    bool PrevB = false;
+    int MoveDir = 0;
+    double MoveSeconds = 0.0;
+    int MoveRepeats = 0;
+
+    [[nodiscard]] bool Open() const noexcept { return IsOpen; }
+
+    void OpenWithSeconds(int currentSeconds) noexcept {
+        const int clamped = ClampAutoSaveIntervalSeconds(currentSeconds);
+        Minutes = clamped / 60;
+        const int rem = clamped % 60;
+        // Snap sub-minute remainder to nearest 5s step while preserving >= 5s when enabled.
+        int snapped = ((rem + kAutoSaveCustomSecondStep / 2) / kAutoSaveCustomSecondStep) *
+                      kAutoSaveCustomSecondStep;
+        if (snapped >= 60) {
+            snapped = 0;
+            if (Minutes < kAutoSaveCustomMaxMinutes) {
+                ++Minutes;
+            }
+        }
+        if (Minutes >= kAutoSaveCustomMaxMinutes) {
+            Minutes = kAutoSaveCustomMaxMinutes;
+            snapped = 0;
+        }
+        if (clamped > 0 && Minutes == 0 && snapped < kMinAutoSaveIntervalSec) {
+            snapped = kMinAutoSaveIntervalSec;
+        }
+        Seconds = snapped;
+        FocusedColumn = (Minutes == 0 && Seconds > 0) ? 1 : 0;
+        IsOpen = true;
+        WaitRelease = true;
+        PrevLeft = PrevRight = PrevA = PrevB = true;
+        MoveDir = 0;
+        MoveSeconds = 0.0;
+        MoveRepeats = 0;
+    }
+
+    void Close() noexcept {
+        IsOpen = false;
+        WaitRelease = false;
+        MoveDir = 0;
+        MoveSeconds = 0.0;
+        MoveRepeats = 0;
+    }
+
+    [[nodiscard]] int TotalSeconds() const noexcept {
+        return ClampAutoSaveIntervalSeconds(Minutes * 60 + Seconds);
+    }
+
+    void StepFocused(int delta) noexcept {
+        if (delta == 0) return;
+        if (FocusedColumn == 0) {
+            Minutes = (Minutes + delta + (kAutoSaveCustomMaxMinutes + 1)) %
+                      (kAutoSaveCustomMaxMinutes + 1);
+            if (Minutes >= kAutoSaveCustomMaxMinutes) {
+                Minutes = kAutoSaveCustomMaxMinutes;
+                Seconds = 0;
+            }
+        } else {
+            if (Minutes >= kAutoSaveCustomMaxMinutes) {
+                Seconds = 0;
+                return;
+            }
+            constexpr int kSteps = 60 / kAutoSaveCustomSecondStep; // 12 (0..55)
+            const int curStep = (Seconds / kAutoSaveCustomSecondStep) % kSteps;
+            const int nextStep = (curStep + delta + kSteps) % kSteps;
+            Seconds = nextStep * kAutoSaveCustomSecondStep;
+        }
+    }
+
+    Action Update(const Buttons& buttons, double dtSeconds,
+                  bool* outMoved = nullptr) noexcept {
+        if (outMoved != nullptr) *outMoved = false;
+        if (!IsOpen) return Action::Pending;
+        if (WaitRelease) {
+            if (!buttons.A && !buttons.B && !buttons.Left && !buttons.Right &&
+                !buttons.Up && !buttons.Down) {
+                WaitRelease = false;
+            }
+            PrevLeft = buttons.Left;
+            PrevRight = buttons.Right;
+            PrevA = buttons.A;
+            PrevB = buttons.B;
+            return Action::Pending;
+        }
+        const bool leftEdge = buttons.Left && !PrevLeft;
+        const bool rightEdge = buttons.Right && !PrevRight;
+        const bool aEdge = buttons.A && !PrevA;
+        const bool bEdge = buttons.B && !PrevB;
+        PrevLeft = buttons.Left;
+        PrevRight = buttons.Right;
+        PrevA = buttons.A;
+        PrevB = buttons.B;
+
+        if (bEdge || buttons.Key) {
+            return Action::Cancelled;
+        }
+        if (aEdge) {
+            return Action::Confirmed;
+        }
+        if (leftEdge && !rightEdge) {
+            if (FocusedColumn != 0) {
+                FocusedColumn = 0;
+                if (outMoved != nullptr) *outMoved = true;
+            }
+            MoveDir = 0;
+            MoveSeconds = 0.0;
+            MoveRepeats = 0;
+            return Action::Pending;
+        }
+        if (rightEdge && !leftEdge) {
+            if (FocusedColumn != 1) {
+                FocusedColumn = 1;
+                if (outMoved != nullptr) *outMoved = true;
+            }
+            MoveDir = 0;
+            MoveSeconds = 0.0;
+            MoveRepeats = 0;
+            return Action::Pending;
+        }
+        // Up increases value (+1m / +5s), Down decreases value (-1m / -5s).
+        const int dir = buttons.Up == buttons.Down ? 0 : (buttons.Up ? 1 : -1);
+        bool step = false;
+        if (dir == 0 || dir != MoveDir) {
+            MoveSeconds = 0.0;
+            MoveRepeats = 0;
+            step = (dir != 0);
+        } else {
+            MoveSeconds += dtSeconds;
+            const double due = kRepeatDelay + kRepeatPeriod * MoveRepeats;
+            if (MoveSeconds >= due - 1.0e-6) {
+                ++MoveRepeats;
+                step = true;
+            }
+        }
+        MoveDir = dir;
+        if (step) {
+            StepFocused(dir);
+            if (outMoved != nullptr) *outMoved = true;
         }
         return Action::Pending;
     }
@@ -1337,11 +1700,13 @@ inline void SyncCameraMotionSubrowVisibility(Menu& menu) {
     (void)menu.SetRowHidden("invert_gyro", hideSubrows);
 }
 
-// Segmented sub-views inside Save states so Manual (6 rows) and Auto (4 rows)
-// each fit cleanly in the viewport with zero scrollbar.
+// Segmented sub-views inside Save states so Manual (6 rows) and Rewind
+// (Hero snapshot filmstrip + 2 compact control rows) each fit cleanly in the
+// viewport with zero vertical scrollbar at both 720p and 1080p.
 enum class SavestateSubView : uint8_t {
     Manual = 0, // Quick, Slot 1..4, Quick slot shortcuts (6 rows)
-    Auto = 1,   // Auto 1..3, Auto-save interval (4 rows)
+    Rewind = 1, // Horizontal Rewind filmstrip + Auto-save interval + Snapshots kept (3 focus stops)
+    Auto = Rewind,
 };
 
 // Applies visibility for the active Save states sub-view. Unhides the target
@@ -1353,20 +1718,19 @@ inline void ApplySavestateSubViewVisibility(Menu& menu, bool hasSavestates,
         "savestate_slot_0", "savestate_slot_1", "savestate_slot_2",
         "savestate_slot_3", "savestate_slot_4", "savestate_shortcuts",
     };
-    static constexpr std::array<const char*, 4> kAutoKeys{
-        "savestate_auto_0", "savestate_auto_1", "savestate_auto_2",
-        "autosave_interval_min",
+    static constexpr std::array<const char*, 3> kRewindKeys{
+        "savestate_rewind_strip", "autosave_interval_sec", "autosave_max_keep",
     };
     if (!hasSavestates) {
         for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, true);
-        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, true);
+        for (const char* key : kRewindKeys) (void)menu.SetRowHidden(key, true);
         return;
     }
     if (subView == SavestateSubView::Manual) {
         for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, false);
-        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, true);
+        for (const char* key : kRewindKeys) (void)menu.SetRowHidden(key, true);
     } else {
-        for (const char* key : kAutoKeys) (void)menu.SetRowHidden(key, false);
+        for (const char* key : kRewindKeys) (void)menu.SetRowHidden(key, false);
         for (const char* key : kManualKeys) (void)menu.SetRowHidden(key, true);
     }
 }
@@ -1476,17 +1840,17 @@ struct StandardPlacementProfile {
         placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
     }
 
-    // --- Save states (Manual = 6 rows, Auto = 4 rows; zero scrollbar) ---
+    // --- Save states (Manual = 6 rows, Rewind = Filmstrip + 2 control rows; zero scrollbar) ---
     for (int s = 0; s < 5; ++s) {
         placements.push_back({"savestate_slot_" + std::to_string(s), "Save states", ""});
     }
     placements.push_back({"savestate_shortcuts", "Save states",
                           "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
-    for (int a = 0; a < 3; ++a) {
-        placements.push_back({"savestate_auto_" + std::to_string(a), "Save states", ""});
-    }
-    placements.push_back({"autosave_interval_min", "Save states",
-                          "Periodically save in the background to rolling Auto 1-3 slots"});
+    placements.push_back({"savestate_rewind_strip", "Save states", ""});
+    placements.push_back({"autosave_interval_sec", "Save states",
+                          "Left/Right for presets, or press A for custom minutes & seconds"});
+    placements.push_back({"autosave_max_keep", "Save states",
+                          "Maximum rolling rewind snapshots kept on disk"});
 
     // --- System (<= 5-7 rows, zero scrollbar) ---
     if (p.HasMultiLanguage) {
@@ -1562,6 +1926,82 @@ struct MenuLayoutMetrics {
     m.ShowScrollbar = m.Scrollable;
     m.ShowHeaderCounter = m.Scrollable;
     return m;
+}
+
+// Pure geometry for the Nintendo Switch Online-style Rewind Snapshot Filmstrip
+// sub-view inside Save states -> Rewind. Shared between production rendering
+// and host unit tests so 720p & 1080p zero-overflow guarantees are exact.
+struct RewindFilmstripLayout {
+    float ViewportTop = 0.0F;
+    float ViewportBottom = 0.0F;
+    float HeroTop = 0.0F;
+    float HeroBottom = 0.0F;
+    float HeroCenterX = 0.0F;
+    float HeroCardX = 0.0F;
+    float HeroCardY = 0.0F;
+    float HeroCardW = 0.0F;
+    float HeroCardH = 0.0F;
+    float SideCardW = 0.0F;
+    float SideCardH = 0.0F;
+    float CardPitch = 0.0F;
+    float CaptionY = 0.0F;
+    float CaptionHeight = 0.0F;
+    float DividerY = 0.0F;
+    std::array<float, 2> ControlRowY{};
+    float ControlRowHeight = 0.0F;
+    bool FitsWithoutOverflow = false;
+};
+
+[[nodiscard]] inline RewindFilmstripLayout ComputeRewindFilmstripLayout(
+    float rowLeft, float rowRight, float rowsTop,
+    const MenuLayoutMetrics& metrics, float screenHeight) noexcept {
+    RewindFilmstripLayout L{};
+    const float viewportH = static_cast<float>(metrics.SlotCount) * metrics.RowStep;
+    const float innerW = std::max(240.0F, rowRight - rowLeft);
+    L.ViewportTop = rowsTop;
+    L.ViewportBottom = rowsTop + viewportH;
+    L.ControlRowHeight = metrics.RowHeight;
+
+    // Anchor the 2 compact control rows cleanly at the bottom of the viewport.
+    const float controlsBlockH = metrics.RowStep * 2.0F;
+    L.ControlRowY[0] = std::round(L.ViewportBottom - controlsBlockH);
+    L.ControlRowY[1] = std::round(L.ControlRowY[0] + metrics.RowStep);
+
+    const float stripBottomGap = std::max(8.0F, std::round(screenHeight * 0.014F));
+    L.DividerY = std::round(L.ControlRowY[0] - stripBottomGap * 0.50F);
+    L.HeroTop = rowsTop;
+    L.HeroBottom = std::round(L.ControlRowY[0] - stripBottomGap);
+
+    const float heroH = std::max(80.0F, L.HeroBottom - L.HeroTop);
+    const float topPad = std::max(4.0F, std::round(heroH * 0.03F));
+    L.CaptionHeight = std::max(22.0F, std::round(screenHeight * 0.036F));
+    const float cardGapToCaption = std::max(4.0F, std::round(screenHeight * 0.008F));
+    const float availCardH = std::max(64.0F, heroH - topPad - cardGapToCaption - L.CaptionHeight);
+    const float maxCardW = std::floor(innerW * 0.44F);
+    const float maxCardHFromW = std::floor(maxCardW * (9.0F / 16.0F));
+
+    L.HeroCardH = std::floor(std::min(availCardH, maxCardHFromW));
+    L.HeroCardW = std::round(L.HeroCardH * (16.0F / 9.0F));
+    L.SideCardH = std::floor(L.HeroCardH * 0.76F);
+    L.SideCardW = std::round(L.SideCardH * (16.0F / 9.0F));
+    const float cardGap = std::max(14.0F, std::round(innerW * 0.026F));
+    L.CardPitch = std::round(L.HeroCardW * 0.5F + L.SideCardW * 0.5F + cardGap);
+
+    L.HeroCenterX = std::round((rowLeft + rowRight) * 0.5F);
+    const float blockH = L.HeroCardH + cardGapToCaption + L.CaptionHeight;
+    const float blockTop = std::round(L.HeroTop + std::max(0.0F, (heroH - blockH) * 0.5F));
+    L.HeroCardX = std::round(L.HeroCenterX - L.HeroCardW * 0.5F);
+    L.HeroCardY = blockTop;
+    L.CaptionY = std::round(L.HeroCardY + L.HeroCardH + cardGapToCaption);
+
+    L.FitsWithoutOverflow =
+        (L.HeroCardH >= 96.0F) &&
+        (L.HeroCardW >= 170.0F) &&
+        (L.HeroCardY >= L.HeroTop) &&
+        (L.CaptionY + L.CaptionHeight <= L.HeroBottom + 1.0F) &&
+        (L.HeroBottom <= L.ControlRowY[0]) &&
+        (L.ControlRowY[1] + L.ControlRowHeight <= L.ViewportBottom + 1.0F);
+    return L;
 }
 
 } // namespace Sm3dlNativeGame::SettingsMenu

@@ -18,18 +18,35 @@
 namespace Sm3dlNativeGame {
 
 inline constexpr const char* kSavestateExtension = ".sm3dlsav";
-inline constexpr int kAutoSavestateRingSlotCount = 3;
-inline constexpr std::array<const char*, kAutoSavestateRingSlotCount>
-    kAutoSavestateRingFiles{
-        "auto1.sm3dlsav",
-        "auto2.sm3dlsav",
-        "auto3.sm3dlsav",
-    };
+inline constexpr const char* kSavestateThumbnailExtension = ".thumb";
+inline constexpr int kAutoSavestateMinRingSlotCount = 1;
+inline constexpr int kAutoSavestateMaxRingSlotCount = 20;
+inline constexpr int kAutoSavestateDefaultRingSlotCount = 10;
+inline constexpr int kAutoSavestateRingSlotCount = kAutoSavestateMaxRingSlotCount;
+
+[[nodiscard]] inline std::string AutoSaveFileNameForRingIndex(int ringIndex) {
+  const int clamped =
+      ringIndex < 0 ? 0
+                    : (ringIndex >= kAutoSavestateMaxRingSlotCount
+                           ? (kAutoSavestateMaxRingSlotCount - 1)
+                           : ringIndex);
+  return "auto" + std::to_string(clamped + 1) + kSavestateExtension;
+}
+
+[[nodiscard]] inline std::filesystem::path SavestateThumbnailPath(
+    const std::filesystem::path& savestatePath) {
+  if (savestatePath.empty()) return {};
+  auto thumb = savestatePath;
+  thumb.replace_extension(kSavestateThumbnailExtension);
+  return thumb;
+}
 
 struct AutoSavestateRingEntry {
-  int RingIndex = 0; // 0..kAutoSavestateRingSlotCount-1
+  int RingIndex = 0; // 0..kAutoSavestateMaxRingSlotCount-1
   std::filesystem::path Path;
+  std::filesystem::path ThumbnailPath;
   bool Occupied = false;
+  bool HasThumbnail = false;
   std::uintmax_t Bytes = 0U;
   std::filesystem::file_time_type Modified{};
   uint64_t WriteSequence = 0U;
@@ -103,20 +120,28 @@ class SavestateLibrary final {
   [[nodiscard]] std::vector<SavestateEntry> List(
       std::string* error = nullptr) const;
 
-  // Rolling auto-save ring (auto1..auto3.sm3dlsav) inside the savestate folder.
+  // Rolling auto-save ring (auto1..autoN.sm3dlsav, N in 1..20) inside the
+  // savestate folder, with paired <autoN>.thumb preview sidecars.
   [[nodiscard]] std::filesystem::path AutoSavePathForRingIndex(
       int ringIndex) const;
-  // Picks the next target slot in the rolling ring: first empty slot if any,
-  // otherwise the oldest slot (advancing round-robin when mtimes tie).
+  // Picks the next target slot in the rolling ring of `maxKeep` slots (1..20):
+  // first empty slot if any, otherwise the oldest slot (advancing round-robin
+  // when mtimes tie).
   [[nodiscard]] std::filesystem::path NextAutoSavePath(
+      int maxKeep = kAutoSavestateDefaultRingSlotCount,
       int* outRingIndex = nullptr);
   // Records that `ringIndex` completed an atomic auto-save write so newest-first
   // ordering remains strictly monotonic even within 1-second mtime granularity.
   void NoteAutoSaveWritten(int ringIndex);
-  // Returns all kAutoSavestateRingSlotCount entries sorted newest-first
-  // (occupied slots first, newest to oldest; empty slots trailing).
-  [[nodiscard]] std::vector<AutoSavestateRingEntry> ListAutoSavesNewestFirst()
-      const;
+  // Returns occupied auto-save entries sorted newest-first (capped to maxKeep).
+  [[nodiscard]] std::vector<AutoSavestateRingEntry> ListAutoSavesNewestFirst(
+      int maxKeep = kAutoSavestateDefaultRingSlotCount) const;
+  // Deletes excess auto-save files (oldest first) beyond `maxKeep` along with
+  // their paired `.thumb` sidecars. Returns the number of pruned snapshots.
+  size_t PruneAutoSaves(int maxKeep = kAutoSavestateDefaultRingSlotCount);
+  // Deletes an auto-save `.sm3dlsav` file and its paired `.thumb` sidecar.
+  bool DeleteAutoSave(const std::filesystem::path& path,
+                      std::string* error = nullptr);
   // Crash-safe atomic copy of a savestate file into a destination manual slot
   // via <dst>.copy-tmp + ReplaceCtrSaveFile().
   [[nodiscard]] static bool CopySavestateFileAtomically(

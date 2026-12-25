@@ -4,8 +4,10 @@
 // subsystem implementations so UI TUs do not pull in full PICA, savestate, or
 // CTR host headers just to flip live runtime settings.
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace Sm3dlNativeGame {
 
@@ -16,6 +18,13 @@ bool JoinPendingAsyncSavestate(std::string* error = nullptr) noexcept;
 void ReleaseAutoSavestateResources() noexcept;
 void ClearHotSavestateCache() noexcept;
 [[nodiscard]] bool HasHotSavestateCache(const std::filesystem::path& path) noexcept;
+// Decodes a Zstd-compressed STTH rewind snapshot thumbnail sidecar (.thumb)
+// into top-row-first RGBA8 pixels. Returns false on missing/corrupt files.
+bool LoadSavestateThumbnailRgba8(const std::filesystem::path& thumbPath,
+                                 std::vector<uint8_t>& outRgba,
+                                 uint32_t& outWidth,
+                                 uint32_t& outHeight,
+                                 std::string* error = nullptr);
 
 // PICA runtime switches (defined in sm3dl_native_pica_vulkan_bridge.cpp,
 // sm3dl_native_pica_presentation_scheduler.cpp, sm3dl_native_pica_visual_frame.cpp).
