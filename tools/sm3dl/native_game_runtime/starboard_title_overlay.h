@@ -603,6 +603,15 @@ inline void TrimRgba8AlphaBounds(std::vector<uint8_t>& rgba8, uint32_t& width, u
                                                                    std::string_view fontName,
                                                                    uint32_t charCode,
                                                                    uint32_t maxExtent = 0U);
+// Decodes a raw PICA200 Morton-tiled texture (format 0..13) to top-to-bottom
+// RGBA8, checking active HD texture-pack replacements by PICA hash first and
+// falling back to Starboard's PICA detiler + UI upscaler. When `maxExtent > 0`,
+// downscales oversized replacements/outputs cleanly until both sides fit.
+[[nodiscard]] std::optional<TitleOverlayPixels> DecodeTitlePicaTexture(std::span<const uint8_t> rawPica,
+                                                                       uint32_t width,
+                                                                       uint32_t height,
+                                                                       uint8_t picaFormat,
+                                                                       uint32_t maxExtent = 0U);
 void ReleaseTitleLayoutArchive();
 
 } // namespace StarboardCtr

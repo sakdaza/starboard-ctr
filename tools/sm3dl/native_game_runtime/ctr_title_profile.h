@@ -838,7 +838,7 @@ struct CtrTitleProfile {
             return ProbeRight > ProbeLeft && ProbeBottom > ProbeTop;
         }
     };
-    static constexpr size_t kMaxLowerAutoModeRules = 6U;
+    static constexpr size_t kMaxLowerAutoModeRules = 8U;
     std::array<LowerScreenAutoModeRule, kMaxLowerAutoModeRules> LowerAutoModeRules{};
     uint8_t LowerAutoModeRuleCount = 0U;
     [[nodiscard]] constexpr bool HasLowerAutoModes() const noexcept {
