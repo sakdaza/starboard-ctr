@@ -153,11 +153,12 @@ class ShaderStore {
     void BoostWorkerForWaitLocked(bool boost) noexcept;
     static void CompileWorkerEntry(void* self);
     bool mCompileEnabled = false;
-    // config/shader_compile: "block" = every compile blocks the draw; "uber" =
-    // a draw whose specialized stage is compiling uses the uber program;
-    // anything else (default) = such a draw is skipped until it is ready.
+    // config/shader_compile: "block" = every compile blocks the draw; "skip" =
+    // a draw whose specialized stage is compiling is skipped until ready;
+    // "uber" or anything else (default) = draw immediately with the ready
+    // precompiled parametric uber program while the specialized stage compiles.
     bool mCompileAlwaysBlocks = false;
-    bool mPendingUsesUber = false;
+    bool mPendingUsesUber = true;
     // config/shader_compile_order (B50): the worker takes the queued stage that the most
     // skipped draws have asked for (mAwaited, counted in TakeCompiled), so large surfaces
     // appear before rare effects; "fifo" or "0" in the file: first in, first out. The

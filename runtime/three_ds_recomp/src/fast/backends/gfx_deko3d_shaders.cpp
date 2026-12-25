@@ -4,6 +4,7 @@
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_compile_order.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
+#include "fast/backends/gfx_deko3d_programs.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/pica_ab_cycle.h"
 
@@ -329,12 +330,16 @@ bool ShaderStore::Init(Device& device) {
     }
 #if defined(SM3DL_HAVE_UAM)
     mCompileEnabled = ShaderCompilerOnConsole();
+    PendingFragmentPolicy pendingPolicy = PendingFragmentPolicy::Uber;
     if (std::ifstream flag(CompileSwitchPath()); flag) {
         std::string word;
         flag >> word;
-        mCompileAlwaysBlocks = word == "block";
-        mPendingUsesUber = word == "uber";
+        pendingPolicy = ParsePendingFragmentPolicy(word);
     }
+    mCompileAlwaysBlocks = pendingPolicy == PendingFragmentPolicy::Block;
+    mPendingUsesUber = pendingPolicy == PendingFragmentPolicy::Uber;
+    Log("shaders: pending fragment policy %s",
+        mCompileAlwaysBlocks ? "block" : (mPendingUsesUber ? "uber" : "skip"));
     if (std::ifstream order(CompileOrderPath()); order) {
         std::string word;
         order >> word;

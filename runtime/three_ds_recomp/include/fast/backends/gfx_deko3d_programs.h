@@ -19,9 +19,38 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace Fast::Deko3d {
+
+enum class PendingFragmentPolicy : uint8_t {
+    Uber = 0,  // Default: render immediately with ready precompiled uber while specialized compiles
+    Skip = 1,  // Legacy opt-in ("skip"): skip draws until specialized finishes compiling
+    Block = 2, // Opt-in ("block"): wait synchronously for every specialized compile
+};
+
+[[nodiscard]] constexpr PendingFragmentPolicy ParsePendingFragmentPolicy(std::string_view word) noexcept {
+    if (word == "block") {
+        return PendingFragmentPolicy::Block;
+    }
+    if (word == "skip") {
+        return PendingFragmentPolicy::Skip;
+    }
+    return PendingFragmentPolicy::Uber;
+}
+
+[[nodiscard]] constexpr bool IsPostGapFirstSceneFrame(uint64_t currentFrame, uint64_t lastDrawFrame) noexcept {
+    constexpr uint64_t kSceneGapHostFrames = 4U; // >66 ms with zero PICA draws (safe for 60/30/20 Hz cadence)
+    return lastDrawFrame == ~uint64_t{0} ||
+           (currentFrame > lastDrawFrame && (currentFrame - lastDrawFrame) > kSceneGapHostFrames);
+}
+
+[[nodiscard]] constexpr bool ShouldSyncSpecializedFragment(bool mustComplete, bool compileAlwaysBlocks,
+                                                           bool transitionShaderSync,
+                                                           bool firstSceneFrame) noexcept {
+    return mustComplete || compileAlwaysBlocks || transitionShaderSync || firstSceneFrame;
+}
 
 enum class PicaProgramPick : uint8_t {
     Specialized, // vertex + specialized fragment from the pack
