@@ -853,33 +853,42 @@ std::vector<Row> MakeRows() {
         // Built-in 2D UI & artwork upscaling (on by default: no file = on, 0 = off;
         // skipped automatically per texture whenever a custom HD pack replaces it).
         const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
-        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, on, Ab::kUiUpscale, std::string("0")));
-    }
-    {
+        const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
+
         // Lightweight scanout FXAA edge smoothing (off by default: no file = off, 1 = on).
-        rows.push_back(OnOff("fxaa", "Smooth edges (FXAA)", Applies::Now,
-                             OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA")), Ab::kFxaa));
-    }
-    {
+        const bool fxaaOn = OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA"));
+        rows.push_back(OnOff("fxaa", "Smooth edges (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa));
+
         // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
         // grade under the HUD (off by default: no file = off, 1 = on; titles opt
         // in through their default_config).
-        rows.push_back(OnOff("post_grade", "Remaster look", Applies::Now,
-                             OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE")), Ab::kGrade));
-    }
-    {
+        const bool postGradeOn = OnUnlessZero(ReadSetting("post_grade", "SM3DL_POST_GRADE"));
+        rows.push_back(OnOff("post_grade", "Remaster look", Applies::Now, postGradeOn, Ab::kGrade));
+
         // The remaster pass's soft bloom and depth crease AO, live on the next
         // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with
         // the look by default (no file = on, 0 = off, as the renderer reads
-        // them); a title's default_config may ship either off (SM3DL: post_ao 0)
-        // and TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
+        // them); a title's default_config may ship either off and
+        // TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
         // restore that. Neither runs while Remaster look is off.
         const auto& hooks = StarboardCtr::GetTitleHooks();
-        rows.push_back(MakeRemasterPartRow("post_bloom", "Soft bloom", ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
-                                           Ab::kBloom, !hooks.DefaultPostBloomOff));
-        rows.push_back(MakeRemasterPartRow("post_ao", "Depth AO", ReadSetting("post_ao", "SM3DL_POST_AO"), Ab::kAo,
-                                           !hooks.DefaultPostAoOff));
+        Row bloomRow = MakeRemasterPartRow("post_bloom", "Soft bloom",
+                                           ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
+                                           Ab::kBloom, !hooks.DefaultPostBloomOff);
+        Row aoRow = MakeRemasterPartRow("post_ao", "Depth AO",
+                                        ReadSetting("post_ao", "SM3DL_POST_AO"),
+                                        Ab::kAo, !hooks.DefaultPostAoOff);
+        const bool postBloomOn = (bloomRow.Current == 1);
+        const bool postAoOn = (aoRow.Current == 1);
+        rows.push_back(std::move(bloomRow));
+        rows.push_back(std::move(aoRow));
+
+        // Unified player-facing Visual style preset (Classic / Sharp / Remastered)
+        // on Display; individual granular switches remain in Advanced when
+        // config/settings_menu_all is set and stay 100% config-compatible.
+        rows.push_back(MakeVisualStyleRow(
+            VisualStyleParts{postGradeOn, postBloomOn, postAoOn, fxaaOn, uiUpscaleOn}, true));
     }
     {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
@@ -1736,145 +1745,43 @@ std::vector<Row> MakeRows() {
     }
     // Categorised player-facing menu: Display, optional Appearance, Controls,
     // Camera, Audio, optional Cheats, Save states, System, plus any custom
-    // per-title categories. Every remaining developer/A-B row sits under
+    // per-title categories. Every remaining power-user/developer row sits under
     // Advanced (hidden unless config/settings_menu_all is present).
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     std::vector<TitleRowPlacement> titleRows =
         AppendTitleHookRows(rows, titleHooks, [](const char* file, const char* env) {
             return ReadSetting(file, env);
         });
-    const bool native60 = titleHooks.Native60Hz;
-    const bool hasRumble = !titleHooks.DspHaptics.empty();
-    const bool showMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
     const auto profile = titleHooks.SelectProfile != nullptr
                              ? titleHooks.SelectProfile(std::nullopt)
                              : SelectCtrTitleProfile(std::nullopt);
-    const bool singleScreen = profile.SingleScreen;
-    const bool hasLowerHud = profile.HasLowerHudRegions();
-    const bool hasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
+    const auto& gw = Get().GatewayCheats;
 
-    std::vector<RowPlacement> placements;
-    const auto pushTitleRowsForCategory = [&](std::string_view category) {
-        PushTitleRowsForCategory(titleRows, category, placements);
-    };
-    // --- Display ---
-    if (!native60) {
-        placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
-    }
-    placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
-    placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image"});
-    placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (Remaster look)"});
-    placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (Remaster look)"});
-    if (titleHooks.ShowDistanceFogSetting) {
-        placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
-    }
-    placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
-    placements.push_back({"hd_textures", "Display", ""});
-    if (hasHudOverlay) {
-        placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
-    }
-    if (singleScreen || hasHudOverlay) {
-        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size"});
-    }
-    placements.push_back({"hide_hud", "Display",
-                          singleScreen ? "Hide course and world map HUD (shown when paused)"
-                                       : "Hide in-game HUD during gameplay"});
-    const bool nativeMapOnly = titleHooks.NativeOverlay.Enabled() && !profile.CornerMinimap.HasCrop();
-    if (!nativeMapOnly && (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay))) {
-        placements.push_back({"bottom_screen_style", "Display",
-                              hasLowerHud ? "Choose between modal map or corner minimap"
-                                          : "Choose how the lower screen is shown"});
-    }
-    pushTitleRowsForCategory("Display");
-    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
-
-    // --- Appearance (opt-in per title; hidden automatically when no rows are registered) ---
-    pushTitleRowsForCategory("Appearance");
-
-    // --- Controls ---
-    placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
-    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
-    placements.push_back({"left_stick_deadzone", "Controls", "Ignore small resting movement on the left stick"});
-    placements.push_back({"right_stick_deadzone", "Controls", "Ignore small resting movement on the right stick"});
-    if (hasRumble) {
-        placements.push_back({"rumble", "Controls", "Controller vibration strength"});
-    }
-    if (singleScreen) {
-        placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
-    }
-    placements.push_back({"fps60_lead", "Controls", "Low cuts 1 frame of 60 FPS input delay"});
-    pushTitleRowsForCategory("Controls");
-
-    // --- Camera (automatically omitted if a title has no visible camera/motion rows) ---
-    if (singleScreen) {
-        placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
-        placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
-    }
-    if (ShowRightStickAimInvertRows(profile.RightStickTurnsCamera, titleHooks.ShowMotionSettings)) {
-        placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
-    }
-    if (titleHooks.ShowMotionSettings) {
-        placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
-        placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
-        placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
-    }
-    pushTitleRowsForCategory("Camera");
-
-    // --- Audio ---
-    placements.push_back({"audio_volume", "Audio", "Adjust overall volume"});
-    placements.push_back({"audio_music_volume", "Audio", "Adjust background music volume"});
-    placements.push_back({"audio_sfx_volume", "Audio", "Adjust sound effects volume"});
-    pushTitleRowsForCategory("Audio");
-
-    // --- Cheats (opt-in per title; every row defaults to off) ---
-    pushTitleRowsForCategory("Cheats");
-    {
-        const auto& gw = Get().GatewayCheats;
-        for (size_t idx = 0U; idx < gw.Entries().size(); ++idx) {
-            placements.push_back({"gw_cheat_" + std::to_string(idx), "Cheats", ""});
-        }
-        if (gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U) {
-            placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
-        }
-    }
-
-    // --- Save states (shown automatically whenever SavestateLibrary is injected) ---
-    for (int s = 0; s < kSavestateSlotCount; ++s) {
-        placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
-    }
-    for (int a = 0; a < kAutoSavestateSlotCount; ++a) {
-        placements.push_back({kAutoSavestateSlotKeys[static_cast<size_t>(a)], "Save states", ""});
-    }
-    placements.push_back({"autosave_interval_min", "Save states",
-                          "Periodically save in the background to rolling Auto 1-3 slots"});
-    placements.push_back({"savestate_shortcuts", "Save states",
-                          "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
-
-    // --- System ---
-    if (Get().AvailableLanguages.size() > 1U) {
-        placements.push_back({"language", "System", "Game language (applies on next launch)"});
-    }
-    if (showMii) {
-        placements.push_back({"mii", "System", ""});
+    StandardPlacementProfile placeProfile{};
+    placeProfile.Native60Hz = titleHooks.Native60Hz;
+    placeProfile.SingleScreen = profile.SingleScreen;
+    placeProfile.HasLowerHud = profile.HasLowerHudRegions();
+    placeProfile.HasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
+    placeProfile.HasNativeOverlay = titleHooks.NativeOverlay.Enabled();
+    placeProfile.HasCornerMinimapCrop = profile.CornerMinimap.HasCrop();
+    placeProfile.BottomScreenCenteredOverlay = profile.BottomScreenCenteredOverlay;
+    placeProfile.RightStickTurnsCamera = profile.RightStickTurnsCamera;
+    placeProfile.ShowMotionSettings = titleHooks.ShowMotionSettings;
+    placeProfile.HasRumble = !titleHooks.DspHaptics.empty();
+    placeProfile.ShowSystemMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
 #if defined(__SWITCH__)
-        placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
+    placeProfile.HasSwitchMiiEditor = true;
+#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    placeProfile.HasSwitchUpdater = true;
 #endif
-    }
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
-    placements.push_back({"update_channel", "System", "Receiving stable releases"});
-    placements.push_back({"update_version", "System", "Choose a specific version or follow the active channel"});
-    placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
-    pushTitleRowsForCategory("System");
-    placements.push_back({"reset_all_settings", "System",
-                          "Reset every setting across all tabs to defaults"});
+    placeProfile.HasMultiLanguage = Get().AvailableLanguages.size() > 1U;
+    placeProfile.GatewayCheatCount = gw.Entries().size();
+    placeProfile.GatewayCheatMismatch = gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U;
 
-    // Preserve any additional custom non-empty categories registered by a title
-    // before sweeping unplaced developer rows into hidden Advanced.
-    PushRemainingCustomTitleCategories(titleRows, placements);
-
+    const std::vector<RowPlacement> placements = BuildStandardRowPlacements(placeProfile, titleRows);
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
+    Get().ListAllSettings = listAll;
     return ApplyRowPlacements(std::move(rows), placements, listAll);
 }
 
@@ -3131,8 +3038,31 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
+    if (row.Key == "visual_style") {
+        const auto& hooks = StarboardCtr::GetTitleHooks();
+        const auto preset = static_cast<VisualStylePreset>(std::clamp(row.Current, 0, 2));
+        const auto affected = ApplyVisualStylePresetToMenu(
+            state.TheMenu, preset, hooks.DefaultPostBloomOff, hooks.DefaultPostAoOff);
+        Ab::gState.MenuBits.store(state.TheMenu.MenuBits(), std::memory_order_relaxed);
+        Ab::gState.MenuTouched.store(state.TheMenu.TouchedBits(), std::memory_order_relaxed);
+        if (!state.ConfigDirectory.empty()) {
+            const auto& menuRows = state.TheMenu.Rows();
+            for (const size_t idx : affected) {
+                if (idx < menuRows.size() && !menuRows[idx].File.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + menuRows[idx].File,
+                                     state.TheMenu.FileText(idx));
+                }
+            }
+        }
+        BumpLiveDisplayRevision(state);
+        std::string value = row.Values[static_cast<size_t>(row.Current)].Name;
+        std::replace(value.begin(), value.end(), ' ', '_');
+        state.LogLines.push_back(row.Key + "=" + value);
+        return;
+    }
     if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao" ||
         row.Key == "ui_upscale") {
+        SyncVisualStyleRowFromParts(state.TheMenu);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
@@ -3153,7 +3083,10 @@ void Apply(State& state, const Change& change) {
         }
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
+    if (row.Key == "motion_controls") {
+        state.MotionControls = row.Current == 1;
+        SyncCameraMotionSubrowVisibility(state.TheMenu);
+    }
     if (row.Key == "camera_zoom") {
         constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
         state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row.Current, 0, 3))];
@@ -3539,6 +3472,13 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.TheMenu = Menu(MakeRows());
+    {
+        const bool deadzoneHidden = (state.ControlConfig == nullptr) || !state.ListAllSettings;
+        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", deadzoneHidden);
+        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", deadzoneHidden);
+    }
+    SyncCameraMotionSubrowVisibility(state.TheMenu);
+    ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr, state.ActiveSavestateSubView);
     if (const Row* row = state.TheMenu.Find("fps_counter")) {
         state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
     }
@@ -3775,6 +3715,8 @@ bool Sample(Buttons buttons) {
         else if (action == "right") buttons.Right = true;
         else if (action == "l") buttons.L = true;
         else if (action == "r") buttons.R = true;
+        else if (action == "zl") buttons.ZL = true;
+        else if (action == "zr") buttons.ZR = true;
         else if (action == "a") buttons.A = true;
         else if (action == "b") buttons.B = true;
         else if (action == "x") buttons.X = true;
@@ -3952,6 +3894,25 @@ bool Sample(Buttons buttons) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n", error.what());
                     }
                 }
+                if (tabName == "Camera") {
+                    for (const char* subKey : {"gyro_sensitivity", "invert_gyro"}) {
+                        const auto& curRows = state.TheMenu.Rows();
+                        for (size_t i = 0U; i < curRows.size(); ++i) {
+                            if (curRows[i].Key == subKey && curRows[i].Category == "Camera") {
+                                if (const auto ch = state.TheMenu.ResetRow(i); ch.has_value()) {
+                                    try {
+                                        Apply(state, *ch);
+                                    } catch (const std::exception& error) {
+                                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n",
+                                                     error.what());
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    SyncCameraMotionSubrowVisibility(state.TheMenu);
+                }
                 if (resetsHudScale) {
                     state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                     state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
@@ -3978,6 +3939,28 @@ bool Sample(Buttons buttons) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n", error.what());
                     }
                 }
+                // Also reset sub-rows currently hidden by progressive disclosure or
+                // inactive Save states sub-views so Reset all leaves zero stale overrides.
+                for (const char* hiddenKey :
+                     {"gyro_sensitivity", "invert_gyro", "savestate_shortcuts", "autosave_interval_min"}) {
+                    const auto& curRows = state.TheMenu.Rows();
+                    for (size_t i = 0U; i < curRows.size(); ++i) {
+                        if (curRows[i].Key == hiddenKey) {
+                            if (const auto ch = state.TheMenu.ResetRow(i); ch.has_value()) {
+                                try {
+                                    Apply(state, *ch);
+                                } catch (const std::exception& error) {
+                                    std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n",
+                                                 error.what());
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                SyncCameraMotionSubrowVisibility(state.TheMenu);
+                ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
+                                                state.ActiveSavestateSubView);
                 // Reset both docked and handheld HUD scales and unhide HUD so neither mode retains an override.
                 state.HideHud = false;
                 (void)state.TheMenu.SyncRowValue("hide_hud", 0);
@@ -4048,6 +4031,10 @@ bool Sample(Buttons buttons) {
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
         return true;
     }
     if (wasOpen && state.CopyQuickModalOpen) {
@@ -4075,6 +4062,10 @@ bool Sample(Buttons buttons) {
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
         const bool fromAuto =
             (state.CopyModalSourceAutoIndex >= 0 &&
              state.CopyModalSourceAutoIndex < kAutoSavestateSlotCount);
@@ -4423,6 +4414,51 @@ bool Sample(Buttons buttons) {
         }
     } else {
         state.PrevMenuHdTexturesA = buttons.A;
+    }
+    if (wasOpen && state.Savestates != nullptr) {
+        const bool zlEdge = buttons.ZL && !state.PrevMenuZL;
+        const bool zrEdge = buttons.ZR && !state.PrevMenuZR;
+        const bool leftEdge = buttons.Left && !state.PrevMenuLeft;
+        const bool rightEdge = buttons.Right && !state.PrevMenuRight;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
+        const auto& cats = state.TheMenu.Categories();
+        const size_t activeCat = state.TheMenu.ActiveCategory();
+        if (activeCat < cats.size() && cats[activeCat] == "Save states") {
+            bool onSlotRow = false;
+            if (!state.TheMenu.SidebarFocused()) {
+                const size_t sel = state.TheMenu.Selected();
+                const auto& rows = state.TheMenu.Rows();
+                if (sel < rows.size()) {
+                    onSlotRow = SavestateSlotIndexFromKey(rows[sel].Key) >= 0 ||
+                                AutoSavestateSlotIndexFromKey(rows[sel].Key) >= 0;
+                }
+            }
+            const bool switchToManual =
+                (zlEdge || (onSlotRow && leftEdge)) &&
+                state.ActiveSavestateSubView != SavestateSubView::Manual;
+            const bool switchToAuto =
+                (zrEdge || (onSlotRow && rightEdge)) &&
+                state.ActiveSavestateSubView != SavestateSubView::Auto;
+            if (switchToManual || switchToAuto) {
+                state.ActiveSavestateSubView =
+                    switchToAuto ? SavestateSubView::Auto : SavestateSubView::Manual;
+                ApplySavestateSubViewVisibility(state.TheMenu, true, state.ActiveSavestateSubView);
+                StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+                state.LogLines.push_back(switchToAuto ? "savestate_view=auto" : "savestate_view=manual");
+                state.PrevMenuX = buttons.X;
+                state.PrevMenuY = buttons.Y;
+                state.PrevMenuR = buttons.R;
+                return true;
+            }
+        }
+    } else {
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
     }
     if (wasOpen && !state.TheMenu.SidebarFocused()) {
         const bool xEdge = buttons.X && !state.PrevMenuX;
@@ -4828,8 +4864,9 @@ void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime
     }
     if (state.Initialised) {
         const bool hidden = (state.ControlConfig == nullptr);
-        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", hidden);
-        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", hidden);
+        const bool deadzoneHidden = hidden || !state.ListAllSettings;
+        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", deadzoneHidden);
+        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", deadzoneHidden);
         (void)state.TheMenu.SetRowHidden("button_mapping", hidden);
         if (!hidden) {
             SyncControlRowsFromRuntime(state);
@@ -4840,15 +4877,8 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
     State& state = Get();
     state.Savestates = std::move(library);
     if (state.Initialised) {
-        const bool hidden = (state.Savestates == nullptr);
-        for (const char* slotKey : kSavestateSlotKeys) {
-            (void)state.TheMenu.SetRowHidden(slotKey, hidden);
-        }
-        for (const char* autoKey : kAutoSavestateSlotKeys) {
-            (void)state.TheMenu.SetRowHidden(autoKey, hidden);
-        }
-        (void)state.TheMenu.SetRowHidden("autosave_interval_min", hidden);
-        (void)state.TheMenu.SetRowHidden("savestate_shortcuts", hidden);
+        ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
+                                        state.ActiveSavestateSubView);
         RefreshSavestateSlotCache(state);
     }
 }

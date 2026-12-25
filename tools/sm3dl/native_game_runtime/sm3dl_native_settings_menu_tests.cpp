@@ -2468,6 +2468,471 @@ int main() {
                 "autosave i18n keeps English source text verbatim for en");
     }
 
+    // Settings menu declutter: zero-scrollbar layout across all standard tabs at 720p & 1080p,
+    // Visual style preset mapping + backwards compatibility, Camera progressive disclosure,
+    // Save states Manual/Auto sub-view, Developer Options preservation, and 12-language i18n.
+    {
+        namespace Ab = Fast::PicaAbCycle;
+
+        auto makeBoolRow = [](std::string key, std::string label, bool on, uint32_t bit,
+                              std::optional<std::string> offText = std::nullopt,
+                              std::string onText = "1") {
+            Row r;
+            r.Key = key;
+            r.File = std::move(key);
+            r.Label = std::move(label);
+            r.When = Applies::Now;
+            const bool defaultOn = offText.has_value();
+            r.Values = {{"off", std::move(offText), 0U}, {"on", std::move(onText), bit}};
+            r.Configured = r.Current = on ? 1 : 0;
+            r.DefaultValue = defaultOn ? 1 : 0;
+            r.Resettable = true;
+            return r;
+        };
+
+        auto makeFullRawRows = [&](bool postGradeOn, bool defaultPostAoOff, bool motionOn,
+                                   bool devUnlocked) {
+            std::vector<Row> rows;
+            rows.push_back(makeBoolRow("fps60", "Force 60 FPS", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("ui_upscale", "UI upscaling", true, Ab::kUiUpscale, std::string("0")));
+            rows.push_back(makeBoolRow("fxaa", "Smooth edges (FXAA)", false, Ab::kFxaa));
+            rows.push_back(makeBoolRow("post_grade", "Remaster look", postGradeOn, Ab::kGrade));
+            rows.push_back(MakeRemasterPartRow("post_bloom", "Soft bloom", std::nullopt, Ab::kBloom, true));
+            rows.push_back(MakeRemasterPartRow("post_ao", "Depth AO",
+                                               defaultPostAoOff ? std::optional<std::string>("0") : std::nullopt,
+                                               Ab::kAo, !defaultPostAoOff));
+            rows.push_back(MakeVisualStyleRow(
+                VisualStyleParts{postGradeOn, true, !defaultPostAoOff, false, true}, true));
+            rows.push_back(makeBoolRow("distance_fog", "Distance fog", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("hd_textures", "Texture packs", true, Ab::kHdTextures, std::string("0")));
+            rows.push_back(makeBoolRow("hud_overlay", "HUD overlay", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("hud_scale", "HUD size", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("hide_hud", "Hide HUD", false, 0U));
+            rows.push_back(makeBoolRow("bottom_screen_style", "Map display", false, 0U));
+            rows.push_back(makeBoolRow("fps_counter", "Show FPS", false, 0U));
+            rows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
+            rows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone", 0));
+            {
+                Row bm;
+                bm.Key = "button_mapping";
+                bm.Label = "Button mapping";
+                bm.Values = {{"Open", std::nullopt, 0U}};
+                bm.Resettable = false;
+                rows.push_back(std::move(bm));
+            }
+            rows.push_back(makeBoolRow("rumble", "HD Rumble", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("button_hints", "Button hints", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("menu_combo", "Menu shortcut", false, 0U));
+            rows.push_back(makeBoolRow("fps60_lead", "Input latency", true, Ab::kHalfLead, std::string("0")));
+            rows.push_back(makeBoolRow("camera_zoom", "Camera distance", false, 0U));
+            rows.push_back(makeBoolRow("invert_camera", "Invert camera", false, 0U));
+            rows.push_back(makeBoolRow("invert_aim", "Invert aim", false, 0U));
+            rows.push_back(makeBoolRow("motion_controls", "Motion controls", motionOn, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("gyro_sensitivity", "Gyro sensitivity", false, 0U));
+            rows.push_back(makeBoolRow("invert_gyro", "Invert gyro", false, 0U));
+            rows.push_back(makeBoolRow("audio_volume", "Overall volume", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("audio_music_volume", "Music", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("audio_sfx_volume", "Sound effects", true, 0U, std::string("0")));
+            for (int s = 0; s < 5; ++s) {
+                Row slot;
+                slot.Key = "savestate_slot_" + std::to_string(s);
+                slot.Label = s == 0 ? "Quick" : ("Slot " + std::to_string(s));
+                slot.Values = {{"Empty", std::nullopt, 0U}};
+                slot.Resettable = false;
+                rows.push_back(std::move(slot));
+            }
+            for (int a = 0; a < 3; ++a) {
+                Row autoSlot;
+                autoSlot.Key = "savestate_auto_" + std::to_string(a);
+                autoSlot.Label = "Auto " + std::to_string(a + 1);
+                autoSlot.Values = {{"Empty", std::nullopt, 0U}};
+                autoSlot.Resettable = false;
+                rows.push_back(std::move(autoSlot));
+            }
+            rows.push_back(makeBoolRow("autosave_interval_min", "Auto-save interval", false, 0U));
+            rows.push_back(makeBoolRow("savestate_shortcuts", "Quick slot shortcuts", false, 0U));
+            rows.push_back(makeBoolRow("language", "Language", false, 0U));
+            rows.push_back(makeBoolRow("mii", "Active Mii", false, 0U));
+            {
+                Row editMii;
+                editMii.Key = "edit_miis";
+                editMii.Label = "Switch Mii Editor";
+                editMii.Values = {{"Open", std::nullopt, 0U}};
+                editMii.Resettable = false;
+                rows.push_back(std::move(editMii));
+            }
+            rows.push_back(makeBoolRow("auto_update_check", "Check for updates on launch", true, 0U, std::string("0")));
+            {
+                Row chan;
+                chan.Key = chan.File = "update_channel";
+                chan.Label = "Update channel";
+                chan.Values = devUnlocked
+                                  ? std::vector<Value>{{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}
+                                  : std::vector<Value>{{"Stable", std::nullopt, 0U}};
+                chan.Resettable = devUnlocked;
+                rows.push_back(std::move(chan));
+            }
+            {
+                Row ver;
+                ver.Key = "update_version";
+                ver.Label = "Target version";
+                ver.Hidden = !devUnlocked;
+                ver.Values = {{"Channel latest", std::nullopt, 0U}};
+                ver.Resettable = false;
+                rows.push_back(std::move(ver));
+            }
+            {
+                Row upd;
+                upd.Key = "check_updates";
+                upd.Label = "Update game";
+                upd.Values = {{"Update", std::nullopt, 0U}};
+                upd.Resettable = false;
+                rows.push_back(std::move(upd));
+            }
+            {
+                Row rst;
+                rst.Key = "reset_all_settings";
+                rst.Label = "Reset all settings";
+                rst.Values = {{"Reset", std::nullopt, 0U}};
+                rst.Resettable = false;
+                rows.push_back(std::move(rst));
+            }
+            return rows;
+        };
+
+        auto countInCategory = [](const Menu& menu, std::string_view catName) -> size_t {
+            const auto& cats = menu.Categories();
+            for (size_t c = 0U; c < cats.size(); ++c) {
+                if (cats[c] != catName) continue;
+                size_t count = 0U;
+                for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                    if (menu.ListedInCategory(i, c)) ++count;
+                }
+                return count;
+            }
+            return 0U;
+        };
+
+        auto requireZeroScrollAllTabs = [&](const Menu& menu, const char* label) {
+            const size_t maxRows = menu.MaxCategoryRowCount();
+            Require(maxRows <= MenuLayoutMetrics::kMaxVisibleSlots,
+                    (std::string(label) + ": MaxCategoryRowCount must fit without scrolling").c_str());
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                size_t tabRows = 0U;
+                for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                    if (menu.ListedInCategory(i, c)) ++tabRows;
+                }
+                const auto m720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, tabRows);
+                const auto m1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, maxRows, tabRows);
+                Require(!m720.Scrollable && !m720.ShowScrollbar && !m720.ShowHeaderCounter &&
+                            m720.RowStep == 52.0F && m720.PanelHeight <= 720.0F * 0.86F,
+                        (std::string(label) + " 720p " + menu.Categories()[c] + ": zero scrollbar & full row height").c_str());
+                Require(!m1080.Scrollable && !m1080.ShowScrollbar && !m1080.ShowHeaderCounter &&
+                            m1080.RowStep == 78.0F && m1080.PanelHeight <= 1080.0F * 0.86F,
+                        (std::string(label) + " 1080p " + menu.Categories()[c] + ": zero scrollbar & full row height").c_str());
+            }
+        };
+
+        // 1. Profile A: Single-screen 30Hz (with 1 title Display row + 1 title Controls row).
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = false;
+            prof.SingleScreen = true;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.RightStickTurnsCamera = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = false;
+            prof.HasSwitchMiiEditor = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(true, true, true, false);
+            raw.push_back(makeBoolRow("title_display_opt", "Title display", false, 0U));
+            raw.push_back(makeBoolRow("title_coop", "Co-op", false, 0U));
+            std::vector<TitleRowPlacement> titleRows{
+                {"title_display_opt", "Display", "Title display option", false},
+                {"title_coop", "Controls", "Two-player co-op", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(countInCategory(menu, "Display") == 7U, "declutter single-screen: Display has 7 rows (6 built-in + 1 title)");
+            Require(countInCategory(menu, "Controls") == 5U, "declutter single-screen: Controls has 5 rows");
+            Require(countInCategory(menu, "Camera") == 6U, "declutter single-screen: Camera has 6 rows with motion ON");
+            Require(countInCategory(menu, "Audio") == 3U, "declutter single-screen: Audio has 3 rows");
+            Require(countInCategory(menu, "Save states") == 6U, "declutter single-screen: Save states Manual has 6 rows");
+            Require(countInCategory(menu, "System") == 4U, "declutter single-screen: System has 4 rows (dev locked)");
+            Require(countInCategory(menu, "Advanced") == 0U, "declutter single-screen: Advanced hidden by default");
+            requireZeroScrollAllTabs(menu, "single-screen-manual");
+
+            // Power-user / granular keys remain present in Advanced (hidden) for backwards compatibility.
+            for (const char* advKey : {"fxaa", "post_grade", "post_bloom", "post_ao", "ui_upscale",
+                                       "distance_fog", "hud_overlay", "left_stick_deadzone",
+                                       "right_stick_deadzone", "fps60_lead", "auto_update_check"}) {
+                const Row* r = menu.Find(advKey);
+                Require(r != nullptr && r->Hidden && r->Category == "Advanced",
+                        (std::string("declutter: ") + advKey + " sits in hidden Advanced").c_str());
+            }
+
+            // Camera progressive disclosure: turning motion_controls Off hides gyro_sensitivity & invert_gyro.
+            Require(menu.SetRowValue("motion_controls", 0).has_value(), "declutter: turn motion_controls Off");
+            SyncCameraMotionSubrowVisibility(menu);
+            Require(countInCategory(menu, "Camera") == 4U &&
+                        menu.Find("gyro_sensitivity")->Hidden &&
+                        menu.Find("invert_gyro")->Hidden,
+                    "declutter: motion_controls Off hides gyro_sensitivity and invert_gyro");
+            Require(menu.SetRowValue("motion_controls", 1).has_value(), "declutter: turn motion_controls back On");
+            SyncCameraMotionSubrowVisibility(menu);
+            Require(countInCategory(menu, "Camera") == 6U &&
+                        !menu.Find("gyro_sensitivity")->Hidden &&
+                        !menu.Find("invert_gyro")->Hidden,
+                    "declutter: motion_controls On reveals gyro_sensitivity and invert_gyro");
+
+            // Save states Manual -> Auto switch keeps Save states focused and fits in 4 rows with zero scrollbar.
+            size_t saveCatIdx = 0U;
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                if (menu.Categories()[c] == "Save states") saveCatIdx = c;
+            }
+            menu.SelectCategory(saveCatIdx);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Auto);
+            Require(menu.ActiveCategory() == saveCatIdx &&
+                        menu.Categories()[menu.ActiveCategory()] == "Save states" &&
+                        countInCategory(menu, "Save states") == 4U &&
+                        menu.Rows()[menu.Selected()].Key == "savestate_auto_0",
+                    "declutter: switching Save states to Auto keeps category active with 4 rows starting at Auto 1");
+            requireZeroScrollAllTabs(menu, "single-screen-auto");
+
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+            Require(menu.ActiveCategory() == saveCatIdx &&
+                        countInCategory(menu, "Save states") == 6U &&
+                        menu.Rows()[menu.Selected()].Key == "savestate_slot_0",
+                    "declutter: switching Save states back to Manual restores 6 rows starting at Quick");
+
+            // Hiding savestates removes Save states tab cleanly.
+            ApplySavestateSubViewVisibility(menu, false, SavestateSubView::Manual);
+            Require(countInCategory(menu, "Save states") == 0U,
+                    "declutter: hasSavestates=false hides Save states tab cleanly");
+
+            // Unlocking Developer Options reveals update_version while keeping System <= 5 rows & zero scrollbar.
+            Require(menu.SetRowHidden("update_version", false), "declutter: dev unlock reveals update_version");
+            Require(countInCategory(menu, "System") == 5U, "declutter: System has 5 rows with dev unlocked");
+            requireZeroScrollAllTabs(menu, "single-screen-dev");
+        }
+
+        // 2. Profile B: Native 60Hz dual-screen with lower HUD + corner minimap + Appearance.
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = true;
+            prof.SingleScreen = false;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.HasNativeOverlay = false;
+            prof.BottomScreenCenteredOverlay = true;
+            prof.RightStickTurnsCamera = false;
+            prof.ShowMotionSettings = false;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = false;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(false, false, false, false);
+            raw.push_back(makeBoolRow("outfit_tint", "Outfit colour", false, 0U));
+            std::vector<TitleRowPlacement> titleRows{
+                {"outfit_tint", "Appearance", "Outfit tint", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(countInCategory(menu, "Display") == 6U, "declutter native-60: Display has 6 rows");
+            Require(countInCategory(menu, "Appearance") == 1U, "declutter native-60: Appearance has 1 row");
+            Require(countInCategory(menu, "Controls") == 3U, "declutter native-60: Controls has 3 rows");
+            Require(countInCategory(menu, "Camera") == 0U, "declutter native-60: Camera omitted when unused");
+            Require(countInCategory(menu, "Audio") == 3U, "declutter native-60: Audio has 3 rows");
+            Require(countInCategory(menu, "Save states") == 6U, "declutter native-60: Save states Manual has 6 rows");
+            Require(countInCategory(menu, "System") == 4U, "declutter native-60: System has 4 rows");
+            requireZeroScrollAllTabs(menu, "native-60");
+        }
+
+        // 3. Profile C: Dual-screen 30Hz with title `hud_mode` (dedups `hide_hud`) + System Mii + Dev unlocked.
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = false;
+            prof.SingleScreen = false;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.BottomScreenCenteredOverlay = true;
+            prof.RightStickTurnsCamera = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = true;
+            prof.HasSwitchMiiEditor = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(true, false, true, true);
+            raw.push_back(makeBoolRow("hud_mode", "HUD layout", false, 0U));
+            std::vector<TitleRowPlacement> titleRows{
+                {"hud_mode", "Display", "Choose HUD visibility preset", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(menu.Find("hide_hud") != nullptr && menu.Find("hide_hud")->Hidden &&
+                        menu.Find("hide_hud")->Category == "Advanced",
+                    "declutter hud_mode: hide_hud moves to Advanced when title provides hud_mode");
+            Require(countInCategory(menu, "Display") == 7U, "declutter dual-screen hud_mode: Display has 7 rows");
+            Require(countInCategory(menu, "Camera") == 4U, "declutter dual-screen: Camera has 4 rows with motion ON");
+            Require(countInCategory(menu, "System") == 7U, "declutter dual-screen Mii+Dev: System has 7 rows");
+            requireZeroScrollAllTabs(menu, "dual-screen-mii-dev");
+        }
+
+        // 4. Unbounded lists (Cheats > 8 entries, Advanced with settings_menu_all) show scrollbar ONLY on that tab.
+        {
+            StandardPlacementProfile prof{};
+            prof.SingleScreen = true;
+            prof.HasHudOverlay = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+            prof.GatewayCheatCount = 12U;
+
+            auto raw = makeFullRawRows(true, true, true, false);
+            for (size_t idx = 0U; idx < 12U; ++idx) {
+                raw.push_back(makeBoolRow("gw_cheat_" + std::to_string(idx),
+                                          "Cheat " + std::to_string(idx + 1U), false, 0U));
+            }
+            std::vector<TitleRowPlacement> titleRows;
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, true)); // listAll = true -> Advanced shown
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            const size_t advRows = countInCategory(menu, "Advanced");
+            const size_t cheatRows = countInCategory(menu, "Cheats");
+            const size_t dispRows = countInCategory(menu, "Display");
+            Require(advRows >= 10U && cheatRows == 12U && dispRows == 6U,
+                    "declutter listAll: Advanced exposes all granular rows while Display stays 6 rows");
+
+            const size_t maxRows = menu.MaxCategoryRowCount();
+            const auto disp720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, dispRows);
+            const auto cheat720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, cheatRows);
+            const auto adv1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, maxRows, advRows);
+            Require(!disp720.Scrollable && !disp720.ShowScrollbar && !disp720.ShowHeaderCounter,
+                    "declutter overflow: non-scrolling Display hides scrollbar & header counter even when Cheats/Advanced scroll");
+            Require(cheat720.Scrollable && cheat720.ShowScrollbar && cheat720.ShowHeaderCounter &&
+                        adv1080.Scrollable && adv1080.ShowScrollbar && adv1080.ShowHeaderCounter,
+                    "declutter overflow: Cheats (12) and Advanced (settings_menu_all) show scrollbar & header counter");
+        }
+
+        // 5. Visual style preset mapping, live MenuBits(), persistence, and Advanced re-sync.
+        {
+            Require(ClassifyVisualStylePreset(ResolveVisualStyleParts(VisualStylePreset::Classic)) ==
+                        VisualStylePreset::Classic &&
+                    ClassifyVisualStylePreset(ResolveVisualStyleParts(VisualStylePreset::Sharp)) ==
+                        VisualStylePreset::Sharp &&
+                    ClassifyVisualStylePreset(ResolveVisualStyleParts(VisualStylePreset::Remastered)) ==
+                        VisualStylePreset::Remastered,
+                    "visual_style: round-trip classify matches Classic / Sharp / Remastered");
+
+            StandardPlacementProfile prof{};
+            prof.SingleScreen = true;
+            std::vector<TitleRowPlacement> titleRows;
+            auto raw = makeFullRawRows(/*postGradeOn=*/true, /*defaultPostAoOff=*/true, true, false);
+            Menu menu(ApplyRowPlacements(std::move(raw), BuildStandardRowPlacements(prof, titleRows), false));
+
+            Require(menu.Find("visual_style")->Current == static_cast<int>(VisualStylePreset::Remastered) &&
+                        menu.MenuBits() == 0U,
+                    "visual_style: boots in Remastered when post_grade=1");
+
+            // Switch Remastered -> Classic: all post-FX and UI upscaling turn off live and persist off.
+            const auto classicIdx = ApplyVisualStylePresetToMenu(menu, VisualStylePreset::Classic, false, true);
+            Require(classicIdx.size() == 5U &&
+                        menu.Find("post_grade")->Current == 0 &&
+                        menu.Find("post_bloom")->Current == 0 &&
+                        menu.Find("post_ao")->Current == 0 &&
+                        menu.Find("fxaa")->Current == 0 &&
+                        menu.Find("ui_upscale")->Current == 0 &&
+                        menu.MenuBits() == (Ab::kGrade | Ab::kBloom | Ab::kUiUpscale),
+                    "visual_style: Classic disables all post-FX and UI upscaling live");
+            const auto swClassic = Ab::ResolveRemasterSwitches(true, true, false, menu.MenuBits());
+            Require(!swClassic.Grade && !swClassic.Bloom && !swClassic.Ao,
+                    "visual_style: ResolveRemasterSwitches turns grade/bloom/AO off for Classic");
+            for (const size_t idx : classicIdx) {
+                const Row& r = menu.Rows()[idx];
+                if (r.Key == "post_grade" || r.Key == "fxaa") {
+                    Require(!menu.FileText(idx).has_value(), "visual_style Classic removes post_grade/fxaa files");
+                } else {
+                    Require(menu.FileText(idx) == std::optional<std::string>("0"),
+                            "visual_style Classic writes '0' for post_bloom/post_ao/ui_upscale");
+                }
+            }
+
+            // Switch Classic -> Sharp: crisp 2D UI back on, 3D post-grade stays off.
+            (void)ApplyVisualStylePresetToMenu(menu, VisualStylePreset::Sharp, false, true);
+            Require(menu.Find("post_grade")->Current == 0 &&
+                        menu.Find("ui_upscale")->Current == 1 &&
+                        menu.Find("fxaa")->Current == 0 &&
+                        menu.MenuBits() == Ab::kGrade,
+                    "visual_style: Sharp keeps post_grade off while restoring crisp 2D ui_upscale");
+
+            // Switch Sharp -> Remastered: returns to exact boot enhanced state (MenuBits == 0).
+            (void)ApplyVisualStylePresetToMenu(menu, VisualStylePreset::Remastered, false, true);
+            Require(menu.Find("post_grade")->Current == 1 &&
+                        menu.Find("post_bloom")->Current == 1 &&
+                        menu.Find("post_ao")->Current == 0 &&
+                        menu.Find("ui_upscale")->Current == 1 &&
+                        menu.MenuBits() == 0U,
+                    "visual_style: Remastered restores title-tuned enhanced defaults (post_ao off)");
+
+            // Individual Advanced toggle re-syncs visual_style automatically.
+            Require(menu.SetRowValue("post_grade", 0).has_value(), "visual_style: toggle post_grade off in Advanced");
+            SyncVisualStyleRowFromParts(menu);
+            Require(menu.Find("visual_style")->Current == static_cast<int>(VisualStylePreset::Sharp),
+                    "visual_style: turning post_grade off in Advanced syncs visual_style to Sharp");
+            Require(menu.SetRowValue("ui_upscale", 0).has_value(), "visual_style: toggle ui_upscale off in Advanced");
+            SyncVisualStyleRowFromParts(menu);
+            Require(menu.Find("visual_style")->Current == static_cast<int>(VisualStylePreset::Classic),
+                    "visual_style: turning ui_upscale off too syncs visual_style to Classic");
+        }
+
+        // 6. 12-language i18n coverage for all new Visual style, Manual/Auto, and sidebar note keys.
+        {
+            using namespace Sm3dlNativeGame;
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 11> kNewKeys{
+                "Visual style",
+                "Sharp",
+                "Remastered",
+                "Choose between Classic, Sharp, and Remastered presentation",
+                "Original 3DS look with post-processing and UI upscaling off",
+                "Crisp upscaled 2D menus and HUD with original 3D colours",
+                "Enhanced 3D sharpening, filmic lighting, and crisp 2D UI",
+                "Manual",
+                "Visual style, texture packs, HUD, and overlays",
+                "Button mapping, menu shortcut, button hints, and rumble",
+                "Button mapping, menu shortcut, and rumble",
+            };
+            for (const char* lang : kNonEnLangs) {
+                for (const char* key : kNewKeys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    const std::string msg =
+                        std::string("declutter i18n missing key '") + key + "' for " + lang;
+                    Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+                }
+            }
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
