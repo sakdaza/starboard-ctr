@@ -509,10 +509,25 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   }
   if (!saveDataDirectory.empty()) {
     Sm3dlNativeGame::HangWatch::Advance();
+    auto *saveJournalMut = TryGetSaveJournal(hostServices);
     if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshot(
-            saveDataDirectory, TryGetSaveJournal(hostServices),
-            &runtime.SaveDataSnapshot, &error)) {
+            saveDataDirectory, saveJournalMut, &runtime.SaveDataSnapshot,
+            &error)) {
+      autoSaveDataSnapshotCache.Invalidate();
       return FailSave("save data snapshot capture failed: " + error);
+    }
+    if (saveJournalMut != nullptr &&
+        !saveJournalMut->HasPendingAsyncCommits()) {
+      autoSaveDataSnapshotCache.SaveDir = saveDataDirectory;
+      autoSaveDataSnapshotCache.Journal = saveJournalMut;
+      autoSaveDataSnapshotCache.Generation =
+          hostServices.SaveDataMutationGeneration();
+      autoSaveDataSnapshotCache.Snapshot =
+          std::make_shared<Sm3dlNativeGame::CtrSaveDataSnapshot>(
+              runtime.SaveDataSnapshot);
+      autoSaveDataSnapshotCache.Valid = true;
+    } else {
+      autoSaveDataSnapshotCache.Invalidate();
     }
   }
   Sm3dlNativeGame::HangWatch::Advance();
@@ -788,6 +803,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     RestoreSavestatePicaVisualReplayState(runtime);
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
     autoSavestateScheduler.Reset();
+    autoSaveDataSnapshotCache.Invalidate();
     autoSaveThumbArmed = false;
     autoSaveThumbWaitFrames = 0;
     autoSaveThumbWidth = 0U;
@@ -972,15 +988,15 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     std::string autoErr;
     if (Sm3dlNativeGame::ConsumeAutoSavestateCompleted(&autoOk, &autoPath,
                                                        &autoErr)) {
-      const int completedRing = inFlightAutoSaveRingIndex;
       inFlightAutoSaveRingIndex = -1;
       if (autoOk) {
-        if (completedRing >= 0) {
-          savestateLibrary->NoteAutoSaveWritten(completedRing);
+        // Ring update + PruneAutoSaves already executed on the Core-2 worker
+        // thread via OnWriteSucceededBackground. Only refresh menu slot cards
+        // if the settings menu is actually open (opening the menu refreshes
+        // them on demand), keeping active gameplay Core-0 SD I/O strictly zero.
+        if (Sm3dlNativeGame::SettingsMenuRuntime::IsOpen()) {
+          Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
         }
-        (void)savestateLibrary->PruneAutoSaves(
-            Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveMaxKeep());
-        Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
         Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Auto-saved",
                                                                 1.8F);
       } else {
@@ -1139,9 +1155,10 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   }
   if (!saveDataDirectory.empty()) {
     std::string saveSnapErr;
-    if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshot(
+    if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshotCached(
             saveDataDirectory, TryGetSaveJournal(hostServices),
-            &runtime.SaveDataSnapshot, &saveSnapErr)) {
+            &autoSaveDataSnapshotCache, &runtime.SharedSaveDataSnapshot,
+            &saveSnapErr, hostServices.SaveDataMutationGeneration())) {
       std::cerr << "sm3dl_native_game: auto-savestate savedata capture "
                    "skipped: "
                 << saveSnapErr << '\n';
@@ -1154,6 +1171,13 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   int ringIdx = -1;
   const auto targetPath = savestateLibrary->NextAutoSavePath(maxKeep, &ringIdx);
   Sm3dlNativeGame::AutoSavestateOptions autoOpts{};
+  autoOpts.OnWriteSucceededBackground =
+      [lib = savestateLibrary, ringIdx, maxKeep]() {
+        if (ringIdx >= 0) {
+          lib->NoteAutoSaveWritten(ringIdx);
+        }
+        (void)lib->PruneAutoSaves(maxKeep);
+      };
   if (autoSaveThumbWidth > 0U && autoSaveThumbHeight > 0U &&
       autoSaveThumbScratch.size() ==
           static_cast<size_t>(autoSaveThumbWidth) * autoSaveThumbHeight * 4U) {

@@ -629,6 +629,47 @@ bool NativeA32DspHle::ProcessFrame(
     return true;
 }
 
+struct NativeA32DspHle::RawStateSnapshot {
+    std::vector<NativeA32DspPhysicalRegion> PhysicalRegions;
+    std::vector<AudioCore::HLE::Source> Sources;
+    AudioCore::HLE::Mixers Mixers;
+};
+
+std::shared_ptr<NativeA32DspHle::RawStateSnapshot>
+NativeA32DspHle::CaptureRawStateSnapshot() const {
+    auto snapshot = std::make_shared<RawStateSnapshot>();
+    snapshot->PhysicalRegions = mImpl->PhysicalRegions;
+    snapshot->Sources.reserve(mImpl->Sources.size());
+    for (const auto& source : mImpl->Sources) {
+        snapshot->Sources.emplace_back(source);
+        snapshot->Sources.back().SetMemoryResolver({});
+    }
+    snapshot->Mixers = mImpl->Mixers;
+    return snapshot;
+}
+
+nlohmann::json NativeA32DspHle::EncodeRawStateSnapshot(
+    const RawStateSnapshot& snapshot, bool binaryCurrentBuffer) {
+    nlohmann::json regions = nlohmann::json::array();
+    for (const auto& region : snapshot.PhysicalRegions) {
+        regions.push_back({
+            {"physical_address", region.PhysicalAddress},
+            {"virtual_address", region.VirtualAddress},
+            {"size", region.Size},
+        });
+    }
+    nlohmann::json sources = nlohmann::json::array();
+    for (const auto& source : snapshot.Sources) {
+        sources.push_back(source.CaptureState(binaryCurrentBuffer));
+    }
+    return {
+        {"schema", "sm3dl_native_dsp_hle_v1"},
+        {"physical_regions", std::move(regions)},
+        {"sources", std::move(sources)},
+        {"mixers", snapshot.Mixers.CaptureState()},
+    };
+}
+
 nlohmann::json NativeA32DspHle::CaptureState(bool binaryCurrentBuffer) const {
     nlohmann::json regions = nlohmann::json::array();
     for (const auto& region : mImpl->PhysicalRegions) {

@@ -546,6 +546,11 @@ void NativeA32CtrHostServices::PrepareSessionSaveBackup() {
     }
 }
 
+uint64_t NativeA32CtrHostServices::SaveDataMutationGeneration() const noexcept {
+    return mSaveMutationGeneration +
+           (mSaveJournal != nullptr ? mSaveJournal->MutationGeneration() : 0U);
+}
+
 void NativeA32CtrHostServices::SyncHostSaveMemosWithJournal(
     const CtrSaveJournal* journal) noexcept {
     if (journal == nullptr) return;
@@ -910,7 +915,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             uint32_t written = 0U;
             if (file.FileBackend) {
                 success = file.FileBackend->Write(offset, writeBytes, &written) && written == length;
-                if (success) file.FileSize = file.FileBackend->Size();
+                if (success) {
+                    file.FileSize = file.FileBackend->Size();
+                    NoteSaveDataMutation();
+                }
             } else if (journal != nullptr) {
                 // SaveData writes coalesce in CtrSaveJournal's RAM mirror and
                 // commit atomically on Flush/Close/ControlArchive.
@@ -921,6 +929,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 if (success) {
                     file.FileSize = newSize;
                     written = length;
+                    NoteSaveDataMutation();
                 }
                 RecordCtrSaveWrite(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -943,6 +952,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 if (success) {
                     file.FileSize = static_cast<uint64_t>(endPos);
                     written = length;
+                    NoteSaveDataMutation();
                     if (extDataCacheable) {
                         UpdateExtDataCacheOnWrite(file.FilePath, offset, writeBytes, file.FileSize);
                     }
@@ -1216,6 +1226,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             }
         }
         if (!resized) return fail(kFsBackendFailure, "backend-resize-failed", 0U, size);
+        NoteSaveDataMutation();
         file.FileSize = size;
         return reply(kFileSetSizeResponse, "SetSize");
     }
@@ -1692,6 +1703,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                 bool success = false;
                 if (archive->Id == kFsSaveDataArchiveId && mConfig.Filesystem) {
                     success = mConfig.Filesystem->RemoveFile(relative->generic_string(), &removed);
+                    if (success && removed) {
+                        NoteSaveDataMutation();
+                    }
                 } else if (IsCtrFolderArchiveId(archive->Id)) {
                     // Lexical containment: with a "sdmc:/..." root, canonical
                     // and weakly_canonical prepend the cwd on devkitA64 and
@@ -1707,6 +1721,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                                 if (journal->PrepareDelete(target)) {
                                     removed = true;
                                     success = true;
+                                    NoteSaveDataMutation();
                                     if (archive->Id == kFsSaveDataArchiveId) {
                                         mSaveSlotMiisSyncedFromBoot = false;
                                     }
@@ -1719,6 +1734,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             // The deleted file is kept in <save>-backups (PrepareDelete).
                             removed = std::filesystem::remove(target, error);
                             success = !error;
+                            if (removed) {
+                                NoteSaveDataMutation();
+                            }
                             if (IsCtrExtDataArchiveId(archive->Id)) {
                                 InvalidateExtDataCachePath(target);
                             } else if (archive->Id == kFsSaveDataArchiveId) {
@@ -1826,6 +1844,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             std::filesystem::resize_file(
                                 filePath, fileSize, fileError);
                             if (!fileError) {
+                                NoteSaveDataMutation();
                                 if (journal != nullptr) {
                                     journal->NotifyFileCreated(filePath, fileSize);
                                 } else if (IsCtrExtDataArchiveId(archive->Id)) {
@@ -1977,6 +1996,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                             if (exists) {
                                 openedSize = 0U;
                                 haveSize = true;
+                                NoteSaveDataMutation();
                                 if (journal != nullptr) {
                                     journal->NotifyFileCreated(filePath, 0U);
                                 } else if (IsCtrExtDataArchiveId(archive->Id)) {
@@ -2569,6 +2589,10 @@ NativeA32HostResult NativeA32CtrHostServices::HandleFsRequest(
                     } else {
                         mSaveRootConfirmed = true;
                         mCachedSaveFormatInfo = info;
+                        NoteSaveDataMutation();
+                        if (journal != nullptr) {
+                            journal->NoteMutation();
+                        }
                     }
                 }
             } else if (mCachedSaveFormatInfo.has_value()) {

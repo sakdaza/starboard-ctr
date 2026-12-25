@@ -540,6 +540,7 @@ void NativeA32WindowSession::Setup() {
               reinterpret_cast<const char8_t *>(Ship::Context::GetAppBundlePath().c_str()))),
           hostConfig.SaveDataDirectory),
       launch.QuickStatePath);
+  savestateLibrary->WarmAutoSaveRingCache();
   quickStatePath = launch.QuickStatePath.empty() ? savestateLibrary->Directory()
                                                  : launch.QuickStatePath;
   savestateCompatibility = Sm3dlNativeGame::NativeA32SavestateCompatibility{

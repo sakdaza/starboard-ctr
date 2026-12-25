@@ -42,6 +42,30 @@ std::string TimestampName(std::chrono::system_clock::time_point now) {
   return name.str();
 }
 
+int ParseAutoSaveRingIndex(std::string_view fileName,
+                           std::string_view expectedExtension) noexcept {
+  constexpr std::string_view kPrefix = "auto";
+  if (!fileName.starts_with(kPrefix) || !fileName.ends_with(expectedExtension)) {
+    return -1;
+  }
+  const std::string_view digits = fileName.substr(
+      kPrefix.size(), fileName.size() - kPrefix.size() - expectedExtension.size());
+  if (digits.empty() || digits.size() > 2U) {
+    return -1;
+  }
+  int number = 0;
+  for (const char ch : digits) {
+    if (ch < '0' || ch > '9') {
+      return -1;
+    }
+    number = number * 10 + (ch - '0');
+  }
+  if (number < 1 || number > kAutoSavestateMaxRingSlotCount) {
+    return -1;
+  }
+  return number - 1;
+}
+
 } // namespace
 
 std::filesystem::path DefaultSavestateDirectory(
@@ -121,6 +145,8 @@ bool SavestateLibrary::SetDirectory(const std::filesystem::path& directory,
   }
   mChosenDirectory = directory == mDefaultDirectory ? std::filesystem::path{}
                                                     : directory;
+  mAutoRingCacheValid = false;
+  mAutoRingCacheDirectory.clear();
   SavePreferencesLocked();
   if (error) error->clear();
   return true;
@@ -193,28 +219,54 @@ std::filesystem::path SavestateLibrary::AutoSavePathForRingIndex(
   return Directory() / AutoSaveFileNameForRingIndex(ringIndex);
 }
 
+void SavestateLibrary::EnsureAutoRingCacheLocked(
+    const std::filesystem::path& directory) {
+  if (mAutoRingCacheValid && mAutoRingCacheDirectory == directory) {
+    return;
+  }
+  mAutoRingOccupied.fill(false);
+  mAutoRingMtimes.fill(std::filesystem::file_time_type{});
+  std::error_code dirEc;
+  if (!directory.empty() && std::filesystem::is_directory(directory, dirEc) &&
+      !dirEc) {
+    for (std::filesystem::directory_iterator it(directory, dirEc), end;
+         !dirEc && it != end; it.increment(dirEc)) {
+      std::error_code entryEc;
+      if (!it->is_regular_file(entryEc) || entryEc) {
+        continue;
+      }
+      const std::string name = PathToUtf8(it->path().filename());
+      const int idx = ParseAutoSaveRingIndex(name, kSavestateExtension);
+      if (idx < 0 || idx >= kAutoSavestateMaxRingSlotCount) {
+        continue;
+      }
+      mAutoRingOccupied[static_cast<size_t>(idx)] = true;
+      std::error_code timeEc;
+      mAutoRingMtimes[static_cast<size_t>(idx)] = it->last_write_time(timeEc);
+    }
+  }
+  mAutoRingCacheDirectory = directory;
+  mAutoRingCacheValid = true;
+  ++mAutoRingDiskScanCount;
+}
+
+void SavestateLibrary::WarmAutoSaveRingCache() {
+  std::scoped_lock lock(mMutex);
+  EnsureAutoRingCacheLocked(DirectoryLocked());
+}
+
+uint64_t SavestateLibrary::AutoSaveRingDiskScanCount() const noexcept {
+  std::scoped_lock lock(mMutex);
+  return mAutoRingDiskScanCount;
+}
+
 std::filesystem::path SavestateLibrary::NextAutoSavePath(int maxKeep,
                                                          int* outRingIndex) {
   std::scoped_lock lock(mMutex);
   const int keep = std::clamp(maxKeep, kAutoSavestateMinRingSlotCount,
                               kAutoSavestateMaxRingSlotCount);
   const auto directory = DirectoryLocked();
-  std::vector<std::filesystem::path> paths(static_cast<size_t>(keep));
-  std::vector<bool> exists(static_cast<size_t>(keep), false);
-  std::vector<std::filesystem::file_time_type> mtimes(static_cast<size_t>(keep));
-  for (int i = 0; i < keep; ++i) {
-    paths[static_cast<size_t>(i)] =
-        directory / AutoSaveFileNameForRingIndex(i);
-    std::error_code ec;
-    exists[static_cast<size_t>(i)] =
-        std::filesystem::is_regular_file(paths[static_cast<size_t>(i)], ec) &&
-        !ec;
-    if (exists[static_cast<size_t>(i)]) {
-      std::error_code timeEc;
-      mtimes[static_cast<size_t>(i)] =
-          std::filesystem::last_write_time(paths[static_cast<size_t>(i)], timeEc);
-    }
-  }
+  EnsureAutoRingCacheLocked(directory);
   int chosen = -1;
   // 1. Prefer the first unoccupied slot (scanning from next ring slot after the
   // last written index so rapid saves never pick an in-use slot).
@@ -224,7 +276,7 @@ std::filesystem::path SavestateLibrary::NextAutoSavePath(int maxKeep,
           : 0;
   for (int step = 0; step < keep; ++step) {
     const int idx = (startIdx + step) % keep;
-    if (!exists[static_cast<size_t>(idx)]) {
+    if (!mAutoRingOccupied[static_cast<size_t>(idx)]) {
       chosen = idx;
       break;
     }
@@ -241,8 +293,8 @@ std::filesystem::path SavestateLibrary::NextAutoSavePath(int maxKeep,
           (mAutoRingWriteSequence[a] != 0U || mAutoRingWriteSequence[b] != 0U)
               ? (mAutoRingWriteSequence[a] != mAutoRingWriteSequence[b]
                      ? mAutoRingWriteSequence[a] < mAutoRingWriteSequence[b]
-                     : mtimes[a] < mtimes[b])
-              : (mtimes[a] < mtimes[b]);
+                     : mAutoRingMtimes[a] < mAutoRingMtimes[b])
+              : (mAutoRingMtimes[a] < mAutoRingMtimes[b]);
       if (older) {
         chosen = idx;
       }
@@ -252,7 +304,7 @@ std::filesystem::path SavestateLibrary::NextAutoSavePath(int maxKeep,
   if (outRingIndex != nullptr) {
     *outRingIndex = chosen;
   }
-  return paths[static_cast<size_t>(chosen)];
+  return directory / AutoSaveFileNameForRingIndex(chosen);
 }
 
 void SavestateLibrary::NoteAutoSaveWritten(int ringIndex) {
@@ -261,8 +313,12 @@ void SavestateLibrary::NoteAutoSaveWritten(int ringIndex) {
   }
   std::scoped_lock lock(mMutex);
   mLastAutoRingIndex = ringIndex;
-  mAutoRingWriteSequence[static_cast<size_t>(ringIndex)] =
-      ++mAutoWriteSequenceCounter;
+  const auto slot = static_cast<size_t>(ringIndex);
+  mAutoRingWriteSequence[slot] = ++mAutoWriteSequenceCounter;
+  if (mAutoRingCacheValid && mAutoRingCacheDirectory == DirectoryLocked()) {
+    mAutoRingOccupied[slot] = true;
+    mAutoRingMtimes[slot] = std::filesystem::file_time_type::clock::now();
+  }
 }
 
 std::vector<AutoSavestateRingEntry> SavestateLibrary::ListAutoSavesNewestFirst(
@@ -321,35 +377,101 @@ std::vector<AutoSavestateRingEntry> SavestateLibrary::ListAutoSavesNewestFirst(
 size_t SavestateLibrary::PruneAutoSaves(int maxKeep) {
   const int keep = std::clamp(maxKeep, kAutoSavestateMinRingSlotCount,
                               kAutoSavestateMaxRingSlotCount);
-  const auto allOccupied =
-      ListAutoSavesNewestFirst(kAutoSavestateMaxRingSlotCount);
-  size_t pruned = 0U;
-  for (size_t i = static_cast<size_t>(keep); i < allOccupied.size(); ++i) {
-    std::error_code ec;
-    const bool removedState =
-        std::filesystem::remove(allOccupied[i].Path, ec) && !ec;
-    std::error_code thumbEc;
-    (void)std::filesystem::remove(allOccupied[i].ThumbnailPath, thumbEc);
-    if (removedState) {
-      ++pruned;
-      std::scoped_lock lock(mMutex);
-      const int idx = allOccupied[i].RingIndex;
-      if (idx >= 0 && idx < kAutoSavestateMaxRingSlotCount) {
-        mAutoRingWriteSequence[static_cast<size_t>(idx)] = 0U;
+  std::filesystem::path directory;
+  std::array<uint64_t, kAutoSavestateMaxRingSlotCount> seqCopy{};
+  {
+    std::scoped_lock lock(mMutex);
+    directory = DirectoryLocked();
+    seqCopy = mAutoRingWriteSequence;
+  }
+  // Single directory pass (instead of 100+ individual stat() calls): find all
+  // existing autoN.sm3dlsav and autoN.thumb files in one readdir sweep.
+  std::array<bool, kAutoSavestateMaxRingSlotCount> hasState{};
+  std::array<bool, kAutoSavestateMaxRingSlotCount> hasThumb{};
+  std::array<std::filesystem::file_time_type, kAutoSavestateMaxRingSlotCount>
+      mtimes{};
+  size_t occupiedCount = 0U;
+  std::error_code dirEc;
+  if (!directory.empty() && std::filesystem::is_directory(directory, dirEc) &&
+      !dirEc) {
+    for (std::filesystem::directory_iterator it(directory, dirEc), end;
+         !dirEc && it != end; it.increment(dirEc)) {
+      std::error_code entryEc;
+      if (!it->is_regular_file(entryEc) || entryEc) {
+        continue;
+      }
+      const std::string name = PathToUtf8(it->path().filename());
+      const int stateIdx = ParseAutoSaveRingIndex(name, kSavestateExtension);
+      if (stateIdx >= 0 && stateIdx < kAutoSavestateMaxRingSlotCount) {
+        if (!hasState[static_cast<size_t>(stateIdx)]) {
+          hasState[static_cast<size_t>(stateIdx)] = true;
+          ++occupiedCount;
+        }
+        std::error_code timeEc;
+        mtimes[static_cast<size_t>(stateIdx)] = it->last_write_time(timeEc);
+        continue;
+      }
+      const int thumbIdx =
+          ParseAutoSaveRingIndex(name, kSavestateThumbnailExtension);
+      if (thumbIdx >= 0 && thumbIdx < kAutoSavestateMaxRingSlotCount) {
+        hasThumb[static_cast<size_t>(thumbIdx)] = true;
       }
     }
   }
-  // Clean up any orphaned autoN.thumb files whose paired autoN.sm3dlsav is gone.
-  const auto directory = Directory();
-  for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
-    const auto statePath = directory / AutoSaveFileNameForRingIndex(i);
-    const auto thumbPath = SavestateThumbnailPath(statePath);
-    std::error_code stateEc;
-    if (!std::filesystem::is_regular_file(statePath, stateEc) || stateEc) {
-      std::error_code thumbEc;
-      if (std::filesystem::is_regular_file(thumbPath, thumbEc) && !thumbEc) {
-        (void)std::filesystem::remove(thumbPath, thumbEc);
+
+  size_t pruned = 0U;
+  if (occupiedCount > static_cast<size_t>(keep)) {
+    std::vector<int> occupiedIndices;
+    occupiedIndices.reserve(occupiedCount);
+    for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
+      if (hasState[static_cast<size_t>(i)]) {
+        occupiedIndices.push_back(i);
       }
+    }
+    std::sort(occupiedIndices.begin(), occupiedIndices.end(),
+              [&](int aIdx, int bIdx) {
+                const auto a = static_cast<size_t>(aIdx);
+                const auto b = static_cast<size_t>(bIdx);
+                if (seqCopy[a] != seqCopy[b]) {
+                  return seqCopy[a] > seqCopy[b];
+                }
+                if (mtimes[a] != mtimes[b]) {
+                  return mtimes[a] > mtimes[b];
+                }
+                return aIdx < bIdx;
+              });
+    for (size_t i = static_cast<size_t>(keep); i < occupiedIndices.size(); ++i) {
+      const int idx = occupiedIndices[i];
+      const auto statePath = directory / AutoSaveFileNameForRingIndex(idx);
+      const auto thumbPath = SavestateThumbnailPath(statePath);
+      std::error_code ec;
+      const bool removedState = std::filesystem::remove(statePath, ec) && !ec;
+      if (hasThumb[static_cast<size_t>(idx)]) {
+        std::error_code thumbEc;
+        (void)std::filesystem::remove(thumbPath, thumbEc);
+        hasThumb[static_cast<size_t>(idx)] = false;
+      }
+      if (removedState) {
+        ++pruned;
+        hasState[static_cast<size_t>(idx)] = false;
+        std::scoped_lock lock(mMutex);
+        mAutoRingWriteSequence[static_cast<size_t>(idx)] = 0U;
+        if (mAutoRingCacheValid && mAutoRingCacheDirectory == directory) {
+          mAutoRingOccupied[static_cast<size_t>(idx)] = false;
+          mAutoRingMtimes[static_cast<size_t>(idx)] =
+              std::filesystem::file_time_type{};
+        }
+      }
+    }
+  }
+
+  // Clean up any orphaned autoN.thumb files whose paired autoN.sm3dlsav is gone.
+  for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
+    if (!hasState[static_cast<size_t>(i)] && hasThumb[static_cast<size_t>(i)]) {
+      const auto thumbPath =
+          SavestateThumbnailPath(directory / AutoSaveFileNameForRingIndex(i));
+      std::error_code thumbEc;
+      (void)std::filesystem::remove(thumbPath, thumbEc);
     }
   }
   return pruned;
@@ -381,6 +503,11 @@ bool SavestateLibrary::DeleteAutoSave(const std::filesystem::path& path,
     for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
       if ((dir / AutoSaveFileNameForRingIndex(i)).lexically_normal() == norm) {
         mAutoRingWriteSequence[static_cast<size_t>(i)] = 0U;
+        if (mAutoRingCacheValid && mAutoRingCacheDirectory == dir) {
+          mAutoRingOccupied[static_cast<size_t>(i)] = false;
+          mAutoRingMtimes[static_cast<size_t>(i)] =
+              std::filesystem::file_time_type{};
+        }
         break;
       }
     }

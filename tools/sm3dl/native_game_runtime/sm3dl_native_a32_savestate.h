@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -134,6 +135,10 @@ struct NativeA32SavestateRuntimeState {
     // savestate loads keep guest RAM and on-disk save files consistent. Older
     // savestates without this section load cleanly with Present == false.
     CtrSaveDataSnapshot SaveDataSnapshot;
+    // Optional immutable shared snapshot (e.g. from CtrSaveDataSnapshotCache)
+    // to avoid copying/re-hashing savedata bytes on Core 0 during auto-saves.
+    // When non-null, takes precedence over SaveDataSnapshot during save.
+    std::shared_ptr<const CtrSaveDataSnapshot> SharedSaveDataSnapshot;
 };
 
 struct NativeA32SavestateLoadHooks {
@@ -287,6 +292,10 @@ struct AutoSavestateOptions {
     std::span<const uint8_t> ThumbnailRgba8;
     uint32_t ThumbnailWidth = 0U;
     uint32_t ThumbnailHeight = 0U;
+    // Optional callback invoked on the background worker thread right after
+    // the auto-savestate (and optional .thumb) finish writing atomically (e.g.
+    // to record ring completion and prune excess slots off Core 0).
+    std::function<void()> OnWriteSucceededBackground;
     // Test hook: optional worker sleep (ms) to deterministically verify
     // busy-skip and safe shutdown join without flaky timing.
     uint32_t TestWorkerDelayMs = 0U;

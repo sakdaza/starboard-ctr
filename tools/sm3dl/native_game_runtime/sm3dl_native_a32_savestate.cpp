@@ -328,6 +328,7 @@ bool WriteSavestateThumbnailInternal(const std::filesystem::path& thumbPath,
 struct V4FlushReusableBuffers {
     UniqueZstdCCtx Cctx;
     std::vector<uint8_t> EncodedMetaStorage;
+    std::vector<uint8_t> ScratchBitset;
     std::vector<uint8_t> OutStorage;
     std::vector<uint8_t> CompressedFile;
     std::vector<uint8_t> ThumbFiltered;
@@ -338,6 +339,7 @@ struct V4FlushReusableBuffers {
     void Release() noexcept {
         Cctx.reset();
         std::vector<uint8_t>{}.swap(EncodedMetaStorage);
+        std::vector<uint8_t>{}.swap(ScratchBitset);
         std::vector<uint8_t>{}.swap(OutStorage);
         std::vector<uint8_t>{}.swap(CompressedFile);
         std::vector<uint8_t>{}.swap(ThumbFiltered);
@@ -345,6 +347,39 @@ struct V4FlushReusableBuffers {
         std::vector<char>{}.swap(FileIoBuffer);
     }
 };
+
+bool EncodeSaveDataSnapshot(const CtrSaveDataSnapshot& snapshot,
+                            nlohmann::json* out,
+                            std::string* error);
+
+bool FinalizeDeferredV4SnapshotDocument(CapturedV4SavestateSnapshot& snapshot,
+                                        std::string* error) {
+    if (snapshot.DeferredDocument.is_null()) {
+        snapshot.DeferredDspState.reset();
+        snapshot.DeferredSaveDataSnapshot.reset();
+        return true;
+    }
+    if (snapshot.DeferredDspState != nullptr) {
+        snapshot.DeferredDocument["dsp_hle"] =
+            NativeA32DspHle::EncodeRawStateSnapshot(
+                *snapshot.DeferredDspState, /*binaryCurrentBuffer=*/true);
+        snapshot.DeferredDspState.reset();
+    }
+    if (snapshot.DeferredSaveDataSnapshot != nullptr) {
+        if (snapshot.DeferredSaveDataSnapshot->Present) {
+            nlohmann::json encodedSaveData;
+            if (!EncodeSaveDataSnapshot(*snapshot.DeferredSaveDataSnapshot,
+                                        &encodedSaveData, error)) {
+                snapshot.DeferredSaveDataSnapshot.reset();
+                return false;
+            }
+            snapshot.DeferredDocument["savedata_snapshot"] =
+                std::move(encodedSaveData);
+        }
+        snapshot.DeferredSaveDataSnapshot.reset();
+    }
+    return true;
+}
 
 bool FlushV4SavestateSnapshotToDisk(
     const std::filesystem::path& path,
@@ -380,6 +415,7 @@ struct AutoSavestateManager {
     uint32_t PendingThumbHeight = 0U;
     uint32_t PendingTestDelayMs = 0U;
     bool PendingReuseBuffers = true;
+    std::function<void()> PendingOnWriteSucceeded;
 
     std::mutex MetricsMutex;
     AutoSavestateMetrics Metrics;
@@ -432,6 +468,7 @@ struct AutoSavestateManager {
             std::filesystem::path path;
             uint32_t testDelayMs = 0U;
             bool reuseBuffers = true;
+            std::function<void()> onWriteSucceeded;
             {
                 std::unique_lock lock(JobMutex);
                 JobCv.wait(lock, [this]() { return StopRequested || HasJob; });
@@ -444,6 +481,8 @@ struct AutoSavestateManager {
                 path = PendingPath;
                 testDelayMs = PendingTestDelayMs;
                 reuseBuffers = PendingReuseBuffers;
+                onWriteSucceeded = std::move(PendingOnWriteSucceeded);
+                PendingOnWriteSucceeded = nullptr;
             }
 
             if (testDelayMs > 0U) {
@@ -471,11 +510,15 @@ struct AutoSavestateManager {
             std::string workerError;
             bool ok = false;
             try {
-                ok = FlushV4SavestateSnapshotToDisk(
-                    path, StagingSnapshot, /*tickHangWatch=*/false,
-                    /*cacheCompressedFile=*/false, &fileBytes, &fingerprint,
-                    &encodeSeconds, &ioSeconds, &workerError,
-                    reuseBuffers ? &FlushBuffers : nullptr);
+                ok = FinalizeDeferredV4SnapshotDocument(StagingSnapshot,
+                                                        &workerError);
+                if (ok) {
+                    ok = FlushV4SavestateSnapshotToDisk(
+                        path, StagingSnapshot, /*tickHangWatch=*/false,
+                        /*cacheCompressedFile=*/false, &fileBytes, &fingerprint,
+                        &encodeSeconds, &ioSeconds, &workerError,
+                        reuseBuffers ? &FlushBuffers : nullptr);
+                }
                 if (ok) {
                     auto thumbPath = path;
                     thumbPath.replace_extension(".thumb");
@@ -504,6 +547,9 @@ struct AutoSavestateManager {
                         std::error_code rmEc;
                         std::filesystem::remove(thumbPath, rmEc);
                     }
+                    if (onWriteSucceeded) {
+                        onWriteSucceeded();
+                    }
                 }
             } catch (const std::exception& ex) {
                 ok = false;
@@ -516,6 +562,8 @@ struct AutoSavestateManager {
             // Release JSON DOM after msgpack encoding while keeping raw RAM
             // and thumbnail staging capacities ready for the next capture.
             StagingSnapshot.DeferredDocument = nlohmann::json();
+            StagingSnapshot.DeferredSaveDataSnapshot.reset();
+            StagingSnapshot.DeferredDspState.reset();
             PendingThumbWidth = 0U;
             PendingThumbHeight = 0U;
             PendingThumbRgba.clear();
@@ -607,6 +655,7 @@ struct AutoSavestateManager {
         FlushBuffers.Release();
         PendingPath.clear();
         PendingTestDelayMs = 0U;
+        PendingOnWriteSucceeded = nullptr;
     }
 
     bool ConsumeCompleted(bool* outSuccess,
@@ -768,7 +817,8 @@ bool BuildSavestateDocument(
     bool includeMemoryBytes,
     nlohmann::json& outDocument,
     std::string* error,
-    bool includeSubmissionSoftCaches = true) {
+    bool includeSubmissionSoftCaches = true,
+    bool deferDspAndSaveDataEncode = false) {
         // A thread waiting for a file read that a host worker is making has
         // no wake source inside a state: the caller completes those reads
         // first (NativeA32CtrHostServices::DrainParkedFileReads).
@@ -1150,9 +1200,14 @@ bool BuildSavestateDocument(
                   static_cast<uint8_t>(
                       transfer.PresentationMode)}});
         }
+        const CtrSaveDataSnapshot* activeSaveDataSnapshot =
+            runtime.SharedSaveDataSnapshot != nullptr
+                ? runtime.SharedSaveDataSnapshot.get()
+                : &runtime.SaveDataSnapshot;
         nlohmann::json encodedSaveDataSnapshot;
-        if (runtime.SaveDataSnapshot.Present &&
-            !EncodeSaveDataSnapshot(runtime.SaveDataSnapshot,
+        if (!deferDspAndSaveDataEncode &&
+            activeSaveDataSnapshot->Present &&
+            !EncodeSaveDataSnapshot(*activeSaveDataSnapshot,
                                     &encodedSaveDataSnapshot, error)) {
             return false;
         }
@@ -1258,7 +1313,9 @@ bool BuildSavestateDocument(
             {"pica_frontend", picaFrontend.CaptureState()},
             {"pica_submission",
              submissionQueue.CaptureState(includeSubmissionSoftCaches)},
-            {"dsp_hle", dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
+            {"dsp_hle", deferDspAndSaveDataEncode
+                            ? nlohmann::json(nullptr)
+                            : dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
         };
         if (runtime.HostSettingsAvailable) {
             auto settings = nlohmann::json::parse(
@@ -1273,7 +1330,7 @@ bool BuildSavestateDocument(
             document["title_cheats_state"] =
                 nlohmann::json::binary(runtime.TitleCheatsState);
         }
-        if (runtime.SaveDataSnapshot.Present) {
+        if (!deferDspAndSaveDataEncode && activeSaveDataSnapshot->Present) {
             document["savedata_snapshot"] = std::move(encodedSaveDataSnapshot);
         }
         if (runtime.PicaGuestFramebuffersAvailable) {
@@ -1895,7 +1952,8 @@ bool CaptureV4SavestateSnapshot(
     size_t maxStagingBytes = 0U,
     uint64_t minFreeHeadroomBytes = 0U,
     bool* outSkippedLowRam = nullptr,
-    uint64_t* outSlabAllocations = nullptr) {
+    uint64_t* outSlabAllocations = nullptr,
+    bool deferHeavyWorkForAuto = false) {
     if (outSkippedLowRam != nullptr) {
         *outSkippedLowRam = false;
     }
@@ -1906,6 +1964,8 @@ bool CaptureV4SavestateSnapshot(
         outSnapshot = {};
     } else {
         outSnapshot.DeferredDocument = nlohmann::json();
+        outSnapshot.DeferredSaveDataSnapshot.reset();
+        outSnapshot.DeferredDspState.reset();
         outSnapshot.MetaBytes.clear();
         outSnapshot.MetaRawSize = 0U;
         outSnapshot.MetaHash64 = 0U;
@@ -1985,11 +2045,23 @@ bool CaptureV4SavestateSnapshot(
 #else
     constexpr bool kIncludeSubmissionSoftCaches = true;
 #endif
+    const bool deferDspAndSaveData = deferMetaEncode && deferHeavyWorkForAuto;
     if (!BuildSavestateDocument(compatibility, runtime, process, host,
                                 picaFrontend, submissionQueue, dspHle,
                                 /*includeMemoryBytes=*/false, document, error,
-                                kIncludeSubmissionSoftCaches)) {
+                                kIncludeSubmissionSoftCaches,
+                                deferDspAndSaveData)) {
         return false;
+    }
+    if (deferDspAndSaveData) {
+        outSnapshot.DeferredDspState = dspHle.CaptureRawStateSnapshot();
+        if (runtime.SharedSaveDataSnapshot != nullptr) {
+            outSnapshot.DeferredSaveDataSnapshot =
+                runtime.SharedSaveDataSnapshot;
+        } else if (runtime.SaveDataSnapshot.Present) {
+            outSnapshot.DeferredSaveDataSnapshot =
+                std::make_shared<CtrSaveDataSnapshot>(runtime.SaveDataSnapshot);
+        }
     }
     for (const auto& overlay : runtime.GuestMemoryOverlays) {
         bool covered = false;
@@ -2018,7 +2090,7 @@ bool CaptureV4SavestateSnapshot(
     }
 
     auto& encodedRegions = document.at("process").at("memory").at("regions");
-    std::array<uint8_t, kStateV4PageSize> pageScratch{};
+    std::array<uint8_t, kStateV4PageSize> pageScratch;
     bool visitorFailed = false;
     size_t capturedRegionCount = 0U;
     const bool regionsOk = process.Memory().ForEachRegionBytes(
@@ -2035,6 +2107,7 @@ bool CaptureV4SavestateSnapshot(
             ++capturedRegionCount;
             auto& dst = outSnapshot.Regions[index];
             dst.ReadOnlyOmitted = false;
+            dst.RawUnpacked = false;
             dst.RegionHash64 = 0U;
             dst.RegionSize = bytes.size();
             if (bytes.empty()) {
@@ -2064,6 +2137,7 @@ bool CaptureV4SavestateSnapshot(
             // a read-only hash mismatch on load.
             if (IsImmutableStaticCodeRegion(info) && !regionHasOverlay) {
                 dst.ReadOnlyOmitted = true;
+                dst.RawUnpacked = false;
                 dst.Bitset.clear();
                 dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
                 // Skip byte-by-byte FNV-1a on hook-patched .rodata during fast
@@ -2077,6 +2151,62 @@ bool CaptureV4SavestateSnapshot(
                 encodedRegions[index]["region_hash64"] = dst.RegionHash64;
                 encodedRegions[index]["read_only_omitted"] = true;
                 outSnapshot.AnyReadOnlyOmitted = true;
+                return true;
+            }
+
+            // Allocate once without zero-fill (or reuse pre-allocated staging
+            // slab for zero steady-state allocations on periodic auto-saves).
+            if (reuseStagingBuffers) {
+                bool allocatedFresh = false;
+                if (!dst.NonZeroPageBytes.ReserveAndResize(bytes.size(),
+                                                           &allocatedFresh)) {
+                    if (outSkippedLowRam != nullptr) {
+                        *outSkippedLowRam = true;
+                    }
+                    SetError(error, "out of memory capturing savestate region");
+                    visitorFailed = true;
+                    return false;
+                }
+                if (allocatedFresh && outSlabAllocations != nullptr) {
+                    ++(*outSlabAllocations);
+                }
+            } else if (!dst.NonZeroPageBytes.Allocate(bytes.size())) {
+                SetError(error, "out of memory capturing savestate region");
+                visitorFailed = true;
+                return false;
+            } else if (outSlabAllocations != nullptr) {
+                ++(*outSlabAllocations);
+            }
+
+            // Zero-stutter auto-save path: perform ONLY one contiguous memcpy
+            // on Core 0 and defer all 4 KiB zero-page scanning and bitset
+            // construction to the Core-2 background worker thread.
+            if (deferHeavyWorkForAuto) {
+                dst.RawUnpacked = true;
+                dst.Bitset.clear();
+                std::memcpy(dst.NonZeroPageBytes.data(), bytes.data(),
+                            bytes.size());
+                if (regionHasOverlay) {
+                    for (const auto& overlay : runtime.GuestMemoryOverlays) {
+                        if (overlay.Bytes.empty()) {
+                            continue;
+                        }
+                        const uint64_t ovBegin = overlay.VirtualAddress;
+                        const uint64_t ovEnd = ovBegin + overlay.Bytes.size();
+                        if (ovBegin < regionEnd && ovEnd > regionBase) {
+                            const uint64_t clipBegin =
+                                std::max(regionBase, ovBegin);
+                            const uint64_t clipEnd =
+                                std::min(regionEnd, ovEnd);
+                            std::memcpy(
+                                dst.NonZeroPageBytes.data() +
+                                    static_cast<size_t>(clipBegin - regionBase),
+                                overlay.Bytes.data() +
+                                    static_cast<size_t>(clipBegin - ovBegin),
+                                static_cast<size_t>(clipEnd - clipBegin));
+                        }
+                    }
+                }
                 return true;
             }
 
@@ -2124,31 +2254,6 @@ bool CaptureV4SavestateSnapshot(
                            : slice;
             };
 
-            // Single-pass L1-hot scan + uninitialized copy: allocate once
-            // without zero-fill (or reuse pre-allocated staging slab), test
-            // each 4 KiB page with NEON, and copy non-zero pages immediately
-            // while still resident in L1 cache.
-            if (reuseStagingBuffers) {
-                bool allocatedFresh = false;
-                if (!dst.NonZeroPageBytes.ReserveAndResize(bytes.size(),
-                                                           &allocatedFresh)) {
-                    if (outSkippedLowRam != nullptr) {
-                        *outSkippedLowRam = true;
-                    }
-                    SetError(error, "out of memory capturing savestate region");
-                    visitorFailed = true;
-                    return false;
-                }
-                if (allocatedFresh && outSlabAllocations != nullptr) {
-                    ++(*outSlabAllocations);
-                }
-            } else if (!dst.NonZeroPageBytes.Allocate(bytes.size())) {
-                SetError(error, "out of memory capturing savestate region");
-                visitorFailed = true;
-                return false;
-            } else if (outSlabAllocations != nullptr) {
-                ++(*outSlabAllocations);
-            }
             size_t writeCursor = 0U;
 #if !defined(__SWITCH__)
             if (!regionHasOverlay && bytes.size() >= kParallelCaptureMinimumBytes) {
@@ -2426,6 +2531,63 @@ bool FlushV4SavestateSnapshotToDisk(
     // Frame 2: sparse 4 KiB-paged writable guest RAM (skipping verified RO).
     for (const auto& region : snapshot.Regions) {
         if (region.ReadOnlyOmitted || region.RegionSize == 0U) {
+            continue;
+        }
+        if (region.RawUnpacked) {
+            if (region.NonZeroPageBytes.size() != region.RegionSize) {
+                SetError(error, "savestate raw region snapshot size mismatch");
+                return false;
+            }
+            const size_t pageSize = kStateV4PageSize;
+            const size_t pageCount = ((region.RegionSize - 1U) / pageSize) + 1U;
+            const size_t bitsetBytes = (pageCount + 7U) / 8U;
+            std::vector<uint8_t> localBitset;
+            auto& bitset = reusableBuffers != nullptr
+                               ? reusableBuffers->ScratchBitset
+                               : localBitset;
+            bitset.assign(bitsetBytes, 0U);
+            const uint8_t* const rawData = region.NonZeroPageBytes.data();
+            for (size_t p = 0U; p < pageCount; ++p) {
+                const size_t pageStart = p * pageSize;
+                const size_t pageLen =
+                    std::min(pageSize, region.RegionSize - pageStart);
+                if (!IsAllZeroPage(
+                        std::span<const uint8_t>(rawData + pageStart, pageLen))) {
+                    bitset[p >> 3U] |= static_cast<uint8_t>(1U << (p & 7U));
+                }
+            }
+            if (!streamToBuffer(bitset, ZSTD_e_continue, ramCompSize, true)) {
+                return false;
+            }
+            size_t p = 0U;
+            while (p < pageCount) {
+                if ((bitset[p >> 3U] &
+                     static_cast<uint8_t>(1U << (p & 7U))) == 0U) {
+                    ++p;
+                    continue;
+                }
+                const size_t runStart = p * pageSize;
+                size_t runBytes = 0U;
+                while (p < pageCount &&
+                       (bitset[p >> 3U] &
+                        static_cast<uint8_t>(1U << (p & 7U))) != 0U) {
+                    const size_t pageStart = p * pageSize;
+                    runBytes +=
+                        std::min(pageSize, region.RegionSize - pageStart);
+                    ++p;
+                }
+                for (size_t off = 0U; off < runBytes;
+                     off += kStreamingChunkBytes) {
+                    const size_t chunkLen =
+                        std::min(kStreamingChunkBytes, runBytes - off);
+                    if (!streamToBuffer(
+                            std::span<const uint8_t>(
+                                rawData + runStart + off, chunkLen),
+                            ZSTD_e_continue, ramCompSize, true)) {
+                        return false;
+                    }
+                }
+            }
             continue;
         }
         if (!streamToBuffer(region.Bitset, ZSTD_e_continue, ramCompSize,
@@ -2905,7 +3067,8 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
                 /*deferMetaEncode=*/true,
                 /*reuseStagingBuffers=*/options.ReuseStagingBuffers,
                 options.MaxStagingBytes, options.MinFreeHeadroomBytes,
-                &skippedLowRam, &slabAllocations)) {
+                &skippedLowRam, &slabAllocations,
+                /*deferHeavyWorkForAuto=*/true)) {
             if (skippedLowRam) {
                 std::scoped_lock metricsLock(mgr.MetricsMutex);
                 ++mgr.Metrics.SkippedLowMemoryCount;
@@ -2958,6 +3121,7 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
             mgr.PendingPath = path;
             mgr.PendingTestDelayMs = options.TestWorkerDelayMs;
             mgr.PendingReuseBuffers = options.ReuseStagingBuffers;
+            mgr.PendingOnWriteSucceeded = options.OnWriteSucceededBackground;
             mgr.CompletedPending.store(false, std::memory_order_release);
             mgr.Busy.store(true, std::memory_order_release);
             mgr.HasJob = true;

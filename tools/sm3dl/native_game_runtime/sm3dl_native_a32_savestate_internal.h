@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sm3dl_native_a32_savestate.h"
+#include "sm3dl_native_a32_dsp_hle.h"
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
 #include <algorithm>
@@ -414,6 +415,7 @@ struct UninitializedByteSlab {
 
 struct CapturedV4RegionSnapshot {
     bool ReadOnlyOmitted = false;
+    bool RawUnpacked = false;
     uint64_t RegionHash64 = 0U;
     size_t RegionSize = 0U;
     std::vector<uint8_t> Bitset;
@@ -422,6 +424,8 @@ struct CapturedV4RegionSnapshot {
 
 struct CapturedV4SavestateSnapshot {
     nlohmann::json DeferredDocument;
+    std::shared_ptr<const CtrSaveDataSnapshot> DeferredSaveDataSnapshot;
+    std::shared_ptr<const NativeA32DspHle::RawStateSnapshot> DeferredDspState;
     std::vector<uint8_t> MetaBytes;
     uint64_t MetaRawSize = 0U;
     uint64_t MetaHash64 = 0U;

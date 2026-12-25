@@ -1346,6 +1346,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
         staged.mPendingMiiSelectorAppletId = 0U;
         staged.mPendingMiiSelectorParent = 0U;
         staged.mPendingMiiSelectorRequest = {};
+        staged.mSaveMutationGeneration = mSaveMutationGeneration + 1U;
         *this = std::move(staged);
         return true;
     } catch (const ConciseRestoreError& exception) {

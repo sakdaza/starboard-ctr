@@ -538,6 +538,7 @@ private:
   uint64_t maximumVblankDeadlineOvershootTicks = 0;
   NativeA32SavestateStats savestateStats;
   Sm3dlNativeGame::AutoSavestateScheduler autoSavestateScheduler;
+  Sm3dlNativeGame::CtrSaveDataSnapshotCache autoSaveDataSnapshotCache;
   int inFlightAutoSaveRingIndex = -1;
   bool autoSaveThumbArmed = false;
   int autoSaveThumbWaitFrames = 0;
