@@ -467,9 +467,12 @@ struct State {
     struct MenuUiAnim {
         bool Active = false;
         size_t LastCategory = 0;
+        std::string LastSubPage;
         size_t ScrollTop = 0;
         float FocusY = 0.0F;
         float SidebarFocusY = 0.0F;
+        float PageSlideX = 0.0F;
+        float PageFade = 1.0F;
         std::vector<float> TogglePos;
     };
     MenuUiAnim MenuAnim;
