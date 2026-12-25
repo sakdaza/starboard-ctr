@@ -1117,10 +1117,10 @@ struct PicaScanoutPostParams {
 };
 static_assert(sizeof(PicaScanoutPostParams) == 240);
 
-// The PD80_02_Bloom.fx stage of HenrikoMagnifico_Ultra_v8.ini (BloomMix 0.377,
+// The PD80-style bloom stage of the default cinematic preset (BloomMix 0.377,
 // BloomLimit 0.28, GreyValue 0.333, BlurSigma 30 at BLOOM_QUALITY 2, i.e. 30
-// pixels of his 1080p buffer). PD80 thresholds at the adapted scene luma
-// max(log-average, BloomLimit); MM3D's scenes sit at that floor (most pixels
+// pixels of a 1080p buffer). Thresholds at the adapted scene luma
+// max(log-average, BloomLimit); darker scenes sit at that floor (most pixels
 // under 0.28 linear), so a fixed 0.30 stands in for the adaptation and saves
 // the luma mip chain and its feedback texture.
 inline constexpr float kPicaBloomMix = 0.377F;
@@ -1133,13 +1133,10 @@ inline constexpr float kPicaBloomSigmaScreen = 30.0F / 1080.0F; // of the screen
 inline constexpr float kPicaBloomScreenAspect = 240.0F / 400.0F;
 inline constexpr uint32_t kPicaBloomDownscale = 8U;
 inline constexpr float kPicaBloomMaxSigmaTexels = 8.0F; // the blur shader reaches 24 texels = 3 sigma
-// Mid-tone lift with bloom on (1 = off). Wave 17 kept 1.15 here; with the
-// fake GI fill below the 1.15 lift overshot Henriko's brightness. Wave 18's
-// sweep (near_last_flower, deku_cave, clock_tower_in against Henriko's
-// near_last_flower shot) settled on 0.9 with GI 0.5: the stronger fill opens
-// the shadows and the lower lift keeps the mid-tones as rich as his
-// (saturation 38.4 vs 38.5, detail 17.9 vs 17.9, fewer crushed blacks than
-// Wave 17 in all three scenes).
+// Mid-tone lift with bloom on (1 = off). With the fake GI fill below, a 1.15
+// lift overshot target mid-tone brightness; tuning across dark interior
+// scenes settled on 0.9 with GI 0.5: the stronger fill opens the shadows and
+// the lower lift keeps mid-tones rich with fewer crushed blacks.
 inline constexpr float kPicaBloomGradeLift = 0.9F;
 // Fake GI (Glamarye Fast Effects "Fake GI" of the same preset: gi_strength
 // 0.58, gi_saturation 0.5), screen-space and depth-free: the bloom down pass
@@ -1163,24 +1160,22 @@ inline constexpr float kPicaFakeGiBlackFade = 0.10F;
 // same near and far). A pair whose taps differ from the centre by more than
 // AoMaxRelative is dropped (a character in front of a far wall gets no halo);
 // the sky and the far clear give no AO. 9 depth fetches per pixel.
-// Wave 19 sweep (near_last_flower, deku_cave, clock_tower_in; 6 variants and
-// the AO/depth debug views): radius 1.5 / gain 100 drew thin hard lines like
-// outlines; 3.5 native pixels at gain 40 gives soft contact shading under the
-// flower petals, grass clumps, the box and wall bases, and stays off flat
-// ground and off silhouettes (no halo round Link at gap 0.08).
+// Sweep across interior and exterior scenes: radius 1.5 / gain 100 drew thin
+// hard lines like outlines; 3.5 native pixels at gain 40 gives soft contact
+// shading under foliage, props, and wall bases, and stays off flat ground
+// and silhouettes (no halo around characters at gap 0.08).
 inline constexpr float kPicaAoStrength = 0.9F;
 inline constexpr float kPicaAoRadiusNative = 3.5F; // native 3DS pixels
 inline constexpr float kPicaAoGain = 0.4F;          // x100 (ParsePicaPostTuning's range is [0, 4])
 inline constexpr float kPicaAoMaxRelative = 0.08F;
 inline constexpr float kPicaAoLightReduce = 0.5F;
-// Wave 20 (South Clock Town, outdoors): MM3D's sky is a dome mesh at about
-// the depth of the Clock Tower (1 - z/w = 0.0012..0.003 against 0.0025 for
-// the tower, 0.004..0.005 for the plaza walls, 0.010 for an NPC near the
-// camera, 0.034..0.041 for the intro's platforms; measured with debug=2).
-// Seen from inside, the dome's facets meet at concave edges that the crease
-// AO darkened into lines across the sky. The AO fades out between 1 - z/w =
-// 0.010 (full) and 0.004 (none): contact shadows near the camera stay, the
-// sky and the far town get none (SSAO's usual distance fade).
+// Outdoor scenes: a sky dome mesh sits near the far plane (1 - z/w around
+// 0.0012..0.003 against 0.0025..0.005 for distant architecture, 0.010 for
+// nearby characters, 0.034..0.041 for foreground geometry; measured with
+// debug=2). Seen from inside, the dome's facets meet at concave edges that
+// crease AO darkened into lines across the sky. The AO fades out between
+// 1 - z/w = 0.010 (full) and 0.004 (none): contact shadows near the camera
+// stay, the sky and far background get none (SSAO's usual distance fade).
 inline constexpr float kPicaAoFarFade = 0.010F;
 inline constexpr float kPicaAoGainScale = 100.0F;
 // Two-pair AO (config/post_tune aopairs=2, Tegra X1 default): the diagonal
@@ -1197,11 +1192,10 @@ inline constexpr uint32_t kPicaAoDefaultPairs = 2U;
 // corners bit-identical. Overridable via config/post_tune aoasym=0.
 inline constexpr float kPicaAoDefaultAsym = 0.03F;
 
-// The Tonemap.fx grade and Glamarye sharpening of HenrikoMagnifico_Ultra_v8
-// (MM3D): Exposure 0.11 EV, Gamma 1.271, Saturation -0.12, sharp_strength
-// 0.75 / max_sharp_diff 0.1, plus the vibrance stand-in. These are the
-// defaults of the post_tune grade keys below, so a title without a
-// config/post_tune keeps exactly this look.
+// The default cinematic filmic grade and CAS sharpening: Exposure 0.11 EV,
+// Gamma 1.271, Saturation -0.12, sharp_strength 0.75 / max_sharp_diff 0.1,
+// plus the vibrance stand-in. These are the defaults of the post_tune grade
+// keys below, so a title without a config/post_tune keeps exactly this look.
 inline constexpr float kPicaGradeExposureEv = 0.11F;
 inline constexpr float kPicaGradeExposure = 1.0792F; // 2^0.11
 inline constexpr float kPicaGradeGamma = 1.271F;
@@ -1213,9 +1207,9 @@ inline constexpr float kPicaSharpenLimit = 0.10F;
 // Look values that config/post_tune can override, for A/B sweeps and for a
 // title's own look ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset,
 // unknown keys ignored). Defaults are the shipping constants above. The grade
-// keys (ev, gamma, sat, vib, bloom, lr, cas, casmax) let a bright title (SM3DL)
-// keep its primaries: MM3D's gamma 1.271 darkens mid-tones and its Lightroom
-// bands turn blue toward aqua and red toward orange.
+// keys (ev, gamma, sat, vib, bloom, lr, cas, casmax) let a bright title
+// keep its primaries: the cinematic default's gamma 1.271 darkens mid-tones
+// and its Lightroom bands shift blue toward aqua and red toward orange.
 struct PicaPostTuning {
     float Lift = kPicaBloomGradeLift;
     float GiStrength = kPicaFakeGiStrength;
@@ -1252,41 +1246,41 @@ struct PicaPostTuning {
     float BloomMix = kPicaBloomMix;
     float LightroomStrength = 1.0F;
     // bloomth: the bloom threshold luma [0.1, 0.95]. 0 keeps the shipping
-    // max(kPicaBloomSceneLuma, kPicaBloomLimit) = 0.30, which suits MM3D's
-    // dark scenes; a bright title needs a higher one or the glow covers most
+    // max(kPicaBloomSceneLuma, kPicaBloomLimit) = 0.30, which suits darker
+    // scenes; a bright title needs a higher one or the glow covers most
     // of the picture.
     float BloomThreshold = 0.0F;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
 // wherever it stands in the line):
-// - mm3d (the default, no look key): HenrikoMagnifico_Ultra_v8 as verified
-//   on MM3D in Waves 18-20; every constant above.
+// - cinematic (or default / no look key): the full filmic grade, Lightroom
+//   palette, bloom, fake GI and AO using every constant above.
 // - neutral: the same pass without its tone and hue shifts (exposure 0 EV,
 //   gamma 1, saturation 0, Lightroom off, lift 1): sharpening, vibrance,
-//   bloom, fake GI and AO stay. For titles whose palette must stay their own
-//   (SM3DL, ALBW, NSMB2).
-// - msr: neutral plus the MSR proposal of Wave 21 (Metroid Dread look): GI
-//   0.25, AO 0.9 / radius 3.5 / gain 0.4, bloom mix 0.2 (Mercury Engine
-//   already composites its own bloom). Not yet judged on MSR's picture.
-enum class PicaPostLook : uint8_t { Mm3d, Neutral, Msr };
+//   bloom, fake GI and AO stay. For bright titles whose palette should stay
+//   their own.
+// - scifi: neutral base with restrained fake GI (0.25), full crease AO
+//   (0.9 / radius 3.5 / gain 0.4), and lighter bloom mix (0.2) for titles
+//   whose engine already composites its own bloom.
+enum class PicaPostLook : uint8_t { Cinematic, Neutral, SciFi };
 
 [[nodiscard]] inline std::optional<PicaPostLook> ParsePicaPostLook(std::string_view name) noexcept {
-    if (name == "mm3d" || name == "default") {
-        return PicaPostLook::Mm3d;
+    if (name == "cinematic" || name == "default") {
+        return PicaPostLook::Cinematic;
     }
     if (name == "neutral") {
         return PicaPostLook::Neutral;
     }
-    if (name == "msr") {
-        return PicaPostLook::Msr;
+    if (name == "scifi") {
+        return PicaPostLook::SciFi;
     }
     return std::nullopt;
 }
 
 [[nodiscard]] inline PicaPostTuning PicaPostTuningForLook(PicaPostLook look) noexcept {
     PicaPostTuning tuning;
-    if (look == PicaPostLook::Mm3d) {
+    if (look == PicaPostLook::Cinematic) {
         return tuning;
     }
     tuning.Exposure = 1.0F;
@@ -1294,7 +1288,7 @@ enum class PicaPostLook : uint8_t { Mm3d, Neutral, Msr };
     tuning.Saturation = 0.0F;
     tuning.LightroomStrength = 0.0F;
     tuning.Lift = 1.0F;
-    if (look == PicaPostLook::Msr) {
+    if (look == PicaPostLook::SciFi) {
         tuning.GiStrength = 0.25F;
         tuning.Ao = 0.9F;
         tuning.AoRadius = 3.5F;
@@ -1516,8 +1510,8 @@ inline void ReleasePicaGroupBytes(uint64_t& live, uint64_t& owned) noexcept {
     return saw3dSinceClear && !settledSinceClear && passActive;
 }
 
-// The qUINT_lightroom.fx palette of HenrikoMagnifico_Ultra_v8.ini: per-band
-// hue controls and saturation controls (exposures are all 0).
+// The 7-band Lightroom palette of the default cinematic look: per-band hue
+// controls and saturation controls (exposures are all 0).
 inline constexpr float kPicaLightroomHueShift[7] = {0.05F, -0.019F, -0.10F, 0.0F, 0.0F, -0.25F, 0.0F};
 inline constexpr float kPicaLightroomSaturation[7] = {0.0F, 0.05F, 0.0F, 0.0F, 0.05F, 0.0F, 0.0F};
 
@@ -1550,16 +1544,13 @@ struct PicaLightroomBands {
     return bands;
 }
 
-// The remaster look. Grade = the Tonemap.fx stage of Henriko Magnifico's
-// ReShade preset HenrikoMagnifico_Ultra_v8.ini shipped with his MM3D 4K pack
-// (Exposure 0.11 EV, Gamma 1.271, Saturation -0.12); sharpening = Glamarye's
-// sharp_strength 0.75 / max_sharp_diff 0.1. A small vibrance term stands in
-// for the colour his Fake GI and bloom stages add back, and the mid-tone lift
-// (k 1.15) for their brightening: measured on the Clock Tower flower room the
-// 3D area lands at luma ~65 like his reference shot instead of 60.
-// bloom: the PD80 bloom image is bound at binding 1 (it brings the qUINT
-// Lightroom palette and drops the stand-in lift); grade only = the
-// 47731ef8 look.
+// The remaster look. Grade = filmic tone-map stage (Exposure 0.11 EV,
+// Gamma 1.271, Saturation -0.12); sharpening = CAS with sharp_strength 0.75 /
+// max_sharp_diff 0.1. A small vibrance term stands in for the colour added
+// back by Fake GI and bloom, and the mid-tone lift (k 1.15) stands in for
+// their brightening when running grade-only without bloom.
+// bloom: the PD80-style bloom image is bound at binding 1 (it brings the
+// 7-band Lightroom palette and drops the stand-in lift).
 [[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(const PicaScanoutUvParams& uv, bool fxaa,
                                                                       bool grade, bool bloom = false,
                                                                       const PicaPostTuning& tuning = {}) noexcept {

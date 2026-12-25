@@ -610,7 +610,7 @@ void TestSharedPageDateTime() {
 // Boot regression of titles other than SM3DL (Super Mario 3D Land):
 // CreateMutex/CreateSemaphore/ReleaseSemaphore/CreateTimer/SetTimer/
 // CancelTimer/ClearTimer and WaitSynchronization1/N with a timeout were missing
-// from the HLE and stopped the boot with SM3DL_HOST_REQUEST_UNSERVED.
+// from the HLE and stopped the boot with STARBOARD_HOST_REQUEST_UNSERVED.
 constexpr uint32_t kTestResultTimeout = 0x09401BFEU;
 constexpr uint32_t kTestOutOfRange = 0xD8E007FDU;
 constexpr uint32_t kTestInvalidCombination = 0xE0E01BEEU;
@@ -1185,13 +1185,20 @@ void TestUnknownServicesAreLoggedStubs() {
     waiter.r[4] = 0xFFFFFFFFU;
     char cecdHex[9];
     std::snprintf(cecdHex, sizeof(cecdHex), "%08x", cecd);
-    NativeA32HostAction invalidWait{};
-    CaptureStderr([&] { invalidWait = guest.Svc(1, 0x25); });
-    Require(invalidWait == NativeA32HostAction::Fault &&
+    NativeA32HostResult invalidWait{};
+    const std::string waitFaultLog = CaptureStderr([&] {
+        NativeA32HostContext ctx{process, 1U};
+        invalidWait = host.HandleSvc(0x25, guest.State(1), process.Memory(), ctx);
+    });
+    Require(invalidWait.Action == NativeA32HostAction::Fault &&
+                invalidWait.Error.find("STARBOARD_HOST_REQUEST_UNSERVED ") == 0U &&
+                invalidWait.Error.find("SM3DL_HOST_REQUEST_UNSERVED") == std::string::npos &&
+                waitFaultLog.find("STARBOARD_HOST_REQUEST_UNSERVED ") != std::string::npos &&
                 host.SvcEvents().back().Name.find(
                     std::string("WaitSynchronizationN:any:0x") + cecdHex + "=client_session:stub:cecd:u,0x00000000=invalid") !=
                     std::string::npos,
-            "the failed wait does not name its handles: " + host.SvcEvents().back().Name);
+            "the failed wait must report STARBOARD_HOST_REQUEST_UNSERVED and name its handles: " +
+                invalidWait.Error + " / " + host.SvcEvents().back().Name);
 
     // SM3DL profile: an unknown service is still a named fault.
     NativeA32CtrHostServices strictHost(MakeConfig());

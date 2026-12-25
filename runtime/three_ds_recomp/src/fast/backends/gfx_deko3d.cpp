@@ -280,10 +280,10 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by
         // its first 3D draw and spent by its first HUD draw. A colour clear or
         // fill used to be the only reset, so titles that never clear their
-        // top-screen colour target (NSMB2 and MSR cover it with background
-        // layers every frame) got the pass on their first frame only. Re-arm
-        // every target at the start of each frame (a no-op for titles that
-        // clear: MM3D, SM3DL, ALBW).
+        // top-screen colour target (titles that cover it with full-screen
+        // background layers every frame) got the pass on their first frame
+        // only. Re-arm every target at the start of each frame (a no-op for
+        // titles that clear their colour target each frame).
         mTargets.ForEach([](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
             Deko3d::RearmPicaTargetPostPass(target);
         });

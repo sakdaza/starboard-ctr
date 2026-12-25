@@ -932,8 +932,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     // The 3D-only post pass (FXAA / remaster grade) runs on the top-screen
     // target: portrait on most titles; a widescreen-widened target is the top
-    // screen by construction even when it is landscape (MM3D renders a 2x
-    // horizontal AA buffer, native 512x400 -> 2304x1920 docked).
+    // screen by construction even when it is landscape (e.g. a 2x horizontal
+    // AA buffer, native 512x400 -> 2304x1920 docked).
     const bool needFxaaClass =
         !draw.DepthOnly && draw.ColorWriteMask != 0U &&
         (target->Extent.Height > target->Extent.Width || target->Extent.Wide) &&
@@ -1974,9 +1974,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         }
         return reject(plan.Error, key);
     }
-    // A frame without 2D HUD draws (cutscenes, the title's attract demo over
-    // Clock Town) never reaches the HUD split that runs the 3D-only remaster
-    // pass, and the scanout's fallback grade has no depth (no AO), so the AO
+    // A frame without 2D HUD draws (cutscenes, attract demos) never reaches
+    // the HUD split that runs the 3D-only remaster pass, and the scanout's
     // would pop in and out as the HUD shows and hides. Run the HUD-split pass
     // here while the scene's depth is still bound (config/post_nohud "0": off).
     if (mPostNoHud && source->Saw3dDrawSinceClear && !source->FxaaAppliedSinceClear &&

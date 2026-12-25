@@ -157,7 +157,7 @@ bool ParseSm3dlNativeGameArgs(int argc, char** argv, Sm3dlNativeGameLaunch& laun
             if (!Sm3dlNativeGame::ParseGameplayTimingMode(
                     argv[++index], &launch.GameplayTiming)) {
                 throw std::runtime_error(
-                    "unknown SM3DL gameplay timing mode");
+                    "unknown gameplay timing mode");
             }
             gameplayTimingExplicit = true;
         } else if (arg == "--simulation-rate" && index + 1 < argc) {

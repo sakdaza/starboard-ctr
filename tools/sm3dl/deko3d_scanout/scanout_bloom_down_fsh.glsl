@@ -1,8 +1,8 @@
 #version 460
 // Bloom stage 1 of the 3D-only remaster pass (config/post_grade): threshold +
 // box downsample of the 3D target into a small RGBA16F image (about 1/8 of the
-// target per axis). Port of PD80_02_Bloom.fx PS_BloomIn as configured by
-// HenrikoMagnifico_Ultra_v8.ini: the graded colour minus the scene threshold,
+// target per axis). Thresholded bloom downsample (PD80-style PS_BloomIn):
+// the graded colour minus the scene threshold,
 // rescaled by 1 / (1 - threshold) and exposed by GreyValue / threshold. The
 // 16 bilinear taps cover the whole 8x8 source footprint of each output texel,
 // so small highlights do not shimmer. Runs before the first 2D UI draw, so

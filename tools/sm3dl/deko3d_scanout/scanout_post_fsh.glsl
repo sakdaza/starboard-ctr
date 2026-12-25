@@ -6,10 +6,10 @@
 //   2. contrast-adaptive sharpening (AMD CAS cross pattern) on non-edge
 //      pixels, with the per-channel change limited like Glamarye's
 //      max_sharp_diff so 4K pack textures gain detail without halos,
-//   3. the filmic grade of the Tonemap.fx stage in HenrikoMagnifico_Ultra_v8
-//      (exposure, gamma, saturation) plus a vibrance term and a mid-tone
-//      lift that keeps 0 and 1 fixed (stands in for the brightening of his
-//      bloom / Fake GI stages without clipping highlights),
+//   3. a filmic tone-map grade (exposure, gamma, saturation) plus a
+//      vibrance term and a mid-tone lift that keeps 0 and 1 fixed (stands in
+//      for the brightening of bloom / Fake GI stages without clipping
+//      highlights),
 //   4. a depth-free fake GI shadow fill (stands in for Glamarye's Fake GI of
 //      the same preset): the bloom image's alpha is the blurred local luma
 //      of the graded scene, and dark pixels next to lit areas get

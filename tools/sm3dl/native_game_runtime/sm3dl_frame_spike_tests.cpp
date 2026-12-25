@@ -728,7 +728,7 @@ void TestShouldDrainFullSwapchainOnLock() {
               "DisplayEvent backlog drain respects 300-frame cooldown");
     }
 
-    // 2) Sustained light-GPU NVFlinger lock (MM3D docked hf=141150: acqc=0.13 ms,
+    // 2) Sustained light-GPU NVFlinger lock (light docked capture: acqc=0.13 ms,
     //    busy=6.37 ms, acqw=11.38 ms, tailLate) drains after 60 consecutive frames.
     tracker.Reset();
     for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventGpuConsecutiveFrames; ++i) {
@@ -738,12 +738,12 @@ void TestShouldDrainFullSwapchainOnLock() {
     Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.13, 6.37, 11.38, false),
             "DisplayEvent sustained light-GPU FIFO-2 drains after 60 consecutive frames");
 
-    // 3) Heavy docked ALBW/MM3D frames (busy >= 8.0 ms with normal acqc < 1.6 ms)
+    // 3) Heavy docked frames (busy >= 8.0 ms with normal acqc < 1.6 ms)
     //    and on-time frames (tailFinishedBeforeSwap == true) NEVER trigger drain.
     tracker.Reset();
     for (uint32_t i = 0U; i < 180U; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.21, 11.8, 0.0, true),
-              "ALBW heavy docked on-time frame must never drain");
+              "heavy docked on-time frame must never drain");
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.5, 6.2, false),
               "heavy >= 8 ms pipelined GPU frame with low CPU acquire wait must never drain");
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.11, 2.02, 2.55, true),

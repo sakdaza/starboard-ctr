@@ -495,7 +495,7 @@ void RunSyntheticTests() {
 
     // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
     //    vertex shaders (deduped to 1 when no normquat semantics are output), and
-    //    advances kSwitchShaderPrecompileRecipeVersion to 7U for Grezzo CMB/LzS.
+    //    advances kSwitchShaderPrecompileRecipeVersion to 7U for CMB/LzS.
     {
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 7U,
                 "kSwitchShaderPrecompileRecipeVersion must be 7U");
@@ -561,7 +561,7 @@ void RunSyntheticTests() {
                 "host extraction must emit both v6 and canonicalized variants for normquat VS");
     }
 
-    // 8. Grezzo LzS\x01 + CMB v10 extraction (Majora's Mask 3D / OOT3D).
+    // 8. LzS\x01 + CMB v10 extraction.
     {
         const auto putLe16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
             buf[off] = static_cast<uint8_t>(v & 0xFFU);

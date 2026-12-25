@@ -98,9 +98,9 @@ struct WarmReserve {
 // dk::detail::RaiseError -> diagAbortWithResult -> svcBreak, and cbDebug is
 // not called, so dkMemBlockCreate never returns nullptr. It allocates twice:
 // the MemBlock object (16-byte aligned) and, without a storage pointer, the
-// block's storage (DK_MEMBLOCK_ALIGNMENT). On the 1536 MiB Ryujinx heap the
-// Henriko pack's title-screen uploads (heap arena 1488 to 1531 MiB) left no
-// room for a 16 to 24 MiB replacement staging block in 2 of 5 boots to the
+// block's storage (DK_MEMBLOCK_ALIGNMENT). On the 1536 MiB Ryujinx heap,
+// large HD texture-pack title-screen uploads (heap arena 1488 to 1531 MiB)
+// left no room for a 16 to 24 MiB replacement staging block in 2 of 5 boots
 // title, and in 2 more of the boots before them ("The guest program broke
 // execution", 33 to 45 s in, inside AcquireLargeStaging).
 // Device::MakeBlock reserves both allocations itself, where a failure is the
