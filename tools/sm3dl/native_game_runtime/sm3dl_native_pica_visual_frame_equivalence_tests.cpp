@@ -934,6 +934,20 @@ void TestNonNw4cFlatOrthoUvGuard() {
     cur.Draws.push_back(makeQuadPlan(109U, 1009U, 2009U, 112.0F, 0.25F, false,
                                      Sm3dlPicaCompareFunction::Always, 2U, false, 0U, 0.0F, 1.0F));
 
+    // Draw 9: Perspective-projection relocated upper HUD / letterbox draw tagged with
+    // CompositionDomain::Ui by CtrWidescreenFilter (WidePlacement=1, perspective=true)
+    // -> MUST be treated as flat UI so discrete UV / bar jumps never half-blend!
+    {
+        auto p = makeQuadPlan(10U, 1010U, 2010U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, 0.0F, 1.0F);
+        auto c = makeQuadPlan(110U, 1010U, 2010U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, kDigitStep, 1.0F);
+        p.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+        c.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+        prev.Draws.push_back(std::move(p));
+        cur.Draws.push_back(std::move(c));
+    }
+
     for (const int policy : {1, 0}) {
         SetSm3dlPicaVisualWeakPairPolicy(policy);
         Sm3dlPicaPreparedVisualTransition tr;
@@ -992,8 +1006,121 @@ void TestNonNw4cFlatOrthoUvGuard() {
                         nearVal(sampleVertFloat(viewSample, 8U, 12U), 0.25F),
                     "2D ortho position-only slide with identical UVs must still interpolate smoothly at 60 FPS");
         }
+        // Draw 9: perspective HUD/letterbox tagged CompositionDomain::Ui MUST snap UV uniform.
+        Require(nearVal(sampleRow(viewSample, 9U, 10U, 0U), kDigitStep) &&
+                    nearVal(directSample.Draws[9U].VertexShader.Uniforms.Floats[10U][0], kDigitStep),
+                "perspective HUD draw tagged CompositionDomain::Ui must snap UV uniform instead of half-blending");
     }
     SetSm3dlPicaVisualWeakPairPolicy(-1);
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+}
+
+void TestNonNw4cCameraCutDetection() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    constexpr uint32_t kTopColor = 0x18000000U;
+    const auto dp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2) -> uint32_t {
+        return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+    };
+    // Generic non-NW4C 3D shader: DP4 view c4..c6 (v0 -> r0), DP4 proj c0..c3 (r0 -> o0),
+    // no Hooks.Transform detected.
+    auto generic3dProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    generic3dProg->OutputSemantics[0] = {0U, 0U};
+    generic3dProg->OutputSemantics[1] = {0U, 1U};
+    generic3dProg->OutputSemantics[2] = {0U, 2U};
+    generic3dProg->OutputSemantics[3] = {0U, 3U};
+    generic3dProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        dp4(0x10U, 4U, 0U), dp4(0x10U, 5U, 0U), dp4(0x10U, 6U, 0U),
+        dp4(0U, 0U, 0x10U), dp4(0U, 1U, 0x10U), dp4(0U, 2U, 0x10U), dp4(0U, 3U, 0x10U),
+        0x22U << 26U,
+    });
+    auto skinnedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>(*generic3dProg);
+    skinnedProg->UsesAddressRegister = true;
+
+    const auto make3dDraw = [&](uint64_t subId, uint64_t vkey, float yawRad, float eyeX,
+                                bool uiDomain, bool blendEnabled, bool depthWrite,
+                                std::shared_ptr<Sm3dlPicaTemporalVertexProgram> prog) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = uiDomain ? Sm3dlPicaCompositionDomain::Ui : Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+        plan.VertexShader.StateKey = vkey;
+        plan.FragmentShader.StateKey = 3000U + vkey;
+        plan.VertexShader.TemporalProgram = std::move(prog);
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 480U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 240.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.Viewport.WidePlacement = 1U;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Blend.Enabled = blendEnabled;
+        plan.State.OutputMerger.Depth.TestEnabled = depthWrite;
+        plan.State.OutputMerger.Depth.WriteEnabled = depthWrite;
+        plan.State.OutputMerger.Depth.Compare =
+            depthWrite ? Sm3dlPicaCompareFunction::Less : Sm3dlPicaCompareFunction::Always;
+        plan.VertexCount = 3U;
+        auto& fl = plan.VertexShader.Uniforms.Floats;
+        fl[0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+        fl[1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+        fl[2U] = {0.0F, 0.0F, -1.002F, -2.002F};
+        fl[3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+        const float c = std::cos(yawRad);
+        const float s = std::sin(yawRad);
+        fl[4U] = {c, 0.0F, s, -(c * eyeX)};
+        fl[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        fl[6U] = {-s, 0.0F, c, s * eyeX};
+        return plan;
+    };
+
+    // 1. Smooth small orbit step: CameraMatchedDraws == 1 (only opaque depth-tested rigid world draw),
+    //    CameraDiscontinuousDraws == 0; UI / blended / depthless / skinned draws excluded.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 901U;
+        cur.Sequence = 902U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(make3dDraw(1U, 4001U, 0.00F, 0.0F, false, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(11U, 4001U, 0.05F, 1.0F, false, false, true, generic3dProg));
+        // Excluded draws: UI, blended, depthless, skinned.
+        prev.Draws.push_back(make3dDraw(2U, 4002U, 0.00F, 0.0F, true, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(12U, 4002U, 1.50F, 200.0F, true, false, true, generic3dProg));
+        prev.Draws.push_back(make3dDraw(3U, 4003U, 0.00F, 0.0F, false, true, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(13U, 4003U, 1.50F, 200.0F, false, true, true, generic3dProg));
+        prev.Draws.push_back(make3dDraw(4U, 4004U, 0.00F, 0.0F, false, false, false, generic3dProg));
+        cur.Draws.push_back(make3dDraw(14U, 4004U, 1.50F, 200.0F, false, false, false, generic3dProg));
+        prev.Draws.push_back(make3dDraw(5U, 4005U, 0.00F, 0.0F, false, false, true, skinnedProg));
+        cur.Draws.push_back(make3dDraw(15U, 4005U, 1.50F, 200.0F, false, false, true, skinnedProg));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "non-NW4C smooth orbit AnalyzeAndSample failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 0U,
+                "non-NW4C smooth orbit must measure only the opaque rigid 3D draw and report continuous");
+    }
+
+    // 2. 1-frame camera cut / warp (> 60 deg yaw snap + jump): must flag CameraDiscontinuousDraws == 1.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 903U;
+        cur.Sequence = 904U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(make3dDraw(1U, 4001U, 0.0F, 0.0F, false, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(11U, 4001U, 1.4F, 120.0F, false, false, true, generic3dProg));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "non-NW4C camera cut AnalyzeAndSample failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 1U,
+                "non-NW4C camera warp/cut must be detected via CameraDiscontinuousDraws");
+    }
+
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
 }
 
 } // namespace
@@ -1060,6 +1187,7 @@ int main(int argc, char** argv) {
             "a matching or sampling path was never exercised");
     TestSyntheticLightingRevisionMemo();
     TestNonNw4cFlatOrthoUvGuard();
+    TestNonNw4cCameraCutDetection();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;
 }

@@ -205,6 +205,10 @@ struct TitleOverlayInputResult {
     // the title draws a persistent bottom-left widget (e.g. minimap) so host
     // bottom-edge status toasts sit cleanly beside it without overlapping.
     float BottomLeftAvoidWidth = 0.0F;
+    // Optional bottom-left horizontal clearance (logical pixels at 720p) used
+    // specifically to shift the bottom-left FPS pill beside a bottom-left HUD
+    // widget without moving the FPS pill for titles that only avoid toasts.
+    float BottomLeftFpsAvoidWidth = 0.0F;
     // Optional bottom-left vertical clearance (logical pixels at 720p) so host
     // bottom-left status toasts remain flush bottom-left while stacking cleanly
     // above a bottom-left gameplay widget (such as SM3DL's Reserve Item ring).

@@ -3054,6 +3054,9 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDrawLocked(
             submission.State.Viewport.SubpixelShiftX = 0.0F;
             submission.State.Viewport.SubpixelShiftY = 0.0F;
         }
+        if ((overrideMask & kOverrideCompositionDomain) != 0U) {
+            submission.Packet.CompositionDomain = mNextDrawCompositionDomain;
+        }
         if ((overrideMask & kOverrideVertexSlice) != 0U && !submission.State.VertexInput.Indexed) {
             const uint32_t origCount = submission.State.VertexInput.VertexCount;
             if (mNextDrawVertexOffsetAdd >= origCount || mNextDrawVertexCount == 0U) {

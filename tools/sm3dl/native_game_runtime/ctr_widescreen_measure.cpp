@@ -115,4 +115,38 @@ bool CtrWidescreenFilter::MeasureDrawNdcPoints(const std::array<uint32_t, 0x300>
         state, mMemory, shaderView, defaultAttrs, posInfo, points);
 }
 
+bool CtrWidescreenFilter::MeasureDrawVertexColor(const std::array<uint32_t, 0x300>& registers,
+                                                 const Sm3dlPicaShaderState& shader,
+                                                 const std::array<std::array<float, 4>, 96>& floatUniforms,
+                                                 const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                                                 bool indexed,
+                                                 const Sm3dlPicaRegisterFile* pagedRegisters,
+                                                 std::array<float, 4>& outColor) {
+    const PositionRegInfo colorInfo = FindColorOutput(registers);
+    if (!colorInfo.Found) {
+        return false;
+    }
+    constexpr uint8_t kMeasureGroups =
+        CtrWidescreenMeasureDetail::kDirtyVertexInput |
+        CtrWidescreenMeasureDetail::kDirtyShaderInterface;
+    if (!EnsureScratchGroupsDecoded(kMeasureGroups, registers, indexed, pagedRegisters)) {
+        return false;
+    }
+    const auto& state = mDecodedTracker.State();
+    CtrWidescreenMeasureDetail::ShaderProgramView shaderView{};
+    shaderView.Program = std::span<const uint32_t>(
+        shader.Program.data(),
+        std::min<size_t>(shader.ProgramWordCount, shader.Program.size()));
+    shaderView.Swizzles = std::span<const uint32_t>(
+        shader.Swizzles.data(),
+        std::min<size_t>(shader.SwizzleWordCount, shader.Swizzles.size()));
+    shaderView.ProgramIdentity = shader.Program.MutationIdentity();
+    shaderView.SwizzleIdentity = shader.Swizzles.MutationIdentity();
+    shaderView.FloatUniforms = &floatUniforms;
+    shaderView.IntegerUniforms = &shader.IntegerUniforms;
+    shaderView.BooleanUniforms = &shader.BooleanUniforms;
+    return CtrWidescreenMeasureDetail::MeasureVertexColorMaxAlphaUncached(
+        state, mMemory, shaderView, defaultAttrs, colorInfo, outColor);
+}
+
 } // namespace Sm3dlNativeGame

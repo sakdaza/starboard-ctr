@@ -252,11 +252,11 @@ public:
     // it fits the budget, and always while it has not been measured (no
     // drop on a guess).
     const auto fits = [&](InterpolatedSampleLevel level) {
-      if (level == mLevel && !mMeasured[index(level)])
-        return true;
       const double fraction = index(level) < index(mLevel)
                                   ? mConfig.RecoverFraction
                                   : mConfig.BudgetFraction;
+      if (level == mLevel && !mMeasured[index(level)])
+        return mStepCostMs <= fraction * budget;
       return mStepCostMs + Estimate(level) <= fraction * budget;
     };
     std::optional<InterpolatedSampleLevel> best;
@@ -303,7 +303,8 @@ public:
           !mMeasured[index(probe)]) {
         mBelowPreferred = 0U;
         if (index(probe) >= index(preferred) &&
-            mStepCostMs + Estimate(probe) <= 1.25 * budget) {
+            (mStepCostMs + Estimate(probe) <= 1.25 * budget ||
+             mStepCostMs < 0.75 * budget)) {
           ++mStats.Probes;
           mProbing = probe;
           mProbeAge = 0U;
@@ -352,13 +353,25 @@ public:
     }
     if (!(costMs > 0.0) || !std::isfinite(costMs) || mStepCostMs <= 0.0)
       return;
+    const double budget =
+        mDecisionBudgetMs > 0.0 ? mDecisionBudgetMs : mPairBudgetMs;
+    if (budget > 0.0 && (costMs > 2.0 * budget || mStepCostMs > budget)) {
+      if (mProbing == level)
+        mProbing.reset();
+      return;
+    }
     const size_t index = static_cast<size_t>(level);
-    double ratio = costMs / mStepCostMs;
+    const auto clampRatio = [&](double value) noexcept {
+      const double minRatio =
+          level == InterpolatedSampleLevel::Dropped ? 0.0 : 0.25;
+      return std::clamp(value, minRatio, 1.75);
+    };
+    double ratio = clampRatio(costMs / mStepCostMs);
     if (mProbing == level) {
       // A probe replaces the estimate; one that met a hitch counts twice the
       // estimate at most (SwitchWakerHD interp_pacing.h, probe_estimate).
       mProbing.reset();
-      mRatio[index] = std::min(ratio, 2.0 * mRatio[index]);
+      mRatio[index] = clampRatio(std::min(ratio, 2.0 * mRatio[index]));
       mMeasured[index] = true;
       return;
     }
@@ -366,8 +379,8 @@ public:
     // level out for long; a lasting change gets through within a few).
     if (mMeasured[index])
       ratio = std::min(ratio, 2.0 * mRatio[index]);
-    mRatio[index] =
-        mMeasured[index] ? (3.0 * mRatio[index] + ratio) / 4.0 : ratio;
+    mRatio[index] = clampRatio(
+        mMeasured[index] ? (3.0 * mRatio[index] + ratio) / 4.0 : ratio);
     mMeasured[index] = true;
   }
 

@@ -430,25 +430,37 @@ bool HasPerspectiveProjectionAt(const std::array<std::array<float, 4>, 96>& floa
     return false;
 }
 
-// Scans a PICA vertex shader for 4 consecutive DP4 instructions writing a
-// 4-row projection matrix (c[firstRow..firstRow+3]) into the clip-position
-// output register (or a temporary moved directly into it).
-std::optional<size_t> FindDp4ProjectionFirstRow(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+struct Dp4CameraUniformRows {
+    size_t ProjectionFirstRow = 0U;
+    size_t ViewFirstRow = 0U;
+    bool HasProjection = false;
+    bool HasView = false;
+};
+
+// Scans a PICA vertex shader for a 4-row DP4 projection matrix
+// (c[projRow..projRow+3]) writing clip position (or a temporary moved into it)
+// and, if fed by a temporary register, the non-indexed 3-row DP4 view/modelview
+// matrix (c[viewRow..viewRow+2]) writing that temporary register.
+Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+    Dp4CameraUniformRows result{};
     if (!program.ProgramWords || program.ProgramWords->size() < 4U) {
-        return std::nullopt;
+        return result;
     }
     const uint8_t posReg = program.OutputSemantics[0][0];
     if (posReg >= 16U || program.OutputSemantics[1][0] != posReg ||
         program.OutputSemantics[2][0] != posReg || program.OutputSemantics[3][0] != posReg) {
-        return std::nullopt;
+        return result;
     }
     const auto& words = *program.ProgramWords;
     struct Dp4Run {
         uint32_t Dest = 0U;
+        uint32_t Src2 = 0U;
         size_t FirstRow = 0U;
+        size_t WordIndex = 0U;
     };
     Dp4Run tempCandidate{};
     bool hasTempCandidate = false;
+    Dp4Run projRun{};
     for (size_t at = 0U; at + 4U <= words.size(); ++at) {
         const uint32_t w0 = words[at];
         if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
@@ -475,22 +487,68 @@ std::optional<size_t> FindDp4ProjectionFirstRow(const Sm3dlPicaTemporalVertexPro
         }
         const size_t firstRow = static_cast<size_t>(src10 - 0x20U);
         if (dest == posReg) {
-            return firstRow;
+            projRun = {dest, src2, firstRow, at};
+            result.ProjectionFirstRow = firstRow;
+            result.HasProjection = true;
+            break;
         }
         if (dest >= 0x10U && !hasTempCandidate) {
-            tempCandidate = {dest, firstRow};
+            tempCandidate = {dest, src2, firstRow, at};
             hasTempCandidate = true;
         }
     }
-    if (hasTempCandidate) {
+    if (!result.HasProjection && hasTempCandidate) {
         for (const uint32_t w : words) {
             if ((w >> 26U) == 0x13U && ((w >> 21U) & 0x1FU) == posReg &&
                 ((w >> 12U) & 0x7FU) == tempCandidate.Dest) {
-                return tempCandidate.FirstRow;
+                projRun = tempCandidate;
+                result.ProjectionFirstRow = tempCandidate.FirstRow;
+                result.HasProjection = true;
+                break;
             }
         }
     }
-    return std::nullopt;
+    if (!result.HasProjection || projRun.Src2 < 0x10U) {
+        return result;
+    }
+    // Look for a non-indexed 3-row DP4 view/modelview chain writing projRun.Src2.
+    const size_t scanLimit = projRun.WordIndex;
+    for (size_t at = 0U; at + 3U <= scanLimit; ++at) {
+        const uint32_t w0 = words[at];
+        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+            continue;
+        }
+        const uint32_t dest = (w0 >> 21U) & 0x1FU;
+        if (dest != projRun.Src2) {
+            continue;
+        }
+        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
+        if (src10 < 0x20U || src10 - 0x20U + 2U >= 96U) {
+            continue;
+        }
+        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
+        bool consecutive = true;
+        for (uint32_t row = 1U; row < 3U; ++row) {
+            const uint32_t wi = words[at + row];
+            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
+                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
+                ((wi >> 12U) & 0x7FU) != src10 + row) {
+                consecutive = false;
+                break;
+            }
+        }
+        if (consecutive) {
+            result.ViewFirstRow = static_cast<size_t>(src10 - 0x20U);
+            result.HasView = true;
+            break;
+        }
+    }
+    return result;
+}
+
+std::optional<size_t> FindDp4ProjectionFirstRow(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+    const Dp4CameraUniformRows rows = FindDp4CameraUniformRows(program);
+    return rows.HasProjection ? std::optional<size_t>(rows.ProjectionFirstRow) : std::nullopt;
 }
 
 // Detects a depthless 2D orthographic / UI overlay draw on titles that do not
@@ -6218,6 +6276,68 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 if (camera) {
                     ++stats.CameraMatchedDraws;
                     if (camera->Discontinuous()) ++stats.CameraDiscontinuousDraws;
+                }
+            } else if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+                       currentProgram && previousProgram &&
+                       !skinned(currentDraw) && !skinned(previousDraw) &&
+                       !currentProgram->UsesAddressRegister && !previousProgram->UsesAddressRegister &&
+                       currentDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+                       previousDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+                       (currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+                        currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::Unknown) &&
+                       (previousDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+                        previousDraw.Composition.Layer == Sm3dlPicaCompositionLayer::Unknown)) {
+                const auto isOpaque3dDepthTested = [](const Sm3dlPicaVulkanDrawPlan& d) noexcept {
+                    const auto& om = d.State.OutputMerger;
+                    return om.ColorWriteMask != 0U && !om.Blend.Enabled &&
+                           om.Depth.TestEnabled && om.Depth.WriteEnabled &&
+                           om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+                };
+                if (isOpaque3dDepthTested(currentDraw) && isOpaque3dDepthTested(previousDraw)) {
+                    const auto& prevFloats = previousDraw.VertexShader.Uniforms.Floats;
+                    const auto& curFloats = currentDraw.VertexShader.Uniforms.Floats;
+                    std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> camera;
+                    if (currentProgram->Hooks.Transform.Available() &&
+                        currentProgram->Hooks.Transform == previousProgram->Hooks.Transform) {
+                        camera = Fast::Renderer3ds::MeasurePicaRigidViewTemporalDelta(
+                            currentProgram->Hooks.Transform, prevFloats, curFloats);
+                    } else if (currentDraw.VertexShader.StateKey == previousDraw.VertexShader.StateKey) {
+                        const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*currentProgram);
+                        size_t projRow = 0U;
+                        size_t viewRow = 0U;
+                        bool hasPair = false;
+                        if (dp4Rows.HasProjection && dp4Rows.HasView) {
+                            projRow = dp4Rows.ProjectionFirstRow;
+                            viewRow = dp4Rows.ViewFirstRow;
+                            hasPair = true;
+                        } else if (dp4Rows.HasProjection && dp4Rows.ProjectionFirstRow + 7U <= prevFloats.size()) {
+                            projRow = dp4Rows.ProjectionFirstRow;
+                            viewRow = dp4Rows.ProjectionFirstRow + 4U;
+                            hasPair = true;
+                        } else if (!currentProgram->ProgramWords &&
+                                   HasPerspectiveProjectionAt(prevFloats, 0U) &&
+                                   HasPerspectiveProjectionAt(curFloats, 0U)) {
+                            projRow = 0U;
+                            viewRow = 4U;
+                            hasPair = true;
+                        }
+                        if (hasPair && projRow + 4U <= prevFloats.size() && viewRow + 3U <= prevFloats.size() &&
+                            HasPerspectiveProjectionAt(prevFloats, projRow) &&
+                            HasPerspectiveProjectionAt(curFloats, projRow) &&
+                            isUniformScaledRigid3x4(&prevFloats[viewRow]) &&
+                            isUniformScaledRigid3x4(&curFloats[viewRow])) {
+                            using Fast::Renderer3ds::PicaCameraTemporalDetail::RowSlice;
+                            camera = Fast::Renderer3ds::PicaCameraTemporalDetail::MeasurePicaCameraTemporalDeltaRows(
+                                RowSlice<decltype(prevFloats)>{prevFloats, viewRow},
+                                RowSlice<decltype(curFloats)>{curFloats, viewRow},
+                                RowSlice<decltype(prevFloats)>{prevFloats, projRow},
+                                RowSlice<decltype(curFloats)>{curFloats, projRow});
+                        }
+                    }
+                    if (camera) {
+                        ++stats.CameraMatchedDraws;
+                        if (camera->Discontinuous()) ++stats.CameraDiscontinuousDraws;
+                    }
                 }
             }
         }
