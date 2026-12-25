@@ -1338,9 +1338,13 @@ bool NativeA32WindowSession::RunFrame() {
     const float pillH = hud.PillHeight;
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
     const bool fpsRight = (fpsPos == 2);
+    const float avoidLeftPx =
+        (!fpsRight && !titleProfile.FpsCounterTopLeft && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+            ? std::round(titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+            : 0.0F;
     const float fpsMinX = fpsRight
                               ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
-                              : hud.MarginX;
+                              : std::max(hud.MarginX, avoidLeftPx);
     const float fpsMinY = (!fpsRight && titleProfile.FpsCounterTopLeft)
                               ? hud.MarginY
                               : std::round(static_cast<float>(height) - hud.MarginY - bottomHudLift - pillH);
