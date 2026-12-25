@@ -158,17 +158,9 @@ std::string FormatSavestateTimestamp(std::filesystem::file_time_type ftime) {
         return "Saved";
     }
 #endif
-    char buf[32]{};
-    if (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday) {
-        std::snprintf(buf, sizeof(buf), "Saved  %02d:%02d", fileTm.tm_hour, fileTm.tm_min);
-    } else {
-        static constexpr const char* kMonths[12]{
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        const char* mon = (fileTm.tm_mon >= 0 && fileTm.tm_mon < 12) ? kMonths[fileTm.tm_mon] : "???";
-        std::snprintf(buf, sizeof(buf), "Saved  %s %02d", mon, fileTm.tm_mday);
-    }
-    return std::string(buf);
+    const bool sameDay = (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday);
+    return FormatSavestateSlotTimestamp(
+        fileTm.tm_hour, fileTm.tm_min, fileTm.tm_mon, fileTm.tm_mday, sameDay);
 }
 
 std::string FormatAutoSavestateTimestamp(std::filesystem::file_time_type ftime) {
@@ -1948,6 +1940,10 @@ std::vector<unsigned char>& BodyFontDataZhHant() {
     static auto* data = new std::vector<unsigned char>;
     return *data;
 }
+std::vector<unsigned char>& BodyFontDataSystemStandard() {
+    static auto* data = new std::vector<unsigned char>;
+    return *data;
+}
 
 // Persistent ImGui glyph-range tables (ImFontAtlas reads them during Build()).
 ImVector<ImWchar>& BaseGlyphRangesStorage() {
@@ -2102,6 +2098,7 @@ void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
     auto& zhHansData = BodyFontDataZhHans();
     auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
+    auto& systemStdData = BodyFontDataSystemStandard();
     if (PreloadedBodyFontsReady() && PreloadedBodyFontScripts().Satisfies(needed)) {
         source = PreloadedBodyFontSource();
         return;
@@ -2111,6 +2108,7 @@ void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
     zhHansData.clear();
     zhHansExtData.clear();
     zhHantData.clear();
+    systemStdData.clear();
     source = "none";
     const bool requireSystemScriptFont =
         RequiresSystemScriptBodyFont(needed, langState.ActiveBootLanguageCode);
@@ -2146,7 +2144,8 @@ void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
             }
         }
     }
-    if (wanted && data.empty()) {
+    const bool haveCustomMenuFont = !data.empty();
+    if (wanted && ShouldLoadSwitchSharedFonts(haveCustomMenuFont, needed)) {
         std::lock_guard<std::mutex> plLock(Sm3dlNativeGame::SwitchSharedFontServiceMutex());
         if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
             const auto fetchSharedFont = [](PlSharedFontType type, BodyFontSlot slot,
@@ -2164,8 +2163,16 @@ void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
                 }
                 return true;
             };
-            if (fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::Standard, data)) {
-                source = "system";
+            if (!haveCustomMenuFont) {
+                if (fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::Standard, data)) {
+                    source = "system";
+                }
+            } else if (needed.AnyCjk()) {
+                // Keep custom config/menu_font.ttf as the primary base font, and
+                // load Switch OS FontStandard into SystemStandard so Japanese Kana/Kanji
+                // and shared CJK fallback glyphs still merge cleanly.
+                (void)fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::SystemStandard,
+                                      systemStdData);
             }
             if (needed.Korean) {
                 (void)fetchSharedFont(PlSharedFontType_KO, BodyFontSlot::Korean, koData);
@@ -2225,6 +2232,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     auto& zhHansData = BodyFontDataZhHans();
     auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
+    auto& systemStdData = BodyFontDataSystemStandard();
     if (data.empty()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
         return;
@@ -2318,6 +2326,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         !zhHansData.empty(),
         !zhHansExtData.empty(),
         !zhHantData.empty(),
+        !systemStdData.empty(),
     };
     const std::vector<BodyFontMergePass> mergePlan = BuildCjkMergePlan(needed, activeUiLang, slotAvail);
 
@@ -2328,6 +2337,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         case BodyFontSlot::ZhHans: return zhHansData;
         case BodyFontSlot::ZhHansExt: return zhHansExtData;
         case BodyFontSlot::ZhHant: return zhHantData;
+        case BodyFontSlot::SystemStandard: return systemStdData;
         }
         return data;
     };
@@ -2347,6 +2357,7 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         case BodyFontSlot::ZhHans: return "MenuBodyZhHans";
         case BodyFontSlot::ZhHansExt: return "MenuBodyZhHansExt";
         case BodyFontSlot::ZhHant: return "MenuBodyZhHant";
+        case BodyFontSlot::SystemStandard: return "MenuBodySysStdFallback";
         }
         return "MenuBodyFallback";
     };
@@ -2395,9 +2406,10 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     if (fonts.BodySmall != nullptr) {
         mergeCjkIntoLastFont(kBodyFontSmallPixels);
     }
-    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=ko:%d/zhS:%d+%d/zhT:%d)%s\n",
+    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=ko:%d/zhS:%d+%d/zhT:%d/sys:%d)%s\n",
                  source, data.size(), !koData.empty() ? 1 : 0, !zhHansData.empty() ? 1 : 0,
                  !zhHansExtData.empty() ? 1 : 0, !zhHantData.empty() ? 1 : 0,
+                 !systemStdData.empty() ? 1 : 0,
                  fonts.Body != nullptr ? "" : " not added");
 }
 
@@ -2418,6 +2430,7 @@ void ReleaseBodyFontTempData(ImFontAtlas* atlas) noexcept {
     release(BodyFontDataZhHans());
     release(BodyFontDataZhHansExt());
     release(BodyFontDataZhHant());
+    release(BodyFontDataSystemStandard());
     PreloadedBodyFontsReady() = false;
     PreloadedBodyFontScripts() = {};
     PreloadedBodyFontSource() = "none";

@@ -2339,13 +2339,50 @@ int main() {
                         koPlan[1] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::Korean},
                     "cjk: stock Switch KR must merge Korean -> Standard fallback");
 
-            // Script probe codepoints: non-empty for primary scripts, empty for ExtChineseSimplified symbol font.
+            // Script probe codepoints: non-empty for primary scripts & SystemStandard, empty for ExtChineseSimplified symbol font.
             Require(!ScriptProbeCodepoints(BodyFontSlot::Standard).empty() &&
                         !ScriptProbeCodepoints(BodyFontSlot::Korean).empty() &&
                         !ScriptProbeCodepoints(BodyFontSlot::ZhHans).empty() &&
                         !ScriptProbeCodepoints(BodyFontSlot::ZhHant).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::SystemStandard).empty() &&
                         ScriptProbeCodepoints(BodyFontSlot::ZhHansExt).empty(),
                     "cjk: script probe codepoint policy matches Switch shared font contents");
+
+            // Custom Latin config/menu_font.ttf + Switch pl:u CJK shared-font merge policy.
+            const BodyFontScriptNeeds latinOnly{};
+            Require(!ShouldLoadSwitchSharedFonts(true, latinOnly) &&
+                        ShouldLoadSwitchSharedFonts(false, latinOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, twOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, cnOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, koOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, BodyFontScriptNeeds{true, false, false, false, false}),
+                    "cjk: Switch pl:u CJK shared fonts must still load when custom menu_font.ttf is active");
+
+            // Custom Latin menu_font.ttf in Japanese UI merges SystemStandard (pl:u FontStandard) for Kana/Kanji.
+            const BodyFontScriptNeeds jaOnly{true, false, false, false, false};
+            const BodyFontSlotAvailability customPlusSysJa{true, false, false, false, false, true};
+            const auto customJaPlan = BuildCjkMergePlan(jaOnly, "ja", customPlusSysJa);
+            Require(customJaPlan.size() == 1U &&
+                        customJaPlan[0] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese},
+                    "cjk: custom Latin menu_font.ttf in ja UI must merge Switch pl:u SystemStandard Japanese glyphs");
+
+            // Custom Latin menu_font.ttf in multi-CJK (ja + zh-Hant) while zh-Hant active:
+            // authentic ZhHant + ZhHansExt win first, then SystemStandard Japanese + ZhHant fallback.
+            const BodyFontSlotAvailability customPlusSysTw{true, false, false, true, true, true};
+            const auto customJaTwPlan = BuildCjkMergePlan(jaAndTw, "zh-Hant", customPlusSysTw);
+            Require(customJaTwPlan.size() >= 4U &&
+                        customJaTwPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        customJaTwPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        customJaTwPlan[2] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese} &&
+                        customJaTwPlan[3] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::ZhHant},
+                    "cjk: custom menu_font.ttf + pl:u in zh-Hant must merge ZhHant -> ZhHansExt -> SystemStandard");
+
+            // Same custom Latin menu_font.ttf when ja is active puts SystemStandard Japanese before ZhHant.
+            const auto customJaActivePlan = BuildCjkMergePlan(jaAndTw, "ja", customPlusSysTw);
+            Require(customJaActivePlan.size() >= 3U &&
+                        customJaActivePlan[0] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese} &&
+                        customJaActivePlan[1] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant},
+                    "cjk: custom menu_font.ttf + pl:u in ja must merge SystemStandard Japanese before ZhHant");
         }
 
         // 6. Regional game-font archive and message-font fallback candidates.
@@ -3135,6 +3172,112 @@ int main() {
                             ovrSnap != "Overwrite Slot 1 with Rewind snapshot?",
                         (std::string("rewind dynamic i18n failed for ") + lang).c_str());
             }
+        }
+
+        // 6. Localized manual savestate & older-day Rewind timestamps across all 12 languages.
+        {
+            using namespace Sm3dlNativeGame;
+            const std::string slotSameDay = FormatSavestateSlotTimestamp(14, 32, 11, 22, true);
+            const std::string slotOtherDay = FormatSavestateSlotTimestamp(14, 32, 11, 22, false);
+            const std::string rewindOlderDay = FormatRewindSnapshotTimestamp(90000, 14, 32, 0, 11, 22, false);
+            Require(slotSameDay == "Saved  14:32" &&
+                        slotOtherDay == "Saved  Dec 22" &&
+                        rewindOlderDay == "Saved - Dec 22 14:32",
+                    "savestate i18n: canonical English savestate & older-day rewind timestamps match");
+
+            // English stays untouched.
+            Require(TranslateUiDynamic(slotSameDay, "en") == "Saved  14:32" &&
+                        TranslateUiDynamic(slotOtherDay, "en") == "Saved  Dec 22" &&
+                        TranslateUiDynamic(rewindOlderDay, "en") == "Saved - Dec 22 14:32" &&
+                        std::string(TranslateUiCStr("Saved", "en")) == "Saved",
+                    "savestate i18n: English timestamps preserve canonical formatting");
+
+            // Exact spot checks across representative European & CJK locales.
+            Require(TranslateUiDynamic(slotOtherDay, "fr") == "Enregistr\xC3\xA9  22/12" &&
+                        TranslateUiDynamic(slotSameDay, "fr") == "Enregistr\xC3\xA9  14:32" &&
+                        TranslateUiDynamic(rewindOlderDay, "fr") == "Enregistr\xC3\xA9 - 22/12 14:32",
+                    "savestate i18n: French savestate & rewind timestamps use localized label + DD/MM");
+            Require(TranslateUiDynamic(slotOtherDay, "de") == "Gespeichert  22/12" &&
+                        TranslateUiDynamic(rewindOlderDay, "de") == "Gespeichert - 22/12 14:32",
+                    "savestate i18n: German savestate & rewind timestamps use localized label + DD/MM");
+            Require(TranslateUiDynamic(slotOtherDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF  12/22" &&
+                        TranslateUiDynamic(slotSameDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF  14:32" &&
+                        TranslateUiDynamic(rewindOlderDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF - 12/22 14:32",
+                    "savestate i18n: Japanese savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "zh-Hans") == "\xE5\xB7\xB2\xE4\xBF\x9D\xE5\xAD\x98  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "zh-Hans") == "\xE5\xB7\xB2\xE4\xBF\x9D\xE5\xAD\x98 - 12/22 14:32",
+                    "savestate i18n: zh-Hans savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "zh-Hant") == "\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "zh-Hant") == "\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98 - 12/22 14:32",
+                    "savestate i18n: zh-Hant savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "ko") == "\xEC\xA0\x80\xEC\x9E\xA5\xEB\x90\xA8  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "ko") == "\xEC\xA0\x80\xEC\x9E\xA5\xEB\x90\xA8 - 12/22 14:32",
+                    "savestate i18n: Korean savestate & rewind timestamps use localized label + MM/DD");
+
+            // Exhaustive check across all 11 non-English languages and all 12 months:
+            // zero English "Saved" or English month abbreviations may leak.
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 12> kEnMonths{
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            };
+            for (const char* lang : kNonEnLangs) {
+                const char* savedWord = TranslateUiText("Saved", lang);
+                Require(savedWord != nullptr && savedWord[0] != '\0' && std::string_view(savedWord) != "Saved",
+                        (std::string("savestate i18n: missing 'Saved' translation for ") + lang).c_str());
+                for (int m = 0; m < 12; ++m) {
+                    const std::string slotBadge = FormatSavestateSlotTimestamp(9, 5, m, 7, false);
+                    const std::string rewindBadge = FormatRewindSnapshotTimestamp(90000, 9, 5, 0, m, 7, false);
+                    const std::string trSlot = TranslateUiDynamic(slotBadge, lang);
+                    const std::string trRewind = TranslateUiDynamic(rewindBadge, lang);
+                    const bool leakedEnglish =
+                        trSlot.find("Saved") != std::string::npos ||
+                        trRewind.find("Saved") != std::string::npos ||
+                        trSlot.find(kEnMonths[static_cast<size_t>(m)]) != std::string::npos ||
+                        trRewind.find(kEnMonths[static_cast<size_t>(m)]) != std::string::npos;
+                    Require(!leakedEnglish,
+                            (std::string("savestate i18n: English token leaked for ") + lang).c_str());
+                }
+            }
+
+            // Verify zh-Hans & zh-Hant translated timestamp hanzi are inside GB2312 / Big5 L1 and UI corpus.
+            const auto checkHanziInRanges = [](const std::string& utf8, const uint16_t* ranges) -> bool {
+                size_t count = 0U;
+                for (size_t i = 0U; i < utf8.size();) {
+                    const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+                    uint32_t cp = 0U;
+                    if (b0 < 0x80U) {
+                        cp = b0;
+                        ++i;
+                    } else if ((b0 & 0xE0U) == 0xC0U && i + 1U < utf8.size()) {
+                        cp = ((b0 & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU);
+                        i += 2U;
+                    } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < utf8.size()) {
+                        cp = ((b0 & 0x0FU) << 12U) |
+                             ((static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                             (static_cast<unsigned char>(utf8[i + 2U]) & 0x3FU);
+                        i += 3U;
+                    } else {
+                        return false;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++count;
+                        if (!CjkRangeContainsCodepoint(ranges, cp)) {
+                            return false;
+                        }
+                    }
+                }
+                return count > 0U;
+            };
+            const std::string cnTs = TranslateUiDynamic(slotOtherDay, "zh-Hans");
+            const std::string twTs = TranslateUiDynamic(slotOtherDay, "zh-Hant");
+            Require(checkHanziInRanges(cnTs, Gb2312SimplifiedChineseRanges()) &&
+                        checkHanziInRanges(twTs, Big5CommonTraditionalChineseRanges()) &&
+                        CollectUiGlyphCorpus("zh-Hans").find(TranslateUiCStr("Saved", "zh-Hans")) != std::string::npos &&
+                        CollectUiGlyphCorpus("zh-Hant").find(TranslateUiCStr("Saved", "zh-Hant")) != std::string::npos,
+                    "savestate i18n: zh-Hans/zh-Hant timestamp hanzi covered by GB2312, Big5 L1, and UI corpus");
         }
     }
 
