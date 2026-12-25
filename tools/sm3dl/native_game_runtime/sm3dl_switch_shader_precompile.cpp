@@ -420,7 +420,11 @@ bool HasPrecompileExtUtf16Le(std::span<const uint8_t> nameBytes) noexcept {
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bcmdl") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bch") ||
            EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".arc") ||
-           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bshdat");
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".bshdat") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".gar") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".lzs") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".zsi") ||
+           EndsWithAsciiInsensitiveUtf16Le(nameBytes, ".cmb");
 }
 
 bool HasPrecompileExtPath(const std::filesystem::path& path) {
@@ -430,7 +434,8 @@ bool HasPrecompileExtPath(const std::filesystem::path& path) {
     }
     return ext == ".szs" || ext == ".sarc" || ext == ".bsm" || ext == ".shbin" ||
            ext == ".bcsdr" || ext == ".bcres" || ext == ".bcmdl" ||
-           ext == ".bch" || ext == ".arc" || ext == ".bshdat";
+           ext == ".bch" || ext == ".arc" || ext == ".bshdat" ||
+           ext == ".gar" || ext == ".lzs" || ext == ".zsi" || ext == ".cmb";
 }
 
 struct RomfsSzsExtent {
@@ -1707,22 +1712,501 @@ void ExtractSpbdShaders(std::span<const uint8_t> blob,
     }
 }
 
+inline int16_t ReadLeS16(std::span<const uint8_t> d, size_t at) noexcept {
+    int16_t v = 0;
+    std::memcpy(&v, d.data() + at, sizeof(v));
+    return v;
+}
+
+inline float ReadLeF32(std::span<const uint8_t> d, size_t at) noexcept {
+    float v = 0.0F;
+    std::memcpy(&v, d.data() + at, sizeof(v));
+    return v;
+}
+
+// Decompresses Grezzo's LzS\x01 container (used by OOT3D / MM3D .gar.lzs /
+// .zsi.lzs / .cmb.lzs archives), or returns the input unchanged if uncompressed.
+std::vector<uint8_t> DecompressLzsIfNeeded(std::span<const uint8_t> data) {
+    if (data.size() < 16U || std::memcmp(data.data(), "LzS\x01", 4U) != 0) {
+        return {};
+    }
+    const uint32_t uncompressedSize = ReadLe32(data, 12U);
+    if (uncompressedSize == 0U || uncompressedSize > (64U << 20)) {
+        return {};
+    }
+    std::vector<uint8_t> out;
+    out.reserve(uncompressedSize);
+    size_t pos = 16U;
+    while (out.size() < uncompressedSize && pos < data.size()) {
+        const uint8_t flags = data[pos++];
+        for (int bit = 7; bit >= 0 && out.size() < uncompressedSize; --bit) {
+            if ((flags & (1U << bit)) != 0U) {
+                if (pos >= data.size()) return out;
+                out.push_back(data[pos++]);
+            } else {
+                if (pos + 2U > data.size()) return out;
+                const uint8_t b0 = data[pos++];
+                const uint8_t b1 = data[pos++];
+                const size_t length = static_cast<size_t>(b0 >> 4U) + 3U;
+                const size_t distance = ((static_cast<size_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                if (distance > out.size()) return out;
+                for (size_t i = 0U; i < length && out.size() < uncompressedSize; ++i) {
+                    out.push_back(out[out.size() - distance]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+uint32_t MapCmbGlSource(uint16_t gl) noexcept {
+    switch (gl) {
+    case 0x8577U: return 0x0U; // PRIMARY_COLOR
+    case 0x6210U: return 0x1U; // FRAGMENT_PRIMARY_COLOR
+    case 0x6211U: return 0x2U; // FRAGMENT_SECONDARY_COLOR
+    case 0x84C0U: return 0x3U; // TEXTURE0
+    case 0x84C1U: return 0x4U; // TEXTURE1
+    case 0x84C2U: return 0x5U; // TEXTURE2
+    case 0x84C3U: return 0x6U; // TEXTURE3 / PROCTEX
+    case 0x8579U: return 0xDU; // PREVIOUS_BUFFER
+    case 0x8576U: return 0xEU; // CONSTANT
+    case 0x8578U: return 0xFU; // PREVIOUS
+    default: return 0xFU;
+    }
+}
+
+uint32_t MapCmbGlColorOperand(uint16_t gl) noexcept {
+    switch (gl) {
+    case 0x0300U: return 0x0U; // SRC_COLOR
+    case 0x0301U: return 0x1U; // ONE_MINUS_SRC_COLOR
+    case 0x0302U: return 0x2U; // SRC_ALPHA
+    case 0x0303U: return 0x3U; // ONE_MINUS_SRC_ALPHA
+    case 0x8580U: return 0x4U; // SRC_R_DMP
+    case 0x8583U: return 0x5U; // ONE_MINUS_SRC_R_DMP
+    case 0x8581U: return 0x8U; // SRC_G_DMP
+    case 0x8584U: return 0x9U; // ONE_MINUS_SRC_G_DMP
+    case 0x8582U: return 0xCU; // SRC_B_DMP
+    case 0x8585U: return 0xDU; // ONE_MINUS_SRC_B_DMP
+    default: return 0x0U;
+    }
+}
+
+uint32_t MapCmbGlAlphaOperand(uint16_t gl) noexcept {
+    switch (gl) {
+    case 0x0302U: return 0x0U; // SRC_ALPHA
+    case 0x0303U: return 0x1U; // ONE_MINUS_SRC_ALPHA
+    case 0x8580U: return 0x2U; // SRC_R_DMP
+    case 0x8583U: return 0x3U; // ONE_MINUS_SRC_R_DMP
+    case 0x8581U: return 0x4U; // SRC_G_DMP
+    case 0x8584U: return 0x5U; // ONE_MINUS_SRC_G_DMP
+    case 0x8582U: return 0x6U; // SRC_B_DMP
+    case 0x8585U: return 0x7U; // ONE_MINUS_SRC_B_DMP
+    default: return 0x0U;
+    }
+}
+
+uint32_t MapCmbGlCombineOp(uint16_t gl) noexcept {
+    switch (gl) {
+    case 0x1E01U: return 0U; // REPLACE
+    case 0x2100U: return 1U; // MODULATE
+    case 0x0104U: return 2U; // ADD
+    case 0x8574U: return 3U; // ADD_SIGNED
+    case 0x8575U: return 4U; // INTERPOLATE
+    case 0x84E7U: return 5U; // SUBTRACT
+    case 0x86AEU: return 6U; // DOT3_RGB
+    case 0x86AFU: return 7U; // DOT3_RGBA
+    case 0x6401U: return 8U; // ADD_MULT_DMP
+    case 0x6402U: return 9U; // MULT_ADD_DMP
+    default: return 0U;
+    }
+}
+
+uint32_t MapCmbScale(uint16_t scale) noexcept {
+    return scale >= 4U ? 2U : (scale >= 2U ? 1U : 0U);
+}
+
+uint32_t MapCmbLutScale(float scale) noexcept {
+    if (scale <= 0.375F) return 6U;
+    if (scale <= 0.75F) return 7U;
+    if (scale <= 1.5F) return 0U;
+    if (scale <= 3.0F) return 1U;
+    if (scale <= 6.0F) return 2U;
+    return 3U;
+}
+
+uint32_t MapCmbGlAlphaFunc(uint16_t af) noexcept {
+    static constexpr uint32_t kGlToPicaCmp[8] = {0U, 4U, 2U, 5U, 6U, 3U, 7U, 1U};
+    return (af >= 0x200U && af <= 0x207U) ? kGlToPicaCmp[af - 0x200U] : 6U;
+}
+
+struct DeferredCmbMaterial {
+    RegMap Base;
+    bool FragLit = false;
+    bool UsesFragLightColor = false;
+    bool Geo0 = false;
+    bool Geo1 = false;
+    bool PolyOff = false;
+    uint32_t Reg1C3 = 0U;
+    uint32_t Reg1C4 = 0xFFFFFFFFU;
+    uint32_t Reg1D0 = 0U;
+    uint32_t Reg1D1 = 0U;
+    uint32_t Reg1D2 = 0U;
+    uint32_t BufMask = 0U;
+    uint32_t Count = 1U;
+};
+
+uint64_t HashDeferredCmbMaterial(const DeferredCmbMaterial& mat) noexcept {
+    uint64_t h = HashRegMap(mat.Base);
+    h ^= (static_cast<uint64_t>(mat.Reg1C3) << 1U) ^ (static_cast<uint64_t>(mat.Reg1C4) << 7U) ^
+         (static_cast<uint64_t>(mat.Reg1D0) << 13U) ^ (static_cast<uint64_t>(mat.Reg1D1) << 19U) ^
+         (static_cast<uint64_t>(mat.Reg1D2) << 29U) ^ (static_cast<uint64_t>(mat.BufMask) << 3U);
+    h ^= (mat.FragLit ? 1ULL : 0ULL) | (mat.UsesFragLightColor ? 2ULL : 0ULL) |
+         (mat.Geo0 ? 4ULL : 0ULL) | (mat.Geo1 ? 8ULL : 0ULL);
+    return h;
+}
+
+bool ExtractGrezzoCmbMaterials(std::span<const uint8_t> dec,
+                               std::vector<DeferredCmbMaterial>& outMaterials,
+                               StaticPrecompileExtractionStats& stats) {
+    bool foundAny = false;
+    size_t pos = 0U;
+    while (pos + 0x48U <= dec.size()) {
+        const void* hit = std::memchr(dec.data() + pos, 'c', dec.size() - pos - 3U);
+        if (hit == nullptr) break;
+        const size_t idx = static_cast<size_t>(static_cast<const uint8_t*>(hit) - dec.data());
+        pos = idx + 1U;
+        if (idx + 0x48U > dec.size() || std::memcmp(dec.data() + idx, "cmb ", 4U) != 0) continue;
+        const uint32_t csz = ReadLe32(dec, idx + 4U);
+        const uint32_t ver = ReadLe32(dec, idx + 8U);
+        if ((ver != 6U && ver != 10U) || csz < 0x48U || idx + csz > dec.size()) continue;
+        const auto cmb = dec.subspan(idx, csz);
+        const size_t matsOff = ReadLe32(cmb, ver == 6U ? 0x28U : 0x2CU);
+        const size_t texOff = ReadLe32(cmb, ver == 6U ? 0x2CU : 0x30U);
+        const size_t matStride = (ver == 6U) ? 0x15CU : 0x16CU;
+        if (!CheckRange(cmb.size(), matsOff, 12U) ||
+            std::memcmp(cmb.data() + matsOff, "mats", 4U) != 0) {
+            continue;
+        }
+        if (texOff <= matsOff || texOff > cmb.size()) continue;
+        const uint32_t mcnt = ReadLe32(cmb, matsOff + 8U);
+        if (mcnt > 4096U) continue;
+        const size_t cStart = matsOff + 12U + static_cast<size_t>(mcnt) * matStride;
+        if (cStart > texOff || ((texOff - cStart) % 0x28U) != 0U) continue;
+        const size_t ncomb = (texOff - cStart) / 0x28U;
+
+        foundAny = true;
+        ++stats.CgfxFilesScanned;
+        ++stats.ModelsScanned;
+        for (uint32_t mi = 0U; mi < mcnt; ++mi) {
+            const auto m = cmb.subspan(matsOff + 12U + static_cast<size_t>(mi) * matStride, matStride);
+            const uint32_t ccnt = ReadLe32(m, 0x120U);
+            if (ccnt > 6U) continue;
+            ++stats.MaterialsScanned;
+
+            DeferredCmbMaterial mat;
+            mat.FragLit = m[0U] != 0U;
+            mat.PolyOff = m[5U] != 0U;
+            uint32_t texMask = 0U;
+            const uint32_t texMapCnt = ReadLe32(m, 0x08U);
+            for (uint32_t t = 0U; t < std::min<uint32_t>(texMapCnt, 3U); ++t) {
+                if (ReadLeS16(m, 0x10U + t * 0x18U) >= 0) {
+                    texMask |= (1U << t);
+                }
+            }
+
+            mat.Base = MakeBlankTev(texMask);
+            SetReg(mat.Base, 0x100U, 0U);
+            SetReg(mat.Base, 0x104U, 0U);
+            uint32_t bufMask = 0U;
+            for (uint32_t s = 0U; s < ccnt; ++s) {
+                const int16_t ci = ReadLeS16(m, 0x124U + s * 2U);
+                if (ci < 0 || static_cast<size_t>(ci) >= ncomb) continue;
+                const auto cb = cmb.subspan(cStart + static_cast<size_t>(ci) * 0x28U, 0x28U);
+                const uint32_t opRgb = MapCmbGlCombineOp(ReadLe16(cb, 0U));
+                const uint32_t opA = MapCmbGlCombineOp(ReadLe16(cb, 2U));
+                const uint32_t scRgb = MapCmbScale(ReadLe16(cb, 4U));
+                const uint32_t scA = MapCmbScale(ReadLe16(cb, 6U));
+                const uint16_t bufRgb = ReadLe16(cb, 8U);
+                const uint16_t bufA = ReadLe16(cb, 10U);
+                if (s >= 1U && s <= 4U) {
+                    if (bufRgb == 0x8578U) bufMask |= (1U << (s + 7U));
+                    if (bufA == 0x8578U) bufMask |= (1U << (s + 11U));
+                }
+                const uint32_t sr0 = MapCmbGlSource(ReadLe16(cb, 12U));
+                const uint32_t sr1 = MapCmbGlSource(ReadLe16(cb, 14U));
+                const uint32_t sr2 = MapCmbGlSource(ReadLe16(cb, 16U));
+                const uint32_t or0 = MapCmbGlColorOperand(ReadLe16(cb, 18U));
+                const uint32_t or1 = MapCmbGlColorOperand(ReadLe16(cb, 20U));
+                const uint32_t or2 = MapCmbGlColorOperand(ReadLe16(cb, 22U));
+                const uint32_t sa0 = MapCmbGlSource(ReadLe16(cb, 24U));
+                const uint32_t sa1 = MapCmbGlSource(ReadLe16(cb, 26U));
+                const uint32_t sa2 = MapCmbGlSource(ReadLe16(cb, 28U));
+                const uint32_t oa0 = MapCmbGlAlphaOperand(ReadLe16(cb, 30U));
+                const uint32_t oa1 = MapCmbGlAlphaOperand(ReadLe16(cb, 32U));
+                const uint32_t oa2 = MapCmbGlAlphaOperand(ReadLe16(cb, 34U));
+                for (uint32_t src : {sr0, sr1, sr2, sa0, sa1, sa2}) {
+                    if (src == 1U || src == 2U) mat.UsesFragLightColor = true;
+                    if (src == 3U) texMask |= 1U;
+                    if (src == 4U) texMask |= 2U;
+                    if (src == 5U) texMask |= 4U;
+                }
+                const uint32_t rb = kStageBases[s];
+                SetReg(mat.Base, rb + 0U,
+                       sr0 | (sr1 << 4U) | (sr2 << 8U) | (sa0 << 16U) | (sa1 << 20U) | (sa2 << 24U));
+                SetReg(mat.Base, rb + 1U,
+                       or0 | (or1 << 4U) | (or2 << 8U) | (oa0 << 12U) | (oa1 << 16U) | (oa2 << 20U));
+                SetReg(mat.Base, rb + 2U, opRgb | (opA << 16U));
+                SetReg(mat.Base, rb + 4U, scRgb | (scA << 16U));
+            }
+            SetReg(mat.Base, 0x080U, texMask);
+            SetReg(mat.Base, 0x0E0U, bufMask);
+            mat.BufMask = bufMask;
+            if (m[0x130U] != 0U) {
+                SetReg(mat.Base, 0x104U, 1U | (MapCmbGlAlphaFunc(ReadLe16(m, 0x132U)) << 4U));
+            }
+            if (mat.FragLit && mat.UsesFragLightColor) {
+                const uint16_t bumpTexGl = ReadLe16(m, 0xDCU);
+                const uint16_t bumpModeGl = ReadLe16(m, 0xDEU);
+                const bool bumpRenorm = m[0xE0U] != 0U;
+                const uint16_t layerCfgGl = ReadLe16(m, 0xE4U);
+                const uint16_t fresnelGl = ReadLe16(m, 0xE8U);
+                const bool clampHi = m[0xEAU] != 0U;
+                const bool d0En = m[0xEBU] != 0U;
+                const bool d1En = m[0xECU] != 0U;
+                mat.Geo0 = m[0xEDU] != 0U;
+                mat.Geo1 = m[0xEEU] != 0U;
+                const bool reflEn = m[0xEFU] != 0U;
+                const uint32_t bumpTex =
+                    (bumpTexGl >= 0x84C0U && bumpTexGl <= 0x84C2U) ? (bumpTexGl - 0x84C0U) : 0U;
+                const uint32_t bumpMode =
+                    (bumpModeGl >= 0x62C8U && bumpModeGl <= 0x62CAU) ? (bumpModeGl - 0x62C8U) : 0U;
+                const uint32_t envCfg =
+                    (layerCfgGl >= 0x62B0U && layerCfgGl <= 0x62B8U) ? (layerCfgGl - 0x62B0U) : 0U;
+                const uint32_t fresnel =
+                    (fresnelGl >= 0x62C0U && fresnelGl <= 0x62C3U) ? (fresnelGl - 0x62C0U) : 0U;
+                if (bumpMode != 0U && bumpTex < 3U) {
+                    texMask |= (1U << bumpTex);
+                    SetReg(mat.Base, 0x080U, texMask);
+                }
+                mat.Reg1C3 = (fresnel << 2U) | (envCfg << 4U) | (bumpTex << 22U) | (bumpMode << 28U);
+                if (clampHi) mat.Reg1C3 |= (1U << 27U);
+                if (bumpMode != 0U && !bumpRenorm) mat.Reg1C3 |= (1U << 30U);
+
+                // CMB LUT sampler slots: D0, D1, RR, RG, RB, FR.
+                static constexpr std::array<std::pair<uint32_t, uint32_t>, 6> kSlots = {{
+                    {0U, 16U}, {1U, 17U}, {6U, 20U}, {5U, 21U}, {4U, 22U}, {3U, 19U},
+                }};
+                const bool slotEn[6] = {d0En, d1En, reflEn, reflEn, reflEn, fresnel != 0U};
+                for (size_t i = 0U; i < 6U; ++i) {
+                    const size_t lo = 0xF0U + i * 8U;
+                    const bool isAbs = m[lo] != 0U;
+                    const int8_t lidx = static_cast<int8_t>(m[lo + 1U]);
+                    const uint16_t linpGl = ReadLe16(m, lo + 2U);
+                    const float lsc = ReadLeF32(m, lo + 4U);
+                    if (slotEn[i] && lidx >= 0) {
+                        const auto [picaSlot, disBit] = kSlots[i];
+                        mat.Reg1C4 &= ~(1U << disBit);
+                        const uint32_t shift = picaSlot * 4U;
+                        const uint32_t inp =
+                            (linpGl >= 0x62A0U && linpGl <= 0x62A5U) ? (linpGl - 0x62A0U) : 0U;
+                        mat.Reg1D1 |= (inp << shift);
+                        mat.Reg1D2 |= (MapCmbLutScale(lsc) << shift);
+                        if (!isAbs) mat.Reg1D0 |= (1U << (shift + 1U));
+                    }
+                }
+            }
+            SortRegs(mat.Base);
+            outMaterials.push_back(std::move(mat));
+        }
+    }
+    return foundAny;
+}
+
+void FinalizeCmbMaterials(const std::vector<DeferredCmbMaterial>& materials,
+                          UniqueRegCollector& fragRegs) {
+    // Deduplicate across all CMBs while accumulating occurrence count and
+    // preserving whether any instance uses polygon offset (explicit depth).
+    std::unordered_map<uint64_t, size_t> indexByHash;
+    std::vector<DeferredCmbMaterial> uniqueMats;
+    uniqueMats.reserve(1024U);
+    for (const auto& mat : materials) {
+        const uint64_t h = HashDeferredCmbMaterial(mat);
+        const auto it = indexByHash.find(h);
+        if (it == indexByHash.end()) {
+            indexByHash.emplace(h, uniqueMats.size());
+            uniqueMats.push_back(mat);
+        } else {
+            uniqueMats[it->second].Count += mat.Count;
+            uniqueMats[it->second].PolyOff = uniqueMats[it->second].PolyOff || mat.PolyOff;
+        }
+    }
+
+    auto emitLitPattern = [&](const DeferredCmbMaterial& ub, const char* pat, bool bothFog, uint32_t weight) {
+        const size_t nl = std::strlen(pat);
+        const uint32_t geoBits = (ub.Geo0 ? 4U : 0U) | (ub.Geo1 ? 8U : 0U);
+        RegMap r = ub.Base;
+        SetReg(r, 0x08FU, 1U);
+        SetReg(r, 0x1C2U, static_cast<uint32_t>(nl) - 1U);
+        SetReg(r, 0x1C3U, ub.Reg1C3);
+        uint32_t clearMask = 0U;
+        for (size_t i = 0U; i < nl; ++i) {
+            const bool isDir = pat[i] == 'D';
+            SetReg(r, 0x149U + static_cast<uint32_t>(i) * 0x10U, (isDir ? 1U : 0U) | geoBits);
+            if (!isDir) clearMask |= (1U << (24U + i));
+        }
+        SetReg(r, 0x1C4U, ub.Reg1C4 & ~clearMask);
+        SetReg(r, 0x1D0U, ub.Reg1D0);
+        SetReg(r, 0x1D1U, ub.Reg1D1);
+        SetReg(r, 0x1D2U, ub.Reg1D2);
+        SetReg(r, 0x1D9U, 0x76543210U);
+        SetReg(r, 0x0E0U, (ub.BufMask & 0xFF00U) | 5U);
+        SortRegs(r);
+        fragRegs.Add(r, weight + 1U, ub.PolyOff);
+        if (bothFog) {
+            SetReg(r, 0x0E0U, ub.BufMask & 0xFF00U);
+            SortRegs(r);
+            fragRegs.Add(std::move(r), weight, ub.PolyOff);
+        }
+    };
+
+    // Tier 1 patterns cover every CMB material; Tier 2 adds multi-point-light
+    // combinations for recurring materials (keeping total pack size compact).
+    struct CmbLightPat {
+        const char* Pattern;
+        bool BothFog;
+    };
+    static constexpr std::array<CmbLightPat, 6> kTier1Pats = {{
+        {"DD", true}, {"PDD", false}, {"PPDD", false}, {"DDPP", false}, {"P", true}, {"D", false},
+    }};
+    static constexpr std::array<CmbLightPat, 7> kTier2Pats = {{
+        {"D", true}, {"PDD", true}, {"PP", true}, {"PPP", true}, {"PPPP", false}, {"DDPP", true}, {"DDP", false},
+    }};
+
+    for (const auto& ub : uniqueMats) {
+        const uint32_t weight = std::min<uint32_t>(ub.Count, 32U);
+        if (ub.FragLit && ub.UsesFragLightColor) {
+            for (const auto& lp : kTier1Pats) {
+                emitLitPattern(ub, lp.Pattern, lp.BothFog, weight);
+            }
+            if (ub.Count >= 2U) {
+                for (const auto& lp : kTier2Pats) {
+                    emitLitPattern(ub, lp.Pattern, lp.BothFog, weight);
+                }
+            }
+        }
+        if (!ub.FragLit || !ub.UsesFragLightColor || ub.Count >= 2U) {
+            RegMap rf = ub.Base;
+            SetReg(rf, 0x0E0U, ub.BufMask & 0xFF00U);
+            SortRegs(rf);
+            fragRegs.Add(rf, weight, true);
+            SetReg(rf, 0x0E0U, (ub.BufMask & 0xFF00U) | 5U);
+            SortRegs(rf);
+            fragRegs.Add(std::move(rf), weight, true);
+        }
+    }
+}
+
+void CollectGrezzoCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
+                                           UniqueRegCollector& collector) {
+    // 1. Scan code.bin for hardcoded PICA TEV command blocks starting with 0x804F00C0.
+    for (size_t off = 4U; off + 24U <= codeBytes.size(); off += 4U) {
+        if (ReadLe32(codeBytes, off) != 0x804F00C0U) continue;
+        RegMap base = MakeBlankTev(0U);
+        size_t p = off - 4U;
+        uint32_t tm = 0U;
+        for (size_t st = 0U; st < kStageBases.size() && p + 24U <= codeBytes.size(); ++st) {
+            if (ReadLe32(codeBytes, p + 4U) != (0x804F0000U | kStageBases[st])) break;
+            const uint32_t src = ReadLe32(codeBytes, p);
+            SetReg(base, kStageBases[st] + 0U, src);
+            SetReg(base, kStageBases[st] + 1U, ReadLe32(codeBytes, p + 8U));
+            SetReg(base, kStageBases[st] + 2U, ReadLe32(codeBytes, p + 12U));
+            SetReg(base, kStageBases[st] + 4U, ReadLe32(codeBytes, p + 20U));
+            for (unsigned sh : {0U, 4U, 8U, 16U, 20U, 24U}) {
+                const uint32_t s = (src >> sh) & 0xFU;
+                if (s == 3U) tm |= 1U;
+                else if (s == 4U) tm |= 2U;
+                else if (s == 5U) tm |= 4U;
+            }
+            p += 24U;
+        }
+        for (uint32_t texMask : {tm, tm | 1U, 0x7U}) {
+            for (uint32_t atVal : {0U, 0x51U, 0x61U, 0x71U}) {
+                for (uint32_t fog : {0U, 5U}) {
+                    RegMap r = base;
+                    SetReg(r, 0x080U, texMask);
+                    SetReg(r, 0x0E0U, fog);
+                    if (atVal != 0U) SetReg(r, 0x104U, atVal);
+                    SortRegs(r);
+                    collector.Add(std::move(r), 8U, true);
+                }
+            }
+        }
+    }
+
+    // 2. Canonical Grezzo 2D UI / HUD / screen-fade / sprite combiners.
+    struct GrezzoUiTemplate {
+        uint32_t TexMask;
+        uint32_t C0;
+        uint32_t Op0;
+        uint32_t C1;
+        uint32_t Op1;
+    };
+    static constexpr std::array<GrezzoUiTemplate, 12> kGrezzoUiTemplates = {{
+        {0U, 0x0FE00FE0U, 0x00010001U, 0x0FFF0FFFU, 0U}, // primary * const0 (solid/fade quad)
+        {0U, 0x0FE00FF0U, 0x00010000U, 0x0FFF0FFFU, 0U}, // rgb=primary, a=primary*const0
+        {0U, 0x0FF00FF0U, 0x00000000U, 0x0FFF0FFFU, 0U}, // primary pass-through
+        {1U, 0x0F300F30U, 0x00010001U, 0x0FFF0FFFU, 0U}, // primary * tex0
+        {1U, 0x0FF00F30U, 0x00000001U, 0x0FFF0FFFU, 0U}, // rgb=primary*tex0, a=primary
+        {1U, 0x0FFE0FE3U, 0x00000001U, 0x0FFF0FFFU, 0U}, // rgb=tex0*const0, a=const0
+        {1U, 0x0F300FF3U, 0x00010000U, 0x0FFF0FFFU, 0U}, // rgb=tex0, a=primary*tex0
+        {1U, 0x0F3E0FF3U, 0x00010000U, 0x0FFF0FFFU, 0U}, // rgb=tex0, a=const0*tex0
+        {1U, 0x0FFE0FF3U, 0x00000000U, 0x0FFF0FFFU, 0U}, // rgb=tex0, a=const0
+        {1U, 0x0F300F3EU, 0x00010001U, 0x0FFF0FFFU, 0U}, // rgb=const0*tex0, a=primary*tex0
+        {1U, 0x0F300F30U, 0x00010001U, 0x0FEF0FEFU, 0x00010001U}, // (primary*tex0) * const1
+        {1U, 0x0F3E0F3EU, 0x00000001U, 0x0FEF0FEFU, 0x00010000U}, // rgb=const0*tex0, a=const0*const1
+    }};
+    for (const auto& t : kGrezzoUiTemplates) {
+        for (uint32_t atVal : {0U, 0x61U}) {
+            for (uint32_t fog : {0U, 5U}) {
+                RegMap r = MakeBlankTev(t.TexMask);
+                SetReg(r, 0x0C0U, t.C0);
+                SetReg(r, 0x0C2U, t.Op0);
+                if (t.C1 != 0x0FFF0FFFU) {
+                    SetReg(r, 0x0C8U, t.C1);
+                    SetReg(r, 0x0CAU, t.Op1);
+                }
+                SetReg(r, 0x0E0U, fog);
+                if (atVal != 0U) SetReg(r, 0x104U, atVal);
+                SortRegs(r);
+                collector.Add(std::move(r), 8U, true);
+            }
+        }
+    }
+}
+
 struct ArchiveWorkerAccum {
     std::unordered_set<uint64_t> SeenVertexKeys;
     std::vector<StaticPrecompileShaderJob> VertexJobs;
     UniqueRegCollector FragRegs;
     std::vector<DeferredBchMaterial> DeferredBchMaterials;
+    std::vector<DeferredCmbMaterial> DeferredCmbMaterials;
     LutAbsMap BchLutAbs;
     StaticPrecompileExtractionStats Stats;
     bool SawFlyt = false;
     bool SawBch = false;
+    bool SawCmb = false;
     bool SawBchPointLight = false;
     bool SawBchMultiLight = false;
 };
 
 void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& acc) {
     ++acc.Stats.SzsArchivesScanned;
-    const std::vector<uint8_t> dec = DecompressYaz0IfNeeded(rawSzs);
+    std::vector<uint8_t> dec;
+    if (rawSzs.size() >= 16U && std::memcmp(rawSzs.data(), "LzS\x01", 4U) == 0) {
+        dec = DecompressLzsIfNeeded(rawSzs);
+    } else {
+        dec = DecompressYaz0IfNeeded(rawSzs);
+    }
     if (dec.empty()) return;
     // MSHD .bshdat shader containers wrap a standard PICA200 DVLB at
     // fixed offset 0x80 after the 128-byte MSHD header.
@@ -1733,6 +2217,9 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         return;
     }
     EmitVertexJobsFromBytes(dec, acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
+    if (ExtractGrezzoCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
+        acc.SawCmb = true;
+    }
     std::vector<std::span<const uint8_t>> blobs;
     if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
         if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
@@ -1814,8 +2301,10 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
                        UniqueRegCollector& fragRegs,
                        StaticPrecompileExtractionStats& stats,
                        bool& sawFlyt,
-                       bool& sawBch) {
+                       bool& sawBch,
+                       bool& sawCmb) {
     LutAbsMap mergedBchLuts;
+    std::vector<DeferredCmbMaterial> allCmbMaterials;
     bool sawBchPointLight = false;
     bool sawBchMultiLight = false;
     for (auto& acc : accums) {
@@ -1826,6 +2315,7 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
         stats.GenerationFailures += acc.Stats.GenerationFailures;
         sawFlyt = sawFlyt || acc.SawFlyt;
         sawBch = sawBch || acc.SawBch;
+        sawCmb = sawCmb || acc.SawCmb;
         sawBchPointLight = sawBchPointLight || acc.SawBchPointLight;
         sawBchMultiLight = sawBchMultiLight || acc.SawBchMultiLight;
         for (const auto& kv : acc.BchLutAbs) {
@@ -1840,11 +2330,17 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
         for (const auto& item : acc.FragRegs.Items()) {
             fragRegs.Add(item.Regs, item.Weight, item.EmitExplicitDepth);
         }
+        for (auto& cmbMat : acc.DeferredCmbMaterials) {
+            allCmbMaterials.push_back(std::move(cmbMat));
+        }
     }
     for (const auto& acc : accums) {
         for (const auto& mat : acc.DeferredBchMaterials) {
             FinalizeBchMaterial(mat, mergedBchLuts, sawBchPointLight, sawBchMultiLight, fragRegs);
         }
+    }
+    if (!allCmbMaterials.empty()) {
+        FinalizeCmbMaterials(allCmbMaterials, fragRegs);
     }
 }
 
@@ -1861,8 +2357,8 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     UniqueRegCollector fragRegs;
 
     // 1. Scan code.bin (DVLB vertex programs + fixed eft/lyt/Mii fragment combiners).
+    std::vector<uint8_t> codeBytes;
     if (!codeBinPath.empty()) {
-        std::vector<uint8_t> codeBytes;
         if (!ReadFileBytes(codeBinPath, codeBytes)) {
             if (error != nullptr) *error = "could not read code.bin: " + codeBinPath.string();
             return false;
@@ -1874,6 +2370,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     // 2. Scan romfs.bin (IVFC) or extracted directory for shader/material archives.
     bool sawFlyt = false;
     bool sawBch = false;
+    bool sawCmb = false;
     std::error_code ec;
     if (std::filesystem::is_regular_file(romfsPath, ec)) {
         std::vector<char> ioBuf(256U << 10);
@@ -1904,7 +2401,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
-            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         } else {
             img.close();
             std::vector<ArchiveWorkerAccum> accums(workers);
@@ -1937,7 +2434,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             for (auto& t : threads) {
                 t.join();
             }
-            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         }
     } else if (std::filesystem::is_directory(romfsPath, ec)) {
         std::vector<std::filesystem::path> szsFiles;
@@ -1958,7 +2455,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
-            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
+            MergeWorkerAccums(one, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         } else {
             std::vector<ArchiveWorkerAccum> accums(workers);
             std::atomic<size_t> nextIdx{0U};
@@ -1980,7 +2477,7 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
             for (auto& t : threads) {
                 t.join();
             }
-            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch);
+            MergeWorkerAccums(accums, seenVertexKeys, outJobs, fragRegs, stats, sawFlyt, sawBch, sawCmb);
         }
     } else {
         if (error != nullptr) *error = "romfs path not found: " + romfsPath.string();
@@ -1990,15 +2487,18 @@ bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
     if (sawFlyt) {
         CollectNw4fFlytFragmentRegs(fragRegs);
     }
+    if (sawCmb) {
+        CollectGrezzoCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
+    }
 
     // 3. Translate every unique register set into GLSL 4.3 and deduplicate by ShaderTextKey.
-    // H3D/BCH and NW4F/FLYT titles commonly draw materials and 2D overlays with
-    // non-default viewport depth offsets/ranges (e.g. polygon offset, decals, or
-    // 2D UI draws with ZBuffering disabled), which triggers the explicit
-    // `gl_FragDepth` specialized shader form in addition to fixed-function
-    // raster depth. Emit both depth variants when BCH/FLYT content is present
-    // while keeping pure CGFX/NW4C packs unchanged.
-    const bool emitExplicitDepth = sawBch || sawFlyt;
+    // H3D/BCH, NW4F/FLYT, and Grezzo CMB titles commonly draw materials and 2D
+    // overlays with non-default viewport depth offsets/ranges (e.g. polygon
+    // offset, decals, or 2D UI draws with ZBuffering disabled), which triggers
+    // the explicit `gl_FragDepth` specialized shader form in addition to
+    // fixed-function raster depth. Emit both depth variants when BCH/FLYT/CMB
+    // content is present while keeping pure CGFX/NW4C packs unchanged.
+    const bool emitExplicitDepth = sawBch || sawFlyt || sawCmb;
     const auto& items = fragRegs.Items();
     struct TranslatedFrag {
         bool Ok = false;

@@ -495,10 +495,10 @@ void RunSyntheticTests() {
 
     // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
     //    vertex shaders (deduped to 1 when no normquat semantics are output), and
-    //    keeps kSwitchShaderPrecompileRecipeVersion == 6U.
+    //    advances kSwitchShaderPrecompileRecipeVersion to 7U for Grezzo CMB/LzS.
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 6U,
-                "kSwitchShaderPrecompileRecipeVersion must remain 6U");
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 7U,
+                "kSwitchShaderPrecompileRecipeVersion must be 7U");
         const auto pushLe32Local = [](std::vector<uint8_t>& out, uint32_t v) {
             out.push_back(static_cast<uint8_t>(v & 0xFFU));
             out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
@@ -559,6 +559,111 @@ void RunSyntheticTests() {
         }
         Require(bothStats.UniqueVertexJobs == 3U && plainVertCount == 2U && canonicalizedVertCount == 1U,
                 "host extraction must emit both v6 and canonicalized variants for normquat VS");
+    }
+
+    // 8. Grezzo LzS\x01 + CMB v10 extraction (Majora's Mask 3D / OOT3D).
+    {
+        const auto putLe16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+            buf[off] = static_cast<uint8_t>(v & 0xFFU);
+            buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        };
+        const auto putLe32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+            buf[off] = static_cast<uint8_t>(v & 0xFFU);
+            buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+            buf[off + 2U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+            buf[off + 3U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+        };
+        // Build a synthetic CMB v10 with 1 lit material (alpha test GL_GREATER, polygon offset) + 1 unlit material.
+        constexpr size_t kMatsOff = 0x50U;
+        constexpr size_t kMatCount = 2U;
+        constexpr size_t kMatStride = 0x16CU;
+        constexpr size_t kCombOff = kMatsOff + 12U + kMatCount * kMatStride;
+        constexpr size_t kTexOff = kCombOff + 0x28U;
+        constexpr size_t kCmbSize = kTexOff + 0x10U;
+        std::vector<uint8_t> cmb(kCmbSize, 0U);
+        std::memcpy(cmb.data(), "cmb ", 4U);
+        putLe32(cmb, 4U, static_cast<uint32_t>(kCmbSize));
+        putLe32(cmb, 8U, 10U);
+        putLe32(cmb, 0x2CU, static_cast<uint32_t>(kMatsOff));
+        putLe32(cmb, 0x30U, static_cast<uint32_t>(kTexOff));
+        std::memcpy(cmb.data() + kMatsOff, "mats", 4U);
+        putLe32(cmb, kMatsOff + 4U, static_cast<uint32_t>(kTexOff - kMatsOff));
+        putLe32(cmb, kMatsOff + 8U, static_cast<uint32_t>(kMatCount));
+
+        // Material 0: lit, polygon offset on, 1 texmapper (idx 0), 1 combiner (idx 0), alpha test GL_GREATER (0x204).
+        const size_t m0 = kMatsOff + 12U;
+        cmb[m0 + 0U] = 1U;
+        cmb[m0 + 5U] = 1U;
+        putLe32(cmb, m0 + 0x08U, 1U);
+        putLe16(cmb, m0 + 0x10U, 0U);
+        putLe16(cmb, m0 + 0xDCU, 0x84C0U);
+        putLe16(cmb, m0 + 0xDEU, 0x62C8U);
+        putLe16(cmb, m0 + 0xE4U, 0x62B0U);
+        putLe16(cmb, m0 + 0xE8U, 0x62C0U);
+        for (size_t i = 0U; i < 6U; ++i) {
+            cmb[m0 + 0xF0U + i * 8U] = 1U;
+            cmb[m0 + 0xF0U + i * 8U + 1U] = 0xFFU;
+        }
+        putLe32(cmb, m0 + 0x120U, 1U);
+        putLe16(cmb, m0 + 0x124U, 0U);
+        cmb[m0 + 0x130U] = 1U;
+        putLe16(cmb, m0 + 0x132U, 0x0204U);
+
+        // Material 1: unlit, 1 texmapper (idx 0), 1 combiner (idx 0).
+        const size_t m1 = m0 + kMatStride;
+        cmb[m1 + 0U] = 0U;
+        putLe32(cmb, m1 + 0x08U, 1U);
+        putLe16(cmb, m1 + 0x10U, 0U);
+        putLe32(cmb, m1 + 0x120U, 1U);
+        putLe16(cmb, m1 + 0x124U, 0U);
+
+        // Combiner 0: RGB = MODULATE(TEX0, FRAG_PRIMARY), A = REPLACE(TEX0).
+        putLe16(cmb, kCombOff + 0U, 0x2100U);
+        putLe16(cmb, kCombOff + 2U, 0x1E01U);
+        putLe16(cmb, kCombOff + 4U, 1U);
+        putLe16(cmb, kCombOff + 6U, 1U);
+        putLe16(cmb, kCombOff + 8U, 0x8579U);
+        putLe16(cmb, kCombOff + 10U, 0x8579U);
+        putLe16(cmb, kCombOff + 12U, 0x84C0U);
+        putLe16(cmb, kCombOff + 14U, 0x6210U);
+        putLe16(cmb, kCombOff + 16U, 0x8578U);
+        putLe16(cmb, kCombOff + 18U, 0x0300U);
+        putLe16(cmb, kCombOff + 20U, 0x0300U);
+        putLe16(cmb, kCombOff + 22U, 0x0300U);
+        putLe16(cmb, kCombOff + 24U, 0x84C0U);
+        putLe16(cmb, kCombOff + 26U, 0x8578U);
+        putLe16(cmb, kCombOff + 28U, 0x8578U);
+        putLe16(cmb, kCombOff + 30U, 0x0302U);
+        putLe16(cmb, kCombOff + 32U, 0x0302U);
+        putLe16(cmb, kCombOff + 34U, 0x0302U);
+
+        // Wrap in valid LzS\x01 stream (all literal bytes, flag=0xFF per 8 bytes).
+        std::vector<uint8_t> lzs(16U, 0U);
+        std::memcpy(lzs.data(), "LzS\x01", 4U);
+        putLe32(lzs, 12U, static_cast<uint32_t>(cmb.size()));
+        for (size_t i = 0U; i < cmb.size(); i += 8U) {
+            lzs.push_back(0xFFU);
+            for (size_t b = 0U; b < 8U && i + b < cmb.size(); ++b) {
+                lzs.push_back(cmb[i + b]);
+            }
+        }
+        putLe32(lzs, 8U, static_cast<uint32_t>(lzs.size() - 16U));
+
+        const std::filesystem::path cmbDir = tmpDir / "cmb_lzs_romfs";
+        std::filesystem::create_directories(cmbDir, ec);
+        {
+            std::ofstream out(cmbDir / "clock_town.gar.lzs", std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(lzs.data()), static_cast<std::streamsize>(lzs.size()));
+        }
+        std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> cmbJobs;
+        Sm3dlNativeGame::StaticPrecompileExtractionStats cmbStats;
+        std::string cmbErr;
+        Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(cmbDir, {}, cmbJobs, &cmbStats, &cmbErr),
+                ("ExtractStaticSm3dlShaders failed on LzS+CMB v10: " + cmbErr).c_str());
+        Require(cmbStats.ModelsScanned == 1U && cmbStats.MaterialsScanned == 2U,
+                "expected 1 CMB v10 model and 2 materials extracted from .gar.lzs");
+        Require(cmbStats.UniqueFragmentJobs > 20U,
+                "expected lit + polygon-offset + unlit + UI fragment jobs extracted from CMB v10");
     }
 
     std::filesystem::remove_all(tmpDir, ec);
