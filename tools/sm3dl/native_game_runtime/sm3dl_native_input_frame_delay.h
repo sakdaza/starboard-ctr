@@ -18,13 +18,28 @@
 // Stage 2 (closed-loop cross-boundary):
 //   When the render thread and GPU have proven spare headroom inside frame K
 //   (TailFence signaled before swap, zero deadline misses, PacerWaitMs >= 1.0
-//   ms, and GpuWallSlackMs >= 1.0 ms across a full window), Stage 2 adds up to
-//   +6.0 ms (minus 2.5 ms render margin, total capped at 16.0 ms) so handoff
-//   intentionally crosses D_{K-1} and trims input-to-photon latency further.
-//   SingleNonStep never uses Stage 2 so interpolated in-between frames keep
-//   their full GPU window and SingleStep starts cleanly on D_{K-1}. Any single
-//   unsafe render sample instantly zeroes Stage 2 for 30 passes while keeping
-//   Stage 1 intact.
+//   ms, and GpuWallSlackMs >= 1.0 ms across a full window), Stage 2 adds
+//   cross-boundary delay so handoff intentionally crosses D_{K-1} and trims
+//   input-to-photon latency further. SingleNonStep never uses Stage 2 so
+//   interpolated in-between frames keep their full GPU window and SingleStep
+//   starts cleanly on D_{K-1}. Any single unsafe render sample instantly
+//   zeroes Stage 2 for kRenderCooldownPasses while keeping Stage 1 intact.
+//
+// Unified adaptive mode (SetUnifiedAdaptiveEnabled(true); enabled by default
+// on Switch via config/input_frame_delay_adaptive, "0" disables for A/B):
+//   1. Eliminates double-margin subtraction (2.0 + 2.5 = 4.5 ms) when Stage 2
+//      is active and healthy by budgeting a single continuous end-to-end
+//      deadline margin (kAdaptiveEndToEndMarginMs = 2.75 ms) before D_K.
+//   2. Safely raises the cross-boundary ceiling up to kAdaptiveMaxCrossBoundaryMs
+//      (10.0 ms, total 22.0 ms single / 36.0 ms Pair) bounded by both the
+//      bucket's minimum game slack and (for SingleStep) SingleNonStep's minimum
+//      game slack minus kAdaptiveBackoffSlackGuardMs (0.5 ms), guaranteeing
+//      instant 1-frame recovery to render_idle == 0.0 on any sudden GPU spike.
+//   3. Ramps Stage 1 conservatively starting at kWarmupMinPasses (4) clean
+//      passes with an extra transient safety margin (+2.0 ms decaying linearly
+//      to 0.0 ms at kWindow = 12), eliminating 400 ms zero-delay lag spikes in
+//      Pair mode and across scene transitions. Stage 2 still requires full
+//      12-pass warmed-up game and render windows.
 
 #include <algorithm>
 #include <array>
@@ -103,6 +118,18 @@ class InputFrameDelay {
     static constexpr double kStage1RenderRecoveryStepMs = 1.0;
     static constexpr uint32_t kStage1RenderRecoveryPasses = 6U;
 
+    // Unified adaptive low-latency constants (active when
+    // SetUnifiedAdaptiveEnabled(true)).
+    static constexpr size_t kWarmupMinPasses = 4U;
+    static constexpr double kWarmupExtraMarginMs = 2.0;
+    static constexpr double kAdaptiveCapMs = 14.0;
+    static constexpr double kAdaptivePairCapMs = 26.0;
+    static constexpr double kAdaptiveEndToEndMarginMs = 2.75;
+    static constexpr double kAdaptiveMaxCrossBoundaryMs = 10.0;
+    static constexpr double kAdaptiveTotalDelayCapMs = 22.0;
+    static constexpr double kAdaptivePairTotalDelayCapMs = 36.0;
+    static constexpr double kAdaptiveBackoffSlackGuardMs = 0.5;
+
     [[nodiscard]] static constexpr double CapMsForBucket(CadenceBucket bucket) noexcept {
         if (bucket == CadenceBucket::Pair) return kPairCapMs;
         return bucket == CadenceBucket::SingleStep ? kSingleStepCapMs : kCapMs;
@@ -112,12 +139,31 @@ class InputFrameDelay {
         return bucket == CadenceBucket::Pair ? kPairTotalDelayCapMs : kTotalDelayCapMs;
     }
 
+    [[nodiscard]] double ActiveCapMsForBucket(CadenceBucket bucket) const noexcept {
+        if (!mUnifiedAdaptiveEnabled) return CapMsForBucket(bucket);
+        return bucket == CadenceBucket::Pair ? kAdaptivePairCapMs : kAdaptiveCapMs;
+    }
+
+    [[nodiscard]] double ActiveTotalCapMsForBucket(CadenceBucket bucket) const noexcept {
+        if (!mUnifiedAdaptiveEnabled) return TotalCapMsForBucket(bucket);
+        return bucket == CadenceBucket::Pair ? kAdaptivePairTotalDelayCapMs
+                                             : kAdaptiveTotalDelayCapMs;
+    }
+
     void SetCrossBoundaryEnabled(bool enabled) noexcept {
         mCrossBoundaryEnabled = enabled;
     }
 
     [[nodiscard]] bool CrossBoundaryEnabled() const noexcept {
         return mCrossBoundaryEnabled;
+    }
+
+    void SetUnifiedAdaptiveEnabled(bool enabled) noexcept {
+        mUnifiedAdaptiveEnabled = enabled;
+    }
+
+    [[nodiscard]] bool UnifiedAdaptiveEnabled() const noexcept {
+        return mUnifiedAdaptiveEnabled;
     }
 
     // After the frame-ending submit of a pass in the specified cadence bucket.
@@ -254,7 +300,7 @@ class InputFrameDelay {
                         ? std::max(kStage1RenderStepDownMs, prePrepareWaitMs)
                         : kStage1RenderStepDownMs;
                     state.Stage1RenderPenaltyMs = std::min(
-                        CapMsForBucket(bucket),
+                        ActiveCapMsForBucket(bucket),
                         state.Stage1RenderPenaltyMs + stepDown);
                 }
             } else if (!sample.DeadlineMissed) {
@@ -309,12 +355,19 @@ class InputFrameDelay {
     // Stage 1 pre-boundary delay only.
     [[nodiscard]] double Stage1DelayMs(CadenceBucket bucket) const noexcept {
         const BucketState& state = mBuckets[BucketIndex(bucket)];
-        if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
-        double smallest = state.Slack[0];
-        for (size_t index = 1U; index < kWindow; ++index) {
-            smallest = std::min(smallest, state.Slack[index]);
+        if (state.Cooldown > 0U) return 0.0;
+        const size_t minPasses =
+            mUnifiedAdaptiveEnabled ? kWarmupMinPasses : kWindow;
+        if (state.Count < minPasses) return 0.0;
+        const double smallest = MinSlack(state);
+        double extraMargin = 0.0;
+        if (mUnifiedAdaptiveEnabled && state.Count < kWindow) {
+            const double remaining = static_cast<double>(kWindow - state.Count);
+            const double span = static_cast<double>(kWindow - kWarmupMinPasses);
+            extraMargin = kWarmupExtraMarginMs * (remaining / span);
         }
-        const double raw = std::clamp(smallest - kMarginMs, 0.0, CapMsForBucket(bucket));
+        const double raw = std::clamp(
+            smallest - kMarginMs - extraMargin, 0.0, ActiveCapMsForBucket(bucket));
         return std::max(0.0, raw - state.Stage1RenderPenaltyMs);
     }
 
@@ -327,18 +380,39 @@ class InputFrameDelay {
         if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
         if (state.Stage1RenderPenaltyMs > 0.0) return 0.0;
         if (state.RenderCooldown > 0U || state.RenderCount < kWindow) return 0.0;
-        double smallest = state.RenderHeadroom[0];
-        for (size_t index = 1U; index < kWindow; ++index) {
-            smallest = std::min(smallest, state.RenderHeadroom[index]);
+        const double smallestRender = MinRenderHeadroom(state);
+        if (!mUnifiedAdaptiveEnabled) {
+            return std::clamp(smallestRender - kRenderMarginMs, 0.0, kMaxCrossBoundaryMs);
         }
-        return std::clamp(smallest - kRenderMarginMs, 0.0, kMaxCrossBoundaryMs);
+        const double smallestSlack = MinSlack(state);
+        const double stage1 = Stage1DelayMs(bucket);
+        // Guarantee instant 1-frame backoff to render_idle == 0.0 by bounding
+        // crossing distance below both this bucket's minimum game slack and
+        // (for 30->60 Hz alternating SingleStep) SingleNonStep's minimum slack.
+        double maxSafeCross = std::min(
+            kAdaptiveMaxCrossBoundaryMs,
+            std::max(0.0, smallestSlack - kAdaptiveBackoffSlackGuardMs));
+        if (bucket == CadenceBucket::SingleStep) {
+            const BucketState& nonStep = mBuckets[BucketIndex(CadenceBucket::SingleNonStep)];
+            if (nonStep.Count >= kWarmupMinPasses) {
+                maxSafeCross = std::min(
+                    maxSafeCross,
+                    std::max(0.0, MinSlack(nonStep) - kAdaptiveBackoffSlackGuardMs));
+            }
+        }
+        const double endToEndBudget =
+            smallestSlack + smallestRender - kAdaptiveEndToEndMarginMs;
+        const double unifiedTotal = std::min(
+            std::min(endToEndBudget, smallestSlack + maxSafeCross),
+            ActiveTotalCapMsForBucket(bucket));
+        return std::max(0.0, unifiedTotal - stage1);
     }
 
     // Effective delay before the controller read of the next pass in the given bucket.
     [[nodiscard]] double DelayMs(CadenceBucket bucket) const noexcept {
         const double stage1 = Stage1DelayMs(bucket);
         const double stage2 = CrossBoundaryDelayMs(bucket);
-        return std::clamp(stage1 + stage2, 0.0, TotalCapMsForBucket(bucket));
+        return std::clamp(stage1 + stage2, 0.0, ActiveTotalCapMsForBucket(bucket));
     }
 
     // Backwards-compatible query (defaults to CadenceBucket::Pair).
@@ -387,6 +461,22 @@ class InputFrameDelay {
         uint32_t Stage1RenderCleanStreak = 0U;
     };
 
+    [[nodiscard]] static double MinSlack(const BucketState& state) noexcept {
+        double smallest = state.Slack[0];
+        for (size_t index = 1U; index < state.Count; ++index) {
+            smallest = std::min(smallest, state.Slack[index]);
+        }
+        return smallest;
+    }
+
+    [[nodiscard]] static double MinRenderHeadroom(const BucketState& state) noexcept {
+        double smallest = state.RenderHeadroom[0];
+        for (size_t index = 1U; index < state.RenderCount; ++index) {
+            smallest = std::min(smallest, state.RenderHeadroom[index]);
+        }
+        return smallest;
+    }
+
     [[nodiscard]] static constexpr size_t BucketIndex(CadenceBucket bucket) noexcept {
         const size_t idx = static_cast<size_t>(bucket);
         return idx < kBucketCount ? idx : 0U;
@@ -394,6 +484,7 @@ class InputFrameDelay {
 
     std::array<BucketState, kBucketCount> mBuckets{};
     bool mCrossBoundaryEnabled = true;
+    bool mUnifiedAdaptiveEnabled = false;
 };
 
 } // namespace Sm3dlNativeGame
