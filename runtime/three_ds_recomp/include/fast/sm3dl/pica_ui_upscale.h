@@ -59,6 +59,66 @@ enum class PicaUiUpscaleFormat : uint8_t {
     Rg8LuminanceAlpha = 3,
 };
 
+enum class PicaUiWrapMode : uint8_t {
+    Clamp = 0,
+    Repeat = 1,
+    MirroredRepeat = 2,
+};
+
+enum class PicaUiUpscaleMode : uint8_t {
+    Ui = 0,           // 2D UI / fonts / HUD sprites
+    WorldArtwork = 1, // 2D world / background / tileset artwork (preserves soft airbrushed clouds/haze)
+};
+
+// Backwards-compatible bitfield stored in PicaUiUpscaleKey::WrapFlags:
+//   bit 0 (0x01): RepeatS
+//   bit 1 (0x02): RepeatT
+//   bit 2 (0x04): MirroredRepeatS
+//   bit 3 (0x08): MirroredRepeatT
+//   bit 4 (0x10): WorldArtwork mode
+inline constexpr uint8_t kPicaUiFlagRepeatS = 1U << 0U;
+inline constexpr uint8_t kPicaUiFlagRepeatT = 1U << 1U;
+inline constexpr uint8_t kPicaUiFlagMirroredS = 1U << 2U;
+inline constexpr uint8_t kPicaUiFlagMirroredT = 1U << 3U;
+inline constexpr uint8_t kPicaUiFlagWorldArtwork = 1U << 4U;
+
+[[nodiscard]] constexpr uint8_t MakePicaUiUpscaleFlags(PicaUiWrapMode wrapS, PicaUiWrapMode wrapT,
+                                                       PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) noexcept {
+    uint8_t flags = 0U;
+    if (wrapS == PicaUiWrapMode::Repeat) {
+        flags |= kPicaUiFlagRepeatS;
+    } else if (wrapS == PicaUiWrapMode::MirroredRepeat) {
+        flags |= kPicaUiFlagMirroredS;
+    }
+    if (wrapT == PicaUiWrapMode::Repeat) {
+        flags |= kPicaUiFlagRepeatT;
+    } else if (wrapT == PicaUiWrapMode::MirroredRepeat) {
+        flags |= kPicaUiFlagMirroredT;
+    }
+    if (mode == PicaUiUpscaleMode::WorldArtwork) {
+        flags |= kPicaUiFlagWorldArtwork;
+    }
+    return flags;
+}
+
+[[nodiscard]] constexpr PicaUiWrapMode PicaUiWrapSFromFlags(uint8_t flags) noexcept {
+    if ((flags & kPicaUiFlagMirroredS) != 0U) {
+        return PicaUiWrapMode::MirroredRepeat;
+    }
+    return (flags & kPicaUiFlagRepeatS) != 0U ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp;
+}
+
+[[nodiscard]] constexpr PicaUiWrapMode PicaUiWrapTFromFlags(uint8_t flags) noexcept {
+    if ((flags & kPicaUiFlagMirroredT) != 0U) {
+        return PicaUiWrapMode::MirroredRepeat;
+    }
+    return (flags & kPicaUiFlagRepeatT) != 0U ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp;
+}
+
+[[nodiscard]] constexpr PicaUiUpscaleMode PicaUiUpscaleModeFromFlags(uint8_t flags) noexcept {
+    return (flags & kPicaUiFlagWorldArtwork) != 0U ? PicaUiUpscaleMode::WorldArtwork : PicaUiUpscaleMode::Ui;
+}
+
 struct PicaUiUpscaleResult {
     uint32_t Width = 0;
     uint32_t Height = 0;
@@ -157,6 +217,23 @@ constexpr uint64_t kPicaUiMaxOutputBytes = 8ULL << 20;
     return 1U;
 }
 
+// Conservative integer scale factor (1, 2, or 4) for title-opt-in static
+// unmipmapped (mipLevels == 1) 2D world/background/tileset textures:
+// - Tiny utility ramps (< 16 on either side), mipmapped textures, and oversized
+//   atlases (> 512 on either side) stay at 1x.
+// - Textures <= 256x256 upscale 4x (output <= 1024x1024, <= 4 MiB base RGBA8).
+// - Textures <= 512x512 upscale 2x (output <= 1024x1024, <= 4 MiB base RGBA8).
+[[nodiscard]] inline uint32_t PicaWorldUpscaleFactor(uint32_t width, uint32_t height, uint32_t mipLevels,
+                                                     uint8_t /*nativeFormat*/ = 0U) noexcept {
+    if (mipLevels > 1U || width < 16U || height < 16U || width > 512U || height > 512U) {
+        return 1U;
+    }
+    if (width <= 256U && height <= 256U) {
+        return 4U;
+    }
+    return 2U;
+}
+
 [[nodiscard]] inline bool ParsePicaUiUpscaleSetting(const std::string& text, bool fallback) noexcept {
     for (const char c : text) {
         if (c == '1' || c == 'y' || c == 'Y' || c == 't' || c == 'T') {
@@ -213,12 +290,24 @@ static_assert(kMitchell4xP375[0] + kMitchell4xP375[1] + kMitchell4xP375[2] + kMi
 static_assert(kMitchell2xM250[0] + kMitchell2xM250[1] + kMitchell2xM250[2] + kMitchell2xM250[3] == 16384);
 static_assert(kMitchell2xP250[0] + kMitchell2xP250[1] + kMitchell2xP250[2] + kMitchell2xP250[3] == 16384);
 
-[[nodiscard]] inline int32_t WrapOrClamp(int32_t coord, int32_t size, bool repeat) noexcept {
-    if (repeat) {
+[[nodiscard]] inline int32_t WrapCoord(int32_t coord, int32_t size, PicaUiWrapMode wrap) noexcept {
+    if (wrap == PicaUiWrapMode::Repeat) {
         int32_t m = coord % size;
         return m < 0 ? m + size : m;
     }
+    if (wrap == PicaUiWrapMode::MirroredRepeat) {
+        const int32_t period = size * 2;
+        int32_t m = coord % period;
+        if (m < 0) {
+            m += period;
+        }
+        return m < size ? m : (period - 1 - m);
+    }
     return std::clamp(coord, int32_t{0}, size - 1);
+}
+
+[[nodiscard]] inline int32_t WrapOrClamp(int32_t coord, int32_t size, bool repeat) noexcept {
+    return WrapCoord(coord, size, repeat ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp);
 }
 
 [[nodiscard]] inline float Smoothstep(float edge0, float edge1, float x) noexcept {
@@ -245,13 +334,17 @@ static_assert(kMitchell2xP250[0] + kMitchell2xP250[1] + kMitchell2xP250[2] + kMi
     return acc == 0U;
 }
 
-inline void FillPaddedRow(const uint8_t* srcRow, uint32_t width, bool repeatS, uint8_t* padded) noexcept {
+inline void FillPaddedRow(const uint8_t* srcRow, uint32_t width, PicaUiWrapMode wrapS, uint8_t* padded) noexcept {
     const auto iw = static_cast<int32_t>(width);
-    padded[0] = srcRow[static_cast<uint32_t>(WrapOrClamp(-2, iw, repeatS))];
-    padded[1] = srcRow[static_cast<uint32_t>(WrapOrClamp(-1, iw, repeatS))];
+    padded[0] = srcRow[static_cast<uint32_t>(WrapCoord(-2, iw, wrapS))];
+    padded[1] = srcRow[static_cast<uint32_t>(WrapCoord(-1, iw, wrapS))];
     std::memcpy(padded + 2U, srcRow, width);
-    padded[width + 2U] = srcRow[static_cast<uint32_t>(WrapOrClamp(iw, iw, repeatS))];
-    padded[width + 3U] = srcRow[static_cast<uint32_t>(WrapOrClamp(iw + 1, iw, repeatS))];
+    padded[width + 2U] = srcRow[static_cast<uint32_t>(WrapCoord(iw, iw, wrapS))];
+    padded[width + 3U] = srcRow[static_cast<uint32_t>(WrapCoord(iw + 1, iw, wrapS))];
+}
+
+inline void FillPaddedRow(const uint8_t* srcRow, uint32_t width, bool repeatS, uint8_t* padded) noexcept {
+    FillPaddedRow(srcRow, width, repeatS ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, padded);
 }
 
 // Horizontal 4x Mitchell-Netravali pass: uint8_t padded[width + 4] -> int16_t Q4[width * 4].
@@ -482,7 +575,7 @@ inline void DownscaleMip1RowRgba8(const uint8_t* row0, const uint8_t* row1, uint
 // 2-pass alpha-weighted bleed for a single scalar plane (L in LA4/LA8) into
 // A == 0 pixels using symmetric 3x3 weights [1, 2, 1; 2, 0, 2; 1, 2, 1].
 inline void BleedPlaneIntoZeroAlpha(std::vector<uint8_t>& plane, const std::vector<uint8_t>& alpha, uint32_t width,
-                                    uint32_t height, bool repeatS, bool repeatT) {
+                                    uint32_t height, PicaUiWrapMode wrapS, PicaUiWrapMode wrapT) {
     const size_t count = static_cast<size_t>(width) * height;
     std::vector<uint8_t> weight(alpha.begin(), alpha.end());
     std::vector<uint8_t> nextPlane(count);
@@ -493,8 +586,8 @@ inline void BleedPlaneIntoZeroAlpha(std::vector<uint8_t>& plane, const std::vect
     for (int pass = 0; pass < 2; ++pass) {
         bool anyFilled = false;
         for (uint32_t y = 0U; y < height; ++y) {
-            const uint32_t ym1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) - 1, ih, repeatT));
-            const uint32_t yp1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) + 1, ih, repeatT));
+            const uint32_t ym1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) - 1, ih, wrapT));
+            const uint32_t yp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) + 1, ih, wrapT));
             const size_t rowM = static_cast<size_t>(ym1) * width;
             const size_t rowC = static_cast<size_t>(y) * width;
             const size_t rowP = static_cast<size_t>(yp1) * width;
@@ -505,8 +598,8 @@ inline void BleedPlaneIntoZeroAlpha(std::vector<uint8_t>& plane, const std::vect
                     nextWeight[idx] = weight[idx];
                     continue;
                 }
-                const uint32_t xm1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(x) - 1, iw, repeatS));
-                const uint32_t xp1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(x) + 1, iw, repeatS));
+                const uint32_t xm1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(x) - 1, iw, wrapS));
+                const uint32_t xp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(x) + 1, iw, wrapS));
                 uint32_t sumVal = 0U;
                 uint32_t sumW = 0U;
                 uint32_t maxW = 0U;
@@ -550,7 +643,7 @@ inline void BleedPlaneIntoZeroAlpha(std::vector<uint8_t>& plane, const std::vect
 // 2-pass alpha-weighted bleed for straight R, G, B planes into A == 0 pixels.
 inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint8_t>& gPlane,
                                   std::vector<uint8_t>& bPlane, const std::vector<uint8_t>& alpha, uint32_t width,
-                                  uint32_t height, bool repeatS, bool repeatT) {
+                                  uint32_t height, PicaUiWrapMode wrapS, PicaUiWrapMode wrapT) {
     const size_t count = static_cast<size_t>(width) * height;
     std::vector<uint8_t> weight(alpha.begin(), alpha.end());
     std::vector<uint8_t> nextR(count), nextG(count), nextB(count), nextWeight(count);
@@ -560,8 +653,8 @@ inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint
     for (int pass = 0; pass < 2; ++pass) {
         bool anyFilled = false;
         for (uint32_t y = 0U; y < height; ++y) {
-            const uint32_t ym1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) - 1, ih, repeatT));
-            const uint32_t yp1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) + 1, ih, repeatT));
+            const uint32_t ym1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) - 1, ih, wrapT));
+            const uint32_t yp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) + 1, ih, wrapT));
             const size_t rowM = static_cast<size_t>(ym1) * width;
             const size_t rowC = static_cast<size_t>(y) * width;
             const size_t rowP = static_cast<size_t>(yp1) * width;
@@ -574,8 +667,8 @@ inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint
                     nextWeight[idx] = weight[idx];
                     continue;
                 }
-                const uint32_t xm1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(x) - 1, iw, repeatS));
-                const uint32_t xp1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(x) + 1, iw, repeatS));
+                const uint32_t xm1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(x) - 1, iw, wrapS));
+                const uint32_t xp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(x) + 1, iw, wrapS));
                 uint32_t sr = 0U, sg = 0U, sb = 0U, sumW = 0U, maxW = 0U;
                 const auto accum = [&](size_t nidx, uint32_t kernelW) noexcept {
                     const uint32_t nw = weight[nidx];
@@ -626,14 +719,19 @@ inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint
 // L1-cache-resident streaming 1-channel Smooth-Contour kernel:
 // Native-scale edge confidence map -> 4-row horizontal Mitchell ring ->
 // 3-row vertical Mitchell ring -> implicit-SDF smoothstep AA -> optional Mip1.
-inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t height, uint32_t scale, bool repeatS,
-                                 bool repeatT, uint8_t* dst, uint8_t* mip1Dst = nullptr) {
+// In WorldArtwork mode, stricter native-scale gradient and span gates restrict
+// SDF contour sharpening to hard 1-texel silhouettes so soft multi-texel
+// airbrushed clouds, haze, and feathered decals remain smooth.
+inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t height, uint32_t scale,
+                                 PicaUiWrapMode wrapS, PicaUiWrapMode wrapT, uint8_t* dst,
+                                 uint8_t* mip1Dst = nullptr, PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
     const uint32_t outW = width * scale;
     const uint32_t outH = height * scale;
     const uint32_t mip1W = outW >> 1U;
     const auto iw = static_cast<int32_t>(width);
     const auto ih = static_cast<int32_t>(height);
     const auto iOutW = static_cast<int32_t>(outW);
+    const bool wrapRepeatT = (wrapT == PicaUiWrapMode::Repeat);
 
     // 1. Identify all-zero source rows and build native-scale edge confidence map.
     std::vector<uint8_t> rowZero(height, 0U);
@@ -656,10 +754,20 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     std::vector<uint8_t> localMinMap(nativeCount, 0U);
     std::vector<uint8_t> localMaxMap(nativeCount, 0U);
     constexpr float kNativeGradScale = 1.0F / (8.0F * 255.0F);
+    const bool worldMode = (mode == PicaUiUpscaleMode::WorldArtwork);
+    const uint8_t minMaxByte = worldMode ? 204U : 140U;
+    const uint32_t minSpanByte = worldMode ? 209U : 61U;
+    const float minGrad = worldMode ? 0.44F : 0.18F;
+    const float maxEdge0 = worldMode ? 0.80F : 0.55F;
+    const float maxEdge1 = worldMode ? 0.95F : 0.78F;
+    const float spanEdge0 = worldMode ? 0.82F : 0.24F;
+    const float spanEdge1 = worldMode ? 0.96F : 0.48F;
+    const float gradEdge0 = worldMode ? 0.44F : 0.18F;
+    const float gradEdge1 = worldMode ? 0.50F : 0.40F;
 
     for (uint32_t y = 0U; y < height; ++y) {
-        const uint32_t ym1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) - 1, ih, repeatT));
-        const uint32_t yp1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(y) + 1, ih, repeatT));
+        const uint32_t ym1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) - 1, ih, wrapT));
+        const uint32_t yp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) + 1, ih, wrapT));
         if (rowZero[ym1] != 0U && rowZero[y] != 0U && rowZero[yp1] != 0U) {
             continue;
         }
@@ -668,8 +776,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         const uint8_t* rP = src + static_cast<size_t>(yp1) * width;
         const size_t rowOff = static_cast<size_t>(y) * width;
         for (uint32_t x = 0U; x < width; ++x) {
-            const uint32_t xm1 = (x > 0U) ? (x - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iw, repeatS));
-            const uint32_t xp1 = (x + 1U < width) ? (x + 1U) : static_cast<uint32_t>(WrapOrClamp(iw, iw, repeatS));
+            const uint32_t xm1 = (x > 0U) ? (x - 1U) : static_cast<uint32_t>(WrapCoord(-1, iw, wrapS));
+            const uint32_t xp1 = (x + 1U < width) ? (x + 1U) : static_cast<uint32_t>(WrapCoord(iw, iw, wrapS));
             const uint8_t p00 = rM[xm1], p01 = rM[x], p02 = rM[xp1];
             const uint8_t p10 = rC[xm1], p11 = rC[x], p12 = rC[xp1];
             const uint8_t p20 = rP[xm1], p21 = rP[x], p22 = rP[xp1];
@@ -677,20 +785,33 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
             const uint8_t mx = std::max({p00, p01, p02, p10, p11, p12, p20, p21, p22});
             localMinMap[rowOff + x] = mn;
             localMaxMap[rowOff + x] = mx;
-            // Fast skip when localMax <= 0.55 or (localMax - localMin) <= 0.24.
-            if (mx <= 140U || static_cast<uint32_t>(mx - mn) <= 61U) {
+            if (mx <= minMaxByte || static_cast<uint32_t>(mx - mn) <= minSpanByte) {
                 continue;
+            }
+            float cStep = 1.0F;
+            if (worldMode) {
+                // Require a sharp direct 1-texel alpha step in WorldArtwork mode
+                // so 2+ texel airbrushed clouds/feathers stay smoothly feathered.
+                const int32_t c = static_cast<int32_t>(p11);
+                const int32_t step4 = std::max({std::abs(c - static_cast<int32_t>(p01)),
+                                                std::abs(c - static_cast<int32_t>(p21)),
+                                                std::abs(c - static_cast<int32_t>(p10)),
+                                                std::abs(c - static_cast<int32_t>(p12))});
+                if (step4 <= 163) {
+                    continue;
+                }
+                cStep = Smoothstep(0.64F, 0.88F, static_cast<float>(step4) * kInv255);
             }
             const int32_t gx = (static_cast<int32_t>(p02) + 2 * p12 + p22) - (static_cast<int32_t>(p00) + 2 * p10 + p20);
             const int32_t gy = (static_cast<int32_t>(p20) + 2 * p21 + p22) - (static_cast<int32_t>(p00) + 2 * p01 + p02);
             const float nativeGrad = std::sqrt(static_cast<float>(gx * gx + gy * gy)) * kNativeGradScale;
-            if (nativeGrad <= 0.18F) {
+            if (nativeGrad <= minGrad) {
                 continue;
             }
-            const float cMax = Smoothstep(0.55F, 0.78F, static_cast<float>(mx) * kInv255);
-            const float cSpan = Smoothstep(0.24F, 0.48F, static_cast<float>(mx - mn) * kInv255);
-            const float cGrad = Smoothstep(0.18F, 0.40F, nativeGrad);
-            edgeConf[rowOff + x] = FloatToByte(cMax * cSpan * cGrad);
+            const float cMax = Smoothstep(maxEdge0, maxEdge1, static_cast<float>(mx) * kInv255);
+            const float cSpan = Smoothstep(spanEdge0, spanEdge1, static_cast<float>(mx - mn) * kInv255);
+            const float cGrad = Smoothstep(gradEdge0, gradEdge1, nativeGrad);
+            edgeConf[rowOff + x] = FloatToByte(cMax * cSpan * cGrad * cStep);
         }
     }
 
@@ -710,18 +831,18 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     }
     std::vector<uint16_t> vRowFirst;
     bool vRowFirstZero = true;
-    if (repeatT) {
+    if (wrapRepeatT) {
         vRowFirst.resize(outW);
     }
 
     const auto computeHRow = [&](int32_t sy, uint32_t slot) noexcept {
-        const uint32_t ry = static_cast<uint32_t>(WrapOrClamp(sy, ih, repeatT));
+        const uint32_t ry = static_cast<uint32_t>(WrapCoord(sy, ih, wrapT));
         if (rowZero[ry] != 0U) {
             hZero[slot] = true;
             return;
         }
         hZero[slot] = false;
-        FillPaddedRow(src + static_cast<size_t>(ry) * width, width, repeatS, paddedSrc.data());
+        FillPaddedRow(src + static_cast<size_t>(ry) * width, width, wrapS, paddedSrc.data());
         if (scale == 4U) {
             MitchellHorizRow4x(paddedSrc.data(), width, hRing[slot].data());
         } else {
@@ -770,36 +891,36 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
             const uint32_t sy = oy >> 2U;
             const uint32_t subY = oy & 3U;
             if (subY == 0U) {
-                ny0 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) - 1, ih, repeatT));
+                ny0 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) - 1, ih, wrapT));
                 ny1 = sy;
                 wy0 = 3U;
                 wy1 = 5U;
             } else if (subY == 1U) {
-                ny0 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) - 1, ih, repeatT));
+                ny0 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) - 1, ih, wrapT));
                 ny1 = sy;
                 wy0 = 1U;
                 wy1 = 7U;
             } else if (subY == 2U) {
                 ny0 = sy;
-                ny1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) + 1, ih, repeatT));
+                ny1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) + 1, ih, wrapT));
                 wy0 = 7U;
                 wy1 = 1U;
             } else {
                 ny0 = sy;
-                ny1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) + 1, ih, repeatT));
+                ny1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) + 1, ih, wrapT));
                 wy0 = 5U;
                 wy1 = 3U;
             }
         } else {
             const uint32_t sy = oy >> 1U;
             if ((oy & 1U) == 0U) {
-                ny0 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) - 1, ih, repeatT));
+                ny0 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) - 1, ih, wrapT));
                 ny1 = sy;
                 wy0 = 1U;
                 wy1 = 3U;
             } else {
                 ny0 = sy;
-                ny1 = static_cast<uint32_t>(WrapOrClamp(static_cast<int32_t>(sy) + 1, ih, repeatT));
+                ny1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(sy) + 1, ih, wrapT));
                 wy0 = 3U;
                 wy1 = 1U;
             }
@@ -818,9 +939,9 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                 outRow[ox] = static_cast<uint8_t>((cVal + 8U) >> 4U);
                 return;
             }
-            const uint32_t oxM1 = (ox > 0U) ? (ox - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iOutW, repeatS));
+            const uint32_t oxM1 = (ox > 0U) ? (ox - 1U) : static_cast<uint32_t>(WrapCoord(-1, iOutW, wrapS));
             const uint32_t oxP1 =
-                (ox + 1U < outW) ? (ox + 1U) : static_cast<uint32_t>(WrapOrClamp(iOutW, iOutW, repeatS));
+                (ox + 1U < outW) ? (ox + 1U) : static_cast<uint32_t>(WrapCoord(iOutW, iOutW, wrapS));
             const int32_t igx = (static_cast<int32_t>(vM[oxP1]) + 2 * vC[oxP1] + vP[oxP1]) -
                                 (static_cast<int32_t>(vM[oxM1]) + 2 * vC[oxM1] + vP[oxM1]);
             const int32_t igy = (static_cast<int32_t>(vP[oxM1]) + 2 * vP[ox] + vP[oxP1]) -
@@ -836,8 +957,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         };
 
         for (uint32_t sx = 0U; sx < width; ++sx) {
-            const uint32_t nxL = (sx > 0U) ? (sx - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iw, repeatS));
-            const uint32_t nxR = (sx + 1U < width) ? (sx + 1U) : static_cast<uint32_t>(WrapOrClamp(iw, iw, repeatS));
+            const uint32_t nxL = (sx > 0U) ? (sx - 1U) : static_cast<uint32_t>(WrapCoord(-1, iw, wrapS));
+            const uint32_t nxR = (sx + 1U < width) ? (sx + 1U) : static_cast<uint32_t>(WrapCoord(iw, iw, wrapS));
             if (scale == 4U) {
                 const uint32_t oxBase = sx * 4U;
                 // Left half (subX = 0, 1): bilinear between nxL and sx.
@@ -914,7 +1035,7 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
 
     const auto pushVRow = [&](uint32_t oy) noexcept {
         if (oy == 0U) {
-            if (repeatT) {
+            if (wrapRepeatT) {
                 vRowFirstZero = vZero[0];
                 if (!vRowFirstZero) {
                     std::memcpy(vRowFirst.data(), vRing[0].data(), static_cast<size_t>(outW) * sizeof(uint16_t));
@@ -923,7 +1044,10 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
             return;
         }
         if (oy == 1U) {
-            const uint32_t prevSlot = repeatT ? 2U : 0U;
+            // For both Clamp and MirroredRepeat, virtual row -1 equals row 0
+            // (for MirroredRepeat, taps {-2,-1,0,1} map to {1,0,0,1} and the
+            // positive/negative Mitchell weights are reversed mirrors).
+            const uint32_t prevSlot = wrapRepeatT ? 2U : 0U;
             emitOutputRow(0U, vRing[prevSlot].data(), vZero[prevSlot], vRing[0].data(), vZero[0], vRing[1].data(),
                           vZero[1]);
             return;
@@ -941,9 +1065,9 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     computeHRow(0, 2U);
     computeHRow(1, 3U);
 
-    // When repeatT is true, row -1 (which equals outH - 1) uses the exact same
+    // When wrapT == Repeat, row -1 (which equals outH - 1) uses the exact same
     // H-rows {-2, -1, 0, 1} == {h-2, h-1, 0, 1} mod h with the last positive phase.
-    if (repeatT) {
+    if (wrapRepeatT) {
         computeVRow(0U, 1U, 2U, 3U, scale == 4U ? kMitchell4xP375 : kMitchell2xP250, 2U);
     }
 
@@ -977,7 +1101,15 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     const uint32_t prevSlot = (outH - 2U) % 3U;
     const uint32_t curSlot = (outH - 1U) % 3U;
     emitOutputRow(outH - 1U, vRing[prevSlot].data(), vZero[prevSlot], vRing[curSlot].data(), vZero[curSlot],
-                  repeatT ? vRowFirst.data() : vRing[curSlot].data(), repeatT ? vRowFirstZero : vZero[curSlot]);
+                  wrapRepeatT ? vRowFirst.data() : vRing[curSlot].data(),
+                  wrapRepeatT ? vRowFirstZero : vZero[curSlot]);
+}
+
+inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t height, uint32_t scale, bool repeatS,
+                                 bool repeatT, uint8_t* dst, uint8_t* mip1Dst = nullptr,
+                                 PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+    UpscaleScalarContour(src, width, height, scale, repeatS ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp,
+                         repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, dst, mip1Dst, mode);
 }
 
 struct Rgb3 {
@@ -1025,7 +1157,8 @@ struct Rgb3 {
 // 4. 1-pixel alpha-weighted post-bleed into A == 0 borders.
 // 5. Optional Mip1 generation when base + mip1 <= 8 MiB.
 inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width, uint32_t height, uint32_t scale,
-                              bool repeatS, bool repeatT, PicaUiUpscaleResult& out) {
+                              PicaUiWrapMode wrapS, PicaUiWrapMode wrapT, PicaUiUpscaleResult& out,
+                              PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
     const uint32_t outW = width * scale;
     const uint32_t outH = height * scale;
     const size_t nativeCount = static_cast<size_t>(width) * height;
@@ -1035,6 +1168,7 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     const uint32_t mip1H = outH >> 1U;
     const uint64_t mip1Bytes = static_cast<uint64_t>(mip1W) * mip1H * 4ULL;
     const bool genMip1 = outW >= 2U && outH >= 2U && (baseBytes + mip1Bytes) <= kPicaUiMaxOutputBytes;
+    const bool wrapRepeatT = (wrapT == PicaUiWrapMode::Repeat);
 
     out.Width = outW;
     out.Height = outH;
@@ -1083,10 +1217,10 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     std::vector<uint8_t> outA;
     if (anyTranslucent) {
         outA.resize(outPixels);
-        UpscaleScalarContour(aPlane.data(), width, height, scale, repeatS, repeatT, outA.data(), nullptr);
+        UpscaleScalarContour(aPlane.data(), width, height, scale, wrapS, wrapT, outA.data(), nullptr, mode);
     }
     if (anyZeroAlpha) {
-        BleedRgbIntoZeroAlpha(rPlane, gPlane, bPlane, aPlane, width, height, repeatS, repeatT);
+        BleedRgbIntoZeroAlpha(rPlane, gPlane, bPlane, aPlane, width, height, wrapS, wrapT);
     }
 
     // Streaming Mitchell rings for R, G, B (4-row H-ring + 3-row V-ring per channel).
@@ -1101,7 +1235,7 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
         for (auto& r : vRing[ch]) {
             r.resize(outW);
         }
-        if (repeatT) {
+        if (wrapRepeatT) {
             vRowFirst[ch].resize(outW);
         }
     }
@@ -1111,9 +1245,9 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     const auto iOutW = static_cast<int32_t>(outW);
 
     const auto computeHRow = [&](int32_t sy, uint32_t slot) noexcept {
-        const uint32_t ry = static_cast<uint32_t>(WrapOrClamp(sy, ih, repeatT));
+        const uint32_t ry = static_cast<uint32_t>(WrapCoord(sy, ih, wrapT));
         for (int ch = 0; ch < 3; ++ch) {
-            FillPaddedRow(planes[ch] + static_cast<size_t>(ry) * width, width, repeatS, paddedSrc.data());
+            FillPaddedRow(planes[ch] + static_cast<size_t>(ry) * width, width, wrapS, paddedSrc.data());
             if (scale == 4U) {
                 MitchellHorizRow4x(paddedSrc.data(), width, hRing[ch][slot].data());
             } else {
@@ -1146,9 +1280,9 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
                 outRow[ox * 4U + 3U] = 0U;
                 continue;
             }
-            const uint32_t xm1 = (ox > 0U) ? (ox - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iOutW, repeatS));
+            const uint32_t xm1 = (ox > 0U) ? (ox - 1U) : static_cast<uint32_t>(WrapCoord(-1, iOutW, wrapS));
             const uint32_t xp1 =
-                (ox + 1U < outW) ? (ox + 1U) : static_cast<uint32_t>(WrapOrClamp(iOutW, iOutW, repeatS));
+                (ox + 1U < outW) ? (ox + 1U) : static_cast<uint32_t>(WrapCoord(iOutW, iOutW, wrapS));
 
             const uint16_t rMin = std::min({rM[xm1], rM[ox], rM[xp1], rC[xm1], rC[ox], rC[xp1], rP[xm1], rP[ox], rP[xp1]});
             const uint16_t rMax = std::max({rM[xm1], rM[ox], rM[xp1], rC[xm1], rC[ox], rC[xp1], rP[xm1], rP[ox], rP[xp1]});
@@ -1250,7 +1384,7 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
 
     const auto pushVRow = [&](uint32_t oy) noexcept {
         if (oy == 0U) {
-            if (repeatT) {
+            if (wrapRepeatT) {
                 for (int ch = 0; ch < 3; ++ch) {
                     std::memcpy(vRowFirst[ch].data(), vRing[ch][0].data(), static_cast<size_t>(outW) * sizeof(uint16_t));
                 }
@@ -1258,7 +1392,7 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
             return;
         }
         if (oy == 1U) {
-            const uint32_t prevSlot = repeatT ? 2U : 0U;
+            const uint32_t prevSlot = wrapRepeatT ? 2U : 0U;
             emitRgbRow(0U, vRing[0][prevSlot].data(), vRing[0][0].data(), vRing[0][1].data(),
                        vRing[1][prevSlot].data(), vRing[1][0].data(), vRing[1][1].data(), vRing[2][prevSlot].data(),
                        vRing[2][0].data(), vRing[2][1].data());
@@ -1276,7 +1410,7 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     computeHRow(-1, 1U);
     computeHRow(0, 2U);
     computeHRow(1, 3U);
-    if (repeatT) {
+    if (wrapRepeatT) {
         computeVRow(0U, 1U, 2U, 3U, scale == 4U ? kMitchell4xP375 : kMitchell2xP250, 2U);
     }
 
@@ -1309,10 +1443,10 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     const uint32_t prevSlot = (outH - 2U) % 3U;
     const uint32_t curSlot = (outH - 1U) % 3U;
     emitRgbRow(outH - 1U, vRing[0][prevSlot].data(), vRing[0][curSlot].data(),
-               repeatT ? vRowFirst[0].data() : vRing[0][curSlot].data(), vRing[1][prevSlot].data(),
-               vRing[1][curSlot].data(), repeatT ? vRowFirst[1].data() : vRing[1][curSlot].data(),
+               wrapRepeatT ? vRowFirst[0].data() : vRing[0][curSlot].data(), vRing[1][prevSlot].data(),
+               vRing[1][curSlot].data(), wrapRepeatT ? vRowFirst[1].data() : vRing[1][curSlot].data(),
                vRing[2][prevSlot].data(), vRing[2][curSlot].data(),
-               repeatT ? vRowFirst[2].data() : vRing[2][curSlot].data());
+               wrapRepeatT ? vRowFirst[2].data() : vRing[2][curSlot].data());
 
     // 1-pixel alpha-weighted RGB post-bleed into adjacent A == 0 border texels
     // (alpha stays 0; order-independent since only A == 0 pixels are written
@@ -1320,9 +1454,9 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     if (anyTranslucent) {
         const auto iOutH = static_cast<int32_t>(outH);
         for (uint32_t y = 0U; y < outH; ++y) {
-            const uint32_t ym1 = (y > 0U) ? (y - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iOutH, repeatT));
+            const uint32_t ym1 = (y > 0U) ? (y - 1U) : static_cast<uint32_t>(WrapCoord(-1, iOutH, wrapT));
             const uint32_t yp1 =
-                (y + 1U < outH) ? (y + 1U) : static_cast<uint32_t>(WrapOrClamp(iOutH, iOutH, repeatT));
+                (y + 1U < outH) ? (y + 1U) : static_cast<uint32_t>(WrapCoord(iOutH, iOutH, wrapT));
             const uint8_t* rM = out.Rgba8.data() + static_cast<size_t>(ym1) * outW * 4U;
             uint8_t* rC = out.Rgba8.data() + static_cast<size_t>(y) * outW * 4U;
             const uint8_t* rP = out.Rgba8.data() + static_cast<size_t>(yp1) * outW * 4U;
@@ -1330,9 +1464,9 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
                 if (rC[x * 4U + 3U] != 0U) {
                     continue;
                 }
-                const uint32_t xm1 = (x > 0U) ? (x - 1U) : static_cast<uint32_t>(WrapOrClamp(-1, iOutW, repeatS));
+                const uint32_t xm1 = (x > 0U) ? (x - 1U) : static_cast<uint32_t>(WrapCoord(-1, iOutW, wrapS));
                 const uint32_t xp1 =
-                    (x + 1U < outW) ? (x + 1U) : static_cast<uint32_t>(WrapOrClamp(iOutW, iOutW, repeatS));
+                    (x + 1U < outW) ? (x + 1U) : static_cast<uint32_t>(WrapCoord(iOutW, iOutW, wrapS));
                 uint32_t sr = 0U, sg = 0U, sb = 0U, sumW = 0U;
                 const auto accum = [&](const uint8_t* row, uint32_t nx, uint32_t k) noexcept {
                     const uint32_t a = row[nx * 4U + 3U];
@@ -1372,14 +1506,21 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
     }
 }
 
+inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width, uint32_t height, uint32_t scale,
+                              bool repeatS, bool repeatT, PicaUiUpscaleResult& out,
+                              PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+    UpscaleColorRgba8(srcRgba8, width, height, scale, repeatS ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp,
+                      repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, out, mode);
+}
+
 } // namespace Detail
 
 // Upscale a decoded RGBA8 2D UI, font, or artwork texture using the
 // format-specialized pipeline for `nativeFormat` by `scale` (2 or 4).
 // Returns false on invalid dimensions or scale.
 inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t nativeFormat, uint32_t width,
-                                   uint32_t height, uint32_t scale, bool repeatS, bool repeatT,
-                                   PicaUiUpscaleResult& out) {
+                                   uint32_t height, uint32_t scale, PicaUiWrapMode wrapS, PicaUiWrapMode wrapT,
+                                   PicaUiUpscaleResult& out, PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
     const size_t nativePixels = static_cast<size_t>(width) * height;
     const size_t expectedBytes = nativePixels * 4U;
     if ((scale != 2U && scale != 4U) || width == 0U || height == 0U || srcRgba8.size() < expectedBytes) {
@@ -1388,7 +1529,7 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
 
     const PicaUiUpscaleFormat outFormat = PicaUiUpscaleFormatForNative(nativeFormat);
     if (outFormat == PicaUiUpscaleFormat::Rgba8) {
-        Detail::UpscaleColorRgba8(srcRgba8, width, height, scale, repeatS, repeatT, out);
+        Detail::UpscaleColorRgba8(srcRgba8, width, height, scale, wrapS, wrapT, out, mode);
         return true;
     }
 
@@ -1423,8 +1564,8 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
         for (size_t i = 0U; i < nativePixels; ++i) {
             plane[i] = srcRgba8[i * 4U + chOffset];
         }
-        Detail::UpscaleScalarContour(plane.data(), width, height, scale, repeatS, repeatT, out.CompactPixels.data(),
-                                     genMip1 ? out.Mip1Pixels.data() : nullptr);
+        Detail::UpscaleScalarContour(plane.data(), width, height, scale, wrapS, wrapT, out.CompactPixels.data(),
+                                     genMip1 ? out.Mip1Pixels.data() : nullptr, mode);
         return true;
     }
 
@@ -1471,16 +1612,16 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
     }
 
     if (anyZeroAlpha) {
-        Detail::BleedPlaneIntoZeroAlpha(lPlane, aPlane, width, height, repeatS, repeatT);
+        Detail::BleedPlaneIntoZeroAlpha(lPlane, aPlane, width, height, wrapS, wrapT);
     }
 
     std::vector<uint8_t> outL(outPixels);
-    Detail::UpscaleScalarContour(lPlane.data(), width, height, scale, repeatS, repeatT, outL.data(), nullptr);
+    Detail::UpscaleScalarContour(lPlane.data(), width, height, scale, wrapS, wrapT, outL.data(), nullptr, mode);
 
     std::vector<uint8_t> outA;
     if (anyTranslucent) {
         outA.resize(outPixels);
-        Detail::UpscaleScalarContour(aPlane.data(), width, height, scale, repeatS, repeatT, outA.data(), nullptr);
+        Detail::UpscaleScalarContour(aPlane.data(), width, height, scale, wrapS, wrapT, outA.data(), nullptr, mode);
     }
 
     // Interleave L and A into RG8 output.
@@ -1526,11 +1667,26 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
     return true;
 }
 
+inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t nativeFormat, uint32_t width,
+                                   uint32_t height, uint32_t scale, bool repeatS, bool repeatT,
+                                   PicaUiUpscaleResult& out, PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+    return UpscalePicaUiForFormat(srcRgba8, nativeFormat, width, height, scale,
+                                  repeatS ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp,
+                                  repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, out, mode);
+}
+
 // Upscale an RGBA8 2D UI or artwork texture by `scale` (2 or 4) into RGBA8 output.
 // Returns false on invalid dimensions or scale == 1.
 inline bool UpscalePicaUiRgba8(std::span<const uint8_t> srcRgba8, uint32_t width, uint32_t height, uint32_t scale,
-                               bool repeatS, bool repeatT, PicaUiUpscaleResult& out) {
-    return UpscalePicaUiForFormat(srcRgba8, 0U, width, height, scale, repeatS, repeatT, out);
+                               PicaUiWrapMode wrapS, PicaUiWrapMode wrapT, PicaUiUpscaleResult& out,
+                               PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+    return UpscalePicaUiForFormat(srcRgba8, 0U, width, height, scale, wrapS, wrapT, out, mode);
+}
+
+inline bool UpscalePicaUiRgba8(std::span<const uint8_t> srcRgba8, uint32_t width, uint32_t height, uint32_t scale,
+                               bool repeatS, bool repeatT, PicaUiUpscaleResult& out,
+                               PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+    return UpscalePicaUiForFormat(srcRgba8, 0U, width, height, scale, repeatS, repeatT, out, mode);
 }
 
 struct PicaUiUpscaleKey {
@@ -1538,7 +1694,7 @@ struct PicaUiUpscaleKey {
     uint16_t Width = 0U;
     uint16_t Height = 0U;
     uint8_t Scale = 1U;
-    uint8_t WrapFlags = 0U; // bit 0 = repeatS, bit 1 = repeatT
+    uint8_t WrapFlags = 0U; // MakePicaUiUpscaleFlags (wrap S/T + UI/WorldArtwork mode)
     uint8_t NativeFormat = 0U;
 
     bool operator==(const PicaUiUpscaleKey&) const = default;
@@ -1637,7 +1793,7 @@ class PicaUiUpscaleWorker {
         job.NativeFormat = nativeFormat;
         job.Rgba8.assign(baseRgba8.begin(), baseRgba8.begin() + static_cast<std::ptrdiff_t>(expected));
         mPendingKeys.insert(key);
-        mJobs.push_back(std::move(job));
+        EnqueueJobLocked(std::move(job));
         EnsureStartedLocked();
         mWorkAvailable.notify_one();
         return true;
@@ -1664,7 +1820,7 @@ class PicaUiUpscaleWorker {
         job.Decoder = decoder;
         job.NativeBytes.assign(nativeBytes.begin(), nativeBytes.end());
         mPendingKeys.insert(key);
-        mJobs.push_back(std::move(job));
+        EnqueueJobLocked(std::move(job));
         EnsureStartedLocked();
         mWorkAvailable.notify_one();
         return true;
@@ -1710,6 +1866,20 @@ class PicaUiUpscaleWorker {
         std::vector<uint8_t> NativeBytes;
     };
 
+    void EnqueueJobLocked(Job&& job) {
+        // Keep 2D UI/HUD/font jobs ahead of queued background world-artwork
+        // jobs (preserving FIFO order within each class).
+        if (PicaUiUpscaleModeFromFlags(job.Key.WrapFlags) == PicaUiUpscaleMode::Ui) {
+            auto it = mJobs.begin();
+            while (it != mJobs.end() && PicaUiUpscaleModeFromFlags(it->Key.WrapFlags) == PicaUiUpscaleMode::Ui) {
+                ++it;
+            }
+            mJobs.insert(it, std::move(job));
+        } else {
+            mJobs.push_back(std::move(job));
+        }
+    }
+
     void EnsureStartedLocked() {
         if (!mWorker.joinable() && !mStopping) {
             mWorker = std::thread([this] { WorkerMain(); });
@@ -1746,10 +1916,11 @@ class PicaUiUpscaleWorker {
                 }
             }
             if (!job.Rgba8.empty()) {
-                const bool repeatS = (job.Key.WrapFlags & 1U) != 0U;
-                const bool repeatT = (job.Key.WrapFlags & 2U) != 0U;
+                const PicaUiWrapMode wrapS = PicaUiWrapSFromFlags(job.Key.WrapFlags);
+                const PicaUiWrapMode wrapT = PicaUiWrapTFromFlags(job.Key.WrapFlags);
+                const PicaUiUpscaleMode mode = PicaUiUpscaleModeFromFlags(job.Key.WrapFlags);
                 ok = UpscalePicaUiForFormat(job.Rgba8, job.NativeFormat, job.Key.Width, job.Key.Height, job.Key.Scale,
-                                            repeatS, repeatT, result);
+                                            wrapS, wrapT, result, mode);
             }
 
             std::scoped_lock lock(mMutex);

@@ -275,6 +275,8 @@ int main(int argc, char** argv) {
     Sm3dlNativeGame::RegisterSm3dlTitleHooks();
 #endif
     Fast::Deko3d::SetSwitchRootDir(StarboardCtr::GetTitleHooks().Identity.SwitchRootDir);
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(
+        StarboardCtr::GetTitleHooks().UpscaleUnmipmappedWorldTextures);
     {
         const auto& titleHooks = StarboardCtr::GetTitleHooks();
         if (!titleHooks.TextureHashAliases.empty()) {

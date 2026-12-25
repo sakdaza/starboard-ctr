@@ -200,7 +200,7 @@ struct PicaTextureKey {
     bool MinLinear = false;
     bool MagLinear = false;
     bool MipLinear = false;
-    bool Upscaled = false;
+    uint8_t UpscaleMode = 0; // 0 = native, 1 = 2D UI upscale, 2 = 2D world artwork upscale
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0;
     uint8_t MaxMipLevel = 0;
@@ -235,7 +235,7 @@ struct PicaTextureKey {
                     (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
                     (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
                     (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
-                    (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)));
+                    (static_cast<uint32_t>(UpscaleMode) ^ static_cast<uint32_t>(other.UpscaleMode)));
             return diff == 0U;
         }
         const uint32_t diff =
@@ -249,7 +249,7 @@ struct PicaTextureKey {
             (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
             (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
             (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
-            (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)) |
+            (static_cast<uint32_t>(UpscaleMode) ^ static_cast<uint32_t>(other.UpscaleMode)) |
             (static_cast<uint32_t>(static_cast<uint16_t>(LodBiasRaw)) ^
              static_cast<uint32_t>(static_cast<uint16_t>(other.LodBiasRaw))) |
             (static_cast<uint32_t>(MinMipLevel) ^ static_cast<uint32_t>(other.MinMipLevel)) |
@@ -269,7 +269,7 @@ struct PicaTextureKeyHash {
         mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
         mix((static_cast<uint64_t>(key.Format) << 24U) | (static_cast<uint64_t>(key.Type) << 16U) |
             (static_cast<uint64_t>(key.WrapS) << 8U) | key.WrapT);
-        mix((static_cast<uint64_t>(key.Upscaled) << 3U) | (static_cast<uint64_t>(key.MinLinear) << 2U) |
+        mix((static_cast<uint64_t>(key.UpscaleMode) << 3U) | (static_cast<uint64_t>(key.MinLinear) << 2U) |
             (static_cast<uint64_t>(key.MagLinear) << 1U) | static_cast<uint64_t>(key.MipLinear));
         mix((static_cast<uint64_t>(key.BorderColor) << 32U) |
             (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 16U) |
@@ -280,7 +280,7 @@ struct PicaTextureKeyHash {
 
 [[nodiscard]] constexpr PicaTextureKey MakePicaTextureKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint64_t contentHash,
-                                                          bool upscaled = false) noexcept {
+                                                          uint8_t upscaleMode = 0U) noexcept {
     const uint32_t borderColor =
         (MapPicaWrap(texture.NativeWrapS) == PicaWrap::ClampToBorder ||
          MapPicaWrap(texture.NativeWrapT) == PicaWrap::ClampToBorder)
@@ -288,7 +288,7 @@ struct PicaTextureKeyHash {
             : 0U;
     return {contentHash,         texture.PhysicalAddress, texture.Width,     texture.Height,
             texture.NativeFormat, texture.NativeType,     texture.NativeWrapS, texture.NativeWrapT,
-            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaled,
+            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaleMode,
             texture.LodBiasRaw,  texture.MinMipLevel,     texture.MaxMipLevel, borderColor};
 }
 
@@ -349,9 +349,11 @@ struct PicaImageKeyHash {
 }
 
 [[nodiscard]] constexpr PicaImageKey MakePicaUpscaledImageKey(const Renderer3ds::PicaTextureView& texture,
-                                                              uint64_t contentHash) noexcept {
+                                                              uint64_t contentHash,
+                                                              uint8_t upscaleFlags = 0U,
+                                                              uint8_t upscaleScale = 0U) noexcept {
     return {contentHash, texture.Width, texture.Height, texture.NativeFormat, texture.NativeType,
-            1U,          0U,            0U,             false,                true};
+            1U,          upscaleFlags,  upscaleScale,   false,                true};
 }
 
 // Identity of one guest VRAM/FCRAM texture slot independent of its pixel bytes.
@@ -431,6 +433,81 @@ inline constexpr uint32_t kPicaDynamicAddressMaxVersions = 8U;
                                                                uint64_t currentFrame) noexcept {
     return !isReplacement && !isUpscaled && targetPhysicalAddress != 0U &&
            entryPhysicalAddress == targetPhysicalAddress && lastUsedFrame < currentFrame;
+}
+
+// Per-address stability tracking for title-opt-in 2D world texture upscaling:
+// - Waits until a world texture stays unchanged across multiple distinct frames
+//   before queuing async CPU upscaling, so 1-frame transient or per-frame
+//   rewritten animated VRAM atlases never enter the upscaler queue.
+// - Marks an address dynamically rewritten whenever its content hash changes
+//   again within kPicaWorldDynamicRewriteWindowFrames, excluding it until it
+//   remains static across kPicaWorldDynamicCooldownFrames (allowing clean
+//   recovery after level/area transitions that reuse the same guest address).
+inline constexpr uint64_t kPicaWorldUpscaleMinStableFrames = 6U;
+inline constexpr uint32_t kPicaWorldUpscaleMinObservedFrames = 4U;
+inline constexpr uint64_t kPicaWorldDynamicRewriteWindowFrames = 90U;
+inline constexpr uint64_t kPicaWorldDynamicCooldownFrames = 180U;
+
+struct PicaAddressStability {
+    uint64_t LastHash = 0U;
+    uint64_t FirstSeenFrame = 0U;
+    uint64_t LastSeenFrame = 0U;
+    uint64_t LastChangeFrame = 0U;
+    uint32_t ObservedFrames = 0U;
+    uint32_t RapidChanges = 0U;
+    bool Valid = false;
+};
+
+constexpr void ObservePicaAddressStability(PicaAddressStability& state, uint64_t contentHash,
+                                           uint64_t frame) noexcept {
+    if (!state.Valid) {
+        state.Valid = true;
+        state.LastHash = contentHash;
+        state.FirstSeenFrame = frame;
+        state.LastSeenFrame = frame;
+        state.LastChangeFrame = frame;
+        state.ObservedFrames = 1U;
+        state.RapidChanges = 0U;
+        return;
+    }
+    if (state.LastHash == contentHash) {
+        if (frame > state.LastSeenFrame) {
+            state.LastSeenFrame = frame;
+            if (state.ObservedFrames < 0xFFFFFFFFU) {
+                ++state.ObservedFrames;
+            }
+            if (state.RapidChanges > 0U && frame >= state.LastChangeFrame + kPicaWorldDynamicCooldownFrames) {
+                state.RapidChanges = 0U;
+            }
+        }
+        return;
+    }
+    if (frame <= state.LastChangeFrame + kPicaWorldDynamicRewriteWindowFrames) {
+        if (state.RapidChanges < 0xFFFFFFFFU) {
+            ++state.RapidChanges;
+        }
+    } else {
+        state.RapidChanges = 0U;
+    }
+    state.LastHash = contentHash;
+    state.FirstSeenFrame = frame;
+    state.LastSeenFrame = frame;
+    state.LastChangeFrame = frame;
+    state.ObservedFrames = 1U;
+}
+
+[[nodiscard]] constexpr bool IsPicaAddressDynamic(const PicaAddressStability& state, uint64_t frame) noexcept {
+    return state.Valid && state.RapidChanges > 0U &&
+           frame < state.LastChangeFrame + kPicaWorldDynamicCooldownFrames;
+}
+
+[[nodiscard]] constexpr bool IsPicaAddressStableForWorldUpscale(const PicaAddressStability& state,
+                                                                uint64_t contentHash, uint64_t frame) noexcept {
+    if (!state.Valid || state.LastHash != contentHash || IsPicaAddressDynamic(state, frame)) {
+        return false;
+    }
+    return state.ObservedFrames >= kPicaWorldUpscaleMinObservedFrames &&
+           frame >= state.FirstSeenFrame + kPicaWorldUpscaleMinStableFrames;
 }
 
 enum class PicaTextureUse : uint8_t {
@@ -2050,6 +2127,21 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
         return false;
     }
     return !effectiveDepthTest;
+}
+
+// Pure draw-level gate for title-opt-in async upscaling of static unmipmapped
+// world/background/tileset textures. Separate from IsPica2dUiOrArtworkDrawPlan
+// so 3D-only FXAA/post-pass classification and HD texture pack UI flags stay
+// completely unchanged.
+[[nodiscard]] inline bool IsPicaWorldUpscaleDrawPlan(const Renderer3ds::PicaDrawView& draw, bool is2dUi,
+                                                     bool worldUpscaleEnabled) noexcept {
+    if (!worldUpscaleEnabled || is2dUi || draw.DepthOnly) {
+        return false;
+    }
+    if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
+        return false;
+    }
+    return true;
 }
 
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI

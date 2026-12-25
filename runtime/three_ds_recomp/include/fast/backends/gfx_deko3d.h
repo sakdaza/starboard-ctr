@@ -49,6 +49,10 @@ inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
     static std::atomic<uint8_t> shift{0U};
     return shift;
 }
+inline std::atomic<bool>& UpscaleUnmipmappedWorldTexturesFlag() noexcept {
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
 inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
     static std::atomic<bool> finished{false};
     return finished;
@@ -134,6 +138,16 @@ inline void SetTexturePackDownscaleShift(uint8_t shift) noexcept {
 
 [[nodiscard]] inline uint8_t TexturePackDownscaleShift() noexcept {
     return detail::TexturePackDownscaleShiftValue().load(std::memory_order_acquire);
+}
+
+// Title opt-in for async upscaling of static unmipmapped (mipLevels == 1)
+// world/background/tileset textures (<= 512x512, capped at 1024x1024).
+inline void SetUpscaleUnmipmappedWorldTextures(bool enabled) noexcept {
+    detail::UpscaleUnmipmappedWorldTexturesFlag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool UpscaleUnmipmappedWorldTextures() noexcept {
+    return detail::UpscaleUnmipmappedWorldTexturesFlag().load(std::memory_order_acquire);
 }
 
 // Pure parser for config/hd_texture_scale and SM3DL_HD_TEXTURE_SCALE:

@@ -2549,6 +2549,108 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.Stencil.Enabled = false;
     Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 0 depthless without stencil is 2D");
   }
+
+  // Title-opt-in unmipmapped world texture upscaling: off by default, keeps
+  // 2D UI / FXAA classification separate, and excludes dynamic VRAM rewrites.
+  {
+    Require(!Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "world texture upscaling defaults to false for 3D titles");
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(true);
+    Require(Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "SetUpscaleUnmipmappedWorldTextures(true) enables opt-in world upscaling");
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(false);
+    Require(!Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "SetUpscaleUnmipmappedWorldTextures(false) restores default");
+
+    auto worldDraw = makeDraw();
+    worldDraw.WidescreenPlacement = 1U;
+    worldDraw.DepthTestEnabled = true;
+    worldDraw.DepthWriteEnabled = true;
+    worldDraw.DepthCompare = Compare::LessOrEqual;
+    const bool is2d = IsPica2dUiOrArtworkDrawPlan(worldDraw);
+    Require(!is2d && IsPica3dWorldDrawForFxaa(worldDraw, is2d, false),
+            "depth-tested world draw stays 3D for FXAA regardless of world upscaling");
+    Require(!IsPicaWorldUpscaleDrawPlan(worldDraw, is2d, false),
+            "world upscaling draw plan stays false when title opt-in is off");
+    Require(IsPicaWorldUpscaleDrawPlan(worldDraw, is2d, true),
+            "depth-tested top-screen draw is eligible for opt-in world upscaling");
+    Require(!IsPicaWorldUpscaleDrawPlan(worldDraw, true, true),
+            "2D UI draws stay on the UI upscale path rather than world path");
+    auto depthOnly = worldDraw;
+    depthOnly.DepthOnly = true;
+    Require(!IsPicaWorldUpscaleDrawPlan(depthOnly, false, true),
+            "depth-only prepass draw never requests world upscaling");
+    auto smallRtt = worldDraw;
+    smallRtt.FramebufferWidth = 128U;
+    smallRtt.FramebufferHeight = 128U;
+    Require(!IsPicaWorldUpscaleDrawPlan(smallRtt, false, true),
+            "small offscreen target never requests world upscaling");
+
+    // Texture & upscaled image keys distinguish native/UI/world modes and wrap variants.
+    Fast::Renderer3ds::PicaTextureView tex{};
+    tex.PhysicalAddress = 0x18120000U;
+    tex.Width = 256U;
+    tex.Height = 128U;
+    tex.NativeFormat = 13U;
+    tex.NativeWrapT = 3U;
+    const auto tkNative = MakePicaTextureKey(tex, 0xABCDU, 0U);
+    const auto tkUi = MakePicaTextureKey(tex, 0xABCDU, 1U);
+    const auto tkWorld = MakePicaTextureKey(tex, 0xABCDU, 2U);
+    Require(!(tkNative == tkUi) && !(tkUi == tkWorld) && !(tkNative == tkWorld),
+            "PicaTextureKey distinguishes native, UI upscale, and world upscale modes");
+    const auto ikClamp = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x10U, 4U);
+    const auto ikMirror = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x18U, 4U);
+    const auto ikScale2 = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x18U, 2U);
+    Require(!(ikClamp == ikMirror) && !(ikMirror == ikScale2),
+            "MakePicaUpscaledImageKey distinguishes wrap/mode flags and scale");
+
+    // Per-address stability tracker: static textures settle after 6 frames / 4 observations,
+    // dynamic per-frame or cyclic rewrites are excluded immediately, and level transitions recover.
+    PicaAddressStability staticAddr{};
+    for (uint64_t f = 100U; f <= 105U; ++f) {
+      ObservePicaAddressStability(staticAddr, 0x1111ULL, f);
+      ObservePicaAddressStability(staticAddr, 0x1111ULL, f); // repeated draws in same frame
+      Require(!IsPicaAddressDynamic(staticAddr, f) &&
+                  !IsPicaAddressStableForWorldUpscale(staticAddr, 0x1111ULL, f),
+              "static world texture waits for stability settling window");
+    }
+    ObservePicaAddressStability(staticAddr, 0x1111ULL, 106U);
+    Require(!IsPicaAddressDynamic(staticAddr, 106U) &&
+                IsPicaAddressStableForWorldUpscale(staticAddr, 0x1111ULL, 106U),
+            "static world texture becomes eligible after settling window");
+
+    // Level transition reuse of the same guest address after > 90 frames recovers cleanly.
+    ObservePicaAddressStability(staticAddr, 0x2222ULL, 300U);
+    Require(!IsPicaAddressDynamic(staticAddr, 300U) &&
+                !IsPicaAddressStableForWorldUpscale(staticAddr, 0x2222ULL, 300U),
+            "level transition hash change resets settling without flagging dynamic");
+    for (uint64_t f = 301U; f <= 306U; ++f) {
+      ObservePicaAddressStability(staticAddr, 0x2222ULL, f);
+    }
+    Require(IsPicaAddressStableForWorldUpscale(staticAddr, 0x2222ULL, 306U),
+            "level-transition texture settles and becomes eligible again");
+
+    // Dynamically rewritten animated VRAM atlas (changes every 2 frames or ping-pongs A<->B).
+    PicaAddressStability dynAddr{};
+    ObservePicaAddressStability(dynAddr, 0xAAAAULL, 50U);
+    ObservePicaAddressStability(dynAddr, 0xBBBBULL, 52U);
+    Require(IsPicaAddressDynamic(dynAddr, 52U) &&
+                !IsPicaAddressStableForWorldUpscale(dynAddr, 0xBBBBULL, 52U),
+            "rapid per-address rewrite immediately flags dynamic and blocks world upscaling");
+    for (uint64_t f = 54U; f < 100U; f += 2U) {
+      const uint64_t h = ((f / 2U) & 1U) != 0U ? 0xAAAAULL : 0xBBBBULL;
+      ObservePicaAddressStability(dynAddr, h, f);
+      Require(IsPicaAddressDynamic(dynAddr, f) && !IsPicaAddressStableForWorldUpscale(dynAddr, h, f),
+              "cyclic ping-pong animated atlas stays excluded from world upscaling");
+    }
+    // After staying completely unchanged for >= kPicaWorldDynamicCooldownFrames, address cools down.
+    for (uint64_t f = 100U; f <= 300U; f += 20U) {
+      ObservePicaAddressStability(dynAddr, 0xCCCCULL, f);
+    }
+    Require(!IsPicaAddressDynamic(dynAddr, 300U) &&
+                IsPicaAddressStableForWorldUpscale(dynAddr, 0xCCCCULL, 300U),
+            "previously dynamic address recovers once static across full cooldown window");
+  }
 }
 
 void TestCompiledDkshRamCache() {

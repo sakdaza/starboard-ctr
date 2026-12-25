@@ -597,6 +597,234 @@ int main() {
         Check(worker.State(kFail) == PicaUiUpscaleState::Missing, "Clear resets failed keys");
     }
 
+    // 14. World-artwork scale factor policy (<= 512x512, capped at 1024x1024 output, unmipmapped only).
+    {
+        Check(PicaWorldUpscaleFactor(256U, 128U, 2U, 13U) == 1U, "mipmapped world texture stays 1x");
+        Check(PicaWorldUpscaleFactor(8U, 64U, 1U, 13U) == 1U, "tiny world strip stays 1x");
+        Check(PicaWorldUpscaleFactor(1024U, 1024U, 1U, 13U) == 1U, "1024x1024 atlas stays 1x");
+        Check(PicaWorldUpscaleFactor(64U, 1024U, 1U, 13U) == 1U, "64x1024 >512 side stays 1x");
+        Check(PicaWorldUpscaleFactor(16U, 16U, 1U, 13U) == 4U, "16x16 world sprite upscales 4x");
+        Check(PicaWorldUpscaleFactor(128U, 32U, 1U, 13U) == 4U, "128x32 background cloud upscales 4x");
+        Check(PicaWorldUpscaleFactor(256U, 128U, 1U, 13U) == 4U, "256x128 background sheet upscales 4x");
+        Check(PicaWorldUpscaleFactor(256U, 256U, 1U, 13U) == 4U, "256x256 sheet upscales 4x");
+        Check(PicaWorldUpscaleFactor(512U, 256U, 1U, 13U) == 2U, "512x256 background sheet upscales 2x");
+        Check(PicaWorldUpscaleFactor(512U, 512U, 1U, 13U) == 2U, "512x512 tileset upscales 2x");
+        Check(PicaWorldUpscaleFactor(512U, 512U, 1U, 11U) == 2U, "512x512 single-channel world mask caps at 2x (1024x1024)");
+
+        bool worldWithinCaps = true;
+        const uint32_t dims[] = {16U, 32U, 64U, 128U, 256U, 512U, 1024U};
+        for (uint8_t fmt = 0U; fmt <= 13U; ++fmt) {
+            for (const uint32_t w : dims) {
+                for (const uint32_t h : dims) {
+                    const uint32_t s = PicaWorldUpscaleFactor(w, h, 1U, fmt);
+                    if (s > 1U) {
+                        const uint32_t outW = w * s;
+                        const uint32_t outH = h * s;
+                        const uint64_t rgbaBytes = static_cast<uint64_t>(outW) * outH * 4ULL;
+                        if (outW > 1024U || outH > 1024U || rgbaBytes > (4ULL << 20)) {
+                            worldWithinCaps = false;
+                        }
+                    }
+                }
+            }
+        }
+        Check(worldWithinCaps, "every world upscale output fits <= 1024x1024 and <= 4 MiB base RGBA8");
+    }
+
+    // 15. Wrap flag encoding backwards compatibility and MirroredRepeat coordinate reflection.
+    {
+        Check(PicaUiWrapSFromFlags(0U) == PicaUiWrapMode::Clamp &&
+                  PicaUiWrapTFromFlags(0U) == PicaUiWrapMode::Clamp &&
+                  PicaUiUpscaleModeFromFlags(0U) == PicaUiUpscaleMode::Ui,
+              "legacy WrapFlags=0 decodes Clamp/Clamp/Ui");
+        Check(PicaUiWrapSFromFlags(3U) == PicaUiWrapMode::Repeat &&
+                  PicaUiWrapTFromFlags(3U) == PicaUiWrapMode::Repeat &&
+                  PicaUiUpscaleModeFromFlags(3U) == PicaUiUpscaleMode::Ui,
+              "legacy WrapFlags=3 decodes Repeat/Repeat/Ui");
+        const uint8_t mirWorld =
+            MakePicaUiUpscaleFlags(PicaUiWrapMode::Repeat, PicaUiWrapMode::MirroredRepeat, PicaUiUpscaleMode::WorldArtwork);
+        Check(PicaUiWrapSFromFlags(mirWorld) == PicaUiWrapMode::Repeat &&
+                  PicaUiWrapTFromFlags(mirWorld) == PicaUiWrapMode::MirroredRepeat &&
+                  PicaUiUpscaleModeFromFlags(mirWorld) == PicaUiUpscaleMode::WorldArtwork,
+              "MakePicaUiUpscaleFlags round-trips MirroredRepeat and WorldArtwork");
+
+        Check(Detail::WrapCoord(-2, 4, PicaUiWrapMode::MirroredRepeat) == 1 &&
+                  Detail::WrapCoord(-1, 4, PicaUiWrapMode::MirroredRepeat) == 0 &&
+                  Detail::WrapCoord(0, 4, PicaUiWrapMode::MirroredRepeat) == 0 &&
+                  Detail::WrapCoord(3, 4, PicaUiWrapMode::MirroredRepeat) == 3 &&
+                  Detail::WrapCoord(4, 4, PicaUiWrapMode::MirroredRepeat) == 3 &&
+                  Detail::WrapCoord(5, 4, PicaUiWrapMode::MirroredRepeat) == 2 &&
+                  Detail::WrapCoord(7, 4, PicaUiWrapMode::MirroredRepeat) == 0 &&
+                  Detail::WrapCoord(8, 4, PicaUiWrapMode::MirroredRepeat) == 0 &&
+                  Detail::WrapCoord(-1, 1, PicaUiWrapMode::MirroredRepeat) == 0 &&
+                  Detail::WrapCoord(1, 1, PicaUiWrapMode::MirroredRepeat) == 0,
+              "WrapCoord MirroredRepeat reflects seamlessly at both ends");
+    }
+
+    // 16. MirroredRepeat zero-seam bit-exactness: upscaling a WxH texture with
+    // MirroredRepeat on both axes must match the top-left quadrant of upscaling
+    // its 2Wx2H mirror-tiled expansion with Repeat on both axes bit-for-bit.
+    {
+        constexpr uint32_t kW = 16U;
+        constexpr uint32_t kH = 16U;
+        auto src = MakeRgba(kW, kH, 0U, 0U, 0U, 0U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const bool inside = (x + y / 2U) >= 4U && (x < 13U || y < 10U);
+                const size_t i = (static_cast<size_t>(y) * kW + x) * 4U;
+                if (inside) {
+                    src[i + 0U] = static_cast<uint8_t>(60U + x * 11U);
+                    src[i + 1U] = static_cast<uint8_t>(200U - y * 8U);
+                    src[i + 2U] = static_cast<uint8_t>(((x + y) & 2U) != 0U ? 230U : 70U);
+                    src[i + 3U] = 255U;
+                }
+            }
+        }
+        auto tiled = MakeRgba(kW * 2U, kH * 2U, 0U, 0U, 0U, 0U);
+        for (uint32_t y = 0U; y < kH * 2U; ++y) {
+            const uint32_t sy = (y < kH) ? y : (kH * 2U - 1U - y);
+            for (uint32_t x = 0U; x < kW * 2U; ++x) {
+                const uint32_t sx = (x < kW) ? x : (kW * 2U - 1U - x);
+                const size_t di = (static_cast<size_t>(y) * (kW * 2U) + x) * 4U;
+                const size_t si = (static_cast<size_t>(sy) * kW + sx) * 4U;
+                for (size_t c = 0U; c < 4U; ++c) {
+                    tiled[di + c] = src[si + c];
+                }
+            }
+        }
+        for (const uint32_t scale : {2U, 4U}) {
+            for (const PicaUiUpscaleMode mode : {PicaUiUpscaleMode::Ui, PicaUiUpscaleMode::WorldArtwork}) {
+                PicaUiUpscaleResult mirOut;
+                PicaUiUpscaleResult repOut;
+                Check(UpscalePicaUiRgba8(src, kW, kH, scale, PicaUiWrapMode::MirroredRepeat,
+                                         PicaUiWrapMode::MirroredRepeat, mirOut, mode),
+                      "MirroredRepeat upscale succeeds");
+                Check(UpscalePicaUiRgba8(tiled, kW * 2U, kH * 2U, scale, PicaUiWrapMode::Repeat,
+                                         PicaUiWrapMode::Repeat, repOut, mode),
+                      "2x2 mirror-tiled Repeat reference upscale succeeds");
+                bool bitExact = true;
+                for (uint32_t y = 0U; y < kH * scale && bitExact; ++y) {
+                    for (uint32_t x = 0U; x < kW * scale * 4U; ++x) {
+                        const uint8_t a = mirOut.Rgba8[static_cast<size_t>(y) * (kW * scale * 4U) + x];
+                        const uint8_t b = repOut.Rgba8[static_cast<size_t>(y) * (kW * 2U * scale * 4U) + x];
+                        if (a != b) {
+                            bitExact = false;
+                            break;
+                        }
+                    }
+                }
+                Check(bitExact, "MirroredRepeat output matches 2x2 mirror-tiled Repeat reference bit-for-bit");
+            }
+        }
+    }
+
+    // 17. WorldArtwork soft-cloud preservation vs hard-silhouette sharpening:
+    // - Soft multi-texel airbrushed alpha ramp stays smoothly feathered (no harsh cutout jump).
+    // - Hard 1-texel silhouette gets crisp anti-aliased edge (<= 3 intermediate pixels at 4x).
+    {
+        // Soft radial airbrushed cloud (3-texel fade from 0 to 255, matching airbrushed sky clouds).
+        constexpr uint32_t kCW = 32U;
+        constexpr uint32_t kCH = 32U;
+        auto cloudSrc = MakeRgba(kCW, kCH, 255U, 255U, 255U, 0U);
+        for (uint32_t y = 0U; y < kCH; ++y) {
+            for (uint32_t x = 0U; x < kCW; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5F - 16.0F) / 10.0F;
+                const float dy = (static_cast<float>(y) + 0.5F - 16.0F) / 8.0F;
+                const float r = std::sqrt(dx * dx + dy * dy);
+                const float a = std::clamp(1.0F - std::max(0.0F, (r - 0.60F) / 0.40F), 0.0F, 1.0F);
+                const float smoothA = a * a * (3.0F - 2.0F * a);
+                cloudSrc[(static_cast<size_t>(y) * kCW + x) * 4U + 3U] = Quantize4Bit(smoothA);
+            }
+        }
+        PicaUiUpscaleResult cloudUi;
+        PicaUiUpscaleResult cloudWorld;
+        Check(UpscalePicaUiRgba8(cloudSrc, kCW, kCH, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::Clamp, cloudUi,
+                                 PicaUiUpscaleMode::Ui),
+              "soft cloud Ui upscale succeeds");
+        Check(UpscalePicaUiRgba8(cloudSrc, kCW, kCH, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::Clamp, cloudWorld,
+                                 PicaUiUpscaleMode::WorldArtwork),
+              "soft cloud WorldArtwork upscale succeeds");
+        const uint32_t midY = (kCH * 4U) / 2U;
+        int maxStepUi = 0;
+        int maxStepWorld = 0;
+        uint32_t softMidCountWorld = 0U;
+        for (uint32_t x = 1U; x < kCW * 4U; ++x) {
+            const int a0Ui = cloudUi.Rgba8[(static_cast<size_t>(midY) * cloudUi.Width + (x - 1U)) * 4U + 3U];
+            const int a1Ui = cloudUi.Rgba8[(static_cast<size_t>(midY) * cloudUi.Width + x) * 4U + 3U];
+            const int a0W = cloudWorld.Rgba8[(static_cast<size_t>(midY) * cloudWorld.Width + (x - 1U)) * 4U + 3U];
+            const int a1W = cloudWorld.Rgba8[(static_cast<size_t>(midY) * cloudWorld.Width + x) * 4U + 3U];
+            maxStepUi = std::max(maxStepUi, std::abs(a1Ui - a0Ui));
+            maxStepWorld = std::max(maxStepWorld, std::abs(a1W - a0W));
+            if (a1W > 32 && a1W < 224) {
+                ++softMidCountWorld;
+            }
+        }
+        Check(maxStepWorld <= 32 && maxStepUi >= maxStepWorld * 2 && softMidCountWorld >= 12U,
+              "WorldArtwork keeps soft airbrushed clouds smoothly feathered without Ui-mode cutout edge");
+
+        // Hard 1-texel silhouette (e.g. domed hill / castle wall) still sharpens cleanly in WorldArtwork mode.
+        auto hillSrc = MakeRgba(32U, 32U, 0U, 0U, 0U, 0U);
+        for (uint32_t y = 0U; y < 32U; ++y) {
+            for (uint32_t x = 0U; x < 32U; ++x) {
+                const float dx = static_cast<float>(x) + 0.5F - 16.0F;
+                const float dy = static_cast<float>(y) + 0.5F - 16.0F;
+                if (dx * dx + dy * dy <= 10.0F * 10.0F) {
+                    const size_t i = (static_cast<size_t>(y) * 32U + x) * 4U;
+                    hillSrc[i + 0U] = 240U;
+                    hillSrc[i + 1U] = 210U;
+                    hillSrc[i + 2U] = 60U;
+                    hillSrc[i + 3U] = 255U;
+                }
+            }
+        }
+        PicaUiUpscaleResult hillWorld;
+        Check(UpscalePicaUiRgba8(hillSrc, 32U, 32U, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::MirroredRepeat,
+                                 hillWorld, PicaUiUpscaleMode::WorldArtwork),
+              "hard silhouette WorldArtwork upscale succeeds");
+        uint32_t leftEdgeAaPx = 0U;
+        for (uint32_t x = 0U; x < hillWorld.Width / 2U; ++x) {
+            const uint8_t a = hillWorld.Rgba8[(64U * hillWorld.Width + x) * 4U + 3U];
+            if (a > 38U && a < 217U) {
+                ++leftEdgeAaPx;
+            }
+        }
+        Check(leftEdgeAaPx <= 3U, "WorldArtwork sharpens hard 1-texel silhouette to crisp <= 3px AA at 4x");
+    }
+
+    // 18. Worker dispatches MirroredRepeat + WorldArtwork flags identically to direct call.
+    {
+        PicaUiUpscaleWorker worker;
+        auto src = MakeRgba(16U, 16U, 0U, 0U, 0U, 0U);
+        for (uint32_t y = 0U; y < 16U; ++y) {
+            for (uint32_t x = 0U; x < 16U; ++x) {
+                const size_t i = (static_cast<size_t>(y) * 16U + x) * 4U;
+                src[i + 0U] = static_cast<uint8_t>(x * 16U);
+                src[i + 1U] = static_cast<uint8_t>(y * 16U);
+                src[i + 2U] = 180U;
+                src[i + 3U] = (x + y >= 10U) ? 255U : 0U;
+            }
+        }
+        const uint8_t flags =
+            MakePicaUiUpscaleFlags(PicaUiWrapMode::Clamp, PicaUiWrapMode::MirroredRepeat, PicaUiUpscaleMode::WorldArtwork);
+        const PicaUiUpscaleKey kWorld{0xCAFEBABE11223344ULL, 16U, 16U, 4U, flags, 13U};
+        Check(worker.QueueRgba8(kWorld, src, 13U), "worker accepts WorldArtwork MirroredRepeat job");
+        for (int i = 0; i < 400; ++i) {
+            if (worker.State(kWorld) != PicaUiUpscaleState::Pending) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        PicaUiUpscaleResult workerRes;
+        PicaUiUpscaleResult directRes;
+        Check(worker.TakeReady(kWorld, workerRes), "worker completes WorldArtwork MirroredRepeat job");
+        Check(UpscalePicaUiForFormat(src, 13U, 16U, 16U, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::MirroredRepeat,
+                                     directRes, PicaUiUpscaleMode::WorldArtwork),
+              "direct WorldArtwork MirroredRepeat upscale succeeds");
+        Check(workerRes.Width == directRes.Width && workerRes.Height == directRes.Height &&
+                  workerRes.Rgba8 == directRes.Rgba8 && workerRes.Mip1Pixels == directRes.Mip1Pixels,
+              "worker MirroredRepeat + WorldArtwork output matches direct call bit-for-bit");
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_pica_ui_upscale_tests: %d failure(s)\n", gFailures);
         return 1;
