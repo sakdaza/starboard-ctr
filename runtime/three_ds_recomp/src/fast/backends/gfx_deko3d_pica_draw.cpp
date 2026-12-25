@@ -2008,6 +2008,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         if (source->SecondaryLowerScreen) {
             source->SecondaryLowerScreen = false;
             source->SecondaryDesiredScale = 0.0F;
+            source->DynamicEligible = ResolvePicaTargetDynamicEligibleAfterPrimary(
+                key->Width, key->Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
             if (std::abs(source->Extent.Scale - source->Alloc.Scale) > 0.01F) {
                 source->Extent = source->Alloc;
             }
@@ -2297,21 +2299,26 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     return true;
 }
 
-bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv) {
+bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv,
+                                            PicaBloomPlan* planOut) {
     if (mScanoutVertex == nullptr || mScanoutBloomDownFragment == nullptr || mScanoutBloomBlurFragment == nullptr ||
         sourceSlot >= PicaResources::kMaxImages || sourceUv.RcpTexU <= 0.0F || sourceUv.RcpTexV <= 0.0F) {
         return false;
     }
+    const auto allocW = static_cast<uint32_t>(std::max(1.0F, std::round(1.0F / sourceUv.RcpTexU)));
+    const auto allocH = static_cast<uint32_t>(std::max(1.0F, std::round(1.0F / sourceUv.RcpTexV)));
     const auto contentW = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleU / sourceUv.RcpTexU)));
     const auto contentH = static_cast<uint32_t>(std::max(1.0F, std::round(sourceUv.ScaleV / sourceUv.RcpTexV)));
-    // TODO(drs): bloom images follow the content size, so each dynamic-scale
-    // step destroys and recreates both blocks. Sizing them from target.Alloc
-    // needs the down pass and the composite to address a content sub-rect
-    // (UV scale = content / alloc, sigma in sub-rect texels); not done here.
-    PicaBloomPlan plan = PlanPicaBloom(contentW, contentH);
+    // Size the bloom images from target.Alloc so dynamic-resolution steps reuse
+    // the same GPU blocks and render into the active [0, Width) x [0, Height)
+    // sub-rect instead of destroying and recreating two memory blocks per step.
+    PicaBloomPlan plan = PlanPicaBloom(contentW, contentH, allocW, allocH);
     ApplyPicaBloomTuning(plan, mPostTuning);
-    if (plan.Width == 0U || !mTargets.EnsureBloom(plan.Width, plan.Height)) {
+    if (plan.Width == 0U || plan.AllocWidth == 0U || !mTargets.EnsureBloom(plan.AllocWidth, plan.AllocHeight)) {
         return false;
+    }
+    if (planOut != nullptr) {
+        *planOut = plan;
     }
     const StreamSpan params = mDevice.Stream(3U * DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
     if (params.Cpu == nullptr) {
@@ -2414,7 +2421,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     uvParams.RcpTexU = rcpW;
     uvParams.RcpTexV = rcpH;
     const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
-    const bool bloom = grade && mFrameBloomActive && RenderPicaBloom(target.ColorSlot, uvParams);
+    PicaBloomPlan bloomPlan{};
+    const bool bloom = grade && mFrameBloomActive && RenderPicaBloom(target.ColorSlot, uvParams, &bloomPlan);
     // Depth crease AO: the scene depth is sampled where it lies (same
     // allocation size as the colour target, so the colour UVs address it).
     uint32_t aoSlot = PicaResources::kMaxImages;
@@ -2459,6 +2467,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
     if (grade) {
         PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, mFrameFxaaActive, true, bloom, mPostTuning);
+        if (bloom) {
+            SetPicaScanoutPostBloomSubrect(post, bloomPlan);
+        }
         if (aoSlot != PicaResources::kMaxImages) {
             EnablePicaScanoutPostAo(post, mPostTuning, mPostTuning.AoRadius * target.Extent.Scale * rcpW,
                                     mPostTuning.AoRadius * target.Extent.ScaleY * rcpH);
@@ -2647,6 +2658,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool roundMask = transfer.PresentRoundMask > 0.0F && mScanoutRoundFragment != nullptr &&
                            (pip || centeredOverlay);
     bool scanoutBloom = false;
+    PicaBloomPlan scanoutBloomPlan{};
     if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
         mScanoutPostFragment != nullptr && PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Bloom) {
         const PicaScanoutUvParams bloomUv = PlanPicaScanoutUv(
@@ -2654,7 +2666,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
             plan.OutputWidth, plan.OutputHeight, transfer.ScanoutCropX, transfer.ScanoutCropY,
             transfer.ScanoutCropWidth, transfer.ScanoutCropHeight, transfer.ScanoutSourceX,
             transfer.ScanoutSourceY, transfer.ScanoutSourceWidth, transfer.ScanoutSourceHeight);
-        scanoutBloom = RenderPicaBloom(display.ImageSlot, bloomUv);
+        scanoutBloom = RenderPicaBloom(display.ImageSlot, bloomUv, &scanoutBloomPlan);
         if (scanoutBloom) {
             BindWindowTarget(); // the bloom passes unbound the window
         }
@@ -2768,7 +2780,10 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                               PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo).Grade;
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (gradeEnabled) {
-        const PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom, mPostTuning);
+        PicaScanoutPostParams post = BuildPicaScanoutPostParams(uvParams, fxaaOn, true, scanoutBloom, mPostTuning);
+        if (scanoutBloom) {
+            SetPicaScanoutPostBloomSubrect(post, scanoutBloomPlan);
+        }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));

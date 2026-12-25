@@ -23,10 +23,16 @@ void main() {
     vec2 stepUv = pica_bloom2.yz;
     float sigma = max(pica_bloom0.z, 0.5);
     float k = -0.5 / (sigma * sigma);
+    // Uniform 3-sigma cutoff: avoids sampling near-zero tail weights on
+    // handheld / DRS-scaled bloom sub-rects (cuts blur fetches & exp() by ~50%).
+    float maxRadius = sigma * 3.0 + 1.0;
     vec4 sum = texture(pica_source, base);
     float wsum = 1.0;
     for (int i = 0; i < 12; ++i) {
         float o1 = float(2 * i + 1);
+        if (o1 > maxRadius) {
+            break;
+        }
         float o2 = o1 + 1.0;
         float w1 = exp(o1 * o1 * k);
         float w2 = exp(o2 * o2 * k);

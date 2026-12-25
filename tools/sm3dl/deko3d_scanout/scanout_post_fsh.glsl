@@ -30,6 +30,10 @@
 //      are dropped so silhouettes get no halo. Applied after the GI fill and
 //      before the bloom, like the preset's order (Glamarye, then PD80).
 //      Must match PicaAoPairOcclusion in gfx_deko3d_pica_pipeline.h.
+//      Tegra X1 variants (pica_post6): x = 1 takes the two diagonal pairs at
+//      the full axis step (5 depth fetches instead of 9, -44.4% depth fetches,
+//      PicaAoDiagonalCreaseOcclusion); y > 0 drops a pair by its one-sided step
+//      (eliminates the silhouette halo round foreground blocks).
 // Neighbour taps clamp to [minUv, maxUv] so padded or dynamic-resolution
 // targets never bleed outside valid pixels.
 layout(binding = 0) uniform sampler2D pica_scanout;
@@ -47,6 +51,8 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade luma, w: debug view (0 off, 1 AO, 2 depth)
     vec4 pica_post4;  // x: AO strength (0 = off), y: crease gain, z: max relative depth gap, w: AO reduction at luma 1
     vec4 pica_post5;  // xy: AO tap radius in uv, z: far depth pivot, w: depth sign (+1: larger is farther)
+    vec4 pica_post6;  // x: AO pairs (0: four, 1: two diagonal), y: AO one-sided step limit (0 = off), zw: reserved
+    vec4 pica_post7;  // xy: active bloom sub-rect UV scale, zw: active bloom max UV (min = xy - zw)
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
@@ -73,9 +79,11 @@ vec3 Grade(vec3 c) {
         c = (c + diff) / (vec3(1.0) + diff);
     }
     // Vibrance: lift the saturation of muted colours more than vivid ones.
-    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-    float luma = Luma(c);
-    c = clamp(mix(vec3(luma), c, 1.0 + pica_post1.w * (1.0 - sat)), 0.0, 1.0);
+    if (pica_post1.w != 0.0) {
+        float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        float luma = Luma(c);
+        c = clamp(mix(vec3(luma), c, 1.0 + pica_post1.w * (1.0 - sat)), 0.0, 1.0);
+    }
     float k = pica_post2.x;
     if (k != 1.0) {
         c = c * k / (vec3(1.0) + (k - 1.0) * c);
@@ -99,9 +107,9 @@ float BandSat(int i) {
     return Pick(pica_lr_sat[0], pica_lr_sat[1], i);
 }
 
-vec3 HslToRgb(float h, float s, float l) {
+vec3 HslToRgbRange(float h, float s, float l, float cRange) {
     vec3 rgb = clamp(vec3(abs(h * 6.0 - 3.0) - 1.0, 2.0 - abs(h * 6.0 - 2.0), 2.0 - abs(h * 6.0 - 4.0)), 0.0, 1.0);
-    return (rgb - 0.5) * ((1.0 - abs(2.0 * l - 1.0)) * s) + l;
+    return (rgb - 0.5) * (cRange * s) + l;
 }
 
 vec3 Lightroom(vec3 c) {
@@ -111,7 +119,8 @@ vec3 Lightroom(vec3 c) {
     float chroma = q.x - min(q.w, q.y);
     float h = abs((q.w - q.y) / (6.0 * chroma + 1e-6) + q.z);
     float l = q.x - chroma * 0.5;
-    float s = chroma / (1.0 - abs(l * 2.0 - 1.0) + 1e-6);
+    float cRange = 1.0 - abs(l * 2.0 - 1.0);
+    float s = chroma / (cRange + 1e-6);
     // Band centres 0, 1/12, 2/12, 4/12, 6/12, 8/12, 10/12 (then red again).
     float seg;
     float t;
@@ -126,8 +135,8 @@ vec3 Lightroom(vec3 c) {
     }
     int a = int(seg);
     int b = (a == 6) ? 0 : a + 1;
-    vec3 ca = HslToRgb(BandHue(a), clamp(s * BandSat(a), 0.0, 1.0), l);
-    vec3 cb = HslToRgb(BandHue(b), clamp(s * BandSat(b), 0.0, 1.0), l);
+    vec3 ca = HslToRgbRange(BandHue(a), clamp(s * BandSat(a), 0.0, 1.0), l, cRange);
+    vec3 cb = HslToRgbRange(BandHue(b), clamp(s * BandSat(b), 0.0, 1.0), l, cRange);
     return mix(ca, cb, clamp(t, 0.0, 1.0));
 }
 
@@ -135,12 +144,22 @@ float DepthAt(vec2 uv) {
     return texture(pica_depth, clamp(uv, pica_offset.zw, pica_clamp.xy)).r;
 }
 
-float AoPair(float d0, float invE0, vec2 uv, vec2 off) {
-    float ra = (DepthAt(uv + off) - d0) * pica_post5.w * invE0;
-    float rb = (DepthAt(uv - off) - d0) * pica_post5.w * invE0;
+float AoPair(float d0, float depthScale, float halfGap, float invHalfGap, float halfAsym, float invHalfAsym,
+             vec2 uv, vec2 off) {
+    float ra = (DepthAt(uv + off) - d0) * depthScale;
+    float rb = (DepthAt(uv - off) - d0) * depthScale;
     float crease = -(ra + rb) * 0.5;
     float gap = max(abs(ra), abs(rb));
-    float range = 1.0 - smoothstep(pica_post4.z * 0.5, pica_post4.z, gap);
+    float gt = clamp((gap - halfGap) * invHalfGap, 0.0, 1.0);
+    float range = 1.0 - gt * gt * (3.0 - 2.0 * gt);
+    // Uniform branch: no divergence, nothing when aoasym is off.
+    if (pica_post6.y > 0.0) {
+        float hi = max(-ra, -rb);
+        float lo = min(-ra, -rb);
+        float stepRel = hi - max(lo, 0.0);
+        float ut = clamp((stepRel - halfAsym) * invHalfAsym, 0.0, 1.0);
+        range *= 1.0 - ut * ut * (3.0 - 2.0 * ut);
+    }
     return clamp(crease * pica_post4.y, 0.0, 1.0) * range;
 }
 
@@ -149,19 +168,29 @@ float CreaseAo(vec2 uv) {
     float d0 = DepthAt(uv);
     float e0 = abs(d0 - pica_post5.z);
     // Distance fade (PicaAoFarWeight): the sky dome and the far town get none.
-    // Where it is 0 the result is 0 whatever the taps say, so the 8 depth
+    // Where it is 0 the result is 0 whatever the taps say, so the depth
     // fetches and their ALU are skipped there (most of a sky picture).
     float farW = pica_post2.w > 0.0 ? smoothstep(pica_post2.w * 0.4, pica_post2.w, e0) : 1.0;
     if (farW <= 0.0) {
         return 0.0;
     }
-    float invE0 = 1.0 / max(e0, 1.0e-6);
+    float depthScale = pica_post5.w / max(e0, 1.0e-6);
+    float halfGap = pica_post4.z * 0.5;
+    float invHalfGap = 1.0 / max(halfGap, 1.0e-6);
+    float halfAsym = pica_post6.y * 0.5;
+    float invHalfAsym = 1.0 / max(halfAsym, 1.0e-6);
     vec2 r = pica_post5.xy;
+    if (pica_post6.x != 0.0) {
+        // Two diagonal pairs at the full axis step (kPicaAoTwoPairWeight).
+        float sum2 = AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, r) +
+                     AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, vec2(r.x, -r.y));
+        return clamp(sum2 * 0.40236893, 0.0, 1.0) * farW;
+    }
     vec2 d = r * 0.70710678;
-    float sum = AoPair(d0, invE0, uv, vec2(r.x, 0.0)) +
-                AoPair(d0, invE0, uv, vec2(0.0, r.y)) +
-                AoPair(d0, invE0, uv, d) +
-                AoPair(d0, invE0, uv, vec2(d.x, -d.y));
+    float sum = AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, vec2(r.x, 0.0)) +
+                AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, vec2(0.0, r.y)) +
+                AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, d) +
+                AoPair(d0, depthScale, halfGap, invHalfGap, halfAsym, invHalfAsym, uv, vec2(d.x, -d.y));
     return clamp(sum * (1.0 / 3.0), 0.0, 1.0) * farW;
 }
 
@@ -174,19 +203,26 @@ void main() {
     // baseUv is already inside [minUv, maxUv]: no second clamp.
     vec4 rgbaM = texture(pica_scanout, baseUv);
     vec3 color = rgbaM.rgb;
-    if (rcp.x > 0.0 && rcp.y > 0.0) {
+    // Skip all 4 cardinal fetches when both FXAA and CAS sharpening are off.
+    // When FXAA is off and CAS is on, skip the 5 luma/min/max ops too.
+    if (rcp.x > 0.0 && rcp.y > 0.0 && (pica_post0.x != 0.0 || pica_post0.y > 0.0)) {
         vec3 cN = SampleClamped(baseUv + vec2(0.0, -rcp.y)).rgb;
         vec3 cS = SampleClamped(baseUv + vec2(0.0,  rcp.y)).rgb;
         vec3 cW = SampleClamped(baseUv + vec2(-rcp.x, 0.0)).rgb;
         vec3 cE = SampleClamped(baseUv + vec2( rcp.x, 0.0)).rgb;
-        float lumaM = Luma(color);
-        float lumaN = Luma(cN);
-        float lumaS = Luma(cS);
-        float lumaW = Luma(cW);
-        float lumaE = Luma(cE);
-        float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
-        float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
-        bool edge = pica_post0.x != 0.0 && (lumaMax - lumaMin) >= max(0.0625, lumaMax * 0.125);
+        bool edge = false;
+        float lumaMin = 0.0;
+        float lumaMax = 0.0;
+        if (pica_post0.x != 0.0) {
+            float lumaM = Luma(color);
+            float lumaN = Luma(cN);
+            float lumaS = Luma(cS);
+            float lumaW = Luma(cW);
+            float lumaE = Luma(cE);
+            lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+            lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+            edge = (lumaMax - lumaMin) >= max(0.0625, lumaMax * 0.125);
+        }
         if (edge) {
             float lumaNW = Luma(SampleClamped(baseUv + vec2(-rcp.x, -rcp.y)).rgb);
             float lumaNE = Luma(SampleClamped(baseUv + vec2( rcp.x, -rcp.y)).rgb);
@@ -223,8 +259,13 @@ void main() {
         color = Grade(color);
     }
     if (pica_post2.y > 0.0 || pica_post3.x > 0.0 || pica_post4.x > 0.0) {
-        vec2 bloomUv = (baseUv - pica_offset.xy) / pica_params.zw;
-        vec4 bloom = texture(pica_bloom, bloomUv);
+        vec4 bloom = vec4(0.0);
+        if (pica_post2.y > 0.0 || pica_post3.x > 0.0) {
+            vec2 normBloomUv = (baseUv - pica_offset.xy) / pica_params.zw;
+            vec2 bloomMin = pica_post7.xy - pica_post7.zw;
+            vec2 bloomUv = clamp(normBloomUv * pica_post7.xy, bloomMin, pica_post7.zw);
+            bloom = texture(pica_bloom, bloomUv);
+        }
         if (pica_post3.x > 0.0) {
             color = clamp(color, 0.0, 1.0);
             float luma = Luma(color);

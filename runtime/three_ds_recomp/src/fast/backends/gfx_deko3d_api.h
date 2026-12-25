@@ -254,7 +254,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // + 1/8 downsample of the source content rect, then a separable Gaussian,
     // into mTargets.Bloom() image 0. Records three small passes; false (no
     // bloom this frame) when a shader or the images are missing.
-    bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv);
+    bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
+                         Deko3d::PicaBloomPlan* planOut = nullptr);
     // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
@@ -542,6 +543,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                                Deko3d::kDefaultVertexWaitBudgetMs};
     // Time this frame's vertex lookups waited in "wait" mode (reset in EnsureFrame for a new frame).
     uint64_t mVertexWaitSpentNs = 0;
+    // Time this frame waited for synchronous shader compiles during a scene/room transition.
+    uint64_t mTransitionShaderWaitSpentNs = 0;
     // A vertex lookup of this frame: how long it may wait, and the wait added to mVertexWaitSpentNs.
     Deko3d::PicaStageEntry<DkShader> ResolvePicaVertexStage(const GfxNativePicaDrawView& draw);
     void DrainCompletedPendingStages();
