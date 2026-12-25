@@ -1841,14 +1841,14 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
 constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 8'000'000ULL;
-constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 40U;
-constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 140'000'000ULL;
-constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 200'000'000ULL;
+constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 8U;
+constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 16'000'000ULL;
+constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 24'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
-constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 16'000'000ULL;
+constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 6'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -1903,16 +1903,26 @@ class SceneTransitionSyncTracker {
         } else if (mHoldFrames > 0U) {
             --mHoldFrames;
         }
+        // Only allow blocking texture/shader waits while the screen is hidden
+        // behind an opaque fade or loading phase; visible post-cutscene and
+        // live RomFS-burst frames drain replacements asynchronously so 60 FPS
+        // pacing never stalls for 100+ ms.
+        mBlockingWaitActive = signals.UpperFadeActive || signals.LoadingPhase;
         return mHoldFrames > 0U;
     }
 
     void Trigger() noexcept { mHoldFrames = kHoldFrames; }
-    void Reset() noexcept { mHoldFrames = 0U; }
+    void Reset() noexcept {
+        mHoldFrames = 0U;
+        mBlockingWaitActive = false;
+    }
     [[nodiscard]] bool Active() const noexcept { return mHoldFrames > 0U; }
+    [[nodiscard]] bool BlockingWaitActive() const noexcept { return mBlockingWaitActive; }
     [[nodiscard]] uint32_t RemainingHoldFrames() const noexcept { return mHoldFrames; }
 
   private:
     uint32_t mHoldFrames = 0U;
+    bool mBlockingWaitActive = false;
 };
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {

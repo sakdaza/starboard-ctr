@@ -938,6 +938,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         }
 
         const bool needMeasure = composingThisDraw || textured ||
+                                 (mLowerHudSuppressOnLowerDimOverlay && IsAlphaBlendedDimQuad(registers)) ||
                                  (mDebugLog && mDebugDumpThisPass) || mUiDrawDumper.FrameActive();
         if (needMeasure) {
             const PositionRegInfo posInfo = FindPositionOutput(registers);
@@ -1964,6 +1965,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 if (mWideFactor > 1.0F) {
                     mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 }
+                mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                 ++mStats.UpperOrthoStretchedDraws;
                 if (mUiDrawDumper.FrameActive() && mUpperTransfersThisFrame == 0U) {
                     EmitUiDrawDump(registers, "upper", "stretch", -5, left, top, right, bottom,
@@ -2034,6 +2036,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                true, left, top, right, bottom, upperWideSide, false);
             }
             if (isDepthlessColorOverlay && !IsAdditiveBlendQuad(registers)) {
+                mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                 NoteUpperUiBounds(left, right, top, bottom, upperWideSide);
             }
         }

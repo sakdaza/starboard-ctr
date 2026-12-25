@@ -952,18 +952,28 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
         return false;
     }
     const auto& dynamic = PicaGlDynamicScale::gState;
-    float desired = target.Alloc.Scale;
+    const float allocNominal = PicaTargetNominalScale(target.Alloc);
+    float desired = allocNominal;
     if (dynamic.Supported && dynamic.Requested > 0.0F) {
-        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, target.Alloc.Scale);
+        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, allocNominal);
     }
-    PicaGlDynamicScale::TargetPhase phase{target.Extent.Scale, target.ScaleSerial};
+    PicaGlDynamicScale::TargetPhase phase{PicaTargetNominalScale(target.Extent), target.ScaleSerial};
     const bool moved = PicaGlDynamicScale::ScaleAtDraw(phase, dynamic.FrameSerial, desired);
     target.ScaleSerial = phase.Serial;
     if (!moved) {
         return false;
     }
-    if (desired == target.Alloc.Scale) {
+    if (desired == allocNominal) {
         target.Extent = target.Alloc;
+    } else if (target.Alloc.SsaaHalfX) {
+        const PicaTargetExtent planned =
+            PlanPicaTargetExtent(key.Width, key.Height, desired, target.Alloc.Wide ? target.Alloc.WideFactor : 1.0F,
+                                 Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        target.Extent.Width = std::min(planned.Width, target.Alloc.Width);
+        target.Extent.Height = std::min(planned.Height, target.Alloc.Height);
+        target.Extent.Scale = planned.Scale;
+        target.Extent.ScaleY = static_cast<float>(target.Extent.Height) / static_cast<float>(key.Height);
+        target.Extent.SsaaHalfX = planned.SsaaHalfX;
     } else {
         const auto extent = PicaGlScale::DynamicSubRectangle(key.Width, key.Height, desired, target.Alloc.Width,
                                                              target.Alloc.Height, target.Alloc.Wide,
@@ -990,19 +1000,29 @@ void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         return;
     }
     const auto& dynamic = PicaGlDynamicScale::gState;
-    float desired = target.Alloc.Scale;
+    const float allocNominal = PicaTargetNominalScale(target.Alloc);
+    float desired = allocNominal;
     if (dynamic.Supported && dynamic.Requested > 0.0F) {
-        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, target.Alloc.Scale);
+        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, allocNominal);
     }
-    const float previous = target.Extent.Scale;
+    const float previous = PicaTargetNominalScale(target.Extent);
     PicaGlDynamicScale::TargetPhase phase{previous, target.ScaleSerial};
     const float chosen = PicaGlDynamicScale::ScaleAtColourClear(phase, dynamic.FrameSerial, desired);
     target.ScaleSerial = phase.Serial;
     if (chosen == previous) {
         return;
     }
-    if (chosen == target.Alloc.Scale) {
+    if (chosen == allocNominal) {
         target.Extent = target.Alloc;
+    } else if (target.Alloc.SsaaHalfX) {
+        const PicaTargetExtent planned =
+            PlanPicaTargetExtent(key.Width, key.Height, chosen, target.Alloc.Wide ? target.Alloc.WideFactor : 1.0F,
+                                 Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        target.Extent.Width = std::min(planned.Width, target.Alloc.Width);
+        target.Extent.Height = std::min(planned.Height, target.Alloc.Height);
+        target.Extent.Scale = planned.Scale;
+        target.Extent.ScaleY = static_cast<float>(target.Extent.Height) / static_cast<float>(key.Height);
+        target.Extent.SsaaHalfX = planned.SsaaHalfX;
     } else {
         const auto extent = PicaGlScale::DynamicSubRectangle(key.Width, key.Height, chosen, target.Alloc.Width,
                                                              target.Alloc.Height, target.Alloc.Wide,

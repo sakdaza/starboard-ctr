@@ -4119,11 +4119,15 @@ class AzaharTexturePackRuntime::Impl {
     bool PreferSyncUiPackDecode() const noexcept {
         return mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
     }
-    void SetSceneTransitionSync(bool enabled) noexcept {
+    void SetSceneTransitionSync(bool enabled, bool allowBlockingWait) noexcept {
         mSceneTransitionSyncAtomic.store(enabled, std::memory_order_release);
+        mSceneTransitionBlockingWaitAtomic.store(enabled && allowBlockingWait, std::memory_order_release);
     }
     bool SceneTransitionSync() const noexcept {
         return mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+    }
+    bool SceneTransitionBlockingWait() const noexcept {
+        return mSceneTransitionBlockingWaitAtomic.load(std::memory_order_acquire);
     }
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
@@ -4916,6 +4920,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mHasPendingLoadsAtomic{false};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
     std::atomic<bool> mSceneTransitionSyncAtomic{false};
+    std::atomic<bool> mSceneTransitionBlockingWaitAtomic{false};
     mutable std::atomic<uint32_t> mSyncWaiters{0U};
     std::atomic<bool> mHasHashAliasesAtomic{false};
     std::atomic<bool> mHasBootPrewarmHashesAtomic{false};
@@ -4992,12 +4997,16 @@ bool AzaharTexturePackRuntime::PreferSyncUiPackDecode() const noexcept {
     return mImpl->PreferSyncUiPackDecode();
 }
 
-void AzaharTexturePackRuntime::SetSceneTransitionSync(bool enabled) noexcept {
-    mImpl->SetSceneTransitionSync(enabled);
+void AzaharTexturePackRuntime::SetSceneTransitionSync(bool enabled, bool allowBlockingWait) noexcept {
+    mImpl->SetSceneTransitionSync(enabled, allowBlockingWait);
 }
 
 bool AzaharTexturePackRuntime::SceneTransitionSync() const noexcept {
     return mImpl->SceneTransitionSync();
+}
+
+bool AzaharTexturePackRuntime::SceneTransitionBlockingWait() const noexcept {
+    return mImpl->SceneTransitionBlockingWait();
 }
 
 void AzaharTexturePackRuntime::SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {

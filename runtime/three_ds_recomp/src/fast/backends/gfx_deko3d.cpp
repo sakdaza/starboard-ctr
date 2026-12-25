@@ -798,8 +798,11 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
     const auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool allowSyncShaderWait =
+        packRuntime.SceneTransitionBlockingWait() ||
+        (!mShaders.PendingUsesUber() && packRuntime.PreferSyncUiPackDecode());
     const bool transitionShaderSync = Deko3d::ShouldSyncSpecializedFragment(
-        false, false, packRuntime.SceneTransitionSync() || packRuntime.PreferSyncUiPackDecode(), mFirstSceneFrame);
+        false, false, allowSyncShaderWait, mFirstSceneFrame);
     const auto resolveWithTransitionWait = [&](Deko3d::ShaderStage stage, std::string_view canonical,
                                                const Renderer3ds::PicaShaderSourceIdentity& identity,
                                                std::string_view fallbackCanonical = {}) {

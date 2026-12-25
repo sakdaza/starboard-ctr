@@ -14098,9 +14098,14 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             }
             continue;
         }
+        const bool curWorldLayer =
+            cur.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+            (CarryTitleUnknownLayer(cur) && !NonNw4cFlatOrthoDraw(cur));
+        const bool prevWorldLayer =
+            prev.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+            (CarryTitleUnknownLayer(prev) && !NonNw4cFlatOrthoDraw(prev));
         if (layout == nullptr || previousLayout == nullptr || !(*layout == *previousLayout) ||
-            cur.Composition.Layer != Sm3dlPicaCompositionLayer::OpaqueWorld ||
-            prev.Composition.Layer != Sm3dlPicaCompositionLayer::OpaqueWorld || CarrySkinned(cur) ||
+            !curWorldLayer || !prevWorldLayer || CarrySkinned(cur) ||
             CarrySkinned(prev) || cur.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         const auto& prevFloats = prev.VertexShader.Uniforms.Floats;
@@ -14235,7 +14240,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // component permutation before the CPU vertex evaluator runs, accepting world
         // particles and rejecting HUD 3D icons and screen-space 1/120 effects in O(1).
         const bool knownWorld = CarryWorldLayer(draw);
-        if ((!knownWorld && !CarryTitleUnknownLayer(draw)) || draw.State.Framebuffer.ColorPhysicalAddress != topInput)
+        if ((!knownWorld && (!CarryTitleUnknownLayer(draw) || NonNw4cFlatOrthoDraw(draw))) ||
+            draw.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         // Damage-blinking consistency: on blink-off -> blink-on frames, do not
         // camera-carry newly appeared skeletal characters or their attached rigid
@@ -14442,7 +14448,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             continue;
         }
         const bool knownWorld = CarryWorldLayer(draw);
-        if ((!knownWorld && !CarryTitleUnknownLayer(draw)) || !sameTop ||
+        if ((!knownWorld && (!CarryTitleUnknownLayer(draw) || NonNw4cFlatOrthoDraw(draw))) || !sameTop ||
             draw.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         // A previous-only draw that uses the stencil buffer is part of the previous step's stencil shadow (the
