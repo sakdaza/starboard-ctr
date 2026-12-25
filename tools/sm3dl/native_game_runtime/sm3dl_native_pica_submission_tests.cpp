@@ -227,6 +227,25 @@ void TestFramebufferTransfer() {
                     mmTransfers, 0x20109120U, mmTransfers[0x20109120U], true, lastTopId,
                     topOutputs, /*excludeAddress=*/0x20200000U) == 108U,
                 "stereo right-eye transfer must not advance monotonic completion id");
+
+        // 7. Internal 240x400 VRAM capture transfer (e.g. 0x18381180, not in
+        //    topOutputs) must NEVER be promoted when the real top buffer is withheld;
+        //    promoting it splits composed frames into alternating HUD-off / thin_frame
+        //    HUD-on frames.
+        mmTransfers[0x18381180U] = topSub(0x18381180U, 130U);
+        auto swizzledCapture = topSub(0x18300000U, 132U);
+        swizzledCapture.Transfer.Flags |= 0x20U;
+        mmTransfers[0x18300000U] = swizzledCapture;
+        const auto vramCaptureRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/true,
+            /*pendingDrawCount=*/83U, lastTopId, lastTop, topOutputs);
+        Require(!vramCaptureRes.ShouldFinishFrame && vramCaptureRes.Selection.CompletionId == 108U &&
+                    vramCaptureRes.Selection.OutputPhysicalAddress == 0x2014F630U,
+                "unknown 240x400 VRAM capture transfer must not hijack withheld top transfer");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x20109120U, mmTransfers[0x20109120U], true, lastTopId,
+                    topOutputs) == 108U,
+                "unknown 240x400 VRAM capture transfer must not advance completion id");
     }
 }
 
