@@ -464,26 +464,24 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     if (mSwapchainMemory == nullptr) {
         return fail("window image memory");
     }
-    std::array<const DkImage*, kMaxSwapchainImages> images{};
     for (uint32_t index = 0; index < mSwapchainCount; ++index) {
         dkImageInitialize(&mSwapchainImages[index], &layout, mSwapchainMemory, index * imageSize);
         dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
-        images[index] = &mSwapchainImages[index];
     }
-    NWindow* const win = nwindowGetDefault();
-    nwindowSetDimensions(win, width, height);
-    nwindowSetCrop(win, 0, 0, 0, 0);
-    DkSwapchainMaker swapchainMaker;
-    dkSwapchainMakerDefaults(&swapchainMaker, mDevice, win, images.data(), mSwapchainCount);
-    mSwapchain = dkSwapchainCreate(&swapchainMaker);
-    if (mSwapchain == nullptr) {
-        return fail("dkSwapchainCreate");
-    }
-    dkSwapchainSetSwapInterval(mSwapchain, 1);
     SetSwapchainImageCount(mSwapchainCount);
     mLastTailFinishedBeforeSwap = false;
     SetLastTailFinishedBeforeSwap(false);
-    Log("deko3d: swapchain of %u images", mSwapchainCount);
+    // When a pre-swapchain handoff callback is registered (CPU loading screen),
+    // defer dkSwapchainCreate() until the very first AcquireWindow() or Resize()
+    // so the CPU loading screen keeps animating smoothly on nwindowGetDefault()
+    // during shader-pack loading, warm reserve allocation, audio, and font setup.
+    if (GetPreSwapchainCreateCallback() == nullptr) {
+        if (!EnsureSwapchain()) {
+            return fail("dkSwapchainCreate");
+        }
+    } else {
+        Log("deko3d: deferring swapchain of %u images until first present", mSwapchainCount);
+    }
 
     // One queue; zcull off by default (it lost tiles of decals in Aurora's
     // renderer; config/deko3d_zcull opts in on console).
@@ -621,6 +619,9 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     mWidth = width;
     mHeight = height;
     mWindowSlot = -1;
+    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        preAcquire();
+    }
     nwindowSetDimensions(nwindowGetDefault(), width, height);
 
     DkImageLayoutMaker layoutMaker;
@@ -996,9 +997,42 @@ bool Device::SubmitTail() {
     return true;
 }
 
+bool Device::EnsureSwapchain() {
+    if (mSwapchain != nullptr) {
+        return true;
+    }
+    if (mDevice == nullptr || mSwapchainMemory == nullptr) {
+        return false;
+    }
+    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        preAcquire();
+    }
+    std::array<const DkImage*, kMaxSwapchainImages> images{};
+    for (uint32_t index = 0; index < mSwapchainCount; ++index) {
+        images[index] = &mSwapchainImages[index];
+    }
+    NWindow* const win = nwindowGetDefault();
+    nwindowSetDimensions(win, mWidth, mHeight);
+    nwindowSetCrop(win, 0, 0, 0, 0);
+    DkSwapchainMaker swapchainMaker;
+    dkSwapchainMakerDefaults(&swapchainMaker, mDevice, win, images.data(), mSwapchainCount);
+    mSwapchain = dkSwapchainCreate(&swapchainMaker);
+    if (mSwapchain == nullptr) {
+        Log("deko3d: dkSwapchainCreate failed");
+        return false;
+    }
+    dkSwapchainSetSwapInterval(mSwapchain, 1);
+    Log("deko3d: swapchain of %u images", mSwapchainCount);
+    return true;
+}
+
 const DkImageView& Device::AcquireWindow(AcquireHook hook) {
     BeginFrame();
     if (mWindowSlot < 0) {
+        if (!EnsureSwapchain()) {
+            mWindowSlot = 0;
+            return mMailbox ? mMailboxViews[0] : mSwapchainViews[0];
+        }
         // The scene recorded so far goes to the GPU before the wait.
         if (mTimestamps != nullptr) {
             dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,

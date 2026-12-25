@@ -1301,11 +1301,13 @@ bool NativeA32WindowSession::RunFrame() {
     lastGuiWidth = width;
     lastGuiHeight = height;
     gui->StartDraw();
+    Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
   }
 #else
   const bool reuseDeferredButtonHints = false;
   const bool guiFrameActive = true;
   gui->StartDraw();
+  Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
 #endif
   guiFrameActiveThisFrame = guiFrameActive;
   hostStartSteps.Mark("gui_start_draw");
@@ -1413,17 +1415,19 @@ bool NativeA32WindowSession::RunFrame() {
         dockedFocusVisual->Rect, composer.HintStrength(),
         dockedFocusVisual->InsetBrackets);
   }
-  bool drewTitleAndSettingsOverlay = false;
-  const auto drawTitleAndSettingsOverlay = [&](double postOverlayStartSeconds) {
-    if (drewTitleAndSettingsOverlay) {
+  bool drewTitleOverlay = false;
+  bool titleOverlayVisibleForFrame = false;
+  double titleOverlayDurationSeconds = 0.0;
+  const auto drawTitleOverlay = [&]() {
+    if (drewTitleOverlay) {
       return;
     }
-    drewTitleAndSettingsOverlay = true;
+    drewTitleOverlay = true;
     const auto overlayStart = FastClockNow();
-    const bool titleOverlayVisibleNow =
+    titleOverlayVisibleForFrame =
         titleNativeOverlay.Enabled() && preparationScreen.Done() &&
         (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
-    if (guiFrameActive && titleOverlayVisibleNow) {
+    if (guiFrameActive && titleOverlayVisibleForFrame) {
       float titleOverlayVisualAlpha = 1.0F;
       if (visualInterpolationEnabled && InBetweenVisualSampleReady()) {
         const uint8_t mult = visualSampleCadence.FixedSampleMultiplier();
@@ -1441,10 +1445,19 @@ bool NativeA32WindowSession::RunFrame() {
     } else {
       Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
     }
+    titleOverlayDurationSeconds = guiFrameActive ? FastSecondsSince(overlayStart) : 0.0;
+  };
+  bool drewSettingsOverlay = false;
+  const auto drawSettingsOverlay = [&](double postOverlayStartSeconds) {
+    if (drewSettingsOverlay) {
+      return;
+    }
+    drewSettingsOverlay = true;
+    const auto overlayStart = FastClockNow();
     if (guiFrameActive) {
       const float scale720 = static_cast<float>(height) / 720.0F;
       const float statusToastOffsetX =
-          (titleOverlayVisibleNow && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+          (titleOverlayVisibleForFrame && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
               ? (titleOverlayLastResult.BottomLeftAvoidWidth * scale720)
               : 0.0F;
       const float statusToastAvoidHeight =
@@ -1457,7 +1470,11 @@ bool NativeA32WindowSession::RunFrame() {
                                                  statusToastAvoidHeight);
     }
     hitchLastUiOverlayMs.store(
-        guiFrameActive ? (postOverlayStartSeconds + FastSecondsSince(overlayStart)) * 1000.0 : 0.0,
+        guiFrameActive
+            ? (postOverlayStartSeconds + titleOverlayDurationSeconds +
+               FastSecondsSince(overlayStart)) *
+                  1000.0
+            : 0.0,
         std::memory_order_relaxed);
   };
   const double preTitleUiOverlaySeconds =
@@ -2585,12 +2602,21 @@ bool NativeA32WindowSession::RunFrame() {
     } else {
       gui->CheckSaveCvars();
     }
+    const auto prepNowBeforeSubmit = std::chrono::steady_clock::now();
+    const auto prepFrameDeadline = std::min(
+        prepNowBeforeSubmit + std::chrono::microseconds(16667),
+        lastPresentationTime + std::chrono::microseconds(16667));
     renderStream.Submit([&] { window.EndFrame(); }, true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
     renderStream.Submit([&] {
       realtimePacer.ResetDeadline();
       ResetRenderHeadroomTiming();
     });
+    // Pace preparation frames smoothly at 60 Hz without stacking an extra 15 ms
+    // sleep on top of VSync (which halved Switch preparation FPS to 30 Hz).
+    const auto prepNow = std::chrono::steady_clock::now();
+    if (prepNow < prepFrameDeadline) {
+      std::this_thread::sleep_until(prepFrameDeadline);
+    }
     lastPresentationTime = std::chrono::steady_clock::now();
     lastCompletedFrameTime = lastPresentationTime;
     return true;
@@ -2771,7 +2797,7 @@ bool NativeA32WindowSession::RunFrame() {
       UpdateTitleCheats(process.Memory());
     }
     if (presentHostFrame) {
-      drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
+      drawTitleOverlay();
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::PresentVisual);
       PresentVisualFrame(presentationElapsedSeconds, visualInterpolationAlpha);
     }
@@ -3196,8 +3222,12 @@ bool NativeA32WindowSession::RunFrame() {
       hideHudPostInput, Sm3dlNativeGame::SettingsMenuRuntime::IsOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::HudScale());
-  // Ensure title/settings overlay still draws if no host frame presented.
-  drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
+  // Ensure title overlay runs if no host frame presented, then draw settings
+  // menu and bottom-left toasts AFTER both pre-present and post-present
+  // DrawMenuShortcutHint calls so toasts always stack cleanly above the live
+  // [L3]+[R3] Settings pill on frame 1 and every subsequent frame.
+  drawTitleOverlay();
+  drawSettingsOverlay(preTitleUiOverlaySeconds);
   // The first frames render under the preparation screen.
   if (guiFrameActive) {
     if (postButtonHints.HasVisible) {

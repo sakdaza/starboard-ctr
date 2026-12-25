@@ -201,6 +201,7 @@ class Device {
   private:
     static void AddCommandMemory(void* user, DkCmdBuf cmd, size_t minimumSize);
     void FeedCommandMemory(size_t minimumSize);
+    bool EnsureSwapchain();
     StreamSpan StreamSlow(uint32_t size, uint32_t alignment);
     bool CheckpointSlow(const char* what, uint64_t a, uint64_t b);
 

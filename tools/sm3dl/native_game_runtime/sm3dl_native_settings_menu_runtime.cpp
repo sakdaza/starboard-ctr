@@ -3738,10 +3738,13 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
                  state.TheMenu.Rows().size(), state.Script.size(), state.ConfigDirectory.empty() ? 0 : 1);
 }
 
+void BeginGuiOverlayFrame() noexcept {
+    Detail::ShortcutHintOverlayMetricsRef() = {};
+}
+
 void BeginHostFrame(uint64_t hostFrame) {
     State& state = Get();
     state.HostFrame = hostFrame;
-    Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
     TickPendingTexturePackFile(state);
 }
 
@@ -4750,7 +4753,11 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                       IM_COL32(0, 0, 0, 200), text);
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
-    const float shortcutStack = Detail::ShortcutHintBottomLeftStackRef();
+    const auto hintMetrics = Detail::ShortcutHintOverlayMetricsRef();
+    const float shortcutStack = overlayTopLeft
+                                    ? hintMetrics.TopLeftStack
+                                    : hintMetrics.BottomLeftStack;
+    const float shortcutBottomLeftRightX = overlayTopLeft ? 0.0F : hintMetrics.BottomLeftRightX;
     float extraToastStack = shortcutStack;
     if (state.MiiPickerOpen) {
         state.MenuAnim.Active = false;
@@ -4761,14 +4768,16 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
         state.MenuAnim.Active = false;
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         extraToastStack += Detail::DrawUpdateToast(
-            state, w, h, bottomHudLift, overlayTopLeft, shortcutStack, statusToastOffsetX);
+            state, w, h, bottomHudLift, overlayTopLeft, shortcutStack, statusToastOffsetX,
+            shortcutBottomLeftRightX);
 #endif
     }
     if (state.Initialised) {
         Detail::DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft,
-                                extraToastStack, statusToastOffsetX, statusToastAvoidHeight);
+                                extraToastStack, statusToastOffsetX, statusToastAvoidHeight,
+                                shortcutBottomLeftRightX);
     }
-    Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
+    Detail::ShortcutHintOverlayMetricsRef() = {};
 }
 
 int FpsCounterPosition() { return Get().FpsCounterPosition; }

@@ -1,4 +1,5 @@
 #include "sm3dl_switch_loading_screen.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "starboard_cjk_font_policy.h"
 
 #include <atomic>
@@ -284,6 +285,147 @@ void TestNoticeWrappingAndRendering(const std::string& ttfPath) {
     Require(cardPixels > 100000U, "notice card and text must be drawn visibly");
 }
 
+void TestIncremental60HzDirtyRectRepaint() {
+    using namespace Sm3dlNativeGame;
+    constexpr uint32_t kWidth = 1280U;
+    constexpr uint32_t kHeight = 720U;
+    constexpr uint32_t kStride = ((kWidth * 4U + 255U) / 256U) * 256U;
+
+    // Verify spinner dirty bounds enclose all 8 dots across a full 60 Hz cycle
+    // at both 720p handheld and 1080p docked, and stay clear of centered text/bar.
+    for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{1280U, 720U},
+                               std::pair<uint32_t, uint32_t>{1920U, 1080U}}) {
+        const LoadingSpinnerBounds bounds = ComputeLoadingSpinnerBounds(w, h);
+        Require(bounds.MaxX > bounds.MinX && bounds.MaxY > bounds.MinY,
+                "spinner dirty bounds must be non-empty");
+        Require(bounds.MinX > w / 2U && bounds.MinY > h / 2U,
+                "spinner dirty bounds must stay in bottom-right quadrant clear of centered UI");
+        for (int tick = 0; tick < 60; ++tick) {
+            LoadingSpinnerDot dots[kLoadingSpinnerDotCount];
+            ComputeLoadingSpinnerDots(w, h, static_cast<double>(tick) / 60.0, dots);
+            for (uint32_t i = 0U; i < kLoadingSpinnerDotCount; ++i) {
+                Require(dots[i].CenterX - dots[i].Radius - 1.0F >= static_cast<float>(bounds.MinX) &&
+                            dots[i].CenterX + dots[i].Radius + 1.0F <= static_cast<float>(bounds.MaxX) &&
+                            dots[i].CenterY - dots[i].Radius - 1.0F >= static_cast<float>(bounds.MinY) &&
+                            dots[i].CenterY + dots[i].Radius + 1.0F <= static_cast<float>(bounds.MaxY),
+                        "spinner dirty bounds must enclose every antialiased dot pixel");
+            }
+        }
+    }
+
+    // Verify double-buffered incremental repaint matches full RenderRgba8888 bit-for-bit.
+    std::vector<uint8_t> bufA(static_cast<size_t>(kStride) * kHeight, 0U);
+    std::vector<uint8_t> bufB(static_cast<size_t>(kStride) * kHeight, 0U);
+    std::vector<uint8_t> reference(static_cast<size_t>(kStride) * kHeight, 0U);
+
+    LoadingScreenSoftwareRenderer renderer;
+    LoadingScreenSnapshot snap;
+    snap.StageKey = "host_window";
+    snap.Label = "Starting the renderer";
+    snap.Detail = "Loading shaders...";
+    snap.Fraction = 0.56F;
+    snap.ElapsedSeconds = 1.0 / 60.0;
+
+    // First paint into each swap buffer performs a full render (cache miss).
+    Require(!renderer.RenderRgba8888Incremental(bufA.data(), kWidth, kHeight, kStride, snap),
+            "first paint on buffer A must perform full render");
+    snap.ElapsedSeconds = 2.0 / 60.0;
+    Require(!renderer.RenderRgba8888Incremental(bufB.data(), kWidth, kHeight, kStride, snap),
+            "first paint on buffer B must perform full render");
+
+    // Subsequent 60 Hz ticks on both buffers hit the incremental fast path and
+    // match a fresh full RenderRgba8888() bit-for-bit.
+    for (int tick = 3; tick <= 12; ++tick) {
+        snap.ElapsedSeconds = static_cast<double>(tick) / 60.0;
+        std::vector<uint8_t>& target = (tick & 1) ? bufA : bufB;
+        Require(renderer.RenderRgba8888Incremental(target.data(), kWidth, kHeight, kStride, snap),
+                "subsequent 60 Hz tick on cached buffer must use incremental spinner repaint");
+        renderer.RenderRgba8888(reference.data(), kWidth, kHeight, kStride, snap);
+        const uint64_t incHash = LoadingScreenSoftwareRenderer::HashRgba8888(
+            target.data(), kWidth, kHeight, kStride);
+        const uint64_t refHash = LoadingScreenSoftwareRenderer::HashRgba8888(
+            reference.data(), kWidth, kHeight, kStride);
+        Require(incHash == refHash,
+                "incremental 60 Hz spinner repaint must be bit-for-bit identical to full render");
+    }
+
+    // Stage/progress advance forces a full redraw on each buffer, then resumes fast path.
+    snap.StageKey = "host_audio";
+    snap.Label = "Setting up audio";
+    snap.Fraction = 0.63F;
+    snap.ElapsedSeconds = 13.0 / 60.0;
+    Require(!renderer.RenderRgba8888Incremental(bufA.data(), kWidth, kHeight, kStride, snap),
+            "stage/progress change must trigger full render on buffer A");
+    renderer.RenderRgba8888(reference.data(), kWidth, kHeight, kStride, snap);
+    Require(LoadingScreenSoftwareRenderer::HashRgba8888(bufA.data(), kWidth, kHeight, kStride) ==
+                LoadingScreenSoftwareRenderer::HashRgba8888(reference.data(), kWidth, kHeight, kStride),
+            "updated stage full render must match reference");
+    snap.ElapsedSeconds = 14.0 / 60.0;
+    Require(renderer.RenderRgba8888Incremental(bufA.data(), kWidth, kHeight, kStride, snap),
+            "next tick after updated stage on buffer A must hit incremental cache");
+
+    renderer.InvalidateIncrementalCache();
+    snap.ElapsedSeconds = 15.0 / 60.0;
+    Require(!renderer.RenderRgba8888Incremental(bufA.data(), kWidth, kHeight, kStride, snap),
+            "InvalidateIncrementalCache must force a fresh full render");
+}
+
+void TestDeferredSwapchainHandoffOrdering() {
+    using namespace Sm3dlNativeGame;
+    static std::atomic<int> stopCalls{0};
+    stopCalls.store(0, std::memory_order_relaxed);
+    auto mockStop = []() noexcept {
+        stopCalls.fetch_add(1, std::memory_order_relaxed);
+        StopSwitchLoadingScreenFramebuffer();
+    };
+
+    auto& screen = SwitchLoadingScreen::Instance();
+    screen.ResetForTest();
+
+    // Register deferred pre-swapchain handoff callback at host_support_services
+    // (before InitWindow). Loading screen remains tracking stages smoothly across
+    // host_window, host_gamepads, host_audio, and host_context_initialized until
+    // Deko3D consumes the callback right before dkSwapchainCreate() on frame 1.
+    Fast::Deko3d::SetPreSwapchainCreateCallback(mockStop);
+    Require(Fast::Deko3d::GetPreSwapchainCreateCallback() == mockStop,
+            "pre-swapchain handoff callback must be registered");
+
+    const char* handoffStages[] = {
+        "host_support_services",
+        "host_window",
+        "host_gamepads",
+        "host_audio",
+        "host_context_initialized",
+    };
+    float prevFrac = 0.0F;
+    for (const char* stage : handoffStages) {
+        screen.SetStage(stage);
+        const auto snap = screen.Snapshot();
+        Require(snap.Fraction >= prevFrac, "handoff stages must progress monotonically");
+        prevFrac = snap.Fraction;
+    }
+    Require(stopCalls.load(std::memory_order_relaxed) == 0,
+            "CPU loading screen must stay alive until Deko3D acquires swapchain");
+
+    // Simulate Deko3D EnsureSwapchain() taking and invoking the callback once.
+    const auto cb1 = Fast::Deko3d::TakePreSwapchainCreateCallback();
+    Require(cb1 == mockStop, "TakePreSwapchainCreateCallback must return registered callback once");
+    cb1();
+    Require(stopCalls.load(std::memory_order_relaxed) == 1,
+            "handoff callback must invoke stop exactly once");
+    Require(Fast::Deko3d::TakePreSwapchainCreateCallback() == nullptr,
+            "second TakePreSwapchainCreateCallback must return nullptr (one-shot)");
+    Require(!screen.FramebufferActive(), "framebuffer must be inactive after handoff stop");
+
+    // Post-handoff ImGui loading stages continue monotonically from the exact same fraction.
+    screen.SetStage("opengl_renderer_initialized");
+    Require(screen.Snapshot().Fraction >= prevFrac,
+            "post-handoff stage must continue monotonically");
+    screen.SetStage("preparation_done");
+    Require(screen.Snapshot().Fraction == 1.0F,
+            "final preparation_done stage reaches 1.0 after handoff");
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +448,8 @@ int main() {
     }
 
     TestConcurrentStageUpdatesAndSnapshots();
+    TestIncremental60HzDirtyRectRepaint();
+    TestDeferredSwapchainHandoffOrdering();
 
     // In-memory boot timeline recording (shared across host init and window stages).
     {
