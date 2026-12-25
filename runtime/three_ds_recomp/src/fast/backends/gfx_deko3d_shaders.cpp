@@ -347,8 +347,18 @@ bool ShaderStore::Init(Device& device) {
         std::error_code error;
         std::filesystem::create_directories(compiledDir, error);
 #if defined(SM3DL_UAM_IDENTITY)
-        if (const auto reset = ResetCompiledCacheForCompiler(compiledDir, SM3DL_UAM_IDENTITY); reset.Changed) {
-            Log("shaders: compiler %s: removed %zu stages another compiler made", SM3DL_UAM_IDENTITY, reset.Removed);
+        const auto reset = ResetCompiledCacheForCompiler(compiledDir, SM3DL_UAM_IDENTITY);
+        if (reset.Adopted) {
+            Log("shaders: compiler %s: adopted cached stages from sibling precompile stamp (removed %zu invalid)",
+                SM3DL_UAM_IDENTITY, reset.Removed);
+        } else if (reset.Changed) {
+            if (reset.Reason == CompiledCacheResetReason::MissingStamp) {
+                Log("shaders: compiler %s: removed %zu stages (missing compiler stamp in compiled/)",
+                    SM3DL_UAM_IDENTITY, reset.Removed);
+            } else {
+                Log("shaders: compiler %s: removed %zu stages made by compiler %s", SM3DL_UAM_IDENTITY, reset.Removed,
+                    reset.PreviousIdentity.empty() ? "unknown" : reset.PreviousIdentity.c_str());
+            }
         }
 #endif
         mPendingPreloads.clear();
