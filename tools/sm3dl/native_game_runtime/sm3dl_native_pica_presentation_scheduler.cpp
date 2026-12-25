@@ -1527,6 +1527,18 @@ struct DepthPrepassTunerSnapshot {
 };
 static DepthPrepassTunerSnapshot gDepthPrepassTunerSnapshot;
 
+bool Sm3dlPicaDepthPrepassDecisionActive() noexcept {
+  const int menu = gDepthPrepassMenuMode.load(std::memory_order_relaxed);
+  const DepthPrepassMode mode =
+      menu >= 0 ? static_cast<DepthPrepassMode>(menu) : ConfiguredDepthPrepassMode();
+  if (menu < 0 && Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDepthPrepass)) {
+    return mode == DepthPrepassMode::Off;
+  }
+  if (mode == DepthPrepassMode::On) return true;
+  if (mode == DepthPrepassMode::Off) return false;
+  return gDepthPrepassTunerSnapshot.ChosenB.load(std::memory_order_relaxed);
+}
+
 void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
   // The mode in force, as in DepthPrepassEnabled: with the file saying off or
   // on and the menu's row turned to auto, the tuner was never fed and stayed

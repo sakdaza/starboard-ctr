@@ -102,7 +102,7 @@ class CachedRomFsCtrFile final : public NativeA32CtrFile {
                     std::memcpy(destination.data() + dstOffset, chunk.data(), chunk.size());
                     return true;
                 },
-                &opened, nullptr, nullptr, /*skipSyncReadAhead=*/true)) {
+                &opened, nullptr, nullptr, /*skipSyncReadAhead=*/false)) {
             return false;
         }
         if (returnedSize != nullptr) {
@@ -1039,7 +1039,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
                 },
                 &opened, &targetWriteFailed, &syncDiskRead, skipSyncReadAhead);
             returned = success ? requested : 0U;
-            if (success && mConfig.AsyncBackgroundFileReads && requested != 0U) {
+            if (success && (mConfig.AsyncBackgroundFileReads || mConfig.BackgroundRomFsPrefetch) &&
+                requested != 0U) {
                 uint64_t prefetchOffset = 0U;
                 size_t prefetchSize = 0U;
                 const uint64_t readEnd = file.FileOffset + offset + requested;
@@ -1086,7 +1087,9 @@ NativeA32HostResult NativeA32CtrHostServices::HandleRomFsRequest(
             if (file.FileBackend) {
                 success = file.FileBackend->Read(file.FileOffset + offset, readStorage, &returned) &&
                           returned <= requested;
-                if (success && romfs && mConfig.AsyncBackgroundFileReads && returned != 0U) {
+                if (success && romfs &&
+                    (mConfig.AsyncBackgroundFileReads || mConfig.BackgroundRomFsPrefetch) &&
+                    returned != 0U) {
                     uint64_t prefetchOffset = 0U;
                     size_t prefetchSize = 0U;
                     if (file.FileBackend->PlanPostReadPrefetch(

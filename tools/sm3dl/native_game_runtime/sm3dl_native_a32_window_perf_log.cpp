@@ -499,6 +499,11 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                  << (spikes.MissedByStage[stage] - previousSpikes.MissedByStage[stage]);
           perf << " hold_presents=" << (holds - previousHolds)
                << " spikes_dropped=" << spikeRing.Dropped();
+          previousSpikes = spikes;
+          previousHolds = holds;
+          DrainFrameSpikes();
+        }
+        if (frameSpikesEnabled || pacerVsyncConfigured) {
           const auto vsync = vsyncClock.Read();
           const auto tail = realtimePacer.TailCounters();
           perf << " vsync_clock=" << (vsync.Valid ? 1 : 0)
@@ -509,9 +514,6 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " pacer_vsync_snap_max_us="
                << (tail.MaximumVsyncSnapNanoseconds / 1000U)
                << " vsync_lock_drains=" << realtimePacer.VsyncLockDrainCount();
-          previousSpikes = spikes;
-          previousHolds = holds;
-          DrainFrameSpikes();
         }
         // Guest time per guest thread in this window: thr_<entry>_us and
         // thr_<entry>_n (dispatches).

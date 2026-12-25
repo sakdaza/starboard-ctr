@@ -35,6 +35,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#if defined(__SWITCH__)
+#include <switch/kernel/svc.h>
+#endif
 
 #include "starboard_title_identity.h"
 
@@ -180,6 +183,10 @@ class AsyncLineWriter final {
 
   private:
     void Loop() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+#endif
         std::deque<std::string> batch;
         std::unique_lock lock(mMutex);
         for (;;) {

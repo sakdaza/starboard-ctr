@@ -33,6 +33,9 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#if defined(__SWITCH__)
+#include <switch/kernel/svc.h>
+#endif
 
 namespace Sm3dlNativeGame {
 
@@ -807,7 +810,7 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kBlockShift = 16U;
     static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
 #if defined(__SWITCH__)
-    static constexpr size_t kMaxCachedBlocks = 2048U; // 128 MiB RAM read-ahead + reuse cache
+    static constexpr size_t kMaxCachedBlocks = 3072U; // 192 MiB lazy RAM read-ahead + reuse cache
     static constexpr size_t kMinMissReadBlocks = 4U;  // 256 KiB cold read grabs sibling RomFS archives
     static constexpr size_t kMaxReadAheadBlocks = 8U; // up to 512 KiB sequential read-ahead
     static constexpr size_t kPrefetchLeadBlocks = 2U; // trigger background prefetch 128 KiB before frontier
@@ -1644,6 +1647,10 @@ class CtrRomFsWarmWorker {
 
   private:
     void Loop() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x32);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+#endif
         std::unique_lock lock(mMutex);
         for (;;) {
             mWake.wait(lock, [this] {
