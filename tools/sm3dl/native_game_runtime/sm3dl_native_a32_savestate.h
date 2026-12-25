@@ -246,6 +246,26 @@ bool SaveNativeA32StateFastStreamingAsync(
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
                                     std::string* outError = nullptr) noexcept;
 
+inline constexpr uint32_t kAutoSavestateThumbWidth = 240U;
+inline constexpr uint32_t kAutoSavestateThumbHeight = 135U;
+inline constexpr size_t kAutoSavestateThumbRgbaBytes =
+    static_cast<size_t>(kAutoSavestateThumbWidth) * kAutoSavestateThumbHeight * 4U;
+inline constexpr int kMinAutoSavestateIntervalSeconds = 5;
+inline constexpr int kMaxAutoSavestateIntervalSeconds = 3600;
+
+// Atomically compresses and writes a top-row-first RGBA8 rewind snapshot
+// preview to `thumbPath` using the STTH + Zstd format.
+bool SaveSavestateThumbnailRgba8(const std::filesystem::path& thumbPath,
+                                 std::span<const uint8_t> rgba8,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint64_t* outFileBytes = nullptr,
+                                 std::string* error = nullptr);
+
+// LoadSavestateThumbnailRgba8() is declared in starboard_runtime_toggles.h
+// (included above) so UI translation units can decode .thumb sidecars without
+// pulling in full savestate headers.
+
 enum class AutoSavestateStatus : uint8_t {
     Started = 0,
     SkippedBusy,
@@ -262,6 +282,11 @@ struct AutoSavestateOptions {
     // Keep and reuse a single staging buffer across periodic auto-saves so
     // steady-state captures avoid multi-megabyte malloc/free stalls.
     bool ReuseStagingBuffers = true;
+    // Optional top-row-first RGBA8 preview frame (e.g. 240x135) staged into
+    // the reusable worker buffer and compressed to <path>.thumb on Core 2.
+    std::span<const uint8_t> ThumbnailRgba8;
+    uint32_t ThumbnailWidth = 0U;
+    uint32_t ThumbnailHeight = 0U;
     // Test hook: optional worker sleep (ms) to deterministically verify
     // busy-skip and safe shutdown join without flaky timing.
     uint32_t TestWorkerDelayMs = 0U;
@@ -271,12 +296,15 @@ struct AutoSavestateMetrics {
     double LastCaptureSeconds = 0.0;
     double LastEncodeSeconds = 0.0;
     double LastIoSeconds = 0.0;
+    double LastThumbEncodeSeconds = 0.0;
     uint64_t LastFileBytes = 0U;
+    uint64_t LastThumbBytes = 0U;
     uint64_t LastPayloadBytes = 0U;
     uint64_t CompletedCount = 0U;
     uint64_t SkippedBusyCount = 0U;
     uint64_t SkippedLowMemoryCount = 0U;
     uint64_t StagingAllocations = 0U;
+    uint64_t ThumbStagingAllocations = 0U;
     bool LastSuccess = true;
     std::string LastError;
 };
@@ -314,7 +342,8 @@ void ResetAutoSavestateMetricsForTest() noexcept;
 
 // Safe gameplay boundary signals for periodic rolling auto-savestates.
 struct AutoSavestateGateSignals {
-    int IntervalMinutes = 0; // 0 = disabled
+    int IntervalSeconds = 0; // 0 = disabled; clamped to [5, 3600] when > 0
+    int IntervalMinutes = 0; // Legacy fallback when IntervalSeconds == 0
     bool BootOrTitlePhase = false;
     bool LoadingPhase = false;
     bool MenuOrPaused = false;
@@ -326,6 +355,22 @@ struct AutoSavestateGateSignals {
     bool AsyncSaveInFlight = false;
     bool PicaQuiescent = true;
     bool ScriptedSession = false;
+
+    [[nodiscard]] constexpr int EffectiveIntervalSeconds() const noexcept {
+        const int raw = IntervalSeconds > 0
+                            ? IntervalSeconds
+                            : (IntervalMinutes > 0 ? IntervalMinutes * 60 : 0);
+        if (raw <= 0) {
+            return 0;
+        }
+        if (raw < kMinAutoSavestateIntervalSeconds) {
+            return kMinAutoSavestateIntervalSeconds;
+        }
+        if (raw > kMaxAutoSavestateIntervalSeconds) {
+            return kMaxAutoSavestateIntervalSeconds;
+        }
+        return raw;
+    }
 };
 
 // Pure frame-loop scheduler for periodic rolling auto-savestates. Accumulates
@@ -355,22 +400,23 @@ class AutoSavestateScheduler {
 
     [[nodiscard]] bool Tick(double dtSeconds,
                             const AutoSavestateGateSignals& signals) noexcept {
-        if (signals.IntervalMinutes <= 0 || signals.ScriptedSession ||
+        const int effectiveIntervalSec = signals.EffectiveIntervalSeconds();
+        if (effectiveIntervalSec <= 0 || signals.ScriptedSession ||
             signals.FatalOrShuttingDown) {
-            if (signals.IntervalMinutes != mLastIntervalMinutes ||
-                signals.IntervalMinutes <= 0) {
+            if (effectiveIntervalSec != mLastIntervalSeconds ||
+                effectiveIntervalSec <= 0) {
                 mElapsedGameplaySeconds = 0.0;
                 mBackoffSeconds = 0.0;
             }
-            mLastIntervalMinutes = signals.IntervalMinutes;
+            mLastIntervalSeconds = effectiveIntervalSec;
             return false;
         }
-        if (signals.IntervalMinutes != mLastIntervalMinutes) {
-            if (mLastIntervalMinutes <= 0) {
+        if (effectiveIntervalSec != mLastIntervalSeconds) {
+            if (mLastIntervalSeconds <= 0) {
                 mElapsedGameplaySeconds = 0.0;
                 mBackoffSeconds = 0.0;
             }
-            mLastIntervalMinutes = signals.IntervalMinutes;
+            mLastIntervalSeconds = effectiveIntervalSec;
         }
         const double clampedDt =
             (dtSeconds > 0.0 && dtSeconds < 1.0) ? dtSeconds : 0.0;
@@ -386,8 +432,7 @@ class AutoSavestateScheduler {
         if (!activeGameplay) {
             return false;
         }
-        const double targetSeconds =
-            static_cast<double>(signals.IntervalMinutes) * 60.0;
+        const double targetSeconds = static_cast<double>(effectiveIntervalSec);
         if (mElapsedGameplaySeconds < targetSeconds) {
             mElapsedGameplaySeconds += clampedDt;
         }
@@ -404,7 +449,7 @@ class AutoSavestateScheduler {
     }
 
   private:
-    int mLastIntervalMinutes = 0;
+    int mLastIntervalSeconds = 0;
     double mElapsedGameplaySeconds = 0.0;
     double mBackoffSeconds = 0.0;
 };

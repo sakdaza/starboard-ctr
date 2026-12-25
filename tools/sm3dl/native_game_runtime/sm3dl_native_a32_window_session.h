@@ -539,6 +539,11 @@ private:
   NativeA32SavestateStats savestateStats;
   Sm3dlNativeGame::AutoSavestateScheduler autoSavestateScheduler;
   int inFlightAutoSaveRingIndex = -1;
+  bool autoSaveThumbArmed = false;
+  int autoSaveThumbWaitFrames = 0;
+  std::vector<uint8_t> autoSaveThumbScratch;
+  uint32_t autoSaveThumbWidth = 0U;
+  uint32_t autoSaveThumbHeight = 0U;
   bool lastFrameSceneTransitionActive = false;
   bool lastFrameUpperFadeActive = false;
   bool lastFrameOverlayModalOpen = false;

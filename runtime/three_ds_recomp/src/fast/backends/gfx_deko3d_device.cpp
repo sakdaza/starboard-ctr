@@ -445,12 +445,9 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         mPresentThreaded || !mWindowCompression ? "uncompressed" : "compressed", mEarlyTail ? "before" : "after");
     DkImageLayoutMaker layoutMaker;
     dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
-    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent;
+    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     if (!mPresentThreaded && mWindowCompression) {
         layoutMaker.flags |= DkImageFlags_HwCompression;
-    }
-    if (mMailbox) {
-        layoutMaker.flags |= DkImageFlags_Usage2DEngine; // the copy into it
     }
     layoutMaker.format = DkImageFormat_RGBA8_Unorm;
     layoutMaker.dimensions[0] = width;
@@ -598,6 +595,11 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     }
     StopPresentThread();
     WaitIdle();
+    {
+        const std::lock_guard<std::mutex> lock(mThumbMutex);
+        mThumbCaptureRequested.store(false, std::memory_order_release);
+        mThumbInFlight.store(false, std::memory_order_release);
+    }
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
@@ -626,12 +628,9 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
 
     DkImageLayoutMaker layoutMaker;
     dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
-    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent;
+    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     if (!mPresentThreaded && mWindowCompression) {
         layoutMaker.flags |= DkImageFlags_HwCompression;
-    }
-    if (mMailbox) {
-        layoutMaker.flags |= DkImageFlags_Usage2DEngine;
     }
     layoutMaker.format = DkImageFormat_RGBA8_Unorm;
     layoutMaker.dimensions[0] = width;
@@ -747,6 +746,98 @@ bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t he
     return true;
 }
 
+bool Device::BeginAsyncThumbnailCapture() noexcept {
+    if (mDevice == nullptr || mQueue == nullptr) {
+        return false;
+    }
+    if (mThumbInFlight.load(std::memory_order_acquire)) {
+        return true;
+    }
+    mThumbCaptureRequested.store(true, std::memory_order_release);
+    return true;
+}
+
+void Device::RecordPendingAsyncThumbnailIfRequested() {
+    if (mDevice == nullptr || !mFrameOpen || mWindowSlot < 0 || mWidth == 0U || mHeight == 0U) {
+        return;
+    }
+    if (mThumbInFlight.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!mThumbCaptureRequested.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(mThumbMutex);
+    if (mThumbImageMemory == nullptr) {
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, mDevice);
+        maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.dimensions[0] = kDeko3dAsyncThumbWidth;
+        maker.dimensions[1] = kDeko3dAsyncThumbHeight;
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &maker);
+        const uint32_t imgAlign = dkImageLayoutGetAlignment(&layout);
+        const uint32_t imgSize =
+            AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), imgAlign);
+        mThumbImageMemory =
+            MakeBlock(imgSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "async thumb image");
+        if (mThumbImageMemory == nullptr) {
+            return;
+        }
+        dkImageInitialize(&mThumbImage, &layout, mThumbImageMemory, 0U);
+        dkImageViewDefaults(&mThumbImageView, &mThumbImage);
+    }
+    if (mThumbStaging == nullptr) {
+        const uint32_t stagingBytes = Deko3dAsyncThumbStagingBytes(DK_MEMBLOCK_ALIGNMENT);
+        mThumbStaging = MakeBlock(stagingBytes,
+                                  DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                  "async thumb staging");
+        if (mThumbStaging == nullptr) {
+            return;
+        }
+    }
+    const DkImageView& srcView = mMailbox ? mMailboxViews[static_cast<size_t>(mWindowSlot)]
+                                          : mSwapchainViews[static_cast<size_t>(mWindowSlot)];
+    // Order prior window rendering before linear 2D downsample, then copy the
+    // tiny 240x135 image into CPU-readable staging and signal mThumbFence in
+    // the active frame's command list (zero dkQueueWaitIdle).
+    dkCmdBufBarrier(mCmd, DkBarrier_Fragments, 0U);
+    const DkImageRect srcRect{0U, 0U, 0U, mWidth, mHeight, 1U};
+    const DkImageRect dstRect{0U, 0U, 0U, kDeko3dAsyncThumbWidth, kDeko3dAsyncThumbHeight, 1U};
+    dkCmdBufBlitImage(mCmd, &srcView, &srcRect, &mThumbImageView, &dstRect,
+                      DkBlitFlag_FilterLinear, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+    const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(mThumbStaging), 0U, 0U};
+    dkCmdBufCopyImageToBuffer(mCmd, &mThumbImageView, &dstRect, &dstBuf, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    dkCmdBufSignalFence(mCmd, &mThumbFence, false);
+    mThumbInFlight.store(true, std::memory_order_release);
+}
+
+bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                      uint32_t& outWidth,
+                                      uint32_t& outHeight) {
+    outWidth = 0U;
+    outHeight = 0U;
+    if (!mThumbInFlight.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(mThumbMutex);
+    if (!mThumbInFlight.load(std::memory_order_acquire) || mThumbStaging == nullptr) {
+        return false;
+    }
+    if (dkFenceWait(&mThumbFence, 0) != DkResult_Success) {
+        return false;
+    }
+    outRgba.resize(kDeko3dAsyncThumbRgbaBytes);
+    std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mThumbStaging), kDeko3dAsyncThumbRgbaBytes);
+    outWidth = kDeko3dAsyncThumbWidth;
+    outHeight = kDeko3dAsyncThumbHeight;
+    mThumbInFlight.store(false, std::memory_order_release);
+    return true;
+}
+
 void Device::Destroy() noexcept {
     mPreSubmitCallback = nullptr;
     mPreSubmitUser = nullptr;
@@ -754,6 +845,19 @@ void Device::Destroy() noexcept {
     FlushLog();
     if (mQueue != nullptr) {
         dkQueueWaitIdle(mQueue);
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mThumbMutex);
+        mThumbCaptureRequested.store(false, std::memory_order_release);
+        mThumbInFlight.store(false, std::memory_order_release);
+        if (mThumbStaging != nullptr) {
+            dkMemBlockDestroy(mThumbStaging);
+            mThumbStaging = nullptr;
+        }
+        if (mThumbImageMemory != nullptr) {
+            dkMemBlockDestroy(mThumbImageMemory);
+            mThumbImageMemory = nullptr;
+        }
     }
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
@@ -980,6 +1084,7 @@ bool Device::SubmitTail() {
     if (slot.TailStamped) {
         return false;
     }
+    RecordPendingAsyncThumbnailIfRequested();
     // The frame's last timestamp here: what EndFrame adds after the pacer's
     // wait is the fence, and a stamp there would count the wait as GPU time.
     if (mTimestamps != nullptr) {
@@ -1103,6 +1208,7 @@ void Device::EndFrame(AcquireHook hook) {
         BeginFrame();
     }
     AcquireWindow(hook);
+    RecordPendingAsyncThumbnailIfRequested();
     FrameSlot& slot = mSlots[mSlot];
     if (mTimestamps != nullptr) {
         if (!slot.TailStamped) {

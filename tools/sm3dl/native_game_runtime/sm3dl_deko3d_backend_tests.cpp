@@ -3440,6 +3440,12 @@ int main() {
   TestTransferAndScanout();
   TestLogSchedule();
   TestUiPlan();
+  Require(Fast::kDeko3dAsyncThumbWidth == 240U &&
+              Fast::kDeko3dAsyncThumbHeight == 135U &&
+              Fast::kDeko3dAsyncThumbRgbaBytes == 129600U &&
+              Fast::Deko3dAsyncThumbStagingBytes(4096U) == 131072U &&
+              Fast::Deko3dAsyncThumbStagingBytes(256U) == 129792U,
+          "async rewind thumbnail target dimensions and staging alignment");
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

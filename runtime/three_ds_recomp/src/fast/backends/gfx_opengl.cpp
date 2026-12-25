@@ -1192,6 +1192,21 @@ void GfxRenderingAPIOGL::Shutdown() {
     if (gWindowClearOwner == this) {
         gWindowClearOwner = nullptr;
     }
+    if (mThumbFbo != 0) {
+        glDeleteFramebuffers(1, &mThumbFbo);
+        mThumbFbo = 0;
+    }
+    if (mThumbRbo != 0) {
+        glDeleteRenderbuffers(1, &mThumbRbo);
+        mThumbRbo = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mThumbMutex);
+        mThumbCaptureRequested.store(false, std::memory_order_release);
+        mThumbReady = false;
+        mThumbReadyRgba.clear();
+        mThumbFlipScratch.clear();
+    }
     ShutdownNativePica();
 }
 
@@ -1207,6 +1222,7 @@ void GfxRenderingAPIOGL::StartFrame() {
 void GfxRenderingAPIOGL::EndFrame() {
     MarkPicaGlStateForeign();
     FlushDeferredWindowClear();
+    CapturePendingThumbnailIfRequested();
     GlPerf::Mark(GlPerf::Stage::Present);
     glFlush();
 }
@@ -1870,6 +1886,89 @@ void GfxRenderingAPIOGL::ReadFramebufferToCPU(int fb_id, uint32_t width, uint32_
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
     glReadBuffer(mCurrentFrameBuffer == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
+}
+
+bool GfxRenderingAPIOGL::BeginAsyncThumbnailCapture() {
+    mThumbCaptureRequested.store(true, std::memory_order_release);
+    return true;
+}
+
+bool GfxRenderingAPIOGL::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                                  uint32_t& outWidth,
+                                                  uint32_t& outHeight) {
+    outWidth = 0U;
+    outHeight = 0U;
+    std::lock_guard<std::mutex> lock(mThumbMutex);
+    if (!mThumbReady || mThumbReadyRgba.size() != 240U * 135U * 4U) {
+        return false;
+    }
+    outRgba = mThumbReadyRgba;
+    outWidth = 240U;
+    outHeight = 135U;
+    mThumbReady = false;
+    return true;
+}
+
+void GfxRenderingAPIOGL::CapturePendingThumbnailIfRequested() {
+    if (!mThumbCaptureRequested.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (mFrameBuffers.empty() || mFrameBuffers[0].width == 0U || mFrameBuffers[0].height == 0U) {
+        return;
+    }
+    constexpr uint32_t kThumbW = 240U;
+    constexpr uint32_t kThumbH = 135U;
+    constexpr size_t kRowBytes = static_cast<size_t>(kThumbW) * 4U;
+    constexpr size_t kTotalBytes = kRowBytes * kThumbH;
+
+    if (mThumbFbo == 0 || mThumbRbo == 0) {
+        glGenFramebuffers(1, &mThumbFbo);
+        glGenRenderbuffers(1, &mThumbRbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, mThumbRbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, static_cast<GLsizei>(kThumbW), static_cast<GLsizei>(kThumbH));
+        glBindFramebuffer(GL_FRAMEBUFFER, mThumbFbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, mThumbRbo);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
+            glDeleteFramebuffers(1, &mThumbFbo);
+            glDeleteRenderbuffers(1, &mThumbRbo);
+            mThumbFbo = 0;
+            mThumbRbo = 0;
+            return;
+        }
+    }
+
+    const bool scissorWasOn = (mLastScissorEnabled == 1);
+    if (scissorWasOn) {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, mFrameBuffers[0].fbo);
+    glReadBuffer(GL_BACK);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mThumbFbo);
+    glBlitFramebuffer(0, 0, static_cast<GLint>(mFrameBuffers[0].width), static_cast<GLint>(mFrameBuffers[0].height),
+                      0, 0, static_cast<GLint>(kThumbW), static_cast<GLint>(kThumbH),
+                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, mThumbFbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    mThumbFlipScratch.resize(kTotalBytes);
+    glReadPixels(0, 0, static_cast<GLsizei>(kThumbW), static_cast<GLsizei>(kThumbH),
+                 GL_RGBA, GL_UNSIGNED_BYTE, mThumbFlipScratch.data());
+
+    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
+    glReadBuffer(mCurrentFrameBuffer == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0);
+    if (scissorWasOn) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+
+    std::lock_guard<std::mutex> lock(mThumbMutex);
+    mThumbReadyRgba.resize(kTotalBytes);
+    for (uint32_t y = 0U; y < kThumbH; ++y) {
+        const size_t srcOff = static_cast<size_t>(kThumbH - 1U - y) * kRowBytes;
+        const size_t dstOff = static_cast<size_t>(y) * kRowBytes;
+        std::memcpy(mThumbReadyRgba.data() + dstOff, mThumbFlipScratch.data() + srcOff, kRowBytes);
+    }
+    mThumbReady = true;
 }
 
 std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>

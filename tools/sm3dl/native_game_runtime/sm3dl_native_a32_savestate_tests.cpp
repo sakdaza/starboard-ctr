@@ -2869,13 +2869,32 @@ int main() {
                 roProcess.PrimaryThreadState().r[4] = 0xAAA10001U;
                 roRuntime.FrameCount = 1001U;
                 int ring0 = -1;
-                const auto autoPath0 = autoLib.NextAutoSavePath(&ring0);
+                const auto autoPath0 = autoLib.NextAutoSavePath(3, &ring0);
                 Require(ring0 == 0 && autoPath0.filename() == "auto1.sm3dlsav",
                         "rolling ring starts at auto1.sm3dlsav");
+
+                // Build a synthetic realistic 240x135 RGBA8 preview gradient for wave #0..#4.
+                const auto makeTestThumb = [](uint8_t seed) {
+                    std::vector<uint8_t> rgba(kAutoSavestateThumbRgbaBytes);
+                    for (uint32_t y = 0U; y < kAutoSavestateThumbHeight; ++y) {
+                        for (uint32_t x = 0U; x < kAutoSavestateThumbWidth; ++x) {
+                            const size_t off = (static_cast<size_t>(y) * kAutoSavestateThumbWidth + x) * 4U;
+                            rgba[off + 0U] = static_cast<uint8_t>((x + seed * 17U) & 0xFFU);
+                            rgba[off + 1U] = static_cast<uint8_t>((y * 2U + seed * 9U) & 0xFFU);
+                            rgba[off + 2U] = static_cast<uint8_t>(((x ^ y) + seed * 5U) & 0xFFU);
+                            rgba[off + 3U] = 0xFFU;
+                        }
+                    }
+                    return rgba;
+                };
+                const auto thumb0 = makeTestThumb(0U);
 
                 NativeA32SavestateIoResult autoIo0;
                 AutoSavestateOptions firstOpts;
                 firstOpts.TestWorkerDelayMs = 40U;
+                firstOpts.ThumbnailRgba8 = thumb0;
+                firstOpts.ThumbnailWidth = kAutoSavestateThumbWidth;
+                firstOpts.ThumbnailHeight = kAutoSavestateThumbHeight;
                 const auto st0 = TrySaveNativeA32StateAutoAsync(
                     autoPath0, compatibility, roRuntime, roProcess, roHost,
                     roFrontend, roSubmission, roDsp, firstOpts, &autoIo0,
@@ -2919,11 +2938,54 @@ int main() {
 
                 const auto metricsAfter1 = GetAutoSavestateMetrics();
                 const uint64_t allocsAfter1 = metricsAfter1.StagingAllocations;
+                const uint64_t thumbAllocsAfter1 = metricsAfter1.ThumbStagingAllocations;
                 Require(allocsAfter1 >= 1U &&
+                            thumbAllocsAfter1 == 1U &&
                             metricsAfter1.CompletedCount == 1U &&
                             metricsAfter1.SkippedBusyCount >= 1U &&
-                            metricsAfter1.LastFileBytes > 0U,
-                        "auto-save #1 metrics must record initial staging alloc, busy skip, and file size");
+                            metricsAfter1.LastFileBytes > 0U &&
+                            metricsAfter1.LastThumbBytes > 0U,
+                        "auto-save #1 metrics must record initial staging alloc, busy skip, thumb size, and file size");
+
+                // Verify paired STTH + Zstd thumbnail sidecar round-trips bit-exact.
+                {
+                    const auto thumbPath0 = SavestateThumbnailPath(autoPath0);
+                    Require(thumbPath0.filename() == "auto1.thumb" &&
+                                std::filesystem::is_regular_file(thumbPath0),
+                            "auto-save #1 must write paired auto1.thumb sidecar atomically");
+                    std::vector<uint8_t> decodedRgba;
+                    uint32_t dw = 0U, dh = 0U;
+                    std::string thumbErr;
+                    Require(LoadSavestateThumbnailRgba8(thumbPath0, decodedRgba, dw, dh, &thumbErr) &&
+                                dw == kAutoSavestateThumbWidth &&
+                                dh == kAutoSavestateThumbHeight &&
+                                decodedRgba == thumb0,
+                            "auto1.thumb must round-trip bit-exact 240x135 RGBA8: " + thumbErr);
+
+                    // Corrupted magic, truncated file, tampered payload, and missing file must fail gracefully.
+                    std::vector<uint8_t> missingOut;
+                    uint32_t mw = 0U, mh = 0U;
+                    Require(!LoadSavestateThumbnailRgba8(autoDir / "missing.thumb", missingOut, mw, mh),
+                            "missing .thumb must return false gracefully");
+                    auto corruptMagic = readBin(thumbPath0);
+                    corruptMagic[0] = 'X';
+                    const auto corruptMagicPath = autoDir / "corrupt_magic.thumb";
+                    writeBin(corruptMagicPath, corruptMagic);
+                    Require(!LoadSavestateThumbnailRgba8(corruptMagicPath, missingOut, mw, mh),
+                            "corrupted STTH magic must be rejected");
+                    auto truncated = readBin(thumbPath0);
+                    truncated.resize(truncated.size() / 2U);
+                    const auto truncatedPath = autoDir / "truncated.thumb";
+                    writeBin(truncatedPath, truncated);
+                    Require(!LoadSavestateThumbnailRgba8(truncatedPath, missingOut, mw, mh),
+                            "truncated .thumb payload must be rejected");
+                    auto tampered = readBin(thumbPath0);
+                    tampered.back() ^= 0xFFU;
+                    const auto tamperedPath = autoDir / "tampered.thumb";
+                    writeBin(tamperedPath, tampered);
+                    Require(!LoadSavestateThumbnailRgba8(tamperedPath, missingOut, mw, mh),
+                            "tampered Zstd checksum in .thumb must be rejected");
+                }
 
                 // Low-RAM headroom cap skip must skip cleanly without corrupting files.
                 {
@@ -2939,7 +3001,7 @@ int main() {
                             "auto-save exceeding MaxStagingBytes must return SkippedLowMemory");
                 }
 
-                // Captures #2, #3, #4, #5 rotate across auto1..auto3 with ZERO new slab allocations!
+                // Captures #2..#5 rotate across auto1..auto3 with ZERO new slab or thumb staging allocations!
                 for (int wave = 1; wave <= 4; ++wave) {
                     const uint32_t wordVal = 0x10101010U + static_cast<uint32_t>(wave) * 0x11111111U;
                     const uint32_t r4Val = 0xAAA10001U + static_cast<uint32_t>(wave);
@@ -2949,17 +3011,21 @@ int main() {
                     roRuntime.FrameCount = 1001U + static_cast<uint32_t>(wave);
 
                     int ringIdx = -1;
-                    const auto target = autoLib.NextAutoSavePath(&ringIdx);
-                    const int expectedRing = wave % kAutoSavestateRingSlotCount;
+                    const auto target = autoLib.NextAutoSavePath(3, &ringIdx);
+                    const int expectedRing = wave % 3;
                     Require(ringIdx == expectedRing &&
-                                target.filename() ==
-                                    kAutoSavestateRingFiles[static_cast<size_t>(expectedRing)],
+                                target.filename() == AutoSaveFileNameForRingIndex(expectedRing),
                             "rolling ring rotation must cycle auto1 -> auto2 -> auto3 -> auto1 -> auto2");
 
+                    const auto waveThumb = makeTestThumb(static_cast<uint8_t>(wave));
+                    AutoSavestateOptions waveOpts;
+                    waveOpts.ThumbnailRgba8 = waveThumb;
+                    waveOpts.ThumbnailWidth = kAutoSavestateThumbWidth;
+                    waveOpts.ThumbnailHeight = kAutoSavestateThumbHeight;
                     NativeA32SavestateIoResult waveIo;
                     Require(TrySaveNativeA32StateAutoAsync(
                                 target, compatibility, roRuntime, roProcess,
-                                roHost, roFrontend, roSubmission, roDsp, {},
+                                roHost, roFrontend, roSubmission, roDsp, waveOpts,
                                 &waveIo, &error) == AutoSavestateStatus::Started,
                             "auto-save wave start failed: " + error);
                     Require(JoinPendingAutoSavestate(&joinErr),
@@ -2972,25 +3038,89 @@ int main() {
 
                 const auto metricsAfter5 = GetAutoSavestateMetrics();
                 Require(metricsAfter5.StagingAllocations == allocsAfter1 &&
-                            metricsAfter5.CompletedCount == 5U,
-                        "steady-state auto-saves #2..#5 must reuse staging buffer with 0 extra slab allocations");
+                            metricsAfter5.ThumbStagingAllocations == thumbAllocsAfter1 &&
+                            metricsAfter5.CompletedCount == 5U &&
+                            metricsAfter5.LastThumbBytes > 0U &&
+                            metricsAfter5.LastThumbBytes < 32768U,
+                        "steady-state auto-saves #2..#5 must reuse RAM & thumb staging buffers with 0 extra allocs and compact <32KB .thumb");
                 std::cout << "sm3dl_native_a32_savestate_tests: auto-save host timings "
                           << "capture_ms=" << (metricsAfter5.LastCaptureSeconds * 1000.0)
                           << " encode_ms=" << (metricsAfter5.LastEncodeSeconds * 1000.0)
                           << " io_ms=" << (metricsAfter5.LastIoSeconds * 1000.0)
+                          << " thumb_encode_ms=" << (metricsAfter5.LastThumbEncodeSeconds * 1000.0)
                           << " file_bytes=" << metricsAfter5.LastFileBytes
-                          << " staging_allocs=" << metricsAfter5.StagingAllocations << '\n';
+                          << " thumb_bytes=" << metricsAfter5.LastThumbBytes
+                          << " staging_allocs=" << metricsAfter5.StagingAllocations
+                          << " thumb_allocs=" << metricsAfter5.ThumbStagingAllocations << '\n';
 
                 // Verify newest-first ordering: after 5 writes (0,1,2,0,1),
                 // newest is ring 1 (wave 4 -> FrameCount 1005),
                 // 2nd is ring 0 (wave 3 -> FrameCount 1004),
                 // 3rd is ring 2 (wave 2 -> FrameCount 1003).
-                const auto listed = autoLib.ListAutoSavesNewestFirst();
+                const auto listed = autoLib.ListAutoSavesNewestFirst(3);
                 Require(listed.size() == 3U &&
-                            listed[0].Occupied && listed[0].RingIndex == 1 &&
-                            listed[1].Occupied && listed[1].RingIndex == 0 &&
-                            listed[2].Occupied && listed[2].RingIndex == 2,
-                        "ListAutoSavesNewestFirst must return Auto 1..3 in strictly newest-first order");
+                            listed[0].Occupied && listed[0].HasThumbnail && listed[0].RingIndex == 1 &&
+                            listed[1].Occupied && listed[1].HasThumbnail && listed[1].RingIndex == 0 &&
+                            listed[2].Occupied && listed[2].HasThumbnail && listed[2].RingIndex == 2,
+                        "ListAutoSavesNewestFirst must return Auto 1..3 in strictly newest-first order with thumbs");
+
+                // Overwriting a slot WITHOUT a thumbnail must remove its stale .thumb sidecar.
+                {
+                    const auto staleTarget = autoLib.AutoSavePathForRingIndex(2);
+                    Require(std::filesystem::is_regular_file(SavestateThumbnailPath(staleTarget)),
+                            "auto3.thumb must exist before empty-thumb overwrite");
+                    Require(TrySaveNativeA32StateAutoAsync(
+                                staleTarget, compatibility, roRuntime, roProcess,
+                                roHost, roFrontend, roSubmission, roDsp, {},
+                                nullptr, &error) == AutoSavestateStatus::Started,
+                            "empty-thumb overwrite start failed");
+                    Require(JoinPendingAutoSavestate(&joinErr), "empty-thumb overwrite join failed");
+                    (void)ConsumeAutoSavestateCompleted();
+                    Require(!std::filesystem::exists(SavestateThumbnailPath(staleTarget)),
+                            "empty-thumb auto-save must delete stale previous .thumb sidecar");
+                }
+
+                // Configurable maxKeep ring (default 10, up to 20) + PruneAutoSaves & DeleteAutoSave paired cleanup.
+                {
+                    const auto ring10Dir = root / "auto_ring_10";
+                    std::filesystem::create_directories(ring10Dir, cleanupError);
+                    SavestateLibrary ring10Lib(root / "auto_ring_10_prefs.json", ring10Dir);
+                    for (int n = 0; n < 12; ++n) {
+                        int idx = -1;
+                        const auto p = ring10Lib.NextAutoSavePath(kAutoSavestateDefaultRingSlotCount, &idx);
+                        Require(idx == (n % 10) &&
+                                    p.filename() == AutoSaveFileNameForRingIndex(n % 10),
+                                "default maxKeep=10 ring must rotate auto1..auto10");
+                        writeBin(p, {static_cast<uint8_t>(n)});
+                        uint64_t tb = 0U;
+                        Require(SaveSavestateThumbnailRgba8(
+                                    SavestateThumbnailPath(p), thumb0,
+                                    kAutoSavestateThumbWidth, kAutoSavestateThumbHeight, &tb),
+                                "save paired .thumb for maxKeep=10 test");
+                        ring10Lib.NoteAutoSaveWritten(idx);
+                    }
+                    const auto list10 = ring10Lib.ListAutoSavesNewestFirst(10);
+                    Require(list10.size() == 10U && list10[0].RingIndex == 1 && list10[1].RingIndex == 0 &&
+                                list10[9].RingIndex == 2,
+                            "maxKeep=10 newest-first order must place write #12 (ring 1) first");
+                    // Lower maxKeep to 5: PruneAutoSaves(5) deletes 5 oldest .sm3dlsav AND paired .thumb!
+                    const size_t pruned = ring10Lib.PruneAutoSaves(5);
+                    Require(pruned == 5U, "PruneAutoSaves(5) from 10 must prune 5 oldest snapshots");
+                    const auto list5 = ring10Lib.ListAutoSavesNewestFirst(10);
+                    Require(list5.size() == 5U && list5[0].RingIndex == 1 && list5[4].RingIndex == 7,
+                            "PruneAutoSaves(5) must keep the 5 newest snapshots intact");
+                    Require(!std::filesystem::exists(ring10Lib.AutoSavePathForRingIndex(2)) &&
+                                !std::filesystem::exists(SavestateThumbnailPath(ring10Lib.AutoSavePathForRingIndex(2))),
+                            "PruneAutoSaves must delete both pruned .sm3dlsav and paired .thumb");
+                    // DeleteAutoSave deletes both .sm3dlsav and paired .thumb.
+                    const auto delPath = list5[0].Path;
+                    const auto delThumb = list5[0].ThumbnailPath;
+                    Require(std::filesystem::is_regular_file(delThumb) &&
+                                ring10Lib.DeleteAutoSave(delPath) &&
+                                !std::filesystem::exists(delPath) &&
+                                !std::filesystem::exists(delThumb),
+                            "DeleteAutoSave must delete both .sm3dlsav and paired .thumb sidecar");
+                }
 
                 // Load newest Auto 1 directly and verify bit-exact restore.
                 Require(roProcess.Memory().Write32(0x00200100U, 0U), "clear word before Auto 1 load");
@@ -3053,16 +3183,47 @@ int main() {
                             roProcess.PrimaryThreadState().r[4] == 0x55AA55AAU,
                         "auto-save in flight during ReleaseAutoSavestateResources must finish intact on disk");
 
-                // AutoSavestateScheduler gating tests: disabled, boot, loading, paused,
-                // modal/applet, fatal, parked read, save-journal commit, async in-flight,
-                // non-quiescent PICA, scripted run, active accumulation, and backoff.
+                // AutoSavestateScheduler gating tests: seconds support, 5s floor,
+                // max 3600s cap, legacy IntervalMinutes fallback, unsafe phases, and backoff.
                 AutoSavestateScheduler sched;
                 AutoSavestateGateSignals sig;
-                sig.IntervalMinutes = 0;
+                sig.IntervalSeconds = 0;
                 Require(!sched.Tick(1.0 / 60.0, sig) && sched.ElapsedGameplaySeconds() == 0.0,
                         "disabled auto-save scheduler must not accumulate time");
 
-                sig.IntervalMinutes = 1; // 60 seconds
+                // Safe 5-second floor enforcement (1..4s clamped to 5s) and 3600s cap.
+                {
+                    AutoSavestateGateSignals floorSig;
+                    floorSig.IntervalSeconds = 1;
+                    Require(floorSig.EffectiveIntervalSeconds() == 5,
+                            "AutoSavestateGateSignals must enforce 5s safe floor for 1s");
+                    floorSig.IntervalSeconds = 4;
+                    Require(floorSig.EffectiveIntervalSeconds() == 5,
+                            "AutoSavestateGateSignals must enforce 5s safe floor for 4s");
+                    floorSig.IntervalSeconds = 9999;
+                    Require(floorSig.EffectiveIntervalSeconds() == 3600,
+                            "AutoSavestateGateSignals must cap interval at 3600s");
+                    floorSig.IntervalSeconds = 0;
+                    floorSig.IntervalMinutes = 2;
+                    Require(floorSig.EffectiveIntervalSeconds() == 120,
+                            "AutoSavestateGateSignals must preserve IntervalMinutes fallback");
+
+                    AutoSavestateScheduler secSched;
+                    AutoSavestateGateSignals secSig;
+                    secSig.IntervalSeconds = 2; // clamped to 5s
+                    for (int i = 0; i < 9; ++i) {
+                        Require(!secSched.Tick(0.5, secSig), "must not fire before 5s floor (4.5s)");
+                    }
+                    Require(secSched.Tick(0.5, secSig), "must fire right at 5.0s floor");
+                    secSched.NoteStarted();
+                    secSig.IntervalSeconds = 15;
+                    for (int i = 0; i < 29; ++i) {
+                        Require(!secSched.Tick(0.5, secSig), "must not fire before 15s (14.5s)");
+                    }
+                    Require(secSched.Tick(0.5, secSig), "must fire right at 15.0s");
+                }
+
+                sig.IntervalSeconds = 60; // 1 minute
                 // Unsafe phases must NOT accumulate active gameplay time.
                 for (int i = 0; i < 60; ++i) {
                     auto bootSig = sig; bootSig.BootOrTitlePhase = true;

@@ -510,6 +510,21 @@ bool GfxRenderingAPIDeko3d::ReadFramebufferRgb8ToCPU(uint32_t width, uint32_t he
     return mDevice.ReadWindowRgb8(width, height, rgb);
 }
 
+bool GfxRenderingAPIDeko3d::BeginAsyncThumbnailCapture() {
+    return mDeviceReady && mDevice.BeginAsyncThumbnailCapture();
+}
+
+bool GfxRenderingAPIDeko3d::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                                     uint32_t& outWidth,
+                                                     uint32_t& outHeight) {
+    if (!mDeviceReady) {
+        outWidth = 0U;
+        outHeight = 0U;
+        return false;
+    }
+    return mDevice.TryConsumeAsyncThumbnail(outRgba, outWidth, outHeight);
+}
+
 void GfxRenderingAPIDeko3d::ResolveMSAAColorBuffer(int, int) {
 }
 

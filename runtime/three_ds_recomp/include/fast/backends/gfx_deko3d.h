@@ -333,6 +333,17 @@ inline bool Deko3dRendererConfigSelects(std::string_view content) {
     return !is("opengl") && !is("gl");
 }
 
+// Async rewind snapshot thumbnail target geometry (pure, host-tested).
+inline constexpr uint32_t kDeko3dAsyncThumbWidth = 240U;
+inline constexpr uint32_t kDeko3dAsyncThumbHeight = 135U;
+inline constexpr uint32_t kDeko3dAsyncThumbRgbaBytes =
+    kDeko3dAsyncThumbWidth * kDeko3dAsyncThumbHeight * 4U;
+
+[[nodiscard]] constexpr uint32_t Deko3dAsyncThumbStagingBytes(uint32_t alignment) noexcept {
+    const uint32_t align = alignment == 0U ? 4096U : alignment;
+    return (kDeko3dAsyncThumbRgbaBytes + align - 1U) & ~(align - 1U);
+}
+
 // Build tag written at the top of logs/deko3d.txt: tells which NRO a log
 // came from (a p3 log and a p5 log looked alike, 24/10).
 inline constexpr const char* kDeko3dBuildTag = "p8a";
