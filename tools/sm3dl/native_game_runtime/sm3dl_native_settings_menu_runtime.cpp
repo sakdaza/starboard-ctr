@@ -12,10 +12,24 @@
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_runtime_toggles.h"
 #include "starboard_ui_i18n.h"
 #include "starboard_ui_sfx.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#endif
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <imstb_truetype.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -1872,6 +1886,10 @@ std::vector<unsigned char>& BodyFontDataZhHans() {
     static auto* data = new std::vector<unsigned char>;
     return *data;
 }
+std::vector<unsigned char>& BodyFontDataZhHansExt() {
+    static auto* data = new std::vector<unsigned char>;
+    return *data;
+}
 std::vector<unsigned char>& BodyFontDataZhHant() {
     static auto* data = new std::vector<unsigned char>;
     return *data;
@@ -1879,6 +1897,10 @@ std::vector<unsigned char>& BodyFontDataZhHant() {
 
 // Persistent ImGui glyph-range tables (ImFontAtlas reads them during Build()).
 ImVector<ImWchar>& BaseGlyphRangesStorage() {
+    static auto* ranges = new ImVector<ImWchar>;
+    return *ranges;
+}
+ImVector<ImWchar>& JaGlyphRangesStorage() {
     static auto* ranges = new ImVector<ImWchar>;
     return *ranges;
 }
@@ -1893,6 +1915,41 @@ ImVector<ImWchar>& ZhHansGlyphRangesStorage() {
 ImVector<ImWchar>& ZhHantGlyphRangesStorage() {
     static auto* ranges = new ImVector<ImWchar>;
     return *ranges;
+}
+
+void AddCodepointRanges(ImFontGlyphRangesBuilder& builder, const uint16_t* ranges) {
+    if (ranges == nullptr) return;
+    for (size_t i = 0U; ranges[i] != 0U && ranges[i + 1U] != 0U; i += 2U) {
+        const uint32_t lo = ranges[i];
+        const uint32_t hi = ranges[i + 1U];
+        for (uint32_t cp = lo; cp <= hi; ++cp) {
+            builder.AddChar(static_cast<ImWchar>(cp));
+        }
+    }
+}
+
+bool ValidateTtfBufferForSlot(const std::vector<unsigned char>& bytes, BodyFontSlot slot) noexcept {
+    if (bytes.size() < 12U) {
+        return false;
+    }
+    const int offset = stbtt_GetFontOffsetForIndex(bytes.data(), 0);
+    if (offset < 0) {
+        return false;
+    }
+    stbtt_fontinfo info{};
+    if (!stbtt_InitFont(&info, bytes.data(), offset) || info.numGlyphs <= 1) {
+        return false;
+    }
+    const auto probes = ScriptProbeCodepoints(slot);
+    if (probes.empty()) {
+        return true;
+    }
+    for (const uint32_t cp : probes) {
+        if (stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Collects all title-specific translated strings for a given language so compact
@@ -1960,45 +2017,49 @@ bool& PreloadedBodyFontsReady() noexcept {
     return ready;
 }
 
+BodyFontScriptNeeds& PreloadedBodyFontScripts() noexcept {
+    static BodyFontScriptNeeds scripts{};
+    return scripts;
+}
+
 const char*& PreloadedBodyFontSource() noexcept {
     static const char* source = "none";
     return source;
 }
 
-void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKorean,
-                          bool& needZhHans, bool& needZhHant, const char*& source) {
-    const auto& langState = Get();
-    needJapanese = (langState.ActiveBootLanguageCode == "ja" || langState.SelectedUiLanguageCode == "ja");
-    needCyrillic = (langState.ActiveBootLanguageCode == "ru" || langState.SelectedUiLanguageCode == "ru");
-    needKorean = (langState.ActiveBootLanguageCode == "ko" || langState.SelectedUiLanguageCode == "ko");
-    needZhHans =
-        (langState.ActiveBootLanguageCode == "zh-Hans" || langState.SelectedUiLanguageCode == "zh-Hans");
-    needZhHant =
-        (langState.ActiveBootLanguageCode == "zh-Hant" || langState.SelectedUiLanguageCode == "zh-Hant");
+BodyFontScriptNeeds ResolveRequiredBodyFontScriptsFromState(const State& langState) {
+    std::vector<std::string_view> availCodes;
+    availCodes.reserve(langState.AvailableLanguages.size());
     for (const auto& avail : langState.AvailableLanguages) {
-        if (avail.Code == "ja") needJapanese = true;
-        if (avail.Code == "ru") needCyrillic = true;
-        if (avail.Code == "ko") needKorean = true;
-        if (avail.Code == "zh-Hans") needZhHans = true;
-        if (avail.Code == "zh-Hant") needZhHant = true;
+        availCodes.push_back(avail.Code);
     }
+    return ComputeRequiredBodyFontScripts(langState.ActiveBootLanguageCode,
+                                          langState.SelectedUiLanguageCode,
+                                          langState.AutoLanguageCode,
+                                          availCodes);
+}
+
+void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
+    const auto& langState = Get();
+    needed = ResolveRequiredBodyFontScriptsFromState(langState);
 
     auto& data = BodyFontData();
     auto& koData = BodyFontDataKo();
     auto& zhHansData = BodyFontDataZhHans();
+    auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
-    if (PreloadedBodyFontsReady()) {
+    if (PreloadedBodyFontsReady() && PreloadedBodyFontScripts().Satisfies(needed)) {
         source = PreloadedBodyFontSource();
         return;
     }
+    data.clear();
     koData.clear();
     zhHansData.clear();
+    zhHansExtData.clear();
     zhHantData.clear();
     source = "none";
     const bool requireSystemScriptFont =
-        needKorean || needZhHans || needZhHant ||
-        (needCyrillic && langState.ActiveBootLanguageCode != "ru") ||
-        (needJapanese && langState.ActiveBootLanguageCode != "ja");
+        RequiresSystemScriptBodyFont(needed, langState.ActiveBootLanguageCode);
 #if defined(__SWITCH__)
     // config/menu_system_font containing 0 forces the game's font; 1 forces
     // the Switch system font. When absent, follow the title theme preference,
@@ -2020,34 +2081,52 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
         if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
             unsigned char buffer[16384];
             size_t got = 0;
-            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) data.insert(data.end(), buffer, buffer + got);
+            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+                data.insert(data.end(), buffer, buffer + got);
+            }
             std::fclose(file);
-            if (!data.empty()) source = "config/menu_font.ttf";
+            if (ValidateTtfBufferForSlot(data, BodyFontSlot::Standard)) {
+                source = "config/menu_font.ttf";
+            } else {
+                data.clear();
+            }
         }
     }
-    if (wanted && data.empty() && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
-        const auto fetchSharedFont = [](PlSharedFontType type, std::vector<unsigned char>& dst) {
-            PlFontData font{};
-            if (R_SUCCEEDED(plGetSharedFontByType(&font, type)) && font.address != nullptr && font.size != 0U) {
+    if (wanted && data.empty()) {
+        std::lock_guard<std::mutex> plLock(Sm3dlNativeGame::SwitchSharedFontServiceMutex());
+        if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+            const auto fetchSharedFont = [](PlSharedFontType type, BodyFontSlot slot,
+                                            std::vector<unsigned char>& dst) {
+                PlFontData font{};
+                if (!R_SUCCEEDED(plGetSharedFontByType(&font, type)) ||
+                    font.address == nullptr || font.size < 12U) {
+                    return false;
+                }
                 const auto* bytes = static_cast<const unsigned char*>(font.address);
                 dst.assign(bytes, bytes + font.size);
+                if (!ValidateTtfBufferForSlot(dst, slot)) {
+                    dst.clear();
+                    return false;
+                }
                 return true;
+            };
+            if (fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::Standard, data)) {
+                source = "system";
             }
-            return false;
-        };
-        if (fetchSharedFont(PlSharedFontType_Standard, data)) {
-            source = "system";
+            if (needed.Korean) {
+                (void)fetchSharedFont(PlSharedFontType_KO, BodyFontSlot::Korean, koData);
+            }
+            if (needed.ZhHant) {
+                (void)fetchSharedFont(PlSharedFontType_ChineseTraditional, BodyFontSlot::ZhHant, zhHantData);
+            }
+            if (needed.ZhHans || (needed.ZhHant && zhHantData.empty())) {
+                (void)fetchSharedFont(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, zhHansData);
+            }
+            if (needed.ZhHans || needed.ZhHant) {
+                (void)fetchSharedFont(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, zhHansExtData);
+            }
+            plExit();
         }
-        if (needKorean) {
-            (void)fetchSharedFont(PlSharedFontType_KO, koData);
-        }
-        if (needZhHans) {
-            (void)fetchSharedFont(PlSharedFontType_ChineseSimplified, zhHansData);
-        }
-        if (needZhHant) {
-            (void)fetchSharedFont(PlSharedFontType_ChineseTraditional, zhHantData);
-        }
-        plExit();
     }
 #else
     bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
@@ -2057,6 +2136,7 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
     }
     if (!wanted) {
         PreloadedBodyFontSource() = "none";
+        PreloadedBodyFontScripts() = needed;
         PreloadedBodyFontsReady() = true;
         return;
     }
@@ -2068,82 +2148,66 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
         std::ifstream in(candidate, std::ios::binary);
         if (!in) continue;
         data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        if (!data.empty()) {
+        if (ValidateTtfBufferForSlot(data, BodyFontSlot::Standard)) {
             source = candidate;
             break;
         }
+        data.clear();
     }
 #endif
     PreloadedBodyFontSource() = source;
+    PreloadedBodyFontScripts() = needed;
     PreloadedBodyFontsReady() = true;
 }
 
 void AddSystemBodyFonts(GameFonts& fonts) {
     fonts.Body = nullptr;
     fonts.BodySmall = nullptr;
-    bool needJapanese = false;
-    bool needCyrillic = false;
-    bool needKorean = false;
-    bool needZhHans = false;
-    bool needZhHant = false;
+    BodyFontScriptNeeds needed{};
     const char* source = "none";
-    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+    PreloadBodyFontBytes(needed, source);
     auto& data = BodyFontData();
     auto& koData = BodyFontDataKo();
     auto& zhHansData = BodyFontDataZhHans();
+    auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
     if (data.empty()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
         return;
     }
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
-    const bool anyCjk = needJapanese || needKorean || needZhHans || needZhHant;
+    const bool anyCjk = needed.AnyCjk();
+    if (anyCjk) {
+        // Keep full GB2312 / Big5 L1 atlases compact in Switch GPU RAM without
+        // rounding a ~2100px tall atlas up to a 64 MiB 4096x4096 allocation.
+        atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
+        if (atlas->TexDesiredWidth == 0) {
+            atlas->TexDesiredWidth = 4096;
+        }
+    }
+    const auto& langState = Get();
+    const std::string_view activeUiLang = !langState.SelectedUiLanguageCode.empty()
+                                              ? std::string_view(langState.SelectedUiLanguageCode)
+                                              : std::string_view(langState.ActiveBootLanguageCode);
+    const bool deferJapanese = ShouldDeferJapaneseBaseRange(needed, activeUiLang);
+
     static constexpr ImWchar kCjkPunctRanges[] = {0x3000, 0x303F, 0xFF00, 0xFFEF, 0};
-    auto& baseRanges = BaseGlyphRangesStorage();
-    baseRanges.clear();
-    {
+
+    auto& jaRanges = JaGlyphRangesStorage();
+    jaRanges.clear();
+    if (needed.Japanese) {
         ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(atlas->GetGlyphRangesDefault());
-        if (needCyrillic) {
-            builder.AddRanges(atlas->GetGlyphRangesCyrillic());
-        }
-        if (needJapanese) {
-            builder.AddRanges(atlas->GetGlyphRangesJapanese());
-            builder.AddText("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
-            const std::string jaCorpus = CollectUiGlyphCorpus("ja");
-            if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "ja");
-        }
-        // When using a single unified TTF (desktop or config/menu_font.ttf)
-        // instead of Switch's split pl:u CJK shared fonts, pull the exact UI
-        // CJK glyph corpus into baseRanges so all 12 languages render cleanly.
-        if (needKorean && koData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
-            const std::string koCorpus = CollectUiGlyphCorpus("ko");
-            if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "ko");
-        }
-        if (needZhHans && zhHansData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
-            const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
-            if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "zh-Hans");
-        }
-        if (needZhHant && zhHantData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
-            const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
-            if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "zh-Hant");
-        }
-        builder.BuildRanges(&baseRanges);
+        builder.AddRanges(atlas->GetGlyphRangesJapanese());
+        builder.AddText("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        const std::string jaCorpus = CollectUiGlyphCorpus("ja");
+        if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
+        AddTitleTranslatedGlyphs(builder, "ja");
+        builder.BuildRanges(&jaRanges);
     }
 
     auto& koRanges = KoGlyphRangesStorage();
     koRanges.clear();
-    if (!koData.empty()) {
+    if (needed.Korean) {
         ImFontGlyphRangesBuilder builder;
         builder.AddRanges(atlas->GetGlyphRangesKorean());
         builder.AddRanges(kCjkPunctRanges);
@@ -2153,11 +2217,12 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         AddTitleTranslatedGlyphs(builder, "ko");
         builder.BuildRanges(&koRanges);
     }
+
     auto& zhHansRanges = ZhHansGlyphRangesStorage();
     zhHansRanges.clear();
-    if (!zhHansData.empty()) {
+    if (needed.ZhHans) {
         ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(atlas->GetGlyphRangesChineseSimplifiedCommon());
+        AddCodepointRanges(builder, Gb2312SimplifiedChineseRanges());
         builder.AddRanges(kCjkPunctRanges);
         builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
         const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
@@ -2165,10 +2230,12 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         AddTitleTranslatedGlyphs(builder, "zh-Hans");
         builder.BuildRanges(&zhHansRanges);
     }
+
     auto& zhHantRanges = ZhHantGlyphRangesStorage();
     zhHantRanges.clear();
-    if (!zhHantData.empty()) {
+    if (needed.ZhHant) {
         ImFontGlyphRangesBuilder builder;
+        AddCodepointRanges(builder, Big5CommonTraditionalChineseRanges());
         builder.AddRanges(kCjkPunctRanges);
         builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
         const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
@@ -2177,22 +2244,73 @@ void AddSystemBodyFonts(GameFonts& fonts) {
         builder.BuildRanges(&zhHantRanges);
     }
 
+    auto& baseRanges = BaseGlyphRangesStorage();
+    baseRanges.clear();
+    {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(atlas->GetGlyphRangesDefault());
+        if (needed.Cyrillic) {
+            builder.AddRanges(atlas->GetGlyphRangesCyrillic());
+        }
+        if (needed.Japanese && !deferJapanese && jaRanges.Size > 1) {
+            builder.AddRanges(jaRanges.Data);
+        }
+        builder.BuildRanges(&baseRanges);
+    }
+
+    const BodyFontSlotAvailability slotAvail{
+        !data.empty(),
+        !koData.empty(),
+        !zhHansData.empty(),
+        !zhHansExtData.empty(),
+        !zhHantData.empty(),
+    };
+    const std::vector<BodyFontMergePass> mergePlan = BuildCjkMergePlan(needed, activeUiLang, slotAvail);
+
+    const auto slotBuffer = [&](BodyFontSlot slot) -> std::vector<unsigned char>& {
+        switch (slot) {
+        case BodyFontSlot::Standard: return data;
+        case BodyFontSlot::Korean: return koData;
+        case BodyFontSlot::ZhHans: return zhHansData;
+        case BodyFontSlot::ZhHansExt: return zhHansExtData;
+        case BodyFontSlot::ZhHant: return zhHantData;
+        }
+        return data;
+    };
+    const auto rangeStorage = [&](BodyFontRangeGroup group) -> const ImVector<ImWchar>& {
+        switch (group) {
+        case BodyFontRangeGroup::Japanese: return jaRanges;
+        case BodyFontRangeGroup::Korean: return koRanges;
+        case BodyFontRangeGroup::ZhHans: return zhHansRanges;
+        case BodyFontRangeGroup::ZhHant: return zhHantRanges;
+        }
+        return zhHantRanges;
+    };
+    const auto slotName = [](BodyFontSlot slot) -> const char* {
+        switch (slot) {
+        case BodyFontSlot::Standard: return "MenuBodyStdFallback";
+        case BodyFontSlot::Korean: return "MenuBodyKo";
+        case BodyFontSlot::ZhHans: return "MenuBodyZhHans";
+        case BodyFontSlot::ZhHansExt: return "MenuBodyZhHansExt";
+        case BodyFontSlot::ZhHant: return "MenuBodyZhHant";
+        }
+        return "MenuBodyFallback";
+    };
+
     const auto mergeCjkIntoLastFont = [&](float pixelSize) {
-        const auto mergeOne = [&](std::vector<unsigned char>& buf, const ImVector<ImWchar>& ranges,
-                                  const char* name) {
-            if (buf.empty() || ranges.Size <= 1) return;
+        for (const BodyFontMergePass& pass : mergePlan) {
+            auto& buf = slotBuffer(pass.Slot);
+            const auto& ranges = rangeStorage(pass.Range);
+            if (buf.empty() || ranges.Size <= 1) continue;
             ImFontConfig cfg;
             cfg.FontDataOwnedByAtlas = false;
             cfg.MergeMode = true;
             cfg.OversampleH = 1;
             cfg.OversampleV = 1;
             cfg.PixelSnapH = true;
-            std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", name);
+            std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", slotName(pass.Slot));
             atlas->AddFontFromMemoryTTF(buf.data(), static_cast<int>(buf.size()), pixelSize, &cfg, ranges.Data);
-        };
-        mergeOne(koData, koRanges, "MenuBodyKo");
-        mergeOne(zhHansData, zhHansRanges, "MenuBodyZhHans");
-        mergeOne(zhHantData, zhHantRanges, "MenuBodyZhHant");
+        }
     };
 
     ImFontConfig largeConfig;
@@ -2223,8 +2341,9 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     if (fonts.BodySmall != nullptr) {
         mergeCjkIntoLastFont(kBodyFontSmallPixels);
     }
-    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=%d/%d/%d)%s\n", source,
-                 data.size(), !koData.empty() ? 1 : 0, !zhHansData.empty() ? 1 : 0, !zhHantData.empty() ? 1 : 0,
+    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=ko:%d/zhS:%d+%d/zhT:%d)%s\n",
+                 source, data.size(), !koData.empty() ? 1 : 0, !zhHansData.empty() ? 1 : 0,
+                 !zhHansExtData.empty() ? 1 : 0, !zhHantData.empty() ? 1 : 0,
                  fonts.Body != nullptr ? "" : " not added");
 }
 
@@ -2243,8 +2362,10 @@ void ReleaseBodyFontTempData(ImFontAtlas* atlas) noexcept {
     release(BodyFontData());
     release(BodyFontDataKo());
     release(BodyFontDataZhHans());
+    release(BodyFontDataZhHansExt());
     release(BodyFontDataZhHant());
     PreloadedBodyFontsReady() = false;
+    PreloadedBodyFontScripts() = {};
     PreloadedBodyFontSource() = "none";
 }
 
@@ -2255,9 +2376,10 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     }
     cache.Attempted = true;
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-    const std::vector<std::string_view> archives = titleId.GameFontArchives();
+    const std::vector<std::string_view> configuredArchives = titleId.GameFontArchives();
+    const std::vector<std::string_view> archives = ExpandGameFontArchiveCandidates(configuredArchives);
     const bool looseRomFsFonts =
-        archives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
+        configuredArchives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
         (titleId.TitleFontName.find('/') != std::string_view::npos ||
          titleId.TitleFontName.ends_with(".bcfnt"));
     if (image.empty() || (!looseRomFsFonts && archives.empty()) ||
@@ -2328,7 +2450,16 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     if (!cache.Title.has_value() || !decompressedArchive.has_value()) {
         return;
     }
-    cache.Text = parseFromArchive(*decompressedArchive, textFontName);
+    const std::vector<std::string_view> textCandidates = BuildTextFontNameCandidates(textFontName);
+    for (const std::string_view textCandidate : textCandidates) {
+        if (textCandidate == titleFontName) {
+            continue;
+        }
+        cache.Text = parseFromArchive(*decompressedArchive, textCandidate);
+        if (cache.Text.has_value()) {
+            break;
+        }
+    }
     if (!smallFontName.empty()) {
         cache.Small = parseFromArchive(*decompressedArchive, smallFontName);
     }
@@ -2341,26 +2472,43 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         archives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
         (titleId.TitleFontName.find('/') != std::string_view::npos ||
          titleId.TitleFontName.ends_with(".bcfnt"));
-    const auto buildSystemOnlyAtlas = []() {
+    const auto buildSystemOnlyAtlas = [](bool clearExisting) {
         ImGuiIO& io = ImGui::GetIO();
-        if (!io.Fonts->Locked) {
-            AddSystemBodyFonts(Get().Fonts);
-            if (io.Fonts->Build()) {
-                unsigned char* pixels = nullptr;
-                int w = 0;
-                int h = 0;
-                io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
-            }
-            ReleaseBodyFontTempData(io.Fonts);
+        if (io.Fonts->Locked) {
+            return;
         }
+        if (clearExisting) {
+            io.Fonts->Clear();
+        }
+        auto& fonts = Get().Fonts;
+        fonts = {};
+        AddSystemBodyFonts(fonts);
+        if (io.Fonts->Build()) {
+            unsigned char* pixels = nullptr;
+            int w = 0;
+            int h = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU system-only font atlas %dx%d (body=%s)\n",
+                         w, h, fonts.Body != nullptr ? "system" : "none");
+        } else {
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU system-only font atlas build failed\n");
+            io.Fonts->Clear();
+            fonts = {};
+        }
+        ReleaseBodyFontTempData(io.Fonts);
     };
-    if ((!looseRomFsFonts && archives.empty()) || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
-        buildSystemOnlyAtlas();
+    if (image.empty() || (!looseRomFsFonts && archives.empty()) ||
+        titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+        buildSystemOnlyAtlas(false);
         return;
     }
     const std::string titleFontName(titleId.TitleFontName);
     const std::string textFontName(titleId.TextFontName);
-    PreloadGameFontsFromRomFs(image, offset, size);
+    try {
+        PreloadGameFontsFromRomFs(image, offset, size);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU game font preload failed: %s\n", error.what());
+    }
     auto& cache = PreloadedGameFonts();
     std::string archive = std::move(cache.Archive);
     std::optional<CtrFont> title = std::move(cache.Title);
@@ -2368,18 +2516,17 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     std::optional<CtrFont> small = std::move(cache.Small);
     const std::string error = std::move(cache.Error);
     cache = {};
-    if (!title.has_value()) {
+    if (!title.has_value() && !text.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", titleFontName.c_str(), error.c_str());
-        buildSystemOnlyAtlas();
+        buildSystemOnlyAtlas(false);
         return;
     }
-    if (!looseRomFsFonts && archive != titleId.GameFontArchive) {
+    if (!looseRomFsFonts && !archive.empty() && archive != titleId.GameFontArchive) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font archive %s\n", archive.c_str());
     }
     if (!text.has_value()) {
-        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", textFontName.c_str(), error.c_str());
-        buildSystemOnlyAtlas();
-        return;
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s (keeping title + system body fonts)\n",
+                     textFontName.c_str(), error.c_str());
     }
     ImGuiIO& io = ImGui::GetIO();
     if (io.Fonts->Locked) {
@@ -2390,28 +2537,31 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     std::vector<std::vector<ImWchar>> fallbackRanges;
     fallbackRanges.reserve(2U);
     auto& fonts = Get().Fonts;
-    fonts.Title = AddGameFont(*title, nullptr,
-                              titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
-                              pending, fallbackRanges);
-    fonts.TitleNativeGlyphs.clear();
-    fonts.TitleNativeGlyphs.reserve(title->Glyphs.size());
-    for (const auto& glyph : title->Glyphs) {
-        if (glyph.Code <= 0xFFFFU) {
-            fonts.TitleNativeGlyphs.push_back(glyph.Code);
+    fonts = {};
+    if (title.has_value()) {
+        fonts.Title = AddGameFont(*title, nullptr,
+                                  titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
+                                  pending, fallbackRanges);
+        fonts.TitleNativeGlyphs.reserve(title->Glyphs.size());
+        for (const auto& glyph : title->Glyphs) {
+            if (glyph.Code <= 0xFFFFU) {
+                fonts.TitleNativeGlyphs.push_back(glyph.Code);
+            }
         }
+        std::sort(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end());
+        fonts.TitleNativeGlyphs.erase(
+            std::unique(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end()),
+            fonts.TitleNativeGlyphs.end());
     }
-    std::sort(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end());
-    fonts.TitleNativeGlyphs.erase(
-        std::unique(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end()),
-        fonts.TitleNativeGlyphs.end());
-    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
-                             textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
-                             pending, fallbackRanges);
+    if (text.has_value()) {
+        fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
+                                 textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
+                                 pending, fallbackRanges);
+    }
     AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
-        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");
-        ReleaseBodyFontTempData(io.Fonts);
-        fonts = {};
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed; rebuilding system-only atlas\n");
+        buildSystemOnlyAtlas(true);
         return;
     }
     unsigned char* pixels = nullptr;
@@ -2434,8 +2584,9 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         }
     }
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts title=%zu text=%zu glyphs body=%s, atlas %dx%d\n",
-                 title->Glyphs.size(), text->Glyphs.size(), fonts.Body != nullptr ? "system" : "game", atlasWidth,
-                 atlasHeight);
+                 title.has_value() ? title->Glyphs.size() : 0U,
+                 text.has_value() ? text->Glyphs.size() : 0U,
+                 fonts.Body != nullptr ? "system" : "game", atlasWidth, atlasHeight);
 }
 
 // --- Changes ---------------------------------------------------------------
@@ -3196,13 +3347,9 @@ void PreloadBeforeWindow(const std::filesystem::path& romfsImage, uint64_t romfs
             std::fprintf(stderr, "SM3DL_SETTINGS_MENU font preload failed: %s\n", error.what());
         }
     }
-    bool needJapanese = false;
-    bool needCyrillic = false;
-    bool needKorean = false;
-    bool needZhHans = false;
-    bool needZhHant = false;
+    BodyFontScriptNeeds needed{};
     const char* source = "none";
-    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+    PreloadBodyFontBytes(needed, source);
 }
 
 void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize) {
@@ -3454,12 +3601,10 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const char* script = std::getenv("SM3DL_SETTINGS_MENU_SCRIPT")) state.Script = ParseScript(script);
 #endif
-    if (!romfsImage.empty()) {
-        try {
-            LoadFonts(romfsImage, romfsOffset, romfsSize);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts not loaded: %s\n", error.what());
-        }
+    try {
+        LoadFonts(romfsImage, romfsOffset, romfsSize);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts not loaded: %s\n", error.what());
     }
     state.LastSample = std::chrono::steady_clock::now();
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU rows=%zu script_steps=%zu config_writes=%d\n",

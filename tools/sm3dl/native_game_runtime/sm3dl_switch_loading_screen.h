@@ -264,6 +264,10 @@ void InvalidateSwitchBootConfigDirIndex();
 // cheats.txt, resources.o2r) avoid redundant microSD open-miss IPCs.
 void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid = true);
 [[nodiscard]] bool SwitchBootRootEntryPresent(std::string_view name);
+
+// Serializes libnx pl:u shared-font initialization/query calls between the
+// pre-window loading screen thread and the settings menu font preload worker.
+[[nodiscard]] std::mutex& SwitchSharedFontServiceMutex() noexcept;
 #endif
 
 // RAII guard guaranteeing the framebuffer thread is stopped and closed on any

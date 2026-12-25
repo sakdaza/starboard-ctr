@@ -1,4 +1,5 @@
 #include "sm3dl_switch_loading_screen.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_title_identity.h"
 #include "starboard_ui_i18n.h"
 #if defined(__SWITCH__)
@@ -414,8 +415,54 @@ struct LoadingScreenSoftwareRenderer::Impl {
     std::vector<uint8_t> FallbackTtfData;
     stbtt_fontinfo FallbackFontInfo{};
     bool HasFallbackTtf = false;
+    std::vector<uint8_t> SecondaryFallbackTtfData;
+    stbtt_fontinfo SecondaryFallbackFontInfo{};
+    bool HasSecondaryFallbackTtf = false;
     std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
+
+    static bool ValidateLoadedFontForSlot(const stbtt_fontinfo& info, BodyFontSlot slot) noexcept {
+        if (info.numGlyphs <= 1) {
+            return false;
+        }
+        const auto probes = ScriptProbeCodepoints(slot);
+        if (probes.empty()) {
+            return true;
+        }
+        for (const uint32_t cp : probes) {
+            if (stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool LoadFallbackSlot(const uint8_t* raw, size_t size,
+                          std::vector<uint8_t>& dstData, stbtt_fontinfo& dstInfo,
+                          bool& dstReady, BodyFontSlot slot) {
+        if (raw == nullptr || size < 12U) {
+            return false;
+        }
+        std::vector<uint8_t> copy(raw, raw + size);
+        const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
+        if (offset < 0) {
+            return false;
+        }
+        stbtt_fontinfo probe{};
+        if (!stbtt_InitFont(&probe, copy.data(), offset) ||
+            !ValidateLoadedFontForSlot(probe, slot)) {
+            return false;
+        }
+        dstData = std::move(copy);
+        if (!stbtt_InitFont(&dstInfo, dstData.data(), offset)) {
+            dstData.clear();
+            dstReady = false;
+            return false;
+        }
+        dstReady = true;
+        SizeCache.clear();
+        return true;
+    }
 
     CachedGlyph BakeGlyphFrom(const stbtt_fontinfo& info, int cp, float scale) const {
         CachedGlyph glyph;
@@ -467,15 +514,40 @@ struct LoadingScreenSoftwareRenderer::Impl {
         if (const auto it = font.Extra.find(cp); it != font.Extra.end()) {
             return it->second;
         }
-        if (stbtt_FindGlyphIndex(&FontInfo, cp) != 0) {
-            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(cp, font.Scale));
-            return inserted->second;
-        }
-        if (HasFallbackTtf && stbtt_FindGlyphIndex(&FallbackFontInfo, cp) != 0) {
-            const float fbScale =
-                stbtt_ScaleForPixelHeight(&FallbackFontInfo, static_cast<float>(font.PixelHeight));
-            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(FallbackFontInfo, cp, fbScale));
-            return inserted->second;
+        const auto tryFont = [&](const stbtt_fontinfo& info, bool ready, bool isPrimary)
+            -> const CachedGlyph* {
+            if (!ready || stbtt_FindGlyphIndex(&info, cp) == 0) {
+                return nullptr;
+            }
+            const float scale = isPrimary
+                                    ? font.Scale
+                                    : stbtt_ScaleForPixelHeight(
+                                          &info, static_cast<float>(font.PixelHeight));
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(info, cp, scale));
+            return &inserted->second;
+        };
+        // For Chinese/Korean UI, query the native regional CJK font before
+        // FontStandard so shared ideographs render with authentic regional forms.
+        if (cp >= 0x80 && ResolveLoadingScreenPreferCjkFirst(UiLang)) {
+            if (const CachedGlyph* g = tryFont(FallbackFontInfo, HasFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(SecondaryFallbackFontInfo, HasSecondaryFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(FontInfo, HasTtf, true)) {
+                return *g;
+            }
+        } else {
+            if (const CachedGlyph* g = tryFont(FontInfo, HasTtf, true)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(FallbackFontInfo, HasFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(SecondaryFallbackFontInfo, HasSecondaryFallbackTtf, false)) {
+                return *g;
+            }
         }
         auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(' ', font.Scale));
         return inserted->second;
@@ -641,39 +713,47 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     if (systemFontWanted && SwitchBootConfigFilePresent("menu_font.ttf")) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
-    if (systemFontWanted && !mImpl->HasTtf && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
-        PlFontData font{};
-        if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
-            font.address != nullptr && font.size != 0U) {
-            const auto* raw = static_cast<const uint8_t*>(font.address);
-            std::vector<uint8_t> copy(raw, raw + font.size);
-            LoadTtfFromMemory(std::move(copy), "system");
-        }
-        std::optional<PlSharedFontType> cjkType;
-        if (earlyLang == "ko") {
-            cjkType = PlSharedFontType_KO;
-        } else if (earlyLang == "zh-Hans") {
-            cjkType = PlSharedFontType_ChineseSimplified;
-        } else if (earlyLang == "zh-Hant") {
-            cjkType = PlSharedFontType_ChineseTraditional;
-        }
-        if (cjkType.has_value()) {
-            PlFontData cjkFont{};
-            if (R_SUCCEEDED(plGetSharedFontByType(&cjkFont, *cjkType)) &&
-                cjkFont.address != nullptr && cjkFont.size >= 12U) {
-                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
-                std::vector<uint8_t> copy(raw, raw + cjkFont.size);
-                const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
-                if (offset >= 0) {
-                    mImpl->FallbackTtfData = std::move(copy);
-                    if (stbtt_InitFont(&mImpl->FallbackFontInfo, mImpl->FallbackTtfData.data(), offset)) {
-                        mImpl->HasFallbackTtf = true;
-                        mImpl->SizeCache.clear();
-                    }
-                }
+    if (systemFontWanted && !mImpl->HasTtf) {
+        std::lock_guard<std::mutex> plLock(SwitchSharedFontServiceMutex());
+        if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+            PlFontData font{};
+            if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
+                font.address != nullptr && font.size != 0U) {
+                const auto* raw = static_cast<const uint8_t*>(font.address);
+                std::vector<uint8_t> copy(raw, raw + font.size);
+                LoadTtfFromMemory(std::move(copy), "system");
             }
+            const auto fetchFallback = [&](PlSharedFontType type, BodyFontSlot slot,
+                                           bool secondary) -> bool {
+                PlFontData cjkFont{};
+                if (!R_SUCCEEDED(plGetSharedFontByType(&cjkFont, type)) ||
+                    cjkFont.address == nullptr || cjkFont.size < 12U) {
+                    return false;
+                }
+                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
+                return secondary
+                           ? mImpl->LoadFallbackSlot(raw, cjkFont.size,
+                                                     mImpl->SecondaryFallbackTtfData,
+                                                     mImpl->SecondaryFallbackFontInfo,
+                                                     mImpl->HasSecondaryFallbackTtf, slot)
+                           : mImpl->LoadFallbackSlot(raw, cjkFont.size,
+                                                     mImpl->FallbackTtfData,
+                                                     mImpl->FallbackFontInfo,
+                                                     mImpl->HasFallbackTtf, slot);
+            };
+            if (earlyLang == "ko") {
+                (void)fetchFallback(PlSharedFontType_KO, BodyFontSlot::Korean, false);
+            } else if (earlyLang == "zh-Hans") {
+                (void)fetchFallback(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, false);
+                (void)fetchFallback(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, true);
+            } else if (earlyLang == "zh-Hant") {
+                if (!fetchFallback(PlSharedFontType_ChineseTraditional, BodyFontSlot::ZhHant, false)) {
+                    (void)fetchFallback(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, false);
+                }
+                (void)fetchFallback(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, true);
+            }
+            plExit();
         }
-        plExit();
     }
     if (mImpl->HasTtf) {
         mImpl->UiLang = earlyLang;
@@ -691,9 +771,11 @@ void LoadingScreenSoftwareRenderer::ReleaseFontResources() noexcept {
     }
     std::vector<uint8_t>().swap(mImpl->TtfData);
     std::vector<uint8_t>().swap(mImpl->FallbackTtfData);
+    std::vector<uint8_t>().swap(mImpl->SecondaryFallbackTtfData);
     mImpl->SizeCache.clear();
     mImpl->HasTtf = false;
     mImpl->HasFallbackTtf = false;
+    mImpl->HasSecondaryFallbackTtf = false;
 }
 
 void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height,
@@ -1502,6 +1584,11 @@ bool SwitchBootRootEntryPresent(std::string_view name) {
         }
     }
     return !index.Valid || index.Entries.contains(std::string(name));
+}
+
+std::mutex& SwitchSharedFontServiceMutex() noexcept {
+    static std::mutex serviceMutex;
+    return serviceMutex;
 }
 #endif
 
