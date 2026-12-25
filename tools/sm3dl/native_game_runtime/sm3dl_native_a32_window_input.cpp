@@ -1484,13 +1484,49 @@ void ResetCoopPortEdgeState(CoopExtraPortsState &state, uint32_t port) noexcept 
 }
 
 #if defined(__SWITCH__)
+extern "C" {
+Result __real_hidLaShowControllerSupport(HidLaControllerSupportResultInfo *result_info,
+                                         const HidLaControllerSupportArg *arg);
+Result __real_hidLaShowControllerSupportForSystem(HidLaControllerSupportResultInfo *result_info,
+                                                  const HidLaControllerSupportArg *arg,
+                                                  bool flag);
+
+Result __wrap_hidLaShowControllerSupport(HidLaControllerSupportResultInfo *result_info,
+                                         const HidLaControllerSupportArg *arg) {
+  if (arg == nullptr) {
+    return __real_hidLaShowControllerSupport(result_info, arg);
+  }
+  HidLaControllerSupportArg clamped = *arg;
+  StarboardCtr::ClampSwitchControllerSupportPlayerCounts(
+      StarboardCtr::CoopExtraPorts(), clamped.hdr.player_count_min,
+      clamped.hdr.player_count_max);
+  return __real_hidLaShowControllerSupport(result_info, &clamped);
+}
+
+Result __wrap_hidLaShowControllerSupportForSystem(HidLaControllerSupportResultInfo *result_info,
+                                                  const HidLaControllerSupportArg *arg,
+                                                  bool flag) {
+  if (arg == nullptr) {
+    return __real_hidLaShowControllerSupportForSystem(result_info, arg, flag);
+  }
+  HidLaControllerSupportArg clamped = *arg;
+  StarboardCtr::ClampSwitchControllerSupportPlayerCounts(
+      StarboardCtr::CoopExtraPorts(), clamped.hdr.player_count_min,
+      clamped.hdr.player_count_max);
+  return __real_hidLaShowControllerSupportForSystem(result_info, &clamped, flag);
+}
+} // extern "C"
+
 // Offers the console's controller screens exactly as many Npad player slots
 // as the game has players (StarboardCtr::CoopSupportedNpadPlayers): Player 1
-// plus the co-op ports while co-op is on, all eight otherwise. Applied only
-// when the count changes; a failed call is retried on the next poll.
+// plus the co-op ports while co-op is on, all eight otherwise. Re-applied when
+// the count or Switch handheld/docked operation mode changes; a failed call is
+// retried on the next poll.
 void ApplySwitchNpadPlayerLimit(uint32_t players) noexcept {
   static uint32_t applied = 0U;
-  if (players == applied || players == 0U ||
+  static AppletOperationMode appliedMode = static_cast<AppletOperationMode>(-1);
+  const AppletOperationMode modeNow = appletGetOperationMode();
+  if ((players == applied && modeNow == appliedMode) || players == 0U ||
       players > StarboardCtr::kSwitchNpadMaxPlayers) {
     return;
   }
@@ -1500,7 +1536,10 @@ void ApplySwitchNpadPlayerLimit(uint32_t players) noexcept {
   }
   ids[players] = HidNpadIdType_Handheld;
   if (R_SUCCEEDED(hidSetSupportedNpadIdType(ids.data(), players + 1U))) {
+    (void)hidSetSupportedNpadStyleSet(HidNpadStyleSet_NpadStandard);
+    (void)hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
     applied = players;
+    appliedMode = modeNow;
   }
 }
 #endif

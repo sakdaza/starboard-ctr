@@ -84,8 +84,8 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
-        mPendingFileSelectSfxMask = 0U;
-        mLastEmittedFileSelectSfxMask = 0U;
+        mFileSelectHasMoved = false;
+        ClearFileSelectSfxQueue();
         mReturnFileSelectSlot = -1;
         mReturningFromFileInfo = false;
         mTouchOriginTarget = Target::None;
@@ -502,8 +502,8 @@ class CtrDockedTouchNav {
         mLastKnownFileSelectSlot = -1;
         mFileSelectNativeSlot = -1;
         mDesiredNativeSlot = -1;
-        mPendingFileSelectSfxMask = 0U;
-        mLastEmittedFileSelectSfxMask = 0U;
+        mFileSelectHasMoved = false;
+        ClearFileSelectSfxQueue();
         mTouchOriginTarget = Target::None;
         mReturningFromFileInfo = returningFromFileInfo && (mReturnFileSelectSlot >= 0);
         if (!fileMenuTransition) {
@@ -755,6 +755,22 @@ class CtrDockedTouchNav {
         }
     }
 
+    void ClearFileSelectSfxQueue() noexcept {
+        mSfxQueueCount = 0U;
+        mActiveSfxMask = 0U;
+        mActiveSfxHoldRemaining = 0U;
+        mSfxGapRemaining = 0U;
+    }
+
+    void EnqueueFileSelectSfxMask(uint32_t mask) noexcept {
+        if (mask == 0U) return;
+        if (mSfxQueueCount < mSfxQueue.size()) {
+            mSfxQueue[mSfxQueueCount++] = mask;
+        } else {
+            mSfxQueue[mSfxQueue.size() - 1U] = mask;
+        }
+    }
+
     void StartTap(uint16_t x, uint16_t y) noexcept {
         mTapX = x;
         mTapY = y;
@@ -917,6 +933,7 @@ class CtrDockedTouchNav {
                     : ((mLastKnownFileSelectSlot >= 0) ? mLastKnownFileSelectSlot : 0);
             mFileSelectActive = true;
             mDismissedByTouch = false;
+            mFileSelectHasMoved = false;
             mTarget = FileRowTarget(startRow);
             mDesiredNativeSlot = startRow;
             mLastKnownFileSelectSlot = startRow;
@@ -925,6 +942,14 @@ class CtrDockedTouchNav {
             mPulseSeconds = 0.0F;
             // Fall through so an input pressed on the very first frame (e.g. Left
             // onto [i] or Down onto Save B) responds immediately with zero lag.
+        } else if (!mFileSelectHasMoved && highlightedSlot >= 0 &&
+                   highlightedSlot != mFileSelectNativeSlot) {
+            // If SM3DL's native highlight brackets appeared 1 frame after the
+            // File Select rows faded in, re-sync our starting slot before any move.
+            mFileSelectNativeSlot = highlightedSlot;
+            mLastKnownFileSelectSlot = highlightedSlot;
+            mDesiredNativeSlot = highlightedSlot;
+            mTarget = FileRowTarget(highlightedSlot);
         }
 
         int currentCol = 1;
@@ -955,10 +980,10 @@ class CtrDockedTouchNav {
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
-        // Step SM3DL's hidden native row cursor by one Up/Down pulse so every
-        // valid File Select focus move plays one crisp native menu-tick SFX,
-        // and latch the pulse until a guest refresh actually consumes it so
-        // interrupted refreshes never drop SFX or desync mFileSelectNativeSlot.
+        // Step SM3DL's hidden native row cursor by one Up/Down pulse held for
+        // kDirStepHoldRefreshes (3 refreshes = 50 ms) with a 2-refresh low gap
+        // between pulses so 30 Hz SM3DL catches 100% of moves and never drops
+        // SFX or desyncs mFileSelectNativeSlot.
         const auto queueNativeSfxStep = [&](int targetRow) noexcept {
             uint32_t mask = 0U;
             if (mFileSelectNativeSlot < targetRow && mFileSelectNativeSlot < 2) {
@@ -975,27 +1000,42 @@ class CtrDockedTouchNav {
                 --mFileSelectNativeSlot;
             }
             if (mask != 0U) {
-                mPendingFileSelectSfxMask = mask;
+                EnqueueFileSelectSfxMask(mask);
             }
         };
         const auto emitPendingSfx = [&]() noexcept {
-            if (mPendingFileSelectSfxMask != 0U) {
-                // Guarantee a true 0 -> 1 rising edge in hid:USER when two
-                // adjacent moves pick the same direction bit by holding one
-                // low gap refresh before re-asserting the pulse.
-                if (mPendingFileSelectSfxMask == mLastEmittedFileSelectSfxMask) {
-                    if (guestRefreshWillConsume) {
-                        mLastEmittedFileSelectSfxMask = 0U;
-                    }
-                    return;
-                }
-                input.Hid.Buttons |= mPendingFileSelectSfxMask;
+            if (mActiveSfxHoldRemaining > 0U && mActiveSfxMask != 0U) {
+                input.Hid.Buttons |= mActiveSfxMask;
                 if (guestRefreshWillConsume) {
-                    mLastEmittedFileSelectSfxMask = mPendingFileSelectSfxMask;
-                    mPendingFileSelectSfxMask = 0U;
+                    --mActiveSfxHoldRemaining;
+                    if (mActiveSfxHoldRemaining == 0U) {
+                        mActiveSfxMask = 0U;
+                        mSfxGapRemaining = 2U;
+                    }
                 }
-            } else if (guestRefreshWillConsume) {
-                mLastEmittedFileSelectSfxMask = 0U;
+                return;
+            }
+            if (mSfxGapRemaining > 0U) {
+                if (guestRefreshWillConsume) {
+                    --mSfxGapRemaining;
+                }
+                return;
+            }
+            if (mSfxQueueCount > 0U) {
+                mActiveSfxMask = mSfxQueue[0];
+                for (size_t i = 1U; i < mSfxQueueCount; ++i) {
+                    mSfxQueue[i - 1U] = mSfxQueue[i];
+                }
+                --mSfxQueueCount;
+                mActiveSfxHoldRemaining = kDirStepHoldRefreshes;
+                input.Hid.Buttons |= mActiveSfxMask;
+                if (guestRefreshWillConsume) {
+                    --mActiveSfxHoldRemaining;
+                    if (mActiveSfxHoldRemaining == 0U) {
+                        mActiveSfxMask = 0U;
+                        mSfxGapRemaining = 2U;
+                    }
+                }
             }
         };
 
@@ -1004,6 +1044,7 @@ class CtrDockedTouchNav {
         // and play one native cursor tick while resyncing mFileSelectNativeSlot.
         if (currentCol == 0 && bEdge) {
             currentCol = 1;
+            mFileSelectHasMoved = true;
             mTarget = FileRowTarget(currentRow);
             mSwallowBUntilRelease = true;
             mFocusRect = rectForGrid(currentRow, currentCol);
@@ -1016,6 +1057,7 @@ class CtrDockedTouchNav {
         }
         if (currentCol == 1 && !mSwallowBUntilRelease && (bEdge || bHeld)) {
             const uint32_t keepB = input.Hid.Buttons & maskB;
+            ClearFileSelectSfxQueue();
             consumeNav(0U);
             input.Hid.Buttons |= keepB;
             mFocusRect = rectForGrid(currentRow, currentCol);
@@ -1063,6 +1105,7 @@ class CtrDockedTouchNav {
 
         const bool moved = (nextRow != currentRow) || (nextCol != currentCol);
         if (moved) {
+            mFileSelectHasMoved = true;
             currentRow = nextRow;
             currentCol = nextCol;
             mTarget = (currentCol == 0) ? FileSlotTarget(currentRow) : FileRowTarget(currentRow);
@@ -1072,6 +1115,7 @@ class CtrDockedTouchNav {
         }
 
         if (aEdge) {
+            ClearFileSelectSfxQueue();
             if (currentCol == 0) {
                 const auto& info = slots[static_cast<size_t>(currentRow)];
                 mReturnFileSelectSlot = currentRow;
@@ -1436,8 +1480,12 @@ class CtrDockedTouchNav {
     int mLastKnownFileSelectSlot = -1;
     int mFileSelectNativeSlot = -1;
     int mDesiredNativeSlot = -1;
-    uint32_t mPendingFileSelectSfxMask = 0U;
-    uint32_t mLastEmittedFileSelectSfxMask = 0U;
+    bool mFileSelectHasMoved = false;
+    std::array<uint32_t, 4> mSfxQueue{};
+    uint8_t mSfxQueueCount = 0U;
+    uint32_t mActiveSfxMask = 0U;
+    uint8_t mActiveSfxHoldRemaining = 0U;
+    uint8_t mSfxGapRemaining = 0U;
     int mReturnFileSelectSlot = -1;
     bool mReturningFromFileInfo = false;
     Target mTouchOriginTarget = Target::None;

@@ -307,6 +307,20 @@ void TestSupportedNpadPlayers() {
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(StarboardCtr::kCoopMaxExtraPorts) == 1U + StarboardCtr::kCoopMaxExtraPorts);
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(99U) == 1U + StarboardCtr::kCoopMaxExtraPorts);
     static_assert(StarboardCtr::CoopSupportedNpadPlayers(1U) == 2U, "SM3DL co-op offers exactly two pairing slots");
+    // SDL2's SWITCH_UpdateControllerSupport hardcodes player_count_max = 8:
+    // ClampSwitchControllerSupportPlayerCounts must clamp it to 2 during co-op.
+    int8_t minP = 0;
+    int8_t maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(1U, minP, maxP);
+    CHECK(minP == 0 && maxP == 2);
+    minP = 4;
+    maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(1U, minP, maxP);
+    CHECK(minP == 2 && maxP == 2);
+    minP = 0;
+    maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(0U, minP, maxP);
+    CHECK(minP == 0 && maxP == 8);
 }
 
 } // namespace

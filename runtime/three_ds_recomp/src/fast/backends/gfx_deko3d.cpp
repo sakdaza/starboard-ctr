@@ -303,6 +303,11 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
+        if (!mResources.ToppedUpWarmSlabThisFrame()) {
+            const bool wantPost = mFrameFxaaActive || (mFrameGradeActive && mScanoutPostFragment != nullptr);
+            const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
+            mTargets.PrewarmOnePostImage(wantPost, wantBloom);
+        }
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by
         // its first 3D draw and spent by its first HUD draw. A colour clear or
         // fill used to be the only reset, so titles that never clear their

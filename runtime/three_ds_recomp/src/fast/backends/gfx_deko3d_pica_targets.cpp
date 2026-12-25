@@ -3,6 +3,7 @@
 #if defined(__SWITCH__)
 #include "gfx_deko3d_pica_targets.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 
@@ -804,6 +805,38 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     Log("targets: fxaa alt %ux%u, %llu KiB", target.Alloc.Width, target.Alloc.Height,
         static_cast<unsigned long long>(bytes >> 10));
     return true;
+}
+
+void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom) {
+    if (mDevice == nullptr || mResources == nullptr || (!wantFxaa && !wantBloom)) {
+        return;
+    }
+    PicaTarget* topTarget = nullptr;
+    for (auto& [key, target] : mTargets) {
+        (void)key;
+        if (!target.DynamicEligible || target.Memory == nullptr ||
+            target.Alloc.Width == 0U || target.Alloc.Height == 0U) {
+            continue;
+        }
+        if (wantFxaa &&
+            (target.FxaaAltMemory == nullptr || target.FxaaAltSlot >= PicaResources::kMaxImages ||
+             target.FxaaAltWidth != target.Alloc.Width || target.FxaaAltHeight != target.Alloc.Height)) {
+            (void)EnsureFxaaAlt(target);
+            return;
+        }
+        if (topTarget == nullptr) {
+            topTarget = &target;
+        }
+    }
+    if (wantBloom && topTarget != nullptr &&
+        (mBloom.Memory[0] == nullptr || mBloom.Memory[1] == nullptr)) {
+        const PicaBloomPlan plan = PlanPicaBloom(
+            topTarget->Alloc.Width, topTarget->Alloc.Height,
+            topTarget->Alloc.Width, topTarget->Alloc.Height);
+        if (plan.AllocWidth > 0U && plan.AllocHeight > 0U) {
+            (void)EnsureBloom(plan.AllocWidth, plan.AllocHeight);
+        }
+    }
 }
 
 PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* created) {

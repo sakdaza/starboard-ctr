@@ -254,6 +254,35 @@ void TestUpperPanelScale() {
     Require(!pCopy.Moves && !pCopy.Hidden && !pDemo.Moves && !pDemo.Hidden,
             "TxtNintendo copyright and demo corner logo must stay untouched at 1.0x");
 
+    // Boot splash (Unknown scene before "Press A" arrives) + tail-first draw order:
+    // IsCtrCenteredTitleLogoTail detects the 64x64 raccoon tail drawn BEFORE the
+    // 256x128 logo so it never renders unscaled as a floating second tail, and
+    // CtrUpperPanelScaleFor scales TitleLogo textures in Unknown as well as Title
+    // so there is zero sudden 1.0x -> 0.75x shrink snap when "Press A" appears.
+    Require(IsCtrCenteredTitleLogoTail(tailPiece, 64U, 64U),
+            "centered 64x64 raccoon tail must be recognized before main logo draw");
+    Require(!IsCtrCenteredTitleLogoTail({295.0F, 165.0F, 335.0F, 205.0F}, 64U, 64U),
+            "shrunk demo corner tail must not trigger centered TitleLogo detection");
+    Require(IsCtrTitleLogoPicaTexture(64U, 64U, 4U) && IsCtrTitleLogoPicaTexture(64U, 64U, 0U) &&
+                IsCtrTitleLogoPicaTexture(256U, 128U, 0U) && IsCtrTitleLogoPicaTexture(256U, 128U, 4U) &&
+                IsCtrTitleLogoPicaTexture(256U, 128U, 11U) && IsCtrTitleLogoPicaTexture(256U, 64U, 4U) &&
+                IsCtrTitleLogoPicaTexture(256U, 32U, 0U) && IsCtrTitleLogoPicaTexture(128U, 64U, 0U) &&
+                IsCtrTitleLogoPicaTexture(256U, 16U, 11U) && IsCtrTitleLogoPicaTexture(16U, 8U, 11U) &&
+                !IsCtrTitleLogoPicaTexture(64U, 128U, 11U) && !IsCtrTitleLogoPicaTexture(32U, 32U, 11U) &&
+                !IsCtrTitleLogoPicaTexture(8U, 8U, 10U),
+            "IsCtrTitleLogoPicaTexture matches PICA 0x08E formats for all TitleLogo pieces only");
+    Require(CtrUpperPanelScaleFor(liveCfg, CtrSingleScreenScene::Unknown, 64U, 64U, 8U, false,
+                                  tailPiece.Left, tailPiece.Top, tailPiece.Right, tailPiece.Bottom,
+                                  false, false).Kind == CtrUpperPanelKind::TitleLogo &&
+                Near(CtrUpperPanelScaleFor(liveCfg, CtrSingleScreenScene::Unknown, 256U, 128U, 9U, false,
+                                           logoPiece.Left, logoPiece.Top, logoPiece.Right, logoPiece.Bottom,
+                                           false, false).Scale, 0.75F, 1e-4F),
+            "boot splash Unknown scene must scale TitleLogo at 0.75x from frame 1");
+    Require(CtrUpperPanelScaleFor(liveCfg, CtrSingleScreenScene::Unknown, 64U, 128U, 9U, false,
+                                  txtNintendo.Left, txtNintendo.Top, txtNintendo.Right, txtNintendo.Bottom,
+                                  false, false).Kind == CtrUpperPanelKind::None,
+            "TxtNintendo 64x128 must remain untouched during Unknown splash");
+
     // WipeCurtain Level Intro (Akokoo mockup): MONDE 2-1 stays bold 1.0x, while Lives,
     // Star Medals, and Best Time pill scale to 0.80x around the curtain's moving centre.
     const CtrLowerScreenRect introWorld{83.54F, 57.60F, 317.21F, 103.07F};

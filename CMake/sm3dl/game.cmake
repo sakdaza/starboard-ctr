@@ -646,6 +646,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         tools/sm3dl/native_game_runtime/sm3dl_switch_guard_alloc.cpp)
     target_link_options(sm3dl_native_game PRIVATE -Wl,--wrap=pthread_create -Wl,--wrap=threadCreate
         -Wl,--wrap=SDL_SetThreadPriority
+        -Wl,--wrap=hidLaShowControllerSupport -Wl,--wrap=hidLaShowControllerSupportForSystem
         -Wl,--wrap=_malloc_r -Wl,--wrap=_memalign_r -Wl,--wrap=_free_r -Wl,--wrap=_realloc_r
         -Wl,--wrap=_calloc_r -Wl,--wrap=_malloc_usable_size_r)
     # Heap size for emulator test builds. 0 (default, the console build): libnx

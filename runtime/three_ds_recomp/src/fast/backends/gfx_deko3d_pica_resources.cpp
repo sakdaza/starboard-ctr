@@ -660,13 +660,14 @@ void PicaResources::Shutdown() noexcept {
     SetTexturePackLivePreviewBoost(false);
     mPendingWarmStagingBytes.clear();
     mWarmTopUpExhausted = false;
+    mToppedUpWarmSlabThisFrame = false;
     Sm3dl::PicaUiUpscaleWorker::Instance().Clear();
     mDevice = nullptr;
 }
 
-void PicaResources::TopUpOneWarmSlab() noexcept {
+bool PicaResources::TopUpOneWarmSlab() noexcept {
     if (mWarmTopUpExhausted || mDevice == nullptr) {
-        return;
+        return false;
     }
     if (!mPendingWarmStagingBytes.empty()) {
         const uint32_t blockBytes = mPendingWarmStagingBytes.back();
@@ -676,18 +677,18 @@ void PicaResources::TopUpOneWarmSlab() noexcept {
             "prewarm deferred staging");
         if (block != nullptr) {
             mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame});
-        } else {
-            mPendingWarmStagingBytes.clear();
-            mWarmTopUpExhausted = true;
+            return true;
         }
-        return;
+        mPendingWarmStagingBytes.clear();
+        mWarmTopUpExhausted = true;
+        return false;
     }
     if (mImageSlabs.size() < mWarmImageSlabs) {
         DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
                                              "prewarm deferred image slab");
         if (slab == nullptr) {
             mWarmTopUpExhausted = true;
-            return;
+            return false;
         }
         const uint32_t slabIdx = mImageSlabPool.AddSlab(kImageSlabBytes);
         if (slabIdx < mImageSlabs.size()) {
@@ -697,7 +698,7 @@ void PicaResources::TopUpOneWarmSlab() noexcept {
             mImageSlabs.push_back(slab);
             mImageSlabEmptySince.push_back(~0ULL);
         }
-        return;
+        return true;
     }
     if (mGeometrySlabs.size() < mWarmGeometrySlabs) {
         DkMemBlock geomSlab =
@@ -705,7 +706,7 @@ void PicaResources::TopUpOneWarmSlab() noexcept {
                                "prewarm deferred geometry slab");
         if (geomSlab == nullptr) {
             mWarmTopUpExhausted = true;
-            return;
+            return false;
         }
         const uint32_t slabIdx = mGeometrySlabPool.AddSlab(kGeometrySlabBytes);
         const GeometrySlabInfo info{geomSlab, static_cast<uint8_t*>(dkMemBlockGetCpuAddr(geomSlab)),
@@ -715,7 +716,9 @@ void PicaResources::TopUpOneWarmSlab() noexcept {
         } else {
             mGeometrySlabs.push_back(info);
         }
+        return true;
     }
+    return false;
 }
 
 void PicaResources::EnsureTexturePackConfigured() {
@@ -1339,7 +1342,7 @@ void PicaResources::CollectRetiredGeometry(uint64_t frame) {
 
 void PicaResources::BeginFrame(uint64_t frame) {
     mFrame = frame;
-    TopUpOneWarmSlab();
+    mToppedUpWarmSlabThisFrame = TopUpOneWarmSlab();
     mLastVertexUniforms.ClearExternalPointers();
     mLastFragmentUniforms.ClearExternalPointers();
     if (mOptionalUploadDeferredThisFrame) {

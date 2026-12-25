@@ -207,6 +207,10 @@ class PicaTargets {
     // Image slot through which the post pass samples a depth target (kMaxImages: none free).
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
     bool EnsureBloom(uint32_t width, uint32_t height);
+    // Pre-allocates at most one post-process GPU image (FXAA alt or bloom) per
+    // frame on lightweight splash frames before the first 3D frame so the first
+    // 3D scanout never stalls on 3 synchronous dkMemBlockCreate calls at once.
+    void PrewarmOnePostImage(bool wantFxaa, bool wantBloom);
     [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
