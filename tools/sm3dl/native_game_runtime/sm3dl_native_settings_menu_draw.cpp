@@ -2162,7 +2162,8 @@ void DrawMenuImpl(State& state, float width, float height) {
             std::string dynamicBtnLabel;
             if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
                 const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
-                btnLabel = TranslateUiCStr(slotInfo.StatusText.c_str(), uiLang);
+                dynamicBtnLabel = TranslateUiDynamic(slotInfo.StatusText, uiLang);
+                btnLabel = dynamicBtnLabel.c_str();
                 if (slotInfo.Occupied) {
                     btnFill = selected ? kOn : kControlSurface;
                     btnBorder = selected ? kOn : WithAlpha(kOn, 165);
@@ -3291,7 +3292,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                          ImVec2(std::round(rMin.x + slotRowH * 0.36F), std::round(rMidY - itemTextSz * 0.50F)),
                          sel ? kSelectedText : kText,
                          TranslateUiCStr(kSavestateSlotLabels[static_cast<size_t>(s)], uiLang));
-            const char* st = TranslateUiCStr(info.StatusText.c_str(), uiLang);
+            const std::string stOwned = TranslateUiDynamic(info.StatusText, uiLang);
+            const char* st = stOwned.c_str();
             const float stW = TextWidth(BodyFont(fonts, statusSz), statusSz, st);
             DrawBodyText(list, fonts, statusSz,
                          ImVec2(std::round(rMax.x - stW - slotRowH * 0.36F), std::round(rMidY - statusSz * 0.50F)),

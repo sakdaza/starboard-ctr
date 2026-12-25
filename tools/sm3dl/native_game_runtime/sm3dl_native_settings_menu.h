@@ -362,6 +362,25 @@ inline constexpr std::array<int, 5> kAutoSaveMaxKeepChoices{3, 5, 10, 15, 20};
     return bestIdx;
 }
 
+// Formats a manual savestate slot badge ("Saved  14:32" or "Saved  Dec 22").
+// Pass through TranslateUiDynamic(..., langCode) when rendering so "Saved" and
+// non-English month/day dates adapt cleanly to the active UI language.
+[[nodiscard]] inline std::string FormatSavestateSlotTimestamp(
+    int hour, int minute, int month, int day, bool sameDay) {
+    char buf[32]{};
+    if (sameDay) {
+        std::snprintf(buf, sizeof(buf), "Saved  %02d:%02d",
+                      std::clamp(hour, 0, 23), std::clamp(minute, 0, 59));
+    } else {
+        static constexpr const char* kMonths[12]{
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        const char* mon = (month >= 0 && month < 12) ? kMonths[month] : "???";
+        std::snprintf(buf, sizeof(buf), "Saved  %s %02d", mon, std::clamp(day, 1, 31));
+    }
+    return std::string(buf);
+}
+
 // Formats a Rewind snapshot card timestamp ("15s ago - 03:35:20", etc.).
 [[nodiscard]] inline std::string FormatRewindSnapshotTimestamp(
     int64_t ageSec, int hour, int minute, int second, int month, int day,

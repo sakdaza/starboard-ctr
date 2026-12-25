@@ -754,15 +754,21 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     if (systemFontWanted && SwitchBootConfigFilePresent("menu_font.ttf")) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
-    if (systemFontWanted && !mImpl->HasTtf) {
+    const bool haveCustomMenuFont = mImpl->HasTtf;
+    const bool needCjkFallback =
+        earlyLang == "ja" || earlyLang == "ko" ||
+        earlyLang == "zh-Hans" || earlyLang == "zh-Hant";
+    if (systemFontWanted && (!haveCustomMenuFont || needCjkFallback)) {
         std::lock_guard<std::mutex> plLock(SwitchSharedFontServiceMutex());
         if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
-            PlFontData font{};
-            if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
-                font.address != nullptr && font.size != 0U) {
-                const auto* raw = static_cast<const uint8_t*>(font.address);
-                std::vector<uint8_t> copy(raw, raw + font.size);
-                LoadTtfFromMemory(std::move(copy), "system");
+            if (!haveCustomMenuFont) {
+                PlFontData font{};
+                if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
+                    font.address != nullptr && font.size != 0U) {
+                    const auto* raw = static_cast<const uint8_t*>(font.address);
+                    std::vector<uint8_t> copy(raw, raw + font.size);
+                    LoadTtfFromMemory(std::move(copy), "system");
+                }
             }
             const auto fetchFallback = [&](PlSharedFontType type, BodyFontSlot slot,
                                            bool secondary) -> bool {
@@ -782,7 +788,9 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
                                                      mImpl->FallbackFontInfo,
                                                      mImpl->HasFallbackTtf, slot);
             };
-            if (earlyLang == "ko") {
+            if (earlyLang == "ja" && haveCustomMenuFont) {
+                (void)fetchFallback(PlSharedFontType_Standard, BodyFontSlot::SystemStandard, false);
+            } else if (earlyLang == "ko") {
                 (void)fetchFallback(PlSharedFontType_KO, BodyFontSlot::Korean, false);
             } else if (earlyLang == "zh-Hans") {
                 (void)fetchFallback(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, false);

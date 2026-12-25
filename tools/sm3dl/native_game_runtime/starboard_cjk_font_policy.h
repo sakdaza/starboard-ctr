@@ -53,6 +53,7 @@ enum class BodyFontSlot : uint8_t {
     ZhHans,
     ZhHansExt,
     ZhHant,
+    SystemStandard,
 };
 
 enum class BodyFontRangeGroup : uint8_t {
@@ -75,6 +76,7 @@ struct BodyFontSlotAvailability {
     bool HasZhHans = false;
     bool HasZhHansExt = false;
     bool HasZhHant = false;
+    bool HasSystemStandard = false;
 };
 
 namespace detail {
@@ -1630,6 +1632,15 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
            (needs.Japanese && activeBootLang != "ja");
 }
 
+// Always query Switch pl:u when no custom menu_font.ttf is loaded, or when any
+// CJK script is required so a Latin-only config/menu_font.ttf still merges
+// Switch OS CJK shared fonts instead of falling back to missing glyphs.
+[[nodiscard]] constexpr bool ShouldLoadSwitchSharedFonts(
+    bool haveCustomMenuFont,
+    const BodyFontScriptNeeds& needs) noexcept {
+    return !haveCustomMenuFont || needs.AnyCjk();
+}
+
 // Defer Japanese from baseRanges when a Chinese UI is active so authentic
 // regional Chinese glyphs claim shared CJK ideographs before FontStandard's
 // Japanese forms.
@@ -1709,9 +1720,16 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
         addNativePassesFor(BodyFontRangeGroup::ZhHans);
     } else if (activeUiLang == "ko") {
         addNativePassesFor(BodyFontRangeGroup::Korean);
+    } else if (needs.Japanese && !ShouldDeferJapaneseBaseRange(needs, activeUiLang) &&
+               avail.HasSystemStandard) {
+        pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese);
     }
 
     // 2. Remaining needed native regional fonts.
+    if (needs.Japanese && !ShouldDeferJapaneseBaseRange(needs, activeUiLang) &&
+        avail.HasSystemStandard) {
+        pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese);
+    }
     addNativePassesFor(BodyFontRangeGroup::Korean);
     addNativePassesFor(BodyFontRangeGroup::ZhHans);
     addNativePassesFor(BodyFontRangeGroup::ZhHant);
@@ -1725,9 +1743,24 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
         pushUnique(BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHans);
     }
 
-    // 4. Guaranteed trailing Standard fallback (handles deferred Japanese,
-    //    unified TTFs like config/menu_font.ttf, desktop fonts, and any glyph
-    //    omitted by a split Switch regional shared font).
+    // 4. Guaranteed trailing system Standard + primary Standard fallback
+    //    (handles deferred Japanese, Latin-only custom config/menu_font.ttf
+    //    merged with Switch pl:u FontStandard, unified TTFs, desktop fonts,
+    //    and any glyph omitted by a split Switch regional shared font).
+    if (avail.HasSystemStandard) {
+        if (needs.Japanese) {
+            pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese);
+        }
+        if (needs.Korean) {
+            pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::Korean);
+        }
+        if (needs.ZhHans) {
+            pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::ZhHans);
+        }
+        if (needs.ZhHant) {
+            pushUnique(BodyFontSlot::SystemStandard, BodyFontRangeGroup::ZhHant);
+        }
+    }
     if (avail.HasStandard) {
         if (ShouldDeferJapaneseBaseRange(needs, activeUiLang)) {
             pushUnique(BodyFontSlot::Standard, BodyFontRangeGroup::Japanese);
@@ -1756,6 +1789,7 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
     static constexpr std::array<uint32_t, 4> kKorean{0xD55CU, 0xAE00U, 0xAC00U, 0xC124U};
     static constexpr std::array<uint32_t, 4> kZhHans{0x8BBEU, 0x7B80U, 0x4E2DU, 0x6587U};
     static constexpr std::array<uint32_t, 4> kZhHant{0x8A2DU, 0x7E41U, 0x9AD4U, 0x4E2DU};
+    static constexpr std::array<uint32_t, 4> kSystemStandard{0x3042U, 0x30A2U, 0x65E5U, 0x672CU};
     switch (slot) {
     case BodyFontSlot::Standard:
         return kStandard;
@@ -1767,6 +1801,8 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
         return kZhHant;
     case BodyFontSlot::ZhHansExt:
         return {};
+    case BodyFontSlot::SystemStandard:
+        return kSystemStandard;
     }
     return {};
 }
