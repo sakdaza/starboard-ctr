@@ -16,6 +16,9 @@ struct UiTextPair {
 };
 
 constexpr UiTextPair kTable_de[] = {
+    {"Skip", "\xC3\x9C""berspringen"},
+    {"Hold to skip", "Zum \xC3\x9C""berspringen halten"},
+    {"Skipping...", "\xC3\x9C""berspringen..."},
     {"Frame rate", "Bildrate"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -405,6 +408,9 @@ constexpr UiTextPair kTable_de[] = {
 };
 
 constexpr UiTextPair kTable_fr[] = {
+    {"Skip", "Passer"},
+    {"Hold to skip", "Maintenir pour passer"},
+    {"Skipping...", "Passage en cours..."},
     {"Frame rate", "Fr\xC3\xA9quence d'images"},
     {"30 FPS", "30 IPS"},
     {"60 FPS", "60 IPS"},
@@ -794,6 +800,9 @@ constexpr UiTextPair kTable_fr[] = {
 };
 
 constexpr UiTextPair kTable_es[] = {
+    {"Skip", "Omitir"},
+    {"Hold to skip", "Mantener para omitir"},
+    {"Skipping...", "Omitiendo..."},
     {"Frame rate", "Velocidad de fotogramas"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -1183,6 +1192,9 @@ constexpr UiTextPair kTable_es[] = {
 };
 
 constexpr UiTextPair kTable_it[] = {
+    {"Skip", "Salta"},
+    {"Hold to skip", "Tieni premuto per saltare"},
+    {"Skipping...", "Salto in corso..."},
     {"Frame rate", "Frequenza fotogrammi"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -1572,6 +1584,9 @@ constexpr UiTextPair kTable_it[] = {
 };
 
 constexpr UiTextPair kTable_nl[] = {
+    {"Skip", "Overslaan"},
+    {"Hold to skip", "Vasthouden om over te slaan"},
+    {"Skipping...", "Overslaan..."},
     {"Frame rate", "Beeldsnelheid"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -1961,6 +1976,9 @@ constexpr UiTextPair kTable_nl[] = {
 };
 
 constexpr UiTextPair kTable_pt[] = {
+    {"Skip", "Pular"},
+    {"Hold to skip", "Segurar para pular"},
+    {"Skipping...", "Pulando..."},
     {"Frame rate", "Taxa de fotogramas"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -2350,6 +2368,9 @@ constexpr UiTextPair kTable_pt[] = {
 };
 
 constexpr UiTextPair kTable_ru[] = {
+    {"Skip", "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C"},
+    {"Hold to skip", "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xB9\xD1\x82\xD0\xB5 \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBF\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA\xD0\xB0"},
+    {"Skipping...", "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD0\xBA..."},
     {"Frame rate", "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x82\xD0\xBE\xD1\x82\xD0\xB0 \xD0\xBA\xD0\xB0\xD0\xB4\xD1\x80\xD0\xBE\xD0\xB2"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -2739,6 +2760,9 @@ constexpr UiTextPair kTable_ru[] = {
 };
 
 constexpr UiTextPair kTable_ja[] = {
+    {"Skip", "\xE3\x82\xB9\xE3\x82\xAD\xE3\x83\x83\xE3\x83\x97"},
+    {"Hold to skip", "\xE9\x95\xB7\xE6\x8A\xBC\xE3\x81\x97\xE3\x81\xA7\xE3\x82\xB9\xE3\x82\xAD\xE3\x83\x83\xE3\x83\x97"},
+    {"Skipping...", "\xE3\x82\xB9\xE3\x82\xAD\xE3\x83\x83\xE3\x83\x97\xE4\xB8\xAD..."},
     {"Frame rate", "\xE3\x83\x95\xE3\x83\xAC\xE3\x83\xBC\xE3\x83\xA0\xE3\x83\xAC\xE3\x83\xBC\xE3\x83\x88"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -3128,6 +3152,9 @@ constexpr UiTextPair kTable_ja[] = {
 };
 
 constexpr UiTextPair kTable_ko[] = {
+    {"Skip", "\xEA\xB1\xB4\xEB\x84\x88\xEB\x9B\xB0\xEA\xB8\xB0"},
+    {"Hold to skip", "\xEA\xB8\xB8\xEA\xB2\x8C \xEB\x88\x8C\xEB\x9F\xAC \xEA\xB1\xB4\xEB\x84\x88\xEB\x9B\xB0\xEA\xB8\xB0"},
+    {"Skipping...", "\xEA\xB1\xB4\xEB\x84\x88\xEB\x9B\xB0\xEB\x8A\x94 \xEC\xA4\x91..."},
     {"Frame rate", "\xED\x94\x84\xEB\xA0\x88\xEC\x9E\x84 \xEB\xA0\x88\xEC\x9D\xB4\xED\x8A\xB8"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -3516,6 +3543,9 @@ constexpr UiTextPair kTable_ko[] = {
     {"Switch / Modern", "Switch / \xEB\xAA\xA8\xEB\x8D\x98"},
 };
 constexpr UiTextPair kTable_zh_Hans[] = {
+    {"Skip", "\xE8\xB7\xB3\xE8\xBF\x87"},
+    {"Hold to skip", "\xE9\x95\xBF\xE6\x8C\x89\xE8\xB7\xB3\xE8\xBF\x87"},
+    {"Skipping...", "\xE6\xAD\xA3\xE5\x9C\xA8\xE8\xB7\xB3\xE8\xBF\x87..."},
     {"Frame rate", "\xE5\xB8\xA7\xE7\x8E\x87"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},
@@ -3904,6 +3934,9 @@ constexpr UiTextPair kTable_zh_Hans[] = {
     {"Switch / Modern", "Switch / \xE7\x8E\xB0\xE4\xBB\xA3"},
 };
 constexpr UiTextPair kTable_zh_Hant[] = {
+    {"Skip", "\xE8\xB7\xB3\xE9\x81\x8E"},
+    {"Hold to skip", "\xE9\x95\xB7\xE6\x8C\x89\xE8\xB7\xB3\xE9\x81\x8E"},
+    {"Skipping...", "\xE6\xAD\xA3\xE5\x9C\xA8\xE8\xB7\xB3\xE9\x81\x8E..."},
     {"Frame rate", "\xE5\xBD\xB1\xE6\xA0\xBC\xE7\x8E\x87"},
     {"30 FPS", "30 FPS"},
     {"60 FPS", "60 FPS"},

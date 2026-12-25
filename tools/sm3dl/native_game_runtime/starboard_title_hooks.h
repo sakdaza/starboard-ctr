@@ -7,6 +7,7 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
+#include "starboard_cutscene_skip.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_identity.h"
 #include "starboard_title_overlay.h"
@@ -383,6 +384,8 @@ struct TitleHooks {
     TextureColorTransformHooks TextureColorTransform{};
     // Optional native single-screen overlay (starboard_title_overlay.h).
     TitleNativeOverlayProvider NativeOverlay{};
+    // Optional shared cutscene skip overlay and input provider (starboard_cutscene_skip.h).
+    CutsceneSkipProvider CutsceneSkip{};
     // Optional edit of every archive the game decompresses, before the game
     // reads it: replace bytes in place (the size is fixed), and return
     // whether any changed. For wording that names hardware the title no
