@@ -197,11 +197,28 @@ void TestShaderPack() {
 void TestCompiledCacheStamp() {
   // Stages compiled on the console by another shader compiler are removed once.
   namespace fs = std::filesystem;
+  using Fast::Deko3d::CompiledCacheResetReason;
+  using Fast::Deko3d::kCompiledCacheStampName;
+  using Fast::Deko3d::kCompiledCacheVisibleStampName;
+  using Fast::Deko3d::kDkshMagic;
   using Fast::Deko3d::ResetCompiledCacheForCompiler;
-  const fs::path dir = fs::temp_directory_path() / "sm3dl_deko3d_cache_stamp_test";
-  fs::remove_all(dir);
+  const fs::path root = fs::temp_directory_path() / "sm3dl_deko3d_cache_stamp_test";
+  const fs::path dir = root / "compiled";
+  fs::remove_all(root);
   fs::create_directories(dir);
   const auto touch = [&](const char *name) { std::ofstream(dir / name) << "x"; };
+  const auto makeValidDksh = [](uint32_t scratch) {
+    std::vector<uint8_t> dksh(0x80, 0);
+    Put32(dksh, 0, kDkshMagic);
+    Put32(dksh, 4, 0x18);
+    Put32(dksh, 8, 0x60);
+    Put32(dksh, 12, 0x20);
+    Put32(dksh, 16, 0x40);
+    Put32(dksh, 20, 1);
+    Put32(dksh, 0x40 + 8, 32);
+    Put32(dksh, 0x40 + 20, scratch);
+    return dksh;
+  };
   touch("0123456789abcdef.dksh");
   touch("fedcba9876543210.dksh");
   touch("0123456789abcdef.dksh.tmp");
@@ -209,21 +226,73 @@ void TestCompiledCacheStamp() {
   Require(!ResetCompiledCacheForCompiler(dir, "").Changed, "a build without UAM changes nothing");
   Require(fs::exists(dir / "0123456789abcdef.dksh"), "a build without UAM keeps the stages");
   auto reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
-  Require(reset.Changed && reset.Removed == 2U, "no stamp: the stages of an unknown compiler go");
+  Require(reset.Changed && !reset.Adopted && reset.Removed == 2U &&
+              reset.Reason == CompiledCacheResetReason::MissingStamp,
+          "no stamp and no sibling precompile stamp: unknown stages go");
   Require(!fs::exists(dir / "0123456789abcdef.dksh") && !fs::exists(dir / "fedcba9876543210.dksh"),
           "compiled stages removed");
   Require(fs::exists(dir / "0123456789abcdef.dksh.tmp") && fs::exists(dir / "deko3d.pack"),
           "other files stay");
+  Require(fs::exists(dir / kCompiledCacheVisibleStampName) && fs::exists(dir / kCompiledCacheStampName),
+          "both visible compiler.stamp and legacy .compiler are written");
   touch("1111111111111111.dksh");
   reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
   Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh"), "same compiler keeps its stages");
+
+  // CRLF line endings in legacy .compiler (e.g. FTP ASCII transfer) must not wipe cache.
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    std::ofstream out(dir / kCompiledCacheStampName, std::ios::binary | std::ios::trunc);
+    out << "aaaaaaaaaaaaaaaa\r\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh") &&
+              fs::exists(dir / kCompiledCacheVisibleStampName),
+          "CRLF legacy .compiler preserves stages and heals visible compiler.stamp");
+
+  // Visible compiler.stamp alone (after dotfile-stripping transfer) must preserve cache.
+  fs::remove(dir / kCompiledCacheStampName);
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh") &&
+              fs::exists(dir / kCompiledCacheStampName),
+          "visible compiler.stamp preserves stages and restores legacy .compiler");
+
+  // Missing both stamps in compiled/ WITH a matching sibling precompile-fast.stamp adopts
+  // valid DKSH files instead of wiping them, while pruning truncated/corrupt blobs.
+  fs::remove(dir / kCompiledCacheStampName);
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    const auto validBlob = makeValidDksh(0U);
+    std::ofstream good(dir / "2222222222222222.dksh", std::ios::binary | std::ios::trunc);
+    good.write(reinterpret_cast<const char *>(validBlob.data()), static_cast<std::streamsize>(validBlob.size()));
+    const auto badScratchBlob = makeValidDksh(65536U);
+    std::ofstream badScratch(dir / "3333333333333333.dksh", std::ios::binary | std::ios::trunc);
+    badScratch.write(reinterpret_cast<const char *>(badScratchBlob.data()),
+                     static_cast<std::streamsize>(badScratchBlob.size()));
+    std::ofstream sibling(root / "precompile-fast.stamp", std::ios::binary | std::ios::trunc);
+    sibling << "recipe=6\r\nuam=aaaaaaaaaaaaaaaa\r\nfast=1\r\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && reset.Adopted && reset.Reason == CompiledCacheResetReason::AdoptedFromSiblingStamp &&
+              reset.Removed == 2U,
+          "matching sibling precompile stamp adopts valid stages and removes only invalid ones");
+  Require(fs::exists(dir / "2222222222222222.dksh") && !fs::exists(dir / "1111111111111111.dksh") &&
+              !fs::exists(dir / "3333333333333333.dksh"),
+          "valid DKSH kept while corrupt and excess-scratch DKSH pruned");
+
+  // Genuine compiler change still wipes all stages and updates both stamps.
   reset = ResetCompiledCacheForCompiler(dir, "bbbbbbbbbbbbbbbb");
-  Require(reset.Changed && reset.Removed == 1U && !fs::exists(dir / "1111111111111111.dksh"),
-          "another compiler removes them");
+  Require(reset.Changed && !reset.Adopted && reset.Removed == 1U &&
+              reset.Reason == CompiledCacheResetReason::CompilerMismatch &&
+              reset.PreviousIdentity == "aaaaaaaaaaaaaaaa" && !fs::exists(dir / "2222222222222222.dksh"),
+          "another compiler removes stages and reports previous identity");
   std::string stamp;
   std::getline(std::ifstream(dir / ".compiler"), stamp);
-  Require(stamp == "bbbbbbbbbbbbbbbb", "stamp names the new compiler");
-  fs::remove_all(dir);
+  Require(stamp == "bbbbbbbbbbbbbbbb", "legacy .compiler names the new compiler");
+  std::string visibleStamp;
+  std::getline(std::ifstream(dir / "compiler.stamp"), visibleStamp);
+  Require(visibleStamp == "bbbbbbbbbbbbbbbb", "visible compiler.stamp names the new compiler");
+  fs::remove_all(root);
 }
 
 void TestDkshScratch() {
