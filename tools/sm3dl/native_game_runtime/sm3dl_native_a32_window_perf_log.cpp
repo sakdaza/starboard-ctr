@@ -32,6 +32,8 @@ unsigned mesa_switch_get_stats(uint64_t* out, unsigned count) __attribute__((wea
 const char* mesa_switch_shader_cache_status(void) __attribute__((weak));
 extern struct mallinfo __malloc_current_mallinfo __attribute__((weak));
 extern size_t __malloc_max_sbrked_mem __attribute__((weak));
+extern char* fake_heap_start;
+extern char* fake_heap_end;
 }
 
 namespace Sm3dlA32Window {
@@ -497,6 +499,11 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                  << (spikes.MissedByStage[stage] - previousSpikes.MissedByStage[stage]);
           perf << " hold_presents=" << (holds - previousHolds)
                << " spikes_dropped=" << spikeRing.Dropped();
+          previousSpikes = spikes;
+          previousHolds = holds;
+          DrainFrameSpikes();
+        }
+        if (frameSpikesEnabled || pacerVsyncConfigured) {
           const auto vsync = vsyncClock.Read();
           const auto tail = realtimePacer.TailCounters();
           perf << " vsync_clock=" << (vsync.Valid ? 1 : 0)
@@ -507,9 +514,6 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " pacer_vsync_snap_max_us="
                << (tail.MaximumVsyncSnapNanoseconds / 1000U)
                << " vsync_lock_drains=" << realtimePacer.VsyncLockDrainCount();
-          previousSpikes = spikes;
-          previousHolds = holds;
-          DrainFrameSpikes();
         }
         // Guest time per guest thread in this window: thr_<entry>_us and
         // thr_<entry>_n (dispatches).
@@ -591,6 +595,11 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
         if (&__malloc_max_sbrked_mem != nullptr) {
           const volatile size_t& peak = __malloc_max_sbrked_mem;
           perf << " heap_arena_peak_mb=" << (static_cast<double>(peak) / kMb);
+        }
+        // The newlib heap's hard cap: arena reaching it is std::bad_alloc.
+        if (fake_heap_end > fake_heap_start) {
+          perf << " heap_cap_mb="
+               << (static_cast<double>(fake_heap_end - fake_heap_start) / kMb);
         }
         const uint32_t heapEvery =
             switchHeapCheckWindows != 0U ? switchHeapCheckWindows : 20U;

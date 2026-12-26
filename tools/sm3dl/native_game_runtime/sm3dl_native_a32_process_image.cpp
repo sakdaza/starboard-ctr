@@ -142,12 +142,18 @@ ParseNativeA32ProcessImageManifest(const Json& document,
             (result.PageSize & (result.PageSize - 1U)) != 0) {
             throw std::runtime_error("invalid code hash or process page size");
         }
-        if (validateHostFiles &&
-            (!std::filesystem::is_regular_file(result.RomFsImagePath) ||
-             std::filesystem::file_size(result.RomFsImagePath) !=
-                 result.RomFsImageFileSize)) {
-            throw std::runtime_error(
-                "native process RomFS image is missing or has changed size");
+        if (validateHostFiles) {
+            std::error_code romfsEc;
+            const bool isFile =
+                std::filesystem::is_regular_file(result.RomFsImagePath, romfsEc);
+            const uintmax_t actualSize =
+                (!romfsEc && isFile)
+                    ? std::filesystem::file_size(result.RomFsImagePath, romfsEc)
+                    : 0U;
+            if (romfsEc || !isFile || actualSize != result.RomFsImageFileSize) {
+                throw std::runtime_error(
+                    "native process RomFS image is missing or has changed size");
+            }
         }
 
         std::set<std::string> segmentNames;

@@ -174,6 +174,12 @@ class MemoryFillSink final : public Sm3dlNativeGame::Sm3dlPicaPacketSink {
         ++DrawCount;
         return true;
     }
+    bool SubmitDisplayTransfer(
+        const Sm3dlNativeGame::Sm3dlPicaDisplayTransfer&,
+        bool*, std::string*, bool*) override {
+        ++TransferCount;
+        return true;
+    }
     bool SubmitMemoryFill(
         const Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand& command,
         bool* deferredToGpu, std::string*) override {
@@ -183,6 +189,7 @@ class MemoryFillSink final : public Sm3dlNativeGame::Sm3dlPicaPacketSink {
     }
     Sm3dlNativeGame::Sm3dlPicaMemoryFillCommand Fill;
     size_t DrawCount = 0;
+    size_t TransferCount = 0;
 };
 
 } // namespace
@@ -1529,6 +1536,303 @@ int main(int argc, char** argv) {
                     jumpWrite->CommandListAddress == 0x14002000U,
                 "a jumped buffer write is not attributed to its own address");
 
+        // Unfinalized nngx streaming-submitted command list: AddSubJump wrote
+        // 0x804F0238 with SIZE1 == 0 and ADDR1 pointing to the continuation
+        // inside the same unsplit submitted buffer. CMDBUF_JUMP1 must resume
+        // the remaining words of the submitted buffer (including trailing
+        // draws and the P3D IRQ) on both slow and fast paths.
+        {
+            const std::vector<uint32_t> sub1{
+                0x00000045U, 0x000F0045U,
+                0x00000001U, 0x000F023DU,
+                0xDEADBEEFU, 0x000F0046U};
+            const std::vector<uint32_t> sub2{
+                0x00000048U, 0x000F0048U,
+                0x00000001U, 0x000F023DU,
+                0xDEADBEEFU, 0x000F0049U};
+            // Primary unsplit list at 0x14500D18 (PA 0x20500D18):
+            //   [0..5]   AddSubJump #1 -> sub1, return to 0x20500D30 (SIZE1=0)
+            //   [6..7]   reg 0x47 = 0x47 (between sub1 and sub2)
+            //   [8..13]  AddSubJump #2 -> sub2, return to 0x20500D50 (SIZE1=0)
+            //   [14..15] reg 0x4A = 0x4A (after sub2)
+            //   [16..17] P3D IRQ (0x12345678 / 0x000F0010)
+            const std::array<uint32_t, 18> unsplitReturnCall{
+                static_cast<uint32_t>(sub1.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x22EF3180U / 8U,
+                0x20500D30U / 8U, 0x00000001U,
+                0x00000047U, 0x000F0047U,
+                static_cast<uint32_t>(sub2.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x22EF4180U / 8U,
+                0x20500D50U / 8U, 0x00000001U,
+                0x0000004AU, 0x000F004AU,
+                0x12345678U, 0x000F0010U};
+            Sm3dlNativeGame::Sm3dlGspCommandPacket unsplitSubmit{};
+            unsplitSubmit.Control = 1;
+            unsplitSubmit.Parameters[0] = 0x14500D18U;
+            unsplitSubmit.Parameters[1] =
+                static_cast<uint32_t>(unsplitReturnCall.size() * 4U);
+
+            auto makeSubReader = [&](uint32_t& readsOut) {
+                return [&](uint32_t physicalAddress, uint32_t byteSize,
+                           std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                    ++readsOut;
+                    if (physicalAddress == 0x22EF3180U &&
+                        byteSize == sub1.size() * 4U) {
+                        words = sub1;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    }
+                    if (physicalAddress == 0x22EF4180U &&
+                        byteSize == sub2.size() * 4U) {
+                        words = sub2;
+                        guestAddress = 0x16EF4180U;
+                        return true;
+                    }
+                    return false;
+                };
+            };
+
+            // Slow diagnostic path
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend slowResume;
+                uint32_t subReads = 0U;
+                slowResume.SetCommandBufferReader(makeSubReader(subReads));
+                Require(slowResume.SubmitGspCommand(unsplitSubmit,
+                                                    unsplitReturnCall, &error),
+                        "unsplit zero-size CMDBUF_JUMP1 resume failed on slow path: " +
+                            error);
+                const auto irqs = slowResume.TakePendingInterrupts();
+                Require(subReads == 2U &&
+                            slowResume.ReadPicaRegister(0x45U) == 0x45U &&
+                            slowResume.ReadPicaRegister(0x46U) == 0U &&
+                            slowResume.ReadPicaRegister(0x47U) == 0x47U &&
+                            slowResume.ReadPicaRegister(0x48U) == 0x48U &&
+                            slowResume.ReadPicaRegister(0x49U) == 0U &&
+                            slowResume.ReadPicaRegister(0x4AU) == 0x4AU &&
+                            irqs.size() == 1U &&
+                            irqs[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d,
+                        "unsplit zero-size CMDBUF_JUMP1 slow path did not resume "
+                        "through both sub-buffers and P3D IRQ");
+            }
+
+            // Fast in-place path (ExecuteCommandListFast)
+            {
+                struct NullSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+                    bool SubmitHardwareRegisterWrite(
+                        const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                        std::string*) override {
+                        return true;
+                    }
+                    bool SubmitDrawPacket(
+                        const Sm3dlNativeGame::Sm3dlPicaDrawPacket&,
+                        std::string*) override {
+                        return true;
+                    }
+                } sink;
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend fastResume;
+                fastResume.SetDiagnosticHistoryEnabled(false);
+                fastResume.SetInPlaceDrawPackets(true);
+                fastResume.SetPacketSink(&sink);
+                uint32_t subReads = 0U;
+                fastResume.SetCommandBufferReader(makeSubReader(subReads));
+                Require(fastResume.SubmitGspCommand(unsplitSubmit,
+                                                    unsplitReturnCall, &error),
+                        "unsplit zero-size CMDBUF_JUMP1 resume failed on fast path: " +
+                            error);
+                const auto irqs = fastResume.TakePendingInterrupts();
+                Require(subReads == 2U &&
+                            fastResume.ReadPicaRegister(0x45U) == 0x45U &&
+                            fastResume.ReadPicaRegister(0x46U) == 0U &&
+                            fastResume.ReadPicaRegister(0x47U) == 0x47U &&
+                            fastResume.ReadPicaRegister(0x48U) == 0x48U &&
+                            fastResume.ReadPicaRegister(0x49U) == 0U &&
+                            fastResume.ReadPicaRegister(0x4AU) == 0x4AU &&
+                            irqs.size() == 1U &&
+                            irqs[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d,
+                        "unsplit zero-size CMDBUF_JUMP1 fast path did not resume "
+                        "through both sub-buffers and P3D IRQ");
+            }
+        }
+
+        // SplitReq-before-PatchSize1 race recovery: submitted list already
+        // ended at 0x14500D30 with SIZE1 == 0 in the snapshot, while live
+        // guest RAM at 0x20500D20 now holds the patched SIZE1.
+        {
+            const std::vector<uint32_t> subBuf{
+                0x00000045U, 0x000F0045U,
+                0x00000001U, 0x000F023DU};
+            const std::vector<uint32_t> liveTail{
+                0x0000004BU, 0x000F004BU,
+                0x12345678U, 0x000F0010U};
+            const std::array<uint32_t, 6> splitPacket{
+                static_cast<uint32_t>(subBuf.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x22EF3180U / 8U,
+                0x20500D30U / 8U, 0x00000001U};
+            const std::array<uint32_t, 4> livePatchedSlot{
+                0x804F0238U,
+                static_cast<uint32_t>(liveTail.size() * 4U / 8U),
+                0x22EF3180U / 8U,
+                0x20500D30U / 8U};
+            Sm3dlNativeGame::Sm3dlGspCommandPacket splitSubmit{};
+            splitSubmit.Control = 1;
+            splitSubmit.Parameters[0] = 0x14500D18U;
+            splitSubmit.Parameters[1] =
+                static_cast<uint32_t>(splitPacket.size() * 4U);
+
+            Sm3dlNativeGame::Sm3dlNativePicaFrontend liveFrontend;
+            liveFrontend.SetCommandBufferViewReader(
+                [&](uint32_t physicalAddress, uint32_t byteSize,
+                    std::span<const uint32_t>& words, uint32_t& guestAddress) {
+                    if (physicalAddress == 0x22EF3180U &&
+                        byteSize == subBuf.size() * 4U) {
+                        words = subBuf;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    }
+                    if (physicalAddress == 0x20500D1CU && byteSize == 16U) {
+                        words = livePatchedSlot;
+                        guestAddress = 0x14500D1CU;
+                        return true;
+                    }
+                    if (physicalAddress == 0x20500D30U &&
+                        byteSize == liveTail.size() * 4U) {
+                        words = liveTail;
+                        guestAddress = 0x14500D30U;
+                        return true;
+                    }
+                    return false;
+                });
+            Require(liveFrontend.SubmitGspCommand(splitSubmit, splitPacket, &error),
+                    "live SIZE1 recovery failed: " + error);
+            const auto irqs = liveFrontend.TakePendingInterrupts();
+            Require(liveFrontend.ReadPicaRegister(0x45U) == 0x45U &&
+                        liveFrontend.ReadPicaRegister(0x4BU) == 0x4BU &&
+                        irqs.size() == 1U &&
+                        irqs[0] == Sm3dlNativeGame::Sm3dlPicaInterruptId::P3d,
+                    "live SIZE1 recovery did not run continuation and P3D IRQ");
+        }
+
+        // Backward/stale ADDR1 inside the submitted buffer must not loop when
+        // SIZE1 == 0; forward-progress floor terminates cleanly instead of
+        // replaying draws to the 16384 jump limit.
+        {
+            const std::vector<uint32_t> staleSub{
+                0x0000004CU, 0x000F004CU,
+                0x00000001U, 0x000F023DU};
+            const std::array<uint32_t, 12> staleList{
+                static_cast<uint32_t>(staleSub.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x22EF5180U / 8U,
+                0x20500D30U / 8U, 0x00000001U,
+                // At 0x14500D30: second jump with stale ADDR1 == 0x20500D30 (not > floor)
+                static_cast<uint32_t>(staleSub.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x22EF5180U / 8U,
+                0x20500D30U / 8U, 0x00000001U};
+            Sm3dlNativeGame::Sm3dlGspCommandPacket staleSubmit{};
+            staleSubmit.Control = 1;
+            staleSubmit.Parameters[0] = 0x14500D18U;
+            staleSubmit.Parameters[1] =
+                static_cast<uint32_t>(staleList.size() * 4U);
+            Sm3dlNativeGame::Sm3dlNativePicaFrontend staleFrontend;
+            uint32_t subHits = 0U;
+            staleFrontend.SetCommandBufferReader(
+                [&](uint32_t physicalAddress, uint32_t byteSize,
+                    std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                    if (physicalAddress == 0x22EF5180U &&
+                        byteSize == staleSub.size() * 4U) {
+                        ++subHits;
+                        words = staleSub;
+                        guestAddress = 0x16EF5180U;
+                        return true;
+                    }
+                    return false;
+                });
+            Require(staleFrontend.SubmitGspCommand(staleSubmit, staleList, &error),
+                    "stale zero-size ADDR1 should terminate cleanly, not hit jump limit: " +
+                        error);
+            Require(subHits == 2U,
+                    "stale zero-size ADDR1 replayed sub-buffer unexpectedly");
+        }
+
+        // Genuine zero-size CMDBUF_JUMP1 whose target is at/outside the end of
+        // the submitted buffer and has no live patched SIZE1 terminates cleanly
+        // as end-of-list on both slow and fast paths.
+        {
+            const std::vector<uint32_t> subToZero{
+                0x00000045U, 0x000F0045U,
+                0x00000001U, 0x000F023DU,
+                0xDEADBEEFU, 0x000F0046U};
+            const std::array<uint32_t, 6> terminalZeroCall{
+                static_cast<uint32_t>(subToZero.size() * 4U / 8U), 0x804F0238U,
+                0U, 0x18001000U / 8U,
+                0x20500D30U / 8U, 0x00000001U};
+            Sm3dlNativeGame::Sm3dlGspCommandPacket zeroSubmit{};
+            zeroSubmit.Control = 1;
+            zeroSubmit.Parameters[0] = 0x14500D18U;
+            zeroSubmit.Parameters[1] =
+                static_cast<uint32_t>(terminalZeroCall.size() * 4U);
+
+            // Slow diagnostic path
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend slowZero;
+                slowZero.SetCommandBufferReader(
+                    [&](uint32_t physicalAddress, uint32_t byteSize,
+                        std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                        if (physicalAddress != 0x18001000U ||
+                            byteSize != subToZero.size() * 4U) {
+                            return false;
+                        }
+                        words = subToZero;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    });
+                Require(slowZero.SubmitGspCommand(zeroSubmit, terminalZeroCall,
+                                                  &error),
+                        "terminal zero-size CMDBUF_JUMP1 must terminate cleanly on slow path: " +
+                            error);
+                Require(slowZero.ReadPicaRegister(0x45U) == 0x45U &&
+                            slowZero.ReadPicaRegister(0x46U) == 0U,
+                        "terminal zero-size CMDBUF_JUMP1 slow path ran trailing words");
+            }
+
+            // Fast in-place path (ExecuteCommandListFast)
+            {
+                struct NullSink final : Sm3dlNativeGame::Sm3dlPicaPacketSink {
+                    bool SubmitHardwareRegisterWrite(
+                        const Sm3dlNativeGame::Sm3dlPicaHardwareRegisterWrite&,
+                        std::string*) override {
+                        return true;
+                    }
+                    bool SubmitDrawPacket(
+                        const Sm3dlNativeGame::Sm3dlPicaDrawPacket&,
+                        std::string*) override {
+                        return true;
+                    }
+                } sink;
+                Sm3dlNativeGame::Sm3dlNativePicaFrontend fastZero;
+                fastZero.SetDiagnosticHistoryEnabled(false);
+                fastZero.SetInPlaceDrawPackets(true);
+                fastZero.SetPacketSink(&sink);
+                fastZero.SetCommandBufferReader(
+                    [&](uint32_t physicalAddress, uint32_t byteSize,
+                        std::vector<uint32_t>& words, uint32_t& guestAddress) {
+                        if (physicalAddress != 0x18001000U ||
+                            byteSize != subToZero.size() * 4U) {
+                            return false;
+                        }
+                        words = subToZero;
+                        guestAddress = 0x16EF3180U;
+                        return true;
+                    });
+                Require(fastZero.SubmitGspCommand(zeroSubmit, terminalZeroCall,
+                                                  &error),
+                        "terminal zero-size CMDBUF_JUMP1 must terminate cleanly on fast path: " +
+                            error);
+                Require(fastZero.ReadPicaRegister(0x45U) == 0x45U &&
+                            fastZero.ReadPicaRegister(0x46U) == 0U,
+                        "terminal zero-size CMDBUF_JUMP1 fast path ran trailing words");
+            }
+        }
+
         // Without a reader the jump is an explicit error (before: silently
         // ignored, and the game waited forever for a P3D that never came).
         Sm3dlNativeGame::Sm3dlNativePicaFrontend noReader;
@@ -1554,6 +1858,35 @@ int main(int argc, char** argv) {
         Require(!loopFrontend.SubmitGspCommand(callSubmit, loopList, &error) &&
                     error.find("jump") != std::string::npos,
                 "a self-jumping PICA command buffer did not stop");
+
+        // Benign hardware edge cases: a TextureCopy with zero 16-byte blocks
+        // is a no-op, and a trailing odd word cannot form an 8-byte (value,
+        // header) pair and terminates cleanly in both slow and fast paths.
+        MemoryFillSink edgeSink;
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend edgeSlow(&edgeSink);
+        Sm3dlNativeGame::Sm3dlGspCommandPacket zeroCopy{};
+        zeroCopy.Control =
+            static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::TextureCopy);
+        zeroCopy.Parameters[2] = 12U;  // aligns down to 0 bytes
+        Require(edgeSlow.SubmitGspCommand(zeroCopy, {}, &error) &&
+                    edgeSink.TransferCount == 0U,
+                "zero-aligned-length TextureCopy should be a benign no-op: " + error);
+
+        const std::array<uint32_t, 3> oddList{0x00000055U, 0x000F0041U, 0xDEADBEEFU};
+        Sm3dlNativeGame::Sm3dlGspCommandPacket oddSubmit{};
+        oddSubmit.Control =
+            static_cast<uint32_t>(Sm3dlNativeGame::Sm3dlGspCommandId::SubmitCommandList);
+        oddSubmit.Parameters[0] = 0x14006000U;
+        oddSubmit.Parameters[1] = static_cast<uint32_t>(oddList.size() * 4U);
+        Require(edgeSlow.SubmitGspCommand(oddSubmit, oddList, &error) &&
+                    edgeSlow.ReadPicaRegister(0x41U) == 0x55U,
+                "slow PICA command list with trailing odd word should succeed: " + error);
+
+        Sm3dlNativeGame::Sm3dlNativePicaFrontend edgeFast(&edgeSink);
+        edgeFast.SetDiagnosticHistoryEnabled(false);
+        Require(edgeFast.SubmitGspCommand(oddSubmit, oddList, &error) &&
+                    edgeFast.ReadPicaRegister(0x41U) == 0x55U,
+                "fast PICA command list with trailing odd word should succeed: " + error);
     }
 
     MemoryFillSink runtimeSink;

@@ -722,7 +722,12 @@ void RememberCflSync(const std::filesystem::path& path, uint64_t signature) {
 bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
                             std::span<const StarboardMiiEntry> miis,
                             size_t activeIndex,
-                            CflDatabaseSyncAction* outAction) {
+                            CflDatabaseSyncAction* outAction,
+                            std::vector<uint8_t>* outBytes,
+                            uint64_t* outWriteGeneration) {
+    if (outBytes != nullptr) outBytes->clear();
+    const uint64_t genBeforeRead = gCflDatabaseWriteGeneration.load(std::memory_order_acquire);
+    if (outWriteGeneration != nullptr) *outWriteGeneration = genBeforeRead;
     const auto finish = [outAction](CflDatabaseSyncAction action) {
         if (outAction != nullptr) *outAction = action;
         return action != CflDatabaseSyncAction::Failed;
@@ -760,6 +765,8 @@ bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
     }
     if (!onDisk.empty() && onDisk == dbBytes) {
         RememberCflSync(cflDbPath, signature);
+        if (outBytes != nullptr) *outBytes = std::move(dbBytes);
+        if (outWriteGeneration != nullptr) *outWriteGeneration = genBeforeRead;
         return finish(CflDatabaseSyncAction::UnchangedOnDisk);
     }
     std::filesystem::create_directories(cflDbPath.parent_path(), ec);
@@ -773,7 +780,10 @@ bool SyncCtrCflDatabaseFile(const std::filesystem::path& cflDbPath,
         if (!out) return finish(CflDatabaseSyncAction::Failed);
     }
     RememberCflSync(cflDbPath, signature);
-    gCflDatabaseWriteGeneration.fetch_add(1ULL, std::memory_order_release);
+    const uint64_t writtenGen =
+        gCflDatabaseWriteGeneration.fetch_add(1ULL, std::memory_order_release) + 1ULL;
+    if (outWriteGeneration != nullptr) *outWriteGeneration = writtenGen;
+    if (outBytes != nullptr) *outBytes = std::move(dbBytes);
     return finish(CflDatabaseSyncAction::Written);
 }
 
@@ -925,7 +935,13 @@ std::optional<std::array<uint8_t, kCtrMiiStoreSize>> ActiveMiiStoreData() {
 }
 
 bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath,
-                            CflDatabaseSyncAction* outAction) {
+                            CflDatabaseSyncAction* outAction,
+                            std::vector<uint8_t>* outBytes,
+                            uint64_t* outWriteGeneration) {
+    if (outBytes != nullptr) outBytes->clear();
+    if (outWriteGeneration != nullptr) {
+        *outWriteGeneration = gCflDatabaseWriteGeneration.load(std::memory_order_acquire);
+    }
     std::vector<StarboardMiiEntry> entries;
     size_t active = 0U;
     uint64_t revision = 0U;
@@ -951,7 +967,8 @@ bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath,
         revision = st.EntriesRevision;
     }
     CflDatabaseSyncAction action = CflDatabaseSyncAction::Failed;
-    const bool ok = SyncCtrCflDatabaseFile(cflDbPath, entries, active, &action);
+    const bool ok = SyncCtrCflDatabaseFile(cflDbPath, entries, active, &action,
+                                           outBytes, outWriteGeneration);
     if (outAction != nullptr) *outAction = action;
     if (ok) {
         auto& st = State();

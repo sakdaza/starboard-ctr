@@ -4,18 +4,23 @@
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_compile_order.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
+#include "fast/backends/gfx_deko3d_programs.h"
 #include "fast/backends/gfx_deko3d_shader_cache_stamp.h"
 #include "fast/backends/pica_ab_cycle.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <chrono>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -113,34 +118,46 @@ bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
 
 bool ReadPackBuffered(const std::string& path, std::vector<uint8_t>& outBytes) {
     outBytes.clear();
-    std::vector<char> ioBuf(1024U * 1024U);
-    std::ifstream file;
-    file.rdbuf()->pubsetbuf(ioBuf.data(), static_cast<std::streamsize>(ioBuf.size()));
-    file.open(path, std::ios::binary | std::ios::ate);
-    if (!file) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
         return false;
     }
-    const std::streamoff sz = file.tellg();
-    if (sz <= 0) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
         return false;
     }
-    outBytes.resize(static_cast<size_t>(sz));
-    file.seekg(0);
-    if (!file.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(outBytes.size()))) {
-        outBytes.clear();
-        return false;
+    const size_t total = static_cast<size_t>(st.st_size);
+    outBytes.resize(total);
+    size_t offset = 0U;
+    constexpr size_t kChunkBytes = 2U * 1024U * 1024U;
+    while (offset < total) {
+        const size_t toRead = std::min(kChunkBytes, total - offset);
+        const ssize_t got = ::read(fd, outBytes.data() + offset, toRead);
+        if (got <= 0) {
+            ::close(fd);
+            outBytes.clear();
+            return false;
+        }
+        offset += static_cast<size_t>(got);
     }
+    ::close(fd);
     return true;
 }
 
 struct ShaderPackPrefetchState {
     std::mutex Mutex;
     std::string Path;
-    std::vector<uint8_t> Bytes;
-    uintmax_t FileSize = 0U;
-    std::filesystem::file_time_type WriteTime{};
+    ShaderPackIndex ParsedPack;
+    std::string ParseError;
+    size_t ByteSize = 0U;
+    uint64_t FileSize = 0U;
+    int64_t WriteSec = 0;
+    int64_t WriteNsec = 0;
     double ReadMs = 0.0;
+    double ParseMs = 0.0;
     bool Ready = false;
+    bool ParsedOk = false;
     std::thread Worker;
 
     ~ShaderPackPrefetchState() {
@@ -155,9 +172,13 @@ ShaderPackPrefetchState& PackPrefetch() noexcept {
     return state;
 }
 
-bool TakePrefetchedPack(const std::string& path, std::vector<uint8_t>& outBytes, double& readMsOut) {
-    outBytes.clear();
+bool TakePrefetchedPack(const std::string& path, ShaderPackIndex& packOut, size_t& byteSizeOut,
+                        double& readMsOut, double& parseMsOut, std::string& parseErrorOut, bool& parsedOkOut) {
+    byteSizeOut = 0U;
     readMsOut = 0.0;
+    parseMsOut = 0.0;
+    parseErrorOut.clear();
+    parsedOkOut = false;
     auto& state = PackPrefetch();
     std::thread worker;
     {
@@ -168,43 +189,56 @@ bool TakePrefetchedPack(const std::string& path, std::vector<uint8_t>& outBytes,
         worker.join();
     }
     std::lock_guard lock(state.Mutex);
-    if (!state.Ready || state.Path != path || state.Bytes.empty()) {
+    if (!state.Ready || state.Path != path || state.ByteSize == 0U) {
         return false;
     }
     // Verify the pack file was not rebuilt after prefetch started (for example
-    // by RunSwitchShaderPrecompileIfNeeded on a recipe upgrade).
-    std::error_code ec;
-    const uintmax_t curSize = std::filesystem::file_size(path, ec);
-    const auto curTime = !ec ? std::filesystem::last_write_time(path, ec) : std::filesystem::file_time_type{};
-    if (ec || curSize != state.FileSize || curTime != state.WriteTime) {
-        state.Bytes.clear();
+    // by RunSwitchShaderPrecompileIfNeeded on a recipe upgrade) using one stat().
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || static_cast<uint64_t>(st.st_size) != state.FileSize ||
+        static_cast<int64_t>(st.st_mtime) != state.WriteSec ||
+        static_cast<int64_t>(st.st_mtim.tv_nsec) != state.WriteNsec) {
+        state.ParsedPack = {};
+        state.ByteSize = 0U;
         state.Ready = false;
         return false;
     }
-    outBytes = std::move(state.Bytes);
+    packOut = std::move(state.ParsedPack);
+    byteSizeOut = state.ByteSize;
     readMsOut = state.ReadMs;
-    state.Bytes.clear();
+    parseMsOut = state.ParseMs;
+    parseErrorOut = std::move(state.ParseError);
+    parsedOkOut = state.ParsedOk;
+    state.ParsedPack = {};
+    state.ByteSize = 0U;
     state.Ready = false;
     return true;
 }
 
 void LoadPack(const char* path, ShaderPackIndex& pack) {
-    std::vector<uint8_t> bytes;
+    size_t byteSize = 0U;
     double readMs = 0.0;
-    bool prefetched = TakePrefetchedPack(path, bytes, readMs);
-    if (!prefetched) {
-        const auto started = std::chrono::steady_clock::now();
-        if (!ReadPackBuffered(path, bytes)) {
-            Log("shaders: %s not found or could not be read (every program of it will be missing)", path);
-            return;
+    double parseMs = 0.0;
+    std::string parseError;
+    bool parsedOk = false;
+    if (TakePrefetchedPack(path, pack, byteSize, readMs, parseMs, parseError, parsedOk)) {
+        const double mib = static_cast<double>(byteSize) / (1024.0 * 1024.0);
+        Log("shaders: read %.1f MiB in %.0f ms (%.1f MiB/s), parsed %.1f ms [prefetched]",
+            mib, readMs, readMs > 0.0 ? mib * 1000.0 / readMs : 0.0, parseMs);
+        if (!parsedOk) {
+            Log("shaders: %s rejected: %s", path, parseError.c_str());
         }
-        readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        return;
     }
-    // The card's read speed (MiB/s) also tells how long the homebrew loader
-    // took to read the program file before the program started.
+    std::vector<uint8_t> bytes;
+    const auto started = std::chrono::steady_clock::now();
+    if (!ReadPackBuffered(path, bytes)) {
+        Log("shaders: %s not found or could not be read (every program of it will be missing)", path);
+        return;
+    }
+    readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     const double mib = static_cast<double>(bytes.size()) / (1024.0 * 1024.0);
-    Log("shaders: read %.1f MiB in %.0f ms (%.1f MiB/s)%s", mib, readMs, readMs > 0.0 ? mib * 1000.0 / readMs : 0.0,
-        prefetched ? " [prefetched]" : "");
+    Log("shaders: read %.1f MiB in %.0f ms (%.1f MiB/s)", mib, readMs, readMs > 0.0 ? mib * 1000.0 / readMs : 0.0);
     std::string error;
     if (!pack.Parse(std::move(bytes), &error)) {
         Log("shaders: %s rejected: %s", path, error.c_str());
@@ -216,6 +250,9 @@ void LoadPack(const char* path, ShaderPackIndex& pack) {
 bool ShaderCompilerOnConsole() noexcept {
 #if defined(SM3DL_HAVE_UAM)
     static const bool enabled = [] {
+        if (!ConfigFilePresent("shader_compile")) {
+            return true;
+        }
         const std::string path = CompileSwitchPath();
         if (std::FILE* flag = std::fopen(path.c_str(), "rb")) {
             const int first = std::fgetc(flag);
@@ -271,10 +308,12 @@ bool ShaderStore::Init(Device& device) {
     // On unless config/shader_fast starts with '0' (the default since 2026-12-08;
     // TevExpressions::FragmentFastMathConfigured decides the same way).
     bool fast = true;
-    if (std::ifstream flag(FastSwitchPath()); flag) {
-        char first = '1';
-        flag.get(first);
-        fast = first != '0';
+    if (ConfigFilePresent("shader_fast")) {
+        if (std::ifstream flag(FastSwitchPath()); flag) {
+            char first = '1';
+            flag.get(first);
+            fast = first != '0';
+        }
     }
     mFastConfigured = fast;
     const std::string packPath = fast ? FastPackPath() : ExactPackPath();
@@ -329,16 +368,24 @@ bool ShaderStore::Init(Device& device) {
     }
 #if defined(SM3DL_HAVE_UAM)
     mCompileEnabled = ShaderCompilerOnConsole();
-    if (std::ifstream flag(CompileSwitchPath()); flag) {
-        std::string word;
-        flag >> word;
-        mCompileAlwaysBlocks = word == "block";
-        mPendingUsesUber = word == "uber";
+    PendingFragmentPolicy pendingPolicy = PendingFragmentPolicy::Uber;
+    if (ConfigFilePresent("shader_compile")) {
+        if (std::ifstream flag(CompileSwitchPath()); flag) {
+            std::string word;
+            flag >> word;
+            pendingPolicy = ParsePendingFragmentPolicy(word);
+        }
     }
-    if (std::ifstream order(CompileOrderPath()); order) {
-        std::string word;
-        order >> word;
-        mCompileMostAwaitedFirst = !(word == "fifo" || word == "0");
+    mCompileAlwaysBlocks = pendingPolicy == PendingFragmentPolicy::Block;
+    mPendingUsesUber = pendingPolicy == PendingFragmentPolicy::Uber;
+    Log("shaders: pending fragment policy %s",
+        mCompileAlwaysBlocks ? "block" : (mPendingUsesUber ? "uber" : "skip"));
+    if (ConfigFilePresent("shader_compile_order")) {
+        if (std::ifstream order(CompileOrderPath()); order) {
+            std::string word;
+            order >> word;
+            mCompileMostAwaitedFirst = !(word == "fifo" || word == "0");
+        }
     }
     Log("shaders: compile order %s", mCompileMostAwaitedFirst ? "most awaited first" : "first in, first out");
     gCompiledRamCache.Clear();
@@ -347,8 +394,18 @@ bool ShaderStore::Init(Device& device) {
         std::error_code error;
         std::filesystem::create_directories(compiledDir, error);
 #if defined(SM3DL_UAM_IDENTITY)
-        if (const auto reset = ResetCompiledCacheForCompiler(compiledDir, SM3DL_UAM_IDENTITY); reset.Changed) {
-            Log("shaders: compiler %s: removed %zu stages another compiler made", SM3DL_UAM_IDENTITY, reset.Removed);
+        const auto reset = ResetCompiledCacheForCompiler(compiledDir, SM3DL_UAM_IDENTITY);
+        if (reset.Adopted) {
+            Log("shaders: compiler %s: adopted cached stages from sibling precompile stamp (removed %zu invalid)",
+                SM3DL_UAM_IDENTITY, reset.Removed);
+        } else if (reset.Changed) {
+            if (reset.Reason == CompiledCacheResetReason::MissingStamp) {
+                Log("shaders: compiler %s: removed %zu stages (missing compiler stamp in compiled/)",
+                    SM3DL_UAM_IDENTITY, reset.Removed);
+            } else {
+                Log("shaders: compiler %s: removed %zu stages made by compiler %s", SM3DL_UAM_IDENTITY, reset.Removed,
+                    reset.PreviousIdentity.empty() ? "unknown" : reset.PreviousIdentity.c_str());
+            }
         }
 #endif
         mPendingPreloads.clear();
@@ -356,39 +413,38 @@ bool ShaderStore::Init(Device& device) {
         mPreloadDoneCount = 0U;
         mPreloadDoneBytes = 0U;
         mPreloadStart = std::chrono::steady_clock::now();
-        size_t plannedPreloadBytes = 0U;
-        const size_t maxPreloadBytes = gCompiledRamCache.MaxBytes();
-        std::vector<std::filesystem::path> leftovers;
-        for (const auto& entry : std::filesystem::directory_iterator(compiledDir, error)) {
-            const std::string name = entry.path().filename().string();
-            // A write the program did not finish (closed from the HOME menu,
-            // power lost): never renamed, never read; removed below.
-            if (name.size() == 25U && name.substr(16) == ".dksh.tmp") {
-                leftovers.push_back(entry.path());
-                continue;
-            }
-            if (name.size() != 21U || name.substr(16) != ".dksh" || !IsHexKeyPrefix(std::string_view(name).substr(0, 16))) {
-                continue;
-            }
-            const uint64_t key = std::strtoull(name.substr(0, 16).c_str(), nullptr, 16);
-            mCachedKeys.insert(key);
-            if (plannedPreloadBytes < maxPreloadBytes) {
-                std::error_code sizeError;
-                const uintmax_t fileBytes = entry.file_size(sizeError);
-                const bool sizeFits =
-                    sizeError || (fileBytes > 0U && fileBytes <= maxPreloadBytes - plannedPreloadBytes);
-                if (sizeFits) {
-                    mPendingPreloads.push_back({key, entry.path().string()});
-                    if (!sizeError) {
-                        plannedPreloadBytes += static_cast<size_t>(fileBytes);
-                    }
+        std::vector<std::string> leftovers;
+        // Scan compiled/ with POSIX opendir/readdir without per-file stat():
+        // eliminates hundreds of synchronous Horizon FAT32 stat IPCs at boot.
+        // CompileWorker enforces gCompiledRamCache.MaxBytes() while preloading.
+        if (DIR* dir = ::opendir(compiledDir.c_str())) {
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* rawName = ent->d_name;
+                if (rawName == nullptr) {
+                    continue;
                 }
+                const std::string_view name(rawName);
+                // A write the program did not finish (closed from the HOME menu,
+                // power lost): never renamed, never read; removed below.
+                if (name.size() == 25U && name.substr(16) == ".dksh.tmp") {
+                    leftovers.push_back(compiledDir + "/" + std::string(name));
+                    continue;
+                }
+                if (name.size() != 21U || name.substr(16) != ".dksh" || !IsHexKeyPrefix(name.substr(0, 16))) {
+                    continue;
+                }
+                char keyBuf[17];
+                std::memcpy(keyBuf, name.data(), 16U);
+                keyBuf[16] = '\0';
+                const uint64_t key = std::strtoull(keyBuf, nullptr, 16);
+                mCachedKeys.insert(key);
+                mPendingPreloads.push_back({key, compiledDir + "/" + std::string(name)});
             }
+            ::closedir(dir);
         }
         mPreloadTargetCount = mPendingPreloads.size();
         for (const auto& leftover : leftovers) {
-            std::error_code removeError;
-            std::filesystem::remove(leftover, removeError);
+            (void)std::remove(leftover.c_str());
         }
         if (!leftovers.empty()) {
             Log("shaders: removed %zu unfinished cache files", leftovers.size());
@@ -965,11 +1021,13 @@ void ShaderStore::CompileWorker() {
             continue;
         }
         if (doPreload) {
-            std::vector<uint8_t> bytes = ReadWholeFile(preload.Path);
-            const size_t readBytes = bytes.size();
-            if (!bytes.empty() && gCompiledRamCache.Put(preload.Key, std::move(bytes))) {
-                ++mPreloadDoneCount;
-                mPreloadDoneBytes += readBytes;
+            if (mPreloadDoneBytes < gCompiledRamCache.MaxBytes()) {
+                std::vector<uint8_t> bytes = ReadWholeFile(preload.Path);
+                const size_t readBytes = bytes.size();
+                if (!bytes.empty() && gCompiledRamCache.Put(preload.Key, std::move(bytes))) {
+                    ++mPreloadDoneCount;
+                    mPreloadDoneBytes += readBytes;
+                }
             }
             if (preloadLast && mPreloadTargetCount != 0U) {
                 const double preloadMs =
@@ -1082,32 +1140,37 @@ void Deko3dBeginPrefetchShaderPack() noexcept {
     }
     try {
         bool fast = true;
-        if (std::ifstream flag(Deko3d::FastSwitchPath()); flag) {
-            char first = '1';
-            flag.get(first);
-            fast = first != '0';
+        if (Deko3d::ConfigFilePresent("shader_fast")) {
+            if (std::ifstream flag(Deko3d::FastSwitchPath()); flag) {
+                char first = '1';
+                flag.get(first);
+                fast = first != '0';
+            }
         }
         const std::string packPath = fast ? Deko3d::FastPackPath() : Deko3d::ExactPackPath();
-        std::error_code ec;
-        const uintmax_t fileSize = std::filesystem::file_size(packPath, ec);
-        if (ec || fileSize == 0U) {
+        struct stat st{};
+        if (::stat(packPath.c_str(), &st) != 0 || st.st_size <= 0) {
             return;
         }
-        const auto writeTime = std::filesystem::last_write_time(packPath, ec);
-        if (ec) {
-            return;
-        }
+        const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+        const int64_t writeSec = static_cast<int64_t>(st.st_mtime);
+        const int64_t writeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
         auto& state = Deko3d::PackPrefetch();
         std::thread prev;
         {
             std::lock_guard lock(state.Mutex);
             prev = std::move(state.Worker);
             state.Path = packPath;
-            state.Bytes.clear();
+            state.ParsedPack = {};
+            state.ParseError.clear();
+            state.ByteSize = 0U;
             state.FileSize = fileSize;
-            state.WriteTime = writeTime;
+            state.WriteSec = writeSec;
+            state.WriteNsec = writeNsec;
             state.ReadMs = 0.0;
+            state.ParseMs = 0.0;
             state.Ready = false;
+            state.ParsedOk = false;
         }
         if (prev.joinable()) {
             prev.join();
@@ -1117,14 +1180,26 @@ void Deko3dBeginPrefetchShaderPack() noexcept {
             const auto started = std::chrono::steady_clock::now();
             std::vector<uint8_t> bytes;
             const bool ok = Deko3d::ReadPackBuffered(packPath, bytes);
+            const auto afterRead = std::chrono::steady_clock::now();
             const double readMs =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-            std::lock_guard innerLock(state.Mutex);
-            if (ok) {
-                state.Bytes = std::move(bytes);
-                state.ReadMs = readMs;
-                state.Ready = true;
+                std::chrono::duration<double, std::milli>(afterRead - started).count();
+            if (!ok || bytes.empty()) {
+                return;
             }
+            const size_t byteSize = bytes.size();
+            Deko3d::ShaderPackIndex parsed;
+            std::string parseError;
+            const bool parsedOk = parsed.Parse(std::move(bytes), &parseError);
+            const double parseMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - afterRead).count();
+            std::lock_guard innerLock(state.Mutex);
+            state.ParsedPack = std::move(parsed);
+            state.ParseError = std::move(parseError);
+            state.ByteSize = byteSize;
+            state.ReadMs = readMs;
+            state.ParseMs = parseMs;
+            state.ParsedOk = parsedOk;
+            state.Ready = true;
         });
     } catch (...) {
     }
@@ -1142,8 +1217,11 @@ void Deko3dShutdownPrefetchShaderPack() noexcept {
     }
     std::lock_guard lock(state.Mutex);
     state.Path.clear();
-    state.Bytes.clear();
+    state.ParsedPack = {};
+    state.ParseError.clear();
+    state.ByteSize = 0U;
     state.Ready = false;
+    state.ParsedOk = false;
 }
 
 } // namespace Fast

@@ -324,9 +324,10 @@ void NativeA32WindowSession::Setup() {
   // system language unless overridden by config/language (or SM3DL_LANGUAGE),
   // skipping system-language lookup on deterministic benchmarks/timelines.
   std::string langDetectError;
+  std::optional<uint8_t> detectedSystemRegion;
   auto detectedLanguages = Sm3dlNativeGame::TryDetectGameLanguages(
       manifest->RomFsImagePath, manifest->RomFsImageOffset,
-      manifest->RomFsImageSize, &langDetectError);
+      manifest->RomFsImageSize, &langDetectError, &detectedSystemRegion);
   if (detectedLanguages.empty()) {
     detectedLanguages.push_back({"en", "English", 1U});
   }
@@ -378,9 +379,13 @@ void NativeA32WindowSession::Setup() {
       languageJsonPath, detectedLanguages, legacyLanguageJsonPath,
       activeLanguage.SystemId);
   hostConfig.SystemLanguage = activeLanguage.SystemId;
+  if (detectedSystemRegion.has_value()) {
+    hostConfig.SystemRegion = *detectedSystemRegion;
+  }
   std::fprintf(stderr,
-               "SM3DL_LANGUAGE detected=%zu configured=%s active=%s(%u) ui=%s switch_sys=%d\n",
+               "SM3DL_LANGUAGE detected=%zu region=%u configured=%s active=%s(%u) ui=%s switch_sys=%d\n",
                detectedLanguages.size(),
+               static_cast<unsigned>(hostConfig.SystemRegion),
                configuredLanguageCode.empty() ? "auto" : configuredLanguageCode.c_str(),
                activeLanguage.Code.c_str(),
                static_cast<unsigned>(activeLanguage.SystemId),
@@ -535,6 +540,7 @@ void NativeA32WindowSession::Setup() {
               reinterpret_cast<const char8_t *>(Ship::Context::GetAppBundlePath().c_str()))),
           hostConfig.SaveDataDirectory),
       launch.QuickStatePath);
+  savestateLibrary->WarmAutoSaveRingCache();
   quickStatePath = launch.QuickStatePath.empty() ? savestateLibrary->Directory()
                                                  : launch.QuickStatePath;
   savestateCompatibility = Sm3dlNativeGame::NativeA32SavestateCompatibility{
@@ -1206,22 +1212,52 @@ void NativeA32WindowSession::Setup() {
       titleProfile.BottomScreenPictureInPicture = false;
       titleProfile.SubRectDisplayTransfers = false;
       std::fprintf(stderr, "SM3DL_SINGLE_SCREEN enabled=1 drop_right_eye=%d\n", dropRightEye ? 1 : 0);
-    } else if (titleProfile.WidescreenUpperScreen && launch.Host.Renderer == "opengl" &&
-               Fast::Sm3dl::GlWidescreenEnabled()) {
+    } else if (launch.Host.Renderer == "opengl") {
+      std::string dumpSpec;
+      std::string dumpOutPath;
 #if defined(__SWITCH__)
-      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(16U, 9U);
+      if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
+        std::getline(dumpIn, dumpSpec);
+      }
+      dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
 #else
-      const float wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
+      if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
+        dumpSpec = envSpec;
+        dumpOutPath = "ui_draws.jsonl";
+      }
 #endif
-      if (wideFactor > 1.0F) {
-        Fast::Sm3dl::SetNativeTopScreenTargetWidth(240U);
+      const bool wantWide = titleProfile.WidescreenUpperScreen && Fast::Sm3dl::GlWidescreenEnabled();
+      float wideFactor = 1.0F;
+      if (wantWide) {
+#if defined(__SWITCH__)
+        wideFactor = Fast::Sm3dl::GlWidescreenFactor(16U, 9U);
+#else
+        wideFactor = Fast::Sm3dl::GlWidescreenFactor(launch.Host.Width, launch.Host.Height);
+#endif
+        if (wideFactor < 1.0F) {
+          wideFactor = 1.0F;
+        }
+      }
+      const bool wantFilter =
+          wideFactor > 1.0F || titleProfile.HasLowerHudRegions() ||
+          titleProfile.HasUpperHudRegions() || titleProfile.HasLowerAutoModes() ||
+          titleProfile.HasLowerQuickTapRules() || titleProfile.PopupTransform.Valid() ||
+          titleProfile.DialogTransform.Valid() || titleProfile.ModalPanelTransform.Valid() ||
+          titleProfile.FilterSkipsRightEye || !dumpSpec.empty();
+      if (wantFilter) {
+        if (wideFactor > 1.0F || titleProfile.TopScreenTargetWidth != 240U) {
+          Fast::Sm3dl::SetNativeTopScreenTargetWidth(titleProfile.TopScreenTargetWidth);
+        }
         auto& filter = widescreenFilterStorage.emplace(submissionQueue, picaMemoryView, wideFactor);
+        filter.SetUpperTargetWidth(titleProfile.TopScreenTargetWidth);
         if (titleProfile.HasLowerHudRegions()) {
           filter.SetLowerHudRegions(titleProfile.LowerHudRegions.data(),
                                     titleProfile.LowerHudRegionCount,
                                     titleProfile.LowerHudMinLowerDraws);
         }
         filter.SetLowerHudRequiresUpper3dScene(titleProfile.LowerHudRequiresUpper3dScene);
+        filter.SetLowerHudSuppressOnFullscreenFade(titleProfile.LowerHudSuppressOnFullscreenFade);
+        filter.SetLowerHudSuppressOnLowerDimOverlay(titleProfile.LowerHudSuppressOnLowerDimOverlay);
         filter.SetUpperDimModalScale(titleProfile.UpperDimModalScale);
         filter.SetLowerDrawProbes(titleProfile.LowerDrawProbes.data(), titleProfile.LowerDrawProbeCount);
         if (titleProfile.HasUpperHudRegions()) {
@@ -1250,6 +1286,9 @@ void NativeA32WindowSession::Setup() {
                                        titleProfile.LowerQuickTapRuleCount);
         }
         filter.SetFilterSkipsRightEye(titleProfile.FilterSkipsRightEye);
+        filter.SetWidenDepthTestedOrthoDraws(titleProfile.WidenDepthTestedOrthoDraws);
+        filter.SetAllowPassthroughUpper2d(titleProfile.AllowPassthroughUpper2d);
+        filter.SetStretchDepthTestedOrthoDraws(titleProfile.StretchDepthTestedOrthoDraws);
         bool hudDebug = false;
 #if defined(__SWITCH__)
         hudDebug = static_cast<bool>(OpenSwitchBootConfig("widescreen_hud_debug"));
@@ -1261,24 +1300,9 @@ void NativeA32WindowSession::Setup() {
         if (hudDebug) {
           filter.SetDebugLog(true);
         }
-        {
-          std::string dumpSpec;
-          std::string dumpOutPath;
-#if defined(__SWITCH__)
-          if (std::ifstream dumpIn = OpenSwitchBootConfig("dump_ui_draws"); dumpIn) {
-            std::getline(dumpIn, dumpSpec);
-          }
-          dumpOutPath = titleHooks.Identity.SwitchLogPath("ui_draws.jsonl");
-#else
-          if (const char* envSpec = std::getenv("STARBOARD_DUMP_UI_DRAWS")) {
-            dumpSpec = envSpec;
-            dumpOutPath = "ui_draws.jsonl";
-          }
-#endif
-          if (!dumpSpec.empty() && filter.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
-            std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
-                         dumpSpec.c_str(), dumpOutPath.c_str());
-          }
+        if (!dumpSpec.empty() && filter.ConfigureUiDrawDump(dumpSpec, dumpOutPath)) {
+          std::fprintf(stderr, "STARBOARD_UI_DRAW_DUMP spec=%s out=%s\n",
+                       dumpSpec.c_str(), dumpOutPath.c_str());
         }
         {
           std::string tunePath;
@@ -1347,6 +1371,21 @@ void NativeA32WindowSession::Setup() {
     if (const char* overrideValue = std::getenv("SM3DL_GPU_RAW_COPIES"))
       gpuRawCopies = Fast::PicaRawCopy::ParseGpuRawCopiesConfig(overrideValue);
     submissionQueue.SetGpuRawTextureCopies(gpuRawCopies);
+    // Tiled display transfers out of GPU raw copies (MSR's bloom chain) stay on
+    // the GPU instead of a per-frame readback: on with deko3d raw copies;
+    // config/gpu_copy_transfers "0" or SM3DL_GPU_COPY_TRANSFERS=0 turns it off.
+    bool gpuCopyTransfers = false;
+#if defined(__SWITCH__)
+    gpuCopyTransfers = gpuRawCopies && Fast::Deko3dRendererSelected();
+    if (std::ifstream copyTransfersConfig = OpenSwitchBootConfig("gpu_copy_transfers"); copyTransfersConfig) {
+      std::string text;
+      std::getline(copyTransfersConfig, text);
+      gpuCopyTransfers = gpuRawCopies && !text.empty() && text[0] == '1';
+    }
+#endif
+    if (const char* overrideValue = std::getenv("SM3DL_GPU_COPY_TRANSFERS"))
+      gpuCopyTransfers = gpuRawCopies && overrideValue[0] == '1';
+    submissionQueue.SetGpuRawCopyDisplayTransfers(gpuCopyTransfers);
   }
   picaFrontend.SetInPlaceDrawPackets(offload.Capture);
   picaPresentationScheduler.SetMoveFreeFinish(offload.Plan);
@@ -2040,9 +2079,20 @@ void NativeA32WindowSession::Setup() {
                    process.Memory().WatchedRangeCount());
     }
   }
-  // Ensure background session save backup finished before any initial
-  // savestate load or guest execution can access hostServices.SaveJournal().
+  // Keep the GPU loading screen animating before extdata/Mii prewarm joins.
+  drawStartupLoadingFrame("audio_runtime_initialized");
+  // Ensure background session save backup and Switch Mii refresh finished
+  // before prewarming extdata/Mii caches, loading an initial savestate, or
+  // dispatching guest code that accesses SaveJournal() / SharedExtSaveData.
   saveBackupThread.Join();
+#if defined(__SWITCH__)
+  earlySwitchIoThread.Join();
+  hostServices.PrewarmExtDataAndMiiSync(
+      titleHooks.ShowMiiSettings && !throughputRepeatable);
+#else
+  hostServices.PrewarmExtDataAndMiiSync(
+      titleHooks.ShowMiiSettings && !launch.Host.ThroughputBenchmark);
+#endif
   if (!launch.LoadStatePath.empty()) {
 #if defined(__SWITCH__)
     WriteSwitchBootStage("initial_savestate_loading");
@@ -2093,7 +2143,7 @@ void NativeA32WindowSession::Setup() {
     if (titleRenderBackend != nullptr &&
         !titleRenderBackend->ResetTitleState(&error)) {
       throw std::runtime_error(
-          "SM3DL renderer reset before initial savestate restore failed: " +
+          "Starboard renderer reset before initial savestate restore failed: " +
           error);
     }
     RestoreSavestatePicaTextureCache(restoredRuntime);
@@ -2126,8 +2176,10 @@ void NativeA32WindowSession::Setup() {
       drawStartupLoadingFrame("initial_guest_dispatch", "Initialising game engine");
       const auto waitStart = std::chrono::steady_clock::now();
       for (;;) {
+        // Keep slices at ~16 ms so the ImGui loading spinner animates smoothly
+        // at 60 Hz while the guest finishes startup initialization.
         const auto sliceDeadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         processResult = RunUntilGuestWait(process, launch.WholeAotBlockBudget,
                                           nullptr, &sliceDeadline);
         if (processResult.Kind != Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded ||

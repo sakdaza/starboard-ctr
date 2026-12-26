@@ -47,6 +47,7 @@
 #endif
 
 #if defined(__SWITCH__)
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <switch.h>
@@ -129,6 +130,7 @@ struct ScopedSwitchExitTeardown {
             VideoCaptureActive = false;
         }
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
         Sm3dlNativeGame::ShutdownSwitchSockets();
 #endif
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
@@ -273,6 +275,8 @@ int main(int argc, char** argv) {
     Sm3dlNativeGame::RegisterSm3dlTitleHooks();
 #endif
     Fast::Deko3d::SetSwitchRootDir(StarboardCtr::GetTitleHooks().Identity.SwitchRootDir);
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(
+        StarboardCtr::GetTitleHooks().UpscaleUnmipmappedWorldTextures);
     {
         const auto& titleHooks = StarboardCtr::GetTitleHooks();
         if (!titleHooks.TextureHashAliases.empty()) {
@@ -338,39 +342,68 @@ int main(int argc, char** argv) {
         NativeGameArguments preparedArguments;
 #if defined(__SWITCH__)
         PlaceSwitchMainThread();
+        (void)Sm3dlNativeGame::RecordBootTimelineStage("main_entry");
+        // Engage official Horizon FastLoad (1785 MHz CPU) immediately at the
+        // start of main() so directory scans, log rotation, ELF loading/reloc,
+        // shader setup, font preload, and initial guest decompression all run
+        // at 1.785 GHz (+75% CPU) until preparation_done releases it before
+        // steady 3D gameplay. config/cpu_boost_load containing '0' disables it.
+        const bool switchBootFastLoad =
+            !Sm3dlNativeGame::SwitchBootConfigFilePresent("cpu_boost_load") ||
+            Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(titleId.SwitchConfigPath("cpu_boost_load"));
+        Sm3dlNativeGame::ScopedSwitchBootFastLoad bootFastLoadGuard(switchBootFastLoad);
 #if defined(SM3DL_ENABLE_SWITCH_UPDATER)
         Sm3dlNativeGame::SettingsMenuRuntime::SetSelfNroPath(argc > 0 ? argv[0] : nullptr);
 #endif
         {
             std::unordered_set<std::string> rootEntries;
-            std::error_code scanError;
-            for (std::filesystem::directory_iterator it(std::filesystem::path(titleId.SwitchRootDir), scanError), end;
-                 !scanError && it != end; it.increment(scanError)) {
-                rootEntries.insert(it->path().filename().string());
+            bool rootScanOk = false;
+            const std::string rootDirStr(titleId.SwitchRootDir);
+            if (DIR* rootDir = ::opendir(rootDirStr.c_str())) {
+                while (const dirent* ent = ::readdir(rootDir)) {
+                    const char* raw = ent->d_name;
+                    if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                        continue;
+                    }
+                    rootEntries.emplace(raw);
+                }
+                ::closedir(rootDir);
+                rootScanOk = true;
             }
             for (const char* sub : {"logs", "config", "savedata", "shadercache"}) {
-                if (scanError || rootEntries.find(sub) == rootEntries.end()) {
+                if (!rootScanOk || rootEntries.find(sub) == rootEntries.end()) {
                     std::error_code dirError;
                     std::filesystem::create_directories(titleId.SwitchPath(sub), dirError);
+                    if (!dirError) {
+                        rootEntries.emplace(sub);
+                    }
                     if (std::string_view(sub) == "config") {
                         Sm3dlNativeGame::InvalidateSwitchBootConfigDirIndex();
+                        Fast::Deko3d::InvalidateConfigDirIndex();
                     }
                 }
             }
+            Sm3dlNativeGame::SeedSwitchBootRootEntries(std::move(rootEntries), rootScanOk);
         }
         // Rotate previous session logs (stderr.log, deko3d.txt, glthread.txt,
         // <AppId>.log) and archive boot-status.txt before opening any log files.
+        std::unordered_set<std::string> rotatedLogEntries;
         Sm3dlNativeGame::RotateSessionLogsAtStartup(
             std::filesystem::path(titleId.SwitchPath("logs")),
             std::filesystem::path(titleId.SwitchPath("boot-status.txt")),
             std::string(titleId.AppId) + ".log",
-            5U);
+            5U,
+            &rotatedLogEntries);
         // The logs that every run appends to stay bounded on the card: one
         // over 8 MiB becomes NAME.old.txt (the previous old one is removed),
         // so each takes at most about twice that (public testers play for
         // weeks; the owner's card had a 14 MB perf.txt after ten runs).
         for (const char* name : {"perf", "hitches", "spikes", "guest_spikes"}) {
-            const std::string path = titleId.SwitchLogPath(std::string(name) + ".txt");
+            const std::string filename = std::string(name) + ".txt";
+            if (!rotatedLogEntries.empty() && !rotatedLogEntries.contains(filename)) {
+                continue;
+            }
+            const std::string path = titleId.SwitchLogPath(filename);
             struct stat info{};
             if (stat(path.c_str(), &info) == 0 && info.st_size > (8 << 20)) {
                 const std::string old = titleId.SwitchLogPath(std::string(name) + ".old.txt");
@@ -436,19 +469,10 @@ int main(int argc, char** argv) {
                 switchInteractiveLaunch);
             return 0;
         }
-        // Engage official Horizon FastLoad (1785 MHz CPU) before starting the
-        // loading screen and keep it active through startup and initial guest
-        // decompression until preparation_done releases it before steady 3D
-        // gameplay. config/cpu_boost_load containing '0' disables it.
-        const bool switchBootFastLoad =
-            !Sm3dlNativeGame::SwitchBootConfigFilePresent("cpu_boost_load") ||
-            Sm3dlNativeGame::ReadSwitchCpuBoostLoadConfig(titleId.SwitchConfigPath("cpu_boost_load"));
-        Sm3dlNativeGame::ScopedSwitchBootFastLoad bootFastLoadGuard(switchBootFastLoad);
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
-        // Overlap reading the precompiled shader pack and indexing any HD
-        // texture packs with title-plugin loading and host setup.
-        Fast::Deko3dBeginPrefetchShaderPack();
-        Fast::Deko3dBeginEarlyTexturePackInit();
+        // Wait to start shader-pack prefetch and HD texture-pack indexing until
+        // after LoadTitlePlugin() finishes reading the 32-66 MiB AOT .so so it
+        // runs at full sequential microSD throughput without 4-way bus contention.
         // config/exception_selftest (B46, off by default): throw and catch
         // once on the main thread and once on a worker thread and log one line
         // to stderr so the Switch build's unwinding can be verified on demand.
@@ -582,8 +606,8 @@ int main(int argc, char** argv) {
         if (argc <= 1) {
             // Friendly early check for the most common SD card copy mistake.
             if (switchInteractiveLaunch &&
-                (!std::ifstream(defaultProcessManifest).good() ||
-                 !std::ifstream(defaultResourceRoot).good())) {
+                (!Sm3dlNativeGame::SwitchBootRootEntryPresent("resources.o2r") ||
+                 !std::ifstream(defaultProcessManifest).good())) {
                 throw std::runtime_error(
                     std::string("Missing game files in ") + std::string(titleId.SwitchRootDir) +
                     "/. Copy the entire out/sd/switch folder from the build kit onto your SD card.");
@@ -639,6 +663,8 @@ int main(int argc, char** argv) {
 #if defined(__aarch64__) && defined(__ELF__)
         const auto bootPatchStart = std::chrono::steady_clock::now();
         bool bootPatchCacheHit = false;
+        bool deferCodeBinPreload = false;
+        std::filesystem::path deferredCodeBinPath;
         {
             const auto readToggle = [&](const char* configName) {
                 bool enabled = true;
@@ -675,8 +701,10 @@ int main(int argc, char** argv) {
                         nativeYaz0Enabled, nativeLibcEnabled, yaz0Fns, libcFns)) {
                     haveDiscovery = true;
                     bootPatchCacheHit = true;
-                    // Overlap reading code.bin for Setup() with LoadTitlePlugin().
-                    Sm3dlNativeGame::BeginAsyncPreloadCodeBin(codeBinPath);
+                    // Defer async code.bin preload until after LoadTitlePlugin()
+                    // so the 32-66 MiB AOT .so read gets uncontended SD bandwidth.
+                    deferCodeBinPreload = true;
+                    deferredCodeBinPath = codeBinPath;
                 } else {
                     std::vector<uint8_t> codeBytes;
                     if (Sm3dlNativeGame::ReadFileBuffered512K(codeBinPath, codeBytes)) {
@@ -915,7 +943,8 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                Sm3dlNativeGame::BeginAsyncPreloadCodeBin(codeBinPath);
+                deferCodeBinPreload = true;
+                deferredCodeBinPath = codeBinPath;
                 std::fprintf(stderr, "SM3DL_NATIVE_YAZ0 and SM3DL_NATIVE_LIBC disabled by config\n");
             }
             Sm3dlNativeGame::SetSwitchElfAotProloguePatches(patches);
@@ -941,13 +970,23 @@ int main(int argc, char** argv) {
             throw std::runtime_error(message);
         }
 #if defined(__SWITCH__) && defined(__aarch64__) && defined(__ELF__)
+        (void)Sm3dlNativeGame::RecordBootTimelineStage("plugin_loaded");
         const double bootPluginMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - bootPluginStart).count();
         std::fprintf(stderr, "SM3DL_BOOT_MAIN patch_cache=%s patch_ms=%.1f plugin_ms=%.1f\n",
                      bootPatchCacheHit ? "hit" : "miss", bootPatchMs, bootPluginMs);
+        if (deferCodeBinPreload && !deferredCodeBinPath.empty()) {
+            Sm3dlNativeGame::BeginAsyncPreloadCodeBin(deferredCodeBinPath);
+        }
 #endif
 #endif
 #if defined(__SWITCH__)
+        // Start shader-pack prefetch (read + index parse) and HD texture-pack
+        // indexing now that the sequential AOT plugin read has completed, so
+        // they overlap cleanly with RomFS/manifest mount, SDL/audio init, and
+        // Deko3D device/swapchain creation without saturating the SD bus earlier.
+        Fast::Deko3dBeginPrefetchShaderPack();
+        Fast::Deko3dBeginEarlyTexturePackInit();
         {
             const std::filesystem::path gameDir =
                 launch.A32ProcessManifestPath.empty()
@@ -962,6 +1001,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
+        (void)Sm3dlNativeGame::RecordBootTimelineStage("shader_precompile_checked");
         WriteSwitchBootStatus("launching");
 #endif
         ConfigurePicaAotShaders(launch);

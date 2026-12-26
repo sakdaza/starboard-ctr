@@ -269,8 +269,16 @@ NativeA32HostResult NativeA32CtrHostServices::CreateFsDirectory(
                     result = kFsPathNotFound;
                 } else {
                     std::error_code createError;
-                    result = std::filesystem::create_directory(target, createError) && !createError
-                                 ? kResultSuccess : kFsCommandNotAllowed;
+                    const bool created = std::filesystem::create_directory(target, createError) && !createError;
+                    if (created) {
+                        NoteSaveDataMutation();
+                        if (archive->Id == kFsSaveDataArchiveId) {
+                            if (auto* journal = SaveJournal(); journal != nullptr) {
+                                journal->NoteMutation();
+                            }
+                        }
+                    }
+                    result = created ? kResultSuccess : kFsCommandNotAllowed;
                 }
             }
         }
@@ -334,9 +342,12 @@ NativeA32HostResult NativeA32CtrHostServices::DeleteFsDirectory(
             } else {
                 std::error_code removeError;
                 const bool removed = std::filesystem::remove(target, removeError);
-                if (removed && !removeError && archive->Id == kFsSaveDataArchiveId) {
-                    if (auto* journal = SaveJournal(); journal != nullptr) {
-                        journal->InvalidateUnder(target);
+                if (removed && !removeError) {
+                    NoteSaveDataMutation();
+                    if (archive->Id == kFsSaveDataArchiveId) {
+                        if (auto* journal = SaveJournal(); journal != nullptr) {
+                            journal->InvalidateUnder(target);
+                        }
                     }
                 }
                 result = removed && !removeError ? kResultSuccess : kFsDirectoryNotEmpty;
@@ -431,6 +442,7 @@ NativeA32HostResult NativeA32CtrHostServices::RenameFsFile(
                 std::error_code renameError;
                 std::filesystem::rename(source, destination, renameError);
                 if (!renameError) {
+                    NoteSaveDataMutation();
                     if (journal != nullptr) {
                         journal->NotifyFileRenamed(source, destination);
                     } else if (IsCtrExtDataArchiveId(archive->Id)) {

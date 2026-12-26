@@ -614,7 +614,8 @@ template <typename StateT, typename MemoryT>
     const DrawVertexFetcher* prebuiltFetcher = nullptr,
     std::vector<std::array<float, 4>>* scratchActiveInputs = nullptr,
     uint32_t* evalCountOut = nullptr,
-    uint16_t* liveInputMaskOut = nullptr) {
+    uint16_t* liveInputMaskOut = nullptr,
+    bool requireConstantW = false) {
     NdcBoundsResult empty{};
     const auto& input = state.VertexInput;
     const uint32_t vertexCount = input.VertexCount;
@@ -896,6 +897,9 @@ template <typename StateT, typename MemoryT>
                     }
                     return depCount;
                 };
+                if (!wConst && requireConstantW) {
+                    return empty;
+                }
                 if (wConst) {
                     const uint64_t posVaryMask = varyX | varyY;
                     std::array<size_t, 16> varyDepIdx{};
@@ -1615,6 +1619,9 @@ template <typename StateT, typename MemoryT>
                 bounds.MaxY = std::max(bounds.MaxY, ndcY);
                 minW = std::min(minW, w);
                 maxW = std::max(maxW, w);
+                if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                    return empty;
+                }
             }
         }
         bounds.Valid = any;
@@ -1665,6 +1672,9 @@ template <typename StateT, typename MemoryT>
             bounds.MaxY = std::max(bounds.MaxY, ndcY);
             minW = std::min(minW, w);
             maxW = std::max(maxW, w);
+            if (requireConstantW && (maxW - minW) > 1.0e-3F * std::max(1.0F, maxW)) {
+                return empty;
+            }
         }
     }
     bounds.Valid = any;
@@ -1730,6 +1740,74 @@ template <typename StateT, typename MemoryT>
         }
         points.push_back({x / w, y / w});
     }
+    return true;
+}
+
+template <typename StateT, typename MemoryT>
+[[nodiscard]] bool MeasureVertexColorMaxAlphaUncached(
+    const StateT& state,
+    const MemoryT& memory,
+    const ShaderProgramView& shaderView,
+    const std::array<std::array<float, 4>, 16>& defaultAttrs,
+    const PositionRegInfo& colorInfo,
+    std::array<float, 4>& outColor) {
+    const uint32_t vertexCount = state.VertexInput.VertexCount;
+    if (!colorInfo.Found || vertexCount == 0U || vertexCount > kMaxMeasuredVertices ||
+        shaderView.FloatUniforms == nullptr || shaderView.IntegerUniforms == nullptr ||
+        shaderView.BooleanUniforms == nullptr || shaderView.Program.empty()) {
+        return false;
+    }
+    PicaVertexProgramCpuInput cpuIn{};
+    cpuIn.Program = shaderView.Program;
+    cpuIn.Swizzles = shaderView.Swizzles;
+    cpuIn.FloatUniforms = shaderView.FloatUniforms;
+    cpuIn.IntegerUniforms = shaderView.IntegerUniforms;
+    cpuIn.BooleanUniforms = shaderView.BooleanUniforms;
+    cpuIn.EntryPoint = state.ShaderInterface.VertexMainOffset;
+    cpuIn.ProgramIdentity = shaderView.ProgramIdentity;
+    cpuIn.SwizzleIdentity = shaderView.SwizzleIdentity;
+    PicaVertexProgramOutputSession session;
+    if (!session.Init(cpuIn, colorInfo.Register)) {
+        return false;
+    }
+    DrawVertexFetcher fetcher;
+    fetcher.Init(defaultAttrs, state, /*needFullBase=*/true);
+    if (fetcher.InvalidLayout) {
+        return false;
+    }
+    const uint32_t sampleCount = std::min<uint32_t>(vertexCount, 6U);
+    fetcher.PrepareBatch(state, memory, sampleCount);
+    std::array<std::array<float, 4>, 16> evalInputs{};
+    for (auto& reg : evalInputs) reg = {0.0F, 0.0F, 0.0F, 1.0F};
+    bool anyValid = false;
+    std::array<float, 4> best{0.0F, 0.0F, 0.0F, 0.0F};
+    for (uint32_t index = 0U; index < sampleCount; ++index) {
+        uint32_t vertex = 0U;
+        std::array<float, 4> raw{};
+        if (!fetcher.VertexIndex(state, memory, index, vertex) ||
+            !fetcher.Fetch(defaultAttrs, state, memory, vertex, evalInputs) ||
+            !session.Eval(evalInputs, raw)) {
+            continue;
+        }
+        std::array<float, 4> rgba{
+            std::clamp(raw[colorInfo.Component[0]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[1]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[2]], 0.0F, 1.0F),
+            std::clamp(raw[colorInfo.Component[3]], 0.0F, 1.0F),
+        };
+        if (!std::isfinite(rgba[0]) || !std::isfinite(rgba[1]) ||
+            !std::isfinite(rgba[2]) || !std::isfinite(rgba[3])) {
+            continue;
+        }
+        if (!anyValid || rgba[3] > best[3]) {
+            best = rgba;
+            anyValid = true;
+        }
+    }
+    if (!anyValid) {
+        return false;
+    }
+    outColor = best;
     return true;
 }
 
@@ -1803,7 +1881,8 @@ class NdcBoundsMemoCache {
         const std::array<std::array<float, 4>, 16>& defaultAttrs,
         const PositionRegInfo& posInfo,
         uint64_t currentFrame,
-        uint32_t* evalCountOut = nullptr) {
+        uint32_t* evalCountOut = nullptr,
+        bool requireConstantW = false) {
         using IndexT = MemoBucketIndex<kMemoEntries>;
         const auto& input = state.VertexInput;
         if (!posInfo.Found || input.VertexCount == 0U ||
@@ -2409,8 +2488,10 @@ class NdcBoundsMemoCache {
             const NdcBoundsResult bounds = MeasureNdcFastUncached(
                 state, memory, shaderView, defaultAttrs, posInfo,
                 canCertifyVersion ? &uniformReads : nullptr,
-                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask);
-            if (canCertifyVersion && bounds.Valid) {
+                nullptr, &fetcher, &mScratchActiveInputs, evalCountOut, &learnedLiveMask,
+                requireConstantW);
+            if (canCertifyVersion && bounds.Valid &&
+                (!requireConstantW || bounds.ConstantW)) {
                 const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);
                 if (hasProgramId) {
                     versionKey = mixReadUniforms(baseVersionKey, learnedMask);
@@ -2595,7 +2676,11 @@ class NdcBoundsMemoCache {
         uint16_t learnedLiveMask = 0xFFFFU;
         const NdcBoundsResult bounds = MeasureNdcFastUncached(
             state, memory, shaderView, defaultAttrs, posInfo,
-            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask);
+            &uniformReads, &compactView, &fetcher, nullptr, evalCountOut, &learnedLiveMask,
+            requireConstantW);
+        if (requireConstantW && (!bounds.Valid || !bounds.ConstantW)) {
+            return bounds;
+        }
 
         if (hasProgramId && (!hasProgReadMask || (learnedLiveMask != 0xFFFFU && progLiveInputMask == 0xFFFFU))) {
             const auto learnedMask = rememberProgReadMask(uniformReads, learnedLiveMask);

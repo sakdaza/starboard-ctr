@@ -7,10 +7,17 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
 
 struct ImDrawData;
 
@@ -23,6 +30,17 @@ inline std::string& MutableSwitchRootDir() {
     static std::string root = "sdmc:/switch/sm3dl";
     return root;
 }
+struct ConfigDirIndexState {
+    std::mutex Mutex;
+    std::string RootDir;
+    bool Populated = false;
+    bool Valid = false;
+    std::unordered_set<std::string> Entries;
+};
+inline ConfigDirIndexState& SharedConfigDirIndex() noexcept {
+    static ConfigDirIndexState state;
+    return state;
+}
 inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
     static std::atomic<bool> detected{false};
     return detected;
@@ -30,6 +48,10 @@ inline std::atomic<bool>& TexturePackDetectedFlag() noexcept {
 inline std::atomic<uint8_t>& TexturePackDownscaleShiftValue() noexcept {
     static std::atomic<uint8_t> shift{0U};
     return shift;
+}
+inline std::atomic<bool>& UpscaleUnmipmappedWorldTexturesFlag() noexcept {
+    static std::atomic<bool> enabled{false};
+    return enabled;
 }
 inline std::atomic<bool>& LastTailFinishedBeforeSwapFlag() noexcept {
     static std::atomic<bool> finished{false};
@@ -46,6 +68,11 @@ inline std::atomic<double>& LastCpuAcquireWaitMsValue() noexcept {
 using GpuAcquireVsyncCallbackFn = void (*)(int64_t vsyncSteadyNs, double waitMs) noexcept;
 inline std::atomic<GpuAcquireVsyncCallbackFn>& GpuAcquireVsyncCallbackSlot() noexcept {
     static std::atomic<GpuAcquireVsyncCallbackFn> fn{nullptr};
+    return fn;
+}
+using PreSwapchainCreateCallbackFn = void (*)() noexcept;
+inline std::atomic<PreSwapchainCreateCallbackFn>& PreSwapchainCreateCallbackSlot() noexcept {
+    static std::atomic<PreSwapchainCreateCallbackFn> fn{nullptr};
     return fn;
 }
 inline std::atomic<uint32_t>& SwapchainImageCountValue() noexcept {
@@ -97,6 +124,20 @@ inline void SetGpuAcquireVsyncCallback(GpuAcquireVsyncCallbackFn fn) noexcept {
     return detail::GpuAcquireVsyncCallbackSlot().load(std::memory_order_acquire);
 }
 
+using PreSwapchainCreateCallbackFn = detail::PreSwapchainCreateCallbackFn;
+
+inline void SetPreSwapchainCreateCallback(PreSwapchainCreateCallbackFn fn) noexcept {
+    detail::PreSwapchainCreateCallbackSlot().store(fn, std::memory_order_release);
+}
+
+[[nodiscard]] inline PreSwapchainCreateCallbackFn GetPreSwapchainCreateCallback() noexcept {
+    return detail::PreSwapchainCreateCallbackSlot().load(std::memory_order_acquire);
+}
+
+[[nodiscard]] inline PreSwapchainCreateCallbackFn TakePreSwapchainCreateCallback() noexcept {
+    return detail::PreSwapchainCreateCallbackSlot().exchange(nullptr, std::memory_order_acq_rel);
+}
+
 inline void SetSwapchainImageCount(uint32_t count) noexcept {
     detail::SwapchainImageCountValue().store(count, std::memory_order_release);
 }
@@ -116,6 +157,16 @@ inline void SetTexturePackDownscaleShift(uint8_t shift) noexcept {
 
 [[nodiscard]] inline uint8_t TexturePackDownscaleShift() noexcept {
     return detail::TexturePackDownscaleShiftValue().load(std::memory_order_acquire);
+}
+
+// Title opt-in for async upscaling of static unmipmapped (mipLevels == 1)
+// world/background/tileset textures (<= 512x512, capped at 1024x1024).
+inline void SetUpscaleUnmipmappedWorldTextures(bool enabled) noexcept {
+    detail::UpscaleUnmipmappedWorldTexturesFlag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool UpscaleUnmipmappedWorldTextures() noexcept {
+    return detail::UpscaleUnmipmappedWorldTexturesFlag().load(std::memory_order_acquire);
 }
 
 // Pure parser for config/hd_texture_scale and SM3DL_HD_TEXTURE_SCALE:
@@ -150,9 +201,41 @@ inline void SetTexturePackDownscaleShift(uint8_t shift) noexcept {
 // Switch SD root directory (e.g. "sdmc:/switch/sm3dl"). Set once at startup
 // from StarboardCtr::GetTitleHooks().Identity.SwitchRootDir so the shared
 // deko3d backend has zero hardcoded title folder names.
+inline void InvalidateConfigDirIndex() noexcept {
+    auto& state = detail::SharedConfigDirIndex();
+    std::lock_guard<std::mutex> lock(state.Mutex);
+    state.Populated = false;
+    state.Valid = false;
+    state.RootDir.clear();
+    state.Entries.clear();
+}
+
+inline void NoteConfigFileChange(std::string_view pathOrName, bool exists) noexcept {
+    try {
+        auto& state = detail::SharedConfigDirIndex();
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        if (!state.Populated || !state.Valid) {
+            return;
+        }
+        const size_t slash = pathOrName.find_last_of("/\\");
+        const std::string_view base =
+            (slash == std::string_view::npos) ? pathOrName : pathOrName.substr(slash + 1U);
+        if (base.empty()) {
+            return;
+        }
+        if (exists) {
+            state.Entries.emplace(base.data(), base.size());
+        } else {
+            state.Entries.erase(std::string(base));
+        }
+    } catch (...) {
+    }
+}
+
 inline void SetSwitchRootDir(std::string_view rootDir) {
     if (!rootDir.empty()) {
         detail::MutableSwitchRootDir().assign(rootDir.data(), rootDir.size());
+        InvalidateConfigDirIndex();
     }
 }
 
@@ -168,6 +251,59 @@ inline void SetSwitchRootDir(std::string_view rootDir) {
     out.push_back('/');
     out.append(rel);
     return out;
+}
+
+// Single-scan cached membership check for files under <SwitchRootDir>/config/.
+// Eliminates ~50 redundant microSD open-miss IPCs during Deko3D startup while
+// falling back conservatively to true if the directory could not be read.
+[[nodiscard]] inline bool ConfigFilePresent(std::string_view name) noexcept {
+    if (name.starts_with("config/")) {
+        name.remove_prefix(7U);
+    }
+    if (name.empty()) {
+        return false;
+    }
+    try {
+        auto& state = detail::SharedConfigDirIndex();
+        std::lock_guard<std::mutex> lock(state.Mutex);
+        const std::string_view root = SwitchRootDir();
+        if (!state.Populated || state.RootDir != root) {
+            state.Entries.clear();
+            state.RootDir.assign(root.data(), root.size());
+            state.Populated = true;
+            state.Valid = false;
+            const std::string configDir = SwitchPath("config");
+#if !defined(_WIN32)
+            DIR* dir = ::opendir(configDir.c_str());
+            if (dir != nullptr) {
+                while (const dirent* ent = ::readdir(dir)) {
+                    const char* raw = ent->d_name;
+                    if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                        continue;
+                    }
+                    state.Entries.emplace(raw);
+                }
+                ::closedir(dir);
+                state.Valid = true;
+            } else if (errno == ENOENT) {
+                state.Valid = true;
+            }
+#else
+            std::error_code ec;
+            if (std::filesystem::is_directory(configDir, ec) && !ec) {
+                for (std::filesystem::directory_iterator it(configDir, ec), end; !ec && it != end; it.increment(ec)) {
+                    state.Entries.insert(it->path().filename().string());
+                }
+                state.Valid = !ec;
+            } else if (!ec) {
+                state.Valid = true;
+            }
+#endif
+        }
+        return !state.Valid || state.Entries.contains(std::string(name));
+    } catch (...) {
+        return true;
+    }
 }
 } // namespace Deko3d
 
@@ -195,6 +331,17 @@ inline bool Deko3dRendererConfigSelects(std::string_view content) {
         return true;
     };
     return !is("opengl") && !is("gl");
+}
+
+// Async rewind snapshot thumbnail target geometry (pure, host-tested).
+inline constexpr uint32_t kDeko3dAsyncThumbWidth = 240U;
+inline constexpr uint32_t kDeko3dAsyncThumbHeight = 135U;
+inline constexpr uint32_t kDeko3dAsyncThumbRgbaBytes =
+    kDeko3dAsyncThumbWidth * kDeko3dAsyncThumbHeight * 4U;
+
+[[nodiscard]] constexpr uint32_t Deko3dAsyncThumbStagingBytes(uint32_t alignment) noexcept {
+    const uint32_t align = alignment == 0U ? 4096U : alignment;
+    return (kDeko3dAsyncThumbRgbaBytes + align - 1U) & ~(align - 1U);
 }
 
 // Build tag written at the top of logs/deko3d.txt: tells which NRO a log

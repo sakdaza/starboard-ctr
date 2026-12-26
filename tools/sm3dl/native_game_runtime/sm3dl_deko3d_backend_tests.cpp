@@ -14,12 +14,14 @@
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 
+#include <cstddef>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <deque>
+#include <map>
 #include <unordered_map>
 #include <cstring>
 #include <string_view>
@@ -195,11 +197,28 @@ void TestShaderPack() {
 void TestCompiledCacheStamp() {
   // Stages compiled on the console by another shader compiler are removed once.
   namespace fs = std::filesystem;
+  using Fast::Deko3d::CompiledCacheResetReason;
+  using Fast::Deko3d::kCompiledCacheStampName;
+  using Fast::Deko3d::kCompiledCacheVisibleStampName;
+  using Fast::Deko3d::kDkshMagic;
   using Fast::Deko3d::ResetCompiledCacheForCompiler;
-  const fs::path dir = fs::temp_directory_path() / "sm3dl_deko3d_cache_stamp_test";
-  fs::remove_all(dir);
+  const fs::path root = fs::temp_directory_path() / "sm3dl_deko3d_cache_stamp_test";
+  const fs::path dir = root / "compiled";
+  fs::remove_all(root);
   fs::create_directories(dir);
   const auto touch = [&](const char *name) { std::ofstream(dir / name) << "x"; };
+  const auto makeValidDksh = [](uint32_t scratch) {
+    std::vector<uint8_t> dksh(0x80, 0);
+    Put32(dksh, 0, kDkshMagic);
+    Put32(dksh, 4, 0x18);
+    Put32(dksh, 8, 0x60);
+    Put32(dksh, 12, 0x20);
+    Put32(dksh, 16, 0x40);
+    Put32(dksh, 20, 1);
+    Put32(dksh, 0x40 + 8, 32);
+    Put32(dksh, 0x40 + 20, scratch);
+    return dksh;
+  };
   touch("0123456789abcdef.dksh");
   touch("fedcba9876543210.dksh");
   touch("0123456789abcdef.dksh.tmp");
@@ -207,21 +226,73 @@ void TestCompiledCacheStamp() {
   Require(!ResetCompiledCacheForCompiler(dir, "").Changed, "a build without UAM changes nothing");
   Require(fs::exists(dir / "0123456789abcdef.dksh"), "a build without UAM keeps the stages");
   auto reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
-  Require(reset.Changed && reset.Removed == 2U, "no stamp: the stages of an unknown compiler go");
+  Require(reset.Changed && !reset.Adopted && reset.Removed == 2U &&
+              reset.Reason == CompiledCacheResetReason::MissingStamp,
+          "no stamp and no sibling precompile stamp: unknown stages go");
   Require(!fs::exists(dir / "0123456789abcdef.dksh") && !fs::exists(dir / "fedcba9876543210.dksh"),
           "compiled stages removed");
   Require(fs::exists(dir / "0123456789abcdef.dksh.tmp") && fs::exists(dir / "deko3d.pack"),
           "other files stay");
+  Require(fs::exists(dir / kCompiledCacheVisibleStampName) && fs::exists(dir / kCompiledCacheStampName),
+          "both visible compiler.stamp and legacy .compiler are written");
   touch("1111111111111111.dksh");
   reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
   Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh"), "same compiler keeps its stages");
+
+  // CRLF line endings in legacy .compiler (e.g. FTP ASCII transfer) must not wipe cache.
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    std::ofstream out(dir / kCompiledCacheStampName, std::ios::binary | std::ios::trunc);
+    out << "aaaaaaaaaaaaaaaa\r\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh") &&
+              fs::exists(dir / kCompiledCacheVisibleStampName),
+          "CRLF legacy .compiler preserves stages and heals visible compiler.stamp");
+
+  // Visible compiler.stamp alone (after dotfile-stripping transfer) must preserve cache.
+  fs::remove(dir / kCompiledCacheStampName);
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && fs::exists(dir / "1111111111111111.dksh") &&
+              fs::exists(dir / kCompiledCacheStampName),
+          "visible compiler.stamp preserves stages and restores legacy .compiler");
+
+  // Missing both stamps in compiled/ WITH a matching sibling precompile-fast.stamp adopts
+  // valid DKSH files instead of wiping them, while pruning truncated/corrupt blobs.
+  fs::remove(dir / kCompiledCacheStampName);
+  fs::remove(dir / kCompiledCacheVisibleStampName);
+  {
+    const auto validBlob = makeValidDksh(0U);
+    std::ofstream good(dir / "2222222222222222.dksh", std::ios::binary | std::ios::trunc);
+    good.write(reinterpret_cast<const char *>(validBlob.data()), static_cast<std::streamsize>(validBlob.size()));
+    const auto badScratchBlob = makeValidDksh(65536U);
+    std::ofstream badScratch(dir / "3333333333333333.dksh", std::ios::binary | std::ios::trunc);
+    badScratch.write(reinterpret_cast<const char *>(badScratchBlob.data()),
+                     static_cast<std::streamsize>(badScratchBlob.size()));
+    std::ofstream sibling(root / "precompile-fast.stamp", std::ios::binary | std::ios::trunc);
+    sibling << "recipe=6\r\nuam=aaaaaaaaaaaaaaaa\r\nfast=1\r\n";
+  }
+  reset = ResetCompiledCacheForCompiler(dir, "aaaaaaaaaaaaaaaa");
+  Require(!reset.Changed && reset.Adopted && reset.Reason == CompiledCacheResetReason::AdoptedFromSiblingStamp &&
+              reset.Removed == 2U,
+          "matching sibling precompile stamp adopts valid stages and removes only invalid ones");
+  Require(fs::exists(dir / "2222222222222222.dksh") && !fs::exists(dir / "1111111111111111.dksh") &&
+              !fs::exists(dir / "3333333333333333.dksh"),
+          "valid DKSH kept while corrupt and excess-scratch DKSH pruned");
+
+  // Genuine compiler change still wipes all stages and updates both stamps.
   reset = ResetCompiledCacheForCompiler(dir, "bbbbbbbbbbbbbbbb");
-  Require(reset.Changed && reset.Removed == 1U && !fs::exists(dir / "1111111111111111.dksh"),
-          "another compiler removes them");
+  Require(reset.Changed && !reset.Adopted && reset.Removed == 1U &&
+              reset.Reason == CompiledCacheResetReason::CompilerMismatch &&
+              reset.PreviousIdentity == "aaaaaaaaaaaaaaaa" && !fs::exists(dir / "2222222222222222.dksh"),
+          "another compiler removes stages and reports previous identity");
   std::string stamp;
   std::getline(std::ifstream(dir / ".compiler"), stamp);
-  Require(stamp == "bbbbbbbbbbbbbbbb", "stamp names the new compiler");
-  fs::remove_all(dir);
+  Require(stamp == "bbbbbbbbbbbbbbbb", "legacy .compiler names the new compiler");
+  std::string visibleStamp;
+  std::getline(std::ifstream(dir / "compiler.stamp"), visibleStamp);
+  Require(visibleStamp == "bbbbbbbbbbbbbbbb", "visible compiler.stamp names the new compiler");
+  fs::remove_all(root);
 }
 
 void TestDkshScratch() {
@@ -401,6 +472,30 @@ void TestSamplerAndTextureKeys() {
   Require(hdPackMips.MinLinear && hdPackMips.MagLinear && hdPackMips.Mip == PicaMipFilter::Linear &&
               hdPackMips.MinLevel == 0 && hdPackMips.MaxLevel == 5 && hdPackMips.LodBiasRaw == 0,
           "HD replacement with mip chain enables linear mip filtering and clamps positive LOD bias");
+  // Anisotropic filtering: filtered mipmapped samplers only.
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, Fast::Deko3d::kPicaDefaultMaxAnisotropy) == 8.0F &&
+              Fast::Deko3d::kPicaDefaultMaxAnisotropy == 8.0F,
+          "aniso: a linear pack mip chain gets the 8x default");
+  auto nearestMip = hdPackMips;
+  nearestMip.Mip = PicaMipFilter::Nearest;
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(nearestMip, 8.0F) == 8.0F,
+          "aniso: a bilinear sampler with a nearest-mip chain also gets it");
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(sameSizePack, 8.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPack, 8.0F) == 1.0F,
+          "aniso: point-sampled and single-level samplers (UI, pixel art, copies) stay 1x");
+  auto pinned = hdPackMips;
+  pinned.MinLevel = 2;
+  pinned.MaxLevel = 2;
+  Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(pinned, 8.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 1.0F) == 1.0F &&
+              Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, 32.0F) == 16.0F,
+          "aniso: a sampler pinned to one level stays 1x, off is 1x, the level caps at 16x");
+  Require(Fast::Deko3d::ParsePicaAnisotropyLevel("0") == 1.0F && Fast::Deko3d::ParsePicaAnisotropyLevel("2") == 2.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("4\n") == 4.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("16") == 16.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("1") == 8.0F &&
+              Fast::Deko3d::ParsePicaAnisotropyLevel("") == 8.0F,
+          "aniso: config/deko3d_aniso 0 = off, 2/4/8/16 = level, legacy 1 or empty = default");
   PicaSamplerKeyHash samplerHash;
   Require(samplerHash(key) == samplerHash(MakePicaSamplerKey(view, 4)), "stable hash");
   const auto textureKey = MakePicaTextureKey(view, 0x1234);
@@ -487,6 +582,52 @@ void TestSamplerAndTextureKeys() {
   view.Slot = 1;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Unsupported, "type 2 outside slot 0 = rejected");
   view.Slot = 0;
+
+  // Per-address dynamic texture key and superseding policy (e.g. NSMB2's 4 MiB
+  // 1024x1024 animated course tileset atlas rewritten in-place at 0x18461D00).
+  {
+    auto animA = view;
+    animA.PhysicalAddress = 0x18461D00U;
+    animA.Width = 1024U;
+    animA.Height = 1024U;
+    animA.NativeFormat = 13U;
+    auto animB = animA;
+    animB.PhysicalAddress = 0x18561D00U;
+    const auto addrA = MakePicaTextureAddressKey(animA, 1U, 0U, 0U);
+    const auto addrB = MakePicaTextureAddressKey(animB, 1U, 0U, 0U);
+    PicaTextureAddressKeyHash addrHash;
+    Require(addrA == MakePicaTextureAddressKey(animA, 1U, 0U, 0U) &&
+                addrHash(addrA) == addrHash(MakePicaTextureAddressKey(animA, 1U, 0U, 0U)),
+            "PicaTextureAddressKey matches identical slot and hashes stably");
+    Require(!(addrA == addrB), "distinct physical addresses have distinct PicaTextureAddressKey");
+    Require(!(addrA == MakePicaTextureAddressKey(animA, 1U, 0U, 1U)),
+            "distinct mip ranges have distinct PicaTextureAddressKey");
+    // Small animated textures stay multi-version cached (up to 8 versions / 2 MiB);
+    // large >= 2 MiB dynamic atlases keep only the latest version.
+    Require(PicaDynamicAddressMaxVersions(4U << 10) == kPicaDynamicAddressMaxVersions,
+            "4 KiB animated texture keeps max 8 versions");
+    Require(PicaDynamicAddressMaxVersions(256U << 10) == 8U,
+            "256 KiB animated texture keeps 8 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(512U << 10) == 4U,
+            "512 KiB animated texture keeps 4 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(1U << 20) == 2U,
+            "1 MiB animated texture keeps 2 versions within 2 MiB");
+    Require(PicaDynamicAddressMaxVersions(2U << 20) == 1U &&
+                PicaDynamicAddressMaxVersions(4U << 20) == 1U,
+            "2 MiB and 4 MiB dynamic textures keep only 1 live version");
+    // Safety guard: never supersede replacements, upscales, another address's
+    // shared texture, or an entry still used in the current frame.
+    Require(CanSupersedeDynamicTextureVersion(false, false, 0x18461D00U, 0x18461D00U, 4U, 5U),
+            "prior-frame native image at matching address can be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(false, false, 0x18461D00U, 0x18461D00U, 5U, 5U),
+            "same-frame image must not be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(true, false, 0x18461D00U, 0x18461D00U, 4U, 5U) &&
+                !CanSupersedeDynamicTextureVersion(false, true, 0x18461D00U, 0x18461D00U, 4U, 5U),
+            "replacement and upscaled entries must not be superseded");
+    Require(!CanSupersedeDynamicTextureVersion(false, false, 0x18561D00U, 0x18461D00U, 4U, 5U) &&
+                !CanSupersedeDynamicTextureVersion(false, false, 0U, 0U, 4U, 5U),
+            "re-homed or zero-address entries must not be superseded");
+  }
   view.NativeType = 3;
   Require(ClassifyPicaTexture(view) == PicaTextureUse::Color, "type 3 in slot 0 = color");
   for (uint8_t disabledType : {uint8_t{5}, uint8_t{6}, uint8_t{7}}) {
@@ -906,8 +1047,329 @@ void TestTransferAndScanout() {
   Require(DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutVertexDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutFxaaFragmentDksh)) &&
-              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)),
-          "embedded deko3d scanout and FXAA DKSH blobs pass layout validation");
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomBlurFragmentDksh)),
+          "embedded deko3d scanout, FXAA, post-grade and bloom DKSH blobs pass layout validation");
+  {
+    // config/post_grade: the UV block is carried unchanged at offset 0 and the
+    // post vec4s follow it (scanout_post_fsh.glsl std140 layout).
+    const auto off = BuildPicaScanoutPostParams(drsUv, false, false);
+    Require(off.Uv.ScaleU == drsUv.ScaleU && off.Uv.MaxV == drsUv.MaxV && off.Uv.RcpTexU == drsUv.RcpTexU &&
+                off.Fxaa == 0.0F && off.Grade == 0.0F && off.SharpenStrength == 0.0F && off.Exposure == 1.0F &&
+                off.Gamma == 1.0F && off.Saturation == 0.0F && off.Lift == 1.0F,
+            "post params: grade off is an identity grade with no sharpening");
+    const auto on = BuildPicaScanoutPostParams(drsUv, true, true);
+    Require(on.Fxaa == 1.0F && on.Grade == 1.0F && on.Gamma > 1.2F && on.Gamma < 1.3F && on.Exposure > 1.0F &&
+                on.Saturation < 0.0F && on.Saturation > -1.0F && on.SharpenStrength > 0.0F &&
+                on.SharpenStrength <= 1.0F && on.SharpenLimit > 0.0F && on.SharpenLimit <= 0.15F &&
+                on.Lift >= 1.0F && on.Lift < 1.5F,
+            "post params: grade on uses the cinematic tone-map stage with bounded sharpening");
+    Require(offsetof(PicaScanoutPostParams, Fxaa) == 48 && offsetof(PicaScanoutPostParams, Exposure) == 64 &&
+                offsetof(PicaScanoutPostParams, Lift) == 80,
+            "post params: post vec4s start right after the 48-byte UV block");
+    // Grade only (config/post_bloom 0) stays the 47731ef8 look.
+    Require(on.BloomMix == 0.0F && on.Lightroom == 0.0F && on.Lift == 1.15F,
+            "post params: grade without bloom keeps the grade-only look (lift 1.15, no bloom, no Lightroom)");
+    const auto bloomed = BuildPicaScanoutPostParams(drsUv, true, true, true);
+    Require(bloomed.BloomMix == Fast::Deko3d::kPicaBloomMix && bloomed.BloomMix == 0.377F &&
+                bloomed.Lightroom == 1.0F && bloomed.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+                bloomed.Gamma == on.Gamma && bloomed.Exposure == on.Exposure && bloomed.SharpenLimit == 0.10F,
+            "post params: bloom adds the PD80 mix 0.377 and Lightroom, keeps the Tonemap grade and CAS cap");
+    const auto bloomOff = BuildPicaScanoutPostParams(drsUv, true, false, true);
+    Require(bloomOff.BloomMix == 0.0F && bloomOff.Lightroom == 0.0F && bloomOff.Grade == 0.0F,
+            "post params: bloom never runs without the Remaster look");
+    Require(offsetof(PicaScanoutPostParams, BloomMix) == 84 && offsetof(PicaScanoutPostParams, Lightroom) == 88 &&
+                offsetof(PicaScanoutPostParams, LightroomHue) == 96 &&
+                offsetof(PicaScanoutPostParams, LightroomSat) == 128 &&
+                offsetof(PicaScanoutPostParams, GiStrength) == 160 &&
+                offsetof(PicaScanoutPostParams, GiBlackFade) == 168 && offsetof(PicaScanoutPostParams, AoDebug) == 172 &&
+                offsetof(PicaScanoutPostParams, AoStrength) == 176 &&
+                offsetof(PicaScanoutPostParams, AoStepU) == 192 && offsetof(PicaScanoutPostParams, AoSign) == 204 &&
+                offsetof(PicaScanoutPostParams, AoPairMode) == 208 &&
+                offsetof(PicaScanoutPostParams, AoAsymLimit) == 212 &&
+                offsetof(PicaScanoutPostParams, BloomUvScaleU) == 224 &&
+                offsetof(PicaScanoutPostParams, BloomUvScaleV) == 228 &&
+                offsetof(PicaScanoutPostParams, BloomUvMaxU) == 232 &&
+                offsetof(PicaScanoutPostParams, BloomUvMaxV) == 236 &&
+                sizeof(PicaScanoutPostParams) == 240 && sizeof(PicaScanoutPostParams) <= 256U,
+            "post params: bloom/Lightroom/fake GI fields match the scanout_post_fsh.glsl std140 layout");
+    // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
+    Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
+                bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
+                bloomed.GiBlackFade == Fast::Deko3d::kPicaFakeGiBlackFade && bloomed.GiBlackFade > 0.0F &&
+                bloomed.GiBlackFade < 0.5F && on.GiStrength == 0.0F && off.GiStrength == 0.0F &&
+                bloomOff.GiStrength == 0.0F,
+            "post params: fake GI fill only with bloom (it reads the bloom image's local luma)");
+    // Wave 18 sweep winner (lift 0.9, GI 0.5; 8x AF, 16x looked the same).
+    Require(Fast::Deko3d::kPicaBloomGradeLift == 0.9F && Fast::Deko3d::kPicaFakeGiStrength == 0.5F &&
+                bloomed.Lift == 0.9F && bloomed.GiStrength == 0.5F,
+            "post params: shipping look is the Wave 18 sweep winner (lift 0.9, fake GI 0.5)");
+    // config/post_tune overrides for A/B sweeps.
+    const auto tuneDefault = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuneDefault.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+                tuneDefault.GiStrength == Fast::Deko3d::kPicaFakeGiStrength &&
+                tuneDefault.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
+                tuneDefault.GiBlackFade == Fast::Deko3d::kPicaFakeGiBlackFade,
+            "post tune: empty text keeps the shipping constants");
+    const auto tuned = Fast::Deko3d::ParsePicaPostTuning("lift=1.08, gi=0.6\tgisat=0.25 gifade=0.2 junk foo=1\n");
+    Require(tuned.Lift == 1.08F && tuned.GiStrength == 0.6F && tuned.GiSaturation == 0.25F &&
+                tuned.GiBlackFade == 0.2F,
+            "post tune: lift/gi/gisat/gifade parsed, separators and unknown keys skipped");
+    const auto rejected = Fast::Deko3d::ParsePicaPostTuning("lift=0 gi=-1 gisat=2 gifade=0 gi=x lift=9");
+    Require(rejected.Lift == tuneDefault.Lift && rejected.GiStrength == tuneDefault.GiStrength &&
+                rejected.GiSaturation == tuneDefault.GiSaturation &&
+                rejected.GiBlackFade == tuneDefault.GiBlackFade,
+            "post tune: out-of-range or malformed values keep the defaults");
+    Require(Fast::Deko3d::ParsePicaPostTuning("gi=0").GiStrength == 0.0F,
+            "post tune: gi=0 turns the fill off");
+    const auto tunedPost = BuildPicaScanoutPostParams(drsUv, true, true, true, tuned);
+    const auto tunedDown = Fast::Deko3d::BuildPicaBloomPassParams(drsUv, false, Fast::Deko3d::PlanPicaBloom(640U, 384U),
+                                                                  0, tuned);
+    Require(tunedPost.Lift == 1.08F && tunedPost.GiStrength == 0.6F && tunedPost.GiSaturation == 0.25F &&
+                tunedPost.GiBlackFade == 0.2F && tunedDown.Lift == 1.08F &&
+                BuildPicaScanoutPostParams(drsUv, true, true, false, tuned).Lift == 1.15F,
+            "post tune: carried into the post pass and the bloom down pass grade; grade-only look unchanged");
+    // Grade keys (a title's own look, e.g. a bright palette). Defaults
+    // are the cinematic look constants, so no config/post_tune means no change.
+    Require(tuneDefault.Exposure == Fast::Deko3d::kPicaGradeExposure && tuneDefault.Gamma == 1.271F &&
+                tuneDefault.Saturation == -0.12F && tuneDefault.Vibrance == 0.15F &&
+                tuneDefault.SharpenStrength == 0.75F && tuneDefault.SharpenLimit == 0.10F &&
+                tuneDefault.BloomMix == Fast::Deko3d::kPicaBloomMix && tuneDefault.LightroomStrength == 1.0F,
+            "post tune: grade keys default to the cinematic look constants");
+    const auto defaultPost = BuildPicaScanoutPostParams(drsUv, true, true, true, tuneDefault);
+    Require(defaultPost.Exposure == bloomed.Exposure && defaultPost.Gamma == bloomed.Gamma &&
+                defaultPost.Saturation == bloomed.Saturation && defaultPost.Vibrance == bloomed.Vibrance &&
+                defaultPost.SharpenStrength == bloomed.SharpenStrength &&
+                defaultPost.SharpenLimit == bloomed.SharpenLimit && defaultPost.BloomMix == bloomed.BloomMix &&
+                defaultPost.Lightroom == 1.0F && bloomed.Exposure == 1.0792F && bloomed.Gamma == 1.271F &&
+                bloomed.SharpenStrength == 0.75F && bloomed.BloomMix == Fast::Deko3d::kPicaBloomMix,
+            "post tune: an empty tune builds the same post params as before the grade keys");
+    const auto mario =
+        Fast::Deko3d::ParsePicaPostTuning("ev=-0.5 gamma=1.05 sat=0.08 vib=-0.2 cas=0.5 casmax=0.06 bloom=0.2 lr=0");
+    Require(std::fabs(mario.Exposure - std::exp2(-0.5F)) < 1e-6F && mario.Gamma == 1.05F &&
+                mario.Saturation == 0.08F && mario.Vibrance == -0.2F && mario.SharpenStrength == 0.5F &&
+                mario.SharpenLimit == 0.06F && mario.BloomMix == 0.2F && mario.LightroomStrength == 0.0F &&
+                mario.Lift == tuneDefault.Lift && mario.Ao == tuneDefault.Ao,
+            "post tune: grade keys parsed (signed ev/sat/vib), the rest of the look untouched");
+    const auto marioPost = BuildPicaScanoutPostParams(drsUv, true, true, true, mario);
+    const auto marioGradeOnly = BuildPicaScanoutPostParams(drsUv, true, true, false, mario);
+    const auto marioDown =
+        Fast::Deko3d::BuildPicaBloomPassParams(drsUv, false, Fast::Deko3d::PlanPicaBloom(640U, 384U), 0, mario);
+    Require(marioPost.Gamma == 1.05F && marioPost.Saturation == 0.08F && marioPost.BloomMix == 0.2F &&
+                marioPost.Lightroom == 0.0F && marioPost.SharpenStrength == 0.5F && marioGradeOnly.Gamma == 1.05F &&
+                marioGradeOnly.BloomMix == 0.0F && marioGradeOnly.Lift == 1.15F && marioDown.Gamma == 1.05F &&
+                marioDown.Saturation == 0.08F,
+            "post tune: grade keys reach the post pass, the grade-only look and the bloom down pass");
+    const auto gradeRejected =
+        Fast::Deko3d::ParsePicaPostTuning("ev=3 gamma=0.1 sat=-1 vib=2 cas=1.5 casmax=0.9 bloom=2 lr=-1 lift=-1 gi=-0.5");
+    Require(gradeRejected.Exposure == tuneDefault.Exposure && gradeRejected.Gamma == tuneDefault.Gamma &&
+                gradeRejected.Saturation == tuneDefault.Saturation &&
+                gradeRejected.Vibrance == tuneDefault.Vibrance &&
+                gradeRejected.SharpenStrength == tuneDefault.SharpenStrength &&
+                gradeRejected.SharpenLimit == tuneDefault.SharpenLimit &&
+                gradeRejected.BloomMix == tuneDefault.BloomMix &&
+                gradeRejected.LightroomStrength == tuneDefault.LightroomStrength &&
+                gradeRejected.Lift == tuneDefault.Lift && gradeRejected.GiStrength == tuneDefault.GiStrength,
+            "post tune: out-of-range grade values, and negative values of the unsigned keys, keep the defaults");
+    {
+        auto plan = Fast::Deko3d::PlanPicaBloom(640U, 384U);
+        const auto shipped = plan;
+        Fast::Deko3d::ApplyPicaBloomTuning(plan, tuneDefault);
+        Require(plan.Threshold == shipped.Threshold && plan.Gain == shipped.Gain && shipped.Threshold == 0.30F,
+                "bloom tune: no bloomth keeps the 0.30 threshold and its gain");
+        const auto bright = Fast::Deko3d::ParsePicaPostTuning("bloomth=0.6");
+        Fast::Deko3d::ApplyPicaBloomTuning(plan, bright);
+        Require(plan.Threshold == 0.6F &&
+                    std::fabs(plan.Gain - Fast::Deko3d::kPicaBloomGreyValue / 0.6F / 0.4F) < 1e-5F &&
+                    plan.Width == shipped.Width && plan.SigmaU == shipped.SigmaU &&
+                    Fast::Deko3d::ParsePicaPostTuning("bloomth=0.05 bloomth=0.99").BloomThreshold == 0.0F,
+                "bloom tune: bloomth moves the threshold and gain only, within [0.1, 0.95]");
+    }
+    constexpr auto neutral = Fast::Deko3d::BuildPicaLightroomBands(0.0F);
+    constexpr float kCentres[7] = {0.0F, 1.0F / 12.0F, 2.0F / 12.0F, 4.0F / 12.0F, 0.5F, 8.0F / 12.0F, 10.0F / 12.0F};
+    bool neutralOk = true;
+    for (int i = 0; i < 7; ++i) {
+        neutralOk = neutralOk && std::fabs(neutral.Hue[i] - kCentres[i]) < 1e-6F && neutral.Sat[i] == 1.0F;
+    }
+    const auto half = Fast::Deko3d::BuildPicaLightroomBands(0.5F);
+    Require(neutralOk && std::fabs(half.Hue[5] - (8.0F / 12.0F - 0.125F * 2.0F / 12.0F)) < 1e-6F &&
+                std::fabs(half.Sat[1] - 1.025F) < 1e-6F,
+            "lightroom: strength 0 gives the band centres (identity), 0.5 halves the shifts and offsets");
+    // 7-band Lightroom huefactors of the default cinematic look.
+    constexpr auto bands = Fast::Deko3d::BuildPicaLightroomBands();
+    const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5F; };
+    Require(near(bands.Hue[0], 0.05F / 12.0F) && near(bands.Hue[1], (1.0F - 0.019F) / 12.0F) &&
+                near(bands.Hue[2], 2.0F / 12.0F - 0.1F / 12.0F) && near(bands.Hue[3], 4.0F / 12.0F) &&
+                near(bands.Hue[4], 0.5F) && near(bands.Hue[5], 8.0F / 12.0F - 0.25F * 2.0F / 12.0F) &&
+                near(bands.Hue[6], 10.0F / 12.0F),
+            "lightroom: band hues follow red +0.05, orange -0.019, yellow -0.1, blue -0.25");
+    Require(near(bands.Sat[0], 1.0F) && near(bands.Sat[1], 1.05F) && near(bands.Sat[4], 1.05F) &&
+                near(bands.Sat[5], 1.0F) && bloomed.LightroomHue[5] == bands.Hue[5] &&
+                bloomed.LightroomSat[1] == bands.Sat[1],
+            "lightroom: orange and aqua saturation +0.05, the rest unchanged, carried into the post params");
+  }
+  {
+    // Wave 19 depth crease AO (config/post_ao, post_tune ao/aor/aok/aomax/aolight/aodepth/debug).
+    using Fast::Deko3d::PicaAoPairOcclusion;
+    const auto uv = Fast::Deko3d::PicaScanoutUvParams{};
+    const auto tuning = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuning.Ao == Fast::Deko3d::kPicaAoStrength && tuning.AoRadius == Fast::Deko3d::kPicaAoRadiusNative &&
+                tuning.AoGain == Fast::Deko3d::kPicaAoGain && tuning.AoMaxRelative == Fast::Deko3d::kPicaAoMaxRelative &&
+                tuning.AoLightReduce == Fast::Deko3d::kPicaAoLightReduce && tuning.AoDepthMode == 0U &&
+                tuning.Debug == 0U,
+            "AO tune: empty text keeps the shipping AO constants (z/w depth, no debug view)");
+    const auto aoTuned =
+        Fast::Deko3d::ParsePicaPostTuning("ao=0.5 aor=3 aok=0.4 aomax=0.07 aolight=0.25 aodepth=1 debug=1");
+    Require(aoTuned.Ao == 0.5F && aoTuned.AoRadius == 3.0F && aoTuned.AoGain == 0.4F &&
+                aoTuned.AoMaxRelative == 0.07F && aoTuned.AoLightReduce == 0.25F && aoTuned.AoDepthMode == 1U &&
+                aoTuned.Debug == 1U && aoTuned.Lift == tuning.Lift,
+            "AO tune: every AO key parsed, the rest of the look untouched");
+    const auto aoRejected = Fast::Deko3d::ParsePicaPostTuning("ao=2 aor=0.1 aok=0 aomax=0 aolight=3 aodepth=3 debug=3");
+    Require(aoRejected.Ao == tuning.Ao && aoRejected.AoRadius == tuning.AoRadius &&
+                aoRejected.AoGain == tuning.AoGain && aoRejected.AoMaxRelative == tuning.AoMaxRelative &&
+                aoRejected.AoLightReduce == tuning.AoLightReduce && aoRejected.AoDepthMode == 0U &&
+                aoRejected.Debug == 0U,
+            "AO tune: out-of-range AO values keep the defaults");
+    Require(Fast::Deko3d::ParsePicaPostTuning("ao=0").Ao == 0.0F, "AO tune: ao=0 turns the AO off");
+    // Wave 19 sweep winner (variant F: strength 0.9, radius 3.5 native px, gain 40, gap 0.08).
+    Require(tuning.Ao == 0.9F && tuning.AoRadius == 3.5F && tuning.AoGain == 0.4F && tuning.AoMaxRelative == 0.08F &&
+                tuning.AoLightReduce == 0.5F,
+            "AO tune: shipping AO is the Wave 19 sweep winner (0.9, 3.5 px, gain 40, gap 0.08)");
+    // Enabling: only on graded params, only with a positive strength and radius.
+    auto graded = BuildPicaScanoutPostParams(uv, true, true, true, aoTuned);
+    Require(graded.AoStrength == 0.0F && graded.AoStepU == 0.0F && graded.AoDebug == 1.0F,
+            "AO params: BuildPicaScanoutPostParams leaves AO off until a depth target is bound");
+    Fast::Deko3d::EnablePicaScanoutPostAo(graded, aoTuned, 0.01F, 0.02F);
+    Require(graded.AoStrength == 0.5F && graded.AoGain == 0.4F * Fast::Deko3d::kPicaAoGainScale &&
+                graded.AoMaxRelative == 0.07F && graded.AoLightReduce == 0.25F && graded.AoStepU == 0.01F &&
+                graded.AoStepV == 0.02F && graded.AoPivot == 0.0F && graded.AoSign == -1.0F,
+            "AO params: reversed z/w puts the far pivot at 0 with a negative sign");
+    auto zw = BuildPicaScanoutPostParams(uv, true, true, true, Fast::Deko3d::ParsePicaPostTuning("ao=0.7"));
+    Fast::Deko3d::EnablePicaScanoutPostAo(zw, Fast::Deko3d::ParsePicaPostTuning("ao=0.7"), 0.01F, 0.01F);
+    auto wbuf = zw;
+    Fast::Deko3d::EnablePicaScanoutPostAo(wbuf, Fast::Deko3d::ParsePicaPostTuning("ao=0.7 aodepth=2"), 0.01F, 0.01F);
+    Require(zw.AoPivot == 1.0F && zw.AoSign == 1.0F && wbuf.AoPivot == 0.0F && wbuf.AoSign == 1.0F,
+            "AO params: z/w (far at 1) and w-buffer conventions");
+    auto ungraded = BuildPicaScanoutPostParams(uv, true, false, false);
+    Fast::Deko3d::EnablePicaScanoutPostAo(ungraded, aoTuned, 0.01F, 0.01F);
+    auto noRadius = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(noRadius, aoTuned, 0.0F, 0.01F);
+    auto noStrength = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(noStrength, Fast::Deko3d::ParsePicaPostTuning("ao=0"), 0.01F, 0.01F);
+    Require(ungraded.AoStrength == 0.0F && noRadius.AoStrength == 0.0F && noStrength.AoStrength == 0.0F,
+            "AO params: never without the Remaster grade, a radius, or a strength");
+    // The pair occlusion (mirrors scanout_post_fsh.glsl AoPair) in z/w depth.
+    const float gain = 100.0F;
+    const float maxRel = 0.1F;
+    // d = 1 - n/z with n = 1: a plane is affine in z/w, so a symmetric pair averages to the centre.
+    const auto zwOf = [](float z) { return 1.0F - 1.0F / z; };
+    const float dPlane0 = 0.9F;
+    Require(PicaAoPairOcclusion(dPlane0, dPlane0 - 0.004F, dPlane0 + 0.004F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(dPlane0, dPlane0, dPlane0, 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: a sloped or facing plane gives no occlusion (no self-shadowing on floors)");
+    // A crease: the centre 1% farther than both taps (a wall-floor corner at z = 10).
+    const float dc = zwOf(10.1F);
+    const float dt = zwOf(10.0F);
+    const float crease = PicaAoPairOcclusion(dc, dt, dt, 1.0F, 1.0F, gain, maxRel);
+    Require(crease > 0.9F && crease <= 1.0F, "AO pair: a concave corner is occluded");
+    // The same relative crease far away (z = 100) gives the same occlusion: relative depth.
+    const float creaseFar = PicaAoPairOcclusion(zwOf(101.0F), zwOf(100.0F), zwOf(100.0F), 1.0F, 1.0F, gain, maxRel);
+    Require(std::fabs(creaseFar - crease) < 0.05F, "AO pair: relative depth keeps the look the same near and far");
+    // A convex edge (centre nearer than its taps) is never darkened.
+    Require(PicaAoPairOcclusion(dt, dc, dc, 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: convex edges are not darkened");
+    // A wall pixel next to a character 30% nearer: the pair straddles a large gap and is dropped (no halo).
+    Require(PicaAoPairOcclusion(zwOf(10.0F), zwOf(7.0F), zwOf(7.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(zwOf(10.0F), zwOf(7.0F), zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: taps across a large depth gap are dropped, so silhouettes get no halo");
+    // The sky / far clear (depth 1): no AO, and a surface next to the sky is not darkened by it.
+    Require(PicaAoPairOcclusion(1.0F, 0.95F, 0.95F, 1.0F, 1.0F, gain, maxRel) == 0.0F &&
+                PicaAoPairOcclusion(zwOf(10.0F), 1.0F, zwOf(10.0F), 1.0F, 1.0F, gain, maxRel) == 0.0F,
+            "AO pair: the far clear neither receives nor casts AO");
+    // Distance fade at typical outdoor scene depths (1 - z/w): the sky dome
+    // and far background (0.002) get none, nearby geometry (0.010) and
+    // foreground platforms (0.034) get the full AO.
+    {
+        using Fast::Deko3d::PicaAoFarWeight;
+        const float far = tuning.AoFar;
+        Require(far == Fast::Deko3d::kPicaAoFarFade && far == 0.010F,
+                "AO far fade: shipping distance 0.010 in 1 - z/w");
+        Require(PicaAoFarWeight(1.0F - 0.002F, 1.0F, far) == 0.0F &&
+                    PicaAoFarWeight(1.0F - 0.0035F, 1.0F, far) == 0.0F,
+                "AO far fade: the sky dome and the far town get no AO");
+        Require(PicaAoFarWeight(1.0F - 0.010F, 1.0F, far) > 0.999F &&
+                    PicaAoFarWeight(1.0F - 0.034F, 1.0F, far) == 1.0F,
+                "AO far fade: near-camera and intro-platform depths keep the full AO");
+        const float mid = PicaAoFarWeight(1.0F - 0.007F, 1.0F, far);
+        Require(mid > 0.3F && mid < 0.7F, "AO far fade: smooth between 0.004 and 0.010");
+        Require(PicaAoFarWeight(0.002F, 0.0F, far) == 0.0F && PicaAoFarWeight(0.5F, 1.0F, 0.0F) == 1.0F,
+                "AO far fade: reversed z/w mirrors it, 0 turns it off");
+        Require(Fast::Deko3d::ParsePicaPostTuning("aofar=0").AoFar == 0.0F &&
+                    Fast::Deko3d::ParsePicaPostTuning("aofar=0.02").AoFar == 0.02F &&
+                    Fast::Deko3d::ParsePicaPostTuning("aofar=0.9").AoFar == far,
+                "AO far fade: post_tune aofar parsed, out of range ignored");
+        Fast::Deko3d::PicaScanoutPostParams w{};
+        w.Grade = 1.0F;
+        auto wbuf = tuning;
+        wbuf.AoDepthMode = 2U;
+        Fast::Deko3d::EnablePicaScanoutPostAo(w, wbuf, 0.001F, 0.001F);
+        Fast::Deko3d::PicaScanoutPostParams z{};
+        z.Grade = 1.0F;
+        Fast::Deko3d::EnablePicaScanoutPostAo(z, tuning, 0.001F, 0.001F);
+        Require(z.AoFarFade == far && w.AoFarFade == 0.0F,
+                "AO far fade: on for z/w, off for a w-buffer (its pivot is the near plane)");
+    }
+    // Reversed z/w (pivot 0, sign -1) mirrors the z/w result.
+    const float rev = PicaAoPairOcclusion(1.0F - dc, 1.0F - dt, 1.0F - dt, 0.0F, -1.0F, gain, maxRel);
+    Require(std::fabs(rev - crease) < 1e-4F, "AO pair: reversed depth gives the same occlusion");
+  }
+  {
+    // PD80 bloom plan: docked 2x horizontal AA top target 2304x1920.
+    const auto docked = Fast::Deko3d::PlanPicaBloom(2304U, 1920U);
+    Require(docked.Width == 288U && docked.Height == 240U && docked.SigmaU > 7.9F && docked.SigmaU <= 8.0F &&
+                docked.SigmaV > 3.9F && docked.SigmaV < 4.1F,
+            "bloom plan: docked 2304x1920 -> 288x240, sigma 8 x 4 texels (30 px of 1080p)");
+    const auto handheld = Fast::Deko3d::PlanPicaBloom(1536U, 1280U);
+    Require(handheld.Width == 192U && handheld.Height == 160U && handheld.SigmaU < 8.0F,
+            "bloom plan: handheld 1536x1280 -> 192x160");
+    const auto huge = Fast::Deko3d::PlanPicaBloom(4608U, 3840U);
+    Require(huge.Width <= 288U && huge.Width >= 287U && huge.Height >= 479U && huge.Height <= 480U &&
+                huge.SigmaU <= 8.001F && huge.SigmaV <= 8.001F,
+            "bloom plan: sigma capped at 8 texels (the 24-texel blur reach) on large targets");
+    Require(Fast::Deko3d::PlanPicaBloom(0U, 100U).Width == 0U && Fast::Deko3d::PlanPicaBloom(3U, 3U).Width == 1U,
+            "bloom plan: empty content plans nothing, tiny content one texel");
+    Require(docked.Threshold == 0.30F && docked.Threshold >= Fast::Deko3d::kPicaBloomLimit &&
+                std::fabs(docked.Gain - 0.333F / 0.30F / 0.70F) < 1e-5F,
+            "bloom plan: PD80 BloomIn threshold max(scene luma, BloomLimit) and GreyValue exposure gain");
+    // 2304x1920 bloom images: 2 x 288x240 RGBA16F = 1.05 MiB (0.25% of the 2304x1920 RGBA8 target pair).
+    Require(2ULL * docked.Width * docked.Height * 8ULL < (5ULL << 20) / 4ULL,
+            "bloom plan: docked bloom images stay under 1.25 MiB");
+    Fast::Deko3d::PicaScanoutUvParams src{};
+    src.ScaleU = 2304.0F / 2560.0F;
+    src.ScaleV = 1.0F;
+    src.RcpTexU = 1.0F / 2560.0F;
+    src.RcpTexV = 1.0F / 1920.0F;
+    src.MaxU = src.ScaleU;
+    const auto down = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 0);
+    Require(down.Uv.Flip == 1.0F && down.Uv.Reserved == 1.0F && down.Uv.ScaleU == src.ScaleU &&
+                down.Uv.RcpTexU == src.RcpTexU && down.Grade == 1.0F && down.Gamma > 1.2F &&
+                down.Threshold == docked.Threshold && down.Lift == Fast::Deko3d::kPicaBloomGradeLift,
+            "bloom pass 0: identity orientation over the source rect, graded like the post pass");
+    const auto blurU = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 1);
+    const auto blurV = Fast::Deko3d::BuildPicaBloomPassParams(src, true, docked, 2);
+    Require(blurU.Uv.ScaleU == 1.0F && blurU.Uv.RcpTexU == 1.0F / 288.0F && blurU.StepU == 1.0F / 288.0F &&
+                blurU.StepV == 0.0F && blurU.Sigma == docked.SigmaU && blurV.StepU == 0.0F &&
+                blurV.StepV == 1.0F / 240.0F && blurV.Sigma == docked.SigmaV && blurV.Uv.MaxV < 1.0F &&
+                blurV.Uv.MinV > 0.0F,
+            "bloom passes 1/2: separable U then V blur of the bloom image, clamped to texel centres");
+    Require(sizeof(Fast::Deko3d::PicaBloomPassParams) == 96 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Threshold) == 48 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Exposure) == 64 &&
+                offsetof(Fast::Deko3d::PicaBloomPassParams, Lift) == 80,
+            "bloom params: std140 layout of scanout_bloom_{down,blur}_fsh.glsl");
+  }
   Fast::Deko3d::SetTexturePackDetected(true);
   Require(Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(true) reports installed pack");
   Fast::Deko3d::SetTexturePackDetected(false);
@@ -920,8 +1382,84 @@ void TestTransferAndScanout() {
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U,
           "cumulative per-frame sync pack wait budget decays monotonically to zero");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 2U, "normal pack resolves/frame is 2");
-  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (2ULL << 20), "normal replacement bytes/frame is 2 MiB");
-  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'000'000ULL, "normal replacement time budget is 2 ms");
+  Require(Fast::Deko3d::kNormalModernPackResolvesPerFrame == 32U &&
+              Fast::Deko3d::kTransitionSyncPackResolvesPerFrame == 64U,
+          "modern and transition pack resolves/frame are expanded");
+  Require(Fast::Deko3d::EffectiveReplacementBytesPerFrame() == (8ULL << 20), "normal replacement bytes/frame is 8 MiB");
+  Require(Fast::Deko3d::EffectiveReplacementUploadBudgetNs() == 2'500'000ULL,
+          "normal replacement time budget is 2.5 ms");
+  Require(Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
+              Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
+          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
+          Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
+              Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
+          "transition sync pack wait budget decays monotonically to zero");
+  Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(10'000'000ULL) ==
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs - 10'000'000ULL &&
+          Fast::Deko3d::RemainingTransitionShaderWaitNs(
+              Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs) == 0U,
+          "transition shader wait budget decays monotonically to zero");
+  {
+    Fast::Deko3d::SceneTransitionSyncTracker tracker;
+    Require(!tracker.Active() && !tracker.BlockingWaitActive(), "transition tracker starts inactive");
+    Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(), "idle frame stays inactive");
+    Require(tracker.Observe({.UpperFadeActive = true}) && tracker.BlockingWaitActive() &&
+                tracker.RemainingHoldFrames() == Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames,
+            "upper fade triggers full transition sync hold and allows blocking wait while hidden");
+    for (uint32_t f = 1U; f < Fast::Deko3d::SceneTransitionSyncTracker::kHoldFrames; ++f) {
+      Require(tracker.Observe({}) && !tracker.BlockingWaitActive(),
+              "post-transition visible hold drains asynchronously without blocking waits");
+    }
+    Require(!tracker.Observe({}) && !tracker.BlockingWaitActive(),
+            "hold expires cleanly after kHoldFrames quiet frames");
+    Require(tracker.Observe({.FsReadBytesDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstBytesThreshold}) &&
+                !tracker.BlockingWaitActive(),
+            "RomFS read burst triggers non-blocking transition drain without stalling live frames");
+    tracker.Reset();
+    Require(!tracker.Active() && !tracker.BlockingWaitActive(), "reset clears hold immediately");
+    Require(tracker.Observe({.StageChanged = true}) && !tracker.BlockingWaitActive(),
+            "stage change triggers non-blocking transition sync");
+    tracker.Reset();
+    Require(tracker.Observe({.LoadingPhase = true}) && tracker.BlockingWaitActive(),
+            "loading phase allows blocking transition wait while hidden");
+    tracker.Reset();
+    Require(tracker.Observe({.FsReadCallsDelta = Fast::Deko3d::SceneTransitionSyncTracker::kFsBurstCallsThreshold}) &&
+                !tracker.BlockingWaitActive(),
+            "RomFS call burst triggers non-blocking transition sync");
+  }
+  {
+    // 2x-SSAA top render targets (512x400) halve portrait-X at >= 2x scale so
+    // handheld 3x produces 768x1280 (720x1280 active) and docked 4.5x produces
+    // 1152x1920 (1080x1920 active), with 1:1 display transfer output dimensions.
+    const auto ssaa3x = Fast::Deko3d::PlanPicaTargetExtent(512U, 400U, 3.0F, 16.0F / 15.0F, 512U, 400U);
+    Require(ssaa3x.SsaaHalfX && ssaa3x.Width == 768U && ssaa3x.Height == 1280U &&
+                std::fabs(ssaa3x.Scale - 1.5F) < 1.0e-4F &&
+                std::fabs(Fast::Deko3d::PicaTargetNominalScale(ssaa3x) - 3.0F) < 1.0e-4F,
+            "512x400 2x-SSAA top target at 3x handheld maps to 768x1280 (nominal 3x)");
+    const auto ssaa45x = Fast::Deko3d::PlanPicaTargetExtent(512U, 400U, 4.5F, 16.0F / 15.0F, 512U, 400U);
+    Require(ssaa45x.SsaaHalfX && ssaa45x.Width == 1152U && ssaa45x.Height == 1920U &&
+                std::fabs(ssaa45x.Scale - 2.25F) < 1.0e-4F &&
+                std::fabs(Fast::Deko3d::PicaTargetNominalScale(ssaa45x) - 4.5F) < 1.0e-4F,
+            "512x400 2x-SSAA top target at 4.5x docked maps to 1152x1920 (nominal 4.5x)");
+    Fast::Renderer3ds::PicaDisplayTransferView xfer{};
+    xfer.InputPhysicalAddress = 0x18237FC0U;
+    xfer.OutputPhysicalAddress = 0x2014F630U;
+    xfer.InputWidth = 512U;
+    xfer.InputHeight = 400U;
+    xfer.OutputWidth = 240U;
+    xfer.OutputHeight = 400U;
+    xfer.Flags = 0x01001004U; // scaling = 1 (2:1 horizontal SSAA box)
+    const auto xferPlan = Fast::Deko3d::PlanPicaTransfer(
+        xfer, 512U, 400U, ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.Width, ssaa3x.Height,
+        ssaa3x.Scale, ssaa3x.ScaleY, ssaa3x.SsaaHalfX);
+    Require(xferPlan.Valid && xferPlan.SourceWidth == 720U && xferPlan.ContentWidth == 720U &&
+                xferPlan.AllocWidth == 720U && xferPlan.SourceHeight == 1280U &&
+                xferPlan.ContentHeight == 1280U,
+            "2x-SSAA display transfer matches 720x1280 1:1 without redundant 2x oversampling");
+  }
   Fast::Deko3d::SetTexturePackLivePreviewBoost(true);
   Require(Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost turns on");
   Require(Fast::Deko3d::EffectivePackResolvesPerFrame() == 16U, "boosted pack resolves/frame is 16");
@@ -989,6 +1527,21 @@ void TestTransferAndScanout() {
           "zero CompletionId never aliases an older captured display image");
   Require(PlanPicaDirectSnapshot(false, true, 42, false, 0) == PicaDirectSnapshotAction::CopyToDisplay,
           "non-direct transfers use the display copy path");
+  // Stale CoW snapshot discard on a repeated unpresented CompletionId:
+  Require(ShouldDiscardStaleDirectSnapshot(42, true, 42, false, false, false),
+          "exclusive upper target re-rendered for the same CompletionId discards the older step snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, false, true, false),
+          "shared multi-screen output keeps the captured snapshot (newer version is the other screen's pass)");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, false, false, true),
+          "target overwritten later in the same sample keeps the captured snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, true, 42, true, false, false),
+          "snapshot that already matches the live version is kept");
+  Require(!ShouldDiscardStaleDirectSnapshot(43, true, 42, false, false, false),
+          "a different CompletionId never discards another frame's snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(0, true, 0, false, false, false),
+          "zero CompletionId never discards a snapshot");
+  Require(!ShouldDiscardStaleDirectSnapshot(42, false, 0, false, false, false),
+          "no captured display: nothing to discard");
   Require(!ShouldArmDirectSnapshot(false, Fast::Renderer3ds::PicaPresentationMode::Replace),
           "exclusive primary screen does not arm CoW display snapshot on unpresented transfers");
   Require(ShouldArmDirectSnapshot(true, Fast::Renderer3ds::PicaPresentationMode::Replace),
@@ -1021,6 +1574,15 @@ void TestTransferAndScanout() {
           "latched SharedOutput auto-expires after 2 primary-only frames");
   Require(!IsSharedOutputTargetActive(true, 99U, 100U),
           "SharedOutput rejects non-monotonic frame stamps");
+  Require(IsMultiScreenOutputTarget(true, 103U, 100U),
+          "multi-screen target survives a 20 Hz scene's 3-refresh gap past the CoW window");
+  Require(IsMultiScreenOutputTarget(true, 130U, 100U),
+          "multi-screen target holds for 30 frames");
+  Require(!IsMultiScreenOutputTarget(true, 131U, 100U),
+          "multi-screen target expires once the title returns to exclusive output");
+  Require(!IsMultiScreenOutputTarget(false, 100U, 100U) &&
+              !IsMultiScreenOutputTarget(true, 99U, 100U),
+          "multi-screen target requires a latch and monotonic frame stamps");
   transfer.Flags = 0;
   transfer.OutputWidth = 240;
   plan = PlanPicaTransfer(transfer, 240, 400, 3.0F, 3.0F, 720, 1200);
@@ -1104,6 +1666,25 @@ void TestTransferAndScanout() {
             "240x320 target is only tier 1 for offset 80 + 320");
     Require(PicaTransferTargetMatchTier(240, 80, 240, 400, 80, 320) == 0U,
             "target shorter than InputLineOffset is tier 0");
+    // Shared-address lower-screen transfer (InputSize=240x400 stride, OutputSize=240x320, unscaled):
+    // both 240x400 and 240x320 rank tier 2 so WriteSerial recency breaks the tie safely.
+    Require(PicaTransferTargetMatchTier(240, 320, 240, 400, 0, 320, 0U) == 2U,
+            "unscaled 240x320 target on 240x400->240x320 transfer ranks tier 2");
+    Require(PicaTransferTargetMatchTier(480, 400, 480, 800, 0, 400, 2U) == 0U,
+            "scaled downscale must not rank half-height target as exact match");
+    {
+      Fast::Renderer3ds::PicaDisplayTransferView strideLower{};
+      strideLower.InputPhysicalAddress = 0x18000000U;
+      strideLower.OutputPhysicalAddress = 0x18200000U;
+      strideLower.InputWidth = 240U;
+      strideLower.InputHeight = 400U;
+      strideLower.OutputWidth = 240U;
+      strideLower.OutputHeight = 320U;
+      const auto stridePlan = PlanPicaTransfer(strideLower, 240U, 320U, 3.0F, 3.0F, 720U, 960U);
+      Require(stridePlan.Valid && stridePlan.OutputWidth == 240U && stridePlan.OutputHeight == 320U &&
+                  stridePlan.SourceY == 0U && stridePlan.SourceHeight == 960U,
+              "unscaled 240x320 target on 240x400 stride transfer plans full 240x320 output");
+    }
   }
   // Shared-VRAM pending memory fills: serial-tracked so multiple targets sharing
   // a depth or colour range all observe every fill without one consuming it first.
@@ -1172,6 +1753,65 @@ void TestTransferAndScanout() {
             "direct RTT rejects mismatched 16-bit color/texture formats");
     Require(!PicaDirectRttTargetMatches(2U, 0x18119400U, 256U, 1024U, 0U, 1U, 3U, 0x18119400U, 256U, 1024U, 0U),
             "direct RTT isolates namespaces");
+    // Akokoo rc.9 item 1: written Mii-sized RTTs survive a dock change; screen targets do not.
+    Require(PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, 0U, 147456U),
+            "dock change keeps a written 64x64 Mii portrait RTT");
+    Require(PicaKeepRttAcrossScaleChange(256U, 256U, 3U, true, 0U, 5308416U),
+            "dock change keeps a written 256x256 CFL face texture RTT");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 0U, true, 0U, 147456U),
+            "dock change drops an unwritten RTT");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, false, 0U, 147456U),
+            "dock change drops a target without memory");
+    Require(!PicaKeepRttAcrossScaleChange(240U, 400U, 9U, true, 0U, 7776000U),
+            "dock change drops the upper-screen target (rebuilt every frame)");
+    Require(!PicaKeepRttAcrossScaleChange(240U, 320U, 9U, true, 0U, 6220800U),
+            "dock change drops the lower-screen target");
+    Require(!PicaKeepRttAcrossScaleChange(256U, 512U, 9U, true, 0U, 10616832U),
+            "dock change drops the 256x512 frame capture");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, kPicaCarriedRttMaxBytes - 100U, 147456U),
+            "dock change stops carrying RTTs past the byte budget");
+    Require(!PicaKeepRttAcrossScaleChange(64U, 64U, 7U, true, kPicaCarriedRttMaxBytes + 1U, 1U),
+            "dock change budget arithmetic never wraps");
+    // Fable P2 review: sort <=256x256 dock-preserved candidates by Bytes ascending
+    // so 64x64 Mii portraits always beat 5.3 MiB 256x256 RTTs under the 24 MiB cap,
+    // and age out stale carried targets by LastUsedFrame.
+    Require(!PicaCarriedRttShouldAgeOut(1000U, 1000U), "fresh carried RTT does not age out");
+    Require(!PicaCarriedRttShouldAgeOut(1000U + kPicaCarriedRttMaxIdleFrames - 1U, 1000U),
+            "carried RTT one frame before idle threshold stays live");
+    Require(PicaCarriedRttShouldAgeOut(1000U + kPicaCarriedRttMaxIdleFrames, 1000U),
+            "carried RTT at idle threshold ages out");
+    Require(!PicaCarriedRttShouldAgeOut(50U, 100U), "frame wrap/monotonic guard never ages out");
+    {
+        const uint64_t now = 5000U;
+        const uint64_t big256 = 5308416U; // ~5.06 MiB (256x256 @ 4.5x)
+        const uint64_t mii64 = 331776U;   // ~324 KiB (64x64 @ 4.5x)
+        // Put five 5.3 MiB RTTs FIRST (exceeding 24 MiB) and three 64x64 Mii RTTs AFTER them,
+        // plus one aged-out 64x64 target and one oversized screen target.
+        const std::vector<PicaCarriedRttCandidate> cands = {
+            {0U, 256U, 256U, 10U, true, big256, now - 5U},
+            {1U, 256U, 256U, 11U, true, big256, now - 4U},
+            {2U, 256U, 256U, 12U, true, big256, now - 3U},
+            {3U, 256U, 256U, 13U, true, big256, now - 2U},
+            {4U, 256U, 256U, 14U, true, big256, now - 1U},
+            {5U, 64U, 64U, 1U, true, mii64, now - 100U},
+            {6U, 64U, 64U, 2U, true, mii64, now - 20U},
+            {7U, 64U, 64U, 3U, true, mii64, now - 10U},
+            {8U, 64U, 64U, 4U, true, mii64, now - kPicaCarriedRttMaxIdleFrames}, // aged out
+            {9U, 240U, 400U, 99U, true, 7776000U, now},                          // screen target
+        };
+        const auto picked = SelectPicaCarriedRttCandidates(cands, now);
+        const auto has = [&](size_t idx) {
+            return std::find(picked.begin(), picked.end(), idx) != picked.end();
+        };
+        Require(has(5U) && has(6U) && has(7U),
+                "all three live 64x64 Mii RTTs beat five 5.3 MiB 256x256 RTTs under 24 MiB cap");
+        Require(!has(8U), "aged-out 64x64 carried RTT is dropped");
+        Require(!has(9U), "oversized screen target is dropped");
+        // Four of the five 5.3 MiB targets fit after the three Mii portraits (~22.2 MiB <= 24 MiB);
+        // the oldest one (idx 0) is the one dropped by LastUsedFrame tie-break.
+        Require(has(4U) && has(3U) && has(2U) && has(1U) && !has(0U),
+                "remaining budget keeps the most recently used 256x256 RTTs and drops the oldest");
+    }
   }
 }
 
@@ -1895,6 +2535,28 @@ void TestIs2dUiOrArtworkDrawPlan() {
     Require(IsPica3dWorldDrawForFxaa(d, false, false), "explicit OpaqueWorld layer triggers FXAA");
     Require(!IsPica3dWorldDrawForFxaa(d, false, true), "copy reference suppresses explicit layer FXAA");
 
+    // config/post_repaint (MSR): a full-viewport single-copy repaint over a
+    // picture the pass already ran on re-arms it; HUD pieces, 2D layers,
+    // multi-texture composites and pre-pass repaints do not.
+    Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "full-viewport copy repaint over a passed 3D picture re-arms the pass");
+    Require(RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.1F, 400.2F, 240U, 400U, true, true),
+            "float24-rounded full viewport (MSR: 240.1x400.2) re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 238.0F, 400.0F, 240U, 400U, true, true),
+            "viewport two pixels short of the target is not a full repaint");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, false),
+            "repaint before the pass ran changes nothing");
+    Require(!RepaintsPassedPicaScene(true, 1U, 117.0F, 256.0F, 120.0F, 160.0F, 240U, 400U, true, true),
+            "partial-viewport copy (HUD, minimap) never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(false, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "full-screen 2D layer without a copy never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 2U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, true, true),
+            "multi-texture composite is not a plain repaint");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U, false, true),
+            "target without 3D never re-arms the pass");
+    Require(!RepaintsPassedPicaScene(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 0U, 0U, true, true),
+            "unknown framebuffer never re-arms the pass");
+
     d.Composition.Layer = Layer::Ui;
     d.DepthTestEnabled = true;
     d.DepthCompare = Compare::Less;
@@ -1924,6 +2586,108 @@ void TestIs2dUiOrArtworkDrawPlan() {
     Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with stencil and no ortho is not 2D UI");
     d.Stencil.Enabled = false;
     Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 0 depthless without stencil is 2D");
+  }
+
+  // Title-opt-in unmipmapped world texture upscaling: off by default, keeps
+  // 2D UI / FXAA classification separate, and excludes dynamic VRAM rewrites.
+  {
+    Require(!Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "world texture upscaling defaults to false for 3D titles");
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(true);
+    Require(Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "SetUpscaleUnmipmappedWorldTextures(true) enables opt-in world upscaling");
+    Fast::Deko3d::SetUpscaleUnmipmappedWorldTextures(false);
+    Require(!Fast::Deko3d::UpscaleUnmipmappedWorldTextures(),
+            "SetUpscaleUnmipmappedWorldTextures(false) restores default");
+
+    auto worldDraw = makeDraw();
+    worldDraw.WidescreenPlacement = 1U;
+    worldDraw.DepthTestEnabled = true;
+    worldDraw.DepthWriteEnabled = true;
+    worldDraw.DepthCompare = Compare::LessOrEqual;
+    const bool is2d = IsPica2dUiOrArtworkDrawPlan(worldDraw);
+    Require(!is2d && IsPica3dWorldDrawForFxaa(worldDraw, is2d, false),
+            "depth-tested world draw stays 3D for FXAA regardless of world upscaling");
+    Require(!IsPicaWorldUpscaleDrawPlan(worldDraw, is2d, false),
+            "world upscaling draw plan stays false when title opt-in is off");
+    Require(IsPicaWorldUpscaleDrawPlan(worldDraw, is2d, true),
+            "depth-tested top-screen draw is eligible for opt-in world upscaling");
+    Require(!IsPicaWorldUpscaleDrawPlan(worldDraw, true, true),
+            "2D UI draws stay on the UI upscale path rather than world path");
+    auto depthOnly = worldDraw;
+    depthOnly.DepthOnly = true;
+    Require(!IsPicaWorldUpscaleDrawPlan(depthOnly, false, true),
+            "depth-only prepass draw never requests world upscaling");
+    auto smallRtt = worldDraw;
+    smallRtt.FramebufferWidth = 128U;
+    smallRtt.FramebufferHeight = 128U;
+    Require(!IsPicaWorldUpscaleDrawPlan(smallRtt, false, true),
+            "small offscreen target never requests world upscaling");
+
+    // Texture & upscaled image keys distinguish native/UI/world modes and wrap variants.
+    Fast::Renderer3ds::PicaTextureView tex{};
+    tex.PhysicalAddress = 0x18120000U;
+    tex.Width = 256U;
+    tex.Height = 128U;
+    tex.NativeFormat = 13U;
+    tex.NativeWrapT = 3U;
+    const auto tkNative = MakePicaTextureKey(tex, 0xABCDU, 0U);
+    const auto tkUi = MakePicaTextureKey(tex, 0xABCDU, 1U);
+    const auto tkWorld = MakePicaTextureKey(tex, 0xABCDU, 2U);
+    Require(!(tkNative == tkUi) && !(tkUi == tkWorld) && !(tkNative == tkWorld),
+            "PicaTextureKey distinguishes native, UI upscale, and world upscale modes");
+    const auto ikClamp = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x10U, 4U);
+    const auto ikMirror = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x18U, 4U);
+    const auto ikScale2 = MakePicaUpscaledImageKey(tex, 0xABCDU, 0x18U, 2U);
+    Require(!(ikClamp == ikMirror) && !(ikMirror == ikScale2),
+            "MakePicaUpscaledImageKey distinguishes wrap/mode flags and scale");
+
+    // Per-address stability tracker: static textures settle after 6 frames / 4 observations,
+    // dynamic per-frame or cyclic rewrites are excluded immediately, and level transitions recover.
+    PicaAddressStability staticAddr{};
+    for (uint64_t f = 100U; f <= 105U; ++f) {
+      ObservePicaAddressStability(staticAddr, 0x1111ULL, f);
+      ObservePicaAddressStability(staticAddr, 0x1111ULL, f); // repeated draws in same frame
+      Require(!IsPicaAddressDynamic(staticAddr, f) &&
+                  !IsPicaAddressStableForWorldUpscale(staticAddr, 0x1111ULL, f),
+              "static world texture waits for stability settling window");
+    }
+    ObservePicaAddressStability(staticAddr, 0x1111ULL, 106U);
+    Require(!IsPicaAddressDynamic(staticAddr, 106U) &&
+                IsPicaAddressStableForWorldUpscale(staticAddr, 0x1111ULL, 106U),
+            "static world texture becomes eligible after settling window");
+
+    // Level transition reuse of the same guest address after > 90 frames recovers cleanly.
+    ObservePicaAddressStability(staticAddr, 0x2222ULL, 300U);
+    Require(!IsPicaAddressDynamic(staticAddr, 300U) &&
+                !IsPicaAddressStableForWorldUpscale(staticAddr, 0x2222ULL, 300U),
+            "level transition hash change resets settling without flagging dynamic");
+    for (uint64_t f = 301U; f <= 306U; ++f) {
+      ObservePicaAddressStability(staticAddr, 0x2222ULL, f);
+    }
+    Require(IsPicaAddressStableForWorldUpscale(staticAddr, 0x2222ULL, 306U),
+            "level-transition texture settles and becomes eligible again");
+
+    // Dynamically rewritten animated VRAM atlas (changes every 2 frames or ping-pongs A<->B).
+    PicaAddressStability dynAddr{};
+    ObservePicaAddressStability(dynAddr, 0xAAAAULL, 50U);
+    ObservePicaAddressStability(dynAddr, 0xBBBBULL, 52U);
+    Require(IsPicaAddressDynamic(dynAddr, 52U) &&
+                !IsPicaAddressStableForWorldUpscale(dynAddr, 0xBBBBULL, 52U),
+            "rapid per-address rewrite immediately flags dynamic and blocks world upscaling");
+    for (uint64_t f = 54U; f < 100U; f += 2U) {
+      const uint64_t h = ((f / 2U) & 1U) != 0U ? 0xAAAAULL : 0xBBBBULL;
+      ObservePicaAddressStability(dynAddr, h, f);
+      Require(IsPicaAddressDynamic(dynAddr, f) && !IsPicaAddressStableForWorldUpscale(dynAddr, h, f),
+              "cyclic ping-pong animated atlas stays excluded from world upscaling");
+    }
+    // After staying completely unchanged for >= kPicaWorldDynamicCooldownFrames, address cools down.
+    for (uint64_t f = 100U; f <= 300U; f += 20U) {
+      ObservePicaAddressStability(dynAddr, 0xCCCCULL, f);
+    }
+    Require(!IsPicaAddressDynamic(dynAddr, 300U) &&
+                IsPicaAddressStableForWorldUpscale(dynAddr, 0xCCCCULL, 300U),
+            "previously dynamic address recovers once static across full cooldown window");
   }
 }
 
@@ -2272,6 +3036,19 @@ void TestGlyphOutlinePlan() {
   const auto merger = PlanPicaOutputMerger(alphaBlend, Fast::Renderer3ds::PicaLogicOperation::Copy, 0xFU);
 
   const auto normal = PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false);
+  Require(normal.GainDoublings == 0U, "glyph outline: default gain adds no doubling pass");
+  {
+    const auto boosted = PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 2.0F);
+    Require(boosted.Active && boosted.GainDoublings == 1U &&
+                boosted.InnerWeight == normal.InnerWeight && boosted.ReachPixels == normal.ReachPixels,
+            "glyph outline: gain 2 adds exactly one saturating doubling, weights/reach unchanged");
+    Require(PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 4.0F).GainDoublings == 2U,
+            "glyph outline: gain 4 adds two doublings");
+    Require(PlanPicaGlyphOutline(1.5F, 3.0F, merger, alphaBlend, false, 1.5F).GainDoublings == 0U,
+            "glyph outline: sub-2 gain stays off");
+    Require(!PlanPicaGlyphOutline(0.0F, 3.0F, merger, alphaBlend, false, 4.0F).Active,
+            "glyph outline: gain never enables an outline by itself");
+  }
   Require(normal.Active && std::fabs(normal.ReachPixels - 4.5F) < 1e-4F &&
               std::fabs(normal.OuterWeight - 0.48F) < 1e-4F &&
               std::fabs(normal.InnerWeight - 0.88F) < 1e-4F &&
@@ -2332,7 +3109,342 @@ void TestGlyphOutlinePlan() {
           "glyph outline plan: disabled without blend or colour write mask");
 }
 
+// The 3D-only post pass of titles that composite a scene rendered elsewhere.
+void TestPostPassSceneComposite() {
+  using Fast::Deko3d::IsPicaSceneCompositeDrawForPost;
+  // Composite: a copy of an unprocessed 3D scene over (nearly) the whole target.
+  Require(IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              IsPicaSceneCompositeDrawForPost(true, true, false, -40, -60, 1200, 2040, 1080U, 1920U) &&
+              IsPicaSceneCompositeDrawForPost(true, true, false, 54, 96, 1026, 1824, 1080U, 1920U),
+          "scene composite: a fullscreen copy of an unprocessed 3D scene arms the post pass");
+  Require(!IsPicaSceneCompositeDrawForPost(true, false, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(false, true, false, 0, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, true, 0, 0, 1080, 1920, 1080U, 1920U),
+          "scene composite: a processed copy, no copy, or a depth-only draw never arms it");
+  Require(!IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 540, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 200, 0, 1080, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1700, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 0, 1920, 1080U, 1920U) &&
+              !IsPicaSceneCompositeDrawForPost(true, true, false, 0, 0, 1080, 1920, 0U, 1920U),
+          "scene composite: partial copies (wipe patches, icons) and empty viewports do not");
+  {
+    struct Surface {
+      Fast::PicaRawCopy::CopySurfaceMeta Meta;
+    };
+    std::map<uint64_t, Surface> surfaces;
+    surfaces[1].Meta.Unprocessed3d = true;
+    surfaces[2].Meta.Unprocessed3d = false;
+    Fast::PicaRawCopy::CopyConsumerResolution direct;
+    direct.DirectBind = true;
+    direct.DirectSurfaceIdentity = 1;
+    Fast::PicaRawCopy::CopyConsumerResolution processed = direct;
+    processed.DirectSurfaceIdentity = 2;
+    Fast::PicaRawCopy::CopyConsumerResolution lost = direct;
+    lost.DirectSurfaceIdentity = 9;
+    Fast::PicaRawCopy::CopyConsumerResolution groups;
+    groups.Groups.resize(2);
+    groups.Groups[0].SurfaceIdentity = 2;
+    groups.Groups[1].SurfaceIdentity = 1;
+    Fast::PicaRawCopy::CopyConsumerResolution groupsProcessed;
+    groupsProcessed.Groups.resize(1);
+    groupsProcessed.Groups[0].SurfaceIdentity = 2;
+    using Fast::PicaRawCopy::CopyResolutionCarriesUnprocessed3d;
+    Require(CopyResolutionCarriesUnprocessed3d(direct, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(processed, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(lost, surfaces) &&
+                CopyResolutionCarriesUnprocessed3d(groups, surfaces) &&
+                !CopyResolutionCarriesUnprocessed3d(groupsProcessed, surfaces) &&
+                !Fast::PicaRawCopy::CopySurfaceMeta{}.Unprocessed3d,
+            "raw copy: unprocessed 3D is carried through direct binds and region groups, lost surfaces count as processed");
+  }
+}
+
+// The named looks of config/post_tune (look=cinematic|neutral|scifi).
+void TestPostTuneLooks() {
+  // Named looks. No look key, look=cinematic, look=default and an unknown look keep the cinematic look.
+  using Fast::Deko3d::ParsePicaPostTuning;
+  const auto cinematic = ParsePicaPostTuning("");
+  const auto same = [](const Fast::Deko3d::PicaPostTuning& a, const Fast::Deko3d::PicaPostTuning& b) {
+    return a.Lift == b.Lift && a.GiStrength == b.GiStrength && a.Ao == b.Ao && a.AoRadius == b.AoRadius &&
+           a.AoGain == b.AoGain && a.Exposure == b.Exposure && a.Gamma == b.Gamma &&
+           a.Saturation == b.Saturation && a.Vibrance == b.Vibrance && a.SharpenStrength == b.SharpenStrength &&
+           a.BloomMix == b.BloomMix && a.LightroomStrength == b.LightroomStrength && a.AoFar == b.AoFar;
+  };
+  Require(same(ParsePicaPostTuning("look=cinematic"), cinematic) &&
+              same(ParsePicaPostTuning("look=default"), cinematic) &&
+              same(ParsePicaPostTuning("look=vibrant"), cinematic) &&
+              same(Fast::Deko3d::PicaPostTuningForLook(Fast::Deko3d::PicaPostLook::Cinematic), cinematic) &&
+              cinematic.Gamma == 1.271F && cinematic.LightroomStrength == 1.0F,
+          "post look: the default, look=cinematic and unknown looks use the cinematic preset");
+  const auto neutral = ParsePicaPostTuning("look=neutral");
+  Require(neutral.Exposure == 1.0F && neutral.Gamma == 1.0F && neutral.Saturation == 0.0F &&
+              neutral.LightroomStrength == 0.0F && neutral.Lift == 1.0F &&
+              neutral.Vibrance == cinematic.Vibrance && neutral.SharpenStrength == cinematic.SharpenStrength &&
+              neutral.BloomMix == cinematic.BloomMix && neutral.Ao == cinematic.Ao &&
+              neutral.GiStrength == cinematic.GiStrength,
+          "post look: neutral drops the tone and hue shifts only");
+  const auto scifi = ParsePicaPostTuning("look=scifi");
+  Require(scifi.Gamma == 1.0F && scifi.LightroomStrength == 0.0F && scifi.GiStrength == 0.25F && scifi.Ao == 0.9F &&
+              scifi.AoRadius == 3.5F && scifi.AoGain == 0.4F && scifi.BloomMix == 0.2F,
+          "post look: scifi is neutral plus its GI, AO and bloom values");
+  const auto overridden = ParsePicaPostTuning("gamma=1.1 look=neutral bloom=0");
+  Require(overridden.Gamma == 1.1F && overridden.BloomMix == 0.0F && overridden.Saturation == 0.0F,
+          "post look: keys override the look wherever they stand in the line");
+  // The neutral look's post params are what the shader's uniform skips test for
+  // (gamma 1, saturation 0, lift 1: no pow(), no divides).
+  const auto uv = Fast::Deko3d::PlanPicaScanoutUv(true, 1080U, 1920U, 1088U, 1920U);
+  const auto neutralPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, neutral);
+  const auto cinematicPost = Fast::Deko3d::BuildPicaScanoutPostParams(uv, true, true, true, cinematic);
+  Require(neutralPost.Gamma == 1.0F && neutralPost.Saturation == 0.0F && neutralPost.Lift == 1.0F &&
+              neutralPost.Lightroom == 0.0F && neutralPost.Exposure == 1.0F && cinematicPost.Gamma == 1.271F &&
+              cinematicPost.Saturation == -0.12F && cinematicPost.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
+              cinematicPost.Lightroom == 1.0F,
+          "post look: neutral params take the shader's identity fast paths, cinematic keeps the full grade");
+}
+
+// Wave 21: Tegra X1 early-out of scanout_post_fsh.glsl's depth crease AO.
+void TestScanoutPostAoEarlyOut() {
+  // AO early-out (scanout_post_fsh.glsl CreaseAo): skipping the 8 taps where the
+  // far weight is 0 gives exactly the full computation's result.
+  {
+    const float pivot = 1.0F;
+    const float far = Fast::Deko3d::kPicaAoFarFade;
+    const float gain = Fast::Deko3d::kPicaAoGain * Fast::Deko3d::kPicaAoGainScale;
+    const float maxRel = Fast::Deko3d::kPicaAoMaxRelative;
+    int skipped = 0;
+    int checked = 0;
+    for (int i = 0; i <= 200; ++i) {
+      const float d0 = 0.95F + 0.05F * static_cast<float>(i) / 200.0F;
+      for (int k = 0; k < 4; ++k) {
+        std::array<float, 8> taps{};
+        for (size_t t = 0; t < taps.size(); ++t) {
+          const float wobble = 0.0004F * static_cast<float>(((t * 7U + static_cast<size_t>(k) * 3U) % 5U)) - 0.0008F;
+          taps[t] = std::min(1.0F, d0 + wobble);
+        }
+        float sum = 0.0F;
+        for (size_t p = 0; p < 4U; ++p) {
+          sum += Fast::Deko3d::PicaAoPairOcclusion(d0, taps[2U * p], taps[2U * p + 1U], pivot, 1.0F, gain, maxRel);
+        }
+        const float full = std::clamp(sum * (1.0F / 3.0F), 0.0F, 1.0F) * Fast::Deko3d::PicaAoFarWeight(d0, pivot, far);
+        const float fast = Fast::Deko3d::PicaAoCreaseOcclusion(d0, taps, pivot, 1.0F, gain, maxRel, far);
+        Require(fast == full, "AO early-out: identical to the full crease AO");
+        skipped += Fast::Deko3d::PicaAoFarWeight(d0, pivot, far) <= 0.0F ? 1 : 0;
+        ++checked;
+      }
+    }
+    Require(skipped > 0 && skipped < checked, "AO early-out: the sweep covers skipped (far) and computed pixels");
+  }
+}
+
+static void TestBloomBytesAndPostSettle() {
+  // Bloom bytes join LiveTargetBytes only once both images exist: a failure
+  // of the second image releases nothing and leaves other targets' bytes.
+  uint64_t live = 1000U;
+  uint64_t peak = 1000U;
+  uint64_t owned = 0U;
+  uint64_t pending = 300U; // image 0 placed; image 1 fails before the commit
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U && owned == 0U && pending == 300U,
+          "bloom bytes: a partial failure's release keeps the other targets' live bytes");
+  pending += 300U;
+  Fast::Deko3d::CommitPicaGroupBytes(live, peak, owned, pending);
+  Require(live == 1600U && peak == 1600U && owned == 600U, "bloom bytes: both images commit 600 bytes at once");
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U && peak == 1600U && owned == 0U, "bloom bytes: a release takes back exactly the commit");
+  Fast::Deko3d::ReleasePicaGroupBytes(live, owned);
+  Require(live == 1000U, "bloom bytes: a second release is a no-op");
+  uint64_t small = 100U;
+  uint64_t big = 600U;
+  Fast::Deko3d::ReleasePicaGroupBytes(small, big);
+  Require(small == 0U && big == 0U, "bloom bytes: a release never wraps the live total");
+
+  // A failed post pass settles the target (FxaaAppliedSinceClear = true): no
+  // retry on later HUD draws of the same clear.
+  Require(Fast::Deko3d::PicaPostPassDue(true, false, true), "post pass: due after 3D draws");
+  Require(!Fast::Deko3d::PicaPostPassDue(true, true, true), "post pass: settled (ran or failed) is not retried");
+  Require(!Fast::Deko3d::PicaPostPassDue(false, false, true) && !Fast::Deko3d::PicaPostPassDue(true, false, false),
+          "post pass: not due without 3D draws or with the pass off");
+}
+
+// Tegra X1 two-pair AO, one-sided step rejection (config/post_tune
+// aopairs=2|4 aoasym=X), DRS primary-transfer eligibility restoration, and
+// alloc-sized bloom sub-rect reuse across dynamic-resolution steps.
+void TestScanoutPostAoTwoPairAndAsym() {
+  using Fast::Deko3d::PicaAoPairOcclusion;
+  const float pivot = 1.0F;
+  const float gain = Fast::Deko3d::kPicaAoGain * Fast::Deko3d::kPicaAoGainScale;
+  const float maxRel = Fast::Deko3d::kPicaAoMaxRelative;
+  {
+    const auto tuning = Fast::Deko3d::ParsePicaPostTuning("");
+    Require(tuning.AoPairs == 2U && tuning.AoAsym == 0.03F,
+            "AO X1: defaults to two diagonal pairs (-44% depth fetches) and aoasym=0.03 halo rejection");
+    const Fast::Deko3d::PicaScanoutUvParams uv{};
+    auto post = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(post, tuning, 0.01F, 0.01F);
+    Require(post.AoStrength > 0.0F && post.AoPairMode == 1.0F && post.AoAsymLimit == 0.03F,
+            "AO X1: default AO uploads pica_post6 = (1, 0.03) for fast two-pair diagonal AO");
+    const auto fourPair = Fast::Deko3d::ParsePicaPostTuning("aopairs=4 aoasym=0");
+    auto post4 = BuildPicaScanoutPostParams(uv, true, true, true);
+    Fast::Deko3d::EnablePicaScanoutPostAo(post4, fourPair, 0.01F, 0.01F);
+    Require(fourPair.AoPairs == 4U && fourPair.AoAsym == 0.0F && post4.AoPairMode == 0.0F &&
+                post4.AoAsymLimit == 0.0F,
+            "AO X1: explicit aopairs=4 aoasym=0 restores four-pair path for A/B comparison");
+    const auto bad = Fast::Deko3d::ParsePicaPostTuning("aopairs=3 aoasym=2");
+    Require(bad.AoPairs == Fast::Deko3d::kPicaAoDefaultPairs && bad.AoAsym == Fast::Deko3d::kPicaAoDefaultAsym,
+            "AO X1: out-of-range aopairs / aoasym keep defaults");
+  }
+  // asymLimit 0 is the old pair function bit for bit.
+  {
+    int checked = 0;
+    for (int i = 0; i <= 64; ++i) {
+      const float d0 = 0.9F + 0.0015F * static_cast<float>(i);
+      for (int k = -8; k <= 8; ++k) {
+        const float da = std::min(1.0F, d0 + 0.0003F * static_cast<float>(k));
+        const float db = std::min(1.0F, d0 - 0.0002F * static_cast<float>(k) - 0.0004F);
+        Require(PicaAoPairOcclusion(d0, da, db, pivot, 1.0F, gain, maxRel) ==
+                    PicaAoPairOcclusion(d0, da, db, pivot, 1.0F, gain, maxRel, 0.0F),
+                "AO X1: aoasym off leaves the pair occlusion unchanged");
+        ++checked;
+      }
+    }
+    Require(checked > 1000, "AO X1: identity sweep ran");
+  }
+  // Silhouette halo: a wall pixel (z = 10.5) next to a block 5% nearer (z = 10).
+  {
+    const auto zwOf = [](float z) { return 1.0F - 1.0F / z; };
+    const float wall = zwOf(10.5F);
+    const float block = zwOf(10.0F);
+    const float halo = PicaAoPairOcclusion(wall, block, wall, pivot, 1.0F, gain, maxRel);
+    const float haloCut = PicaAoPairOcclusion(wall, block, wall, pivot, 1.0F, gain, maxRel, 0.03F);
+    Require(halo > 0.5F && haloCut == 0.0F, "AO X1: aoasym drops the one-sided step that makes the block halo");
+    const float dc = zwOf(10.1F);
+    const float dt = zwOf(10.0F);
+    Require(PicaAoPairOcclusion(dc, dt, dt, pivot, 1.0F, gain, maxRel, 0.03F) ==
+                    PicaAoPairOcclusion(dc, dt, dt, pivot, 1.0F, gain, maxRel) &&
+                PicaAoPairOcclusion(dc, dt, dc, pivot, 1.0F, gain, maxRel, 0.03F) ==
+                    PicaAoPairOcclusion(dc, dt, dc, pivot, 1.0F, gain, maxRel),
+            "AO X1: aoasym keeps small creases (wall-floor corners)");
+    Require(PicaAoPairOcclusion(0.9F, 0.896F, 0.904F, pivot, 1.0F, gain, maxRel, 0.03F) == 0.0F,
+            "AO X1: aoasym gives planes no occlusion");
+  }
+  // Two diagonal pairs vs four pairs on linear axis and 45-degree creases.
+  {
+    const float d0 = 0.9F;
+    const float e0 = pivot - d0;
+    const float k = 0.01F * e0;
+    const float s = 0.70710678F;
+    const std::array<float, 8> axis4 = {d0, d0, d0 - k, d0 - k, d0 - k * s, d0 - k * s, d0 - k * s, d0 - k * s};
+    const std::array<float, 4> axis2 = {d0 - k, d0 - k, d0 - k, d0 - k};
+    const float a4 = Fast::Deko3d::PicaAoCreaseOcclusion(d0, axis4, pivot, 1.0F, gain, maxRel, 0.0F);
+    const float a2 = Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(d0, axis2, pivot, 1.0F, gain, maxRel, 0.0F);
+    Require(a4 > 0.2F && std::fabs(a2 - a4) < 1.0e-3F,
+            "AO X1: two diagonal pairs match four pairs on an axis-aligned crease");
+    const std::array<float, 8> diag4 = {d0 - k * s, d0 - k * s, d0 - k * s, d0 - k * s, d0, d0, d0 - k, d0 - k};
+    const float q = k * 1.41421356F;
+    const std::array<float, 4> diag2 = {d0, d0, d0 - q, d0 - q};
+    const float g4 = Fast::Deko3d::PicaAoCreaseOcclusion(d0, diag4, pivot, 1.0F, gain, maxRel, 0.0F);
+    const float g2 = Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(d0, diag2, pivot, 1.0F, gain, maxRel, 0.0F);
+    Require(g2 > 0.65F * g4 && g2 <= g4, "AO X1: a 45 degree crease keeps about 0.71 of the four-pair AO");
+    const std::array<float, 4> sky = {1.0F, 1.0F, 1.0F, 1.0F};
+    Require(Fast::Deko3d::PicaAoDiagonalCreaseOcclusion(0.9995F, sky, pivot, 1.0F, gain, maxRel,
+                                                        Fast::Deko3d::kPicaAoFarFade) == 0.0F,
+            "AO X1: two-pair AO keeps the far-fade early-out");
+  }
+  // Shared-target DRS eligibility restoration after primary top-screen transfer.
+  {
+    Require(Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(512U, 400U, 512U, 400U) &&
+                Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(240U, 400U, 240U, 400U) &&
+                !Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(240U, 320U, 240U, 400U) &&
+                !Fast::Deko3d::ResolvePicaTargetDynamicEligibleAfterPrimary(512U, 320U, 512U, 400U),
+            "DRS primary promotion restores DynamicEligible for top targets (shared 512x400, 240x400) only");
+  }
+  // Alloc-sized DRS bloom plan: AllocWidth/AllocHeight stay invariant across DRS steps.
+  {
+    const auto full = Fast::Deko3d::PlanPicaBloom(1536U, 1280U, 1536U, 1280U);
+    const auto drs2 = Fast::Deko3d::PlanPicaBloom(1024U, 854U, 1536U, 1280U);
+    Require(full.AllocWidth == drs2.AllocWidth && full.AllocHeight == drs2.AllocHeight &&
+                drs2.Width < drs2.AllocWidth && drs2.Height < drs2.AllocHeight &&
+                drs2.SigmaU < full.SigmaU && drs2.SigmaV < full.SigmaV,
+            "DRS bloom: alloc size stays invariant while active sub-rect and sigma scale with DRS content");
+    const Fast::Deko3d::PicaScanoutUvParams uv =
+        Fast::Deko3d::PlanPicaScanoutUv(true, 1024U, 854U, 1536U, 1280U);
+    const auto blurU = Fast::Deko3d::BuildPicaBloomPassParams(uv, true, drs2, 1);
+    Require(std::fabs(blurU.Uv.ScaleU - static_cast<float>(drs2.Width) / static_cast<float>(drs2.AllocWidth)) < 1e-5F &&
+                blurU.Uv.MaxU < blurU.Uv.ScaleU && blurU.Uv.MinU > 0.0F &&
+                std::fabs(blurU.StepU - 1.0F / static_cast<float>(drs2.AllocWidth)) < 1e-6F,
+            "DRS bloom blur: UV scale, clamp, and step use alloc size and active sub-rect");
+    auto post = BuildPicaScanoutPostParams(uv, false, true, true);
+    Fast::Deko3d::SetPicaScanoutPostBloomSubrect(post, drs2);
+    const float expectedMinU = 0.5F / static_cast<float>(drs2.AllocWidth);
+    const float expectedMaxU = (static_cast<float>(drs2.Width) - 0.5F) / static_cast<float>(drs2.AllocWidth);
+    Require(std::fabs((post.BloomUvScaleU - post.BloomUvMaxU) - expectedMinU) < 1e-5F &&
+                std::fabs(post.BloomUvMaxU - expectedMaxU) < 1e-5F,
+            "DRS bloom composite: pica_post7 encodes exact sub-rect scale and [min, max] clamp");
+  }
+}
+
+void TestPendingFragmentPolicyAndZeroPopIn() {
+  using namespace Fast::Deko3d;
+  Require(ParsePendingFragmentPolicy("") == PendingFragmentPolicy::Uber &&
+              ParsePendingFragmentPolicy("1") == PendingFragmentPolicy::Uber &&
+              ParsePendingFragmentPolicy("uber") == PendingFragmentPolicy::Uber,
+          "default pending fragment policy uses ready uber fallback to prevent invisible models");
+  Require(ParsePendingFragmentPolicy("skip") == PendingFragmentPolicy::Skip,
+          "explicit skip restores legacy skip-while-compiling mode");
+  Require(ParsePendingFragmentPolicy("block") == PendingFragmentPolicy::Block,
+          "explicit block enables synchronous console compilation");
+  Require(ShouldSyncSpecializedFragment(true, false, false, false) &&
+              ShouldSyncSpecializedFragment(false, true, false, false) &&
+              ShouldSyncSpecializedFragment(false, false, true, false) &&
+              ShouldSyncSpecializedFragment(false, false, false, true),
+          "specialized fragment sync engages on stencil, block, transitions, and frame 1 after black cut");
+  Require(!ShouldSyncSpecializedFragment(false, false, false, false),
+          "mid-gameplay frames never block on specialized fragment compiles");
+  Require(IsPostGapFirstSceneFrame(10U, ~uint64_t{0}) && IsPostGapFirstSceneFrame(20U, 15U),
+          "boot/reset and multi-frame zero-draw cuts arm first-scene-frame sync");
+  Require(!IsPostGapFirstSceneFrame(10U, 9U) && !IsPostGapFirstSceneFrame(10U, 8U) &&
+              !IsPostGapFirstSceneFrame(10U, 7U) && !IsPostGapFirstSceneFrame(10U, 6U),
+          "steady 60/30/20/15 Hz gameplay cadences do not false-trigger first-scene-frame sync");
+  Require(PickPicaProgram(true, false, true) == PicaProgramPick::Uber,
+          "pending specialized fragment falls back to ready uber instead of dropping the draw");
+}
+
+void TestDeko3dConfigDirIndex() {
+  namespace fs = std::filesystem;
+  const std::string prevRoot(Fast::Deko3d::SwitchRootDir());
+  const fs::path root = fs::temp_directory_path() / "sm3dl_deko3d_config_index_test";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "config", ec);
+  {
+    std::ofstream out(root / "config" / "fxaa");
+    out << "1\n";
+  }
+  Fast::Deko3d::SetSwitchRootDir(root.string());
+  Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "existing config/fxaa detected");
+  Require(Fast::Deko3d::ConfigFilePresent("config/fxaa"), "config/ prefix stripped cleanly");
+  Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "missing config/deko3d_zcull avoided without SD open");
+  // Live file creation tracked via NoteConfigFileChange without rescanning.
+  Fast::Deko3d::NoteConfigFileChange((root / "config" / "deko3d_zcull").string(), true);
+  Require(Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "NoteConfigFileChange adds new config entry");
+  Fast::Deko3d::NoteConfigFileChange("fxaa", false);
+  Require(!Fast::Deko3d::ConfigFilePresent("fxaa"), "NoteConfigFileChange removes deleted config entry");
+  // Explicit invalidation rescans disk state cleanly.
+  Fast::Deko3d::InvalidateConfigDirIndex();
+  Require(Fast::Deko3d::ConfigFilePresent("fxaa"), "InvalidateConfigDirIndex restores actual disk entry");
+  Require(!Fast::Deko3d::ConfigFilePresent("deko3d_zcull"), "InvalidateConfigDirIndex clears transient entry");
+  fs::remove_all(root, ec);
+  Fast::Deko3d::SetSwitchRootDir(prevRoot);
+}
+
 int main() {
+  TestDeko3dConfigDirIndex();
+  TestPendingFragmentPolicyAndZeroPopIn();
+  TestBloomBytesAndPostSettle();
+  TestPostPassSceneComposite();
+  TestPostTuneLooks();
+  TestScanoutPostAoEarlyOut();
+  TestScanoutPostAoTwoPairAndAsym();
   TestGlyphOutlinePlan();
   TestStageFallbackWhilePrimaryCompiles();
   TestPreservedScanoutFlipAndUploadBudget();
@@ -2366,6 +3478,12 @@ int main() {
   TestTransferAndScanout();
   TestLogSchedule();
   TestUiPlan();
+  Require(Fast::kDeko3dAsyncThumbWidth == 240U &&
+              Fast::kDeko3dAsyncThumbHeight == 135U &&
+              Fast::kDeko3dAsyncThumbRgbaBytes == 129600U &&
+              Fast::Deko3dAsyncThumbStagingBytes(4096U) == 131072U &&
+              Fast::Deko3dAsyncThumbStagingBytes(256U) == 129792U,
+          "async rewind thumbnail target dimensions and staging alignment");
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

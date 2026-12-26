@@ -376,8 +376,11 @@ RunUntilGuestWait(Sm3dlNativeGame::NativeA32Process &process,
     if (applySecondaryDeadline()) return result;
     // A spinning foreground thread (ForegroundSpinSlices, ctr_title_profile.h)
     // also lets the host deliver them; the next run starts with the
-    // highest-priority ready thread.
-    if (gForegroundSpinSlices != 0U && ++foregroundSlices >= gForegroundSpinSlices) {
+    // highest-priority ready thread. Cap wall-clock spin time at 14 ms so
+    // heavy LZSS/archive decompression yields smoothly without 350+ ms stalls.
+    if (gForegroundSpinSlices != 0U &&
+        (++foregroundSlices >= gForegroundSpinSlices ||
+         (std::chrono::steady_clock::now() - waitStart) >= std::chrono::milliseconds(14))) {
       gForegroundSpinYielded = true;
       return result;
     }
@@ -491,6 +494,7 @@ void NativeA32WindowSession::Run() {
 
 NativeA32WindowSession::~NativeA32WindowSession() {
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+  Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
@@ -535,6 +539,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 
 void NativeA32WindowSession::Finish() {
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+  Sm3dlNativeGame::ReleaseAutoSavestateResources();
   StarboardCtr::HdRumble::Shutdown();
   Sm3dlA32Window::ShutdownNativeA32WindowInput();
   Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();

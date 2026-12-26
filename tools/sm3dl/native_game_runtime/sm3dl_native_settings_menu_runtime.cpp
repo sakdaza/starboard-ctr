@@ -13,10 +13,24 @@
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "sm3dl_host_audio_stream.h"
 #include "sm3dl_native_a32_dsp_hle.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_runtime_toggles.h"
 #include "starboard_ui_i18n.h"
 #include "starboard_ui_sfx.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#endif
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#include <imstb_truetype.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -38,6 +52,10 @@
 #include <iterator>
 #include <sstream>
 #include <utility>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <dirent.h>
+#endif
 
 namespace Sm3dlNativeGame::SettingsMenuRuntime {
 namespace {
@@ -141,17 +159,34 @@ std::string FormatSavestateTimestamp(std::filesystem::file_time_type ftime) {
         return "Saved";
     }
 #endif
-    char buf[32]{};
-    if (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday) {
-        std::snprintf(buf, sizeof(buf), "Saved  %02d:%02d", fileTm.tm_hour, fileTm.tm_min);
-    } else {
-        static constexpr const char* kMonths[12]{
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        const char* mon = (fileTm.tm_mon >= 0 && fileTm.tm_mon < 12) ? kMonths[fileTm.tm_mon] : "???";
-        std::snprintf(buf, sizeof(buf), "Saved  %s %02d", mon, fileTm.tm_mday);
+    const bool sameDay = (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday);
+    return FormatSavestateSlotTimestamp(
+        fileTm.tm_hour, fileTm.tm_min, fileTm.tm_mon, fileTm.tm_mday, sameDay);
+}
+
+std::string FormatAutoSavestateTimestamp(std::filesystem::file_time_type ftime) {
+    using namespace std::chrono;
+    const auto nowSys = system_clock::now();
+    const auto sctp = time_point_cast<system_clock::duration>(
+        ftime - std::filesystem::file_time_type::clock::now() + nowSys);
+    const std::time_t tt = system_clock::to_time_t(sctp);
+    const std::time_t nowTt = system_clock::to_time_t(nowSys);
+    std::tm fileTm{};
+    std::tm nowTm{};
+#if defined(_WIN32)
+    if (localtime_s(&fileTm, &tt) != 0 || localtime_s(&nowTm, &nowTt) != 0) {
+        return "Saved";
     }
-    return std::string(buf);
+#else
+    if (localtime_r(&tt, &fileTm) == nullptr || localtime_r(&nowTt, &nowTm) == nullptr) {
+        return "Saved";
+    }
+#endif
+    const int64_t ageSec = static_cast<int64_t>(nowTt - tt);
+    const bool sameDay = (fileTm.tm_year == nowTm.tm_year && fileTm.tm_yday == nowTm.tm_yday);
+    return FormatRewindSnapshotTimestamp(
+        ageSec, fileTm.tm_hour, fileTm.tm_min, fileTm.tm_sec,
+        fileTm.tm_mon, fileTm.tm_mday, sameDay);
 }
 
 Row OnOff(std::string key, std::string label, Applies when, bool configuredOn, uint32_t bit,
@@ -182,6 +217,7 @@ void WriteSettingFile(const std::string& path, const std::optional<std::string>&
     }
 #if defined(__SWITCH__)
     Sm3dlNativeGame::NoteSwitchBootConfigFileChange(path, text.has_value());
+    Fast::Deko3d::NoteConfigFileChange(path, text.has_value());
 #endif
 }
 
@@ -259,8 +295,39 @@ void RefreshSavestateSlotCache(State& state) {
         info.Occupied = false;
         info.StatusText = "Empty";
     }
-    if (state.Savestates == nullptr) return;
+    state.RewindSnapshots.clear();
+    state.RewindAtlasDirty = true;
+    if (state.Savestates == nullptr) {
+        state.RewindSelectedIndex = 0;
+        state.RewindScrollPos = 0.0F;
+        return;
+    }
+    std::unordered_set<std::string> dirFiles;
+    bool haveDirListing = false;
+#if !defined(_WIN32)
+    if (!state.Savestates->Directory().empty()) {
+        if (DIR* dir = ::opendir(state.Savestates->Directory().c_str())) {
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                dirFiles.emplace(raw);
+            }
+            ::closedir(dir);
+            haveDirListing = true;
+        } else if (errno == ENOENT) {
+            // Directory does not exist yet: all non-fixed slots are empty.
+            haveDirListing = true;
+        }
+    }
+#endif
     for (int i = 0; i < kSavestateSlotCount; ++i) {
+        const bool usesFixedSlot = (i == 0 && !state.Savestates->FixedSlot().empty());
+        if (haveDirListing && !usesFixedSlot &&
+            !dirFiles.contains(std::string(kSavestateSlotFiles[static_cast<size_t>(i)]))) {
+            continue;
+        }
         const auto path = SavestateSlotPath(*state.Savestates, i);
         std::error_code ec;
         const bool exists = std::filesystem::is_regular_file(path, ec) && !ec;
@@ -274,17 +341,66 @@ void RefreshSavestateSlotCache(State& state) {
             slot.StatusText = "Empty";
         }
     }
+    bool anyAutoFilePresent = !haveDirListing;
+    if (haveDirListing) {
+        for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
+            if (dirFiles.contains(AutoSaveFileNameForRingIndex(i))) {
+                anyAutoFilePresent = true;
+                break;
+            }
+        }
+    }
+    if (anyAutoFilePresent) {
+        const auto autoEntries = state.Savestates->ListAutoSavesNewestFirst(state.AutoSaveMaxKeep);
+        state.RewindSnapshots.reserve(autoEntries.size());
+        for (const auto& entry : autoEntries) {
+            if (!entry.Occupied) continue;
+            State::AutoSavestateSlotInfo info;
+            info.Occupied = true;
+            info.RingIndex = entry.RingIndex;
+            info.FilePath = entry.Path;
+            info.ThumbnailPath = entry.ThumbnailPath;
+            info.HasThumbnail = entry.HasThumbnail;
+            info.StatusText = FormatAutoSavestateTimestamp(entry.Modified);
+            state.RewindSnapshots.push_back(std::move(info));
+        }
+    }
+    if (state.RewindSnapshots.empty()) {
+        state.RewindSelectedIndex = 0;
+        state.RewindScrollPos = 0.0F;
+    } else {
+        const int maxIdx = static_cast<int>(state.RewindSnapshots.size()) - 1;
+        state.RewindSelectedIndex = std::clamp(state.RewindSelectedIndex, 0, maxIdx);
+        state.RewindScrollPos = std::clamp(state.RewindScrollPos, 0.0F, static_cast<float>(maxIdx));
+    }
+}
+
+void PersistAutoSaveIntervalSeconds(State& state, int seconds, bool writeConfig = true) {
+    const int clamped = ClampAutoSaveIntervalSeconds(seconds);
+    state.AutoSaveIntervalSeconds = clamped;
+    if (clamped <= 0) {
+        Sm3dlNativeGame::ReleaseAutoSavestateResources();
+    }
+    const int presetIdx = AutoSaveIntervalPresetIndex(clamped);
+    (void)state.TheMenu.SyncRowValue("autosave_interval_sec", presetIdx >= 0 ? presetIdx : 1);
+    if (writeConfig && !state.ConfigDirectory.empty()) {
+        WriteSettingFile(state.ConfigDirectory + "autosave_interval_sec",
+                         clamped > 0 ? std::optional<std::string>(std::to_string(clamped)) : std::nullopt);
+        // Remove legacy minute file so seconds preference always takes authority.
+        WriteSettingFile(state.ConfigDirectory + "autosave_interval_min", std::nullopt);
+    }
+    state.LogLines.push_back("autosave_interval_sec=" + std::to_string(clamped));
 }
 
 void BumpLiveDisplayRevision(State& state) noexcept {
     state.LiveDisplayRevision.fetch_add(1U, std::memory_order_release);
 }
 
-void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slotIndex,
-                               bool fromMenu = true) {
-    if (state.Savestates == nullptr) return;
-    const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
-    const auto path = SavestateSlotPath(*state.Savestates, slot);
+void QueueInteractiveSavestatePath(State& state, SavestateRequestKind kind,
+                                   const std::filesystem::path& path,
+                                   std::string logTag,
+                                   bool fromMenu = true) {
+    if (state.Savestates == nullptr || path.empty()) return;
     const bool hotCacheLoad =
         kind == SavestateRequestKind::Load && Sm3dlNativeGame::HasHotSavestateCache(path);
     if (hotCacheLoad) {
@@ -302,59 +418,61 @@ void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slot
     if (fromMenu) {
         state.TheMenu.SetOpen(false);
         state.CloseWaitButtonRelease = true;
+        ReleaseRewindAtlas(state);
     }
-    state.LogLines.push_back(
-        std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
-                                                       : "savestate_load=slot_") +
-        std::to_string(slot));
+    state.LogLines.push_back(std::move(logTag));
 }
 
-bool CopyQuickSavestateToSlot(State& state, int targetSlot) {
-    if (state.Savestates == nullptr || targetSlot < 1 || targetSlot >= kSavestateSlotCount) {
+void QueueInteractiveSavestate(State& state, SavestateRequestKind kind, int slotIndex,
+                               bool fromMenu = true) {
+    if (state.Savestates == nullptr) return;
+    const int slot = std::clamp(slotIndex, 0, kSavestateSlotCount - 1);
+    const auto path = SavestateSlotPath(*state.Savestates, slot);
+    QueueInteractiveSavestatePath(
+        state, kind, path,
+        std::string(kind == SavestateRequestKind::Save ? "savestate_save=slot_"
+                                                       : "savestate_load=slot_") +
+            std::to_string(slot),
+        fromMenu);
+}
+
+bool CopySavestateToManualSlot(State& state, int sourceAutoIdx, int targetSlot) {
+    const bool fromAuto = (sourceAutoIdx >= 0 &&
+                           static_cast<size_t>(sourceAutoIdx) < state.RewindSnapshots.size());
+    const int minTarget = fromAuto ? 0 : 1;
+    if (state.Savestates == nullptr || targetSlot < minTarget || targetSlot >= kSavestateSlotCount) {
         return false;
     }
     (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
-    const auto srcPath = SavestateSlotPath(*state.Savestates, 0);
+    const auto srcPath = fromAuto
+                             ? state.RewindSnapshots[static_cast<size_t>(sourceAutoIdx)].FilePath
+                             : SavestateSlotPath(*state.Savestates, 0);
     const auto dstPath = SavestateSlotPath(*state.Savestates, targetSlot);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(srcPath, ec) || ec) {
-        SetStatusToast(state, "Quick slot is empty", 2.4F);
+    if (srcPath.empty() || !std::filesystem::is_regular_file(srcPath, ec) || ec) {
+        SetStatusToast(state, fromAuto ? "Auto slot is empty" : "Quick slot is empty", 2.4F);
         return false;
     }
-    if (!dstPath.parent_path().empty()) {
-        std::filesystem::create_directories(dstPath.parent_path(), ec);
-    }
-    auto tmpPath = dstPath;
-    tmpPath += ".copy-tmp";
-    std::filesystem::remove(tmpPath, ec);
-    ec.clear();
-    std::filesystem::copy_file(srcPath, tmpPath, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
-        std::filesystem::remove(tmpPath, ec);
-        SetStatusToast(state, "Could not copy Quick save", 2.6F);
-        return false;
-    }
-    std::filesystem::rename(tmpPath, dstPath, ec);
-    if (ec) {
-        std::error_code rmEc;
-        std::filesystem::remove(dstPath, rmEc);
-        ec.clear();
-        std::filesystem::rename(tmpPath, dstPath, ec);
-    }
-    if (ec) {
-        std::error_code rmEc;
-        std::filesystem::remove(tmpPath, rmEc);
-        SetStatusToast(state, "Could not copy Quick save", 2.6F);
+    std::string copyErr;
+    if (!SavestateLibrary::CopySavestateFileAtomically(srcPath, dstPath, &copyErr)) {
+        SetStatusToast(state,
+                       fromAuto ? "Could not copy Auto save" : "Could not copy Quick save",
+                       2.6F);
         return false;
     }
     Sm3dlNativeGame::ClearHotSavestateCache();
     RefreshSavestateSlotCache(state);
     StarboardCtr::HdRumble::TriggerPreset(
         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
-    SetStatusToast(state,
-                   std::string("Copied Quick to ") + kSavestateSlotLabels[static_cast<size_t>(targetSlot)],
-                   2.6F);
-    state.LogLines.push_back("savestate_copy_quick=slot_" + std::to_string(targetSlot));
+    const char* dstLabel = kSavestateSlotLabels[static_cast<size_t>(targetSlot)];
+    if (fromAuto) {
+        SetStatusToast(state, std::string("Copied snapshot to ") + dstLabel, 2.6F);
+        state.LogLines.push_back("savestate_copy_rewind_" + std::to_string(sourceAutoIdx) +
+                                 "=slot_" + std::to_string(targetSlot));
+    } else {
+        SetStatusToast(state, std::string("Copied Quick to ") + dstLabel, 2.6F);
+        state.LogLines.push_back("savestate_copy_quick=slot_" + std::to_string(targetSlot));
+    }
     return true;
 }
 
@@ -693,7 +811,7 @@ std::vector<Row> MakeRows() {
         // "0" or absent = Off, "2" or "right" = Bottom right).
         Row row;
         row.Key = row.File = "fps_counter";
-        row.Label = "Show FPS";
+        row.Label = "FPS counter";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::nullopt, 0U},
@@ -741,13 +859,43 @@ std::vector<Row> MakeRows() {
         // Built-in 2D UI & artwork upscaling (on by default: no file = on, 0 = off;
         // skipped automatically per texture whenever a custom HD pack replaces it).
         const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
-        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("ui_upscale", "UI upscaling", Applies::Now, on, Ab::kUiUpscale, std::string("0")));
-    }
-    {
-        // Lightweight scanout FXAA edge smoothing (off by default: no file = off, 1 = on).
-        rows.push_back(OnOff("fxaa", "Smooth edges (FXAA)", Applies::Now,
-                             OnUnlessZero(ReadSetting("fxaa", "SM3DL_FXAA")), Ab::kFxaa));
+        const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
+
+        // Lightweight scanout FXAA edge smoothing (on by default: no file = on, 0 = off;
+        // matches Deko3D mFxaa = true so OTA upgraders stay in sync).
+        const auto fxaaText = ReadSetting("fxaa", "SM3DL_FXAA");
+        const bool fxaaOn = !fxaaText.has_value() || fxaaText->empty() || (*fxaaText)[0] != '0';
+        rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa, std::string("0")));
+
+        // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
+        // grade under the HUD (on by default: no file = on, 0 = off; matches
+        // Deko3D mGrade = true so OTA upgraders stay in sync).
+        const auto postGradeText = ReadSetting("post_grade", "SM3DL_POST_GRADE");
+        const bool postGradeOn = !postGradeText.has_value() || postGradeText->empty() || (*postGradeText)[0] != '0';
+        rows.push_back(OnOff("post_grade", "Remaster grading", Applies::Now, postGradeOn, Ab::kGrade, std::string("0")));
+
+        // The remaster pass's soft bloom and depth crease AO, live on the next
+        // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with
+        // the look by default (no file = on, 0 = off, as the renderer reads
+        // them); a title's default_config may ship either off and
+        // TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
+        // restore that. Neither runs while Remaster grading is off.
+        const auto& hooks = StarboardCtr::GetTitleHooks();
+        Row bloomRow = MakeRemasterPartRow("post_bloom", "Bloom",
+                                           ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
+                                           Ab::kBloom, !hooks.DefaultPostBloomOff);
+        Row aoRow = MakeRemasterPartRow("post_ao", "Ambient occlusion",
+                                        ReadSetting("post_ao", "SM3DL_POST_AO"),
+                                        Ab::kAo, !hooks.DefaultPostAoOff);
+        rows.push_back(std::move(bloomRow));
+        rows.push_back(std::move(aoRow));
+
+        // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
+        // Controls > Sticks & latency).
+        rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+        rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+        rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks & latency", "controls_tuning"));
     }
     {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
@@ -757,7 +905,7 @@ std::vector<Row> MakeRows() {
         Row row;
         row.Key = "hd_textures";
         row.File.clear(); // Persisted manually in Apply().
-        row.Label = "Texture packs";
+        row.Label = "HD textures";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::string("0"), 0U},
@@ -815,10 +963,18 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // Hide in-game HUD during gameplay (default off; shown when paused).
+        // Show in-game HUD during gameplay (default On; persisted via
+        // backwards-compatible config/hide_hud where absent = On, "1" = Off).
         const auto text = ReadSetting("hide_hud", "SM3DL_HIDE_HUD");
-        const bool on = text.has_value() && !IsExplicitOff(text);
-        Row row = OnOff("hide_hud", "Hide HUD", Applies::Now, on, 0U);
+        const bool hideConfigured = text.has_value() && !IsExplicitOff(text);
+        Row row;
+        row.Key = row.File = "hide_hud";
+        row.Label = "Show HUD";
+        row.When = Applies::Now;
+        row.Values = {{"off", std::string("1"), 0U}, {"on", std::nullopt, 0U}};
+        row.Configured = row.Current = hideConfigured ? 0 : 1;
+        row.DefaultValue = 1;
+        row.Resettable = true;
         rows.push_back(std::move(row));
     }
     {
@@ -864,9 +1020,9 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // Dedicated Save states tab: 5 direct slot rows (Quick, Slot 1..4) plus
-        // default-off Quick shortcuts toggle (L3 + L / R). Hidden automatically
-        // when no SavestateLibrary is injected.
+        // Dedicated Save states tab:
+        //  - Manual sub-view: 5 direct slot rows (Quick, Slot 1..4) + Quick slot shortcuts.
+        //  - Rewind sub-view: horizontal Rewind snapshot filmstrip + Auto-save interval + Snapshots kept.
         const bool hasSavestates = Get().Savestates != nullptr;
         for (int s = 0; s < kSavestateSlotCount; ++s) {
             Row slotRow;
@@ -878,6 +1034,66 @@ std::vector<Row> MakeRows() {
             slotRow.Values = {{"Empty", std::nullopt, 0U}};
             slotRow.Resettable = false;
             rows.push_back(std::move(slotRow));
+        }
+        {
+            Row stripRow;
+            stripRow.Key = "savestate_rewind_strip";
+            stripRow.File.clear();
+            stripRow.Label = "Rewind";
+            stripRow.When = Applies::Now;
+            stripRow.Hidden = !hasSavestates;
+            stripRow.Values = {{"", std::nullopt, 0U}};
+            stripRow.Resettable = false;
+            rows.push_back(std::move(stripRow));
+        }
+        {
+            Row intervalRow;
+            intervalRow.Key = "autosave_interval_sec";
+            intervalRow.File.clear(); // Persisted via PersistAutoSaveIntervalSeconds (removes legacy min file).
+            intervalRow.Label = "Auto-save interval";
+            intervalRow.When = Applies::Now;
+            intervalRow.Hidden = !hasSavestates;
+            intervalRow.Values.reserve(kAutoSaveIntervalPresetsSec.size());
+            for (const int sec : kAutoSaveIntervalPresetsSec) {
+                intervalRow.Values.push_back(Value{
+                    FormatAutoSaveIntervalShort(sec),
+                    sec > 0 ? std::optional<std::string>(std::to_string(sec)) : std::nullopt,
+                    0U,
+                });
+            }
+            const auto secText = ReadSetting("autosave_interval_sec", "SM3DL_AUTOSAVE_INTERVAL_SEC");
+            const auto minText = ReadSetting("autosave_interval_min", "SM3DL_AUTOSAVE_INTERVAL_MIN");
+            const int sec = ParseAutoSaveIntervalSeconds(
+                secText.has_value() ? std::optional<std::string_view>(*secText) : std::nullopt,
+                minText.has_value() ? std::optional<std::string_view>(*minText) : std::nullopt);
+            Get().AutoSaveIntervalSeconds = sec;
+            const int presetIdx = AutoSaveIntervalPresetIndex(sec);
+            intervalRow.Configured = intervalRow.Current = (presetIdx >= 0 ? presetIdx : 1);
+            intervalRow.DefaultValue = 0;
+            intervalRow.Resettable = true;
+            rows.push_back(std::move(intervalRow));
+        }
+        {
+            Row keepRow;
+            keepRow.Key = keepRow.File = "autosave_max_keep";
+            keepRow.Label = "Snapshots kept";
+            keepRow.When = Applies::Now;
+            keepRow.Hidden = !hasSavestates;
+            keepRow.Values = {
+                {"3", std::string("3"), 0U},
+                {"5", std::string("5"), 0U},
+                {"10", std::nullopt, 0U},
+                {"15", std::string("15"), 0U},
+                {"20", std::string("20"), 0U},
+            };
+            const auto keepText = ReadSetting("autosave_max_keep", "SM3DL_AUTOSAVE_MAX_KEEP");
+            const int keep = ParseAutoSaveMaxKeep(
+                keepText.has_value() ? std::optional<std::string_view>(*keepText) : std::nullopt);
+            Get().AutoSaveMaxKeep = keep;
+            keepRow.Configured = keepRow.Current = AutoSaveMaxKeepChoiceIndex(keep);
+            keepRow.DefaultValue = AutoSaveMaxKeepChoiceIndex(kDefaultAutoSaveMaxKeep);
+            keepRow.Resettable = true;
+            rows.push_back(std::move(keepRow));
         }
         Row shortcutsRow;
         shortcutsRow.Key = shortcutsRow.File = "savestate_shortcuts";
@@ -1073,7 +1289,7 @@ std::vector<Row> MakeRows() {
         // default normal with no file).
         Row row;
         row.Key = row.File = "rumble";
-        row.Label = "HD Rumble";
+        row.Label = "Rumble";
         row.When = Applies::Now;
         row.Values = {
             {"Off", std::string("0"), 0U},
@@ -1093,7 +1309,7 @@ std::vector<Row> MakeRows() {
         // Floating HUD relocation/composition toggle (on by default: no file = on, 0 = off).
         const auto text = ReadSetting("hud_overlay", "SM3DL_HUD_OVERLAY");
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("hud_overlay", "HUD overlay", Applies::Now, on, 0U, std::string("0")));
+        rows.push_back(OnOff("hud_overlay", "HUD relocation", Applies::Now, on, 0U, std::string("0")));
     }
     {
         // Corner-anchored HUD size multiplier, remembered separately for
@@ -1183,32 +1399,35 @@ std::vector<Row> MakeRows() {
                          OnUnlessZero(ReadSetting("sky_last", "SM3DL_SKY_LAST")), Ab::kSkyLast));
     {
         // 60 FPS visual lead: Smooth (0, pure delay) / Balanced (default, half-step lead,
-        // zero extrapolation) / Low (1, full lead cutting 1 frame of 60 FPS delay).
-        // Hidden from Settings UI so Balanced (HalfLead) is locked globally by default
-        // while still honouring manual config/fps60_lead files for testing.
+        // zero extrapolation) / Low (2 on Switch / 1 on desktop, full lead cutting 1 frame
+        // of 60 FPS delay). Exposed cleanly inside Controls -> Sticks & latency.
         Row row;
         row.Key = row.File = "fps60_lead";
         row.Label = "Input latency";
         row.When = Applies::Now;
-        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file.
+        // Half-step lead ("Balanced") is the default: "Smooth" writes 0, "Balanced" removes the file,
+        // and "Low" writes "2" on Switch (matching LeadConfiguredMode) / "1" on desktop.
+#if defined(__SWITCH__)
+        row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("2"), Ab::kLead}};
+#else
         row.Values = {{"Smooth", std::string("0"), 0U}, {"Balanced", std::nullopt, Ab::kHalfLead}, {"Low", std::string("1"), Ab::kLead}};
+#endif
         const auto text = ReadSetting("fps60_lead", "SM3DL_FPS60_LEAD");
         int value = 1;
         if (text.has_value()) {
             const char first = text->empty() ? '1' : (*text)[0];
 #if defined(__SWITCH__)
-            // Migrate legacy v0.2.0 "1" (Low) configs back to Balanced (1) since
-            // this row is hidden from Settings; explicit "2" remains opt-in.
+            // Preserve legacy v0.2.0 "1" -> Balanced migration while honouring explicit "2" (Low).
             value = first == '0' ? 0 : first == '2' ? 2 : 1;
 #else
             value = first == 'h' || first == 'H' ? 1 : first == '0' ? 0 : 2;
             if (text->empty()) value = 1;   // desktop: an empty variable is the default
-            if (first != '1' && value == 2) value = 0;  // desktop: only 0, 1 or h
+            if (first != '1' && first != '2' && value == 2) value = 0;
 #endif
         }
         row.Configured = row.Current = value;
         row.DefaultValue = 1;
-        row.Hidden = true;
+        row.Hidden = false;
         rows.push_back(std::move(row));
     }
     {
@@ -1394,10 +1613,18 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
     {
-        // On without the file since 2026-12-08 (B56, as sm3dl_native_game.cpp reads it); 0 = off.
+        // Frame rate target (60 FPS default when no file, 30 FPS writes "0").
         const auto text = ReadSetting("fps60", nullptr);
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("fps60", "Force 60 FPS", Applies::NextStart, on, 0U, std::string("0")));
+        Row row;
+        row.Key = row.File = "fps60";
+        row.Label = "Frame rate";
+        row.When = Applies::NextStart;
+        row.Values = {{"30 FPS", std::string("0"), 0U}, {"60 FPS", std::nullopt, 0U}};
+        row.Configured = row.Current = on ? 1 : 0;
+        row.DefaultValue = 1;
+        row.Resettable = true;
+        rows.push_back(std::move(row));
     }
     // config/dynamic_resolution (off): the scene is drawn up to three steps
     // of 0.25 smaller while a pair of pictures runs over budget (World 3-2
@@ -1500,12 +1727,13 @@ std::vector<Row> MakeRows() {
     }
 #endif
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
     {
         // Default on: checks GitHub Releases silently in the background on launch
         // and shows a small notification if a newer version is available.
         const auto text = ReadSetting("auto_update_check", nullptr);
         const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("auto_update_check", "Check for updates on launch", Applies::NextStart,
+        rows.push_back(OnOff("auto_update_check", "Auto-check on launch", Applies::NextStart,
                              on, 0U, std::string("0")));
     }
     {
@@ -1541,7 +1769,7 @@ std::vector<Row> MakeRows() {
         // Never persisted to disk so a test rollback never pins updates permanently.
         Row row;
         row.Key = "update_version";
-        row.Label = "Target version";
+        row.Label = "Version";
         row.When = Applies::Now;
         row.Hidden = !Get().DevModeUnlocked;
         row.Values = {{"Channel latest", std::nullopt, 0U}};
@@ -1552,7 +1780,7 @@ std::vector<Row> MakeRows() {
     {
         Row row;
         row.Key = "check_updates";
-        row.Label = "Update game";
+        row.Label = "Check for updates";
         row.When = Applies::Now;
         row.Values = {{"Update", std::nullopt, 0U}};
         row.Resettable = false;
@@ -1571,137 +1799,44 @@ std::vector<Row> MakeRows() {
     }
     // Categorised player-facing menu: Display, optional Appearance, Controls,
     // Camera, Audio, optional Cheats, Save states, System, plus any custom
-    // per-title categories. Every remaining developer/A-B row sits under
+    // per-title categories. Every remaining power-user/developer row sits under
     // Advanced (hidden unless config/settings_menu_all is present).
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     std::vector<TitleRowPlacement> titleRows =
         AppendTitleHookRows(rows, titleHooks, [](const char* file, const char* env) {
             return ReadSetting(file, env);
         });
-    const bool native60 = titleHooks.Native60Hz;
-    const bool hasRumble = !titleHooks.DspHaptics.empty();
-    const bool showMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
     const auto profile = titleHooks.SelectProfile != nullptr
                              ? titleHooks.SelectProfile(std::nullopt)
                              : SelectCtrTitleProfile(std::nullopt);
-    const bool singleScreen = profile.SingleScreen;
-    const bool hasLowerHud = profile.HasLowerHudRegions();
-    const bool hasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
+    const auto& gw = Get().GatewayCheats;
 
-    std::vector<RowPlacement> placements;
-    const auto pushTitleRowsForCategory = [&](std::string_view category) {
-        PushTitleRowsForCategory(titleRows, category, placements);
-    };
-    // --- Display ---
-    if (!native60) {
-        placements.push_back({"fps60", "Display", "Run at 60 FPS (next start)"});
-    }
-    placements.push_back({"fxaa", "Display", "Soften jagged 3D edges"});
-    if (titleHooks.ShowDistanceFogSetting) {
-        placements.push_back({"distance_fog", "Display", "Show in-game distance fog"});
-    }
-    placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus and HUD artwork"});
-    placements.push_back({"hd_textures", "Display", ""});
-    if (hasHudOverlay) {
-        placements.push_back({"hud_overlay", "Display", "Relocate floating HUD elements onto the wide screen"});
-    }
-    if (singleScreen || hasHudOverlay) {
-        placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size"});
-    }
-    placements.push_back({"hide_hud", "Display",
-                          singleScreen ? "Hide course and world map HUD (shown when paused)"
-                                       : "Hide in-game HUD during gameplay"});
-    const bool nativeMapOnly = titleHooks.NativeOverlay.Enabled() && !profile.CornerMinimap.HasCrop();
-    if (!nativeMapOnly && (native60 || (!singleScreen && profile.BottomScreenCenteredOverlay))) {
-        placements.push_back({"bottom_screen_style", "Display",
-                              hasLowerHud ? "Choose between modal map or corner minimap"
-                                          : "Choose how the lower screen is shown"});
-    }
-    pushTitleRowsForCategory("Display");
-    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
-
-    // --- Appearance (opt-in per title; hidden automatically when no rows are registered) ---
-    pushTitleRowsForCategory("Appearance");
-
-    // --- Controls ---
-    placements.push_back({"button_mapping", "Controls", "Customise controller button layout"});
-    placements.push_back({"menu_combo", "Controls", "Button combo held 0.5s to open this menu"});
-    placements.push_back({"left_stick_deadzone", "Controls", "Ignore small resting movement on the left stick"});
-    placements.push_back({"right_stick_deadzone", "Controls", "Ignore small resting movement on the right stick"});
-    if (hasRumble) {
-        placements.push_back({"rumble", "Controls", "Controller vibration strength"});
-    }
-    if (singleScreen) {
-        placements.push_back({"button_hints", "Controls", "Show Switch button icons on HUD shortcuts"});
-    }
-    placements.push_back({"fps60_lead", "Controls", "Low cuts 1 frame of 60 FPS input delay"});
-    pushTitleRowsForCategory("Controls");
-
-    // --- Camera (automatically omitted if a title has no visible camera/motion rows) ---
-    if (singleScreen) {
-        placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
-        placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
-    }
-    if (ShowRightStickAimInvertRows(profile.RightStickTurnsCamera, titleHooks.ShowMotionSettings)) {
-        placements.push_back({"invert_aim", "Camera", "Flip the right-stick aiming axes"});
-    }
-    if (titleHooks.ShowMotionSettings) {
-        placements.push_back({"motion_controls", "Camera", "Use motion controls for aiming"});
-        placements.push_back({"gyro_sensitivity", "Camera", "Adjust motion aiming speed"});
-        placements.push_back({"invert_gyro", "Camera", "Flip the motion aiming axes"});
-    }
-    pushTitleRowsForCategory("Camera");
-
-    // --- Audio ---
-    placements.push_back({"audio_volume", "Audio", "Adjust overall volume"});
-    placements.push_back({"audio_music_volume", "Audio", "Adjust background music volume"});
-    placements.push_back({"audio_sfx_volume", "Audio", "Adjust sound effects volume"});
-    pushTitleRowsForCategory("Audio");
-
-    // --- Cheats (opt-in per title; every row defaults to off) ---
-    pushTitleRowsForCategory("Cheats");
-    {
-        const auto& gw = Get().GatewayCheats;
-        for (size_t idx = 0U; idx < gw.Entries().size(); ++idx) {
-            placements.push_back({"gw_cheat_" + std::to_string(idx), "Cheats", ""});
-        }
-        if (gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U) {
-            placements.push_back({"gw_cheat_mismatch", "Cheats", ""});
-        }
-    }
-
-    // --- Save states (shown automatically whenever SavestateLibrary is injected) ---
-    for (int s = 0; s < kSavestateSlotCount; ++s) {
-        placements.push_back({kSavestateSlotKeys[static_cast<size_t>(s)], "Save states", ""});
-    }
-    placements.push_back({"savestate_shortcuts", "Save states",
-                          "Hold L3 + L to overwrite Quick slot, L3 + R to load Quick slot"});
-
-    // --- System ---
-    if (Get().AvailableLanguages.size() > 1U) {
-        placements.push_back({"language", "System", "Game language (applies on next launch)"});
-    }
-    if (showMii) {
-        placements.push_back({"mii", "System", ""});
+    StandardPlacementProfile placeProfile{};
+    placeProfile.Native60Hz = titleHooks.Native60Hz;
+    placeProfile.SingleScreen = profile.SingleScreen;
+    placeProfile.HasLowerHud = profile.HasLowerHudRegions();
+    placeProfile.HasHudOverlay = profile.HasLowerHudRegions() || profile.HasUpperHudRegions();
+    placeProfile.HasNativeOverlay = titleHooks.NativeOverlay.Enabled();
+    placeProfile.HasCornerMinimapCrop = profile.CornerMinimap.HasCrop();
+    placeProfile.BottomScreenCenteredOverlay = profile.BottomScreenCenteredOverlay;
+    placeProfile.ShowDistanceFogSetting = titleHooks.ShowDistanceFogSetting;
+    placeProfile.RightStickTurnsCamera = profile.RightStickTurnsCamera;
+    placeProfile.ShowMotionSettings = titleHooks.ShowMotionSettings;
+    placeProfile.HasRumble = !titleHooks.DspHaptics.empty();
+    placeProfile.ShowSystemMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
 #if defined(__SWITCH__)
-        placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
+    placeProfile.HasSwitchMiiEditor = true;
+#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+    placeProfile.HasSwitchUpdater = true;
 #endif
-    }
-#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
-    placements.push_back({"auto_update_check", "System", "Check for new releases on launch"});
-    placements.push_back({"update_channel", "System", "Receiving stable releases"});
-    placements.push_back({"update_version", "System", "Choose a specific version or follow the active channel"});
-    placements.push_back({"check_updates", "System", "Download and install updates on your Switch"});
 #endif
-    pushTitleRowsForCategory("System");
-    placements.push_back({"reset_all_settings", "System",
-                          "Reset every setting across all tabs to defaults"});
+    placeProfile.HasMultiLanguage = Get().AvailableLanguages.size() > 1U;
+    placeProfile.GatewayCheatCount = gw.Entries().size();
+    placeProfile.GatewayCheatMismatch = gw.Entries().empty() && gw.Discovery().MismatchedTitleIdFiles > 0U;
 
-    // Preserve any additional custom non-empty categories registered by a title
-    // before sweeping unplaced developer rows into hidden Advanced.
-    PushRemainingCustomTitleCategories(titleRows, placements);
-
+    const std::vector<RowPlacement> placements = BuildStandardRowPlacements(placeProfile, titleRows);
     const bool listAll = ReadSetting("settings_menu_all", "SM3DL_SETTINGS_MENU_ALL").has_value();
+    Get().ListAllSettings = listAll;
     return ApplyRowPlacements(std::move(rows), placements, listAll);
 }
 
@@ -1820,13 +1955,25 @@ std::vector<unsigned char>& BodyFontDataZhHans() {
     static auto* data = new std::vector<unsigned char>;
     return *data;
 }
+std::vector<unsigned char>& BodyFontDataZhHansExt() {
+    static auto* data = new std::vector<unsigned char>;
+    return *data;
+}
 std::vector<unsigned char>& BodyFontDataZhHant() {
+    static auto* data = new std::vector<unsigned char>;
+    return *data;
+}
+std::vector<unsigned char>& BodyFontDataSystemStandard() {
     static auto* data = new std::vector<unsigned char>;
     return *data;
 }
 
 // Persistent ImGui glyph-range tables (ImFontAtlas reads them during Build()).
 ImVector<ImWchar>& BaseGlyphRangesStorage() {
+    static auto* ranges = new ImVector<ImWchar>;
+    return *ranges;
+}
+ImVector<ImWchar>& JaGlyphRangesStorage() {
     static auto* ranges = new ImVector<ImWchar>;
     return *ranges;
 }
@@ -1841,6 +1988,41 @@ ImVector<ImWchar>& ZhHansGlyphRangesStorage() {
 ImVector<ImWchar>& ZhHantGlyphRangesStorage() {
     static auto* ranges = new ImVector<ImWchar>;
     return *ranges;
+}
+
+void AddCodepointRanges(ImFontGlyphRangesBuilder& builder, const uint16_t* ranges) {
+    if (ranges == nullptr) return;
+    for (size_t i = 0U; ranges[i] != 0U && ranges[i + 1U] != 0U; i += 2U) {
+        const uint32_t lo = ranges[i];
+        const uint32_t hi = ranges[i + 1U];
+        for (uint32_t cp = lo; cp <= hi; ++cp) {
+            builder.AddChar(static_cast<ImWchar>(cp));
+        }
+    }
+}
+
+bool ValidateTtfBufferForSlot(const std::vector<unsigned char>& bytes, BodyFontSlot slot) noexcept {
+    if (bytes.size() < 12U) {
+        return false;
+    }
+    const int offset = stbtt_GetFontOffsetForIndex(bytes.data(), 0);
+    if (offset < 0) {
+        return false;
+    }
+    stbtt_fontinfo info{};
+    if (!stbtt_InitFont(&info, bytes.data(), offset) || info.numGlyphs <= 1) {
+        return false;
+    }
+    const auto probes = ScriptProbeCodepoints(slot);
+    if (probes.empty()) {
+        return true;
+    }
+    for (const uint32_t cp : probes) {
+        if (stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Collects all title-specific translated strings for a given language so compact
@@ -1908,45 +2090,51 @@ bool& PreloadedBodyFontsReady() noexcept {
     return ready;
 }
 
+BodyFontScriptNeeds& PreloadedBodyFontScripts() noexcept {
+    static BodyFontScriptNeeds scripts{};
+    return scripts;
+}
+
 const char*& PreloadedBodyFontSource() noexcept {
     static const char* source = "none";
     return source;
 }
 
-void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKorean,
-                          bool& needZhHans, bool& needZhHant, const char*& source) {
-    const auto& langState = Get();
-    needJapanese = (langState.ActiveBootLanguageCode == "ja" || langState.SelectedUiLanguageCode == "ja");
-    needCyrillic = (langState.ActiveBootLanguageCode == "ru" || langState.SelectedUiLanguageCode == "ru");
-    needKorean = (langState.ActiveBootLanguageCode == "ko" || langState.SelectedUiLanguageCode == "ko");
-    needZhHans =
-        (langState.ActiveBootLanguageCode == "zh-Hans" || langState.SelectedUiLanguageCode == "zh-Hans");
-    needZhHant =
-        (langState.ActiveBootLanguageCode == "zh-Hant" || langState.SelectedUiLanguageCode == "zh-Hant");
+BodyFontScriptNeeds ResolveRequiredBodyFontScriptsFromState(const State& langState) {
+    std::vector<std::string_view> availCodes;
+    availCodes.reserve(langState.AvailableLanguages.size());
     for (const auto& avail : langState.AvailableLanguages) {
-        if (avail.Code == "ja") needJapanese = true;
-        if (avail.Code == "ru") needCyrillic = true;
-        if (avail.Code == "ko") needKorean = true;
-        if (avail.Code == "zh-Hans") needZhHans = true;
-        if (avail.Code == "zh-Hant") needZhHant = true;
+        availCodes.push_back(avail.Code);
     }
+    return ComputeRequiredBodyFontScripts(langState.ActiveBootLanguageCode,
+                                          langState.SelectedUiLanguageCode,
+                                          langState.AutoLanguageCode,
+                                          availCodes);
+}
+
+void PreloadBodyFontBytes(BodyFontScriptNeeds& needed, const char*& source) {
+    const auto& langState = Get();
+    needed = ResolveRequiredBodyFontScriptsFromState(langState);
 
     auto& data = BodyFontData();
     auto& koData = BodyFontDataKo();
     auto& zhHansData = BodyFontDataZhHans();
+    auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
-    if (PreloadedBodyFontsReady()) {
+    auto& systemStdData = BodyFontDataSystemStandard();
+    if (PreloadedBodyFontsReady() && PreloadedBodyFontScripts().Satisfies(needed)) {
         source = PreloadedBodyFontSource();
         return;
     }
+    data.clear();
     koData.clear();
     zhHansData.clear();
+    zhHansExtData.clear();
     zhHantData.clear();
+    systemStdData.clear();
     source = "none";
     const bool requireSystemScriptFont =
-        needKorean || needZhHans || needZhHant ||
-        (needCyrillic && langState.ActiveBootLanguageCode != "ru") ||
-        (needJapanese && langState.ActiveBootLanguageCode != "ja");
+        RequiresSystemScriptBodyFont(needed, langState.ActiveBootLanguageCode);
 #if defined(__SWITCH__)
     // config/menu_system_font containing 0 forces the game's font; 1 forces
     // the Switch system font. When absent, follow the title theme preference,
@@ -1969,34 +2157,67 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
         if (std::FILE* file = std::fopen(titleId.SwitchConfigPath("menu_font.ttf").c_str(), "rb")) {
             unsigned char buffer[16384];
             size_t got = 0;
-            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) data.insert(data.end(), buffer, buffer + got);
+            while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+                data.insert(data.end(), buffer, buffer + got);
+            }
             std::fclose(file);
-            if (!data.empty()) source = "config/menu_font.ttf";
+            if (ValidateTtfBufferForSlot(data, BodyFontSlot::Standard)) {
+                source = "config/menu_font.ttf";
+            } else {
+                data.clear();
+            }
         }
     }
-    if (wanted && data.empty() && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
-        const auto fetchSharedFont = [](PlSharedFontType type, std::vector<unsigned char>& dst) {
-            PlFontData font{};
-            if (R_SUCCEEDED(plGetSharedFontByType(&font, type)) && font.address != nullptr && font.size != 0U) {
+    const bool haveCustomMenuFont = !data.empty();
+    const bool customCoversNeededCjk =
+        haveCustomMenuFont &&
+        (!needed.Korean || ValidateTtfBufferForSlot(data, BodyFontSlot::Korean)) &&
+        (!needed.ZhHans || ValidateTtfBufferForSlot(data, BodyFontSlot::ZhHans)) &&
+        (!needed.ZhHant || ValidateTtfBufferForSlot(data, BodyFontSlot::ZhHant)) &&
+        (!needed.Japanese || ValidateTtfBufferForSlot(data, BodyFontSlot::SystemStandard));
+    if (wanted && ShouldLoadSwitchSharedFonts(haveCustomMenuFont, needed, customCoversNeededCjk)) {
+        std::lock_guard<std::mutex> plLock(Sm3dlNativeGame::SwitchSharedFontServiceMutex());
+        if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+            const auto fetchSharedFont = [](PlSharedFontType type, BodyFontSlot slot,
+                                            std::vector<unsigned char>& dst) {
+                PlFontData font{};
+                if (!R_SUCCEEDED(plGetSharedFontByType(&font, type)) ||
+                    font.address == nullptr || font.size < 12U) {
+                    return false;
+                }
                 const auto* bytes = static_cast<const unsigned char*>(font.address);
                 dst.assign(bytes, bytes + font.size);
+                if (!ValidateTtfBufferForSlot(dst, slot)) {
+                    dst.clear();
+                    return false;
+                }
                 return true;
+            };
+            if (!haveCustomMenuFont) {
+                if (fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::Standard, data)) {
+                    source = "system";
+                }
+            } else if (needed.AnyCjk()) {
+                // Keep custom config/menu_font.ttf as the primary base font, and
+                // load Switch OS FontStandard into SystemStandard so Japanese Kana/Kanji
+                // and shared CJK fallback glyphs still merge cleanly.
+                (void)fetchSharedFont(PlSharedFontType_Standard, BodyFontSlot::SystemStandard,
+                                      systemStdData);
             }
-            return false;
-        };
-        if (fetchSharedFont(PlSharedFontType_Standard, data)) {
-            source = "system";
+            if (needed.Korean) {
+                (void)fetchSharedFont(PlSharedFontType_KO, BodyFontSlot::Korean, koData);
+            }
+            if (needed.ZhHant) {
+                (void)fetchSharedFont(PlSharedFontType_ChineseTraditional, BodyFontSlot::ZhHant, zhHantData);
+            }
+            if (needed.ZhHans || (needed.ZhHant && zhHantData.empty())) {
+                (void)fetchSharedFont(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, zhHansData);
+            }
+            if (needed.ZhHans || needed.ZhHant) {
+                (void)fetchSharedFont(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, zhHansExtData);
+            }
+            plExit();
         }
-        if (needKorean) {
-            (void)fetchSharedFont(PlSharedFontType_KO, koData);
-        }
-        if (needZhHans) {
-            (void)fetchSharedFont(PlSharedFontType_ChineseSimplified, zhHansData);
-        }
-        if (needZhHant) {
-            (void)fetchSharedFont(PlSharedFontType_ChineseTraditional, zhHantData);
-        }
-        plExit();
     }
 #else
     bool wanted = !StarboardCtr::GetTitleHooks().MenuTheme.PreferGameBodyFont || requireSystemScriptFont;
@@ -2006,6 +2227,7 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
     }
     if (!wanted) {
         PreloadedBodyFontSource() = "none";
+        PreloadedBodyFontScripts() = needed;
         PreloadedBodyFontsReady() = true;
         return;
     }
@@ -2017,37 +2239,103 @@ void PreloadBodyFontBytes(bool& needJapanese, bool& needCyrillic, bool& needKore
         std::ifstream in(candidate, std::ios::binary);
         if (!in) continue;
         data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        if (!data.empty()) {
+        if (ValidateTtfBufferForSlot(data, BodyFontSlot::Standard)) {
             source = candidate;
             break;
         }
+        data.clear();
     }
 #endif
     PreloadedBodyFontSource() = source;
+    PreloadedBodyFontScripts() = needed;
     PreloadedBodyFontsReady() = true;
 }
 
 void AddSystemBodyFonts(GameFonts& fonts) {
     fonts.Body = nullptr;
     fonts.BodySmall = nullptr;
-    bool needJapanese = false;
-    bool needCyrillic = false;
-    bool needKorean = false;
-    bool needZhHans = false;
-    bool needZhHant = false;
+    BodyFontScriptNeeds needed{};
     const char* source = "none";
-    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+    PreloadBodyFontBytes(needed, source);
     auto& data = BodyFontData();
     auto& koData = BodyFontDataKo();
     auto& zhHansData = BodyFontDataZhHans();
+    auto& zhHansExtData = BodyFontDataZhHansExt();
     auto& zhHantData = BodyFontDataZhHant();
+    auto& systemStdData = BodyFontDataSystemStandard();
     if (data.empty()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: none (the game's message font)\n");
         return;
     }
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
-    const bool anyCjk = needJapanese || needKorean || needZhHans || needZhHant;
+    const bool anyCjk = needed.AnyCjk();
+    if (anyCjk) {
+        // Keep full GB2312 / Big5 L1 atlases compact in Switch GPU RAM without
+        // rounding a ~2100px tall atlas up to a 64 MiB 4096x4096 allocation.
+        atlas->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
+        if (atlas->TexDesiredWidth == 0) {
+            atlas->TexDesiredWidth = 4096;
+        }
+    }
+    const auto& langState = Get();
+    const std::string_view activeUiLang = !langState.SelectedUiLanguageCode.empty()
+                                              ? std::string_view(langState.SelectedUiLanguageCode)
+                                              : std::string_view(langState.ActiveBootLanguageCode);
+    const bool deferJapanese = ShouldDeferJapaneseBaseRange(needed, activeUiLang);
+
     static constexpr ImWchar kCjkPunctRanges[] = {0x3000, 0x303F, 0xFF00, 0xFFEF, 0};
+
+    auto& jaRanges = JaGlyphRangesStorage();
+    jaRanges.clear();
+    if (needed.Japanese) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(atlas->GetGlyphRangesJapanese());
+        builder.AddText("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+        const std::string jaCorpus = CollectUiGlyphCorpus("ja");
+        if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
+        AddTitleTranslatedGlyphs(builder, "ja");
+        builder.BuildRanges(&jaRanges);
+    }
+
+    auto& koRanges = KoGlyphRangesStorage();
+    koRanges.clear();
+    if (needed.Korean) {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(atlas->GetGlyphRangesKorean());
+        builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
+        const std::string koCorpus = CollectUiGlyphCorpus("ko");
+        if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
+        AddTitleTranslatedGlyphs(builder, "ko");
+        builder.BuildRanges(&koRanges);
+    }
+
+    auto& zhHansRanges = ZhHansGlyphRangesStorage();
+    zhHansRanges.clear();
+    if (needed.ZhHans) {
+        ImFontGlyphRangesBuilder builder;
+        AddCodepointRanges(builder, Gb2312SimplifiedChineseRanges());
+        builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
+        const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
+        if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
+        AddTitleTranslatedGlyphs(builder, "zh-Hans");
+        builder.BuildRanges(&zhHansRanges);
+    }
+
+    auto& zhHantRanges = ZhHantGlyphRangesStorage();
+    zhHantRanges.clear();
+    if (needed.ZhHant) {
+        ImFontGlyphRangesBuilder builder;
+        AddCodepointRanges(builder, Big5CommonTraditionalChineseRanges());
+        builder.AddRanges(kCjkPunctRanges);
+        builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
+        const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+        if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
+        AddTitleTranslatedGlyphs(builder, "zh-Hant");
+        builder.BuildRanges(&zhHantRanges);
+    }
+
     auto& baseRanges = BaseGlyphRangesStorage();
     baseRanges.clear();
     {
@@ -2058,95 +2346,71 @@ void AddSystemBodyFonts(GameFonts& fonts) {
             static constexpr ImWchar kThaiRanges[] = {0x0E00, 0x0E7F, 0x2010, 0x2026, 0x2190, 0x2193, 0};
             builder.AddRanges(kThaiRanges);
         }
-        if (needCyrillic) {
+        if (needed.Cyrillic) {
             builder.AddRanges(atlas->GetGlyphRangesCyrillic());
         }
-        if (needJapanese) {
-            builder.AddRanges(atlas->GetGlyphRangesJapanese());
-            builder.AddText("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
-            const std::string jaCorpus = CollectUiGlyphCorpus("ja");
-            if (!jaCorpus.empty()) builder.AddText(jaCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "ja");
-        }
-        // When using a single unified TTF (desktop or config/menu_font.ttf)
-        // instead of Switch's split pl:u CJK shared fonts, pull the exact UI
-        // CJK glyph corpus into baseRanges so all 12 languages render cleanly.
-        if (needKorean && koData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
-            const std::string koCorpus = CollectUiGlyphCorpus("ko");
-            if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "ko");
-        }
-        if (needZhHans && zhHansData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
-            const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
-            if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "zh-Hans");
-        }
-        if (needZhHant && zhHantData.empty()) {
-            builder.AddRanges(kCjkPunctRanges);
-            builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
-            const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
-            if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
-            AddTitleTranslatedGlyphs(builder, "zh-Hant");
+        if (needed.Japanese && !deferJapanese && jaRanges.Size > 1) {
+            builder.AddRanges(jaRanges.Data);
         }
         builder.BuildRanges(&baseRanges);
     }
 
-    auto& koRanges = KoGlyphRangesStorage();
-    koRanges.clear();
-    if (!koData.empty()) {
-        ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(atlas->GetGlyphRangesKorean());
-        builder.AddRanges(kCjkPunctRanges);
-        builder.AddText("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4");
-        const std::string koCorpus = CollectUiGlyphCorpus("ko");
-        if (!koCorpus.empty()) builder.AddText(koCorpus.c_str());
-        AddTitleTranslatedGlyphs(builder, "ko");
-        builder.BuildRanges(&koRanges);
-    }
-    auto& zhHansRanges = ZhHansGlyphRangesStorage();
-    zhHansRanges.clear();
-    if (!zhHansData.empty()) {
-        ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(atlas->GetGlyphRangesChineseSimplifiedCommon());
-        builder.AddRanges(kCjkPunctRanges);
-        builder.AddText("\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87");
-        const std::string zhCorpus = CollectUiGlyphCorpus("zh-Hans");
-        if (!zhCorpus.empty()) builder.AddText(zhCorpus.c_str());
-        AddTitleTranslatedGlyphs(builder, "zh-Hans");
-        builder.BuildRanges(&zhHansRanges);
-    }
-    auto& zhHantRanges = ZhHantGlyphRangesStorage();
-    zhHantRanges.clear();
-    if (!zhHantData.empty()) {
-        ImFontGlyphRangesBuilder builder;
-        builder.AddRanges(kCjkPunctRanges);
-        builder.AddText("\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87");
-        const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
-        if (!twCorpus.empty()) builder.AddText(twCorpus.c_str());
-        AddTitleTranslatedGlyphs(builder, "zh-Hant");
-        builder.BuildRanges(&zhHantRanges);
-    }
+    const BodyFontSlotAvailability slotAvail{
+        !data.empty(),
+        !koData.empty(),
+        !zhHansData.empty(),
+        !zhHansExtData.empty(),
+        !zhHantData.empty(),
+        !systemStdData.empty(),
+    };
+    const std::vector<BodyFontMergePass> mergePlan = BuildCjkMergePlan(needed, activeUiLang, slotAvail);
+
+    const auto slotBuffer = [&](BodyFontSlot slot) -> std::vector<unsigned char>& {
+        switch (slot) {
+        case BodyFontSlot::Standard: return data;
+        case BodyFontSlot::Korean: return koData;
+        case BodyFontSlot::ZhHans: return zhHansData;
+        case BodyFontSlot::ZhHansExt: return zhHansExtData;
+        case BodyFontSlot::ZhHant: return zhHantData;
+        case BodyFontSlot::SystemStandard: return systemStdData;
+        }
+        return data;
+    };
+    const auto rangeStorage = [&](BodyFontRangeGroup group) -> const ImVector<ImWchar>& {
+        switch (group) {
+        case BodyFontRangeGroup::Japanese: return jaRanges;
+        case BodyFontRangeGroup::Korean: return koRanges;
+        case BodyFontRangeGroup::ZhHans: return zhHansRanges;
+        case BodyFontRangeGroup::ZhHant: return zhHantRanges;
+        }
+        return zhHantRanges;
+    };
+    const auto slotName = [](BodyFontSlot slot) -> const char* {
+        switch (slot) {
+        case BodyFontSlot::Standard: return "MenuBodyStdFallback";
+        case BodyFontSlot::Korean: return "MenuBodyKo";
+        case BodyFontSlot::ZhHans: return "MenuBodyZhHans";
+        case BodyFontSlot::ZhHansExt: return "MenuBodyZhHansExt";
+        case BodyFontSlot::ZhHant: return "MenuBodyZhHant";
+        case BodyFontSlot::SystemStandard: return "MenuBodySysStdFallback";
+        }
+        return "MenuBodyFallback";
+    };
 
     const auto mergeCjkIntoLastFont = [&](float pixelSize) {
-        const auto mergeOne = [&](std::vector<unsigned char>& buf, const ImVector<ImWchar>& ranges,
-                                  const char* name) {
-            if (buf.empty() || ranges.Size <= 1) return;
+        for (const BodyFontMergePass& pass : mergePlan) {
+            auto& buf = slotBuffer(pass.Slot);
+            const auto& ranges = rangeStorage(pass.Range);
+            if (buf.empty() || ranges.Size <= 1) continue;
             ImFontConfig cfg;
             cfg.FontDataOwnedByAtlas = false;
             cfg.MergeMode = true;
             cfg.OversampleH = 1;
             cfg.OversampleV = 1;
             cfg.PixelSnapH = true;
-            std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", name);
+            std::snprintf(cfg.Name, sizeof(cfg.Name), "%s", slotName(pass.Slot));
             atlas->AddFontFromMemoryTTF(buf.data(), static_cast<int>(buf.size()), pixelSize, &cfg, ranges.Data);
-        };
-        mergeOne(koData, koRanges, "MenuBodyKo");
-        mergeOne(zhHansData, zhHansRanges, "MenuBodyZhHans");
-        mergeOne(zhHantData, zhHantRanges, "MenuBodyZhHant");
+        }
     };
 
     ImFontConfig largeConfig;
@@ -2177,8 +2441,10 @@ void AddSystemBodyFonts(GameFonts& fonts) {
     if (fonts.BodySmall != nullptr) {
         mergeCjkIntoLastFont(kBodyFontSmallPixels);
     }
-    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=%d/%d/%d)%s\n", source,
-                 data.size(), !koData.empty() ? 1 : 0, !zhHansData.empty() ? 1 : 0, !zhHantData.empty() ? 1 : 0,
+    std::fprintf(stderr, "SM3DL_SETTINGS_MENU body font: %s (%zu bytes, 32px+18px, cjk=ko:%d/zhS:%d+%d/zhT:%d/sys:%d)%s\n",
+                 source, data.size(), !koData.empty() ? 1 : 0, !zhHansData.empty() ? 1 : 0,
+                 !zhHansExtData.empty() ? 1 : 0, !zhHantData.empty() ? 1 : 0,
+                 !systemStdData.empty() ? 1 : 0,
                  fonts.Body != nullptr ? "" : " not added");
 }
 
@@ -2197,8 +2463,11 @@ void ReleaseBodyFontTempData(ImFontAtlas* atlas) noexcept {
     release(BodyFontData());
     release(BodyFontDataKo());
     release(BodyFontDataZhHans());
+    release(BodyFontDataZhHansExt());
     release(BodyFontDataZhHant());
+    release(BodyFontDataSystemStandard());
     PreloadedBodyFontsReady() = false;
+    PreloadedBodyFontScripts() = {};
     PreloadedBodyFontSource() = "none";
 }
 
@@ -2209,13 +2478,49 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     }
     cache.Attempted = true;
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
-    const std::vector<std::string_view> archives = titleId.GameFontArchives();
-    if (image.empty() || archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+    const std::vector<std::string_view> configuredArchives = titleId.GameFontArchives();
+    const std::vector<std::string_view> archives = ExpandGameFontArchiveCandidates(configuredArchives);
+    const bool looseRomFsFonts =
+        configuredArchives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
+        (titleId.TitleFontName.find('/') != std::string_view::npos ||
+         titleId.TitleFontName.ends_with(".bcfnt"));
+    if (image.empty() || (!looseRomFsFonts && archives.empty()) ||
+        titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
         return;
     }
     const std::string titleFontName(titleId.TitleFontName);
     const std::string textFontName(titleId.TextFontName);
     const std::string smallFontName(titleId.SmallFontName);
+    if (looseRomFsFonts) {
+        const auto loadLoose = [&](const std::string& rawPath) -> std::optional<CtrFont> {
+            const std::string path =
+                (!rawPath.empty() && rawPath.front() == '/') ? rawPath.substr(1U) : rawPath;
+            const auto raw = ReadCtrRomFsFile(image, offset, size, path, &cache.Error);
+            if (!raw.has_value()) {
+                return std::nullopt;
+            }
+            if (raw->size() >= 4U && raw->data()[0] == 'Y' && raw->data()[1] == 'a' &&
+                raw->data()[2] == 'z' && raw->data()[3] == '0') {
+                const auto unpacked = DecompressCtrYaz0(*raw);
+                if (!unpacked.has_value()) {
+                    cache.Error = "bad Yaz0 data";
+                    return std::nullopt;
+                }
+                return ParseCtrFont(*unpacked, &cache.Error);
+            }
+            return ParseCtrFont(*raw, &cache.Error);
+        };
+        cache.Archive = titleFontName;
+        cache.Title = loadLoose(titleFontName);
+        if (!cache.Title.has_value()) {
+            return;
+        }
+        cache.Text = loadLoose(textFontName);
+        if (!smallFontName.empty()) {
+            cache.Small = loadLoose(smallFontName);
+        }
+        return;
+    }
     // Read and Yaz0-decompress the winning font archive once instead of
     // re-reading RomFS tables and re-decompressing the same SARC 2-3 times.
     std::optional<std::vector<uint8_t>> decompressedArchive;
@@ -2247,7 +2552,16 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     if (!cache.Title.has_value() || !decompressedArchive.has_value()) {
         return;
     }
-    cache.Text = parseFromArchive(*decompressedArchive, textFontName);
+    const std::vector<std::string_view> textCandidates = BuildTextFontNameCandidates(textFontName);
+    for (const std::string_view textCandidate : textCandidates) {
+        if (textCandidate == titleFontName) {
+            continue;
+        }
+        cache.Text = parseFromArchive(*decompressedArchive, textCandidate);
+        if (cache.Text.has_value()) {
+            break;
+        }
+    }
     if (!smallFontName.empty()) {
         cache.Small = parseFromArchive(*decompressedArchive, smallFontName);
     }
@@ -2256,23 +2570,47 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
 void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t size) {
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
     const std::vector<std::string_view> archives = titleId.GameFontArchives();
-    if (archives.empty() || titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+    const bool looseRomFsFonts =
+        archives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
+        (titleId.TitleFontName.find('/') != std::string_view::npos ||
+         titleId.TitleFontName.ends_with(".bcfnt"));
+    const auto buildSystemOnlyAtlas = [](bool clearExisting) {
         ImGuiIO& io = ImGui::GetIO();
-        if (!io.Fonts->Locked) {
-            AddSystemBodyFonts(Get().Fonts);
-            if (io.Fonts->Build()) {
-                unsigned char* pixels = nullptr;
-                int w = 0;
-                int h = 0;
-                io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
-            }
-            ReleaseBodyFontTempData(io.Fonts);
+        if (io.Fonts->Locked) {
+            return;
         }
+        if (clearExisting) {
+            io.Fonts->Clear();
+        }
+        auto& fonts = Get().Fonts;
+        fonts = {};
+        AddSystemBodyFonts(fonts);
+        if (io.Fonts->Build()) {
+            unsigned char* pixels = nullptr;
+            int w = 0;
+            int h = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU system-only font atlas %dx%d (body=%s)\n",
+                         w, h, fonts.Body != nullptr ? "system" : "none");
+        } else {
+            std::fprintf(stderr, "SM3DL_SETTINGS_MENU system-only font atlas build failed\n");
+            io.Fonts->Clear();
+            fonts = {};
+        }
+        ReleaseBodyFontTempData(io.Fonts);
+    };
+    if (image.empty() || (!looseRomFsFonts && archives.empty()) ||
+        titleId.TitleFontName.empty() || titleId.TextFontName.empty()) {
+        buildSystemOnlyAtlas(false);
         return;
     }
     const std::string titleFontName(titleId.TitleFontName);
     const std::string textFontName(titleId.TextFontName);
-    PreloadGameFontsFromRomFs(image, offset, size);
+    try {
+        PreloadGameFontsFromRomFs(image, offset, size);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU game font preload failed: %s\n", error.what());
+    }
     auto& cache = PreloadedGameFonts();
     std::string archive = std::move(cache.Archive);
     std::optional<CtrFont> title = std::move(cache.Title);
@@ -2280,16 +2618,17 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     std::optional<CtrFont> small = std::move(cache.Small);
     const std::string error = std::move(cache.Error);
     cache = {};
-    if (!title.has_value()) {
+    if (!title.has_value() && !text.has_value()) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", titleFontName.c_str(), error.c_str());
+        buildSystemOnlyAtlas(false);
         return;
     }
-    if (archive != titleId.GameFontArchive) {
+    if (!looseRomFsFonts && !archive.empty() && archive != titleId.GameFontArchive) {
         std::fprintf(stderr, "SM3DL_SETTINGS_MENU font archive %s\n", archive.c_str());
     }
     if (!text.has_value()) {
-        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s\n", textFontName.c_str(), error.c_str());
-        return;
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font %s not loaded: %s (keeping title + system body fonts)\n",
+                     textFontName.c_str(), error.c_str());
     }
     ImGuiIO& io = ImGui::GetIO();
     if (io.Fonts->Locked) {
@@ -2300,28 +2639,31 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
     std::vector<std::vector<ImWchar>> fallbackRanges;
     fallbackRanges.reserve(2U);
     auto& fonts = Get().Fonts;
-    fonts.Title = AddGameFont(*title, nullptr,
-                              titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
-                              pending, fallbackRanges);
-    fonts.TitleNativeGlyphs.clear();
-    fonts.TitleNativeGlyphs.reserve(title->Glyphs.size());
-    for (const auto& glyph : title->Glyphs) {
-        if (glyph.Code <= 0xFFFFU) {
-            fonts.TitleNativeGlyphs.push_back(glyph.Code);
+    fonts = {};
+    if (title.has_value()) {
+        fonts.Title = AddGameFont(*title, nullptr,
+                                  titleFontName.empty() ? "GameTitleFont" : titleFontName.c_str(),
+                                  pending, fallbackRanges);
+        fonts.TitleNativeGlyphs.reserve(title->Glyphs.size());
+        for (const auto& glyph : title->Glyphs) {
+            if (glyph.Code <= 0xFFFFU) {
+                fonts.TitleNativeGlyphs.push_back(glyph.Code);
+            }
         }
+        std::sort(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end());
+        fonts.TitleNativeGlyphs.erase(
+            std::unique(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end()),
+            fonts.TitleNativeGlyphs.end());
     }
-    std::sort(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end());
-    fonts.TitleNativeGlyphs.erase(
-        std::unique(fonts.TitleNativeGlyphs.begin(), fonts.TitleNativeGlyphs.end()),
-        fonts.TitleNativeGlyphs.end());
-    fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
-                             textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
-                             pending, fallbackRanges);
+    if (text.has_value()) {
+        fonts.Text = AddGameFont(*text, small.has_value() ? &*small : nullptr,
+                                 textFontName.empty() ? "GameTextFont" : textFontName.c_str(),
+                                 pending, fallbackRanges);
+    }
     AddSystemBodyFonts(fonts);
     if (!io.Fonts->Build()) {
-        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed\n");
-        ReleaseBodyFontTempData(io.Fonts);
-        fonts = {};
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU font atlas build failed; rebuilding system-only atlas\n");
+        buildSystemOnlyAtlas(true);
         return;
     }
     unsigned char* pixels = nullptr;
@@ -2344,8 +2686,9 @@ void LoadFonts(const std::filesystem::path& image, uint64_t offset, uint64_t siz
         }
     }
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts title=%zu text=%zu glyphs body=%s, atlas %dx%d\n",
-                 title->Glyphs.size(), text->Glyphs.size(), fonts.Body != nullptr ? "system" : "game", atlasWidth,
-                 atlasHeight);
+                 title.has_value() ? title->Glyphs.size() : 0U,
+                 text.has_value() ? text->Glyphs.size() : 0U,
+                 fonts.Body != nullptr ? "system" : "game", atlasWidth, atlasHeight);
 }
 
 // --- Changes ---------------------------------------------------------------
@@ -2728,6 +3071,20 @@ void Apply(State& state, const Change& change) {
         }
         return;
     }
+    if (IsRewindFilmstripRowKey(row.Key)) {
+        if (state.Savestates != nullptr && !state.RewindSnapshots.empty()) {
+            const int idx = std::clamp(
+                state.RewindSelectedIndex, 0,
+                static_cast<int>(state.RewindSnapshots.size()) - 1);
+            const auto& info = state.RewindSnapshots[static_cast<size_t>(idx)];
+            if (info.Occupied && !info.FilePath.empty()) {
+                QueueInteractiveSavestatePath(
+                    state, SavestateRequestKind::Load, info.FilePath,
+                    "savestate_load=rewind_" + std::to_string(idx));
+            }
+        }
+        return;
+    }
     if (row.Key == "language") {
         const Value& chosen = row.Values[static_cast<size_t>(row.Current)];
         if (row.Current == 0 || !chosen.FileText.has_value() || chosen.FileText->empty()) {
@@ -2736,6 +3093,21 @@ void Apply(State& state, const Change& change) {
                                                : state.AutoLanguageCode;
         } else {
             state.SelectedUiLanguageCode = *chosen.FileText;
+        }
+    }
+    if (row.Key == "autosave_interval_sec") {
+        const int sec = (row.Current >= 0 &&
+                         static_cast<size_t>(row.Current) < kAutoSaveIntervalPresetsSec.size())
+                            ? kAutoSaveIntervalPresetsSec[static_cast<size_t>(row.Current)]
+                            : 0;
+        PersistAutoSaveIntervalSeconds(state, sec, /*writeConfig=*/true);
+    }
+    if (row.Key == "autosave_max_keep") {
+        state.AutoSaveMaxKeep = AutoSaveMaxKeepForChoiceIndex(row.Current);
+        if (state.Savestates != nullptr) {
+            (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+            (void)state.Savestates->PruneAutoSaves(state.AutoSaveMaxKeep);
+            RefreshSavestateSlotCache(state);
         }
     }
     if (row.Key == "savestate_shortcuts") {
@@ -2757,7 +3129,8 @@ void Apply(State& state, const Change& change) {
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "hide_hud") {
-        state.HideHud = row.Current == 1;
+        state.HideHud = (row.Current == 0);
+        SyncHudSubrowState(state.TheMenu);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "distance_fog") {
@@ -2766,7 +3139,8 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "fxaa" || row.Key == "ui_upscale") {
+    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao" ||
+        row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
@@ -2787,7 +3161,10 @@ void Apply(State& state, const Change& change) {
         }
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "motion_controls") state.MotionControls = row.Current == 1;
+    if (row.Key == "motion_controls") {
+        state.MotionControls = row.Current == 1;
+        SyncCameraMotionSubrowVisibility(state.TheMenu);
+    }
     if (row.Key == "camera_zoom") {
         constexpr std::array<float, 4> kZooms{1.15F, 1.0F, 0.88F, 0.78F};
         state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row.Current, 0, 3))];
@@ -3105,13 +3482,9 @@ void PreloadBeforeWindow(const std::filesystem::path& romfsImage, uint64_t romfs
             std::fprintf(stderr, "SM3DL_SETTINGS_MENU font preload failed: %s\n", error.what());
         }
     }
-    bool needJapanese = false;
-    bool needCyrillic = false;
-    bool needKorean = false;
-    bool needZhHans = false;
-    bool needZhHant = false;
+    BodyFontScriptNeeds needed{};
     const char* source = "none";
-    PreloadBodyFontBytes(needJapanese, needCyrillic, needKorean, needZhHans, needZhHant, source);
+    PreloadBodyFontBytes(needed, source);
 }
 
 void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_t romfsSize) {
@@ -3134,9 +3507,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         (void)titleId;
         std::filesystem::path cheatsDir;
         std::filesystem::path rootFallback;
+        bool mayHaveCheats = true;
 #if defined(__SWITCH__)
         cheatsDir = titleId.SwitchPath("cheats");
         rootFallback = titleId.SwitchPath("cheats.txt");
+        mayHaveCheats = Sm3dlNativeGame::SwitchBootRootEntryPresent("cheats") ||
+                        Sm3dlNativeGame::SwitchBootRootEntryPresent("cheats.txt");
 #else
         if (const char* envDir = std::getenv("STARBOARD_CHEATS_DIR"); envDir != nullptr && envDir[0] != '\0') {
             cheatsDir = envDir;
@@ -3147,7 +3523,8 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             rootFallback = parent / "cheats.txt";
         }
 #endif
-        if (state.GatewayCheats.LoadFromDiscovery(cheatsDir, rootFallback, state.GatewayTitleId,
+        if (mayHaveCheats &&
+            state.GatewayCheats.LoadFromDiscovery(cheatsDir, rootFallback, state.GatewayTitleId,
                                                   state.GatewayCodeStart, state.GatewayCodeEnd)) {
             if (const auto saved = ReadMultilineSetting("gateway_cheats", "SM3DL_GATEWAY_CHEATS");
                 saved.has_value() && !saved->empty()) {
@@ -3173,6 +3550,14 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         }
     }
     state.TheMenu = Menu(MakeRows());
+    {
+        const bool deadzoneHidden = (state.ControlConfig == nullptr);
+        (void)state.TheMenu.SetRowHidden("left_stick_deadzone", deadzoneHidden);
+        (void)state.TheMenu.SetRowHidden("right_stick_deadzone", deadzoneHidden);
+    }
+    SyncHudSubrowState(state.TheMenu);
+    SyncCameraMotionSubrowVisibility(state.TheMenu);
+    ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr, state.ActiveSavestateSubView);
     if (const Row* row = state.TheMenu.Find("fps_counter")) {
         state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
     }
@@ -3221,7 +3606,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
             std::clamp(row->Current, 0, 3)));
     }
     if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
-    if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = (row->Current == 0);
     if (titleHooks.ShowDistanceFogSetting) {
         if (const Row* row = state.TheMenu.Find("distance_fog")) {
             const uint32_t pct = static_cast<uint32_t>(std::clamp(row->Current, 0, 10) * 10);
@@ -3243,6 +3628,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPackPreferences(
             Sm3dl::Renderer::ParseTexturePackPreferences(*packPrefsText));
     }
+    // AutoSaveIntervalSeconds and AutoSaveMaxKeep were parsed cleanly in MakeRows().
     if (const Row* row = state.TheMenu.Find("savestate_shortcuts")) {
         state.SavestateShortcuts = row->Current == 1;
     }
@@ -3359,22 +3745,23 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const char* script = std::getenv("SM3DL_SETTINGS_MENU_SCRIPT")) state.Script = ParseScript(script);
 #endif
-    if (!romfsImage.empty()) {
-        try {
-            LoadFonts(romfsImage, romfsOffset, romfsSize);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts not loaded: %s\n", error.what());
-        }
+    try {
+        LoadFonts(romfsImage, romfsOffset, romfsSize);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SM3DL_SETTINGS_MENU fonts not loaded: %s\n", error.what());
     }
     state.LastSample = std::chrono::steady_clock::now();
     std::fprintf(stderr, "SM3DL_SETTINGS_MENU rows=%zu script_steps=%zu config_writes=%d\n",
                  state.TheMenu.Rows().size(), state.Script.size(), state.ConfigDirectory.empty() ? 0 : 1);
 }
 
+void BeginGuiOverlayFrame() noexcept {
+    Detail::ShortcutHintOverlayMetricsRef() = {};
+}
+
 void BeginHostFrame(uint64_t hostFrame) {
     State& state = Get();
     state.HostFrame = hostFrame;
-    Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
     TickPendingTexturePackFile(state);
 }
 
@@ -3405,6 +3792,8 @@ bool Sample(Buttons buttons) {
         else if (action == "right") buttons.Right = true;
         else if (action == "l") buttons.L = true;
         else if (action == "r") buttons.R = true;
+        else if (action == "zl") buttons.ZL = true;
+        else if (action == "zr") buttons.ZR = true;
         else if (action == "a") buttons.A = true;
         else if (action == "b") buttons.B = true;
         else if (action == "x") buttons.X = true;
@@ -3545,6 +3934,7 @@ bool Sample(Buttons buttons) {
             const ConfirmKind kind = state.ConfirmModal.Kind;
             const size_t targetRow = state.ConfirmModal.TargetRowIndex;
             const int targetSlot = state.ConfirmModal.TargetSlotIndex;
+            const std::string targetSubPage = state.ConfirmModal.TargetSubPage;
             state.ConfirmModal.Close();
             state.ConfirmWaitRelease = true;
             if (kind == ConfirmKind::ResetRow) {
@@ -3562,6 +3952,42 @@ bool Sample(Buttons buttons) {
                     SetStatusToast(state, "Reset to default", 2.4F);
                     state.LogLines.push_back("reset_row=" + state.TheMenu.Rows()[targetRow].Key);
                 }
+            } else if (kind == ConfirmKind::ResetSubPage) {
+                const size_t catIdx = static_cast<size_t>(std::max(0, targetSlot));
+                const std::string subLabel = state.TheMenu.ActiveSubPage() == targetSubPage
+                                                 ? state.TheMenu.ActiveSubPageLabel()
+                                                 : targetSubPage;
+                bool resetsHudScale = false;
+                const auto& menuRows = state.TheMenu.Rows();
+                for (size_t i = 0U; i < menuRows.size(); ++i) {
+                    if (!state.TheMenu.ListedInSubPage(i, catIdx, targetSubPage)) continue;
+                    if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
+                }
+                const auto changes = state.TheMenu.ResetSubPage(catIdx, targetSubPage);
+                for (const auto& ch : changes) {
+                    try {
+                        Apply(state, ch);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset subpage failed: %s\n", error.what());
+                    }
+                }
+                if (targetSubPage == "hud") {
+                    SyncHudSubrowState(state.TheMenu);
+                }
+                if (resetsHudScale) {
+                    state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
+                    if (!state.ConfigDirectory.empty()) {
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
+                    }
+                    BumpLiveDisplayRevision(state);
+                }
+                StarboardCtr::HdRumble::TriggerPreset(
+                    StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                SetStatusToast(state, subLabel + " reset to defaults", 2.6F);
+                state.LogLines.push_back("reset_subpage=" + targetSubPage);
             } else if (kind == ConfirmKind::ResetTab) {
                 const size_t catIdx = static_cast<size_t>(std::max(0, targetSlot));
                 const auto& cats = state.TheMenu.Categories();
@@ -3570,7 +3996,7 @@ bool Sample(Buttons buttons) {
                 bool resetsHdTextures = false;
                 const auto& menuRows = state.TheMenu.Rows();
                 for (size_t i = 0U; i < menuRows.size(); ++i) {
-                    if (!state.TheMenu.ListedInCategory(i, catIdx)) continue;
+                    if (!state.TheMenu.BelongsToCategory(i, catIdx)) continue;
                     if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
                     if (menuRows[i].Key == "hd_textures") resetsHdTextures = true;
                 }
@@ -3581,6 +4007,28 @@ bool Sample(Buttons buttons) {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n", error.what());
                     }
+                }
+                if (tabName == "Display") {
+                    SyncHudSubrowState(state.TheMenu);
+                }
+                if (tabName == "Camera") {
+                    for (const char* subKey : {"gyro_sensitivity", "invert_gyro"}) {
+                        const auto& curRows = state.TheMenu.Rows();
+                        for (size_t i = 0U; i < curRows.size(); ++i) {
+                            if (curRows[i].Key == subKey && curRows[i].Category == "Camera") {
+                                if (const auto ch = state.TheMenu.ResetRow(i); ch.has_value()) {
+                                    try {
+                                        Apply(state, *ch);
+                                    } catch (const std::exception& error) {
+                                        std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n",
+                                                     error.what());
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    SyncCameraMotionSubrowVisibility(state.TheMenu);
                 }
                 if (resetsHudScale) {
                     state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
@@ -3608,9 +4056,33 @@ bool Sample(Buttons buttons) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n", error.what());
                     }
                 }
+                // Also reset sub-rows currently hidden by progressive disclosure or
+                // inactive Save states sub-views so Reset all leaves zero stale overrides.
+                for (const char* hiddenKey :
+                     {"gyro_sensitivity", "invert_gyro", "savestate_shortcuts",
+                      "autosave_interval_sec", "autosave_max_keep"}) {
+                    const auto& curRows = state.TheMenu.Rows();
+                    for (size_t i = 0U; i < curRows.size(); ++i) {
+                        if (curRows[i].Key == hiddenKey) {
+                            if (const auto ch = state.TheMenu.ResetRow(i); ch.has_value()) {
+                                try {
+                                    Apply(state, *ch);
+                                } catch (const std::exception& error) {
+                                    std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset all failed: %s\n",
+                                                 error.what());
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                SyncCameraMotionSubrowVisibility(state.TheMenu);
+                ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
+                                                state.ActiveSavestateSubView);
                 // Reset both docked and handheld HUD scales and unhide HUD so neither mode retains an override.
                 state.HideHud = false;
-                (void)state.TheMenu.SyncRowValue("hide_hud", 0);
+                (void)state.TheMenu.SyncRowValue("hide_hud", 1);
+                SyncHudSubrowState(state.TheMenu);
                 state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 state.HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
                 if (!state.ConfigDirectory.empty()) {
@@ -3636,7 +4108,9 @@ bool Sample(Buttons buttons) {
             } else if (kind == ConfirmKind::OverwriteSavestate) {
                 QueueInteractiveSavestate(state, SavestateRequestKind::Save, targetSlot);
             } else if (kind == ConfirmKind::CopyQuickToSlot) {
-                (void)CopyQuickSavestateToSlot(state, targetSlot);
+                (void)CopySavestateToManualSlot(state, -1, targetSlot);
+            } else if (kind == ConfirmKind::CopyAutoToSlot) {
+                (void)CopySavestateToManualSlot(state, state.CopyModalSourceAutoIndex, targetSlot);
             } else if (kind == ConfirmKind::DeleteSavestate) {
                 if (state.Savestates != nullptr && targetSlot >= 0 && targetSlot < kSavestateSlotCount) {
                     (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
@@ -3654,11 +4128,61 @@ bool Sample(Buttons buttons) {
                                    2.6F);
                     state.LogLines.push_back("savestate_delete=slot_" + std::to_string(targetSlot));
                 }
+            } else if (kind == ConfirmKind::DeleteAutoSavestate) {
+                if (state.Savestates != nullptr && targetSlot >= 0 &&
+                    static_cast<size_t>(targetSlot) < state.RewindSnapshots.size()) {
+                    (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+                    const auto path = state.RewindSnapshots[static_cast<size_t>(targetSlot)].FilePath;
+                    const bool removed = state.Savestates->DeleteAutoSave(path);
+                    Sm3dlNativeGame::ClearHotSavestateCache();
+                    RefreshSavestateSlotCache(state);
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
+                    SetStatusToast(state,
+                                   removed ? std::string("Deleted snapshot")
+                                           : std::string("Could not delete slot"),
+                                   2.6F);
+                    state.LogLines.push_back("savestate_delete=rewind_" + std::to_string(targetSlot));
+                }
             }
         }
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
+        state.PrevMenuA = buttons.A;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
+        return true;
+    }
+    if (wasOpen && state.AutoSaveCustomModal.Open()) {
+        bool moved = false;
+        const auto action = state.AutoSaveCustomModal.Update(buttons, seconds, &moved);
+        if (moved) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
+        }
+        if (action == AutoSaveCustomModalState::Action::Confirmed) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+            StarboardCtr::HdRumble::TriggerPreset(
+                StarboardCtr::HdRumblePreset::SettingsConfirm, 0.75F, 0.75F, true);
+            const int chosenSec = state.AutoSaveCustomModal.TotalSeconds();
+            state.AutoSaveCustomModal.Close();
+            state.ConfirmWaitRelease = true;
+            PersistAutoSaveIntervalSeconds(state, chosenSec, /*writeConfig=*/true);
+        } else if (action == AutoSaveCustomModalState::Action::Cancelled) {
+            StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
+            state.AutoSaveCustomModal.Close();
+            state.ConfirmWaitRelease = true;
+        }
+        state.PrevMenuX = buttons.X;
+        state.PrevMenuY = buttons.Y;
+        state.PrevMenuR = buttons.R;
+        state.PrevMenuA = buttons.A;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
         return true;
     }
     if (wasOpen && state.CopyQuickModalOpen) {
@@ -3686,33 +4210,49 @@ bool Sample(Buttons buttons) {
         state.PrevMenuX = buttons.X;
         state.PrevMenuY = buttons.Y;
         state.PrevMenuR = buttons.R;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
+        const bool fromAuto =
+            (state.CopyModalSourceAutoIndex >= 0 &&
+             static_cast<size_t>(state.CopyModalSourceAutoIndex) < state.RewindSnapshots.size());
+        const int minTarget = fromAuto ? 0 : 1;
         if (upEdge && !downEdge) {
             state.CopyQuickModalCursor =
-                (state.CopyQuickModalCursor <= 1) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
+                (state.CopyQuickModalCursor <= minTarget) ? (kSavestateSlotCount - 1) : (state.CopyQuickModalCursor - 1);
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (downEdge && !upEdge) {
             state.CopyQuickModalCursor =
-                (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? 1 : (state.CopyQuickModalCursor + 1);
+                (state.CopyQuickModalCursor >= kSavestateSlotCount - 1) ? minTarget : (state.CopyQuickModalCursor + 1);
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
         } else if (aEdge) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
-            const int targetSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
+            const int targetSlot = std::clamp(state.CopyQuickModalCursor, minTarget, kSavestateSlotCount - 1);
             state.CopyQuickModalOpen = false;
             state.ConfirmWaitRelease = true;
             if (state.SavestateSlotInfos[static_cast<size_t>(targetSlot)].Occupied) {
                 const char* slotName = kSavestateSlotLabels[static_cast<size_t>(targetSlot)];
-                state.ConfirmModal.Show(
-                    ConfirmKind::CopyQuickToSlot, "Copy Quick save",
-                    std::string("Overwrite ") + slotName + " with Quick save?", "Copy", true,
-                    state.TheMenu.Selected(), targetSlot);
+                if (fromAuto) {
+                    state.ConfirmModal.Show(
+                        ConfirmKind::CopyAutoToSlot, "Copy Rewind snapshot",
+                        std::string("Overwrite ") + slotName + " with Rewind snapshot?",
+                        "Copy", true, state.TheMenu.Selected(), targetSlot);
+                } else {
+                    state.ConfirmModal.Show(
+                        ConfirmKind::CopyQuickToSlot, "Copy Quick save",
+                        std::string("Overwrite ") + slotName + " with Quick save?", "Copy", true,
+                        state.TheMenu.Selected(), targetSlot);
+                }
             } else {
-                (void)CopyQuickSavestateToSlot(state, targetSlot);
+                (void)CopySavestateToManualSlot(state, state.CopyModalSourceAutoIndex, targetSlot);
             }
         } else if (bEdge || buttons.Key) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cancel);
             state.CopyQuickModalOpen = false;
             state.ConfirmWaitRelease = true;
         }
+        state.PrevMenuA = buttons.A;
         return true;
     }
     if (state.ConfirmWaitRelease) {
@@ -3743,6 +4283,8 @@ bool Sample(Buttons buttons) {
             state.ConfirmWaitRelease = false;
             state.CopyQuickModalOpen = false;
             state.CopyQuickModalWaitRelease = false;
+            state.AutoSaveCustomModal.Close();
+            ReleaseRewindAtlas(state);
         } else if (state.ButtonMapCapturing) {
             if (state.ButtonMapPendingB) {
                 if (buttons.B) {
@@ -4022,6 +4564,131 @@ bool Sample(Buttons buttons) {
     } else {
         state.PrevMenuHdTexturesA = buttons.A;
     }
+    if (wasOpen && state.Savestates != nullptr) {
+        const bool zlEdge = buttons.ZL && !state.PrevMenuZL;
+        const bool zrEdge = buttons.ZR && !state.PrevMenuZR;
+        const bool leftEdge = buttons.Left && !state.PrevMenuLeft;
+        const bool rightEdge = buttons.Right && !state.PrevMenuRight;
+        const bool aEdgeMenu = buttons.A && !state.PrevMenuA;
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
+        state.PrevMenuA = buttons.A;
+        const auto& cats = state.TheMenu.Categories();
+        const size_t activeCat = state.TheMenu.ActiveCategory();
+        if (activeCat < cats.size() && cats[activeCat] == "Save states") {
+            bool onManualSlotRow = false;
+            bool onRewindStrip = false;
+            bool onIntervalRow = false;
+            if (!state.TheMenu.SidebarFocused()) {
+                const size_t sel = state.TheMenu.Selected();
+                const auto& rows = state.TheMenu.Rows();
+                if (sel < rows.size()) {
+                    onManualSlotRow = SavestateSlotIndexFromKey(rows[sel].Key) >= 0;
+                    onRewindStrip = IsRewindFilmstripRowKey(rows[sel].Key);
+                    onIntervalRow = (rows[sel].Key == "autosave_interval_sec");
+                }
+            }
+            const bool switchToManual =
+                zlEdge && state.ActiveSavestateSubView != SavestateSubView::Manual;
+            const bool switchToRewind =
+                (zrEdge || (onManualSlotRow && rightEdge)) &&
+                state.ActiveSavestateSubView != SavestateSubView::Rewind;
+            if (switchToManual || switchToRewind) {
+                state.ActiveSavestateSubView =
+                    switchToRewind ? SavestateSubView::Rewind : SavestateSubView::Manual;
+                ApplySavestateSubViewVisibility(state.TheMenu, true, state.ActiveSavestateSubView);
+                if (switchToRewind) {
+                    RefreshSavestateSlotCache(state);
+                    state.RewindAtlasDirty = true;
+                } else {
+                    ReleaseRewindAtlas(state);
+                }
+                state.RewindMoveDir = 0;
+                state.RewindMoveSeconds = 0.0;
+                state.RewindMoveRepeats = 0;
+                StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+                state.LogLines.push_back(switchToRewind ? "savestate_view=rewind" : "savestate_view=manual");
+                state.PrevMenuX = buttons.X;
+                state.PrevMenuY = buttons.Y;
+                state.PrevMenuR = buttons.R;
+                return true;
+            }
+            // Horizontal Rewind filmstrip scrubbing (Left/Right with smooth hold-repeat).
+            if (onRewindStrip && !buttons.Up && !buttons.Down) {
+                const int dir = (buttons.Left == buttons.Right) ? 0 : (buttons.Left ? -1 : 1);
+                bool scrub = false;
+                if (dir == 0 || dir != state.RewindMoveDir) {
+                    state.RewindMoveSeconds = 0.0;
+                    state.RewindMoveRepeats = 0;
+                    scrub = (dir != 0);
+                } else {
+                    state.RewindMoveSeconds += seconds;
+                    const double due = 0.32 + 0.11 * state.RewindMoveRepeats;
+                    if (state.RewindMoveSeconds >= due - 1.0e-6) {
+                        ++state.RewindMoveRepeats;
+                        scrub = true;
+                    }
+                }
+                state.RewindMoveDir = dir;
+                if (scrub && state.RewindSnapshots.size() > 1U) {
+                    const int maxIdx = static_cast<int>(state.RewindSnapshots.size()) - 1;
+                    const int nextIdx = std::clamp(state.RewindSelectedIndex + dir, 0, maxIdx);
+                    if (nextIdx != state.RewindSelectedIndex) {
+                        state.RewindSelectedIndex = nextIdx;
+                        StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Cursor);
+                    }
+                }
+                if (dir != 0) {
+                    state.PrevMenuX = buttons.X;
+                    state.PrevMenuY = buttons.Y;
+                    state.PrevMenuR = buttons.R;
+                    return true;
+                }
+            } else {
+                state.RewindMoveDir = 0;
+                state.RewindMoveSeconds = 0.0;
+                state.RewindMoveRepeats = 0;
+            }
+            // Auto-save interval row: Left/Right steps clean presets, A opens Custom Interval modal.
+            if (onIntervalRow && !buttons.Up && !buttons.Down) {
+                if (aEdgeMenu) {
+                    state.AutoSaveCustomModal.OpenWithSeconds(state.AutoSaveIntervalSeconds);
+                    StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+                    state.PrevMenuX = buttons.X;
+                    state.PrevMenuY = buttons.Y;
+                    state.PrevMenuR = buttons.R;
+                    return true;
+                }
+                if (leftEdge != rightEdge) {
+                    const int nextSec = StepAutoSaveIntervalPreset(
+                        state.AutoSaveIntervalSeconds, rightEdge ? 1 : -1);
+                    PersistAutoSaveIntervalSeconds(state, nextSec, /*writeConfig=*/true);
+                    StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tick);
+                    StarboardCtr::HdRumble::TriggerPreset(
+                        StarboardCtr::HdRumblePreset::SettingsConfirm, 0.45F, 0.45F, true);
+                    state.PrevMenuX = buttons.X;
+                    state.PrevMenuY = buttons.Y;
+                    state.PrevMenuR = buttons.R;
+                    return true;
+                }
+            }
+        } else {
+            state.RewindMoveDir = 0;
+            state.RewindMoveSeconds = 0.0;
+            state.RewindMoveRepeats = 0;
+        }
+    } else {
+        state.PrevMenuZL = buttons.ZL;
+        state.PrevMenuZR = buttons.ZR;
+        state.PrevMenuLeft = buttons.Left;
+        state.PrevMenuRight = buttons.Right;
+        state.PrevMenuA = buttons.A;
+        state.RewindMoveDir = 0;
+        state.RewindMoveSeconds = 0.0;
+        state.RewindMoveRepeats = 0;
+    }
     if (wasOpen && !state.TheMenu.SidebarFocused()) {
         const bool xEdge = buttons.X && !state.PrevMenuX;
         const bool yEdge = buttons.Y && !state.PrevMenuY;
@@ -4043,6 +4710,7 @@ bool Sample(Buttons buttons) {
                         }
                         if (rEdge && slotIdx == 0) {
                             state.CopyQuickModalOpen = true;
+                            state.CopyModalSourceAutoIndex = -1;
                             state.CopyQuickModalCursor = 1;
                             // Default-highlight the first empty target slot when available.
                             for (int s = 1; s < kSavestateSlotCount; ++s) {
@@ -4065,6 +4733,50 @@ bool Sample(Buttons buttons) {
                             return true;
                         }
                     }
+                } else if (IsRewindFilmstripRowKey(rows[sel].Key)) {
+                    if (!state.RewindSnapshots.empty()) {
+                        const int snapIdx = std::clamp(
+                            state.RewindSelectedIndex, 0,
+                            static_cast<int>(state.RewindSnapshots.size()) - 1);
+                        const auto& info = state.RewindSnapshots[static_cast<size_t>(snapIdx)];
+                        if (info.Occupied && !info.FilePath.empty()) {
+                            if (xEdge) {
+                                QueueInteractiveSavestatePath(
+                                    state, SavestateRequestKind::Load, info.FilePath,
+                                    "savestate_load=rewind_" + std::to_string(snapIdx));
+                                return true;
+                            }
+                            if (rEdge) {
+                                state.CopyQuickModalOpen = true;
+                                state.CopyModalSourceAutoIndex = snapIdx;
+                                state.CopyQuickModalCursor = 1;
+                                // Prefer the first empty permanent slot (Slot 1..4, then Quick).
+                                bool foundEmpty = false;
+                                for (int s = 1; s < kSavestateSlotCount; ++s) {
+                                    if (!state.SavestateSlotInfos[static_cast<size_t>(s)].Occupied) {
+                                        state.CopyQuickModalCursor = s;
+                                        foundEmpty = true;
+                                        break;
+                                    }
+                                }
+                                if (!foundEmpty && !state.SavestateSlotInfos[0].Occupied) {
+                                    state.CopyQuickModalCursor = 0;
+                                }
+                                state.CopyQuickModalWaitRelease = true;
+                                state.CopyQuickModalPrevUp = buttons.Up;
+                                state.CopyQuickModalPrevDown = buttons.Down;
+                                state.CopyQuickModalPrevA = buttons.A;
+                                state.CopyQuickModalPrevB = buttons.B;
+                                return true;
+                            }
+                            if (yEdge) {
+                                state.ConfirmModal.Show(
+                                    ConfirmKind::DeleteAutoSavestate, "Delete snapshot",
+                                    "Delete this rewind snapshot?", "Delete", true, sel, snapIdx);
+                                return true;
+                            }
+                        }
+                    }
                 } else {
                     if (yEdge && rows[sel].CanReset()) {
                         state.ConfirmModal.Show(
@@ -4072,15 +4784,24 @@ bool Sample(Buttons buttons) {
                             "Reset '" + rows[sel].Label + "' to default?", "Reset", false, sel);
                         return true;
                     }
-                    if (xEdge && state.TheMenu.HasResettableInActiveCategory()) {
-                        const auto& cats = state.TheMenu.Categories();
+                    if (xEdge && state.TheMenu.HasResettableInActiveView()) {
                         const size_t activeCat = state.TheMenu.ActiveCategory();
-                        const std::string tabName =
-                            activeCat < cats.size() ? cats[activeCat] : std::string("tab");
-                        state.ConfirmModal.Show(
-                            ConfirmKind::ResetTab, "Reset " + tabName,
-                            "Reset all " + tabName + " settings to defaults?", "Reset tab", true, 0U,
-                            static_cast<int>(activeCat));
+                        if (state.TheMenu.InSubPage()) {
+                            const std::string subId = state.TheMenu.ActiveSubPage();
+                            const std::string subLabel = state.TheMenu.ActiveSubPageLabel();
+                            state.ConfirmModal.Show(
+                                ConfirmKind::ResetSubPage, "Reset " + subLabel,
+                                "Reset all " + subLabel + " settings to defaults?", "Reset", true, 0U,
+                                static_cast<int>(activeCat), subId);
+                        } else {
+                            const auto& cats = state.TheMenu.Categories();
+                            const std::string tabName =
+                                activeCat < cats.size() ? cats[activeCat] : std::string("tab");
+                            state.ConfirmModal.Show(
+                                ConfirmKind::ResetTab, "Reset " + tabName,
+                                "Reset all " + tabName + " settings to defaults?", "Reset tab", true, 0U,
+                                static_cast<int>(activeCat));
+                        }
                         return true;
                     }
                 }
@@ -4092,6 +4813,7 @@ bool Sample(Buttons buttons) {
         state.PrevMenuR = buttons.R;
     }
     const size_t prevCategory = state.TheMenu.ActiveCategory();
+    const std::string prevSubPage = state.TheMenu.ActiveSubPage();
     const bool prevSidebarFocused = state.TheMenu.SidebarFocused();
     const size_t prevSelected = state.TheMenu.Selected();
     if (const auto change = state.TheMenu.Update(buttons, std::min(seconds, 0.25)); change.has_value()) {
@@ -4110,6 +4832,9 @@ bool Sample(Buttons buttons) {
     } else if (wasOpen && state.TheMenu.Open()) {
         if (state.TheMenu.ActiveCategory() != prevCategory) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+        } else if (state.TheMenu.ActiveSubPage() != prevSubPage) {
+            StarboardCtr::TriggerUiSfx(prevSubPage.empty() ? StarboardCtr::UiSfxEvent::Confirm
+                                                           : StarboardCtr::UiSfxEvent::Cancel);
         } else if (state.TheMenu.SidebarFocused() != prevSidebarFocused) {
             StarboardCtr::TriggerUiSfx(prevSidebarFocused ? StarboardCtr::UiSfxEvent::Confirm
                                                           : StarboardCtr::UiSfxEvent::Cancel);
@@ -4177,6 +4902,8 @@ bool Sample(Buttons buttons) {
             state.ConfirmWaitRelease = false;
             state.CopyQuickModalOpen = false;
             state.CopyQuickModalWaitRelease = false;
+            state.AutoSaveCustomModal.Close();
+            ReleaseRewindAtlas(state);
         }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         if (state.TheMenu.Open()) {
@@ -4265,7 +4992,7 @@ bool HoldsInput() {
     const State& state = Get();
     return (state.Initialised &&
             (state.TheMenu.HoldsInput() || state.CloseWaitButtonRelease || state.TexPackOpen ||
-             state.CopyQuickModalOpen)) ||
+             state.CopyQuickModalOpen || state.AutoSaveCustomModal.Open())) ||
            state.MiiPickerOpen;
 }
 
@@ -4279,7 +5006,8 @@ bool HoldsGame() {
 }
 
 void Draw(uint32_t width, uint32_t height, float bottomHudLift,
-          bool overlayTopLeft, float statusToastOffsetX) {
+          bool overlayTopLeft, float statusToastOffsetX,
+          float statusToastAvoidHeight) {
     State& state = Get();
     if (!state.Initialised && !state.MiiPickerOpen) return;
     const float w = static_cast<float>(width);
@@ -4309,7 +5037,11 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                       IM_COL32(0, 0, 0, 200), text);
         list->AddText(font, hud.FontSize, textPos, IM_COL32(120, 255, 160, 255), text);
     }
-    const float shortcutStack = Detail::ShortcutHintBottomLeftStackRef();
+    const auto hintMetrics = Detail::ShortcutHintOverlayMetricsRef();
+    const float shortcutStack = overlayTopLeft
+                                    ? hintMetrics.TopLeftStack
+                                    : hintMetrics.BottomLeftStack;
+    const float shortcutBottomLeftRightX = overlayTopLeft ? 0.0F : hintMetrics.BottomLeftRightX;
     float extraToastStack = shortcutStack;
     if (state.MiiPickerOpen) {
         state.MenuAnim.Active = false;
@@ -4318,16 +5050,21 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
         Detail::DrawMenu(state, w, h);
     } else if (state.Initialised) {
         state.MenuAnim.Active = false;
+        if (state.RewindAtlasTexId != 0U) {
+            Detail::ReleaseRewindAtlas(state);
+        }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
         extraToastStack += Detail::DrawUpdateToast(
-            state, w, h, bottomHudLift, overlayTopLeft, shortcutStack, statusToastOffsetX);
+            state, w, h, bottomHudLift, overlayTopLeft, shortcutStack, statusToastOffsetX,
+            shortcutBottomLeftRightX);
 #endif
     }
     if (state.Initialised) {
         Detail::DrawStatusToast(state, w, h, bottomHudLift, overlayTopLeft,
-                                extraToastStack, statusToastOffsetX);
+                                extraToastStack, statusToastOffsetX, statusToastAvoidHeight,
+                                shortcutBottomLeftRightX);
     }
-    Detail::ShortcutHintBottomLeftStackRef() = 0.0F;
+    Detail::ShortcutHintOverlayMetricsRef() = {};
 }
 
 int FpsCounterPosition() { return Get().FpsCounterPosition; }
@@ -4390,15 +5127,18 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
     State& state = Get();
     state.Savestates = std::move(library);
     if (state.Initialised) {
-        const bool hidden = (state.Savestates == nullptr);
-        for (const char* slotKey : kSavestateSlotKeys) {
-            (void)state.TheMenu.SetRowHidden(slotKey, hidden);
-        }
-        (void)state.TheMenu.SetRowHidden("savestate_shortcuts", hidden);
+        ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
+                                        state.ActiveSavestateSubView);
         RefreshSavestateSlotCache(state);
     }
 }
 bool SavestateShortcutsOn() { return Get().SavestateShortcuts; }
+int AutoSaveIntervalSeconds() noexcept { return Get().AutoSaveIntervalSeconds; }
+int AutoSaveIntervalMinutes() noexcept {
+    const int sec = Get().AutoSaveIntervalSeconds;
+    return sec <= 0 ? 0 : std::max(1, (sec + 59) / 60);
+}
+int AutoSaveMaxKeep() noexcept { return Get().AutoSaveMaxKeep; }
 const char* MenuShortcutLabel() { return ShortcutComboLabel(Get().TheMenu.ActiveShortcutCombo()); }
 bool IsShortcutComboHeld(const SettingsMenu::Buttons& buttons) {
     return Get().TheMenu.IsComboHeld(buttons);
@@ -4614,6 +5354,7 @@ std::optional<MiiPickerResult> ConsumeMiiPickerResult() {
 
 void Shutdown() {
     State& state = Get();
+    Sm3dlNativeGame::ReleaseAutoSavestateResources();
     FlushPendingTexturePackFile(state);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
     state.UpdaterCancel.store(true, std::memory_order_release);
@@ -4637,6 +5378,8 @@ void Shutdown() {
     state.MiiPickerOpen = false;
     state.MiiPickerWaitRelease = false;
     state.MiiPickerEntries.clear();
+    state.AutoSaveCustomModal.Close();
+    ReleaseRewindAtlas(state);
     state.MiiPickerAtlasDirty = false;
     if (state.MiiPickerAtlasTexId != 0U) {
         Fast::Deko3dUnregisterImGuiTexture(state.MiiPickerAtlasTexId);

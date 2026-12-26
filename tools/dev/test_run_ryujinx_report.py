@@ -45,7 +45,7 @@ class ParseRyujinxReportTests(unittest.TestCase):
             with open(os.path.join(tmp, "logs", "stderr.log"), "w") as fh:
                 fh.write(
                     "SM3DL_BOOT_MAIN patch_cache=hit patch_ms=1.8 plugin_ms=94.2\n"
-                    "SM3DL_LANGUAGE detected=5 configured=auto active=de(3) switch_sys=3\n"
+                    "SM3DL_LANGUAGE detected=5 configured=auto active=de(3) ui=de switch_sys=3\n"
                     "SM3DL_BOOT stage=runtime_loop ms=420\n"
                     "SM3DL_BOOT stage=preparation_done ms=485\n"
                     "SM3DL_STAGE: enter stage=FirstStage (world=W1 idx=1 course=1)\n"
@@ -76,6 +76,14 @@ class ParseRyujinxReportTests(unittest.TestCase):
             self.assertEqual(tel["language"]["active"], "de")
             self.assertEqual(tel["fatal_or_error_count"], 0)
             self.assertEqual(tel["perf_tail"], ["fps=60.0 frame_ms=16.6"])
+
+            # Verify region=%u field in SM3DL_LANGUAGE parses cleanly too.
+            with open(os.path.join(tmp, "logs", "stderr.log"), "w") as fh:
+                fh.write("SM3DL_LANGUAGE detected=5 region=2 configured=auto active=de(3) ui=de switch_sys=3\n")
+            tel_region = prr.parse_telemetry(tmp)
+            self.assertEqual(tel_region["language"]["active"], "de")
+            self.assertEqual(tel_region["language"]["region"], 2)
+            self.assertEqual(tel_region["language"]["ui"], "de")
 
     def test_fatal_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

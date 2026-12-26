@@ -141,7 +141,9 @@ enum class CflDatabaseSyncAction : uint8_t {
     const std::filesystem::path& cflDbPath,
     std::span<const StarboardMiiEntry> miis,
     size_t activeIndex,
-    CflDatabaseSyncAction* outAction = nullptr);
+    CflDatabaseSyncAction* outAction = nullptr,
+    std::vector<uint8_t>* outBytes = nullptr,
+    uint64_t* outWriteGeneration = nullptr);
 
 namespace MiiBridge {
 
@@ -173,7 +175,9 @@ void SelectByStableId(std::string_view stableId);
 // in-process for the current Mii selection, repeated calls skip disk stat I/O
 // until MiiBridge state changes or `InvalidateDatabaseSyncCache` is called.
 [[nodiscard]] bool SyncActiveDatabaseFile(const std::filesystem::path& cflDbPath,
-                                          CflDatabaseSyncAction* outAction = nullptr);
+                                          CflDatabaseSyncAction* outAction = nullptr,
+                                          std::vector<uint8_t>* outBytes = nullptr,
+                                          uint64_t* outWriteGeneration = nullptr);
 void SetDatabasePath(const std::filesystem::path& cflDbPath);
 [[nodiscard]] bool SyncKnownDatabaseFile();
 // Monotonic generation incremented whenever `CFL_DB.dat` is rewritten by the

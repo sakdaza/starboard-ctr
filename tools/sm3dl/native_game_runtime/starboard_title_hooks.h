@@ -7,6 +7,7 @@
 // while preserving zero hot-path overhead and 100% ABI compatibility
 // (SM3DL_TITLE_WHOLE_AOT_ABI_VERSION = 2, WriteObservationAbiVersion = 3).
 
+#include "starboard_cutscene_skip.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_identity.h"
 #include "starboard_title_overlay.h"
@@ -334,6 +335,16 @@ struct TitleHooks {
     // created a config/depth_prepass override file (for low-overdraw titles
     // where doubling opaque draws for a depth prepass always costs CPU time).
     bool DefaultDepthPrepassOff = false;
+    // Reset defaults of Settings > Display "Soft bloom" (config/post_bloom) and
+    // "Depth AO" (config/post_ao) for titles whose default_config ships them
+    // off (SM3DL: post_ao 0). Without a file the renderer keeps both on.
+    bool DefaultPostBloomOff = false;
+    bool DefaultPostAoOff = false;
+    // Optional per-title Switch-proportion scale defaults for single-screen
+    // upper-screen 2D panels (Title logo and Level Intro/Result counters).
+    // 1.0 leaves every panel untouched (default for all titles).
+    float DefaultTitleLogoScale = 1.0F;
+    float DefaultIntroCounterScale = 1.0F;
     // Optional per-title save-file Mii slot layout (SlotCount == 0 disables save-slot scraping).
     MiiSaveSlotLayout MiiSaveSlots{};
     // Show "Active Mii" and "Switch Mii Editor" rows in Settings -> System.
@@ -373,6 +384,8 @@ struct TitleHooks {
     TextureColorTransformHooks TextureColorTransform{};
     // Optional native single-screen overlay (starboard_title_overlay.h).
     TitleNativeOverlayProvider NativeOverlay{};
+    // Optional shared cutscene skip overlay and input provider (starboard_cutscene_skip.h).
+    CutsceneSkipProvider CutsceneSkip{};
     // Optional edit of every archive the game decompresses, before the game
     // reads it: replace bytes in place (the size is fixed), and return
     // whether any changed. For wording that names hardware the title no
@@ -404,6 +417,12 @@ struct TitleHooks {
     // Optional load-time AArch64 AOT immediate-constant patches applied to
     // validated compiled guest functions before RX mapping.
     std::span<const TitleAotImm32Patch> AotImm32Patches{};
+    // Opt in to async built-in upscaling for static unmipmapped (mipLevels == 1)
+    // world/background/tileset textures (<= 512x512, capped at 1024x1024) in
+    // addition to 2D UI/HUD artwork. Off by default for 3D titles; 2D/2.5D
+    // sidescrollers can opt in with true. Active HD texture packs always win,
+    // and dynamically rewritten VRAM atlases are excluded automatically.
+    bool UpscaleUnmipmappedWorldTextures = false;
 };
 
 namespace detail {

@@ -246,11 +246,13 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();
+    lastStepBottomPresents.clear();
     latestVisualTransitionContinuous = false;
     visualSampleCadence.Reset();
     displayTransfersByOutput.clear();
     lastSubmittedDrawId = 0U;
     lastSelectedTopTransferCompletionId = 0U;
+    lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
     ++savestateStats.LegacyPicaVisualReplayRestoreCount;
     return;
@@ -267,6 +269,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
         error);
   }
   retiredVisualFrame.reset();
+  lastStepBottomPresents.clear();
   previousVisualFrame = state.PreviousFrame.has_value()
                             ? std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
                                   std::move(*state.PreviousFrame))
@@ -293,6 +296,26 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
       std::move(state.DisplayTransfersByOutput);
   lastSelectedTopTransferCompletionId =
       state.LastSelectedTopTransferCompletionId;
+  lastSelectedTopTransfer.reset();
+  if (lastSelectedTopTransferCompletionId != 0U) {
+    for (const auto &[addr, xfer] : displayTransfersByOutput) {
+      if (xfer.CompletionId == lastSelectedTopTransferCompletionId) {
+        auto restored = xfer;
+        if (hostServicesStorage.has_value()) {
+          if (const auto topFb = hostServicesStorage->TopFramebuffer(); topFb.has_value()) {
+            if (Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(restored.Transfer, topFb->AddressLeft)) {
+              Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(restored, topFb->AddressLeft, 240U, 400U);
+            } else if (topFb->AddressRight != topFb->AddressLeft &&
+                       Sm3dlNativeGame::Sm3dlPicaDisplayTransferCovers(restored.Transfer, topFb->AddressRight)) {
+              Sm3dlNativeGame::ApplySm3dlFramebufferScanoutCrop(restored, topFb->AddressRight, 240U, 400U);
+            }
+          }
+        }
+        lastSelectedTopTransfer = std::move(restored);
+        break;
+      }
+    }
+  }
   lastSubmittedDrawId = state.LastSubmittedDrawId;
   savestateStats.PicaVisualReplayBytesRestored +=
       runtime.PicaVisualReplayState.size();
@@ -313,12 +336,14 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   const bool useAsyncSave =
       launch.ConvertStatePath.empty() && launch.SavestateActions.empty() &&
       !launch.SaveStateFrameAvailable;
-  // The previous interactive save is still being compressed and written by
-  // its worker. Capturing now would have to wait for it on the game thread
-  // (up to a second of frozen picture and faded audio for a second quick
-  // save in a row); the request is retried at the next frame boundary, and
-  // the game keeps running until the worker is done.
-  if (useAsyncSave && Sm3dlNativeGame::IsAsyncSavestatePending()) {
+  // The previous interactive save (or rolling auto-save) is still being
+  // compressed and written by its worker. Capturing now would have to wait for
+  // it on the game thread (up to a second of frozen picture and faded audio);
+  // the request is retried at the next frame boundary, and the game keeps
+  // running until the worker is done.
+  if (useAsyncSave &&
+      (Sm3dlNativeGame::IsAsyncSavestatePending() ||
+       Sm3dlNativeGame::IsAutoSavestatePending())) {
     return SaveStateOutcome::Deferred;
   }
   StarboardCtr::HdRumble::SilenceForBlockingIo();
@@ -484,10 +509,25 @@ NativeA32WindowSession::SaveState(const std::filesystem::path &path, bool withSe
   }
   if (!saveDataDirectory.empty()) {
     Sm3dlNativeGame::HangWatch::Advance();
+    auto *saveJournalMut = TryGetSaveJournal(hostServices);
     if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshot(
-            saveDataDirectory, TryGetSaveJournal(hostServices),
-            &runtime.SaveDataSnapshot, &error)) {
+            saveDataDirectory, saveJournalMut, &runtime.SaveDataSnapshot,
+            &error)) {
+      autoSaveDataSnapshotCache.Invalidate();
       return FailSave("save data snapshot capture failed: " + error);
+    }
+    if (saveJournalMut != nullptr &&
+        !saveJournalMut->HasPendingAsyncCommits()) {
+      autoSaveDataSnapshotCache.SaveDir = saveDataDirectory;
+      autoSaveDataSnapshotCache.Journal = saveJournalMut;
+      autoSaveDataSnapshotCache.Generation =
+          hostServices.SaveDataMutationGeneration();
+      autoSaveDataSnapshotCache.Snapshot =
+          std::make_shared<Sm3dlNativeGame::CtrSaveDataSnapshot>(
+              runtime.SaveDataSnapshot);
+      autoSaveDataSnapshotCache.Valid = true;
+    } else {
+      autoSaveDataSnapshotCache.Invalidate();
     }
   }
   Sm3dlNativeGame::HangWatch::Advance();
@@ -655,7 +695,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
       if (!titleResetOk) {
         error = std::move(resetError);
         throw std::runtime_error(
-            "SM3DL renderer reset after savestate load failed: " + error);
+            "Starboard renderer reset after savestate load failed: " + error);
       }
     }
     Sm3dlNativeGame::HangWatch::Advance();
@@ -747,6 +787,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();
+    lastStepBottomPresents.clear();
     latestVisualTransitionContinuous = false;
     visualFrameSampleScratch = {};
     visualFrameStepViewScratch = {};
@@ -757,9 +798,16 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     drainedMemoryFills.clear();
     lastSubmittedDrawId = 0;
     lastSelectedTopTransferCompletionId = 0;
+    lastSelectedTopTransfer.reset();
     ++visualContinuityEpoch;
     RestoreSavestatePicaVisualReplayState(runtime);
     holdPreservedTopAfterSavestateLoad = displayTransfersByOutput.empty();
+    autoSavestateScheduler.Reset();
+    autoSaveDataSnapshotCache.Invalidate();
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();
@@ -927,6 +975,239 @@ void NativeA32WindowSession::ServiceSavestateRequests() {
                         fileName(*path);
   if (!lastSavestateMessage.empty()) message += "\n" + lastSavestateMessage;
   report(true, std::move(message));
+}
+
+void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
+                                                  bool hostGuiVisible) {
+  if (savestateLibrary == nullptr) {
+    return;
+  }
+  {
+    bool autoOk = true;
+    std::filesystem::path autoPath;
+    std::string autoErr;
+    if (Sm3dlNativeGame::ConsumeAutoSavestateCompleted(&autoOk, &autoPath,
+                                                       &autoErr)) {
+      inFlightAutoSaveRingIndex = -1;
+      if (autoOk) {
+        // Ring update + PruneAutoSaves already executed on the Core-2 worker
+        // thread via OnWriteSucceededBackground. Only refresh menu slot cards
+        // if the settings menu is actually open (opening the menu refreshes
+        // them on demand), keeping active gameplay Core-0 SD I/O strictly zero.
+        if (Sm3dlNativeGame::SettingsMenuRuntime::IsOpen()) {
+          Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
+        }
+        Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Auto-saved",
+                                                                1.8F);
+      } else {
+        std::cerr << "sm3dl_native_game: background auto-savestate failed: "
+                  << autoErr << '\n';
+      }
+    }
+  }
+
+  const int intervalSeconds =
+      Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveIntervalSeconds();
+  if (intervalSeconds <= 0) {
+    autoSavestateScheduler.Reset();
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
+    return;
+  }
+
+  auto &hostServices = *hostServicesStorage;
+  auto &process = *processStorage;
+  auto &submissionQueue = *submissionQueueStorage;
+  auto &api = *apiPointer;
+  auto &dspHle = *dspHleStorage;
+  auto &frameRatePolicy = *frameRatePolicyStorage;
+  auto &presentationScheduler = *presentationSchedulerStorage;
+
+  bool bootOrTitle = (frameCount < 180U);
+  if (singleScreenComposerStorage.has_value()) {
+    const auto scene = singleScreenComposerStorage->Scene();
+    bootOrTitle = bootOrTitle ||
+                  (scene != Sm3dlNativeGame::CtrSingleScreenScene::Course &&
+                   scene != Sm3dlNativeGame::CtrSingleScreenScene::Map);
+  } else if (titleProfile.BottomScreenAutoHideAfterBoot &&
+             !bottomScreenAutoHiddenAfterBoot) {
+    bootOrTitle = true;
+  }
+  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+      cheats.CurrentModeMarker != nullptr) {
+    if (const char *mode = cheats.CurrentModeMarker(); mode != nullptr) {
+      const std::string_view mv(mode);
+      if (mv == "boot" || mv == "title" || mv == "file_select" ||
+          mv == "loading" || mv == "menu") {
+        bootOrTitle = true;
+      }
+    }
+  }
+
+  const auto *saveJournal = TryGetSaveJournal(hostServices);
+  const Sm3dlNativeGame::AutoSavestateGateSignals signals{
+      .IntervalSeconds = intervalSeconds,
+      .BootOrTitlePhase = bootOrTitle,
+      .LoadingPhase =
+          (preparationScreenStorage.has_value() &&
+           !preparationScreenStorage->Done()) ||
+          holdPreservedTopAfterSavestateLoad ||
+          lastFrameSceneTransitionActive ||
+          lastFrameUpperFadeActive ||
+          (singleScreenComposerStorage.has_value() &&
+           singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
+          loadCpuBoostApplied,
+      .MenuOrPaused =
+          Sm3dlNativeGame::SettingsMenuRuntime::IsOpen() ||
+          Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() ||
+          hostGuiVisible,
+      .AppletOrModalOpen =
+          Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen() ||
+          lastFrameOverlayModalOpen,
+      .FatalOrShuttingDown =
+          renderStream.ShutdownRequested() ||
+          scriptedExit.load() ||
+          processResult.Kind ==
+              Sm3dlNativeGame::NativeA32ProcessRunKind::Terminated,
+      .GuestRefreshInterrupted = guestRefreshInterrupted,
+      .ParkedFileReadInFlight = (hostServices.ParkedFileReadCount() != 0U),
+      .SaveJournalCommitPending =
+          (saveJournal != nullptr && saveJournal->HasPendingAsyncCommits()),
+      .AsyncSaveInFlight =
+          Sm3dlNativeGame::IsAsyncSavestatePending() ||
+          Sm3dlNativeGame::IsAutoSavestatePending(),
+      .PicaQuiescent = submissionQueue.IsQuiescent(),
+      .ScriptedSession =
+          !launch.SavestateActions.empty() ||
+          !launch.ConvertStatePath.empty() ||
+          launch.SaveStateFrameAvailable ||
+          hostArgs.FrameLimit > 0,
+  };
+
+  if (!autoSavestateScheduler.Tick(dtSeconds, signals)) {
+    if (signals.BootOrTitlePhase || signals.LoadingPhase ||
+        signals.MenuOrPaused || signals.AppletOrModalOpen ||
+        signals.FatalOrShuttingDown) {
+      autoSaveThumbArmed = false;
+      autoSaveThumbWaitFrames = 0;
+    }
+    return;
+  }
+
+  // Two-phase zero-stutter capture: arm a 1-frame non-blocking GPU thumbnail
+  // downsample+copy first, then consume it on the very next frame (with a
+  // 4-frame fallback so saves never block even on a busy GPU).
+  constexpr int kMaxThumbWaitFrames = 4;
+  if (!autoSaveThumbArmed) {
+    autoSaveThumbWidth = 0U;
+    autoSaveThumbHeight = 0U;
+    if (api.BeginAsyncThumbnailCapture()) {
+      autoSaveThumbArmed = true;
+      autoSaveThumbWaitFrames = 0;
+      return;
+    }
+  } else {
+    const bool gotThumb = api.TryConsumeAsyncThumbnail(
+        autoSaveThumbScratch, autoSaveThumbWidth, autoSaveThumbHeight);
+    if (!gotThumb && ++autoSaveThumbWaitFrames < kMaxThumbWaitFrames) {
+      return;
+    }
+    autoSaveThumbArmed = false;
+    autoSaveThumbWaitFrames = 0;
+    if (!gotThumb) {
+      autoSaveThumbWidth = 0U;
+      autoSaveThumbHeight = 0U;
+    }
+  }
+
+  // Ensure any finished GX worker reply is synced before snapshotting.
+  (void)hostServices.SynchronizePicaAsync(process.Memory());
+  if (!submissionQueue.IsQuiescent() ||
+      hostServices.ParkedFileReadCount() != 0U ||
+      renderStream.ShutdownRequested()) {
+    return;
+  }
+
+  Sm3dlNativeGame::NativeA32SavestateRuntimeState runtime;
+  runtime.FrameCount = frameCount;
+  runtime.RefreshTickRemainder = refreshTickRemainder;
+  runtime.NextVblankTick = nextVblankTick;
+  runtime.ProcessRunKind = static_cast<uint32_t>(processResult.Kind);
+  runtime.GameplayClockAvailable = true;
+  runtime.GameplayTiming = frameRateContract.Mode;
+  runtime.GameplayClock = frameRatePolicy.GameplayClock().CaptureState();
+  runtime.PresentationSchedulerAvailable = true;
+  runtime.PresentationScheduler = presentationScheduler.CaptureState();
+  runtime.FrameRatePolicyTemporalStateAvailable = true;
+  runtime.FrameRatePolicyTemporalState =
+      frameRatePolicy.CaptureTemporalState();
+  if (const auto &cheats = StarboardCtr::GetTitleHooks().Cheats;
+      cheats.SaveStateBlob != nullptr) {
+    std::array<uint8_t, 512U> blob{};
+    const size_t n = cheats.SaveStateBlob(blob.data(), blob.size());
+    if (n > 0U && n <= blob.size()) {
+      runtime.TitleCheatsStateAvailable = true;
+      runtime.TitleCheatsState.assign(
+          blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+  }
+  if (!saveDataDirectory.empty()) {
+    std::string saveSnapErr;
+    if (!Sm3dlNativeGame::CaptureCtrSaveDataSnapshotCached(
+            saveDataDirectory, TryGetSaveJournal(hostServices),
+            &autoSaveDataSnapshotCache, &runtime.SharedSaveDataSnapshot,
+            &saveSnapErr, hostServices.SaveDataMutationGeneration())) {
+      std::cerr << "sm3dl_native_game: auto-savestate savedata capture "
+                   "skipped: "
+                << saveSnapErr << '\n';
+      autoSavestateScheduler.NoteBackoff(15.0);
+      return;
+    }
+  }
+
+  const int maxKeep = Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveMaxKeep();
+  int ringIdx = -1;
+  const auto targetPath = savestateLibrary->NextAutoSavePath(maxKeep, &ringIdx);
+  Sm3dlNativeGame::AutoSavestateOptions autoOpts{};
+  autoOpts.OnWriteSucceededBackground =
+      [lib = savestateLibrary, ringIdx, maxKeep]() {
+        if (ringIdx >= 0) {
+          lib->NoteAutoSaveWritten(ringIdx);
+        }
+        (void)lib->PruneAutoSaves(maxKeep);
+      };
+  if (autoSaveThumbWidth > 0U && autoSaveThumbHeight > 0U &&
+      autoSaveThumbScratch.size() ==
+          static_cast<size_t>(autoSaveThumbWidth) * autoSaveThumbHeight * 4U) {
+    autoOpts.ThumbnailRgba8 = autoSaveThumbScratch;
+    autoOpts.ThumbnailWidth = autoSaveThumbWidth;
+    autoOpts.ThumbnailHeight = autoSaveThumbHeight;
+  }
+  Sm3dlNativeGame::NativeA32SavestateIoResult ioResult;
+  std::string autoErr;
+  const auto status = Sm3dlNativeGame::TrySaveNativeA32StateAutoAsync(
+      targetPath, savestateCompatibility, runtime, process, hostServices,
+      picaFrontend, submissionQueue, dspHle, autoOpts, &ioResult, &autoErr);
+  switch (status) {
+  case Sm3dlNativeGame::AutoSavestateStatus::Started:
+    inFlightAutoSaveRingIndex = ringIdx;
+    autoSavestateScheduler.NoteStarted();
+    break;
+  case Sm3dlNativeGame::AutoSavestateStatus::SkippedBusy:
+    // Stay armed and retry cleanly at the next quiescent gameplay boundary.
+    break;
+  case Sm3dlNativeGame::AutoSavestateStatus::SkippedLowMemory:
+    std::cerr << "sm3dl_native_game: " << autoErr << '\n';
+    autoSavestateScheduler.NoteBackoff(30.0);
+    break;
+  case Sm3dlNativeGame::AutoSavestateStatus::Failed:
+    std::cerr << "sm3dl_native_game: auto-savestate failed: " << autoErr
+              << '\n';
+    autoSavestateScheduler.NoteBackoff(15.0);
+    break;
+  }
 }
 
 } // namespace Sm3dlA32Window

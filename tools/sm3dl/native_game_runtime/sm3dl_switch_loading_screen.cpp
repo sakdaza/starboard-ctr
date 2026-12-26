@@ -1,6 +1,11 @@
 #include "sm3dl_switch_loading_screen.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_title_identity.h"
 #include "starboard_ui_i18n.h"
+#if defined(__SWITCH__)
+#include <cerrno>
+#include <dirent.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -410,8 +415,71 @@ struct LoadingScreenSoftwareRenderer::Impl {
     std::vector<uint8_t> FallbackTtfData;
     stbtt_fontinfo FallbackFontInfo{};
     bool HasFallbackTtf = false;
+    std::vector<uint8_t> SecondaryFallbackTtfData;
+    stbtt_fontinfo SecondaryFallbackFontInfo{};
+    bool HasSecondaryFallbackTtf = false;
     std::string UiLang = "en";
     std::unordered_map<int, CachedFontSize> SizeCache;
+    uint64_t FontGeneration = 0U;
+    struct BufferCacheEntry {
+        const uint8_t* Pixels = nullptr;
+        uint64_t StaticKey = 0U;
+        bool Valid = false;
+    };
+    std::array<BufferCacheEntry, 4> BufferCache{};
+    size_t NextCacheEvict = 0U;
+
+    void ClearBufferCache() noexcept {
+        for (auto& entry : BufferCache) {
+            entry = {};
+        }
+        NextCacheEvict = 0U;
+    }
+
+    static bool ValidateLoadedFontForSlot(const stbtt_fontinfo& info, BodyFontSlot slot) noexcept {
+        if (info.numGlyphs <= 1) {
+            return false;
+        }
+        const auto probes = ScriptProbeCodepoints(slot);
+        if (probes.empty()) {
+            return true;
+        }
+        for (const uint32_t cp : probes) {
+            if (stbtt_FindGlyphIndex(&info, static_cast<int>(cp)) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool LoadFallbackSlot(const uint8_t* raw, size_t size,
+                          std::vector<uint8_t>& dstData, stbtt_fontinfo& dstInfo,
+                          bool& dstReady, BodyFontSlot slot) {
+        if (raw == nullptr || size < 12U) {
+            return false;
+        }
+        std::vector<uint8_t> copy(raw, raw + size);
+        const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
+        if (offset < 0) {
+            return false;
+        }
+        stbtt_fontinfo probe{};
+        if (!stbtt_InitFont(&probe, copy.data(), offset) ||
+            !ValidateLoadedFontForSlot(probe, slot)) {
+            return false;
+        }
+        dstData = std::move(copy);
+        if (!stbtt_InitFont(&dstInfo, dstData.data(), offset)) {
+            dstData.clear();
+            dstReady = false;
+            return false;
+        }
+        dstReady = true;
+        SizeCache.clear();
+        ++FontGeneration;
+        ClearBufferCache();
+        return true;
+    }
 
     CachedGlyph BakeGlyphFrom(const stbtt_fontinfo& info, int cp, float scale) const {
         CachedGlyph glyph;
@@ -463,15 +531,40 @@ struct LoadingScreenSoftwareRenderer::Impl {
         if (const auto it = font.Extra.find(cp); it != font.Extra.end()) {
             return it->second;
         }
-        if (stbtt_FindGlyphIndex(&FontInfo, cp) != 0) {
-            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(cp, font.Scale));
-            return inserted->second;
-        }
-        if (HasFallbackTtf && stbtt_FindGlyphIndex(&FallbackFontInfo, cp) != 0) {
-            const float fbScale =
-                stbtt_ScaleForPixelHeight(&FallbackFontInfo, static_cast<float>(font.PixelHeight));
-            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(FallbackFontInfo, cp, fbScale));
-            return inserted->second;
+        const auto tryFont = [&](const stbtt_fontinfo& info, bool ready, bool isPrimary)
+            -> const CachedGlyph* {
+            if (!ready || stbtt_FindGlyphIndex(&info, cp) == 0) {
+                return nullptr;
+            }
+            const float scale = isPrimary
+                                    ? font.Scale
+                                    : stbtt_ScaleForPixelHeight(
+                                          &info, static_cast<float>(font.PixelHeight));
+            auto [inserted, _] = font.Extra.emplace(cp, BakeGlyphFrom(info, cp, scale));
+            return &inserted->second;
+        };
+        // For Chinese/Korean UI, query the native regional CJK font before
+        // FontStandard so shared ideographs render with authentic regional forms.
+        if (cp >= 0x80 && ResolveLoadingScreenPreferCjkFirst(UiLang)) {
+            if (const CachedGlyph* g = tryFont(FallbackFontInfo, HasFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(SecondaryFallbackFontInfo, HasSecondaryFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(FontInfo, HasTtf, true)) {
+                return *g;
+            }
+        } else {
+            if (const CachedGlyph* g = tryFont(FontInfo, HasTtf, true)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(FallbackFontInfo, HasFallbackTtf, false)) {
+                return *g;
+            }
+            if (const CachedGlyph* g = tryFont(SecondaryFallbackFontInfo, HasSecondaryFallbackTtf, false)) {
+                return *g;
+            }
         }
         auto [inserted, _] = font.Extra.emplace(cp, BakeGlyph(' ', font.Scale));
         return inserted->second;
@@ -541,6 +634,28 @@ LoadingStageInfo DescribeLoadingStage(std::string_view stageKey) noexcept {
     return {"unknown", "Loading", 0.04F};
 }
 
+LoadingSpinnerBounds ComputeLoadingSpinnerBounds(uint32_t width, uint32_t height) noexcept {
+    LoadingSpinnerBounds bounds{};
+    if (width == 0U || height == 0U) {
+        return bounds;
+    }
+    const float scale = std::max(1.0F, static_cast<float>(height) / 720.0F);
+    const float centerX = static_cast<float>(width) - 56.0F * scale;
+    const float centerY = static_cast<float>(height) - 56.0F * scale;
+    const float ringRadius = 18.0F * scale;
+    const float maxDotRadius = 3.4F * scale * (0.84F + 0.34F);
+    const float pad = ringRadius + maxDotRadius + 2.0F;
+    const int minX = std::clamp(static_cast<int>(std::floor(centerX - pad)), 0, static_cast<int>(width));
+    const int maxX = std::clamp(static_cast<int>(std::ceil(centerX + pad)), 0, static_cast<int>(width));
+    const int minY = std::clamp(static_cast<int>(std::floor(centerY - pad)), 0, static_cast<int>(height));
+    const int maxY = std::clamp(static_cast<int>(std::ceil(centerY + pad)), 0, static_cast<int>(height));
+    bounds.MinX = static_cast<uint32_t>(minX);
+    bounds.MinY = static_cast<uint32_t>(minY);
+    bounds.MaxX = static_cast<uint32_t>(std::max(minX, maxX));
+    bounds.MaxY = static_cast<uint32_t>(std::max(minY, maxY));
+    return bounds;
+}
+
 void ComputeLoadingSpinnerDots(uint32_t width, uint32_t height, double elapsedSeconds,
                                LoadingSpinnerDot outDots[kLoadingSpinnerDotCount]) noexcept {
     const float scale = std::max(1.0F, static_cast<float>(height) / 720.0F);
@@ -606,6 +721,8 @@ bool LoadingScreenSoftwareRenderer::LoadTtfFromMemory(std::vector<uint8_t> ttfBy
     stbtt_InitFont(&mImpl->FontInfo, mImpl->TtfData.data(), offset);
     mImpl->HasTtf = true;
     mImpl->SizeCache.clear();
+    ++mImpl->FontGeneration;
+    mImpl->ClearBufferCache();
     mFontSource = std::move(sourceLabel);
     return true;
 }
@@ -637,42 +754,65 @@ void LoadingScreenSoftwareRenderer::LoadPlatformFont() {
     if (systemFontWanted && SwitchBootConfigFilePresent("menu_font.ttf")) {
         LoadTtfFromFile(titleId.SwitchConfigPath("menu_font.ttf"));
     }
-    if (systemFontWanted && !mImpl->HasTtf && R_SUCCEEDED(plInitialize(PlServiceType_User))) {
-        PlFontData font{};
-        if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
-            font.address != nullptr && font.size != 0U) {
-            const auto* raw = static_cast<const uint8_t*>(font.address);
-            std::vector<uint8_t> copy(raw, raw + font.size);
-            LoadTtfFromMemory(std::move(copy), "system");
-        }
-        std::optional<PlSharedFontType> cjkType;
-        if (earlyLang == "ko") {
-            cjkType = PlSharedFontType_KO;
-        } else if (earlyLang == "zh-Hans") {
-            cjkType = PlSharedFontType_ChineseSimplified;
-        } else if (earlyLang == "zh-Hant") {
-            cjkType = PlSharedFontType_ChineseTraditional;
-        }
-        if (cjkType.has_value()) {
-            PlFontData cjkFont{};
-            if (R_SUCCEEDED(plGetSharedFontByType(&cjkFont, *cjkType)) &&
-                cjkFont.address != nullptr && cjkFont.size >= 12U) {
-                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
-                std::vector<uint8_t> copy(raw, raw + cjkFont.size);
-                const int offset = stbtt_GetFontOffsetForIndex(copy.data(), 0);
-                if (offset >= 0) {
-                    mImpl->FallbackTtfData = std::move(copy);
-                    if (stbtt_InitFont(&mImpl->FallbackFontInfo, mImpl->FallbackTtfData.data(), offset)) {
-                        mImpl->HasFallbackTtf = true;
-                        mImpl->SizeCache.clear();
-                    }
+    const bool haveCustomMenuFont = mImpl->HasTtf;
+    const auto customCoversSlot = [&](BodyFontSlot slot) noexcept {
+        return haveCustomMenuFont && Impl::ValidateLoadedFontForSlot(mImpl->FontInfo, slot);
+    };
+    const bool needCjkFallback =
+        (earlyLang == "ja" && !customCoversSlot(BodyFontSlot::SystemStandard)) ||
+        (earlyLang == "ko" && !customCoversSlot(BodyFontSlot::Korean)) ||
+        (earlyLang == "zh-Hans" && !customCoversSlot(BodyFontSlot::ZhHans)) ||
+        (earlyLang == "zh-Hant" && !customCoversSlot(BodyFontSlot::ZhHant));
+    if (systemFontWanted && (!haveCustomMenuFont || needCjkFallback)) {
+        std::lock_guard<std::mutex> plLock(SwitchSharedFontServiceMutex());
+        if (R_SUCCEEDED(plInitialize(PlServiceType_User))) {
+            if (!haveCustomMenuFont) {
+                PlFontData font{};
+                if (R_SUCCEEDED(plGetSharedFontByType(&font, PlSharedFontType_Standard)) &&
+                    font.address != nullptr && font.size != 0U) {
+                    const auto* raw = static_cast<const uint8_t*>(font.address);
+                    std::vector<uint8_t> copy(raw, raw + font.size);
+                    LoadTtfFromMemory(std::move(copy), "system");
                 }
             }
+            const auto fetchFallback = [&](PlSharedFontType type, BodyFontSlot slot,
+                                           bool secondary) -> bool {
+                PlFontData cjkFont{};
+                if (!R_SUCCEEDED(plGetSharedFontByType(&cjkFont, type)) ||
+                    cjkFont.address == nullptr || cjkFont.size < 12U) {
+                    return false;
+                }
+                const auto* raw = static_cast<const uint8_t*>(cjkFont.address);
+                return secondary
+                           ? mImpl->LoadFallbackSlot(raw, cjkFont.size,
+                                                     mImpl->SecondaryFallbackTtfData,
+                                                     mImpl->SecondaryFallbackFontInfo,
+                                                     mImpl->HasSecondaryFallbackTtf, slot)
+                           : mImpl->LoadFallbackSlot(raw, cjkFont.size,
+                                                     mImpl->FallbackTtfData,
+                                                     mImpl->FallbackFontInfo,
+                                                     mImpl->HasFallbackTtf, slot);
+            };
+            if (earlyLang == "ja" && haveCustomMenuFont) {
+                (void)fetchFallback(PlSharedFontType_Standard, BodyFontSlot::SystemStandard, false);
+            } else if (earlyLang == "ko") {
+                (void)fetchFallback(PlSharedFontType_KO, BodyFontSlot::Korean, false);
+            } else if (earlyLang == "zh-Hans") {
+                (void)fetchFallback(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, false);
+                (void)fetchFallback(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, true);
+            } else if (earlyLang == "zh-Hant") {
+                if (!fetchFallback(PlSharedFontType_ChineseTraditional, BodyFontSlot::ZhHant, false)) {
+                    (void)fetchFallback(PlSharedFontType_ChineseSimplified, BodyFontSlot::ZhHans, false);
+                }
+                (void)fetchFallback(PlSharedFontType_ExtChineseSimplified, BodyFontSlot::ZhHansExt, true);
+            }
+            plExit();
         }
-        plExit();
     }
     if (mImpl->HasTtf) {
         mImpl->UiLang = earlyLang;
+        ++mImpl->FontGeneration;
+        mImpl->ClearBufferCache();
     }
 #endif
 }
@@ -687,9 +827,94 @@ void LoadingScreenSoftwareRenderer::ReleaseFontResources() noexcept {
     }
     std::vector<uint8_t>().swap(mImpl->TtfData);
     std::vector<uint8_t>().swap(mImpl->FallbackTtfData);
+    std::vector<uint8_t>().swap(mImpl->SecondaryFallbackTtfData);
     mImpl->SizeCache.clear();
     mImpl->HasTtf = false;
     mImpl->HasFallbackTtf = false;
+    mImpl->HasSecondaryFallbackTtf = false;
+    ++mImpl->FontGeneration;
+    mImpl->ClearBufferCache();
+}
+
+void LoadingScreenSoftwareRenderer::InvalidateIncrementalCache() noexcept {
+    if (mImpl != nullptr) {
+        mImpl->ClearBufferCache();
+    }
+}
+
+bool LoadingScreenSoftwareRenderer::RenderRgba8888Incremental(uint8_t* pixels, uint32_t width,
+                                                              uint32_t height,
+                                                              uint32_t strideBytes,
+                                                              const LoadingScreenSnapshot& snapshot) {
+    if (pixels == nullptr || width == 0U || height == 0U || strideBytes < width * 4U) {
+        return false;
+    }
+    if (mImpl == nullptr || width < 320U || height < 180U) {
+        RenderRgba8888(pixels, width, height, strideBytes, snapshot);
+        return false;
+    }
+
+    uint64_t staticKey = 14695981039346656037ULL;
+    const auto mix = [&staticKey](uint64_t v) noexcept {
+        staticKey ^= v;
+        staticKey *= 1099511628211ULL;
+    };
+    const auto mixStr = [&mix](std::string_view sv) noexcept {
+        mix(sv.size());
+        for (char c : sv) {
+            mix(static_cast<uint8_t>(c));
+        }
+    };
+    mix(width);
+    mix(height);
+    mix(strideBytes);
+    mix(mImpl->FontGeneration);
+    mixStr(mImpl->UiLang);
+    mixStr(snapshot.Label.empty() ? std::string_view("Starting up")
+                                  : std::string_view(snapshot.Label));
+    mixStr(snapshot.Detail);
+    uint32_t fracBits = 0U;
+    const float clampedFrac = std::clamp(snapshot.Fraction, 0.0F, 1.0F);
+    std::memcpy(&fracBits, &clampedFrac, sizeof(fracBits));
+    mix(fracBits);
+
+    for (const auto& entry : mImpl->BufferCache) {
+        if (entry.Valid && entry.Pixels == pixels && entry.StaticKey == staticKey) {
+            const LoadingSpinnerBounds bounds = ComputeLoadingSpinnerBounds(width, height);
+            const uint32_t bg = PackRgba8888(kLoadingBgR8, kLoadingBgG8, kLoadingBgB8, 255U);
+            const uint32_t spanW = bounds.MaxX - bounds.MinX;
+            for (uint32_t y = bounds.MinY; y < bounds.MaxY; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(
+                    pixels + static_cast<size_t>(y) * strideBytes + static_cast<size_t>(bounds.MinX) * 4U);
+                std::fill_n(row, spanW, bg);
+            }
+            LoadingSpinnerDot dots[kLoadingSpinnerDotCount];
+            ComputeLoadingSpinnerDots(width, height, snapshot.ElapsedSeconds, dots);
+            for (uint32_t i = 0U; i < kLoadingSpinnerDotCount; ++i) {
+                DrawCircle(pixels, width, height, strideBytes, dots[i].CenterX, dots[i].CenterY,
+                           dots[i].Radius, dots[i].R, dots[i].G, dots[i].B, dots[i].A);
+            }
+            return true;
+        }
+    }
+
+    RenderRgba8888(pixels, width, height, strideBytes, snapshot);
+    for (auto& entry : mImpl->BufferCache) {
+        if (entry.Valid && entry.Pixels == pixels) {
+            entry.StaticKey = staticKey;
+            return false;
+        }
+    }
+    for (auto& entry : mImpl->BufferCache) {
+        if (!entry.Valid) {
+            entry = {pixels, staticKey, true};
+            return false;
+        }
+    }
+    const size_t evictIdx = mImpl->NextCacheEvict % mImpl->BufferCache.size();
+    mImpl->NextCacheEvict = (evictIdx + 1U) % mImpl->BufferCache.size();
+    mImpl->BufferCache[evictIdx] = {pixels, staticKey, true};
+    return false;
 }
 
 void LoadingScreenSoftwareRenderer::RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height,
@@ -1136,20 +1361,25 @@ void SwitchLoadingScreen::RenderThreadMain() {
         std::scoped_lock lock(mMutex);
         mFontSource = mRenderer.FontSource();
     }
-    // Pace cleanly at 20 Hz and wake immediately on stop (never busy-redrawing on
-    // rapid shader-precompile progress ticks or byte-hashing 3.7 MB of linear RAM
-    // per frame, so UAM keeps full CPU cache and memory bandwidth).
-    constexpr auto kFramePeriod = std::chrono::milliseconds(50);
+    // Animate smoothly at 60 Hz using incremental dirty-rect spinner repaints
+    // (~10 KiB/frame instead of 3.7 MiB/frame, keeping CPU/RAM bandwidth free
+    // for boot I/O and shader precompilation) and wake immediately on stop.
+    constexpr auto kFramePeriod = std::chrono::microseconds(16667);
     uint64_t previousStateHash = mLastFrameHash.load(std::memory_order_acquire);
+    bool firstFrame = true;
+    auto nextFrameAt = Clock::now();
 
     for (;;) {
         LoadingScreenSnapshot snap;
         {
             std::unique_lock lock(mMutex);
-            mWakeCv.wait_for(lock, kFramePeriod, [this] { return mStopRequested; });
+            if (!firstFrame) {
+                mWakeCv.wait_until(lock, nextFrameAt, [this] { return mStopRequested; });
+            }
             if (mStopRequested) {
                 break;
             }
+            firstFrame = false;
             snap.StageKey = mStageKey;
             snap.Label = mLabel;
             snap.Detail = mDetail;
@@ -1157,22 +1387,27 @@ void SwitchLoadingScreen::RenderThreadMain() {
             snap.ElapsedSeconds = std::chrono::duration<double>(Clock::now() - mStartTime).count();
             snap.FramebufferActive = true;
         }
+        const auto frameStart = Clock::now();
 
         u32 stride = 0U;
         void* raw = framebufferBegin(&mFramebuffer, &stride);
         if (raw == nullptr) {
+            nextFrameAt = Clock::now() + kFramePeriod;
             continue;
         }
         auto* pixels = static_cast<uint8_t*>(raw);
-        mRenderer.RenderRgba8888(pixels, kWidth, kHeight, stride, snap);
+        (void)mRenderer.RenderRgba8888Incremental(pixels, kWidth, kHeight, stride, snap);
         framebufferEnd(&mFramebuffer);
+
+        const auto afterPresent = Clock::now();
+        nextFrameAt = std::max(afterPresent, frameStart + kFramePeriod);
 
         uint64_t stateHash = 14695981039346656037ULL;
         auto mix = [&stateHash](uint64_t v) {
             stateHash ^= v;
             stateHash *= 1099511628211ULL;
         };
-        mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 20.0)));
+        mix(static_cast<uint64_t>(std::lround(snap.ElapsedSeconds * 60.0)));
         mix(static_cast<uint64_t>(std::lround(snap.Fraction * 1000.0F)));
         mix(snap.StageKey.size());
         mix(snap.Detail.size());
@@ -1186,6 +1421,58 @@ void SwitchLoadingScreen::RenderThreadMain() {
         }
     }
 }
+#endif
+
+#if defined(__SWITCH__)
+namespace {
+
+// Wait for one fresh hardware display VSync edge via an independent vi:u
+// session (without touching libnx's default window session) so
+// framebufferClose() -> nwindowReleaseBuffers() runs immediately after VSync
+// with a full ~16 ms VBlank interval for Deko3D's swapchain creation and
+// frame 1 present to complete before the next scanout latch.
+void WaitForSingleDisplayVsyncBeforeHandoff() noexcept {
+    Service viRoot{};
+    if (R_FAILED(smGetService(&viRoot, "vi:u"))) {
+        return;
+    }
+    Service viAppDisplay{};
+    const u32 policy = 0U; // ViServiceType_Application
+    Result rc = serviceDispatchIn(&viRoot, 0, policy,
+                                  .out_num_objects = 1,
+                                  .out_objects = &viAppDisplay);
+    if (R_FAILED(rc)) {
+        serviceClose(&viRoot);
+        return;
+    }
+    struct {
+        char Name[0x40];
+    } displayName{};
+    std::snprintf(displayName.Name, sizeof(displayName.Name), "Default");
+    uint64_t displayId = 0U;
+    rc = serviceDispatchInOut(&viAppDisplay, 1010, displayName, displayId);
+    if (R_SUCCEEDED(rc)) {
+        Handle evtHandle = INVALID_HANDLE;
+        rc = serviceDispatchIn(&viAppDisplay, 5202, displayId,
+                               .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                               .out_handles = &evtHandle);
+        if (R_SUCCEEDED(rc)) {
+            Event vsync{};
+            eventLoadRemote(&vsync, evtHandle, false);
+            // Clear any previously latched VSync pulse so we synchronize to
+            // the start of a fresh 16.67 ms refresh period (25 ms cap so an
+            // emulator without VSync signals never stalls).
+            eventClear(&vsync);
+            (void)eventWait(&vsync, 25'000'000ULL);
+            eventClose(&vsync);
+        }
+        (void)serviceDispatchIn(&viAppDisplay, 1020, displayId);
+    }
+    serviceClose(&viAppDisplay);
+    serviceClose(&viRoot);
+}
+
+} // namespace
 #endif
 
 void SwitchLoadingScreen::StopAndClose() noexcept {
@@ -1204,17 +1491,24 @@ void SwitchLoadingScreen::StopAndClose() noexcept {
         mRenderThread.join();
     }
     if (shouldClose) {
-        framebufferClose(&mFramebuffer);
+        // Free CPU font memory and log stats while the last CPU loading frame
+        // is still scanning out cleanly on nwindowGetDefault().
+        const std::string fontSource = FontSource();
         mRenderer.ReleaseFontResources();
+        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s\n",
+                     static_cast<unsigned long long>(mFramesPresented.load(std::memory_order_acquire)),
+                     static_cast<unsigned long long>(mDistinctFrameHashes.load(std::memory_order_acquire)),
+                     fontSource.c_str());
+        // Synchronize framebufferClose() right after a hardware VSync edge so
+        // Deko3D's dkSwapchainCreate + frame 1 present completes within the
+        // same 16.67 ms refresh period (zero black VBlank).
+        WaitForSingleDisplayVsyncBeforeHandoff();
+        framebufferClose(&mFramebuffer);
         {
             std::scoped_lock lock(mMutex);
             mFramebufferInitialized = false;
         }
         mFramebufferActive.store(false, std::memory_order_release);
-        std::fprintf(stderr, "SM3DL_LOADING_SCREEN closed frames=%llu distinct=%llu font=%s\n",
-                     static_cast<unsigned long long>(mFramesPresented.load(std::memory_order_acquire)),
-                     static_cast<unsigned long long>(mDistinctFrameHashes.load(std::memory_order_acquire)),
-                     FontSource().c_str());
     }
 #else
     std::scoped_lock lock(mMutex);
@@ -1336,6 +1630,11 @@ SharedSwitchConfigDirIndex& GetSharedSwitchConfigDirIndex() noexcept {
     static SharedSwitchConfigDirIndex index;
     return index;
 }
+
+SharedSwitchConfigDirIndex& GetSharedSwitchRootDirIndex() noexcept {
+    static SharedSwitchConfigDirIndex index;
+    return index;
+}
 #endif
 
 } // namespace
@@ -1419,14 +1718,21 @@ bool SwitchBootConfigFilePresent(std::string_view name) {
     std::lock_guard<std::mutex> lock(index.Mutex);
     if (!index.Populated) {
         index.Populated = true;
-        std::error_code ec;
-        const std::filesystem::path dir(
-            StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash());
-        for (std::filesystem::directory_iterator it(dir, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            index.Entries.insert(it->path().filename().string());
+        index.Valid = false;
+        const std::string dir = StarboardCtr::GetTitleIdentity().SwitchConfigDirNoSlash();
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* ent = ::readdir(d)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                index.Entries.emplace(raw);
+            }
+            ::closedir(d);
+            index.Valid = true;
+        } else if (errno == ENOENT) {
+            index.Valid = true;
         }
-        index.Valid = !ec;
     }
     return !index.Valid || index.Entries.contains(std::string(name));
 }
@@ -1451,6 +1757,46 @@ void InvalidateSwitchBootConfigDirIndex() {
     index.Populated = false;
     index.Valid = false;
     index.Entries.clear();
+}
+
+void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid) {
+    auto& index = GetSharedSwitchRootDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    index.Entries = std::move(entries);
+    index.Populated = true;
+    index.Valid = valid;
+}
+
+bool SwitchBootRootEntryPresent(std::string_view name) {
+    if (name.empty()) {
+        return false;
+    }
+    auto& index = GetSharedSwitchRootDirIndex();
+    std::lock_guard<std::mutex> lock(index.Mutex);
+    if (!index.Populated) {
+        index.Populated = true;
+        index.Valid = false;
+        const std::string dir(StarboardCtr::GetTitleIdentity().SwitchRootDir);
+        if (DIR* d = ::opendir(dir.c_str())) {
+            while (const dirent* ent = ::readdir(d)) {
+                const char* raw = ent->d_name;
+                if (raw == nullptr || (raw[0] == '.' && (raw[1] == '\0' || (raw[1] == '.' && raw[2] == '\0')))) {
+                    continue;
+                }
+                index.Entries.emplace(raw);
+            }
+            ::closedir(d);
+            index.Valid = true;
+        } else if (errno == ENOENT) {
+            index.Valid = true;
+        }
+    }
+    return !index.Valid || index.Entries.contains(std::string(name));
+}
+
+std::mutex& SwitchSharedFontServiceMutex() noexcept {
+    static std::mutex serviceMutex;
+    return serviceMutex;
 }
 #endif
 

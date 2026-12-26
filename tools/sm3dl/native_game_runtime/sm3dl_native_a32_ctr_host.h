@@ -193,6 +193,7 @@ struct NativeA32CtrHidUpdateResult {
     uint32_t AccelerometerSamplesWritten = 0;
     uint32_t GyroscopeSamplesWritten = 0;
     uint32_t IrRstSamplesWritten = 0;
+    uint32_t IrUserSamplesWritten = 0;
     bool EventsSignaled = false;
 };
 
@@ -203,6 +204,7 @@ struct NativeA32CtrHidRuntimeProfile {
     uint64_t AccelerometerSamplesWritten = 0;
     uint64_t GyroscopeSamplesWritten = 0;
     uint64_t IrRstSamplesWritten = 0;
+    uint64_t IrUserSamplesWritten = 0;
     uint64_t LastSampleTick = 0;
     uint32_t LastButtons = 0;
     uint32_t LastAdditions = 0;
@@ -340,6 +342,13 @@ struct NativeA32CtrHostConfig {
     // made in place, as before.
     bool AsyncBackgroundFileReads = false;
     uint32_t AsyncBackgroundFileReadMinimumBytes = 1U;
+    // Non-blocking background RomFS read-ahead prefetch on the warm worker
+    // (never parks guest threads; yields automatically to active sync reads).
+#if defined(__SWITCH__)
+    bool BackgroundRomFsPrefetch = true;
+#else
+    bool BackgroundRomFsPrefetch = false;
+#endif
     // Extra time per card read (diagnostics and tests: a slow card).
     uint32_t FileReadDelayMicroseconds = 0U;
     // IPC count per name without the rest of the runtime profile (the
@@ -430,6 +439,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     // Prepare the session's verified save backup ahead of the game's first
     // save write (no-op when SaveDataDirectory is unset or uses a backend).
     void PrepareSessionSaveBackup();
+    // Boot-time prewarm of SaveData format/Mii slot portraits and Play Coins
+    // SharedExtSaveData (0xF000000B: gamecoin.dat + CFL_DB.dat) into RAM caches
+    // so title-screen archive/file opens and Mii portraits do not stall on
+    // synchronous microSD I/O or render-thread CPU portrait rasterization.
+    void PrewarmExtDataAndMiiSync(bool warmMiiBridge = true);
     CtrSaveJournal* SaveJournal();
     NativeA32HostResult HandleSvc(uint32_t immediate,
                                   sm3dl::recomp::a32::GuestState& state,
@@ -514,9 +528,16 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool HidAccelerometerEnabled() const;
     bool HidGyroscopeEnabled() const;
     bool IrRstEnabled() const noexcept { return mIrRstEnabled; }
+    bool IrUserConnected() const noexcept { return mIrUserConnected; }
+    bool IrUserPollingEnabled() const noexcept { return mIrUserPollingEnabled; }
     bool NdmSchedulerSuspended() const;
     bool NdmSchedulerRunsInBackground() const;
     NativeA32CtrRuntimeProfile RuntimeProfile() const noexcept;
+    // Monotonic generation combining host save/extdata mutations and save
+    // journal mutations so auto-savestates can reuse an unchanged save snapshot
+    // with zero filesystem I/O.
+    [[nodiscard]] uint64_t SaveDataMutationGeneration() const noexcept;
+    void NoteSaveDataMutation() noexcept { ++mSaveMutationGeneration; }
     void WriteFsRequestSummary() const;
     nlohmann::json CaptureState() const;
     [[nodiscard]] bool ValidateSavestateCompatibility(
@@ -593,6 +614,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         FsUser,
         AptU,
         IrRst,
+        IrUser,
         Y2rU,
         CfgU,
         PtmU,
@@ -805,6 +827,10 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
         uint32_t commandBuffer, NativeA32CtrSvcEvent event);
+    NativeA32HostResult HandleIrUserRequest(
+        sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
+        NativeA32HostContext& context, const std::optional<std::string>& sessionType,
+        uint32_t commandBuffer, NativeA32CtrSvcEvent event);
     NativeA32HostResult HandleY2rRequest(
         sm3dl::recomp::a32::GuestState& state, NativeA32Memory& memory,
         NativeA32HostContext& context, const std::optional<std::string>& sessionType,
@@ -870,6 +896,11 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool WriteIrRstSample(NativeA32Memory& memory,
                           const ThreeDsRecomp::Input::ExtraHidState& extraState,
                           uint64_t sampleTick);
+    bool PutIrUserReceivePacket(NativeA32Memory& memory,
+                                std::span<const uint8_t> payload);
+    bool WriteIrUserExtraHidSample(
+        NativeA32Memory& memory,
+        const ThreeDsRecomp::Input::ExtraHidState& extraState);
 
     detail::NativeA32CtrSvcEventHistory mSvcEvents;
     NativeA32HostResult HandleSvcDispatch(uint32_t immediate, sm3dl::recomp::a32::GuestState& state,
@@ -985,23 +1016,37 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     std::array<std::shared_ptr<KernelObject>, 5> mHidEvents{};
     std::shared_ptr<KernelObject> mIrRstSharedMemory;
     std::shared_ptr<KernelObject> mIrRstEvent;
+    std::shared_ptr<KernelObject> mIrUserSharedMemory;
+    std::shared_ptr<KernelObject> mIrUserReceiveEvent;
+    std::shared_ptr<KernelObject> mIrUserSendEvent;
+    std::shared_ptr<KernelObject> mIrUserConnStatusEvent;
     NativeA32CtrHidRuntimeProfile mHidRuntimeProfile;
     uint64_t mNextHidPadTick = 0;
     uint64_t mNextHidAccelerometerTick = 0;
     uint64_t mNextHidGyroscopeTick = 0;
     uint64_t mNextIrRstTick = 0;
+    uint64_t mNextIrUserTick = 0;
     uint32_t mNextHidPadIndex = 0;
     uint32_t mNextHidTouchIndex = 0;
     uint32_t mNextHidAccelerometerIndex = 0;
     uint32_t mNextHidGyroscopeIndex = 0;
     uint32_t mNextIrRstIndex = 0;
     uint32_t mIrRstUpdatePeriodMs = 10U;
+    uint32_t mIrUserRecvMaxPackets = 0;
+    uint32_t mIrUserRecvMaxDataSize = 0;
+    uint32_t mIrUserRecvBegin = 0;
+    uint32_t mIrUserRecvEnd = 0;
+    uint32_t mIrUserRecvCount = 0;
+    uint32_t mIrUserPollPeriodMs = 10U;
     bool mHidScheduleInitialized = false;
     bool mHidAccelerometerScheduleInitialized = false;
     bool mHidGyroscopeScheduleInitialized = false;
     bool mIrRstEnabled = false;
     bool mIrRstRawCStick = false;
     bool mIrRstScheduleInitialized = false;
+    bool mIrUserConnected = false;
+    bool mIrUserPollingEnabled = false;
+    bool mIrUserScheduleInitialized = false;
     uint32_t mHidAccelerometerEnableCount = 0;
     uint32_t mHidGyroscopeEnableCount = 0;
     bool mNdmSchedulerSuspended = false;
@@ -1039,7 +1084,17 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                                     uint64_t newFileSize);
     void InvalidateExtDataCachePath(const std::filesystem::path& path);
     void InvalidateExtDataCacheDirectory(const std::filesystem::path& directory);
+    bool PreloadSmallExtDataFileToCache(const std::filesystem::path& path);
+    void SyncHostSaveMemosWithJournal(const CtrSaveJournal* journal) noexcept;
     std::shared_ptr<ExtDataSmallFileCache> mExtDataFileCache;
+    // Host-session boot prewarm memos (intentionally excluded from savestate
+    // serialization so restored savestates re-validate save/extdata cleanly).
+    uint64_t mObservedSaveRestoreGen = 0U;
+    uint64_t mSaveMutationGeneration = 1U;
+    bool mSaveRootConfirmed = false;
+    bool mSaveSlotMiisSyncedFromBoot = false;
+    bool mPlayCoinsExtDataReady = false;
+    std::optional<std::array<uint32_t, 4>> mCachedSaveFormatInfo;
 };
 
 // Commands of services without HLE that return an event handle; the stub

@@ -232,6 +232,12 @@ constexpr std::array<const char*, kSavestateSlotCount> kSavestateSlotKeys{
     "savestate_slot_4",
 };
 
+constexpr int kAutoSavestateSlotCount = kAutoSavestateMaxRingSlotCount;
+
+inline bool IsRewindFilmstripRowKey(std::string_view key) noexcept {
+    return key == "savestate_rewind_strip";
+}
+
 inline int SavestateSlotIndexFromKey(std::string_view key) noexcept {
     for (int i = 0; i < kSavestateSlotCount; ++i) {
         if (key == kSavestateSlotKeys[static_cast<size_t>(i)]) {
@@ -378,7 +384,32 @@ struct State {
         bool Occupied = false;
         std::string StatusText = "Empty";
     };
+    struct AutoSavestateSlotInfo {
+        bool Occupied = false;
+        int RingIndex = 0;
+        std::filesystem::path FilePath;
+        std::filesystem::path ThumbnailPath;
+        bool HasThumbnail = false;
+        std::string StatusText;
+    };
     std::array<SavestateSlotInfo, kSavestateSlotCount> SavestateSlotInfos{};
+    std::vector<AutoSavestateSlotInfo> RewindSnapshots;
+    int RewindSelectedIndex = 0;
+    float RewindScrollPos = 0.0F;
+    int RewindMoveDir = 0;
+    double RewindMoveSeconds = 0.0;
+    int RewindMoveRepeats = 0;
+    bool RewindAtlasDirty = false;
+    uint32_t RewindAtlasTexId = 0U;
+    uint32_t RewindAtlasCols = 0U;
+    uint32_t RewindAtlasRows = 0U;
+    uint32_t RewindAtlasCount = 0U;
+    std::array<uint8_t, kAutoSavestateMaxRingSlotCount> RewindAtlasSlotValid{};
+    SavestateSubView ActiveSavestateSubView = SavestateSubView::Manual;
+    bool ListAllSettings = false;
+    int AutoSaveIntervalSeconds = 0;
+    int AutoSaveMaxKeep = kDefaultAutoSaveMaxKeep;
+    AutoSaveCustomModalState AutoSaveCustomModal{};
     bool SavestateShortcuts = false;
     std::optional<SavestateRequest> PendingSavestateRequest;
     int PendingSavestateFrames = 0;
@@ -396,8 +427,14 @@ struct State {
     bool PrevMenuX = false;
     bool PrevMenuY = false;
     bool PrevMenuR = false;
+    bool PrevMenuA = false;
+    bool PrevMenuZL = false;
+    bool PrevMenuZR = false;
+    bool PrevMenuLeft = false;
+    bool PrevMenuRight = false;
     bool CopyQuickModalOpen = false;
-    int CopyQuickModalCursor = 1; // target slot 1..4
+    int CopyQuickModalCursor = 1; // target manual slot (0..4 for Rewind, 1..4 for Quick)
+    int CopyModalSourceAutoIndex = -1; // -1 = Quick slot, 0..N-1 = RewindSnapshots[idx]
     bool CopyQuickModalWaitRelease = false;
     bool CopyQuickModalPrevUp = false;
     bool CopyQuickModalPrevDown = false;
@@ -430,9 +467,12 @@ struct State {
     struct MenuUiAnim {
         bool Active = false;
         size_t LastCategory = 0;
+        std::string LastSubPage;
         size_t ScrollTop = 0;
         float FocusY = 0.0F;
         float SidebarFocusY = 0.0F;
+        float PageSlideX = 0.0F;
+        float PageFade = 1.0F;
         std::vector<float> TogglePos;
     };
     MenuUiAnim MenuAnim;
@@ -484,14 +524,16 @@ inline bool HasTexturePacksInstalled(
 }
 
 void DrawMenu(State& state, float width, float height);
+void ReleaseRewindAtlas(State& state) noexcept;
 void DrawMiiPicker(State& state, float width, float height);
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
                       bool overlayTopLeft, float shortcutStackOffset = 0.0F,
-                      float offsetX = 0.0F);
+                      float offsetX = 0.0F, float shortcutBottomLeftRightX = 0.0F);
 #endif
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
                      bool overlayTopLeft, float extraStackOffset = 0.0F,
-                     float offsetX = 0.0F);
+                     float offsetX = 0.0F, float avoidHeight = 0.0F,
+                     float shortcutBottomLeftRightX = 0.0F);
 
 } // namespace Sm3dlNativeGame::SettingsMenuRuntime::Detail

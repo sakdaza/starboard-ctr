@@ -33,6 +33,9 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 namespace Sm3dlNativeGame {
 
@@ -533,6 +536,55 @@ constexpr uint32_t kIrRstCStickUp = 1U << 26U;
 constexpr uint32_t kIrRstCStickDown = 1U << 27U;
 constexpr uint32_t kIrRstDefaultUpdatePeriodMs = 10U;
 constexpr uint32_t kIrRstMaxUpdatePeriodMs = 1000U;
+// ir:USER (Circle Pad Pro / New 3DS ExtraHID over IR shared memory).
+constexpr uint32_t kIrUserFinalizeIrNopRequest = 0x00020000U;
+constexpr uint32_t kIrUserFinalizeIrNopResponse = 0x00020040U;
+constexpr uint32_t kIrUserClearReceiveBufferRequest = 0x00030000U;
+constexpr uint32_t kIrUserClearReceiveBufferResponse = 0x00030040U;
+constexpr uint32_t kIrUserClearSendBufferRequest = 0x00040000U;
+constexpr uint32_t kIrUserClearSendBufferResponse = 0x00040040U;
+constexpr uint32_t kIrUserRequireConnectionRequest = 0x00060040U;
+constexpr uint32_t kIrUserRequireConnectionResponse = 0x00060040U;
+constexpr uint32_t kIrUserDisconnectRequest = 0x00090000U;
+constexpr uint32_t kIrUserDisconnectResponse = 0x00090040U;
+constexpr uint32_t kIrUserGetReceiveEventRequest = 0x000A0000U;
+constexpr uint32_t kIrUserGetReceiveEventResponse = 0x000A0042U;
+constexpr uint32_t kIrUserGetSendEventRequest = 0x000B0000U;
+constexpr uint32_t kIrUserGetSendEventResponse = 0x000B0042U;
+constexpr uint32_t kIrUserGetConnectionStatusEventRequest = 0x000C0000U;
+constexpr uint32_t kIrUserGetConnectionStatusEventResponse = 0x000C0042U;
+constexpr uint32_t kIrUserSendIrNopRequest = 0x000D0042U;
+constexpr uint32_t kIrUserSendIrNopResponse = 0x000D0040U;
+constexpr uint32_t kIrUserGetConnectionStatusRequest = 0x00130000U;
+constexpr uint32_t kIrUserGetConnectionStatusResponse = 0x00130080U;
+constexpr uint32_t kIrUserGetTryingToConnectStatusRequest = 0x00140000U;
+constexpr uint32_t kIrUserGetTryingToConnectStatusResponse = 0x00140080U;
+constexpr uint32_t kIrUserGetConnectionRoleRequest = 0x00170000U;
+constexpr uint32_t kIrUserGetConnectionRoleResponse = 0x00170080U;
+constexpr uint32_t kIrUserInitializeIrNopSharedRequest = 0x00180182U;
+constexpr uint32_t kIrUserInitializeIrNopSharedResponse = 0x00180040U;
+constexpr uint32_t kIrUserReleaseReceivedDataRequest = 0x00190040U;
+constexpr uint32_t kIrUserReleaseReceivedDataResponse = 0x00190040U;
+constexpr uint32_t kIrUserSharedHeaderSize = 0x10U;
+constexpr uint32_t kIrUserBufferInfoOffset = 0x10U;
+constexpr uint32_t kIrUserPacketsOffset = 0x20U;
+constexpr uint32_t kIrUserPacketInfoSize = 0x08U;
+constexpr uint32_t kIrUserDefaultPollPeriodMs = 10U;
+constexpr uint32_t kIrUserMaxPollPeriodMs = 1000U;
+constexpr uint32_t kIrUserResultNotConnected = 0xC8A0CC0DU;
+constexpr uint32_t kIrUserResultNoData = 0xC880CC0EU;
+
+inline uint8_t ComputeIrUserCrc8(std::span<const uint8_t> data) noexcept {
+    uint8_t crc = 0U;
+    for (const uint8_t byte : data) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80U) != 0U ? static_cast<uint8_t>((crc << 1U) ^ 0x07U)
+                                      : static_cast<uint8_t>(crc << 1U);
+        }
+    }
+    return crc;
+}
 constexpr uint32_t kNdmSuspendSchedulerRequest = 0x00080040U;
 constexpr uint32_t kNdmSuspendSchedulerResponse = 0x00080040U;
 constexpr uint32_t kNdmResumeSchedulerRequest = 0x00090000U;
@@ -758,7 +810,7 @@ struct CtrRomFsBlockCache {
     static constexpr size_t kBlockShift = 16U;
     static constexpr size_t kBlockBytes = size_t{1U} << kBlockShift; // 64 KiB aligned blocks
 #if defined(__SWITCH__)
-    static constexpr size_t kMaxCachedBlocks = 2048U; // 128 MiB RAM read-ahead + reuse cache
+    static constexpr size_t kMaxCachedBlocks = 3072U; // 192 MiB lazy RAM read-ahead + reuse cache
     static constexpr size_t kMinMissReadBlocks = 4U;  // 256 KiB cold read grabs sibling RomFS archives
     static constexpr size_t kMaxReadAheadBlocks = 8U; // up to 512 KiB sequential read-ahead
     static constexpr size_t kPrefetchLeadBlocks = 2U; // trigger background prefetch 128 KiB before frontier
@@ -1595,6 +1647,10 @@ class CtrRomFsWarmWorker {
 
   private:
     void Loop() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x32);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+#endif
         std::unique_lock lock(mMutex);
         for (;;) {
             mWake.wait(lock, [this] {

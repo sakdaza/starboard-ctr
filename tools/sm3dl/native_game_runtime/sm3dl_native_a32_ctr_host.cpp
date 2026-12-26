@@ -537,6 +537,8 @@ void NativeA32CtrHostServices::ClassifyKernelObject(
             object.Service = KernelServiceKind::AptU;
         } else if (suffix == "ir:rst") {
             object.Service = KernelServiceKind::IrRst;
+        } else if (suffix == "ir:USER") {
+            object.Service = KernelServiceKind::IrUser;
         } else if (suffix == "y2r:u") {
             object.Service = KernelServiceKind::Y2rU;
         } else if (suffix == "cfg:u") {
@@ -1130,8 +1132,13 @@ NativeA32HostResult NativeA32CtrHostServices::HandleControlMemory(
                 return answer(kResultInvalidAddressState, 0U, name);
             }
             bool reused = false;
-            if (!EnsureCtrBacking(memory, target, size, "ctr_alias_", true, mAllocationIndex, reused) ||
-                !CopyCtrPages(memory, source, target, size)) {
+            if (!EnsureCtrBacking(memory, target, size, "ctr_alias_", true, mAllocationIndex, reused)) {
+                return unserved();
+            }
+            if (reused) {
+                SynchronizePicaAsync(memory);
+            }
+            if (!CopyCtrPages(memory, source, target, size)) {
                 return unserved();
             }
             AddMemoryOverride({source, size, 3U, kCtrMemoryAliased});
@@ -1323,7 +1330,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcDispatch(
             // Only a registered/intentional wait may park a guest. Unsupported
             // host emulation must produce a named fault, not an orphan waiter.
             std::ostringstream error;
-            error << "SM3DL_HOST_REQUEST_UNSERVED svc=0x" << std::hex << immediate
+            error << "STARBOARD_HOST_REQUEST_UNSERVED svc=0x" << std::hex << immediate
                   << " pc=0x" << state.r[15] << std::dec << " thread=" << context.ThreadId;
             if (event) error << " request=" << std::quoted(event->Name)
                              << " detail=0x" << std::hex << event->Detail;
@@ -1613,6 +1620,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             // The same block keeps its bytes; another block starts from zero
             // (and its initial image), as a fresh mapping would.
             if (dormant->Object.lock() != memoryBlock->Object) {
+                SynchronizePicaAsync(memory);
                 std::vector<uint8_t> bytes(static_cast<size_t>(memoryBlock->Object->FileSize), 0U);
                 std::copy(initialBytes.begin(), initialBytes.end(), bytes.begin());
                 if (!memory.WriteBytes(address, bytes)) {
@@ -1666,6 +1674,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                                 memoryBlock->Object->Type != "shared_memory:application" &&
                                 memoryBlock->Object->MappedAddress == state.r[1];
         if (mappedHere) {
+            SynchronizePicaAsync(memory);
             mDormantMappings.push_back(
                 {state.r[1], memoryBlock->Object->FileSize, memoryBlock->Object});
             // QueryMemory lists the dormant range as free, as after an unmap.
@@ -1844,7 +1853,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             threadId = record->Object->ThreadId;
         }
         if (immediate == 0x35U) {
-            if (handle != kCurrentProcessHandle) {
+            if (handle != kCurrentProcessHandle && !IsHandleType(handle, "process")) {
                 mSvcEvents.push_back(std::move(event));
                 return {NativeA32HostAction::Wait};
             }
@@ -1998,6 +2007,11 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             return HandleIrRstRequest(state, memory, context, sessionType,
                                       commandBuffer, std::move(event));
         }
+        case KernelServiceKind::IrUser: {
+            const std::optional<std::string> sessionType(sessionObj->Type);
+            return HandleIrUserRequest(state, memory, context, sessionType,
+                                       commandBuffer, std::move(event));
+        }
         case KernelServiceKind::Y2rU: {
             const std::optional<std::string> sessionType(sessionObj->Type);
             return HandleY2rRequest(state, memory, context, sessionType,
@@ -2091,7 +2105,8 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
                 if (isAptAlias || serviceName == "fs:USER" ||
                     serviceName == "gsp::Gpu" || serviceName == "dsp::DSP" ||
                     serviceName == "cfg:u" || serviceName == "hid:USER" ||
-                    serviceName == "ir:rst" || serviceName == "ndm:u" || serviceName == "y2r:u" ||
+                    serviceName == "ir:rst" || serviceName == "ir:USER" ||
+                    serviceName == "ndm:u" || serviceName == "y2r:u" ||
                     serviceName == "frd:u" || serviceName == "frd:a" ||
                     serviceName == "ptm:u") {
                     const uint32_t session = CreateHandle(
@@ -2203,6 +2218,115 @@ NativeA32HostResult NativeA32CtrHostServices::HandleSvcImpl(
             state.r[2] = static_cast<uint32_t>(static_cast<uint64_t>(value) >> 32U);
         }
         event.Handled = true;
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x33: {
+        // OpenProcess(out r1, processId r1). Only the single application process exists.
+        event.Name = "OpenProcess";
+        const uint32_t processId = state.r[1];
+        event.Detail = processId;
+        event.Handled = true;
+        if (processId != kApplicationProcessId) {
+            state.r[0] = kResultOutOfRangeKernel;
+            state.r[1] = 0U;
+        } else {
+            state.r[0] = kResultSuccess;
+            state.r[1] = CreateHandle("process");
+        }
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x3D: {
+        // OutputDebugString(const char* str r0, s32 size r1).
+        // Used by guest code and mod patches for diagnostic debug output.
+        event.Name = "OutputDebugString";
+        const uint32_t strAddr = state.r[0];
+        const int32_t rawLen = static_cast<int32_t>(state.r[1]);
+        event.Detail = static_cast<uint32_t>(rawLen > 0 ? rawLen : 0);
+        if (rawLen > 0 && strAddr != 0U) {
+            static std::atomic<uint32_t> sDebugStringCount{0U};
+            if (sDebugStringCount.load(std::memory_order_relaxed) < 64U &&
+                sDebugStringCount.fetch_add(1U, std::memory_order_relaxed) < 64U) {
+                const size_t copyLen =
+                    std::min<size_t>(static_cast<size_t>(rawLen), 255U);
+                std::array<uint8_t, 256U> raw{};
+                if (memory.ReadBytes(strAddr, std::span<uint8_t>(raw.data(), copyLen))) {
+                    char clean[256U];
+                    size_t outLen = 0U;
+                    for (size_t i = 0U; i < copyLen; ++i) {
+                        const uint8_t ch = raw[i];
+                        if (ch == 0U) {
+                            break;
+                        }
+                        clean[outLen++] = (ch >= 0x20U && ch <= 0x7EU) ? static_cast<char>(ch) : ' ';
+                    }
+                    clean[outLen] = '\0';
+                    if (outLen > 0U) {
+                        std::fprintf(stderr, "SM3DL_GUEST_DEBUG %s\n", clean);
+                    }
+                }
+            }
+        }
+        state.r[0] = kResultSuccess;
+        event.Handled = true;
+        mSvcEvents.push_back(std::move(event));
+        return {NativeA32HostAction::Resume};
+    }
+    case 0x70: {
+        // ControlProcessMemory(process r0, addr0 r1, addr1 r2, size r3, type r4, perm r5).
+        // Used by Luma3DS/Magikoopa code patches to apply RWX permissions
+        // (MEMOP_PROT = 6, perm <= 7) to extended code regions.
+        event.Name = "ControlProcessMemory";
+        const uint32_t processHandle = state.r[0];
+        const uint32_t addr0 = state.r[1];
+        const uint32_t addr1 = state.r[2];
+        const uint32_t size = state.r[3];
+        const uint32_t type = state.r[4];
+        const uint32_t perm = state.r[5];
+        const uint32_t kind = type & kMemoryOperationMask;
+        event.Detail = size;
+        if (processHandle != kCurrentProcessHandle &&
+            !IsHandleType(processHandle, "process")) {
+            state.r[0] = kResultInvalidHandleKernel;
+            event.Handled = true;
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Resume};
+        }
+        if (kind != kMemoryOperationProtect) {
+            std::ostringstream arguments;
+            arguments << ":op=0x" << std::hex << type << ":addr0=0x" << addr0
+                      << ":addr1=0x" << addr1 << ":size=0x" << size << ":perm=0x" << perm;
+            event.Name += arguments.str();
+            mSvcEvents.push_back(std::move(event));
+            return {NativeA32HostAction::Wait};
+        }
+        event.Name += ":protect";
+        event.Handled = true;
+        if ((addr0 | addr1) % kCtrPageSize != 0U) {
+            state.r[0] = kResultMisalignedAddress;
+        } else if (size % kCtrPageSize != 0U) {
+            state.r[0] = kResultMisalignedSize;
+        } else if ((perm & 7U) != perm) {
+            state.r[0] = kResultInvalidCombinationKernel;
+        } else if (static_cast<uint64_t>(addr0) + size > 0x100000000ULL) {
+            state.r[0] = kResultInvalidAddress;
+        } else if (size == 0U) {
+            state.r[0] = kResultSuccess;
+        } else {
+            const auto map = CtrMemoryMap(memory.Regions(), mMemoryOverrides);
+            if (!CtrMemoryAll(map, addr0, size, [](const CtrMemoryRange& range) {
+                    return range.State != kCtrMemoryFree;
+                })) {
+                state.r[0] = kResultInvalidAddressState;
+            } else {
+                for (auto piece : CtrMemoryPieces(map, addr0, size)) {
+                    piece.Permissions = perm;
+                    AddMemoryOverride(piece);
+                }
+                state.r[0] = kResultSuccess;
+            }
+        }
         mSvcEvents.push_back(std::move(event));
         return {NativeA32HostAction::Resume};
     }

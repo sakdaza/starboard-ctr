@@ -52,6 +52,34 @@ resolve_builder() {
   fi
 }
 
+# Game folders that may hold the player's own extracted icon (game/icon.jpg, or
+# game/exefs/icon, the SMDH it is made from). The NRO is built with the
+# placeholder res/switch/icon.jpg; tools/dev/nro_icon.py splices the real one in,
+# as the setup tool and the OTA updater do. STARBOARD_GAME_DIR overrides.
+resolve_game_icon_dirs() {
+  local game="$1"
+  GAME_ICON_DIRS=()
+  [ -n "${STARBOARD_GAME_DIR:-}" ] && GAME_ICON_DIRS+=("$STARBOARD_GAME_DIR")
+  GAME_ICON_DIRS+=(
+    "$WORK/${game}-bringup/sd/switch/${game}/game"
+    "$WORK/${game}-bringup/sd-eur/switch/${game}/game"
+    "$WORK/${game}-bringup/sd-usa/switch/${game}/game"
+    "$WORK/${game}-bringup/sd-jpn/switch/${game}/game"
+    "$WORK/${game}-bringup/game"
+    "$ROOT/${game}-switch/work/sd/switch/${game}/game"
+    "$HOME/Library/Application Support/Ryujinx/sdcard/switch/${game}/game"
+    "${XDG_CONFIG_HOME:-$HOME/.config}/Ryujinx/sdcard/switch/${game}/game"
+  )
+}
+
+# Splice the game's own icon into a staged NRO (no-op when none is found).
+apply_game_icon() {
+  local game="$1" nro="$2"
+  resolve_game_icon_dirs "$game"
+  python3 "$SCRIPT_DIR/nro_icon.py" auto "$nro" "${GAME_ICON_DIRS[@]}" ||
+    echo "warning: could not splice the game icon into $nro (it keeps the placeholder icon)" >&2
+}
+
 build_switch() {
   local game="${1:?Usage: starboard-dev.sh build <slug> [emu|console|both]}"
   local variant="${2:-emu}"
@@ -76,6 +104,7 @@ build_switch() {
     podman exec "$BUILDER_CONTAINER" sh -c "CCACHE_DIR=/devbuild/ccache ninja -j '$jobs' -C '$bdir' sm3dl_native_game_nro"
     mkdir -p "$(dirname "$dest")"
     podman exec "$BUILDER_CONTAINER" cat "$bdir/starboard-ctr/sm3dl_native_game.nro" > "$dest"
+    apply_game_icon "$game" "$dest"
     t1=$(timer_now)
     dt=$(timer_diff "$t0" "$t1")
     echo "-> Staged $dest ($(stat -f%z "$dest") bytes) in ${dt}s"
@@ -102,7 +131,7 @@ run_port_tests() {
     name="$(basename "$tf" .cpp)"
     local link_srcs=()
     # Link port src/*.cpp only for tests that pull in out-of-line runtime/overlay TUs.
-    if grep -q "RegisterTitleOverlayTexture\|TitleOverlay" "$tf" 2>/dev/null; then
+    if grep -q "RegisterTitleOverlayTexture\|TitleOverlay\|RegisterTitleHooks" "$tf" 2>/dev/null; then
       link_srcs=("${extra_srcs[@]:-}")
     else
       if grep -q 'include "sm3dl_coop\.h"' "$tf" 2>/dev/null && [ -f "$repo/src/sm3dl_coop_runtime.cpp" ]; then
@@ -147,10 +176,12 @@ run_tests() {
           sm3dl_native_pica_visual_frame_equivalence_tests \
           sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
           starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
-          sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+          sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
+          sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
+          sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
           sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
-          sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests
+          sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests \
+          sm3dl_demo_host_png_tests
         for t in ctr_single_screen_layout_tests ctr_single_screen_tests ctr_docked_touch_nav_tests \
                  ctr_right_eye_skip_tests ctr_widescreen_frustum_tests ctr_gateway_cheats_tests \
                  starboard_coop_tests starboard_coop_input_tests \
@@ -159,10 +190,12 @@ run_tests() {
                  sm3dl_native_pica_visual_frame_equivalence_tests \
                  sm3dl_native_a32_input_tests three_ds_recomp_input_tests \
                  starboard_hd_rumble_tests sm3dl_pica_ui_upscale_tests \
-                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests \
-                 sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_pica_frontend_tests \
+                 sm3dl_hitch_recorder_tests sm3dl_native_settings_menu_tests sm3dl_deko3d_backend_tests sm3dl_deko3d_memory_policy_tests \
+                 sm3dl_frame_spike_tests sm3dl_native_a32_ctr_fs_tests sm3dl_native_a32_ctr_host_tests \
+                 sm3dl_native_pica_frontend_tests sm3dl_native_pica_submission_tests \
                  sm3dl_native_load_boost_tests sm3dl_switch_thread_layout_tests \
-                 sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests; do
+                 sm3dl_switch_elf_loader_tests sm3dl_switch_updater_tests sm3dl_switch_shader_precompile_tests \
+                 sm3dl_demo_host_png_tests; do
           echo "--- $t ---"
           "/devbuild/build-starboard-host/$t"
         done
@@ -452,7 +485,13 @@ push_hw() {
       echo "error: staged console NRO missing for '$slug': $BUILDER_OUT_CON (run 'starboard-dev.sh build $slug console')" >&2
       exit 2
     fi
-    pairs+=("${slug}=${BUILDER_OUT_CON}")
+    # Builds staged before the icon step get the game's own icon here, and
+    # game/icon.jpg + title.txt go to the console too, so the on-console setup
+    # tool and OTA updater keep re-applying it.
+    apply_game_icon "$slug" "$BUILDER_OUT_CON"
+    local icon=""
+    icon=$(python3 "$SCRIPT_DIR/nro_icon.py" find "${GAME_ICON_DIRS[@]}" 2>/dev/null) || icon=""
+    pairs+=("${slug}=${BUILDER_OUT_CON}=${icon}")
   done < <(collect_slugs_for_hw "$target")
   if [ "${#pairs[@]}" -eq 0 ]; then
     echo "error: no port repos matched '$target'" >&2
@@ -467,7 +506,7 @@ import sys
 
 endpoint = sys.argv[1]
 clean_logs = sys.argv[2] == "1"
-pairs = [arg.split("=", 1) for arg in sys.argv[3:]]
+pairs = [arg.split("=", 2) for arg in sys.argv[3:]]
 if ":" in endpoint:
     host, port_s = endpoint.rsplit(":", 1)
     port = int(port_s)
@@ -489,7 +528,7 @@ ftp.connect(host, port, timeout=15)
 ftp.login()
 ftp.set_pasv(True)
 try:
-    for slug, local_path in pairs:
+    for slug, local_path, icon_path in pairs:
         p = pathlib.Path(local_path)
         size = p.stat().st_size
         base = f"/switch/{slug}"
@@ -503,6 +542,21 @@ try:
         remote_size = ftp.size(remote_nro)
         if remote_size != size:
             raise RuntimeError(f"size mismatch for {remote_nro}: local={size} remote={remote_size}")
+        if icon_path:
+            # The game's own icon for the setup tool / OTA updater on the console.
+            ensure_dir(ftp, f"{base}/game")
+            icon_src = pathlib.Path(icon_path)
+            for src in (icon_src, icon_src.with_name("title.txt")):
+                if not src.is_file():
+                    continue
+                remote = f"{base}/game/{src.name}"
+                with src.open("rb") as fh:
+                    ftp.storbinary(f"STOR {remote}", fh)
+                if ftp.size(remote) != src.stat().st_size:
+                    raise RuntimeError(f"size mismatch for {remote}")
+            print(f"-> {slug}: game icon uploaded to {base}/game/icon.jpg", flush=True)
+        else:
+            print(f"-> {slug}: no local game icon found; the NRO keeps its placeholder icon", flush=True)
         for cfg_name, cfg_val in (("hitch_threshold_ms", b"17.0\n"), ("frame_spikes", b"1\n")):
             ftp.storbinary(f"STOR {base}/config/{cfg_name}", io.BytesIO(cfg_val))
         if clean_logs:

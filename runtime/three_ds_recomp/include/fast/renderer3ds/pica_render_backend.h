@@ -95,6 +95,8 @@ struct PicaDrawView {
     // Dark outline, in guest pixels, drawn under the draw from its own alpha
     // (0 = none).
     float GlyphOutline = 0.0F;
+    // Outline coverage gain (1 = off); >= 2 doubles gathered glyph alpha once.
+    float GlyphOutlineGain = 1.0F;
     float DepthRange = 0.0F;
     float NearPlane = 0.0F;
     bool WBuffering = false;
@@ -240,6 +242,13 @@ struct PicaDisplayTransferView {
     // later in the same frame (e.g. a shared upper/lower VRAM colour target),
     // signalling backends to arm copy-on-write snapshot protection immediately.
     bool SharedColorTarget = false;
+    // Non-empty for a tiled display transfer whose source is owned by ordered
+    // raw GPU copies (Sm3dlNativePicaSubmissionQueue::
+    // SetGpuRawCopyDisplayTransfers): the backend derives the source image from
+    // those copy producers, runs the transfer on the GPU and registers its
+    // output as a copy producer under this transfer's CompletionId, so the
+    // consumers sample it without a guest-memory round trip.
+    std::span<const PicaTextureCopyReference> InputCopyReferences;
 };
 
 struct PicaPhysicalMemoryWrite {

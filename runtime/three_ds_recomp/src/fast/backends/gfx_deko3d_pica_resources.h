@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Fast::Deko3d {
@@ -36,6 +37,7 @@ struct PicaResourceStats {
     uint64_t TexturesCreated = 0;
     uint64_t TexturesEvicted = 0;
     uint64_t TexturePackUnchangedKeeps = 0; // pack images kept across a pack toggle/reorder (same source file)
+    uint64_t TexturePackLegacyFallbackHits = 0; // legacy-named files found in a use_new_hash pack
     uint64_t TextureBytes = 0;     // live
     uint64_t TextureUploadBytes = 0;
     uint64_t TexturesPredecoded = 0; // mips from the plan worker
@@ -211,7 +213,12 @@ class PicaResources {
     static constexpr uint32_t kMaxImages = 4096U;
     static constexpr uint32_t kMaxSamplers = 512U;
     static constexpr uint32_t kImageSlabBytes = 16U << 20;
-    static constexpr uint32_t kImageSlabMaxAlloc = 8U << 20;
+    static constexpr uint32_t kHugeImageSlabBytes = 24U << 20;
+    // Keep >12 MiB images (e.g. 4K texture sheets) on exact-size dedicated
+    // DkMemBlocks so a single >12 MiB allocation never strands half a 24 MiB slab.
+    static constexpr uint32_t kImageSlabMaxAlloc = kHugeImageSlabBytes / 2U;
+    static constexpr uint32_t kLargeImageThreshold = 1U << 20;
+    static constexpr uint32_t kHugeImageThreshold = 8U << 20;
     static constexpr uint32_t kGeometrySlabBytes = 16U << 20;
     static constexpr uint32_t kGeometrySlabMaxAlloc = 8U << 20;
     // Fixed image slots.
@@ -223,6 +230,7 @@ class PicaResources {
     struct ImageSlabBlock {
         DkMemBlock Memory = nullptr;
         SlabAllocation Slab;
+        uint8_t PoolTier = 0U; // 0: small (<1 MiB), 1: large (1..8 MiB), 2: huge (8..12 MiB)
         [[nodiscard]] uint32_t Offset() const noexcept { return Slab.Valid() ? Slab.Offset : 0U; }
         [[nodiscard]] bool Valid() const noexcept { return Memory != nullptr; }
     };
@@ -235,6 +243,7 @@ class PicaResources {
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame);
+    [[nodiscard]] bool ToppedUpWarmSlabThisFrame() const noexcept { return mToppedUpWarmSlabThisFrame; }
     void ClearExternalUniformPointers() noexcept {
         mLastVertexUniforms.ClearExternalPointers();
         mLastFragmentUniforms.ClearExternalPointers();
@@ -278,10 +287,19 @@ class PicaResources {
     [[nodiscard]] const PicaResourceStats& Stats() const noexcept { return mStats; }
     // Image and geometry slabs: made on demand; completely empty slabs beyond
     // the warm reserve are reclaimed after idle hysteresis.
-    [[nodiscard]] size_t ImageSlabCount() const noexcept { return mImageSlabPool.ActiveSlabCount(); }
+    [[nodiscard]] size_t ImageSlabCount() const noexcept {
+        return mImageSlabPool.ActiveSlabCount() + mLargeImageSlabPool.ActiveSlabCount() +
+               mHugeImageSlabPool.ActiveSlabCount();
+    }
+    [[nodiscard]] size_t SmallImageSlabCount() const noexcept { return mImageSlabPool.ActiveSlabCount(); }
+    [[nodiscard]] size_t LargeImageSlabCount() const noexcept {
+        return mLargeImageSlabPool.ActiveSlabCount() + mHugeImageSlabPool.ActiveSlabCount();
+    }
     [[nodiscard]] size_t GeometrySlabCount() const noexcept { return mGeometrySlabPool.ActiveSlabCount(); }
     [[nodiscard]] uint64_t SlabBytes() const noexcept {
-        return static_cast<uint64_t>(mImageSlabPool.ActiveSlabCount()) * kImageSlabBytes +
+        return static_cast<uint64_t>(mImageSlabPool.ActiveSlabCount() + mLargeImageSlabPool.ActiveSlabCount()) *
+                   kImageSlabBytes +
+               static_cast<uint64_t>(mHugeImageSlabPool.ActiveSlabCount()) * kHugeImageSlabBytes +
                static_cast<uint64_t>(mGeometrySlabPool.ActiveSlabCount()) * kGeometrySlabBytes;
     }
     [[nodiscard]] Sm3dl::PicaGeometryRegistryStats GeometryStats() const { return mGeometryRegistry.Stats(); }
@@ -298,6 +316,9 @@ class PicaResources {
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
     bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
                              DkMemBlock& outBlock);
+    // Destroys the pooled staging blocks no frame in flight can still read;
+    // returns how many (AcquireLargeStaging's retry when the heap is full).
+    size_t ReleaseGpuFreeLargeStaging();
     void FreeImageBlock(const ImageSlabBlock& block) noexcept;
 
     // Image descriptors owned by others (display images of package 5).
@@ -324,6 +345,7 @@ class PicaResources {
         uint8_t ReplacementLevels = 1;
         uint64_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
+        uint32_t LastPhysicalAddress = 0;
         uint64_t PackHash = 0;          // texture pack identity while its image is still being decoded
         bool PackPending = false;
         bool PackNeedsResolve = false;  // texture arrived before pack index finished scanning
@@ -476,6 +498,21 @@ class PicaResources {
         }
     }
 
+    void InvalidateTextureL1ForEntry(const Texture* target) noexcept {
+        if (target == nullptr) {
+            return;
+        }
+        for (auto& set : mTextureL1) {
+            for (size_t w = 0U; w < kTextureL1Ways; ++w) {
+                if (set.Ways[w].Entry == target) {
+                    set.Hashes[w] = 0U;
+                    set.Ways[w].Valid = false;
+                    set.Ways[w].Entry = nullptr;
+                }
+            }
+        }
+    }
+
     void InvalidateLutL1() noexcept {
         for (auto& set : mLutL1) {
             for (auto& entry : set.Ways) {
@@ -491,7 +528,8 @@ class PicaResources {
         InvalidateLutL1();
     }
 
-    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool allowUiUpscale = false);
+    DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool is2dUi = false,
+                              bool allowWorldUpscale = false);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
@@ -513,6 +551,8 @@ class PicaResources {
                                   bool is2dUi, bool alreadyTimed = false);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
+    void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
+                                         uint64_t entryBytes);
     void Evict();
     [[nodiscard]] bool TexturePackActive() const noexcept {
         return mTexturePack && (mTexturePackConfigured != Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kHdTextures));
@@ -539,6 +579,14 @@ class PicaResources {
     std::vector<uint64_t> mImageSlabEmptySince;
     SlabPool mImageSlabPool{kImageSlabBytes};
     size_t mWarmImageSlabs = 2U;
+    std::vector<DkMemBlock> mLargeImageSlabs;
+    std::vector<uint64_t> mLargeImageSlabEmptySince;
+    SlabPool mLargeImageSlabPool{kImageSlabBytes};
+    size_t mWarmLargeImageSlabs = 1U;
+    std::vector<DkMemBlock> mHugeImageSlabs;
+    std::vector<uint64_t> mHugeImageSlabEmptySince;
+    SlabPool mHugeImageSlabPool{kHugeImageSlabBytes};
+    static constexpr size_t kWarmHugeImageSlabs = 0U;
     static void PreSubmitFlushCallback(void* user) noexcept;
     struct GeometrySlabInfo {
         DkMemBlock Block = nullptr;
@@ -584,6 +632,10 @@ class PicaResources {
     std::vector<RetiredGeometry> mRetiredGeometry;
     std::vector<RetiredImage> mRetiredImages;
     std::vector<LargeStagingEntry> mLargeStagingPool;
+    std::vector<uint32_t> mPendingWarmStagingBytes;
+    bool mWarmTopUpExhausted = false;
+    bool mToppedUpWarmSlabThisFrame = false;
+    bool TopUpOneWarmSlab() noexcept;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;
@@ -597,13 +649,35 @@ class PicaResources {
     bool mLastTexturePackActive = false;
     bool mFrameUseNewCaches = true;            // per-frame snapshot of PicaAbCycle::UseNewCaches()
     bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
+    bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()
     uint8_t mLastTexturePackDownscaleShift = 0U;
     uint64_t mLastTexturePackGeneration = 0U;
     uint64_t mLastColorTransformRevision = 0U;
     std::filesystem::path mTexturePackDir;
     bool mUniformTrim = true;                  // config/gl_uniform_trim ("0" disables)
-    bool mAnisotropic = true;                  // 4x AF default (config/deko3d_aniso "0" disables)
+    float mMaxAnisotropy = kPicaDefaultMaxAnisotropy; // config/deko3d_aniso ("0" off, "2"/"4"/"8"/"16")
+    void TraceTexturePackResolve(const Renderer3ds::PicaTextureView& view, bool ui,
+                                 const ::Sm3dl::Renderer::AzaharTextureResolveResult& resolved);
+    // Dev diagnostics: config/texture_pack_trace logs one line per native
+    // texture hash (size, format, UI class, pack hit/miss, replacement size);
+    // config/dump_textures writes Azahar-compatible native dumps.
+    bool mTexturePackTrace = false;
+    bool mDumpTextures = false;
+    // config/texture_pack_legacy_fallback ("0": off): after a modern-hash
+    // miss, also try the legacy hash in use_new_hash packs (some 4K packs
+    // name UI files that way). One extra lookup per missed
+    // texture; formats >= 5 need the base level decoded on the CPU, done only
+    // for 2D UI textures and textures of at most kPackLegacyFallbackMaxTexels.
+    bool mTexturePackLegacyFallback = true;
+    ::Sm3dl::Renderer::AzaharTextureResolveResult RetryPackWithLegacyHash(
+        ::Sm3dl::Renderer::AzaharTexturePackRuntime& packRuntime,
+        const ::Sm3dl::Renderer::AzaharTextureRequest& firstRequest, const Renderer3ds::PicaTextureView& view,
+        bool uiTexture, std::span<const uint8_t> decodedBaseRgba8,
+        const ::Sm3dl::Renderer::AzaharTextureResolveResult& missed,
+        bool deferLargeNonUiDecode = false, bool* outDeferred = nullptr);
+    std::unordered_set<uint64_t> mTexturePackTraced;
+    std::unordered_set<uint64_t> mTexturePackUploadTraced;
     uint64_t mReplacementBytesThisFrame = 0;   // pack uploads are spread over frames
     uint64_t mUpscaleBytesThisFrame = 0;       // built-in 2D UI upscales are spread over frames
     uint64_t mReplacementUploadNsThisFrame = 0; // cumulative render-thread upload ns this frame
@@ -614,6 +688,8 @@ class PicaResources {
     bool mOptionalUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
+    std::unordered_map<PicaTextureAddressKey, std::vector<PicaImageKey>, PicaTextureAddressKeyHash> mAddressVersions;
+    std::unordered_map<PicaTextureAddressKey, PicaAddressStability, PicaTextureAddressKeyHash> mAddressStability;
     std::unordered_map<uint64_t, Texture> mLuts;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
     std::array<LutL1Set, kLutL1Sets> mLutL1{};

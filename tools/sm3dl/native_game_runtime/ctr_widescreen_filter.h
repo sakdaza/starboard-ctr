@@ -15,6 +15,7 @@
 #include "ctr_ui_draw_dumper.h"
 #include "ctr_widescreen_measure_types.h"
 #include "sm3dl_native_pica_draw_state.h"
+#include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_pica_frontend.h"
 #include "sm3dl_native_pica_submission.h"
 
@@ -107,6 +108,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mLowerHudMinLowerDraws = minLowerDraws;
     }
 
+    void SetWidenDepthTestedOrthoDraws(bool enabled) noexcept {
+        mWidenDepthTestedOrthoDraws = enabled;
+    }
+    void SetAllowPassthroughUpper2d(bool enabled) noexcept {
+        mAllowPassthroughUpper2d = enabled;
+    }
+    void SetStretchDepthTestedOrthoDraws(bool enabled) noexcept {
+        mStretchDepthTestedOrthoDraws = enabled;
+    }
+
     void SetLowerDrawProbes(const CtrTitleProfile::LowerDrawProbe* probes, size_t count) noexcept {
         mLowerDrawProbeCount = 0U;
         if (probes != nullptr) {
@@ -185,6 +196,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     void SetLowerHudRequiresUpper3dScene(bool required) noexcept {
         mLowerHudRequiresUpper3dScene = required;
+    }
+    void SetLowerHudSuppressOnFullscreenFade(bool enabled) noexcept {
+        mLowerHudSuppressOnFullscreenFade = enabled;
+    }
+    void SetLowerHudSuppressOnLowerDimOverlay(bool enabled) noexcept {
+        mLowerHudSuppressOnLowerDimOverlay = enabled;
     }
 
     void SetUpperDimModalScale(float scale) noexcept {
@@ -339,6 +356,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mFilterSkipsRightEye.store(enabled, std::memory_order_relaxed);
     }
 
+    void SetUpperTargetWidth(uint32_t width) noexcept {
+        mUpperTargetWidth = (width == 480U || width == 512U) ? width : 240U;
+        mLastUpperXScale = (mUpperTargetWidth >= 480U) ? 2.0F : 1.0F;
+    }
+
     [[nodiscard]] bool UpperBottomDialogActive() const noexcept {
         return mUpperBottomDialogActive.load(std::memory_order_relaxed);
     }
@@ -438,6 +460,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool Upper3dSceneActive() const noexcept {
         return mUpper3dSceneActive.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] bool UpperFullscreenFadeActive() const noexcept {
+        return mUpperFullscreenFadeActive.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool HasWithheldUpperTransfer() const noexcept {
+        return mWithheldUpperOutputRange.load(std::memory_order_acquire) != 0U;
+    }
+    [[nodiscard]] bool HasWithheldUpperTransferFor(uint32_t framebufferAddress) const noexcept {
+        const uint64_t packed = mWithheldUpperOutputRange.load(std::memory_order_acquire);
+        if (packed == 0U) return false;
+        const uint32_t start = static_cast<uint32_t>(packed >> 32U);
+        const uint32_t bytes = static_cast<uint32_t>(packed & 0xFFFFFFFFU);
+        return framebufferAddress >= start && (framebufferAddress - start) < bytes;
+    }
     // Number of textured draws submitted to the lower screen before the most
     // recent lower-screen display transfer (used to distinguish a minimal
     // title prompt from a full interactive menu such as File Select).
@@ -451,6 +486,21 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     bool ShouldDropDrawEarly(const std::array<uint32_t, 0x300>& registers) noexcept override {
+        if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+            mInterleavedRightEyeColorPhys != 0U) {
+            const uint32_t colorPhys = (registers[0x11DU] & 0x0FFFFFFFU) * 8U;
+            if (colorPhys == mInterleavedRightEyeColorPhys) {
+                const uint32_t fbDims = registers[0x11EU];
+                const uint32_t fbW = fbDims & 0x7FFU;
+                const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
+                const float vpHalfW = Float24(registers[0x041U]);
+                const float vpHeight = Float24(registers[0x043U]) * 2.0F;
+                if (!IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW)) {
+                    ++mStats.DroppedRightEyeDraws;
+                    return true;
+                }
+            }
+        }
         if (!mSkippingRightEye) {
             return false;
         }
@@ -464,9 +514,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const uint32_t fbDims = registers[0x11EU];
         const uint32_t fbW = fbDims & 0x7FFU;
         const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
+        const float vpHalfW = Float24(registers[0x041U]);
         const float vpHeight = Float24(registers[0x043U]) * 2.0F;
-        const bool isLowerDraw = (fbW == 240U && fbH == 320U) ||
-                                 (fbW == 240U && fbH == 400U && vpHeight > 0.0F && vpHeight <= 322.0F);
+        const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW);
         if (isLowerDraw) {
             return false;
         }
@@ -608,6 +658,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return result;
     }
 
+    static PositionRegInfo FindColorOutput(const std::array<uint32_t, 0x300>& registers) noexcept {
+        PositionRegInfo result;
+        uint32_t mask = registers[0x2BDU] & 0xFFFFU;
+        unsigned mapIndex = 0U;
+        while (mask != 0U && mapIndex < 7U) {
+            const unsigned reg = static_cast<unsigned>(std::countr_zero(mask));
+            mask &= mask - 1U;
+            const uint32_t map = registers[0x050U + mapIndex++];
+            bool any = false;
+            for (unsigned c = 0U; c < 4U; ++c) {
+                const uint32_t semantic = (map >> (c * 8U)) & 0x1FU;
+                if (semantic >= 8U && semantic < 12U) {
+                    result.Component[semantic - 8U] = static_cast<uint8_t>(c);
+                    any = true;
+                }
+            }
+            if (any) {
+                result.Register = static_cast<uint8_t>(reg);
+                result.Found = true;
+                return result;
+            }
+        }
+        return result;
+    }
+
     static uint64_t HashWords(const uint32_t* words, size_t count) noexcept {
         uint64_t h = 1469598103934665603ULL;
         for (size_t i = 0U; i < count; ++i) {
@@ -643,7 +718,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const PositionRegInfo& posInfo,
                               float& outMinX, float& outMaxX,
                               float& outMinY, float& outMaxY,
-                              bool* outConstantW = nullptr);
+                              bool* outConstantW = nullptr,
+                              bool requireConstantW = false);
 
     // The NDC position of each vertex of a small draw, in draw order.
     bool MeasureDrawNdcPoints(const std::array<uint32_t, 0x300>& registers,
@@ -654,6 +730,28 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                               const Sm3dlPicaRegisterFile* pagedRegisters,
                               const PositionRegInfo& posInfo,
                               std::vector<std::array<float, 2>>& points);
+
+    bool MeasureDrawVertexColor(const std::array<uint32_t, 0x300>& registers,
+                                const Sm3dlPicaShaderState& shader,
+                                const std::array<std::array<float, 4>, 96>& floatUniforms,
+                                const std::array<std::array<float, 4>, 16>& defaultAttrs,
+                                bool indexed,
+                                const Sm3dlPicaRegisterFile* pagedRegisters,
+                                std::array<float, 4>& outColor);
+
+    [[nodiscard]] static std::array<float, 4> EvaluateDimOverlayTevColor(
+        const std::array<uint32_t, 0x300>& registers,
+        const std::array<float, 4>& vertexColor) noexcept;
+
+    [[nodiscard]] float EstimateDimOverlayOpacity(
+        const std::array<uint32_t, 0x300>& registers,
+        const Sm3dlPicaShaderState& shader,
+        const std::array<std::array<float, 4>, 96>& floatUniforms,
+        const std::array<std::array<float, 4>, 16>& defaultAttrs,
+        bool indexed,
+        const Sm3dlPicaRegisterFile* pagedRegisters);
+
+    static constexpr float kLowerDimOverlayMinAlpha = 0.20F;
 
     void PushLowerProbeQuad(uint8_t probe, float left, float top, float right, float bottom) noexcept {
         if (mCurrentLowerProbeQuadCount >= mCurrentLowerProbeQuads.size()) {
@@ -692,7 +790,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                   const PositionRegInfo& posInfo,
                                   float& outLeft, float& outRight,
                                   float& outTop, float& outBottom,
-                                  bool* outConstantW = nullptr);
+                                  bool* outConstantW = nullptr,
+                                  bool requireConstantW = false);
 
     // Returns true if the draw should be forwarded to mQueue, false if dropped.
     bool PrepareDraw(const std::array<uint32_t, 0x300>& registers,
@@ -707,6 +806,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         NoMatch = 0,
         Relocate = 1,
         Drop = 2,
+        StretchWide = 3,
     };
 
     struct UpperHudMatch {
@@ -908,6 +1008,31 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                         uint8_t projWideRow, bool isPerspective) noexcept;
 
     [[nodiscard]] float EffectiveLowerTargetX(const CtrTitleProfile::LowerHudRegion& r) const noexcept {
+        if (r.FollowRegionLeftIndex >= 0 &&
+            static_cast<uint8_t>(r.FollowRegionLeftIndex) < mLowerHudRegionCount) {
+            const uint8_t fi = static_cast<uint8_t>(r.FollowRegionLeftIndex);
+            const auto& followed = mLowerHudRegions[fi];
+            if (&followed != &r && followed.FollowRegionLeftIndex < 0) {
+                const uint8_t fbit = static_cast<uint8_t>(1U << fi);
+                float srcLeft = 0.0F;
+                bool hasLeft = false;
+                if ((mCurrentLowerRegionLeftValid & fbit) != 0U) {
+                    srcLeft = mCurrentLowerRegionLeft[fi];
+                    hasLeft = true;
+                } else if ((mLastLowerRegionLeftValid & fbit) != 0U) {
+                    srcLeft = mLastLowerRegionLeft[fi];
+                    hasLeft = true;
+                }
+                if (hasLeft) {
+                    const float followedTargetX = EffectiveLowerTargetX(followed);
+                    const float followedDstLeft =
+                        followed.AnchorToMeasuredLeft
+                            ? followedTargetX
+                            : (followedTargetX + (srcLeft - followed.AnchorX) * followed.Scale);
+                    return followedDstLeft - r.FollowRegionGap;
+                }
+            }
+        }
         if (r.AlignXWhenRegionMask == 0U) {
             return r.TargetX;
         }
@@ -1005,6 +1130,14 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mLowerHudRegionCount = 0U;
     uint32_t mLowerHudMinLowerDraws = 0U;
     bool mLowerHudRequiresUpper3dScene = false;
+    bool mLowerHudSuppressOnFullscreenFade = true;
+    bool mLowerHudSuppressOnLowerDimOverlay = false;
+    bool mCurrentLowerDimOverlaySeen = false;
+    bool mLastLowerDimOverlaySeen = false;
+    bool mWidenDepthTestedOrthoDraws = false;
+    bool mAllowPassthroughUpper2d = false;
+    bool mStretchDepthTestedOrthoDraws = false;
+    uint16_t mLastUpperFramebufferHeight = static_cast<uint16_t>(kCtrUpperScreenWidth);
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};
     std::atomic<bool> mLowerHudSuppressed{false};
@@ -1054,14 +1187,46 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mLowerQuickTapRuleCount = 0U;
     std::atomic<float> mHudScale{1.0F};
     std::atomic<bool> mFilterSkipsRightEye{false};
+    uint32_t mUpperTargetWidth = 240U;
+    float mCurrentUpperXScale = 1.0F;
+    float mLastUpperXScale = 1.0F;
+    std::atomic<uint64_t> mWithheldUpperOutputRange{0U};
+    void PublishWithheldUpperTransfer(
+        const std::optional<Sm3dlPicaDisplayTransfer>& xfer) noexcept {
+        if (!xfer.has_value()) {
+            mWithheldUpperOutputRange.store(0U, std::memory_order_release);
+            return;
+        }
+        const uint64_t rawBytes = Sm3dlPicaDisplayTransferOutputBytes(*xfer);
+        const uint32_t clampedBytes =
+            rawBytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(rawBytes);
+        const uint64_t packed =
+            (static_cast<uint64_t>(xfer->OutputAddress) << 32U) | static_cast<uint64_t>(clampedBytes);
+        mWithheldUpperOutputRange.store(packed, std::memory_order_release);
+    }
     bool mDebugLog = false;
     bool mDebugDumpThisPass = false;
     uint32_t mDebugDumpsRemaining = 6U;
     uint64_t mLowerTransferCount = 0U;
     uint32_t mUpperTransfersThisFrame = 0U;
     uint32_t mUpperTransfersPerFrame = 0U;
+    [[nodiscard]] bool IsUpperFramebufferDims(uint32_t fbW, uint32_t fbH) const noexcept {
+        const bool validW = (fbW == 240U || fbW == 256U) ||
+                            (mUpperTargetWidth >= 480U && (fbW == 480U || fbW == 512U));
+        return validW && (fbH == 400U || fbH == 416U);
+    }
+
+    [[nodiscard]] bool IsLowerFramebufferDims(uint32_t fbW, uint32_t fbH,
+                                              float vpHeight, float vpHalfW) const noexcept {
+        return ((fbW == 240U || fbW == 256U) && fbH == 320U) ||
+               (IsUpperFramebufferDims(fbW, fbH) && vpHeight > 0.0F && vpHeight <= 322.0F &&
+                (fbW < 480U || vpHalfW <= 122.0F));
+    }
+
     int32_t mLowerBaseCornerX = 0;
     int32_t mLowerBaseCornerY = 0;
+    int32_t mUpperBaseCornerX = 0;
+    int32_t mUpperBaseCornerY = 0;
     std::optional<uint32_t> mLastUpperColorPhys;
     std::optional<uint32_t> mLowerPassColorPhys;
     bool mSawLowerPassToSameTarget = false;
@@ -1074,6 +1239,63 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mSubtitleScrimFade = 0.0F;
     bool mSkippingRightEye = false;
     uint32_t mRightEyeSkipInputAddr = 0U;
+    // Interleaved stereo right-eye detection: engines that draw both upper
+    // eyes into separate colour targets before emitting either LCD transfer.
+    struct TaintedRightEyeRange {
+        uint32_t Begin = 0U;
+        uint32_t End = 0U;
+    };
+    uint32_t mInterleavedRightEyeColorPhys = 0U;
+    uint32_t mInterleavedRightEyeCandidatePhys = 0U;
+    uint8_t mInterleavedRightEyeConfirmStreak = 0U;
+    bool mInterleavedRightEyeUnsafe = false;
+    std::array<TaintedRightEyeRange, 8> mTaintedRightEyeRanges{};
+    uint8_t mTaintedRightEyeRangeCount = 0U;
+    void AddTaintedRightEyeRange(uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            if (mTaintedRightEyeRanges[i].Begin == begin && mTaintedRightEyeRanges[i].End == end) {
+                return;
+            }
+        }
+        if (mTaintedRightEyeRangeCount < mTaintedRightEyeRanges.size()) {
+            mTaintedRightEyeRanges[mTaintedRightEyeRangeCount++] = {begin, end};
+        }
+    }
+    void ClearTaintedRightEyeOverlapping(uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        uint8_t kept = 0U;
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            const auto& r = mTaintedRightEyeRanges[i];
+            if (!(begin < r.End && r.Begin < end)) {
+                mTaintedRightEyeRanges[kept++] = r;
+            }
+        }
+        mTaintedRightEyeRangeCount = kept;
+    }
+    [[nodiscard]] bool OverlapsTaintedRightEye(uint32_t begin, uint32_t size) const noexcept {
+        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return false;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
+            const auto& r = mTaintedRightEyeRanges[i];
+            if (begin < r.End && r.Begin < end) return true;
+        }
+        return false;
+    }
+    void DisarmInterleavedRightEyeSkip(bool markUnsafe) noexcept {
+        mInterleavedRightEyeColorPhys = 0U;
+        mInterleavedRightEyeCandidatePhys = 0U;
+        mInterleavedRightEyeConfirmStreak = 0U;
+        mTaintedRightEyeRangeCount = 0U;
+        if (markUnsafe) {
+            mInterleavedRightEyeUnsafe = true;
+        }
+    }
     bool mUpperWideOverlaySeenThisPass = false;
     bool mUpperBottomDialogSeenThisPass = false;
     bool mUpperTopDialogSeenThisPass = false;
@@ -1081,6 +1303,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
+    std::atomic<bool> mUpperFullscreenFadeActive{false};
     bool mUpperPauseMenuSeenThisPass = false;
     bool mUpperCenterModalSeenThisPass = false;
     bool mUpperBandDialogSeenThisPass = false;
@@ -1112,6 +1335,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mCurrentLowerNonBackdropDraws = 0U;
     uint8_t mCurrentLowerMatchedHudMask = 0U;
     uint8_t mCurrentLowerHudPresenceMask = 0U;
+    std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mCurrentLowerRegionLeft{};
+    std::array<float, CtrTitleProfile::kMaxLowerHudRegions> mLastLowerRegionLeft{};
+    uint8_t mCurrentLowerRegionLeftValid = 0U;
+    uint8_t mLastLowerRegionLeftValid = 0U;
     uint8_t mCurrentAutoModeProbeHits = 0U;
     uint8_t mCurrentQuickTapProbeHits = 0U;
     uint8_t mCurrentSubtitleContentMask = 0U;

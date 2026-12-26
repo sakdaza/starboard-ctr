@@ -8,6 +8,7 @@
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "gfx_opengl_pica_scale.h"
 #include "gfx_opengl_pica_uniform_trim.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
 
 #include <chrono>
 #include <switch.h>
@@ -88,6 +89,9 @@ struct DockTest {
 const DockTest& ConfiguredDockTest() {
     static const DockTest test = [] {
         DockTest read;
+        if (!Deko3d::ConfigFilePresent("deko3d_dock_test")) {
+            return read;
+        }
         std::ifstream file(Deko3d::SwitchPath("config/deko3d_dock_test"));
         unsigned long long from = 0;
         unsigned long long to = 0;
@@ -114,27 +118,47 @@ bool ReadDocked(uint64_t frame) {
 } // namespace
 
 void GfxRenderingAPIDeko3d::Init() {
+    const auto initStart = std::chrono::steady_clock::now();
+    const auto elapsedMs = [](auto since) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+    };
+    Deko3d::ScopedLogBatch logBatch;
     const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
     mLastDocked = docked;
     const uint32_t width = docked ? 1920U : 1280U;
     const uint32_t height = docked ? 1080U : 720U;
     std::string error;
+    const auto tDev = std::chrono::steady_clock::now();
     if (!mDevice.Create(width, height, &error)) {
         throw std::runtime_error(error);
     }
+    const double devMs = elapsedMs(tDev);
     Deko3d::Log("backend %s (built %s %s)", kDeko3dBuildTag, __DATE__, __TIME__);
+    Deko3d::FlushDirectLog();
+    const auto tShaders = std::chrono::steady_clock::now();
     if (!mShaders.Init(mDevice)) {
         throw std::runtime_error("deko3d: shader code memory");
     }
+    const double shadersMs = elapsedMs(tShaders);
+    Deko3d::FlushDirectLog();
+    const auto tRes = std::chrono::steady_clock::now();
     if (!mResources.Init(mDevice)) {
         Deko3d::Log("init failed: descriptor/fallback memory");
         throw std::runtime_error("deko3d: descriptor/fallback memory");
     }
+    const double resMs = elapsedMs(tRes);
+    Deko3d::FlushDirectLog();
     mDeviceReady = true;
     gDeko3dWindowWidth.store(width, std::memory_order_release);
     gDeko3dWindowHeight.store(height, std::memory_order_release);
+    const auto tPica = std::chrono::steady_clock::now();
     InitPica();
+    const double picaMs = elapsedMs(tPica);
+    const auto tUi = std::chrono::steady_clock::now();
     InitUi();
+    const double uiMs = elapsedMs(tUi);
+    Deko3d::Log("init phases: device=%.1fms shaders=%.1fms resources=%.1fms pica=%.1fms ui=%.1fms total=%.1fms",
+                devMs, shadersMs, resMs, picaMs, uiMs, elapsedMs(initStart));
     if (mFramebuffers.empty()) {
         mFramebuffers.push_back({width, height, false, true});
     }
@@ -198,14 +222,17 @@ void GfxRenderingAPIDeko3d::OnResize() {
             mFramebuffers[0].Width = width;
             mFramebuffers[0].Height = height;
         }
-        const auto readLine = [](const std::string& path) -> std::optional<std::string> {
-            std::ifstream f(path);
+        const auto readLine = [](const char* configName) -> std::optional<std::string> {
+            if (!Deko3d::ConfigFilePresent(configName)) {
+                return std::nullopt;
+            }
+            std::ifstream f(Deko3d::SwitchPath(std::string("config/") + configName));
             std::string line;
             if (!f || !std::getline(f, line)) return std::nullopt;
             return line;
         };
-        const auto dockedCfg = readLine(Deko3d::SwitchPath("config/resolution_scale_docked"));
-        const auto commonCfg = readLine(Deko3d::SwitchPath("config/resolution_scale"));
+        const auto dockedCfg = readLine("resolution_scale_docked");
+        const auto commonCfg = readLine("resolution_scale");
         const float newScale = PicaGlScale::FitResolutionScale(
             PicaGlScale::SelectDeko3dResolutionScale(dockedCfg ? &*dockedCfg : nullptr,
                                                      commonCfg ? &*commonCfg : nullptr, docked),
@@ -259,13 +286,38 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         // Right after the slot's fence wait: evictions are safe here.
         mResourcesFrame = mDevice.Frame();
         mVertexWaitSpentNs = 0;
+        mTransitionShaderWaitSpentNs = 0;
+        mFirstSceneFrame = Deko3d::IsPostGapFirstSceneFrame(mResourcesFrame, mPartFrame);
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
+        {
+            // Remaster look, soft bloom and depth AO: the boot values turned by
+            // the settings menu's live rows (or a comparison-cycle variant).
+            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo);
+            mFrameGradeActive = remaster.Grade;
+            mFrameBloomActive = remaster.Bloom;
+            mFrameAoActive = remaster.Ao;
+        }
         mFrameAlphaZeroDropActive = mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero);
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
         mTargets.BeginFrame(mResourcesFrame);
+        if (!mResources.ToppedUpWarmSlabThisFrame()) {
+            const bool wantPost = mFrameFxaaActive || (mFrameGradeActive && mScanoutPostFragment != nullptr);
+            const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
+            mTargets.PrewarmOnePostImage(wantPost, wantBloom);
+        }
+        // The 3D-only post pass (FXAA / remaster grade) is armed per target by
+        // its first 3D draw and spent by its first HUD draw. A colour clear or
+        // fill used to be the only reset, so titles that never clear their
+        // top-screen colour target (titles that cover it with full-screen
+        // background layers every frame) got the pass on their first frame
+        // only. Re-arm every target at the start of each frame (a no-op for
+        // titles that clear their colour target each frame).
+        mTargets.ForEach([](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
+            Deko3d::RearmPicaTargetPostPass(target);
+        });
         CollectUiRetired();
         DrainCompletedPendingStages();
         // A new command list: nothing is known to be bound.
@@ -456,6 +508,21 @@ void GfxRenderingAPIDeko3d::ReadFramebufferToCPU(int, uint32_t width, uint32_t h
 // --screenshot with a .png path: the window image of this frame.
 bool GfxRenderingAPIDeko3d::ReadFramebufferRgb8ToCPU(uint32_t width, uint32_t height, uint8_t* rgb) {
     return mDevice.ReadWindowRgb8(width, height, rgb);
+}
+
+bool GfxRenderingAPIDeko3d::BeginAsyncThumbnailCapture() {
+    return mDeviceReady && mDevice.BeginAsyncThumbnailCapture();
+}
+
+bool GfxRenderingAPIDeko3d::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                                     uint32_t& outWidth,
+                                                     uint32_t& outHeight) {
+    if (!mDeviceReady) {
+        outWidth = 0U;
+        outHeight = 0U;
+        return false;
+    }
+    return mDevice.TryConsumeAsyncThumbnail(outRgba, outWidth, outHeight);
 }
 
 void GfxRenderingAPIDeko3d::ResolveMSAAColorBuffer(int, int) {
@@ -730,12 +797,35 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // dropping one pass leaves unbalanced stencil bits and renders a solid
     // black patch. Wait synchronously for stencil draws' shader stages.
     const bool mustComplete = draw.Stencil.Enabled;
+    const auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool allowSyncShaderWait =
+        packRuntime.SceneTransitionBlockingWait() ||
+        (!mShaders.PendingUsesUber() && packRuntime.PreferSyncUiPackDecode());
+    const bool transitionShaderSync = Deko3d::ShouldSyncSpecializedFragment(
+        false, false, allowSyncShaderWait, mFirstSceneFrame);
+    const auto resolveWithTransitionWait = [&](Deko3d::ShaderStage stage, std::string_view canonical,
+                                               const Renderer3ds::PicaShaderSourceIdentity& identity,
+                                               std::string_view fallbackCanonical = {}) {
+        const uint64_t waitNs = Deko3d::RemainingTransitionShaderWaitNs(mTransitionShaderWaitSpentNs);
+        if (waitNs == 0U) {
+            return ResolvePicaStage(stage, canonical, identity, false, Deko3d::kUnlimitedWaitNs, fallbackCanonical);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const auto entry = ResolvePicaStage(stage, canonical, identity, true, waitNs, fallbackCanonical);
+        mTransitionShaderWaitSpentNs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        return entry;
+    };
     if (draw.DepthOnly || noColorShader) {
         if (draw.DepthOnly && !mustComplete && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
             if (!draw.FragmentShaderSource.empty() &&
                 draw.FragmentShaderSource != Renderer3ds::kPicaDepthOnlyFragmentSource) {
-                const auto fragment = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                                       draw.FragmentShaderSourceIdentity, false);
+                const auto fragment =
+                    transitionShaderSync
+                        ? resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                                    draw.FragmentShaderSourceIdentity)
+                        : ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                           draw.FragmentShaderSourceIdentity, false);
                 if (fragment.Pending) {
                     ++mCounters.PicaDrawsSkippedCompiling;
                     gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -755,7 +845,10 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
                 ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                    draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
                                    draw.FallbackVertexShaderSource)
-                : ResolvePicaVertexStage(draw);
+                : (transitionShaderSync
+                       ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                                   draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                       : ResolvePicaVertexStage(draw));
         if (vertex.Pending && vertex.Shader == nullptr) {
             ++mCounters.PicaDrawsSkippedCompiling;
             gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -780,16 +873,29 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     Deko3d::PicaStageEntry<DkShader> specialized;
     bool specializedResolved = false;
     bool blockVertex = mustComplete || mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
-    // B50: When pending fragment shaders skip the draw (default, not "uber"/"block"),
-    // check the fragment stage non-blocking first: if it is still compiling, blocking
-    // on the vertex stage would stall the frame only to skip the draw anyway. Queue
-    // the vertex stage non-blocking instead (compiled ahead of fragments by PickCompileJob).
-    if (!mustComplete && blockVertex && !mShaders.PendingUsesUber() && !mShaders.CompileAlwaysBlocks()) {
-        specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
-                                       draw.FragmentShaderSourceIdentity, false);
-        specializedResolved = true;
-        if (specialized.Pending) {
-            blockVertex = false;
+    // During transitions, black-screen cuts, room loads, and frame 1 after a
+    // 0-draw frame, wait synchronously (bounded per frame) for specialized
+    // fragment stages so newly entered scenes render at full speed without
+    // popping models in late. If the transition wait budget runs out or a miss
+    // happens mid-gameplay, default "uber" mode draws immediately with the
+    // precompiled parametric uber shader while the specialized stage compiles
+    // asynchronously; opt-in "skip" mode checks non-blocking first so a pending
+    // fragment does not waste vertex wait budget on a skipped draw.
+    if (!mustComplete && !mShaders.CompileAlwaysBlocks()) {
+        if (transitionShaderSync) {
+            specialized = resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                                    draw.FragmentShaderSourceIdentity);
+            specializedResolved = true;
+            if (specialized.Pending && !mShaders.PendingUsesUber()) {
+                blockVertex = false;
+            }
+        } else if (!mShaders.PendingUsesUber() && blockVertex) {
+            specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
+                                           draw.FragmentShaderSourceIdentity, false);
+            specializedResolved = true;
+            if (specialized.Pending) {
+                blockVertex = false;
+            }
         }
     }
 
@@ -798,10 +904,14 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
             ? ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
                                draw.VertexShaderSourceIdentity, true, Deko3d::kUnlimitedWaitNs,
                                draw.FallbackVertexShaderSource)
-            : (blockVertex ? ResolvePicaVertexStage(draw)
-                           : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
-                                              draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
-                                              draw.FallbackVertexShaderSource));
+            : (blockVertex
+                   ? (transitionShaderSync
+                          ? resolveWithTransitionWait(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                                      draw.VertexShaderSourceIdentity, draw.FallbackVertexShaderSource)
+                          : ResolvePicaVertexStage(draw))
+                   : ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource,
+                                      draw.VertexShaderSourceIdentity, false, Deko3d::kUnlimitedWaitNs,
+                                      draw.FallbackVertexShaderSource));
     if (vertex.Pending && vertex.Shader == nullptr) {
         if (!specializedResolved) {
             // config/shader_compile_vertex: the vertex stage is compiling; the draw is skipped, and its
@@ -819,10 +929,10 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     program.VertexUsedBytes = vertex.UsedUniformBytes;
     Deko3d::PicaStageEntry<DkShader> uber;
     if (program.Vertex != nullptr) {
-        // Not blocking (except coupled stencil draws): a specialized stage the
-        // console compiles goes to the worker. Until it is ready the draw is
-        // skipped (config/shader_compile default: a short pop-in the first time
-        // something is drawn) or drawn with the uber program ("uber").
+        // Not blocking (except coupled stencil draws or transition sync above):
+        // a specialized stage the console compiles goes to the worker. Until it
+        // is ready the draw uses the precompiled parametric uber program
+        // (default "uber": zero invisible models) or is skipped (opt-in "skip").
         if (!specializedResolved) {
             specialized = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                            draw.FragmentShaderSourceIdentity, mustComplete,
@@ -836,8 +946,15 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
             return program;
         }
         if (specialized.Shader == nullptr) {
+            // Never block mid-gameplay compiling an uber fallback while a
+            // specialized compile is already in flight; precompiled pack ubers
+            // resolve immediately in O(1) without stalling.
             uber = ResolvePicaStage(Deko3d::ShaderStage::Fragment, draw.UberFragmentShaderSource,
-                                    draw.UberFragmentShaderSourceIdentity);
+                                    draw.UberFragmentShaderSourceIdentity, !specialized.Pending);
+            if (specialized.Pending && uber.Shader == nullptr) {
+                ++mCounters.PicaDrawsSkippedCompiling;
+                gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
+            }
         }
     }
     program.Pick =
@@ -908,7 +1025,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu fills=%llu "
                 "depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
                 "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu; "
-                "slabs image=%zu geometry=%zu (%llu MiB)",
+                "slabs image=%zu(s=%zu,l=%zu) geometry=%zu (%llu MiB) live_copies=%zu derived=%zu ret=%zu",
                 when, static_cast<unsigned long long>(mCounters.PicaDrawsIssued),
                 static_cast<unsigned long long>(mCounters.PicaDrawsSkipped),
                 static_cast<unsigned long long>(mCounters.PicaShadowProducersSkipped),
@@ -931,7 +1048,9 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(targets.PeakLiveTargetBytes >> 20),
                 static_cast<unsigned long long>(targets.DisplaysCreated),
                 static_cast<unsigned long long>(targets.Failures), mResources.ImageSlabCount(),
-                mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20));
+                mResources.SmallImageSlabCount(), mResources.LargeImageSlabCount(),
+                mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20),
+                mTargets.LiveCopySurfaces(), mTargets.LiveDerivedCopies(), mTargets.RetiredBlocks());
     LogUiCounters(when);
 }
 

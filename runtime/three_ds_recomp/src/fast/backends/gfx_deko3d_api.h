@@ -77,6 +77,10 @@ struct Deko3dBackendCounters {
     uint64_t PicaDrawsAlphaZeroDrop = 0; // draws issued with the alpha test "greater than zero"
     uint64_t PicaTransfersRejected = 0;
     uint64_t PicaScanouts = 0;
+    uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
+    uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
+    uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
+    uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
     uint64_t PicaFills = 0;
     uint64_t PicaClears = 0;
     uint64_t UiDraws = 0;           // TopScreen UI triangles lists drawn
@@ -184,6 +188,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void ClearDepthRegion(int x, int y, int w, int h) override;
     void ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) override;
     bool ReadFramebufferRgb8ToCPU(uint32_t width, uint32_t height, uint8_t* rgb) override;
+    bool BeginAsyncThumbnailCapture() override;
+    bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
     void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) override;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
@@ -227,6 +233,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
+    bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
     void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth);
     bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);
@@ -242,8 +249,21 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool RecordPicaDraw(const GfxNativePicaDrawView& draw, const PicaProgram& program,
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget& depth, bool anyCopyReference,
-                        bool needFxaaClass, bool is2dUi, bool noColorShader = false);
-    void ApplyTargetFxaa(Deko3d::PicaTarget& target);
+                        bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
+                        bool noColorShader = false, bool repaintsPassedScene = false);
+    void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
+    // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
+    // + 1/8 downsample of the source content rect, then a separable Gaussian,
+    // into mTargets.Bloom() image 0. Records three small passes; false (no
+    // bloom this frame) when a shader or the images are missing.
+    bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
+                         Deko3d::PicaBloomPlan* planOut = nullptr);
+    // FXAA and/or the remaster grade run in the 3D-only post pass this frame.
+    [[nodiscard]] bool FramePostPassActive() const noexcept {
+        return mScanoutVertex != nullptr &&
+               ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
+                (mFrameGradeActive && mScanoutPostFragment != nullptr));
+    }
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
                          const Deko3d::PicaTransferPlan& plan, float allocScale);
@@ -317,8 +337,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutFragment = nullptr;
     const DkShader* mScanoutFxaaFragment = nullptr;
     const DkShader* mScanoutRoundFragment = nullptr; // PresentRoundMask
+    const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
+    const DkShader* mScanoutBloomDownFragment = nullptr;
+    const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
+    uint32_t mNearestClampSampler = 0; // the post pass's depth taps
     bool mCullInvert = false;    // config/deko3d_cull_invert
     // config/deko3d_barrier (diagnosis): the barrier after new images, as
     // words "full|primitives|fragments|none image descriptors shader l2".
@@ -338,11 +362,23 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // or stencil test run with the alpha test "greater than zero"
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
-    bool mFxaa = false;          // config/fxaa ("1": FXAA edge smoothing in scanout)
+    bool mFxaa = true;           // config/fxaa ("0": disable FXAA edge smoothing in scanout; matches Settings menu default)
+    bool mGrade = true;          // config/post_grade ("0": disable 3D sharpen + filmic remaster grade; matches Settings menu default)
     // Per-frame snapshots of atomic / A/B toggle states so the per-draw hot
     // path avoids repeated atomic loads on every draw call.
     bool mFrameGrassEnabled = false;
     bool mFrameFxaaActive = false;
+    bool mFrameGradeActive = false;
+    bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
+    bool mAo = true;                 // config/post_ao ("0": no depth crease AO in the remaster pass)
+    bool mPostNoHud = true;          // config/post_nohud ("0": HUD-less frames keep the depthless scanout grade)
+    bool mPostRepaint = false;       // config/post_repaint ("1": a full-viewport copy repaint re-arms the pass, MSR)
+    uint32_t mPostRepaintLogs = 0;
+    // config/post_tune ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"): look values for
+    // A/B sweeps without a rebuild; the defaults are the shipping constants.
+    Deko3d::PicaPostTuning mPostTuning;
+    bool mFrameBloomActive = false;
+    bool mFrameAoActive = false;  // mAo turned by PicaAbCycle::kAo, only with the grade
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;
@@ -399,6 +435,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         void Reset() noexcept { *this = Deko3dDrawStateCache{}; }
     };
     bool mWidescreenMenus = true;
+    float mLastPaddedTopViewportY = 0.0F;
     bool mLastProjectionValid = false;
     std::array<uint8_t, 64> mLastProjectionBytes{};
     Sm3dl::GlProjectionScales mLastProjectionScales{};
@@ -414,6 +451,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t CompositionLayer = 0;
         uint8_t ScissorMode = 0;
         float WidescreenCanvasShift = 0.0F;
+        float ActiveContentOriginY = 0.0F;
         float ViewportX = 0.0F;
         float ViewportY = 0.0F;
         float ViewportWidth = 0.0F;
@@ -507,6 +545,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                                Deko3d::kDefaultVertexWaitBudgetMs};
     // Time this frame's vertex lookups waited in "wait" mode (reset in EnsureFrame for a new frame).
     uint64_t mVertexWaitSpentNs = 0;
+    // Time this frame waited for synchronous shader compiles during a scene/room transition.
+    uint64_t mTransitionShaderWaitSpentNs = 0;
+    // True on the first PICA frame after boot/reset or a multi-frame zero-draw cut/fade.
+    bool mFirstSceneFrame = false;
     // A vertex lookup of this frame: how long it may wait, and the wait added to mVertexWaitSpentNs.
     Deko3d::PicaStageEntry<DkShader> ResolvePicaVertexStage(const GfxNativePicaDrawView& draw);
     void DrainCompletedPendingStages();

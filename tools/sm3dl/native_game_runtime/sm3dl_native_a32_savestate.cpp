@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <functional>
 #include <set>
 #include <stdexcept>
@@ -304,6 +305,403 @@ AsyncSavestateManager& GlobalAsyncSavestate() noexcept {
     return manager;
 }
 
+constexpr size_t kDefaultMaxAutoSavestateStagingBytes = size_t{96U} << 20U;
+constexpr uint64_t kDefaultSwitchAutoSaveMinHeadroomBytes = uint64_t{96U} << 20U;
+constexpr std::array<uint8_t, 4> kSavestateThumbMagic{'S', 'T', 'T', 'H'};
+constexpr uint16_t kSavestateThumbVersion = 1U;
+constexpr uint16_t kSavestateThumbFlagPlanarSub = 1U;
+constexpr size_t kSavestateThumbHeaderBytes = 20U;
+constexpr uint32_t kSavestateThumbMaxDimension = 512U;
+constexpr size_t kSavestateThumbMaxCompressedBytes = 512U << 10U;
+constexpr int kSavestateThumbCompressionLevel = 3;
+
+bool WriteSavestateThumbnailInternal(const std::filesystem::path& thumbPath,
+                                     std::span<const uint8_t> rgba8,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     ZSTD_CCtx* reusableCctx,
+                                     std::vector<uint8_t>* reusableFilterScratch,
+                                     std::vector<uint8_t>* reusableScratch,
+                                     uint64_t* outFileBytes,
+                                     std::string* error);
+
+struct V4FlushReusableBuffers {
+    UniqueZstdCCtx Cctx;
+    std::vector<uint8_t> EncodedMetaStorage;
+    std::vector<uint8_t> ScratchBitset;
+    std::vector<uint8_t> OutStorage;
+    std::vector<uint8_t> CompressedFile;
+    std::vector<uint8_t> ThumbFiltered;
+    std::vector<uint8_t> ThumbCompressed;
+    std::vector<char> FileIoBuffer;
+    bool SingleThreadedZstd = false;
+
+    void Release() noexcept {
+        Cctx.reset();
+        std::vector<uint8_t>{}.swap(EncodedMetaStorage);
+        std::vector<uint8_t>{}.swap(ScratchBitset);
+        std::vector<uint8_t>{}.swap(OutStorage);
+        std::vector<uint8_t>{}.swap(CompressedFile);
+        std::vector<uint8_t>{}.swap(ThumbFiltered);
+        std::vector<uint8_t>{}.swap(ThumbCompressed);
+        std::vector<char>{}.swap(FileIoBuffer);
+    }
+};
+
+bool EncodeSaveDataSnapshot(const CtrSaveDataSnapshot& snapshot,
+                            nlohmann::json* out,
+                            std::string* error);
+
+bool FinalizeDeferredV4SnapshotDocument(CapturedV4SavestateSnapshot& snapshot,
+                                        std::string* error) {
+    if (snapshot.DeferredDocument.is_null()) {
+        snapshot.DeferredDspState.reset();
+        snapshot.DeferredSaveDataSnapshot.reset();
+        return true;
+    }
+    if (snapshot.DeferredDspState != nullptr) {
+        snapshot.DeferredDocument["dsp_hle"] =
+            NativeA32DspHle::EncodeRawStateSnapshot(
+                *snapshot.DeferredDspState, /*binaryCurrentBuffer=*/true);
+        snapshot.DeferredDspState.reset();
+    }
+    if (snapshot.DeferredSaveDataSnapshot != nullptr) {
+        if (snapshot.DeferredSaveDataSnapshot->Present) {
+            nlohmann::json encodedSaveData;
+            if (!EncodeSaveDataSnapshot(*snapshot.DeferredSaveDataSnapshot,
+                                        &encodedSaveData, error)) {
+                snapshot.DeferredSaveDataSnapshot.reset();
+                return false;
+            }
+            snapshot.DeferredDocument["savedata_snapshot"] =
+                std::move(encodedSaveData);
+        }
+        snapshot.DeferredSaveDataSnapshot.reset();
+    }
+    return true;
+}
+
+bool FlushV4SavestateSnapshotToDisk(
+    const std::filesystem::path& path,
+    const CapturedV4SavestateSnapshot& snapshot,
+    bool tickHangWatch,
+    bool cacheCompressedFile,
+    uint64_t* outFileBytes,
+    uint64_t* outSemanticFingerprint,
+    double* outEncodeSeconds,
+    double* outIoSeconds,
+    std::string* error,
+    V4FlushReusableBuffers* reusableBuffers = nullptr);
+
+struct AutoSavestateManager {
+    std::mutex JobMutex;
+    std::condition_variable JobCv;
+    std::condition_variable DoneCv;
+    std::thread Worker;
+    bool WorkerStarted = false;
+    bool StopRequested = false;
+    bool HasJob = false;
+    std::atomic<bool> Busy{false};
+    std::atomic<bool> CompletedPending{false};
+
+    // Exclusively touched by the game thread while Busy == false and by the
+    // dedicated background worker while Busy == true.
+    CapturedV4SavestateSnapshot StagingSnapshot;
+    V4FlushReusableBuffers FlushBuffers;
+
+    std::filesystem::path PendingPath;
+    std::vector<uint8_t> PendingThumbRgba;
+    uint32_t PendingThumbWidth = 0U;
+    uint32_t PendingThumbHeight = 0U;
+    uint32_t PendingTestDelayMs = 0U;
+    bool PendingReuseBuffers = true;
+    std::function<void()> PendingOnWriteSucceeded;
+
+    std::mutex MetricsMutex;
+    AutoSavestateMetrics Metrics;
+    std::filesystem::path LastCompletedPath;
+    bool LastCompletedSuccess = true;
+    std::string LastCompletedError;
+#if defined(__SWITCH__)
+    Handle WorkerHandle = INVALID_HANDLE;
+#endif
+
+    [[nodiscard]] bool IsPending() const noexcept {
+        return Busy.load(std::memory_order_acquire);
+    }
+
+    ~AutoSavestateManager() {
+        ReleaseResources();
+    }
+
+    void EnsureWorkerStartedLocked() {
+        if (WorkerStarted) {
+            return;
+        }
+        StopRequested = false;
+        WorkerStarted = true;
+        Worker = std::thread([this]() { WorkerLoop(); });
+    }
+
+    void BoostWorkerForSyncWaitLocked() noexcept {
+#if defined(__SWITCH__)
+        if (WorkerHandle != INVALID_HANDLE) {
+            (void)svcSetThreadPriority(WorkerHandle, 0x2C);
+        }
+#endif
+    }
+
+    void WorkerLoop() {
+#if defined(__SWITCH__)
+        // Pin auto-savestate compression and SD I/O strictly off Core 0
+        // (Core 2 ideal, Cores 1-2 mask 0x6) at low background priority 0x3B
+        // so active gameplay on Core 0 never experiences compression hitches.
+        const Handle self = threadGetCurHandle();
+        (void)svcSetThreadCoreMask(self, 2, 0x6U);
+        (void)svcSetThreadPriority(self, 0x3B);
+        {
+            std::scoped_lock lock(JobMutex);
+            WorkerHandle = self;
+        }
+#endif
+        for (;;) {
+            std::filesystem::path path;
+            uint32_t testDelayMs = 0U;
+            bool reuseBuffers = true;
+            std::function<void()> onWriteSucceeded;
+            {
+                std::unique_lock lock(JobMutex);
+                JobCv.wait(lock, [this]() { return StopRequested || HasJob; });
+                if (StopRequested && !HasJob) {
+#if defined(__SWITCH__)
+                    WorkerHandle = INVALID_HANDLE;
+#endif
+                    return;
+                }
+                path = PendingPath;
+                testDelayMs = PendingTestDelayMs;
+                reuseBuffers = PendingReuseBuffers;
+                onWriteSucceeded = std::move(PendingOnWriteSucceeded);
+                PendingOnWriteSucceeded = nullptr;
+            }
+
+            if (testDelayMs > 0U) {
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(testDelayMs));
+            }
+
+            // Invalidate any stale hot-cache entry for the target auto-save
+            // path without evicting the player's manual Quick slot cache.
+            GlobalHotSavestateCache().Invalidate(path);
+            InvalidateHotRawSavestateCache(path);
+
+#if defined(__SWITCH__)
+            FlushBuffers.SingleThreadedZstd = true;
+#else
+            FlushBuffers.SingleThreadedZstd = false;
+#endif
+
+            uint64_t fileBytes = 0U;
+            uint64_t thumbBytes = 0U;
+            uint64_t fingerprint = 0U;
+            double encodeSeconds = 0.0;
+            double ioSeconds = 0.0;
+            double thumbEncodeSeconds = 0.0;
+            std::string workerError;
+            bool ok = false;
+            try {
+                ok = FinalizeDeferredV4SnapshotDocument(StagingSnapshot,
+                                                        &workerError);
+                if (ok) {
+                    ok = FlushV4SavestateSnapshotToDisk(
+                        path, StagingSnapshot, /*tickHangWatch=*/false,
+                        /*cacheCompressedFile=*/false, &fileBytes, &fingerprint,
+                        &encodeSeconds, &ioSeconds, &workerError,
+                        reuseBuffers ? &FlushBuffers : nullptr);
+                }
+                if (ok) {
+                    auto thumbPath = path;
+                    thumbPath.replace_extension(".thumb");
+                    const size_t expectedThumbBytes =
+                        static_cast<size_t>(PendingThumbWidth) *
+                        PendingThumbHeight * 4U;
+                    if (PendingThumbWidth > 0U && PendingThumbHeight > 0U &&
+                        PendingThumbRgba.size() == expectedThumbBytes) {
+                        const auto thumbStart = std::chrono::steady_clock::now();
+                        std::string thumbErr;
+                        if (!WriteSavestateThumbnailInternal(
+                                thumbPath, PendingThumbRgba, PendingThumbWidth,
+                                PendingThumbHeight,
+                                reuseBuffers ? FlushBuffers.Cctx.get() : nullptr,
+                                reuseBuffers ? &FlushBuffers.ThumbFiltered : nullptr,
+                                reuseBuffers ? &FlushBuffers.ThumbCompressed : nullptr,
+                                &thumbBytes, &thumbErr)) {
+                            thumbBytes = 0U;
+                            std::error_code rmEc;
+                            std::filesystem::remove(thumbPath, rmEc);
+                        }
+                        thumbEncodeSeconds = SecondsSince(thumbStart);
+                    } else {
+                        // Remove any stale thumbnail left by an earlier ring
+                        // occupant so a fallback save never displays an old preview.
+                        std::error_code rmEc;
+                        std::filesystem::remove(thumbPath, rmEc);
+                    }
+                    if (onWriteSucceeded) {
+                        onWriteSucceeded();
+                    }
+                }
+            } catch (const std::exception& ex) {
+                ok = false;
+                workerError = std::string("auto-savestate failed: ") + ex.what();
+            } catch (...) {
+                ok = false;
+                workerError = "auto-savestate failed with unknown exception";
+            }
+
+            // Release JSON DOM after msgpack encoding while keeping raw RAM
+            // and thumbnail staging capacities ready for the next capture.
+            StagingSnapshot.DeferredDocument = nlohmann::json();
+            StagingSnapshot.DeferredSaveDataSnapshot.reset();
+            StagingSnapshot.DeferredDspState.reset();
+            PendingThumbWidth = 0U;
+            PendingThumbHeight = 0U;
+            PendingThumbRgba.clear();
+            if (!reuseBuffers) {
+                StagingSnapshot = {};
+                std::vector<uint8_t>{}.swap(PendingThumbRgba);
+                FlushBuffers.Release();
+            }
+
+            {
+                std::scoped_lock metricsLock(MetricsMutex);
+                Metrics.LastEncodeSeconds = encodeSeconds;
+                Metrics.LastIoSeconds = ioSeconds;
+                Metrics.LastThumbEncodeSeconds = thumbEncodeSeconds;
+                Metrics.LastFileBytes = ok ? fileBytes : 0U;
+                Metrics.LastThumbBytes = ok ? thumbBytes : 0U;
+                Metrics.LastSuccess = ok;
+                Metrics.LastError = workerError;
+                if (ok) {
+                    ++Metrics.CompletedCount;
+                }
+                LastCompletedPath = path;
+                LastCompletedSuccess = ok;
+                LastCompletedError = std::move(workerError);
+            }
+
+#if defined(__SWITCH__)
+            // Restore background priority in case Join() temporarily boosted it.
+            (void)svcSetThreadPriority(self, 0x3B);
+#endif
+
+            {
+                std::scoped_lock lock(JobMutex);
+                HasJob = false;
+                Busy.store(false, std::memory_order_release);
+                CompletedPending.store(true, std::memory_order_release);
+            }
+            DoneCv.notify_all();
+        }
+    }
+
+    bool Join(std::string* error) noexcept {
+        std::unique_lock lock(JobMutex);
+        if (HasJob || Busy.load(std::memory_order_acquire)) {
+            BoostWorkerForSyncWaitLocked();
+            HangWatch::Advance();
+            DoneCv.wait(lock, [this]() {
+                return !HasJob && !Busy.load(std::memory_order_acquire);
+            });
+            HangWatch::Advance();
+        }
+        std::scoped_lock metricsLock(MetricsMutex);
+        if (!LastCompletedSuccess && error != nullptr && error->empty()) {
+            try {
+                *error = LastCompletedError;
+            } catch (...) {
+            }
+        }
+        return LastCompletedSuccess;
+    }
+
+    void ReleaseResources() noexcept {
+        std::thread toJoin;
+        {
+            std::unique_lock lock(JobMutex);
+            if (HasJob || Busy.load(std::memory_order_acquire)) {
+                BoostWorkerForSyncWaitLocked();
+                HangWatch::Advance();
+                DoneCv.wait(lock, [this]() {
+                    return !HasJob && !Busy.load(std::memory_order_acquire);
+                });
+                HangWatch::Advance();
+            }
+            if (WorkerStarted) {
+                StopRequested = true;
+                JobCv.notify_all();
+                toJoin = std::move(Worker);
+                WorkerStarted = false;
+            }
+        }
+        if (toJoin.joinable()) {
+            toJoin.join();
+        }
+        std::scoped_lock lock(JobMutex);
+        StagingSnapshot = {};
+        std::vector<uint8_t>{}.swap(PendingThumbRgba);
+        PendingThumbWidth = 0U;
+        PendingThumbHeight = 0U;
+        FlushBuffers.Release();
+        PendingPath.clear();
+        PendingTestDelayMs = 0U;
+        PendingOnWriteSucceeded = nullptr;
+    }
+
+    bool ConsumeCompleted(bool* outSuccess,
+                          std::filesystem::path* outPath,
+                          std::string* outError) noexcept {
+        if (!CompletedPending.exchange(false, std::memory_order_acq_rel)) {
+            return false;
+        }
+        std::scoped_lock metricsLock(MetricsMutex);
+        if (outSuccess != nullptr) {
+            *outSuccess = LastCompletedSuccess;
+        }
+        if (outPath != nullptr) {
+            try {
+                *outPath = LastCompletedPath;
+            } catch (...) {
+            }
+        }
+        if (outError != nullptr) {
+            try {
+                *outError = LastCompletedError;
+            } catch (...) {
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] AutoSavestateMetrics SnapshotMetrics() noexcept {
+        std::scoped_lock metricsLock(MetricsMutex);
+        return Metrics;
+    }
+
+    void ResetMetricsForTest() noexcept {
+        std::scoped_lock metricsLock(MetricsMutex);
+        Metrics = {};
+        LastCompletedPath.clear();
+        LastCompletedSuccess = true;
+        LastCompletedError.clear();
+    }
+};
+
+AutoSavestateManager& GlobalAutoSavestate() noexcept {
+    static AutoSavestateManager manager;
+    return manager;
+}
+
 // Only truly immutable static code/rodata segments from the loaded executable
 // may be omitted under kStateV4FlagSkipReadOnlyRegions. Host-updated regions
 // mapped read-only to the guest (shared_memory:hid, shared_memory:gsp,
@@ -419,7 +817,8 @@ bool BuildSavestateDocument(
     bool includeMemoryBytes,
     nlohmann::json& outDocument,
     std::string* error,
-    bool includeSubmissionSoftCaches = true) {
+    bool includeSubmissionSoftCaches = true,
+    bool deferDspAndSaveDataEncode = false) {
         // A thread waiting for a file read that a host worker is making has
         // no wake source inside a state: the caller completes those reads
         // first (NativeA32CtrHostServices::DrainParkedFileReads).
@@ -801,9 +1200,14 @@ bool BuildSavestateDocument(
                   static_cast<uint8_t>(
                       transfer.PresentationMode)}});
         }
+        const CtrSaveDataSnapshot* activeSaveDataSnapshot =
+            runtime.SharedSaveDataSnapshot != nullptr
+                ? runtime.SharedSaveDataSnapshot.get()
+                : &runtime.SaveDataSnapshot;
         nlohmann::json encodedSaveDataSnapshot;
-        if (runtime.SaveDataSnapshot.Present &&
-            !EncodeSaveDataSnapshot(runtime.SaveDataSnapshot,
+        if (!deferDspAndSaveDataEncode &&
+            activeSaveDataSnapshot->Present &&
+            !EncodeSaveDataSnapshot(*activeSaveDataSnapshot,
                                     &encodedSaveDataSnapshot, error)) {
             return false;
         }
@@ -909,7 +1313,9 @@ bool BuildSavestateDocument(
             {"pica_frontend", picaFrontend.CaptureState()},
             {"pica_submission",
              submissionQueue.CaptureState(includeSubmissionSoftCaches)},
-            {"dsp_hle", dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
+            {"dsp_hle", deferDspAndSaveDataEncode
+                            ? nlohmann::json(nullptr)
+                            : dspHle.CaptureState(/*binaryCurrentBuffer=*/true)},
         };
         if (runtime.HostSettingsAvailable) {
             auto settings = nlohmann::json::parse(
@@ -924,7 +1330,7 @@ bool BuildSavestateDocument(
             document["title_cheats_state"] =
                 nlohmann::json::binary(runtime.TitleCheatsState);
         }
-        if (runtime.SaveDataSnapshot.Present) {
+        if (!deferDspAndSaveDataEncode && activeSaveDataSnapshot->Present) {
             document["savedata_snapshot"] = std::move(encodedSaveDataSnapshot);
         }
         if (runtime.PicaGuestFramebuffersAvailable) {
@@ -1541,19 +1947,31 @@ bool CaptureV4SavestateSnapshot(
     const NativeA32DspHle& dspHle,
     CapturedV4SavestateSnapshot& outSnapshot,
     std::string* error,
-    bool deferMetaEncode = false) {
-    outSnapshot = {};
-    nlohmann::json document;
-#if defined(__SWITCH__)
-    constexpr bool kIncludeSubmissionSoftCaches = false;
-#else
-    constexpr bool kIncludeSubmissionSoftCaches = true;
-#endif
-    if (!BuildSavestateDocument(compatibility, runtime, process, host,
-                                picaFrontend, submissionQueue, dspHle,
-                                /*includeMemoryBytes=*/false, document, error,
-                                kIncludeSubmissionSoftCaches)) {
-        return false;
+    bool deferMetaEncode = false,
+    bool reuseStagingBuffers = false,
+    size_t maxStagingBytes = 0U,
+    uint64_t minFreeHeadroomBytes = 0U,
+    bool* outSkippedLowRam = nullptr,
+    uint64_t* outSlabAllocations = nullptr,
+    bool deferHeavyWorkForAuto = false) {
+    if (outSkippedLowRam != nullptr) {
+        *outSkippedLowRam = false;
+    }
+    if (outSlabAllocations != nullptr) {
+        *outSlabAllocations = 0U;
+    }
+    if (!reuseStagingBuffers) {
+        outSnapshot = {};
+    } else {
+        outSnapshot.DeferredDocument = nlohmann::json();
+        outSnapshot.DeferredSaveDataSnapshot.reset();
+        outSnapshot.DeferredDspState.reset();
+        outSnapshot.MetaBytes.clear();
+        outSnapshot.MetaRawSize = 0U;
+        outSnapshot.MetaHash64 = 0U;
+        outSnapshot.TotalRawRamBytes = 0U;
+        outSnapshot.RamRegionCount = 0U;
+        outSnapshot.AnyReadOnlyOmitted = false;
     }
     const auto regionsInfo = process.Memory().Regions();
     if (regionsInfo.size() > std::numeric_limits<uint32_t>::max()) {
@@ -1561,12 +1979,89 @@ bool CaptureV4SavestateSnapshot(
         return false;
     }
     uint64_t totalRawRamBytes = 0U;
-    for (const auto& region : regionsInfo) {
+    uint64_t totalWritableStagingBytes = 0U;
+    uint64_t incrementalAllocBytes = 0U;
+    for (size_t i = 0U; i < regionsInfo.size(); ++i) {
+        const auto& region = regionsInfo[i];
         if (region.Size > kMaximumStatePayloadBytes - totalRawRamBytes) {
             SetError(error, "savestate RAM exceeds the supported size");
             return false;
         }
         totalRawRamBytes += region.Size;
+        if (reuseStagingBuffers && !IsImmutableStaticCodeRegion(region)) {
+            totalWritableStagingBytes += region.Size;
+            const size_t existingCap =
+                (i < outSnapshot.Regions.size())
+                    ? outSnapshot.Regions[i].NonZeroPageBytes.capacity()
+                    : 0U;
+            if (region.Size > existingCap) {
+                incrementalAllocBytes += region.Size;
+            }
+        }
+    }
+    if (reuseStagingBuffers) {
+        const size_t effectiveMaxStaging =
+            maxStagingBytes > 0U ? maxStagingBytes
+                                 : kDefaultMaxAutoSavestateStagingBytes;
+        if (totalWritableStagingBytes > effectiveMaxStaging) {
+            if (outSkippedLowRam != nullptr) {
+                *outSkippedLowRam = true;
+            }
+            SetError(error, "auto-savestate skipped: staging RAM budget exceeded");
+            return false;
+        }
+#if defined(__SWITCH__)
+        if (incrementalAllocBytes > 0U) {
+            uint64_t usedMem = 0U;
+            uint64_t totalMem = 0U;
+            const uint64_t effectiveHeadroom =
+                minFreeHeadroomBytes > 0U
+                    ? minFreeHeadroomBytes
+                    : kDefaultSwitchAutoSaveMinHeadroomBytes;
+            if (R_SUCCEEDED(svcGetInfo(&usedMem, InfoType_UsedMemorySize,
+                                       CUR_PROCESS_HANDLE, 0)) &&
+                R_SUCCEEDED(svcGetInfo(&totalMem, InfoType_TotalMemorySize,
+                                       CUR_PROCESS_HANDLE, 0))) {
+                if (totalMem <= usedMem ||
+                    (totalMem - usedMem) <
+                        incrementalAllocBytes + effectiveHeadroom) {
+                    if (outSkippedLowRam != nullptr) {
+                        *outSkippedLowRam = true;
+                    }
+                    SetError(error,
+                             "auto-savestate skipped: Switch RAM headroom is tight");
+                    return false;
+                }
+            }
+        }
+#else
+        (void)minFreeHeadroomBytes;
+        (void)incrementalAllocBytes;
+#endif
+    }
+    nlohmann::json document;
+#if defined(__SWITCH__)
+    constexpr bool kIncludeSubmissionSoftCaches = false;
+#else
+    constexpr bool kIncludeSubmissionSoftCaches = true;
+#endif
+    const bool deferDspAndSaveData = deferMetaEncode && deferHeavyWorkForAuto;
+    if (!BuildSavestateDocument(compatibility, runtime, process, host,
+                                picaFrontend, submissionQueue, dspHle,
+                                /*includeMemoryBytes=*/false, document, error,
+                                kIncludeSubmissionSoftCaches,
+                                deferDspAndSaveData)) {
+        return false;
+    }
+    if (deferDspAndSaveData) {
+        outSnapshot.DeferredDspState = dspHle.CaptureRawStateSnapshot();
+        if (runtime.SharedSaveDataSnapshot != nullptr) {
+            outSnapshot.DeferredSaveDataSnapshot =
+                runtime.SharedSaveDataSnapshot;
+        } else if (runtime.SaveDataSnapshot.Present) {
+            outSnapshot.DeferredSaveDataSnapshot =
+                std::make_shared<CtrSaveDataSnapshot>(runtime.SaveDataSnapshot);
+        }
     }
     for (const auto& overlay : runtime.GuestMemoryOverlays) {
         bool covered = false;
@@ -1590,10 +2085,12 @@ bool CaptureV4SavestateSnapshot(
 
     outSnapshot.TotalRawRamBytes = totalRawRamBytes;
     outSnapshot.RamRegionCount = static_cast<uint32_t>(regionsInfo.size());
-    outSnapshot.Regions.resize(regionsInfo.size());
+    if (outSnapshot.Regions.size() != regionsInfo.size()) {
+        outSnapshot.Regions.resize(regionsInfo.size());
+    }
 
     auto& encodedRegions = document.at("process").at("memory").at("regions");
-    std::array<uint8_t, kStateV4PageSize> pageScratch{};
+    std::array<uint8_t, kStateV4PageSize> pageScratch;
     bool visitorFailed = false;
     size_t capturedRegionCount = 0U;
     const bool regionsOk = process.Memory().ForEachRegionBytes(
@@ -1609,8 +2106,13 @@ bool CaptureV4SavestateSnapshot(
             }
             ++capturedRegionCount;
             auto& dst = outSnapshot.Regions[index];
+            dst.ReadOnlyOmitted = false;
+            dst.RawUnpacked = false;
+            dst.RegionHash64 = 0U;
             dst.RegionSize = bytes.size();
             if (bytes.empty()) {
+                dst.Bitset.clear();
+                dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
                 return true;
             }
             const uint64_t regionBase = info.BaseAddress;
@@ -1635,6 +2137,9 @@ bool CaptureV4SavestateSnapshot(
             // a read-only hash mismatch on load.
             if (IsImmutableStaticCodeRegion(info) && !regionHasOverlay) {
                 dst.ReadOnlyOmitted = true;
+                dst.RawUnpacked = false;
+                dst.Bitset.clear();
+                dst.NonZeroPageBytes.SetSizeWithoutRealloc(0U);
                 // Skip byte-by-byte FNV-1a on hook-patched .rodata during fast
                 // async saves (verified by base/size on load); cache immutable
                 // executable .text hash once per process.
@@ -1646,6 +2151,62 @@ bool CaptureV4SavestateSnapshot(
                 encodedRegions[index]["region_hash64"] = dst.RegionHash64;
                 encodedRegions[index]["read_only_omitted"] = true;
                 outSnapshot.AnyReadOnlyOmitted = true;
+                return true;
+            }
+
+            // Allocate once without zero-fill (or reuse pre-allocated staging
+            // slab for zero steady-state allocations on periodic auto-saves).
+            if (reuseStagingBuffers) {
+                bool allocatedFresh = false;
+                if (!dst.NonZeroPageBytes.ReserveAndResize(bytes.size(),
+                                                           &allocatedFresh)) {
+                    if (outSkippedLowRam != nullptr) {
+                        *outSkippedLowRam = true;
+                    }
+                    SetError(error, "out of memory capturing savestate region");
+                    visitorFailed = true;
+                    return false;
+                }
+                if (allocatedFresh && outSlabAllocations != nullptr) {
+                    ++(*outSlabAllocations);
+                }
+            } else if (!dst.NonZeroPageBytes.Allocate(bytes.size())) {
+                SetError(error, "out of memory capturing savestate region");
+                visitorFailed = true;
+                return false;
+            } else if (outSlabAllocations != nullptr) {
+                ++(*outSlabAllocations);
+            }
+
+            // Zero-stutter auto-save path: perform ONLY one contiguous memcpy
+            // on Core 0 and defer all 4 KiB zero-page scanning and bitset
+            // construction to the Core-2 background worker thread.
+            if (deferHeavyWorkForAuto) {
+                dst.RawUnpacked = true;
+                dst.Bitset.clear();
+                std::memcpy(dst.NonZeroPageBytes.data(), bytes.data(),
+                            bytes.size());
+                if (regionHasOverlay) {
+                    for (const auto& overlay : runtime.GuestMemoryOverlays) {
+                        if (overlay.Bytes.empty()) {
+                            continue;
+                        }
+                        const uint64_t ovBegin = overlay.VirtualAddress;
+                        const uint64_t ovEnd = ovBegin + overlay.Bytes.size();
+                        if (ovBegin < regionEnd && ovEnd > regionBase) {
+                            const uint64_t clipBegin =
+                                std::max(regionBase, ovBegin);
+                            const uint64_t clipEnd =
+                                std::min(regionEnd, ovEnd);
+                            std::memcpy(
+                                dst.NonZeroPageBytes.data() +
+                                    static_cast<size_t>(clipBegin - regionBase),
+                                overlay.Bytes.data() +
+                                    static_cast<size_t>(clipBegin - ovBegin),
+                                static_cast<size_t>(clipEnd - clipBegin));
+                        }
+                    }
+                }
                 return true;
             }
 
@@ -1693,14 +2254,6 @@ bool CaptureV4SavestateSnapshot(
                            : slice;
             };
 
-            // Single-pass L1-hot scan + uninitialized copy: allocate once
-            // without zero-fill, test each 4 KiB page with NEON, and copy
-            // non-zero pages immediately while still resident in L1 cache.
-            if (!dst.NonZeroPageBytes.Allocate(bytes.size())) {
-                SetError(error, "out of memory capturing savestate region");
-                visitorFailed = true;
-                return false;
-            }
             size_t writeCursor = 0U;
 #if !defined(__SWITCH__)
             if (!regionHasOverlay && bytes.size() >= kParallelCaptureMinimumBytes) {
@@ -1712,7 +2265,11 @@ bool CaptureV4SavestateSnapshot(
                 writeCursor = CaptureNonZeroPagesParallel(
                     bytes, dst.Bitset, dst.NonZeroPageBytes.data(),
                     kParallelCaptureHelperThreads);
-                dst.NonZeroPageBytes.Truncate(writeCursor);
+                if (reuseStagingBuffers) {
+                    dst.NonZeroPageBytes.SetSizeWithoutRealloc(writeCursor);
+                } else {
+                    dst.NonZeroPageBytes.Truncate(writeCursor);
+                }
                 return true;
             }
 #endif
@@ -1737,7 +2294,11 @@ bool CaptureV4SavestateSnapshot(
                     writeCursor += pageLen;
                 }
             }
-            dst.NonZeroPageBytes.Truncate(writeCursor);
+            if (reuseStagingBuffers) {
+                dst.NonZeroPageBytes.SetSizeWithoutRealloc(writeCursor);
+            } else {
+                dst.NonZeroPageBytes.Truncate(writeCursor);
+            }
             return true;
         });
     if (!regionsOk) {
@@ -1782,7 +2343,8 @@ bool FlushV4SavestateSnapshotToDisk(
     uint64_t* outSemanticFingerprint,
     double* outEncodeSeconds,
     double* outIoSeconds,
-    std::string* error) {
+    std::string* error,
+    V4FlushReusableBuffers* reusableBuffers) {
     std::filesystem::path temporary;
     bool temporaryCreated = false;
     const auto cleanupTemporary = [&]() {
@@ -1794,7 +2356,11 @@ bool FlushV4SavestateSnapshotToDisk(
     };
     const auto encodeStarted = std::chrono::steady_clock::now();
 
-    std::vector<uint8_t> encodedMetaStorage;
+    std::vector<uint8_t> localEncodedMetaStorage;
+    auto& encodedMetaStorage =
+        reusableBuffers != nullptr ? reusableBuffers->EncodedMetaStorage
+                                   : localEncodedMetaStorage;
+    encodedMetaStorage.clear();
     std::span<const uint8_t> metaSpan = snapshot.MetaBytes;
     uint64_t metaRawSize = snapshot.MetaRawSize;
     uint64_t metaHash64 = snapshot.MetaHash64;
@@ -1810,35 +2376,70 @@ bool FlushV4SavestateSnapshotToDisk(
         metaHash64 = Fnv1a64(encodedMetaStorage);
     }
 
-    UniqueZstdCCtx cctx(ZSTD_createCCtx());
-    if (!cctx) {
+    UniqueZstdCCtx localCctx;
+    ZSTD_CCtx* cctxPtr = nullptr;
+    if (reusableBuffers != nullptr) {
+        if (!reusableBuffers->Cctx) {
+            reusableBuffers->Cctx.reset(ZSTD_createCCtx());
+        } else {
+            (void)ZSTD_CCtx_reset(reusableBuffers->Cctx.get(),
+                                  ZSTD_reset_session_only);
+        }
+        cctxPtr = reusableBuffers->Cctx.get();
+    } else {
+        localCctx.reset(ZSTD_createCCtx());
+        cctxPtr = localCctx.get();
+    }
+    if (cctxPtr == nullptr) {
         SetError(error, "could not allocate savestate compression context");
         return false;
     }
     if (const size_t levelErr = ZSTD_CCtx_setParameter(
-            cctx.get(), ZSTD_c_compressionLevel, kStateFastCompressionLevel);
+            cctxPtr, ZSTD_c_compressionLevel, kStateFastCompressionLevel);
         ZSTD_isError(levelErr) != 0U) {
         SetError(error, std::string("savestate compression setup failed: ") +
                             ZSTD_getErrorName(levelErr));
         return false;
     }
     if (const size_t checksumErr =
-            ZSTD_CCtx_setParameter(cctx.get(), ZSTD_c_checksumFlag, 1);
+            ZSTD_CCtx_setParameter(cctxPtr, ZSTD_c_checksumFlag, 1);
         ZSTD_isError(checksumErr) != 0U) {
         SetError(error, std::string("savestate compression setup failed: ") +
                             ZSTD_getErrorName(checksumErr));
         return false;
     }
-    // Enable 2 Zstd worker threads when supported; single-threaded builds
-    // ignore this cleanly and stay on the caller/background worker thread.
-    (void)ZSTD_CCtx_setParameter(cctx.get(), ZSTD_c_nbWorkers, 2);
+    // Auto-save on Switch stays strictly single-threaded on its pinned Core 2
+    // priority-0x3B worker so zstd never spawns unpinned threads onto Core 0.
+    const int nbWorkers =
+        (reusableBuffers != nullptr && reusableBuffers->SingleThreadedZstd) ? 0
+                                                                            : 2;
+    (void)ZSTD_CCtx_setParameter(cctxPtr, ZSTD_c_nbWorkers, nbWorkers);
 
-    auto compressedFile = std::make_shared<std::vector<uint8_t>>();
-    compressedFile->reserve(kStateV4HeaderSize + (2U << 20U));
-    compressedFile->resize(kStateV4HeaderSize, 0U);
+    std::shared_ptr<std::vector<uint8_t>> ownedCompressedFile;
+    std::vector<uint8_t>* compressedFilePtr = nullptr;
+    if (reusableBuffers != nullptr && !cacheCompressedFile) {
+        compressedFilePtr = &reusableBuffers->CompressedFile;
+        compressedFilePtr->clear();
+        if (compressedFilePtr->capacity() < kStateV4HeaderSize + (2U << 20U)) {
+            compressedFilePtr->reserve(kStateV4HeaderSize + (2U << 20U));
+        }
+        compressedFilePtr->resize(kStateV4HeaderSize, 0U);
+    } else {
+        ownedCompressedFile = std::make_shared<std::vector<uint8_t>>();
+        ownedCompressedFile->reserve(kStateV4HeaderSize + (2U << 20U));
+        ownedCompressedFile->resize(kStateV4HeaderSize, 0U);
+        compressedFilePtr = ownedCompressedFile.get();
+    }
 
-    std::vector<uint8_t> outStorage(
-        std::max<size_t>(kStreamingChunkBytes, ZSTD_CStreamOutSize()));
+    const size_t desiredOutBytes =
+        std::max<size_t>(kStreamingChunkBytes, ZSTD_CStreamOutSize());
+    std::vector<uint8_t> localOutStorage;
+    auto& outStorage =
+        reusableBuffers != nullptr ? reusableBuffers->OutStorage
+                                   : localOutStorage;
+    if (outStorage.size() < desiredOutBytes) {
+        outStorage.resize(desiredOutBytes);
+    }
     uint64_t metaCompSize = 0U;
     uint64_t ramCompSize = 0U;
     uint64_t bytesSinceHangTick = 0U;
@@ -1864,7 +2465,7 @@ bool FlushV4SavestateSnapshotToDisk(
         do {
             ZSTD_outBuffer outBuf{outStorage.data(), outStorage.size(), 0U};
             const size_t remaining =
-                ZSTD_compressStream2(cctx.get(), &outBuf, &inBuf, mode);
+                ZSTD_compressStream2(cctxPtr, &outBuf, &inBuf, mode);
             if (ZSTD_isError(remaining) != 0U) {
                 SetError(error, std::string("savestate compression failed: ") +
                                     ZSTD_getErrorName(remaining));
@@ -1889,8 +2490,9 @@ bool FlushV4SavestateSnapshotToDisk(
                                     outBuf.pos);
                     }
                 }
-                compressedFile->insert(compressedFile->end(), outStorage.data(),
-                                       outStorage.data() + outBuf.pos);
+                compressedFilePtr->insert(compressedFilePtr->end(),
+                                          outStorage.data(),
+                                          outStorage.data() + outBuf.pos);
                 frameCompBytes += outBuf.pos;
             }
             finished = (mode == ZSTD_e_end) ? (remaining == 0U)
@@ -1912,10 +2514,14 @@ bool FlushV4SavestateSnapshotToDisk(
     if (!streamToBuffer({}, ZSTD_e_end, metaCompSize, false)) {
         return false;
     }
-    std::vector<uint8_t>{}.swap(encodedMetaStorage);
+    if (reusableBuffers != nullptr) {
+        encodedMetaStorage.clear();
+    } else {
+        std::vector<uint8_t>{}.swap(encodedMetaStorage);
+    }
 
     if (const size_t resetErr =
-            ZSTD_CCtx_reset(cctx.get(), ZSTD_reset_session_only);
+            ZSTD_CCtx_reset(cctxPtr, ZSTD_reset_session_only);
         ZSTD_isError(resetErr) != 0U) {
         SetError(error, std::string("savestate compression reset failed: ") +
                             ZSTD_getErrorName(resetErr));
@@ -1925,6 +2531,63 @@ bool FlushV4SavestateSnapshotToDisk(
     // Frame 2: sparse 4 KiB-paged writable guest RAM (skipping verified RO).
     for (const auto& region : snapshot.Regions) {
         if (region.ReadOnlyOmitted || region.RegionSize == 0U) {
+            continue;
+        }
+        if (region.RawUnpacked) {
+            if (region.NonZeroPageBytes.size() != region.RegionSize) {
+                SetError(error, "savestate raw region snapshot size mismatch");
+                return false;
+            }
+            const size_t pageSize = kStateV4PageSize;
+            const size_t pageCount = ((region.RegionSize - 1U) / pageSize) + 1U;
+            const size_t bitsetBytes = (pageCount + 7U) / 8U;
+            std::vector<uint8_t> localBitset;
+            auto& bitset = reusableBuffers != nullptr
+                               ? reusableBuffers->ScratchBitset
+                               : localBitset;
+            bitset.assign(bitsetBytes, 0U);
+            const uint8_t* const rawData = region.NonZeroPageBytes.data();
+            for (size_t p = 0U; p < pageCount; ++p) {
+                const size_t pageStart = p * pageSize;
+                const size_t pageLen =
+                    std::min(pageSize, region.RegionSize - pageStart);
+                if (!IsAllZeroPage(
+                        std::span<const uint8_t>(rawData + pageStart, pageLen))) {
+                    bitset[p >> 3U] |= static_cast<uint8_t>(1U << (p & 7U));
+                }
+            }
+            if (!streamToBuffer(bitset, ZSTD_e_continue, ramCompSize, true)) {
+                return false;
+            }
+            size_t p = 0U;
+            while (p < pageCount) {
+                if ((bitset[p >> 3U] &
+                     static_cast<uint8_t>(1U << (p & 7U))) == 0U) {
+                    ++p;
+                    continue;
+                }
+                const size_t runStart = p * pageSize;
+                size_t runBytes = 0U;
+                while (p < pageCount &&
+                       (bitset[p >> 3U] &
+                        static_cast<uint8_t>(1U << (p & 7U))) != 0U) {
+                    const size_t pageStart = p * pageSize;
+                    runBytes +=
+                        std::min(pageSize, region.RegionSize - pageStart);
+                    ++p;
+                }
+                for (size_t off = 0U; off < runBytes;
+                     off += kStreamingChunkBytes) {
+                    const size_t chunkLen =
+                        std::min(kStreamingChunkBytes, runBytes - off);
+                    if (!streamToBuffer(
+                            std::span<const uint8_t>(
+                                rawData + runStart + off, chunkLen),
+                            ZSTD_e_continue, ramCompSize, true)) {
+                        return false;
+                    }
+                }
+            }
             continue;
         }
         if (!streamToBuffer(region.Bitset, ZSTD_e_continue, ramCompSize,
@@ -1947,8 +2610,10 @@ bool FlushV4SavestateSnapshotToDisk(
     if (!streamToBuffer({}, ZSTD_e_end, ramCompSize, true)) {
         return false;
     }
-    std::vector<uint8_t>{}.swap(outStorage);
-    cctx.reset();
+    if (reusableBuffers == nullptr) {
+        std::vector<uint8_t>{}.swap(localOutStorage);
+        localCctx.reset();
+    }
 
     if (metaCompSize == 0U || ramCompSize == 0U) {
         SetError(error, "savestate compressed stream is empty");
@@ -1969,7 +2634,7 @@ bool FlushV4SavestateSnapshotToDisk(
     finalHdr.RamCompSize = ramCompSize;
     finalHdr.TotalRawRamBytes = snapshot.TotalRawRamBytes;
     const auto finalHeaderBytes = EncodeStateHeaderV4(finalHdr);
-    std::memcpy(compressedFile->data(), finalHeaderBytes.data(),
+    std::memcpy(compressedFilePtr->data(), finalHeaderBytes.data(),
                 finalHeaderBytes.size());
 
     const double encodeSeconds = SecondsSince(encodeStarted);
@@ -1988,7 +2653,13 @@ bool FlushV4SavestateSnapshotToDisk(
     temporary = path;
     temporary += ".tmp";
     {
-        std::vector<char> fileIoBuffer(kSavestateIoBufferBytes);
+        std::vector<char> localFileIoBuffer;
+        auto& fileIoBuffer =
+            reusableBuffers != nullptr ? reusableBuffers->FileIoBuffer
+                                       : localFileIoBuffer;
+        if (fileIoBuffer.size() != kSavestateIoBufferBytes) {
+            fileIoBuffer.resize(kSavestateIoBufferBytes);
+        }
         std::ofstream output;
         output.rdbuf()->pubsetbuf(
             fileIoBuffer.data(),
@@ -1997,8 +2668,8 @@ bool FlushV4SavestateSnapshotToDisk(
         temporaryCreated = true;
         if (!output ||
             !output.write(
-                reinterpret_cast<const char*>(compressedFile->data()),
-                static_cast<std::streamsize>(compressedFile->size()))) {
+                reinterpret_cast<const char*>(compressedFilePtr->data()),
+                static_cast<std::streamsize>(compressedFilePtr->size()))) {
             output.close();
             cleanupTemporary();
             SetError(error, "could not write savestate file");
@@ -2023,9 +2694,9 @@ bool FlushV4SavestateSnapshotToDisk(
     temporaryCreated = false;
     const double ioSeconds = SecondsSince(ioStarted);
 
-    const uint64_t finalFileBytes = compressedFile->size();
-    if (cacheCompressedFile) {
-        GlobalHotSavestateCache().Store(path, std::move(compressedFile));
+    const uint64_t finalFileBytes = compressedFilePtr->size();
+    if (cacheCompressedFile && ownedCompressedFile) {
+        GlobalHotSavestateCache().Store(path, std::move(ownedCompressedFile));
     }
 
     uint64_t semanticFingerprint = metaHash64;
@@ -2045,14 +2716,429 @@ bool FlushV4SavestateSnapshotToDisk(
     return true;
 }
 
+bool WriteSavestateThumbnailInternal(const std::filesystem::path& thumbPath,
+                                     std::span<const uint8_t> rgba8,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     ZSTD_CCtx* reusableCctx,
+                                     std::vector<uint8_t>* reusableFilterScratch,
+                                     std::vector<uint8_t>* reusableScratch,
+                                     uint64_t* outFileBytes,
+                                     std::string* error) {
+    if (outFileBytes != nullptr) {
+        *outFileBytes = 0U;
+    }
+    if (thumbPath.empty() || width == 0U || height == 0U ||
+        width > kSavestateThumbMaxDimension ||
+        height > kSavestateThumbMaxDimension) {
+        SetError(error, "savestate thumbnail parameters are invalid");
+        return false;
+    }
+    const size_t pixelCount =
+        static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t expectedBytes = pixelCount * 4U;
+    if (rgba8.size() != expectedBytes) {
+        SetError(error, "savestate thumbnail byte size mismatch");
+        return false;
+    }
+
+    UniqueZstdCCtx localCctx;
+    ZSTD_CCtx* cctx = reusableCctx;
+    if (cctx == nullptr) {
+        localCctx.reset(ZSTD_createCCtx());
+        cctx = localCctx.get();
+        if (cctx == nullptr) {
+            SetError(error, "could not allocate Zstd context for thumbnail");
+            return false;
+        }
+    }
+    (void)ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters);
+    (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel,
+                                 kSavestateThumbCompressionLevel);
+    (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+    (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 0);
+
+    // Lossless 4-plane horizontal Sub filter (R, G, B, A planes) dramatically
+    // improves Zstd compression on 240x135 3D game previews (~12-25 KB vs ~90 KB)
+    // while keeping bit-exact RGBA8 round-tripping and ~0.05 ms encode cost.
+    std::vector<uint8_t> localFilter;
+    auto& filtered =
+        reusableFilterScratch != nullptr ? *reusableFilterScratch : localFilter;
+    filtered.resize(expectedBytes);
+    uint8_t* planeR = filtered.data();
+    uint8_t* planeG = planeR + pixelCount;
+    uint8_t* planeB = planeG + pixelCount;
+    uint8_t* planeA = planeB + pixelCount;
+    for (uint32_t y = 0U; y < height; ++y) {
+        const size_t rowPx = static_cast<size_t>(y) * static_cast<size_t>(width);
+        uint8_t prevR = 0U, prevG = 0U, prevB = 0U, prevA = 0U;
+        for (uint32_t x = 0U; x < width; ++x) {
+            const size_t idx = rowPx + x;
+            const uint8_t* p = rgba8.data() + idx * 4U;
+            planeR[idx] = static_cast<uint8_t>(p[0] - prevR);
+            planeG[idx] = static_cast<uint8_t>(p[1] - prevG);
+            planeB[idx] = static_cast<uint8_t>(p[2] - prevB);
+            planeA[idx] = static_cast<uint8_t>(p[3] - prevA);
+            prevR = p[0];
+            prevG = p[1];
+            prevB = p[2];
+            prevA = p[3];
+        }
+    }
+
+    const size_t maxPayload = ZSTD_compressBound(expectedBytes);
+    std::vector<uint8_t> localScratch;
+    auto& buf = reusableScratch != nullptr ? *reusableScratch : localScratch;
+    buf.resize(kSavestateThumbHeaderBytes + maxPayload);
+
+    const size_t compressedSize = ZSTD_compress2(
+        cctx, buf.data() + kSavestateThumbHeaderBytes, maxPayload,
+        filtered.data(), filtered.size());
+    if (ZSTD_isError(compressedSize) != 0U || compressedSize == 0U ||
+        compressedSize > kSavestateThumbMaxCompressedBytes) {
+        SetError(error,
+                 std::string("savestate thumbnail compression failed: ") +
+                     ZSTD_getErrorName(compressedSize));
+        return false;
+    }
+    buf.resize(kSavestateThumbHeaderBytes + compressedSize);
+
+    // 20-byte header: magic("STTH"), u16 version, u16 flags, u32 w, u32 h, u32 payloadSize.
+    std::memcpy(buf.data(), kSavestateThumbMagic.data(), kSavestateThumbMagic.size());
+    const auto writeLe16 = [&](size_t off, uint16_t v) {
+        buf[off + 0U] = static_cast<uint8_t>(v & 0xFFU);
+        buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    };
+    const auto writeLe32 = [&](size_t off, uint32_t v) {
+        buf[off + 0U] = static_cast<uint8_t>(v & 0xFFU);
+        buf[off + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        buf[off + 2U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+        buf[off + 3U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+    };
+    writeLe16(4U, kSavestateThumbVersion);
+    writeLe16(6U, kSavestateThumbFlagPlanarSub);
+    writeLe32(8U, width);
+    writeLe32(12U, height);
+    writeLe32(16U, static_cast<uint32_t>(compressedSize));
+
+    std::error_code dirEc;
+    if (!thumbPath.parent_path().empty()) {
+        std::filesystem::create_directories(thumbPath.parent_path(), dirEc);
+        if (dirEc) {
+            SetError(error, "could not create thumbnail directory: " + dirEc.message());
+            return false;
+        }
+    }
+    auto temporary = thumbPath;
+    temporary += ".tmp";
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output ||
+            !output.write(reinterpret_cast<const char*>(buf.data()),
+                          static_cast<std::streamsize>(buf.size()))) {
+            output.close();
+            std::error_code rmEc;
+            std::filesystem::remove(temporary, rmEc);
+            SetError(error, "could not write savestate thumbnail file");
+            return false;
+        }
+        output.flush();
+        if (!output) {
+            output.close();
+            std::error_code rmEc;
+            std::filesystem::remove(temporary, rmEc);
+            SetError(error, "could not flush savestate thumbnail file");
+            return false;
+        }
+        output.close();
+    }
+    if (!ReplaceStateFile(temporary, thumbPath, error)) {
+        std::error_code rmEc;
+        std::filesystem::remove(temporary, rmEc);
+        return false;
+    }
+    if (outFileBytes != nullptr) {
+        *outFileBytes = static_cast<uint64_t>(buf.size());
+    }
+    return true;
+}
+
 } // namespace
+
+bool SaveSavestateThumbnailRgba8(const std::filesystem::path& thumbPath,
+                                 std::span<const uint8_t> rgba8,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint64_t* outFileBytes,
+                                 std::string* error) {
+    try {
+        return WriteSavestateThumbnailInternal(
+            thumbPath, rgba8, width, height, nullptr, nullptr, nullptr,
+            outFileBytes, error);
+    } catch (const std::exception& ex) {
+        SetError(error, std::string("savestate thumbnail save failed: ") + ex.what());
+        return false;
+    }
+}
+
+bool LoadSavestateThumbnailRgba8(const std::filesystem::path& thumbPath,
+                                 std::vector<uint8_t>& outRgba,
+                                 uint32_t& outWidth,
+                                 uint32_t& outHeight,
+                                 std::string* error) {
+    outRgba.clear();
+    outWidth = 0U;
+    outHeight = 0U;
+    if (thumbPath.empty()) {
+        SetError(error, "savestate thumbnail path is empty");
+        return false;
+    }
+    std::error_code ec;
+    const uint64_t fileSize = std::filesystem::file_size(thumbPath, ec);
+    if (ec || fileSize <= kSavestateThumbHeaderBytes ||
+        fileSize > kSavestateThumbHeaderBytes + kSavestateThumbMaxCompressedBytes) {
+        SetError(error, "savestate thumbnail file missing or invalid size");
+        return false;
+    }
+    std::ifstream input(thumbPath, std::ios::binary);
+    if (!input) {
+        SetError(error, "could not open savestate thumbnail file");
+        return false;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(fileSize));
+    if (!input.read(reinterpret_cast<char*>(raw.data()),
+                    static_cast<std::streamsize>(raw.size()))) {
+        SetError(error, "could not read savestate thumbnail file");
+        return false;
+    }
+    if (std::memcmp(raw.data(), kSavestateThumbMagic.data(),
+                    kSavestateThumbMagic.size()) != 0) {
+        SetError(error, "savestate thumbnail magic mismatch");
+        return false;
+    }
+    const auto readLe16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(raw[off]) |
+               static_cast<uint16_t>(static_cast<uint16_t>(raw[off + 1U]) << 8U);
+    };
+    const auto readLe32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(raw[off]) |
+               (static_cast<uint32_t>(raw[off + 1U]) << 8U) |
+               (static_cast<uint32_t>(raw[off + 2U]) << 16U) |
+               (static_cast<uint32_t>(raw[off + 3U]) << 24U);
+    };
+    const uint16_t version = readLe16(4U);
+    const uint16_t flags = readLe16(6U);
+    const uint32_t width = readLe32(8U);
+    const uint32_t height = readLe32(12U);
+    const uint32_t payloadSize = readLe32(16U);
+    if (version != kSavestateThumbVersion ||
+        (flags != 0U && flags != kSavestateThumbFlagPlanarSub) ||
+        width == 0U || height == 0U ||
+        width > kSavestateThumbMaxDimension ||
+        height > kSavestateThumbMaxDimension ||
+        payloadSize == 0U ||
+        static_cast<uint64_t>(kSavestateThumbHeaderBytes) + payloadSize != fileSize) {
+        SetError(error, "savestate thumbnail header is invalid");
+        return false;
+    }
+    const size_t pixelCount =
+        static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t expectedRgbaBytes = pixelCount * 4U;
+    std::vector<uint8_t> decoded(expectedRgbaBytes);
+    const size_t result = ZSTD_decompress(
+        decoded.data(), decoded.size(),
+        raw.data() + kSavestateThumbHeaderBytes, payloadSize);
+    if (ZSTD_isError(result) != 0U || result != expectedRgbaBytes) {
+        SetError(error, "savestate thumbnail decompression failed");
+        return false;
+    }
+    if (flags == kSavestateThumbFlagPlanarSub) {
+        outRgba.resize(expectedRgbaBytes);
+        const uint8_t* planeR = decoded.data();
+        const uint8_t* planeG = planeR + pixelCount;
+        const uint8_t* planeB = planeG + pixelCount;
+        const uint8_t* planeA = planeB + pixelCount;
+        for (uint32_t y = 0U; y < height; ++y) {
+            const size_t rowPx = static_cast<size_t>(y) * static_cast<size_t>(width);
+            uint8_t curR = 0U, curG = 0U, curB = 0U, curA = 0U;
+            for (uint32_t x = 0U; x < width; ++x) {
+                const size_t idx = rowPx + x;
+                curR = static_cast<uint8_t>(curR + planeR[idx]);
+                curG = static_cast<uint8_t>(curG + planeG[idx]);
+                curB = static_cast<uint8_t>(curB + planeB[idx]);
+                curA = static_cast<uint8_t>(curA + planeA[idx]);
+                uint8_t* dst = outRgba.data() + idx * 4U;
+                dst[0] = curR;
+                dst[1] = curG;
+                dst[2] = curB;
+                dst[3] = curA;
+            }
+        }
+    } else {
+        outRgba = std::move(decoded);
+    }
+    outWidth = width;
+    outHeight = height;
+    return true;
+}
 
 bool IsAsyncSavestatePending() noexcept {
     return GlobalAsyncSavestate().IsPending();
 }
 
+bool IsAutoSavestatePending() noexcept {
+    return GlobalAutoSavestate().IsPending();
+}
+
+bool JoinPendingAutoSavestate(std::string* error) noexcept {
+    return GlobalAutoSavestate().Join(error);
+}
+
+void ReleaseAutoSavestateResources() noexcept {
+    GlobalAutoSavestate().ReleaseResources();
+}
+
+bool ConsumeAutoSavestateCompleted(bool* outSuccess,
+                                   std::filesystem::path* outPath,
+                                   std::string* outError) noexcept {
+    return GlobalAutoSavestate().ConsumeCompleted(outSuccess, outPath, outError);
+}
+
+AutoSavestateMetrics GetAutoSavestateMetrics() noexcept {
+    return GlobalAutoSavestate().SnapshotMetrics();
+}
+
+void ResetAutoSavestateMetricsForTest() noexcept {
+    GlobalAutoSavestate().ResetMetricsForTest();
+}
+
 bool JoinPendingAsyncSavestate(std::string* error) noexcept {
-    return GlobalAsyncSavestate().Join(error);
+    const bool manualOk = GlobalAsyncSavestate().Join(error);
+    const bool autoOk = GlobalAutoSavestate().Join(error);
+    return manualOk && autoOk;
+}
+
+AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    const AutoSavestateOptions& options,
+    NativeA32SavestateIoResult* result,
+    std::string* error) {
+    auto& mgr = GlobalAutoSavestate();
+    if (result != nullptr) {
+        *result = {};
+    }
+    if (path.empty()) {
+        SetError(error, "auto-savestate output path is empty");
+        return AutoSavestateStatus::Failed;
+    }
+    // Never block the game thread on any in-flight manual or automatic flush,
+    // parked host file read, or non-quiescent PICA submission queue.
+    if (GlobalAsyncSavestate().IsPending() || mgr.IsPending() ||
+        host.ParkedFileReadCount() != 0U || !submissionQueue.IsQuiescent()) {
+        std::scoped_lock metricsLock(mgr.MetricsMutex);
+        ++mgr.Metrics.SkippedBusyCount;
+        return AutoSavestateStatus::SkippedBusy;
+    }
+
+    try {
+        // Non-blocking ownership check before touching StagingSnapshot.
+        {
+            std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+            if (!lock.owns_lock() || mgr.HasJob || mgr.IsPending()) {
+                std::scoped_lock metricsLock(mgr.MetricsMutex);
+                ++mgr.Metrics.SkippedBusyCount;
+                return AutoSavestateStatus::SkippedBusy;
+            }
+        }
+
+        const auto captureStarted = std::chrono::steady_clock::now();
+        bool skippedLowRam = false;
+        uint64_t slabAllocations = 0U;
+        if (!CaptureV4SavestateSnapshot(
+                compatibility, runtime, process, host, picaFrontend,
+                submissionQueue, dspHle, mgr.StagingSnapshot, error,
+                /*deferMetaEncode=*/true,
+                /*reuseStagingBuffers=*/options.ReuseStagingBuffers,
+                options.MaxStagingBytes, options.MinFreeHeadroomBytes,
+                &skippedLowRam, &slabAllocations,
+                /*deferHeavyWorkForAuto=*/true)) {
+            if (skippedLowRam) {
+                std::scoped_lock metricsLock(mgr.MetricsMutex);
+                ++mgr.Metrics.SkippedLowMemoryCount;
+                return AutoSavestateStatus::SkippedLowMemory;
+            }
+            return AutoSavestateStatus::Failed;
+        }
+        const double captureSeconds = SecondsSince(captureStarted);
+        const uint64_t payloadBytes =
+            mgr.StagingSnapshot.MetaRawSize +
+            mgr.StagingSnapshot.TotalRawRamBytes;
+
+        // Stage optional RGBA8 rewind preview into the reusable buffer with
+        // zero steady-state allocations after the first capture.
+        uint64_t thumbAllocations = 0U;
+        const bool hasValidThumb =
+            options.ThumbnailWidth > 0U &&
+            options.ThumbnailHeight > 0U &&
+            options.ThumbnailWidth <= kSavestateThumbMaxDimension &&
+            options.ThumbnailHeight <= kSavestateThumbMaxDimension &&
+            options.ThumbnailRgba8.size() ==
+                static_cast<size_t>(options.ThumbnailWidth) *
+                    options.ThumbnailHeight * 4U;
+        if (hasValidThumb) {
+            const size_t prevCap = mgr.PendingThumbRgba.capacity();
+            if (prevCap < options.ThumbnailRgba8.size()) {
+                mgr.PendingThumbRgba.reserve(options.ThumbnailRgba8.size());
+                ++thumbAllocations;
+            }
+            mgr.PendingThumbRgba.assign(options.ThumbnailRgba8.begin(),
+                                        options.ThumbnailRgba8.end());
+            mgr.PendingThumbWidth = options.ThumbnailWidth;
+            mgr.PendingThumbHeight = options.ThumbnailHeight;
+        } else {
+            mgr.PendingThumbRgba.clear();
+            mgr.PendingThumbWidth = 0U;
+            mgr.PendingThumbHeight = 0U;
+        }
+
+        {
+            std::scoped_lock metricsLock(mgr.MetricsMutex);
+            mgr.Metrics.LastCaptureSeconds = captureSeconds;
+            mgr.Metrics.LastPayloadBytes = payloadBytes;
+            mgr.Metrics.StagingAllocations += slabAllocations;
+            mgr.Metrics.ThumbStagingAllocations += thumbAllocations;
+        }
+        {
+            std::scoped_lock lock(mgr.JobMutex);
+            mgr.EnsureWorkerStartedLocked();
+            mgr.PendingPath = path;
+            mgr.PendingTestDelayMs = options.TestWorkerDelayMs;
+            mgr.PendingReuseBuffers = options.ReuseStagingBuffers;
+            mgr.PendingOnWriteSucceeded = options.OnWriteSucceededBackground;
+            mgr.CompletedPending.store(false, std::memory_order_release);
+            mgr.Busy.store(true, std::memory_order_release);
+            mgr.HasJob = true;
+        }
+        mgr.JobCv.notify_one();
+
+        if (result != nullptr) {
+            result->PayloadBytes = payloadBytes;
+            result->FileBytes = 0U;
+            result->CaptureSeconds = captureSeconds;
+        }
+        return AutoSavestateStatus::Started;
+    } catch (const std::exception& exception) {
+        SetError(error, std::string("auto-savestate capture failed: ") +
+                            exception.what());
+        return AutoSavestateStatus::Failed;
+    }
 }
 
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess,

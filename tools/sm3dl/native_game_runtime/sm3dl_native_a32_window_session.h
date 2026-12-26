@@ -87,6 +87,7 @@
 
 #include "fast/Fast3dGui.h"
 #include "fast/Fast3dWindow.h"
+#include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/sm3dl/graphics_settings_runtime.h"
 #include "fast/sm3dl/graphics_settings_window.h"
 #include "fast/sm3dl/presentation_pacing_policy.h"
@@ -361,6 +362,8 @@ private:
                                     bool applySettings);
   // F5/F8 and the F1 Save states tab: one request per frame boundary.
   void ServiceSavestateRequests();
+  // Periodic zero-stutter rolling background auto-savestate tick.
+  void ServiceAutoSavestate(double dtSeconds, bool hostGuiVisible);
   Sm3dlNativeGame::SavestateSettingsOwners SavestateSettingsOwners() const;
 
   // The former locals, in declaration order: construction (in Setup()), lifetime and destruction order are
@@ -534,6 +537,17 @@ private:
   uint64_t lateVblankDeadlineCount = 0;
   uint64_t maximumVblankDeadlineOvershootTicks = 0;
   NativeA32SavestateStats savestateStats;
+  Sm3dlNativeGame::AutoSavestateScheduler autoSavestateScheduler;
+  Sm3dlNativeGame::CtrSaveDataSnapshotCache autoSaveDataSnapshotCache;
+  int inFlightAutoSaveRingIndex = -1;
+  bool autoSaveThumbArmed = false;
+  int autoSaveThumbWaitFrames = 0;
+  std::vector<uint8_t> autoSaveThumbScratch;
+  uint32_t autoSaveThumbWidth = 0U;
+  uint32_t autoSaveThumbHeight = 0U;
+  bool lastFrameSceneTransitionActive = false;
+  bool lastFrameUpperFadeActive = false;
+  bool lastFrameOverlayModalOpen = false;
   std::optional<Sm3dlNativeGame::NativePresentationScheduler> presentationSchedulerStorage;
   Sm3dlNativeGame::NativeVisualSampleCadence visualSampleCadence;
   Sm3dlNativeGame::Sm3dlPicaPresentationScheduler picaPresentationScheduler;
@@ -556,6 +570,7 @@ private:
   // precompiled title module really are counted instead of assumed.
   bool watchReportRequested = false;
   uint64_t lastSelectedTopTransferCompletionId = 0;
+  std::optional<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> lastSelectedTopTransfer;
   uint64_t lastDrainedFallbackTransferCompletionId = 0;
   NativeA32PicaSubmissionStats picaStats;
   NativeA32VisualStats visualStats;
@@ -707,6 +722,9 @@ private:
   // Dynamic resolution of the top-screen scene (render thread).
   Sm3dlNativeGame::DynamicResolutionController dynamicResolution;
   bool dynamicResolutionActive = false;
+  bool dynamicResolutionOptionEnabled = false;
+  std::string dynamicResolutionOptionText;
+  double dynamicResolutionBudgetMs = 0.0;
   // Render-thread busy time per frame (no acquire wait), averaged: a
   // governor that sheds with this above the GPU is CPU-bound and fewer
   // pixels do not help (dynamic resolution ignores that shedding).
@@ -800,6 +818,14 @@ private:
   // perf.txt can expose any live-gameplay main-thread SD I/O regression.
   std::atomic<uint64_t> syncFsReadsAtPrepDone{0U};
   std::atomic<bool> syncFsPrepDoneCaptured{false};
+  // Tracks scene/room transitions (black fades, RomFS load bursts, stage/mode
+  // switches) to drain newly loaded 4K pack textures and shader compiles behind
+  // transitions instead of flashing low-res assets or missing models.
+  Fast::Deko3d::SceneTransitionSyncTracker sceneTransitionSyncTracker{};
+  uint64_t sceneTransitionPrevFsBytes = 0U;
+  uint64_t sceneTransitionPrevFsCalls = 0U;
+  std::string sceneTransitionPrevStage;
+  std::string sceneTransitionPrevMode;
   // DSP HLE frames of one refresh: storage reused across refreshes.
   std::vector<int16_t> refreshAudioSamples;
   // config/audio_deferred (Switch, absent = on, "0" = off): DSP frames of
@@ -817,6 +843,17 @@ private:
   std::optional<std::pair<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission,
                           uint64_t>>
       lastPresentedVisual;
+  // Render-thread record of the step picture's lower-screen PiP/minimap/modal
+  // overlay presentations, replayed on paired 60 FPS in-between frames before
+  // deferred ImGui chrome so lower overlays never flicker away on odd frames.
+  struct LastStepBottomPresent {
+    Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission Selection{};
+    uint64_t Namespace = 0U;
+    Sm3dl::Renderer::PicaPresentationMode Mode =
+        Sm3dl::Renderer::PicaPresentationMode::CenteredOverlay;
+  };
+  std::vector<LastStepBottomPresent> lastStepBottomPresents;
+  std::atomic<bool> settingsMenuOpenForRender{false};
   // Cumulative counters for logs/perf.txt (written by the render thread,
   // read by the guest thread under the mutex).
   struct VisualUnmatchedTotals {
@@ -926,10 +963,15 @@ private:
   uint32_t titleOverlaySwallowHidMask = 0U;
   uint32_t titleOverlayPrevHeld = 0U;
   uint32_t titleOverlayPrevGuestHeld = 0U;
+  uint32_t titleOverlayPrevDpadHeld = 0U;
   // The overlay's last result, for the input frame the guest gets.
   StarboardCtr::TitleOverlayInputResult titleOverlayLastResult{};
   StarboardCtr::TitleOverlayRepeat titleOverlayRepeat{};
   StarboardCtr::TitleOverlaySwallowLatch titleOverlaySwallowLatch{};
+  // Shared cutscene skip controller and latest frame state (starboard_cutscene_skip.h).
+  StarboardCtr::CutsceneSkipController cutsceneSkipController{};
+  StarboardCtr::CutsceneSkipFrameState cutsceneSkipState{};
+  bool cutsceneSkipPrevPointerDown = false;
   bool bottomScreenOverlayConsumeB = false;
   bool bottomScreenOverlaySyntheticTouch = false;
   uint16_t bottomScreenOverlaySyntheticTouchX = 0U;

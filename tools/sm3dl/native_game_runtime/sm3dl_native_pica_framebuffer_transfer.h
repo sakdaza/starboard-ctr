@@ -13,7 +13,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 
 namespace Sm3dlNativeGame {
 
@@ -208,6 +211,99 @@ template <typename Transfers>
     if (found == transfers.begin()) return transfers.end();
     --found;
     return Sm3dlPicaDisplayTransferCovers(found->second.Transfer, address) ? found : transfers.end();
+}
+
+struct MonotonicTopTransferSelection {
+    Sm3dlPicaDisplayTransferSubmission Selection{};
+    bool ShouldFinishFrame = false;
+};
+
+// Keeps top-screen transfer selection monotonic when a title flips ShownBuffer
+// to its next swap buffer before that buffer's new DisplayTransfer completes
+// (for example while CtrWidescreenFilter withholds the upper transfer to
+// compose lower-screen HUD draws onto the upper target). Prevents stepping
+// backwards to a stale Frame N-2 CompletionId and splitting a single composed
+// guest frame across two FinishFrames() calls.
+template <typename Transfers>
+[[nodiscard]] MonotonicTopTransferSelection ResolveMonotonicTopTransferSelection(
+    const Transfers& transfers, uint32_t matchedTopAddress,
+    const Sm3dlPicaDisplayTransferSubmission& candidate, bool candidateWithheld,
+    size_t pendingDrawCount, uint64_t lastSelectedTopTransferCompletionId,
+    const std::optional<Sm3dlPicaDisplayTransferSubmission>& lastSelectedTopTransfer,
+    std::span<const uint32_t> topDisplayOutputs,
+    uint32_t excludeAddress = 0U,
+    uint32_t candidateAddressOffset = 0U) {
+    if (candidateWithheld) {
+        const Sm3dlPicaDisplayTransferSubmission* newestOther = nullptr;
+        for (const auto& [outputAddr, entry] : transfers) {
+            // Never promote raw TextureCopy or swizzled VRAM copies, and only
+            // promote confirmed GSP top-screen display outputs (topDisplayOutputs):
+            // some titles perform internal 240x400 VRAM display transfers
+            // (e.g. 0x18381180) before the real top LCD transfer; promoting those
+            // splits a composed frame into alternating HUD-off / thin_frame HUD-on
+            // frames (15-30 Hz strobe flicker and interpolation discontinuities).
+            if (entry.Transfer.TextureCopyBytes != 0U || (entry.Transfer.Flags & 0x20U) != 0U) continue;
+            if (Sm3dlPicaDisplayTransferCovers(entry.Transfer, matchedTopAddress)) continue;
+            if (excludeAddress != 0U &&
+                Sm3dlPicaDisplayTransferCovers(entry.Transfer, excludeAddress)) continue;
+            const bool knownTop =
+                std::find(topDisplayOutputs.begin(), topDisplayOutputs.end(),
+                          entry.OutputPhysicalAddress) != topDisplayOutputs.end();
+            if (!knownTop) continue;
+            if (newestOther == nullptr || entry.CompletionId > newestOther->CompletionId) {
+                newestOther = &entry;
+            }
+        }
+        if (newestOther != nullptr &&
+            newestOther->CompletionId > lastSelectedTopTransferCompletionId) {
+            auto alt = *newestOther;
+            const uint32_t offset =
+                candidateAddressOffset != 0U
+                    ? candidateAddressOffset
+                    : (matchedTopAddress >= candidate.Transfer.OutputAddress
+                           ? (matchedTopAddress - candidate.Transfer.OutputAddress)
+                           : 0U);
+            ApplySm3dlFramebufferScanoutCrop(
+                alt, alt.Transfer.OutputAddress + offset, 240U, 400U);
+            return {std::move(alt), true};
+        }
+        return {lastSelectedTopTransfer.value_or(candidate), false};
+    }
+    if (candidate.CompletionId > lastSelectedTopTransferCompletionId) {
+        return {candidate, true};
+    }
+    if (candidate.CompletionId < lastSelectedTopTransferCompletionId &&
+        pendingDrawCount > 0U && lastSelectedTopTransfer.has_value()) {
+        return {*lastSelectedTopTransfer, false};
+    }
+    return {candidate, false};
+}
+
+template <typename Transfers>
+[[nodiscard]] uint64_t ResolveMonotonicTopTransferCompletionId(
+    const Transfers& transfers, uint32_t matchedTopAddress,
+    const Sm3dlPicaDisplayTransferSubmission& candidate, bool candidateWithheld,
+    uint64_t lastSelectedTopTransferCompletionId,
+    std::span<const uint32_t> topDisplayOutputs,
+    uint32_t excludeAddress = 0U) {
+    if (candidateWithheld) {
+        uint64_t best = lastSelectedTopTransferCompletionId;
+        for (const auto& [outputAddr, entry] : transfers) {
+            if (entry.Transfer.TextureCopyBytes != 0U || (entry.Transfer.Flags & 0x20U) != 0U) continue;
+            if (Sm3dlPicaDisplayTransferCovers(entry.Transfer, matchedTopAddress)) continue;
+            if (excludeAddress != 0U &&
+                Sm3dlPicaDisplayTransferCovers(entry.Transfer, excludeAddress)) continue;
+            const bool knownTop =
+                std::find(topDisplayOutputs.begin(), topDisplayOutputs.end(),
+                          entry.OutputPhysicalAddress) != topDisplayOutputs.end();
+            if (!knownTop) continue;
+            if (entry.CompletionId > best) {
+                best = entry.CompletionId;
+            }
+        }
+        return best;
+    }
+    return std::max(candidate.CompletionId, lastSelectedTopTransferCompletionId);
 }
 
 } // namespace Sm3dlNativeGame

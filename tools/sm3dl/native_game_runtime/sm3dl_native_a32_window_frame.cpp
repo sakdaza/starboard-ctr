@@ -24,6 +24,7 @@
 #include "fast/renderer3ds/pica_surface_debug.h"
 #include "sm3dl_native_room_shadow_shell.h"
 #include "sm3dl_switch_threads.h"
+#include "sm3dl_switch_loading_screen.h"
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_hang_watchdog.h"
@@ -110,15 +111,17 @@ public:
     mWrite.store(next, std::memory_order_release);
   }
 
-  void Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
+  bool Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
     uint32_t read = mRead.load(std::memory_order_relaxed);
     const uint32_t write = mWrite.load(std::memory_order_acquire);
+    const bool drained = read != write;
     while (read != write) {
       const auto &entry = mEntries[read];
       delay.ObserveRenderHeadroom(entry.Bucket, entry.Sample);
       read = (read + 1U) & kMask;
     }
     mRead.store(read, std::memory_order_release);
+    return drained;
   }
 
   void Clear() noexcept {
@@ -978,7 +981,6 @@ bool NativeA32WindowSession::RunFrame() {
       const bool preTitleOnlyDialog =
           widescreenFilterStorage->LastMatchedLowerHudMask() == 0U &&
           !widescreenFilterStorage->LowerSubtitleStripActive() &&
-          titleProfile.WidescreenUpperScreen &&
           !widescreenFilterStorage->SawUpper3dSceneDraw();
       if (preTitleOnlyDialog) {
         // A pre-title boot dialog (such as first-run save creation) closed
@@ -1022,6 +1024,51 @@ bool NativeA32WindowSession::RunFrame() {
     }
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetPreferSyncUiPackDecode(
         preferSyncUiPackDecode);
+    {
+      const auto &fsCounters = Sm3dlNativeGame::GetHitchFileReadCounters();
+      const uint64_t fsBytesNow = fsCounters.Bytes.load(std::memory_order_relaxed);
+      const uint64_t fsCallsNow = fsCounters.Calls.load(std::memory_order_relaxed);
+      const uint64_t fsBytesDelta =
+          fsBytesNow >= sceneTransitionPrevFsBytes ? (fsBytesNow - sceneTransitionPrevFsBytes) : 0U;
+      const uint64_t fsCallsDelta =
+          fsCallsNow >= sceneTransitionPrevFsCalls ? (fsCallsNow - sceneTransitionPrevFsCalls) : 0U;
+      sceneTransitionPrevFsBytes = fsBytesNow;
+      sceneTransitionPrevFsCalls = fsCallsNow;
+      const auto &transitionCheats = StarboardCtr::GetTitleHooks().Cheats;
+      const char *stagePtr =
+          transitionCheats.CurrentStageName != nullptr ? transitionCheats.CurrentStageName() : nullptr;
+      const char *modePtr =
+          transitionCheats.CurrentModeMarker != nullptr ? transitionCheats.CurrentModeMarker() : nullptr;
+      const std::string_view stageView = stagePtr != nullptr ? std::string_view(stagePtr) : std::string_view{};
+      const std::string_view modeView = modePtr != nullptr ? std::string_view(modePtr) : std::string_view{};
+      const bool stageChanged = !stageView.empty() && stageView != sceneTransitionPrevStage;
+      const bool modeChanged = !modeView.empty() && modeView != sceneTransitionPrevMode;
+      if (!stageView.empty()) {
+        sceneTransitionPrevStage.assign(stageView);
+      }
+      if (!modeView.empty()) {
+        sceneTransitionPrevMode.assign(modeView);
+      }
+      const bool upperFadeActive =
+          (singleScreenComposerStorage.has_value() &&
+           singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F) ||
+          (widescreenFilterStorage.has_value() &&
+           widescreenFilterStorage->UpperFullscreenFadeActive());
+      const Fast::Deko3d::SceneTransitionSyncSignals signals{
+          .UpperFadeActive = upperFadeActive,
+          .LoadingPhase = !preparationScreen.Done() ||
+                          holdPreservedTopAfterSavestateLoad,
+          .StageChanged = stageChanged,
+          .ModeChanged = modeChanged,
+          .FsReadBytesDelta = fsBytesDelta,
+          .FsReadCallsDelta = fsCallsDelta,
+      };
+      const bool sceneTransitionSync = sceneTransitionSyncTracker.Observe(signals);
+      lastFrameSceneTransitionActive = sceneTransitionSync;
+      lastFrameUpperFadeActive = upperFadeActive;
+      ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetSceneTransitionSync(
+          sceneTransitionSync, sceneTransitionSyncTracker.BlockingWaitActive());
+    }
     if (inGameplayAutoPhase && widescreenFilterStorage.has_value()) {
       const int autoIdx = widescreenFilterStorage->ActiveAutoModeIndex();
       if (autoIdx != static_cast<int>(bottomScreenOverlayTabs.ActiveAutoModeRule)) {
@@ -1073,6 +1120,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
     if (widescreenFilterStorage.has_value()) {
       const auto ovPre = computeOverlayVisibility();
+      lastFrameOverlayModalOpen = ovPre.ModalOpen;
       const bool hideUpperHudForGameplayModal =
           ovPre.ModalOpen && !ovPre.BootPhase && !ovPre.AutoModalActive;
       const uint8_t activeModalTabPre =
@@ -1087,6 +1135,10 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPre =
+          ovPre.CornerVisible && titleProfile.CornerMinimap.HasCrop() &&
+          (!ovPre.AutoCornerCardActive ||
+           (ovPre.AutoModeRule != nullptr && ovPre.AutoModeRule->CoexistsWithLowerHud));
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -1094,10 +1146,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPre.ModalOpen &&
-          !ovPre.CornerVisible;
+          (!ovPre.CornerVisible || cornerMinimapCoexistPre);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPre));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPre.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
@@ -1191,6 +1243,10 @@ bool NativeA32WindowSession::RunFrame() {
   const bool titleOverlayVisible =
       titleNativeOverlay.Enabled() && preparationScreen.Done() &&
       (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
+  const bool cutsceneSkipGuiNeeded =
+      StarboardCtr::GetTitleHooks().CutsceneSkip.Enabled() &&
+      preparationScreen.Done() &&
+      (cutsceneSkipState.Visible || cutsceneSkipState.Active);
   const bool otherGuiNeeded =
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
@@ -1206,6 +1262,7 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::HasActiveNotification() ||
       Fast::Sm3dl::DebugMenuOpen() ||
       titleOverlayVisible ||
+      cutsceneSkipGuiNeeded ||
       hostGuiVisiblePre;
   prevShowMenuShortcutHint = showMenuShortcutHint;
   const bool buttonHintsInTransition =
@@ -1249,11 +1306,13 @@ bool NativeA32WindowSession::RunFrame() {
     lastGuiWidth = width;
     lastGuiHeight = height;
     gui->StartDraw();
+    Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
   }
 #else
   const bool reuseDeferredButtonHints = false;
   const bool guiFrameActive = true;
   gui->StartDraw();
+  Sm3dlNativeGame::SettingsMenuRuntime::BeginGuiOverlayFrame();
 #endif
   guiFrameActiveThisFrame = guiFrameActive;
   hostStartSteps.Mark("gui_start_draw");
@@ -1292,9 +1351,15 @@ bool NativeA32WindowSession::RunFrame() {
     const float pillH = hud.PillHeight;
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
     const bool fpsRight = (fpsPos == 2);
+    const float avoidLeftPx =
+        (!fpsRight && !titleProfile.FpsCounterTopLeft &&
+         titleOverlayLastResult.BottomLeftFpsAvoidWidth > 0.0F)
+            ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
+                         (static_cast<float>(height) / 720.0F))
+            : 0.0F;
     const float fpsMinX = fpsRight
                               ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
-                              : hud.MarginX;
+                              : std::max(hud.MarginX, avoidLeftPx);
     const float fpsMinY = (!fpsRight && titleProfile.FpsCounterTopLeft)
                               ? hud.MarginY
                               : std::round(static_cast<float>(height) - hud.MarginY - bottomHudLift - pillH);
@@ -1355,17 +1420,19 @@ bool NativeA32WindowSession::RunFrame() {
         dockedFocusVisual->Rect, composer.HintStrength(),
         dockedFocusVisual->InsetBrackets);
   }
-  bool drewTitleAndSettingsOverlay = false;
-  const auto drawTitleAndSettingsOverlay = [&](double postOverlayStartSeconds) {
-    if (drewTitleAndSettingsOverlay) {
+  bool drewTitleOverlay = false;
+  bool titleOverlayVisibleForFrame = false;
+  double titleOverlayDurationSeconds = 0.0;
+  const auto drawTitleOverlay = [&]() {
+    if (drewTitleOverlay) {
       return;
     }
-    drewTitleAndSettingsOverlay = true;
+    drewTitleOverlay = true;
     const auto overlayStart = FastClockNow();
-    const bool titleOverlayVisibleNow =
+    titleOverlayVisibleForFrame =
         titleNativeOverlay.Enabled() && preparationScreen.Done() &&
         (titleNativeOverlay.Visible == nullptr || titleNativeOverlay.Visible());
-    if (guiFrameActive && titleOverlayVisibleNow) {
+    if (guiFrameActive && titleOverlayVisibleForFrame) {
       float titleOverlayVisualAlpha = 1.0F;
       if (visualInterpolationEnabled && InBetweenVisualSampleReady()) {
         const uint8_t mult = visualSampleCadence.FixedSampleMultiplier();
@@ -1383,17 +1450,40 @@ bool NativeA32WindowSession::RunFrame() {
     } else {
       Sm3dlNativeGame::SettingsMenuRuntime::ClearTitleOverlayScreenRegions();
     }
+    titleOverlayDurationSeconds = guiFrameActive ? FastSecondsSince(overlayStart) : 0.0;
+  };
+  bool drewSettingsOverlay = false;
+  const auto drawSettingsOverlay = [&](double postOverlayStartSeconds) {
+    if (drewSettingsOverlay) {
+      return;
+    }
+    drewSettingsOverlay = true;
+    const auto overlayStart = FastClockNow();
     if (guiFrameActive) {
+      const float scale720 = static_cast<float>(height) / 720.0F;
       const float statusToastOffsetX =
-          (titleOverlayVisibleNow && titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
-              ? (titleOverlayLastResult.BottomLeftAvoidWidth * (static_cast<float>(height) / 720.0F))
+          (titleOverlayLastResult.BottomLeftAvoidWidth > 0.0F)
+              ? (titleOverlayLastResult.BottomLeftAvoidWidth * scale720)
               : 0.0F;
+      const float statusToastAvoidHeight =
+          (titleOverlayLastResult.BottomLeftAvoidHeight > 0.0F)
+              ? (titleOverlayLastResult.BottomLeftAvoidHeight * scale720)
+              : 0.0F;
+      if (cutsceneSkipState.Visible) {
+        Sm3dlNativeGame::SettingsMenuRuntime::DrawCutsceneSkipOverlay(
+            width, height, cutsceneSkipState, titleOverlaySeconds);
+      }
       Sm3dlNativeGame::SettingsMenuRuntime::Draw(width, height, bottomHudLift,
                                                  titleProfile.FpsCounterTopLeft,
-                                                 statusToastOffsetX);
+                                                 statusToastOffsetX,
+                                                 statusToastAvoidHeight);
     }
     hitchLastUiOverlayMs.store(
-        guiFrameActive ? (postOverlayStartSeconds + FastSecondsSince(overlayStart)) * 1000.0 : 0.0,
+        guiFrameActive
+            ? (postOverlayStartSeconds + titleOverlayDurationSeconds +
+               FastSecondsSince(overlayStart)) *
+                  1000.0
+            : 0.0,
         std::memory_order_relaxed);
   };
   const double preTitleUiOverlaySeconds =
@@ -1451,6 +1541,22 @@ bool NativeA32WindowSession::RunFrame() {
     return value == nullptr || value[0] != '0';
 #endif
   }();
+  static const bool inputFrameDelayAdaptiveConfigured = [] {
+#if defined(__SWITCH__)
+    if (!SwitchConfigFilePresent("input_frame_delay_adaptive")) return true;
+    const std::string adaptivePath =
+        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("input_frame_delay_adaptive");
+    if (std::FILE *file = std::fopen(adaptivePath.c_str(), "rb")) {
+      const int first = std::fgetc(file);
+      std::fclose(file);
+      return first != '0';
+    }
+    return true;
+#else
+    const char *value = std::getenv("SM3DL_INPUT_FRAME_DELAY_ADAPTIVE");
+    return value == nullptr || value[0] != '0';
+#endif
+  }();
   static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
   static std::string lastDelayStageName;
   if (runFrameCount == 0U || resumeDiscontinuity) {
@@ -1468,12 +1574,13 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
     }
   }
+  inputFrameDelay.SetUnifiedAdaptiveEnabled(inputFrameDelayAdaptiveConfigured);
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
       renderStream.CurrentMode() ==
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker &&
       renderStream.MaxFramesInFlight() == 1U);
-  gRenderHeadroomQueue.Drain(inputFrameDelay);
+  (void)gRenderHeadroomQueue.Drain(inputFrameDelay);
   using DelayBucket = Sm3dlNativeGame::InputFrameDelay::CadenceBucket;
   const DelayBucket predictedDelayBucket =
       !guestInterpolationEnabled
@@ -1508,9 +1615,30 @@ bool NativeA32WindowSession::RunFrame() {
         std::max(0.0, plannedTotalDelayMs - startOffsetPastBoundaryMs);
     if (targetSleepMs >= 0.5) {
       const auto sleepStart = std::chrono::steady_clock::now();
-      const auto wakeDeadline =
+      auto wakeDeadline =
           sleepStart +
           std::chrono::microseconds(static_cast<int64_t>(targetSleepMs * 1000.0));
+      // When unified Stage 2 sleeps past the previous render completion
+      // boundary D_{K-1} (total delay > 1 display period), check the lock-free
+      // headroom queue once right after D_{K-1} so any sudden GPU/deadline
+      // spike on frame K-1 aborts the remaining Stage 2 sleep in 0 frames.
+      const double singlePeriodMs =
+          realtimePacer.TargetRateHz() > 0U
+              ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
+              : 1000.0 / 60.0;
+      const double expectedPrevRenderEndMs =
+          std::max(0.0,
+                   singlePeriodMs *
+                           (predictedDelayBucket == DelayBucket::Pair ? 2.0 : 1.0) -
+                       startOffsetPastBoundaryMs) +
+          0.35;
+      const bool checkHeadroomMidSleep =
+          plannedStage2DelayMs > 0.0 &&
+          expectedPrevRenderEndMs + 0.75 < targetSleepMs;
+      const auto midSleepCheckAt =
+          sleepStart +
+          std::chrono::microseconds(
+              static_cast<int64_t>(expectedPrevRenderEndMs * 1000.0));
       // Donate idle input-delay sleep time to ready background threads (e.g.
       // async region/asset streamers) using small slices, stopping with >=0.8 ms
       // margin before wakeDeadline so live input polling keeps identical phase.
@@ -1531,7 +1659,11 @@ bool NativeA32WindowSession::RunFrame() {
             gxWorkerStorage.has_value() ? &*gxWorkerStorage : nullptr;
         const std::atomic<bool> *const idleGxAttention =
             idleGxWorker != nullptr ? &idleGxWorker->Attention() : nullptr;
-        const auto boostStop = wakeDeadline - std::chrono::microseconds(800);
+        const auto boostStop =
+          checkHeadroomMidSleep
+              ? std::min(wakeDeadline - std::chrono::microseconds(800),
+                         midSleepCheckAt)
+              : (wakeDeadline - std::chrono::microseconds(800));
         constexpr unsigned kMaxIdleSlices = 16U;
         bool ranIdleBoost = false;
         for (unsigned slice = 0U; slice < kMaxIdleSlices; ++slice) {
@@ -1589,14 +1721,39 @@ bool NativeA32WindowSession::RunFrame() {
         }
       }
       const auto nowAfterBoost = std::chrono::steady_clock::now();
-      if (nowAfterBoost < wakeDeadline) {
+      bool abortedStage2MidSleep = false;
+      if (checkHeadroomMidSleep && nowAfterBoost < wakeDeadline) {
+        if (nowAfterBoost < midSleepCheckAt) {
+          std::this_thread::sleep_until(midSleepCheckAt);
+        }
+        if (gRenderHeadroomQueue.Drain(inputFrameDelay)) {
+          const double refreshedStage1Ms =
+              inputFrameDelay.Stage1DelayMs(predictedDelayBucket);
+          const double refreshedTotalMs =
+              inputFrameDelay.DelayMs(predictedDelayBucket);
+          if (refreshedTotalMs + 0.05 < plannedTotalDelayMs) {
+            plannedStage1DelayMs = refreshedStage1Ms;
+            plannedStage2DelayMs =
+                std::max(0.0, refreshedTotalMs - refreshedStage1Ms);
+            const double refreshedSleepMs =
+                std::max(0.0, refreshedTotalMs - startOffsetPastBoundaryMs);
+            wakeDeadline =
+                sleepStart +
+                std::chrono::microseconds(
+                    static_cast<int64_t>(refreshedSleepMs * 1000.0));
+            abortedStage2MidSleep = true;
+          }
+        }
+      }
+      const auto nowBeforeFinalSleep = std::chrono::steady_clock::now();
+      if (nowBeforeFinalSleep < wakeDeadline) {
 #if defined(__SWITCH__)
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(250);
 #else
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(500);
 #endif
         const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
-        if (nowAfterBoost < sleepTarget) {
+        if (nowBeforeFinalSleep < sleepTarget) {
           std::this_thread::sleep_until(sleepTarget);
         }
         while (std::chrono::steady_clock::now() < wakeDeadline) {
@@ -1612,6 +1769,12 @@ bool NativeA32WindowSession::RunFrame() {
           std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - sleepStart)
               .count());
+      if (abortedStage2MidSleep) {
+        plannedStage2DelayMs = std::max(
+            plannedStage2DelayMs,
+            std::max(0.0, (startOffsetPastBoundaryMs + actualSleptDelayMs) -
+                              plannedStage1DelayMs));
+      }
     }
   }
   const double effectiveDelayFromBoundaryMs =
@@ -1673,8 +1836,17 @@ bool NativeA32WindowSession::RunFrame() {
   const bool lowerScreenPictureInPicture =
       ovPreInput.ModalOpen || ovPreInput.CornerVisible;
   const bool lowerScreenCenteredOverlay = ovPreInput.ModalOpen;
+  const auto *modalCropSpecPre =
+      (lowerScreenCenteredOverlay && ovPreInput.AutoModalActive &&
+       ovPreInput.AutoModeRule != nullptr &&
+       ovPreInput.AutoModeRule->CardSpec.HasCrop())
+          ? &ovPreInput.AutoModeRule->CardSpec
+          : nullptr;
+  const auto &inputCropSpecPre =
+      modalCropSpecPre != nullptr ? *modalCropSpecPre : activeCornerSpecPre;
   const bool useCornerCropForInput =
-      !lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop();
+      modalCropSpecPre != nullptr ||
+      (!lowerScreenCenteredOverlay && activeCornerSpecPre.HasCrop());
   const bool sidePanelDockedPre =
       widescreenFilterStorage.has_value() && widescreenFilterStorage->UpperModalPanelActive();
   const auto activeOverlayLayoutPre =
@@ -1714,10 +1886,10 @@ bool NativeA32WindowSession::RunFrame() {
                          guestMotionActive,
                          cornerTopRight,
                          lowerScreenCenteredOverlay ? 0.0F : activeCornerSpecPre.HeightFraction,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropLeft) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropTop) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropRight) : 0.0F,
-                         useCornerCropForInput ? static_cast<float>(activeCornerSpecPre.CropBottom) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropLeft) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropTop) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropRight) : 0.0F,
+                         useCornerCropForInput ? static_cast<float>(inputCropSpecPre.CropBottom) : 0.0F,
                          lowerScreenCenteredOverlay ? &activeOverlayLayoutPre : nullptr,
                          upperScreenLogicalW,
                          upperScreenLogicalH);
@@ -1797,6 +1969,11 @@ bool NativeA32WindowSession::RunFrame() {
     StarboardCtr::TitleOverlayInput overlayInput{};
     overlayInput.Held = StarboardCtr::TitleOverlayButtonsFromGuestPad(
         overlayPad.Buttons, overlayPad.CirclePadX, overlayPad.CirclePadY);
+    const uint32_t overlayDpadHeld =
+        StarboardCtr::TitleOverlayButtonsFromGuestPad(overlayPad.Buttons, 0, 0) &
+        StarboardCtr::TitleOverlayButton::Directions;
+    overlayInput.DpadHeld = overlayDpadHeld;
+    overlayInput.DpadPressed = overlayDpadHeld & ~titleOverlayPrevDpadHeld;
     // What the guest pad itself still holds (a tap can outlast the finger):
     // a swallowed button stays swallowed until both have let go.
     const uint32_t overlayGuestHeld = overlayInput.Held;
@@ -1876,6 +2053,7 @@ bool NativeA32WindowSession::RunFrame() {
       overlayInput.LivesIconCenterYFrac = livesSlot.CenterYFrac;
       overlayInput.LivesIconHeightFrac = livesSlot.HeightFrac;
     }
+    overlayInput.HudScale = Sm3dlNativeGame::SettingsMenuRuntime::HudScale();
     if (widescreenFilterStorage.has_value()) {
       std::array<Sm3dlNativeGame::CtrTitleProfile::LowerProbeQuad,
                  StarboardCtr::TitleOverlayInput::kMaxLowerMarks> probeQuads{};
@@ -1905,6 +2083,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
     titleOverlayPrevHeld = overlayInput.Held;
     titleOverlayPrevGuestHeld = overlayGuestHeld;
+    titleOverlayPrevDpadHeld = overlayDpadHeld;
     const auto overlayResult = titleNativeOverlay.HandleInput(overlayInput);
     titleOverlayLastResult = overlayResult;
     if (overlayResult.SoundEffect != StarboardCtr::UiSfxEvent::None) {
@@ -1953,6 +2132,64 @@ bool NativeA32WindowSession::RunFrame() {
     }
   } else {
     titleOverlayLastResult = {};
+  }
+  const auto &cutsceneSkipProvider = StarboardCtr::GetTitleHooks().CutsceneSkip;
+  if (cutsceneSkipProvider.Enabled()) {
+    const bool cutsceneSkipSuppressed =
+        !preparationScreen.Done() || hostGuiVisible ||
+        Sm3dlNativeGame::SettingsMenuRuntime::IsOpen() ||
+        Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() ||
+        Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen() ||
+        titleOverlayHoldsGuest || ovPreInput.ModalOpen;
+    const uint32_t cutsceneStartMask =
+        Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::Start);
+    const auto cutscenePad =
+        inputTimeline.Enabled()
+            ? inputTimeline.Sample(frameCount, runFrameCount).Hid
+            : physicalInputFrame.Hid;
+    const bool hasHostPad =
+        !inputTimeline.Enabled() && nativeControlPollingState.HostPadButtonsValid;
+    const uint16_t hostPadBits =
+        hasHostPad ? nativeControlPollingState.HostPadButtons : uint16_t{0U};
+    const bool lrShortcutHeld =
+        hasHostPad &&
+        Sm3dlNativeGame::SettingsMenuRuntime::MenuShortcutUsesLRStartSelect() &&
+        ((hostPadBits & (StarboardCtr::TitleOverlayHostPad::L |
+                         StarboardCtr::TitleOverlayHostPad::R)) ==
+         (StarboardCtr::TitleOverlayHostPad::L | StarboardCtr::TitleOverlayHostPad::R));
+    const bool rawPlusHeld =
+        ((hostPadBits & StarboardCtr::TitleOverlayHostPad::Plus) != 0U) ||
+        ((cutscenePad.Buttons & cutsceneStartMask) != 0U);
+    const bool pointerDown =
+        !inputTimeline.Enabled() && nativeControlPollingState.HostPointerDown;
+    const bool pointerPressed = pointerDown && !cutsceneSkipPrevPointerDown;
+    cutsceneSkipPrevPointerDown = pointerDown;
+    bool tappedSkipPill = false;
+    if (!cutsceneSkipSuppressed && pointerPressed && cutsceneSkipState.Visible &&
+        cutsceneSkipState.Mode == StarboardCtr::CutsceneSkipTriggerMode::PressPlus) {
+      const auto pillLayout =
+          Sm3dlNativeGame::SettingsMenuRuntime::LastCutsceneSkipPillLayout();
+      tappedSkipPill = pillLayout.ContainsPoint(
+          nativeControlPollingState.HostPointerX * static_cast<float>(width),
+          nativeControlPollingState.HostPointerY * static_cast<float>(height));
+      if (tappedSkipPill) {
+        physicalInputFrame.Hid.TouchPressed = false;
+      }
+    }
+    StarboardCtr::CutsceneSkipFrameInput skipInput{};
+    skipInput.Seconds = titleOverlaySeconds;
+    skipInput.Suppressed = cutsceneSkipSuppressed;
+    skipInput.PlusHeld = rawPlusHeld && !lrShortcutHeld;
+    skipInput.PointerTapped = tappedSkipPill;
+    cutsceneSkipState = cutsceneSkipController.Step(cutsceneSkipProvider, skipInput);
+    if (cutsceneSkipState.TriggerAcceptedThisFrame) {
+      StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Confirm);
+    }
+    StarboardCtr::ApplyCutsceneSkipInputMask(
+        physicalInputFrame.Hid.Buttons, cutsceneStartMask, cutsceneSkipState);
+  } else {
+    cutsceneSkipState = {};
+    cutsceneSkipPrevPointerDown = false;
   }
   const bool hideHudPostInput = userHideHudNow || titleOverlayLastResult.HideHud;
   if (singleScreenComposerStorage.has_value()) {
@@ -2155,6 +2392,10 @@ bool NativeA32WindowSession::RunFrame() {
                  widescreenFilterStorage->UpperModalPanelActive()) {
         bottomScreenOverlayTabs.StickySidePanelDock = true;
       }
+      const bool cornerMinimapCoexistPost =
+          ovPostInput.CornerVisible && titleProfile.CornerMinimap.HasCrop() &&
+          (!ovPostInput.AutoCornerCardActive ||
+           (ovPostInput.AutoModeRule != nullptr && ovPostInput.AutoModeRule->CoexistsWithLowerHud));
       const bool composeLowerHud =
           titleProfile.HasLowerHudRegions() &&
           hudOverlayOnNow &&
@@ -2162,10 +2403,10 @@ bool NativeA32WindowSession::RunFrame() {
           (!titleProfile.BottomScreenAutoHideAfterBoot ||
            bottomScreenAutoHiddenAfterBoot || bottomScreenManualToggled) &&
           !ovPostInput.ModalOpen &&
-          !ovPostInput.CornerVisible;
+          (!ovPostInput.CornerVisible || cornerMinimapCoexistPost);
       widescreenFilterStorage->SetLowerHudComposeEnabled(composeLowerHud);
       widescreenFilterStorage->SetPreserveLowerScreenDuringCompose(
-          titleNativeOverlay.Enabled());
+          titleNativeOverlay.Enabled() || (composeLowerHud && cornerMinimapCoexistPost));
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPostInput.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
@@ -2392,19 +2633,24 @@ bool NativeA32WindowSession::RunFrame() {
       : Fast::Renderer3ds::PicaPreparationStatus{};
   {
     // Hold the boot loading screen briefly while installed HD texture packs
-    // finish indexing and decoding their initial boot/intro/title prewarm set
-    // on parallel workers (capped at 8 s so a slow card can never hang boot).
+    // finish indexing and decoding their critical blocking boot set (title
+    // seeds + UI sheets; non-UI 3D prewarm entries continue decoding in the
+    // background). Capped at 2.0 s so a slow card can never stall boot.
     static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
+    static bool sPackPrewarmDoneRecorded = false;
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
     uint32_t packDone = 0U;
     uint32_t packTotal = 0U;
-    if (elapsedMs < 8000 &&
+    if (elapsedMs < 2000 &&
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
             packDone, packTotal)) {
       preparationStatus.Parts += static_cast<size_t>(packTotal);
       preparationStatus.PreparedParts += static_cast<size_t>(packDone);
       preparationStatus.ProgramsReady = false;
+    } else if (!sPackPrewarmDoneRecorded) {
+      sPackPrewarmDoneRecorded = true;
+      (void)Sm3dlNativeGame::RecordBootTimelineStage("pack_prewarm_done");
     }
   }
   if (preparationScreen.HoldsGuest(preparationStatus,
@@ -2423,12 +2669,21 @@ bool NativeA32WindowSession::RunFrame() {
     } else {
       gui->CheckSaveCvars();
     }
+    const auto prepNowBeforeSubmit = std::chrono::steady_clock::now();
+    const auto prepFrameDeadline = std::min(
+        prepNowBeforeSubmit + std::chrono::microseconds(16667),
+        lastPresentationTime + std::chrono::microseconds(16667));
     renderStream.Submit([&] { window.EndFrame(); }, true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
     renderStream.Submit([&] {
       realtimePacer.ResetDeadline();
       ResetRenderHeadroomTiming();
     });
+    // Pace preparation frames smoothly at 60 Hz without stacking an extra 15 ms
+    // sleep on top of VSync (which halved Switch preparation FPS to 30 Hz).
+    const auto prepNow = std::chrono::steady_clock::now();
+    if (prepNow < prepFrameDeadline) {
+      std::this_thread::sleep_until(prepFrameDeadline);
+    }
     lastPresentationTime = std::chrono::steady_clock::now();
     lastCompletedFrameTime = lastPresentationTime;
     return true;
@@ -2450,14 +2705,30 @@ bool NativeA32WindowSession::RunFrame() {
     if (!hostServicesStorage.has_value() || hostServicesStorage->LcdForceBlack()) return 0U;
     const auto topFramebuffer = hostServicesStorage->TopFramebuffer();
     if (!topFramebuffer.has_value()) return 0U;
+    uint32_t matchedTopAddress = topFramebuffer->AddressLeft;
     auto selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
         displayTransfersByOutput, topFramebuffer->AddressLeft);
     if (selected == displayTransfersByOutput.end() &&
         topFramebuffer->AddressRight != topFramebuffer->AddressLeft) {
       selected = Sm3dlNativeGame::FindSm3dlFramebufferTransfer(
           displayTransfersByOutput, topFramebuffer->AddressRight);
+      matchedTopAddress = topFramebuffer->AddressRight;
     }
-    return selected != displayTransfersByOutput.end() ? selected->second.CompletionId : 0U;
+    if (selected == displayTransfersByOutput.end()) return 0U;
+    const uint32_t excludeTopAddress =
+        (topFramebuffer->AddressRight != 0U &&
+         topFramebuffer->AddressRight != topFramebuffer->AddressLeft)
+            ? ((matchedTopAddress == topFramebuffer->AddressLeft)
+                   ? topFramebuffer->AddressRight
+                   : topFramebuffer->AddressLeft)
+            : 0U;
+    const bool candidateTopWithheld =
+        widescreenFilterStorage.has_value() &&
+        widescreenFilterStorage->HasWithheldUpperTransferFor(matchedTopAddress);
+    return Sm3dlNativeGame::ResolveMonotonicTopTransferCompletionId(
+        displayTransfersByOutput, matchedTopAddress, selected->second,
+        candidateTopWithheld, lastSelectedTopTransferCompletionId,
+        topDisplayOutputs, excludeTopAddress);
   };
   if (continuedGuestRefresh) {
     ++guestRefreshesRunThisPass;
@@ -2465,7 +2736,7 @@ bool NativeA32WindowSession::RunFrame() {
     Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::GuestRefresh);
     RunGuestRefresh(hostFrameGuestStart, /*loadBoostCatchingUp=*/true);
     const uint64_t completionAfter = currentTopTransferCompletionId();
-    lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
+    lastRefreshCompletedStep = completionAfter > completionBefore;
     if (lastRefreshCompletedStep) ++stepsCompletedThisPass;
     ++frameCount;
   }
@@ -2542,7 +2813,7 @@ bool NativeA32WindowSession::RunFrame() {
       RunGuestRefresh(hostFrameGuestStart, loadBoostCatchingUp, pairPlan.Active);
       halfStepArmed = false;
       const uint64_t completionAfter = currentTopTransferCompletionId();
-      lastRefreshCompletedStep = completionAfter != 0U && completionAfter != completionBefore;
+      lastRefreshCompletedStep = completionAfter > completionBefore;
       if (lastRefreshCompletedStep) {
         ++stepsCompletedThisPass;
         Sm3dlA32Window::CommitCoopExtraPortSteps();
@@ -2593,7 +2864,7 @@ bool NativeA32WindowSession::RunFrame() {
       UpdateTitleCheats(process.Memory());
     }
     if (presentHostFrame) {
-      drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
+      drawTitleOverlay();
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::PresentVisual);
       PresentVisualFrame(presentationElapsedSeconds, visualInterpolationAlpha);
     }
@@ -2833,8 +3104,23 @@ bool NativeA32WindowSession::RunFrame() {
         const auto activeLayoutPost = Sm3dlNativeGame::ResolveActiveOverlayLayout(
             titleProfile, bottomScreenOverlayTabs, ovPost.BootPhase,
             ovPost.AutoModeRule, upperModalPanelNow);
+        const auto *modalCropSpecPost =
+            (ovPost.AutoModalActive && ovPost.AutoModeRule != nullptr &&
+             ovPost.AutoModeRule->CardSpec.HasCrop())
+                ? &ovPost.AutoModeRule->CardSpec
+                : nullptr;
+        const float modalLogicalWPost =
+            modalCropSpecPost != nullptr
+                ? static_cast<float>(modalCropSpecPost->CropRight -
+                                     modalCropSpecPost->CropLeft)
+                : 320.0F;
+        const float modalLogicalHPost =
+            modalCropSpecPost != nullptr
+                ? static_cast<float>(modalCropSpecPost->CropBottom -
+                                     modalCropSpecPost->CropTop)
+                : 240.0F;
         const auto splitLayout = ::Sm3dl::Renderer::PlaceUiOverlayLayout(
-            width, height, 320.0F, 240.0F,
+            width, height, modalLogicalWPost, modalLogicalHPost,
             upperScreenLogicalW, upperScreenLogicalH, activeLayoutPost);
         const auto &overlayRect = splitLayout.LowerRect;
         if (overlayRect.Valid()) {
@@ -3003,8 +3289,12 @@ bool NativeA32WindowSession::RunFrame() {
       hideHudPostInput, Sm3dlNativeGame::SettingsMenuRuntime::IsOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen(),
       Sm3dlNativeGame::SettingsMenuRuntime::HudScale());
-  // Ensure title/settings overlay still draws if no host frame presented.
-  drawTitleAndSettingsOverlay(preTitleUiOverlaySeconds);
+  // Ensure title overlay runs if no host frame presented, then draw settings
+  // menu and bottom-left toasts AFTER both pre-present and post-present
+  // DrawMenuShortcutHint calls so toasts always stack cleanly above the live
+  // [L3]+[R3] Settings pill on frame 1 and every subsequent frame.
+  drawTitleOverlay();
+  drawSettingsOverlay(preTitleUiOverlaySeconds);
   // The first frames render under the preparation screen.
   if (guiFrameActive) {
     if (postButtonHints.HasVisible) {
@@ -3302,7 +3592,9 @@ bool NativeA32WindowSession::RunFrame() {
         inputLatency.StepPresented(pollTime, leadMode == 0, swappedAt);
       }
     } else if (stepPicture) {
-      inputLatency.SingleStepPresented(pollTime, leadMode, swappedAt);
+      const int effectiveLeadMode =
+          (leadMode == 1 && !latestVisualTransitionContinuous) ? 2 : leadMode;
+      inputLatency.SingleStepPresented(pollTime, effectiveLeadMode, swappedAt);
     } else if (presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
                presentedKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced)) {
       inputLatency.SingleInBetweenPresented(swappedAt);
@@ -3630,6 +3922,7 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(std::move(toast));
       }
     }
+    ServiceAutoSavestate(presentationElapsedSeconds, hostGuiVisible);
   }
   {
     if (Sm3dlNativeGame::ShouldCaptureNativeA32AutomatedState(

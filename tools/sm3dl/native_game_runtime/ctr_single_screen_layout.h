@@ -291,6 +291,46 @@ enum class CtrSingleScreenScene : uint8_t {
 };
 inline constexpr size_t kCtrSingleScreenSceneCount = 13;
 
+// The 3DS 3D slider the runtime reports for the title's stereo sway (Akokoo
+// rc.9 item 7). The title sets up its camera before it is recognised, so the
+// slider is up from boot and while the title is shown. The boot window used to
+// end only when the Title scene itself was seen: a session that never showed a
+// recognised Title (quick resume or a save state at boot, a title screen the
+// composer did not classify) kept the slider at 1 for good, and the game then
+// drew its 3D indicator at the bottom right of the upper screen and turned
+// D-pad Up / Down into its 3D view toggle. Now any scene that can only come
+// after the title (title, file select, file info, map, course, their pauses,
+// game over, photo album) also ends the boot window. Unknown, Menu, Dialog and
+// Window can appear before the title (boot notices) and do not.
+[[nodiscard]] constexpr bool CtrSceneEndsTitleSliderBootWindow(CtrSingleScreenScene scene) noexcept {
+    switch (scene) {
+        case CtrSingleScreenScene::Title:
+        case CtrSingleScreenScene::FileSelect:
+        case CtrSingleScreenScene::FileInfo:
+        case CtrSingleScreenScene::Map:
+        case CtrSingleScreenScene::MapPause:
+        case CtrSingleScreenScene::Course:
+        case CtrSingleScreenScene::Pause:
+        case CtrSingleScreenScene::TitleMenu:
+        case CtrSingleScreenScene::PhotoAlbumMenu:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct CtrTitleSliderLatch {
+    bool BootWindowOver = false;
+    // Returns whether the 3D slider should be up this step.
+    [[nodiscard]] constexpr bool Update(CtrSingleScreenScene scene, bool parallaxEnabled,
+                                        bool parallaxActive) noexcept {
+        if (CtrSceneEndsTitleSliderBootWindow(scene)) {
+            BootWindowOver = true;
+        }
+        return parallaxActive || (parallaxEnabled && !BootWindowOver);
+    }
+};
+
 [[nodiscard]] std::string_view CtrSingleScreenSceneName(CtrSingleScreenScene scene) noexcept;
 // "menu", "course", "pause", "map", "dialog", "map_pause", "title_menu", "window", "title", "file_select", "file_info", "photo_album", "unknown"; false for anything else.
 [[nodiscard]] bool ParseCtrSingleScreenScene(std::string_view name, CtrSingleScreenScene& scene) noexcept;
@@ -459,6 +499,8 @@ struct CtrUpperScreenPlacement {
 // leaving menus, dialogs, pauses, and result tallies untouched.
 // vertexCount: draw's vertex count (0 when unknown), used on FileSelect/FileInfo
 // to distinguish multi-glyph COPY/DELETE header banners from the full logo.
+struct CtrUpperPanelScaleConfig;
+
 [[nodiscard]] CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                                  const CtrLowerScreenRect& upperBounds,
                                                                  uint16_t textureWidth = 0,
@@ -468,7 +510,13 @@ struct CtrUpperScreenPlacement {
                                                                  bool courseResultTransition = false,
                                                                  float hudScale = 1.0F,
                                                                  bool hideHud = false,
-                                                                 uint32_t vertexCount = 0U) noexcept;
+                                                                 uint32_t vertexCount = 0U,
+                                                                 const CtrUpperPanelScaleConfig* panelScale = nullptr,
+                                                                 bool titleCenteredLogo = false,
+                                                                 bool upperCurtainActive = false,
+                                                                 float upperCurtainCenterX = kCtrUpperScreenWidth * 0.5F,
+                                                                 float titleLogoBlend = 1.0F,
+                                                                 bool titleLogoPiece = false) noexcept;
 
 // Fullscreen binocular/cannon scope mask (GameTelescope PicFilterL/PicFilterR
 // and GameCannonScope PicFilter: textured 64x64 MyCannon.bclim stretched past
@@ -496,7 +544,8 @@ struct CtrUpperScreenPlacement {
     const CtrLowerScreenRect& upperBounds,
     const CtrLowerScreenRect& modalFrameBounds,
     uint16_t textureWidth, uint16_t textureHeight,
-    bool textureEnabled, uint32_t vertexCount) noexcept;
+    bool textureEnabled, uint32_t vertexCount,
+    float bannerScale = 0.0F) noexcept;
 
 // The game's cutscene frame (CinemaFrame: black bars along the top and the
 // bottom edge of the upper screen, one draw of two quads), from a piece's
@@ -642,5 +691,220 @@ struct CtrTitleParallaxConfig {
 //   "sway" / "gentle"  -> gentle centered sway (0.35x, latched once per frame)
 //   "<positive float>" -> custom sway amplitude clamped to [0, 1.5]
 [[nodiscard]] CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept;
+
+// Switch-proportion scales for upper-screen 2D panels (Akokoo rc.9 item 8).
+// Bounds read from the game's own .bclyt files with
+// tools/dev/inspect_3ds_layouts.py (upper-screen pixels, 400x240, top-left):
+//  - TitleLogo.bclyt: the logo pictures PicDepth1/2A/2B/3A/4A/4B/5A/5B and PicTM
+//    span x 55.5..363.6, y 13.2..235.9 in the layout's static pose (the Title
+//    pane is moved in by its animation, so the logo is told apart by its
+//    textures, not its place). Textures (PICA format): 256x16 ETC1A4 (13),
+//    256x128 LA4 (9), 256x32 LA4, 128x64 LA4, 64x64 A8 (8), 64x64 LA4,
+//    256x128 A8, 256x64 A8, 16x8 ETC1A4 (TM).
+//  - WindowSave.bclyt ("game saved"): window x -11.2..411.2, y 14.4..225.6,
+//    shadow x -19.7..419.7, y 7.8..240.2, text x 53.7..346.3, y 95.0..145.0.
+//  - WindowInterval.bclyt ("take a break"): window x 8..392, y 24..216, text
+//    x 41..359, y 95..153. Both windows: 9-slice quads of MyWindow 16x16
+//    RGBA5551 (2) and MyWindowShadow 16x16 ETC1A4, centred on (200, 120).
+//  - CounterMarioInfo.bclyt (lives 'x N' of the level intro/result screen):
+//    text x 148..252, y 105.5..134.5, centred on (200, 120).
+// A scale of 1 (the default of every field) changes nothing.
+struct CtrUpperPanelScaleConfig {
+    float TitleLogo = 1.0F;   // e.g. 0.75 for a Switch-sized logo
+    float Banner = 1.0F;      // "game saved" / "take a break" windows and their text
+    float IntroCounter = 1.0F; // coin and life counters of the intro/result screen
+};
+
+// Parse an upper-panel scale override (e.g. "0.75", "75%", "1") clamped to [0.5, 1.0].
+[[nodiscard]] constexpr float ParseCtrUpperPanelScale(std::string_view text, float fallback) noexcept {
+    const auto isSpace = [](char c) constexpr noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!text.empty() && isSpace(text.front())) text.remove_prefix(1U);
+    while (!text.empty() && isSpace(text.back())) text.remove_suffix(1U);
+    if (text.empty()) return fallback;
+    bool isPercent = false;
+    if (text.back() == '%') {
+        isPercent = true;
+        text.remove_suffix(1U);
+        while (!text.empty() && isSpace(text.back())) text.remove_suffix(1U);
+    }
+    if (text.empty()) return fallback;
+    double value = 0.0;
+    double frac = 0.1;
+    bool seenDot = false;
+    bool seenDigit = false;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') {
+            seenDigit = true;
+            const double d = static_cast<double>(c - '0');
+            if (!seenDot) value = value * 10.0 + d;
+            else { value += d * frac; frac *= 0.1; }
+        } else if (c == '.' && !seenDot) {
+            seenDot = true;
+        } else {
+            return fallback;
+        }
+    }
+    if (!seenDigit || !(value > 0.0)) return fallback;
+    if (isPercent || value >= 10.0) value /= 100.0;
+    const float f = static_cast<float>(value);
+    return f < 0.5F ? 0.5F : (f > 1.0F ? 1.0F : f);
+}
+
+enum class CtrUpperPanelKind : uint8_t { None, TitleLogo, Banner, IntroCounter };
+
+struct CtrUpperPanelScale {
+    CtrUpperPanelKind Kind = CtrUpperPanelKind::None;
+    float Scale = 1.0F;
+    float PivotX = 0.0F;
+    float PivotY = 0.0F;
+};
+
+inline constexpr float kCtrTitleLogoPivotX = (55.46F + 363.58F) * 0.5F;
+inline constexpr float kCtrTitleLogoPivotY = (13.15F + 235.90F) * 0.5F;
+inline constexpr float kCtrUpperPanelPivotX = 200.0F;
+inline constexpr float kCtrUpperPanelPivotY = 120.0F;
+
+[[nodiscard]] constexpr bool IsCtrTitleLogoTexture(uint16_t w, uint16_t h, uint8_t fmt) noexcept {
+    return (w == 256U && h == 16U && fmt == 13U) || (w == 256U && h == 128U && (fmt == 9U || fmt == 8U)) ||
+           (w == 256U && h == 32U && fmt == 9U) || (w == 128U && h == 64U && fmt == 9U) ||
+           (w == 64U && h == 64U && (fmt == 8U || fmt == 9U)) || (w == 256U && h == 64U && fmt == 8U) ||
+           (w == 16U && h == 8U && fmt == 13U);
+}
+
+[[nodiscard]] constexpr bool IsCtrWindowFrameTexture(uint16_t w, uint16_t h, uint8_t fmt) noexcept {
+    return w == 16U && h == 16U && (fmt == 2U || fmt == 13U);
+}
+
+// One upper-screen 2D draw: which panel it belongs to and how to scale it.
+// `bannerFrameSeen` is true when a window frame draw was seen in the same or
+// the previous frame (so the window's text, drawn from a font sheet, follows
+// its frame). `introScreen` is the caller's knowledge that the level
+// intro/result screen is up. Font draws outside a panel stay at 1.
+[[nodiscard]] constexpr bool IsCtrCenteredTitleLogoTail(
+    const CtrLowerScreenRect& upper, uint16_t texW, uint16_t texH) noexcept {
+    return texW == 64U && texH == 64U &&
+           upper.Left >= 275.0F && upper.Right <= 375.0F &&
+           upper.Top >= 95.0F && upper.Bottom <= 195.0F &&
+           upper.Width() >= 55.0F && upper.Height() >= 55.0F;
+}
+
+// Estimate pan1 Title's uniform animation scale [0.5 .. 1.0] from any
+// TitleLogo.bclyt picture piece (PicDepth1/2A/2B/3A/4A/4B/5A/5B and PicTM)
+// using its exact static 1.0x pane bounds in TitleLogo.bclyt. Returns 0.0F
+// if the draw does not match a TitleLogo picture piece's size/aspect/region.
+[[nodiscard]] constexpr float EstimateCtrTitleLogoNativeScale(
+    const CtrLowerScreenRect& upper, uint16_t texW, uint16_t texH) noexcept {
+    const float w = upper.Width();
+    const float h = upper.Height();
+    if (w <= 1.0F || h <= 1.0F) return 0.0F;
+    if (upper.Left < 35.0F || upper.Right > 415.0F || upper.Top < 5.0F || upper.Bottom > 255.0F) {
+        return 0.0F;
+    }
+    float refW = 0.0F;
+    float refH = 0.0F;
+    if (texW == 64U && texH == 64U) {
+        // PicDepth4A / PicDepth4B (tanooki tail): 71.1x71.1 at 1.0x, 35.6x35.6 at 0.5x.
+        if (upper.Left < 270.0F || upper.Top < 90.0F || upper.Bottom > 235.0F) return 0.0F;
+        refW = 71.1F;
+        refH = 71.1F;
+    } else if (texW == 256U && texH == 128U) {
+        // PicDepth5A (284.4x142.2) / PicDepth2A (281.6x140.8).
+        refW = 283.0F;
+        refH = 141.5F;
+    } else if (texW == 256U && texH == 64U) {
+        // PicDepth5B ("3D LAND" lower half): 284.4x71.1.
+        refW = 284.4F;
+        refH = 71.1F;
+    } else if (texW == 128U && texH == 64U) {
+        // PicDepth3A ("SUPER"): 140.8x70.4.
+        refW = 140.8F;
+        refH = 70.4F;
+    } else if (texW == 256U && texH == 32U) {
+        // PicDepth2B: 281.6x35.2.
+        refW = 281.6F;
+        refH = 35.2F;
+    } else if (texW == 256U && texH == 16U) {
+        // PicDepth1: 281.6x17.6 rotated 8 deg in TitleLogo.bclyt -> 281.3x56.6 AABB at 1.0x
+        // (also accept unrotated 281.6x17.6 for synthetic tests).
+        const bool rotatedAabb = h > 22.0F;
+        refW = rotatedAabb ? 281.3F : 281.6F;
+        refH = rotatedAabb ? 56.6F : 17.6F;
+    } else if (texW == 16U && texH == 8U) {
+        // PicTM: 17.6x8.8 rotated 8 deg in TitleLogo.bclyt -> 18.65x11.16 AABB at 1.0x
+        // (also accept unrotated 17.6x8.8 with relaxed height ratio).
+        if (upper.Left < 280.0F || upper.Top < 100.0F || upper.Bottom > 210.0F) return 0.0F;
+        const float sx = w / 18.65F;
+        const float sy = h / 11.16F;
+        if (sx < 0.40F || sx > 1.15F || sy < 0.30F || sy > 1.25F) return 0.0F;
+        return sx;
+    } else {
+        return 0.0F;
+    }
+    const float sx = w / refW;
+    const float sy = h / refH;
+    if (sx < 0.40F || sx > 1.15F || sy < 0.40F || sy > 1.15F) return 0.0F;
+    const float ratio = sx / sy;
+    if (ratio < 0.85F || ratio > 1.18F) return 0.0F;
+    return (sx + sy) * 0.5F;
+}
+
+// Smoothstep blend for Switch-proportioned TitleLogo scaling as pan1 Title
+// animates from centered (nativeScale = 1.0) to the bottom-right corner
+// (nativeScale = 0.5 in TitleLogo_Appear.bclan). Keeps all TitleLogo pieces
+// unified and shrinking monotonically with zero horizontal split or scale pop.
+[[nodiscard]] constexpr float ComputeCtrTitleLogoScaleBlend(float nativeScale) noexcept {
+    if (!(nativeScale > 0.52F)) return 0.0F;
+    if (nativeScale >= 0.98F) return 1.0F;
+    const float u = (nativeScale - 0.52F) / (0.98F - 0.52F);
+    return u * u * (3.0F - 2.0F * u);
+}
+
+[[nodiscard]] constexpr bool IsCtrTitleLogoTextureSize(uint16_t w, uint16_t h) noexcept {
+    return (w == 256U && (h == 128U || h == 64U || h == 32U || h == 16U)) ||
+           (w == 128U && h == 64U) || (w == 64U && h == 64U) || (w == 16U && h == 8U);
+}
+
+// PICA200 GPUREG_TEXUNIT0_TYPE (0x08E) format codes for TitleLogo.bclyt pieces
+// (RGBA8=0, RGBA5551=2, RGBA4=4, A4=11, ETC1A4=13). Distinct from BCLIM format
+// codes in IsCtrTitleLogoTexture and never matches MessageFont/PictureFont sheets.
+[[nodiscard]] constexpr bool IsCtrTitleLogoPicaTexture(uint16_t w, uint16_t h, uint8_t picaFmt) noexcept {
+    const bool colorFmt = (picaFmt == 0U || picaFmt == 2U || picaFmt == 4U || picaFmt == 13U);
+    const bool alphaFmt = (picaFmt == 11U || picaFmt == 13U || picaFmt == 0U || picaFmt == 4U);
+    return (w == 256U && h == 16U && alphaFmt) ||
+           (w == 256U && h == 128U && (colorFmt || picaFmt == 11U)) ||
+           (w == 256U && h == 64U && colorFmt) ||
+           (w == 256U && h == 32U && colorFmt) ||
+           (w == 128U && h == 64U && colorFmt) ||
+           (w == 64U && h == 64U && colorFmt) ||
+           (w == 16U && h == 8U && alphaFmt);
+}
+
+[[nodiscard]] constexpr CtrUpperPanelScale CtrUpperPanelScaleFor(
+    const CtrUpperPanelScaleConfig& cfg, CtrSingleScreenScene scene, uint16_t texW, uint16_t texH, uint8_t fmt,
+    bool fontSheet, float left, float top, float right, float bottom, bool bannerFrameSeen,
+    bool introScreen) noexcept {
+    CtrUpperPanelScale out{};
+    const auto clampScale = [](float v) { return v < 0.5F ? 0.5F : (v > 1.0F ? 1.0F : v); };
+    const float cx = (left + right) * 0.5F;
+    const float cy = (top + bottom) * 0.5F;
+    if ((scene == CtrSingleScreenScene::Title || scene == CtrSingleScreenScene::Unknown) &&
+        !fontSheet && IsCtrTitleLogoTexture(texW, texH, fmt) &&
+        right - left < 400.0F) {
+        out = {CtrUpperPanelKind::TitleLogo, clampScale(cfg.TitleLogo), kCtrTitleLogoPivotX, kCtrTitleLogoPivotY};
+    } else if (!fontSheet && IsCtrWindowFrameTexture(texW, texH, fmt) && left >= -24.0F && right <= 424.0F &&
+               top >= 4.0F && bottom <= 244.0F && cx > 150.0F && cx < 250.0F && cy > 60.0F && cy < 180.0F) {
+        out = {CtrUpperPanelKind::Banner, clampScale(cfg.Banner), kCtrUpperPanelPivotX, kCtrUpperPanelPivotY};
+    } else if (fontSheet && bannerFrameSeen && left >= 36.0F && right <= 364.0F && top >= 90.0F &&
+               bottom <= 158.0F) {
+        out = {CtrUpperPanelKind::Banner, clampScale(cfg.Banner), kCtrUpperPanelPivotX, kCtrUpperPanelPivotY};
+    } else if (fontSheet && introScreen && left >= 140.0F && right <= 260.0F && top >= 100.0F &&
+               bottom <= 140.0F) {
+        out = {CtrUpperPanelKind::IntroCounter, clampScale(cfg.IntroCounter), kCtrUpperPanelPivotX,
+               kCtrUpperPanelPivotY};
+    }
+    return out;
+}
 
 } // namespace Sm3dlNativeGame

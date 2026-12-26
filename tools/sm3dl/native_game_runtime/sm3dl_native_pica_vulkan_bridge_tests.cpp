@@ -1816,6 +1816,15 @@ int main() {
         // discard superseded post-present primary snapshots.
         RecordingBackend skipBackend;
         Sm3dlNativeGame::Sm3dlPicaPresentationScheduler skipScheduler;
+        // Draw helper for the scheduler cases below: the base plan with its
+        // own submission id and colour target.
+        const auto MakeDrawPlan = [&plan](uint64_t submissionId, uint32_t colorAddress) {
+            auto draw = plan;
+            draw.SubmissionId = submissionId;
+            draw.State.Framebuffer.ColorPhysicalAddress = colorAddress;
+            return draw;
+        };
+        using FakePicaRenderBackend = RecordingBackend;
         auto drawBottom = plan;
         drawBottom.SubmissionId = 901U;
         auto drawTop = plan;
@@ -1969,6 +1978,103 @@ int main() {
                     skipScheduler.HasFreshNonPrimaryOutput(0x1835DC00U) &&
                     skipScheduler.FreshNonPrimaryTransferCount() == 3U,
                 "fresh non-primary display tracking must ignore raw texture copies and record triple-buffered lower outputs");
+
+        // 3d) Non-primary 240x400 linear upper LCD transfers (e.g. auxiliary/other-buffer
+        //     upper transfers not read by any draw) must be skipped during presentation
+        //     so they never allocate rogue DisplayImages that shadow 60 FPS direct scanout,
+        //     whereas tiled dontSwizzle copies must still execute.
+        {
+            const uint64_t subId = 920U;
+            auto drawAux = MakeDrawPlan(subId, 0x18000000U);
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission auxUpperTr = topTr;
+            auxUpperTr.CompletionId = 980U;
+            auxUpperTr.AfterDrawSubmissionId = subId;
+            auxUpperTr.OutputPhysicalAddress = 0x20803D90U;
+            auxUpperTr.Transfer.Flags = 0x00002000U;
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission tiledTr = topTr;
+            tiledTr.CompletionId = 981U;
+            tiledTr.AfterDrawSubmissionId = subId;
+            tiledTr.OutputPhysicalAddress = 0x20904000U;
+            tiledTr.Transfer.Flags = 0x00002020U; // dontSwizzle (tiled RTT blit)
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission mainUpperTr = topTr;
+            mainUpperTr.CompletionId = 982U;
+            mainUpperTr.AfterDrawSubmissionId = subId;
+            mainUpperTr.OutputPhysicalAddress = 0x20832BA0U;
+            mainUpperTr.Transfer.Flags = 0x00002000U;
+            skipScheduler.Capture(drawAux);
+            skipScheduler.Capture(auxUpperTr);
+            skipScheduler.Capture(tiledTr);
+            skipScheduler.Capture(mainUpperTr);
+            auto frameAux = skipScheduler.FinishFrame(mainUpperTr);
+            Require(frameAux.has_value(), "aux upper frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sampleAux;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frameAux, sampleAux),
+                    "aux upper sample missing");
+            skipScheduler.SetBottomDisplayTransferNeeded(false);
+            skipScheduler.BeginPresentation(920U);
+            Require(skipScheduler.Execute(
+                        skipBackend, sampleAux, 11U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(!skipScheduler.HasSnapshot(auxUpperTr, 11U) &&
+                        skipScheduler.HasSnapshot(tiledTr, 11U) &&
+                        skipScheduler.HasSnapshot(mainUpperTr, 11U),
+                    "non-primary linear upper LCD transfer must be skipped while tiled RTT copy and primary upper execute");
+        }
+
+        // 3e) NSMB2 World Map: the current upper LCD transfer targets a
+        //     triple-buffered framebuffer that GSP presents one frame later (so
+        //     it is not this sample's TopTransfer) and the lower screen is then
+        //     drawn into the SAME VRAM colour buffer. That upper transfer is the
+        //     only point its picture can be snapshotted: it must execute in order
+        //     instead of being skipped as a non-primary upper LCD transfer.
+        {
+            const uint64_t upperSub = 930U;
+            const uint64_t lowerSub = 931U;
+            auto drawUpper = MakeDrawPlan(upperSub, 0x18000000U);
+            auto drawLower = MakeDrawPlan(lowerSub, 0x18000000U);
+            drawUpper.State.Framebuffer.ColorWriteEnabled = true;
+            drawLower.State.Framebuffer.ColorWriteEnabled = true;
+            // Output framebuffers sit clear of every draw's colour/depth/texture
+            // range, so no draw reads them (TransferOutputRead stays false).
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission nextUpperTr = topTr;
+            nextUpperTr.CompletionId = 990U;
+            nextUpperTr.AfterDrawSubmissionId = upperSub;
+            nextUpperTr.OutputPhysicalAddress = 0x18400000U;
+            nextUpperTr.Transfer.Flags = 0x00002000U;
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission lowerTr = bottomTransfer;
+            lowerTr.CompletionId = 991U;
+            lowerTr.AfterDrawSubmissionId = lowerSub;
+            lowerTr.OutputPhysicalAddress = 0x18500000U;
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission presentedTr = topTr;
+            presentedTr.CompletionId = 992U;
+            presentedTr.AfterDrawSubmissionId = lowerSub;
+            presentedTr.OutputPhysicalAddress = 0x18300000U;
+            presentedTr.Transfer.Flags = 0x00002000U;
+            skipScheduler.Capture(drawUpper);
+            skipScheduler.Capture(nextUpperTr);
+            skipScheduler.Capture(drawLower);
+            skipScheduler.Capture(lowerTr);
+            skipScheduler.Capture(presentedTr);
+            auto frameShared = skipScheduler.FinishFrame(presentedTr);
+            Require(frameShared.has_value(), "shared triple-buffer frame missing");
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sampleShared;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frameShared, sampleShared),
+                    "shared triple-buffer sample missing");
+            skipScheduler.SetBottomDisplayTransferNeeded(true);
+            skipScheduler.BeginPresentation(930U);
+            Require(skipScheduler.Execute(
+                        skipBackend, sampleShared, 11U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                    error);
+            Require(skipScheduler.HasSnapshot(nextUpperTr, 11U) &&
+                        skipScheduler.HasSnapshot(lowerTr, 11U) &&
+                        skipScheduler.HasSnapshot(presentedTr, 11U),
+                    "non-primary upper LCD transfer whose shared colour target is overwritten later in the "
+                    "sample must execute in order (NSMB2 triple-buffered World Map)");
+        }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only
         //    primary upper-screen draws (no lower draws or clears) must NOT overwrite

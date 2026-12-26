@@ -138,7 +138,8 @@ fi
 
 if [ "$SD_SRC" != "$SD_DST" ] && [ -d "$SD_SRC/game" ]; then
   for f in "${GAME}_title_aot.so" sm3dl_title_aot.so code.bin exheader.bin romfs.bin \
-           "${GAME}_native_process_manifest.json" sm3dl_native_process_manifest.json; do
+           "${GAME}_native_process_manifest.json" sm3dl_native_process_manifest.json \
+           icon.jpg title.txt .extract-stamp.rust; do
     if [ -f "$SD_SRC/game/$f" ]; then
       cmp -s "$SD_SRC/game/$f" "$SD_DST/game/$f" 2>/dev/null || install -m 0644 "$SD_SRC/game/$f" "$SD_DST/game/$f"
     fi
@@ -149,6 +150,14 @@ if [ "$SD_SRC" != "$SD_DST" ] && [ -d "$SD_SRC/game" ]; then
     cmp -s "$ef" "$SD_DST/game/exefs/$bn" 2>/dev/null || install -m 0644 "$ef" "$SD_DST/game/exefs/$bn"
   done
   [ -f "$SD_SRC/resources.o2r" ] && install -m 0644 "$SD_SRC/resources.o2r" "$SD_DST/resources.o2r"
+fi
+
+# The NRO carries the placeholder res/switch/icon.jpg; splice the game's own
+# icon (game/icon.jpg, or one made from game/exefs/icon) into the SD copy, as the
+# setup tool and the OTA updater do. Only the copy on the virtual SD changes.
+if [ -f "$SD_DST/${GAME}.nro" ]; then
+  python3 "$SCRIPT_DIR/nro_icon.py" auto "$SD_DST/${GAME}.nro" "$SD_DST/game" "$SD_SRC/game" ||
+    echo "warning: could not splice the game icon into $SD_DST/${GAME}.nro" >&2
 fi
 
 if [ -n "$SAVEDATA" ] && [ -d "$SAVEDATA" ]; then
@@ -269,6 +278,7 @@ for _ in $(seq 1 20); do
   pgrep -f "$SD_DST/${GAME}\.nro" >/dev/null 2>&1 || break
   sleep 0.5
 done
+PRE_RYU_PIDS=" $( (pgrep -f "$SD_DST/${GAME}\.nro" 2>/dev/null || true) | tr '\n' ' ') "
 
 LOG="$OUT_DIR/ryujinx.log"
 LOG_ERR="$OUT_DIR/ryujinx.err.log"
@@ -291,7 +301,12 @@ OPEN_PID=$!
 
 RYU_PID=""
 for _ in $(seq 1 50); do
-  RYU_PID=$(pgrep -nf "$SD_DST/${GAME}\.nro" 2>/dev/null || true)
+  for _cand in $(pgrep -f "$SD_DST/${GAME}\.nro" 2>/dev/null || true); do
+    case "$PRE_RYU_PIDS" in
+      *" $_cand "*) ;;
+      *) RYU_PID="$_cand" ;;
+    esac
+  done
   [ -n "$RYU_PID" ] && break
   kill -0 "$OPEN_PID" 2>/dev/null || break
   sleep 0.2
@@ -314,15 +329,18 @@ osascript -l JavaScript -e "ObjC.import('AppKit'); var a = \$.NSRunningApplicati
       done
       sleep 0.2
       kill -TERM "$RYU_PID" 2>/dev/null || true
-      sleep 0.4
+      for _k in 1 2 3; do
+        kill -0 "$RYU_PID" 2>/dev/null || break
+        sleep 0.2
+      done
       kill -KILL "$RYU_PID" 2>/dev/null || true
       kill "$OPEN_PID" 2>/dev/null || true
-      sleep 0.3
+      sleep 0.2
       break
     fi
     if [ "$ticks" -ge "$max_ticks" ]; then
       kill -TERM "$RYU_PID" 2>/dev/null || true
-      sleep 0.8
+      sleep 0.6
       kill -KILL "$RYU_PID" 2>/dev/null || true
       kill "$OPEN_PID" 2>/dev/null || true
       break
@@ -336,6 +354,15 @@ WATCHER=$!
 wait "$OPEN_PID" 2>/dev/null || true
 kill "$WATCHER" 2>/dev/null || true
 wait "$WATCHER" 2>/dev/null || true
+# Reap Ryujinx if open -W returned before SIGKILL finished (prevents zombie MoltenVK processes).
+if [ -n "$RYU_PID" ] && [ "$RYU_PID" != "$OPEN_PID" ] && kill -0 "$RYU_PID" 2>/dev/null; then
+  kill -TERM "$RYU_PID" 2>/dev/null || true
+  for _k in 1 2 3; do
+    kill -0 "$RYU_PID" 2>/dev/null || break
+    sleep 0.15
+  done
+  kill -KILL "$RYU_PID" 2>/dev/null || true
+fi
 
 cp -f "$SD_DST"/shots/*.png "$OUT_DIR/shots/" 2>/dev/null || true
 cp -f "$SD_DST"/logs/*.txt "$SD_DST"/logs/*.jsonl "$SD_DST"/logs/stderr.log "$OUT_DIR/logs/" 2>/dev/null || true

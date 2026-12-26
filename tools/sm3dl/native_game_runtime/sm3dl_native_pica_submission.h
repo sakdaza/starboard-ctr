@@ -600,6 +600,9 @@ struct Sm3dlPicaDisplayTransferSubmission {
     // Native lines from the start of the render target at
     // InputPhysicalAddress to the transfer's source (SetSubRectDisplayTransfers).
     uint16_t InputLineOffset = 0;
+    // SetGpuRawCopyDisplayTransfers: the ordered raw-copy versions that own
+    // the source bytes; non-empty means the GPU derives the source from them.
+    std::vector<Fast::Renderer3ds::PicaTextureCopyReference> InputCopyReferences;
     // Visible LCD sub-rectangle inside a padded display transfer output
     // (portrait coordinates, post-scaling). All zeros mean the full transfer.
     uint16_t ScanoutCropX = 0;
@@ -636,6 +639,10 @@ struct Sm3dlPicaMemoryFillSubmission {
     uint32_t Value = 0;
     uint16_t Control = 0;
     std::optional<Sm3dlPicaInterruptId> Interrupt;
+    // Monotonic completion-stream watermark captured when this fill was
+    // submitted, used to preserve exact fill vs. display-transfer ordering when
+    // zero draws occur between them (e.g. a cleared blank screen sharing VRAM).
+    uint64_t OrderCompletionId = 0;
 };
 
 struct Sm3dlPicaSubmissionBatch {
@@ -708,6 +715,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // relative to the GPU render (a captured-screen transition shows the old
     // bytes instead of the frame).
     void SetGpuRawTextureCopies(bool enabled) noexcept { mGpuRawTextureCopies = enabled; }
+    // A tiled -> tiled display transfer (an optional 2x1/2x2 box downscale)
+    // whose source bytes are owned by GPU raw copies runs on the GPU too: its
+    // output becomes one more raw-copy producer and the guest gets its PPF at
+    // once, as from the CPU path. Off, such a transfer reads the copy back
+    // through a lazy guest-memory readback (a render-thread sync per span).
+    // Needs SetGpuRawTextureCopies and a backend that resolves
+    // PicaDisplayTransferView::InputCopyReferences (deko3d).
+    void SetGpuRawCopyDisplayTransfers(bool enabled) noexcept { mGpuRawCopyDisplayTransfers = enabled; }
     [[nodiscard]] bool DefersRawTextureCopies() const noexcept {
         return mDeferGpuBackedDisplayTransfers && mGpuRawTextureCopies && HasGuestWriteObservation();
     }
@@ -723,9 +738,12 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // (pixels, inclusive, before the move) outside which the draw shows
     // nothing: the element's measured bounds. Used by the tight clip
     // (config/single_screen_clip containing 2).
-    void SetNextDrawSourceClip(const Sm3dlPicaScissorState& clip) {
+    void SetNextDrawSourceClip(const Sm3dlPicaScissorState& clip, bool force = false) {
         mNextDrawSourceClip = clip;
         mNextDrawOverrideMask |= kOverrideSourceClip;
+        if (force) {
+            mNextDrawOverrideMask |= kOverrideForceSourceClip;
+        }
     }
     // The next submitted draw is clipped to this rectangle of the target it
     // is drawn to (PICA framebuffer pixels, inclusive), whatever its own
@@ -749,6 +767,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         mNextDrawWidePlacement = placement;
         mNextDrawWideCanvasShift = canvasShift;
         mNextDrawOverrideMask |= kOverrideWidescreen;
+    }
+    void SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain domain) noexcept {
+        mNextDrawCompositionDomain = domain;
+        mNextDrawOverrideMask |= kOverrideCompositionDomain;
     }
     // The next submitted draw has this row of its vertex shader's float
     // uniforms multiplied by `scale` in the packet the queue keeps (a
@@ -812,8 +834,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     }
     // The next submitted draw gets a dark outline of `guestPixels` drawn
     // under it from its own alpha (see Sm3dlPicaViewportState::GlyphOutline).
-    void SetNextDrawGlyphOutline(float guestPixels) noexcept {
+    void SetNextDrawGlyphOutline(float guestPixels, float gain = 1.0F) noexcept {
         mNextDrawGlyphOutline = guestPixels;
+        mNextDrawGlyphOutlineGain = gain;
         mNextDrawOverrideMask |= kOverrideGlyphOutline;
     }
     // Redirects the next submitted draw to write into a different physical
@@ -822,6 +845,28 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void SetNextDrawColorTarget(uint32_t colorPhysicalAddress) noexcept {
         mNextDrawColorTarget = colorPhysicalAddress;
         mNextDrawOverrideMask |= kOverrideColorTarget;
+    }
+    // Restricts the next non-indexed draw to a contiguous vertex subrange
+    // [VertexOffset + vertexOffsetAdd, VertexOffset + vertexOffsetAdd + vertexCount).
+    void SetNextDrawVertexSlice(uint32_t vertexOffsetAdd, uint32_t vertexCount) noexcept {
+        mNextDrawVertexOffsetAdd = vertexOffsetAdd;
+        mNextDrawVertexCount = vertexCount;
+        mNextDrawOverrideMask |= kOverrideVertexSlice;
+    }
+    // Overrides the decoded framebuffer height of the next submitted draw
+    // (used when lifting a 240x320 lower-screen HUD/subtitle draw onto a
+    // shared 240x400 upper render target).
+    void SetNextDrawFramebufferHeight(uint16_t height) noexcept {
+        mNextDrawFramebufferHeight = height;
+        mNextDrawOverrideMask |= kOverrideFramebufferHeight;
+    }
+    // Adds a fractional native-pixel offset to the next draw's viewport origin
+    // without touching scissor state (used to recenter subpixel-nudged
+    // fullscreen post-process/dim quads at high resolution scales).
+    void SetNextDrawViewportSubpixelShift(float shiftX, float shiftY) noexcept {
+        mNextDrawViewportSubpixelShiftX = shiftX;
+        mNextDrawViewportSubpixelShiftY = shiftY;
+        mNextDrawOverrideMask |= kOverrideViewportSubpixelShift;
     }
     // The next submitted draw reuses this already-decoded state (produced by
     // the single-screen composer from the exact same registers and Indexed
@@ -1089,6 +1134,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t BaseLevelContentHash = 0;
         uint64_t SourceWriteGeneration = 0;
         uint64_t LastVerifiedGlobalCert = 0;
+        uint64_t LastUsedSequence = 0;
         uint32_t CachedGuestAddress = 0;
         bool HasCachedGuestAddress = false;
     };
@@ -1130,6 +1176,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     void CollectCopyReferences(
         uint64_t drawSubmissionId, uint32_t physicalAddress, size_t byteCount,
         std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) const;
+    // SetGpuRawCopyDisplayTransfers: queues an eligible display transfer for
+    // the GPU (handled = true) or leaves it to the caller's CPU path.
+    bool TrySubmitRawCopyDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer,
+                                         uint32_t inputPhysical, bool& handled,
+                                         std::string* error);
 
     struct CertStampBatch {
         std::array<uint64_t*, 16> Targets{};
@@ -1188,26 +1239,33 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
                                  CertStampBatch &certStamps,
                                  std::string *error);
 
-    static constexpr uint16_t kOverrideViewport = 1U << 0U;
-    static constexpr uint16_t kOverrideSourceClip = 1U << 1U;
-    static constexpr uint16_t kOverrideTargetClip = 1U << 2U;
-    static constexpr uint16_t kOverrideFlatRows = 1U << 3U;
-    static constexpr uint16_t kOverrideWidescreen = 1U << 4U;
-    static constexpr uint16_t kOverrideUniformRow = 1U << 5U;
-    static constexpr uint16_t kOverrideRowAdd = 1U << 6U;
-    static constexpr uint16_t kOverrideScaledComponents = 1U << 7U;
-    static constexpr uint16_t kOverrideProjectionRows = 1U << 8U;
-    static constexpr uint16_t kOverrideBlendDim = 1U << 9U;
-    static constexpr uint16_t kOverrideBottomScrim = 1U << 10U;
-    static constexpr uint16_t kOverrideColorTarget = 1U << 11U;
-    static constexpr uint16_t kOverrideGlyphOutline = 1U << 12U;
-    static constexpr uint16_t kOverrideUniformMask =
+    static constexpr uint32_t kOverrideViewport = 1U << 0U;
+    static constexpr uint32_t kOverrideSourceClip = 1U << 1U;
+    static constexpr uint32_t kOverrideTargetClip = 1U << 2U;
+    static constexpr uint32_t kOverrideFlatRows = 1U << 3U;
+    static constexpr uint32_t kOverrideWidescreen = 1U << 4U;
+    static constexpr uint32_t kOverrideUniformRow = 1U << 5U;
+    static constexpr uint32_t kOverrideRowAdd = 1U << 6U;
+    static constexpr uint32_t kOverrideScaledComponents = 1U << 7U;
+    static constexpr uint32_t kOverrideProjectionRows = 1U << 8U;
+    static constexpr uint32_t kOverrideBlendDim = 1U << 9U;
+    static constexpr uint32_t kOverrideBottomScrim = 1U << 10U;
+    static constexpr uint32_t kOverrideColorTarget = 1U << 11U;
+    static constexpr uint32_t kOverrideGlyphOutline = 1U << 12U;
+    static constexpr uint32_t kOverrideForceSourceClip = 1U << 13U;
+    static constexpr uint32_t kOverrideVertexSlice = 1U << 14U;
+    static constexpr uint32_t kOverrideFramebufferHeight = 1U << 15U;
+    static constexpr uint32_t kOverrideViewportSubpixelShift = 1U << 16U;
+    static constexpr uint32_t kOverrideCompositionDomain = 1U << 17U;
+    static constexpr uint32_t kOverrideUniformMask =
         kOverrideUniformRow | kOverrideRowAdd | kOverrideScaledComponents |
         kOverrideProjectionRows;
-    static constexpr uint16_t kOverrideStateMask =
+    static constexpr uint32_t kOverrideStateMask =
         kOverrideViewport | kOverrideTargetClip | kOverrideFlatRows |
         kOverrideWidescreen | kOverrideBlendDim | kOverrideBottomScrim |
-        kOverrideColorTarget | kOverrideGlyphOutline;
+        kOverrideColorTarget | kOverrideGlyphOutline | kOverrideVertexSlice |
+        kOverrideFramebufferHeight | kOverrideViewportSubpixelShift |
+        kOverrideCompositionDomain;
 
     Sm3dlPicaPhysicalMemoryView mMemory;
     mutable std::mutex mQueueMutex;
@@ -1244,7 +1302,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mDeferGpuBackedDisplayTransfers = false;
     bool mSubRectDisplayTransfers = false;
     bool mGpuRawTextureCopies = true;
-    uint16_t mNextDrawOverrideMask = 0U;
+    bool mGpuRawCopyDisplayTransfers = false;
+    uint32_t mNextDrawOverrideMask = 0U;
     Sm3dlPicaViewportState mNextDrawViewport{};
     Sm3dlPicaScissorState mNextDrawSourceClip{};
     Sm3dlPicaScissorState mNextDrawTargetClip{};
@@ -1266,7 +1325,14 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     float mNextDrawBottomScrimAlpha = 0.0F;
     float mNextDrawBottomScrimHeightFrac = 0.0F;
     float mNextDrawGlyphOutline = 0.0F;
+    float mNextDrawGlyphOutlineGain = 1.0F;
     uint32_t mNextDrawColorTarget = 0U;
+    uint32_t mNextDrawVertexOffsetAdd = 0U;
+    uint32_t mNextDrawVertexCount = 0U;
+    uint16_t mNextDrawFramebufferHeight = 0U;
+    float mNextDrawViewportSubpixelShiftX = 0.0F;
+    float mNextDrawViewportSubpixelShiftY = 0.0F;
+    Sm3dlPicaCompositionDomain mNextDrawCompositionDomain = Sm3dlPicaCompositionDomain::Unknown;
     const Sm3dlPicaDecodedDrawState* mNextDrawDecodedState = nullptr;
     bool mNextDisplayTransferSilent = false;
     uint32_t mNextDisplayTransferInputPhysical = 0U;
@@ -1366,6 +1432,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     TextureSnapshotCacheMap mTextureSnapshotCache;
     GeometrySnapshotCacheMap mGeometrySnapshotCache;
+    static constexpr size_t kTextureSnapshotCacheMaxBytes = 32U << 20;
+    static constexpr size_t kTextureSnapshotCacheMaxEntries = 2048U;
+    size_t mTextureSnapshotCacheBytes = 0U;
+    uint64_t mTextureSnapshotSequence = 0U;
+    void EvictTextureSnapshotCacheIfNeeded();
     static constexpr size_t kVertexSpanMergeGapBytes = 4096U;
     static constexpr size_t kMaxVertexSpanBytes = 6U << 20;
     static constexpr size_t kMaxVertexSpanCacheBytes = 32U << 20;

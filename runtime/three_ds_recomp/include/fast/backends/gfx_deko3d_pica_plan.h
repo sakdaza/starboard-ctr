@@ -100,6 +100,45 @@ struct PicaSamplerKeyHash {
 
 constexpr uint32_t kMaxPicaMipLevels = 16U;
 
+// Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
+// "16" a level, anything else the default). Only filtered samplers with a
+// mip chain get it: surfaces seen at an angle (ground, walls, the texture
+// pack's 4K mip chains) stay sharp instead of blurring to a lower level.
+// Point-sampled and single-level samplers (pixel art, render-target copies,
+// UI without a chain) keep 1x, and a screen-aligned 2D quad samples the
+// same texels with or without it (its footprint is isotropic).
+inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
+
+[[nodiscard]] constexpr float ParsePicaAnisotropyLevel(std::string_view text) noexcept {
+    if (text.empty()) {
+        return kPicaDefaultMaxAnisotropy;
+    }
+    if (text[0] == '0') {
+        return 1.0F;
+    }
+    if (text.starts_with("16")) {
+        return 16.0F;
+    }
+    switch (text[0]) {
+    case '2':
+        return 2.0F;
+    case '4':
+        return 4.0F;
+    case '8':
+        return 8.0F;
+    default:
+        return kPicaDefaultMaxAnisotropy;
+    }
+}
+
+[[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(const PicaSamplerKey& key, float level) noexcept {
+    if (level <= 1.0F || !key.MinLinear || !key.MagLinear || key.Mip == PicaMipFilter::None ||
+        key.MaxLevel <= key.MinLevel) {
+        return 1.0F;
+    }
+    return level < 16.0F ? level : 16.0F;
+}
+
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
 [[nodiscard]] constexpr PicaSamplerKey MakePicaSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint32_t mipLevels) noexcept {
@@ -161,7 +200,7 @@ struct PicaTextureKey {
     bool MinLinear = false;
     bool MagLinear = false;
     bool MipLinear = false;
-    bool Upscaled = false;
+    uint8_t UpscaleMode = 0; // 0 = native, 1 = 2D UI upscale, 2 = 2D world artwork upscale
     int16_t LodBiasRaw = 0;
     uint8_t MinMipLevel = 0;
     uint8_t MaxMipLevel = 0;
@@ -196,7 +235,7 @@ struct PicaTextureKey {
                     (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
                     (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
                     (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
-                    (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)));
+                    (static_cast<uint32_t>(UpscaleMode) ^ static_cast<uint32_t>(other.UpscaleMode)));
             return diff == 0U;
         }
         const uint32_t diff =
@@ -210,7 +249,7 @@ struct PicaTextureKey {
             (static_cast<uint32_t>(MinLinear) ^ static_cast<uint32_t>(other.MinLinear)) |
             (static_cast<uint32_t>(MagLinear) ^ static_cast<uint32_t>(other.MagLinear)) |
             (static_cast<uint32_t>(MipLinear) ^ static_cast<uint32_t>(other.MipLinear)) |
-            (static_cast<uint32_t>(Upscaled) ^ static_cast<uint32_t>(other.Upscaled)) |
+            (static_cast<uint32_t>(UpscaleMode) ^ static_cast<uint32_t>(other.UpscaleMode)) |
             (static_cast<uint32_t>(static_cast<uint16_t>(LodBiasRaw)) ^
              static_cast<uint32_t>(static_cast<uint16_t>(other.LodBiasRaw))) |
             (static_cast<uint32_t>(MinMipLevel) ^ static_cast<uint32_t>(other.MinMipLevel)) |
@@ -230,7 +269,7 @@ struct PicaTextureKeyHash {
         mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
         mix((static_cast<uint64_t>(key.Format) << 24U) | (static_cast<uint64_t>(key.Type) << 16U) |
             (static_cast<uint64_t>(key.WrapS) << 8U) | key.WrapT);
-        mix((static_cast<uint64_t>(key.Upscaled) << 3U) | (static_cast<uint64_t>(key.MinLinear) << 2U) |
+        mix((static_cast<uint64_t>(key.UpscaleMode) << 3U) | (static_cast<uint64_t>(key.MinLinear) << 2U) |
             (static_cast<uint64_t>(key.MagLinear) << 1U) | static_cast<uint64_t>(key.MipLinear));
         mix((static_cast<uint64_t>(key.BorderColor) << 32U) |
             (static_cast<uint64_t>(static_cast<uint16_t>(key.LodBiasRaw)) << 16U) |
@@ -241,7 +280,7 @@ struct PicaTextureKeyHash {
 
 [[nodiscard]] constexpr PicaTextureKey MakePicaTextureKey(const Renderer3ds::PicaTextureView& texture,
                                                           uint64_t contentHash,
-                                                          bool upscaled = false) noexcept {
+                                                          uint8_t upscaleMode = 0U) noexcept {
     const uint32_t borderColor =
         (MapPicaWrap(texture.NativeWrapS) == PicaWrap::ClampToBorder ||
          MapPicaWrap(texture.NativeWrapT) == PicaWrap::ClampToBorder)
@@ -249,7 +288,7 @@ struct PicaTextureKeyHash {
             : 0U;
     return {contentHash,         texture.PhysicalAddress, texture.Width,     texture.Height,
             texture.NativeFormat, texture.NativeType,     texture.NativeWrapS, texture.NativeWrapT,
-            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaled,
+            texture.MinLinear,   texture.MagLinear,       texture.MipLinear, upscaleMode,
             texture.LodBiasRaw,  texture.MinMipLevel,     texture.MaxMipLevel, borderColor};
 }
 
@@ -310,9 +349,165 @@ struct PicaImageKeyHash {
 }
 
 [[nodiscard]] constexpr PicaImageKey MakePicaUpscaledImageKey(const Renderer3ds::PicaTextureView& texture,
-                                                              uint64_t contentHash) noexcept {
+                                                              uint64_t contentHash,
+                                                              uint8_t upscaleFlags = 0U,
+                                                              uint8_t upscaleScale = 0U) noexcept {
     return {contentHash, texture.Width, texture.Height, texture.NativeFormat, texture.NativeType,
-            1U,          0U,            0U,             false,                true};
+            1U,          upscaleFlags,  upscaleScale,   false,                true};
+}
+
+// Identity of one guest VRAM/FCRAM texture slot independent of its pixel bytes.
+// Used to recognize in-place animated/rewritten textures (such as NSMB2's 4 MiB
+// 1024x1024 course tileset atlas) so stale previous frames can be retired
+// immediately rather than accumulating dead copies until the 96 MiB LRU budget
+// fills up and evicts live scene textures.
+struct PicaTextureAddressKey {
+    uint32_t PhysicalAddress = 0;
+    uint16_t Width = 0;
+    uint16_t Height = 0;
+    uint8_t Format = 0;
+    uint8_t Type = 0;
+    uint8_t Levels = 0;
+    uint8_t MinLevel = 0;
+    uint8_t MaxLevel = 0;
+
+    bool operator==(const PicaTextureAddressKey&) const = default;
+};
+
+struct PicaTextureAddressKeyHash {
+    size_t operator()(const PicaTextureAddressKey& key) const noexcept {
+        uint64_t value = static_cast<uint64_t>(key.PhysicalAddress) * 0x9E3779B97F4A7C15ULL;
+        const auto mix = [&](uint64_t part) {
+            value ^= part + 0x9E3779B97F4A7C15ULL + (value << 6U) + (value >> 2U);
+        };
+        mix((static_cast<uint64_t>(key.Width) << 16U) | key.Height);
+        mix((static_cast<uint64_t>(key.Format) << 32U) | (static_cast<uint64_t>(key.Type) << 24U) |
+            (static_cast<uint64_t>(key.Levels) << 16U) | (static_cast<uint64_t>(key.MinLevel) << 8U) |
+            static_cast<uint64_t>(key.MaxLevel));
+        return static_cast<size_t>(value ^ (value >> 32U));
+    }
+};
+
+[[nodiscard]] constexpr PicaTextureAddressKey MakePicaTextureAddressKey(const Renderer3ds::PicaTextureView& texture,
+                                                                        uint32_t levels, uint8_t minLevel,
+                                                                        uint8_t maxLevel) noexcept {
+    return {texture.PhysicalAddress,
+            texture.Width,
+            texture.Height,
+            texture.NativeFormat,
+            texture.NativeType,
+            static_cast<uint8_t>(levels),
+            minLevel,
+            maxLevel};
+}
+
+// Per-address version budget for native textures rewritten in place:
+// - Small animated textures (e.g. 32x32..256x256 cycling over a few frames)
+//   keep up to 8 distinct hashes within 2 MiB so short animation loops stay
+//   100% cache-resident with zero re-decodes.
+// - Large dynamic textures (>= 2 MiB, e.g. 1024x1024 RGBA8 = 4 MiB) keep only
+//   the latest version so rewritten frames retire as soon as their GPU slot
+//   completes instead of bloating VRAM and thrashing LRU eviction.
+inline constexpr uint64_t kPicaDynamicAddressKeepBytes = 2ULL << 20;
+inline constexpr uint32_t kPicaDynamicAddressMaxVersions = 8U;
+
+[[nodiscard]] constexpr uint32_t PicaDynamicAddressMaxVersions(uint64_t entryBytes) noexcept {
+    if (entryBytes == 0U) {
+        return kPicaDynamicAddressMaxVersions;
+    }
+    if (entryBytes >= kPicaDynamicAddressKeepBytes) {
+        return 1U;
+    }
+    const uint64_t fit = kPicaDynamicAddressKeepBytes / entryBytes;
+    return static_cast<uint32_t>(std::min<uint64_t>(fit, kPicaDynamicAddressMaxVersions));
+}
+
+// A cached native image at `entryPhysicalAddress` may be superseded by a newer
+// version at `targetPhysicalAddress` only if it is a native image, has not been
+// shared/claimed by another guest address, and was not already used in the
+// current frame (older frames remain GPU-safe via RetireImage + kFramesInFlight).
+[[nodiscard]] constexpr bool CanSupersedeDynamicTextureVersion(bool isReplacement, bool isUpscaled,
+                                                               uint32_t entryPhysicalAddress,
+                                                               uint32_t targetPhysicalAddress,
+                                                               uint64_t lastUsedFrame,
+                                                               uint64_t currentFrame) noexcept {
+    return !isReplacement && !isUpscaled && targetPhysicalAddress != 0U &&
+           entryPhysicalAddress == targetPhysicalAddress && lastUsedFrame < currentFrame;
+}
+
+// Per-address stability tracking for title-opt-in 2D world texture upscaling:
+// - Waits until a world texture stays unchanged across multiple distinct frames
+//   before queuing async CPU upscaling, so 1-frame transient or per-frame
+//   rewritten animated VRAM atlases never enter the upscaler queue.
+// - Marks an address dynamically rewritten whenever its content hash changes
+//   again within kPicaWorldDynamicRewriteWindowFrames, excluding it until it
+//   remains static across kPicaWorldDynamicCooldownFrames (allowing clean
+//   recovery after level/area transitions that reuse the same guest address).
+inline constexpr uint64_t kPicaWorldUpscaleMinStableFrames = 6U;
+inline constexpr uint32_t kPicaWorldUpscaleMinObservedFrames = 4U;
+inline constexpr uint64_t kPicaWorldDynamicRewriteWindowFrames = 90U;
+inline constexpr uint64_t kPicaWorldDynamicCooldownFrames = 180U;
+
+struct PicaAddressStability {
+    uint64_t LastHash = 0U;
+    uint64_t FirstSeenFrame = 0U;
+    uint64_t LastSeenFrame = 0U;
+    uint64_t LastChangeFrame = 0U;
+    uint32_t ObservedFrames = 0U;
+    uint32_t RapidChanges = 0U;
+    bool Valid = false;
+};
+
+constexpr void ObservePicaAddressStability(PicaAddressStability& state, uint64_t contentHash,
+                                           uint64_t frame) noexcept {
+    if (!state.Valid) {
+        state.Valid = true;
+        state.LastHash = contentHash;
+        state.FirstSeenFrame = frame;
+        state.LastSeenFrame = frame;
+        state.LastChangeFrame = frame;
+        state.ObservedFrames = 1U;
+        state.RapidChanges = 0U;
+        return;
+    }
+    if (state.LastHash == contentHash) {
+        if (frame > state.LastSeenFrame) {
+            state.LastSeenFrame = frame;
+            if (state.ObservedFrames < 0xFFFFFFFFU) {
+                ++state.ObservedFrames;
+            }
+            if (state.RapidChanges > 0U && frame >= state.LastChangeFrame + kPicaWorldDynamicCooldownFrames) {
+                state.RapidChanges = 0U;
+            }
+        }
+        return;
+    }
+    if (frame <= state.LastChangeFrame + kPicaWorldDynamicRewriteWindowFrames) {
+        if (state.RapidChanges < 0xFFFFFFFFU) {
+            ++state.RapidChanges;
+        }
+    } else {
+        state.RapidChanges = 0U;
+    }
+    state.LastHash = contentHash;
+    state.FirstSeenFrame = frame;
+    state.LastSeenFrame = frame;
+    state.LastChangeFrame = frame;
+    state.ObservedFrames = 1U;
+}
+
+[[nodiscard]] constexpr bool IsPicaAddressDynamic(const PicaAddressStability& state, uint64_t frame) noexcept {
+    return state.Valid && state.RapidChanges > 0U &&
+           frame < state.LastChangeFrame + kPicaWorldDynamicCooldownFrames;
+}
+
+[[nodiscard]] constexpr bool IsPicaAddressStableForWorldUpscale(const PicaAddressStability& state,
+                                                                uint64_t contentHash, uint64_t frame) noexcept {
+    if (!state.Valid || state.LastHash != contentHash || IsPicaAddressDynamic(state, frame)) {
+        return false;
+    }
+    return state.ObservedFrames >= kPicaWorldUpscaleMinObservedFrames &&
+           frame >= state.FirstSeenFrame + kPicaWorldUpscaleMinStableFrames;
 }
 
 enum class PicaTextureUse : uint8_t {
@@ -1625,22 +1820,35 @@ inline void SetTexturePackLivePreviewBoost(bool active) noexcept {
 }
 
 constexpr uint32_t kNormalPackResolvesPerFrame = 2U;
+// Modern packs (use_new_hash=true, no legacy textures) hash raw PICA bytes in
+// ~5 us without CPU pixel decode, so queueing an entire newly entered room on
+// frame 0 avoids multi-frame trickle pop-in while keeping legacy packs paced.
+constexpr uint32_t kNormalModernPackResolvesPerFrame = 32U;
 constexpr uint32_t kUiMenuPackResolvesPerFrame = 24U;
+constexpr uint32_t kTransitionSyncPackResolvesPerFrame = 64U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
-constexpr uint64_t kNormalReplacementBytesPerFrame = 2ULL << 20;
+constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 8ULL << 20;
+constexpr uint64_t kTransitionSyncPackBytesPerFrame = 48ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live gameplay frames must never synchronously block waiting for texture-pack
 // PNG decoding. During boot/title/file-select transitions (preferSyncPack), keep
 // per-frame wait and upload budgets tight enough to avoid multi-frame hitches on
 // live 3D title animations while still upgrading boot-prewarmed UI promptly.
+// During hard scene/room transitions (black fades, RomFS load bursts, stage
+// changes), expand budgets to drain newly loaded 4K textures and missing shader
+// compiles behind the transition before revealing frame 1.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 6U;
 constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 8'000'000ULL;
+constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 8U;
+constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 16'000'000ULL;
+constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 24'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
-constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'000'000ULL;
+constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 5'000'000ULL;
+constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 6'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -1651,6 +1859,71 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
     return std::min(remainingMs, kPreferSyncUiPackWaitBudgetMs);
 }
+
+[[nodiscard]] constexpr uint32_t RemainingTransitionSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
+    if (usedWaitNsThisFrame >= kTransitionSyncPackFrameWaitBudgetNs) {
+        return 0U;
+    }
+    const uint64_t remainingNs = kTransitionSyncPackFrameWaitBudgetNs - usedWaitNsThisFrame;
+    const uint32_t remainingMs = static_cast<uint32_t>((remainingNs + 999'999ULL) / 1'000'000ULL);
+    return std::min(remainingMs, kTransitionSyncPackWaitBudgetMs);
+}
+
+[[nodiscard]] constexpr uint64_t RemainingTransitionShaderWaitNs(uint64_t spentNs) noexcept {
+    return spentNs >= kTransitionShaderCompileWaitBudgetNs ? 0U
+                                                           : (kTransitionShaderCompileWaitBudgetNs - spentNs);
+}
+
+// Tracks scene/room transition windows (opaque fades, RomFS load bursts, stage
+// or mode switches, initial boot/load) so the renderer synchronously drains
+// newly loaded 4K pack textures and missing shader stages behind transitions
+// instead of flashing low-res 3DS assets or invisible models on frame 1.
+struct SceneTransitionSyncSignals {
+    bool UpperFadeActive = false;
+    bool LoadingPhase = false;
+    bool StageChanged = false;
+    bool ModeChanged = false;
+    uint64_t FsReadBytesDelta = 0U;
+    uint64_t FsReadCallsDelta = 0U;
+};
+
+class SceneTransitionSyncTracker {
+  public:
+    static constexpr uint32_t kHoldFrames = 8U;
+    static constexpr uint64_t kFsBurstBytesThreshold = 128ULL << 10;
+    static constexpr uint64_t kFsBurstCallsThreshold = 12U;
+
+    [[nodiscard]] bool Observe(const SceneTransitionSyncSignals& signals) noexcept {
+        const bool fsBurst = signals.FsReadBytesDelta >= kFsBurstBytesThreshold ||
+                             signals.FsReadCallsDelta >= kFsBurstCallsThreshold;
+        const bool triggered = signals.UpperFadeActive || signals.LoadingPhase ||
+                               signals.StageChanged || signals.ModeChanged || fsBurst;
+        if (triggered) {
+            mHoldFrames = kHoldFrames;
+        } else if (mHoldFrames > 0U) {
+            --mHoldFrames;
+        }
+        // Only allow blocking texture/shader waits while the screen is hidden
+        // behind an opaque fade or loading phase; visible post-cutscene and
+        // live RomFS-burst frames drain replacements asynchronously so 60 FPS
+        // pacing never stalls for 100+ ms.
+        mBlockingWaitActive = signals.UpperFadeActive || signals.LoadingPhase;
+        return mHoldFrames > 0U;
+    }
+
+    void Trigger() noexcept { mHoldFrames = kHoldFrames; }
+    void Reset() noexcept {
+        mHoldFrames = 0U;
+        mBlockingWaitActive = false;
+    }
+    [[nodiscard]] bool Active() const noexcept { return mHoldFrames > 0U; }
+    [[nodiscard]] bool BlockingWaitActive() const noexcept { return mBlockingWaitActive; }
+    [[nodiscard]] uint32_t RemainingHoldFrames() const noexcept { return mHoldFrames; }
+
+  private:
+    uint32_t mHoldFrames = 0U;
+    bool mBlockingWaitActive = false;
+};
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;
@@ -1866,6 +2139,21 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     return !effectiveDepthTest;
 }
 
+// Pure draw-level gate for title-opt-in async upscaling of static unmipmapped
+// world/background/tileset textures. Separate from IsPica2dUiOrArtworkDrawPlan
+// so 3D-only FXAA/post-pass classification and HD texture pack UI flags stay
+// completely unchanged.
+[[nodiscard]] inline bool IsPicaWorldUpscaleDrawPlan(const Renderer3ds::PicaDrawView& draw, bool is2dUi,
+                                                     bool worldUpscaleEnabled) noexcept {
+    if (!worldUpscaleEnabled || is2dUi || draw.DepthOnly) {
+        return false;
+    }
+    if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
+        return false;
+    }
+    return true;
+}
+
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
 // draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always
 // draws (such as 0x1F40 layout panes) as 3D world geometry.
@@ -1880,6 +2168,54 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
            draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::TransparentWorld ||
            draw.Composition.Layer == Renderer3ds::PicaCompositionLayer::Atmosphere ||
            effectiveDepthTest;
+}
+
+// A scene composite: a copy-referencing draw that samples a 3D scene the
+// 3D-only post pass has not run on yet (copySourceUnprocessed3d: a raw copy
+// of, or a direct sample of, a target that saw 3D draws and no post pass) and
+// whose viewport covers at least 90% of the target in both axes. Engines that
+// render the world into one target and composite it into the presented one
+// (deferred/post-composite engines) draw only this over the presented target;
+// it arms the post pass like a 3D draw. Partial copies (wipe patches,
+// icons) and copies of already post-processed pictures do not, so the pass
+// still runs at most once on any pixel.
+inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
+
+[[nodiscard]] inline bool IsPicaSceneCompositeDrawForPost(bool anyCopyReference, bool copySourceUnprocessed3d,
+                                                          bool depthOnly, int32_t viewportX, int32_t viewportY,
+                                                          int32_t viewportWidth, int32_t viewportHeight,
+                                                          uint32_t targetWidth, uint32_t targetHeight) noexcept {
+    if (!anyCopyReference || !copySourceUnprocessed3d || depthOnly || targetWidth == 0U || targetHeight == 0U ||
+        viewportWidth <= 0 || viewportHeight <= 0) {
+        return false;
+    }
+    const auto covered = [](int64_t begin, int64_t size, int64_t extent) {
+        const int64_t lo = std::max<int64_t>(begin, 0);
+        const int64_t hi = std::min<int64_t>(begin + size, extent);
+        return hi > lo ? static_cast<float>(hi - lo) / static_cast<float>(extent) : 0.0F;
+    };
+    return covered(viewportX, viewportWidth, targetWidth) >= kPicaSceneCompositeMinCoverage &&
+           covered(viewportY, viewportHeight, targetHeight) >= kPicaSceneCompositeMinCoverage;
+}
+
+// config/post_repaint: whether a draw repaints a target that already had the
+// post pass with a copy of its picture. Some engines redraw the whole top
+// screen after their own bloom composite from one copy-assembled texture
+// (a 256x512 copy over the full 240x400 native viewport; float24 rounding
+// gives 240.1x400.2, hence the half-pixel tolerance) whose producers predate
+// the pass, so the pass output is painted over and never shown (a magenta
+// clear after the pass never reaches the screen). Such a repaint owes the
+// pass again to the repainted picture; the HUD after it stays out of it.
+[[nodiscard]] constexpr bool RepaintsPassedPicaScene(bool copySampled, size_t textureCount, float viewportX,
+                                                     float viewportY, float viewportWidth, float viewportHeight,
+                                                     uint32_t framebufferWidth, uint32_t framebufferHeight,
+                                                     bool targetSaw3d, bool targetPassed) noexcept {
+    return copySampled && textureCount == 1U && targetSaw3d && targetPassed && framebufferWidth != 0U &&
+           framebufferHeight != 0U && viewportX > -0.5F && viewportX < 0.5F && viewportY > -0.5F &&
+           viewportY < 0.5F && viewportWidth > static_cast<float>(framebufferWidth) - 0.5F &&
+           viewportWidth < static_cast<float>(framebufferWidth) + 1.0F &&
+           viewportHeight > static_cast<float>(framebufferHeight) - 0.5F &&
+           viewportHeight < static_cast<float>(framebufferHeight) + 1.0F;
 }
 
 // ---- compiled DKSH RAM preload cache --------------------------------------

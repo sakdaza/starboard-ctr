@@ -111,13 +111,16 @@ inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
 
 // Suppresses dynamic resolution sampling while FastLoad GPU throttling (76.8 MHz)
 // or its post-release clock-ramp grace window is active, or during stage=none
-// loading screens on titles that publish CurrentStageName.
+// loading screens on titles that publish CurrentStageName. Active 3D non-stage
+// scenes (such as World Map / MapPause where CurrentStageName is null) must NOT
+// be suppressed, otherwise DRS stays frozen at MaxScale and drops interpolation.
 [[nodiscard]] inline bool ShouldSuppressDynamicResolutionSample(
-    bool fastLoadActive, bool hasStageNameHook,
-    const char *stageName) noexcept {
+    bool fastLoadActive, bool hasStageNameHook, const char *stageName,
+    bool activeNonStageScene = false) noexcept {
   if (fastLoadActive)
     return true;
-  if (hasStageNameHook && (stageName == nullptr || stageName[0] == '\0'))
+  if (hasStageNameHook && !activeNonStageScene &&
+      (stageName == nullptr || stageName[0] == '\0'))
     return true;
   return false;
 }

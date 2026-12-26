@@ -165,22 +165,29 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       drsConfig.TailLateImmediateAboveDown = true;
     } else {
       // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
-      // scanout tail (no 3 ms hidden GL swap overhead). Require sustained or
-      // repeated GPU-bound frames before dropping handheld 720p (3x) to a
-      // non-integer scale so single stage-entry frames never blur the HUD.
+      // scanout tail (no 3 ms hidden GL swap overhead). Keep normal stages at
+      // full 720p (3x) on stock handheld clocks while stepping down smoothly on
+      // sustained GPU-bound scenes (e.g. S4-5 FlashTeresaStage) instead of
+      // dropping to 48-57 FPS.
       drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 3.0;
       drsConfig.GpuBoundFraction = 0.65;
+      drsConfig.DownFraction = 0.82;
+      drsConfig.UpFraction = 0.74;
+      drsConfig.DownAfter = 2U;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.96;
       drsConfig.SevereDownFraction = 1.08;
       drsConfig.TailLateImmediateAboveDown = false;
     }
+    dynamicResolutionOptionEnabled = options.DynamicResolution;
+    dynamicResolutionOptionText = options.DynamicResolutionText;
     dynamicResolutionActive = options.DynamicResolution &&
                               backendScale.Supported &&
                               drsConfig.MinScale < drsConfig.MaxScale;
     const double drsBudgetMs = visualInterpolationEnabled
                                    ? (2000.0 / static_cast<double>(rateHz))
                                    : (1000.0 / static_cast<double>(rateHz));
+    dynamicResolutionBudgetMs = drsBudgetMs;
     dynamicResolution.Configure(drsConfig, drsBudgetMs);
     backendScale.Requested = 0.0F;
     if (options.DynamicResolution)
@@ -342,8 +349,16 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const char *drsStageName =
       drsStageHooks.CurrentStageName != nullptr ? drsStageHooks.CurrentStageName()
                                                 : nullptr;
+  const auto drsScene =
+      singleScreenComposerStorage.has_value()
+          ? singleScreenComposerStorage->Scene()
+          : Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+  const bool drsActiveNonStageScene =
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::Map ||
+      drsScene == Sm3dlNativeGame::CtrSingleScreenScene::MapPause;
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
-      fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr, drsStageName);
+      fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
+      drsStageName, drsActiveNonStageScene);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {
@@ -367,6 +382,30 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     glFlush();
   }
 #endif
+  const auto &backendScaleNow = Fast::PicaGlDynamicScale::gState;
+  if (dynamicResolutionOptionEnabled && dynamicResolutionBudgetMs > 0.0 &&
+      backendScaleNow.Supported &&
+      std::abs(backendScaleNow.MaxScale - dynamicResolution.Config().MaxScale) > 0.01F) {
+    auto drsConfig = dynamicResolution.Config();
+    drsConfig.MaxScale = backendScaleNow.MaxScale;
+    drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
+        dynamicResolutionOptionText, drsConfig.MaxScale);
+    if (dynamicResolutionOptionText.empty()) {
+      if (drsConfig.MaxScale > 3.0F) {
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.50F);
+      } else if (drsConfig.MaxScale > 2.0F) {
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.00F);
+      }
+    }
+    drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
+        dynamicResolutionOptionText);
+    dynamicResolutionActive = drsConfig.MinScale < drsConfig.MaxScale;
+    dynamicResolution.Configure(drsConfig, dynamicResolutionBudgetMs);
+    Fast::PicaGlDynamicScale::gState.Requested = 0.0F;
+    std::lock_guard lock(interpolationPerfMutex);
+    interpolationPerf.DrsActive = dynamicResolutionActive;
+    interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
+  }
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
                                bool tailLate, bool suppressDrsSample) {
     if (result.Kind >= gpuMs.size()) return;
@@ -500,6 +539,8 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
       dynamicResolutionActive ? dynamicResolution.Scale() : 0.0F;
   const bool prepassUsedNow =
       Sm3dlNativeGame::Sm3dlPicaLastPictureUsedDepthPrepass();
+  const bool prepassDecisionNow =
+      Sm3dlNativeGame::Sm3dlPicaDepthPrepassDecisionActive();
   {
     static thread_local std::string lastObservedStageName;
     const std::string_view currentStageView =
@@ -562,11 +603,11 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
     }
     if (kind == Kind::Step) {
       static thread_local int lastPrepassState = -1;
-      const int curPrepassState = prepassUsedNow ? 1 : 0;
+      const int curPrepassState = prepassDecisionNow ? 1 : 0;
       if (curPrepassState != lastPrepassState) {
         if (lastPrepassState >= 0) {
           (void)hitchWriter->Push(Sm3dlNativeGame::FormatHitchMarker(
-              hitchPresents, now, "prepass", prepassUsedNow ? "on" : "off"));
+              hitchPresents, now, "prepass", prepassDecisionNow ? "on" : "off"));
         }
         lastPrepassState = curPrepassState;
       }

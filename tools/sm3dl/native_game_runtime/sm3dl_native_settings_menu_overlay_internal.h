@@ -32,8 +32,14 @@ struct OverlayRuntimeSnapshot {
     OverlayFonts Fonts{};
 };
 
+struct ShortcutHintOverlayMetrics {
+    float BottomLeftStack = 0.0F;
+    float BottomLeftRightX = 0.0F;
+    float TopLeftStack = 0.0F;
+};
+
 OverlayRuntimeSnapshot SnapshotForOverlay() noexcept;
-float& ShortcutHintBottomLeftStackRef() noexcept;
+ShortcutHintOverlayMetrics& ShortcutHintOverlayMetricsRef() noexcept;
 
 ImFont* ResolveBodyFont(const OverlayFonts& fonts, float size) noexcept;
 void DrawOverlayBodyText(ImDrawList* list, const OverlayFonts& fonts, float size,

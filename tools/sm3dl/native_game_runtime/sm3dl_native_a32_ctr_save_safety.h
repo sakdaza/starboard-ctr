@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -187,6 +188,40 @@ bool CaptureCtrSaveDataSnapshot(const std::filesystem::path& saveDir,
                                 CtrSaveDataSnapshot* out,
                                 std::string* error = nullptr);
 
+// Diagnostic counter incremented whenever CaptureCtrSaveDataSnapshot() performs
+// a filesystem walk/read (used by tests to verify zero-I/O cache hits).
+[[nodiscard]] uint64_t CtrSaveDataSnapshotDiskCaptureCount() noexcept;
+
+// Generation-keyed cache for auto-savestate savedata snapshots so steady-state
+// periodic captures reuse an immutable shared snapshot with zero SD I/O.
+struct CtrSaveDataSnapshotCache {
+    std::filesystem::path SaveDir;
+    const CtrSaveJournal* Journal = nullptr;
+    uint64_t Generation = 0U;
+    bool Valid = false;
+    std::shared_ptr<const CtrSaveDataSnapshot> Snapshot;
+    uint64_t HitCount = 0U;
+    uint64_t MissCount = 0U;
+
+    void Invalidate() noexcept {
+        Valid = false;
+        Generation = 0U;
+        Snapshot.reset();
+    }
+};
+
+// Reuses the cached immutable CtrSaveDataSnapshot with zero filesystem I/O
+// when journal is non-null, has no pending async commits, and its mutation
+// generation (or generationOverride when non-zero) matches cache->Generation.
+// Otherwise captures a fresh snapshot atomically and refreshes the cache.
+bool CaptureCtrSaveDataSnapshotCached(
+    const std::filesystem::path& saveDir,
+    CtrSaveJournal* journal,
+    CtrSaveDataSnapshotCache* cache,
+    std::shared_ptr<const CtrSaveDataSnapshot>* outSnapshot,
+    std::string* error = nullptr,
+    uint64_t generationOverride = 0U);
+
 // Creates a read-back FNV-1a-verified pre-load backup of saveDir + optional
 // sibling .format under <saveDir>-backups/preload-<timestamp>/, pruning older
 // preload-* backups while keeping the newly created generation and any sole
@@ -247,6 +282,9 @@ class CtrSaveJournal {
     [[nodiscard]] bool AsyncBufferedCommitEnabled() const noexcept {
         return mAsyncBufferedCommit.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool HasPendingAsyncCommits() const noexcept {
+        return mAsyncPendingCount.load(std::memory_order_acquire) != 0U;
+    }
     void DrainAsyncCommits() noexcept;
 
     const std::filesystem::path& Directory() const noexcept { return mDirectory; }
@@ -268,6 +306,17 @@ class CtrSaveJournal {
     }
     uint64_t SessionBackupScanCount() const noexcept {
         return mSessionBackupScans.load(std::memory_order_acquire);
+    }
+    uint64_t ExternalRestoreGeneration() const noexcept {
+        return mExternalRestoreGeneration.load(std::memory_order_acquire);
+    }
+    // Monotonic generation bumped on every save write, resize, create, rename,
+    // delete, format, commit, recovery mutation, or external restore.
+    uint64_t MutationGeneration() const noexcept {
+        return mMutationGeneration.load(std::memory_order_acquire);
+    }
+    void NoteMutation() noexcept {
+        mMutationGeneration.fetch_add(1U, std::memory_order_acq_rel);
     }
     // Where to read/write now: the temporary if there is a pending write; the
     // .sm3dl-new if this run's swap could not install it.
@@ -369,7 +418,8 @@ class CtrSaveJournal {
     bool WriteDiskStreamLocked(const std::filesystem::path& target, bool truncateTarget,
                                uint64_t offset, std::span<const uint8_t> data,
                                uint64_t* outNewSize);
-    bool Backup(const std::filesystem::path& file, bool beforeDelete);
+    bool Backup(const std::filesystem::path& file, bool beforeDelete,
+                std::optional<std::vector<uint8_t>>* outCopiedBytes = nullptr);
     std::filesystem::path Generation();
     // Commits the transaction (or, if it failed, puts the temporary aside).
     bool CommitNow(const std::string& key);
@@ -392,6 +442,8 @@ class CtrSaveJournal {
     std::atomic<bool> mSessionBackupPrepared{false};
     std::filesystem::path mPreparedSaveRoot;
     std::atomic<uint64_t> mSessionBackupScans{0U};
+    std::atomic<uint64_t> mExternalRestoreGeneration{0U};
+    std::atomic<uint64_t> mMutationGeneration{1U};
 
     // Background commit queue for RAM-buffered transactions. Lock ordering:
     // mMutex -> mAsyncMutex (never reversed); DrainAsyncCommits() is always

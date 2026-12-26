@@ -135,6 +135,118 @@ void TestFramebufferTransfer() {
             "an 800-column wide-mode transfer must not be cropped to 400");
     Require(!ComputeSm3dlFramebufferScanoutCrop(transfers[0x1F100000U].Transfer, 0x1F100000U, 240U, 400U).Active(),
             "a TextureCopy produces no scanout crop");
+
+    // Monotonic top-transfer selection: when CtrWidescreenFilter withholds a
+    // double-buffered title's upper transfer and the guest immediately flips
+    // ShownBuffer to that output (whose table entry still holds Frame N-2),
+    // selection must not step backwards or split the frame.
+    {
+        auto topSub = [&](uint32_t outAddr, uint64_t compId) {
+            auto sub = transfer(outAddr, 0x019000F0U, 0x00001000U);
+            sub.OutputPhysicalAddress = outAddr;
+            sub.CompletionId = compId;
+            return sub;
+        };
+        std::map<uint32_t, Sm3dlPicaDisplayTransferSubmission> mmTransfers;
+        mmTransfers[0x2014F630U] = topSub(0x2014F630U, 100U);
+        mmTransfers[0x20109120U] = topSub(0x20109120U, 104U);
+        // Lower-screen transfer with higher completion id must never be chosen as top.
+        auto lowerSub = transfer(0x20195B40U, 0x014000F0U, 0x00001000U);
+        lowerSub.OutputPhysicalAddress = 0x20195B40U;
+        lowerSub.CompletionId = 105U;
+        mmTransfers[0x20195B40U] = lowerSub;
+        const std::array<uint32_t, 2> topOutputs{0x2014F630U, 0x20109120U};
+        std::optional<Sm3dlPicaDisplayTransferSubmission> lastTop = mmTransfers[0x20109120U];
+        uint64_t lastTopId = 104U;
+
+        // 1. Frame N upper pass withheld for 0x2014F630; guest flipped early to 0x2014F630
+        //    (stale CompletionId 100 < 104). Must hold lastTop (104) and NOT finish a split frame.
+        const auto withheldRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x2014F630U, mmTransfers[0x2014F630U], /*candidateWithheld=*/true,
+            /*pendingDrawCount=*/67U, lastTopId, lastTop, topOutputs);
+        Require(!withheldRes.ShouldFinishFrame && withheldRes.Selection.CompletionId == 104U &&
+                    withheldRes.Selection.OutputPhysicalAddress == 0x20109120U,
+                "withheld upper transfer must hold previous top frame instead of stepping backwards");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x2014F630U, mmTransfers[0x2014F630U], true, lastTopId, topOutputs) == 104U,
+                "withheld upper transfer must not report a step transition");
+
+        // 2. Lower HUD pass finishes and releases Frame N to 0x2014F630 (CompletionId 108 > 104).
+        mmTransfers[0x2014F630U] = topSub(0x2014F630U, 108U);
+        const auto releasedRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x2014F630U, mmTransfers[0x2014F630U], /*candidateWithheld=*/false,
+            /*pendingDrawCount=*/73U, lastTopId, lastTop, topOutputs);
+        Require(releasedRes.ShouldFinishFrame && releasedRes.Selection.CompletionId == 108U &&
+                    releasedRes.Selection.OutputPhysicalAddress == 0x2014F630U,
+                "released composed upper transfer must advance and finish frame atomically");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x2014F630U, mmTransfers[0x2014F630U], false, lastTopId, topOutputs) == 108U,
+                "released composed upper transfer must advance step completion id");
+
+        // 3. Pair-mode two-refresh case: Refresh 0 finished Frame N into 0x2014F630 (108),
+        //    Refresh 1 started Frame N+1 and withheld 0x20109120 (stale 104 == lastTopId).
+        //    Must promote completed 0x2014F630 (108) without waiting an extra host frame.
+        const auto pairRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/true,
+            /*pendingDrawCount=*/140U, lastTopId, lastTop, topOutputs);
+        Require(pairRes.ShouldFinishFrame && pairRes.Selection.CompletionId == 108U &&
+                    pairRes.Selection.OutputPhysicalAddress == 0x2014F630U,
+                "pair-mode withheld next buffer must present the completed other top buffer immediately");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x20109120U, mmTransfers[0x20109120U], true, lastTopId, topOutputs) == 108U,
+                "pair-mode completion id must report completed other top buffer");
+
+        // 4. Non-withheld early swap back to stale 104 while 108 is active and draws are pending:
+        //    must hold 108 without finishing.
+        lastTopId = 108U;
+        lastTop = mmTransfers[0x2014F630U];
+        const auto earlySwapRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/false,
+            /*pendingDrawCount=*/12U, lastTopId, lastTop, topOutputs);
+        Require(!earlySwapRes.ShouldFinishFrame && earlySwapRes.Selection.CompletionId == 108U,
+                "non-withheld stale flip with pending draws must hold latest top frame");
+
+        // 5. Static 0-draw buffer flip: must not finish a new frame, but may scan out candidate.
+        const auto staticFlipRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/false,
+            /*pendingDrawCount=*/0U, lastTopId, lastTop, topOutputs);
+        Require(!staticFlipRes.ShouldFinishFrame && staticFlipRes.Selection.CompletionId == 104U,
+                "static 0-draw buffer toggle should not finish a frame");
+
+        // 6. Stereo right-eye transfer with a higher completion ID must be excluded when
+        //    the left-eye candidate is withheld (excludeAddress prevents presenting right eye).
+        mmTransfers[0x20200000U] = topSub(0x20200000U, 120U);
+        const auto stereoRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/true,
+            /*pendingDrawCount=*/50U, lastTopId, lastTop, topOutputs,
+            /*excludeAddress=*/0x20200000U);
+        Require(!stereoRes.ShouldFinishFrame && stereoRes.Selection.CompletionId == 108U &&
+                    stereoRes.Selection.OutputPhysicalAddress == 0x2014F630U,
+                "stereo right-eye transfer must not be promoted when left-eye buffer is withheld");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x20109120U, mmTransfers[0x20109120U], true, lastTopId,
+                    topOutputs, /*excludeAddress=*/0x20200000U) == 108U,
+                "stereo right-eye transfer must not advance monotonic completion id");
+
+        // 7. Internal 240x400 VRAM capture transfer (e.g. 0x18381180, not in
+        //    topOutputs) must NEVER be promoted when the real top buffer is withheld;
+        //    promoting it splits composed frames into alternating HUD-off / thin_frame
+        //    HUD-on frames.
+        mmTransfers[0x18381180U] = topSub(0x18381180U, 130U);
+        auto swizzledCapture = topSub(0x18300000U, 132U);
+        swizzledCapture.Transfer.Flags |= 0x20U;
+        mmTransfers[0x18300000U] = swizzledCapture;
+        const auto vramCaptureRes = ResolveMonotonicTopTransferSelection(
+            mmTransfers, 0x20109120U, mmTransfers[0x20109120U], /*candidateWithheld=*/true,
+            /*pendingDrawCount=*/83U, lastTopId, lastTop, topOutputs);
+        Require(!vramCaptureRes.ShouldFinishFrame && vramCaptureRes.Selection.CompletionId == 108U &&
+                    vramCaptureRes.Selection.OutputPhysicalAddress == 0x2014F630U,
+                "unknown 240x400 VRAM capture transfer must not hijack withheld top transfer");
+        Require(ResolveMonotonicTopTransferCompletionId(
+                    mmTransfers, 0x20109120U, mmTransfers[0x20109120U], true, lastTopId,
+                    topOutputs) == 108U,
+                "unknown 240x400 VRAM capture transfer must not advance completion id");
+    }
 }
 
 void TestCpuFramebufferDecodeAndPlacement() {
@@ -661,6 +773,43 @@ int main() {
                 rawTransfers[0].Transfer.InputSize == 0U && rawTransfers[0].Transfer.OutputSize == 0x00010002U &&
                 rawTransfers[0].AfterDrawSubmissionId == copyQueue.PendingDraws().front().Id,
             "raw copy lost its operation or command ordering");
+    // --- a 2x1 tiled display transfer out of a raw-copy-owned source stays on the GPU ---
+    for (const bool gpuCopyTransfers : {false, true}) {
+        Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue bloomQueue(
+            Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView(memory, {{0x20000000U, 0x14000000U, 0x2000U}}), true);
+        bloomQueue.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+        bloomQueue.SetGpuRawCopyDisplayTransfers(gpuCopyTransfers);
+        Require(bloomQueue.SubmitDrawPacket(packet, &error), error);
+        bool bloomDeferred = false;
+        Require(bloomQueue.SubmitDisplayTransfer({0x14000200U, 0x14000C00U, 0U, 0x00000020U, 12U, 512U},
+                                                 &bloomDeferred, &error) &&
+                    bloomDeferred,
+                error);
+        bloomDeferred = false;
+        bool cpuSuppressed = false;
+        Require(bloomQueue.SubmitDisplayTransfer({0x14000C00U, 0x14001400U, 0x00080010U, 0x00080010U, 0x01000020U, 0U},
+                                                 &bloomDeferred, &error, &cpuSuppressed),
+                error);
+        const auto bloomTransfers = bloomQueue.TakePendingDisplayTransfers();
+        const auto gpuTransfer =
+            std::find_if(bloomTransfers.begin(), bloomTransfers.end(),
+                         [](const auto& t) { return !t.InputCopyReferences.empty(); });
+        if (!gpuCopyTransfers) {
+            Require(gpuTransfer == bloomTransfers.end() && !cpuSuppressed,
+                    "a copy-owned display transfer ran on the GPU while disabled");
+            continue;
+        }
+        Require(gpuTransfer != bloomTransfers.end() && cpuSuppressed,
+                "a copy-owned 2x1 display transfer kept the CPU readback path");
+        uint64_t covered = 0U;
+        for (const auto& reference : gpuTransfer->InputCopyReferences) {
+            covered += reference.ByteCount;
+        }
+        Require(gpuTransfer->InputPhysicalAddress == 0x20000C00U &&
+                    gpuTransfer->OutputPhysicalAddress == 0x20001400U && !gpuTransfer->SignalInterrupt &&
+                    covered == 512U && gpuTransfer->InputCopyReferences.front().CompletionId == 1U,
+                "GPU copy transfer lost its source producers or signalled twice");
+    }
     // --- raw copy provenance: explicit producers through snapshot and restore ---
     const auto textureReferences =
         [](const Sm3dlNativeGame::Sm3dlPicaDrawSubmission& draw) {
@@ -1742,6 +1891,61 @@ int main() {
                             f3[0].Resources[0].SharedBytes == f2[0].Resources[0].SharedBytes,
                         "subsequent panning slice within coalesced span did not reuse backing");
             }
+
+            // 5. SetNextDrawVertexSlice: non-indexed multi-quad vertex subrange
+            //    slicing (e.g. stripping opaque backdrop quads from a HUD batch),
+            //    out-of-range drop, and single-draw override consumption.
+            {
+                Sm3dlNativeGame::Sm3dlNativePicaSubmissionQueue sliceQ(winView, true);
+                sliceQ.SetNextDrawVertexSlice(18U, 48U);
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto sliced = sliceQ.TakePendingDraws();
+                Require(sliced.size() == 1U &&
+                            sliced[0].State.VertexInput.VertexOffset == 28U &&
+                            sliced[0].State.VertexInput.VertexCount == 48U &&
+                            sliced[0].MinimumVertexIndex == 28U &&
+                            sliced[0].MaximumVertexIndex == 75U &&
+                            sliced[0].Resources.size() == 1U &&
+                            sliced[0].Resources[0].ResolvedBytes().size() == 48U * 16U,
+                        "SetNextDrawVertexSlice did not slice non-indexed vertex range cleanly");
+
+                // Next draw must not inherit the consumed slice override.
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto full = sliceQ.TakePendingDraws();
+                Require(full.size() == 1U &&
+                            full[0].State.VertexInput.VertexOffset == 10U &&
+                            full[0].State.VertexInput.VertexCount == 66U,
+                        "SetNextDrawVertexSlice override leaked into subsequent draw");
+
+                // Out-of-range or empty slice drops the draw cleanly.
+                sliceQ.SetNextDrawVertexSlice(66U, 6U);
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                Require(sliceQ.TakePendingDraws().empty(),
+                        "out-of-range SetNextDrawVertexSlice should drop empty draw");
+
+                // Combined 32-bit override mask check: FramebufferHeight (bit 15),
+                // ViewportSubpixelShift (bit 16), and VertexSlice (bit 14) must not
+                // collide and must clear cleanly after a single draw.
+                sliceQ.SetNextDrawVertexSlice(6U, 12U);
+                sliceQ.SetNextDrawFramebufferHeight(400U);
+                sliceQ.SetNextDrawViewportSubpixelShift(-0.25F, 0.125F);
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto combined = sliceQ.TakePendingDraws();
+                Require(combined.size() == 1U &&
+                            combined[0].State.VertexInput.VertexOffset == 16U &&
+                            combined[0].State.VertexInput.VertexCount == 12U &&
+                            combined[0].State.Framebuffer.Height == 400U &&
+                            combined[0].State.Viewport.SubpixelShiftX == -0.25F &&
+                            combined[0].State.Viewport.SubpixelShiftY == 0.125F,
+                        "32-bit override bits (VertexSlice + FramebufferHeight + SubpixelShift) must compose without collision");
+                Require(sliceQ.SubmitDrawPacket(makeSliceDraw(10U, 66U), &error), error);
+                const auto afterCombined = sliceQ.TakePendingDraws();
+                Require(afterCombined.size() == 1U &&
+                            afterCombined[0].State.Framebuffer.Height == 16U &&
+                            afterCombined[0].State.Viewport.SubpixelShiftX == 0.0F &&
+                            afterCombined[0].State.Viewport.SubpixelShiftY == 0.0F,
+                        "FramebufferHeight and ViewportSubpixelShift overrides leaked into subsequent draw");
+            }
         }
     }
 
@@ -1752,17 +1956,15 @@ int main() {
     {
         Sm3dlNativeGame::NativeA32Memory splitMem;
         std::string mapError;
-        Require(splitMem.MapRegion({"split_lo", 0x14000000U, 0x1000U, true, true, false}, &mapError),
+        Require(splitMem.MapRegion({"split_lo", 0x14000000U, 0x1000U, true, false, {}}, &mapError),
                 "map split_lo");
-        Require(splitMem.MapRegion({"split_hi", 0x14001000U, 0x1000U, true, true, false}, &mapError),
+        Require(splitMem.MapRegion({"split_hi", 0x14001000U, 0x1000U, true, false, {}}, &mapError),
                 "map split_hi");
         const std::array<uint32_t, 4> expectedWords{
             0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U};
-        Require(splitMem.WriteBytes(
-                    0x14000FF8U,
-                    std::span<const uint8_t>(
-                        reinterpret_cast<const uint8_t*>(expectedWords.data()),
-                        sizeof(expectedWords))),
+        const auto* expectedBytes = reinterpret_cast<const uint8_t*>(expectedWords.data());
+        Require(splitMem.WriteBytes(0x14000FF8U, std::span<const uint8_t>(expectedBytes, 8U)) &&
+                    splitMem.WriteBytes(0x14001000U, std::span<const uint8_t>(expectedBytes + 8U, 8U)),
                 "write cross-region command list words");
         Sm3dlNativeGame::Sm3dlPicaPhysicalMemoryView splitView(
             splitMem, {{0x20000000U, 0x14000000U, 0x2000U}});

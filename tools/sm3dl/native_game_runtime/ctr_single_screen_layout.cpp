@@ -200,10 +200,10 @@ constexpr CtrLowerScreenRect kWindowRegion{-12.0F, -kWindowDrop - 12.0F, 332.0F,
 constexpr float kTitleGuideFrameMinimumSize = 70.0F;
 constexpr float kTitleGuideFrameMaximumSize = 78.0F;
 constexpr unsigned kTitleMinimumGuideFrames = 3U;
-constexpr CtrLowerScreenRect kTitlePromptRegion{32.0F, 88.0F, 288.0F, 152.0F};
+constexpr CtrLowerScreenRect kTitlePromptRegion{0.0F, 88.0F, 320.0F, 152.0F};
 constexpr float kTitlePromptScale = 0.58F;
 constexpr CtrScreenPoint kTitlePromptLowerCenter{160.0F, 120.0F};
-constexpr CtrScreenPoint kTitlePromptUpperCenter{130.0F, 224.5F};
+constexpr CtrScreenPoint kTitlePromptUpperCenter{148.0F, 224.5F};
 
 // --- file select (FileSelect in the layout data) --------------------------------------
 // Lower screen: three file rows of 288 x 64 at (36, 8), (36, 72) and
@@ -432,6 +432,7 @@ constexpr CtrScreenPoint kMapMedalTotalTarget{kCtrUpperScreenWidth - kHudMarginX
 // World tabs: centred cleanly in the bottom white strip once the total Star
 // Medal count moves to the top-right HUD column.
 constexpr float kMapTabBarMinimumWidth = 200.0F;
+constexpr float kMapTabBadgeStripMaximumHeight = 18.0F;
 constexpr float kMapTabsScale = 0.45F;
 constexpr float kMapTabsMaxScale = 0.50F;
 constexpr float kMapTabsLowerLeftX = 0.0F;
@@ -548,12 +549,19 @@ constexpr std::array<CtrSingleScreenRegionRule, 4> kPauseRegions{{
     {"pause_panel", kPausePanelRegion, kPausePanelPlacement, kPausePanelLayer},
 }};
 
-constexpr std::array<CtrSingleScreenRegionRule, 7> kMapRegions{{
+constexpr std::array<CtrSingleScreenRegionRule, 8> kMapRegions{{
     {"home_line", kMapHomeLineRegion, Hidden()},
-    {"map_tab_bar", kMapTabsRegion, Hidden(), 0, false, kMapTabBarMinimumWidth},
     {"map_tab_pointer", kMapTabPointerSlideRegion,
      Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabArrowLowerBottomY, kMapTabsLeftX, kMapTabArrowBottomY), 0, false,
      kMapTabPointerMinimumWidth, false, 0.0F, kMapTabPointerMaximumWidth, kMapTabPointerMaximumHeight, 16U, 16U},
+    // Batched 16x16 world-tab badges (PicMedalW1..W8 completion stars,
+    // PicNewW1..W8, PicBoxW1..W8) span up to 296x16 across the tab row; match
+    // them before map_tab_bar so PicBase (320x40), PicLine (280x30), and
+    // sliding ShaBase (320x8, non-16x16 texture) remain hidden.
+    {"map_tabs", kMapTabsRegion,
+     Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabsLowerCenterY, kMapTabsLeftX, kMapTabsCenterY), 0, false,
+     kMapTabBarMinimumWidth, false, 0.0F, 0.0F, kMapTabBadgeStripMaximumHeight, 16U, 16U},
+    {"map_tab_bar", kMapTabsRegion, Hidden(), 0, false, kMapTabBarMinimumWidth},
     {"map_tabs", kMapTabsRegion,
      Place(kMapTabsScale, kMapTabsLowerLeftX, kMapTabsLowerCenterY, kMapTabsLeftX, kMapTabsCenterY)},
     {"map_tab_line", kMapTabPointerRegion, Hidden(), 0, false, kMapTabLineMinimumWidth},
@@ -571,7 +579,7 @@ constexpr CtrSingleScreenPlacement kTwoRowPanelPlacement =
 // Map pause: the panel's rows (drawn after the panel's own backdrop) first,
 // because they lie inside the track's region; then the map's own rules, so the
 // map's pieces stay where they are while paused.
-constexpr std::array<CtrSingleScreenRegionRule, 8> kMapPauseRegions{{
+constexpr std::array<CtrSingleScreenRegionRule, 9> kMapPauseRegions{{
     {"pause_panel", kTwoRowPanelRegion, kTwoRowPanelPlacement, kPausePanelLayer},
     kMapRegions[0],
     kMapRegions[1],
@@ -580,6 +588,7 @@ constexpr std::array<CtrSingleScreenRegionRule, 8> kMapPauseRegions{{
     kMapRegions[4],
     kMapRegions[5],
     kMapRegions[6],
+    kMapRegions[7],
 }};
 
 constexpr std::array<CtrSingleScreenRegionRule, 1> kWindowRegions{{
@@ -1356,7 +1365,8 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
     const CtrLowerScreenRect& upperBounds,
     const CtrLowerScreenRect& modalFrameBounds,
     uint16_t textureWidth, uint16_t textureHeight,
-    bool textureEnabled, uint32_t vertexCount) noexcept {
+    bool textureEnabled, uint32_t vertexCount,
+    float bannerScale) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid() || !modalFrameBounds.Valid()) {
         return placement;
@@ -1403,7 +1413,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenModalElement(
         }
     }
     placement.Moves = true;
-    placement.Scale = kWindowScale;
+    placement.Scale = (bannerScale >= 0.5F && bannerScale < 0.999F) ? bannerScale : kWindowScale;
     placement.AnchorX = kWindowUpperCenter.X;
     placement.AnchorY = kWindowUpperCenter.Y;
     placement.TargetX = kWindowUpperCenter.X;
@@ -1442,9 +1452,19 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                                                    bool courseResultTransition,
                                                    float hudScale,
                                                    bool hideHud,
-                                                   uint32_t vertexCount) noexcept {
+                                                   uint32_t vertexCount,
+                                                   const CtrUpperPanelScaleConfig* panelScale,
+                                                   bool titleCenteredLogo,
+                                                   bool upperCurtainActive,
+                                                   float upperCurtainCenterX,
+                                                   float titleLogoBlend,
+                                                   bool titleLogoPiece) noexcept {
     CtrUpperScreenPlacement placement;
     if (!upperBounds.Valid()) return placement;
+    const float titleLogoScale =
+        panelScale != nullptr ? std::clamp(panelScale->TitleLogo, 0.5F, 1.0F) : 1.0F;
+    const float introCounterScale =
+        panelScale != nullptr ? std::clamp(panelScale->IntroCounter, 0.5F, 1.0F) : 1.0F;
     const bool hideUpperHud = hideHud && !coveredByWindow;
     const float hud = ClampCtrHudScale(hudScale);
     const float row1Y = HudRow1Y(hud);
@@ -1466,6 +1486,25 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     const bool gyroIconTexture = textureWidth == 64U && textureHeight == 64U &&
                                  upperBounds.Width() >= 48.0F && upperBounds.Width() <= 72.0F &&
                                  upperBounds.Height() >= 48.0F && upperBounds.Height() <= 72.0F;
+    if (upperCurtainActive && introCounterScale < 0.999F &&
+        upperBounds.Width() < 340.0F &&
+        std::fabs(upperBounds.CenterX() - upperCurtainCenterX) <= 340.0F &&
+        upperBounds.Top >= 98.0F && upperBounds.Bottom <= 224.0F &&
+        (((!textureKnown || hudFontTexture) && upperBounds.Bottom <= 184.0F) ||
+         (upperBounds.Top >= 180.0F && upperBounds.Height() <= 42.0F))) {
+        // Akokoo rc.9 item 8 (WipeCurtain.bclyt): keep "World ?-?" / "MONDE ?-?"
+        // bold at 1.0x (y 55..107, 128x128 MarioFont) while scaling the lives row
+        // (y 105..136), Star Medals / Coins row (y 140..178), and Best Time pill
+        // (y 187..213) compactly around the curtain's moving horizontal centre.
+        placement.Moves = true;
+        placement.Scale = introCounterScale;
+        placement.AnchorX = upperCurtainCenterX;
+        placement.AnchorY = 134.0F;
+        placement.TargetX = upperCurtainCenterX;
+        placement.TargetY = 134.0F;
+        placement.WideSide = 0.0F;
+        return placement;
+    }
     if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
         ((kCourse3dHintRightRegion.Contains(upperBounds, 0.0F) && (!textureKnown || wideIconTexture)) ||
          (kCourse3dHintLeftRegion.Contains(upperBounds, 0.0F) && (!textureKnown || hintTexture)))) {
@@ -1520,7 +1559,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseCoinsScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (1.0F - startScale) * ease;
+            placement.Scale = startScale + (introCounterScale - startScale) * ease;
             placement.AnchorX = kCourseCoinsAnchor.X;
             placement.AnchorY = kCourseCoinsAnchor.Y;
             placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * ease;
@@ -1532,13 +1571,49 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseTimerScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (1.0F - startScale) * ease;
+            placement.Scale = startScale + (introCounterScale - startScale) * ease;
             placement.AnchorX = kCourseTimerAnchor.X;
             placement.AnchorY = kCourseTimerAnchor.Y;
             placement.TargetX = (kCtrUpperScreenWidth - kHudMarginX) +
                                 (kCourseTimerAnchor.X - (kCtrUpperScreenWidth - kHudMarginX)) * ease;
             placement.TargetY = row1Y + (kCourseTimerAnchor.Y - row1Y) * ease;
             placement.WideSide = 1.0F - ease;
+        }
+    } else if (scene == CtrSingleScreenScene::Unknown && !courseResultTransition &&
+               introCounterScale < 0.999F && (!textureKnown || hudFontTexture) &&
+               upperBounds.Left >= 136.0F && upperBounds.Right <= 264.0F &&
+               upperBounds.Top >= 98.0F && upperBounds.Bottom <= 144.0F) {
+        // Respawn lives splash (CounterMarioInfo.bclyt: 148..252, 105.5..137.5).
+        placement.Moves = true;
+        placement.Scale = introCounterScale;
+        placement.AnchorX = kCtrUpperPanelPivotX;
+        placement.AnchorY = kCtrUpperPanelPivotY;
+        placement.TargetX = kCtrUpperPanelPivotX;
+        placement.TargetY = kCtrUpperPanelPivotY;
+    } else if (scene == CtrSingleScreenScene::Title && titleLogoScale < 0.999F &&
+               titleCenteredLogo && titleLogoBlend > 0.001F &&
+               (titleLogoPiece ||
+                kFileLogoUpperRegion.Contains(upperBounds, 0.0F) ||
+                (upperBounds.Left >= 50.0F && upperBounds.Right <= 355.0F &&
+                 upperBounds.Top >= 210.0F && upperBounds.Bottom <= 240.0F &&
+                 upperBounds.Width() >= 200.0F) ||
+                (upperBounds.Width() >= kFileLogoShadowMinimumWidth &&
+                 kFileLogoShadowUpperRegion.Contains(upperBounds, 0.0F)))) {
+        // Akokoo rc.9 item 8: Switch-proportioned TitleLogo.bclyt (~0.75x when
+        // centered, smoothly blending to 1.0x as TitleLogo_Appear shrinks pan1
+        // Title from 1.0x to 0.5x into the bottom-right corner) so all pieces
+        // including PicDepth5B ("3D LAND"), PicDepth4A/4B (tail), PicDepth1,
+        // and ShaTitle stay unified with zero horizontal split or scale pop,
+        // leaving TxtNintendo and Press A untouched at native crispness.
+        const float blend = std::clamp(titleLogoBlend, 0.0F, 1.0F);
+        const float effectiveScale = 1.0F + (titleLogoScale - 1.0F) * blend;
+        if (effectiveScale < 0.999F) {
+            placement.Moves = true;
+            placement.Scale = effectiveScale;
+            placement.AnchorX = kFileLogoAnchor.X;
+            placement.AnchorY = kFileLogoAnchor.Y;
+            placement.TargetX = kFileLogoAnchor.X;
+            placement.TargetY = kFileLogoAnchor.Y + (94.0F - kFileLogoAnchor.Y) * blend;
         }
     } else if (scene == CtrSingleScreenScene::Pause && kPauseTitleUpperRegion.Contains(upperBounds, 0.0F)) {
         if (coveredByWindow) {

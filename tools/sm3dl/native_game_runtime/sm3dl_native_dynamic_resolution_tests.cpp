@@ -480,6 +480,15 @@ void TestSampleSuppressionGuards() {
   CHECK(ShouldSuppressDynamicResolutionSample(false, true, ""));
   CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "TitleStage"));
   CHECK(!ShouldSuppressDynamicResolutionSample(false, false, nullptr));
+  // World Map / MapPause regression guard: SM3DL reports CurrentStageName()==nullptr
+  // on the 3D World Map, which must NEVER suppress DRS sampling (otherwise docked
+  // 4.5x stalls GPU >18 ms and drops 100% of interpolated frames).
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, nullptr, true));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "", true));
+  // FastLoad boost still suppresses even on active non-stage scenes.
+  CHECK(ShouldSuppressDynamicResolutionSample(true, true, nullptr, true));
+  // Loading screens (activeNonStageScene=false, stageName=null) remain suppressed.
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, false));
 }
 
 } // namespace

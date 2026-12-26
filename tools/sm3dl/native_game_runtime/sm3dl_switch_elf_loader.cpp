@@ -16,11 +16,16 @@
 #include <new>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 
 #if defined(__SWITCH__)
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include <cxxabi.h>
+#include <fcntl.h>
 #include <switch.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__has_include)
 #if __has_include(<zstd.h>)
@@ -252,6 +257,7 @@ bool ResolveSymbolAddress(const SwitchElfLayout& layout,
                           uintptr_t runtimeLoadBias,
                           uint32_t symIndex,
                           std::span<const SwitchElfImport> imports,
+                          const std::unordered_map<std::string_view, uintptr_t>* importMap,
                           uintptr_t& outAddr,
                           std::string* error) {
     if (layout.SymTabVaddr == 0U || layout.SymEnt < sizeof(Elf64Sym) ||
@@ -282,10 +288,17 @@ bool ResolveSymbolAddress(const SwitchElfLayout& layout,
     if (name.empty()) {
         return SetError(error, "ELF undefined symbol has invalid name");
     }
-    for (const SwitchElfImport& imp : imports) {
-        if (imp.Name != nullptr && name == imp.Name) {
-            outAddr = imp.Address;
+    if (importMap != nullptr) {
+        if (const auto it = importMap->find(name); it != importMap->end()) {
+            outAddr = it->second;
             return true;
+        }
+    } else {
+        for (const SwitchElfImport& imp : imports) {
+            if (imp.Name != nullptr && name == imp.Name) {
+                outAddr = imp.Address;
+                return true;
+            }
         }
     }
     const uint8_t bind = static_cast<uint8_t>(sym.st_info >> 4U);
@@ -313,36 +326,54 @@ bool ApplyRelaTable(const SwitchElfLayout& layout,
     if (!CheckSpanInRange(tableVaddr, tableSize, materializedImage.size())) {
         return SetError(error, "ELF relocation table lies outside mapped image");
     }
+    const size_t imageSize = materializedImage.size();
+    if (imageSize < sizeof(uint64_t)) {
+        return SetError(error, "ELF relocation target offset lies outside mapped image");
+    }
+    const uint64_t maxTargetOffset = static_cast<uint64_t>(imageSize - sizeof(uint64_t));
+    const uint8_t* const tableBase = materializedImage.data() + static_cast<size_t>(tableVaddr);
+    uint8_t* const imageBase = materializedImage.data();
+    const uint64_t loadBiasU64 = static_cast<uint64_t>(runtimeLoadBias);
     const uint64_t count = tableSize / entrySize;
+    std::unordered_map<std::string_view, uintptr_t> importMap;
+    bool importMapBuilt = false;
     for (uint64_t i = 0U; i < count; ++i) {
         Elf64Rela rela{};
-        if (!ReadStruct(std::span<const uint8_t>(materializedImage.data(), materializedImage.size()),
-                        tableVaddr + i * entrySize, rela)) {
-            return SetError(error, "failed to read ELF relocation entry");
-        }
+        std::memcpy(&rela, tableBase + static_cast<size_t>(i * entrySize), sizeof(rela));
         const uint32_t type = static_cast<uint32_t>(rela.r_info & 0xFFFFFFFFULL);
-        const uint32_t symIndex = static_cast<uint32_t>(rela.r_info >> 32U);
         if (type == kRAArch64None) {
             continue;
         }
-        if (!CheckSpanInRange(rela.r_offset, sizeof(uint64_t), materializedImage.size())) {
+        if (rela.r_offset > maxTargetOffset) {
             return SetError(error, "ELF relocation target offset lies outside mapped image");
         }
         uint64_t value = 0U;
         if (type == kRAArch64Relative) {
-            value = static_cast<uint64_t>(runtimeLoadBias) + static_cast<uint64_t>(rela.r_addend);
+            value = loadBiasU64 + static_cast<uint64_t>(rela.r_addend);
         } else if (type == kRAArch64Abs64 || type == kRAArch64GlobDat || type == kRAArch64JumpSlot) {
+            if (!importMapBuilt && imports.size() > 8U) {
+                importMap.reserve(imports.size() * 2U);
+                for (const SwitchElfImport& imp : imports) {
+                    if (imp.Name != nullptr) {
+                        importMap.try_emplace(std::string_view(imp.Name), imp.Address);
+                    }
+                }
+                importMapBuilt = true;
+            }
+            const uint32_t symIndex = static_cast<uint32_t>(rela.r_info >> 32U);
             uintptr_t symAddr = 0U;
             if (!ResolveSymbolAddress(layout,
-                                      std::span<const uint8_t>(materializedImage.data(), materializedImage.size()),
-                                      runtimeLoadBias, symIndex, imports, symAddr, error)) {
+                                      std::span<const uint8_t>(imageBase, imageSize),
+                                      runtimeLoadBias, symIndex, imports,
+                                      importMapBuilt ? &importMap : nullptr,
+                                      symAddr, error)) {
                 return false;
             }
             value = static_cast<uint64_t>(symAddr) + static_cast<uint64_t>(rela.r_addend);
         } else {
             return SetError(error, "unsupported AArch64 ELF relocation type " + std::to_string(type));
         }
-        std::memcpy(materializedImage.data() + rela.r_offset, &value, sizeof(value));
+        std::memcpy(imageBase + static_cast<size_t>(rela.r_offset), &value, sizeof(value));
     }
     return true;
 }
@@ -1007,8 +1038,114 @@ size_t ApplySwitchElfAotProloguePatches(
         return 0U;
     }
 
-    size_t applied = 0U;
+    // Precompute which patched GuestPcs own mid-function dispatch entries
+    // (`OwnerEntry == patch.GuestPc && Pc != patch.GuestPc`). Functions with
+    // sub-entries can be entered via `w0 = targetPc | 1` (e.g., another
+    // function tail-branching into a shared block and resuming after a block
+    // limit), so PatchAtEntry must preserve the `tbnz w0, #0` resume path.
+    std::vector<uint8_t> hasSubEntries(patches.size(), 0U);
+    std::unordered_set<uint32_t> patchEntryOwners;
+    uint32_t minPatchPc = std::numeric_limits<uint32_t>::max();
+    uint32_t maxPatchPc = 0U;
     for (const SwitchElfAotProloguePatch& patch : patches) {
+        if (patch.PatchAtEntry && patch.GuestPc != 0U && patch.TargetHostAddress != 0U) {
+            patchEntryOwners.insert(patch.GuestPc);
+            if (patch.GuestPc < minPatchPc) minPatchPc = patch.GuestPc;
+            if (patch.GuestPc > maxPatchPc) maxPatchPc = patch.GuestPc;
+        }
+    }
+    if (!patchEntryOwners.empty()) {
+        std::unordered_set<uint32_t> ownersWithSubEntries;
+        ownersWithSubEntries.reserve(patchEntryOwners.size());
+        const uint8_t* const dispBase = materializedImage.data() + table.DispOff;
+        for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
+            const uint8_t* const ep = dispBase + static_cast<uint64_t>(entryIdx) * 12U;
+            const uint32_t entryPc = ReadPatchLe32(ep + 0U);
+            const uint32_t entryOwner = ReadPatchLe32(ep + 4U);
+            if (entryPc == entryOwner || entryOwner < minPatchPc || entryOwner > maxPatchPc) {
+                continue;
+            }
+            if (patchEntryOwners.contains(entryOwner)) {
+                ownersWithSubEntries.insert(entryOwner);
+            }
+        }
+        if (!ownersWithSubEntries.empty()) {
+            for (size_t pIdx = 0U; pIdx < patches.size(); ++pIdx) {
+                if (patches[pIdx].PatchAtEntry && ownersWithSubEntries.contains(patches[pIdx].GuestPc)) {
+                    hasSubEntries[pIdx] = 1U;
+                }
+            }
+        }
+    }
+
+    const auto decodePcRelBranchTargetWord = [](int64_t wordIdx, uint32_t w, int64_t& outTarget) noexcept -> bool {
+        const uint32_t op26 = w >> 26U;
+        if (op26 == 0x05U || op26 == 0x25U) { // b, bl
+            int32_t imm = static_cast<int32_t>(w & 0x03FFFFFFU);
+            if ((imm & 0x02000000) != 0) {
+                imm |= static_cast<int32_t>(0xFC000000U);
+            }
+            outTarget = wordIdx + static_cast<int64_t>(imm);
+            return true;
+        }
+        const uint32_t op24 = w >> 24U;
+        if (op24 == 0x54U || op24 == 0x34U || op24 == 0x35U ||
+            op24 == 0xB4U || op24 == 0xB5U) { // b.cond, cbz, cbnz
+            int32_t imm = static_cast<int32_t>((w >> 5U) & 0x7FFFFU);
+            if ((imm & 0x40000) != 0) {
+                imm |= static_cast<int32_t>(0xFFF80000U);
+            }
+            outTarget = wordIdx + static_cast<int64_t>(imm);
+            return true;
+        }
+        if (op24 == 0x36U || op24 == 0x37U || op24 == 0xB6U || op24 == 0xB7U) { // tbz, tbnz
+            int32_t imm = static_cast<int32_t>((w >> 5U) & 0x3FFFU);
+            if ((imm & 0x2000) != 0) {
+                imm |= static_cast<int32_t>(0xFFFFC000U);
+            }
+            outTarget = wordIdx + static_cast<int64_t>(imm);
+            return true;
+        }
+        return false;
+    };
+
+    const auto isPositionIndependentPrologueWord = [](uint32_t w) noexcept -> bool {
+        // Reject adr/adrp, literal ldr/ldrsw/prfm, and PC-relative branches.
+        if ((w & 0x1F000000U) == 0x10000000U) {
+            return false;
+        }
+        if ((w & 0x3B000000U) == 0x18000000U) {
+            return false;
+        }
+        if ((w & 0x1C000000U) == 0x14000000U) {
+            return false;
+        }
+        // The multi-entry stub tests `w0 & 1` BEFORE running the relocated
+        // prologue, so reject any instruction that could write `x0`/`w0`
+        // (including LDP with Rt2==0 or writeback stores targeting Rn==0).
+        const bool isStorePair = (w & 0x3B400000U) == 0x28000000U;
+        const bool isLoadPair = (w & 0x3B400000U) == 0x28400000U;
+        const bool isSingleStore = (w & 0x3B400000U) == 0x38000000U;
+        if (isStorePair || isSingleStore) {
+            // Pure stores only read Rt (bits 4..0); reject base writeback on x0.
+            const uint32_t rn = (w >> 5U) & 0x1FU;
+            if (rn == 0U) {
+                return false;
+            }
+            return true;
+        }
+        if ((w & 0x1FU) == 0U) {
+            return false;
+        }
+        if (isLoadPair && (((w >> 10U) & 0x1FU) == 0U || ((w >> 5U) & 0x1FU) == 0U)) {
+            return false;
+        }
+        return true;
+    };
+
+    size_t applied = 0U;
+    for (size_t patchIdx = 0U; patchIdx < patches.size(); ++patchIdx) {
+        const SwitchElfAotProloguePatch& patch = patches[patchIdx];
         if (patch.GuestPc == 0U || patch.TargetHostAddress == 0U) {
             continue;
         }
@@ -1030,25 +1167,212 @@ size_t ApplySwitchElfAotProloguePatches(
             // entry (either contains `tbnz w0, #0, <resume_disp>` within words
             // [1..14] for multi-block functions, or the exact single-block entry
             // sequence `ldur x3, [x22, #-32]; cbz w4, ...; sub w4, w4, #1`
-            // within words [0..14]) and patch 16 bytes right at fnOff + 0.
-            bool validEntry = false;
+            // within words [0..14]).
+            uint32_t entryTbnzIdx = 0U;
             for (uint32_t idx = 1U; idx <= 14U; ++idx) {
                 if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
-                    validEntry = true;
+                    entryTbnzIdx = idx;
                     break;
                 }
             }
-            if (!validEntry) {
+            bool validSingleBlock = false;
+            if (entryTbnzIdx == 0U) {
                 for (uint32_t idx = 0U; idx <= 12U; ++idx) {
                     if (fnWord(idx) == 0xF85E02C3U &&
                         (fnWord(idx + 1U) & 0xFF00001FU) == 0x34000004U &&
                         fnWord(idx + 2U) == 0x51000484U) {
-                        validEntry = true;
+                        validSingleBlock = true;
                         break;
                     }
                 }
             }
-            if (!validEntry) {
+            if (entryTbnzIdx == 0U && !validSingleBlock) {
+                continue;
+            }
+            if (entryTbnzIdx != 0U && hasSubEntries[patchIdx] != 0U) {
+                // Multi-block function with mid-function dispatch sub-entries:
+                // emit a mid-function-safe entry stub that tests `w0 & 1` first
+                // and runs the relocated original prologue before branching to
+                // the original resume dispatcher when resuming mid-function:
+                //   +0:            tbnz w0, #0, #20
+                //   +4:            ldr  x16, #8
+                //   +8:            br   x16
+                //   +12:           .quad TargetHostAddress
+                //   +20:           <original fnWord(0..entryTbnzIdx-1)>
+                //   +20+4*tbnzIdx: b    resumeTarget
+                int64_t resumeWord = 0;
+                if (!decodePcRelBranchTargetWord(static_cast<int64_t>(entryTbnzIdx),
+                                                 fnWord(entryTbnzIdx), resumeWord)) {
+                    continue;
+                }
+                const uint32_t needWords = 5U + entryTbnzIdx + 1U;
+                const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
+                if (resumeWord < static_cast<int64_t>(needWords) ||
+                    static_cast<uint64_t>(needWords) > maxWordsInImage) {
+                    continue;
+                }
+                bool proOk = true;
+                std::array<uint32_t, 16> origPrologue{};
+                for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
+                    const uint32_t w = fnWord(idx);
+                    if (!isPositionIndependentPrologueWord(w)) {
+                        proOk = false;
+                        break;
+                    }
+                    origPrologue[idx] = w;
+                }
+                if (!proOk) {
+                    continue;
+                }
+                // Verify block 0 runs at least through [0..needWords-1] without
+                // hitting an unconditional terminator or the next block's header.
+                uint32_t bodyStart = entryTbnzIdx + 1U;
+                if (bodyStart < maxWordsInImage && fnWord(bodyStart) == 0xF85E02C3U) {
+                    ++bodyStart;
+                }
+                if (bodyStart + 1U < maxWordsInImage &&
+                    (fnWord(bodyStart) & 0xFF00001FU) == 0x34000004U &&
+                    fnWord(bodyStart + 1U) == 0x51000484U) {
+                    bodyStart += 2U;
+                }
+                bool block0Safe = true;
+                for (uint32_t idx = bodyStart; idx < needWords; ++idx) {
+                    const uint32_t w = fnWord(idx);
+                    if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
+                        block0Safe = false;
+                        break;
+                    }
+                    if ((w & 0xFF00001FU) == 0x34000004U &&
+                        idx + 1U < maxWordsInImage &&
+                        fnWord(idx + 1U) == 0x51000484U) {
+                        block0Safe = false;
+                        break;
+                    }
+                }
+                if (!block0Safe) {
+                    std::fprintf(stderr,
+                                 "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): block 0 shorter than safe stub\n",
+                                 patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
+                    continue;
+                }
+                // Compute the tight upper bound of this function body from the
+                // next distinct ExecuteOffset in the dispatch table (or fall
+                // back to resumeWord + 256) so every direct branch in the
+                // function is scanned.
+                uint64_t nextFnOff = materializedImage.size();
+                bool hasIncoming = false;
+                const uint64_t stubEndOff = fnOff + static_cast<uint64_t>(needWords) * 4U;
+                for (uint32_t entryIdx = 0U; entryIdx < table.TotalEntries; ++entryIdx) {
+                    const uint8_t* const ep =
+                        materializedImage.data() + table.DispOff + static_cast<uint64_t>(entryIdx) * 12U;
+                    const uint32_t candOff = ReadPatchLe32(ep + 8U);
+                    if (static_cast<uint64_t>(candOff) > fnOff) {
+                        if (static_cast<uint64_t>(candOff) < stubEndOff) {
+                            hasIncoming = true;
+                            break;
+                        }
+                        if (static_cast<uint64_t>(candOff) < nextFnOff) {
+                            nextFnOff = static_cast<uint64_t>(candOff);
+                        }
+                    }
+                }
+                const uint64_t fnMaxWords =
+                    std::min<uint64_t>((nextFnOff - fnOff) / 4U, maxWordsInImage);
+                const uint64_t scanEnd = std::min<uint64_t>(
+                    std::max<uint64_t>(static_cast<uint64_t>(resumeWord) + 256U, fnMaxWords),
+                    maxWordsInImage);
+                for (uint64_t idx = static_cast<uint64_t>(entryTbnzIdx) + 1U;
+                     !hasIncoming && idx < scanEnd; ++idx) {
+                    int64_t targetWord = 0;
+                    if (decodePcRelBranchTargetWord(static_cast<int64_t>(idx),
+                                                    fnWord(static_cast<uint32_t>(idx)),
+                                                    targetWord) &&
+                        targetWord >= 0 &&
+                        targetWord < static_cast<int64_t>(needWords)) {
+                        hasIncoming = true;
+                        break;
+                    }
+                }
+                // Inspect the resume dispatcher's exact binary-search header
+                // emitted by starboard-recomp (`adr x12, <tbl>; mov w10, wzr;
+                // movz w11, #count; cmp w10, w11`, followed by 8-byte
+                // `{u32 delta, i32 rel}` entries resolved via `tbl + rel`) so
+                // no indirect `br x12` resume target lands inside the
+                // overwritten [0..needWords*4) stub. Requiring the exact 4-word
+                // header automatically fails closed on `movk w11` (>65535
+                // entries), `adrp+add`, or any unrecognized dispatcher layout.
+                if (!hasIncoming) {
+                    const uint64_t resumeScanEnd = std::min<uint64_t>(
+                        static_cast<uint64_t>(resumeWord) + 32U, maxWordsInImage);
+                    int64_t jumpTableOff = -1;
+                    uint32_t jumpTableCount = 0U;
+                    for (uint64_t idx = static_cast<uint64_t>(resumeWord);
+                         idx + 3U < resumeScanEnd; ++idx) {
+                        const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
+                        const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
+                        const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
+                        const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
+                        if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
+                            w1 == 0x2A1F03EAU &&                 // mov w10, wzr
+                            (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
+                            w3 == 0x6B0B015FU) {                 // cmp w10, w11
+                            const uint32_t immlo = (w0 >> 29U) & 0x3U;
+                            const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
+                            int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
+                            if ((imm & (1 << 20)) != 0) {
+                                imm |= static_cast<int32_t>(0xFFE00000U);
+                            }
+                            jumpTableOff =
+                                static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
+                            jumpTableCount = (w2 >> 5U) & 0xFFFFU;
+                            break;
+                        }
+                    }
+                    if (jumpTableOff < 0 || jumpTableCount == 0U) {
+                        hasIncoming = true;
+                    } else {
+                        const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
+                        if (tblOff > materializedImage.size() ||
+                            static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
+                            hasIncoming = true;
+                        } else {
+                            const int64_t stubStart = static_cast<int64_t>(fnOff);
+                            const int64_t stubEnd = stubStart + static_cast<int64_t>(needWords) * 4;
+                            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                                const int32_t rel = static_cast<int32_t>(
+                                    ReadPatchLe32(materializedImage.data() + tblOff +
+                                                  static_cast<uint64_t>(j) * 8U + 4U));
+                                const int64_t tgtOff = jumpTableOff + static_cast<int64_t>(rel);
+                                if (tgtOff >= stubStart && tgtOff < stubEnd) {
+                                    hasIncoming = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hasIncoming) {
+                    std::fprintf(stderr,
+                                 "SM3DL_SWITCH_ELF skipped multi-entry patch %s (pc=0x%08X): resume target overlaps stub\n",
+                                 patch.Label != nullptr ? patch.Label : "unknown", patch.GuestPc);
+                    continue;
+                }
+                const int64_t branchDisp = resumeWord - static_cast<int64_t>(5U + entryTbnzIdx);
+                if (branchDisp < -(1LL << 25) || branchDisp >= (1LL << 25)) {
+                    continue;
+                }
+                uint8_t* const site = materializedImage.data() + fnOff;
+                WritePatchLe32(site + 0U, 0x370000A0U); // tbnz w0, #0, #20
+                WritePatchLe32(site + 4U, 0x58000050U); // ldr  x16, #8
+                WritePatchLe32(site + 8U, 0xD61F0200U); // br   x16
+                WritePatchLe64(site + 12U, static_cast<uint64_t>(patch.TargetHostAddress));
+                for (uint32_t idx = 0U; idx < entryTbnzIdx; ++idx) {
+                    WritePatchLe32(site + 20U + static_cast<uint64_t>(idx) * 4U, origPrologue[idx]);
+                }
+                const uint32_t branchWord =
+                    0x14000000U | (static_cast<uint32_t>(branchDisp) & 0x03FFFFFFU);
+                WritePatchLe32(site + 20U + static_cast<uint64_t>(entryTbnzIdx) * 4U, branchWord);
+                ++applied;
                 continue;
             }
             uint8_t* const site = materializedImage.data() + fnOff;
@@ -1582,30 +1906,69 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     if (path == nullptr || path[0] == '\0') {
         return SetError(error, "empty module path");
     }
-    std::vector<char> readBuf(512U * 1024U);
-    std::ifstream file;
-    file.rdbuf()->pubsetbuf(readBuf.data(), static_cast<std::streamsize>(readBuf.size()));
+    // Use direct POSIX file descriptors (open/fstat/lseek/read) so small random
+    // header/phdr/shdr reads never discard 512 KiB ifstream buffers on microSD,
+    // and PT_LOAD segments stream directly into `backing` in 2 MiB chunks.
     std::string openedPath(path);
-    file.open(openedPath, std::ios::binary | std::ios::ate);
-    if (!file) {
+    int fd = ::open(openedPath.c_str(), O_RDONLY);
+    if (fd < 0) {
         const std::string_view sv(openedPath);
         if (!sv.ends_with(".zst")) {
             const std::string zstPath = openedPath + ".zst";
-            file.clear();
-            file.open(zstPath, std::ios::binary | std::ios::ate);
-            if (file) {
+            fd = ::open(zstPath.c_str(), O_RDONLY);
+            if (fd >= 0) {
                 openedPath = zstPath;
             }
         }
     }
-    if (!file) {
+    if (fd < 0) {
         return SetError(error, std::string("could not open module: ") + path);
     }
-    const std::streamoff size = file.tellg();
-    if (size <= 0 || static_cast<uint64_t>(size) > kMaxModuleBytes) {
+    struct FdGuard {
+        int Fd = -1;
+        ~FdGuard() {
+            if (Fd >= 0) {
+                ::close(Fd);
+            }
+        }
+        void Close() noexcept {
+            if (Fd >= 0) {
+                ::close(Fd);
+                Fd = -1;
+            }
+        }
+    } fdGuard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        static_cast<uint64_t>(st.st_size) > kMaxModuleBytes) {
         return SetError(error, "module file is empty or exceeds size limit");
     }
-    const uint64_t fileSize = static_cast<uint64_t>(size);
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    auto fdReadExactAt = [&](uint64_t offset, void* dst, size_t len) -> bool {
+        if (!CheckSpanInRange(offset, len, fileSize)) {
+            return false;
+        }
+        if (len == 0U) {
+            return true;
+        }
+        if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) != static_cast<off_t>(offset)) {
+            return false;
+        }
+        auto* outPtr = static_cast<uint8_t*>(dst);
+        size_t done = 0U;
+        constexpr size_t kChunkBytes = 2U * 1024U * 1024U;
+        while (done < len) {
+            const size_t toRead = std::min(kChunkBytes, len - done);
+            const ssize_t got = ::read(fd, outPtr + done, toRead);
+            if (got <= 0) {
+                return false;
+            }
+            done += static_cast<size_t>(got);
+        }
+        return true;
+    };
 
     // Transparent ZSTD support: detect ZSTD frame magic (0xFD2FB528 LE) on
     // either an in-place compressed .so or a sibling .so.zst file, decompress
@@ -1613,9 +1976,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     constexpr uint32_t kZstdFrameMagic = 0xFD2FB528U;
     std::array<uint8_t, 18> probeBytes{};
     const size_t probeLen = static_cast<size_t>(std::min<uint64_t>(fileSize, probeBytes.size()));
-    file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(probeBytes.data()),
-                   static_cast<std::streamsize>(probeLen))) {
+    if (!fdReadExactAt(0U, probeBytes.data(), probeLen)) {
         return SetError(error, std::string("could not read module header: ") + openedPath);
     }
     uint32_t magicLe = 0U;
@@ -1650,10 +2011,11 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             }
         } dctxGuard{dctx};
 
-        file.clear();
-        file.seekg(0, std::ios::beg);
-        constexpr size_t kZstdInChunk = 256U * 1024U;
-        constexpr size_t kZstdOutChunk = 256U * 1024U;
+        if (::lseek(fd, 0, SEEK_SET) != 0) {
+            return SetError(error, std::string("could not rewind ZSTD module: ") + openedPath);
+        }
+        constexpr size_t kZstdInChunk = 1024U * 1024U;
+        constexpr size_t kZstdOutChunk = 512U * 1024U;
         std::vector<uint8_t> inChunk(kZstdInChunk);
         std::vector<uint8_t> decompressed;
         size_t decompressedPos = 0U;
@@ -1672,9 +2034,13 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             if (inBuf.pos == inBuf.size && bytesRead < fileSize) {
                 const size_t toRead = static_cast<size_t>(
                     std::min<uint64_t>(inChunk.size(), fileSize - bytesRead));
-                if (!file.read(reinterpret_cast<char*>(inChunk.data()),
-                               static_cast<std::streamsize>(toRead))) {
-                    return SetError(error, std::string("could not read ZSTD module: ") + openedPath);
+                size_t chunkGot = 0U;
+                while (chunkGot < toRead) {
+                    const ssize_t n = ::read(fd, inChunk.data() + chunkGot, toRead - chunkGot);
+                    if (n <= 0) {
+                        return SetError(error, std::string("could not read ZSTD module: ") + openedPath);
+                    }
+                    chunkGot += static_cast<size_t>(n);
                 }
                 inBuf.src = inChunk.data();
                 inBuf.size = toRead;
@@ -1723,8 +2089,7 @@ bool SwitchElfModule::LoadFromFile(const char* path,
             (hasKnownSize && decompressedPos != static_cast<size_t>(contentSize))) {
             return SetError(error, "ZSTD module decompression ended incomplete");
         }
-        file.close();
-        std::vector<char>().swap(readBuf);
+        fdGuard.Close();
         std::vector<uint8_t>().swap(inChunk);
         std::vector<uint8_t>().swap(outScratch);
         return LoadFromBytes(
@@ -1733,15 +2098,14 @@ bool SwitchElfModule::LoadFromFile(const char* path,
     }
 
     SwitchElfLayout layout{};
-    if (!ParseAArch64SharedElfStream(file, fileSize, layout, error)) {
+    if (!ParseAArch64SharedElfImpl(fileSize, fdReadExactAt, layout, error)) {
         return false;
     }
 
     std::vector<uint8_t> tlsInitData;
     if (layout.HasTls && layout.TlsFileSize != 0U) {
         tlsInitData.resize(static_cast<size_t>(layout.TlsFileSize));
-        if (!StreamReadExactAt(file, fileSize, layout.TlsFileOffset,
-                               tlsInitData.data(), tlsInitData.size())) {
+        if (!fdReadExactAt(layout.TlsFileOffset, tlsInitData.data(), tlsInitData.size())) {
             return SetError(error, std::string("could not read PT_TLS init data: ") + path);
         }
     }
@@ -1752,12 +2116,26 @@ bool SwitchElfModule::LoadFromFile(const char* path,
         return SetError(error, "aligned_alloc failed for module backing");
     }
     std::span<uint8_t> backingSpan(static_cast<uint8_t*>(backing), totalSize);
-    if (!MaterializeAArch64ElfFromStream(file, fileSize, layout, backingSpan, error)) {
-        std::free(backing);
-        return false;
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.FileSize > seg.MemorySize ||
+            !CheckSpanInRange(seg.FileOffset, seg.FileSize, fileSize) ||
+            !CheckSpanInRange(seg.VirtualAddress, seg.MemorySize, layout.TotalMemorySize)) {
+            std::free(backing);
+            return SetError(error, "ELF segment bounds check failed during materialization");
+        }
     }
-    file.close();
-    std::vector<char>().swap(readBuf);
+    ZeroMaterializeGaps(backingSpan, layout);
+    for (const SwitchElfSegment& seg : layout.Segments) {
+        if (seg.FileSize != 0U) {
+            if (!fdReadExactAt(seg.FileOffset,
+                               backingSpan.data() + seg.VirtualAddress,
+                               static_cast<size_t>(seg.FileSize))) {
+                std::free(backing);
+                return SetError(error, "failed reading ELF PT_LOAD segment from file");
+            }
+        }
+    }
+    fdGuard.Close();
     return MapAndFinalizeModule(std::move(layout), backing, std::move(tlsInitData), imports, error);
 }
 
@@ -1923,6 +2301,7 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                                             reinterpret_cast<u64>(backing), totalSize);
         if (R_SUCCEEDED(rc)) {
             bool permsOk = true;
+            bool allRollbackUnmapped = true;
             for (const SwitchElfSegment& seg : layout.Segments) {
                 u32 perm = Perm_R;
                 if ((seg.Flags & SwitchElfLayout::kPfX) != 0U) {
@@ -1942,6 +2321,7 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                             reinterpret_cast<u64>(static_cast<uint8_t*>(backing) + it->Offset),
                             it->Size);
                         if (R_FAILED(unmapRc)) {
+                            allRollbackUnmapped = false;
                             std::fprintf(
                                 stderr,
                                 "SM3DL_SWITCH_ELF rollback svcUnmapProcessCodeMemory off=0x%llx size=0x%llx rc=0x%x\n",
@@ -1962,6 +2342,15 @@ bool SwitchElfModule::MapAndFinalizeModule(SwitchElfLayout&& layout,
                 mMappingMode = "process-code-memory";
                 backing = nullptr;
                 mappedProcessCodeMem = true;
+            } else if (!allRollbackUnmapped) {
+                // Keep backing and the code-region reservation pinned rather than
+                // freeing still-mapped pages or reusing the same loadBias.
+                char buf[128];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "svcSetProcessMemoryPermission failed rc=0x%x and rollback unmap was incomplete",
+                    static_cast<unsigned>(rc));
+                return SetError(error, buf);
             } else if (!hasCodeMemory) {
                 std::free(backing);
                 cleanupReservation();

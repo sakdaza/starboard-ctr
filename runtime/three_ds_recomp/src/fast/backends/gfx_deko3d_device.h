@@ -18,6 +18,7 @@
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -69,6 +70,18 @@ constexpr uint32_t AlignUp(uint32_t value, uint32_t alignment) {
 
 // sdmc:/switch/sm3dl/logs/deko3d.txt (truncated by Device::Create).
 void Log(const char* format, ...) __attribute__((format(printf, 1, 2)));
+// Batches direct startup log writes across multi-line init phases into single
+// SD fopen/fwrite/fclose calls unless config/deko3d_log_sync is present.
+void BeginLogBatch() noexcept;
+void FlushDirectLog() noexcept;
+void EndLogBatch() noexcept;
+class ScopedLogBatch {
+  public:
+    ScopedLogBatch() noexcept { BeginLogBatch(); }
+    ~ScopedLogBatch() { EndLogBatch(); }
+    ScopedLogBatch(const ScopedLogBatch&) = delete;
+    ScopedLogBatch& operator=(const ScopedLogBatch&) = delete;
+};
 // Writes the queued log lines and stops the writer thread (Device::Destroy).
 void FlushLog();
 
@@ -131,6 +144,13 @@ class Device {
     // (used lazily for CPU-read raw PICA copies). Submits pending commands and
     // waits for the queue to become idle while keeping the current frame open.
     bool ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba);
+    // Zero-stutter async GPU thumbnail capture (240x135 RGBA8, top-row-first):
+    // BeginAsyncThumbnailCapture arms a single-frame blit+copy+fence recorded
+    // directly into the active frame's command buffer (never calls dkQueueWaitIdle).
+    // TryConsumeAsyncThumbnail polls the fence with timeout=0 and copies 129,600 B.
+    bool BeginAsyncThumbnailCapture() noexcept;
+    bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight);
+    void RecordPendingAsyncThumbnailIfRequested();
     [[nodiscard]] bool Mailbox() const noexcept { return mMailbox; }
     // FinishRender acquired it (no draw reached the window before the pacer).
     void CountSwapAcquire();
@@ -189,6 +209,7 @@ class Device {
   private:
     static void AddCommandMemory(void* user, DkCmdBuf cmd, size_t minimumSize);
     void FeedCommandMemory(size_t minimumSize);
+    bool EnsureSwapchain();
     StreamSpan StreamSlow(uint32_t size, uint32_t alignment);
     bool CheckpointSlow(const char* what, uint64_t a, uint64_t b);
 
@@ -299,6 +320,15 @@ class Device {
     DkMemBlock mReadback = nullptr;   // screenshots (ReadWindowRgb8), made at the first one
     DkMemBlock mRawReadback = nullptr; // lazy raw PICA copy GPU->CPU staging buffer
     uint64_t mRawReadbackBytes = 0;
+    // Lazy 240x135 async thumbnail blit target + CPU-readable staging + fence.
+    std::mutex mThumbMutex;
+    DkMemBlock mThumbImageMemory = nullptr;
+    DkImage mThumbImage{};
+    DkImageView mThumbImageView{};
+    DkMemBlock mThumbStaging = nullptr;
+    DkFence mThumbFence{};
+    std::atomic<bool> mThumbCaptureRequested{false};
+    std::atomic<bool> mThumbInFlight{false};
     DkSwapchain mSwapchain = nullptr;
     std::array<DkImage, kMaxSwapchainImages> mSwapchainImages{};
     std::array<DkImageView, kMaxSwapchainImages> mSwapchainViews{};

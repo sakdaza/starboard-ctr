@@ -41,6 +41,7 @@ namespace Sm3dlNativeGame {
 enum class UpperHudAction : uint8_t {
     Relocate = 0,
     Suppress = 1,
+    StretchWide = 2,
 };
 
 enum class HudDialogReaction : uint8_t {
@@ -120,6 +121,18 @@ struct CtrTitleProfile {
     // Widen the 5:3 (240x400) upper screen to 16:9 via CtrWidescreenFilter when
     // SingleScreen is false (title keeps its own separate lower screen pass).
     bool WidescreenUpperScreen = false;
+    // Widen depth-tested orthographic upper-screen world draws (2.5D sidescrollers)
+    // across 16:9 by scaling the presented-X projection row by 1/wideFactor
+    // instead of treating them as 2D HUD overlays.
+    bool WidenDepthTestedOrthoDraws = false;
+    // Allow constant-W pass-through NDC upper-screen shaders (no uniform
+    // projection matrix) to be measured as 2D orthographic quads on 240-wide
+    // targets (already active automatically on 2x-SSAA >=480-wide targets).
+    bool AllowPassthroughUpper2d = false;
+    // Stretch non-fullscreen depth-tested orthographic upper-screen draws
+    // (such as world skybox or cloud planes without perspective W) edge-to-edge
+    // in 16:9 instead of anchoring them to 5:3 screen edges.
+    bool StretchDepthTestedOrthoDraws = false;
     // Present the toggled lower screen as a large centered overlay (~76% height)
     // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
     bool BottomScreenCenteredOverlay = false;
@@ -250,6 +263,11 @@ struct CtrTitleProfile {
         float MaxDrawHeight = 120.0F;
         float MinDrawWidth = 0.0F;
         float MinDrawHeight = 0.0F;
+        // Optional minimum right edge of the draw in upper-screen pixels
+        // (0 = any). Lets a corner cluster whose source box overlaps a
+        // centred widget's box (rules match first-come) leave that widget's
+        // pieces to the later rule.
+        float MinRight = 0.0F;
         // Upper-screen anchor (AnchorX, AnchorY) lands on (TargetX, TargetY)
         // at Scale, anchored to WideSide (-1 = left, 0 = centre, +1 = right).
         float AnchorX = 0.0F;
@@ -304,7 +322,7 @@ struct CtrTitleProfile {
         float DialogNudgeY = 0.0F;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop &&
-                   (Action == UpperHudAction::Suppress || Scale > 0.0F);
+                   (Action != UpperHudAction::Relocate || Scale > 0.0F);
         }
     };
     static constexpr size_t kMaxUpperHudRegions = 16U;
@@ -444,6 +462,10 @@ struct CtrTitleProfile {
     // whenever 2+ upper passes per frame are calibrated, even if lower HUD
     // composition is disabled or unconfigured.
     bool FilterSkipsRightEye = false;
+    // Physical PICA colour target width (rotated 3DS vertical axis) for the
+    // upper screen. Standard titles render 240x400; 2x-SSAA titles render
+    // 480x400 inside a 480x400 or 512x400 colour target.
+    uint32_t TopScreenTargetWidth = 240U;
     // Lower-screen HUD widget region lifted directly onto the upper screen
     // when the full bottom-screen modal overlay is hidden.
     struct LowerHudRegion {
@@ -469,7 +491,8 @@ struct CtrTitleProfile {
         float Scale = 1.0F;
         float WideSide = 1.0F;
         // Optional scissor clip in lower-screen pixels applied before relocation
-        // (0 = no extra clip beyond the draw's own bounds).
+        // (0 = no extra clip beyond the draw's own bounds). When ClipRight > ClipLeft
+        // and ClipBottom > ClipTop, that tighter sub-rectangle is clipped instead of Src*.
         bool ClipToSourceRegion = false;
         // When true, suppress lifting this region on any frame where the upper
         // screen draws a non-fullscreen 2D UI element overlapping its target
@@ -501,9 +524,57 @@ struct CtrTitleProfile {
         // When true, skip matching/lifting this region unless at least one
         // CountsForHudPresence region was observed on the current or previous pass.
         bool RequireHudPresence = false;
+        // Optional layout gate (0 = off): skip matching/lifting this region unless
+        // every LowerHudRegion bit in RequireMatchedRegionMask matched a textured
+        // draw on the current or previous pass. Lets a full-screen backdrop clip
+        // lift only while a layout-specific element (e.g. 1P Score digits) is on
+        // screen, so sibling layouts sharing the same backdrop size stay clear.
+        uint8_t RequireMatchedRegionMask = 0U;
         // Extra margin outside SrcLeft/Top/Right/Bottom permitted when a draw
         // is sliding partly off the 320x240 lower screen edge.
         float OffscreenSlideMargin = 0.0F;
+        // Optional texture0 dimension filter (0 = any).
+        uint16_t RequiredTextureWidth = 0U;
+        uint16_t RequiredTextureHeight = 0U;
+        // Optional minimum right edge (lower-screen X, 0 = disabled) to distinguish
+        // batched draws that reach into a side column from narrower interior draws.
+        float MinRight = 0.0F;
+        // Tighter clip sub-rectangle in lower-screen pixels when ClipToSourceRegion is true.
+        float ClipLeft = 0.0F;
+        float ClipTop = 0.0F;
+        float ClipRight = 0.0F;
+        float ClipBottom = 0.0F;
+        // Optional per-quad vertex slice for non-indexed multi-quad 2D batches
+        // (6 vertices per quad): keeps the contiguous run of quads whose measured
+        // bounds fit inside [QuadKeepLeft..QuadKeepRight, QuadKeepTop..QuadKeepBottom]
+        // and within [QuadKeepMaxWidth x QuadKeepMaxHeight], dropping backdrop/seam
+        // quads cleanly before GPU submission.
+        bool FilterQuadsByBounds = false;
+        float QuadKeepLeft = 0.0F;
+        float QuadKeepTop = 0.0F;
+        float QuadKeepRight = 320.0F;
+        float QuadKeepBottom = 240.0F;
+        float QuadKeepMaxWidth = 320.0F;
+        float QuadKeepMaxHeight = 240.0F;
+        // Optional LowerHudRegion index (0..7, -1 = disabled) whose measured left
+        // edge dynamically anchors this region's TargetX (to the left of that
+        // region's lifted left edge by FollowRegionGap upper-screen pixels).
+        int8_t FollowRegionLeftIndex = -1;
+        float FollowRegionGap = 0.0F;
+        // When true, use the draw's measured left edge instead of static AnchorX
+        // so right-aligned counters stay cleanly left-aligned beside their icon
+        // across 1-, 2-, and 3-digit counts.
+        bool AnchorToMeasuredLeft = false;
+        // Dark outline (lower-screen pixels, before Scale) drawn under lifted
+        // glyphs from their own alpha coverage; 0 = none.
+        float OutlinePixels = 0.0F;
+        // Outline coverage gain (1 = off, 2 = one doubling, 4 = two). Lets
+        // semi-transparent glyphs (e.g. a dimmed counter row) cast a full
+        // strength outline over bright backgrounds.
+        float OutlineGain = 1.0F;
+        [[nodiscard]] constexpr bool HasClipRect() const noexcept {
+            return ClipRight > ClipLeft && ClipBottom > ClipTop;
+        }
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return SrcRight > SrcLeft && SrcBottom > SrcTop && Scale > 0.0F;
         }
@@ -518,6 +589,14 @@ struct CtrTitleProfile {
     // draw on the upper pass so pure-black / 2D transition screens never show
     // stale gameplay HUD overlays (subtitles still compose independently).
     bool LowerHudRequiresUpper3dScene = false;
+    // When true (default), full-screen post-3D alpha/capture quads pause lower-HUD
+    // composition during fades/transitions. Disable on titles that submit a
+    // full-screen depthless post-process or zero-alpha fade quad every 3D frame.
+    bool LowerHudSuppressOnFullscreenFade = true;
+    // When true, suppress lower-screen HUD lifting whenever the lower pass ends
+    // with a full-screen blended dim scrim drawn after HUD elements (used by
+    // titles that dim/lock the touchscreen during cutscenes and dialogue).
+    bool LowerHudSuppressOnLowerDimOverlay = false;
     [[nodiscard]] constexpr bool HasLowerHudRegions() const noexcept {
         return LowerHudRegionCount > 0U;
     }
@@ -713,6 +792,10 @@ struct CtrTitleProfile {
         uint32_t MinTexturedDraws = 0U;
         uint32_t MaxTexturedDraws = 0xFFFFFFFFU;
         bool RequireNoLowerHudMatch = true;
+        // When true, match only when at least one LowerHudRegion matched on the
+        // current lower-screen pass (guards gameplay-only corner cards against
+        // non-gameplay modals that share draw counts or probes).
+        bool RequireLowerHudMatch = false;
         // When true, block matching while a wide 2D upper-screen overlay or
         // dialogue banner is active (prevents subtitle rules from matching
         // title or save-select transitions).
@@ -743,6 +826,10 @@ struct CtrTitleProfile {
         // lower screen that fits the modal for a few frames between two
         // captions does not flash up.
         bool HoldsOffAutoModal = false;
+        // AutoCornerCard only: when true, keep composing LowerHudRegions onto
+        // the upper screen while this auto-corner card is visible (preserving
+        // the lower screen into the scratch target for the cropped card).
+        bool CoexistsWithLowerHud = false;
         [[nodiscard]] constexpr bool Valid() const noexcept {
             return Action != LowerScreenAutoAction::None &&
                    (Action != LowerScreenAutoAction::SubtitleStrip || SubtitleSpec.Valid());
@@ -751,7 +838,7 @@ struct CtrTitleProfile {
             return ProbeRight > ProbeLeft && ProbeBottom > ProbeTop;
         }
     };
-    static constexpr size_t kMaxLowerAutoModeRules = 6U;
+    static constexpr size_t kMaxLowerAutoModeRules = 8U;
     std::array<LowerScreenAutoModeRule, kMaxLowerAutoModeRules> LowerAutoModeRules{};
     uint8_t LowerAutoModeRuleCount = 0U;
     [[nodiscard]] constexpr bool HasLowerAutoModes() const noexcept {
@@ -774,6 +861,10 @@ struct CtrTitleProfile {
         uint32_t MinTotalDraws = 1U;
         uint32_t MaxTotalDraws = 8U;
         bool RequireNoLowerHudMatch = true;
+        // When true, match only when at least one LowerHudRegion matched on the
+        // current lower-screen pass (guards gameplay-only corner cards against
+        // non-gameplay modals that share draw counts or probes).
+        bool RequireLowerHudMatch = false;
         uint32_t TriggerButtonMask = 0U;
         bool ConsumeTriggerButtons = true;
         uint16_t TapX = 0U;

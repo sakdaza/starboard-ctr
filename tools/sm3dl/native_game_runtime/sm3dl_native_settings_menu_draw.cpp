@@ -1,6 +1,7 @@
 #include "sm3dl_native_settings_menu_state_internal.h"
 #include "sm3dl_native_settings_menu_overlay_internal.h"
 #include "starboard_controller_diagram.h"
+#include "starboard_runtime_toggles.h"
 #include "starboard_ui_i18n.h"
 
 #include <algorithm>
@@ -534,6 +535,64 @@ void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, f
     list->AddRectFilled(ImVec2(c.x + g, c.y + g), ImVec2(c.x + g + cell, c.y + g + cell), colour, rad);
 }
 
+void DrawChevron(ImDrawList* list, ImVec2 center, float size, bool right, ImU32 colour,
+                 float thickness = 2.0F) {
+    const float halfH = size * 0.50F;
+    const float halfW = size * 0.28F;
+    const float dir = right ? 1.0F : -1.0F;
+    const ImVec2 pts[3] = {
+        ImVec2(center.x - dir * halfW, center.y - halfH),
+        ImVec2(center.x + dir * halfW, center.y),
+        ImVec2(center.x - dir * halfW, center.y + halfH),
+    };
+    list->AddPolyline(pts, 3, colour, ImDrawFlags_None, std::max(1.5F, thickness));
+}
+
+void DrawDownChevron(ImDrawList* list, ImVec2 center, float size, ImU32 colour,
+                     float thickness = 2.0F) {
+    const float halfW = size * 0.48F;
+    const float halfH = size * 0.26F;
+    const ImVec2 pts[3] = {
+        ImVec2(center.x - halfW, center.y - halfH),
+        ImVec2(center.x, center.y + halfH),
+        ImVec2(center.x + halfW, center.y - halfH),
+    };
+    list->AddPolyline(pts, 3, colour, ImDrawFlags_None, std::max(1.5F, thickness));
+}
+
+std::string LocalizeSubPageSummary(const State& state, std::string_view key,
+                                   std::string_view uiLang, bool updateAvailable,
+                                   bool restartReady, bool* outBadgeDot) {
+    if (outBadgeDot != nullptr) *outBadgeDot = false;
+    if (key == "subpage_graphics") {
+        const auto tokens = CollectGraphicsSummaryTokens(state.TheMenu);
+        if (tokens.empty()) return std::string(TranslateUiView("Off", uiLang));
+        if (tokens.size() <= 3U) {
+            std::string out(TranslateUiView(tokens[0], uiLang));
+            for (size_t i = 1U; i < tokens.size(); ++i) {
+                out += ", ";
+                out += TranslateUiView(tokens[i], uiLang);
+            }
+            return out;
+        }
+        return std::string(TranslateUiView(tokens[0], uiLang)) + ", " +
+               std::string(TranslateUiView(tokens[1], uiLang)) + ", +" +
+               std::to_string(tokens.size() - 2U);
+    }
+    if (key == "subpage_hud") {
+        return std::string(TranslateUiView(FormatHudSubPageSummary(state.TheMenu), uiLang));
+    }
+    if (key == "subpage_controls_tuning") {
+        return TranslateUiDynamic(FormatControlsTuningSubPageSummary(state.TheMenu), uiLang);
+    }
+    if (key == "subpage_updates") {
+        if (outBadgeDot != nullptr) *outBadgeDot = (updateAvailable || restartReady);
+        return std::string(TranslateUiView(
+            FormatUpdatesSubPageSummary(state.TheMenu, updateAvailable, restartReady), uiLang));
+    }
+    return {};
+}
+
 bool IsOnOffBooleanRow(const Row& row) {
     if (row.Values.size() != 2U) return false;
     if (row.Values[0].SwatchRgba32 != 0U || row.Values[1].SwatchRgba32 != 0U) return false;
@@ -632,13 +691,13 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
     list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH - 1.0F),
                         ImVec2(mMax.x, mMax.y - modalFootH + 0.5F), kDivider);
 
-    // Header: "Texture packs" on left, pack summary pill on right.
+    // Header: "HD textures" on left, pack summary pill on right.
     const std::string_view uiLang = state.SelectedUiLanguageCode;
     const float hdrTextSz = std::round(height * 0.0285F);
     DrawBodyText(list, fonts, hdrTextSz,
                  ImVec2(std::round(mMin.x + contentPadX),
                         std::round(mMin.y + (modalHdrH - hdrTextSz) * 0.50F)),
-                 kSelectedText, TranslateUiCStr("Texture packs", uiLang));
+                 kSelectedText, TranslateUiCStr("HD textures", uiLang));
     {
         std::string summaryText;
         if (totalItems == 1 && enabledCount == 1) {
@@ -1101,9 +1160,13 @@ void DrawMenuImpl(State& state, float width, float height) {
     const bool hasTabs = categories.size() > 1U;
     const bool sidebarFocused = hasTabs && state.TheMenu.SidebarFocused();
     const size_t activeCat = state.TheMenu.ActiveCategory();
+    const std::string& activeSubPage = state.TheMenu.ActiveSubPage();
+    const bool inSubPage = state.TheMenu.InSubPage();
     const GameFonts& fonts = state.Fonts;
     const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0F, 0.05F);
     const float smooth = dt > 0.0F ? (1.0F - std::exp(-24.0F * dt)) : 1.0F;
+    bool updaterHasAvailable = false;
+    bool updaterRestartReady = false;
     static uint64_t sCachedPackGen = UINT64_MAX;
     static bool sCachedPackReady = false;
     static std::vector<Sm3dl::Renderer::AzaharDiscoveredTexturePack> sCachedDiscoveredPacks;
@@ -1123,6 +1186,8 @@ void DrawMenuImpl(State& state, float width, float height) {
     const std::optional<SwitchUpdaterUiSnapshot> updaterSnap =
         state.Updater != nullptr ? std::optional<SwitchUpdaterUiSnapshot>(state.Updater->Snapshot()) : std::nullopt;
     if (updaterSnap.has_value()) {
+        updaterHasAvailable = (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable);
+        updaterRestartReady = (updaterSnap->Phase == SwitchUpdaterUiPhase::InstalledReadyToRestart);
         std::string status = updaterSnap->ChipText;
         if (!updaterSnap->NoteText.empty()) status += " | " + updaterSnap->NoteText;
         if (status != state.UpdaterLoggedStatus) {
@@ -1132,23 +1197,29 @@ void DrawMenuImpl(State& state, float width, float height) {
     }
 #endif
 
+    // --- Collect listed rows for the active category ---
+    std::vector<size_t> listedRows;
+    listedRows.reserve(rows.size());
+    size_t selectedSlot = 0U;
+    for (size_t i = 0U; i < rows.size(); ++i) {
+        if (!state.TheMenu.Listed(i)) continue;
+        if (i == state.TheMenu.Selected()) selectedSlot = listedRows.size();
+        listedRows.push_back(i);
+    }
+
     // --- Architectural proportions (consistent across 1080p docked & 720p handheld) ---
-    constexpr size_t kMaxVisibleSlots = 9U;
-    const size_t maxCatRows = hasTabs ? std::max<size_t>(5U, state.TheMenu.MaxCategoryRowCount())
-                                      : std::max<size_t>(1U, state.TheMenu.ListedCount());
-    const size_t slotCount = std::min<size_t>(maxCatRows, kMaxVisibleSlots);
-    const float panelWidth = std::round(std::min(width * (hasTabs ? 0.80F : 0.66F), height * (hasTabs ? 1.42F : 1.18F)));
-    const float sidebarW = hasTabs ? std::round(panelWidth * 0.255F) : 0.0F;
-    const float headerH = std::round(height * 0.082F);
-    const float bottomBandH = std::round(height * 0.126F);
-    const float listPadY = std::round(height * 0.015F);
-    const float maxPanelH = std::round(height * 0.860F);
-    const float availRowsH = std::max(120.0F, maxPanelH - headerH - bottomBandH - listPadY * 2.0F);
-    const float idealRowStep = std::round(height * 0.072F);
-    const float rowStep = std::floor(std::min(idealRowStep, availRowsH / static_cast<float>(slotCount)));
-    const float rowGap = std::max(3.0F, std::round(rowStep * 0.095F));
-    const float rowH = std::max(24.0F, rowStep - rowGap);
-    const float panelHeight = headerH + listPadY * 2.0F + static_cast<float>(slotCount) * rowStep + bottomBandH;
+    const MenuLayoutMetrics metrics = ComputeMenuLayoutMetrics(
+        width, height, hasTabs, state.TheMenu.MaxCategoryRowCount(), listedRows.size());
+    const size_t slotCount = metrics.SlotCount;
+    const float panelWidth = metrics.PanelWidth;
+    const float sidebarW = metrics.SidebarWidth;
+    const float headerH = metrics.HeaderHeight;
+    const float bottomBandH = metrics.BottomBandHeight;
+    const float listPadY = metrics.ListPadY;
+    const float rowStep = metrics.RowStep;
+    const float rowGap = metrics.RowGap;
+    const float rowH = metrics.RowHeight;
+    const float panelHeight = metrics.PanelHeight;
 
     const ImVec2 panelMin(std::round((width - panelWidth) * 0.5F), std::round((height - panelHeight) * 0.5F));
     const ImVec2 panelMax(panelMin.x + panelWidth, panelMin.y + panelHeight);
@@ -1299,9 +1370,10 @@ void DrawMenuImpl(State& state, float width, float height) {
                                 ImVec2(barX + barW, std::round(midY + barH * 0.5F)),
                                 sidebarFocused ? kSelectRim : ScaleAlpha(kSelectRim, 0.65F), barW * 0.5F);
             if (sidebarFocused) {
-                list->AddTriangleFilled(ImVec2(catChevRight, midY),
-                                        ImVec2(catChevRight - catChevW, midY - catChevH * 0.5F),
-                                        ImVec2(catChevRight - catChevW, midY + catChevH * 0.5F), kSelectRim);
+                const float chevSz = std::max(8.0F, std::round(catH * 0.26F));
+                const float chevThick = std::max(1.8F, std::round(height * 0.0022F));
+                DrawChevron(list, ImVec2(catChevRight - chevSz * 0.25F, midY), chevSz, true,
+                            kSelectRim, chevThick);
             }
         }
 
@@ -1316,12 +1388,24 @@ void DrawMenuImpl(State& state, float width, float height) {
             const std::string catLabelText(StarboardCtr::TitleSettingCategoryLabel(
                 StarboardCtr::GetTitleHooks().Settings, categories[c]));
             const char* catLabel = TranslateUiCStr(catLabelText.c_str(), uiLang);
+            const bool showSysBadge =
+                (categories[c] == "System") && (updaterHasAvailable || updaterRestartReady);
+            const float badgeR = showSysBadge ? std::max(3.5F, std::round(catH * 0.095F)) : 0.0F;
+            const float badgeReserve = showSysBadge ? (badgeR * 2.0F + 8.0F) : 0.0F;
+            const float availLabelW = std::max(24.0F, maxCatLabelW - badgeReserve);
             const float rawW = TextWidth(BodyFont(fonts, catTextSize), catTextSize, catLabel);
-            const float drawSz = rawW > maxCatLabelW ? std::max(10.0F, catTextSize * (maxCatLabelW / rawW)) : catTextSize;
+            const float drawSz = rawW > availLabelW ? std::max(10.0F, catTextSize * (availLabelW / rawW)) : catTextSize;
             DrawBodyText(list, fonts, drawSz, ImVec2(labelX, std::round(midY - drawSz * 0.50F)),
                          active ? (sidebarFocused ? kSidebarActiveText : ScaleAlpha(kSidebarActiveText, 0.88F))
                                 : kSidebarText,
                          catLabel);
+            if (showSysBadge) {
+                const float dotX = std::round(
+                    std::min(catChevRight - catChevW - badgeR - 4.0F,
+                             labelX + std::min(rawW, availLabelW) + badgeR + 7.0F));
+                list->AddCircleFilled(ImVec2(dotX, midY), badgeR + 2.0F, WithAlpha(kOn, 64), 16);
+                list->AddCircleFilled(ImVec2(dotX, midY), badgeR, kOn, 16);
+            }
             cy += catH + catGap;
         }
 
@@ -1354,30 +1438,142 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
     }
 
-    // --- Collect listed rows for the active category ---
-    std::vector<size_t> listedRows;
-    listedRows.reserve(rows.size());
-    size_t selectedSlot = 0U;
-    for (size_t i = 0U; i < rows.size(); ++i) {
-        if (!state.TheMenu.Listed(i)) continue;
-        if (i == state.TheMenu.Selected()) selectedSlot = listedRows.size();
-        listedRows.push_back(i);
-    }
-
-    // --- Right Content Header (Category title + subtle "1 / N" counter) ---
+    // --- Right Content Header (Category title + optional sub-view pill or overflow counter) ---
     const float contentX = hasTabs ? splitX : panelMin.x;
     const float contentW = panelMax.x - contentX;
     const float contentPadX = std::round(contentW * 0.042F);
+    const bool scrollable = metrics.Scrollable;
+    const float barTrackW = std::max(3.5F, std::round(height * 0.0040F));
+    const float scrollReserve = metrics.ShowScrollbar ? std::round(barTrackW + contentPadX * 0.40F) : 0.0F;
     const float rowLeft = contentX + contentPadX;
-    const float rowRight = panelMax.x - contentPadX;
+    const float rowRight = panelMax.x - contentPadX - scrollReserve;
+    const float headerRight = panelMax.x - contentPadX;
 
     if (hasTabs && activeCat < categories.size()) {
         const float catHdrSz = std::round(height * 0.034F);
         const std::string catHeader(StarboardCtr::TitleSettingCategoryLabel(
             StarboardCtr::GetTitleHooks().Settings, categories[activeCat]));
-        DrawBodyText(list, fonts, catHdrSz,
-                     ImVec2(rowLeft, std::round(panelMin.y + (headerH - catHdrSz) * 0.50F)),
-                     kSelectedText, TranslateUiCStr(catHeader.c_str(), uiLang));
+        const char* hdrText = TranslateUiCStr(catHeader.c_str(), uiLang);
+        const float hdrMidY = panelMin.y + headerH * 0.50F;
+        const bool isSavestatesHeader = (categories[activeCat] == "Save states");
+        float titleMaxW = std::max(80.0F, headerRight - rowLeft);
+
+        if (isSavestatesHeader) {
+            // Segmented [ZL] Manual | Auto [ZR] sub-view switcher right-aligned in the header.
+            const float segH = std::round(headerH * 0.58F);
+            const float segTxtSz = std::round(height * 0.0205F);
+            const float capH = std::round(segH * 0.78F);
+            const float capFontSz = std::round(capH * 0.56F);
+            const float zlW = std::round(std::max(capH * 1.42F,
+                                                  TextWidth(BodyFont(fonts, capFontSz), capFontSz, "ZL") + capH * 0.54F));
+            const float zrW = std::round(std::max(capH * 1.42F,
+                                                  TextWidth(BodyFont(fonts, capFontSz), capFontSz, "ZR") + capH * 0.54F));
+            const float capGap = std::round(segH * 0.24F);
+            const char* manualLbl = TranslateUiCStr("Manual", uiLang);
+            const char* autoLbl = TranslateUiCStr("Rewind", uiLang);
+            const float manualW = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, manualLbl);
+            const float autoW = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, autoLbl);
+            const float rawSlotW = std::max(manualW, autoW) + std::round(segH * 0.88F);
+            const float maxTotalPillW = std::max(140.0F, contentW * 0.48F);
+            const float maxCapsuleW = std::max(80.0F, maxTotalPillW - zlW - zrW - capGap * 2.0F);
+            const float segSlotW = std::floor(std::min(rawSlotW, (maxCapsuleW - 6.0F) * 0.5F));
+            const float capsulePad = 3.0F;
+            const float capsuleW = segSlotW * 2.0F + capsulePad * 2.0F;
+            const float totalW = zlW + capGap + capsuleW + capGap + zrW;
+            const float ctrlLeft = std::round(headerRight - totalW);
+            titleMaxW = std::max(80.0F, ctrlLeft - rowLeft - contentPadX * 0.55F);
+
+            auto drawTriggerCap = [&](float xLeft, float wCap, const char* label, bool emphasized) {
+                const ImVec2 cMin(std::round(xLeft), std::round(hdrMidY - capH * 0.5F));
+                const ImVec2 cMax(std::round(xLeft + wCap), std::round(hdrMidY + capH * 0.5F));
+                const float cRad = capH * 0.44F;
+                const float alpha = emphasized ? 1.0F : 0.72F;
+                list->AddRectFilled(cMin, cMax, ScaleAlpha(kBadgeBg, alpha), cRad);
+                list->AddRect(cMin, cMax, ScaleAlpha(kBadgeBorder, alpha), cRad, 0, 1.15F);
+                const float tw = TextWidth(BodyFont(fonts, capFontSz), capFontSz, label);
+                DrawBodyText(list, fonts, capFontSz,
+                             ImVec2(std::round((cMin.x + cMax.x - tw) * 0.5F),
+                                    std::round(hdrMidY - capFontSz * 0.50F)),
+                             ScaleAlpha(ContrastTextOn(kBadgeBg), alpha), label);
+            };
+            const bool manualActive = (state.ActiveSavestateSubView == SavestateSubView::Manual);
+            drawTriggerCap(ctrlLeft, zlW, "ZL", !manualActive);
+            const float capRightX = ctrlLeft + zlW + capGap + capsuleW + capGap;
+            drawTriggerCap(capRightX, zrW, "ZR", manualActive);
+
+            const ImVec2 kMin(std::round(ctrlLeft + zlW + capGap), std::round(hdrMidY - segH * 0.5F));
+            const ImVec2 kMax(std::round(kMin.x + capsuleW), std::round(hdrMidY + segH * 0.5F));
+            const float kRad = segH * 0.48F;
+            list->AddRectFilled(kMin, kMax, kControlSurface, kRad);
+            list->AddRect(kMin, kMax, kDivider, kRad, 0, 1.0F);
+
+            for (int seg = 0; seg < 2; ++seg) {
+                const bool active = (seg == 0) ? manualActive : !manualActive;
+                const char* lbl = (seg == 0) ? manualLbl : autoLbl;
+                const ImVec2 sMin(std::round(kMin.x + capsulePad + static_cast<float>(seg) * segSlotW),
+                                  std::round(kMin.y + capsulePad));
+                const ImVec2 sMax(std::round(sMin.x + segSlotW), std::round(kMax.y - capsulePad));
+                const float sRad = (sMax.y - sMin.y) * 0.48F;
+                if (active) {
+                    list->AddRectFilled(sMin, sMax, kControlSurfaceSel, sRad);
+                    list->AddRect(sMin, sMax, WithAlpha(kSelectRim, 210), sRad, 0, 1.5F);
+                }
+                const float maxLblW = std::max(24.0F, (sMax.x - sMin.x) - segH * 0.36F);
+                const float rw = TextWidth(BodyFont(fonts, segTxtSz), segTxtSz, lbl);
+                const float dSz = rw > maxLblW ? std::max(10.0F, segTxtSz * (maxLblW / rw)) : segTxtSz;
+                const float lw = TextWidth(BodyFont(fonts, dSz), dSz, lbl);
+                DrawBodyText(list, fonts, dSz,
+                             ImVec2(std::round((sMin.x + sMax.x - lw) * 0.5F),
+                                    std::round(hdrMidY - dSz * 0.50F)),
+                             active ? kSelectedText : kNoteText, lbl);
+            }
+        } else if (metrics.ShowHeaderCounter && !listedRows.empty()) {
+            // Only show a subtle scroll position indicator when a tab actually overflows.
+            char countBuf[32];
+            std::snprintf(countBuf, sizeof(countBuf), "%zu / %zu",
+                          selectedSlot + 1U, listedRows.size());
+            const float cntSz = std::round(height * 0.0205F);
+            const float cntW = TextWidth(BodyFont(fonts, cntSz), cntSz, countBuf);
+            titleMaxW = std::max(80.0F, (headerRight - cntW) - rowLeft - contentPadX * 0.45F);
+            DrawBodyText(list, fonts, cntSz,
+                         ImVec2(std::round(headerRight - cntW), std::round(hdrMidY - cntSz * 0.50F)),
+                         ScaleAlpha(kNoteText, 0.78F), countBuf);
+        }
+
+        if (inSubPage) {
+            const std::string subLabel = state.TheMenu.ActiveSubPageLabel();
+            const char* subText = TranslateUiCStr(subLabel.c_str(), uiLang);
+            const float parentSz = std::round(catHdrSz * 0.82F);
+            const float sepSz = std::max(9.0F, std::round(catHdrSz * 0.34F));
+            const float sepPad = std::round(catHdrSz * 0.36F);
+            const float rawParentW = TextWidth(BodyFont(fonts, parentSz), parentSz, hdrText);
+            const float rawSubW = TextWidth(BodyFont(fonts, catHdrSz), catHdrSz, subText);
+            const float rawTotalW = rawParentW + sepPad * 2.0F + sepSz * 0.56F + rawSubW;
+            const float scale = rawTotalW > titleMaxW ? std::max(0.50F, titleMaxW / rawTotalW) : 1.0F;
+            const float dParentSz = std::max(11.0F, std::floor(parentSz * scale));
+            const float dSubSz = std::max(12.0F, std::floor(catHdrSz * scale));
+            const float dSepSz = std::max(7.0F, sepSz * scale);
+            const float dSepPad = std::max(5.0F, std::round(sepPad * scale));
+            const float dParentW = TextWidth(BodyFont(fonts, dParentSz), dParentSz, hdrText);
+
+            DrawBodyText(list, fonts, dParentSz,
+                         ImVec2(rowLeft, std::round(hdrMidY - dParentSz * 0.50F)),
+                         ScaleAlpha(kNoteText, 0.82F), hdrText);
+            const float chevCx = std::round(rowLeft + dParentW + dSepPad + dSepSz * 0.28F);
+            DrawChevron(list, ImVec2(chevCx, hdrMidY), dSepSz, true,
+                        ScaleAlpha(kNoteText, 0.54F), std::max(1.6F, height * 0.0020F));
+            const float subX = std::round(chevCx + dSepSz * 0.28F + dSepPad);
+            DrawBodyText(list, fonts, dSubSz,
+                         ImVec2(subX, std::round(hdrMidY - dSubSz * 0.50F)),
+                         kSelectedText, subText);
+        } else {
+            const float rawHdrW = TextWidth(BodyFont(fonts, catHdrSz), catHdrSz, hdrText);
+            const float drawHdrSz =
+                rawHdrW > titleMaxW ? std::max(12.0F, catHdrSz * (titleMaxW / rawHdrW)) : catHdrSz;
+            DrawBodyText(list, fonts, drawHdrSz,
+                         ImVec2(rowLeft, std::round(hdrMidY - drawHdrSz * 0.50F)),
+                         kSelectedText, hdrText);
+        }
     } else {
         std::string resolvedTitle;
         ImFont* titleFont = nullptr;
@@ -1392,10 +1588,94 @@ void DrawMenuImpl(State& state, float width, float height) {
                  titleFont != nullptr ? kTitleText : kText, title);
     }
 
+    // --- Rewind Filmstrip Sub-view Detection & Lazy VRAM Atlas Management ---
+    const bool isRewindSubView =
+        hasTabs && activeCat < categories.size() &&
+        categories[activeCat] == "Save states" &&
+        state.ActiveSavestateSubView == SavestateSubView::Rewind;
+    if (isRewindSubView) {
+        // Lazily load .thumb sidecars into a single ImGui atlas only while visible.
+        if (state.RewindAtlasDirty) {
+            state.RewindAtlasDirty = false;
+            constexpr uint32_t kThumbW = 240U;
+            constexpr uint32_t kThumbH = 135U;
+            constexpr uint32_t kMaxCols = 5U;
+            state.RewindAtlasSlotValid.fill(0U);
+            const uint32_t count = static_cast<uint32_t>(
+                std::min<size_t>(state.RewindSnapshots.size(), kAutoSavestateMaxRingSlotCount));
+            if (count == 0U) {
+                if (state.RewindAtlasTexId != 0U) {
+                    Fast::Deko3dUnregisterImGuiTexture(state.RewindAtlasTexId);
+                    state.RewindAtlasTexId = 0U;
+                }
+                state.RewindAtlasCols = 0U;
+                state.RewindAtlasRows = 0U;
+                state.RewindAtlasCount = 0U;
+            } else {
+                const uint32_t cols = std::min<uint32_t>(count, kMaxCols);
+                const uint32_t rowsAtlas = (count + cols - 1U) / cols;
+                const uint32_t atlasW = cols * kThumbW;
+                const uint32_t atlasH = rowsAtlas * kThumbH;
+                std::vector<uint8_t> atlas(static_cast<size_t>(atlasW) * atlasH * 4U, 0U);
+                bool anyValid = false;
+                std::vector<uint8_t> decoded;
+                for (uint32_t i = 0U; i < count; ++i) {
+                    const auto& snap = state.RewindSnapshots[i];
+                    if (!snap.HasThumbnail || snap.ThumbnailPath.empty()) continue;
+                    uint32_t dw = 0U;
+                    uint32_t dh = 0U;
+                    if (!Sm3dlNativeGame::LoadSavestateThumbnailRgba8(
+                            snap.ThumbnailPath, decoded, dw, dh) ||
+                        dw != kThumbW || dh != kThumbH ||
+                        decoded.size() != static_cast<size_t>(kThumbW) * kThumbH * 4U) {
+                        continue;
+                    }
+                    anyValid = true;
+                    state.RewindAtlasSlotValid[i] = 1U;
+                    const uint32_t dstCol = i % cols;
+                    const uint32_t dstRow = i / cols;
+                    for (uint32_t y = 0U; y < kThumbH; ++y) {
+                        const size_t srcOff = static_cast<size_t>(y) * kThumbW * 4U;
+                        const size_t dstOff =
+                            (static_cast<size_t>(dstRow * kThumbH + y) * atlasW +
+                             dstCol * kThumbW) * 4U;
+                        uint8_t* dstPx = atlas.data() + dstOff;
+                        std::memcpy(dstPx, decoded.data() + srcOff,
+                                    static_cast<size_t>(kThumbW) * 4U);
+                        for (uint32_t x = 0U; x < kThumbW; ++x) {
+                            dstPx[static_cast<size_t>(x) * 4U + 3U] = 0xFFU;
+                        }
+                    }
+                }
+                if (!anyValid) {
+                    if (state.RewindAtlasTexId != 0U) {
+                        Fast::Deko3dUnregisterImGuiTexture(state.RewindAtlasTexId);
+                        state.RewindAtlasTexId = 0U;
+                    }
+                    state.RewindAtlasCols = 0U;
+                    state.RewindAtlasRows = 0U;
+                    state.RewindAtlasCount = 0U;
+                } else {
+                    state.RewindAtlasTexId = Fast::Deko3dRegisterImGuiRgba8TextureMove(
+                        state.RewindAtlasTexId, std::move(atlas), atlasW, atlasH);
+                    state.RewindAtlasCols = cols;
+                    state.RewindAtlasRows = rowsAtlas;
+                    state.RewindAtlasCount = count;
+                }
+            }
+        }
+    } else if (state.RewindAtlasTexId != 0U) {
+        Detail::ReleaseRewindAtlas(state);
+    }
+
     // --- Smooth 60 FPS animation state & right-pane scrolling ---
     const float rowsTop = headerEndY + listPadY;
-    const bool scrollable = listedRows.size() > slotCount;
-    if (!state.MenuAnim.Active || state.MenuAnim.LastCategory != activeCat) {
+    const RewindFilmstripLayout rewindLayout =
+        isRewindSubView
+            ? ComputeRewindFilmstripLayout(rowLeft, rowRight, rowsTop, metrics, height)
+            : RewindFilmstripLayout{};
+    if (!state.MenuAnim.Active || state.MenuAnim.LastCategory != activeCat ||
+        state.MenuAnim.LastSubPage != activeSubPage) {
         state.MenuAnim.ScrollTop = 0U;
     }
     if (scrollable) {
@@ -1412,11 +1692,39 @@ void DrawMenuImpl(State& state, float width, float height) {
     const size_t firstVisibleSlot = state.MenuAnim.ScrollTop;
     const size_t visibleEndSlot = std::min(listedRows.size(), firstVisibleSlot + slotCount);
     const size_t visibleSelectedSlot = selectedSlot - firstVisibleSlot;
-    const float targetFocusY = rowsTop + static_cast<float>(visibleSelectedSlot) * rowStep;
+    const bool rewindStripFocused =
+        isRewindSubView && !sidebarFocused &&
+        state.TheMenu.Selected() < rows.size() &&
+        IsRewindFilmstripRowKey(rows[state.TheMenu.Selected()].Key);
+    float targetFocusY = rowsTop + static_cast<float>(visibleSelectedSlot) * rowStep;
+    if (isRewindSubView && !listedRows.empty()) {
+        const size_t selIdx = state.TheMenu.Selected();
+        if (selIdx < rows.size()) {
+            if (rows[selIdx].Key == "autosave_interval_sec") {
+                targetFocusY = rewindLayout.ControlRowY[0];
+            } else if (rows[selIdx].Key == "autosave_max_keep") {
+                targetFocusY = rewindLayout.ControlRowY[1];
+            } else {
+                targetFocusY = rewindLayout.ControlRowY[0];
+            }
+        }
+    }
+    if (isRewindSubView) {
+        const float targetScroll = static_cast<float>(state.RewindSelectedIndex);
+        state.RewindScrollPos += (targetScroll - state.RewindScrollPos) * smooth;
+        if (std::fabs(targetScroll - state.RewindScrollPos) < 0.005F) {
+            state.RewindScrollPos = targetScroll;
+        }
+    }
+    const float slideEase = dt > 0.0F ? (1.0F - std::exp(-20.0F * dt)) : 1.0F;
+    const float fadeEase = dt > 0.0F ? (1.0F - std::exp(-22.0F * dt)) : 1.0F;
     if (!state.MenuAnim.Active || state.MenuAnim.TogglePos.size() != rows.size()) {
         state.MenuAnim.Active = true;
         state.MenuAnim.LastCategory = activeCat;
+        state.MenuAnim.LastSubPage = activeSubPage;
         state.MenuAnim.FocusY = targetFocusY;
+        state.MenuAnim.PageSlideX = 0.0F;
+        state.MenuAnim.PageFade = 1.0F;
         state.MenuAnim.TogglePos.resize(rows.size());
         for (size_t i = 0U; i < rows.size(); ++i) {
             const bool isOn = rows[i].Current >= 0 && static_cast<size_t>(rows[i].Current) < rows[i].Values.size() &&
@@ -1426,10 +1734,24 @@ void DrawMenuImpl(State& state, float width, float height) {
     } else {
         if (state.MenuAnim.LastCategory != activeCat) {
             state.MenuAnim.LastCategory = activeCat;
+            state.MenuAnim.LastSubPage = activeSubPage;
             state.MenuAnim.FocusY = targetFocusY;
+            state.MenuAnim.PageSlideX = 0.0F;
+            state.MenuAnim.PageFade = 1.0F;
+        } else if (state.MenuAnim.LastSubPage != activeSubPage) {
+            const bool entering = state.MenuAnim.LastSubPage.empty() && !activeSubPage.empty();
+            state.MenuAnim.LastSubPage = activeSubPage;
+            state.MenuAnim.FocusY = targetFocusY;
+            const float slideSpan = std::round(contentW * 0.055F);
+            state.MenuAnim.PageSlideX = entering ? slideSpan : -slideSpan;
+            state.MenuAnim.PageFade = 0.18F;
         } else {
             state.MenuAnim.FocusY += (targetFocusY - state.MenuAnim.FocusY) * smooth;
             if (std::fabs(targetFocusY - state.MenuAnim.FocusY) < 0.5F) state.MenuAnim.FocusY = targetFocusY;
+            state.MenuAnim.PageSlideX += (0.0F - state.MenuAnim.PageSlideX) * slideEase;
+            if (std::fabs(state.MenuAnim.PageSlideX) < 0.4F) state.MenuAnim.PageSlideX = 0.0F;
+            state.MenuAnim.PageFade += (1.0F - state.MenuAnim.PageFade) * fadeEase;
+            if (state.MenuAnim.PageFade > 0.99F) state.MenuAnim.PageFade = 1.0F;
         }
         for (size_t i = 0U; i < rows.size(); ++i) {
             const bool isOn = rows[i].Current >= 0 && static_cast<size_t>(rows[i].Current) < rows[i].Values.size() &&
@@ -1440,37 +1762,327 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
     }
 
+    const float pageOffsetX = std::round(state.MenuAnim.PageSlideX);
+    const float pageAlpha = std::clamp(state.MenuAnim.PageFade, 0.0F, 1.0F);
+    const float drawRowLeft = rowLeft + pageOffsetX;
+    const float drawRowRight = rowRight + pageOffsetX;
+
+    // Clip all right-pane sheet rows/transitions strictly inside the content sheet.
+    list->PushClipRect(ImVec2(contentX + 1.0F, headerEndY + 1.0F),
+                       ImVec2(panelMax.x - 1.0F, bottomBandTop - 1.0F), true);
+
     // --- Elevated Focus Card (drawn behind rows, zero unselected pill clutter!) ---
     const float cardRadius = std::round(rowH * 0.22F);
     const float focusPadX = std::round(contentPadX * 0.34F);
-    const float focusBarW = std::max(3.5F, std::round(height * 0.0042F));
+    const float focusBarW = std::max(3.5F, std::round(height * 0.0040F));
     const float focusBarInset = std::round(rowH * 0.16F);
-    if (!listedRows.empty() && !sidebarFocused) {
-        const ImVec2 fMin(rowLeft - focusPadX, std::round(state.MenuAnim.FocusY));
-        const ImVec2 fMax(rowRight + focusPadX, std::round(state.MenuAnim.FocusY + rowH));
+    if (!listedRows.empty() && !sidebarFocused && !rewindStripFocused) {
+        const bool selDisabled = state.TheMenu.Selected() < rows.size() &&
+                                 rows[state.TheMenu.Selected()].Disabled;
+        const ImVec2 fMin(drawRowLeft - focusPadX, std::round(state.MenuAnim.FocusY));
+        const ImVec2 fMax(drawRowRight + focusPadX, std::round(state.MenuAnim.FocusY + rowH));
         const float fMidY = (fMin.y + fMax.y) * 0.5F;
-        list->AddRectFilled(ImVec2(fMin.x, fMin.y + 3.0F), ImVec2(fMax.x, fMax.y + 4.5F),
-                            ScaleAlpha(kShadow, 0.32F), cardRadius);
-        list->AddRectFilled(fMin, fMax, kButtonSelected, cardRadius);
-        list->AddRect(fMin, fMax, kSelectRim, cardRadius, 0, std::max(1.8F, std::round(height * 0.0020F)));
-        const float barH = std::round(rowH * 0.54F);
+        list->AddRectFilled(ImVec2(fMin.x, fMin.y + 2.0F), ImVec2(fMax.x, fMax.y + 3.5F),
+                            ScaleAlpha(kShadow, (selDisabled ? 0.16F : 0.28F) * pageAlpha), cardRadius);
+        list->AddRectFilled(fMin, fMax, ScaleAlpha(kButtonSelected, (selDisabled ? 0.56F : 1.0F) * pageAlpha),
+                            cardRadius);
+        list->AddRect(fMin, fMax, ScaleAlpha(kSelectRim, (selDisabled ? 0.42F : 1.0F) * pageAlpha),
+                      cardRadius, 0, std::max(1.6F, std::round(height * 0.0019F)));
+        const float barH = std::round(rowH * 0.52F);
         const float barX = fMin.x + focusBarInset;
         list->AddRectFilled(ImVec2(barX, std::round(fMidY - barH * 0.5F)),
-                            ImVec2(barX + focusBarW, std::round(fMidY + barH * 0.5F)), kSelectRim, focusBarW * 0.5F);
+                            ImVec2(barX + focusBarW, std::round(fMidY + barH * 0.5F)),
+                            ScaleAlpha(kSelectRim, (selDisabled ? 0.38F : 1.0F) * pageAlpha), focusBarW * 0.5F);
+    }
+
+    // --- Hero Horizontal Rewind Snapshot Filmstrip (Save states -> Rewind) ---
+    if (isRewindSubView) {
+        const auto drawRewindGlyph = [&](ImVec2 center, float radius, ImU32 col, float thick) {
+            constexpr float kPi = 3.14159265F;
+            list->PathClear();
+            list->PathArcTo(center, radius, -kPi * 0.72F, kPi * 0.92F, 24);
+            list->PathStroke(col, 0, thick);
+            const float tipAngle = -kPi * 0.72F;
+            const ImVec2 tip(center.x + std::cos(tipAngle) * radius,
+                             center.y + std::sin(tipAngle) * radius);
+            const float head = radius * 0.44F;
+            list->AddTriangleFilled(
+                ImVec2(tip.x - head * 0.92F, tip.y + head * 0.16F),
+                ImVec2(tip.x + head * 0.36F, tip.y - head * 0.76F),
+                ImVec2(tip.x + head * 0.48F, tip.y + head * 0.68F), col);
+            list->AddCircleFilled(center, std::max(2.0F, thick * 0.95F), col, 16);
+        };
+
+        const ImVec2 clipMin(std::round(rowLeft - focusPadX), std::round(rewindLayout.HeroTop - 4.0F));
+        const ImVec2 clipMax(std::round(rowRight + focusPadX), std::round(rewindLayout.HeroBottom + 4.0F));
+        list->PushClipRect(clipMin, clipMax, true);
+
+        const size_t snapCount = state.RewindSnapshots.size();
+        const float heroRad = std::round(rewindLayout.HeroCardH * 0.075F);
+        if (snapCount == 0U) {
+            const ImVec2 cMin(rewindLayout.HeroCardX, rewindLayout.HeroCardY);
+            const ImVec2 cMax(cMin.x + rewindLayout.HeroCardW, cMin.y + rewindLayout.HeroCardH);
+            const ImVec2 cMid((cMin.x + cMax.x) * 0.5F, (cMin.y + cMax.y) * 0.5F);
+            list->AddRectFilled(ImVec2(cMin.x, cMin.y + 4.0F), ImVec2(cMax.x, cMax.y + 7.0F),
+                                ScaleAlpha(kShadow, 0.42F), heroRad);
+            list->AddRectFilled(cMin, cMax, ScaleAlpha(kControlSurface, 0.92F), heroRad);
+            list->AddRect(cMin, cMax, rewindStripFocused ? kSelectRim : kDivider, heroRad, 0,
+                          rewindStripFocused ? 2.4F : 1.2F);
+            const float iconR = std::round(rewindLayout.HeroCardH * 0.145F);
+            drawRewindGlyph(ImVec2(cMid.x, std::round(cMid.y - iconR * 0.90F)), iconR,
+                            rewindStripFocused ? kSelectRim : ScaleAlpha(kNoteText, 0.72F),
+                            std::max(2.0F, std::round(height * 0.0032F)));
+            const char* emptyTitle = TranslateUiCStr("No rewind snapshots yet", uiLang);
+            const float emptySz = std::round(height * 0.0215F);
+            const float maxEmptyW = std::max(60.0F, rewindLayout.HeroCardW - 24.0F);
+            const float rawEmptyW = TextWidth(BodyFont(fonts, emptySz), emptySz, emptyTitle);
+            const float drawEmptySz =
+                rawEmptyW > maxEmptyW ? std::max(10.0F, emptySz * (maxEmptyW / rawEmptyW)) : emptySz;
+            const float drawnW = TextWidth(BodyFont(fonts, drawEmptySz), drawEmptySz, emptyTitle);
+            DrawBodyText(list, fonts, drawEmptySz,
+                         ImVec2(std::round(cMid.x - drawnW * 0.5F),
+                                std::round(cMid.y + iconR * 0.55F)),
+                         rewindStripFocused ? kSelectedText : kText, emptyTitle);
+
+            const char* subText = TranslateUiCStr(
+                state.AutoSaveIntervalSeconds > 0
+                    ? "Snapshots are captured automatically during gameplay"
+                    : "Enable Auto-save interval below to capture snapshots",
+                uiLang);
+            const float capSz = std::round(height * 0.0195F);
+            const float maxCapW = std::max(80.0F, (rowRight - rowLeft) - 16.0F);
+            const float rawCapW = TextWidth(BodyFont(fonts, capSz), capSz, subText);
+            const float drawCapSz = rawCapW > maxCapW ? std::max(10.0F, capSz * (maxCapW / rawCapW)) : capSz;
+            const float capW = TextWidth(BodyFont(fonts, drawCapSz), drawCapSz, subText);
+            DrawBodyText(list, fonts, drawCapSz,
+                         ImVec2(std::round(rewindLayout.HeroCenterX - capW * 0.5F),
+                                std::round(rewindLayout.CaptionY + (rewindLayout.CaptionHeight - drawCapSz) * 0.35F)),
+                         kNoteText, subText);
+        } else {
+            const int selIdx = std::clamp(state.RewindSelectedIndex, 0, static_cast<int>(snapCount) - 1);
+            // Draw back-to-front by distance from center so the hero card always overlaps cleanly.
+            std::vector<int> drawOrder;
+            drawOrder.reserve(5U);
+            for (int i = 0; i < static_cast<int>(snapCount); ++i) {
+                if (std::fabs(static_cast<float>(i) - state.RewindScrollPos) <= 2.45F) {
+                    drawOrder.push_back(i);
+                }
+            }
+            std::sort(drawOrder.begin(), drawOrder.end(), [&](int a, int b) {
+                return std::fabs(static_cast<float>(a) - state.RewindScrollPos) >
+                       std::fabs(static_cast<float>(b) - state.RewindScrollPos);
+            });
+
+            const float cardCenterY = rewindLayout.HeroCardY + rewindLayout.HeroCardH * 0.5F;
+            const float badgeSz = std::round(height * 0.0175F);
+            for (const int idx : drawOrder) {
+                const float rel = static_cast<float>(idx) - state.RewindScrollPos;
+                const float focusT = std::clamp(1.0F - std::fabs(rel), 0.0F, 1.0F);
+                const float cardW = rewindLayout.SideCardW + (rewindLayout.HeroCardW - rewindLayout.SideCardW) * focusT;
+                const float cardH = rewindLayout.SideCardH + (rewindLayout.HeroCardH - rewindLayout.SideCardH) * focusT;
+                const float cx = rewindLayout.HeroCenterX + rel * rewindLayout.CardPitch;
+                const ImVec2 cMin(std::round(cx - cardW * 0.5F), std::round(cardCenterY - cardH * 0.5F));
+                const ImVec2 cMax(std::round(cMin.x + cardW), std::round(cMin.y + cardH));
+                const float cRad = std::round(cardH * 0.075F);
+                const bool isHero = (idx == selIdx);
+
+                // Elevation drop shadow.
+                const float shY = 3.0F + 5.0F * focusT;
+                list->AddRectFilled(ImVec2(cMin.x - 1.0F, cMin.y + shY * 0.55F),
+                                    ImVec2(cMax.x + 1.0F, cMax.y + shY),
+                                    ScaleAlpha(kShadow, 0.28F + 0.34F * focusT), cRad + 2.0F);
+
+                const bool hasTex =
+                    state.RewindAtlasTexId != 0U &&
+                    state.RewindAtlasCols > 0U &&
+                    state.RewindAtlasRows > 0U &&
+                    static_cast<uint32_t>(idx) < state.RewindAtlasCount &&
+                    idx < kAutoSavestateMaxRingSlotCount &&
+                    state.RewindAtlasSlotValid[static_cast<size_t>(idx)] != 0U;
+                if (hasTex) {
+                    const uint32_t aCol = static_cast<uint32_t>(idx) % state.RewindAtlasCols;
+                    const uint32_t aRow = static_cast<uint32_t>(idx) / state.RewindAtlasCols;
+                    const float atlasW = static_cast<float>(state.RewindAtlasCols * 240U);
+                    const float atlasH = static_cast<float>(state.RewindAtlasRows * 135U);
+                    const ImVec2 uv0((static_cast<float>(aCol * 240U) + 0.5F) / atlasW,
+                                     (static_cast<float>(aRow * 135U) + 0.5F) / atlasH);
+                    const ImVec2 uv1((static_cast<float>((aCol + 1U) * 240U) - 0.5F) / atlasW,
+                                     (static_cast<float>((aRow + 1U) * 135U) - 0.5F) / atlasH);
+                    list->AddRectFilled(cMin, cMax, IM_COL32(14, 18, 26, 255), cRad);
+                    list->AddImageRounded((ImTextureID)(uintptr_t)state.RewindAtlasTexId,
+                                          cMin, cMax, uv0, uv1, IM_COL32(255, 255, 255, 255), cRad);
+                } else {
+                    // Tasteful dark-slate placeholder for legacy or fallback snapshots.
+                    list->AddRectFilled(cMin, cMax, IM_COL32(26, 34, 48, 255), cRad);
+                    list->AddRectFilled(cMin, ImVec2(cMax.x, cMin.y + cardH * 0.42F),
+                                        IM_COL32(255, 255, 255, 10), cRad, ImDrawFlags_RoundCornersTop);
+                    const ImVec2 cMid((cMin.x + cMax.x) * 0.5F, (cMin.y + cMax.y) * 0.5F);
+                    const float iconR = std::round(cardH * 0.16F);
+                    drawRewindGlyph(ImVec2(cMid.x, std::round(cMid.y - iconR * 0.45F)), iconR,
+                                    isHero && rewindStripFocused ? kSelectRim : IM_COL32(170, 188, 214, 210),
+                                    std::max(1.8F, std::round(height * 0.0028F)));
+                    char numBuf[24];
+                    std::snprintf(numBuf, sizeof(numBuf), "#%d", idx + 1);
+                    const float numSz = std::round(height * 0.0195F * (0.82F + 0.18F * focusT));
+                    const float numW = TextWidth(BodyFont(fonts, numSz), numSz, numBuf);
+                    DrawBodyText(list, fonts, numSz,
+                                 ImVec2(std::round(cMid.x - numW * 0.5F),
+                                        std::round(cMid.y + iconR * 0.85F)),
+                                 IM_COL32(204, 216, 232, 230), numBuf);
+                }
+
+                // Dim side peeking cards smoothly so the active center preview stands out.
+                if (focusT < 0.98F) {
+                    const int scrimA = static_cast<int>(std::round((1.0F - focusT) * 118.0F));
+                    list->AddRectFilled(cMin, cMax, IM_COL32(8, 12, 20, std::clamp(scrimA, 0, 140)), cRad);
+                }
+
+                // Crisp rim highlight (active Switch accent rim when filmstrip focused).
+                if (isHero) {
+                    if (rewindStripFocused) {
+                        list->AddRect(ImVec2(cMin.x - 1.5F, cMin.y - 1.5F),
+                                      ImVec2(cMax.x + 1.5F, cMax.y + 1.5F),
+                                      WithAlpha(kSelectRim, 110), cRad + 2.0F, 0, 4.0F);
+                        list->AddRect(cMin, cMax, kSelectRim, cRad, 0,
+                                      std::max(2.2F, std::round(height * 0.0032F)));
+                    } else {
+                        list->AddRect(cMin, cMax, WithAlpha(kSelectRim, 155), cRad, 0, 1.6F);
+                    }
+                    // Top-right frosted position badge (e.g. "1 / 10").
+                    char posBuf[24];
+                    std::snprintf(posBuf, sizeof(posBuf), "%d / %zu", idx + 1, snapCount);
+                    const float posW = TextWidth(BodyFont(fonts, badgeSz), badgeSz, posBuf);
+                    const float padBx = std::round(badgeSz * 0.52F);
+                    const float padBy = std::round(badgeSz * 0.24F);
+                    const float bMargin = std::round(cardH * 0.055F);
+                    const ImVec2 pbMax(std::round(cMax.x - bMargin),
+                                       std::round(cMin.y + bMargin + badgeSz + padBy * 2.0F));
+                    const ImVec2 pbMin(std::round(pbMax.x - posW - padBx * 2.0F),
+                                       std::round(cMin.y + bMargin));
+                    const float pbRad = (pbMax.y - pbMin.y) * 0.48F;
+                    list->AddRectFilled(pbMin, pbMax, IM_COL32(10, 14, 22, 200), pbRad);
+                    list->AddRect(pbMin, pbMax, WithAlpha(kSelectRim, rewindStripFocused ? 190 : 110),
+                                  pbRad, 0, 1.0F);
+                    DrawBodyText(list, fonts, badgeSz,
+                                 ImVec2(std::round(pbMin.x + padBx),
+                                        std::round((pbMin.y + pbMax.y - badgeSz) * 0.50F)),
+                                 IM_COL32(246, 250, 255, 255), posBuf);
+
+                    // Top-left "Latest" accent tag on the newest snapshot.
+                    if (idx == 0) {
+                        const char* latestLbl = TranslateUiCStr("Latest", uiLang);
+                        const float latW = TextWidth(BodyFont(fonts, badgeSz), badgeSz, latestLbl);
+                        const ImVec2 lbMin(std::round(cMin.x + bMargin), std::round(cMin.y + bMargin));
+                        const ImVec2 lbMax(std::round(lbMin.x + latW + padBx * 2.0F), pbMax.y);
+                        list->AddRectFilled(lbMin, lbMax, WithAlpha(kOn, 224), pbRad);
+                        DrawBodyText(list, fonts, badgeSz,
+                                     ImVec2(std::round(lbMin.x + padBx),
+                                            std::round((lbMin.y + lbMax.y - badgeSz) * 0.50F)),
+                                     ContrastTextOn(kOn), latestLbl);
+                    }
+                } else {
+                    list->AddRect(cMin, cMax, ScaleAlpha(kDivider, 0.85F), cRad, 0, 1.1F);
+                }
+            }
+
+            // Soft horizontal panel edge fades so outer peeking cards dissolve
+            // smoothly instead of hard-clipping with square outer corners.
+            if (snapCount > 1U) {
+                const float fadeW = std::max(18.0F, std::round((clipMax.x - clipMin.x) * 0.045F));
+                const ImU32 fadeSolid = kPanel;
+                const ImU32 fadeClear = WithAlpha(kPanel, 0);
+                list->AddRectFilledMultiColor(
+                    ImVec2(clipMin.x, rewindLayout.HeroTop),
+                    ImVec2(clipMin.x + fadeW, rewindLayout.HeroCardY + rewindLayout.HeroCardH + 10.0F),
+                    fadeSolid, fadeClear, fadeClear, fadeSolid);
+                list->AddRectFilledMultiColor(
+                    ImVec2(clipMax.x - fadeW, rewindLayout.HeroTop),
+                    ImVec2(clipMax.x, rewindLayout.HeroCardY + rewindLayout.HeroCardH + 10.0F),
+                    fadeClear, fadeSolid, fadeSolid, fadeClear);
+            }
+
+            // Directional scrub chevrons flanking the hero card.
+            if (snapCount > 1U) {
+                const float arrowH = std::round(rewindLayout.HeroCardH * 0.14F);
+                const float arrowW = std::round(arrowH * 0.62F);
+                const float arrowInset = std::round(height * 0.012F);
+                const ImU32 arrowCol = rewindStripFocused ? kSelectRim : ScaleAlpha(kNoteText, 0.55F);
+                if (selIdx > 0) {
+                    const float ax = std::round(rowLeft + arrowInset);
+                    list->AddCircleFilled(ImVec2(ax + arrowW * 0.45F, cardCenterY), arrowH * 0.85F,
+                                          IM_COL32(10, 14, 22, 165), 20);
+                    list->AddTriangleFilled(
+                        ImVec2(ax - arrowW * 0.15F, cardCenterY),
+                        ImVec2(ax + arrowW * 0.85F, cardCenterY - arrowH * 0.5F),
+                        ImVec2(ax + arrowW * 0.85F, cardCenterY + arrowH * 0.5F), arrowCol);
+                }
+                if (selIdx + 1 < static_cast<int>(snapCount)) {
+                    const float ax = std::round(rowRight - arrowInset);
+                    list->AddCircleFilled(ImVec2(ax - arrowW * 0.45F, cardCenterY), arrowH * 0.85F,
+                                          IM_COL32(10, 14, 22, 165), 20);
+                    list->AddTriangleFilled(
+                        ImVec2(ax + arrowW * 0.15F, cardCenterY),
+                        ImVec2(ax - arrowW * 0.85F, cardCenterY - arrowH * 0.5F),
+                        ImVec2(ax - arrowW * 0.85F, cardCenterY + arrowH * 0.5F), arrowCol);
+                }
+            }
+
+            // Timestamp + compact scrubber dot indicator strictly inside CaptionHeight.
+            const auto& selSnap = state.RewindSnapshots[static_cast<size_t>(selIdx)];
+            const std::string tsText = TranslateUiDynamic(selSnap.StatusText, uiLang);
+            const float tsSz = std::round(height * 0.0205F);
+            const float maxTsW = std::max(80.0F, (rowRight - rowLeft) - 16.0F);
+            const float rawTsW = TextWidth(BodyFont(fonts, tsSz), tsSz, tsText.c_str());
+            const float drawTsSz = rawTsW > maxTsW ? std::max(10.0F, tsSz * (maxTsW / rawTsW)) : tsSz;
+            const float tsW = TextWidth(BodyFont(fonts, drawTsSz), drawTsSz, tsText.c_str());
+            const float tsY = snapCount > 1U
+                                  ? std::round(rewindLayout.CaptionY)
+                                  : std::round(rewindLayout.CaptionY +
+                                               (rewindLayout.CaptionHeight - drawTsSz) * 0.40F);
+            DrawBodyText(list, fonts, drawTsSz,
+                         ImVec2(std::round(rewindLayout.HeroCenterX - tsW * 0.5F), tsY),
+                         rewindStripFocused ? kSelectedText : kText, tsText.c_str());
+
+            if (snapCount > 1U) {
+                const float dotH = std::max(3.0F, std::round(height * 0.0052F));
+                const float dotW = std::max(5.0F, std::round(height * 0.0095F));
+                const float activeDotW = std::round(dotW * 2.4F);
+                const float dotGap = std::max(3.0F, std::round(height * 0.0055F));
+                const float totalDotsW =
+                    activeDotW + static_cast<float>(snapCount - 1U) * dotW +
+                    static_cast<float>(snapCount - 1U) * dotGap;
+                float dx = std::round(rewindLayout.HeroCenterX - totalDotsW * 0.5F);
+                const float dy = std::round(rewindLayout.CaptionY + rewindLayout.CaptionHeight - dotH - 1.0F);
+                for (size_t d = 0U; d < snapCount; ++d) {
+                    const bool cur = (static_cast<int>(d) == selIdx);
+                    const float wDot = cur ? activeDotW : dotW;
+                    const ImU32 dCol = cur ? (rewindStripFocused ? kSelectRim : kOther)
+                                           : ScaleAlpha(kNoteText, 0.34F);
+                    list->AddRectFilled(ImVec2(dx, dy), ImVec2(dx + wDot, dy + dotH), dCol, dotH * 0.5F);
+                    dx += wDot + dotGap;
+                }
+            }
+        }
+        list->PopClipRect();
+
+        // Crisp hairline divider separating the Rewind filmstrip from the 2 settings rows.
+        list->AddLine(ImVec2(rowLeft, rewindLayout.DividerY),
+                      ImVec2(rowRight, rewindLayout.DividerY), ScaleAlpha(kDivider, 0.72F), 1.0F);
     }
 
     // --- Hairline Dividers & Settings Rows ---
-    const float labelIndent = std::round(focusBarInset + focusBarW + rowH * 0.14F - focusPadX);
-    const float labelX = rowLeft + std::max(0.0F, labelIndent);
+    const float labelIndent = std::round(focusBarInset + focusBarW + rowH * 0.16F - focusPadX);
+    const float labelX = drawRowLeft + std::max(0.0F, labelIndent);
     const float labelSize = std::round(std::min(rowH * 0.44F, height * 0.0265F));
     const float valueSize = std::round(std::min(rowH * 0.39F, height * 0.0235F));
     const float controlW = std::round(std::clamp(contentW * 0.275F, 155.0F, 308.0F));
-    const float controlRight = rowRight;
+    const float controlPillH = std::round(rowH * 0.64F);
+    const float controlRight = drawRowRight;
+    const float chevStroke = std::max(1.7F, std::round(height * 0.0020F));
 
-    // Subtle scrollbar when a category holds more rows than fit on one page.
-    if (scrollable) {
-        const float barTrackW = std::max(3.5F, std::round(height * 0.0040F));
-        const float barTrackX = std::round(panelMax.x - contentPadX * 0.42F - barTrackW * 0.5F);
+    // Subtle scrollbar ONLY when a category genuinely overflows one page.
+    if (metrics.ShowScrollbar) {
+        const float barTrackX = std::round(panelMax.x - contentPadX * 0.50F - barTrackW * 0.5F);
         const float barTrackTop = rowsTop + 2.0F;
         const float barTrackH = std::max(32.0F, static_cast<float>(slotCount) * rowStep - rowGap - 4.0F);
         list->AddRectFilled(ImVec2(barTrackX, barTrackTop), ImVec2(barTrackX + barTrackW, barTrackTop + barTrackH),
@@ -1485,14 +2097,75 @@ void DrawMenuImpl(State& state, float width, float height) {
     for (size_t slot = firstVisibleSlot; slot < visibleEndSlot; ++slot) {
         const size_t index = listedRows[slot];
         const Row& row = rows[index];
+        if (isRewindSubView && IsRewindFilmstripRowKey(row.Key)) {
+            continue;
+        }
         const bool selected = !sidebarFocused && (index == state.TheMenu.Selected());
-        const float y = rowsTop + static_cast<float>(slot - firstVisibleSlot) * rowStep;
+        const bool disabled = row.Disabled;
+        const float rowAlpha = (disabled ? 0.46F : 1.0F) * pageAlpha;
+        float y = rowsTop + static_cast<float>(slot - firstVisibleSlot) * rowStep;
+        if (isRewindSubView) {
+            if (row.Key == "autosave_interval_sec") {
+                y = rewindLayout.ControlRowY[0];
+            } else if (row.Key == "autosave_max_keep") {
+                y = rewindLayout.ControlRowY[1];
+            }
+        }
         const float midY = y + rowH * 0.5F;
 
         // Crisp 1px hairline between unselected rows (never touching the elevated focus card).
         if (slot + 1U < visibleEndSlot && (sidebarFocused || (slot != selectedSlot && (slot + 1U) != selectedSlot))) {
             const float divY = std::round(y + rowH + rowGap * 0.5F);
-            list->AddLine(ImVec2(rowLeft, divY), ImVec2(rowRight, divY), kDivider, 1.0F);
+            list->AddLine(ImVec2(drawRowLeft, divY), ImVec2(drawRowRight, divY),
+                          ScaleAlpha(kDivider, 0.68F * pageAlpha), 1.0F);
+        }
+
+        // 0. Native Switch / iOS `>` Drill-Down Sub-Page Row (live concise summary + crisp vector chevron).
+        if (row.IsSubPageLink()) {
+            bool badgeDot = false;
+            const std::string summary = LocalizeSubPageSummary(
+                state, row.Key, uiLang, updaterHasAvailable, updaterRestartReady, &badgeDot);
+            const float chevSz = std::max(9.0F, std::round(rowH * 0.25F));
+            const float chevCx = std::round(controlRight - chevSz * 0.34F);
+            const ImU32 chevCol = selected ? ScaleAlpha(kSelectRim, pageAlpha)
+                                           : ScaleAlpha(kNoteText, 0.68F * pageAlpha);
+            DrawChevron(list, ImVec2(chevCx, midY), chevSz, true, chevCol, chevStroke);
+
+            const float chevGap = std::round(rowH * 0.24F);
+            const float summaryRight = chevCx - chevSz * 0.28F - chevGap;
+            const float maxSummaryW = std::max(80.0F, contentW * 0.44F);
+            float usedRightW = chevSz + chevGap;
+            if (!summary.empty()) {
+                const float rawSumW = TextWidth(BodyFont(fonts, valueSize), valueSize, summary.c_str());
+                const float sumSz =
+                    rawSumW > maxSummaryW ? std::max(11.0F, valueSize * (maxSummaryW / rawSumW)) : valueSize;
+                const float sumW = TextWidth(BodyFont(fonts, sumSz), sumSz, summary.c_str());
+                const float sumX = std::round(summaryRight - sumW);
+                const ImU32 sumCol = badgeDot
+                                         ? ScaleAlpha(kOn, pageAlpha)
+                                         : (selected ? ScaleAlpha(kSelectedText, 0.94F * pageAlpha)
+                                                     : ScaleAlpha(kNoteText, 0.90F * pageAlpha));
+                DrawBodyText(list, fonts, sumSz,
+                             ImVec2(sumX, std::round(midY - sumSz * 0.50F)), sumCol, summary.c_str());
+                usedRightW += sumW + std::round(rowH * 0.24F);
+                if (badgeDot) {
+                    const float dotR = std::max(4.0F, std::round(rowH * 0.10F));
+                    const float dotX = std::round(sumX - dotR - std::round(rowH * 0.16F));
+                    list->AddCircleFilled(ImVec2(dotX, midY), dotR + 2.5F,
+                                          ScaleAlpha(WithAlpha(kOn, 68), pageAlpha), 16);
+                    list->AddCircleFilled(ImVec2(dotX, midY), dotR, ScaleAlpha(kOn, pageAlpha), 16);
+                    usedRightW += dotR * 2.0F + std::round(rowH * 0.20F);
+                }
+            }
+
+            const char* rowLabelText = TranslateUiCStr(row.Label.c_str(), uiLang);
+            const float maxLabelW = std::max(72.0F, (controlRight - usedRightW - rowH * 0.22F) - labelX);
+            const float rawLblW = TextWidth(BodyFont(fonts, labelSize), labelSize, rowLabelText);
+            const float drawLblSz =
+                rawLblW > maxLabelW ? std::max(11.0F, labelSize * (maxLabelW / rawLblW)) : labelSize;
+            DrawBodyText(list, fonts, drawLblSz, ImVec2(labelX, std::round(midY - drawLblSz * 0.50F)),
+                         ScaleAlpha(selected ? kSelectedText : kText, rowAlpha), rowLabelText);
+            continue;
         }
 
         // Row label (auto-fitted cleanly so it never collides with the control column).
@@ -1502,13 +2175,22 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float drawLblSz =
             rawLblW > maxLabelW ? std::max(11.0F, labelSize * (maxLabelW / rawLblW)) : labelSize;
         DrawBodyText(list, fonts, drawLblSz, ImVec2(labelX, std::round(midY - drawLblSz * 0.50F)),
-                     selected ? kSelectedText : kText, rowLabelText);
+                     ScaleAlpha(disabled ? kNoteText : (selected ? kSelectedText : kText), rowAlpha),
+                     rowLabelText);
 
         // --- Purpose-Built Native Controls ---
         const Value& value = row.Values[static_cast<size_t>(row.Current)];
         std::string dynamicChipText;
         const char* chipText = value.Name.c_str();
-        if ((row.Key == "camera_zoom" || row.Key == "camera_distance") && value.Name == "Close") {
+        if (row.Key == "autosave_interval_sec") {
+            dynamicChipText = FormatAutoSaveIntervalShort(state.AutoSaveIntervalSeconds);
+            if (state.AutoSaveIntervalSeconds <= 0) {
+                chipText = TranslateUiCStr("Off", uiLang);
+            } else {
+                dynamicChipText = TranslateUiDynamic(dynamicChipText, uiLang);
+                chipText = dynamicChipText.c_str();
+            }
+        } else if ((row.Key == "camera_zoom" || row.Key == "camera_distance") && value.Name == "Close") {
             if (const char* distTr = TranslateUiText("Close (distance)", uiLang); distTr != nullptr) {
                 chipText = distTr;
             }
@@ -1575,14 +2257,15 @@ void DrawMenuImpl(State& state, float width, float height) {
                                    : std::clamp(static_cast<float>(row.Current) /
                                                     static_cast<float>(row.Values.size() - 1U),
                                                 0.0F, 1.0F);
-            const ImU32 fillCol = isDownloading ? kOn : (selected ? kSelectRim : kOther);
+            const ImU32 fillCol = ScaleAlpha(isDownloading ? kOn : (selected && !disabled ? kSelectRim : kOther),
+                                             rowAlpha);
             const float labelPad = std::round(rowH * 0.16F);
             const float minSlotW = TextWidth(BodyFont(fonts, valueSize), valueSize, "100%") + labelPad;
             const float pctW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
             const float pctSlotW = std::max(minSlotW, pctW + labelPad);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round(controlRight - pctW), std::round(midY - valueSize * 0.50F)),
-                         selected ? kSelectedText : kText, chipText);
+                         ScaleAlpha(selected && !disabled ? kSelectedText : kText, rowAlpha), chipText);
 
             const float trackGap = std::round(rowH * 0.20F);
             const float trackH = std::max(6.0F, std::round(rowH * 0.14F));
@@ -1593,10 +2276,14 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const ImVec2 tMin(trackLeft, std::round(midY - trackH * 0.5F));
                 const ImVec2 tMax(trackLeft + trackW, std::round(midY + trackH * 0.5F));
                 const float tRad = trackH * 0.5F;
-                list->AddRectFilled(tMin, tMax, selected ? kControlSurfaceSel : kControlSurface, tRad);
-                list->AddRect(tMin, tMax, selected ? WithAlpha(kSelectRim, 140) : kDivider, tRad, 0, 1.0F);
+                list->AddRectFilled(tMin, tMax,
+                                    ScaleAlpha(selected && !disabled ? kControlSurfaceSel : kControlSurface, rowAlpha),
+                                    tRad);
+                list->AddRect(tMin, tMax,
+                              ScaleAlpha(selected && !disabled ? WithAlpha(kSelectRim, 140) : kDivider, rowAlpha),
+                              tRad, 0, 1.0F);
                 const float baseThumbR = std::max(6.5F, trackH * 1.15F);
-                const float thumbR = selected ? (baseThumbR * 1.10F) : baseThumbR;
+                const float thumbR = (selected && !disabled) ? (baseThumbR * 1.10F) : baseThumbR;
                 const float thumbSpan = std::max(0.0F, trackW - baseThumbR);
                 const float thumbX = tMin.x + baseThumbR * 0.5F + thumbSpan * frac;
                 const float fillW = isDownloading
@@ -1608,31 +2295,33 @@ void DrawMenuImpl(State& state, float width, float height) {
                     list->PopClipRect();
                 }
                 if (!isDownloading) {
-                    if (selected) {
+                    if (selected && !disabled) {
                         list->AddCircleFilled(ImVec2(thumbX, midY), thumbR + std::max(2.5F, trackH * 0.35F),
-                                              WithAlpha(kSelectRim, 72), 28);
+                                              ScaleAlpha(WithAlpha(kSelectRim, 72), rowAlpha), 28);
                     }
                     list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR,
-                                          IM_COL32(0, 0, 0, selected ? 76 : 52), 24);
+                                          ScaleAlpha(IM_COL32(0, 0, 0, selected ? 76 : 52), rowAlpha), 24);
                     list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, fillCol, 24);
-                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * (selected ? 0.62F : 0.66F), kThumbFill, 24);
+                    list->AddCircleFilled(ImVec2(thumbX, midY), thumbR * (selected ? 0.62F : 0.66F),
+                                          ScaleAlpha(kThumbFill, rowAlpha), 24);
                 }
             }
             continue;
         }
 
-        // 2. Disabled / Missing Pack Status Pill.
+        // 2. Disabled / Missing Pack Status Pill (uniform controlPillH).
         if (missingTexturePack) {
-            const float pillH = std::round(rowH * 0.54F);
+            const float pillH = controlPillH;
             const float txtW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
-            const float pillW = std::max(controlW * 0.48F, txtW + pillH * 0.90F);
+            const float pillW = std::clamp(txtW + pillH * 0.86F, controlW * 0.48F, controlW);
             const ImVec2 pMin(controlRight - pillW, std::round(midY - pillH * 0.5F));
             const ImVec2 pMax(controlRight, std::round(midY + pillH * 0.5F));
-            list->AddRectFilled(pMin, pMax, kControlSurface, pillH * 0.48F);
-            list->AddRect(pMin, pMax, kDivider, pillH * 0.48F, 0, 1.0F);
+            const float pRad = std::round(pillH * 0.28F);
+            list->AddRectFilled(pMin, pMax, ScaleAlpha(kControlSurface, rowAlpha), pRad);
+            list->AddRect(pMin, pMax, ScaleAlpha(kDivider, rowAlpha), pRad, 0, 1.0F);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round((pMin.x + pMax.x - txtW) * 0.5F), std::round(midY - valueSize * 0.50F)),
-                         kNoteText, chipText);
+                         ScaleAlpha(kNoteText, rowAlpha), chipText);
             continue;
         }
 
@@ -1640,52 +2329,52 @@ void DrawMenuImpl(State& state, float width, float height) {
         if (IsOnOffBooleanRow(row)) {
             const float t = state.MenuAnim.TogglePos[index];
             const bool isOn = value.Name == "on";
-            const float trackH = std::round(std::clamp(rowH * 0.46F, 18.0F, 32.0F));
+            const float trackH = std::round(std::clamp(rowH * 0.48F, 20.0F, 34.0F));
             const float trackW = std::round(trackH * 1.88F);
             const ImVec2 tMin(controlRight - trackW, std::round(midY - trackH * 0.5F));
             const ImVec2 tMax(controlRight, std::round(midY + trackH * 0.5F));
             const float tRad = trackH * 0.5F;
-            const ImU32 trackCol = LerpColour(kOff, kOn, t);
+            const ImU32 trackCol = ScaleAlpha(disabled ? kOff : LerpColour(kOff, kOn, t), rowAlpha);
             list->AddRectFilled(tMin, tMax, trackCol, tRad);
-            list->AddRect(tMin, tMax, isOn ? IM_COL32(255, 255, 255, 42) : WithAlpha(kBadgeBorder, 32), tRad, 0, 1.0F);
+            list->AddRect(tMin, tMax,
+                          ScaleAlpha(isOn && !disabled ? IM_COL32(255, 255, 255, 42) : WithAlpha(kBadgeBorder, 32),
+                                     rowAlpha),
+                          tRad, 0, 1.0F);
             const float thumbR = trackH * 0.385F;
             const float thumbX = tMin.x + tRad + t * (trackW - trackH);
-            list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, IM_COL32(0, 0, 0, 58), 24);
-            list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, kThumbFill, 24);
+            list->AddCircleFilled(ImVec2(thumbX, midY + 1.5F), thumbR, ScaleAlpha(IM_COL32(0, 0, 0, 58), rowAlpha), 24);
+            list->AddCircleFilled(ImVec2(thumbX, midY), thumbR, ScaleAlpha(kThumbFill, rowAlpha), 24);
 
             const char* stateLabel = TranslateUiCStr(isOn ? "On" : "Off", uiLang);
             const float lblW = TextWidth(BodyFont(fonts, valueSize), valueSize, stateLabel);
             const float lblGap = std::round(trackH * 0.48F);
             DrawBodyText(list, fonts, valueSize,
                          ImVec2(std::round(tMin.x - lblGap - lblW), std::round(midY - valueSize * 0.50F)),
-                         isOn ? kOn : kNoteText, stateLabel);
+                         ScaleAlpha(isOn && !disabled ? kOn : kNoteText, rowAlpha), stateLabel);
             continue;
         }
 
-        // 4. Dropdown Select (Target version) or Action Button (Switch Mii Editor, Update game).
+        // 4. Dropdown Select (Version) or Action Button (Switch Mii Editor, Check for updates, Button mapping).
         if (row.Key == "update_version") {
-            const float dropH = std::round(rowH * 0.62F);
+            const float dropH = controlPillH;
             const ImVec2 dMin(controlRight - controlW, std::round(midY - dropH * 0.5F));
             const ImVec2 dMax(controlRight, std::round(midY + dropH * 0.5F));
             const float dRad = std::round(dropH * 0.28F);
-            list->AddRectFilled(dMin, dMax, selected ? kControlSurfaceSel : kControlSurface, dRad);
-            list->AddRect(dMin, dMax, selected ? WithAlpha(kSelectRim, 200) : kDivider, dRad, 0,
+            list->AddRectFilled(dMin, dMax, ScaleAlpha(selected ? kControlSurfaceSel : kControlSurface, rowAlpha), dRad);
+            list->AddRect(dMin, dMax, ScaleAlpha(selected ? WithAlpha(kSelectRim, 200) : kDivider, rowAlpha), dRad, 0,
                           selected ? 1.5F : 1.0F);
-            const float chevW = dropH * 0.28F;
-            const float chevH = chevW * 0.62F;
-            const float chevPad = std::round(dropH * 0.36F);
-            const float chevX = dMax.x - chevPad - chevW * 0.5F;
-            const ImU32 chevCol = selected ? kSelectRim : ScaleAlpha(kControlText, 0.55F);
-            list->AddTriangleFilled(ImVec2(chevX - chevW * 0.5F, midY - chevH * 0.45F),
-                                    ImVec2(chevX + chevW * 0.5F, midY - chevH * 0.45F),
-                                    ImVec2(chevX, midY + chevH * 0.55F), chevCol);
+            const float chevSz = std::max(8.0F, dropH * 0.30F);
+            const float chevPad = std::round(dropH * 0.38F);
+            const float chevX = dMax.x - chevPad - chevSz * 0.30F;
+            const ImU32 chevCol = ScaleAlpha(selected ? kSelectRim : ScaleAlpha(kControlText, 0.55F), rowAlpha);
+            DrawDownChevron(list, ImVec2(chevX, midY), chevSz, chevCol, chevStroke);
             const float textLeft = dMin.x + std::round(dropH * 0.38F);
-            const float maxDropW = std::max(24.0F, (chevX - chevW * 0.5F - chevPad * 0.6F) - textLeft);
+            const float maxDropW = std::max(24.0F, (chevX - chevSz * 0.55F - chevPad * 0.5F) - textLeft);
             const float rawW = TextWidth(BodyFont(fonts, valueSize), valueSize, chipText);
             const float drawSz = rawW > maxDropW ? std::max(10.0F, valueSize * (maxDropW / rawW)) : valueSize;
             DrawBodyText(list, fonts, drawSz,
                          ImVec2(std::round(textLeft), std::round(midY - drawSz * 0.50F)),
-                         selected ? kSelectedText : kControlText, chipText);
+                         ScaleAlpha(selected ? kSelectedText : kControlText, rowAlpha), chipText);
             continue;
         }
         const bool hdTexturesSubmenu =
@@ -1710,9 +2399,11 @@ void DrawMenuImpl(State& state, float width, float height) {
                 btnBorder = selected ? dangerCol : WithAlpha(dangerCol, 150);
                 btnText = selected ? IM_COL32(255, 255, 255, 255) : dangerCol;
             }
+            std::string dynamicBtnLabel;
             if (const int slotIdx = SavestateSlotIndexFromKey(row.Key); slotIdx >= 0) {
                 const auto& slotInfo = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)];
-                btnLabel = TranslateUiCStr(slotInfo.StatusText.c_str(), uiLang);
+                dynamicBtnLabel = TranslateUiDynamic(slotInfo.StatusText, uiLang);
+                btnLabel = dynamicBtnLabel.c_str();
                 if (slotInfo.Occupied) {
                     btnFill = selected ? kOn : kControlSurface;
                     btnBorder = selected ? kOn : WithAlpha(kOn, 165);
@@ -1739,54 +2430,55 @@ void DrawMenuImpl(State& state, float width, float height) {
                 }
             }
 #endif
-            const float btnH = std::round(rowH * 0.58F);
-            const float chevGap = isOpenAction ? btnH * 0.28F : 0.0F;
-            const float chH = btnH * 0.27F;
-            const float chW = chH * 0.65F;
+            const float btnH = controlPillH;
+            const float chevGap = isOpenAction ? btnH * 0.26F : 0.0F;
+            const float chSz = std::max(8.0F, btnH * 0.30F);
+            const float chW = chSz * 0.56F;
             const float chevExtra = isOpenAction ? (chevGap + chW) : 0.0F;
             const float rawW = TextWidth(BodyFont(fonts, valueSize), valueSize, btnLabel);
-            const float maxBtnTextW = std::max(40.0F, controlW - btnH * 0.95F - chevExtra);
+            const float maxBtnTextW = std::max(40.0F, controlW - btnH * 0.90F - chevExtra);
             const float drawSz = rawW > maxBtnTextW ? std::max(10.0F, valueSize * (maxBtnTextW / rawW)) : valueSize;
             const float txtW = TextWidth(BodyFont(fonts, drawSz), drawSz, btnLabel);
-            const float btnW = std::clamp(txtW + btnH * 1.05F + chevExtra, controlW * 0.52F, controlW);
+            const float btnW = std::clamp(txtW + btnH * 0.96F + chevExtra, controlW * 0.52F, controlW);
             const ImVec2 bMin(controlRight - btnW, std::round(midY - btnH * 0.5F));
             const ImVec2 bMax(controlRight, std::round(midY + btnH * 0.5F));
-            const float bRad = btnH * 0.48F;
-            list->AddRectFilled(bMin, bMax, btnFill, bRad);
-            list->AddRect(bMin, bMax, btnBorder, bRad, 0, selected ? 1.5F : 1.0F);
+            const float bRad = std::round(btnH * 0.28F);
+            list->AddRectFilled(bMin, bMax, ScaleAlpha(btnFill, rowAlpha), bRad);
+            list->AddRect(bMin, bMax, ScaleAlpha(btnBorder, rowAlpha), bRad, 0, selected ? 1.5F : 1.0F);
             const float contentLeft = (bMin.x + bMax.x - (txtW + chevExtra)) * 0.5F;
             DrawBodyText(list, fonts, drawSz, ImVec2(std::round(contentLeft), std::round(midY - drawSz * 0.50F)),
-                         btnText, btnLabel);
+                         ScaleAlpha(btnText, rowAlpha), btnLabel);
             if (isOpenAction) {
-                const float chX = std::round(contentLeft + txtW + chevGap);
-                list->AddTriangleFilled(ImVec2(chX + chW, midY), ImVec2(chX, midY - chH * 0.5F),
-                                        ImVec2(chX, midY + chH * 0.5F), btnText);
+                const float chCx = std::round(contentLeft + txtW + chevGap + chW * 0.5F);
+                DrawChevron(list, ImVec2(chCx, midY), chSz, true, ScaleAlpha(btnText, rowAlpha), chevStroke);
             }
             continue;
         }
 
-        // 5. Multi-Option Stepper (sleek surface + crisp chevrons + discrete step bar).
+        // 5. Multi-Option Stepper (uniform controlPillH + crisp vector chevrons + discrete step bar).
         const bool hasPips = row.Values.size() >= 3U && row.Values.size() <= 8U;
-        const float stepH = std::round(rowH * (hasPips ? 0.70F : 0.62F));
+        const float stepH = controlPillH;
         const ImVec2 sMin(controlRight - controlW, std::round(midY - stepH * 0.5F));
         const ImVec2 sMax(controlRight, std::round(midY + stepH * 0.5F));
         const float sRad = std::round(stepH * 0.28F);
-        list->AddRectFilled(sMin, sMax, selected ? kControlSurfaceSel : kControlSurface, sRad);
-        list->AddRect(sMin, sMax, selected ? WithAlpha(kSelectRim, 185) : kDivider, sRad, 0, selected ? 1.5F : 1.0F);
+        list->AddRectFilled(sMin, sMax,
+                            ScaleAlpha(selected && !disabled ? kControlSurfaceSel : kControlSurface, rowAlpha), sRad);
+        list->AddRect(sMin, sMax,
+                      ScaleAlpha(selected && !disabled ? WithAlpha(kSelectRim, 185) : kDivider, rowAlpha), sRad, 0,
+                      selected && !disabled ? 1.5F : 1.0F);
 
-        const float chevH = stepH * 0.25F;
-        const float chevW = chevH * 0.70F;
-        const float chevPad = std::round(stepH * 0.34F);
-        const bool canStep = row.Values.size() > 1U;
-        const ImU32 activeChev = selected ? kSelectRim : ScaleAlpha(kControlText, 0.45F);
-        const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F);
-        const float textCenterY = hasPips ? (midY - stepH * 0.12F) : midY;
-        const float lx = sMin.x + chevPad;
-        list->AddTriangleFilled(ImVec2(lx, textCenterY), ImVec2(lx + chevW, textCenterY - chevH * 0.5F),
-                                ImVec2(lx + chevW, textCenterY + chevH * 0.5F), canStep ? activeChev : mutedChev);
-        const float rx = sMax.x - chevPad;
-        list->AddTriangleFilled(ImVec2(rx, textCenterY), ImVec2(rx - chevW, textCenterY - chevH * 0.5F),
-                                ImVec2(rx - chevW, textCenterY + chevH * 0.5F), canStep ? activeChev : mutedChev);
+        const float chevSz = std::max(7.5F, stepH * 0.28F);
+        const float chevW = chevSz * 0.56F;
+        const float chevPad = std::round(stepH * 0.36F);
+        const bool canStep = row.Values.size() > 1U && !disabled;
+        const ImU32 activeChev = ScaleAlpha(selected && !disabled ? kSelectRim : ScaleAlpha(kControlText, 0.48F),
+                                            rowAlpha);
+        const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F * rowAlpha);
+        const float textCenterY = hasPips ? (midY - stepH * 0.095F) : midY;
+        const float lx = sMin.x + chevPad + chevW * 0.5F;
+        DrawChevron(list, ImVec2(lx, textCenterY), chevSz, false, canStep ? activeChev : mutedChev, chevStroke);
+        const float rx = sMax.x - chevPad - chevW * 0.5F;
+        DrawChevron(list, ImVec2(rx, textCenterY), chevSz, true, canStep ? activeChev : mutedChev, chevStroke);
 
         const float baseStepValSz = hasPips ? std::round(valueSize * 0.92F) : valueSize;
         const bool hasSwatch = (value.SwatchRgba32 != 0U);
@@ -1810,14 +2502,14 @@ void DrawMenuImpl(State& state, float width, float height) {
             const ImVec2 sc(std::round(contentLeft + swatchR), std::round(textCenterY));
             const ImU32 outerBorder = luma > 160.0F ? IM_COL32(20, 24, 30, 130) : IM_COL32(255, 255, 255, 115);
             const ImU32 innerRing = luma > 160.0F ? IM_COL32(0, 0, 0, 48) : IM_COL32(255, 255, 255, 58);
-            list->AddCircleFilled(ImVec2(sc.x, sc.y + 1.0F), swatchR, IM_COL32(0, 0, 0, 44), 24);
-            list->AddCircleFilled(sc, swatchR, swatchCol, 24);
-            list->AddCircle(sc, swatchR, outerBorder, 24, 1.25F);
-            list->AddCircle(sc, std::max(1.0F, swatchR - 1.25F), innerRing, 24, 0.75F);
+            list->AddCircleFilled(ImVec2(sc.x, sc.y + 1.0F), swatchR, ScaleAlpha(IM_COL32(0, 0, 0, 44), rowAlpha), 24);
+            list->AddCircleFilled(sc, swatchR, ScaleAlpha(swatchCol, rowAlpha), 24);
+            list->AddCircle(sc, swatchR, ScaleAlpha(outerBorder, rowAlpha), 24, 1.25F);
+            list->AddCircle(sc, std::max(1.0F, swatchR - 1.25F), ScaleAlpha(innerRing, rowAlpha), 24, 0.75F);
         }
         DrawBodyText(list, fonts, valSz,
                      ImVec2(std::round(contentLeft + swatchExtra), std::round(textCenterY - valSz * 0.50F)),
-                     kControlText, chipText);
+                     ScaleAlpha(kControlText, rowAlpha), chipText);
 
         if (hasPips) {
             const size_t n = row.Values.size();
@@ -1827,15 +2519,17 @@ void DrawMenuImpl(State& state, float width, float height) {
             const float pipW = std::max(6.0F, (pipSpanW - pipGap * static_cast<float>(n - 1U)) / static_cast<float>(n));
             const float totalPipW = pipW * static_cast<float>(n) + pipGap * static_cast<float>(n - 1U);
             float px = std::round((sMin.x + sMax.x - totalPipW) * 0.5F);
-            const float py = std::round(sMax.y - pipH - std::max(3.0F, stepH * 0.085F));
+            const float py = std::round(sMax.y - pipH - std::max(2.5F, stepH * 0.075F));
             for (size_t p = 0U; p < n; ++p) {
                 const bool cur = static_cast<int>(p) == row.Current;
-                const ImU32 pipCol = cur ? (selected ? kSelectRim : kOther) : ScaleAlpha(kNoteText, 0.28F);
+                const ImU32 pipCol = ScaleAlpha(
+                    cur ? (selected && !disabled ? kSelectRim : kOther) : ScaleAlpha(kNoteText, 0.28F), rowAlpha);
                 list->AddRectFilled(ImVec2(px, py), ImVec2(px + pipW, py + pipH), pipCol, pipH * 0.5F);
                 px += pipW + pipGap;
             }
         }
     }
+    list->PopClipRect();
 
     // --- Anchored Bottom Description Strip & Right-Aligned Action Prompts ---
     const float descZoneH = bottomBandH * 0.50F;
@@ -1848,15 +2542,18 @@ void DrawMenuImpl(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = hooks.ShowDistanceFogSetting
-                          ? "Resolution, fog, upscaling, texture packs, and overlays"
-                          : "Resolution, upscaling, texture packs, and overlays";
+            catNote = "Frame rate, graphics, HD textures, HUD, and overlays";
         } else if (cat == "Appearance") {
             catNote = "Customise character and visual colour presets";
         } else if (cat == "Controls") {
-            catNote = state.ControlConfig != nullptr
-                          ? "Button mapping, menu shortcut, stick deadzones, and rumble"
-                          : "Menu shortcut, button hints, and HD Rumble";
+            const Row* hintsRow = state.TheMenu.Find("button_hints");
+            const bool hasHints = hintsRow != nullptr && !hintsRow->Hidden;
+            if (state.ControlConfig != nullptr) {
+                catNote = hasHints ? "Button mapping, rumble, button hints, sticks, and latency"
+                                   : "Button mapping, rumble, sticks, and latency";
+            } else {
+                catNote = "Menu shortcut, button hints, and rumble";
+            }
         } else if (cat == "Camera") {
             catNote = hooks.ShowMotionSettings
                           ? "Camera distance, axis inversion, and motion aiming"
@@ -1903,6 +2600,9 @@ void DrawMenuImpl(State& state, float width, float height) {
         } else if (rows[selected].When == Applies::NextStart) {
             note = "Takes effect the next time the game starts";
         }
+        if (rows[selected].Disabled && rows[selected].SubPage == "hud") {
+            note = "Turn on Show HUD to adjust this setting";
+        }
         if (rows[selected].Key == "hd_textures") {
             if (!HasTexturePacksInstalled(discoveredTexturePacks)) {
 #if defined(__SWITCH__)
@@ -1926,6 +2626,12 @@ void DrawMenuImpl(State& state, float width, float height) {
                               ? "Press A to overwrite, X to load, R to copy to a slot, or Y to delete"
                               : "Press A to overwrite, X to load, or Y to delete this slot")
                        : "Empty slot - press A to save current gameplay and save data";
+        } else if (IsRewindFilmstripRowKey(rows[selected].Key)) {
+            note = !state.RewindSnapshots.empty()
+                       ? "Left/Right to scrub, A to rewind, R to copy to a slot, or Y to delete"
+                       : (state.AutoSaveIntervalSeconds > 0
+                              ? "Waiting for next background auto-save"
+                              : "Enable Auto-save interval below to capture snapshots");
         }
         if (rows[selected].Key == "menu_combo") {
             dynamicNote = std::string("Hold ") +
@@ -1933,7 +2639,7 @@ void DrawMenuImpl(State& state, float width, float height) {
                           " for 0.5s to open or close Settings";
             note = dynamicNote.c_str();
         }
-        if (rows[selected].Key == "hud_scale") {
+        if (rows[selected].Key == "hud_scale" && !rows[selected].Disabled) {
             note = state.DockedMode
                        ? "Adjust on-screen HUD size (docked mode)"
                        : "Adjust on-screen HUD size (handheld mode)";
@@ -2039,19 +2745,30 @@ void DrawMenuImpl(State& state, float width, float height) {
     const char* change = sidebarFocused ? "Open" : "Change";
     const char* close = (hasTabs && !sidebarFocused) ? "Back" : "Close";
     bool isSavestateSlotRow = false;
+    bool isAutoSavestateSlotRow = false;
     bool savestateSlotOccupied = false;
     bool savestateSlotIsQuick = false;
     bool isHdTexturesManageRow = false;
     bool isSliderRow = false;
+    bool selectedDisabled = false;
     bool selectedCanReset = false;
-    const bool anyResettableInTab = state.TheMenu.HasResettableInActiveCategory();
+    const bool anyResettableInView = state.TheMenu.HasResettableInActiveView();
     if (!sidebarFocused) {
         if (const size_t selected = state.TheMenu.Selected(); selected < rows.size()) {
-            if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
+            selectedDisabled = rows[selected].Disabled;
+            if (rows[selected].IsSubPageLink()) {
+                change = "Open";
+            } else if (const int slotIdx = SavestateSlotIndexFromKey(rows[selected].Key); slotIdx >= 0) {
                 isSavestateSlotRow = true;
                 savestateSlotOccupied = state.SavestateSlotInfos[static_cast<size_t>(slotIdx)].Occupied;
                 savestateSlotIsQuick = (slotIdx == 0);
                 change = savestateSlotOccupied ? "Overwrite" : "Save";
+            } else if (IsRewindFilmstripRowKey(rows[selected].Key)) {
+                isAutoSavestateSlotRow = true;
+                savestateSlotOccupied = !state.RewindSnapshots.empty();
+                change = "Rewind";
+            } else if (rows[selected].Key == "autosave_interval_sec") {
+                change = "Custom";
             } else if (rows[selected].Key == "hd_textures" && !discoveredTexturePacks.empty()) {
                 isHdTexturesManageRow = true;
             } else if (rows[selected].Key == "edit_miis") {
@@ -2091,6 +2808,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         }
     }
 #endif
+    const char* resetScopeLabel = inSubPage ? "Reset section" : "Reset tab";
     if (isSavestateSlotRow) {
         prompts[promptCount++] = {"A", change, false};
         if (savestateSlotOccupied) {
@@ -2101,22 +2819,31 @@ void DrawMenuImpl(State& state, float width, float height) {
             prompts[promptCount++] = {"Y", "Delete", false};
         }
         prompts[promptCount++] = {"B", close, false};
+    } else if (isAutoSavestateSlotRow) {
+        if (savestateSlotOccupied) {
+            prompts[promptCount++] = {"A", "Rewind", false};
+            prompts[promptCount++] = {"R", "Copy", false};
+            prompts[promptCount++] = {"Y", "Delete", false};
+        }
+        prompts[promptCount++] = {"B", close, false};
     } else if (isHdTexturesManageRow) {
         prompts[promptCount++] = {"A", "Manage", false};
         if (!sidebarFocused && selectedCanReset) {
             prompts[promptCount++] = {"Y", "Reset", false};
         }
-        if (!sidebarFocused && anyResettableInTab) {
-            prompts[promptCount++] = {"X", "Reset tab", false};
+        if (!sidebarFocused && anyResettableInView) {
+            prompts[promptCount++] = {"X", resetScopeLabel, false};
         }
         prompts[promptCount++] = {"B", close, false};
     } else {
-        prompts[promptCount++] = {"A", change, isSliderRow};
+        if (!selectedDisabled) {
+            prompts[promptCount++] = {"A", change, isSliderRow};
+        }
         if (!sidebarFocused && selectedCanReset) {
             prompts[promptCount++] = {"Y", "Reset", false};
         }
-        if (!sidebarFocused && anyResettableInTab) {
-            prompts[promptCount++] = {"X", "Reset tab", false};
+        if (!sidebarFocused && anyResettableInView) {
+            prompts[promptCount++] = {"X", resetScopeLabel, false};
         }
         prompts[promptCount++] = {"B", close, false};
     }
@@ -2217,7 +2944,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             DrawBodyText(list, fonts, hdrTextSz,
                          ImVec2(std::round(dMin.x + dropPad * 1.1F),
                                 std::round(dMin.y + (dropHeaderH - hdrTextSz) * 0.50F)),
-                         kSelectedText, TranslateUiCStr("Target version", uiLang));
+                         kSelectedText, TranslateUiCStr("Version", uiLang));
 
             const int cursor = std::clamp(state.VersionDropdownCursor, 0, static_cast<int>(totalItems) - 1);
             int scrollTop = std::clamp(state.VersionDropdownScroll, 0,
@@ -2748,8 +3475,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawTexturePacksScreen(state, width, height);
     }
 
-    // --- Centered Copy Quick Save to Slot 1..4 Picker Modal ---
+    // --- Centered Copy Quick / Rewind Snapshot to Manual Slot Picker Modal ---
     if (state.CopyQuickModalOpen) {
+        const bool fromAuto =
+            (state.CopyModalSourceAutoIndex >= 0 &&
+             static_cast<size_t>(state.CopyModalSourceAutoIndex) < state.RewindSnapshots.size());
+        const int minTarget = fromAuto ? 0 : 1;
+        const int copyTargetCount = kSavestateSlotCount - minTarget;
         list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 148), rounding);
         const float modalW = std::clamp(std::round(panelWidth * 0.50F), 320.0F, std::round(panelWidth * 0.72F));
         const float modalHdrH = std::round(height * 0.060F);
@@ -2757,9 +3489,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float slotRowH = std::round(height * 0.056F);
         const float slotGap = std::max(4.0F, std::round(height * 0.008F));
         const float modalFootH = std::round(height * 0.048F);
-        constexpr int kCopyTargetCount = kSavestateSlotCount - 1; // Slot 1..4
-        const float listH = static_cast<float>(kCopyTargetCount) * slotRowH +
-                            static_cast<float>(kCopyTargetCount - 1) * slotGap;
+        const float listH = static_cast<float>(copyTargetCount) * slotRowH +
+                            static_cast<float>(std::max(0, copyTargetCount - 1)) * slotGap;
         const float modalH = modalHdrH + modalPad + listH + modalPad + modalFootH;
         const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
                           std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
@@ -2781,7 +3512,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawBodyText(list, fonts, hdrSz,
                      ImVec2(std::round(mMin.x + modalPad * 1.15F),
                             std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
-                     kSelectedText, TranslateUiCStr("Copy Quick save to slot", uiLang));
+                     kSelectedText,
+                     TranslateUiCStr(fromAuto ? "Copy Rewind snapshot to slot" : "Copy Quick save to slot", uiLang));
 
         const float itemLeft = mMin.x + modalPad * 1.15F;
         const float itemRight = mMax.x - modalPad * 1.15F;
@@ -2789,8 +3521,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         const float statusSz = std::round(height * 0.0195F);
         const float itemRad = std::round(slotRowH * 0.24F);
         float sy = mMin.y + modalHdrH + modalPad;
-        const int chosenSlot = std::clamp(state.CopyQuickModalCursor, 1, kSavestateSlotCount - 1);
-        for (int s = 1; s < kSavestateSlotCount; ++s) {
+        const int chosenSlot = std::clamp(state.CopyQuickModalCursor, minTarget, kSavestateSlotCount - 1);
+        for (int s = minTarget; s < kSavestateSlotCount; ++s) {
             const bool sel = (s == chosenSlot);
             const auto& info = state.SavestateSlotInfos[static_cast<size_t>(s)];
             const ImVec2 rMin(itemLeft, std::round(sy));
@@ -2804,7 +3536,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                          ImVec2(std::round(rMin.x + slotRowH * 0.36F), std::round(rMidY - itemTextSz * 0.50F)),
                          sel ? kSelectedText : kText,
                          TranslateUiCStr(kSavestateSlotLabels[static_cast<size_t>(s)], uiLang));
-            const char* st = TranslateUiCStr(info.StatusText.c_str(), uiLang);
+            const std::string stOwned = TranslateUiDynamic(info.StatusText, uiLang);
+            const char* st = stOwned.c_str();
             const float stW = TextWidth(BodyFont(fonts, statusSz), statusSz, st);
             DrawBodyText(list, fonts, statusSz,
                          ImVec2(std::round(rMax.x - stW - slotRowH * 0.36F), std::round(rMidY - statusSz * 0.50F)),
@@ -2829,6 +3562,133 @@ void DrawMenuImpl(State& state, float width, float height) {
         DrawButtonBadge(list, fonts, ImVec2(cx + fCap * 0.5F, fMidY), fCap, "B", kBadgeBg, kBadgeBorder);
         cx += fCap + fGap;
         DrawBodyText(list, fonts, fTxt, ImVec2(cx, std::round(fMidY - fTxt * 0.50F)), kNoteText, cancelLbl);
+    }
+
+    // --- Centered Custom Auto-Save Interval Modal (Minutes + Seconds, 5s floor) ---
+    if (state.AutoSaveCustomModal.Open()) {
+        list->AddRectFilled(panelMin, panelMax, IM_COL32(0, 0, 0, 152), rounding);
+        const float modalW = std::clamp(std::round(panelWidth * 0.46F), 336.0F, std::round(panelWidth * 0.68F));
+        const float modalHdrH = std::round(height * 0.060F);
+        const float modalPad = std::round(height * 0.022F);
+        const float pickerH = std::round(height * 0.148F);
+        const float previewH = std::round(height * 0.056F);
+        const float modalFootH = std::round(height * 0.048F);
+        const float modalH = modalHdrH + modalPad + pickerH + modalPad * 0.70F + previewH + modalPad + modalFootH;
+        const ImVec2 mMin(std::round(panelMin.x + (panelWidth - modalW) * 0.5F),
+                          std::round(panelMin.y + (panelHeight - modalH) * 0.5F));
+        const ImVec2 mMax(mMin.x + modalW, mMin.y + modalH);
+        const float mRad = std::round(height * 0.018F);
+
+        list->AddRectFilled(ImVec2(mMin.x - 4.0F, mMin.y + 8.0F), ImVec2(mMax.x + 4.0F, mMax.y + 12.0F),
+                            ScaleAlpha(kShadow, 0.62F), mRad + 4.0F);
+        list->AddRectFilled(mMin, mMax, kPanel, mRad);
+        list->AddRectFilled(mMin, ImVec2(mMax.x, mMin.y + modalHdrH), kPanelLight, mRad,
+                            ImDrawFlags_RoundCornersTop);
+        list->AddRectFilled(ImVec2(mMin.x, mMax.y - modalFootH), mMax, kFooterBg, mRad,
+                            ImDrawFlags_RoundCornersBottom);
+        list->AddRect(mMin, mMax, kSelectRim, mRad, 0, 2.0F);
+        list->AddLine(ImVec2(mMin.x + 1.0F, mMin.y + modalHdrH), ImVec2(mMax.x - 1.0F, mMin.y + modalHdrH),
+                      kDivider, 1.0F);
+        list->AddLine(ImVec2(mMin.x + 1.0F, mMax.y - modalFootH), ImVec2(mMax.x - 1.0F, mMax.y - modalFootH),
+                      kDivider, 1.0F);
+
+        const float hdrSz = std::round(height * 0.026F);
+        DrawBodyText(list, fonts, hdrSz,
+                     ImVec2(std::round(mMin.x + modalPad * 1.10F),
+                            std::round(mMin.y + (modalHdrH - hdrSz) * 0.50F)),
+                     kSelectedText, TranslateUiCStr("Custom interval", uiLang));
+
+        const float pickerTop = mMin.y + modalHdrH + modalPad;
+        const float colonGap = std::round(modalW * 0.075F);
+        const float colW = std::floor((modalW - modalPad * 2.4F - colonGap) * 0.5F);
+        const float leftColX = std::round(mMin.x + (modalW - (colW * 2.0F + colonGap)) * 0.5F);
+        const float rightColX = std::round(leftColX + colW + colonGap);
+        const float colRad = std::round(pickerH * 0.14F);
+        const float lblSz = std::round(height * 0.0185F);
+        const float valSz = std::round(height * 0.044F);
+        const float chevW = std::round(height * 0.015F);
+        const float chevH = std::round(height * 0.0095F);
+
+        const auto drawColumn = [&](int colIdx, float x, const char* title, int value) {
+            const bool focused = (state.AutoSaveCustomModal.FocusedColumn == colIdx);
+            const ImVec2 cMin(x, pickerTop);
+            const ImVec2 cMax(x + colW, pickerTop + pickerH);
+            const float cMidX = (cMin.x + cMax.x) * 0.5F;
+            list->AddRectFilled(cMin, cMax, focused ? kControlSurfaceSel : kControlSurface, colRad);
+            list->AddRect(cMin, cMax, focused ? kSelectRim : kDivider, colRad, 0, focused ? 2.2F : 1.0F);
+
+            const char* lbl = TranslateUiCStr(title, uiLang);
+            const float lw = TextWidth(BodyFont(fonts, lblSz), lblSz, lbl);
+            DrawBodyText(list, fonts, lblSz,
+                         ImVec2(std::round(cMidX - lw * 0.5F), std::round(cMin.y + pickerH * 0.09F)),
+                         focused ? kSelectRim : kNoteText, lbl);
+
+            const ImU32 chevCol = focused ? kSelectRim : ScaleAlpha(kNoteText, 0.42F);
+            const float upY = std::round(cMin.y + pickerH * 0.31F);
+            list->AddTriangleFilled(ImVec2(cMidX, upY - chevH * 0.5F),
+                                    ImVec2(cMidX - chevW * 0.5F, upY + chevH * 0.5F),
+                                    ImVec2(cMidX + chevW * 0.5F, upY + chevH * 0.5F), chevCol);
+
+            char numBuf[12];
+            std::snprintf(numBuf, sizeof(numBuf), "%02d", value);
+            const float nw = TextWidth(BodyFont(fonts, valSz), valSz, numBuf);
+            DrawBodyText(list, fonts, valSz,
+                         ImVec2(std::round(cMidX - nw * 0.5F),
+                                std::round(cMin.y + pickerH * 0.57F - valSz * 0.50F)),
+                         focused ? kSelectedText : kText, numBuf);
+
+            const float dnY = std::round(cMax.y - pickerH * 0.14F);
+            list->AddTriangleFilled(ImVec2(cMidX, dnY + chevH * 0.5F),
+                                    ImVec2(cMidX - chevW * 0.5F, dnY - chevH * 0.5F),
+                                    ImVec2(cMidX + chevW * 0.5F, dnY - chevH * 0.5F), chevCol);
+        };
+        drawColumn(0, leftColX, "Minutes", state.AutoSaveCustomModal.Minutes);
+        drawColumn(1, rightColX, "Seconds", state.AutoSaveCustomModal.Seconds);
+
+        // Crisp ':' separator centered between Minutes and Seconds columns.
+        const float colonW = TextWidth(BodyFont(fonts, valSz), valSz, ":");
+        DrawBodyText(list, fonts, valSz,
+                     ImVec2(std::round((leftColX + colW + rightColX - colonW) * 0.5F),
+                            std::round(pickerTop + pickerH * 0.55F - valSz * 0.50F)),
+                     kNoteText, ":");
+
+        // Live preview pill & 5s floor note.
+        const int previewSec = state.AutoSaveCustomModal.TotalSeconds();
+        const std::string previewText =
+            previewSec <= 0 ? std::string(TranslateUiCStr("Off", uiLang))
+                            : TranslateUiDynamic("Every " + FormatAutoSaveIntervalShort(previewSec), uiLang);
+        const float prevY = pickerTop + pickerH + modalPad * 0.70F;
+        const float prevSz = std::round(height * 0.0225F);
+        const float prevW = TextWidth(BodyFont(fonts, prevSz), prevSz, previewText.c_str());
+        DrawBodyText(list, fonts, prevSz,
+                     ImVec2(std::round((mMin.x + mMax.x - prevW) * 0.5F), std::round(prevY)),
+                     previewSec > 0 ? kOn : kNoteText, previewText.c_str());
+        const char* floorNote = TranslateUiCStr("Minimum 5s when enabled", uiLang);
+        const float flSz = std::round(height * 0.0165F);
+        const float flW = TextWidth(BodyFont(fonts, flSz), flSz, floorNote);
+        DrawBodyText(list, fonts, flSz,
+                     ImVec2(std::round((mMin.x + mMax.x - flW) * 0.5F),
+                            std::round(prevY + prevSz + height * 0.005F)),
+                     ScaleAlpha(kNoteText, 0.78F), floorNote);
+
+        // Footer prompts: [A] Apply  [B] Cancel
+        const float fMidY = mMax.y - modalFootH * 0.5F;
+        const float fCap = std::round(height * 0.0235F);
+        const float fTxt = std::round(height * 0.0190F);
+        const float fGap = std::round(fCap * 0.34F);
+        const float fGrp = std::round(fCap * 1.0F);
+        const char* applyLbl = TranslateUiCStr("Apply", uiLang);
+        const char* cancelLbl = TranslateUiCStr("Cancel", uiLang);
+        const float applyW = TextWidth(BodyFont(fonts, fTxt), fTxt, applyLbl);
+        const float cancelW = TextWidth(BodyFont(fonts, fTxt), fTxt, cancelLbl);
+        float cfx = std::round(mMax.x - modalPad - (fCap + fGap + applyW + fGrp + fCap + fGap + cancelW));
+        DrawButtonBadge(list, fonts, ImVec2(cfx + fCap * 0.5F, fMidY), fCap, "A", kBadgeBg, kBadgeBorder);
+        cfx += fCap + fGap;
+        DrawBodyText(list, fonts, fTxt, ImVec2(cfx, std::round(fMidY - fTxt * 0.50F)), kNoteText, applyLbl);
+        cfx += applyW + fGrp;
+        DrawButtonBadge(list, fonts, ImVec2(cfx + fCap * 0.5F, fMidY), fCap, "B", kBadgeBg, kBadgeBorder);
+        cfx += fCap + fGap;
+        DrawBodyText(list, fonts, fTxt, ImVec2(cfx, std::round(fMidY - fTxt * 0.50F)), kNoteText, cancelLbl);
     }
 
     // --- Centered Confirmation Modal (Reset / Reset All / Overwrite / Delete) ---
@@ -3320,7 +4180,8 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 
 float DrawUpdateToastImpl(State& state, float width, float height, float bottomHudLift,
-                          bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
+                          bool overlayTopLeft, float shortcutStackOffset, float offsetX,
+                          float shortcutBottomLeftRightX) {
     if (state.TheMenu.Open() || state.MiiPickerOpen) return 0.0F;
     std::string text;
     std::optional<std::chrono::steady_clock::time_point> started;
@@ -3362,9 +4223,13 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     const float pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
                                  padX * 2.0F + dotR * 2.0F + dotGap + textW);
     const float pillH = textSize + padY * 2.0F;
+    const bool collidesWithShortcut =
+        shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
+        pMinX < shortcutBottomLeftRightX + hud.Gap;
+    const bool clearOfLeftCorner = shiftRightOfBottomLeft && !collidesWithShortcut;
     float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
-                  (shiftRightOfBottomLeft ? 0.0F : shortcutStackOffset);
-    if (!shiftRightOfBottomLeft) {
+                  (clearOfLeftCorner ? 0.0F : shortcutStackOffset);
+    if (!clearOfLeftCorner) {
         if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
         if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
     }
@@ -3389,7 +4254,8 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
 #endif
 
 void DrawStatusToastImpl(State& state, float width, float height, float bottomHudLift,
-                         bool overlayTopLeft, float extraStackOffset, float offsetX) {
+                         bool overlayTopLeft, float extraStackOffset, float offsetX,
+                         float avoidHeight, float shortcutBottomLeftRightX) {
     std::string text;
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point expiresAt{};
@@ -3400,6 +4266,7 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
         startedAt = state.StatusToastStartedAt;
         expiresAt = state.StatusToastExpiresAt;
     }
+    const std::string rawEnglish = text;
     text = TranslateUiDynamic(text, state.SelectedUiLanguageCode);
     const auto now = std::chrono::steady_clock::now();
     const float remaining = std::chrono::duration<float>(expiresAt - now).count();
@@ -3423,23 +4290,33 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     };
     const auto hud = ComputeCornerHudPillMetrics(height);
     const float textSize = std::max(16.0F, std::round(height * 0.025F));
+    ImFont* toastFont = BodyFont(state.Fonts, textSize);
+    if (!HasAllFontGlyphs(toastFont, text.c_str())) {
+        text = rawEnglish;
+    }
     const float padX = textSize * 0.80F;
     const float padY = textSize * 0.42F;
     const float dotR = textSize * 0.22F;
     const float dotGap = textSize * 0.46F;
-    const float rawTextW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
+    const float rawTextW = TextWidth(toastFont, textSize, text.c_str());
     const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
     const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
     const float pillW =
         std::min(std::max(80.0F, width - pMinX - hud.MarginX),
                  padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
     const float pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
-    float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
-                  (shiftRightOfBottomLeft ? 0.0F : extraStackOffset);
-    if (!shiftRightOfBottomLeft) {
-        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
-        if (!state.TheMenu.Open() && state.GpuTime) stack += hud.PillHeight + hud.Gap;
+    float cornerPillStack = 0.0F;
+    const bool collidesWithShortcut =
+        shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
+        pMinX < shortcutBottomLeftRightX + hud.Gap;
+    if (!shiftRightOfBottomLeft || collidesWithShortcut) {
+        if (state.FpsCounterPosition == 1) cornerPillStack += hud.PillHeight + hud.Gap;
+        if (!state.TheMenu.Open() && state.GpuTime) cornerPillStack += hud.PillHeight + hud.Gap;
     }
+    const float stack = SettingsMenu::ComputeStatusToastBottomStack(
+        bottomHudLift, cornerPillStack, avoidHeight, extraStackOffset,
+        overlayTopLeft, shiftRightOfBottomLeft, pMinX,
+        shortcutBottomLeftRightX, hud.Gap);
     const float pMinY = overlayTopLeft
         ? std::round(hud.MarginY + stack)
         : std::round(height - hud.MarginY - stack - pillH);
@@ -3476,15 +4353,18 @@ void DrawMiiPicker(State& state, float width, float height) {
 
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
 float DrawUpdateToast(State& state, float width, float height, float bottomHudLift,
-                      bool overlayTopLeft, float shortcutStackOffset, float offsetX) {
+                      bool overlayTopLeft, float shortcutStackOffset, float offsetX,
+                      float shortcutBottomLeftRightX) {
     return DrawUpdateToastImpl(state, width, height, bottomHudLift, overlayTopLeft,
-                               shortcutStackOffset, offsetX);
+                               shortcutStackOffset, offsetX, shortcutBottomLeftRightX);
 }
 #endif
 
 void DrawStatusToast(State& state, float width, float height, float bottomHudLift,
-                     bool overlayTopLeft, float extraStackOffset, float offsetX) {
-    DrawStatusToastImpl(state, width, height, bottomHudLift, overlayTopLeft, extraStackOffset, offsetX);
+                     bool overlayTopLeft, float extraStackOffset, float offsetX,
+                     float avoidHeight, float shortcutBottomLeftRightX) {
+    DrawStatusToastImpl(state, width, height, bottomHudLift, overlayTopLeft,
+                        extraStackOffset, offsetX, avoidHeight, shortcutBottomLeftRightX);
 }
 
 ImFont* ResolveBodyFont(const OverlayFonts& fonts, float size) noexcept {
@@ -3512,6 +4392,18 @@ void DrawOverlayWideCapBadge(ImDrawList* list, const OverlayFonts& fonts, ImVec2
 
 ImU32 ScaleOverlayAlpha(ImU32 col, float factor) noexcept {
     return ScaleAlpha(col, factor);
+}
+
+void ReleaseRewindAtlas(State& state) noexcept {
+    if (state.RewindAtlasTexId != 0U) {
+        Fast::Deko3dUnregisterImGuiTexture(state.RewindAtlasTexId);
+        state.RewindAtlasTexId = 0U;
+    }
+    state.RewindAtlasCols = 0U;
+    state.RewindAtlasRows = 0U;
+    state.RewindAtlasCount = 0U;
+    state.RewindAtlasSlotValid.fill(0U);
+    state.RewindAtlasDirty = true;
 }
 
 } // namespace Detail

@@ -299,12 +299,10 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
   // 2026-12-04: the title's eye offset 0 before, 28.9 after).
   if (singleScreenComposerStorage.has_value()) {
     static bool sliderUp = false;
-    static bool titleSeen = false;
-    if (singleScreenComposerStorage->Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Title) {
-      titleSeen = true;
-    }
-    const bool wanted = singleScreenComposerStorage->TitleParallaxActive() ||
-                        (singleScreenComposerStorage->TitleParallaxEnabled() && !titleSeen);
+    static Sm3dlNativeGame::CtrTitleSliderLatch sliderLatch{};
+    const bool wanted = sliderLatch.Update(singleScreenComposerStorage->Scene(),
+                                           singleScreenComposerStorage->TitleParallaxEnabled(),
+                                           singleScreenComposerStorage->TitleParallaxActive());
     if (wanted != sliderUp) {
       sliderUp = wanted;
       Sm3dlNativeGame::SetNativeA32CtrHost3dSlider(wanted ? 1.0F : 0.0F);
@@ -477,12 +475,32 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
             Sm3dlNativeGame::NativeA32HidButton::B);
       }
     }
+    const bool dockedNavOwnsInput =
+        singleScreenComposerStorage.has_value() &&
+        (dockedTouchNav.Active() || dockedTouchNav.ShouldSuppressFileSelectCursor());
+    if (dockedNavOwnsInput) {
+      // CtrDockedTouchNav owns FileSelect/FileInfo/PhotoAlbum directions and
+      // action buttons (plus its rising-edge FileSelect SFX pulses): prevent
+      // late mid-step button/stick refreshes and sub-frame re-press injection
+      // from leaking raw physical D-pad or Left Stick input directly to SM3DL
+      // (which caused duplicate and desynced/missing File Select cursor SFX).
+      lockedBits |=
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadUp) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadDown) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadLeft) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::DpadRight) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::A) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::B) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::L) |
+          Sm3dlNativeGame::NativeA32HidButtonMask(Sm3dlNativeGame::NativeA32HidButton::R);
+    }
     gStepInputTransform.Valid =
         !inputTimeline.Enabled() &&
         !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput();
     gStepInputTransform.MirrorZlZr = mirrorZlZr;
     gStepInputTransform.CrouchJumpBufferActive = crouchJumpCourseAllowed;
-    gStepInputTransform.AllowLateLeftStick = !titleOverlayLastResult.SwallowSticks;
+    gStepInputTransform.AllowLateLeftStick =
+        !titleOverlayLastResult.SwallowSticks && !dockedNavOwnsInput;
     gStepInputTransform.AllowLateCStick =
         !titleOverlayLastResult.SwallowSticks && !bottomScreenCursorActive;
     gStepInputTransform.LockedBitsMask = lockedBits;
@@ -560,7 +578,17 @@ bool NativeA32WindowSession::UpdateGuestServicesForRefresh(
       std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                     CurrentStepPollTime())
           .count();
-  if (liveInputActive && (clockSeconds > 0.00015 || elapsedSincePollSec > 0.00025)) {
+#if defined(__SWITCH__)
+  // SwitchNpadFifoReader reads Horizon's 200 Hz lock-free Npad shared memory
+  // without taking SDL's joystick mutex (~5 us), so a tighter 0.10 ms refresh
+  // window keeps guest hid:USER state sub-0.1 ms fresh right before read.
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00010;
+#else
+  constexpr double kLateHidRefreshElapsedThresholdSec = 0.00025;
+#endif
+  if (liveInputActive &&
+      (clockSeconds > 0.00015 ||
+       elapsedSincePollSec > kLateHidRefreshElapsedThresholdSec)) {
     uint32_t freshResolved = 0U;
     if (RefreshLivePadButtonsForHid(nativeControlPollingState, &freshResolved)) {
       const uint32_t mutableMask =
@@ -1805,10 +1833,21 @@ void NativeA32WindowSession::RunGuestRefresh(
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
   // 76.8 MHz (10x slower when docked), so only activate it during dark
   // zero-draw loading refreshes, never during visible transitions or scenes.
+  bool gpuDrawsInFlight =
+      activeRefreshTraceDraws > 0U || !submissionQueue.PendingDraws().empty() ||
+      (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending()));
+  if (!gpuDrawsInFlight) {
+    Sm3dlNativeGame::NativeRenderCommandStream::SyncSnapshot renderSnap{};
+    if (!renderStream.TryGetSyncSnapshot(renderSnap) || renderSnap.Busy ||
+        renderSnap.Queued > 0U || renderSnap.FramesQueued > 0U) {
+      gpuDrawsInFlight = true;
+    }
+  }
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
           activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
-          loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0);
+          loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0,
+          gpuDrawsInFlight);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();

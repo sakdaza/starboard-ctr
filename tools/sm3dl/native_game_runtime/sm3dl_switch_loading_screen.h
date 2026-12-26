@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <thread>
 #include <vector>
 
@@ -84,11 +85,24 @@ struct LoadingSpinnerDot {
     uint8_t A = 255U;
 };
 
+struct LoadingSpinnerBounds {
+    uint32_t MinX = 0U;
+    uint32_t MinY = 0U;
+    uint32_t MaxX = 0U;
+    uint32_t MaxY = 0U;
+};
+
 // Computes the 8 dots of the bottom-right rotating ring icon at the given
 // surface dimensions and elapsed time (seconds). Shared between the CPU
 // framebuffer renderer and the ImGui renderer.
 void ComputeLoadingSpinnerDots(uint32_t width, uint32_t height, double elapsedSeconds,
                                LoadingSpinnerDot outDots[kLoadingSpinnerDotCount]) noexcept;
+
+// Computes the tight pixel bounding box [MinX, MaxX) x [MinY, MaxY) covering
+// all rotating spinner dots at any elapsed time for incremental dirty-rect
+// repaints at 60 Hz.
+[[nodiscard]] LoadingSpinnerBounds ComputeLoadingSpinnerBounds(uint32_t width,
+                                                               uint32_t height) noexcept;
 
 // Pure CPU RGBA8888 renderer for the loading screen. Used by the Switch libnx
 // framebuffer thread and directly tested on the host (with and without TTF).
@@ -125,6 +139,17 @@ class LoadingScreenSoftwareRenderer {
     void RenderRgba8888(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t strideBytes,
                         const LoadingScreenSnapshot& snapshot);
 
+    // Incremental RGBA8888 render for smooth 60 Hz animation over multi-buffered
+    // framebuffers. Performs a full render whenever `pixels` has not yet been
+    // painted for the current static state (stage/label/detail/fraction/font/size)
+    // and repaints only the small bottom-right spinner dirty rect otherwise.
+    // Returns true when the incremental spinner-only fast path was used.
+    bool RenderRgba8888Incremental(uint8_t* pixels, uint32_t width, uint32_t height,
+                                   uint32_t strideBytes, const LoadingScreenSnapshot& snapshot);
+
+    // Clears the per-buffer incremental paint cache.
+    void InvalidateIncrementalCache() noexcept;
+
     // Renders a clean centered notice card (used on Switch for applet-mode
     // warnings or startup errors before the GPU renderer is active).
     void RenderNoticeRgba8888(uint8_t* pixels, uint32_t width, uint32_t height, uint32_t strideBytes,
@@ -160,8 +185,9 @@ bool ShowSwitchStartupNotice(std::string_view title, std::string_view body,
 
 // Process-wide loading screen controller.
 // On Switch, Start() acquires a linear libnx Framebuffer on nwindowGetDefault()
-// and animates at ~30 fps on a dedicated thread until StopAndClose() releases
-// the framebuffer right before the GPU renderer creates its swapchain.
+// and animates smoothly at 60 fps (using dirty-rect spinner repaints) on a
+// dedicated thread until StopAndClose() releases the framebuffer right before
+// the GPU renderer creates its swapchain.
 // After StopAndClose(), SetStage()/Snapshot() keep tracking stages and elapsed
 // time so the ImGui loading and preparation frames continue seamlessly.
 class SwitchLoadingScreen {
@@ -257,6 +283,16 @@ void ResetBootTimelineForTest();
 [[nodiscard]] bool SwitchBootConfigFilePresent(std::string_view name);
 void NoteSwitchBootConfigFileChange(std::string_view path, bool exists);
 void InvalidateSwitchBootConfigDirIndex();
+
+// Process-wide single-scan index of top-level entries in sdmc:/switch/<slug>/
+// seeded from main()'s initial directory scan so subsequent checks (cheats/,
+// cheats.txt, resources.o2r) avoid redundant microSD open-miss IPCs.
+void SeedSwitchBootRootEntries(std::unordered_set<std::string> entries, bool valid = true);
+[[nodiscard]] bool SwitchBootRootEntryPresent(std::string_view name);
+
+// Serializes libnx pl:u shared-font initialization/query calls between the
+// pre-window loading screen thread and the settings menu font preload worker.
+[[nodiscard]] std::mutex& SwitchSharedFontServiceMutex() noexcept;
 #endif
 
 // RAII guard guaranteeing the framebuffer thread is stopped and closed on any

@@ -359,6 +359,42 @@ void TestRomFsDetection(const std::filesystem::path& root) {
         Require(MatchesExpectedLanguages(detected, expected), "CN/TW/KR RomFS: dedup/order mismatch");
     }
 
+    {  // Taiwan SM3DL layout: TwTradChinese + TwEnglish folders both map to region 6 (TW).
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("LocalizedData/TwTradChinese/LayoutData/Font.szs", 16U);
+        rom.AddFile("LocalizedData/TwEnglish/LayoutData/Font.szs", 16U);
+        const auto twPath = root / "tw_dual_romfs.bin";
+        WriteBytes(twPath, rom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        std::optional<uint8_t> region;
+        const auto detected = TryDetectGameLanguages(twPath, 0U, 0U, &error, &region);
+        const std::vector<GameLanguage> expected{
+            {"en", "English", 1U},
+            {"zh-Hant", "Traditional Chinese", 11U},
+        };
+        Require(error.empty(), "TW dual RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected), "TW dual RomFS: en + zh-Hant mismatch");
+        Require(region.has_value() && *region == 6U, "TW dual RomFS: expected TW region id 6");
+    }
+
+    {  // Regional Chinese folder aliases (TwChinese, CnChinese).
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("LocalizedData/TwChinese/MessageData/SystemMessage.szs", 16U);
+        rom.AddFile("LocalizedData/CnChinese/MessageData/SystemMessage.szs", 16U);
+        const auto aliasPath = root / "zh_alias_romfs.bin";
+        WriteBytes(aliasPath, rom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        const auto detected = TryDetectGameLanguages(aliasPath, 0U, 0U, &error);
+        const std::vector<GameLanguage> expected{
+            {"zh-Hans", "Chinese", 6U},
+            {"zh-Hant", "Traditional Chinese", 11U},
+        };
+        Require(error.empty(), "ZH alias RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected), "ZH alias RomFS: zh-Hans + zh-Hant mismatch");
+    }
+
     {  // Generic <Region>/<Region>_<Language> fallback layout.
         SyntheticRomFsBuilder rom;
         rom.AddFile("EU/EU_Common/shared.bin", 32U);
@@ -407,6 +443,55 @@ void TestRomFsDetection(const std::filesystem::path& root) {
         Require(error.empty(), "Root <Region>_<Language> RomFS: unexpected error");
         Require(MatchesExpectedLanguages(detected, expected),
                 "Root <Region>_<Language> RomFS: detected languages mismatch");
+    }
+
+    {  // Nested <Container>/<Region>_<Language> layout (e.g. layout/US_*, layout/EU_*).
+        SyntheticRomFsBuilder usRom;
+        usRom.AddFile("layout/map/map.gar", 32U);
+        usRom.AddFile("layout/US_English/hud.gar", 32U);
+        usRom.AddFile("layout/US_French/hud.gar", 32U);
+        usRom.AddFile("layout/US_Spanish/hud.gar", 32U);
+        const auto usPath = root / "nested_us_romfs.bin";
+        WriteBytes(usPath, usRom.Build(/*wrapIvfc=*/true));
+
+        std::string error;
+        std::optional<uint8_t> region;
+        const auto detected = TryDetectGameLanguages(usPath, 0U, 0U, &error, &region);
+        const std::vector<GameLanguage> expected{
+            {"en", "English", 1U},
+            {"fr", "French", 2U},
+            {"es", "Spanish", 5U},
+        };
+        Require(error.empty(), "Nested US RomFS: unexpected error");
+        Require(MatchesExpectedLanguages(detected, expected),
+                "Nested US RomFS: detected languages mismatch");
+        Require(region.has_value() && *region == 1U,
+                "Nested US RomFS: expected USA SystemRegion=1");
+
+        SyntheticRomFsBuilder euRom;
+        euRom.AddFile("layout/EU_English/hud.gar", 32U);
+        euRom.AddFile("layout/EU_French/hud.gar", 32U);
+        euRom.AddFile("layout/EU_German/hud.gar", 32U);
+        euRom.AddFile("layout/EU_Italian/hud.gar", 32U);
+        euRom.AddFile("layout/EU_Spanish/hud.gar", 32U);
+        euRom.AddFile("layout/EU_Dutch/hud.gar", 32U);
+        const auto euPath = root / "nested_eu_romfs.bin";
+        WriteBytes(euPath, euRom.Build(/*wrapIvfc=*/true));
+
+        const auto euDetected = TryDetectGameLanguages(euPath, 0U, 0U, &error, &region);
+        Require(error.empty() && euDetected.size() == 6U,
+                "Nested EU RomFS: expected all 6 languages");
+        Require(region.has_value() && *region == 2U,
+                "Nested EU RomFS: expected EUR SystemRegion=2");
+
+        // Multi-region RomFS leaves SystemRegion ambiguous (nullopt).
+        SyntheticRomFsBuilder mixedRom;
+        mixedRom.AddFile("layout/EU_English/hud.gar", 32U);
+        mixedRom.AddFile("layout/US_Spanish/hud.gar", 32U);
+        const auto mixedPath = root / "nested_mixed_romfs.bin";
+        WriteBytes(mixedPath, mixedRom.Build(/*wrapIvfc=*/true));
+        (void)TryDetectGameLanguages(mixedPath, 0U, 0U, &error, &region);
+        Require(!region.has_value(), "Multi-region RomFS should leave SystemRegion unset");
     }
 
     {  // Non-0x1000 IVFC Level-3 offsets (large masterHashSize, larger blockBits, and non-zero container offset).

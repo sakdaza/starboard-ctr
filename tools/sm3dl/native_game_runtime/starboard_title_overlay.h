@@ -53,6 +53,11 @@ struct TitleOverlayInput {
     uint32_t Pressed = 0U;
     // Rising edges plus auto-repeat while a direction stays held.
     uint32_t Repeated = 0U;
+    // Pure physical D-Pad direction bits (TitleOverlayButton::Directions)
+    // without Left Stick / Circle Pad deflection merged in, so gameplay D-Pad
+    // shortcuts never misfire while moving with the Left Stick.
+    uint32_t DpadHeld = 0U;
+    uint32_t DpadPressed = 0U;
     // Remapped 3DS guest-pad buttons after Starboard's Button Mapping.
     // Overlays that attach extra Switch actions to spare 3DS buttons (such as
     // ZL / ZR) read these when GuestPadValid is true so player rebinds work
@@ -95,6 +100,10 @@ struct TitleOverlayInput {
     float LivesIconRightFrac = 0.0F;
     float LivesIconCenterYFrac = 0.0F;
     float LivesIconHeightFrac = 0.0F;
+    // The settings menu's HUD scale (the composer multiplies lives-value
+    // shifts by ClampCtrHudScale of it), so a title can size a shift that
+    // must match an overlay piece measured on the presented picture.
+    float HudScale = 1.0F;
     // The left stick after its dead zone, -1..1 (X to the right, Y up).
     float StickX = 0.0F;
     float StickY = 0.0F;
@@ -196,6 +205,14 @@ struct TitleOverlayInputResult {
     // the title draws a persistent bottom-left widget (e.g. minimap) so host
     // bottom-edge status toasts sit cleanly beside it without overlapping.
     float BottomLeftAvoidWidth = 0.0F;
+    // Optional bottom-left horizontal clearance (logical pixels at 720p) used
+    // specifically to shift the bottom-left FPS pill beside a bottom-left HUD
+    // widget without moving the FPS pill for titles that only avoid toasts.
+    float BottomLeftFpsAvoidWidth = 0.0F;
+    // Optional bottom-left vertical clearance (logical pixels at 720p) so host
+    // bottom-left status toasts remain flush bottom-left while stacking cleanly
+    // above a bottom-left gameplay widget (such as SM3DL's Reserve Item ring).
+    float BottomLeftAvoidHeight = 0.0F;
     // Optional host UI sound effect triggered by this overlay input step
     // (e.g. Open, Close, Cursor, Tab, Confirm, Cancel, Equip).
     UiSfxEvent SoundEffect = UiSfxEvent::None;
@@ -596,13 +613,52 @@ inline void TrimRgba8AlphaBounds(std::vector<uint8_t>& rgba8, uint32_t& width, u
                                                                      std::string_view imageName,
                                                                      uint32_t maxExtent = 0U);
 
+// Integer upscale (1, 2 or 4) ReadTitleFontGlyph applies to a decoded glyph of
+// `maxDim` pixels. With matchGameSheetScale the glyph gets the scale the PICA
+// path gives the game's own font sheet (`gameSheetFactor`, from
+// PicaUiUpscaleFactor; 1 when 3D UI upscaling is off), so an overlay icon
+// drawn beside the game's glyph has the same resolution. Without it the old
+// rule holds: glyphs of 32 px or less are always upscaled.
+[[nodiscard]] constexpr uint32_t TitleFontGlyphUpscale(uint32_t maxDim, uint32_t maxExtent, bool uiUpscaleOn,
+                                                       uint32_t gameSheetFactor,
+                                                       bool matchGameSheetScale) noexcept {
+    if (maxExtent == 0U || maxDim == 0U || maxDim >= maxExtent || maxDim > 128U) {
+        return 1U;
+    }
+    if (matchGameSheetScale) {
+        if (!uiUpscaleOn || gameSheetFactor <= 1U) {
+            return 1U;
+        }
+        uint32_t factor = gameSheetFactor >= 4U ? 4U : 2U;
+        while (factor > 1U && maxDim * factor > maxExtent * 2U) {
+            factor /= 2U;
+        }
+        return factor;
+    }
+    if (!uiUpscaleOn && maxDim > 32U) {
+        return 1U;
+    }
+    return (maxDim * 4U <= maxExtent * 2U && maxDim <= 64U) ? 4U : 2U;
+}
+
 // One glyph (colour or greyscale, e.g. RGBA4 PictureFont icon) out of a BCFNT
 // or BFFNT font inside a title archive, decoded to RGBA8. When `maxExtent > 0`
 // and UI upscaling is active, upscales crisp 2x/4x up to `maxExtent` pixels.
+#define STARBOARD_CTR_HAS_TITLE_FONT_GLYPH_MATCH_SCALE 1
 [[nodiscard]] std::optional<TitleOverlayPixels> ReadTitleFontGlyph(std::string_view archivePath,
                                                                    std::string_view fontName,
                                                                    uint32_t charCode,
-                                                                   uint32_t maxExtent = 0U);
+                                                                   uint32_t maxExtent = 0U,
+                                                                   bool matchGameSheetScale = false);
+// Decodes a raw PICA200 Morton-tiled texture (format 0..13) to top-to-bottom
+// RGBA8, checking active HD texture-pack replacements by PICA hash first and
+// falling back to Starboard's PICA detiler + UI upscaler. When `maxExtent > 0`,
+// downscales oversized replacements/outputs cleanly until both sides fit.
+[[nodiscard]] std::optional<TitleOverlayPixels> DecodeTitlePicaTexture(std::span<const uint8_t> rawPica,
+                                                                       uint32_t width,
+                                                                       uint32_t height,
+                                                                       uint8_t picaFormat,
+                                                                       uint32_t maxExtent = 0U);
 void ReleaseTitleLayoutArchive();
 
 } // namespace StarboardCtr

@@ -764,6 +764,365 @@ void TestSyntheticLightingRevisionMemo() {
     }
 }
 
+void TestNonNw4cFlatOrthoUvGuard() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    const auto nearVal = [](float a, float b, float tol = 1.0e-4F) { return std::fabs(a - b) < tol; };
+    const auto sampleRow = [](const Sm3dlPicaVisualFrameViewSample& sample, size_t idx, size_t row, size_t comp) {
+        const auto& view = sample.Draws[idx];
+        const auto& floats =
+            view.VertexUniforms ? view.VertexUniforms->Floats : view.BasePlan->VertexShader.Uniforms.Floats;
+        return floats[row][comp];
+    };
+    const auto sampleVertFloat = [](const Sm3dlPicaVisualFrameViewSample& sample, size_t drawIdx, size_t byteOff) {
+        const auto& view = sample.Draws[drawIdx];
+        const auto bytes = (view.HasVertexBindingOverrides && !view.VertexBindings.empty())
+                               ? view.VertexBindings[0].ResolvedBytes()
+                               : view.BasePlan->VertexBindings[0].ResolvedBytes();
+        float v = 0.0F;
+        std::memcpy(&v, bytes.data() + byteOff, sizeof(v));
+        return v;
+    };
+    const auto makeQuadPlan = [](uint64_t subId, uint64_t vkey, uint64_t fkey, float posX, float u0,
+                                 bool depthTest, Sm3dlPicaCompareFunction depthCmp, uint8_t widePlacement,
+                                 bool perspective, size_t projRow, float uvUniform, float tevAlpha) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+        plan.VertexShader.StateKey = vkey;
+        plan.FragmentShader.StateKey = fkey;
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 480U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 240.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.Viewport.WidePlacement = widePlacement;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Depth.TestEnabled = depthTest;
+        plan.State.OutputMerger.Depth.Compare = depthCmp;
+        plan.VertexCount = 4U;
+
+        struct QuadVert {
+            float x, y, z;
+            float u, v;
+        };
+        Sm3dlPicaVulkanVertexBinding vb;
+        vb.Binding = 0U;
+        vb.ByteStride = sizeof(QuadVert);
+        vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+        vb.Bytes.resize(4U * sizeof(QuadVert));
+        for (size_t i = 0U; i < 4U; ++i) {
+            QuadVert vert{posX + (i % 2U == 0U ? 0.0F : 8.0F), (i < 2U ? 0.0F : 11.0F), 0.0F,
+                          u0 + (i % 2U == 0U ? 0.0F : 8.0F / 512.0F), (i < 2U ? 0.0F : 11.0F / 256.0F)};
+            std::memcpy(vb.Bytes.data() + i * sizeof(QuadVert), &vert, sizeof(QuadVert));
+        }
+        plan.VertexBindings.push_back(std::move(vb));
+        plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+        plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+
+        auto& fl = plan.VertexShader.Uniforms.Floats;
+        if (projRow + 3U < fl.size()) {
+            if (perspective) {
+                fl[projRow + 0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+                fl[projRow + 1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+                fl[projRow + 2U] = {0.0F, 0.0F, -1.0F, -2.0F};
+                fl[projRow + 3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+            } else {
+                // Standard 3DS rotated 2D orthographic projection.
+                fl[projRow + 0U] = {0.0F, -1.0F / 120.0F, 0.0F, 1.0F};
+                fl[projRow + 1U] = {1.0F / 200.0F, 0.0F, 0.0F, -1.0F};
+                fl[projRow + 2U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                fl[projRow + 3U] = {0.0F, 0.0F, 0.0F, 1.0F};
+            }
+        }
+        // Uniform row 10: UV scroll / transform translation offset.
+        fl[10U] = {uvUniform, 0.0F, 0.0F, 1.0F};
+        plan.FragmentShader.Uniforms.TevConstants[0] = {1.0F, 1.0F, 1.0F, tevAlpha};
+        return plan;
+    };
+
+    // Custom PICA vertex shader with DP4 projection at c16..c19 -> o0.
+    auto customOrthoProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    customOrthoProg->OutputSemantics[0] = {0U, 0U};
+    customOrthoProg->OutputSemantics[1] = {0U, 1U};
+    customOrthoProg->OutputSemantics[2] = {0U, 2U};
+    customOrthoProg->OutputSemantics[3] = {0U, 3U};
+    const auto dp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2) -> uint32_t {
+        return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+    };
+    customOrthoProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        dp4(0U, 16U, 0U), dp4(0U, 17U, 0U), dp4(0U, 18U, 0U), dp4(0U, 19U, 0U), 0x22U << 26U,
+    });
+
+    constexpr float kDigitStep = 11.0F / 512.0F;
+    Sm3dlPicaVisualFrame prev, cur;
+    prev.Sequence = 801U;
+    cur.Sequence = 802U;
+    prev.TopTransfer.InputPhysicalAddress = kTopColor;
+    cur.TopTransfer.InputPhysicalAddress = kTopColor;
+
+    // Draw 0: 2D ortho HUD digit quad (c0..c3 ortho, depthless, WidePlacement=0) with UV uniform jump + TEV fade.
+    prev.Draws.push_back(makeQuadPlan(1U, 1001U, 2001U, 118.0F, 91.0F / 512.0F, false,
+                                      Sm3dlPicaCompareFunction::Always, 0U, false, 0U, 0.0F, 0.2F));
+    cur.Draws.push_back(makeQuadPlan(101U, 1001U, 2001U, 118.0F, 91.0F / 512.0F, false,
+                                     Sm3dlPicaCompareFunction::Always, 0U, false, 0U, kDigitStep, 0.8F));
+
+    // Draw 1: Pass-through 2D NDC HUD quad (no projection matrix in uniforms, WidePlacement=2) with uniform UV jump.
+    prev.Draws.push_back(makeQuadPlan(2U, 1002U, 2002U, 118.0F, 91.0F / 512.0F, false,
+                                      Sm3dlPicaCompareFunction::Always, 2U, false, 96U, 0.1F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(102U, 1002U, 2002U, 118.0F, 91.0F / 512.0F, false,
+                                     Sm3dlPicaCompareFunction::Always, 2U, false, 96U, 0.1F + kDigitStep, 1.0F));
+
+    // Draw 2: 2D ortho HUD quad with per-vertex UV swap (positions unchanged, UVs step by +11/512).
+    prev.Draws.push_back(makeQuadPlan(3U, 1003U, 2003U, 40.0F, 0.0F, false,
+                                      Sm3dlPicaCompareFunction::Always, 2U, false, 0U, 0.0F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(103U, 1003U, 2003U, 40.0F, kDigitStep, false,
+                                     Sm3dlPicaCompareFunction::Always, 2U, false, 0U, 0.0F, 1.0F));
+
+    // Draw 3: 2D ortho HUD quad with PICA reg 0x107 leftover depth_write=1 (TestEnabled=true, Compare=Always).
+    prev.Draws.push_back(makeQuadPlan(4U, 1004U, 2004U, 20.0F, 0.0F, true,
+                                      Sm3dlPicaCompareFunction::Always, 0U, false, 0U, 0.0F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(104U, 1004U, 2004U, 20.0F, 0.0F, true,
+                                     Sm3dlPicaCompareFunction::Always, 0U, false, 0U, kDigitStep, 1.0F));
+
+    // Draw 4: 2D ortho HUD quad with non-standard c16..c19 projection (discovered via DP4 scan, WidePlacement=0).
+    {
+        auto p = makeQuadPlan(5U, 1005U, 2005U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 0U, false, 16U, 0.0F, 1.0F);
+        auto c = makeQuadPlan(105U, 1005U, 2005U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 0U, false, 16U, kDigitStep, 1.0F);
+        p.VertexShader.TemporalProgram = customOrthoProg;
+        c.VertexShader.TemporalProgram = customOrthoProg;
+        prev.Draws.push_back(std::move(p));
+        cur.Draws.push_back(std::move(c));
+    }
+
+    // Draw 5: 3D perspective world draw (depth-tested) -> MUST keep smooth 60 FPS uniform & vertex blending.
+    prev.Draws.push_back(makeQuadPlan(6U, 1006U, 2006U, 10.0F, 0.0F, true,
+                                      Sm3dlPicaCompareFunction::Less, 1U, true, 0U, 1.0F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(106U, 1006U, 2006U, 20.0F, 0.0F, true,
+                                     Sm3dlPicaCompareFunction::Less, 1U, true, 0U, 3.0F, 1.0F));
+
+    // Draw 6: Depthless 3D perspective draw (e.g. skybox/flare with c0..c3 perspective, c4..c6 modelview,
+    // and c7={0,0,0,1}) -> MUST NOT be mistaken for ortho at c4..c7; MUST blend smoothly at 60 FPS.
+    {
+        auto p = makeQuadPlan(7U, 1007U, 2007U, 10.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, 2.0F, 1.0F);
+        auto c = makeQuadPlan(107U, 1007U, 2007U, 10.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, 6.0F, 1.0F);
+        for (auto* d : {&p, &c}) {
+            d->VertexShader.Uniforms.Floats[4U] = {1.0F, 0.0F, 0.0F, 0.0F};
+            d->VertexShader.Uniforms.Floats[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+            d->VertexShader.Uniforms.Floats[6U] = {0.0F, 0.0F, 1.0F, -10.0F};
+            d->VertexShader.Uniforms.Floats[7U] = {0.0F, 0.0F, 0.0F, 1.0F};
+        }
+        prev.Draws.push_back(std::move(p));
+        cur.Draws.push_back(std::move(c));
+    }
+
+    // Draw 7: Depth-tested 2.5D orthographic world draw -> MUST keep smooth 60 FPS blending.
+    prev.Draws.push_back(makeQuadPlan(8U, 1008U, 2008U, 10.0F, 0.0F, true,
+                                      Sm3dlPicaCompareFunction::LessOrEqual, 1U, false, 0U, 4.0F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(108U, 1008U, 2008U, 10.0F, 0.0F, true,
+                                     Sm3dlPicaCompareFunction::LessOrEqual, 1U, false, 0U, 8.0F, 1.0F));
+
+    // Draw 8: 2D ortho HUD panel with smooth per-vertex position slide and byte-identical UVs.
+    prev.Draws.push_back(makeQuadPlan(9U, 1009U, 2009U, 100.0F, 0.25F, false,
+                                      Sm3dlPicaCompareFunction::Always, 2U, false, 0U, 0.0F, 1.0F));
+    cur.Draws.push_back(makeQuadPlan(109U, 1009U, 2009U, 112.0F, 0.25F, false,
+                                     Sm3dlPicaCompareFunction::Always, 2U, false, 0U, 0.0F, 1.0F));
+
+    // Draw 9: Perspective-projection relocated upper HUD / letterbox draw tagged with
+    // CompositionDomain::Ui by CtrWidescreenFilter (WidePlacement=1, perspective=true)
+    // -> MUST be treated as flat UI so discrete UV / bar jumps never half-blend!
+    {
+        auto p = makeQuadPlan(10U, 1010U, 2010U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, 0.0F, 1.0F);
+        auto c = makeQuadPlan(110U, 1010U, 2010U, 20.0F, 0.0F, false,
+                              Sm3dlPicaCompareFunction::Always, 1U, true, 0U, kDigitStep, 1.0F);
+        p.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+        c.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+        prev.Draws.push_back(std::move(p));
+        cur.Draws.push_back(std::move(c));
+    }
+
+    for (const int policy : {1, 0}) {
+        SetSm3dlPicaVisualWeakPairPolicy(policy);
+        Sm3dlPicaPreparedVisualTransition tr;
+        Require(tr.Prepare(prev, cur), "non-NW4C 2D ortho UV guard Prepare failed");
+        Sm3dlPicaVisualFrameViewSample viewSample;
+        Require(tr.Sample(prev, cur, 0.5F, viewSample) && viewSample.Draws.size() == cur.Draws.size(),
+                "non-NW4C 2D ortho UV guard ViewSample failed");
+
+        Sm3dlPicaVisualTransitionStats directStats;
+        Sm3dlPicaVisualFrameSample directSample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, directStats, directSample) &&
+                    directSample.Draws.size() == cur.Draws.size(),
+                "non-NW4C 2D ortho UV guard direct Sample failed");
+
+        // Draws 0, 1, 3, 4: 2D ortho UV uniform scrolls MUST snap to current (never half-blend!).
+        Require(nearVal(sampleRow(viewSample, 0U, 10U, 0U), kDigitStep) &&
+                    nearVal(directSample.Draws[0U].VertexShader.Uniforms.Floats[10U][0], kDigitStep),
+                "2D ortho c0..c3 UV uniform must snap to current digit instead of half-blending");
+        Require(viewSample.Draws[0U].FragmentUniforms.has_value() &&
+                    nearVal(viewSample.Draws[0U].FragmentUniforms->TevConstants[0][3], 0.5F) &&
+                    nearVal(directSample.Draws[0U].FragmentShader.Uniforms.TevConstants[0][3], 0.5F),
+                "2D ortho HUD fragment alpha fade must still interpolate smoothly at 60 FPS");
+        Require(nearVal(sampleRow(viewSample, 1U, 10U, 0U), 0.1F + kDigitStep) &&
+                    nearVal(directSample.Draws[1U].VertexShader.Uniforms.Floats[10U][0], 0.1F + kDigitStep),
+                "WidePlacement=2 pass-through 2D NDC UV uniform must snap to current");
+        Require(nearVal(sampleVertFloat(viewSample, 2U, 12U), kDigitStep),
+                "2D ortho per-vertex UV swap must snap to current instead of half-blending glyphs");
+        {
+            float directU = 0.0F;
+            std::memcpy(&directU, directSample.Draws[2U].VertexBindings[0].ResolvedBytes().data() + 12U, sizeof(directU));
+            Require(nearVal(directU, kDigitStep),
+                    "2D ortho per-vertex UV swap (direct sample) must snap to current");
+        }
+        Require(nearVal(sampleRow(viewSample, 3U, 10U, 0U), kDigitStep) &&
+                    nearVal(directSample.Draws[3U].VertexShader.Uniforms.Floats[10U][0], kDigitStep),
+                "2D ortho with DepthCompare=Always (leftover depth_write) must snap UV uniform");
+        Require(nearVal(sampleRow(viewSample, 4U, 10U, 0U), kDigitStep) &&
+                    nearVal(directSample.Draws[4U].VertexShader.Uniforms.Floats[10U][0], kDigitStep),
+                "2D ortho with DP4 projection at c16..c19 must snap UV uniform");
+
+        // Draws 5, 6, 7: 3D perspective, depthless 3D perspective, and depth-tested 2.5D ortho MUST keep 60 FPS blending!
+        Require(nearVal(sampleRow(viewSample, 5U, 10U, 0U), 2.0F) &&
+                    nearVal(directSample.Draws[5U].VertexShader.Uniforms.Floats[10U][0], 2.0F) &&
+                    nearVal(sampleVertFloat(viewSample, 5U, 0U), 15.0F),
+                "3D perspective depth-tested draw must keep smooth 60 FPS uniform and vertex interpolation");
+        Require(nearVal(sampleRow(viewSample, 6U, 10U, 0U), 4.0F) &&
+                    nearVal(directSample.Draws[6U].VertexShader.Uniforms.Floats[10U][0], 4.0F),
+                "depthless 3D perspective draw with c4..c6 modelview + c7={0,0,0,1} must keep smooth 60 FPS blending");
+        Require(nearVal(sampleRow(viewSample, 7U, 10U, 0U), 6.0F) &&
+                    nearVal(directSample.Draws[7U].VertexShader.Uniforms.Floats[10U][0], 6.0F),
+                "depth-tested 2.5D orthographic world draw must keep smooth 60 FPS blending");
+
+        // Draw 8: under shipping policy 1, 2D ortho position-only slide with identical UVs keeps 60 FPS smoothness.
+        if (policy == 1) {
+            Require(nearVal(sampleVertFloat(viewSample, 8U, 0U), 106.0F) &&
+                        nearVal(sampleVertFloat(viewSample, 8U, 12U), 0.25F),
+                    "2D ortho position-only slide with identical UVs must still interpolate smoothly at 60 FPS");
+        }
+        // Draw 9: perspective HUD/letterbox tagged CompositionDomain::Ui MUST snap UV uniform.
+        Require(nearVal(sampleRow(viewSample, 9U, 10U, 0U), kDigitStep) &&
+                    nearVal(directSample.Draws[9U].VertexShader.Uniforms.Floats[10U][0], kDigitStep),
+                "perspective HUD draw tagged CompositionDomain::Ui must snap UV uniform instead of half-blending");
+    }
+    SetSm3dlPicaVisualWeakPairPolicy(-1);
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+}
+
+void TestNonNw4cCameraCutDetection() {
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+    constexpr uint32_t kTopColor = 0x18000000U;
+    const auto dp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2) -> uint32_t {
+        return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+    };
+    // Generic non-NW4C 3D shader: DP4 view c4..c6 (v0 -> r0), DP4 proj c0..c3 (r0 -> o0),
+    // no Hooks.Transform detected.
+    auto generic3dProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+    generic3dProg->OutputSemantics[0] = {0U, 0U};
+    generic3dProg->OutputSemantics[1] = {0U, 1U};
+    generic3dProg->OutputSemantics[2] = {0U, 2U};
+    generic3dProg->OutputSemantics[3] = {0U, 3U};
+    generic3dProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+        dp4(0x10U, 4U, 0U), dp4(0x10U, 5U, 0U), dp4(0x10U, 6U, 0U),
+        dp4(0U, 0U, 0x10U), dp4(0U, 1U, 0x10U), dp4(0U, 2U, 0x10U), dp4(0U, 3U, 0x10U),
+        0x22U << 26U,
+    });
+    auto skinnedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>(*generic3dProg);
+    skinnedProg->UsesAddressRegister = true;
+
+    const auto make3dDraw = [&](uint64_t subId, uint64_t vkey, float yawRad, float eyeX,
+                                bool uiDomain, bool blendEnabled, bool depthWrite,
+                                std::shared_ptr<Sm3dlPicaTemporalVertexProgram> prog) {
+        Sm3dlPicaVulkanDrawPlan plan;
+        plan.SubmissionId = subId;
+        plan.CompositionDomain = uiDomain ? Sm3dlPicaCompositionDomain::Ui : Sm3dlPicaCompositionDomain::Scene;
+        plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+        plan.VertexShader.StateKey = vkey;
+        plan.FragmentShader.StateKey = 3000U + vkey;
+        plan.VertexShader.TemporalProgram = std::move(prog);
+        plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+        plan.State.Framebuffer.Width = 480U;
+        plan.State.Framebuffer.Height = 400U;
+        plan.State.Viewport.HalfWidth = 240.0F;
+        plan.State.Viewport.HalfHeight = 200.0F;
+        plan.State.Viewport.DepthRange = 1.0F;
+        plan.State.Viewport.WidePlacement = 1U;
+        plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+        plan.State.OutputMerger.Blend.Enabled = blendEnabled;
+        plan.State.OutputMerger.Depth.TestEnabled = depthWrite;
+        plan.State.OutputMerger.Depth.WriteEnabled = depthWrite;
+        plan.State.OutputMerger.Depth.Compare =
+            depthWrite ? Sm3dlPicaCompareFunction::Less : Sm3dlPicaCompareFunction::Always;
+        plan.VertexCount = 3U;
+        auto& fl = plan.VertexShader.Uniforms.Floats;
+        fl[0U] = {1.2F, 0.0F, 0.0F, 0.0F};
+        fl[1U] = {0.0F, 2.0F, 0.0F, 0.0F};
+        fl[2U] = {0.0F, 0.0F, -1.002F, -2.002F};
+        fl[3U] = {0.0F, 0.0F, -1.0F, 0.0F};
+        const float c = std::cos(yawRad);
+        const float s = std::sin(yawRad);
+        fl[4U] = {c, 0.0F, s, -(c * eyeX)};
+        fl[5U] = {0.0F, 1.0F, 0.0F, 0.0F};
+        fl[6U] = {-s, 0.0F, c, s * eyeX};
+        return plan;
+    };
+
+    // 1. Smooth small orbit step: CameraMatchedDraws == 1 (only opaque depth-tested rigid world draw),
+    //    CameraDiscontinuousDraws == 0; UI / blended / depthless / skinned draws excluded.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 901U;
+        cur.Sequence = 902U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(make3dDraw(1U, 4001U, 0.00F, 0.0F, false, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(11U, 4001U, 0.05F, 1.0F, false, false, true, generic3dProg));
+        // Excluded draws: UI, blended, depthless, skinned.
+        prev.Draws.push_back(make3dDraw(2U, 4002U, 0.00F, 0.0F, true, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(12U, 4002U, 1.50F, 200.0F, true, false, true, generic3dProg));
+        prev.Draws.push_back(make3dDraw(3U, 4003U, 0.00F, 0.0F, false, true, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(13U, 4003U, 1.50F, 200.0F, false, true, true, generic3dProg));
+        prev.Draws.push_back(make3dDraw(4U, 4004U, 0.00F, 0.0F, false, false, false, generic3dProg));
+        cur.Draws.push_back(make3dDraw(14U, 4004U, 1.50F, 200.0F, false, false, false, generic3dProg));
+        prev.Draws.push_back(make3dDraw(5U, 4005U, 0.00F, 0.0F, false, false, true, skinnedProg));
+        cur.Draws.push_back(make3dDraw(15U, 4005U, 1.50F, 200.0F, false, false, true, skinnedProg));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "non-NW4C smooth orbit AnalyzeAndSample failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 0U,
+                "non-NW4C smooth orbit must measure only the opaque rigid 3D draw and report continuous");
+    }
+
+    // 2. 1-frame camera cut / warp (> 60 deg yaw snap + jump): must flag CameraDiscontinuousDraws == 1.
+    {
+        Sm3dlPicaVisualFrame prev, cur;
+        prev.Sequence = 903U;
+        cur.Sequence = 904U;
+        prev.TopTransfer.InputPhysicalAddress = kTopColor;
+        cur.TopTransfer.InputPhysicalAddress = kTopColor;
+        prev.Draws.push_back(make3dDraw(1U, 4001U, 0.0F, 0.0F, false, false, true, generic3dProg));
+        cur.Draws.push_back(make3dDraw(11U, 4001U, 1.4F, 120.0F, false, false, true, generic3dProg));
+
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameSample sample;
+        Require(AnalyzeAndSampleSm3dlPicaVisualFrame(prev, cur, 0.5F, stats, sample),
+                "non-NW4C camera cut AnalyzeAndSample failed");
+        Require(stats.CameraMatchedDraws == 1U && stats.CameraDiscontinuousDraws == 1U,
+                "non-NW4C camera warp/cut must be detected via CameraDiscontinuousDraws");
+    }
+
+    SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -827,6 +1186,8 @@ int main(int argc, char** argv) {
                 coverage.Ambiguous && coverage.PerVertex && coverage.PerInstance && coverage.Carried,
             "a matching or sampling path was never exercised");
     TestSyntheticLightingRevisionMemo();
+    TestNonNw4cFlatOrthoUvGuard();
+    TestNonNw4cCameraCutDetection();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");
     return 0;
 }

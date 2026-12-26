@@ -1,6 +1,7 @@
 // deko3d device layer (Switch). See gfx_deko3d_device.h.
 #if defined(__SWITCH__)
 #include "gfx_deko3d_device.h"
+#include "fast/backends/gfx_deko3d_memory_policy.h"
 
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <condition_variable>
@@ -38,6 +40,9 @@ std::thread gLogThread;
 bool gLogStop = false;
 bool gLogTruncated = false;  // writer thread (or FlushLog with it stopped)
 uint64_t gLogBytesWritten = 0U;
+uint32_t gLogBatchDepth = 0U;
+bool gHandoffLogBatchActive = false;
+bool gLogAlwaysSyncDirect = false;
 constexpr uint64_t kMaxDeko3dLogBytes = 4ULL * 1024ULL * 1024ULL;
 
 void WriteLogLines(std::deque<std::string>& lines) {
@@ -211,6 +216,34 @@ void DebugCallback(void*, const char* context, DkResult result, const char* mess
     Log("deko3d debug: %s: result %d: %s", context != nullptr ? context : "?", static_cast<int>(result),
         message != nullptr ? message : "");
 }
+
+// The allocations Device::MakeBlock reserved for the dkMemBlockCreate in
+// flight on this thread (gfx_deko3d_memory_policy.h: deko3d aborts when its
+// allocator fails, so a block must never depend on it).
+thread_local MemoryPolicy::BlockAllocHandoff tBlockAllocHandoff;
+
+void* AlignedAllocOrNull(size_t alignment, size_t size) noexcept {
+    return std::aligned_alloc(alignment, MemoryPolicy::AlignAllocationBytes(size, alignment));
+}
+
+void FreeAllocation(void* mem) noexcept {
+    std::free(mem);
+}
+
+DkResult AllocCallback(void*, size_t alignment, size_t size, void** out) {
+    void* mem = tBlockAllocHandoff.Take(alignment, size);
+    if (mem == nullptr) {
+        mem = AlignedAllocOrNull(alignment, size);
+    }
+    *out = mem;
+    return mem != nullptr ? DkResult_Success : DkResult_OutOfMemory;
+}
+
+void FreeCallback(void*, void* mem) {
+    FreeAllocation(mem);
+}
+
+std::atomic<uint32_t> gBlockFailures{0U};
 } // namespace
 
 // Lines are written by the caller itself (no writer thread) until the 60th
@@ -229,7 +262,9 @@ void Log(const char* format, ...) {
         const std::lock_guard lock(gLogMutex);
         if (!gLogThread.joinable()) {
             gLogQueue.emplace_back(line);
-            WriteLogLines(gLogQueue);
+            if (gLogBatchDepth == 0U || gLogAlwaysSyncDirect) {
+                WriteLogLines(gLogQueue);
+            }
             return;
         }
     }
@@ -241,6 +276,28 @@ void Log(const char* format, ...) {
         }
     }
     gLogReady.notify_one();
+}
+
+void BeginLogBatch() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    ++gLogBatchDepth;
+}
+
+void FlushDirectLog() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    if (!gLogThread.joinable() && !gLogQueue.empty()) {
+        WriteLogLines(gLogQueue);
+    }
+}
+
+void EndLogBatch() noexcept {
+    const std::lock_guard lock(gLogMutex);
+    if (gLogBatchDepth > 0U) {
+        --gLogBatchDepth;
+    }
+    if (gLogBatchDepth == 0U && !gLogThread.joinable() && !gLogQueue.empty()) {
+        WriteLogLines(gLogQueue);
+    }
 }
 
 void FlushLog() {
@@ -262,12 +319,28 @@ Device::~Device() {
 }
 
 DkMemBlock Device::MakeBlock(uint32_t size, uint32_t flags, const char* what) {
+    static_assert(MemoryPolicy::kBlockStorageAlignment == DK_MEMBLOCK_ALIGNMENT);
+    const uint32_t bytes = AlignUp(size, DK_MEMBLOCK_ALIGNMENT);
+    // Reserve the object and the storage first: a heap that cannot give them
+    // fails here as a nullptr; inside dkMemBlockCreate it would end the program.
+    tBlockAllocHandoff = MemoryPolicy::ReserveBlockAlloc(bytes, AlignedAllocOrNull, FreeAllocation);
+    if (!tBlockAllocHandoff.Armed()) {
+        const uint32_t failures = gBlockFailures.fetch_add(1U, std::memory_order_relaxed);
+        if (failures < 16U || (failures & 255U) == 0U) {
+            Log("memory block for %s (%u KiB) failed: heap exhausted (%u failures)", what != nullptr ? what : "?",
+                bytes >> 10, failures + 1U);
+        }
+        return nullptr;
+    }
     DkMemBlockMaker maker;
-    dkMemBlockMakerDefaults(&maker, mDevice, AlignUp(size, DK_MEMBLOCK_ALIGNMENT));
+    dkMemBlockMakerDefaults(&maker, mDevice, bytes);
     maker.flags = flags;
     DkMemBlock block = dkMemBlockCreate(&maker);
-    if (block == nullptr) {
-        Log("memory block for %s (%u KiB) failed", what, size >> 10);
+    if (MemoryPolicy::ReleaseBlockAllocLeftovers(tBlockAllocHandoff, FreeAllocation)) {
+        static std::atomic<bool> sLogged{false};
+        if (!sLogged.exchange(true, std::memory_order_relaxed)) {
+            Log("memory block for %s: deko3d did not take the reserved storage", what != nullptr ? what : "?");
+        }
     }
     return block;
 }
@@ -288,30 +361,46 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     DkDeviceMaker deviceMaker;
     dkDeviceMakerDefaults(&deviceMaker);
     deviceMaker.cbDebug = &DebugCallback;
+    deviceMaker.cbAlloc = &AllocCallback;
+    deviceMaker.cbFree = &FreeCallback;
     deviceMaker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft;
     mDevice = dkDeviceCreate(&deviceMaker);
     if (mDevice == nullptr) {
         return fail("dkDeviceCreate");
     }
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_log_sync").c_str(), "rb")) {
-        std::fclose(file);
-        mLogAlwaysDirect = true;
+    if (ConfigFilePresent("deko3d_log_sync")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_log_sync").c_str(), "rb")) {
+            std::fclose(file);
+            mLogAlwaysDirect = true;
+            {
+                const std::lock_guard lock(gLogMutex);
+                gLogAlwaysSyncDirect = true;
+            }
+            FlushDirectLog();
+        }
     }
     Log("deko3d: device created");
 
     // Window images: render target + present, compressed (not on the
     // present thread: dkQueuePresentImage decompresses them, nwindow alone
     // does not).
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_present_thread").c_str(), "rb")) {
-        std::fclose(file);
-        mPresentThreaded = true;
-        if (std::FILE* mailbox = std::fopen(SwitchPath("config/deko3d_present_mailbox").c_str(), "rb")) {
-            std::fclose(mailbox);
-            mMailbox = true;
+    if (ConfigFilePresent("deko3d_present_thread")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_present_thread").c_str(), "rb")) {
+            std::fclose(file);
+            mPresentThreaded = true;
+            if (ConfigFilePresent("deko3d_present_mailbox")) {
+                if (std::FILE* mailbox = std::fopen(SwitchPath("config/deko3d_present_mailbox").c_str(), "rb")) {
+                    std::fclose(mailbox);
+                    mMailbox = true;
+                }
+            }
         }
     }
     const auto readShortConfig = [](const char* relativePath, std::string* contentOut) -> bool {
         contentOut->clear();
+        if (!ConfigFilePresent(relativePath)) {
+            return false;
+        }
         std::FILE* file = std::fopen(SwitchPath(relativePath).c_str(), "rb");
         if (file == nullptr) {
             return false;
@@ -357,12 +446,9 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         mPresentThreaded || !mWindowCompression ? "uncompressed" : "compressed", mEarlyTail ? "before" : "after");
     DkImageLayoutMaker layoutMaker;
     dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
-    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent;
+    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     if (!mPresentThreaded && mWindowCompression) {
         layoutMaker.flags |= DkImageFlags_HwCompression;
-    }
-    if (mMailbox) {
-        layoutMaker.flags |= DkImageFlags_Usage2DEngine; // the copy into it
     }
     layoutMaker.format = DkImageFormat_RGBA8_Unorm;
     layoutMaker.dimensions[0] = width;
@@ -376,34 +462,34 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     if (mSwapchainMemory == nullptr) {
         return fail("window image memory");
     }
-    std::array<const DkImage*, kMaxSwapchainImages> images{};
     for (uint32_t index = 0; index < mSwapchainCount; ++index) {
         dkImageInitialize(&mSwapchainImages[index], &layout, mSwapchainMemory, index * imageSize);
         dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
-        images[index] = &mSwapchainImages[index];
     }
-    NWindow* const win = nwindowGetDefault();
-    nwindowSetDimensions(win, width, height);
-    nwindowSetCrop(win, 0, 0, 0, 0);
-    DkSwapchainMaker swapchainMaker;
-    dkSwapchainMakerDefaults(&swapchainMaker, mDevice, win, images.data(), mSwapchainCount);
-    mSwapchain = dkSwapchainCreate(&swapchainMaker);
-    if (mSwapchain == nullptr) {
-        return fail("dkSwapchainCreate");
-    }
-    dkSwapchainSetSwapInterval(mSwapchain, 1);
     SetSwapchainImageCount(mSwapchainCount);
     mLastTailFinishedBeforeSwap = false;
     SetLastTailFinishedBeforeSwap(false);
-    Log("deko3d: swapchain of %u images", mSwapchainCount);
+    // When a pre-swapchain handoff callback is registered (CPU loading screen),
+    // defer dkSwapchainCreate() until the very first AcquireWindow() or Resize()
+    // so the CPU loading screen keeps animating smoothly on nwindowGetDefault()
+    // during shader-pack loading, warm reserve allocation, audio, and font setup.
+    if (GetPreSwapchainCreateCallback() == nullptr) {
+        if (!EnsureSwapchain()) {
+            return fail("dkSwapchainCreate");
+        }
+    } else {
+        Log("deko3d: deferring swapchain of %u images until first present", mSwapchainCount);
+    }
 
     // One queue; zcull off by default (it lost tiles of decals in Aurora's
     // renderer; config/deko3d_zcull opts in on console).
     bool enableZcull = false;
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_zcull").c_str(), "rb")) {
-        const int first = std::fgetc(file);
-        std::fclose(file);
-        enableZcull = first != '0';
+    if (ConfigFilePresent("deko3d_zcull")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_zcull").c_str(), "rb")) {
+            const int first = std::fgetc(file);
+            std::fclose(file);
+            enableZcull = first != '0';
+        }
     }
     DkQueueMaker queueMaker;
     dkQueueMakerDefaults(&queueMaker, mDevice);
@@ -440,11 +526,10 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
     // Title Override RAM, 4 MiB in applet mode) so heavy overworld burst frames
     // never stall the render thread on a CpuUncached dkMemBlockCreate remap.
     {
-        uint64_t totalProcessMemory = 0U;
-        const bool fullTitleOverrideRam =
-            R_SUCCEEDED(svcGetInfo(&totalProcessMemory, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) &&
-            totalProcessMemory >= (2560ULL << 20);
-        mStreamBlockBytes = fullTitleOverrideRam ? (10U << 20) : kStreamBlockBytes;
+        // Sized from the newlib heap the blocks come from (gfx_deko3d_memory_policy.h).
+        const uint32_t reserveStreamBytes =
+            MemoryPolicy::ComputeWarmReserve(MemoryPolicy::QueryFullRam()).StreamBlockBytes;
+        mStreamBlockBytes = reserveStreamBytes != 0U ? reserveStreamBytes : kStreamBlockBytes;
         for (FrameSlot& slot : mSlots) {
             DkMemBlock block =
                 MakeBlock(mStreamBlockBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "prewarm stream");
@@ -456,29 +541,31 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
             ++mStats.StreamBlocks;
         }
     }
-    if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
-        char word[64];
-        while (std::fscanf(file, "%63s", word) == 1) {
-            if (std::strcmp(word, "nowait") == 0) {
-                mSyncNoWait = true;
-            } else if (std::strncmp(word, "trace_from=", 11) == 0) {
-                // Name each checkpoint in the log before waiting on it, from
-                // this frame on: a wait that never returns leaves its name as
-                // the last line.
-                mSyncTraceFrom = std::strtoull(word + 11, nullptr, 10);
-            } else {
-                mSyncPoints.emplace_back(word);
+    if (ConfigFilePresent("deko3d_sync_check")) {
+        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_sync_check").c_str(), "rb")) {
+            char word[64];
+            while (std::fscanf(file, "%63s", word) == 1) {
+                if (std::strcmp(word, "nowait") == 0) {
+                    mSyncNoWait = true;
+                } else if (std::strncmp(word, "trace_from=", 11) == 0) {
+                    // Name each checkpoint in the log before waiting on it, from
+                    // this frame on: a wait that never returns leaves its name as
+                    // the last line.
+                    mSyncTraceFrom = std::strtoull(word + 11, nullptr, 10);
+                } else {
+                    mSyncPoints.emplace_back(word);
+                }
             }
+            std::fclose(file);
+            mSyncCheck = true;
+            std::string points;
+            for (const std::string& point : mSyncPoints) {
+                points += ' ';
+                points += point;
+            }
+            Log("sync check on (slow; diagnosis only): %s at%s%s", mSyncNoWait ? "submit only" : "submit and wait",
+                points.empty() ? " every operation" : points.c_str(), "");
         }
-        std::fclose(file);
-        mSyncCheck = true;
-        std::string points;
-        for (const std::string& point : mSyncPoints) {
-            points += ' ';
-            points += point;
-        }
-        Log("sync check on (slow; diagnosis only): %s at%s%s", mSyncNoWait ? "submit only" : "submit and wait",
-            points.empty() ? " every operation" : points.c_str(), "");
     }
     if (mMailbox && !CreateMailbox(layoutMaker)) {
         return fail("present mailbox");
@@ -509,6 +596,11 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     }
     StopPresentThread();
     WaitIdle();
+    {
+        const std::lock_guard<std::mutex> lock(mThumbMutex);
+        mThumbCaptureRequested.store(false, std::memory_order_release);
+        mThumbInFlight.store(false, std::memory_order_release);
+    }
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
         mReadback = nullptr;
@@ -519,6 +611,10 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         mRawReadbackBytes = 0U;
     }
     DestroyMailbox();
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
+    }
     if (mSwapchain != nullptr) {
         dkSwapchainDestroy(mSwapchain);
         mSwapchain = nullptr;
@@ -530,16 +626,12 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
     mWidth = width;
     mHeight = height;
     mWindowSlot = -1;
-    nwindowSetDimensions(nwindowGetDefault(), width, height);
 
     DkImageLayoutMaker layoutMaker;
     dkImageLayoutMakerDefaults(&layoutMaker, mDevice);
-    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent;
+    layoutMaker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
     if (!mPresentThreaded && mWindowCompression) {
         layoutMaker.flags |= DkImageFlags_HwCompression;
-    }
-    if (mMailbox) {
-        layoutMaker.flags |= DkImageFlags_Usage2DEngine;
     }
     layoutMaker.format = DkImageFormat_RGBA8_Unorm;
     layoutMaker.dimensions[0] = width;
@@ -560,10 +652,22 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         dkImageViewDefaults(&mSwapchainViews[index], &mSwapchainImages[index]);
         images[index] = &mSwapchainImages[index];
     }
+    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        if (!gHandoffLogBatchActive) {
+            BeginLogBatch();
+            gHandoffLogBatchActive = true;
+        }
+        preAcquire();
+    }
+    nwindowSetDimensions(nwindowGetDefault(), width, height);
     DkSwapchainMaker swapchainMaker;
     dkSwapchainMakerDefaults(&swapchainMaker, mDevice, nwindowGetDefault(), images.data(), mSwapchainCount);
     mSwapchain = dkSwapchainCreate(&swapchainMaker);
     if (mSwapchain == nullptr) {
+        if (gHandoffLogBatchActive) {
+            gHandoffLogBatchActive = false;
+            EndLogBatch();
+        }
         if (error != nullptr) *error = "deko3d: resize dkSwapchainCreate";
         return false;
     }
@@ -655,6 +759,103 @@ bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t he
     return true;
 }
 
+bool Device::BeginAsyncThumbnailCapture() noexcept {
+    if (mDevice == nullptr || mQueue == nullptr) {
+        return false;
+    }
+    if (mThumbInFlight.load(std::memory_order_acquire)) {
+        return true;
+    }
+    mThumbCaptureRequested.store(true, std::memory_order_release);
+    return true;
+}
+
+void Device::RecordPendingAsyncThumbnailIfRequested() {
+    if (mDevice == nullptr || !mFrameOpen || mWindowSlot < 0 || mWidth == 0U || mHeight == 0U) {
+        return;
+    }
+    if (mThumbInFlight.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!mThumbCaptureRequested.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(mThumbMutex);
+    if (mThumbImageMemory == nullptr) {
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, mDevice);
+        maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.dimensions[0] = kDeko3dAsyncThumbWidth;
+        maker.dimensions[1] = kDeko3dAsyncThumbHeight;
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &maker);
+        const uint32_t imgAlign = dkImageLayoutGetAlignment(&layout);
+        const uint32_t imgSize =
+            AlignUp(static_cast<uint32_t>(dkImageLayoutGetSize(&layout)), imgAlign);
+        mThumbImageMemory =
+            MakeBlock(imgSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "async thumb image");
+        if (mThumbImageMemory == nullptr) {
+            return;
+        }
+        dkImageInitialize(&mThumbImage, &layout, mThumbImageMemory, 0U);
+        dkImageViewDefaults(&mThumbImageView, &mThumbImage);
+    }
+    if (mThumbStaging == nullptr) {
+        const uint32_t stagingBytes = Deko3dAsyncThumbStagingBytes(DK_MEMBLOCK_ALIGNMENT);
+        mThumbStaging = MakeBlock(stagingBytes,
+                                  DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                  "async thumb staging");
+        if (mThumbStaging == nullptr) {
+            return;
+        }
+    }
+    const DkImageView& srcView = mMailbox ? mMailboxViews[static_cast<size_t>(mWindowSlot)]
+                                          : mSwapchainViews[static_cast<size_t>(mWindowSlot)];
+    // Order prior window rendering before linear 2D downsample, then copy the
+    // tiny 240x135 image into CPU-readable staging and signal mThumbFence in
+    // the active frame's command list (zero dkQueueWaitIdle).
+    dkCmdBufBarrier(mCmd, DkBarrier_Fragments, 0U);
+    const DkImageRect srcRect{0U, 0U, 0U, mWidth, mHeight, 1U};
+    const DkImageRect dstRect{0U, 0U, 0U, kDeko3dAsyncThumbWidth, kDeko3dAsyncThumbHeight, 1U};
+    dkCmdBufBlitImage(mCmd, &srcView, &srcRect, &mThumbImageView, &dstRect,
+                      DkBlitFlag_FilterLinear, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, 0U);
+    const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(mThumbStaging), 0U, 0U};
+    dkCmdBufCopyImageToBuffer(mCmd, &mThumbImageView, &dstRect, &dstBuf, 0U);
+    dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    dkCmdBufSignalFence(mCmd, &mThumbFence, false);
+    mThumbInFlight.store(true, std::memory_order_release);
+}
+
+bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
+                                      uint32_t& outWidth,
+                                      uint32_t& outHeight) {
+    outWidth = 0U;
+    outHeight = 0U;
+    if (!mThumbInFlight.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(mThumbMutex);
+    if (!mThumbInFlight.load(std::memory_order_acquire) || mThumbStaging == nullptr) {
+        return false;
+    }
+    if (dkFenceWait(&mThumbFence, 0) != DkResult_Success) {
+        return false;
+    }
+    outRgba.resize(kDeko3dAsyncThumbRgbaBytes);
+    std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mThumbStaging), kDeko3dAsyncThumbRgbaBytes);
+    // Swapchain color targets can leave auxiliary/zero alpha in sky pixels;
+    // force full opacity so Rewind UI thumbnails never bleed card backing.
+    for (size_t i = 3U; i < outRgba.size(); i += 4U) {
+        outRgba[i] = 0xFFU;
+    }
+    outWidth = kDeko3dAsyncThumbWidth;
+    outHeight = kDeko3dAsyncThumbHeight;
+    mThumbInFlight.store(false, std::memory_order_release);
+    return true;
+}
+
 void Device::Destroy() noexcept {
     mPreSubmitCallback = nullptr;
     mPreSubmitUser = nullptr;
@@ -662,6 +863,19 @@ void Device::Destroy() noexcept {
     FlushLog();
     if (mQueue != nullptr) {
         dkQueueWaitIdle(mQueue);
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mThumbMutex);
+        mThumbCaptureRequested.store(false, std::memory_order_release);
+        mThumbInFlight.store(false, std::memory_order_release);
+        if (mThumbStaging != nullptr) {
+            dkMemBlockDestroy(mThumbStaging);
+            mThumbStaging = nullptr;
+        }
+        if (mThumbImageMemory != nullptr) {
+            dkMemBlockDestroy(mThumbImageMemory);
+            mThumbImageMemory = nullptr;
+        }
     }
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
@@ -690,6 +904,10 @@ void Device::Destroy() noexcept {
     if (mQueue != nullptr) {
         dkQueueDestroy(mQueue);
         mQueue = nullptr;
+    }
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
     }
     if (mSwapchain != nullptr) {
         dkSwapchainDestroy(mSwapchain);
@@ -888,6 +1106,7 @@ bool Device::SubmitTail() {
     if (slot.TailStamped) {
         return false;
     }
+    RecordPendingAsyncThumbnailIfRequested();
     // The frame's last timestamp here: what EndFrame adds after the pacer's
     // wait is the fence, and a stamp there would count the wait as GPU time.
     if (mTimestamps != nullptr) {
@@ -905,15 +1124,75 @@ bool Device::SubmitTail() {
     return true;
 }
 
+bool Device::EnsureSwapchain() {
+    if (mSwapchain != nullptr) {
+        return true;
+    }
+    if (mDevice == nullptr || mSwapchainMemory == nullptr) {
+        return false;
+    }
+    if (const auto preAcquire = TakePreSwapchainCreateCallback(); preAcquire != nullptr) {
+        // Hold startup log writes in RAM until frame 1 finishes presenting so
+        // synchronous SD fopen/fwrite/fclose calls (~9 ms each) never occur
+        // between framebufferClose() (bqDisconnect) and dkQueuePresentImage(),
+        // eliminating the 1-frame black flash across the CPU -> Deko3D handoff.
+        if (!gHandoffLogBatchActive) {
+            BeginLogBatch();
+            gHandoffLogBatchActive = true;
+        }
+        preAcquire();
+    }
+    std::array<const DkImage*, kMaxSwapchainImages> images{};
+    for (uint32_t index = 0; index < mSwapchainCount; ++index) {
+        images[index] = &mSwapchainImages[index];
+    }
+    NWindow* const win = nwindowGetDefault();
+    nwindowSetDimensions(win, mWidth, mHeight);
+    nwindowSetCrop(win, 0, 0, 0, 0);
+    DkSwapchainMaker swapchainMaker;
+    dkSwapchainMakerDefaults(&swapchainMaker, mDevice, win, images.data(), mSwapchainCount);
+    mSwapchain = dkSwapchainCreate(&swapchainMaker);
+    if (mSwapchain == nullptr) {
+        Log("deko3d: dkSwapchainCreate failed");
+        if (gHandoffLogBatchActive) {
+            gHandoffLogBatchActive = false;
+            EndLogBatch();
+        }
+        return false;
+    }
+    dkSwapchainSetSwapInterval(mSwapchain, 1);
+    Log("deko3d: swapchain of %u images", mSwapchainCount);
+    return true;
+}
+
 const DkImageView& Device::AcquireWindow(AcquireHook hook) {
     BeginFrame();
     if (mWindowSlot < 0) {
-        // The scene recorded so far goes to the GPU before the wait.
-        if (mTimestamps != nullptr) {
-            dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
-                                  mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
+        if (mSwapchain == nullptr) {
+            // Submit any pre-acquire GPU work (e.g., ImGui font atlas upload on
+            // frame 1) while the CPU loading screen is still scanned out, so
+            // the GPU is completely idle before EnsureSwapchain() tears down
+            // the libnx Framebuffer.
+            if (mTimestamps != nullptr) {
+                dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
+                                      mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
+            }
+            Submit();
+            if (GetPreSwapchainCreateCallback() != nullptr && mQueue != nullptr) {
+                dkQueueWaitIdle(mQueue);
+            }
+            if (!EnsureSwapchain()) {
+                mWindowSlot = 0;
+                return mMailbox ? mMailboxViews[0] : mSwapchainViews[0];
+            }
+        } else {
+            // The scene recorded so far goes to the GPU before the wait.
+            if (mTimestamps != nullptr) {
+                dkCmdBufReportCounter(mCmd, DkCounter_Timestamp,
+                                      mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
+            }
+            Submit();
         }
-        Submit();
         if (hook != nullptr) {
             hook(false);
         }
@@ -978,6 +1257,7 @@ void Device::EndFrame(AcquireHook hook) {
         BeginFrame();
     }
     AcquireWindow(hook);
+    RecordPendingAsyncThumbnailIfRequested();
     FrameSlot& slot = mSlots[mSlot];
     if (mTimestamps != nullptr) {
         if (!slot.TailStamped) {
@@ -1043,6 +1323,10 @@ void Device::EndFrame(AcquireHook hook) {
             static_cast<unsigned long long>(mStats.CommandBytes >> 10),
             static_cast<unsigned long long>(mStats.StreamBytes >> 10),
             static_cast<unsigned long long>(mStats.CommandOverflows));
+    }
+    if (gHandoffLogBatchActive) {
+        gHandoffLogBatchActive = false;
+        EndLogBatch();
     }
 }
 
@@ -1122,11 +1406,13 @@ void Device::QueuePresent(int windowSlot) {
 bool Device::CreateMailbox(const DkImageLayoutMaker& windowLayout) {
     DkImageLayoutMaker maker = windowLayout;
     maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
-    if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-        const int first = std::fgetc(comp);
-        std::fclose(comp);
-        if (first != '0') {
-            maker.flags |= DkImageFlags_HwCompression;
+    if (ConfigFilePresent("deko3d_fb_compression")) {
+        if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
+            const int first = std::fgetc(comp);
+            std::fclose(comp);
+            if (first != '0') {
+                maker.flags |= DkImageFlags_HwCompression;
+            }
         }
     }
     DkImageLayout layout;

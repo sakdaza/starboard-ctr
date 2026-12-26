@@ -4,7 +4,10 @@
 #include "gfx_rendering_api.h"
 #include "../interpreter.h"
 
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #ifdef _MSC_VER
 #include <SDL2/SDL.h>
@@ -175,6 +178,8 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     void ClearFramebuffer(bool color, bool depth) override;
     void ClearDepthRegion(int x, int y, int w, int h) override;
     void ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) override;
+    bool BeginAsyncThumbnailCapture() override;
+    bool TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba, uint32_t& outWidth, uint32_t& outHeight) override;
     void ResolveMSAAColorBuffer(int fbIdTarger, int fbIdSrc) override;
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
     GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) override;
@@ -283,6 +288,15 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     bool mWindowClearColor = false;
     bool mWindowClearDepth = false;
     float mWindowClearRgba[4] = {};
+    // Lazy 240x135 FBO fallback for rewind snapshot thumbnails on OpenGL hosts.
+    void CapturePendingThumbnailIfRequested();
+    std::atomic<bool> mThumbCaptureRequested{false};
+    std::mutex mThumbMutex;
+    bool mThumbReady = false;
+    std::vector<uint8_t> mThumbReadyRgba;
+    std::vector<uint8_t> mThumbFlipScratch;
+    GLuint mThumbFbo = 0;
+    GLuint mThumbRbo = 0;
 };
 
 // The window clear left pending by the current OpenGL backend, if any

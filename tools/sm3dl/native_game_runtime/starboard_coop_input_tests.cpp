@@ -297,6 +297,32 @@ void TestPauseAndReserveItemParity() {
     CHECK(!AnyJoinedCoopPortTriggersPause());
 }
 
+// Akokoo rc.9 item 2: the console's pairing screen offers Player 1 plus the
+// co-op ports (2 for SM3DL), and the full eight when co-op is off.
+void TestSupportedNpadPlayers() {
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(0U) == StarboardCtr::kSwitchNpadMaxPlayers);
+    CHECK(StarboardCtr::kSwitchNpadMaxPlayers == 8U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(1U) == 2U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(2U) == 3U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(StarboardCtr::kCoopMaxExtraPorts) == 1U + StarboardCtr::kCoopMaxExtraPorts);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(99U) == 1U + StarboardCtr::kCoopMaxExtraPorts);
+    static_assert(StarboardCtr::CoopSupportedNpadPlayers(1U) == 2U, "SM3DL co-op offers exactly two pairing slots");
+    // SDL2's SWITCH_UpdateControllerSupport hardcodes player_count_max = 8:
+    // ClampSwitchControllerSupportPlayerCounts must clamp it to 2 during co-op.
+    int8_t minP = 0;
+    int8_t maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(1U, minP, maxP);
+    CHECK(minP == 0 && maxP == 2);
+    minP = 4;
+    maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(1U, minP, maxP);
+    CHECK(minP == 2 && maxP == 2);
+    minP = 0;
+    maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(0U, minP, maxP);
+    CHECK(minP == 0 && maxP == 8);
+}
+
 } // namespace
 
 int main() {
@@ -317,6 +343,7 @@ int main() {
         {"circle pad directions", TestCirclePadDirections},
         {"shared ports", TestSharedPorts},
         {"pause and reserve item parity", TestPauseAndReserveItemParity},
+        {"supported npad players", TestSupportedNpadPlayers},
     };
     for (const Case& c : cases) {
         const int before = gFailures;

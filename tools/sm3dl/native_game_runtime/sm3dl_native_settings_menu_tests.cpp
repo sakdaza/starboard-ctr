@@ -3,9 +3,11 @@
 // changing a value, the comparison-cycle bits and the file action, closing.
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
+#include "starboard_cjk_font_policy.h"
 #include "starboard_title_hooks.h"
 #include "starboard_ui_i18n.h"
 #include "../../../runtime/three_ds_recomp/include/fast/backends/gfx_deko3d.h"
+#include "../../../runtime/three_ds_recomp/include/fast/backends/pica_ab_cycle.h"
 
 #include <array>
 #include <cstdio>
@@ -2026,6 +2028,1968 @@ int main() {
                         aimMenu.Find("invert_aim")->Current == 0 &&
                         !aimMenu.FileText(chBoth->RowIndex).has_value(),
                     "ResetActiveCategory must reset Invert aim to Off and remove config file");
+        }
+    }
+
+    {
+        // Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
+        // config/post_ao): read as the deko3d renderer reads them, persisted
+        // as "0" / "1", and turned live through the comparison-cycle bits.
+        namespace Ab = Fast::PicaAbCycle;
+        Require(Ab::kBloom != Ab::kAo && (Ab::kBloom & Ab::kGrade) == 0U && (Ab::kAo & Ab::kGrade) == 0U,
+                "remaster: bloom and AO have their own cycle bits");
+        const Row noFile = MakeRemasterPartRow("post_ao", "Depth AO", std::nullopt, Ab::kAo, true);
+        Require(noFile.File == "post_ao" && noFile.Current == 1 && noFile.Configured == 1 &&
+                    noFile.DefaultValue == 1 && noFile.CanReset() && noFile.When == Applies::Now,
+                "remaster: no post_ao file is on (renderer default), live, resettable");
+        Require(MakeRemasterPartRow("post_ao", "Depth AO", std::string(""), Ab::kAo, true).Current == 1 &&
+                    MakeRemasterPartRow("post_ao", "Depth AO", std::string("1\n"), Ab::kAo, true).Current == 1,
+                "remaster: empty and '1' files are on");
+        // SM3DL ships config/post_ao "0\n" in its default_config.
+        const Row sm3dl = MakeRemasterPartRow("post_ao", "Depth AO", std::string("0\n"), Ab::kAo, false);
+        Require(sm3dl.Current == 0 && sm3dl.Configured == 0 && sm3dl.DefaultValue == 0,
+                "remaster: SM3DL's post_ao 0 reads off and resets to off with DefaultPostAoOff");
+        Require(noFile.Values.size() == 2U && noFile.Values[0].FileText == std::optional<std::string>("0") &&
+                    noFile.Values[1].FileText == std::optional<std::string>("1") &&
+                    noFile.Values[0].CycleState == 0U && noFile.Values[1].CycleState == Ab::kAo,
+                "remaster: off writes 0, on writes 1 and carries the AO bit");
+
+        std::vector<Row> rows;
+        rows.push_back(MakeRemasterPartRow("post_bloom", "Soft bloom", std::nullopt, Ab::kBloom, true));
+        rows.push_back(MakeRemasterPartRow("post_ao", "Depth AO", std::string("0\n"), Ab::kAo, false));
+        Menu menu(std::move(rows));
+        Require(menu.MenuBits() == 0U, "remaster: no live bits before a change");
+        const auto bloomOff = menu.SetRowValue("post_bloom", 0);
+        Require(bloomOff.has_value() && menu.FileText(bloomOff->RowIndex) == std::optional<std::string>("0") &&
+                    menu.MenuBits() == Ab::kBloom,
+                "remaster: Soft bloom off persists 0 and turns the bloom bit");
+        const auto aoOn = menu.SetRowValue("post_ao", 1);
+        Require(aoOn.has_value() && menu.FileText(aoOn->RowIndex) == std::optional<std::string>("1") &&
+                    menu.MenuBits() == (Ab::kBloom | Ab::kAo),
+                "remaster: Depth AO on over a '0' file persists 1 and turns the AO bit");
+
+        // The renderer's per-frame view (gfx_deko3d.cpp EnsureFrame): boot
+        // values grade on, bloom on, AO off (SM3DL), turned by the menu bits.
+        auto sw = Ab::ResolveRemasterSwitches(true, true, false, menu.MenuBits());
+        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: live bits give bloom off, AO on with the grade");
+        sw = Ab::ResolveRemasterSwitches(true, true, false, 0U);
+        Require(sw.Grade && sw.Bloom && !sw.Ao, "remaster: boot values without menu changes");
+        sw = Ab::ResolveRemasterSwitches(true, true, true, Ab::kGrade | Ab::kAo);
+        Require(!sw.Grade && !sw.Bloom && !sw.Ao, "remaster: bloom and AO never run without the grade");
+        sw = Ab::ResolveRemasterSwitches(false, true, true, Ab::kGrade);
+        Require(sw.Grade && sw.Bloom && sw.Ao, "remaster: Remaster look turned on live brings its parts");
+
+        // Through the global state the renderer reads.
+        Ab::gState.MenuBits.store(menu.MenuBits());
+        Ab::gState.MenuTouched.store(menu.TouchedBits());
+        sw = Ab::CurrentRemasterSwitches(true, true, false);
+        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: CurrentRemasterSwitches reads the menu's live bits");
+        Ab::gState.MenuBits.store(0U);
+        Ab::gState.MenuTouched.store(0U);
+
+        // Reset restores the title defaults (bloom on, SM3DL AO off).
+        const auto resets = menu.ResetAllVisible();
+        Require(!resets.empty() && menu.Find("post_bloom")->Current == 1 && menu.Find("post_ao")->Current == 0 &&
+                    menu.MenuBits() == 0U,
+                "remaster: Reset all restores bloom on and SM3DL's AO off");
+        Require(std::string_view(Ab::kKnownVariants[26].Name) == "bloom" &&
+                    std::string_view(Ab::kKnownVariants[27].Name) == "ao" &&
+                    Ab::ParseConfig("4 bloom ao").Variants.size() == 2U,
+                "remaster: comparison-cycle variants bloom and ao");
+    }
+
+    {
+        // Fable P2 review (Akokoo rc.9 item 3): bottom-left status toast stack
+        // clears Reserve Item ring height without double-adding FPS pill height.
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, 0.0F, false, false) == 0.0F,
+                "toast stack: plain bottom-left corner");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, 0.0F, false, false) == 32.0F,
+                "toast stack: stacks above FPS pill when no avoid height");
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 149.0F, 0.0F, false, false) == 149.0F,
+                "toast stack: lifts above in-course Reserve Item ring with FPS off");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, 0.0F, false, false) == 149.0F,
+                "toast stack: clears Reserve Item ring without redundant extra FPS lift");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, 40.0F, false, false) == 189.0F,
+                "toast stack: stacks update toast cleanly above lifted base");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, false, true) == 10.0F,
+                "toast stack: horizontal shift ignores bottom-left vertical lift");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, 40.0F, true, false) == 72.0F,
+                "toast stack: top-left overlay ignores bottom-left lift");
+
+        // Co-op / status toast clearance above [L3]+[R3] Settings boot hint pill
+        // (both direct bottom-left stacking and horizontal shift collision check).
+        constexpr float kShortcutStack = 44.0F;
+        constexpr float kShortcutRightX = 248.0F;
+        constexpr float kGap = 6.0F;
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 44.0F,
+                "toast stack: bottom-left co-op toast stacks cleanly above shortcut hint on Title/World Map");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 76.0F,
+                "toast stack: stacks above FPS pill + shortcut hint pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 149.0F, kShortcutStack, false, false,
+                                              9.0F, kShortcutRightX, kGap) == 193.0F,
+                "toast stack: clears both BottomLeftAvoidHeight and shortcut hint pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 0.0F, 0.0F, kShortcutStack, false, true,
+                                              120.0F, kShortcutRightX, kGap) == 44.0F,
+                "toast stack: shifted toast that overlaps shortcut hint X-span lifts above shortcut pill");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, true,
+                                              250.0F, kShortcutRightX, kGap) == 76.0F,
+                "toast stack: shifted toast within gap of shortcut hint right edge lifts above pills");
+        Require(ComputeStatusToastBottomStack(0.0F, 32.0F, 0.0F, kShortcutStack, false, true,
+                                              260.0F, kShortcutRightX, kGap) == 0.0F,
+                "toast stack: shifted toast completely right of shortcut hint stays at bottomHudLift");
+        Require(ComputeStatusToastBottomStack(10.0F, 32.0F, 149.0F, kShortcutStack, true, false,
+                                              9.0F, 0.0F, kGap) == 76.0F,
+                "toast stack: top-left overlay stacks below top-left corner pill + top-left shortcut hint");
+    }
+
+    {
+        // CJK / TW (zh-Hant) & full GB2312 (zh-Hans) font ranges & Switch pl:u fallback policy.
+        using namespace Sm3dlNativeGame;
+        const auto validateRangeTable = [](const uint16_t* ranges, size_t& outCodepoints,
+                                           size_t& outHanzi) -> bool {
+            if (ranges == nullptr) return false;
+            outCodepoints = 0U;
+            outHanzi = 0U;
+            uint32_t prevHi = 0U;
+            for (size_t i = 0U; ranges[i] != 0U; i += 2U) {
+                const uint16_t lo = ranges[i];
+                const uint16_t hi = ranges[i + 1U];
+                if (hi == 0U || lo > hi) return false;
+                if (prevHi != 0U && lo <= prevHi) return false;
+                outCodepoints += static_cast<size_t>(hi - lo) + 1U;
+                for (uint32_t cp = lo; cp <= hi; ++cp) {
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++outHanzi;
+                    }
+                }
+                prevHi = hi;
+            }
+            return outCodepoints > 0U;
+        };
+
+        // 1. Full GB2312-80 (zh-Hans): 6,763 hanzi including U+956F and U+7A9F.
+        size_t gbTotal = 0U;
+        size_t gbHanzi = 0U;
+        const uint16_t* gbRanges = Gb2312SimplifiedChineseRanges();
+        Require(validateRangeTable(gbRanges, gbTotal, gbHanzi),
+                "cjk: GB2312 range table must be strictly sorted, non-overlapping, and zero-terminated");
+        Require(gbHanzi >= 6763U, "cjk: GB2312 table must cover all 6,763 Level 1+2 Simplified Chinese hanzi");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x956FU), "cjk: GB2312 must cover U+956F");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x7A9FU), "cjk: GB2312 must cover U+7A9F");
+        Require(CjkRangeContainsCodepoint(gbRanges, 0x7B80U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x4F53U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x4E2DU) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x6587U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0x3001U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0xFF08U) &&
+                    CjkRangeContainsCodepoint(gbRanges, 0xFF09U),
+                "cjk: GB2312 must cover Simplified Chinese UI strings and CJK punctuation");
+
+        // 2. Full Big5 Level 1 common Traditional Chinese (zh-Hant): 5,401 common hanzi.
+        size_t b5Total = 0U;
+        size_t b5Hanzi = 0U;
+        const uint16_t* b5Ranges = Big5CommonTraditionalChineseRanges();
+        Require(validateRangeTable(b5Ranges, b5Total, b5Hanzi),
+                "cjk: Big5 L1 range table must be strictly sorted, non-overlapping, and zero-terminated");
+        Require(b5Hanzi >= 5401U, "cjk: Big5 L1 table must cover all 5,401 common Traditional Chinese hanzi");
+        const uint32_t kTwRequiredGlyphs[] = {
+            0x8A2DU, 0x5B9AU, // Settings
+            0x64CDU, 0x4F5CU, // Controls
+            0x96D9U, 0x5BE6U, 0x9A57U, // 2P Co-op (Experimental)
+            0x9707U, 0x52D5U, // HD Rumble
+            0x50B7U, 0x5BB3U, // 2P Damage
+            0x6416U, 0x687FU, // Stick
+            0x6A94U, 0x9AD4U, 0x88E1U, 0x55CEU, // Common TW UI chars
+            0x3001U, 0xFF08U, 0xFF09U, // CJK punctuation
+        };
+        for (const uint32_t cp : kTwRequiredGlyphs) {
+            Require(CjkRangeContainsCodepoint(b5Ranges, cp),
+                    "cjk: Big5 L1 table must cover SM3DL TW zh-Hant UI glyphs");
+        }
+
+        // 3. Shared UI translation corpora for zh-Hant, zh-Hans, ko, ja are non-empty and covered.
+        const auto checkAllNonAsciiCovered = [](std::string_view utf8, const uint16_t* ranges) -> bool {
+            const auto* p = reinterpret_cast<const unsigned char*>(utf8.data());
+            const auto* end = p + utf8.size();
+            size_t checked = 0U;
+            while (p < end) {
+                uint32_t cp = 0U;
+                if (*p < 0x80U) {
+                    cp = *p++;
+                } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) | (static_cast<uint32_t>(p[1]) & 0x3FU);
+                    p += 2;
+                } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                         ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                         (static_cast<uint32_t>(p[2]) & 0x3FU);
+                    p += 3;
+                } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
+                    cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                         ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                         ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                         (static_cast<uint32_t>(p[3]) & 0x3FU);
+                    p += 4;
+                } else {
+                    return false;
+                }
+                if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                    ++checked;
+                    if (!CjkRangeContainsCodepoint(ranges, cp)) {
+                        return false;
+                    }
+                }
+            }
+            return checked > 50U;
+        };
+        const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+        const std::string cnCorpus = CollectUiGlyphCorpus("zh-Hans");
+        const std::string koCorpus = CollectUiGlyphCorpus("ko");
+        const std::string jaCorpus = CollectUiGlyphCorpus("ja");
+        Require(!twCorpus.empty() && !cnCorpus.empty() && !koCorpus.empty() && !jaCorpus.empty(),
+                "cjk: UI glyph corpora must be non-empty for zh-Hant, zh-Hans, ko, ja");
+        Require(checkAllNonAsciiCovered(twCorpus, b5Ranges),
+                "cjk: every hanzi in zh-Hant shared UI corpus must be covered by Big5 L1 ranges");
+        Require(checkAllNonAsciiCovered(cnCorpus, gbRanges),
+                "cjk: every hanzi in zh-Hans shared UI corpus must be covered by GB2312 ranges");
+
+        // 4. Required body font script detection includes AutoLanguageCode and rejects stale cache.
+        {
+            const std::array<std::string_view, 1> enOnly{"en"};
+            const BodyFontScriptNeeds twAuto =
+                ComputeRequiredBodyFontScripts("en", "en", "zh-Hant", enOnly);
+            Require(twAuto.ZhHant && twAuto.AnyCjk() && !twAuto.ZhHans && !twAuto.Korean && !twAuto.Japanese,
+                    "cjk: AutoLanguageCode=zh-Hant must mark ZhHant required even when boot/selected=en");
+            const BodyFontScriptNeeds cachedEn =
+                ComputeRequiredBodyFontScripts("en", "en", "en", enOnly);
+            Require(!cachedEn.Satisfies(twAuto),
+                    "cjk: stale preloaded script set must not satisfy newly required zh-Hant");
+            Require(twAuto.Satisfies(cachedEn) && twAuto.Satisfies(twAuto),
+                    "cjk: superset preloaded script set satisfies subset requirement");
+            const std::array<std::string_view, 4> multiCjk{"ja", "ko", "zh-Hans", "zh-Hant"};
+            const BodyFontScriptNeeds allCjk =
+                ComputeRequiredBodyFontScripts("en", "zh-Hant", "zh-Hant", multiCjk);
+            Require(allCjk.Japanese && allCjk.Korean && allCjk.ZhHans && allCjk.ZhHant,
+                    "cjk: AvailableLanguages marks all four CJK scripts required");
+            Require(RequiresSystemScriptBodyFont(twAuto, "en"),
+                    "cjk: zh-Hant requires Switch system body font");
+        }
+
+        // 5. Switch pl:u merge priority and guaranteed Standard trailing fallback rules.
+        {
+            // Stock Switch TW dump (zh-Hant active): ZhHant -> ZhHansExt -> Standard fallback.
+            const BodyFontScriptNeeds twOnly{false, false, false, false, true};
+            const BodyFontSlotAvailability stockTw{true, false, false, true, true};
+            const auto twPlan = BuildCjkMergePlan(twOnly, "zh-Hant", stockTw);
+            Require(twPlan.size() == 3U &&
+                        twPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        twPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        twPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: stock Switch TW must merge ZhHant first, then ZhHansExt, then Standard fallback");
+
+            // Missing/corrupt TW font with CN fallback + Standard: ZhHans -> ZhHansExt -> Standard.
+            const BodyFontSlotAvailability fallbackTw{true, false, true, true, false};
+            const auto twFallbackPlan = BuildCjkMergePlan(twOnly, "zh-Hant", fallbackTw);
+            Require(twFallbackPlan.size() == 3U &&
+                        twFallbackPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHans, BodyFontRangeGroup::ZhHant} &&
+                        twFallbackPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        twFallbackPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: missing Switch TW font must fall back through ZhHans -> ZhHansExt -> Standard");
+
+            // Unified TTF (desktop / config/menu_font.ttf): Standard alone still receives ZhHant & ZhHans.
+            const BodyFontScriptNeeds cnAndTw{false, false, false, true, true};
+            const BodyFontSlotAvailability unifiedOnly{true, false, false, false, false};
+            const auto unifiedPlan = BuildCjkMergePlan(cnAndTw, "zh-Hans", unifiedOnly);
+            Require(unifiedPlan.size() == 2U &&
+                        unifiedPlan[0] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHans} &&
+                        unifiedPlan[1] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: unified TTF must still receive full GB2312 and Big5 L1 ranges");
+
+            // Stock Switch CN (zh-Hans active): ZhHans -> ZhHansExt -> Standard.
+            const BodyFontScriptNeeds cnOnly{false, false, false, true, false};
+            const BodyFontSlotAvailability stockCn{true, false, true, true, false};
+            const auto cnPlan = BuildCjkMergePlan(cnOnly, "zh-Hans", stockCn);
+            Require(cnPlan.size() == 3U &&
+                        cnPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHans, BodyFontRangeGroup::ZhHans} &&
+                        cnPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHans} &&
+                        cnPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHans},
+                    "cjk: stock Switch CN must merge ZhHans -> ZhHansExt -> Standard");
+
+            // Multi-language build with ja + zh-Hant while zh-Hant is active: defer ja so TW glyphs win first.
+            const BodyFontScriptNeeds jaAndTw{true, false, false, false, true};
+            Require(ShouldDeferJapaneseBaseRange(jaAndTw, "zh-Hant") &&
+                        !ShouldDeferJapaneseBaseRange(jaAndTw, "ja") &&
+                        !ShouldDeferJapaneseBaseRange(jaAndTw, "en"),
+                    "cjk: defer Japanese base range only when Chinese UI is active");
+            const auto jaTwPlan = BuildCjkMergePlan(jaAndTw, "zh-Hant", stockTw);
+            Require(jaTwPlan.size() == 4U &&
+                        jaTwPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        jaTwPlan[2] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::Japanese} &&
+                        jaTwPlan[3] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::ZhHant},
+                    "cjk: active zh-Hant must claim Traditional glyphs before deferred Standard Japanese pass");
+
+            // Stock Switch KR (ko active): Korean -> Standard fallback.
+            const BodyFontScriptNeeds koOnly{false, false, true, false, false};
+            const BodyFontSlotAvailability stockKo{true, true, false, false, false};
+            const auto koPlan = BuildCjkMergePlan(koOnly, "ko", stockKo);
+            Require(koPlan.size() == 2U &&
+                        koPlan[0] == BodyFontMergePass{BodyFontSlot::Korean, BodyFontRangeGroup::Korean} &&
+                        koPlan[1] == BodyFontMergePass{BodyFontSlot::Standard, BodyFontRangeGroup::Korean},
+                    "cjk: stock Switch KR must merge Korean -> Standard fallback");
+
+            // Script probe codepoints: non-empty for primary scripts & SystemStandard, empty for ExtChineseSimplified symbol font.
+            Require(!ScriptProbeCodepoints(BodyFontSlot::Standard).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::Korean).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::ZhHans).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::ZhHant).empty() &&
+                        !ScriptProbeCodepoints(BodyFontSlot::SystemStandard).empty() &&
+                        ScriptProbeCodepoints(BodyFontSlot::ZhHansExt).empty(),
+                    "cjk: script probe codepoint policy matches Switch shared font contents");
+
+            // Custom Latin config/menu_font.ttf + Switch pl:u CJK shared-font merge policy.
+            const BodyFontScriptNeeds latinOnly{};
+            Require(!ShouldLoadSwitchSharedFonts(true, latinOnly) &&
+                        ShouldLoadSwitchSharedFonts(false, latinOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, twOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, cnOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, koOnly) &&
+                        ShouldLoadSwitchSharedFonts(true, BodyFontScriptNeeds{true, false, false, false, false}),
+                    "cjk: Switch pl:u CJK shared fonts must still load when custom menu_font.ttf is active");
+
+            // Custom Latin menu_font.ttf in Japanese UI merges SystemStandard (pl:u FontStandard) for Kana/Kanji.
+            const BodyFontScriptNeeds jaOnly{true, false, false, false, false};
+            const BodyFontSlotAvailability customPlusSysJa{true, false, false, false, false, true};
+            const auto customJaPlan = BuildCjkMergePlan(jaOnly, "ja", customPlusSysJa);
+            Require(customJaPlan.size() == 1U &&
+                        customJaPlan[0] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese},
+                    "cjk: custom Latin menu_font.ttf in ja UI must merge Switch pl:u SystemStandard Japanese glyphs");
+
+            // Custom Latin menu_font.ttf in multi-CJK (ja + zh-Hant) while zh-Hant active:
+            // authentic ZhHant + ZhHansExt win first, then SystemStandard Japanese + ZhHant fallback.
+            const BodyFontSlotAvailability customPlusSysTw{true, false, false, true, true, true};
+            const auto customJaTwPlan = BuildCjkMergePlan(jaAndTw, "zh-Hant", customPlusSysTw);
+            Require(customJaTwPlan.size() >= 4U &&
+                        customJaTwPlan[0] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant} &&
+                        customJaTwPlan[1] == BodyFontMergePass{BodyFontSlot::ZhHansExt, BodyFontRangeGroup::ZhHant} &&
+                        customJaTwPlan[2] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese} &&
+                        customJaTwPlan[3] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::ZhHant},
+                    "cjk: custom menu_font.ttf + pl:u in zh-Hant must merge ZhHant -> ZhHansExt -> SystemStandard");
+
+            // Same custom Latin menu_font.ttf when ja is active puts SystemStandard Japanese before ZhHant.
+            const auto customJaActivePlan = BuildCjkMergePlan(jaAndTw, "ja", customPlusSysTw);
+            Require(customJaActivePlan.size() >= 3U &&
+                        customJaActivePlan[0] == BodyFontMergePass{BodyFontSlot::SystemStandard, BodyFontRangeGroup::Japanese} &&
+                        customJaActivePlan[1] == BodyFontMergePass{BodyFontSlot::ZhHant, BodyFontRangeGroup::ZhHant},
+                    "cjk: custom menu_font.ttf + pl:u in ja must merge SystemStandard Japanese before ZhHant");
+        }
+
+        // 6. Regional game-font archive and message-font fallback candidates.
+        {
+            const auto configured = StarboardCtr::TitleIdentity{}.GameFontArchives();
+            const auto expanded = ExpandGameFontArchiveCandidates(configured);
+            Require(expanded.size() == configured.size() + 3U &&
+                        expanded[0] == configured[0] &&
+                        expanded[expanded.size() - 3U] == "LocalizedData/TwEnglish/LayoutData/Font.szs" &&
+                        expanded[expanded.size() - 2U] == "LocalizedData/TwChinese/LayoutData/Font.szs" &&
+                        expanded[expanded.size() - 1U] == "LocalizedData/CnChinese/LayoutData/Font.szs",
+                    "cjk: SM3DL archive expansion preserves configured order and adds TW/CN regional fallbacks");
+            const auto textNames = BuildTextFontNameCandidates("MessageFont18.bcfnt");
+            Require(textNames.size() == 5U &&
+                        textNames[0] == "MessageFont18.bcfnt" &&
+                        textNames[1] == "MessageFont16.bcfnt" &&
+                        textNames[2] == "MessageFont20.bcfnt" &&
+                        textNames[3] == "MessageFont14.bcfnt" &&
+                        textNames[4] == "@largest-font",
+                    "cjk: message font candidate chain handles regional MessageFont16/20/14/@largest-font fallbacks");
+        }
+    }
+
+    // Rolling Auto-Savestate Settings row persistence, reset, and 12-language UI i18n.
+    {
+        Require(ParseAutoSaveIntervalIndex(std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalIndex("0") == 0 &&
+                    ParseAutoSaveIntervalIndex("off") == 0 &&
+                    ParseAutoSaveIntervalIndex("1") == 1 &&
+                    ParseAutoSaveIntervalIndex("3") == 2 &&
+                    ParseAutoSaveIntervalIndex("5") == 3 &&
+                    ParseAutoSaveIntervalIndex("10") == 4 &&
+                    ParseAutoSaveIntervalIndex(" 5\n") == 3 &&
+                    ParseAutoSaveIntervalIndex("15") == 4,
+                "autosave: ParseAutoSaveIntervalIndex parses config/autosave_interval_min cleanly");
+        Require(AutoSaveIntervalMinutesForIndex(0) == 0 &&
+                    AutoSaveIntervalMinutesForIndex(1) == 1 &&
+                    AutoSaveIntervalMinutesForIndex(2) == 3 &&
+                    AutoSaveIntervalMinutesForIndex(3) == 5 &&
+                    AutoSaveIntervalMinutesForIndex(4) == 10,
+                "autosave: AutoSaveIntervalMinutesForIndex maps Off/1/3/5/10 min");
+
+        std::vector<Row> rows;
+        {
+            Row r;
+            r.Key = r.File = "autosave_interval_min";
+            r.Label = "Auto-save interval";
+            r.Category = "Save states";
+            r.When = Applies::Now;
+            r.Values = {
+                {"Off", std::nullopt, 0U},
+                {"1 min", std::string("1"), 0U},
+                {"3 min", std::string("3"), 0U},
+                {"5 min", std::string("5"), 0U},
+                {"10 min", std::string("10"), 0U},
+            };
+            r.Configured = r.Current = 0;
+            r.DefaultValue = 0;
+            r.Resettable = true;
+            rows.push_back(std::move(r));
+        }
+        Menu menu(std::move(rows));
+        const auto ch1 = menu.SetRowValue("autosave_interval_min", 1);
+        const auto ch2 = menu.SetRowValue("autosave_interval_min", 2);
+        const auto ch3 = menu.SetRowValue("autosave_interval_min", 3);
+        const auto ch4 = menu.SetRowValue("autosave_interval_min", 4);
+        Require(ch1.has_value() && ch2.has_value() && ch3.has_value() && ch4.has_value() &&
+                    menu.Find("autosave_interval_min")->Values[1].FileText == std::optional<std::string>("1") &&
+                    menu.Find("autosave_interval_min")->Values[2].FileText == std::optional<std::string>("3") &&
+                    menu.Find("autosave_interval_min")->Values[3].FileText == std::optional<std::string>("5") &&
+                    menu.Find("autosave_interval_min")->Values[4].FileText == std::optional<std::string>("10") &&
+                    menu.FileText(ch4->RowIndex) == std::optional<std::string>("10"),
+                "autosave: autosave_interval_min row persists 1/3/5/10");
+        const auto resetChanges = menu.ResetActiveCategory();
+        Require(resetChanges.size() == 1U &&
+                    menu.Find("autosave_interval_min")->Current == 0 &&
+                    !menu.FileText(ch4->RowIndex).has_value(),
+                "autosave: ResetActiveCategory resets autosave_interval_min to Off and deletes config file");
+
+        using namespace Sm3dlNativeGame;
+        constexpr std::array<const char*, 11> kNonEnLangs{
+            "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+        };
+        constexpr std::array<const char*, 11> kRequiredKeys{
+            "Auto-save interval",
+            "Auto-saved",
+            "Periodically save in the background to rolling Auto 1-3 slots",
+            "Rolling auto-save slot - enable Auto-save interval below",
+            "Waiting for next background auto-save",
+            "Press A or X to load, R to copy to a slot, or Y to delete",
+            "Copy Auto save to slot",
+            "Copy Auto save",
+            "Auto slot is empty",
+            "Could not copy Auto save",
+            "1 min",
+        };
+        for (const char* lang : kNonEnLangs) {
+            for (const char* key : kRequiredKeys) {
+                const char* tr = TranslateUiText(key, lang);
+                const std::string msg =
+                    std::string("autosave i18n missing static key '") + key + "' for " + lang;
+                Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+            }
+            const std::string copied = TranslateUiDynamic("Copied Auto 1 to Slot 1", lang);
+            const std::string overwrite = TranslateUiDynamic("Overwrite Slot 2 with Auto 1?", lang);
+            const std::string justNow = TranslateUiDynamic("Just now  14:32", lang);
+            const std::string minsAgo = TranslateUiDynamic("3m ago  14:29", lang);
+            const std::string hrsAgo = TranslateUiDynamic("2h ago  12:32", lang);
+            const std::string dynMsg =
+                std::string("autosave i18n dynamic templates must translate for ") + lang;
+            Require(copied != "Copied Auto 1 to Slot 1" &&
+                        overwrite != "Overwrite Slot 2 with Auto 1?" &&
+                        justNow != "Just now  14:32" &&
+                        minsAgo != "3m ago  14:29" &&
+                        hrsAgo != "2h ago  12:32",
+                    dynMsg.c_str());
+        }
+        Require(TranslateUiText("Auto-save interval", "en") == nullptr &&
+                    TranslateUiDynamic("Auto-save interval", "en") == "Auto-save interval",
+                "autosave i18n keeps English source text verbatim for en");
+    }
+
+    // Settings menu architecture: steady full-height Switch card (~82.4% height at 720p & 1080p),
+    // native `>` drill-down sub-pages (Graphics, HUD, Sticks & latency, Updates), zero-scrollbar
+    // across every tab and every sub-page, Show HUD backwards-compatible persistence & disabled
+    // child state, Camera progressive disclosure, Save states Manual/Rewind, Dev Options unlock,
+    // and 12-language CJK i18n.
+    {
+        namespace Ab = Fast::PicaAbCycle;
+
+        auto makeBoolRow = [](std::string key, std::string label, bool on, uint32_t bit,
+                              std::optional<std::string> offText = std::nullopt,
+                              std::string onText = "1") {
+            Row r;
+            r.Key = key;
+            r.File = std::move(key);
+            r.Label = std::move(label);
+            r.When = Applies::Now;
+            const bool defaultOn = offText.has_value();
+            r.Values = {{"off", std::move(offText), 0U}, {"on", std::move(onText), bit}};
+            r.Configured = r.Current = on ? 1 : 0;
+            r.DefaultValue = defaultOn ? 1 : 0;
+            r.Resettable = true;
+            return r;
+        };
+
+        auto makeFullRawRows = [&](bool postGradeOn, bool defaultPostAoOff, bool motionOn,
+                                   bool devUnlocked) {
+            std::vector<Row> rows;
+            {
+                Row fps;
+                fps.Key = fps.File = "fps60";
+                fps.Label = "Frame rate";
+                fps.When = Applies::NextStart;
+                fps.Values = {{"30 FPS", std::string("0"), 0U}, {"60 FPS", std::nullopt, 0U}};
+                fps.Configured = fps.Current = 1;
+                fps.DefaultValue = 1;
+                rows.push_back(std::move(fps));
+            }
+            rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+            rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+            rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks & latency", "controls_tuning"));
+            rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
+            rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
+            rows.push_back(makeBoolRow("fxaa", "Anti-aliasing (FXAA)", false, Ab::kFxaa));
+            rows.push_back(makeBoolRow("post_grade", "Remaster grading", postGradeOn, Ab::kGrade));
+            rows.push_back(MakeRemasterPartRow("post_bloom", "Bloom", std::nullopt, Ab::kBloom, true));
+            rows.push_back(MakeRemasterPartRow("post_ao", "Ambient occlusion",
+                                               defaultPostAoOff ? std::optional<std::string>("0") : std::nullopt,
+                                               Ab::kAo, !defaultPostAoOff));
+            rows.push_back(makeBoolRow("distance_fog", "Distance fog", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("hd_textures", "HD textures", true, Ab::kHdTextures, std::string("0")));
+            rows.push_back(makeBoolRow("hud_overlay", "HUD relocation", true, 0U, std::string("0")));
+            {
+                Row hs;
+                hs.Key = "hud_scale";
+                hs.Label = "HUD size";
+                hs.Values = {{"Compact", std::string("compact"), 0U},
+                             {"Normal", std::nullopt, 0U},
+                             {"Large", std::string("large"), 0U},
+                             {"Extra large", std::string("xlarge"), 0U}};
+                hs.Configured = hs.Current = 1;
+                hs.DefaultValue = 1;
+                rows.push_back(std::move(hs));
+            }
+            {
+                // Show HUD (inverted persistence via config/hide_hud: Off writes "1", On deletes file).
+                Row sh;
+                sh.Key = sh.File = "hide_hud";
+                sh.Label = "Show HUD";
+                sh.When = Applies::Now;
+                sh.Values = {{"off", std::string("1"), 0U}, {"on", std::nullopt, 0U}};
+                sh.Configured = sh.Current = 1;
+                sh.DefaultValue = 1;
+                sh.Resettable = true;
+                rows.push_back(std::move(sh));
+            }
+            rows.push_back(makeBoolRow("bottom_screen_style", "Map display", false, 0U));
+            rows.push_back(makeBoolRow("fps_counter", "FPS counter", false, 0U));
+            rows.push_back(BuildDeadzoneSliderRow("left_stick_deadzone", "Left stick deadzone", 0));
+            rows.push_back(BuildDeadzoneSliderRow("right_stick_deadzone", "Right stick deadzone", 0));
+            {
+                Row bm;
+                bm.Key = "button_mapping";
+                bm.Label = "Button mapping";
+                bm.Values = {{"Open", std::nullopt, 0U}};
+                bm.Resettable = false;
+                rows.push_back(std::move(bm));
+            }
+            rows.push_back(makeBoolRow("rumble", "Rumble", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("button_hints", "Button hints", true, 0U, std::string("0")));
+            {
+                Row mc;
+                mc.Key = mc.File = "menu_combo";
+                mc.Label = "Menu shortcut";
+                mc.Values = {{"L3 + R3", std::nullopt, 0U},
+                             {"L + R + Plus", std::string("l_r_plus"), 0U}};
+                mc.Configured = mc.Current = 0;
+                mc.DefaultValue = 0;
+                rows.push_back(std::move(mc));
+            }
+            {
+                Row lead;
+                lead.Key = lead.File = "fps60_lead";
+                lead.Label = "Input latency";
+                lead.Values = {{"Smooth", std::string("0"), 0U},
+                               {"Balanced", std::nullopt, Ab::kHalfLead},
+                               {"Low", std::string("2"), Ab::kLead}};
+                lead.Configured = lead.Current = 1;
+                lead.DefaultValue = 1;
+                rows.push_back(std::move(lead));
+            }
+            rows.push_back(makeBoolRow("camera_zoom", "Camera distance", false, 0U));
+            rows.push_back(makeBoolRow("invert_camera", "Invert camera", false, 0U));
+            rows.push_back(makeBoolRow("invert_aim", "Invert aim", false, 0U));
+            rows.push_back(makeBoolRow("motion_controls", "Motion controls", motionOn, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("gyro_sensitivity", "Gyro sensitivity", false, 0U));
+            rows.push_back(makeBoolRow("invert_gyro", "Invert gyro", false, 0U));
+            rows.push_back(makeBoolRow("audio_volume", "Overall volume", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("audio_music_volume", "Music", true, 0U, std::string("0")));
+            rows.push_back(makeBoolRow("audio_sfx_volume", "Sound effects", true, 0U, std::string("0")));
+            for (int s = 0; s < 5; ++s) {
+                Row slot;
+                slot.Key = "savestate_slot_" + std::to_string(s);
+                slot.Label = s == 0 ? "Quick" : ("Slot " + std::to_string(s));
+                slot.Values = {{"Empty", std::nullopt, 0U}};
+                slot.Resettable = false;
+                rows.push_back(std::move(slot));
+            }
+            {
+                Row strip;
+                strip.Key = "savestate_rewind_strip";
+                strip.Label = "Rewind";
+                strip.Values = {{"", std::nullopt, 0U}};
+                strip.Resettable = false;
+                rows.push_back(std::move(strip));
+            }
+            rows.push_back(makeBoolRow("autosave_interval_sec", "Auto-save interval", false, 0U));
+            rows.push_back(makeBoolRow("autosave_max_keep", "Snapshots kept", false, 0U));
+            rows.push_back(makeBoolRow("savestate_shortcuts", "Quick slot shortcuts", false, 0U));
+            rows.push_back(makeBoolRow("language", "Language", false, 0U));
+            rows.push_back(makeBoolRow("mii", "Active Mii", false, 0U));
+            {
+                Row editMii;
+                editMii.Key = "edit_miis";
+                editMii.Label = "Switch Mii Editor";
+                editMii.Values = {{"Open", std::nullopt, 0U}};
+                editMii.Resettable = false;
+                rows.push_back(std::move(editMii));
+            }
+            rows.push_back(makeBoolRow("auto_update_check", "Auto-check on launch", true, 0U, std::string("0")));
+            {
+                Row chan;
+                chan.Key = chan.File = "update_channel";
+                chan.Label = "Update channel";
+                chan.Values = devUnlocked
+                                  ? std::vector<Value>{{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}
+                                  : std::vector<Value>{{"Stable", std::nullopt, 0U}};
+                chan.Resettable = devUnlocked;
+                rows.push_back(std::move(chan));
+            }
+            {
+                Row ver;
+                ver.Key = "update_version";
+                ver.Label = "Version";
+                ver.Hidden = !devUnlocked;
+                ver.Values = {{"Channel latest", std::nullopt, 0U}};
+                ver.Resettable = false;
+                rows.push_back(std::move(ver));
+            }
+            {
+                Row upd;
+                upd.Key = "check_updates";
+                upd.Label = "Check for updates";
+                upd.Values = {{"Update", std::nullopt, 0U}};
+                upd.Resettable = false;
+                rows.push_back(std::move(upd));
+            }
+            {
+                Row rst;
+                rst.Key = "reset_all_settings";
+                rst.Label = "Reset all settings";
+                rst.Values = {{"Reset", std::nullopt, 0U}};
+                rst.Resettable = false;
+                rows.push_back(std::move(rst));
+            }
+            return rows;
+        };
+
+        auto countInCategory = [](const Menu& menu, std::string_view catName) -> size_t {
+            const auto& cats = menu.Categories();
+            for (size_t c = 0U; c < cats.size(); ++c) {
+                if (cats[c] != catName) continue;
+                size_t count = 0U;
+                for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                    if (menu.ListedInCategory(i, c)) ++count;
+                }
+                return count;
+            }
+            return 0U;
+        };
+
+        auto countInSubPage = [](const Menu& menu, std::string_view catName, std::string_view subPageId) -> size_t {
+            const auto& cats = menu.Categories();
+            for (size_t c = 0U; c < cats.size(); ++c) {
+                if (cats[c] != catName) continue;
+                size_t count = 0U;
+                for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                    if (menu.ListedInSubPage(i, c, subPageId)) ++count;
+                }
+                return count;
+            }
+            return 0U;
+        };
+
+        // 0. Steady full-height Switch card geometry (~82.4% viewport height at BOTH 720p & 1080p),
+        // completely invariant to active tab row count (3..8 rows)!
+        {
+            const auto ref720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, 5U, 3U);
+            const auto ref1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, 5U, 3U);
+            Require(ref720.SlotCount == 8U && ref1080.SlotCount == 8U &&
+                        ref720.PanelHeight >= 720.0F * 0.80F && ref720.PanelHeight <= 720.0F * 0.85F &&
+                        ref1080.PanelHeight >= 1080.0F * 0.80F && ref1080.PanelHeight <= 1080.0F * 0.85F,
+                    "full-height card: panel sits steadily at ~82% viewport height at 720p and 1080p");
+            for (const size_t maxR : {size_t{3U}, size_t{5U}, size_t{6U}, size_t{8U}, size_t{12U}}) {
+                for (const size_t tabR : {size_t{2U}, size_t{4U}, size_t{6U}, size_t{8U}}) {
+                    const auto m720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxR, tabR);
+                    const auto m1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, maxR, tabR);
+                    Require(m720.PanelHeight == ref720.PanelHeight && m720.RowStep == 52.0F &&
+                                m1080.PanelHeight == ref1080.PanelHeight && m1080.RowStep == 78.0F,
+                            "full-height card: PanelHeight never shrinks when tabs have fewer rows");
+                }
+            }
+            std::printf("sm3dl_native_settings_menu_tests: card geometry 720p=%.0fx%.0f (%.1f%%) 1080p=%.0fx%.0f (%.1f%%)\n",
+                        static_cast<double>(ref720.PanelWidth), static_cast<double>(ref720.PanelHeight),
+                        static_cast<double>(ref720.PanelHeight / 720.0F * 100.0F),
+                        static_cast<double>(ref1080.PanelWidth), static_cast<double>(ref1080.PanelHeight),
+                        static_cast<double>(ref1080.PanelHeight / 1080.0F * 100.0F));
+        }
+
+        auto requireZeroScrollAllTabsAndSubPages = [&](const Menu& menu, const char* label) {
+            const size_t maxRows = menu.MaxCategoryRowCount();
+            Require(maxRows <= MenuLayoutMetrics::kMaxVisibleSlots,
+                    (std::string(label) + ": MaxCategoryRowCount must fit without scrolling").c_str());
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                size_t tabRows = 0U;
+                std::vector<std::string> subPages;
+                for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                    if (menu.ListedInCategory(i, c)) {
+                        ++tabRows;
+                        if (menu.Rows()[i].IsSubPageLink()) {
+                            subPages.push_back(menu.Rows()[i].OpensSubPage);
+                        }
+                    }
+                }
+                const auto checkView = [&](size_t viewRows, const std::string& tag) {
+                    const auto m720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, viewRows);
+                    const auto m1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, maxRows, viewRows);
+                    Require(!m720.Scrollable && !m720.ShowScrollbar && !m720.ShowHeaderCounter &&
+                                m720.RowStep == 52.0F && m720.PanelHeight <= 720.0F * 0.86F,
+                            (tag + " 720p: zero scrollbar & full row height").c_str());
+                    Require(!m1080.Scrollable && !m1080.ShowScrollbar && !m1080.ShowHeaderCounter &&
+                                m1080.RowStep == 78.0F && m1080.PanelHeight <= 1080.0F * 0.86F,
+                            (tag + " 1080p: zero scrollbar & full row height").c_str());
+                };
+                checkView(tabRows, std::string(label) + " " + menu.Categories()[c]);
+                for (const std::string& sp : subPages) {
+                    size_t spRows = 0U;
+                    for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                        if (menu.ListedInSubPage(i, c, sp)) ++spRows;
+                    }
+                    Require(spRows > 0U && spRows <= MenuLayoutMetrics::kMaxVisibleSlots,
+                            (std::string(label) + " " + menu.Categories()[c] + ">" + sp + ": non-empty & <= 8 rows").c_str());
+                    checkView(spRows, std::string(label) + " " + menu.Categories()[c] + ">" + sp);
+                }
+            }
+        };
+
+        // 1. Profile A: Single-screen 30Hz (with 1 title Display row + 1 title Controls row).
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = false;
+            prof.SingleScreen = true;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.ShowDistanceFogSetting = true;
+            prof.RightStickTurnsCamera = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = false;
+            prof.HasSwitchMiiEditor = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(true, true, true, false);
+            raw.push_back(makeBoolRow("title_display_opt", "Title display", false, 0U));
+            raw.push_back(makeBoolRow("title_coop", "Co-op", false, 0U));
+            std::vector<TitleRowPlacement> titleRows{
+                {"title_display_opt", "Display", "Title display option", false},
+                {"title_coop", "Controls", "Two-player co-op", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncHudSubrowState(menu);
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(menu.Find("visual_style") == nullptr, "visual_style is completely removed");
+            Require(countInCategory(menu, "Display") == 6U, "single-screen: Display has 6 top-level rows (5 built-in + 1 title)");
+            Require(countInSubPage(menu, "Display", "graphics") == 6U, "single-screen: Display > Graphics has 6 individually customisable rows");
+            Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
+            Require(countInCategory(menu, "Controls") == 5U, "single-screen: Controls has 5 top-level rows");
+            Require(countInSubPage(menu, "Controls", "controls_tuning") == 4U,
+                    "single-screen: Controls > Sticks & latency has 4 rows (Menu shortcut, L/R deadzones, Input latency)");
+            Require(countInCategory(menu, "Camera") == 6U, "single-screen: Camera has 6 rows with motion ON");
+            Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
+            Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
+            Require(countInCategory(menu, "System") == 3U, "single-screen: System has 3 top-level rows (Language, Updates >, Reset all)");
+            Require(countInSubPage(menu, "System", "updates") == 3U, "single-screen: System > Updates has 3 rows (dev locked)");
+            Require(countInCategory(menu, "Advanced") == 0U, "single-screen: Advanced hidden by default");
+            requireZeroScrollAllTabsAndSubPages(menu, "single-screen-manual");
+
+            // Sub-page navigation flow: Open menu -> Enter Display -> move to Graphics > -> A enters ->
+            // edit FXAA -> B returns to exact Graphics > row -> SelectCategory exits sub-page cleanly!
+            Buttons openBtn{}; openBtn.Key = true;
+            Buttons rightBtn{}; rightBtn.Right = true;
+            Buttons leftBtn{}; leftBtn.Left = true;
+            std::optional<Change> ch;
+            Step(menu, openBtn); Step(menu, none);
+            Require(menu.Open() && menu.SidebarFocused(), "subpage nav: opens in sidebar");
+            Step(menu, rightBtn); Step(menu, none);
+            Require(!menu.SidebarFocused() && !menu.InSubPage() && menu.Rows()[menu.Selected()].Key == "fps60",
+                    "subpage nav: enters Display on Frame rate");
+            Step(menu, down); Step(menu, none);
+            const size_t graphicsParentIdx = menu.Selected();
+            Require(menu.Rows()[graphicsParentIdx].Key == "subpage_graphics" &&
+                        menu.Rows()[graphicsParentIdx].IsSubPageLink() &&
+                        !menu.Rows()[graphicsParentIdx].CanReset(),
+                    "subpage nav: Down focuses Graphics > link row");
+            // Left/Right on a sub-page link row must be a no-op.
+            Step(menu, rightBtn, &ch); Step(menu, none);
+            Step(menu, leftBtn, &ch); Step(menu, none);
+            Require(!menu.InSubPage() && !ch.has_value(), "subpage nav: Left/Right on link row does not enter or mutate");
+            // A enters Display > Graphics sub-page!
+            Step(menu, a, &ch); Step(menu, none);
+            Require(menu.InSubPage() && menu.ActiveSubPage() == "graphics" &&
+                        menu.ActiveSubPageLabel() == "Graphics" && !ch.has_value() &&
+                        menu.Rows()[menu.Selected()].Key == "fxaa",
+                    "subpage nav: A enters Display > Graphics focused on FXAA");
+            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
+                    "graphics summary: default shows 'Grade, Bloom'");
+            // Toggle FXAA on live inside Graphics sub-page -> MenuBits() & summary update live!
+            Step(menu, a, &ch); Step(menu, none);
+            Require(ch.has_value() && menu.Find("fxaa")->Current == 1 &&
+                        (menu.MenuBits() & Ab::kFxaa) != 0U &&
+                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, Bloom",
+                    "graphics subpage: toggling FXAA updates MenuBits and summary to 'FXAA, Grade, Bloom'");
+            // Turn AO on too -> 4 active items collapse cleanly to 'FXAA, Grade, +2'.
+            Require(menu.SetRowValue("post_ao", 1).has_value() &&
+                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
+                    "graphics summary: 4 active items format concisely as 'FXAA, Grade, +2'");
+            // Reset Graphics sub-page restores FXAA, Remaster grading, & AO to defaults (leaving 2D upscale On).
+            const auto gfxReset = menu.ResetSubPage(menu.ActiveCategory(), "graphics");
+            Require(gfxReset.size() == 3U && menu.Find("fxaa")->Current == 0 &&
+                        menu.Find("post_grade")->Current == 0 &&
+                        menu.Find("post_ao")->Current == 0 &&
+                        menu.Find("ui_upscale")->Current == 1 &&
+                        FormatGraphicsSubPageSummary(menu) == "2D upscale",
+                    "graphics subpage: ResetSubPage resets Graphics rows cleanly");
+            // Turning off ui_upscale too leaves all effects off -> 'Off'.
+            (void)menu.SetRowValue("ui_upscale", 0);
+            Require(FormatGraphicsSubPageSummary(menu) == "Off",
+                    "graphics summary: all effects off shows 'Off'");
+            (void)menu.ResetSubPage(menu.ActiveCategory(), "graphics");
+            Require(FormatGraphicsSubPageSummary(menu) == "2D upscale",
+                    "graphics subpage: ResetSubPage restores 2D upscale default");
+            // B backs out to EXACT parent row (`subpage_graphics`) in Settings pane!
+            Step(menu, b); Step(menu, none);
+            Require(!menu.InSubPage() && !menu.SidebarFocused() && menu.Selected() == graphicsParentIdx,
+                    "subpage nav: B returns cleanly to exact Graphics > parent row");
+
+            // Enter Display > HUD sub-page and verify Show HUD persistence + disabled HUD size/relocation!
+            Step(menu, down); Step(menu, none); // hd_textures
+            Step(menu, down); Step(menu, none); // subpage_hud
+            const size_t hudParentIdx = menu.Selected();
+            Require(menu.Rows()[hudParentIdx].Key == "subpage_hud" &&
+                        FormatHudSubPageSummary(menu) == "Normal",
+                    "hud summary: default shows 'Normal'");
+            Step(menu, a); Step(menu, none);
+            Require(menu.InSubPage() && menu.ActiveSubPage() == "hud" &&
+                        menu.Rows()[menu.Selected()].Key == "hide_hud",
+                    "hud subpage: A enters Display > HUD on Show HUD");
+            const size_t showHudIdx = menu.Selected();
+            Require(menu.Rows()[showHudIdx].Current == 1 && !menu.FileText(showHudIdx).has_value() &&
+                        !menu.Find("hud_scale")->Disabled && !menu.Find("hud_overlay")->Disabled,
+                    "Show HUD: defaults On with config/hide_hud deleted and child rows enabled");
+            // Toggle Show HUD -> Off (writes "1" to config/hide_hud, disables HUD size & HUD relocation!).
+            Step(menu, a, &ch); Step(menu, none);
+            Require(ch.has_value() && menu.Rows()[showHudIdx].Current == 0 &&
+                        menu.FileText(showHudIdx) == std::optional<std::string>("1"),
+                    "Show HUD: Off writes backwards-compatible '1' to config/hide_hud");
+            SyncHudSubrowState(menu);
+            Require(menu.Find("hud_scale")->Disabled && !menu.Find("hud_scale")->CanReset() &&
+                        menu.Find("hud_overlay")->Disabled && !menu.Find("hud_overlay")->CanReset() &&
+                        FormatHudSubPageSummary(menu) == "Hidden",
+                    "Show HUD Off: dims/disables HUD size & HUD relocation and shows 'Hidden' summary");
+            // Disabled HUD size must reject Left/Right/A edits!
+            Step(menu, down); Step(menu, none);
+            Require(menu.Rows()[menu.Selected()].Key == "hud_scale" && menu.Rows()[menu.Selected()].Disabled,
+                    "hud subpage: Down reaches dimmed HUD size");
+            Step(menu, rightBtn, &ch); Step(menu, none);
+            Step(menu, a, &ch); Step(menu, none);
+            Require(!ch.has_value() && menu.Find("hud_scale")->Current == 1,
+                    "hud subpage: disabled HUD size ignores Left/Right/A input");
+            // ResetSubPage on HUD turns Show HUD back On and re-enables HUD size!
+            const auto hudReset = menu.ResetSubPage(menu.ActiveCategory(), "hud");
+            SyncHudSubrowState(menu);
+            Require(!hudReset.empty() && menu.Find("hide_hud")->Current == 1 &&
+                        !menu.Find("hud_scale")->Disabled && !menu.Find("hud_overlay")->Disabled &&
+                        FormatHudSubPageSummary(menu) == "Normal",
+                    "hud subpage: ResetSubPage restores Show HUD On and re-enables child rows");
+            // Switching tabs while inside a sub-page cleanly exits the sub-page!
+            menu.SelectCategory(1U); // Controls
+            Require(!menu.InSubPage() && menu.Categories()[menu.ActiveCategory()] == "Controls",
+                    "subpage nav: tab switch cleanly exits active sub-page");
+
+            // Verify Controls > Sticks & latency summary and individual deadzone/latency editing.
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0% - Balanced",
+                    "sticks & latency summary: default shows 'Deadzones 0% - Balanced'");
+            (void)menu.SetRowValue("left_stick_deadzone", DeadzoneIndexForPercent(15));
+            (void)menu.SetRowValue("right_stick_deadzone", DeadzoneIndexForPercent(15));
+            (void)menu.SetRowValue("fps60_lead", 2);
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15% - Low",
+                    "sticks & latency summary: reflects equal deadzones + Low latency");
+            (void)menu.SetRowValue("right_stick_deadzone", DeadzoneIndexForPercent(20));
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 15/20% - Low",
+                    "sticks & latency summary: reflects split L/R deadzones cleanly");
+            (void)menu.ResetSubPage(menu.ActiveCategory(), "controls_tuning");
+            Require(FormatControlsTuningSubPageSummary(menu) == "Deadzones 0% - Balanced",
+                    "sticks & latency subpage: ResetSubPage restores deadzones & latency");
+
+            // Camera progressive disclosure: turning motion_controls Off hides gyro_sensitivity & invert_gyro.
+            Require(menu.SetRowValue("motion_controls", 0).has_value(), "camera: turn motion_controls Off");
+            SyncCameraMotionSubrowVisibility(menu);
+            Require(countInCategory(menu, "Camera") == 4U &&
+                        menu.Find("gyro_sensitivity")->Hidden &&
+                        menu.Find("invert_gyro")->Hidden,
+                    "camera: motion_controls Off hides gyro_sensitivity and invert_gyro");
+            Require(menu.SetRowValue("motion_controls", 1).has_value(), "camera: turn motion_controls back On");
+            SyncCameraMotionSubrowVisibility(menu);
+            Require(countInCategory(menu, "Camera") == 6U &&
+                        !menu.Find("gyro_sensitivity")->Hidden &&
+                        !menu.Find("invert_gyro")->Hidden,
+                    "camera: motion_controls On reveals gyro_sensitivity and invert_gyro");
+
+            // Save states Manual -> Rewind switch keeps Save states focused with 3 focus stops
+            // (filmstrip + Auto-save interval + Snapshots kept) and zero vertical scrollbar!
+            size_t saveCatIdx = 0U;
+            size_t sysCatIdx = 0U;
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                if (menu.Categories()[c] == "Save states") saveCatIdx = c;
+                if (menu.Categories()[c] == "System") sysCatIdx = c;
+            }
+            menu.SelectCategory(saveCatIdx);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Rewind);
+            Require(menu.ActiveCategory() == saveCatIdx &&
+                        menu.Categories()[menu.ActiveCategory()] == "Save states" &&
+                        countInCategory(menu, "Save states") == 3U &&
+                        menu.Rows()[menu.Selected()].Key == "savestate_rewind_strip",
+                    "savestates: switching to Rewind keeps category active with 3 stops starting at filmstrip");
+            requireZeroScrollAllTabsAndSubPages(menu, "single-screen-rewind");
+
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+            Require(menu.ActiveCategory() == saveCatIdx &&
+                        countInCategory(menu, "Save states") == 6U &&
+                        menu.Rows()[menu.Selected()].Key == "savestate_slot_0",
+                    "savestates: switching back to Manual restores 6 rows starting at Quick");
+
+            // Hiding savestates removes Save states tab cleanly.
+            ApplySavestateSubViewVisibility(menu, false, SavestateSubView::Manual);
+            Require(countInCategory(menu, "Save states") == 0U,
+                    "savestates: hasSavestates=false hides Save states tab cleanly");
+
+            // System > Updates: 7-tap Developer Options unlock reveals update_version right inside Updates!
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                if (menu.Categories()[c] == "System") sysCatIdx = c;
+            }
+            menu.SelectCategory(sysCatIdx);
+            menu.SetFocusPane(FocusPane::Settings);
+            size_t updatesParentIdx = 0U;
+            for (size_t i = 0U; i < menu.Rows().size(); ++i) {
+                if (menu.Rows()[i].Key == "subpage_updates") updatesParentIdx = i;
+            }
+            Require(menu.EnterSubPage("updates", updatesParentIdx) &&
+                        menu.ActiveSubPage() == "updates" &&
+                        countInSubPage(menu, "System", "updates") == 3U &&
+                        FormatUpdatesSubPageSummary(menu, false, false) == "Stable" &&
+                        FormatUpdatesSubPageSummary(menu, true, false) == "Update available" &&
+                        FormatUpdatesSubPageSummary(menu, false, true) == "Restart ready",
+                    "updates subpage: enters cleanly with 3 locked rows and live badge summaries");
+            // Simulate 7 taps on locked update_channel (row.Values.size() == 1 -> emits Change each tap!).
+            Step(menu, down); Step(menu, none); // auto_update_check
+            Step(menu, down); Step(menu, none); // update_channel
+            Require(menu.Rows()[menu.Selected()].Key == "update_channel",
+                    "updates subpage: Down reaches update_channel");
+            int taps = 0;
+            for (int k = 0; k < 7; ++k) {
+                Step(menu, a, &ch); Step(menu, none);
+                if (ch.has_value() && menu.Rows()[ch->RowIndex].Key == "update_channel") {
+                    ++taps;
+                }
+            }
+            Require(taps == 7, "updates subpage: 7 A-presses on locked update_channel emit 7 unlock taps");
+            Require(menu.ReplaceRowValues("update_channel",
+                                          {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 1) &&
+                        menu.SetRowHidden("update_version", false),
+                    "updates subpage: dev unlock reveals update_version inside Updates");
+            Require(countInSubPage(menu, "System", "updates") == 4U &&
+                        FormatUpdatesSubPageSummary(menu, false, false) == "Pre-release",
+                    "updates subpage: shows 4 rows when dev unlocked and 'Pre-release' summary");
+            requireZeroScrollAllTabsAndSubPages(menu, "single-screen-dev");
+        }
+
+        // 2. Profile B: Native 60Hz dual-screen with lower HUD + corner minimap + Appearance (no fog, no fps60_lead).
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = true;
+            prof.SingleScreen = false;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.HasNativeOverlay = false;
+            prof.BottomScreenCenteredOverlay = true;
+            prof.ShowDistanceFogSetting = false;
+            prof.RightStickTurnsCamera = false;
+            prof.ShowMotionSettings = false;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = false;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(false, false, false, false);
+            raw.push_back(makeBoolRow("minimap", "Minimap", true, 0U, std::string("0")));
+            raw.push_back(makeBoolRow("outfit_tint", "Outfit colour", false, 0U));
+            std::vector<TitleRowPlacement> titleRows{
+                {"minimap", "Display", "Round minimap", false},
+                {"outfit_tint", "Appearance", "Outfit tint", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncHudSubrowState(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(countInCategory(menu, "Display") == 5U, "native-60: Display has 5 top-level rows");
+            Require(countInSubPage(menu, "Display", "graphics") == 5U,
+                    "native-60: Display > Graphics omits Distance fog when ShowDistanceFogSetting=false");
+            Require(countInSubPage(menu, "Display", "hud") == 4U,
+                    "native-60: Display > HUD has 4 rows (Show HUD, HUD size, HUD relocation, Map display)");
+            Require(countInCategory(menu, "Appearance") == 1U, "native-60: Appearance has 1 row");
+            Require(countInCategory(menu, "Controls") == 3U, "native-60: Controls has 3 rows");
+            Require(countInSubPage(menu, "Controls", "controls_tuning") == 3U &&
+                        FormatControlsTuningSubPageSummary(menu) == "Deadzones 0%",
+                    "native-60: Controls > Sticks & latency omits fps60_lead cleanly");
+            Require(countInCategory(menu, "Camera") == 0U, "native-60: Camera omitted when unused");
+            Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
+            Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
+            Require(countInCategory(menu, "System") == 3U, "native-60: System has 3 top-level rows");
+            requireZeroScrollAllTabsAndSubPages(menu, "native-60");
+        }
+
+        // 3. Profile C: Dual-screen 30Hz with title `hud_mode` (merges cleanly into Display > HUD!) + System Mii + Dev unlocked.
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = false;
+            prof.SingleScreen = false;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.BottomScreenCenteredOverlay = true;
+            prof.ShowDistanceFogSetting = true;
+            prof.RightStickTurnsCamera = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = true;
+            prof.HasSwitchMiiEditor = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(true, false, true, true);
+            {
+                Row hm;
+                hm.Key = hm.File = "hud_mode";
+                hm.Label = "HUD mode";
+                hm.Values = {{"Standard", std::nullopt, 0U},
+                             {"Pro", std::string("pro"), 0U},
+                             {"Master", std::string("master"), 0U}};
+                hm.Configured = hm.Current = 0;
+                hm.DefaultValue = 0;
+                raw.push_back(std::move(hm));
+            }
+            std::vector<TitleRowPlacement> titleRows{
+                {"hud_mode", "Display", "Choose HUD visibility preset", false},
+            };
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncHudSubrowState(menu);
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(menu.Find("hide_hud") != nullptr && menu.Find("hide_hud")->Hidden &&
+                        menu.Find("hide_hud")->Category == "Advanced",
+                    "hud_mode: hide_hud moves to Advanced when title provides hud_mode");
+            Require(menu.Find("hud_mode") != nullptr && !menu.Find("hud_mode")->Hidden &&
+                        menu.Find("hud_mode")->Category == "Display" &&
+                        menu.Find("hud_mode")->SubPage == "hud",
+                    "hud_mode: title hud_mode merges cleanly inside Display > HUD");
+            Require(countInCategory(menu, "Display") == 5U &&
+                        countInSubPage(menu, "Display", "hud") == 4U,
+                    "dual-screen hud_mode: Display has 5 top-level rows and 4 HUD sub-page rows");
+            Require(FormatHudSubPageSummary(menu) == "Normal",
+                    "hud_mode summary: Standard mode shows HUD size 'Normal'");
+            (void)menu.SetRowValue("hud_mode", 1);
+            Require(FormatHudSubPageSummary(menu) == "Pro",
+                    "hud_mode summary: Pro mode shows 'Pro'");
+            (void)menu.SetRowValue("hud_mode", 2);
+            Require(FormatHudSubPageSummary(menu) == "Master",
+                    "hud_mode summary: Master mode shows 'Master'");
+            Require(countInCategory(menu, "Camera") == 4U, "dual-screen: Camera has 4 rows with motion ON");
+            Require(countInCategory(menu, "System") == 5U, "dual-screen Mii+Updates: System has 5 top-level rows");
+            Require(countInSubPage(menu, "System", "updates") == 4U, "dual-screen Dev: System > Updates has 4 rows");
+            requireZeroScrollAllTabsAndSubPages(menu, "dual-screen-mii-dev");
+        }
+
+        // 4. Unbounded lists (Cheats > 8 entries, Advanced with settings_menu_all) show scrollbar ONLY on that tab.
+        {
+            StandardPlacementProfile prof{};
+            prof.SingleScreen = true;
+            prof.HasHudOverlay = true;
+            prof.ShowMotionSettings = true;
+            prof.HasRumble = true;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+            prof.GatewayCheatCount = 12U;
+
+            auto raw = makeFullRawRows(true, true, true, false);
+            for (size_t idx = 0U; idx < 12U; ++idx) {
+                raw.push_back(makeBoolRow("gw_cheat_" + std::to_string(idx),
+                                          "Cheat " + std::to_string(idx + 1U), false, 0U));
+            }
+            for (size_t idx = 0U; idx < 10U; ++idx) {
+                raw.push_back(makeBoolRow("dev_adv_" + std::to_string(idx),
+                                          "Dev opt " + std::to_string(idx + 1U), false, 0U));
+            }
+            std::vector<TitleRowPlacement> titleRows;
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, true)); // listAll = true -> Advanced shown
+            SyncCameraMotionSubrowVisibility(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            const size_t advRows = countInCategory(menu, "Advanced");
+            const size_t cheatRows = countInCategory(menu, "Cheats");
+            const size_t dispRows = countInCategory(menu, "Display");
+            Require(advRows >= 10U && cheatRows == 12U && dispRows == 5U,
+                    "listAll: Advanced exposes remaining developer rows while Display stays 5 rows");
+
+            const size_t maxRows = menu.MaxCategoryRowCount();
+            const auto disp720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, dispRows);
+            const auto cheat720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, cheatRows);
+            const auto adv1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, maxRows, advRows);
+            Require(!disp720.Scrollable && !disp720.ShowScrollbar && !disp720.ShowHeaderCounter,
+                    "overflow: non-scrolling Display hides scrollbar & header counter even when Cheats/Advanced scroll");
+            Require(cheat720.Scrollable && cheat720.ShowScrollbar && cheat720.ShowHeaderCounter &&
+                        adv1080.Scrollable && adv1080.ShowScrollbar && adv1080.ShowHeaderCounter,
+                    "overflow: Cheats (12) and Advanced (settings_menu_all) show scrollbar & header counter");
+        }
+
+        // 5. Complete 12-language i18n coverage + GB2312 / Big5 L1 CJK glyph validation for all new sub-page strings!
+        {
+            using namespace Sm3dlNativeGame;
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 30> kNewKeys{
+                "Frame rate",
+                "30 FPS",
+                "60 FPS",
+                "Graphics",
+                "HD textures",
+                "HUD",
+                "FPS counter",
+                "Rumble",
+                "Sticks & latency",
+                "Updates",
+                "Anti-aliasing (FXAA)",
+                "Remaster grading",
+                "Bloom",
+                "Ambient occlusion",
+                "2D artwork upscale",
+                "Show HUD",
+                "HUD relocation",
+                "Check for updates",
+                "Auto-check on launch",
+                "Version",
+                "Grade",
+                "2D upscale",
+                "Hidden",
+                "Shown",
+                "Update available",
+                "Restart ready",
+                "Reset section",
+                "Deadzones",
+                "Turn on Show HUD to adjust this setting",
+                "Frame rate, graphics, HD textures, HUD, and overlays",
+            };
+            for (const char* lang : kNonEnLangs) {
+                for (const char* key : kNewKeys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    const std::string msg =
+                        std::string("subpages i18n missing key '") + key + "' for " + lang;
+                    Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+                }
+                const std::string dzSum = TranslateUiDynamic("Deadzones 15% - Low", lang);
+                const std::string dzOnly = TranslateUiDynamic("Deadzones 0%", lang);
+                const std::string rstGfx = TranslateUiDynamic("Reset Graphics", lang);
+                const std::string rstHudBody = TranslateUiDynamic("Reset all HUD settings to defaults?", lang);
+                Require(dzSum != "Deadzones 15% - Low" &&
+                            dzOnly != "Deadzones 0%" &&
+                            rstGfx != "Reset Graphics" &&
+                            rstHudBody != "Reset all HUD settings to defaults?",
+                        (std::string("subpages dynamic i18n failed for ") + lang).c_str());
+            }
+            // Verify dead visual_style keys are cleaned up.
+            Require(TranslateUiText("Visual style", "de") == nullptr,
+                    "visual_style i18n keys removed cleanly");
+            // Verify EVERY zh-Hans and zh-Hant character in the full UI corpus sits inside GB2312 / Big5 L1!
+            auto checkCjkRange = [](const std::string& utf8, const uint16_t* ranges, const char* tag) {
+                size_t i = 0U;
+                while (i < utf8.size()) {
+                    const uint8_t b0 = static_cast<uint8_t>(utf8[i]);
+                    uint32_t cp = 0U;
+                    if (b0 < 0x80U) {
+                        cp = b0;
+                        ++i;
+                    } else if ((b0 & 0xE0U) == 0xC0U && i + 1U < utf8.size()) {
+                        cp = ((b0 & 0x1FU) << 6U) | (static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU);
+                        i += 2U;
+                    } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < utf8.size()) {
+                        cp = ((b0 & 0x0FU) << 12U) |
+                             ((static_cast<uint8_t>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                             (static_cast<uint8_t>(utf8[i + 2U]) & 0x3FU);
+                        i += 3U;
+                    } else {
+                        ++i;
+                        continue;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        Require(CjkRangeContainsCodepoint(ranges, cp), tag);
+                    }
+                }
+            };
+            checkCjkRange(CollectUiGlyphCorpus("zh-Hans"), Gb2312SimplifiedChineseRanges(),
+                          "subpages i18n: every zh-Hans hanzi must be in GB2312");
+            checkCjkRange(CollectUiGlyphCorpus("zh-Hant"), Big5CommonTraditionalChineseRanges(),
+                          "subpages i18n: every zh-Hant hanzi must be in Big5 Level 1");
+        }
+    }
+
+    // Rewind Snapshot Filmstrip: seconds/minutes interval clamping + legacy fallback,
+    // maxKeep default=10, Custom Interval modal state machine, 720p & 1080p filmstrip
+    // layout zero-overflow verification, timestamps, and 12-language CJK i18n.
+    {
+        // 1. Clamping, parsing, legacy autosave_interval_min backwards compatibility, and formatting.
+        Require(ClampAutoSaveIntervalSeconds(-5) == 0 &&
+                    ClampAutoSaveIntervalSeconds(0) == 0 &&
+                    ClampAutoSaveIntervalSeconds(1) == 5 &&
+                    ClampAutoSaveIntervalSeconds(4) == 5 &&
+                    ClampAutoSaveIntervalSeconds(5) == 5 &&
+                    ClampAutoSaveIntervalSeconds(90) == 90 &&
+                    ClampAutoSaveIntervalSeconds(3600) == 3600 &&
+                    ClampAutoSaveIntervalSeconds(9999) == 3600,
+                "rewind: ClampAutoSaveIntervalSeconds enforces 0=Off, 5s floor, 3600s max");
+
+        Require(ParseAutoSaveIntervalSeconds(std::nullopt, std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalSeconds("0", std::nullopt) == 0 &&
+                    ParseAutoSaveIntervalSeconds("off", "5") == 0 &&
+                    ParseAutoSaveIntervalSeconds("1", std::nullopt) == 5 &&
+                    ParseAutoSaveIntervalSeconds("4", std::nullopt) == 5 &&
+                    ParseAutoSaveIntervalSeconds("15", std::nullopt) == 15 &&
+                    ParseAutoSaveIntervalSeconds("90", "5") == 90 &&
+                    ParseAutoSaveIntervalSeconds("4500", std::nullopt) == 3600 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "1") == 60 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "3") == 180 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "5") == 300 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "10") == 600 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "0") == 0 &&
+                    ParseAutoSaveIntervalSeconds(std::nullopt, "99") == 3600,
+                "rewind: ParseAutoSaveIntervalSeconds supports seconds, 5s floor, and legacy autosave_interval_min fallback");
+
+        Require(FormatAutoSaveIntervalShort(0) == "Off" &&
+                    FormatAutoSaveIntervalShort(5) == "5s" &&
+                    FormatAutoSaveIntervalShort(15) == "15s" &&
+                    FormatAutoSaveIntervalShort(60) == "1m" &&
+                    FormatAutoSaveIntervalShort(90) == "1m 30s" &&
+                    FormatAutoSaveIntervalShort(600) == "10m" &&
+                    FormatAutoSaveIntervalShort(3600) == "60m",
+                "rewind: FormatAutoSaveIntervalShort formats clean compact labels");
+
+        // Preset stepping (including stepping cleanly from custom non-preset intervals).
+        Require(StepAutoSaveIntervalPreset(0, 1) == 10 &&
+                    StepAutoSaveIntervalPreset(10, 1) == 15 &&
+                    StepAutoSaveIntervalPreset(15, 1) == 30 &&
+                    StepAutoSaveIntervalPreset(30, 1) == 60 &&
+                    StepAutoSaveIntervalPreset(600, 1) == 0 &&
+                    StepAutoSaveIntervalPreset(0, -1) == 600 &&
+                    StepAutoSaveIntervalPreset(45, 1) == 60 &&
+                    StepAutoSaveIntervalPreset(45, -1) == 30 &&
+                    StepAutoSaveIntervalPreset(90, 1) == 120 &&
+                    StepAutoSaveIntervalPreset(90, -1) == 60,
+                "rewind: StepAutoSaveIntervalPreset cycles presets cleanly from both preset and custom values");
+
+        // 2. Max snapshots kept (1..20, default 10).
+        Require(ParseAutoSaveMaxKeep(std::nullopt) == 10 &&
+                    ParseAutoSaveMaxKeep("") == 10 &&
+                    ParseAutoSaveMaxKeep("abc") == 10 &&
+                    ParseAutoSaveMaxKeep("0") == 10 &&
+                    ParseAutoSaveMaxKeep("1") == 1 &&
+                    ParseAutoSaveMaxKeep("3") == 3 &&
+                    ParseAutoSaveMaxKeep("10") == 10 &&
+                    ParseAutoSaveMaxKeep("20") == 20 &&
+                    ParseAutoSaveMaxKeep("99") == 20 &&
+                    AutoSaveMaxKeepForChoiceIndex(AutoSaveMaxKeepChoiceIndex(10)) == 10 &&
+                    AutoSaveMaxKeepForChoiceIndex(0) == 3 &&
+                    AutoSaveMaxKeepForChoiceIndex(4) == 20,
+                "rewind: ParseAutoSaveMaxKeep defaults to 10 and clamps cleanly to 1..20");
+
+        // 3. Custom Interval modal state machine (Minutes 0..60, Seconds 0..55 in 5s steps, safe 5s floor).
+        {
+            AutoSaveCustomModalState modal;
+            modal.OpenWithSeconds(0);
+            Require(modal.Open() && modal.Minutes == 0 && modal.Seconds == 0 &&
+                        modal.TotalSeconds() == 0,
+                    "custom modal: opens at 0m 00s (Off)");
+            // WaitRelease clears on neutral frame.
+            Buttons neutral{};
+            Require(modal.Update(neutral, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Pending &&
+                        !modal.WaitRelease,
+                    "custom modal: clears WaitRelease on neutral sample");
+            // Switch to Seconds column (Right) and step Up -> 5s, Up -> 10s, Up -> 15s.
+            Buttons rightBtn{}; rightBtn.Right = true;
+            (void)modal.Update(rightBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.FocusedColumn == 1, "custom modal: Right focuses Seconds column");
+            Buttons upBtn{}; upBtn.Up = true;
+            for (int k = 0; k < 3; ++k) {
+                (void)modal.Update(upBtn, 1.0 / 60.0);
+                (void)modal.Update(neutral, 1.0 / 60.0);
+            }
+            Require(modal.Minutes == 0 && modal.Seconds == 15 && modal.TotalSeconds() == 15,
+                    "custom modal: Seconds steps in 5s increments (0 -> 5 -> 10 -> 15)");
+            // Switch back to Minutes (Left) and step Up -> 1m 15s = 75s.
+            Buttons leftBtn{}; leftBtn.Left = true;
+            (void)modal.Update(leftBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            (void)modal.Update(upBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.Minutes == 1 && modal.Seconds == 15 && modal.TotalSeconds() == 75,
+                    "custom modal: Minutes + Seconds combine to 75s (1m 15s)");
+            // Wrap down from 1 -> 0 -> 60 forces Seconds = 0 (max 3600s).
+            Buttons downBtn{}; downBtn.Down = true;
+            (void)modal.Update(downBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            (void)modal.Update(downBtn, 1.0 / 60.0);
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Require(modal.Minutes == 60 && modal.Seconds == 0 && modal.TotalSeconds() == 3600,
+                    "custom modal: 60 minutes clamps Seconds to 0 (max 3600s)");
+            // Confirm with A.
+            Buttons aBtn{}; aBtn.A = true;
+            Require(modal.Update(aBtn, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Confirmed,
+                    "custom modal: A confirms chosen interval");
+            // Open with 90s and cancel with B.
+            modal.OpenWithSeconds(90);
+            Require(modal.Minutes == 1 && modal.Seconds == 30 && modal.TotalSeconds() == 90,
+                    "custom modal: OpenWithSeconds(90) loads 1m 30s");
+            (void)modal.Update(neutral, 1.0 / 60.0);
+            Buttons bBtn{}; bBtn.B = true;
+            Require(modal.Update(bBtn, 1.0 / 60.0) == AutoSaveCustomModalState::Action::Cancelled,
+                    "custom modal: B cancels without applying");
+        }
+
+        // 4. Rewind filmstrip layout geometry & zero-overflow proof at BOTH 720p and 1080p!
+        {
+            for (const size_t maxCatRows : {size_t{6U}, size_t{7U}, size_t{8U}}) {
+                const auto checkRes = [&](float w, float h, const char* tag) {
+                    const auto m = ComputeMenuLayoutMetrics(w, h, true, maxCatRows, 3U);
+                    const float contentX = std::round((w - m.PanelWidth) * 0.5F) + m.SidebarWidth;
+                    const float contentW = m.PanelWidth - m.SidebarWidth;
+                    const float contentPadX = std::round(contentW * 0.042F);
+                    const float rowLeft = contentX + contentPadX;
+                    const float rowRight = contentX + contentW - contentPadX;
+                    const float rowsTop = std::round((h - m.PanelHeight) * 0.5F) + m.HeaderHeight + m.ListPadY;
+                    const auto rw = ComputeRewindFilmstripLayout(rowLeft, rowRight, rowsTop, m, h);
+                    const float aspect = rw.HeroCardH > 0.0F ? (rw.HeroCardW / rw.HeroCardH) : 0.0F;
+                    Require(!m.Scrollable && !m.ShowScrollbar && !m.ShowHeaderCounter &&
+                                rw.FitsWithoutOverflow &&
+                                aspect > 1.75F && aspect < 1.80F &&
+                                rw.HeroBottom <= rw.ControlRowY[0] &&
+                                rw.ControlRowY[1] + rw.ControlRowHeight <= rw.ViewportBottom + 1.0F,
+                            (std::string("rewind layout ") + tag + " must fit with 16:9 hero & zero scrollbar").c_str());
+                    if (maxCatRows == 7U) {
+                        std::printf("sm3dl_native_settings_menu_tests: rewind layout %s hero=%.0fx%.0f side=%.0fx%.0f ctrlH=%.0f overflow=0\n",
+                                    tag, static_cast<double>(rw.HeroCardW), static_cast<double>(rw.HeroCardH),
+                                    static_cast<double>(rw.SideCardW), static_cast<double>(rw.SideCardH),
+                                    static_cast<double>(rw.ControlRowHeight));
+                    }
+                };
+                checkRes(1280.0F, 720.0F, "720p");
+                checkRes(1920.0F, 1080.0F, "1080p");
+            }
+        }
+
+        // 5. Rewind timestamp formatter & 12-language translations (including GB2312 / Big5 L1!).
+        {
+            Require(FormatRewindSnapshotTimestamp(2, 3, 35, 20, 11, 25, true) == "Just now - 03:35:20" &&
+                        FormatRewindSnapshotTimestamp(15, 3, 35, 20, 11, 25, true) == "15s ago - 03:35:20" &&
+                        FormatRewindSnapshotTimestamp(185, 3, 32, 15, 11, 25, true) == "3m ago - 03:32:15" &&
+                        FormatRewindSnapshotTimestamp(7200, 1, 35, 20, 11, 25, true) == "2h ago - 01:35:20",
+                    "rewind: FormatRewindSnapshotTimestamp produces exact relative + HH:MM:SS text");
+
+            using namespace Sm3dlNativeGame;
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 14> kRewindKeys{
+                "Rewind",
+                "Latest",
+                "Custom",
+                "Custom interval",
+                "Minutes",
+                "Seconds",
+                "Apply",
+                "Minimum 5s when enabled",
+                "Snapshots kept",
+                "Maximum rolling rewind snapshots kept on disk",
+                "No rewind snapshots yet",
+                "Delete snapshot",
+                "Copy Rewind snapshot to slot",
+                "Copy Rewind snapshot",
+            };
+            for (const char* lang : kNonEnLangs) {
+                for (const char* key : kRewindKeys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    const std::string msg =
+                        std::string("rewind i18n missing key '") + key + "' for " + lang;
+                    Require(tr != nullptr && tr[0] != '\0', msg.c_str());
+                }
+                const std::string secAgo = TranslateUiDynamic("15s ago - 03:35:20", lang);
+                const std::string justDash = TranslateUiDynamic("Just now - 03:35:20", lang);
+                const std::string every = TranslateUiDynamic("Every 1m 30s", lang);
+                const std::string copiedSnap = TranslateUiDynamic("Copied snapshot to Slot 1", lang);
+                const std::string ovrSnap = TranslateUiDynamic("Overwrite Slot 1 with Rewind snapshot?", lang);
+                Require(secAgo != "15s ago - 03:35:20" &&
+                            justDash != "Just now - 03:35:20" &&
+                            every != "Every 1m 30s" &&
+                            copiedSnap != "Copied snapshot to Slot 1" &&
+                            ovrSnap != "Overwrite Slot 1 with Rewind snapshot?",
+                        (std::string("rewind dynamic i18n failed for ") + lang).c_str());
+            }
+        }
+
+        // 6. Localized manual savestate & older-day Rewind timestamps across all 12 languages.
+        {
+            using namespace Sm3dlNativeGame;
+            const std::string slotSameDay = FormatSavestateSlotTimestamp(14, 32, 11, 22, true);
+            const std::string slotOtherDay = FormatSavestateSlotTimestamp(14, 32, 11, 22, false);
+            const std::string rewindOlderDay = FormatRewindSnapshotTimestamp(90000, 14, 32, 0, 11, 22, false);
+            Require(slotSameDay == "Saved  14:32" &&
+                        slotOtherDay == "Saved  Dec 22" &&
+                        rewindOlderDay == "Saved - Dec 22 14:32",
+                    "savestate i18n: canonical English savestate & older-day rewind timestamps match");
+
+            // English stays untouched.
+            Require(TranslateUiDynamic(slotSameDay, "en") == "Saved  14:32" &&
+                        TranslateUiDynamic(slotOtherDay, "en") == "Saved  Dec 22" &&
+                        TranslateUiDynamic(rewindOlderDay, "en") == "Saved - Dec 22 14:32" &&
+                        std::string(TranslateUiCStr("Saved", "en")) == "Saved",
+                    "savestate i18n: English timestamps preserve canonical formatting");
+
+            // Exact spot checks across representative European & CJK locales.
+            Require(TranslateUiDynamic(slotOtherDay, "fr") == "Enregistr\xC3\xA9  22/12" &&
+                        TranslateUiDynamic(slotSameDay, "fr") == "Enregistr\xC3\xA9  14:32" &&
+                        TranslateUiDynamic(rewindOlderDay, "fr") == "Enregistr\xC3\xA9 - 22/12 14:32",
+                    "savestate i18n: French savestate & rewind timestamps use localized label + DD/MM");
+            Require(TranslateUiDynamic(slotOtherDay, "de") == "Gespeichert  22/12" &&
+                        TranslateUiDynamic(rewindOlderDay, "de") == "Gespeichert - 22/12 14:32",
+                    "savestate i18n: German savestate & rewind timestamps use localized label + DD/MM");
+            Require(TranslateUiDynamic(slotOtherDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF  12/22" &&
+                        TranslateUiDynamic(slotSameDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF  14:32" &&
+                        TranslateUiDynamic(rewindOlderDay, "ja") == "\xE4\xBF\x9D\xE5\xAD\x98\xE6\xB8\x88\xE3\x81\xBF - 12/22 14:32",
+                    "savestate i18n: Japanese savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "zh-Hans") == "\xE5\xB7\xB2\xE4\xBF\x9D\xE5\xAD\x98  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "zh-Hans") == "\xE5\xB7\xB2\xE4\xBF\x9D\xE5\xAD\x98 - 12/22 14:32",
+                    "savestate i18n: zh-Hans savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "zh-Hant") == "\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "zh-Hant") == "\xE5\xB7\xB2\xE5\x84\xB2\xE5\xAD\x98 - 12/22 14:32",
+                    "savestate i18n: zh-Hant savestate & rewind timestamps use localized label + MM/DD");
+            Require(TranslateUiDynamic(slotOtherDay, "ko") == "\xEC\xA0\x80\xEC\x9E\xA5\xEB\x90\xA8  12/22" &&
+                        TranslateUiDynamic(rewindOlderDay, "ko") == "\xEC\xA0\x80\xEC\x9E\xA5\xEB\x90\xA8 - 12/22 14:32",
+                    "savestate i18n: Korean savestate & rewind timestamps use localized label + MM/DD");
+
+            // Exhaustive check across all 11 non-English languages and all 12 months:
+            // zero English "Saved" or English month abbreviations may leak.
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 12> kEnMonths{
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            };
+            for (const char* lang : kNonEnLangs) {
+                const char* savedWord = TranslateUiText("Saved", lang);
+                Require(savedWord != nullptr && savedWord[0] != '\0' && std::string_view(savedWord) != "Saved",
+                        (std::string("savestate i18n: missing 'Saved' translation for ") + lang).c_str());
+                for (int m = 0; m < 12; ++m) {
+                    const std::string slotBadge = FormatSavestateSlotTimestamp(9, 5, m, 7, false);
+                    const std::string rewindBadge = FormatRewindSnapshotTimestamp(90000, 9, 5, 0, m, 7, false);
+                    const std::string trSlot = TranslateUiDynamic(slotBadge, lang);
+                    const std::string trRewind = TranslateUiDynamic(rewindBadge, lang);
+                    const bool leakedEnglish =
+                        trSlot.find("Saved") != std::string::npos ||
+                        trRewind.find("Saved") != std::string::npos ||
+                        trSlot.find(kEnMonths[static_cast<size_t>(m)]) != std::string::npos ||
+                        trRewind.find(kEnMonths[static_cast<size_t>(m)]) != std::string::npos;
+                    Require(!leakedEnglish,
+                            (std::string("savestate i18n: English token leaked for ") + lang).c_str());
+                }
+            }
+
+            // Verify zh-Hans & zh-Hant translated timestamp hanzi are inside GB2312 / Big5 L1 and UI corpus.
+            const auto checkHanziInRanges = [](const std::string& utf8, const uint16_t* ranges) -> bool {
+                size_t count = 0U;
+                for (size_t i = 0U; i < utf8.size();) {
+                    const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+                    uint32_t cp = 0U;
+                    if (b0 < 0x80U) {
+                        cp = b0;
+                        ++i;
+                    } else if ((b0 & 0xE0U) == 0xC0U && i + 1U < utf8.size()) {
+                        cp = ((b0 & 0x1FU) << 6U) | (static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU);
+                        i += 2U;
+                    } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < utf8.size()) {
+                        cp = ((b0 & 0x0FU) << 12U) |
+                             ((static_cast<unsigned char>(utf8[i + 1U]) & 0x3FU) << 6U) |
+                             (static_cast<unsigned char>(utf8[i + 2U]) & 0x3FU);
+                        i += 3U;
+                    } else {
+                        return false;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++count;
+                        if (!CjkRangeContainsCodepoint(ranges, cp)) {
+                            return false;
+                        }
+                    }
+                }
+                return count > 0U;
+            };
+            const std::string cnTs = TranslateUiDynamic(slotOtherDay, "zh-Hans");
+            const std::string twTs = TranslateUiDynamic(slotOtherDay, "zh-Hant");
+            Require(checkHanziInRanges(cnTs, Gb2312SimplifiedChineseRanges()) &&
+                        checkHanziInRanges(twTs, Big5CommonTraditionalChineseRanges()) &&
+                        CollectUiGlyphCorpus("zh-Hans").find(TranslateUiCStr("Saved", "zh-Hans")) != std::string::npos &&
+                        CollectUiGlyphCorpus("zh-Hant").find(TranslateUiCStr("Saved", "zh-Hant")) != std::string::npos,
+                    "savestate i18n: zh-Hans/zh-Hant timestamp hanzi covered by GB2312, Big5 L1, and UI corpus");
+        }
+    }
+
+    // Shared cutscene skip provider, controller state machine, input consumption,
+    // pill geometry (720p/1080p + bottom-right FPS clearance), and 12-language i18n.
+    {
+        using StarboardCtr::ApplyCutsceneSkipInputMask;
+        using StarboardCtr::ComputeCutsceneSkipPillLayout;
+        using StarboardCtr::CutsceneSkipController;
+        using StarboardCtr::CutsceneSkipFrameInput;
+        using StarboardCtr::CutsceneSkipFrameState;
+        using StarboardCtr::CutsceneSkipLabelKey;
+        using StarboardCtr::CutsceneSkipProvider;
+        using StarboardCtr::CutsceneSkipStatus;
+        using StarboardCtr::CutsceneSkipTriggerMode;
+        using StarboardCtr::ShouldConsumeCutsceneSkipPlus;
+
+        struct MockCutscene {
+            CutsceneSkipStatus Status{};
+            int QueryCalls = 0;
+            int TriggerCalls = 0;
+            bool AcceptTrigger = true;
+        };
+
+        const auto makeProvider = [](MockCutscene& mock, bool consumePlus = true) {
+            CutsceneSkipProvider provider{};
+            provider.UserData = &mock;
+            provider.ConsumePlusWhileActive = consumePlus;
+            provider.QueryStatus = [](void* ud) -> CutsceneSkipStatus {
+                auto& m = *static_cast<MockCutscene*>(ud);
+                ++m.QueryCalls;
+                return m.Status;
+            };
+            provider.TriggerSkip = [](void* ud) -> bool {
+                auto& m = *static_cast<MockCutscene*>(ud);
+                ++m.TriggerCalls;
+                return m.AcceptTrigger;
+            };
+            return provider;
+        };
+
+        // 0. Disabled provider is a safe zero-state no-op.
+        {
+            CutsceneSkipController ctrl;
+            CutsceneSkipProvider empty{};
+            Require(!empty.Enabled(), "cutscene skip: default provider is disabled");
+            const auto st = ctrl.Step(empty, {1.0, false, true, true});
+            Require(!st.Active && !st.Visible && !st.ConsumePlus && !st.TriggeredThisFrame,
+                    "cutscene skip: disabled provider stays idle");
+        }
+
+        // 1. PressPlus rising-edge gating: ignores already-held +, respects Waiting,
+        //    fires once on fresh press, never double-fires while held, supports pointer tap.
+        {
+            MockCutscene mock{};
+            mock.Status = {false, false, CutsceneSkipTriggerMode::PressPlus, 0.55F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 1.0;
+            constexpr double kDt = 1.0 / 60.0;
+            // Hold + BEFORE cutscene starts.
+            auto st = ctrl.Step(provider, {t, false, true, false});
+            Require(!st.Active && !st.ConsumePlus && mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: inactive before cutscene");
+
+            // Enter cutscene with Active=true, Waiting=true while + is STILL held.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.Active && st.Waiting && st.ConsumePlus && !st.TriggeredThisFrame &&
+                        mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: ignores + already held when entering cutscene");
+
+            // Continue holding + for several frames: still must NOT trigger.
+            for (int i = 0; i < 6; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+            }
+            Require(mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: continued pre-held + never triggers");
+
+            // Waiting=false suppresses trigger even on fresh press.
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false}); // release
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false}); // press while Waiting=false
+            Require(mock.TriggerCalls == 0 && st.ConsumePlus,
+                    "cutscene skip PressPlus: Waiting=false blocks trigger while consuming +");
+
+            // Transition Waiting false -> true while + is held: still ignored!
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.TriggerCalls == 0,
+                    "cutscene skip PressPlus: ignores + held across Waiting false->true");
+
+            // Release +, then fresh press -> fires ONCE and enters Skipping feedback.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(std::string_view(CutsceneSkipLabelKey(st)) == "Skip",
+                    "cutscene skip PressPlus: label key is 'Skip'");
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.TriggeredThisFrame && st.TriggerAcceptedThisFrame &&
+                        mock.TriggerCalls == 1 && st.Skipping &&
+                        std::string_view(CutsceneSkipLabelKey(st)) == "Skipping...",
+                    "cutscene skip PressPlus: fresh press fires once and switches to 'Skipping...'");
+
+            // Holding + after triggering must never double-fire.
+            for (int i = 0; i < 5; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame,
+                        "cutscene skip PressPlus: holding + after fire never double-fires");
+            }
+            Require(mock.TriggerCalls == 1, "cutscene skip PressPlus: exact single trigger call");
+
+            // Release + and verify Start swallow stays latched until release after cutscene ends.
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            constexpr uint32_t kStartMask = 1U << 3U;
+            uint32_t hidBtns = kStartMask | (1U << 0U);
+            ApplyCutsceneSkipInputMask(hidBtns, kStartMask, st);
+            Require(ShouldConsumeCutsceneSkipPlus(st) && (hidBtns & kStartMask) == 0U &&
+                        (hidBtns & (1U << 0U)) != 0U,
+                    "cutscene skip PressPlus: swallow stays latched until + is released");
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(!ShouldConsumeCutsceneSkipPlus(st),
+                    "cutscene skip PressPlus: swallow clears immediately after + release");
+
+            // Pointer tap triggers in PressPlus mode when active and waiting.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, true});
+            Require(st.TriggeredThisFrame && mock.TriggerCalls == 2,
+                    "cutscene skip PressPlus: touch tap triggers skip cleanly");
+        }
+
+        // 2. HoldPlus: smooth accumulation, early release cancel, single fire at 100%,
+        //    re-arm after release, reset on cutscene end, and ConsumePlusWhileActive=false.
+        {
+            MockCutscene mock{};
+            mock.Status = {true, true, CutsceneSkipTriggerMode::HoldPlus, 0.50F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 10.0;
+            constexpr double kDt = 0.05; // 50 ms steps (within 100 ms clamp)
+            auto st = ctrl.Step(provider, {t, false, false, false});
+            Require(std::string_view(CutsceneSkipLabelKey(st)) == "Hold to skip" &&
+                        st.HoldProgress == 0.0F,
+                    "cutscene skip HoldPlus: initial state and 'Hold to skip' label");
+
+            // Hold for 0.25s (50%) -> smooth monotonic progress, no trigger yet.
+            float prevProg = 0.0F;
+            for (int i = 0; i < 5; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(st.HoldProgress > prevProg && st.HoldProgress < 1.0F && !st.TriggeredThisFrame,
+                        "cutscene skip HoldPlus: monotonic progress accumulation before 100%");
+                prevProg = st.HoldProgress;
+            }
+            Require(std::abs(st.HoldProgress - 0.50F) < 0.02F && mock.TriggerCalls == 0,
+                    "cutscene skip HoldPlus: ~50% progress after half hold duration");
+
+            // Early release cancels cleanly back to 0.0 without triggering.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.HoldProgress == 0.0F && mock.TriggerCalls == 0,
+                    "cutscene skip HoldPlus: early release resets progress to 0");
+
+            // Full fresh hold (10 * 0.05s = 0.50s) triggers ONCE at 100%.
+            for (int i = 0; i < 9; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame, "cutscene skip HoldPlus: does not fire before 100%");
+            }
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.TriggeredThisFrame && st.TriggerAcceptedThisFrame &&
+                        st.HoldProgress == 1.0F && mock.TriggerCalls == 1 && st.Skipping,
+                    "cutscene skip HoldPlus: fires once at 100% hold");
+
+            // Keep holding + past 100% for another 1.0s: must NEVER double-fire.
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+                Require(!st.TriggeredThisFrame && st.HoldProgress == 0.0F,
+                        "cutscene skip HoldPlus: continued hold past 100% never double-fires");
+            }
+            Require(mock.TriggerCalls == 1, "cutscene skip HoldPlus: still 1 trigger while held");
+
+            // Release + -> cleanly re-armed; another full 0.50s hold triggers a second time.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            for (int i = 0; i < 10; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, true, false});
+            }
+            Require(mock.TriggerCalls == 2 && st.TriggeredThisFrame,
+                    "cutscene skip HoldPlus: release cleanly re-arms for next full hold");
+
+            // Cutscene exit mid-hold resets progress cleanly; dt jump is clamped.
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false}); // release to re-arm
+            t += 5.0; // huge sleep/resume jump while pressing + -> clamped to 0.10s (20%, NOT 100%)
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.TriggerCalls == 2 && st.HoldProgress > 0.15F && st.HoldProgress < 0.25F,
+                    "cutscene skip HoldPlus: huge dt jump clamped so resume cannot instant-skip");
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(st.HoldProgress == 0.0F && !st.Active,
+                    "cutscene skip HoldPlus: cutscene end resets hold progress");
+
+            // ConsumePlusWhileActive = false leaves guest Start untouched.
+            const auto passthroughProvider = makeProvider(mock, false);
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            st = ctrl.Step(passthroughProvider, {t, false, true, false});
+            constexpr uint32_t kStartMask = 1U << 3U;
+            uint32_t hidBtns = kStartMask;
+            ApplyCutsceneSkipInputMask(hidBtns, kStartMask, st);
+            Require(!st.ConsumePlus && (hidBtns & kStartMask) == kStartMask,
+                    "cutscene skip: ConsumePlusWhileActive=false preserves guest Start bit");
+        }
+
+        // 3. Smooth fade-in/fade-out (zero 1-frame pop on scene cuts) & Settings suppression.
+        {
+            MockCutscene mock{};
+            mock.Status = {false, false, CutsceneSkipTriggerMode::HoldPlus, 0.55F};
+            const auto provider = makeProvider(mock, true);
+            CutsceneSkipController ctrl;
+
+            double t = 20.0;
+            constexpr double kDt = 1.0 / 60.0;
+            (void)ctrl.Step(provider, {t, false, false, false});
+
+            // 1-frame transient Active && Waiting blip on scene cut -> MUST stay invisible!
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            t += kDt;
+            auto st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.Alpha == 0.0F && !st.Visible,
+                    "cutscene skip fade: 1-frame scene-cut blip never pops visibly");
+
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, false, false});
+            Require(st.Alpha == 0.0F && !st.Visible,
+                    "cutscene skip fade: returns cleanly to zero after 1-frame blip");
+
+            // Sustained cutscene ramps alpha smoothly 0 -> 1 over ~0.25s.
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            float lastAlpha = 0.0F;
+            bool sawPartialAlpha = false;
+            for (int i = 0; i < 30; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+                Require(st.Alpha >= lastAlpha, "cutscene skip fade: fade-in alpha is monotonic");
+                if (st.Alpha > 0.05F && st.Alpha < 0.95F) sawPartialAlpha = true;
+                lastAlpha = st.Alpha;
+            }
+            Require(sawPartialAlpha && st.Visible && st.Alpha >= 0.99F,
+                    "cutscene skip fade: reaches full alpha smoothly with intermediate frames");
+
+            // Cutscene end fades out smoothly 1 -> 0 while preserving mode/label.
+            mock.Status.Active = false;
+            mock.Status.Waiting = false;
+            bool sawPartialFadeOut = false;
+            for (int i = 0; i < 20; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+                if (st.Alpha > 0.05F && st.Alpha < 0.95F) {
+                    sawPartialFadeOut = true;
+                    Require(st.Visible && st.Mode == CutsceneSkipTriggerMode::HoldPlus,
+                            "cutscene skip fade: preserves last mode while fading out");
+                }
+            }
+            Require(sawPartialFadeOut && !st.Visible && st.Alpha == 0.0F,
+                    "cutscene skip fade: fades out smoothly to 0");
+
+            // Settings / host modal suppression: QueryStatus MUST NOT be called!
+            mock.Status.Active = true;
+            mock.Status.Waiting = true;
+            for (int i = 0; i < 25; ++i) {
+                t += kDt;
+                st = ctrl.Step(provider, {t, false, false, false});
+            }
+            Require(st.Visible && st.Alpha >= 0.99F, "cutscene skip suppress: visible before Settings");
+            const int queriesBeforeSuppress = mock.QueryCalls;
+            t += kDt;
+            st = ctrl.Step(provider, {t, true, true, false}); // Suppressed=true, PlusHeld=true
+            Require(mock.QueryCalls == queriesBeforeSuppress && !st.Visible && st.Alpha == 0.0F &&
+                        !st.ConsumePlus && mock.TriggerCalls == 0,
+                    "cutscene skip suppress: Settings open suppresses pill and skips QueryStatus");
+            t += kDt;
+            st = ctrl.Step(provider, {t, true, true, false});
+            Require(mock.QueryCalls == queriesBeforeSuppress,
+                    "cutscene skip suppress: QueryStatus stays uncalled while suppressed");
+            // Unsuppress while + is still held -> must NOT fire on exit from Settings!
+            mock.Status.Mode = CutsceneSkipTriggerMode::PressPlus;
+            t += kDt;
+            st = ctrl.Step(provider, {t, false, true, false});
+            Require(mock.QueryCalls == queriesBeforeSuppress + 1 && mock.TriggerCalls == 0,
+                    "cutscene skip suppress: holding + while closing Settings never triggers skip");
+        }
+
+        // 4. Pill geometry at 720p & 1080p: safe margins and bottom-right FPS clearance.
+        {
+            const auto checkGeom = [&](float w, float h) {
+                // Match ComputeCornerHudPillMetrics(h).
+                const float fpsFont = std::max(14.0F, std::round(h / 40.0F));
+                const float fpsPadY = std::round(fpsFont * 0.22F);
+                const float fpsPillH = fpsFont + fpsPadY * 2.0F;
+                const float fpsMarginY = std::round(h * 0.010F);
+                const float fpsGap = std::round(h * 0.008F);
+                const auto plain = ComputeCutsceneSkipPillLayout(w, h, 120.0F * (h / 720.0F), 1.0F, false);
+                const auto withFps = ComputeCutsceneSkipPillLayout(
+                    w, h, 120.0F * (h / 720.0F), 1.0F, true, fpsPillH, fpsMarginY, fpsGap);
+                const auto withFpsDefaults = ComputeCutsceneSkipPillLayout(
+                    w, h, 120.0F * (h / 720.0F), 1.0F, true);
+                const float fpsTop = h - fpsMarginY - fpsPillH;
+                Require(plain.Valid() && plain.X >= 0.0F && plain.Y >= 0.0F &&
+                            plain.X + plain.W <= w && plain.Y + plain.H <= h,
+                        "cutscene skip layout: pill fits cleanly inside viewport");
+                Require(withFps.Valid() && (withFps.Y + withFps.H) < fpsTop &&
+                            withFps.Y < plain.Y &&
+                            withFpsDefaults.Valid() && (withFpsDefaults.Y + withFpsDefaults.H) < fpsTop,
+                        "cutscene skip layout: lifts cleanly above bottom-right FPS pill");
+                Require(plain.ContainsPoint(plain.BadgeCenterX, plain.BadgeCenterY) &&
+                            !plain.ContainsPoint(plain.X - 2.0F, plain.Y),
+                        "cutscene skip layout: ContainsPoint hit-test accurate");
+            };
+            checkGeom(1280.0F, 720.0F);
+            checkGeom(1920.0F, 1080.0F);
+        }
+
+        // 5. Complete 12-language pure-ASCII i18n & GB2312 / Big5 L1 CJK coverage.
+        {
+            using Sm3dlNativeGame::Big5CommonTraditionalChineseRanges;
+            using Sm3dlNativeGame::CjkRangeContainsCodepoint;
+            using Sm3dlNativeGame::CollectUiGlyphCorpus;
+            using Sm3dlNativeGame::Gb2312SimplifiedChineseRanges;
+            using Sm3dlNativeGame::TranslateUiCStr;
+            using Sm3dlNativeGame::TranslateUiText;
+
+            constexpr std::array<const char*, 3> kSkipKeys = {
+                "Skip", "Hold to skip", "Skipping...",
+            };
+            constexpr std::array<const char*, 11> kNonEnLangs = {
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            for (const char* key : kSkipKeys) {
+                Require(TranslateUiText(key, "en") == nullptr &&
+                            std::string_view(TranslateUiCStr(key, "en")) == key,
+                        "cutscene skip i18n: English returns pass-through");
+                for (const char* lang : kNonEnLangs) {
+                    const char* tr = TranslateUiText(key, lang);
+                    Require(tr != nullptr && tr[0] != '\0' && std::string_view(tr) != key,
+                            (std::string("cutscene skip i18n: missing translation for '") + key +
+                             "' in " + lang).c_str());
+                }
+            }
+
+            const auto checkHanziCovered = [](const char* utf8, const uint16_t* ranges) -> bool {
+                if (utf8 == nullptr) return false;
+                const auto* p = reinterpret_cast<const unsigned char*>(utf8);
+                size_t hanzi = 0U;
+                while (*p != 0U) {
+                    uint32_t cp = 0U;
+                    if (*p < 0x80U) {
+                        cp = *p++;
+                    } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                             (static_cast<uint32_t>(p[1]) & 0x3FU);
+                        p += 2;
+                    } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                             ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                             (static_cast<uint32_t>(p[2]) & 0x3FU);
+                        p += 3;
+                    } else {
+                        return false;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++hanzi;
+                        if (!CjkRangeContainsCodepoint(ranges, cp)) return false;
+                    }
+                }
+                return hanzi > 0U;
+            };
+
+            const std::string cnCorpus = CollectUiGlyphCorpus("zh-Hans");
+            const std::string twCorpus = CollectUiGlyphCorpus("zh-Hant");
+            for (const char* key : kSkipKeys) {
+                const char* cn = TranslateUiText(key, "zh-Hans");
+                const char* tw = TranslateUiText(key, "zh-Hant");
+                Require(checkHanziCovered(cn, Gb2312SimplifiedChineseRanges()) &&
+                            cnCorpus.find(cn) != std::string::npos,
+                        "cutscene skip i18n: zh-Hans covered by GB2312 and UI glyph corpus");
+                Require(checkHanziCovered(tw, Big5CommonTraditionalChineseRanges()) &&
+                            twCorpus.find(tw) != std::string::npos,
+                        "cutscene skip i18n: zh-Hant covered by Big5 L1 and UI glyph corpus");
+            }
         }
     }
 

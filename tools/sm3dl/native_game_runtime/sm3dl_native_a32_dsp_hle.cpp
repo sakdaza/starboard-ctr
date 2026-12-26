@@ -276,7 +276,12 @@ bool NativeA32DspHle::ProcessFrame(
     const bool observeHaptics = StarboardCtr::HdRumble::ShouldObserveDspVoices();
     const auto musicWaveHashes = StarboardCtr::GetTitleHooks().DspMusicWaveHashes;
     constexpr float kMinHapticGainPeak = 0.025F;
-    constexpr uint8_t kDeferredHapticTtlTicks = 4U;
+    // Hold newly queued zero-gain voices for up to ~78 ms (16 DSP ticks at
+    // 4.89 ms/tick) so 30 Hz engines (such as Mercury Engine, which starts SFX
+    // voices click-free at 0 gain on frame N and writes spatialized stereo gain
+    // on frame N+1 ~33 ms / ~7 DSP ticks later) do not expire before gain
+    // arrives. 60 Hz engines still emit immediately on the first non-zero tick.
+    constexpr uint8_t kDeferredHapticTtlTicks = 16U;
     const auto computeVoiceHash = [&](size_t sourceIndex,
                                       uint32_t physicalAddress,
                                       uint32_t sampleLength,
@@ -622,6 +627,47 @@ bool NativeA32DspHle::ProcessFrame(
         return false;
     }
     return true;
+}
+
+struct NativeA32DspHle::RawStateSnapshot {
+    std::vector<NativeA32DspPhysicalRegion> PhysicalRegions;
+    std::vector<AudioCore::HLE::Source> Sources;
+    AudioCore::HLE::Mixers Mixers;
+};
+
+std::shared_ptr<NativeA32DspHle::RawStateSnapshot>
+NativeA32DspHle::CaptureRawStateSnapshot() const {
+    auto snapshot = std::make_shared<RawStateSnapshot>();
+    snapshot->PhysicalRegions = mImpl->PhysicalRegions;
+    snapshot->Sources.reserve(mImpl->Sources.size());
+    for (const auto& source : mImpl->Sources) {
+        snapshot->Sources.emplace_back(source);
+        snapshot->Sources.back().SetMemoryResolver({});
+    }
+    snapshot->Mixers = mImpl->Mixers;
+    return snapshot;
+}
+
+nlohmann::json NativeA32DspHle::EncodeRawStateSnapshot(
+    const RawStateSnapshot& snapshot, bool binaryCurrentBuffer) {
+    nlohmann::json regions = nlohmann::json::array();
+    for (const auto& region : snapshot.PhysicalRegions) {
+        regions.push_back({
+            {"physical_address", region.PhysicalAddress},
+            {"virtual_address", region.VirtualAddress},
+            {"size", region.Size},
+        });
+    }
+    nlohmann::json sources = nlohmann::json::array();
+    for (const auto& source : snapshot.Sources) {
+        sources.push_back(source.CaptureState(binaryCurrentBuffer));
+    }
+    return {
+        {"schema", "sm3dl_native_dsp_hle_v1"},
+        {"physical_regions", std::move(regions)},
+        {"sources", std::move(sources)},
+        {"mixers", snapshot.Mixers.CaptureState()},
+    };
 }
 
 nlohmann::json NativeA32DspHle::CaptureState(bool binaryCurrentBuffer) const {

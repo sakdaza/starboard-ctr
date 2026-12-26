@@ -872,6 +872,46 @@ void TestMaterializedSpanReadback() {
             "unknown completion returns nullopt");
 }
 
+void TestCopyDisplayTransferPlan() {
+    gSection = "copy display transfer plan";
+    const std::array<PicaTextureCopyReference, 1> refs{{{7U, 3U, 0x18000000U, 240U * 400U * 4U}}};
+    PicaDisplayTransferView view;
+    view.InputPhysicalAddress = 0x18000000U;
+    view.OutputPhysicalAddress = 0x18100000U;
+    view.InputWidth = 240U;
+    view.InputHeight = 400U;
+    view.Flags = 0x01000020U | (2U << 8U) | (2U << 12U); // 2x1, GX RGB565, tiled -> tiled
+    CopyDisplayTransferPlan plan;
+    std::string error;
+    Require(!PlanCopyDisplayTransfer(view, plan, &error), "a transfer without copy references was planned");
+    view.InputCopyReferences = refs;
+    Require(PlanCopyDisplayTransfer(view, plan, &error), "eligible 2x1 copy transfer was rejected");
+    Require(plan.OutputWidth == 120U && plan.OutputHeight == 400U && plan.HorizontalShift == 1U &&
+                plan.VerticalShift == 0U && plan.Linear,
+            "2x1 downscale shape");
+    Require(plan.FramebufferFormat == 3U && plan.Source.NativeFormat == 3U, "GX RGB565 maps to colorbuffer 3");
+    Require(plan.Source.Width == 240U && plan.Source.Height == 400U &&
+                plan.Source.PhysicalAddress == 0x18000000U && plan.Source.CopyReferences.size() == 1U,
+            "source view carries the copy references");
+    Require(plan.OutputSpan.SourceAddress == 0x18100000U && plan.OutputSpan.DestinationAddress == 0x18100000U &&
+                plan.OutputSpan.ByteCount == 120U * 400U * 2U,
+            "output surface describes itself 1:1");
+    view.Flags = 0x02000020U; // 2x2 RGBA8
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && plan.OutputWidth == 120U && plan.OutputHeight == 200U &&
+                plan.VerticalShift == 1U && plan.OutputSpan.ByteCount == 120U * 200U * 4U,
+            "2x2 downscale shape");
+    view.Flags = 0x00000020U;
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && !plan.Linear && plan.OutputWidth == 240U,
+            "1:1 transfer copies nearest");
+    for (const uint32_t bad : {0x00000021U, 0x00000022U, 0x00000000U, 0x00001020U, 0x03000020U}) {
+        view.Flags = bad;
+        Require(!PlanCopyDisplayTransfer(view, plan, &error), "flipped/linear/format-changing transfer was planned");
+    }
+    view.Flags = 0x01000020U;
+    view.InputWidth = 8U; // 8 >> 1 is not tile aligned
+    Require(!PlanCopyDisplayTransfer(view, plan, &error), "unaligned output was planned");
+}
+
 } // namespace
 
 int main() {
@@ -882,6 +922,7 @@ int main() {
     TestRowOrientationAgainstNativeOracle();
     TestPinAndRetireRules();
     TestMaterializedSpanReadback();
+    TestCopyDisplayTransferPlan();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

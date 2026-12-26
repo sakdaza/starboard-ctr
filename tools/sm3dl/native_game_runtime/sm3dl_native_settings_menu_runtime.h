@@ -3,6 +3,7 @@
 #include "ctr_gateway_cheats.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_game_language.h"
+#include "starboard_cutscene_skip.h"
 #include "starboard_title_overlay.h"
 
 #include <span>
@@ -76,6 +77,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
 // config/settings_menu_script on the console: "frame:action,..." with the
 // actions open, close, up, down, a, b).
 void BeginHostFrame(uint64_t hostFrame);
+// Resets per-GUI-frame overlay stacking metrics at ImGui frame start (before
+// DrawMenuShortcutHint runs) so BeginHostFrame never wipes same-frame metrics.
+void BeginGuiOverlayFrame() noexcept;
 // One sample of the controller per host frame (the input poll). True while
 // the menu is open: the game then gets neutral input.
 bool Sample(SettingsMenu::Buttons buttons);
@@ -92,7 +96,8 @@ void RequestOpen();
 // foreground list. bottomHudLift shifts bottom-left overlays upward to clear
 // bottom HUD bars; overlayTopLeft anchors corner pills at the top-left instead.
 void Draw(uint32_t width, uint32_t height, float bottomHudLift = 0.0F,
-          bool overlayTopLeft = false, float statusToastOffsetX = 0.0F);
+          bool overlayTopLeft = false, float statusToastOffsetX = 0.0F,
+          float statusToastAvoidHeight = 0.0F);
 
 // Button hints (CtrSingleScreenButtonHints) over the presented picture
 // (presentedWidth: its width in upper-screen pixels, 400 times the
@@ -169,6 +174,12 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] uint8_t HdTextureScaleShift();
 // Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.
 [[nodiscard]] bool SavestateShortcutsOn();
+// Rolling background auto-savestate interval in seconds (0 = Off, or 5..3600).
+[[nodiscard]] int AutoSaveIntervalSeconds() noexcept;
+// Legacy minutes view (rounded up to >= 1 when enabled < 60s).
+[[nodiscard]] int AutoSaveIntervalMinutes() noexcept;
+// Configured maximum rolling rewind snapshots kept on disk (1..20, default 10).
+[[nodiscard]] int AutoSaveMaxKeep() noexcept;
 // Human-readable label of the currently configured Settings menu shortcut combo.
 [[nodiscard]] const char* MenuShortcutLabel();
 // True while every button of the configured Settings menu shortcut combo is held.
@@ -260,6 +271,12 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec);
 void DrawTitleOverlay(uint32_t width, uint32_t height, double seconds, float visualAlpha = 1.0F);
 void ClearTitleOverlayScreenRegions();
 [[nodiscard]] std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions();
+// Shared bottom-right cutscene skip Switch pill (starboard_cutscene_skip.h).
+// No-op when state is invisible or Settings / Mii picker is open.
+void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
+                             const StarboardCtr::CutsceneSkipFrameState& state,
+                             double seconds);
+[[nodiscard]] StarboardCtr::CutsceneSkipPillLayout LastCutsceneSkipPillLayout() noexcept;
 void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha = 1.0F);
 void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
                             uint32_t windowWidth, uint32_t windowHeight,

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -134,6 +135,10 @@ struct NativeA32SavestateRuntimeState {
     // savestate loads keep guest RAM and on-disk save files consistent. Older
     // savestates without this section load cleanly with Present == false.
     CtrSaveDataSnapshot SaveDataSnapshot;
+    // Optional immutable shared snapshot (e.g. from CtrSaveDataSnapshotCache)
+    // to avoid copying/re-hashing savedata bytes on Core 0 during auto-saves.
+    // When non-null, takes precedence over SaveDataSnapshot during save.
+    std::shared_ptr<const CtrSaveDataSnapshot> SharedSaveDataSnapshot;
 };
 
 struct NativeA32SavestateLoadHooks {
@@ -245,6 +250,218 @@ bool SaveNativeA32StateFastStreamingAsync(
 // after a background async save finishes, optionally reporting its status.
 bool ConsumeAsyncSavestateCompleted(bool* outSuccess = nullptr,
                                     std::string* outError = nullptr) noexcept;
+
+inline constexpr uint32_t kAutoSavestateThumbWidth = 240U;
+inline constexpr uint32_t kAutoSavestateThumbHeight = 135U;
+inline constexpr size_t kAutoSavestateThumbRgbaBytes =
+    static_cast<size_t>(kAutoSavestateThumbWidth) * kAutoSavestateThumbHeight * 4U;
+inline constexpr int kMinAutoSavestateIntervalSeconds = 5;
+inline constexpr int kMaxAutoSavestateIntervalSeconds = 3600;
+
+// Atomically compresses and writes a top-row-first RGBA8 rewind snapshot
+// preview to `thumbPath` using the STTH + Zstd format.
+bool SaveSavestateThumbnailRgba8(const std::filesystem::path& thumbPath,
+                                 std::span<const uint8_t> rgba8,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint64_t* outFileBytes = nullptr,
+                                 std::string* error = nullptr);
+
+// LoadSavestateThumbnailRgba8() is declared in starboard_runtime_toggles.h
+// (included above) so UI translation units can decode .thumb sidecars without
+// pulling in full savestate headers.
+
+enum class AutoSavestateStatus : uint8_t {
+    Started = 0,
+    SkippedBusy,
+    SkippedLowMemory,
+    Failed,
+};
+
+struct AutoSavestateOptions {
+    // Upper cap on reusable raw staging buffer bytes (0 = default 96 MiB).
+    size_t MaxStagingBytes = 0U;
+    // Minimum free RAM headroom required on Switch before allocating/growing
+    // the staging buffer (0 = default 96 MiB).
+    uint64_t MinFreeHeadroomBytes = 0U;
+    // Keep and reuse a single staging buffer across periodic auto-saves so
+    // steady-state captures avoid multi-megabyte malloc/free stalls.
+    bool ReuseStagingBuffers = true;
+    // Optional top-row-first RGBA8 preview frame (e.g. 240x135) staged into
+    // the reusable worker buffer and compressed to <path>.thumb on Core 2.
+    std::span<const uint8_t> ThumbnailRgba8;
+    uint32_t ThumbnailWidth = 0U;
+    uint32_t ThumbnailHeight = 0U;
+    // Optional callback invoked on the background worker thread right after
+    // the auto-savestate (and optional .thumb) finish writing atomically (e.g.
+    // to record ring completion and prune excess slots off Core 0).
+    std::function<void()> OnWriteSucceededBackground;
+    // Test hook: optional worker sleep (ms) to deterministically verify
+    // busy-skip and safe shutdown join without flaky timing.
+    uint32_t TestWorkerDelayMs = 0U;
+};
+
+struct AutoSavestateMetrics {
+    double LastCaptureSeconds = 0.0;
+    double LastEncodeSeconds = 0.0;
+    double LastIoSeconds = 0.0;
+    double LastThumbEncodeSeconds = 0.0;
+    uint64_t LastFileBytes = 0U;
+    uint64_t LastThumbBytes = 0U;
+    uint64_t LastPayloadBytes = 0U;
+    uint64_t CompletedCount = 0U;
+    uint64_t SkippedBusyCount = 0U;
+    uint64_t SkippedLowMemoryCount = 0U;
+    uint64_t StagingAllocations = 0U;
+    uint64_t ThumbStagingAllocations = 0U;
+    bool LastSuccess = true;
+    std::string LastError;
+};
+
+// Zero-stutter rolling background auto-savestate capture. Never blocks the
+// game thread waiting on a previous async save: returns SkippedBusy if either
+// a manual or automatic background save is still flushing, or SkippedLowMemory
+// if RAM headroom is below budget. Captures sparse raw pages into a reusable
+// staging buffer and hands compression + atomic SD write to a dedicated
+// low-priority background worker pinned off Core 0 on Switch.
+AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
+    const std::filesystem::path& path,
+    const NativeA32SavestateCompatibility& compatibility,
+    const NativeA32SavestateRuntimeState& runtime,
+    const NativeA32Process& process,
+    const NativeA32CtrHostServices& host,
+    const Sm3dlNativePicaFrontend& picaFrontend,
+    const Sm3dlNativePicaSubmissionQueue& submissionQueue,
+    const NativeA32DspHle& dspHle,
+    const AutoSavestateOptions& options = {},
+    NativeA32SavestateIoResult* result = nullptr,
+    std::string* error = nullptr);
+
+// Waits for any in-flight background auto-save flush to finish atomically
+// (boosting worker priority on Switch so shutdown/load never priority-inverts).
+bool JoinPendingAutoSavestate(std::string* error = nullptr) noexcept;
+
+// Non-blocking completion poll for rolling auto-save UI refresh.
+bool ConsumeAutoSavestateCompleted(bool* outSuccess = nullptr,
+                                   std::filesystem::path* outPath = nullptr,
+                                   std::string* outError = nullptr) noexcept;
+
+[[nodiscard]] AutoSavestateMetrics GetAutoSavestateMetrics() noexcept;
+void ResetAutoSavestateMetricsForTest() noexcept;
+
+// Safe gameplay boundary signals for periodic rolling auto-savestates.
+struct AutoSavestateGateSignals {
+    int IntervalSeconds = 0; // 0 = disabled; clamped to [5, 3600] when > 0
+    int IntervalMinutes = 0; // Legacy fallback when IntervalSeconds == 0
+    bool BootOrTitlePhase = false;
+    bool LoadingPhase = false;
+    bool MenuOrPaused = false;
+    bool AppletOrModalOpen = false;
+    bool FatalOrShuttingDown = false;
+    bool GuestRefreshInterrupted = false;
+    bool ParkedFileReadInFlight = false;
+    bool SaveJournalCommitPending = false;
+    bool AsyncSaveInFlight = false;
+    bool PicaQuiescent = true;
+    bool ScriptedSession = false;
+
+    [[nodiscard]] constexpr int EffectiveIntervalSeconds() const noexcept {
+        const int raw = IntervalSeconds > 0
+                            ? IntervalSeconds
+                            : (IntervalMinutes > 0 ? IntervalMinutes * 60 : 0);
+        if (raw <= 0) {
+            return 0;
+        }
+        if (raw < kMinAutoSavestateIntervalSeconds) {
+            return kMinAutoSavestateIntervalSeconds;
+        }
+        if (raw > kMaxAutoSavestateIntervalSeconds) {
+            return kMaxAutoSavestateIntervalSeconds;
+        }
+        return raw;
+    }
+};
+
+// Pure frame-loop scheduler for periodic rolling auto-savestates. Accumulates
+// only active, safe gameplay time and returns true strictly at a quiescent
+// gameplay frame boundary when an auto-save should be captured.
+class AutoSavestateScheduler {
+  public:
+    void Reset() noexcept {
+        mElapsedGameplaySeconds = 0.0;
+        mBackoffSeconds = 0.0;
+    }
+
+    void NoteStarted() noexcept {
+        mElapsedGameplaySeconds = 0.0;
+        mBackoffSeconds = 0.0;
+    }
+
+    void NoteBackoff(double seconds) noexcept {
+        if (seconds > mBackoffSeconds) {
+            mBackoffSeconds = seconds;
+        }
+    }
+
+    [[nodiscard]] double ElapsedGameplaySeconds() const noexcept {
+        return mElapsedGameplaySeconds;
+    }
+
+    [[nodiscard]] bool Tick(double dtSeconds,
+                            const AutoSavestateGateSignals& signals) noexcept {
+        const int effectiveIntervalSec = signals.EffectiveIntervalSeconds();
+        if (effectiveIntervalSec <= 0 || signals.ScriptedSession ||
+            signals.FatalOrShuttingDown) {
+            if (effectiveIntervalSec != mLastIntervalSeconds ||
+                effectiveIntervalSec <= 0) {
+                mElapsedGameplaySeconds = 0.0;
+                mBackoffSeconds = 0.0;
+            }
+            mLastIntervalSeconds = effectiveIntervalSec;
+            return false;
+        }
+        if (effectiveIntervalSec != mLastIntervalSeconds) {
+            if (mLastIntervalSeconds <= 0) {
+                mElapsedGameplaySeconds = 0.0;
+                mBackoffSeconds = 0.0;
+            }
+            mLastIntervalSeconds = effectiveIntervalSec;
+        }
+        const double clampedDt =
+            (dtSeconds > 0.0 && dtSeconds < 1.0) ? dtSeconds : 0.0;
+        if (mBackoffSeconds > 0.0) {
+            mBackoffSeconds =
+                clampedDt >= mBackoffSeconds ? 0.0 : (mBackoffSeconds - clampedDt);
+        }
+        // Only accumulate active gameplay time (never count boot, loading,
+        // menus, pause screens, or modal applets toward the interval).
+        const bool activeGameplay =
+            !signals.BootOrTitlePhase && !signals.LoadingPhase &&
+            !signals.MenuOrPaused && !signals.AppletOrModalOpen;
+        if (!activeGameplay) {
+            return false;
+        }
+        const double targetSeconds = static_cast<double>(effectiveIntervalSec);
+        if (mElapsedGameplaySeconds < targetSeconds) {
+            mElapsedGameplaySeconds += clampedDt;
+        }
+        if (mElapsedGameplaySeconds < targetSeconds || mBackoffSeconds > 0.0) {
+            return false;
+        }
+        // Armed: fire only when the boundary is completely quiescent and zero
+        // blocking host/async I/O is in flight.
+        return !signals.GuestRefreshInterrupted &&
+               !signals.ParkedFileReadInFlight &&
+               !signals.SaveJournalCommitPending &&
+               !signals.AsyncSaveInFlight &&
+               signals.PicaQuiescent;
+    }
+
+  private:
+    int mLastIntervalSeconds = 0;
+    double mElapsedGameplaySeconds = 0.0;
+    double mBackoffSeconds = 0.0;
+};
 
 // Test hook for the v4 capture's page packing: the page bitset and the packed
 // non-zero 4 KiB pages of `bytes`, by the serial pass or by the pass that

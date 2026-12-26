@@ -363,11 +363,285 @@ int WeakPairPolicy() {
     return chosen >= 0 ? chosen : ConfiguredWeakPairPolicyValue();
 }
 
-// A draw of the 2D layer on titles of the generic profile.
+// Detects a 4x4 orthographic projection matrix at uniform rows [firstRow..firstRow+3]
+// (standard XYZW: w-row = {0, 0, 0, w > 0} with non-zero finite X/Y scale in rows 0-1;
+// or WZYX: w-row = {w > 0, 0, 0, 0} with non-zero finite X/Y scale in columns 2-3).
+bool HasOrthographicProjectionAt(const std::array<std::array<float, 4>, 96>& floats,
+                                 size_t firstRow) noexcept {
+    if (firstRow + 3U >= floats.size()) {
+        return false;
+    }
+    const auto& r0 = floats[firstRow + 0U];
+    const auto& r1 = floats[firstRow + 1U];
+    const auto& r2 = floats[firstRow + 2U];
+    const auto& r3 = floats[firstRow + 3U];
+    constexpr float kEpsilon = 1.0e-6F;
+    const auto isZero = [](float v) noexcept { return std::abs(v) <= kEpsilon; };
+    for (size_t c = 0U; c < 4U; ++c) {
+        if (!std::isfinite(r0[c]) || !std::isfinite(r1[c]) ||
+            !std::isfinite(r2[c]) || !std::isfinite(r3[c])) {
+            return false;
+        }
+    }
+    if (isZero(r3[0]) && isZero(r3[1]) && isZero(r3[2]) && r3[3] > kEpsilon) {
+        const float vertical = std::hypot(r0[0], r0[1]) / r3[3];
+        const float horizontal = std::hypot(r1[0], r1[1]) / r3[3];
+        return vertical > kEpsilon && horizontal > kEpsilon &&
+               std::isfinite(vertical) && std::isfinite(horizontal);
+    }
+    if (r3[0] > kEpsilon && isZero(r3[1]) && isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[3], r0[2]) / r3[0];
+        const float horizontal = std::hypot(r1[3], r1[2]) / r3[0];
+        return vertical > kEpsilon && horizontal > kEpsilon &&
+               std::isfinite(vertical) && std::isfinite(horizontal);
+    }
+    return false;
+}
+
+// Detects a 4x4 perspective projection matrix at uniform rows [firstRow..firstRow+3]
+// (standard XYZW: w-row = {0, 0, !=0, 0}; or WZYX: w-row = {*, !=0, 0, 0}).
+bool HasPerspectiveProjectionAt(const std::array<std::array<float, 4>, 96>& floats,
+                                size_t firstRow) noexcept {
+    if (firstRow + 3U >= floats.size()) {
+        return false;
+    }
+    const auto& r0 = floats[firstRow + 0U];
+    const auto& r1 = floats[firstRow + 1U];
+    const auto& r2 = floats[firstRow + 2U];
+    const auto& r3 = floats[firstRow + 3U];
+    constexpr float kEpsilon = 1.0e-6F;
+    const auto isZero = [](float v) noexcept { return std::abs(v) <= kEpsilon; };
+    for (size_t c = 0U; c < 4U; ++c) {
+        if (!std::isfinite(r0[c]) || !std::isfinite(r1[c]) ||
+            !std::isfinite(r2[c]) || !std::isfinite(r3[c])) {
+            return false;
+        }
+    }
+    if (isZero(r3[0]) && isZero(r3[1]) && !isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[0], r0[1]);
+        const float horizontal = std::hypot(r1[0], r1[1]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    if (!isZero(r3[1]) && isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[3], r0[2]);
+        const float horizontal = std::hypot(r1[3], r1[2]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    return false;
+}
+
+struct Dp4CameraUniformRows {
+    size_t ProjectionFirstRow = 0U;
+    size_t ViewFirstRow = 0U;
+    bool HasProjection = false;
+    bool HasView = false;
+};
+
+// Scans a PICA vertex shader for a 4-row DP4 projection matrix
+// (c[projRow..projRow+3]) writing clip position (or a temporary moved into it)
+// and, if fed by a temporary register, the non-indexed 3-row DP4 view/modelview
+// matrix (c[viewRow..viewRow+2]) writing that temporary register.
+Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+    Dp4CameraUniformRows result{};
+    if (!program.ProgramWords || program.ProgramWords->size() < 4U) {
+        return result;
+    }
+    const uint8_t posReg = program.OutputSemantics[0][0];
+    if (posReg >= 16U || program.OutputSemantics[1][0] != posReg ||
+        program.OutputSemantics[2][0] != posReg || program.OutputSemantics[3][0] != posReg) {
+        return result;
+    }
+    const auto& words = *program.ProgramWords;
+    struct Dp4Run {
+        uint32_t Dest = 0U;
+        uint32_t Src2 = 0U;
+        size_t FirstRow = 0U;
+        size_t WordIndex = 0U;
+    };
+    Dp4Run tempCandidate{};
+    bool hasTempCandidate = false;
+    Dp4Run projRun{};
+    for (size_t at = 0U; at + 4U <= words.size(); ++at) {
+        const uint32_t w0 = words[at];
+        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+            continue;
+        }
+        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
+        if (src10 < 0x20U || src10 - 0x20U + 3U >= 96U) {
+            continue;
+        }
+        const uint32_t dest = (w0 >> 21U) & 0x1FU;
+        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
+        bool consecutive = true;
+        for (uint32_t row = 1U; row < 4U; ++row) {
+            const uint32_t wi = words[at + row];
+            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
+                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
+                ((wi >> 12U) & 0x7FU) != src10 + row) {
+                consecutive = false;
+                break;
+            }
+        }
+        if (!consecutive) {
+            continue;
+        }
+        const size_t firstRow = static_cast<size_t>(src10 - 0x20U);
+        if (dest == posReg) {
+            projRun = {dest, src2, firstRow, at};
+            result.ProjectionFirstRow = firstRow;
+            result.HasProjection = true;
+            break;
+        }
+        if (dest >= 0x10U && !hasTempCandidate) {
+            tempCandidate = {dest, src2, firstRow, at};
+            hasTempCandidate = true;
+        }
+    }
+    if (!result.HasProjection && hasTempCandidate) {
+        for (const uint32_t w : words) {
+            if ((w >> 26U) == 0x13U && ((w >> 21U) & 0x1FU) == posReg &&
+                ((w >> 12U) & 0x7FU) == tempCandidate.Dest) {
+                projRun = tempCandidate;
+                result.ProjectionFirstRow = tempCandidate.FirstRow;
+                result.HasProjection = true;
+                break;
+            }
+        }
+    }
+    if (!result.HasProjection || projRun.Src2 < 0x10U) {
+        return result;
+    }
+    // Look for a non-indexed 3-row DP4 view/modelview chain writing projRun.Src2.
+    const size_t scanLimit = projRun.WordIndex;
+    for (size_t at = 0U; at + 3U <= scanLimit; ++at) {
+        const uint32_t w0 = words[at];
+        if ((w0 >> 26U) != 0x02U || ((w0 >> 19U) & 3U) != 0U) {
+            continue;
+        }
+        const uint32_t dest = (w0 >> 21U) & 0x1FU;
+        if (dest != projRun.Src2) {
+            continue;
+        }
+        const uint32_t src10 = (w0 >> 12U) & 0x7FU;
+        if (src10 < 0x20U || src10 - 0x20U + 2U >= 96U) {
+            continue;
+        }
+        const uint32_t src2 = (w0 >> 7U) & 0x1FU;
+        bool consecutive = true;
+        for (uint32_t row = 1U; row < 3U; ++row) {
+            const uint32_t wi = words[at + row];
+            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
+                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2 ||
+                ((wi >> 12U) & 0x7FU) != src10 + row) {
+                consecutive = false;
+                break;
+            }
+        }
+        if (consecutive) {
+            result.ViewFirstRow = static_cast<size_t>(src10 - 0x20U);
+            result.HasView = true;
+            break;
+        }
+    }
+    return result;
+}
+
+std::optional<size_t> FindDp4ProjectionFirstRow(const Sm3dlPicaTemporalVertexProgram& program) noexcept {
+    const Dp4CameraUniformRows rows = FindDp4CameraUniformRows(program);
+    return rows.HasProjection ? std::optional<size_t>(rows.ProjectionFirstRow) : std::nullopt;
+}
+
+// Detects a depthless 2D orthographic / UI overlay draw on titles that do not
+// use the NW4C c86..c92 view-matrix convention (UseNw4cViewMatrixUniforms ==
+// false). Treating these 2D ortho/HUD draws as flat prevents 60 Hz visual
+// interpolation from linearly half-blending discrete sprite-sheet UV jumps
+// (e.g. scrolling clock digits, timers, counters, action verb tiles) across
+// adjacent glyphs, while leaving all 3D perspective camera/world/character
+// draws and depth-tested 2.5D orthographic world draws at full 60 FPS.
+bool NonNw4cFlatOrthoDraw(const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    if (current.CompositionDomain == Sm3dlPicaCompositionDomain::Ui ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::Ui) {
+        return true;
+    }
+    if (current.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::TransparentWorld ||
+        current.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
+        return false;
+    }
+    const auto& om = current.State.OutputMerger;
+    if (om.ColorWriteMask == 0U || om.Stencil.Enabled) {
+        return false;
+    }
+    // PICA reg 0x107 with depth_test=0 and leftover depth_write=1 decodes as
+    // TestEnabled=true with Compare=Always; only Compare != Always is an
+    // active 3D / 2.5D depth test.
+    const bool effectiveDepthTest =
+        om.Depth.TestEnabled && om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+    if (effectiveDepthTest) {
+        return false;
+    }
+    if (current.State.Framebuffer.Width < 240U || current.State.Framebuffer.Height < 320U) {
+        return false;
+    }
+    // Native-aspect 2D HUD / UI / dialogue / lifted-lower canvas tagged by
+    // CtrWidescreenFilter (always orthographic or pass-through 2D NDC).
+    if (current.State.Viewport.WidePlacement == 2U) {
+        return true;
+    }
+    const auto& floats = current.VertexShader.Uniforms.Floats;
+    if (current.VertexShader.TemporalProgram &&
+        current.VertexShader.TemporalProgram->Hooks.Transform.Available()) {
+        const size_t projRow = current.VertexShader.TemporalProgram->Hooks.Transform.ProjectionFirstUniform;
+        if (HasPerspectiveProjectionAt(floats, projRow)) {
+            return false;
+        }
+        if (HasOrthographicProjectionAt(floats, projRow)) {
+            return true;
+        }
+    }
+    // Check common projection slots (rejecting perspective before probing
+    // fallback slots so a 3x4 modelview at c4..c6 plus constant c7 is never
+    // mistaken for an orthographic matrix when c0..c3 is perspective).
+    if (HasPerspectiveProjectionAt(floats, 0U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 0U)) {
+        return true;
+    }
+    if (HasPerspectiveProjectionAt(floats, 4U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 4U)) {
+        return true;
+    }
+    if (HasPerspectiveProjectionAt(floats, 86U)) {
+        return false;
+    }
+    if (HasOrthographicProjectionAt(floats, 86U)) {
+        return true;
+    }
+    if (current.VertexShader.TemporalProgram) {
+        if (const auto projRow = FindDp4ProjectionFirstRow(*current.VertexShader.TemporalProgram)) {
+            if (HasPerspectiveProjectionAt(floats, *projRow)) {
+                return false;
+            }
+            if (HasOrthographicProjectionAt(floats, *projRow)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A draw of the 2D layer: on NW4C titles (UseNw4cViewMatrixUniforms == true)
+// any program without world projection rows; on non-NW4C titles any depthless
+// 2D orthographic / UI draw (NonNw4cFlatOrthoDraw).
 bool FlatLayerDraw(const Sm3dlPicaVulkanDrawPlan& current) {
-    return gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
-           current.VertexShader.TemporalProgram &&
-           !current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
+    if (gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return current.VertexShader.TemporalProgram &&
+               !current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
+    }
+    return NonNw4cFlatOrthoDraw(current);
 }
 
 bool DrawExecutesIndexedReads(const Sm3dlPicaVulkanDrawPlan& draw);
@@ -485,6 +759,20 @@ bool WeakParticleDraw(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
 bool StencilDraw(const Sm3dlPicaVulkanDrawPlan& current) {
     return gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) && current.State.OutputMerger.Stencil.Enabled;
 }
+bool IsStencilWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    const auto& s = draw.State.OutputMerger.Stencil;
+    if (!s.Enabled || s.WriteMask == 0U) return false;
+    return !(s.Fail == Sm3dlPicaStencilAction::Keep &&
+             s.DepthFail == Sm3dlPicaStencilAction::Keep &&
+             s.Pass == Sm3dlPicaStencilAction::Keep);
+}
+bool IsStencilShadowVolumeWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    return IsStencilWriteDraw(draw) &&
+           draw.State.OutputMerger.ColorWriteMask == 0U &&
+           !draw.State.OutputMerger.Depth.WriteEnabled;
+}
+bool AreCoupledStencilVolumePair(const Sm3dlPicaVulkanDrawPlan& a,
+                                 const Sm3dlPicaVulkanDrawPlan& b);
 bool StencilBlendEnabled();
 // A stencil draw that keeps the weak rule: with config/interp_stencil on
 // (the default) only when it is not paired by identity.
@@ -536,20 +824,23 @@ bool PerVertexBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
         return value != nullptr && value[0] == '1';
     }();
     if (off) return false;
-    return !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
-           (current.VertexShader.TemporalProgram &&
-            current.VertexShader.TemporalProgram->Hooks.Transform.Available());
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return !NonNw4cFlatOrthoDraw(current);
+    }
+    return current.VertexShader.TemporalProgram &&
+           current.VertexShader.TemporalProgram->Hooks.Transform.Available();
 }
 
 // Float uniforms of a draw may be blended between two game steps. Titles of
 // the generic profile: only for a program of the 3D scene (it uses the
-// projection rows c86-c89). The 2D layer's programs take a glyph's rectangle
-// in the font texture and matrix indices from uniforms, and a digit of the
-// timer that changed was drawn from a rectangle between two glyphs in the
-// in-between frame. Those draws take the newer step's uniforms as they are.
+// projection rows c86-c89). Non-NW4C titles: skip depthless 2D orthographic /
+// UI draws so sprite-sheet UV scrolls (digits, timers, counters, verb tiles)
+// never half-blend across adjacent glyphs in the in-between frame.
 bool VertexUniformBlendAllowed(const Sm3dlPicaVulkanDrawPlan& current) {
-    return !gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
-           !current.VertexShader.TemporalProgram ||
+    if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed)) {
+        return !NonNw4cFlatOrthoDraw(current);
+    }
+    return !current.VertexShader.TemporalProgram ||
            current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
 }
 
@@ -979,6 +1270,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             const size_t transComp = wzyxLayoutRow ? 0U : 3U;
             float basisSqFrom = 0.0F;
             float basisSqTo = 0.0F;
+            float basisDot = 0.0F;
             float basisDeltaSq = 0.0F;
             for (size_t c = 0U; c < 4U; ++c) {
                 if (!std::isfinite(from[row][c]) || !std::isfinite(to[row][c])) {
@@ -987,9 +1279,16 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
                 if (c != transComp) {
                     basisSqFrom += from[row][c] * from[row][c];
                     basisSqTo += to[row][c] * to[row][c];
+                    basisDot += from[row][c] * to[row][c];
                     const float bd = to[row][c] - from[row][c];
                     basisDeltaSq += bd * bd;
                 }
+            }
+            // Reject orientation/mirror flips (such as WipeCurtain flipping +scale
+            // to -scale before wiping out): linear row blending passes through
+            // zero at alpha=0.5, collapsing the quad for 1 frame.
+            if (basisSqFrom > 1.0e-10F && basisSqTo > 1.0e-10F && basisDot < 0.0F) {
+                return reject();
             }
             const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
             if (isPictureFont20 && basis > 1.0e-5F) {
@@ -1287,6 +1586,56 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
                      !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                          current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
                     return false;
+                }
+                if (attr.ComponentCount >= 2U &&
+                    (attr.Format == Sm3dlPicaVertexFormat::Float ||
+                     attr.Format == Sm3dlPicaVertexFormat::SignedShort)) {
+                    float prevMinX = std::numeric_limits<float>::infinity();
+                    float prevMaxX = -std::numeric_limits<float>::infinity();
+                    float curMinX = std::numeric_limits<float>::infinity();
+                    float curMaxX = -std::numeric_limits<float>::infinity();
+                    float midMinX = std::numeric_limits<float>::infinity();
+                    float midMaxX = -std::numeric_limits<float>::infinity();
+                    float prevMinY = std::numeric_limits<float>::infinity();
+                    float prevMaxY = -std::numeric_limits<float>::infinity();
+                    float curMinY = std::numeric_limits<float>::infinity();
+                    float curMaxY = -std::numeric_limits<float>::infinity();
+                    float midMinY = std::numeric_limits<float>::infinity();
+                    float midMaxY = -std::numeric_limits<float>::infinity();
+                    for (size_t off = attr.ByteOffset; off + attrBytes <= leftBytes.size(); off += left->ByteStride) {
+                        float lx = 0.0F, ly = 0.0F, rx = 0.0F, ry = 0.0F;
+                        if (attr.Format == Sm3dlPicaVertexFormat::Float) {
+                            float lxy[2], rxy[2];
+                            std::memcpy(lxy, leftBytes.data() + off, sizeof(lxy));
+                            std::memcpy(rxy, rightBytes.data() + off, sizeof(rxy));
+                            lx = lxy[0]; ly = lxy[1];
+                            rx = rxy[0]; ry = rxy[1];
+                        } else {
+                            int16_t lxy[2], rxy[2];
+                            std::memcpy(lxy, leftBytes.data() + off, sizeof(lxy));
+                            std::memcpy(rxy, rightBytes.data() + off, sizeof(rxy));
+                            lx = static_cast<float>(lxy[0]); ly = static_cast<float>(lxy[1]);
+                            rx = static_cast<float>(rxy[0]); ry = static_cast<float>(rxy[1]);
+                        }
+                        if (!std::isfinite(lx) || !std::isfinite(ly) ||
+                            !std::isfinite(rx) || !std::isfinite(ry)) {
+                            return false;
+                        }
+                        const float mx = 0.5F * (lx + rx);
+                        const float my = 0.5F * (ly + ry);
+                        prevMinX = std::min(prevMinX, lx); prevMaxX = std::max(prevMaxX, lx);
+                        curMinX = std::min(curMinX, rx); curMaxX = std::max(curMaxX, rx);
+                        midMinX = std::min(midMinX, mx); midMaxX = std::max(midMaxX, mx);
+                        prevMinY = std::min(prevMinY, ly); prevMaxY = std::max(prevMaxY, ly);
+                        curMinY = std::min(curMinY, ry); curMaxY = std::max(curMaxY, ry);
+                        midMinY = std::min(midMinY, my); midMaxY = std::max(midMaxY, my);
+                    }
+                    const float minSpanX = std::min(prevMaxX - prevMinX, curMaxX - curMinX);
+                    const float minSpanY = std::min(prevMaxY - prevMinY, curMaxY - curMinY);
+                    if ((minSpanX > 1.0e-3F && (midMaxX - midMinX) < 0.1F * minSpanX) ||
+                        (minSpanY > 1.0e-3F && (midMaxY - midMinY) < 0.1F * minSpanY)) {
+                        return false;
+                    }
                 }
                 anyPosDiff = true;
             }
@@ -5128,12 +5477,173 @@ void BuildVisualDrawMatching(
             if (drop) match.reset();
         }
     }
+    // Keep complementary front/back stencil shadow-volume write pairs strictly
+    // coupled: if the two passes diverge in match presence, previous partner
+    // transform, or match strength, one pass blends while the other snaps or
+    // drifts, leaving an uncancelled stencil ribbon across the screen.
+    {
+        static thread_local std::vector<size_t> stencilWrites;
+        static thread_local std::vector<uint8_t> stencilPaired;
+        stencilWrites.clear();
+        for (size_t c = 0U; c < current.Draws.size(); ++c) {
+            if (IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
+                stencilWrites.push_back(c);
+            }
+        }
+        if (stencilWrites.size() >= 2U) {
+            stencilPaired.assign(stencilWrites.size(), 0U);
+            const auto adjustCount = [&](VisualDrawMatchKind kind, int delta) noexcept {
+                size_t* counter = nullptr;
+                switch (kind) {
+                    case VisualDrawMatchKind::StrictUnique: counter = &matching.StrictUniqueMatches; break;
+                    case VisualDrawMatchKind::StrictOrdinal: counter = &matching.StrictOrdinalMatches; break;
+                    case VisualDrawMatchKind::StructuralOrdinal: counter = &matching.StructuralOrdinalMatches; break;
+                    case VisualDrawMatchKind::PipelineOrdinal: counter = &matching.PipelineOrdinalMatches; break;
+                }
+                if (counter == nullptr) return;
+                if (delta < 0) {
+                    if (*counter > 0U) --(*counter);
+                } else if (delta > 0) {
+                    ++(*counter);
+                }
+            };
+            const auto kindRank = [](VisualDrawMatchKind kind) noexcept -> int {
+                switch (kind) {
+                    case VisualDrawMatchKind::PipelineOrdinal: return 0;
+                    case VisualDrawMatchKind::StructuralOrdinal: return 1;
+                    case VisualDrawMatchKind::StrictOrdinal: return 2;
+                    case VisualDrawMatchKind::StrictUnique: return 3;
+                }
+                return 0;
+            };
+            const auto resetMatch = [&](size_t idx) noexcept {
+                auto& slot = matching.PreviousByCurrent[idx];
+                if (slot.has_value()) {
+                    adjustCount(slot->Kind, -1);
+                    slot.reset();
+                }
+                if (idx < activeMoveState->Building.Known.size()) {
+                    activeMoveState->Building.Known[idx] = 0U;
+                }
+            };
+            const auto setMatchKind = [&](size_t idx, VisualDrawMatchKind newKind) noexcept {
+                auto& slot = matching.PreviousByCurrent[idx];
+                if (slot.has_value() && slot->Kind != newKind) {
+                    adjustCount(slot->Kind, -1);
+                    slot->Kind = newKind;
+                    adjustCount(newKind, 1);
+                }
+            };
+            for (size_t i = 0U; i < stencilWrites.size(); ++i) {
+                if (stencilPaired[i] != 0U) continue;
+                const size_t a = stencilWrites[i];
+                size_t partnerPos = stencilWrites.size();
+                for (size_t j = i + 1U; j < stencilWrites.size(); ++j) {
+                    if (stencilPaired[j] != 0U) continue;
+                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[stencilWrites[j]])) {
+                        partnerPos = j;
+                        break;
+                    }
+                }
+                if (partnerPos == stencilWrites.size()) continue;
+                stencilPaired[i] = 1U;
+                stencilPaired[partnerPos] = 1U;
+                const size_t b = stencilWrites[partnerPos];
+                auto& ma = matching.PreviousByCurrent[a];
+                auto& mb = matching.PreviousByCurrent[b];
+                if (!ma.has_value() && !mb.has_value()) {
+                    continue;
+                }
+                if (!ma.has_value() || !mb.has_value() ||
+                    !AreCoupledStencilVolumePair(previous.Draws[ma->PreviousIndex],
+                                                 previous.Draws[mb->PreviousIndex])) {
+                    resetMatch(a);
+                    resetMatch(b);
+                    continue;
+                }
+                VisualDrawMatchKind unified =
+                    kindRank(ma->Kind) <= kindRank(mb->Kind) ? ma->Kind : mb->Kind;
+                if (unified == VisualDrawMatchKind::StructuralOrdinal &&
+                    SameTextureAddresses(previous.Draws[ma->PreviousIndex], current.Draws[a]) !=
+                        SameTextureAddresses(previous.Draws[mb->PreviousIndex], current.Draws[b])) {
+                    unified = VisualDrawMatchKind::PipelineOrdinal;
+                }
+                setMatchKind(a, unified);
+                setMatchKind(b, unified);
+                const bool eqCard = ma->EqualCardinality && mb->EqualCardinality;
+                ma->EqualCardinality = eqCard;
+                mb->EqualCardinality = eqCard;
+                if (a < activeMoveState->Building.Known.size() && b < activeMoveState->Building.Known.size()) {
+                    if (activeMoveState->Building.Known[a] != activeMoveState->Building.Known[b]) {
+                        activeMoveState->Building.Known[a] = 0U;
+                        activeMoveState->Building.Known[b] = 0U;
+                    }
+                }
+            }
+        }
+    }
     ReportMonotonicAlignment();
     const auto actualMatches = static_cast<size_t>(std::count_if(
         matching.PreviousByCurrent.begin(), matching.PreviousByCurrent.end(),
         [](const auto& match) { return match.has_value(); }));
     matching.UnmatchedPrevious = previous.Draws.size() - actualMatches;
     matching.UnmatchedCurrent = current.Draws.size() - actualMatches;
+}
+
+bool AreCoupledStencilVolumePair(const Sm3dlPicaVulkanDrawPlan& a,
+                                 const Sm3dlPicaVulkanDrawPlan& b) {
+    if (!IsStencilShadowVolumeWriteDraw(a) || !IsStencilShadowVolumeWriteDraw(b)) {
+        return false;
+    }
+    const auto& sa = a.State.OutputMerger.Stencil;
+    const auto& sb = b.State.OutputMerger.Stencil;
+    const bool complementary =
+        a.State.CullMode != b.State.CullMode ||
+        sa.Pass != sb.Pass ||
+        sa.DepthFail != sb.DepthFail;
+    if (!complementary) {
+        return false;
+    }
+    if (a.State.Framebuffer.ColorPhysicalAddress != b.State.Framebuffer.ColorPhysicalAddress ||
+        a.State.Framebuffer.DepthPhysicalAddress != b.State.Framebuffer.DepthPhysicalAddress ||
+        a.VertexShader.StateKey != b.VertexShader.StateKey ||
+        a.VertexCount != b.VertexCount ||
+        a.BaseVertex != b.BaseVertex ||
+        a.Indexed != b.Indexed ||
+        (a.Indexed && !EqualIndexBytes(a, b)) ||
+        a.VertexBindings.size() != b.VertexBindings.size() ||
+        a.VertexShader.Uniforms.BooleanMask != b.VertexShader.Uniforms.BooleanMask) {
+        return false;
+    }
+    for (size_t i = 0U; i < a.VertexBindings.size(); ++i) {
+        if (a.VertexBindings[i].Binding != b.VertexBindings[i].Binding ||
+            a.VertexBindings[i].SourcePhysicalAddress != b.VertexBindings[i].SourcePhysicalAddress ||
+            a.VertexBindings[i].ByteStride != b.VertexBindings[i].ByteStride) {
+            return false;
+        }
+    }
+    const auto& fa = a.VertexShader.Uniforms.Floats;
+    const auto& fb = b.VertexShader.Uniforms.Floats;
+    const DrawUniformReads reads = UniformReadsByDraw(a);
+    const std::array<uint64_t, 2> activeMask{
+        reads.Direct[0] | reads.Indexed[0],
+        reads.Direct[1] | reads.Indexed[1],
+    };
+    if ((activeMask[0] | activeMask[1]) == 0ULL) {
+        return std::memcmp(fa.data(), fb.data(), sizeof(fa)) == 0;
+    }
+    for (size_t w = 0U; w < 2U; ++w) {
+        uint64_t bits = activeMask[w];
+        while (bits != 0ULL) {
+            const size_t bit = static_cast<size_t>(std::countr_zero(bits));
+            bits &= (bits - 1ULL);
+            const size_t row = w * 64U + bit;
+            if (row < fa.size() && std::memcmp(fa[row].data(), fb[row].data(), sizeof(fa[row])) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 VisualDrawMatching BuildVisualDrawMatching(
@@ -5766,6 +6276,68 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 if (camera) {
                     ++stats.CameraMatchedDraws;
                     if (camera->Discontinuous()) ++stats.CameraDiscontinuousDraws;
+                }
+            } else if (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+                       currentProgram && previousProgram &&
+                       !skinned(currentDraw) && !skinned(previousDraw) &&
+                       !currentProgram->UsesAddressRegister && !previousProgram->UsesAddressRegister &&
+                       currentDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+                       previousDraw.CompositionDomain != Sm3dlPicaCompositionDomain::Ui &&
+                       (currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+                        currentDraw.Composition.Layer == Sm3dlPicaCompositionLayer::Unknown) &&
+                       (previousDraw.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+                        previousDraw.Composition.Layer == Sm3dlPicaCompositionLayer::Unknown)) {
+                const auto isOpaque3dDepthTested = [](const Sm3dlPicaVulkanDrawPlan& d) noexcept {
+                    const auto& om = d.State.OutputMerger;
+                    return om.ColorWriteMask != 0U && !om.Blend.Enabled &&
+                           om.Depth.TestEnabled && om.Depth.WriteEnabled &&
+                           om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+                };
+                if (isOpaque3dDepthTested(currentDraw) && isOpaque3dDepthTested(previousDraw)) {
+                    const auto& prevFloats = previousDraw.VertexShader.Uniforms.Floats;
+                    const auto& curFloats = currentDraw.VertexShader.Uniforms.Floats;
+                    std::optional<Fast::Renderer3ds::PicaCameraTemporalDelta> camera;
+                    if (currentProgram->Hooks.Transform.Available() &&
+                        currentProgram->Hooks.Transform == previousProgram->Hooks.Transform) {
+                        camera = Fast::Renderer3ds::MeasurePicaRigidViewTemporalDelta(
+                            currentProgram->Hooks.Transform, prevFloats, curFloats);
+                    } else if (currentDraw.VertexShader.StateKey == previousDraw.VertexShader.StateKey) {
+                        const Dp4CameraUniformRows dp4Rows = FindDp4CameraUniformRows(*currentProgram);
+                        size_t projRow = 0U;
+                        size_t viewRow = 0U;
+                        bool hasPair = false;
+                        if (dp4Rows.HasProjection && dp4Rows.HasView) {
+                            projRow = dp4Rows.ProjectionFirstRow;
+                            viewRow = dp4Rows.ViewFirstRow;
+                            hasPair = true;
+                        } else if (dp4Rows.HasProjection && dp4Rows.ProjectionFirstRow + 7U <= prevFloats.size()) {
+                            projRow = dp4Rows.ProjectionFirstRow;
+                            viewRow = dp4Rows.ProjectionFirstRow + 4U;
+                            hasPair = true;
+                        } else if (!currentProgram->ProgramWords &&
+                                   HasPerspectiveProjectionAt(prevFloats, 0U) &&
+                                   HasPerspectiveProjectionAt(curFloats, 0U)) {
+                            projRow = 0U;
+                            viewRow = 4U;
+                            hasPair = true;
+                        }
+                        if (hasPair && projRow + 4U <= prevFloats.size() && viewRow + 3U <= prevFloats.size() &&
+                            HasPerspectiveProjectionAt(prevFloats, projRow) &&
+                            HasPerspectiveProjectionAt(curFloats, projRow) &&
+                            isUniformScaledRigid3x4(&prevFloats[viewRow]) &&
+                            isUniformScaledRigid3x4(&curFloats[viewRow])) {
+                            using Fast::Renderer3ds::PicaCameraTemporalDetail::RowSlice;
+                            camera = Fast::Renderer3ds::PicaCameraTemporalDetail::MeasurePicaCameraTemporalDeltaRows(
+                                RowSlice<decltype(prevFloats)>{prevFloats, viewRow},
+                                RowSlice<decltype(curFloats)>{curFloats, viewRow},
+                                RowSlice<decltype(prevFloats)>{prevFloats, projRow},
+                                RowSlice<decltype(curFloats)>{curFloats, projRow});
+                        }
+                    }
+                    if (camera) {
+                        ++stats.CameraMatchedDraws;
+                        if (camera->Discontinuous()) ++stats.CameraDiscontinuousDraws;
+                    }
                 }
             }
         }
@@ -13324,14 +13896,6 @@ bool IsNw4cViewModelC3C5Draw(const Sm3dlPicaVulkanDrawPlan& draw) {
     return InvertAffine(ReadAffine(floats, 3U)).has_value();
 }
 
-bool IsStencilWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
-    const auto& s = draw.State.OutputMerger.Stencil;
-    if (!s.Enabled || s.WriteMask == 0U) return false;
-    return !(s.Fail == Sm3dlPicaStencilAction::Keep &&
-             s.DepthFail == Sm3dlPicaStencilAction::Keep &&
-             s.Pass == Sm3dlPicaStencilAction::Keep);
-}
-
 // Extracts an approximate world-space anchor position for linking rigid
 // character attachments (cap, eyes, held items, shadow) to a blinking
 // skeletal character on the same transition.
@@ -13534,9 +14098,14 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             }
             continue;
         }
+        const bool curWorldLayer =
+            cur.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+            (CarryTitleUnknownLayer(cur) && !NonNw4cFlatOrthoDraw(cur));
+        const bool prevWorldLayer =
+            prev.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+            (CarryTitleUnknownLayer(prev) && !NonNw4cFlatOrthoDraw(prev));
         if (layout == nullptr || previousLayout == nullptr || !(*layout == *previousLayout) ||
-            cur.Composition.Layer != Sm3dlPicaCompositionLayer::OpaqueWorld ||
-            prev.Composition.Layer != Sm3dlPicaCompositionLayer::OpaqueWorld || CarrySkinned(cur) ||
+            !curWorldLayer || !prevWorldLayer || CarrySkinned(cur) ||
             CarrySkinned(prev) || cur.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         const auto& prevFloats = prev.VertexShader.Uniforms.Floats;
@@ -13671,7 +14240,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         // component permutation before the CPU vertex evaluator runs, accepting world
         // particles and rejecting HUD 3D icons and screen-space 1/120 effects in O(1).
         const bool knownWorld = CarryWorldLayer(draw);
-        if ((!knownWorld && !CarryTitleUnknownLayer(draw)) || draw.State.Framebuffer.ColorPhysicalAddress != topInput)
+        if ((!knownWorld && (!CarryTitleUnknownLayer(draw) || NonNw4cFlatOrthoDraw(draw))) ||
+            draw.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         // Damage-blinking consistency: on blink-off -> blink-on frames, do not
         // camera-carry newly appeared skeletal characters or their attached rigid
@@ -13736,6 +14306,44 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 carry.CarryCurrent[c] = 2U;
                 carry.ParticleCurrent.push_back({static_cast<uint32_t>(c), bases, *projPerm});
                 ++carry.Stats.CarriedCurrent;
+            }
+        }
+    }
+    // Keep CarryCurrent identical across complementary stencil shadow-volume
+    // write pairs so one half never camera-carries while its partner snaps.
+    {
+        static thread_local std::vector<size_t> carryStencilWrites;
+        static thread_local std::vector<uint8_t> carryStencilPaired;
+        carryStencilWrites.clear();
+        for (size_t c = 0U; c < current.Draws.size(); ++c) {
+            if (!matching.PreviousByCurrent[c] && IsStencilShadowVolumeWriteDraw(current.Draws[c])) {
+                carryStencilWrites.push_back(c);
+            }
+        }
+        if (carryStencilWrites.size() >= 2U) {
+            carryStencilPaired.assign(carryStencilWrites.size(), 0U);
+            for (size_t i = 0U; i < carryStencilWrites.size(); ++i) {
+                if (carryStencilPaired[i] != 0U) continue;
+                const size_t a = carryStencilWrites[i];
+                for (size_t j = i + 1U; j < carryStencilWrites.size(); ++j) {
+                    if (carryStencilPaired[j] != 0U) continue;
+                    const size_t b = carryStencilWrites[j];
+                    if (AreCoupledStencilVolumePair(current.Draws[a], current.Draws[b])) {
+                        carryStencilPaired[i] = 1U;
+                        carryStencilPaired[j] = 1U;
+                        if (carry.CarryCurrent[a] != carry.CarryCurrent[b]) {
+                            if (carry.CarryCurrent[a] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                --carry.Stats.CarriedCurrent;
+                            }
+                            if (carry.CarryCurrent[b] != 0U && carry.Stats.CarriedCurrent > 0U) {
+                                --carry.Stats.CarriedCurrent;
+                            }
+                            carry.CarryCurrent[a] = 0U;
+                            carry.CarryCurrent[b] = 0U;
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
@@ -13840,7 +14448,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             continue;
         }
         const bool knownWorld = CarryWorldLayer(draw);
-        if ((!knownWorld && !CarryTitleUnknownLayer(draw)) || !sameTop ||
+        if ((!knownWorld && (!CarryTitleUnknownLayer(draw) || NonNw4cFlatOrthoDraw(draw))) || !sameTop ||
             draw.State.Framebuffer.ColorPhysicalAddress != topInput)
             continue;
         // A previous-only draw that uses the stencil buffer is part of the previous step's stencil shadow (the

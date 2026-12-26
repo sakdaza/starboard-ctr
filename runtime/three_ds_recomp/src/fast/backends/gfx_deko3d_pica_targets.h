@@ -87,6 +87,11 @@ struct PicaTarget {
     // runs strictly on 3D geometry before 2D HUD/menus/text are drawn on top.
     bool Saw3dDrawSinceClear = false;
     bool FxaaAppliedSinceClear = false;
+    // Set when the post pass was armed by a scene composite (a fullscreen draw
+    // of a copy of a 3D scene nobody had post-processed yet, MSR's Mercury
+    // Engine) and not by 3D draws: this target's depth is not that scene's, so
+    // the pass runs without the depth AO.
+    bool PostArmedByComposite = false;
     // Lazily allocated alternate colour surface for zero-blit ping-pong FXAA.
     DkMemBlock FxaaAltMemory = nullptr;
     DkImage FxaaAltColor{};
@@ -96,6 +101,17 @@ struct PicaTarget {
     uint32_t FxaaAltWidth = 0U;
     uint32_t FxaaAltHeight = 0U;
 };
+
+// Re-arms a colour target's 3D-only post pass (FXAA / remaster grade). A
+// colour clear or fill does this, and so does the start of every device
+// frame: titles that never clear their top-screen target (covering it with
+// full-screen background layers every frame) otherwise got the pass on
+// their first frame only.
+inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
+    target.Saw3dDrawSinceClear = false;
+    target.FxaaAppliedSinceClear = false;
+    target.PostArmedByComposite = false;
+}
 
 struct PicaDepthTarget {
     DkMemBlock Memory = nullptr;
@@ -115,6 +131,9 @@ struct PicaDepthTarget {
     uint8_t DepthClearStencil = 0;
     uint32_t DepthClearWidth = 0;
     uint32_t DepthClearHeight = 0;
+    // Image descriptor of DepthStencil for the remaster pass's depth AO
+    // (kMaxImages: none yet; made on first use by EnsureDepthSampleSlot).
+    uint32_t SampleSlot = PicaResources::kMaxImages;
 };
 
 struct PicaDisplayCopy {
@@ -158,6 +177,18 @@ struct PicaTargetStats {
     uint64_t Failures = 0;
 };
 
+// The two small RGBA16F images of the remaster pass bloom (shared by every
+// target: only the top screen's 3D target blooms once per frame).
+struct PicaBloomImages {
+    DkMemBlock Memory[2] = {nullptr, nullptr};
+    DkImage Image[2]{};
+    DkImageView View[2]{};
+    uint32_t Slot[2] = {PicaResources::kMaxImages, PicaResources::kMaxImages};
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint64_t Bytes = 0;
+};
+
 class PicaTargets {
   public:
     // scale: config/resolution_scale(_docked); widescreenFactor: > 1 widens
@@ -173,6 +204,14 @@ class PicaTargets {
     // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
     PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
     bool EnsureFxaaAlt(PicaTarget& target);
+    // Image slot through which the post pass samples a depth target (kMaxImages: none free).
+    uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
+    bool EnsureBloom(uint32_t width, uint32_t height);
+    // Pre-allocates at most one post-process GPU image (FXAA alt or bloom) per
+    // frame on lightweight splash frames before the first 3D frame so the first
+    // 3D scanout never stalls on 3 synchronous dkMemBlockCreate calls at once.
+    void PrewarmOnePostImage(bool wantFxaa, bool wantBloom);
+    [[nodiscard]] PicaBloomImages& Bloom() noexcept { return mBloom; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
@@ -185,7 +224,8 @@ class PicaTargets {
     std::pair<const PicaColorTargetKey*, PicaTarget*> FindColor(uint64_t targetNamespace, uint32_t colorAddress,
                                                                 uint32_t inputWidth = 0U, uint32_t inputHeight = 0U,
                                                                 uint32_t inputLineOffset = 0U,
-                                                                uint32_t outputHeight = 0U);
+                                                                uint32_t outputHeight = 0U,
+                                                                uint32_t scaling = 0U);
     template <typename F> void ForEach(F&& visit) {
         for (auto& [key, target] : mTargets) {
             visit(key, target);
@@ -246,10 +286,18 @@ class PicaTargets {
                      std::string* error);
     bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
                         PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+    // A tiled -> tiled display transfer whose source is owned by copy
+    // producers: derives the source with the copy-consumer resolver, runs the
+    // optional 2:1 box downscale as a linear GPU blit into a new copy surface
+    // and registers it as the transfer's copy producer (no CPU readback).
+    bool CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
+                                    std::string* error);
     bool ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t completionId, uint64_t afterDrawSubmissionId,
                           uint32_t physicalAddress, std::span<uint8_t> bytes, std::string* error);
+    // unprocessed3d (optional): set to whether the copy holds a 3D scene the
+    // post pass has not run on (PicaRawCopy::CopySurfaceMeta::Unprocessed3d).
     DkResHandle ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                   bool* targetRebound);
+                                   bool* targetRebound, bool* unprocessed3d = nullptr);
     [[nodiscard]] bool MayHaveColorAddress(uint32_t colorAddress) const noexcept {
         if (colorAddress == 0U || mColorAddressFilter == 0U) {
             return false;
@@ -257,11 +305,15 @@ class PicaTargets {
         const uint64_t mask = PicaColorAddressBloomMask(colorAddress);
         return (mColorAddressFilter & mask) == mask;
     }
-    DkResHandle ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace);
+    DkResHandle ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
+                                           bool* unprocessed3d = nullptr);
 
     [[nodiscard]] float Scale() const noexcept { return mScale; }
     [[nodiscard]] float WidescreenFactor() const noexcept { return mWidescreenFactor; }
     [[nodiscard]] size_t LiveTargets() const noexcept { return mTargets.size(); }
+    [[nodiscard]] size_t LiveCopySurfaces() const noexcept { return mCopySurfaces.size(); }
+    [[nodiscard]] size_t LiveDerivedCopies() const noexcept { return mDerivedCopies.size(); }
+    [[nodiscard]] size_t RetiredBlocks() const noexcept { return mRetired.size(); }
     [[nodiscard]] size_t LiveDisplays() const noexcept { return mDisplays.size(); }
     [[nodiscard]] const PicaTargetStats& Stats() const noexcept { return mStats; }
 
@@ -306,6 +358,8 @@ class PicaTargets {
     void RebuildColorAddressFilter() noexcept;
     void EvictIdleTargets();
     void RetireCopySurface(uint64_t identity);
+    void RegisterCopyProducer(const PicaRawCopy::ProducerKey& key, uint64_t identity);
+    void ReclaimRetiredCopies();
     void InvalidateTargetL1() noexcept {
         mLastTargetValid = false;
         mLastTarget = nullptr;
@@ -330,6 +384,11 @@ class PicaTargets {
     uint64_t mNextCopyIdentity = 1;
     uint64_t mFrame = 0;
     std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> mTargets;
+    // Written render-to-texture targets kept, read-only, across a dock change
+    // (PicaKeepRttAcrossScaleChange). Map nodes are moved, never copied:
+    // ColorView points at the node's own Color image.
+    std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> mCarriedRttTargets;
+    bool mCarriedHitLogged = false;
     std::unordered_map<PicaDepthTargetKey, PicaDepthTarget, PicaDepthTargetKeyHash> mDepthTargets;
     bool mLastTargetValid = false;
     PicaColorTargetKey mLastTargetKey{};
@@ -347,6 +406,8 @@ class PicaTargets {
     Renderer3ds::PicaTextureCopyPins mCopyPins;
     std::vector<Retired> mRetired;
     PicaTargetStats mStats{};
+    PicaBloomImages mBloom{};
+    void DestroyBloom(bool retire) noexcept;
 };
 
 } // namespace Fast::Deko3d

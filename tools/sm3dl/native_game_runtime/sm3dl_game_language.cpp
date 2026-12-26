@@ -154,48 +154,79 @@ constexpr std::array<CanonicalLanguage, kCanonicalLanguageCount>
 struct LocalizedDirEntry {
   std::string_view Directory;
   CanonicalLangIndex Language;
+  uint8_t RegionId;
 };
 
 // Layout 1: SM3DL LocalizedData/<Dir> language directories.
-constexpr std::array<LocalizedDirEntry, 15> kLocalizedDataDirs{{
-    {"EuEnglish", kLangEn},
-    {"UsEnglish", kLangEn},
-    {"EuFrench", kLangFr},
-    {"UsFrench", kLangFr},
-    {"EuGerman", kLangDe},
-    {"EuItalian", kLangIt},
-    {"EuSpanish", kLangEs},
-    {"UsSpanish", kLangEs},
-    {"EuDutch", kLangNl},
-    {"EuPortuguese", kLangPt},
-    {"EuRussian", kLangRu},
-    {"JpJapanese", kLangJa},
-    {"CnSimpChinese", kLangZhHans},
-    {"TwTradChinese", kLangZhHant},
-    {"KrKorean", kLangKo},
+constexpr std::array<LocalizedDirEntry, 20> kLocalizedDataDirs{{
+    {"EuEnglish", kLangEn, 2U},
+    {"UsEnglish", kLangEn, 1U},
+    {"TwEnglish", kLangEn, 6U},
+    {"EuFrench", kLangFr, 2U},
+    {"UsFrench", kLangFr, 1U},
+    {"EuGerman", kLangDe, 2U},
+    {"EuItalian", kLangIt, 2U},
+    {"EuSpanish", kLangEs, 2U},
+    {"UsSpanish", kLangEs, 1U},
+    {"EuDutch", kLangNl, 2U},
+    {"EuPortuguese", kLangPt, 2U},
+    {"EuRussian", kLangRu, 2U},
+    {"JpJapanese", kLangJa, 0U},
+    {"CnSimpChinese", kLangZhHans, 4U},
+    {"CnChinese", kLangZhHans, 4U},
+    {"CnTradChinese", kLangZhHant, 4U},
+    {"TwTradChinese", kLangZhHant, 6U},
+    {"TwChinese", kLangZhHant, 6U},
+    {"AsTradChinese", kLangZhHant, 6U},
+    {"KrKorean", kLangKo, 5U},
 }};
 
-std::optional<CanonicalLangIndex>
+std::optional<LocalizedDirEntry>
 MatchSm3dlLocalizedDir(std::string_view dirName) noexcept {
   for (const auto &entry : kLocalizedDataDirs) {
     if (entry.Directory == dirName) {
-      return entry.Language;
+      return entry;
     }
   }
   return std::nullopt;
 }
 
+std::optional<uint8_t> MatchCtrRegionCode(std::string_view name) noexcept {
+  if (EqualsIgnoreCase(name, "JP") || EqualsIgnoreCase(name, "JPN")) {
+    return 0U;
+  }
+  if (EqualsIgnoreCase(name, "US") || EqualsIgnoreCase(name, "USA")) {
+    return 1U;
+  }
+  if (EqualsIgnoreCase(name, "EU") || EqualsIgnoreCase(name, "EUR")) {
+    return 2U;
+  }
+  if (EqualsIgnoreCase(name, "CN") || EqualsIgnoreCase(name, "CHN")) {
+    return 4U;
+  }
+  if (EqualsIgnoreCase(name, "KR") || EqualsIgnoreCase(name, "KOR")) {
+    return 5U;
+  }
+  if (EqualsIgnoreCase(name, "TW") || EqualsIgnoreCase(name, "TWN")) {
+    return 6U;
+  }
+  return std::nullopt;
+}
+
 bool IsKnownRegionDir(std::string_view name) noexcept {
-  constexpr std::array<std::string_view, 12> kRegions{{
-      "EU", "US", "JP", "CN", "KR", "TW",
-      "EUR", "USA", "JPN", "CHN", "KOR", "TWN",
-  }};
-  for (const auto region : kRegions) {
-    if (EqualsIgnoreCase(name, region)) {
-      return true;
+  return MatchCtrRegionCode(name).has_value();
+}
+
+std::optional<uint8_t> ResolveSingleRegionBitmask(uint32_t mask) noexcept {
+  if (mask == 0U || (mask & (mask - 1U)) != 0U) {
+    return std::nullopt;
+  }
+  for (uint8_t id = 0U; id < 8U; ++id) {
+    if ((mask & (1U << id)) != 0U) {
+      return id;
     }
   }
-  return false;
+  return std::nullopt;
 }
 
 // Layout 2: generic <Region>/<Region>_<Language> directories used by standard
@@ -259,15 +290,30 @@ MatchGenericRegionLanguage(std::string_view regionDir,
   return std::nullopt;
 }
 
-// Layout 2b: top-level <Region>_<Language> directories at the RomFS root
-// (e.g. EU_English, EU_French, EU_German, US_Spanish, JP_Japanese).
-std::optional<CanonicalLangIndex>
+struct RegionLanguageMatch {
+  CanonicalLangIndex Language;
+  uint8_t RegionId;
+};
+
+// Layout 2b/2c: <Region>_<Language> directory at the RomFS root or inside a
+// top-level container directory such as layout/ (e.g. EU_English, US_Spanish,
+// layout/US_English, layout/EU_German).
+std::optional<RegionLanguageMatch>
 MatchTopLevelRegionLanguage(std::string_view dirName) noexcept {
   const size_t sep = dirName.find('_');
   if (sep == std::string_view::npos || sep == 0U || sep + 1U >= dirName.size()) {
     return std::nullopt;
   }
-  return MatchGenericRegionLanguage(dirName.substr(0U, sep), dirName);
+  const std::string_view regionPrefix = dirName.substr(0U, sep);
+  const auto regionId = MatchCtrRegionCode(regionPrefix);
+  if (!regionId.has_value()) {
+    return std::nullopt;
+  }
+  const auto lang = MatchGenericRegionLanguage(regionPrefix, dirName);
+  if (!lang.has_value()) {
+    return std::nullopt;
+  }
+  return RegionLanguageMatch{*lang, *regionId};
 }
 
 struct RomFsView {
@@ -410,27 +456,35 @@ std::vector<GameLanguage> CollectCanonicalLanguages(
 }
 
 std::vector<GameLanguage>
-DetectSm3dlLocalizedDataLayout(const RomFsView &romfs) noexcept {
+DetectSm3dlLocalizedDataLayout(const RomFsView &romfs,
+                               std::optional<uint8_t> *outSystemRegion) noexcept {
   const auto localizedRoot = FindChildDir(romfs, 0U, "LocalizedData");
   if (!localizedRoot.has_value()) {
     return {};
   }
   std::array<bool, kCanonicalLanguageCount> found{};
+  uint32_t regionMask = 0U;
   ForEachChildDir(romfs, *localizedRoot,
                   [&](uint32_t langDirOffset, std::string_view name) noexcept {
-                    const auto lang = MatchSm3dlLocalizedDir(name);
-                    if (lang.has_value() &&
+                    const auto entry = MatchSm3dlLocalizedDir(name);
+                    if (entry.has_value() &&
                         HasSm3dlLocalizedAssets(romfs, langDirOffset)) {
-                      found[*lang] = true;
+                      found[entry->Language] = true;
+                      regionMask |= (1U << entry->RegionId);
                     }
                     return true;
                   });
+  if (outSystemRegion != nullptr) {
+    *outSystemRegion = ResolveSingleRegionBitmask(regionMask);
+  }
   return CollectCanonicalLanguages(found);
 }
 
 std::vector<GameLanguage>
-DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
+DetectGenericRegionLayout(const RomFsView &romfs,
+                          std::optional<uint8_t> *outSystemRegion) noexcept {
   std::array<bool, kCanonicalLanguageCount> found{};
+  uint32_t regionMask = 0U;
   ForEachChildDir(
       romfs, 0U,
       [&](uint32_t rootChildOffset, std::string_view rootChildName) noexcept {
@@ -441,19 +495,40 @@ DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
           if (DirectoryHasMatchingFile(romfs, rootChildOffset,
                                        /*requireSzs=*/false,
                                        /*maxDepth=*/8U, visitBudget)) {
-            found[*topLang] = true;
+            found[topLang->Language] = true;
+            regionMask |= (1U << topLang->RegionId);
           }
           return true;
         }
-        if (!IsKnownRegionDir(rootChildName)) {
+        const auto rootRegionId = MatchCtrRegionCode(rootChildName);
+        if (rootRegionId.has_value()) {
+          ForEachChildDir(
+              romfs, rootChildOffset,
+              [&](uint32_t langDirOffset, std::string_view childName) noexcept {
+                const auto lang =
+                    MatchGenericRegionLanguage(rootChildName, childName);
+                if (!lang.has_value()) {
+                  return true;
+                }
+                size_t visitBudget =
+                    std::min<size_t>(romfs.DirTable.size() / 24U + 1U, 4096U);
+                if (DirectoryHasMatchingFile(romfs, langDirOffset,
+                                             /*requireSzs=*/false,
+                                             /*maxDepth=*/8U, visitBudget)) {
+                  found[*lang] = true;
+                  regionMask |= (1U << *rootRegionId);
+                }
+                return true;
+              });
           return true;
         }
+        // Layout 2c: <Container>/<Region>_<Language> (e.g. layout/US_English,
+        // layout/EU_German).
         ForEachChildDir(
             romfs, rootChildOffset,
             [&](uint32_t langDirOffset, std::string_view childName) noexcept {
-              const auto lang =
-                  MatchGenericRegionLanguage(rootChildName, childName);
-              if (!lang.has_value()) {
+              const auto childLang = MatchTopLevelRegionLanguage(childName);
+              if (!childLang.has_value()) {
                 return true;
               }
               size_t visitBudget =
@@ -461,12 +536,16 @@ DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
               if (DirectoryHasMatchingFile(romfs, langDirOffset,
                                            /*requireSzs=*/false,
                                            /*maxDepth=*/8U, visitBudget)) {
-                found[*lang] = true;
+                found[childLang->Language] = true;
+                regionMask |= (1U << childLang->RegionId);
               }
               return true;
             });
         return true;
       });
+  if (outSystemRegion != nullptr) {
+    *outSystemRegion = ResolveSingleRegionBitmask(regionMask);
+  }
   return CollectCanonicalLanguages(found);
 }
 
@@ -474,9 +553,13 @@ DetectGenericRegionLayout(const RomFsView &romfs) noexcept {
 
 std::vector<GameLanguage>
 TryDetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset,
-                       uint64_t size, std::string *error) noexcept {
+                       uint64_t size, std::string *error,
+                       std::optional<uint8_t> *outSystemRegion) noexcept {
   if (error != nullptr) {
     error->clear();
+  }
+  if (outSystemRegion != nullptr) {
+    outSystemRegion->reset();
   }
   std::error_code fsError;
   if (!std::filesystem::is_regular_file(romfs, fsError) || fsError) {
@@ -576,9 +659,9 @@ TryDetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset,
   }
 
   const RomFsView view{*dirs, *files, level3 + fileDataOffset, size};
-  auto languages = DetectSm3dlLocalizedDataLayout(view);
+  auto languages = DetectSm3dlLocalizedDataLayout(view, outSystemRegion);
   if (languages.empty()) {
-    languages = DetectGenericRegionLayout(view);
+    languages = DetectGenericRegionLayout(view, outSystemRegion);
   }
   if (languages.empty()) {
     SetError(error, "No supported game language found in RomFS");

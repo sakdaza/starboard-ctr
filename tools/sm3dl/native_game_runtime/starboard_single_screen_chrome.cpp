@@ -47,13 +47,17 @@ void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha)
     }
     const auto& theme = StarboardCtr::GetTitleHooks().MenuTheme;
     ImDrawList* list = ImGui::GetForegroundDrawList();
+    // Match DrawPicaScanout's exact integer viewport rounding
+    // (X = round(x), W = round(w) -> right = round(x) + round(w)) and overlap
+    // the bezel 0.5 px inward with full opacity so zero background pixels
+    // ever bleed between the minimap texture and its outer frame at any scale.
     const ImVec2 pMin(std::round(x), std::round(y));
-    const ImVec2 pMax(std::round(x + w), std::round(y + h));
-    const float rim = std::max(2.0F, std::round(h * 0.011F));
-    const float accent = std::max(1.0F, rim * 0.5F);
+    const ImVec2 pMax(pMin.x + std::round(w), pMin.y + std::round(h));
+    const float rim = std::max(2.0F, std::round(h * 0.014F));
+    const float accent = std::max(1.0F, std::round(rim * 0.5F));
     const float s1 = std::max(4.0F, std::round(h * 0.030F));
     const float s2 = std::max(2.0F, std::round(h * 0.015F));
-    const float radius = std::max(3.0F, std::round(h * 0.025F));
+    const float radius = std::max(2.0F, std::round(h * 0.018F));
     auto drawOutsideRing = [&](float padOut, float thick, float yShift, ImU32 col, float r) {
         const float expand = padOut + thick * 0.5F;
         list->AddRect(
@@ -61,10 +65,10 @@ void DrawCornerMinimapBezel(float x, float y, float w, float h, float openAlpha)
             ImVec2(pMax.x + expand, pMax.y + expand + yShift),
             col, r, 0, thick);
     };
-    drawOutsideRing(rim, s1, std::min(s2, rim), ScaleAlpha(theme.Shadow, 0.24F * alpha), radius + rim + s1 * 0.5F);
-    drawOutsideRing(rim, s2, std::min(1.5F, rim), ScaleAlpha(theme.Shadow, 0.45F * alpha), radius + rim + s2 * 0.5F);
-    drawOutsideRing(accent, rim, 0.0F, ScaleAlpha(theme.Rim, 0.92F * alpha), radius + rim * 0.5F);
-    drawOutsideRing(0.0F, accent, 0.0F, ScaleAlpha(theme.SelectRim, 0.55F * alpha), std::max(1.5F, radius * 0.5F));
+    drawOutsideRing(rim - 0.5F, s1, std::min(s2, rim), ScaleAlpha(theme.Shadow, 0.24F * alpha), radius + rim + s1 * 0.5F);
+    drawOutsideRing(rim - 0.5F, s2, std::min(1.5F, rim), ScaleAlpha(theme.Shadow, 0.45F * alpha), radius + rim + s2 * 0.5F);
+    drawOutsideRing(-0.5F, rim + 1.0F, 0.0F, ScaleAlpha(theme.Rim, alpha), std::max(1.5F, radius * 0.5F));
+    drawOutsideRing(-0.5F, accent, 0.0F, ScaleAlpha(theme.SelectRim, 0.72F * alpha), std::max(1.0F, radius * 0.35F));
 }
 
 void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {

@@ -3,6 +3,7 @@
 #if defined(__SWITCH__)
 #include "gfx_deko3d_pica_targets.h"
 #include "fast/backends/gfx_deko3d.h"
+#include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_framebuffer_encode.h"
 
@@ -70,22 +71,28 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
     // across all Switch models; config/deko3d_fb_compression containing "0"
     // disables it explicitly.
     mRenderFlags = kDefaultRenderFlags | DkImageFlags_HwCompression;
-    if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
-        const int first = std::fgetc(comp);
-        std::fclose(comp);
-        mCompressionFile = first != '0' ? 1 : 0;
-        if (first == '0') {
-            mRenderFlags &= ~DkImageFlags_HwCompression;
+    if (ConfigFilePresent("deko3d_fb_compression")) {
+        if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
+            const int first = std::fgetc(comp);
+            std::fclose(comp);
+            mCompressionFile = first != '0' ? 1 : 0;
+            if (first == '0') {
+                mRenderFlags &= ~DkImageFlags_HwCompression;
+            }
         }
     }
-    if (std::FILE* blitBar = std::fopen(SwitchPath("config/deko3d_blit_barrier").c_str(), "rb")) {
-        const int first = std::fgetc(blitBar);
-        std::fclose(blitBar);
-        mBlitBarrier = first != '0';
+    if (ConfigFilePresent("deko3d_blit_barrier")) {
+        if (std::FILE* blitBar = std::fopen(SwitchPath("config/deko3d_blit_barrier").c_str(), "rb")) {
+            const int first = std::fgetc(blitBar);
+            std::fclose(blitBar);
+            mBlitBarrier = first != '0';
+        }
     }
-    if (std::FILE* cap = std::fopen(SwitchPath("config/deko3d_target_cap").c_str(), "rb")) {
-        mTargetCap = std::fgetc(cap) != '0';
-        std::fclose(cap);
+    if (ConfigFilePresent("deko3d_target_cap")) {
+        if (std::FILE* cap = std::fopen(SwitchPath("config/deko3d_target_cap").c_str(), "rb")) {
+            mTargetCap = std::fgetc(cap) != '0';
+            std::fclose(cap);
+        }
     }
     {
         const auto policy = PicaGlResidency::RenderTargetPolicy();
@@ -136,11 +143,20 @@ bool PicaTargets::SetNamespaceScale(uint64_t targetNamespace, float scale) {
     for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
         if (it->first.Namespace == targetNamespace) {
             if (it->second.Memory != nullptr) {
-                mRetired.push_back({{it->second.Memory, {}}, PicaResources::kMaxImages, mFrame});
+                mRetired.push_back({{it->second.Memory, {}}, it->second.SampleSlot, mFrame});
                 it->second.Memory = nullptr;
+                it->second.SampleSlot = PicaResources::kMaxImages;
             }
             mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, it->second.Bytes);
             it = mDepthTargets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = mCarriedRttTargets.begin(); it != mCarriedRttTargets.end();) {
+        if (it->first.Namespace == targetNamespace) {
+            (void)RetireTarget(it->second);
+            it = mCarriedRttTargets.erase(it);
         } else {
             ++it;
         }
@@ -231,15 +247,41 @@ uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
 }
 
 void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
+    if (depth.SampleSlot != PicaResources::kMaxImages && mResources != nullptr) {
+        mResources->FreeImageSlot(depth.SampleSlot);
+    }
+    depth.SampleSlot = PicaResources::kMaxImages;
     if (depth.Memory != nullptr) {
         dkMemBlockDestroy(depth.Memory);
         depth.Memory = nullptr;
     }
 }
 
+uint32_t PicaTargets::EnsureDepthSampleSlot(PicaDepthTarget& depth) {
+    if (depth.SampleSlot != PicaResources::kMaxImages) {
+        return depth.SampleSlot;
+    }
+    if (mResources == nullptr || depth.Memory == nullptr) {
+        return PicaResources::kMaxImages;
+    }
+    const uint32_t slot = mResources->AllocateImageSlot();
+    if (slot >= PicaResources::kMaxImages) {
+        return PicaResources::kMaxImages;
+    }
+    // Z24S8 sampled as a colour texture: .r is the depth in [0, 1].
+    mResources->WriteImageDescriptor(slot, depth.DepthStencil);
+    depth.SampleSlot = slot;
+    return slot;
+}
+
 void PicaTargets::RebuildColorAddressFilter() noexcept {
     uint64_t mask = 0U;
     for (const auto& [key, target] : mTargets) {
+        if (key.ColorAddress != 0U) {
+            mask |= PicaColorAddressBloomMask(key.ColorAddress);
+        }
+    }
+    for (const auto& [key, target] : mCarriedRttTargets) {
         if (key.ColorAddress != 0U) {
             mask |= PicaColorAddressBloomMask(key.ColorAddress);
         }
@@ -274,10 +316,85 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
 }
 
 void PicaTargets::Reset(bool preserveDisplays) noexcept {
-    for (auto& [key, target] : mTargets) {
-        DestroyTarget(target);
+    DestroyBloom(false);
+    uint64_t carriedBytes = 0U;
+    if (!preserveDisplays) {
+        for (auto& [key, target] : mCarriedRttTargets) {
+            DestroyTarget(target);
+        }
+        mCarriedRttTargets.clear();
+        for (auto& [key, target] : mTargets) {
+            DestroyTarget(target);
+        }
+        mTargets.clear();
+    } else {
+        // Live targets supersede any carried target at the exact same key.
+        for (const auto& [key, target] : mTargets) {
+            if (const auto old = mCarriedRttTargets.find(key); old != mCarriedRttTargets.end()) {
+                DestroyTarget(old->second);
+                mCarriedRttTargets.erase(old);
+            }
+        }
+        struct EntryRef {
+            PicaColorTargetKey Key{};
+            bool FromLive = false;
+        };
+        std::vector<EntryRef> refs;
+        std::vector<PicaCarriedRttCandidate> candidates;
+        refs.reserve(mTargets.size() + mCarriedRttTargets.size());
+        candidates.reserve(mTargets.size() + mCarriedRttTargets.size());
+        auto pushCandidates = [&](const auto& map, bool fromLive) {
+            for (const auto& [key, target] : map) {
+                const size_t idx = refs.size();
+                refs.push_back({key, fromLive});
+                candidates.push_back({
+                    idx,
+                    key.Width,
+                    key.Height,
+                    target.WriteSerial,
+                    target.Memory != nullptr,
+                    target.Bytes + target.FxaaAltBytes,
+                    target.LastUsedFrame,
+                });
+            }
+        };
+        pushCandidates(mTargets, true);
+        pushCandidates(mCarriedRttTargets, false);
+
+        const std::vector<size_t> selected = SelectPicaCarriedRttCandidates(candidates, mFrame);
+        std::vector<uint8_t> keepMask(refs.size(), 0U);
+        for (const size_t idx : selected) {
+            keepMask[idx] = 1U;
+        }
+
+        // Move selected nodes into a fresh map via node extract so every kept
+        // element keeps its address and ColorView's image pointer stays valid.
+        std::unordered_map<PicaColorTargetKey, PicaTarget, PicaColorTargetKeyHash> nextCarried;
+        nextCarried.reserve(selected.size());
+        for (size_t i = 0U; i < refs.size(); ++i) {
+            if (keepMask[i] == 0U) {
+                continue;
+            }
+            auto& src = refs[i].FromLive ? mTargets : mCarriedRttTargets;
+            if (auto it = src.find(refs[i].Key); it != src.end()) {
+                carriedBytes += it->second.Bytes + it->second.FxaaAltBytes;
+                nextCarried.insert(src.extract(it));
+            }
+        }
+        for (auto& [key, target] : mTargets) {
+            DestroyTarget(target);
+        }
+        mTargets.clear();
+        for (auto& [key, target] : mCarriedRttTargets) {
+            DestroyTarget(target);
+        }
+        mCarriedRttTargets = std::move(nextCarried);
     }
-    mTargets.clear();
+    mCarriedHitLogged = false;
+    if (preserveDisplays && !mCarriedRttTargets.empty()) {
+        Log("targets: scale change keeps %zu written RTTs readable (%llu KiB)", mCarriedRttTargets.size(),
+            static_cast<unsigned long long>(carriedBytes >> 10U));
+    }
     for (auto& [key, depth] : mDepthTargets) {
         DestroyDepthTarget(depth);
     }
@@ -320,7 +437,7 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
     }
     mDirectRttSnapshots.clear();
-    mColorAddressFilter = 0U;
+    RebuildColorAddressFilter();
     for (const Retired& retired : mRetired) {
         if (mResources != nullptr) {
             mResources->FreeImageBlock(retired.Allocation);
@@ -328,8 +445,8 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
     }
     mRetired.clear();
-    mStats.TargetBytes = 0;
-    mStats.LiveTargetBytes = 0;
+    mStats.TargetBytes = carriedBytes;
+    mStats.LiveTargetBytes = carriedBytes;
 }
 
 void PicaTargets::Shutdown() noexcept {
@@ -339,37 +456,26 @@ void PicaTargets::Shutdown() noexcept {
     mResources = nullptr;
 }
 
-void PicaTargets::BeginFrame(uint64_t frame) {
-    mFrame = frame;
-    if (frame >= kFramesInFlight && !mCopySurfaces.empty()) {
+void PicaTargets::ReclaimRetiredCopies() {
+    if (mFrame >= kFramesInFlight && !mCopySurfaces.empty()) {
         std::vector<uint64_t> retiredCopies;
-        PicaRawCopy::CollectRetiredCopySurfaces(mCopySurfaces, mCopyPins, mHandledRawCopies, frame - kFramesInFlight,
+        PicaRawCopy::CollectRetiredCopySurfaces(mCopySurfaces, mCopyPins, mHandledRawCopies, mFrame - kFramesInFlight,
                                                 retiredCopies);
         for (const uint64_t identity : retiredCopies) {
             RetireCopySurface(identity);
         }
     }
     for (auto derived = mDerivedCopies.begin(); derived != mDerivedCopies.end();) {
-        if (derived->second.LastUsedFrame + 120U < frame) {
+        if (derived->second.LastUsedFrame + kFramesInFlight + 4U < mFrame) {
             mRetired.push_back({derived->second.Allocation, derived->second.ImageSlot, derived->second.LastUsedFrame});
             derived = mDerivedCopies.erase(derived);
         } else {
             ++derived;
         }
     }
-    for (auto snap = mDirectRttSnapshots.begin(); snap != mDirectRttSnapshots.end();) {
-        if (snap->second.LastUsedFrame + 120U < frame) {
-            mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, snap->second.LastUsedFrame});
-            snap = mDirectRttSnapshots.erase(snap);
-        } else {
-            ++snap;
-        }
-    }
-    // BeginFrame waited for the slot of frame - kFramesInFlight: anything
-    // retired at or before it is no longer read.
     auto keep = mRetired.begin();
     for (auto it = mRetired.begin(); it != mRetired.end(); ++it) {
-        if (it->Frame + kFramesInFlight <= frame) {
+        if (it->Frame + kFramesInFlight <= mFrame) {
             mResources->FreeImageBlock(it->Allocation);
             mResources->FreeImageSlot(it->ImageSlot);
         } else {
@@ -377,6 +483,37 @@ void PicaTargets::BeginFrame(uint64_t frame) {
         }
     }
     mRetired.erase(keep, mRetired.end());
+}
+
+void PicaTargets::BeginFrame(uint64_t frame) {
+    mFrame = frame;
+    for (auto snap = mDirectRttSnapshots.begin(); snap != mDirectRttSnapshots.end();) {
+        if (snap->second.LastUsedFrame + kFramesInFlight + 4U < frame) {
+            mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, snap->second.LastUsedFrame});
+            snap = mDirectRttSnapshots.erase(snap);
+        } else {
+            ++snap;
+        }
+    }
+    // Age out stale carried RTTs that have not been sampled for kPicaCarriedRttMaxIdleFrames.
+    if (!mCarriedRttTargets.empty()) {
+        bool agedOutAny = false;
+        for (auto it = mCarriedRttTargets.begin(); it != mCarriedRttTargets.end();) {
+            if (PicaCarriedRttShouldAgeOut(frame, it->second.LastUsedFrame)) {
+                (void)RetireTarget(it->second);
+                it = mCarriedRttTargets.erase(it);
+                agedOutAny = true;
+            } else {
+                ++it;
+            }
+        }
+        if (agedOutAny) {
+            RebuildColorAddressFilter();
+        }
+    }
+    // BeginFrame waited for the slot of frame - kFramesInFlight: anything
+    // retired at or before it is no longer read.
+    ReclaimRetiredCopies();
     EvictIdleTargets();
     // Comparison cycle (pica_ab_cycle.h): colour compression turned for the
     // top-screen targets. They are made again (cleared) with the other flag
@@ -387,7 +524,8 @@ void PicaTargets::BeginFrame(uint64_t frame) {
         mRenderFlags ^= DkImageFlags_HwCompression;
         InvalidateTargetL1();
         for (auto it = mTargets.begin(); it != mTargets.end();) {
-            if (it->first.Width == Sm3dl::NativeTopScreenTargetWidth() && it->first.Height == kTopScreenPhysicalHeight) {
+            if (IsPicaTopScreenTargetExtent(it->first.Width, it->first.Height,
+                                            Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
                 (void)RetireTarget(it->second);
                 it = mTargets.erase(it);
             } else {
@@ -434,8 +572,9 @@ void PicaTargets::EvictIdleTargets() {
             continue;
         }
         if (found->second.Memory != nullptr) {
-            mRetired.push_back({{found->second.Memory, {}}, PicaResources::kMaxImages, mFrame});
+            mRetired.push_back({{found->second.Memory, {}}, found->second.SampleSlot, mFrame});
             found->second.Memory = nullptr;
+            found->second.SampleSlot = PicaResources::kMaxImages;
         }
         freedBytes += found->second.Bytes;
         mStats.LiveTargetBytes -= std::min(mStats.LiveTargetBytes, found->second.Bytes);
@@ -484,7 +623,8 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     }
     target.Alloc = target.Extent;
     target.DynamicEligible =
-        key.Width == Sm3dl::NativeTopScreenTargetWidth() && key.Height == kTopScreenPhysicalHeight;
+        IsPicaTopScreenTargetExtent(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                    kTopScreenPhysicalHeight);
     target.Id = mNextId++;
     target.Bytes = bytes;
     target.LastUsedFrame = mFrame;
@@ -525,6 +665,76 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         *created = true;
     }
     return &stored;
+}
+
+void PicaTargets::DestroyBloom(bool retire) noexcept {
+    for (int i = 0; i < 2; ++i) {
+        if (retire) {
+            if (mBloom.Memory[i] != nullptr || mBloom.Slot[i] < PicaResources::kMaxImages) {
+                mRetired.push_back({{mBloom.Memory[i], {}}, mBloom.Slot[i], mFrame});
+            }
+        } else {
+            if (mBloom.Memory[i] != nullptr) {
+                dkMemBlockDestroy(mBloom.Memory[i]);
+            }
+            if (mResources != nullptr) {
+                mResources->FreeImageSlot(mBloom.Slot[i]);
+            }
+        }
+        mBloom.Memory[i] = nullptr;
+        mBloom.Slot[i] = PicaResources::kMaxImages;
+    }
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, mBloom.Bytes);
+    mBloom.Width = 0U;
+    mBloom.Height = 0U;
+}
+
+bool PicaTargets::EnsureBloom(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    if (mBloom.Memory[0] != nullptr && mBloom.Memory[1] != nullptr && mBloom.Width == width &&
+        mBloom.Height == height) {
+        return true;
+    }
+    DestroyBloom(true);
+    // Counted into LiveTargetBytes only when both images exist (CommitPicaGroupBytes).
+    uint64_t pendingBytes = 0U;
+    for (int i = 0; i < 2; ++i) {
+        ImagePlacement image{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width,
+                                        height)};
+        uint64_t bytes = 0U;
+        if (!Place({&image}, bytes)) {
+            DestroyBloom(true);
+            ++mStats.Failures;
+            return false;
+        }
+        const uint32_t slot = mResources->AllocateImageSlot();
+        DkMemBlock memory = slot < PicaResources::kMaxImages
+                                ? mDevice->MakeBlock(static_cast<uint32_t>(bytes),
+                                                     DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "bloom")
+                                : nullptr;
+        if (memory == nullptr) {
+            mResources->FreeImageSlot(slot);
+            DestroyBloom(true);
+            if (mStats.Failures++ < 10U) {
+                Log("targets: no memory or slot for a %ux%u bloom image", width, height);
+            }
+            return false;
+        }
+        mBloom.Memory[i] = memory;
+        mBloom.Slot[i] = slot;
+        dkImageInitialize(&mBloom.Image[i], &image.Layout, memory, image.Offset);
+        dkImageViewDefaults(&mBloom.View[i], &mBloom.Image[i]);
+        mResources->WriteImageDescriptor(slot, mBloom.Image[i]);
+        pendingBytes += bytes;
+    }
+    mBloom.Width = width;
+    mBloom.Height = height;
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mBloom.Bytes, pendingBytes);
+    Log("targets: bloom images 2x %ux%u RGBA16F (%llu KiB)", width, height,
+        static_cast<unsigned long long>(mBloom.Bytes >> 10));
+    return true;
 }
 
 bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
@@ -595,6 +805,38 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     Log("targets: fxaa alt %ux%u, %llu KiB", target.Alloc.Width, target.Alloc.Height,
         static_cast<unsigned long long>(bytes >> 10));
     return true;
+}
+
+void PicaTargets::PrewarmOnePostImage(bool wantFxaa, bool wantBloom) {
+    if (mDevice == nullptr || mResources == nullptr || (!wantFxaa && !wantBloom)) {
+        return;
+    }
+    PicaTarget* topTarget = nullptr;
+    for (auto& [key, target] : mTargets) {
+        (void)key;
+        if (!target.DynamicEligible || target.Memory == nullptr ||
+            target.Alloc.Width == 0U || target.Alloc.Height == 0U) {
+            continue;
+        }
+        if (wantFxaa &&
+            (target.FxaaAltMemory == nullptr || target.FxaaAltSlot >= PicaResources::kMaxImages ||
+             target.FxaaAltWidth != target.Alloc.Width || target.FxaaAltHeight != target.Alloc.Height)) {
+            (void)EnsureFxaaAlt(target);
+            return;
+        }
+        if (topTarget == nullptr) {
+            topTarget = &target;
+        }
+    }
+    if (wantBloom && topTarget != nullptr &&
+        (mBloom.Memory[0] == nullptr || mBloom.Memory[1] == nullptr)) {
+        const PicaBloomPlan plan = PlanPicaBloom(
+            topTarget->Alloc.Width, topTarget->Alloc.Height,
+            topTarget->Alloc.Width, topTarget->Alloc.Height);
+        if (plan.AllocWidth > 0U && plan.AllocHeight > 0U) {
+            (void)EnsureBloom(plan.AllocWidth, plan.AllocHeight);
+        }
+    }
 }
 
 PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* created) {
@@ -672,7 +914,7 @@ PicaDepthTarget* PicaTargets::FindDepth(const PicaDepthTargetKey& key) {
 std::pair<const PicaColorTargetKey*, PicaTarget*> PicaTargets::FindColor(uint64_t targetNamespace,
                                                                          uint32_t colorAddress, uint32_t inputWidth,
                                                                          uint32_t inputHeight, uint32_t inputLineOffset,
-                                                                         uint32_t outputHeight) {
+                                                                         uint32_t outputHeight, uint32_t scaling) {
     const PicaColorTargetKey* bestKey = nullptr;
     PicaTarget* best = nullptr;
     uint32_t bestTier = 0U;
@@ -686,7 +928,7 @@ std::pair<const PicaColorTargetKey*, PicaTarget*> PicaTargets::FindColor(uint64_
         }
         const uint32_t tier = matchDimensions
                                   ? PicaTransferTargetMatchTier(key.Width, key.Height, inputWidth, inputHeight,
-                                                                inputLineOffset, outputHeight)
+                                                                inputLineOffset, outputHeight, scaling)
                                   : 0U;
         const bool better =
             bestKey == nullptr || tier > bestTier ||
@@ -710,18 +952,28 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
         return false;
     }
     const auto& dynamic = PicaGlDynamicScale::gState;
-    float desired = target.Alloc.Scale;
+    const float allocNominal = PicaTargetNominalScale(target.Alloc);
+    float desired = allocNominal;
     if (dynamic.Supported && dynamic.Requested > 0.0F) {
-        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, target.Alloc.Scale);
+        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, allocNominal);
     }
-    PicaGlDynamicScale::TargetPhase phase{target.Extent.Scale, target.ScaleSerial};
+    PicaGlDynamicScale::TargetPhase phase{PicaTargetNominalScale(target.Extent), target.ScaleSerial};
     const bool moved = PicaGlDynamicScale::ScaleAtDraw(phase, dynamic.FrameSerial, desired);
     target.ScaleSerial = phase.Serial;
     if (!moved) {
         return false;
     }
-    if (desired == target.Alloc.Scale) {
+    if (desired == allocNominal) {
         target.Extent = target.Alloc;
+    } else if (target.Alloc.SsaaHalfX) {
+        const PicaTargetExtent planned =
+            PlanPicaTargetExtent(key.Width, key.Height, desired, target.Alloc.Wide ? target.Alloc.WideFactor : 1.0F,
+                                 Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        target.Extent.Width = std::min(planned.Width, target.Alloc.Width);
+        target.Extent.Height = std::min(planned.Height, target.Alloc.Height);
+        target.Extent.Scale = planned.Scale;
+        target.Extent.ScaleY = static_cast<float>(target.Extent.Height) / static_cast<float>(key.Height);
+        target.Extent.SsaaHalfX = planned.SsaaHalfX;
     } else {
         const auto extent = PicaGlScale::DynamicSubRectangle(key.Width, key.Height, desired, target.Alloc.Width,
                                                              target.Alloc.Height, target.Alloc.Wide,
@@ -748,19 +1000,29 @@ void PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         return;
     }
     const auto& dynamic = PicaGlDynamicScale::gState;
-    float desired = target.Alloc.Scale;
+    const float allocNominal = PicaTargetNominalScale(target.Alloc);
+    float desired = allocNominal;
     if (dynamic.Supported && dynamic.Requested > 0.0F) {
-        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, target.Alloc.Scale);
+        desired = std::clamp(std::round(dynamic.Requested * 4.0F) / 4.0F, 1.0F, allocNominal);
     }
-    const float previous = target.Extent.Scale;
+    const float previous = PicaTargetNominalScale(target.Extent);
     PicaGlDynamicScale::TargetPhase phase{previous, target.ScaleSerial};
     const float chosen = PicaGlDynamicScale::ScaleAtColourClear(phase, dynamic.FrameSerial, desired);
     target.ScaleSerial = phase.Serial;
     if (chosen == previous) {
         return;
     }
-    if (chosen == target.Alloc.Scale) {
+    if (chosen == allocNominal) {
         target.Extent = target.Alloc;
+    } else if (target.Alloc.SsaaHalfX) {
+        const PicaTargetExtent planned =
+            PlanPicaTargetExtent(key.Width, key.Height, chosen, target.Alloc.Wide ? target.Alloc.WideFactor : 1.0F,
+                                 Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        target.Extent.Width = std::min(planned.Width, target.Alloc.Width);
+        target.Extent.Height = std::min(planned.Height, target.Alloc.Height);
+        target.Extent.Scale = planned.Scale;
+        target.Extent.ScaleY = static_cast<float>(target.Extent.Height) / static_cast<float>(key.Height);
+        target.Extent.SsaaHalfX = planned.SsaaHalfX;
     } else {
         const auto extent = PicaGlScale::DynamicSubRectangle(key.Width, key.Height, chosen, target.Alloc.Width,
                                                              target.Alloc.Height, target.Alloc.Wide,
@@ -832,7 +1094,7 @@ PicaDisplay* PicaTargets::GetDisplay(uint64_t targetNamespace, uint32_t outputAd
     dkImageInitialize(&display.Image, &layout, display.Allocation.Memory, display.Allocation.Offset());
     dkImageViewDefaults(&display.View, &display.Image);
     display.ImageSlot = slot;
-    mResources->WriteImageDescriptor(slot, display.Image);
+    mResources->WriteImageDescriptor(slot, display.Image, /*forceAlphaOne=*/true);
     display.Width = width;
     display.Height = height;
     display.AllocWidth = allocWidth;
@@ -869,6 +1131,10 @@ bool PicaTargets::ColorAddressShared(uint64_t targetNamespace, uint32_t colorAdd
 
 void PicaTargets::SetPinnedCopies(std::span<const Renderer3ds::PicaTextureCopyReference> copies) {
     mCopyPins.Declare(copies);
+    // BeginFrame(mFrame) already waited for mFrame - kFramesInFlight, so any
+    // copy surfaces released by the updated pin set can return to the slab
+    // pool immediately before this frame allocates new copies.
+    ReclaimRetiredCopies();
 }
 
 bool PicaTargets::PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, PicaRawCopyTargets& targets,
@@ -948,7 +1214,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     const PicaColorTargetKey sourceKey = *targets.SourceKey;
     const PicaTarget& sourceTarget = *targets.SourceTarget;
     const DkImageLayout layout =
-        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, sourceTarget.Extent.Width,
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, sourceTarget.Extent.Width,
                    sourceTarget.Extent.Height);
     const uint64_t bytes = dkImageLayoutGetSize(&layout);
     const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
@@ -981,6 +1247,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     local.Meta.SourceFormat = sourceKey.ColorFormat;
     local.Meta.ImageWidth = sourceTarget.Extent.Width;
     local.Meta.ImageHeight = sourceTarget.Extent.Height;
+    local.Meta.Unprocessed3d = sourceTarget.Saw3dDrawSinceClear && !sourceTarget.FxaaAppliedSinceClear;
     local.Meta.CapturedFrame = mFrame;
     local.Meta.LastUsedFrame = mFrame;
     local.Meta.Spans = std::move(plan.Spans);
@@ -1057,12 +1324,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     }
     mDevice->Checkpoint("rawcopy", stored.Meta.ImageWidth, stored.Meta.ImageHeight);
 
-    const PicaRawCopy::ProducerKey producerKey{
-        transfer.RenderTargetNamespace,
-        transfer.CompletionId,
-        transfer.AfterDrawSubmissionId,
-    };
-    mCopyProducers[producerKey] = identity;
+    RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
+                         identity);
     mHandledRawCopies.insert_or_assign({transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
                                        std::pair{transfer.CompletionId, transfer.MaterializeGuest});
     ++mStats.RawCopiesCaptured;
@@ -1075,6 +1338,237 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
                 transfer.InputPhysicalAddress, transfer.OutputPhysicalAddress, targets.DestinationUpdates.size(),
                 targets.RetiredTargets.size());
         }
+    }
+    return true;
+}
+
+void PicaTargets::RegisterCopyProducer(const PicaRawCopy::ProducerKey& producerKey, uint64_t identity) {
+    if (const auto existing = mCopyProducers.find(producerKey);
+        existing != mCopyProducers.end() && existing->second != identity) {
+        const uint64_t oldIdentity = existing->second;
+        mCopyProducers[producerKey] = identity;
+        bool stillReferenced = false;
+        for (const auto& [k, v] : mCopyProducers) {
+            (void)k;
+            if (v == oldIdentity) {
+                stillReferenced = true;
+                break;
+            }
+        }
+        if (!stillReferenced) {
+            RetireCopySurface(oldIdentity);
+        }
+    } else {
+        mCopyProducers[producerKey] = identity;
+    }
+}
+
+bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
+                                             std::string* error) {
+    const auto fail = [&](const std::string& message) {
+        ++mStats.Failures;
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    PicaRawCopy::CopyDisplayTransferPlan plan;
+    std::string why;
+    if (!PicaRawCopy::PlanCopyDisplayTransfer(transfer, plan, &why)) {
+        return fail(why);
+    }
+    PicaRawCopy::CopyConsumerResolution resolution;
+    const auto findSurface = [&](const PicaRawCopy::ProducerKey& key) -> const PicaRawCopy::CopySurfaceMeta* {
+        return PicaRawCopy::FindCopyProducerSurface(mCopyProducers, mCopySurfaces, key);
+    };
+    if (!PicaRawCopy::ResolveCopyConsumer(plan.Source, transfer.RenderTargetNamespace, 1U, findSurface, resolution,
+                                          &why)) {
+        return fail("copy display transfer source: " + why);
+    }
+    const bool isDownsample = (plan.HorizontalShift > 0U || plan.VerticalShift > 0U);
+    const bool directFromProducerDownsample =
+        isDownsample && !resolution.DirectBind && resolution.Groups.size() == 1U &&
+        mCopySurfaces.find(resolution.Groups.front().SurfaceIdentity) != mCopySurfaces.end();
+    const DkImageView* sourceView = nullptr;
+    uint32_t sourceImageWidth = 0U;
+    uint32_t sourceImageHeight = 0U;
+    if (!directFromProducerDownsample) {
+        // Builds (or reuses) the derived source picture, edge-padded like a
+        // sampled bloom source; a direct bind reuses the producer surface itself.
+        if (ResolveCopyTexture(plan.Source, transfer.RenderTargetNamespace, targetRebound) == 0U) {
+            return fail("copy display transfer source image");
+        }
+        if (resolution.DirectBind) {
+            const auto hit = mCopySurfaces.find(resolution.DirectSurfaceIdentity);
+            if (hit == mCopySurfaces.end()) {
+                return fail("copy display transfer lost its direct source");
+            }
+            sourceView = &hit->second.View;
+            sourceImageWidth = hit->second.Meta.ImageWidth;
+            sourceImageHeight = hit->second.Meta.ImageHeight;
+        } else {
+            const auto hit = mDerivedCopies.find(resolution.ReferenceIdentity);
+            if (hit == mDerivedCopies.end()) {
+                return fail("copy display transfer lost its derived source");
+            }
+            sourceView = &hit->second.View;
+            sourceImageWidth = resolution.ImageWidth;
+            sourceImageHeight = resolution.ImageHeight;
+        }
+    } else {
+        auto& producer = mCopySurfaces.at(resolution.Groups.front().SurfaceIdentity);
+        producer.Meta.LastUsedFrame = mFrame;
+        sourceImageWidth = resolution.ImageWidth;
+        sourceImageHeight = resolution.ImageHeight;
+    }
+    // Cap 2:1 box-filter downsample chains (bloom mips) to native PICA
+    // output dimensions so 256x512 -> 128x256 -> 64x128 -> 32x64 stays
+    // 1x instead of allocating upscaled multi-megapixel surfaces every frame.
+    const uint32_t scaledWidth = std::max<uint32_t>(1U, sourceImageWidth >> plan.HorizontalShift);
+    const uint32_t scaledHeight = std::max<uint32_t>(1U, sourceImageHeight >> plan.VerticalShift);
+    const uint32_t imageWidth = isDownsample
+                                    ? std::min(scaledWidth, std::max<uint32_t>(1U, plan.OutputWidth))
+                                    : scaledWidth;
+    const uint32_t imageHeight = isDownsample
+                                     ? std::min(scaledHeight, std::max<uint32_t>(1U, plan.OutputHeight))
+                                     : scaledHeight;
+
+    const DkImageLayout layout =
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, imageWidth, imageHeight);
+    const uint64_t bytes = dkImageLayoutGetSize(&layout);
+    const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+    const uint32_t slot = mResources->AllocateImageSlot();
+    PicaResources::ImageSlabBlock alloc;
+    if (slot >= PicaResources::kMaxImages || bytes > 0x7FFFFFFFULL ||
+        !(alloc = mResources->AllocateImageBlock(static_cast<uint32_t>(bytes), alignment, "copy transfer")).Valid()) {
+        if (slot < PicaResources::kMaxImages) {
+            mResources->FreeImageSlot(slot);
+        }
+        return fail("deko3d copy transfer memory");
+    }
+    const uint64_t identity = mNextCopyIdentity++;
+    PicaCopySurface local;
+    local.Allocation = alloc;
+    local.ImageSlot = slot;
+    local.Meta.Identity = identity;
+    local.Meta.Namespace = transfer.RenderTargetNamespace;
+    local.Meta.CompletionId = transfer.CompletionId;
+    local.Meta.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
+    local.Meta.DestinationAddress = transfer.OutputPhysicalAddress;
+    local.Meta.SourceAddress = transfer.OutputPhysicalAddress;
+    local.Meta.SourceWidth = plan.OutputWidth;
+    local.Meta.SourceHeight = plan.OutputHeight;
+    local.Meta.SourceFormat = plan.FramebufferFormat;
+    local.Meta.ImageWidth = imageWidth;
+    local.Meta.ImageHeight = imageHeight;
+    local.Meta.CapturedFrame = mFrame;
+    local.Meta.LastUsedFrame = mFrame;
+    local.Meta.Spans.push_back(plan.OutputSpan);
+    local.Meta.Unprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
+    auto& stored = mCopySurfaces.emplace(identity, std::move(local)).first->second;
+    dkImageInitialize(&stored.Image, &layout, stored.Allocation.Memory, stored.Allocation.Offset());
+    dkImageViewDefaults(&stored.View, &stored.Image);
+    mResources->WriteImageDescriptor(slot, stored.Image,
+                                     !PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat));
+
+    // The 2:1 linear blit samples each output texel between a 2x2 (or 2x1)
+    // source quad, i.e. the PICA box filter. For single-producer downsamples
+    // inside a padded PoT source, blit directly from the producer into the
+    // compact native-resolution target without materializing an upscaled
+    // intermediate derived copy.
+    DkCmdBuf cmd = mDevice->Cmd();
+    if (directFromProducerDownsample) {
+        if (targetRebound != nullptr) {
+            *targetRebound = true;
+        }
+        const DkImageView* colors[] = {&stored.View};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        const DkScissor scissor = {0U, 0U, imageWidth, imageHeight};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F,
+                                PicaRawCopy::FramebufferFormatCarriesAlpha(plan.FramebufferFormat) ? 0.0F : 1.0F);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        const auto& group = resolution.Groups.front();
+        const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
+        const uint32_t blitFlags = plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
+        for (const auto& region : group.Regions) {
+            const auto rect = PicaRawCopy::ScaleCopyRegion(region, producer.Meta, plan.Source.Width,
+                                                           plan.Source.Height, imageWidth, imageHeight);
+            if (rect.SourceX1 <= rect.SourceX0 || rect.SourceY1 <= rect.SourceY0 ||
+                rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
+                continue;
+            }
+            const DkImageRect srcR = {rect.SourceX0, rect.SourceY0, 0U,
+                                      rect.SourceX1 - rect.SourceX0, rect.SourceY1 - rect.SourceY0, 1U};
+            const DkImageRect dstR = {rect.DestinationX0, rect.DestinationY0, 0U,
+                                      rect.DestinationX1 - rect.DestinationX0,
+                                      rect.DestinationY1 - rect.DestinationY0, 1U};
+            dkCmdBufBlitImage(cmd, &producer.View, &srcR, &stored.View, &dstR, blitFlags, 0);
+            const uint32_t padL = std::min<uint32_t>(4U, rect.DestinationX0);
+            const uint32_t padR = (rect.DestinationX1 < imageWidth)
+                                      ? std::min<uint32_t>(4U, imageWidth - rect.DestinationX1)
+                                      : 0U;
+            const uint32_t padT = std::min<uint32_t>(4U, rect.DestinationY0);
+            const uint32_t padB = (rect.DestinationY1 < imageHeight)
+                                      ? std::min<uint32_t>(4U, imageHeight - rect.DestinationY1)
+                                      : 0U;
+            if (padL > 0U) {
+                const DkImageRect sL = {rect.SourceX0, rect.SourceY0, 0U, 1U,
+                                        rect.SourceY1 - rect.SourceY0, 1U};
+                const DkImageRect dL = {rect.DestinationX0 - padL, rect.DestinationY0, 0U, padL,
+                                        rect.DestinationY1 - rect.DestinationY0, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sL, &stored.View, &dL, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padR > 0U) {
+                const DkImageRect sR = {rect.SourceX1 - 1U, rect.SourceY0, 0U, 1U,
+                                        rect.SourceY1 - rect.SourceY0, 1U};
+                const DkImageRect dR = {rect.DestinationX1, rect.DestinationY0, 0U, padR,
+                                        rect.DestinationY1 - rect.DestinationY0, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sR, &stored.View, &dR, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padT > 0U) {
+                const DkImageRect sT = {rect.SourceX0, rect.SourceY0, 0U,
+                                        rect.SourceX1 - rect.SourceX0, 1U, 1U};
+                const DkImageRect dT = {rect.DestinationX0, rect.DestinationY0 - padT, 0U,
+                                        rect.DestinationX1 - rect.DestinationX0, padT, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sT, &stored.View, &dT, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padB > 0U) {
+                const DkImageRect sB = {rect.SourceX0, rect.SourceY1 - 1U, 0U,
+                                        rect.SourceX1 - rect.SourceX0, 1U, 1U};
+                const DkImageRect dB = {rect.DestinationX0, rect.DestinationY1, 0U,
+                                        rect.DestinationX1 - rect.DestinationX0, padB, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sB, &stored.View, &dB, DkBlitFlag_FilterNearest, 0);
+            }
+            if (padR > 0U && padB > 0U) {
+                const DkImageRect sRB = {rect.SourceX1 - 1U, rect.SourceY1 - 1U, 0U, 1U, 1U, 1U};
+                const DkImageRect dRB = {rect.DestinationX1, rect.DestinationY1, 0U, padR, padB, 1U};
+                dkCmdBufBlitImage(cmd, &producer.View, &sRB, &stored.View, &dRB, DkBlitFlag_FilterNearest, 0);
+            }
+        }
+    } else {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
+        const DkImageRect srcRect = {0U, 0U, 0U, sourceImageWidth, sourceImageHeight, 1U};
+        const DkImageRect dstRect = {0U, 0U, 0U, imageWidth, imageHeight, 1U};
+        dkCmdBufBlitImage(cmd, sourceView, &srcRect, &stored.View, &dstRect,
+                          plan.Linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    }
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    mDevice->Checkpoint("copytransfer", imageWidth, imageHeight);
+
+    RegisterCopyProducer({transfer.RenderTargetNamespace, transfer.CompletionId, transfer.AfterDrawSubmissionId},
+                         identity);
+    mHandledRawCopies.insert_or_assign({transfer.RenderTargetNamespace, transfer.OutputPhysicalAddress},
+                                       std::pair{transfer.CompletionId, transfer.MaterializeGuest});
+    ++mStats.RawCopiesCaptured;
+    static uint32_t logs = 0U;
+    if (logs++ < 4U) {
+        Log("targets: copy transfer %llu (%08x %ux%u -> %08x %ux%u, image %ux%u -> %ux%u, %s)",
+            static_cast<unsigned long long>(transfer.CompletionId), transfer.InputPhysicalAddress,
+            static_cast<unsigned>(plan.Source.Width), static_cast<unsigned>(plan.Source.Height),
+            transfer.OutputPhysicalAddress, static_cast<unsigned>(plan.OutputWidth),
+            static_cast<unsigned>(plan.OutputHeight), sourceImageWidth, sourceImageHeight, imageWidth, imageHeight,
+            resolution.DirectBind ? "direct" : "derived");
     }
     return true;
 }
@@ -1159,7 +1653,7 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
 }
 
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
-                                            bool* targetRebound) {
+                                            bool* targetRebound, bool* unprocessed3d) {
     const uint32_t mipLevels = Sm3dl::PicaTextureMipCount(texture.Width, texture.Height, texture.MaxMipLevel);
     PicaRawCopy::CopyConsumerResolution resolution;
     std::string resolveError;
@@ -1174,6 +1668,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             Log("targets: copy consumer miss: %s", resolveError.c_str());
         }
         return 0U;
+    }
+    if (unprocessed3d != nullptr) {
+        *unprocessed3d = PicaRawCopy::CopyResolutionCarriesUnprocessed3d(resolution, mCopySurfaces);
     }
 
     const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
@@ -1194,7 +1691,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     }
 
     const DkImageLayout layout =
-        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, mRenderFlags, resolution.ImageWidth,
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, resolution.ImageWidth,
                    resolution.ImageHeight);
     const uint64_t bytes = dkImageLayoutGetSize(&layout);
     const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
@@ -1224,8 +1721,8 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
     mResources->WriteImageDescriptor(slot, stored.Image, !carriesAlpha);
 
     DkCmdBuf cmd = mDevice->Cmd();
+    bool uploadedBase = false;
     if (!resolution.CoversDeclaredLayout) {
-        bool uploadedBase = false;
         const auto encoded = Sm3dl::PicaTextureEncodedMipSize(texture.NativeFormat, texture.Width, texture.Height);
         if (encoded.has_value() && *encoded <= texture.NativeBytes.size()) {
             const auto baseBytes = texture.NativeBytes.first(*encoded);
@@ -1284,6 +1781,55 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         }
     }
 
+    const bool clampUnusedPadding = !resolution.CoversDeclaredLayout && !uploadedBase;
+    uint32_t unionMinX = resolution.ImageWidth;
+    uint32_t unionMinY = resolution.ImageHeight;
+    uint32_t unionMaxX = 0U;
+    uint32_t unionMaxY = 0U;
+    size_t totalRegions = 0U;
+    if (clampUnusedPadding) {
+        for (const auto& group : resolution.Groups) {
+            const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
+            for (const auto& region : group.Regions) {
+                const auto rect = PicaRawCopy::ScaleCopyRegion(region, producer.Meta, texture.Width, texture.Height,
+                                                               resolution.ImageWidth, resolution.ImageHeight);
+                if (rect.SourceX1 <= rect.SourceX0 || rect.SourceY1 <= rect.SourceY0 ||
+                    rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
+                    continue;
+                }
+                unionMinX = std::min(unionMinX, rect.DestinationX0);
+                unionMinY = std::min(unionMinY, rect.DestinationY0);
+                unionMaxX = std::max(unionMaxX, rect.DestinationX1);
+                unionMaxY = std::max(unionMaxY, rect.DestinationY1);
+                ++totalRegions;
+            }
+        }
+    }
+    const bool hasValidUnion = clampUnusedPadding && totalRegions > 0U &&
+                               unionMaxX > unionMinX && unionMaxY > unionMinY;
+    // Scale border clamp margin with the resolution multiplier so multi-tap
+    // post-process bloom filters stay padded across both handheld (3x) and docked (4.5x).
+    constexpr uint32_t kPadNativeTexels = 8U;
+    const uint32_t padTexelsX =
+        texture.Width > 0U
+            ? std::max<uint32_t>(kPadNativeTexels,
+                                 (kPadNativeTexels * resolution.ImageWidth + texture.Width - 1U) / texture.Width)
+            : kPadNativeTexels;
+    const uint32_t padTexelsY =
+        texture.Height > 0U
+            ? std::max<uint32_t>(kPadNativeTexels,
+                                 (kPadNativeTexels * resolution.ImageHeight + texture.Height - 1U) / texture.Height)
+            : kPadNativeTexels;
+    const uint32_t padLeft = hasValidUnion ? std::min<uint32_t>(padTexelsX, unionMinX) : 0U;
+    const uint32_t padRight =
+        (hasValidUnion && unionMaxX < resolution.ImageWidth)
+            ? std::min<uint32_t>(padTexelsX, resolution.ImageWidth - unionMaxX)
+            : 0U;
+    const uint32_t padTop = hasValidUnion ? std::min<uint32_t>(padTexelsY, unionMinY) : 0U;
+    const uint32_t padBottom =
+        (hasValidUnion && unionMaxY < resolution.ImageHeight)
+            ? std::min<uint32_t>(padTexelsY, resolution.ImageHeight - unionMaxY)
+            : 0U;
     dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
     for (const auto& group : resolution.Groups) {
         const auto& producer = mCopySurfaces.at(group.SurfaceIdentity);
@@ -1294,12 +1840,59 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
                 rect.DestinationX1 <= rect.DestinationX0 || rect.DestinationY1 <= rect.DestinationY0) {
                 continue;
             }
-            const DkImageRect srcRect = {rect.SourceX0, rect.SourceY0, 0U, rect.SourceX1 - rect.SourceX0,
-                                         rect.SourceY1 - rect.SourceY0, 1U};
-            const DkImageRect dstRect = {rect.DestinationX0, rect.DestinationY0, 0U,
-                                         rect.DestinationX1 - rect.DestinationX0,
-                                         rect.DestinationY1 - rect.DestinationY0, 1U};
+            const uint32_t srcW = rect.SourceX1 - rect.SourceX0;
+            const uint32_t srcH = rect.SourceY1 - rect.SourceY0;
+            const uint32_t dstW = rect.DestinationX1 - rect.DestinationX0;
+            const uint32_t dstH = rect.DestinationY1 - rect.DestinationY0;
+            const DkImageRect srcRect = {rect.SourceX0, rect.SourceY0, 0U, srcW, srcH, 1U};
+            const DkImageRect dstRect = {rect.DestinationX0, rect.DestinationY0, 0U, dstW, dstH, 1U};
             dkCmdBufBlitImage(cmd, &producer.View, &srcRect, &stored.View, &dstRect, DkBlitFlag_FilterNearest, 0);
+            if (hasValidUnion) {
+                const bool atLeft = padLeft > 0U && rect.DestinationX0 == unionMinX;
+                const bool atRight = padRight > 0U && rect.DestinationX1 == unionMaxX;
+                const bool atTop = padTop > 0U && rect.DestinationY0 == unionMinY;
+                const bool atBottom = padBottom > 0U && rect.DestinationY1 == unionMaxY;
+                if (atLeft) {
+                    const DkImageRect sL = {rect.SourceX0, rect.SourceY0, 0U, 1U, srcH, 1U};
+                    const DkImageRect dL = {rect.DestinationX0 - padLeft, rect.DestinationY0, 0U, padLeft, dstH, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sL, &stored.View, &dL, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atRight) {
+                    const DkImageRect sR = {rect.SourceX1 - 1U, rect.SourceY0, 0U, 1U, srcH, 1U};
+                    const DkImageRect dR = {rect.DestinationX1, rect.DestinationY0, 0U, padRight, dstH, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sR, &stored.View, &dR, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atTop) {
+                    const DkImageRect sT = {rect.SourceX0, rect.SourceY0, 0U, srcW, 1U, 1U};
+                    const DkImageRect dT = {rect.DestinationX0, rect.DestinationY0 - padTop, 0U, dstW, padTop, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sT, &stored.View, &dT, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atBottom) {
+                    const DkImageRect sB = {rect.SourceX0, rect.SourceY1 - 1U, 0U, srcW, 1U, 1U};
+                    const DkImageRect dB = {rect.DestinationX0, rect.DestinationY1, 0U, dstW, padBottom, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sB, &stored.View, &dB, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atLeft && atTop) {
+                    const DkImageRect sLT = {rect.SourceX0, rect.SourceY0, 0U, 1U, 1U, 1U};
+                    const DkImageRect dLT = {rect.DestinationX0 - padLeft, rect.DestinationY0 - padTop, 0U, padLeft, padTop, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sLT, &stored.View, &dLT, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atRight && atTop) {
+                    const DkImageRect sRT = {rect.SourceX1 - 1U, rect.SourceY0, 0U, 1U, 1U, 1U};
+                    const DkImageRect dRT = {rect.DestinationX1, rect.DestinationY0 - padTop, 0U, padRight, padTop, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sRT, &stored.View, &dRT, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atLeft && atBottom) {
+                    const DkImageRect sLB = {rect.SourceX0, rect.SourceY1 - 1U, 0U, 1U, 1U, 1U};
+                    const DkImageRect dLB = {rect.DestinationX0 - padLeft, rect.DestinationY1, 0U, padLeft, padBottom, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sLB, &stored.View, &dLB, DkBlitFlag_FilterNearest, 0);
+                }
+                if (atRight && atBottom) {
+                    const DkImageRect sRB = {rect.SourceX1 - 1U, rect.SourceY1 - 1U, 0U, 1U, 1U, 1U};
+                    const DkImageRect dRB = {rect.DestinationX1, rect.DestinationY1, 0U, padRight, padBottom, 1U};
+                    dkCmdBufBlitImage(cmd, &producer.View, &sRB, &stored.View, &dRB, DkBlitFlag_FilterNearest, 0);
+                }
+            }
         }
     }
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
@@ -1309,7 +1902,7 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
 }
 
 DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture,
-                                                    uint64_t renderTargetNamespace) {
+                                                    uint64_t renderTargetNamespace, bool* unprocessed3d) {
     const PicaColorTargetKey* bestKey = nullptr;
     PicaTarget* best = nullptr;
     const auto order = [](const PicaColorTargetKey& key) {
@@ -1327,8 +1920,39 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
             best = &target;
         }
     }
+    if (best != nullptr) {
+        // The game wrote this address again after a dock change: the live
+        // target wins and the carried copy is no longer needed.
+        if (const auto carried = mCarriedRttTargets.find(*bestKey); carried != mCarriedRttTargets.end()) {
+            (void)RetireTarget(carried->second);
+            mCarriedRttTargets.erase(carried);
+            RebuildColorAddressFilter();
+        }
+    } else {
+        for (auto& [key, target] : mCarriedRttTargets) {
+            if (!PicaDirectRttTargetMatches(key.Namespace, key.ColorAddress, key.Width, key.Height,
+                                            key.ColorFormat, target.WriteSerial, renderTargetNamespace,
+                                            texture.PhysicalAddress, texture.Width, texture.Height,
+                                            texture.NativeFormat)) {
+                continue;
+            }
+            if (bestKey == nullptr || target.WriteSerial > best->WriteSerial ||
+                (target.WriteSerial == best->WriteSerial && order(key) < order(*bestKey))) {
+                bestKey = &key;
+                best = &target;
+            }
+        }
+        if (best != nullptr && !mCarriedHitLogged) {
+            mCarriedHitLogged = true;
+            Log("targets: carried RTT %08x %ux%u sampled after a scale change", bestKey->ColorAddress,
+                static_cast<unsigned>(bestKey->Width), static_cast<unsigned>(bestKey->Height));
+        }
+    }
     if (best == nullptr || best->Extent.Width == 0U || best->Extent.Height == 0U || best->Memory == nullptr) {
         return 0U;
+    }
+    if (unprocessed3d != nullptr) {
+        *unprocessed3d = best->Saw3dDrawSinceClear && !best->FxaaAppliedSinceClear;
     }
     best->LastUsedFrame = mFrame;
     const uint32_t width = best->Extent.Width;
@@ -1341,18 +1965,22 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
         if (const auto overrideFn = GetDirectRttPortraitOverride(); overrideFn != nullptr) {
             std::vector<uint32_t> addrs64;
             addrs64.reserve(4U);
-            for (const auto& [k, t] : mTargets) {
-                if (k.Width == 64U && k.Height == 64U && k.Namespace == bestKey->Namespace &&
-                    t.WriteSerial != 0U) {
-                    const uint32_t dist = (k.ColorAddress >= bestKey->ColorAddress)
-                                              ? (k.ColorAddress - bestKey->ColorAddress)
-                                              : (bestKey->ColorAddress - k.ColorAddress);
-                    if (dist <= 0x10000U &&
-                        std::find(addrs64.begin(), addrs64.end(), k.ColorAddress) == addrs64.end()) {
-                        addrs64.push_back(k.ColorAddress);
+            const auto collect64 = [&](const auto& targets) {
+                for (const auto& [k, t] : targets) {
+                    if (k.Width == 64U && k.Height == 64U && k.Namespace == bestKey->Namespace &&
+                        t.WriteSerial != 0U) {
+                        const uint32_t dist = (k.ColorAddress >= bestKey->ColorAddress)
+                                                  ? (k.ColorAddress - bestKey->ColorAddress)
+                                                  : (bestKey->ColorAddress - k.ColorAddress);
+                        if (dist <= 0x10000U &&
+                            std::find(addrs64.begin(), addrs64.end(), k.ColorAddress) == addrs64.end()) {
+                            addrs64.push_back(k.ColorAddress);
+                        }
                     }
                 }
-            }
+            };
+            collect64(mTargets);
+            collect64(mCarriedRttTargets);
             std::sort(addrs64.begin(), addrs64.end());
             uint32_t sortedSlot = 0U;
             for (size_t i = 0U; i < addrs64.size(); ++i) {

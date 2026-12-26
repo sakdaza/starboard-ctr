@@ -74,6 +74,14 @@ class NativeA32DspHle {
                       std::vector<int16_t>& interleavedStereo,
                       std::string* error = nullptr);
 
+    struct RawStateSnapshot;
+    // Fast flat-struct copy of DSP state for zero-stutter auto-savestate
+    // capture on Core 0; JSON serialization runs off Core 0 via
+    // EncodeRawStateSnapshot().
+    [[nodiscard]] std::shared_ptr<RawStateSnapshot> CaptureRawStateSnapshot() const;
+    [[nodiscard]] static nlohmann::json EncodeRawStateSnapshot(
+        const RawStateSnapshot& snapshot, bool binaryCurrentBuffer = true);
+
     nlohmann::json CaptureState(bool binaryCurrentBuffer = false) const;
     bool RestoreState(const nlohmann::json& state,
                       std::string* error = nullptr);

@@ -626,6 +626,188 @@ void TestSingleScreenInput() {
                             cooled.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "CoolForSceneTransition clears Stage 1 and Stage 2 across stage boundaries");
             }
+
+            // Unified adaptive low-latency mode:
+            // - Eliminates double-margin waste (2.0 + 2.5 = 4.5 ms -> single 2.75 ms
+            //   end-to-end margin) continuously across light, medium, and heavy GPU scenes.
+            // - Ramps Stage 1 conservatively from pass 4 (+2.0 ms transient margin decaying
+            //   to 0.0 ms at pass 12) while gating Stage 2 on full 12-pass windows.
+            // - Safely lifts Stage 2 ceiling up to +10.0 ms (total 22.0 ms single / 36.0 ms Pair)
+            //   bounded by game slack minus 0.5 ms (and SingleNonStep slack minus 0.5 ms) so
+            //   any GPU/GX spike backs off in 1 frame with zero deadline misses.
+            {
+                InputFrameDelay adaptive;
+                Require(!adaptive.UnifiedAdaptiveEnabled(),
+                        "legacy InputFrameDelay defaults to classic mode until enabled");
+                adaptive.SetUnifiedAdaptiveEnabled(true);
+                Require(adaptive.UnifiedAdaptiveEnabled(),
+                        "SetUnifiedAdaptiveEnabled(true) activates unified adaptive mode");
+
+                // Conservative 4-pass Stage 1 warmup ramp-in (zero delay on passes 1..3,
+                // +2.0 ms extra transient margin on pass 4 decaying linearly to 0 at pass 12).
+                for (size_t i = 0; i < InputFrameDelay::kWarmupMinPasses - 1U; ++i) {
+                    adaptive.Observe(Bucket::Pair, 24.0, 0.0);
+                    Require(adaptive.Stage1DelayMs(Bucket::Pair) == 0.0,
+                            "unified warmup stays zero before kWarmupMinPasses");
+                }
+                adaptive.Observe(Bucket::Pair, 24.0, 0.0); // pass 4: margin 2.0 + 2.0 = 4.0 -> 20.0 ms
+                Require(std::fabs(adaptive.Stage1DelayMs(Bucket::Pair) - 20.0) < 1e-9 &&
+                            adaptive.CrossBoundaryDelayMs(Bucket::Pair) == 0.0,
+                        "unified warmup pass 4 ramps Stage 1 with +2.0 ms transient margin while keeping Stage 2 off");
+                for (size_t i = 0; i < 4U; ++i) {
+                    adaptive.Observe(Bucket::Pair, 24.0, 0.0); // pass 8: margin 2.0 + 1.0 = 3.0 -> 21.0 ms
+                }
+                Require(std::fabs(adaptive.Stage1DelayMs(Bucket::Pair) - 21.0) < 1e-9,
+                        "unified warmup pass 8 decays transient margin to +1.0 ms");
+                for (size_t i = 0; i < 4U; ++i) {
+                    adaptive.Observe(Bucket::Pair, 24.0, 0.0); // pass 12: full window -> 22.0 ms
+                }
+                Require(std::fabs(adaptive.Stage1DelayMs(Bucket::Pair) - 22.0) < 1e-9,
+                        "unified warmup converges smoothly to standard 2.0 ms margin at pass 12");
+
+                // Continuous double-margin elimination across heavy, medium, and light GPU:
+                // 1) Heavy docked GPU profile (S_g = 8.8 ms, H_r = 4.0 ms):
+                //    Legacy gives (8.8-2.0) + (4.0-2.5) = 8.3 ms (still pre-boundary!).
+                //    Unified gives 8.8 + 4.0 - 2.75 = 10.05 ms (+1.75 ms saved, 2.75 ms GPU margin).
+                InputFrameDelay heavyDocked;
+                heavyDocked.SetUnifiedAdaptiveEnabled(true);
+                for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                    heavyDocked.Observe(Bucket::SingleStep, 8.8, 0.0);
+                    heavyDocked.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 12.0, 4.0, true, false});
+                }
+                Require(std::fabs(heavyDocked.Stage1DelayMs(Bucket::SingleStep) - 6.8) < 1e-9 &&
+                            std::fabs(heavyDocked.DelayMs(Bucket::SingleStep) - 10.05) < 1e-9,
+                        "unified mode eliminates double-margin penalty on heavy docked GPU frames");
+
+                // 2) Light docked GPU profile (S_g = 12.5 ms, H_r = 10.8 ms):
+                //    Legacy caps at 16.0 ms; unified reaches 12.5 + 10.8 - 2.75 = 20.55 ms
+                //    (sub-frame ~12.8 ms input-to-swap with 2.75 ms GPU safety margin).
+                InputFrameDelay lightDocked;
+                lightDocked.SetUnifiedAdaptiveEnabled(true);
+                for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                    lightDocked.Observe(Bucket::SingleStep, 12.5, 0.0);
+                    lightDocked.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 14.0, 10.8, true, false});
+                }
+                Require(std::fabs(lightDocked.DelayMs(Bucket::SingleStep) - 20.55) < 1e-9 &&
+                            lightDocked.DelayMs(Bucket::SingleStep) <= InputFrameDelay::kAdaptiveTotalDelayCapMs,
+                        "unified mode reaches sub-frame delay on light 5 ms GPU scenes within 22 ms cap");
+
+                // 3) SingleNonStep cross-guard: if SingleNonStep has tight game slack (e.g. 5.5 ms),
+                //    SingleStep crossing is capped at SingleNonStep_min - 0.5 = 5.0 ms so SingleStep
+                //    never starves the in-between frame's GPU budget.
+                InputFrameDelay guarded = lightDocked;
+                for (size_t i = 0; i < InputFrameDelay::kWarmupMinPasses; ++i) {
+                    guarded.Observe(Bucket::SingleNonStep, 5.5, 0.0);
+                }
+                Require(std::fabs(guarded.DelayMs(Bucket::SingleStep) - (12.5 + 5.0)) < 1e-9,
+                        "SingleStep cross-boundary excursion respects SingleNonStep slack guard");
+
+                // 4) Pair mode (33.33 ms game / 16.67 ms picture 1) reaches up to 36.0 ms cap.
+                InputFrameDelay pairAdaptive;
+                pairAdaptive.SetUnifiedAdaptiveEnabled(true);
+                for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
+                    pairAdaptive.Observe(Bucket::Pair, 26.0, 0.0);
+                    pairAdaptive.ObserveRenderHeadroom(Bucket::Pair, {0.0, 13.0, 11.2, true, false});
+                }
+                Require(std::fabs(pairAdaptive.DelayMs(Bucket::Pair) - 34.45) < 1e-9,
+                        "Pair unified mode achieves 26.0 + 11.2 - 2.75 = 34.45 ms delay");
+
+                // 5) Closed-loop discrete-time pipeline verification across light, medium,
+                //    heavy GPU, and sudden mid-scene GPU+GX spike (5.2 ms -> 13.5 ms):
+                //    must save >= 4.0 ms on light scenes, maintain >= 2.0 ms steady GPU margin,
+                //    and suffer 0 missed 16.67 ms presentation deadlines across load spikes.
+                const auto runClosedLoopSim = [](bool unifiedMode, bool injectSpike) {
+                    struct SimStats {
+                        double SteadyLagMs = 0.0;
+                        double MinSteadyGpuMarginMs = 1e9;
+                        uint32_t DeadlineMisses = 0U;
+                        uint32_t PostSpikeGpuLates = 0U;
+                    } stats{};
+                    InputFrameDelay sim;
+                    sim.SetUnifiedAdaptiveEnabled(unifiedMode);
+                    constexpr double kPeriodMs = 1000.0 / 60.0;
+                    constexpr double kSwapMs = 0.25;
+                    double prevHandoffMs = 0.0;
+                    double prevRenderEndMs = kPeriodMs;
+                    double prevRenderIdleMs = 0.0;
+                    bool prevCrossActive = false;
+                    bool hasPendingRender = false;
+                    Headroom pendingRender{};
+                    double lagSum = 0.0;
+                    uint32_t lagCount = 0U;
+                    for (uint32_t frame = 0U; frame < 300U; ++frame) {
+                        if (hasPendingRender) {
+                            sim.ObserveRenderHeadroom(Bucket::SingleStep, pendingRender);
+                            hasPendingRender = false;
+                        }
+                        const double jitter = (static_cast<int>(frame % 5U) - 2) * 0.12;
+                        const bool spiked = injectSpike && frame >= 120U;
+                        const double guestMs = (spiked ? 6.2 : 4.2) + jitter;
+                        const double rtMs = (spiked ? 2.4 : 1.15) + jitter * 0.5;
+                        const double gpuMs = (spiked ? 13.2 : 5.27) + jitter;
+
+                        const double startOffset = prevRenderIdleMs;
+                        const double s1 = sim.Stage1DelayMs(Bucket::SingleStep);
+                        const double total = sim.DelayMs(Bucket::SingleStep);
+                        const double s2 = std::max(0.0, total - s1);
+                        const double sleepMs = std::max(0.0, total - startOffset);
+
+                        const double pollMs = prevHandoffMs + sleepMs;
+                        const double submitEnterMs = pollMs + guestMs;
+                        const double submitWaitMs =
+                            submitEnterMs <= prevRenderEndMs ? (prevRenderEndMs - submitEnterMs) : 0.0;
+                        const double handoffMs = std::max(prevRenderEndMs, submitEnterMs);
+                        const double renderIdleMs =
+                            submitEnterMs > prevRenderEndMs ? (submitEnterMs - prevRenderEndMs) : 0.0;
+
+                        const double deadlineMs = prevRenderEndMs + kPeriodMs;
+                        const double cpuEndMs = handoffMs + rtMs;
+                        const double pacerWaitMs = std::max(0.0, deadlineMs - cpuEndMs - kSwapMs);
+                        const bool missed = (cpuEndMs + kSwapMs) > deadlineMs;
+                        const double renderLeadMs = std::min(rtMs * 0.5, 4.0);
+                        const double gpuFinishMs = std::max(
+                            handoffMs + renderLeadMs + gpuMs, handoffMs + rtMs + 1.5);
+                        const double gpuMarginMs = deadlineMs - gpuFinishMs;
+                        const bool gpuOnTime = gpuFinishMs <= deadlineMs;
+                        const double actualSwapMs = missed ? (cpuEndMs + kSwapMs) : deadlineMs;
+                        const double wallSlackMs = ComputeRenderGpuWallSlackMs(
+                            kPeriodMs, renderIdleMs, rtMs, gpuMs, pacerWaitMs, kSwapMs);
+
+                        pendingRender = {renderIdleMs, pacerWaitMs, wallSlackMs, gpuOnTime, missed, 0.0};
+                        hasPendingRender = true;
+
+                        const double effDelay = startOffset + sleepMs;
+                        const double expCross = std::max(
+                            s2, prevCrossActive ? std::max(0.0, startOffset - s1) : 0.0);
+                        sim.Observe(Bucket::SingleStep, submitWaitMs, effDelay, expCross, renderIdleMs);
+
+                        if (missed) ++stats.DeadlineMisses;
+                        if (spiked && frame >= 122U && !gpuOnTime) ++stats.PostSpikeGpuLates;
+                        if (!injectSpike && frame >= 60U) {
+                            lagSum += (actualSwapMs - pollMs);
+                            ++lagCount;
+                            stats.MinSteadyGpuMarginMs =
+                                std::min(stats.MinSteadyGpuMarginMs, gpuMarginMs);
+                        }
+                        prevHandoffMs = handoffMs;
+                        prevRenderEndMs = actualSwapMs;
+                        prevRenderIdleMs = renderIdleMs;
+                        prevCrossActive = expCross > 0.0;
+                    }
+                    stats.SteadyLagMs = lagCount > 0U ? lagSum / static_cast<double>(lagCount) : 0.0;
+                    return stats;
+                };
+                const auto baseLight = runClosedLoopSim(false, false);
+                const auto unifiedLight = runClosedLoopSim(true, false);
+                Require(baseLight.DeadlineMisses == 0U && unifiedLight.DeadlineMisses == 0U &&
+                            unifiedLight.MinSteadyGpuMarginMs >= 2.5 &&
+                            (baseLight.SteadyLagMs - unifiedLight.SteadyLagMs) >= 3.9,
+                        "unified closed-loop pacing saves ~4.0 ms on light 5.3 ms GPU scenes with >= 2.5 ms margin");
+                const auto spikeRecovery = runClosedLoopSim(true, true);
+                Require(spikeRecovery.DeadlineMisses == 0U &&
+                            spikeRecovery.PostSpikeGpuLates == 0U,
+                        "unified adaptive backoff recovers immediately from sudden 5.3 -> 13.2 ms GPU+GX spike with 0 deadline misses");
+            }
         }
 
         // Single-bucket Reset clears only the specified bucket; full Reset clears all.

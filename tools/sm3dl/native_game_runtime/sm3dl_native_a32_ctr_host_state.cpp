@@ -3,6 +3,7 @@
 #include "sm3dl_native_a32_ctr_system_archives.h"
 #include "sm3dl_native_a32_ctr_save_safety.h"
 
+#include <cstdio>
 #include <set>
 
 namespace Sm3dlNativeGame {
@@ -147,6 +148,19 @@ std::shared_ptr<NativeA32CtrFile> ResolveRestoredRomFsBinding(
             return legacy;
         }
     }
+    // The state's RomFS is the layered one of the build that wrote it (mods
+    // plus the title's virtual files): a size that no current layout gives
+    // means another build's overlay, not a damaged file. Name the sizes so
+    // the mismatch can be traced without decoding the state.
+    std::fprintf(stderr,
+                 "SM3DL_SAVESTATE romfs_mismatch state_offset=%llu state_size=%llu image_offset=%llu "
+                 "image_size=%llu base_file_size=%llu override_size=%llu legacy_resolver=%d\n",
+                 static_cast<unsigned long long>(fileOffset), static_cast<unsigned long long>(fileSize),
+                 static_cast<unsigned long long>(config.RomFsImageOffset),
+                 static_cast<unsigned long long>(config.RomFsImageSize),
+                 static_cast<unsigned long long>(QueryBaseRomFsFileSize(config)),
+                 static_cast<unsigned long long>(config.RomFsOverride != nullptr ? config.RomFsOverride->Size() : 0U),
+                 config.ResolveLegacyRomFsOverride != nullptr ? 1 : 0);
     throw ConciseRestoreError(kIncompatibleRomFsSavestateMessage);
 }
 
@@ -209,7 +223,8 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
          {mAptLock, mAptNotificationEvent, mAptParameterEvent, mGpuRightOwner,
           mGspInterruptEvent, mGspSharedMemory, mDspSemaphoreEvent,
           mHidSharedMemory, mIrRstSharedMemory, mIrRstEvent,
-          mY2rCompletionEvent}) {
+          mIrUserSharedMemory, mIrUserReceiveEvent, mIrUserSendEvent,
+          mIrUserConnStatusEvent, mY2rCompletionEvent}) {
         registerObject(object);
     }
     if (mAptParameter) {
@@ -504,6 +519,27 @@ nlohmann::json NativeA32CtrHostServices::CaptureState() const {
             {"last_buttons", mHidRuntimeProfile.LastIrRstButtons},
             {"last_c_stick_x", mHidRuntimeProfile.LastCStickX},
             {"last_c_stick_y", mHidRuntimeProfile.LastCStickY},
+        };
+    }
+    if (mIrUserSharedMemory || mIrUserReceiveEvent || mIrUserSendEvent ||
+        mIrUserConnStatusEvent || mIrUserConnected || mIrUserPollingEnabled ||
+        mHidRuntimeProfile.IrUserSamplesWritten != 0U) {
+        encoded["ir_user"] = {
+            {"shared_memory", objectId(mIrUserSharedMemory)},
+            {"receive_event", objectId(mIrUserReceiveEvent)},
+            {"send_event", objectId(mIrUserSendEvent)},
+            {"conn_status_event", objectId(mIrUserConnStatusEvent)},
+            {"recv_max_packets", mIrUserRecvMaxPackets},
+            {"recv_max_data_size", mIrUserRecvMaxDataSize},
+            {"recv_begin", mIrUserRecvBegin},
+            {"recv_end", mIrUserRecvEnd},
+            {"recv_count", mIrUserRecvCount},
+            {"poll_period_ms", mIrUserPollPeriodMs},
+            {"connected", mIrUserConnected},
+            {"polling_enabled", mIrUserPollingEnabled},
+            {"schedule_initialized", mIrUserScheduleInitialized},
+            {"next_tick", mNextIrUserTick},
+            {"samples_written", mHidRuntimeProfile.IrUserSamplesWritten},
         };
     }
     return encoded;
@@ -1243,6 +1279,47 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
                 irRst.value("last_c_stick_y", int16_t{0});
             staged.mHidRuntimeProfile.NextIrRstIndex = staged.mNextIrRstIndex;
         }
+        if (state.contains("ir_user")) {
+            const auto& irUser = state.at("ir_user");
+            staged.mIrUserSharedMemory = object(irUser.value("shared_memory", 0U));
+            staged.mIrUserReceiveEvent = object(irUser.value("receive_event", 0U));
+            staged.mIrUserSendEvent = object(irUser.value("send_event", 0U));
+            staged.mIrUserConnStatusEvent =
+                object(irUser.value("conn_status_event", 0U));
+            staged.mIrUserRecvMaxPackets = irUser.value("recv_max_packets", 0U);
+            staged.mIrUserRecvMaxDataSize = irUser.value("recv_max_data_size", 0U);
+            staged.mIrUserRecvBegin = irUser.value("recv_begin", 0U);
+            staged.mIrUserRecvEnd = irUser.value("recv_end", 0U);
+            staged.mIrUserRecvCount = irUser.value("recv_count", 0U);
+            if (staged.mIrUserRecvMaxPackets == 0U || staged.mIrUserRecvMaxDataSize == 0U) {
+                if (staged.mIrUserRecvBegin != 0U || staged.mIrUserRecvEnd != 0U ||
+                    staged.mIrUserRecvCount != 0U) {
+                    throw std::runtime_error("ir:USER receive ring indices require non-zero capacity");
+                }
+            } else {
+                const uint64_t tableBytes =
+                    static_cast<uint64_t>(staged.mIrUserRecvMaxPackets) * kIrUserPacketInfoSize;
+                const uint64_t ringEnd = static_cast<uint64_t>(kIrUserPacketsOffset) +
+                                         tableBytes + staged.mIrUserRecvMaxDataSize;
+                if (staged.mIrUserRecvBegin >= staged.mIrUserRecvMaxPackets ||
+                    staged.mIrUserRecvEnd >= staged.mIrUserRecvMaxPackets ||
+                    staged.mIrUserRecvCount > staged.mIrUserRecvMaxPackets ||
+                    (staged.mIrUserSharedMemory && staged.mIrUserSharedMemory->FileSize != 0U &&
+                     ringEnd > staged.mIrUserSharedMemory->FileSize)) {
+                    throw std::runtime_error("ir:USER receive ring state is out of bounds");
+                }
+            }
+            staged.mIrUserPollPeriodMs = std::clamp(
+                irUser.value("poll_period_ms", kIrUserDefaultPollPeriodMs), 1U,
+                kIrUserMaxPollPeriodMs);
+            staged.mIrUserConnected = irUser.value("connected", false);
+            staged.mIrUserPollingEnabled = irUser.value("polling_enabled", false);
+            staged.mIrUserScheduleInitialized =
+                irUser.value("schedule_initialized", false);
+            staged.mNextIrUserTick = irUser.value("next_tick", 0ULL);
+            staged.mHidRuntimeProfile.IrUserSamplesWritten =
+                irUser.value("samples_written", 0ULL);
+        }
         staged.mNdmSchedulerSuspended =
             state.at("ndm_scheduler_suspended").get<bool>();
         staged.mNdmSchedulerRunsInBackground =
@@ -1269,6 +1346,7 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
         staged.mPendingMiiSelectorAppletId = 0U;
         staged.mPendingMiiSelectorParent = 0U;
         staged.mPendingMiiSelectorRequest = {};
+        staged.mSaveMutationGeneration = mSaveMutationGeneration + 1U;
         *this = std::move(staged);
         return true;
     } catch (const ConciseRestoreError& exception) {
