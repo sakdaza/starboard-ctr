@@ -354,10 +354,16 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         void* stagingCpu = nullptr;
         DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
         DkMemBlock stagingBlock = nullptr;
-        if (mResources.AcquireLargeStaging(bytes, "ui texture staging", stagingCpu, stagingGpu, stagingBlock)) {
+        uint32_t stagingFlushOffset = 0U;
+        if (mResources.AcquireLargeStaging(bytes, "ui texture staging", stagingCpu, stagingGpu, stagingBlock,
+                                           &stagingFlushOffset)) {
             std::memcpy(stagingCpu, rgba8, bytes);
-            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(bytes, 64U), dkMemBlockGetSize(stagingBlock));
-            dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+            const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+            const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(bytes, 64U), maxFlush);
+            if (flushBytes != 0U) {
+                dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+            }
             srcGpu = stagingGpu;
         } else {
             dedicatedStaging =

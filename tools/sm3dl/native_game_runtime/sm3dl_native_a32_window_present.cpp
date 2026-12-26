@@ -429,6 +429,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
     return;
   }
   picaPresentationScheduler.BeginPresentation(presentationSerial);
+  lastDependencyFlushNamespace = 0U;
   api.StartDrawToFramebuffer(0, 1.0F);
   api.SetClearColor(0.0F, 0.0F, 0.0F, 1.0F);
   api.ClearFramebuffer(true, true);
@@ -986,8 +987,15 @@ void NativeA32WindowSession::PresentVisualFrame(
               if (skipNativeReplay) {
                 if (frameHasUncapturedRawCopy(superseded)) {
                   auto &sample = visualFrameStepViewScratch;
+                  const bool skipSupersededPrefix =
+                      superseded.HasDependencyPrefixInNamespace(
+                          presentationRenderTargetNamespace) ||
+                      (superseded.DependencyExecutedThroughDraw.has_value() &&
+                       superseded.DependencyExecutedNamespace == 0U &&
+                       lastDependencyFlushNamespace ==
+                           presentationRenderTargetNamespace);
                   if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                          superseded, sample, false)) {
+                          superseded, sample, skipSupersededPrefix)) {
                     const auto temporalSample =
                         Fast::Sm3dl::BuildNativeFrameTemporalSample(
                             frameCompositionPolicy,
@@ -1055,7 +1063,13 @@ void NativeA32WindowSession::PresentVisualFrame(
             // presentationRenderTargetNamespace, keep the same scale for its suffix.
             const bool dependencyPrefixInPresentation =
                 skipNativeReplay && !visualInterpolationEnabled &&
-                lastDependencyFlushNamespace == presentationRenderTargetNamespace;
+                (currentVisualFrame->HasDependencyPrefixInNamespace(
+                     presentationRenderTargetNamespace) ||
+                 (currentVisualFrame->DependencyExecutedThroughDraw
+                      .has_value() &&
+                  currentVisualFrame->DependencyExecutedNamespace == 0U &&
+                  lastDependencyFlushNamespace ==
+                      presentationRenderTargetNamespace));
             const bool splitDependencyPrefixInPresentation =
                 dependencyPrefixInPresentation &&
                 currentVisualFrame->DependencyExecutedThroughDraw.has_value();
@@ -1678,6 +1692,7 @@ void NativeA32WindowSession::PresentVisualFrame(
                 guestCopyReferences = guestReferences;
                 if (drainedCompletedFrame != nullptr) {
                   if (drainedSupersededFrames != nullptr) {
+                    bool executedDrainedSupersededInPresentation = false;
                     for (auto &superseded : *drainedSupersededFrames) {
                       bool needsRawCopyInPresentation = false;
                       if (skipNativeReplay) {
@@ -1698,8 +1713,17 @@ void NativeA32WindowSession::PresentVisualFrame(
                         throw std::runtime_error(renderError);
                       }
                       auto &sample = visualFrameStepViewScratch;
+                      const bool skipSupersededPrefix =
+                          !skipNativeReplay ||
+                          superseded.HasDependencyPrefixInNamespace(
+                              presentationRenderTargetNamespace) ||
+                          (superseded.DependencyExecutedThroughDraw
+                               .has_value() &&
+                           superseded.DependencyExecutedNamespace == 0U &&
+                           lastDependencyFlushNamespace ==
+                               presentationRenderTargetNamespace);
                       (void)Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                          superseded, sample, !skipNativeReplay);
+                          superseded, sample, skipSupersededPrefix);
                       const auto temporal =
                           Fast::Sm3dl::BuildNativeFrameTemporalSample(
                               frameCompositionPolicy,
@@ -1721,6 +1745,13 @@ void NativeA32WindowSession::PresentVisualFrame(
                           skipNativeReplay
                               ? presentationRenderTargetNamespace
                               : kNativeDependencyRenderTargetNamespace);
+                      if (skipNativeReplay) {
+                        executedDrainedSupersededInPresentation = true;
+                      }
+                    }
+                    if (executedDrainedSupersededInPresentation) {
+                      picaPresentationScheduler.ClearExecutedDraws(
+                          presentationRenderTargetNamespace);
                     }
                   }
                   if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
@@ -1749,7 +1780,14 @@ void NativeA32WindowSession::PresentVisualFrame(
                   }
                   const bool drainedPrefixInPresentation =
                       skipNativeReplay && !visualInterpolationEnabled &&
-                      lastDependencyFlushNamespace == presentationRenderTargetNamespace;
+                      (drainedCompletedFrame->HasDependencyPrefixInNamespace(
+                           presentationRenderTargetNamespace) ||
+                       (drainedCompletedFrame->DependencyExecutedThroughDraw
+                            .has_value() &&
+                        drainedCompletedFrame->DependencyExecutedNamespace ==
+                            0U &&
+                        lastDependencyFlushNamespace ==
+                            presentationRenderTargetNamespace));
                   if (Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
                           *drainedCompletedFrame, sample,
                           drainedPrefixInPresentation)) {
@@ -2384,6 +2422,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
                                 false, &renderError)) {
                           return false;
                         }
+                        lastDependencyFlushNamespace = dependencyNamespace;
                       }
                       return renderApi.ReadPicaRawTextureCopyBytes(
                           dependencyNamespace, completionId, afterDrawId,

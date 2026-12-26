@@ -42,10 +42,21 @@ struct CtrLayeredRomFsBuildOptions {
     std::filesystem::path BaseOverlayRomFsDirectory;
     // Optional pre-opened base RomFS file (takes precedence over BaseRomFsPath I/O).
     std::shared_ptr<NativeA32CtrFile> BaseRomFsFile;
+    // Optional cached backing file installed on the built CtrLayeredRomFs for
+    // runtime BaseRomFs reads (kept separate from BaseRomFsFile so Build() scans
+    // sequentially without polluting the runtime block cache while sharing one
+    // unified block cache with NativeA32CtrHostServices background warming).
+    std::shared_ptr<NativeA32CtrFile> RuntimeBaseRomFsFile;
     // Optional title-provided virtual RomFS overlay builder (applied before user mods).
     std::function<void(const StarboardCtr::TitleRomFsReader& reader,
                        std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles)>
         BuildVirtualFiles;
+    // Optional fast metadata-only boot RomFS warm planner invoked on the parsed
+    // Level-3 tree (zero file payload reads on the boot critical path).
+    std::function<void(const StarboardCtr::TitleRomFsReader& reader,
+                       std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+                       uint64_t* outSyncPrefixBytes)>
+        PlanBootWarmRanges;
 };
 
 class CtrLayeredRomFs;
@@ -57,6 +68,8 @@ struct CtrLayeredRomFsDiscoveryResult {
     std::vector<std::filesystem::path> ExeFsOverrideDirectories;  // Highest priority first.
     std::vector<std::string> ActiveModNames;                      // Apply order (lowest -> highest).
     uint64_t Fingerprint = 0;
+    std::vector<StarboardCtr::TitleRomFsWarmRange> BootWarmRanges;
+    uint64_t BootWarmSyncPrefixBytes = 0U;
 };
 
 // Computes the CTR IVFC Level-3 RomFS path hash for a directory or file entry.
@@ -132,6 +145,16 @@ class CtrLayeredRomFs final : public NativeA32CtrFile {
     Build(const CtrLayeredRomFsBuildOptions& options,
           const std::vector<CtrModDescriptor>& enabledMods,
           std::string* error = nullptr);
+
+    // Same as Build(), also optionally populating `outWarmRanges` and
+    // `outWarmSyncPrefixBytes` from options.PlanBootWarmRanges in the same
+    // single IVFC Level-3 header parse (even when returning nullptr on bypass).
+    static std::shared_ptr<CtrLayeredRomFs>
+    BuildWithWarmPlan(const CtrLayeredRomFsBuildOptions& options,
+                      const std::vector<CtrModDescriptor>& enabledMods,
+                      std::vector<StarboardCtr::TitleRomFsWarmRange>* outWarmRanges,
+                      uint64_t* outWarmSyncPrefixBytes,
+                      std::string* error = nullptr);
 
     bool Read(uint64_t offset, std::span<uint8_t> destination,
               uint32_t* returnedSize) override;
@@ -263,5 +286,14 @@ std::shared_ptr<CtrLayeredRomFs> DiscoverAndBuildCtrLayeredRomFs(
 CtrLayeredRomFsDiscoveryResult
 DiscoverAndBuildCtrMods(const CtrLayeredRomFsBuildOptions& options,
                         std::string* error = nullptr);
+
+// Parses only the base RomFS IVFC Level-3 metadata (zero payload reads) and
+// invokes options.PlanBootWarmRanges to collect priority-ordered byte ranges
+// for non-blocking background warming.
+bool PlanCtrBootRomFsWarmRanges(
+    const CtrLayeredRomFsBuildOptions& options,
+    std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+    uint64_t* outSyncPrefixBytes = nullptr,
+    std::string* error = nullptr);
 
 } // namespace Sm3dlNativeGame

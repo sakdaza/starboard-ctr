@@ -2642,6 +2642,7 @@ bool NativeA32WindowSession::RunFrame() {
       Fast::ResetDeferredGuiReplay();
     }
     picaPresentationScheduler.BeginPresentation(presentationSerial);
+    lastDependencyFlushNamespace = 0U;
     api.StartDrawToFramebuffer(0, 1.0F);
     api.SetClearColor(0.0F, 0.0F, 0.0F, 1.0F);
     api.ClearFramebuffer(true, true);

@@ -4421,6 +4421,25 @@ int main() {
                     Deko3dMsaaOverrideForMenuIndex(5) == 1 &&
                     Deko3dMsaaOverrideForMenuIndex(6) == 9,
                 "Deko3dMsaaOverrideForMenuIndex maps all explicit MSAA modes accurately");
+        for (int idx = 0; idx <= 6; ++idx) {
+            const std::string_view footer = Deko3dMsaaFooterNote(idx);
+            Require(!footer.empty(), "Deko3dMsaaFooterNote must be non-empty for all MSAA options");
+            bool allAscii = true;
+            for (const unsigned char ch : footer) {
+                if (ch < 0x20U || ch > 0x7EU) {
+                    allAscii = false;
+                    break;
+                }
+            }
+            Require(allAscii, "Deko3dMsaaFooterNote must remain pure ASCII");
+            Require(footer.find("GPU") != std::string_view::npos &&
+                        footer.find("FPS") != std::string_view::npos &&
+                        footer.find("resolution") != std::string_view::npos,
+                    "Deko3dMsaaFooterNote must clearly explain GPU/FPS/resolution trade-off");
+        }
+        Require(std::string_view(Deko3dMsaaFooterNote(0)).find("Default") != std::string_view::npos &&
+                    std::string_view(Deko3dMsaaFooterNote(0)).find("3D") != std::string_view::npos,
+                "Deko3dMsaaFooterNote(0) must explain native 3D smoothing and Default game setting");
 
         // 2. Placement & zero-overflow verification with BOTH Hardware MSAA in Display > Graphics
         //    and optional Code Patch in System (hidden when HasCodePatch=false, shown when true).

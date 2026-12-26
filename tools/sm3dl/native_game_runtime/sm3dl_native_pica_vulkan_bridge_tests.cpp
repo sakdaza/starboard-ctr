@@ -1143,10 +1143,26 @@ int main() {
         auto lazyFrame = lazyScheduler.FinishFrame(lazyTop);
         Require(lazyFrame &&
                     lazyFrame->DependencyExecutedThroughDraw == firstPlan.SubmissionId &&
-                    lazyFrame->DependencyExecutedTransfers == 1U,
-                "FinishFrame records lazy dependency flush boundary");
+                    lazyFrame->DependencyExecutedTransfers == 1U &&
+                    lazyFrame->DependencyExecutedNamespace == 2U &&
+                    lazyFrame->HasDependencyPrefixInNamespace(2U) &&
+                    !lazyFrame->HasDependencyPrefixInNamespace(1U),
+                "FinishFrame records lazy dependency flush boundary and namespace");
+        // Reproducing the exact Deko3D House-of-Gales crash guard: without
+        // skipping the lazily flushed ns 2 prefix, Execute rejects the duplicate.
+        {
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample unskippedPresent;
+            std::string dupErr;
+            Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*lazyFrame, unskippedPresent, false) &&
+                        !lazyScheduler.Execute(lazyBackend, unskippedPresent, 2U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &dupErr) &&
+                        dupErr.find("more than once in one presentation") != std::string::npos,
+                    "unskipped replay after lazy ns 2 flush must be caught by duplicate guard");
+        }
         Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazyPresent;
-        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*lazyFrame, lazyPresent, true) &&
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                    *lazyFrame, lazyPresent, lazyFrame->HasDependencyPrefixInNamespace(2U)) &&
                     lazyPresent.Draws.size() == 1U &&
                     lazyPresent.Draws[0].BasePlan->SubmissionId == secondPlan.SubmissionId &&
                     lazyPresent.DisplayTransfers.size() == 1U,
@@ -1154,8 +1170,178 @@ int main() {
         Require(lazyScheduler.Execute(lazyBackend, lazyPresent, 2U,
                     Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
                     true, &error), error);
-        Require(lazyScheduler.Stats().DuplicateDrawAttempts == 0U,
-                "Present after lazy readback must never re-execute prefix draws");
+        Require(lazyScheduler.Stats().DuplicateDrawAttempts == 1U,
+                "Present after lazy readback with HasDependencyPrefixInNamespace executes cleanly");
+    }
+    {
+        // Superseded frame in the same presentation: superseded frame has raw
+        // copy #1 lazily flushed into ns 2 plus an uncaptured raw copy #2,
+        // followed by a newer completed frame. Both superseded raw-copy catch-up
+        // and completed frame presentation must skip already-flushed prefixes.
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler supScheduler;
+        RecordingBackend supBackend;
+        supScheduler.BeginPresentation(203U);
+        auto d1 = firstPlan;
+        d1.SubmissionId = 21U;
+        d1.State.Framebuffer.ColorPhysicalAddress = 0x18000000U;
+        auto d2 = d1;
+        d2.SubmissionId = 22U;
+        auto d3 = d1;
+        d3.SubmissionId = 23U;
+        auto c1 = copy;
+        c1.CompletionId = 65U;
+        c1.InputPhysicalAddress = 0x18000000U;
+        c1.OutputPhysicalAddress = 0x1F3E3300U;
+        c1.AfterDrawSubmissionId = d1.SubmissionId;
+        c1.SignalInterrupt = true;
+        auto c2 = c1;
+        c2.CompletionId = 66U;
+        c2.OutputPhysicalAddress = 0x1F3E4300U;
+        c2.AfterDrawSubmissionId = d2.SubmissionId;
+        auto supTop = topTransfer;
+        supTop.CompletionId = 67U;
+        supTop.InputPhysicalAddress = 0x18000000U;
+        supTop.AfterDrawSubmissionId = d2.SubmissionId;
+        auto curTop = topTransfer;
+        curTop.CompletionId = 68U;
+        curTop.InputPhysicalAddress = 0x18000000U;
+        curTop.AfterDrawSubmissionId = d3.SubmissionId;
+
+        supScheduler.Capture(d1);
+        supScheduler.Capture(c1);
+        supScheduler.CompleteDeferredDependencyWork();
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazyDep;
+        Require(supScheduler.ViewUnexecutedRawCopyWork(c1.CompletionId, lazyDep) &&
+                    supScheduler.Execute(supBackend, lazyDep, 2U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                        false, &error),
+                "superseded lazy copy #1 flush into ns 2 failed");
+        supScheduler.Capture(d2);
+        supScheduler.Capture(c2);
+        supScheduler.CompleteDeferredDependencyWork();
+        supScheduler.Capture(supTop);
+        supScheduler.Capture(d3);
+        supScheduler.Capture(curTop);
+
+        const std::array<uint32_t, 1> outputs{topTransfer.OutputPhysicalAddress};
+        auto frames = supScheduler.FinishFrames(curTop, outputs);
+        Require(frames.size() == 2U &&
+                    frames[0].HasDependencyPrefixInNamespace(2U) &&
+                    !supScheduler.HasSnapshot(c2, 2U),
+                "FinishFrames must preserve ns 2 dependency prefix on superseded frame");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample supSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                    frames[0], supSample, frames[0].HasDependencyPrefixInNamespace(2U)) &&
+                    supSample.Draws.size() == 1U &&
+                    supSample.Draws[0].BasePlan->SubmissionId == d2.SubmissionId,
+                "superseded frame view must skip lazily flushed prefix in ns 2");
+        Require(supScheduler.Execute(supBackend, supSample, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    false, &error) &&
+                    supScheduler.HasSnapshot(c2, 2U),
+                "superseded frame suffix must execute cleanly and capture raw copy #2");
+        supScheduler.ClearExecutedDraws(2U);
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample curSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                    frames[1], curSample, frames[1].HasDependencyPrefixInNamespace(2U)) &&
+                    curSample.Draws.size() == 1U &&
+                    curSample.Draws[0].BasePlan->SubmissionId == d3.SubmissionId,
+                "completed frame after superseded catch-up must keep its own draws");
+        Require(supScheduler.Execute(supBackend, curSample, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error) &&
+                    supScheduler.Stats().DuplicateDrawAttempts == 0U,
+                "completed frame presentation after superseded lazy flush must not duplicate draws");
+    }
+    {
+        // Multiple lazy raw-copy readbacks in one frame during one presentation,
+        // plus cross-presentation verification that subsequent frames clear the
+        // dependency flush namespace cleanly.
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler multiScheduler;
+        RecordingBackend multiBackend;
+        multiScheduler.BeginPresentation(204U);
+        auto d1 = firstPlan;
+        d1.SubmissionId = 31U;
+        auto d2 = secondPlan;
+        d2.SubmissionId = 32U;
+        auto d3 = secondPlan;
+        d3.SubmissionId = 33U;
+        auto c1 = copy;
+        c1.CompletionId = 69U;
+        c1.AfterDrawSubmissionId = d1.SubmissionId;
+        c1.SignalInterrupt = true;
+        auto c2 = copy;
+        c2.CompletionId = 70U;
+        c2.OutputPhysicalAddress = 0x1F3E5300U;
+        c2.AfterDrawSubmissionId = d2.SubmissionId;
+        c2.SignalInterrupt = true;
+        multiScheduler.Capture(d1);
+        multiScheduler.Capture(c1);
+        multiScheduler.CompleteDeferredDependencyWork();
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample dep1;
+        Require(multiScheduler.ViewUnexecutedRawCopyWork(c1.CompletionId, dep1) &&
+                    dep1.Draws.size() == 1U &&
+                    multiScheduler.Execute(multiBackend, dep1, 2U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                        false, &error),
+                "first lazy raw copy in multi-copy frame failed");
+        multiScheduler.Capture(d2);
+        multiScheduler.Capture(c2);
+        multiScheduler.CompleteDeferredDependencyWork();
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample dep2;
+        Require(multiScheduler.ViewUnexecutedRawCopyWork(c2.CompletionId, dep2) &&
+                    dep2.Draws.size() == 1U &&
+                    dep2.Draws[0].BasePlan->SubmissionId == d2.SubmissionId &&
+                    multiScheduler.Execute(multiBackend, dep2, 2U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::DependencyFlush,
+                        false, &error),
+                "second lazy raw copy in multi-copy frame must execute only intermediate draws");
+        multiScheduler.Capture(d3);
+        auto top1 = topTransfer;
+        top1.CompletionId = 71U;
+        top1.AfterDrawSubmissionId = d3.SubmissionId;
+        multiScheduler.Capture(top1);
+        auto frame1 = multiScheduler.FinishFrame(top1);
+        Require(frame1 &&
+                    frame1->DependencyExecutedThroughDraw == d2.SubmissionId &&
+                    frame1->DependencyExecutedTransfers == 2U &&
+                    frame1->HasDependencyPrefixInNamespace(2U),
+                "multi-copy frame records final lazy boundary and namespace");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample1;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
+                    *frame1, sample1, frame1->HasDependencyPrefixInNamespace(2U)) &&
+                    sample1.Draws.size() == 1U &&
+                    sample1.Draws[0].BasePlan->SubmissionId == d3.SubmissionId &&
+                    multiScheduler.Execute(multiBackend, sample1, 2U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error),
+                "multi-copy frame suffix must present cleanly with zero duplicate draws");
+
+        // Later presentation: a fresh frame without a raw-copy flush must have
+        // no dependency prefix in ns 2, and a deferred write firing in this
+        // later presentation must track ns 2 cleanly for its own frame only.
+        multiScheduler.BeginPresentation(205U);
+        auto d4 = firstPlan;
+        d4.SubmissionId = 34U;
+        auto top2 = topTransfer;
+        top2.CompletionId = 72U;
+        top2.AfterDrawSubmissionId = d4.SubmissionId;
+        multiScheduler.Capture(d4);
+        multiScheduler.Capture(top2);
+        auto frame2 = multiScheduler.FinishFrame(top2);
+        Require(frame2 &&
+                    !frame2->DependencyExecutedThroughDraw.has_value() &&
+                    frame2->DependencyExecutedNamespace == 0U &&
+                    !frame2->HasDependencyPrefixInNamespace(2U),
+                "subsequent presentation frame without raw copy must clear dependency namespace");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample2;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*frame2, sample2, false) &&
+                    sample2.Draws.size() == 1U &&
+                    multiScheduler.Execute(multiBackend, sample2, 2U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        true, &error) &&
+                    multiScheduler.Stats().DuplicateDrawAttempts == 0U,
+                "later presentation clean frame must execute normally with zero duplicates");
     }
     {
         // The guest ran one frame ahead and issued a raw copy in that next

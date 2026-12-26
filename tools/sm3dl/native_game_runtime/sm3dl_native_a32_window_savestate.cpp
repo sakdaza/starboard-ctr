@@ -240,6 +240,7 @@ void NativeA32WindowSession::RestoreSavestatePicaPresentationState(const Sm3dlNa
 void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
   if (!runtime.PicaVisualReplayStateAvailable) {
     picaPresentationScheduler.Reset();
+    lastDependencyFlushNamespace = 0U;
     visualContinuityTracker = {};
     preparedVisualTransition.Reset();
     ClearPrePreparedStep();
@@ -273,6 +274,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
         error);
   }
   retiredVisualFrame.reset();
+  lastDependencyFlushNamespace = 0U;
   lastStepBottomPresents.clear();
   previousVisualFrame = state.PreviousFrame.has_value()
                             ? std::make_shared<Sm3dlNativeGame::Sm3dlPicaVisualFrame>(
@@ -806,6 +808,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     temporalEventLedger.Reset();
     lastPublishedSceneViewSerial = 0;
     picaPresentationScheduler.Reset();
+    lastDependencyFlushNamespace = 0U;
     visualContinuityTracker = {};
     preparedVisualTransition.Reset();
     ClearPrePreparedStep();

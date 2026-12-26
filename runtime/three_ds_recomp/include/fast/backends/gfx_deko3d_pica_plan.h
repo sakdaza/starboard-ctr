@@ -2460,8 +2460,8 @@ constexpr uint32_t kTransitionCurtainDrainPackResolvesPerFrame = 128U;
 constexpr uint32_t kBoostedPackResolvesPerFrame = 16U;
 constexpr uint64_t kNormalReplacementBytesPerFrame = 8ULL << 20;
 constexpr uint64_t kPreferSyncUiPackBytesPerFrame = 32ULL << 20;
-constexpr uint64_t kTransitionSyncPackBytesPerFrame = 24ULL << 20;
-constexpr uint64_t kTransitionCurtainDrainPackBytesPerFrame = 48ULL << 20;
+constexpr uint64_t kTransitionSyncPackBytesPerFrame = 12ULL << 20;
+constexpr uint64_t kTransitionCurtainDrainPackBytesPerFrame = 16ULL << 20;
 constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
 // Mid-gameplay 2D UI draws cap synchronous waits to <= 2 ms so active 60 FPS
@@ -2469,11 +2469,11 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // screens (preferSyncPack=true) restore the v0.2.0 45 ms per-texture / 60 ms
 // per-frame sync wait budgets (and 32 MiB / 32 ms upload budgets) so first-frame
 // HD title logos and File Select cards render crisply with zero blurry flash.
-// Opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive) and loading
-// phases strictly cap per-frame sync waits to <= 6 ms (and upload budget to
-// <= 4 ms, shader wait to <= 6 ms) so EVERY fade/loading frame stays under
-// 16.67 ms (60 Hz) and DSP audio never conceals or glitches while 0x32 workers
-// drain replacements smoothly across consecutive 16.7 ms frames.
+// Opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive), curtain drains,
+// and loading phases strictly time-slice per-frame uploads (<= 2.5-3.0 ms,
+// <= 12-16 MiB) and sync waits (<= 6 ms) so EVERY fade/curtain frame stays
+// under 16.67 ms (60 Hz) and DSP audio never conceals or glitches while
+// workers drain replacements smoothly across consecutive 16.7 ms frames.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kLive2dUiPackWaitBudgetMs = 2U;
 constexpr uint64_t kLive2dUiPackFrameWaitBudgetNs = 2'000'000ULL;
@@ -2486,8 +2486,8 @@ constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
-constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 4'000'000ULL;
-constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 8'000'000ULL;
+constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 2'500'000ULL;
+constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 3'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
 
 [[nodiscard]] constexpr uint32_t RemainingSyncPackWaitBudgetMs(uint64_t usedWaitNsThisFrame) noexcept {
@@ -2533,23 +2533,34 @@ constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
     return kLiveFrameSyncPackWaitBudgetMs;
 }
 
-// Small live 2D UI replacements (<= 1 MiB) upload immediately without flashing;
-// larger 4-8 MiB non-curtain 2D atlases and all live 3D world textures pace
-// cleanly under the per-frame upload budget so live frames stay under 16.67 ms.
+// Small live 2D UI replacements (<= 1 MiB) upload immediately without flashing
+// up to a 3 ms per-frame live safety ceiling; larger 4-8 MiB non-curtain 2D
+// atlases, curtain-covered room transitions (curtainDrain holds black until all
+// pending uploads finish), and all live 3D world textures pace cleanly under
+// the per-frame upload budget so every frame stays under 16.67 ms.
 inline constexpr uint64_t kSmallLive2dUiBypassMaxBytes = 1ULL << 20;
+inline constexpr uint64_t kSmallLive2dUiBypassBudgetNs = 3'000'000ULL;
 
 [[nodiscard]] constexpr bool ShouldBypassReplacementUploadCap(bool livePreviewBoosted,
                                                               bool preferSyncPack,
                                                               bool curtainDrain,
                                                               bool is2dUi,
-                                                              uint64_t uploadBytes) noexcept {
+                                                              uint64_t uploadBytes,
+                                                              uint64_t usedUploadNsThisFrame = 0U) noexcept {
     if (livePreviewBoosted) {
         return true;
     }
     if (!is2dUi) {
         return false;
     }
-    return preferSyncPack || curtainDrain || uploadBytes <= kSmallLive2dUiBypassMaxBytes;
+    if (preferSyncPack) {
+        return true;
+    }
+    if (curtainDrain) {
+        return false;
+    }
+    return uploadBytes <= kSmallLive2dUiBypassMaxBytes &&
+           usedUploadNsThisFrame < kSmallLive2dUiBypassBudgetNs;
 }
 
 [[nodiscard]] constexpr uint64_t RemainingTransitionShaderWaitNs(uint64_t spentNs) noexcept {
@@ -2847,6 +2858,7 @@ constexpr uint32_t kLargeStagingMaxPermanentWarmBytes = 16U << 20;
 struct PicaLargeStagingSlotMeta {
     uint32_t Bytes = 0;
     uint64_t LastUsedFrame = 0;
+    uint32_t UsedBytes = 0;
 };
 
 // Picks the single largest pooled staging slot within `maxBytes` to keep warm
@@ -2906,6 +2918,44 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
         return false;
     }
     return currentFrame >= lastUsedFrame && (currentFrame - lastUsedFrame) >= idleFrames;
+}
+
+// Sub-allocates `requiredBytes` (aligned to `alignment`, a power of two >= 64)
+// from a staging slot already claimed by `currentFrame`, packing multiple
+// same-frame HD texture uploads into one warm CpuCached DkMemBlock with zero
+// extra dkMemBlockCreate kernel calls. Picks the tightest-fitting slot.
+[[nodiscard]] inline size_t SelectIntraFrameLargeStagingSlot(std::span<const PicaLargeStagingSlotMeta> slots,
+                                                             uint32_t requiredBytes, uint32_t alignment,
+                                                             uint64_t currentFrame, uint32_t& outOffset) noexcept {
+    outOffset = 0U;
+    if (requiredBytes == 0U || currentFrame == kLargeStagingNeverUsedFrame) {
+        return slots.size();
+    }
+    const uint32_t align = alignment < 64U ? 64U : alignment;
+    size_t bestIdx = slots.size();
+    uint32_t bestRemaining = UINT32_MAX;
+    uint32_t bestOffset = 0U;
+    for (size_t i = 0U; i < slots.size(); ++i) {
+        if (slots[i].LastUsedFrame != currentFrame || slots[i].Bytes < requiredBytes) {
+            continue;
+        }
+        const uint64_t aligned64 =
+            (static_cast<uint64_t>(slots[i].UsedBytes) + (align - 1U)) & ~static_cast<uint64_t>(align - 1U);
+        if (aligned64 > slots[i].Bytes || requiredBytes > slots[i].Bytes - static_cast<uint32_t>(aligned64)) {
+            continue;
+        }
+        const uint32_t offset = static_cast<uint32_t>(aligned64);
+        const uint32_t remaining = slots[i].Bytes - (offset + requiredBytes);
+        if (remaining < bestRemaining) {
+            bestRemaining = remaining;
+            bestIdx = i;
+            bestOffset = offset;
+        }
+    }
+    if (bestIdx < slots.size()) {
+        outOffset = bestOffset;
+    }
+    return bestIdx;
 }
 
 // Picks the smallest GPU-free slot whose capacity covers `requiredBytes`, or

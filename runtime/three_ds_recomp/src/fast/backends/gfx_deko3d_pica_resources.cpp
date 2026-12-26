@@ -304,9 +304,9 @@ bool PicaResources::Init(Device& device) {
             8U << 20, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
             "prewarm large staging");
         if (block != nullptr) {
-            mLargeStagingPool.push_back({block, 8U << 20, kLargeStagingNeverUsedFrame});
+            mLargeStagingPool.push_back({block, 8U << 20, kLargeStagingNeverUsedFrame, 0U});
         }
-        mPendingWarmStagingBytes.push_back(4U << 20);
+        mPendingWarmStagingBytes.push_back(warmReserve.HdPackExtraStaging ? (8U << 20) : (4U << 20));
     }
     const size_t initialImageSlabs = std::min<size_t>(mWarmImageSlabs, 2U);
     for (size_t i = 0U; i < initialImageSlabs; ++i) {
@@ -753,7 +753,7 @@ bool PicaResources::TopUpOneWarmSlab() noexcept {
             blockBytes, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached,
             "prewarm deferred staging");
         if (block != nullptr) {
-            mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame});
+            mLargeStagingPool.push_back({block, blockBytes, kLargeStagingNeverUsedFrame, 0U});
             return true;
         }
         mPendingWarmStagingBytes.clear();
@@ -774,6 +774,23 @@ bool PicaResources::TopUpOneWarmSlab() noexcept {
         } else {
             mImageSlabs.push_back(slab);
             mImageSlabEmptySince.push_back(~0ULL);
+        }
+        return true;
+    }
+    if (mLargeImageSlabs.size() < mWarmLargeImageSlabs) {
+        DkMemBlock slab = mDevice->MakeBlock(kImageSlabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                             "prewarm deferred large image slab");
+        if (slab == nullptr) {
+            mWarmTopUpExhausted = true;
+            return false;
+        }
+        const uint32_t slabIdx = mLargeImageSlabPool.AddSlab(kImageSlabBytes);
+        if (slabIdx < mLargeImageSlabs.size()) {
+            mLargeImageSlabs[slabIdx] = slab;
+            mLargeImageSlabEmptySince[slabIdx] = ~0ULL;
+        } else {
+            mLargeImageSlabs.push_back(slab);
+            mLargeImageSlabEmptySince.push_back(~0ULL);
         }
         return true;
     }
@@ -875,10 +892,16 @@ void PicaResources::EnsureTexturePackConfigured() {
                                               view.NativeFormat)) {
             return missed;
         }
-        if (!uiTexture && texels > kPackLegacyFallbackMaxTexels && deferLargeNonUiDecode) {
+        if (deferLargeNonUiDecode) {
+            // Standard RGBA8 path: SharedPicaPredecodeCache().Take() runs
+            // immediately after this check and supplies decoded->Mips[0] with
+            // zero render-thread CPU decode. Always defer formats >= 5 there.
             if (outDeferred != nullptr) {
                 *outDeferred = true;
             }
+            return missed;
+        }
+        if (!uiTexture && texels > kPackLegacyFallbackMaxTexels) {
             return missed;
         }
         decoded = Sm3dl::DecodePicaTextureMips(view.NativeFormat, view.Width, view.Height, 0U, view.NativeBytes);
@@ -1185,22 +1208,40 @@ void PicaResources::RetireImage(Texture& texture, uint64_t retiredFrame) {
 }
 
 bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
-                                        DkMemBlock& outBlock) {
+                                        DkMemBlock& outBlock, uint32_t* outFlushOffset) {
     outCpu = nullptr;
     outGpu = DK_GPU_ADDR_INVALID;
     outBlock = nullptr;
+    if (outFlushOffset != nullptr) {
+        *outFlushOffset = 0U;
+    }
     if (mDevice == nullptr || bytes == 0U) {
         return false;
     }
     mLargeStagingMetaScratch.clear();
     mLargeStagingMetaScratch.reserve(mLargeStagingPool.size());
     for (const LargeStagingEntry& entry : mLargeStagingPool) {
-        mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame});
+        mLargeStagingMetaScratch.push_back({entry.Bytes, entry.LastUsedFrame, entry.UsedBytes});
+    }
+    uint32_t bumpOffset = 0U;
+    const size_t bumpIdx =
+        SelectIntraFrameLargeStagingSlot(mLargeStagingMetaScratch, bytes, kStagingAlignment, mFrame, bumpOffset);
+    if (bumpIdx < mLargeStagingPool.size()) {
+        LargeStagingEntry& entry = mLargeStagingPool[bumpIdx];
+        entry.UsedBytes = bumpOffset + bytes;
+        outCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(entry.Block)) + bumpOffset;
+        outGpu = dkMemBlockGetGpuAddr(entry.Block) + bumpOffset;
+        outBlock = entry.Block;
+        if (outFlushOffset != nullptr) {
+            *outFlushOffset = bumpOffset;
+        }
+        return true;
     }
     const size_t reuseIdx = SelectReusableLargeStagingSlot(mLargeStagingMetaScratch, bytes, mFrame, kFramesInFlight);
     if (reuseIdx < mLargeStagingPool.size()) {
         LargeStagingEntry& entry = mLargeStagingPool[reuseIdx];
         entry.LastUsedFrame = mFrame;
+        entry.UsedBytes = bytes;
         outCpu = dkMemBlockGetCpuAddr(entry.Block);
         outGpu = dkMemBlockGetGpuAddr(entry.Block);
         outBlock = entry.Block;
@@ -1229,12 +1270,12 @@ bool PicaResources::AcquireLargeStaging(uint32_t bytes, const char* what, void*&
             if (mLargeStagingPool[replaceIdx].Block != nullptr) {
                 dkMemBlockDestroy(mLargeStagingPool[replaceIdx].Block);
             }
-            mLargeStagingPool[replaceIdx] = {block, alignedBytes, mFrame};
+            mLargeStagingPool[replaceIdx] = {block, alignedBytes, mFrame, bytes};
         } else {
-            mLargeStagingPool.push_back({block, alignedBytes, mFrame});
+            mLargeStagingPool.push_back({block, alignedBytes, mFrame, bytes});
         }
     } else {
-        mLargeStagingPool.push_back({block, alignedBytes, mFrame});
+        mLargeStagingPool.push_back({block, alignedBytes, mFrame, bytes});
     }
     outCpu = dkMemBlockGetCpuAddr(block);
     outGpu = dkMemBlockGetGpuAddr(block);
@@ -2173,8 +2214,10 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
     void* stagingCpu = nullptr;
     DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
     DkMemBlock stagingBlock = nullptr;
+    uint32_t stagingFlushOffset = 0U;
     if (stagingBytes > kTempStagingThresholdBytes) {
-        if (!AcquireLargeStaging(stagingBytes, "subtile pack staging", stagingCpu, stagingGpu, stagingBlock)) {
+        if (!AcquireLargeStaging(stagingBytes, "subtile pack staging", stagingCpu, stagingGpu, stagingBlock,
+                                 &stagingFlushOffset)) {
             return false;
         }
     } else {
@@ -2213,8 +2256,12 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
                                   static_cast<uint8_t*>(stagingCpu));
     }
     if (stagingBlock != nullptr) {
-        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), dkMemBlockGetSize(stagingBlock));
-        dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+        const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+        const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), maxFlush);
+        if (flushBytes != 0U) {
+            dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+        }
     }
     DkImageView dstView;
     dkImageViewDefaults(&dstView, &entry.Image);
@@ -2614,10 +2661,11 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 void* stagingCpu = nullptr;
                 DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
                 DkMemBlock stagingBlock = nullptr;
+                uint32_t stagingFlushOffset = 0U;
                 bool stagingOk = false;
                 if (stagingSize > kTempStagingThresholdBytes) {
                     stagingOk = AcquireLargeStaging(stagingSize, "dirty atlas staging", stagingCpu, stagingGpu,
-                                                    stagingBlock);
+                                                    stagingBlock, &stagingFlushOffset);
                 } else {
                     const StreamSpan span = mDevice->Stream(stagingSize, kStagingAlignment);
                     if (span.Cpu != nullptr) {
@@ -2648,9 +2696,13 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     }
                     if (decodeOk) {
                         if (stagingBlock != nullptr) {
-                            const uint32_t flushBytes =
-                                std::min<uint32_t>(AlignUp(stagingSize, 64U), dkMemBlockGetSize(stagingBlock));
-                            dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+                            const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+                            const uint32_t maxFlush =
+                                blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+                            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingSize, 64U), maxFlush);
+                            if (flushBytes != 0U) {
+                                dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+                            }
                         }
                         offset = 0U;
                         for (const DirtyAtlasRect& r : mDirtyAtlasPlanScratch.DirtyRects) {
@@ -2725,8 +2777,10 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     void* stagingCpu = nullptr;
     DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
     DkMemBlock stagingBlock = nullptr;
+    uint32_t stagingFlushOffset = 0U;
     if (fullBytes >= kTempStagingThresholdBytes || doColdPackProbe) {
-        if (!AcquireLargeStaging(fullBytes, "dynamic atlas full staging", stagingCpu, stagingGpu, stagingBlock)) {
+        if (!AcquireLargeStaging(fullBytes, "dynamic atlas full staging", stagingCpu, stagingGpu, stagingBlock,
+                                 &stagingFlushOffset)) {
             mScaleForceDynamicPool.InvalidateSlotContent(slotIdx);
             slot.Rendered = false;
             src.LastRawValid = false;
@@ -2789,8 +2843,12 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         mPackMissQuarantine.QuarantineImmediate(qKey, contentHash, mFrame);
     }
     if (stagingBlock != nullptr) {
-        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(fullBytes, 64U), dkMemBlockGetSize(stagingBlock));
-        dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+        const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+        const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(fullBytes, 64U), maxFlush);
+        if (flushBytes != 0U) {
+            dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+        }
     }
     DkImageView srcView;
     dkImageViewDefaults(&srcView, &src.Image);
@@ -3688,13 +3746,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     struct CreateTimer {
         uint64_t& Total;
         uint64_t& FrameNativeNs;
+        bool CountAsNative = true;
         std::chrono::steady_clock::time_point Start = std::chrono::steady_clock::now();
         ~CreateTimer() {
             const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start)
                     .count());
             Total += elapsed;
-            FrameNativeNs += elapsed;
+            if (CountAsNative) {
+                FrameNativeNs += elapsed;
+            }
         }
     } createTimer{mStats.TextureCreateNanoseconds, mNativeTexCreateNsThisFrame};
     std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
@@ -3785,6 +3846,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     if (const DkResHandle handle =
                             UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                               /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                        createTimer.CountAsNative = false;
                         return storedRepl != nullptr
                                    ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
                                    : handle;
@@ -3867,6 +3929,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                    createTimer.CountAsNative = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
                                : handle;
@@ -3919,6 +3982,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, pack.Replacement, is2dUi,
                                           /*alreadyTimed=*/true, pack.UpgradePending, &storedRepl)) {
+                    createTimer.CountAsNative = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
                                : handle;
@@ -4148,8 +4212,20 @@ DkResHandle PicaResources::UploadReplacement(
     const bool transitionUploadBoost = !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainDrain);
     const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
     const bool preferSyncUi = preferSyncPack && is2dUi;
+    // Account for mandatory native texture creation and sync-pack wait time on
+    // this frame so HD replacement bursts never stack on top of heavy native
+    // decode frames during room entries or seamless area crossings; cap
+    // consecutive deferrals for guaranteed forward progress.
+    const bool starvationRescue =
+        mConsecutiveOptionalDeferFrames >= kMaxConsecutiveOptionalUploadDefers &&
+        mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U;
+    const uint64_t usedUploadNsThisFrame =
+        starvationRescue ? mReplacementUploadNsThisFrame
+                         : (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame +
+                            mSyncPackWaitUsedNsThisFrame);
     const bool bypassUploadCapBase =
-        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, srcBaseBytes);
+        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, srcBaseBytes,
+                                         usedUploadNsThisFrame);
     const bool boostedBase = bypassUploadCapBase || transitionUploadBoost;
     const uint64_t replacementBytesPerFrame =
         livePreviewBoosted
@@ -4169,16 +4245,6 @@ DkResHandle PicaResources::UploadReplacement(
                                                             : kNormalReplacementUploadBudgetNs)));
     const uint64_t usedBytesThisFrame =
         boostedBase ? mReplacementBytesThisFrame : (mReplacementBytesThisFrame + mUpscaleBytesThisFrame);
-    // Account for mandatory native texture creation time on this frame so
-    // optional HD replacement bursts never stack on top of heavy native decode
-    // frames during seamless area crossings; cap consecutive deferrals for
-    // guaranteed forward progress.
-    const bool starvationRescue =
-        mConsecutiveOptionalDeferFrames >= kMaxConsecutiveOptionalUploadDefers &&
-        mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U;
-    const uint64_t usedUploadNsThisFrame =
-        starvationRescue ? mReplacementUploadNsThisFrame
-                         : (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame);
     if (!bypassUploadCapBase &&
         ShouldDeferOptionalTextureUpload(/*boosted=*/transitionUploadBoost, mNativeTexCreateNsThisFrame,
                                          mGeometryUploadBytesThisFrame, mConsecutiveOptionalDeferFrames)) {
@@ -4294,7 +4360,8 @@ DkResHandle PicaResources::UploadReplacement(
         }
     }
     const bool bypassUploadCap =
-        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, stagingBytes);
+        ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, stagingBytes,
+                                         usedUploadNsThisFrame);
     const uint64_t usedBytesFull =
         (bypassUploadCap || transitionUploadBoost)
             ? mReplacementBytesThisFrame
@@ -4332,8 +4399,10 @@ DkResHandle PicaResources::UploadReplacement(
     void* stagingCpu = nullptr;
     DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
     DkMemBlock stagingBlock = nullptr;
+    uint32_t stagingFlushOffset = 0U;
     if (stagingBytes > kTempStagingThresholdBytes) {
-        if (!AcquireLargeStaging(stagingBytes, "replacement staging", stagingCpu, stagingGpu, stagingBlock)) {
+        if (!AcquireLargeStaging(stagingBytes, "replacement staging", stagingCpu, stagingGpu, stagingBlock,
+                                 &stagingFlushOffset)) {
             Destroy(texture);
             ++mStats.StreamFailures;
             return 0U;
@@ -4390,8 +4459,12 @@ DkResHandle PicaResources::UploadReplacement(
         }
     }
     if (stagingBlock != nullptr) {
-        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), dkMemBlockGetSize(stagingBlock));
-        dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+        const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+        const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), maxFlush);
+        if (flushBytes != 0U) {
+            dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+        }
     }
     for (uint32_t level = 0U; level < levels; ++level) {
         UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
@@ -4583,8 +4656,10 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     void* stagingCpu = nullptr;
     DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
     DkMemBlock stagingBlock = nullptr;
+    uint32_t stagingFlushOffset = 0U;
     if (stagingBytes > kTempStagingThresholdBytes) {
-        if (!AcquireLargeStaging(stagingBytes, "upscale staging", stagingCpu, stagingGpu, stagingBlock)) {
+        if (!AcquireLargeStaging(stagingBytes, "upscale staging", stagingCpu, stagingGpu, stagingBlock,
+                                 &stagingFlushOffset)) {
             Destroy(texture);
             ++mStats.StreamFailures;
             return 0U;
@@ -4648,8 +4723,12 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
     }
 
     if (stagingBlock != nullptr) {
-        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), dkMemBlockGetSize(stagingBlock));
-        dkMemBlockFlushCpuCache(stagingBlock, 0U, flushBytes);
+        const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+        const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), maxFlush);
+        if (flushBytes != 0U) {
+            dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+        }
     }
 
     UploadLevel(texture, 0U, upscaled.Width, upscaled.Height, stagingGpu);

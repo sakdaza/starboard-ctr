@@ -1985,7 +1985,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     mAccumulator.CompleteDependencyWork(
         /*executedOnGpu=*/true,
         maxRawCompletionId != 0U ? std::optional<uint64_t>(maxRawCompletionId)
-                                 : std::nullopt);
+                                 : std::nullopt,
+        renderTargetNamespace);
     return true;
   }
   if (!topSnapshotExecuted && !topAlreadySnapshottedFromPriorFrame && !topSourceSkipped) {

@@ -416,6 +416,18 @@ struct CtrMemoryRange {
 struct CtrRomFsWarmJob;
 class CtrRomFsWarmWorker;
 
+struct CtrRomFsWarmRange {
+    uint64_t Offset = 0U;
+    uint64_t Size = 0U;
+};
+
+struct CtrBootRomFsWarmSummary {
+    size_t SyncRanges = 0U;
+    uint64_t SyncBytes = 0U;
+    size_t AsyncRanges = 0U;
+    uint64_t AsyncBytes = 0U;
+};
+
 struct CtrStickDirectionAxisState {
     int8_t ActiveSign = 0; // -1, 0, or +1
     bool SuppressPosActive = false;
@@ -443,6 +455,32 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     void SetHoldPicaAsyncOnTextureCopy(bool hold) noexcept {
         mConfig.HoldPicaAsyncOnTextureCopy = hold;
     }
+    // Installs layered RomFS / ExeFS overrides built asynchronously during boot
+    // setup before guest execution or initial savestate load opens RomFS/ExeFS.
+    void SetRomFsOverride(std::shared_ptr<NativeA32CtrFile> romFsOverride,
+                          std::vector<std::filesystem::path> exeFsOverrideDirectories = {}) {
+        mConfig.RomFsOverride = std::move(romFsOverride);
+        if (!exeFsOverrideDirectories.empty()) {
+            mConfig.ExeFsOverrideDirectories = std::move(exeFsOverrideDirectories);
+        }
+    }
+    // Returns a NativeA32CtrFile wrapper backed by this host's shared
+    // CtrRomFsBlockCache for `path`, so CtrLayeredRomFs base reads and boot
+    // background warming share one unified block cache without duplicating RAM.
+    std::shared_ptr<NativeA32CtrFile>
+    SharedRomFsBackingFile(const std::filesystem::path& path);
+    // Warms an optional short boot-critical prefix synchronously (up to
+    // `syncPrefixBytes`) and queues all remaining priority-ordered ranges onto
+    // the low-priority preemptible CtrRomFsWarmWorker (paced in <= 128 KiB
+    // chunks, capped at `maxCachedBlocksCap`, yielding to live sync reads and
+    // cancelling cleanly on shutdown).
+    CtrBootRomFsWarmSummary StartBootRomFsBackgroundWarm(
+        const std::filesystem::path& path,
+        std::span<const CtrRomFsWarmRange> ranges,
+        uint64_t syncPrefixBytes = 0U,
+        size_t maxCachedBlocksCap = 0U);
+    void WaitForBootRomFsWarmForTesting();
+    [[nodiscard]] bool IsBootRomFsWarmPending() const;
     // Optional interactive software keyboard handler (e.g. native Switch swkbd).
     // When unset or returning Handled == false, falls back to kDefaultConsoleUsername.
     void SetSoftwareKeyboardHandler(CtrSoftwareKeyboardHandler handler) {

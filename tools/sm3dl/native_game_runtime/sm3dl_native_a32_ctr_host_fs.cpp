@@ -172,6 +172,83 @@ NativeA32CtrHostServices::SharedRomFsBacking(const std::filesystem::path& path) 
     return entry;
 }
 
+std::shared_ptr<NativeA32CtrFile>
+NativeA32CtrHostServices::SharedRomFsBackingFile(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return nullptr;
+    }
+    return WrapCtrRomFsBackingFile(SharedRomFsBacking(path));
+}
+
+CtrBootRomFsWarmSummary NativeA32CtrHostServices::StartBootRomFsBackgroundWarm(
+    const std::filesystem::path& path,
+    std::span<const CtrRomFsWarmRange> ranges,
+    uint64_t syncPrefixBytes,
+    size_t maxCachedBlocksCap) {
+    CtrBootRomFsWarmSummary summary{};
+    if (path.empty() || ranges.empty()) {
+        return summary;
+    }
+    auto backing = SharedRomFsBacking(path);
+    if (!backing || !backing->EnsureOpen()) {
+        return summary;
+    }
+    const uint64_t fileSize = backing->FileSizeBytes();
+    if (fileSize == 0U) {
+        return summary;
+    }
+    const size_t effectiveCap =
+        maxCachedBlocksCap != 0U
+            ? maxCachedBlocksCap
+            : std::max<size_t>(1U, (CtrRomFsBlockCache::kMaxCachedBlocks * 7U) / 8U);
+
+    std::vector<CtrRomFsWarmRange> asyncRanges;
+    asyncRanges.reserve(ranges.size());
+    for (const auto& raw : ranges) {
+        if (raw.Size == 0U || raw.Offset >= fileSize) {
+            continue;
+        }
+        const uint64_t clampedSize = std::min<uint64_t>(raw.Size, fileSize - raw.Offset);
+        uint64_t curOffset = raw.Offset;
+        uint64_t curSize = clampedSize;
+        if (syncPrefixBytes > summary.SyncBytes &&
+            backing->CachedBlockCount() < effectiveCap) {
+            const uint64_t syncBudget = syncPrefixBytes - summary.SyncBytes;
+            const uint64_t syncBytes = std::min<uint64_t>(curSize, syncBudget);
+            if (syncBytes > 0U) {
+                (void)backing->Warm(curOffset, static_cast<size_t>(syncBytes));
+                ++summary.SyncRanges;
+                summary.SyncBytes += syncBytes;
+                curOffset += syncBytes;
+                curSize -= syncBytes;
+            }
+        }
+        if (curSize > 0U) {
+            asyncRanges.push_back(CtrRomFsWarmRange{curOffset, curSize});
+            ++summary.AsyncRanges;
+            summary.AsyncBytes += curSize;
+        }
+    }
+    if (!asyncRanges.empty()) {
+        if (!mRomFsWarmWorker) {
+            mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
+        }
+        mRomFsWarmWorker->SubmitBackgroundWarmRanges(
+            std::move(backing), asyncRanges, effectiveCap);
+    }
+    return summary;
+}
+
+void NativeA32CtrHostServices::WaitForBootRomFsWarmForTesting() {
+    if (mRomFsWarmWorker) {
+        mRomFsWarmWorker->DrainAll();
+    }
+}
+
+bool NativeA32CtrHostServices::IsBootRomFsWarmPending() const {
+    return mRomFsWarmWorker && mRomFsWarmWorker->BackgroundWarmPending();
+}
+
 struct NativeA32CtrHostServices::ExtDataSmallFileCache {
     struct Entry {
         std::vector<uint8_t> Bytes;

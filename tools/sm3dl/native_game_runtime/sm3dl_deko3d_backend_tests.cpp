@@ -1528,7 +1528,8 @@ void TestTransferAndScanout() {
           "normal replacement time budget is 2.5 ms");
   Require(Fast::Deko3d::kTransitionSyncPackWaitBudgetMs == 6U &&
               Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs == 6'000'000ULL &&
-              Fast::Deko3d::kTransitionSyncPackUploadBudgetNs == 4'000'000ULL &&
+              Fast::Deko3d::kTransitionSyncPackUploadBudgetNs == 2'500'000ULL &&
+              Fast::Deko3d::kTransitionSyncPackBytesPerFrame == (12ULL << 20) &&
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs == 6'000'000ULL &&
               Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(0ULL) ==
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
@@ -1536,7 +1537,7 @@ void TestTransferAndScanout() {
                   Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs - 4'000'000ULL) == 4U &&
               Fast::Deko3d::RemainingTransitionSyncPackWaitBudgetMs(
                   Fast::Deko3d::kTransitionSyncPackFrameWaitBudgetNs) == 0U,
-          "transition sync pack wait/upload/shader budgets stay strictly under 16.7 ms (<=6ms wait + <=4ms upload)");
+          "transition sync pack wait/upload/shader budgets stay strictly under 16.7 ms (<=6ms wait + <=2.5ms upload)");
   Require(Fast::Deko3d::RemainingTransitionShaderWaitNs(0ULL) ==
               Fast::Deko3d::kTransitionShaderCompileWaitBudgetNs &&
           Fast::Deko3d::RemainingTransitionShaderWaitNs(2'000'000ULL) ==
@@ -5100,9 +5101,9 @@ void TestTransitionCurtainDrainState() {
   using namespace Fast::Deko3d;
 
   Require(kTransitionCurtainDrainPackResolvesPerFrame == 128U &&
-              kTransitionCurtainDrainPackBytesPerFrame == (48ULL << 20) &&
-              kTransitionCurtainDrainPackUploadBudgetNs == 8'000'000ULL,
-          "black-curtain drain expands GPU replacement upload budget to 8 ms / 48 MiB / 128 resolves per 60 Hz frame");
+              kTransitionCurtainDrainPackBytesPerFrame == (16ULL << 20) &&
+              kTransitionCurtainDrainPackUploadBudgetNs == 3'000'000ULL,
+          "black-curtain drain time-slices GPU replacement uploads to <= 3 ms / 16 MiB / 128 resolves per 60 Hz frame");
   SetTexturePackActiveNow(true);
   SetPendingReplacementUploads(true);
   Require(TexturePackActiveNow() && HasPendingReplacementUploads(),
@@ -5850,20 +5851,49 @@ void TestPass2HardwareHitchKillersAndZeroLossPost() {
   Require(ResolvePicaSecondaryLowerScale(4.5F, true, true, 0.80F) == 4.5F,
           "presented centered overlay uses full Alloc.Scale");
 
-  // Fix 2.1: Replacement upload-cap bypass strictly gated on is2dUi and size cap
-  // for live non-curtain 2D atlases.
+  // Replacement upload-cap bypass strictly gated on is2dUi, live-frame time
+  // ceiling, and never unbounded during curtainDrain (curtain holds black until
+  // all paced 3 ms/frame uploads finish).
   Require(!ShouldBypassReplacementUploadCap(false, true, false, false, 64ULL << 10),
           "preferSyncPack never bypasses upload cap for 3D world textures");
   Require(ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20),
           "preferSyncPack bypasses upload cap for 2D UI textures");
-  Require(ShouldBypassReplacementUploadCap(false, false, true, true, 8ULL << 20),
-          "curtainDrain bypasses upload cap for 2D UI textures");
-  Require(ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes),
-          "live non-curtain 2D UI textures <= 1 MiB bypass upload cap");
+  Require(!ShouldBypassReplacementUploadCap(false, false, true, true, 8ULL << 20) &&
+              !ShouldBypassReplacementUploadCap(false, false, true, true, 256ULL << 10),
+          "curtainDrain paces 2D UI textures under the 3 ms curtain budget instead of unbounded spikes");
+  Require(ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes, 0U),
+          "live non-curtain 2D UI textures <= 1 MiB bypass upload cap while frame budget remains");
+  Require(ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes,
+                                           kSmallLive2dUiBypassBudgetNs - 1U),
+          "small live 2D UI bypass remains active right below the 3 ms safety ceiling");
+  Require(!ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes,
+                                            kSmallLive2dUiBypassBudgetNs),
+          "small live 2D UI burst stops bypassing once cumulative upload time hits 3 ms");
   Require(!ShouldBypassReplacementUploadCap(false, false, false, true, kSmallLive2dUiBypassMaxBytes + 1ULL),
           "live non-curtain 4-8 MiB 2D atlases pace cleanly under upload budget");
   Require(ShouldBypassReplacementUploadCap(true, false, false, false, 8ULL << 20),
           "livePreviewBoosted bypasses upload cap when explicitly armed");
+
+  // Intra-frame large staging bump sub-allocation packs multiple same-frame
+  // HD texture uploads into one warm CpuCached DkMemBlock at 256 B alignment.
+  {
+    const std::array<PicaLargeStagingSlotMeta, 3> bumpSlots{{
+        {8U << 20, 42U, 2U << 20},
+        {4U << 20, 42U, (3U << 20) + 17U},
+        {8U << 20, 41U, 0U},
+    }};
+    uint32_t offset = 0U;
+    Require(SelectIntraFrameLargeStagingSlot(bumpSlots, 512U << 10, 256U, 42U, offset) == 1U &&
+                offset == ((3U << 20) + 256U),
+            "intra-frame bump picks tightest-fitting same-frame slot with 256 B alignment");
+    Require(SelectIntraFrameLargeStagingSlot(bumpSlots, 2U << 20, 256U, 42U, offset) == 0U &&
+                offset == (2U << 20),
+            "intra-frame bump skips slot without enough tail space and picks larger same-frame slot");
+    Require(SelectIntraFrameLargeStagingSlot(bumpSlots, 7U << 20, 256U, 42U, offset) == 3U && offset == 0U,
+            "intra-frame bump misses when no same-frame slot fits (never touches prior-frame slot)");
+    Require(SelectIntraFrameLargeStagingSlot(bumpSlots, 1U << 20, 256U, 43U, offset) == 3U,
+            "intra-frame bump never sub-allocates into a different frame's staging block");
+  }
 
   // Fix 3.1: SceneTransitionSyncTracker::HiddenTransitionActive() only boosts
   // upload caps on opaque UpperFadeActive / LoadingPhase, NOT visible StageChanged.

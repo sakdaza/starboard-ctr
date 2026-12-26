@@ -1070,6 +1070,11 @@ bool NativeA32CtrHostServices::RestoreState(const nlohmann::json& state,
         // recovery (interrupted swap) runs before the files are rebound.
         SaveJournal();
         NativeA32CtrHostServices staged(mConfig);
+        // Preserve already-warmed immutable RomFS block caches and the warm
+        // worker across savestate restore so restored RomFS handles immediately
+        // hit RAM without duplicating caches or cancelling boot warming.
+        staged.mSharedRomFsBackings = mSharedRomFsBackings;
+        staged.mRomFsWarmWorker = mRomFsWarmWorker;
         std::vector<std::shared_ptr<KernelObject>> objects;
         const auto& encodedObjects = state.at("kernel_objects");
         objects.reserve(encodedObjects.size());

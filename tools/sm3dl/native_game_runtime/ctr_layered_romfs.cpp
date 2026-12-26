@@ -329,14 +329,23 @@ bool ReadWholeHostFile(const std::filesystem::path& path, uint64_t maxBytes,
 }
 
 struct BaseRomFsReader {
+    static constexpr size_t kReadWindowBytes = 512U * 1024U;
+
     std::filesystem::path Path;
     std::shared_ptr<NativeA32CtrFile> File;
     std::ifstream Stream;
     uint64_t TotalFileSize = 0;
+    std::vector<uint8_t> WindowBuffer;
+    uint64_t WindowStart = 0;
+    size_t WindowValid = 0;
+    uint64_t StreamCursor = std::numeric_limits<uint64_t>::max();
 
     bool Open(const CtrLayeredRomFsBuildOptions& options, std::string* error) {
         File = options.BaseRomFsFile;
         Path = options.BaseRomFsPath;
+        WindowStart = 0U;
+        WindowValid = 0U;
+        StreamCursor = std::numeric_limits<uint64_t>::max();
         if (File != nullptr) {
             TotalFileSize = File->Size();
             return true;
@@ -355,11 +364,9 @@ struct BaseRomFsReader {
             SetError(error, "Cannot inspect base RomFS file size");
             return false;
         }
-        File = CreateCachedCtrRomFsBackingFile(Path);
-        if (File != nullptr) {
-            TotalFileSize = File->Size();
-            return true;
-        }
+        // Use a lightweight rolling 512 KiB sequential stream during Build()
+        // instead of allocating a 192 MiB CtrRomFsBlockCache: avoids 2x-3x SD
+        // read-ahead amplification and duplicate RAM during boot setup.
         Stream.open(Path, std::ios::binary);
         if (!Stream) {
             SetError(error, "Cannot open base RomFS image");
@@ -381,21 +388,63 @@ struct BaseRomFsReader {
             return File->Read(absoluteOffset, dst, &returned) &&
                    returned == dst.size();
         }
+        if (WindowValid != 0U && absoluteOffset >= WindowStart &&
+            (absoluteOffset - WindowStart) <= WindowValid &&
+            dst.size() <= WindowValid - static_cast<size_t>(absoluteOffset - WindowStart)) {
+            const size_t rel = static_cast<size_t>(absoluteOffset - WindowStart);
+            std::memcpy(dst.data(), WindowBuffer.data() + rel, dst.size());
+            return true;
+        }
         if (absoluteOffset >
                 static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
             dst.size() >
                 static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
             return false;
         }
+        if (dst.size() >= kReadWindowBytes) {
+            Stream.clear();
+            if (StreamCursor != absoluteOffset) {
+                Stream.seekg(static_cast<std::streamoff>(absoluteOffset), std::ios::beg);
+                if (!Stream) {
+                    StreamCursor = std::numeric_limits<uint64_t>::max();
+                    return false;
+                }
+            }
+            Stream.read(reinterpret_cast<char*>(dst.data()),
+                        static_cast<std::streamsize>(dst.size()));
+            const bool ok = static_cast<bool>(Stream) &&
+                            static_cast<size_t>(Stream.gcount()) == dst.size();
+            StreamCursor = ok ? (absoluteOffset + dst.size())
+                              : std::numeric_limits<uint64_t>::max();
+            return ok;
+        }
+        const size_t fillBytes = static_cast<size_t>(
+            std::min<uint64_t>(kReadWindowBytes, TotalFileSize - absoluteOffset));
+        if (WindowBuffer.size() < fillBytes) {
+            WindowBuffer.resize(fillBytes);
+        }
         Stream.clear();
-        Stream.seekg(static_cast<std::streamoff>(absoluteOffset), std::ios::beg);
-        if (!Stream) {
+        if (StreamCursor != absoluteOffset) {
+            Stream.seekg(static_cast<std::streamoff>(absoluteOffset), std::ios::beg);
+            if (!Stream) {
+                StreamCursor = std::numeric_limits<uint64_t>::max();
+                WindowValid = 0U;
+                return false;
+            }
+        }
+        Stream.read(reinterpret_cast<char*>(WindowBuffer.data()),
+                    static_cast<std::streamsize>(fillBytes));
+        const std::streamsize got = Stream.gcount();
+        if (Stream.bad() || got < static_cast<std::streamsize>(dst.size())) {
+            StreamCursor = std::numeric_limits<uint64_t>::max();
+            WindowValid = 0U;
             return false;
         }
-        Stream.read(reinterpret_cast<char*>(dst.data()),
-                    static_cast<std::streamsize>(dst.size()));
-        return static_cast<bool>(Stream) &&
-               static_cast<size_t>(Stream.gcount()) == dst.size();
+        WindowStart = absoluteOffset;
+        WindowValid = static_cast<size_t>(got);
+        StreamCursor = absoluteOffset + WindowValid;
+        std::memcpy(dst.data(), WindowBuffer.data(), dst.size());
+        return true;
     }
 };
 
@@ -1328,6 +1377,16 @@ std::shared_ptr<CtrLayeredRomFs>
 CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
                        const std::vector<CtrModDescriptor>& enabledMods,
                        std::string* error) {
+    return BuildWithWarmPlan(options, enabledMods, nullptr, nullptr, error);
+}
+
+std::shared_ptr<CtrLayeredRomFs>
+CtrLayeredRomFs::BuildWithWarmPlan(
+    const CtrLayeredRomFsBuildOptions& options,
+    const std::vector<CtrModDescriptor>& enabledMods,
+    std::vector<StarboardCtr::TitleRomFsWarmRange>* outWarmRanges,
+    uint64_t* outWarmSyncPrefixBytes,
+    std::string* error) {
     if (error != nullptr) {
         error->clear();
     }
@@ -1336,7 +1395,8 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
         !options.BaseOverlayRomFsDirectory.empty() &&
         std::filesystem::is_directory(options.BaseOverlayRomFsDirectory, baseOverlayEc) &&
         !baseOverlayEc;
-    if (enabledMods.empty() && !hasBaseOverlay && options.BuildVirtualFiles == nullptr) {
+    if (enabledMods.empty() && !hasBaseOverlay && options.BuildVirtualFiles == nullptr &&
+        options.PlanBootWarmRanges == nullptr) {
         return nullptr;
     }
 
@@ -1391,8 +1451,9 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     }
 
     // Fast-path bypass: zero runtime overhead if no enabled mod touches romfs/
-    // and no virtual RomFS overlay builder is registered.
-    if (!hasAnyRomFsEntry && options.BuildVirtualFiles == nullptr) {
+    // and no virtual RomFS overlay builder or warm planner is registered.
+    if (!hasAnyRomFsEntry && options.BuildVirtualFiles == nullptr &&
+        options.PlanBootWarmRanges == nullptr) {
         return nullptr;
     }
 
@@ -1409,48 +1470,49 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     }
 
     // Phase 2b: Apply optional title-synthesized virtual RomFS files (derived
-    // purely from the user's own base RomFS; user mods below override these).
+    // purely from the user's own base RomFS; user mods below override these)
+    // and optionally plan background RomFS warm ranges from the same parsed tree.
+    struct BaseViewCtx {
+        VirtualDirNode* Root = nullptr;
+        BaseRomFsReader* Reader = nullptr;
+    } viewCtx{&root, &baseReader};
+
+    StarboardCtr::TitleRomFsReader titleReader{};
+    titleReader.Context = &viewCtx;
+    titleReader.LocateFile = [](void* rawCtx, std::string_view path,
+                                uint64_t* outOffset, uint64_t* outSize) -> bool {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        std::vector<std::u16string> parts;
+        if (!SplitVirtualRomFsPath(path, parts)) {
+            return false;
+        }
+        const std::span<const std::u16string> dirParts(parts.data(), parts.size() - 1U);
+        VirtualDirNode* dir = FindDir(*ctx->Root, dirParts);
+        if (dir == nullptr) {
+            return false;
+        }
+        const auto it = dir->Files.find(parts.back());
+        if (it == dir->Files.end() ||
+            it->second.Source != CtrLayeredRomFs::ExtentSource::BaseRomFs) {
+            return false;
+        }
+        if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
+        if (outSize != nullptr) *outSize = it->second.Size;
+        return true;
+    };
+    titleReader.ReadRange = [](void* rawCtx, uint64_t absOffset,
+                               std::span<uint8_t> dst) -> bool {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        return ctx->Reader->ReadAt(absOffset, dst);
+    };
+    titleReader.ListFiles = [](void* rawCtx, std::string_view dirPrefix,
+                               std::vector<std::string>& outPaths) {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        CollectBaseRomFsPaths(*ctx->Root, {}, dirPrefix, outPaths);
+    };
+
     bool hasAnyVirtualFile = false;
     if (options.BuildVirtualFiles != nullptr) {
-        struct BaseViewCtx {
-            VirtualDirNode* Root = nullptr;
-            BaseRomFsReader* Reader = nullptr;
-        } viewCtx{&root, &baseReader};
-
-        StarboardCtr::TitleRomFsReader titleReader{};
-        titleReader.Context = &viewCtx;
-        titleReader.LocateFile = [](void* rawCtx, std::string_view path,
-                                    uint64_t* outOffset, uint64_t* outSize) -> bool {
-            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
-            std::vector<std::u16string> parts;
-            if (!SplitVirtualRomFsPath(path, parts)) {
-                return false;
-            }
-            const std::span<const std::u16string> dirParts(parts.data(), parts.size() - 1U);
-            VirtualDirNode* dir = FindDir(*ctx->Root, dirParts);
-            if (dir == nullptr) {
-                return false;
-            }
-            const auto it = dir->Files.find(parts.back());
-            if (it == dir->Files.end() ||
-                it->second.Source != ExtentSource::BaseRomFs) {
-                return false;
-            }
-            if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
-            if (outSize != nullptr) *outSize = it->second.Size;
-            return true;
-        };
-        titleReader.ReadRange = [](void* rawCtx, uint64_t absOffset,
-                                   std::span<uint8_t> dst) -> bool {
-            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
-            return ctx->Reader->ReadAt(absOffset, dst);
-        };
-        titleReader.ListFiles = [](void* rawCtx, std::string_view dirPrefix,
-                                   std::vector<std::string>& outPaths) {
-            auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
-            CollectBaseRomFsPaths(*ctx->Root, {}, dirPrefix, outPaths);
-        };
-
         std::vector<StarboardCtr::TitleVirtualRomFsFile> virtualFiles;
         options.BuildVirtualFiles(titleReader, virtualFiles);
         uint32_t virtualOrder = 0U;
@@ -1488,6 +1550,14 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
             hasher.UpdateU64(fileNode.Size);
             dir->Files[fileName] = std::move(fileNode);
             hasAnyVirtualFile = true;
+        }
+    }
+    if (options.PlanBootWarmRanges != nullptr && outWarmRanges != nullptr) {
+        outWarmRanges->clear();
+        uint64_t syncPrefixBytes = 0U;
+        options.PlanBootWarmRanges(titleReader, *outWarmRanges, &syncPrefixBytes);
+        if (outWarmSyncPrefixBytes != nullptr) {
+            *outWarmSyncPrefixBytes = syncPrefixBytes;
         }
     }
     if (!hasAnyRomFsEntry && !hasAnyVirtualFile) {
@@ -1753,7 +1823,13 @@ CtrLayeredRomFs::Build(const CtrLayeredRomFsBuildOptions& options,
     // Assign 16-byte-aligned virtual extents and compact host paths / patched buffers.
     std::shared_ptr<CtrLayeredRomFs> instance(new CtrLayeredRomFs());
     instance->mBaseRomFsPath = options.BaseRomFsPath;
-    instance->mBaseRomFsFile = baseReader.File;
+    if (options.RuntimeBaseRomFsFile != nullptr) {
+        instance->mBaseRomFsFile = options.RuntimeBaseRomFsFile;
+    } else if (baseReader.File != nullptr) {
+        instance->mBaseRomFsFile = baseReader.File;
+    } else if (!options.BaseRomFsPath.empty()) {
+        instance->mBaseRomFsFile = CreateCachedCtrRomFsBackingFile(options.BaseRomFsPath);
+    }
     instance->mFingerprint = hasher.Hash;
     instance->mOverriddenFileCount = overriddenCount;
     instance->mAddedFileCount = addedCount;
@@ -2479,7 +2555,9 @@ DiscoverAndBuildCtrMods(const CtrLayeredRomFsBuildOptions& options,
         result.ActiveModNames.push_back(mod.Name);
     }
     std::string buildError;
-    result.RomFs = CtrLayeredRomFs::Build(options, enabledMods, &buildError);
+    result.RomFs = CtrLayeredRomFs::BuildWithWarmPlan(
+        options, enabledMods, &result.BootWarmRanges,
+        &result.BootWarmSyncPrefixBytes, &buildError);
     if (!buildError.empty()) {
         result = {};
         SetError(error, buildError);
@@ -2505,6 +2583,78 @@ DiscoverAndBuildCtrMods(const CtrLayeredRomFsBuildOptions& options,
         result.Fingerprint = hasher.Hash;
     }
     return result;
+}
+
+bool PlanCtrBootRomFsWarmRanges(
+    const CtrLayeredRomFsBuildOptions& options,
+    std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+    uint64_t* outSyncPrefixBytes,
+    std::string* error) {
+    outRanges.clear();
+    if (outSyncPrefixBytes != nullptr) {
+        *outSyncPrefixBytes = 0U;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (options.PlanBootWarmRanges == nullptr) {
+        return true;
+    }
+    BaseRomFsReader baseReader;
+    if (!baseReader.Open(options, error)) {
+        return false;
+    }
+    VirtualDirNode root;
+    std::set<std::u16string> baseFileKeys;
+    if (!ParseBaseRomFsTree(baseReader, options.BaseRomFsOffset,
+                            options.BaseRomFsSize, root, baseFileKeys, error)) {
+        return false;
+    }
+    struct BaseViewCtx {
+        VirtualDirNode* Root = nullptr;
+        BaseRomFsReader* Reader = nullptr;
+    } viewCtx{&root, &baseReader};
+
+    StarboardCtr::TitleRomFsReader titleReader{};
+    titleReader.Context = &viewCtx;
+    titleReader.LocateFile = [](void* rawCtx, std::string_view path,
+                                uint64_t* outOffset, uint64_t* outSize) -> bool {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        std::vector<std::u16string> parts;
+        if (!SplitVirtualRomFsPath(path, parts)) {
+            return false;
+        }
+        const std::span<const std::u16string> dirParts(parts.data(), parts.size() - 1U);
+        VirtualDirNode* dir = FindDir(*ctx->Root, dirParts);
+        if (dir == nullptr) {
+            return false;
+        }
+        const auto it = dir->Files.find(parts.back());
+        if (it == dir->Files.end() ||
+            it->second.Source != CtrLayeredRomFs::ExtentSource::BaseRomFs) {
+            return false;
+        }
+        if (outOffset != nullptr) *outOffset = it->second.BaseAbsoluteOffset;
+        if (outSize != nullptr) *outSize = it->second.Size;
+        return true;
+    };
+    titleReader.ReadRange = [](void* rawCtx, uint64_t absOffset,
+                               std::span<uint8_t> dst) -> bool {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        return ctx->Reader->ReadAt(absOffset, dst);
+    };
+    titleReader.ListFiles = [](void* rawCtx, std::string_view dirPrefix,
+                               std::vector<std::string>& outPaths) {
+        auto* ctx = static_cast<BaseViewCtx*>(rawCtx);
+        CollectBaseRomFsPaths(*ctx->Root, {}, dirPrefix, outPaths);
+    };
+
+    uint64_t syncPrefixBytes = 0U;
+    options.PlanBootWarmRanges(titleReader, outRanges, &syncPrefixBytes);
+    if (outSyncPrefixBytes != nullptr) {
+        *outSyncPrefixBytes = syncPrefixBytes;
+    }
+    return true;
 }
 
 } // namespace Sm3dlNativeGame

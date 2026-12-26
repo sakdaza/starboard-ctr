@@ -406,7 +406,7 @@ class PicaResources {
 
     ImageSlabBlock AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what);
     bool AcquireLargeStaging(uint32_t bytes, const char* what, void*& outCpu, DkGpuAddr& outGpu,
-                             DkMemBlock& outBlock);
+                             DkMemBlock& outBlock, uint32_t* outFlushOffset = nullptr);
     // Destroys the pooled staging blocks no frame in flight can still read;
     // returns how many (AcquireLargeStaging's retry when the heap is full).
     size_t ReleaseGpuFreeLargeStaging();
@@ -640,6 +640,7 @@ class PicaResources {
         DkMemBlock Block = nullptr;
         uint32_t Bytes = 0;
         uint64_t LastUsedFrame = 0;
+        uint32_t UsedBytes = 0;
     };
     static constexpr size_t kMaxLargeStagingBlocks = kFramesInFlight * 2U;
 

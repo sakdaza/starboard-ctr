@@ -2152,7 +2152,22 @@ struct StandardPlacementProfile {
     bool GatewayCheatMismatch = false;
 };
 
-[[nodiscard]] inline std::vector<RowPlacement> BuildStandardRowPlacements(
+[[nodiscard]] // Plain-English footer description for the Hardware MSAA setting across its
+// 7 menu options (0=Default, 1=Off, 2=2x, 3=4x, 4=8x, 5=Auto, 6=Ultra).
+[[nodiscard]] constexpr const char* Deko3dMsaaFooterNote(int menuIndex) noexcept {
+    switch (menuIndex) {
+    case 1:
+        return "Hardware MSAA off (saves GPU power for steady FPS and resolution; Default uses each game's tuned setting)";
+    case 5:
+        return "Hardware MSAA: 4x docked, 2x handheld (smooths 3D edges natively; uses extra GPU power, may lower FPS or resolution on heavier games)";
+    case 6:
+        return "Hardware MSAA: 8x docked, 4x handheld (highest native 3D smoothing; heavy GPU cost, may lower FPS or resolution on heavier games)";
+    default:
+        return "Smooths 3D edges natively; uses extra GPU power (may lower FPS or resolution on heavier games). Default uses each game's tuned setting";
+    }
+}
+
+inline std::vector<RowPlacement> BuildStandardRowPlacements(
     const StandardPlacementProfile& p, std::vector<TitleRowPlacement>& titleRows) {
     std::vector<RowPlacement> placements;
     const auto pushTitleRowsForCategory = [&](std::string_view category) {
@@ -2185,8 +2200,7 @@ struct StandardPlacementProfile {
 
     // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", "Smooth jagged 3D edges with fast anti-aliasing", "graphics"});
-    placements.push_back({"deko3d_msaa", "Display",
-                          "Hardware MSAA smooths 3D edges without blurring textures", "graphics"});
+    placements.push_back({"deko3d_msaa", "Display", Deko3dMsaaFooterNote(0), "graphics"});
     placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image", "graphics"});
     placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (with Remaster grading)", "graphics"});
     placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (with Remaster grading)", "graphics"});

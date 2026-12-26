@@ -442,6 +442,7 @@ void NativeA32WindowSession::Setup() {
         Sm3dlNativeGame::LegacySwitchSaveDataDirectory(manifest->TitleId));
   }
   saveDataDirectory = hostConfig.SaveDataDirectory;
+  std::optional<Sm3dlNativeGame::CtrLayeredRomFsBuildOptions> pendingRomFsModOptions;
   if (!hostConfig.RomFsImagePath.empty()) {
 #if defined(__SWITCH__)
     const std::filesystem::path modsConfigDir(
@@ -468,30 +469,9 @@ void NativeA32WindowSession::Setup() {
     modOptions.ModsDirectory = modsRoot;
     modOptions.ModsConfigPath = modsConfigPath;
     modOptions.BaseOverlayRomFsDirectory = launch.CodePatchRomFsDirectory;
-    modOptions.BuildVirtualFiles = StarboardCtr::GetTitleHooks().BuildVirtualRomFsFiles;
-    std::string modError;
-    auto modResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(modOptions, &modError);
-    if (!modError.empty()) {
-      std::fprintf(stderr, "SM3DL_LAYERED_FS warning: %s\n", modError.c_str());
-    }
-    if (modResult.RomFs != nullptr) {
-      std::fprintf(stderr,
-                   "SM3DL_LAYERED_FS active_mods=%zu overrides=%zu additions=%zu "
-                   "deletions=%zu patches=%zu fingerprint=0x%016llx\n",
-                   modResult.RomFs->ActiveModCount(),
-                   modResult.RomFs->OverriddenFileCount(),
-                   modResult.RomFs->AddedFileCount(),
-                   modResult.RomFs->DeletedFileCount(),
-                   modResult.RomFs->PatchedFileCount(),
-                   static_cast<unsigned long long>(modResult.RomFs->Fingerprint()));
-      hostConfig.RomFsOverride = std::move(modResult.RomFs);
-    }
-    if (!modResult.ExeFsOverrideDirectories.empty()) {
-      std::fprintf(stderr, "SM3DL_LAYERED_FS exefs_override_dirs=%zu\n",
-                   modResult.ExeFsOverrideDirectories.size());
-      hostConfig.ExeFsOverrideDirectories =
-          std::move(modResult.ExeFsOverrideDirectories);
-    }
+    modOptions.BuildVirtualFiles = titleHooks.BuildVirtualRomFsFiles;
+    modOptions.PlanBootWarmRanges = titleHooks.PlanBootRomFsWarmRanges;
+    pendingRomFsModOptions = std::move(modOptions);
     if (const auto legacyBuilder =
             StarboardCtr::GetTitleHooks().BuildLegacyVirtualRomFsFiles;
         legacyBuilder != nullptr) {
@@ -689,6 +669,33 @@ void NativeA32WindowSession::Setup() {
         });
   };
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
+  // Overlap layered RomFS discovery / virtual-file build / boot warm planning
+  // with process mount, Deko3D renderer init, shader loading, UI init, audio
+  // init, and save backup; joined cleanly before initial savestate load or
+  // guest execution opens RomFS/ExeFS.
+  ScopedThreadJoin romFsSetupThread;
+  Sm3dlNativeGame::CtrLayeredRomFsDiscoveryResult romFsModResult{};
+  std::string romFsModError;
+  std::atomic<bool> romFsSetupDone{true};
+  if (pendingRomFsModOptions.has_value()) {
+    pendingRomFsModOptions->RuntimeBaseRomFsFile =
+        hostServices.SharedRomFsBackingFile(pendingRomFsModOptions->BaseRomFsPath);
+    romFsSetupDone.store(false, std::memory_order_release);
+    auto modOptions = std::move(*pendingRomFsModOptions);
+    romFsSetupThread.Thread =
+        std::thread([modOptions = std::move(modOptions), &romFsModResult,
+                     &romFsModError, &romFsSetupDone]() mutable {
+          try {
+            romFsModResult = Sm3dlNativeGame::DiscoverAndBuildCtrMods(
+                modOptions, &romFsModError);
+          } catch (const std::exception &ex) {
+            romFsModError = ex.what();
+          } catch (...) {
+            romFsModError = "unknown error during layered RomFS setup";
+          }
+          romFsSetupDone.store(true, std::memory_order_release);
+        });
+  }
   // Overlap the session's verified save backup on a background thread with
   // process mount, renderer, UI, and audio init; joined cleanly before any
   // initial savestate load or guest execution touches SaveJournal().
@@ -2132,9 +2139,37 @@ void NativeA32WindowSession::Setup() {
   }
   // Keep the GPU loading screen animating before extdata/Mii prewarm joins.
   drawStartupLoadingFrame("audio_runtime_initialized");
-  // Ensure background session save backup and Switch Mii refresh finished
-  // before prewarming extdata/Mii caches, loading an initial savestate, or
-  // dispatching guest code that accesses SaveJournal() / SharedExtSaveData.
+  // Ensure background session save backup, layered RomFS setup, and Switch Mii
+  // refresh finished before prewarming extdata/Mii caches, loading an initial
+  // savestate, or dispatching guest code that accesses SaveJournal() / RomFS.
+  if (!hostArgs.ThroughputBenchmark && hostArgs.FixedDeltaSeconds <= 0.0) {
+    while (!romFsSetupDone.load(std::memory_order_acquire)) {
+      drawStartupLoadingFrame("audio_runtime_initialized");
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+  }
+  romFsSetupThread.Join();
+  if (!romFsModError.empty()) {
+    std::fprintf(stderr, "SM3DL_LAYERED_FS warning: %s\n", romFsModError.c_str());
+  }
+  if (romFsModResult.RomFs != nullptr) {
+    std::fprintf(stderr,
+                 "SM3DL_LAYERED_FS active_mods=%zu overrides=%zu additions=%zu "
+                 "deletions=%zu patches=%zu fingerprint=0x%016llx\n",
+                 romFsModResult.RomFs->ActiveModCount(),
+                 romFsModResult.RomFs->OverriddenFileCount(),
+                 romFsModResult.RomFs->AddedFileCount(),
+                 romFsModResult.RomFs->DeletedFileCount(),
+                 romFsModResult.RomFs->PatchedFileCount(),
+                 static_cast<unsigned long long>(romFsModResult.RomFs->Fingerprint()));
+  }
+  if (!romFsModResult.ExeFsOverrideDirectories.empty()) {
+    std::fprintf(stderr, "SM3DL_LAYERED_FS exefs_override_dirs=%zu\n",
+                 romFsModResult.ExeFsOverrideDirectories.size());
+  }
+  hostServices.SetRomFsOverride(
+      std::move(romFsModResult.RomFs),
+      std::move(romFsModResult.ExeFsOverrideDirectories));
   saveBackupThread.Join();
 #if defined(__SWITCH__)
   earlySwitchIoThread.Join();
@@ -2144,6 +2179,23 @@ void NativeA32WindowSession::Setup() {
   hostServices.PrewarmExtDataAndMiiSync(
       titleHooks.ShowMiiSettings && !launch.Host.ThroughputBenchmark);
 #endif
+  if (!romFsModResult.BootWarmRanges.empty() && !manifest->RomFsImagePath.empty() &&
+      launch.LoadStatePath.empty()) {
+    std::vector<Sm3dlNativeGame::CtrRomFsWarmRange> warmRanges;
+    warmRanges.reserve(romFsModResult.BootWarmRanges.size());
+    for (const auto &r : romFsModResult.BootWarmRanges) {
+      warmRanges.push_back(Sm3dlNativeGame::CtrRomFsWarmRange{r.AbsoluteOffset, r.Size});
+    }
+    const auto warmSummary = hostServices.StartBootRomFsBackgroundWarm(
+        manifest->RomFsImagePath, warmRanges, romFsModResult.BootWarmSyncPrefixBytes);
+    std::fprintf(stderr,
+                 "SM3DL_BOOT_ROMFS_WARM sync_ranges=%zu sync_mib=%.2f "
+                 "async_ranges=%zu async_mib=%.2f\n",
+                 warmSummary.SyncRanges,
+                 static_cast<double>(warmSummary.SyncBytes) / (1024.0 * 1024.0),
+                 warmSummary.AsyncRanges,
+                 static_cast<double>(warmSummary.AsyncBytes) / (1024.0 * 1024.0));
+  }
   if (!launch.LoadStatePath.empty()) {
 #if defined(__SWITCH__)
     WriteSwitchBootStage("initial_savestate_loading");

@@ -330,6 +330,13 @@ struct TitleVirtualRomFsFile {
     uint32_t PrefetchGroup = 0U;
 };
 
+// Priority-ordered byte range inside the base RomFS image queued for
+// non-blocking background warming into the shared CtrRomFsBlockCache.
+struct TitleRomFsWarmRange {
+    uint64_t AbsoluteOffset = 0U;
+    uint64_t Size = 0U;
+};
+
 // Load-time AArch64 AOT immediate-constant patch applied within a single
 // compiled guest function before RX code mapping. Supports shifted high-16-bit
 // immediates (`movz wRd, #(imm >> 16), lsl #16`, low 16 bits must be zero).
@@ -435,6 +442,17 @@ struct TitleHooks {
     // read-only access to the user's base RomFS image (user mods override these).
     void (*BuildVirtualRomFsFiles)(const TitleRomFsReader& reader,
                                    std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional fast metadata-only planner invoked at boot to collect hot base
+    // RomFS byte ranges (in priority order) for non-blocking background warming
+    // into the shared CtrRomFsBlockCache. Unlike BuildVirtualRomFsFiles, this
+    // avoids synchronous multi-second microSD payload reads on the boot critical
+    // path: the first *outSyncPrefixBytes (0 = fully async) are warmed before
+    // entering the runtime loop, and all remaining ranges stream in paced
+    // 128 KiB chunks on the low-priority warm worker while the title screen and
+    // menus run (yielding to live guest reads and cancelling cleanly on exit).
+    void (*PlanBootRomFsWarmRanges)(const TitleRomFsReader& reader,
+                                    std::vector<TitleRomFsWarmRange>& outRanges,
+                                    uint64_t* outSyncPrefixBytes) = nullptr;
     // Optional on-demand legacy virtual RomFS builder invoked ONLY when loading
     // a savestate whose recorded virtual RomFS size differs from the active
     // overlay and unmodified base RomFS. Called with candidateIndex = 0, 1, ...

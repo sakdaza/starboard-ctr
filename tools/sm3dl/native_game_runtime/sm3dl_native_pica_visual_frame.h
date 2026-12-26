@@ -88,6 +88,16 @@ struct Sm3dlPicaVisualFrame {
     // closed frame reads it, so a restored replay frame does not carry it.
     std::optional<uint64_t> DependencyExecutedThroughDraw;
     size_t DependencyExecutedTransfers = 0;
+    // Render target namespace where DependencyExecutedThroughDraw executed
+    // on the GPU (0 = unknown/unset).
+    uint64_t DependencyExecutedNamespace = 0U;
+
+    [[nodiscard]] bool HasDependencyPrefixInNamespace(
+        uint64_t renderTargetNamespace) const noexcept {
+        return DependencyExecutedThroughDraw.has_value() &&
+               renderTargetNamespace != 0U &&
+               DependencyExecutedNamespace == renderTargetNamespace;
+    }
 };
 
 struct Sm3dlPicaVisualFrameSample {
@@ -425,7 +435,8 @@ class Sm3dlPicaVisualFrameAccumulator final {
                                    Sm3dlPicaVisualFrameViewSample& output);
     void CompleteDependencyWork(
         bool executedOnGpu = true,
-        std::optional<uint64_t> throughCompletionId = std::nullopt);
+        std::optional<uint64_t> throughCompletionId = std::nullopt,
+        uint64_t executedNamespace = 0U);
     // Replaces deferred placeholders among the pending draws up to a
     // submission (sm3dl_native_pica_deferred_plan.h) before they execute.
     bool ResolveDeferredDraws(
@@ -438,6 +449,7 @@ class Sm3dlPicaVisualFrameAccumulator final {
   private:
     uint64_t mNextSequence = 1;
     uint64_t mDependencyExecutedThroughCompletionId = 0;
+    uint64_t mDependencyExecutedNamespace = 0;
     bool mMoveFreeFinish = true;
     std::vector<Sm3dlPicaVulkanDrawPlan> mPendingDraws;
     std::vector<Sm3dlPicaMemoryFillSubmission> mPendingMemoryFills;

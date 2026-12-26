@@ -1048,7 +1048,12 @@ struct CtrRomFsBlockCache {
     // stream of the same file. The card read runs without the cache lock (a
     // reader of cached blocks on another thread is not held up); the lock is
     // taken only to copy the blocks in. One warm at a time.
-    bool Warm(uint64_t offset, size_t size) {
+    // When `cancel` becomes true, returns false before starting the next chunk.
+    bool Warm(uint64_t offset, size_t size,
+              const std::atomic<bool>* cancel = nullptr) {
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+            return false;
+        }
         if (!EnsureOpen()) {
             return false;
         }
@@ -1074,6 +1079,9 @@ struct CtrRomFsBlockCache {
         const uint64_t lastBlock = (offset + size - 1U) >> kBlockShift;
         uint64_t block = firstBlock;
         while (block <= lastBlock) {
+            if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+                return false;
+            }
             size_t runCount = 0U;
             {
                 std::scoped_lock lock(Mutex);
@@ -1106,7 +1114,13 @@ struct CtrRomFsBlockCache {
             for (uint32_t waitStep = 0U;
                  waitStep < 50U && ActiveSyncReads.load(std::memory_order_acquire) != 0U;
                  ++waitStep) {
+                if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+                    return false;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+                return false;
             }
             DelayCardRead();
             WarmStream.clear();
@@ -1623,9 +1637,11 @@ class CtrRomFsWarmWorker {
     CtrRomFsWarmWorker(const CtrRomFsWarmWorker&) = delete;
     CtrRomFsWarmWorker& operator=(const CtrRomFsWarmWorker&) = delete;
     ~CtrRomFsWarmWorker() {
+        mStopAtomic.store(true, std::memory_order_release);
         {
             std::scoped_lock lock(mMutex);
             mStop = true;
+            mBackgroundWarmJobs.clear();
         }
         mWake.notify_all();
         if (mThread.joinable()) {
@@ -1724,54 +1740,219 @@ class CtrRomFsWarmWorker {
         mWake.notify_all();
     }
 
-    // Returns once no job is queued or running.
+    // Lowest-priority preemptible boot background warm queue. Preserves caller
+    // priority order while coalescing consecutive adjacent/overlapping ranges
+    // within one cache block (64 KiB). Each worker tick warms at most one
+    // kMaxWarmChunkBlocks slice (128 KiB), so live parked reads, sequential
+    // prefetches, savestate Drain(), and shutdown preempt within <= 128 KiB.
+    void SubmitBackgroundWarmRanges(std::shared_ptr<CtrRomFsBlockCache> cache,
+                                    std::span<const CtrRomFsWarmRange> ranges,
+                                    size_t maxCachedBlocksCap = 0U) {
+        if (!cache || ranges.empty()) {
+            return;
+        }
+        std::vector<CtrRomFsWarmRange> coalesced;
+        coalesced.reserve(ranges.size());
+        constexpr uint64_t kCoalesceGapBytes = CtrRomFsBlockCache::kBlockBytes;
+        for (const auto& r : ranges) {
+            if (r.Size == 0U) {
+                continue;
+            }
+            if (!coalesced.empty()) {
+                auto& prev = coalesced.back();
+                const uint64_t prevSizeLimit =
+                    std::numeric_limits<uint64_t>::max() - prev.Offset;
+                const uint64_t prevSizeClamped = std::min(prev.Size, prevSizeLimit);
+                const uint64_t mergeSpan =
+                    prevSizeClamped <= std::numeric_limits<uint64_t>::max() - kCoalesceGapBytes
+                        ? (prevSizeClamped + kCoalesceGapBytes)
+                        : std::numeric_limits<uint64_t>::max();
+                if (r.Offset >= prev.Offset && (r.Offset - prev.Offset) <= mergeSpan) {
+                    const uint64_t rSizeLimit =
+                        std::numeric_limits<uint64_t>::max() - r.Offset;
+                    const uint64_t rEnd = r.Offset + std::min(r.Size, rSizeLimit);
+                    const uint64_t prevEnd = prev.Offset + prevSizeClamped;
+                    if (rEnd > prevEnd) {
+                        prev.Size = rEnd - prev.Offset;
+                    }
+                    continue;
+                }
+            }
+            coalesced.push_back(r);
+        }
+        if (coalesced.empty()) {
+            return;
+        }
+        const size_t effectiveCap =
+            maxCachedBlocksCap != 0U
+                ? maxCachedBlocksCap
+                : std::max<size_t>(1U, (CtrRomFsBlockCache::kMaxCachedBlocks * 7U) / 8U);
+        {
+            std::scoped_lock lock(mMutex);
+            if (mStop) {
+                return;
+            }
+            BackgroundWarmBatch batch;
+            batch.Id = ++mNextBackgroundBatchId;
+            batch.Cache = std::move(cache);
+            batch.Ranges = std::move(coalesced);
+            batch.MaxCachedBlocksCap = effectiveCap;
+            mBackgroundWarmJobs.push_back(std::move(batch));
+            if (!mThread.joinable()) {
+                mThread = std::thread([this] { Loop(); });
+            }
+        }
+        mWake.notify_all();
+    }
+
+    // Returns once all high-priority parked reads and sequential prefetches
+    // finish (and any single in-flight <= 128 KiB background slice finishes).
+    // Does not wait for queued low-priority boot background warm batches.
     void Drain() {
         std::unique_lock lock(mMutex);
+        ++mDrainWaiters;
         mIdle.wait(lock, [this] {
             return mJobs.empty() && mPrefetchJobs.empty() && !mBusy;
         });
+        --mDrainWaiters;
+        if (mDrainWaiters == 0U && !mBackgroundWarmJobs.empty()) {
+            mWake.notify_all();
+        }
+    }
+
+    // Waits until every queue, including low-priority boot background warm
+    // batches, is completely drained (intended for deterministic tests).
+    void DrainAll() {
+        std::unique_lock lock(mMutex);
+        mIdle.wait(lock, [this] {
+            return mJobs.empty() && mPrefetchJobs.empty() &&
+                   mBackgroundWarmJobs.empty() && !mBusy;
+        });
+    }
+
+    bool BackgroundWarmPending() {
+        std::scoped_lock lock(mMutex);
+        return !mBackgroundWarmJobs.empty() || mBusyIsBackground;
     }
 
   private:
+    struct BackgroundWarmBatch {
+        uint64_t Id = 0U;
+        std::shared_ptr<CtrRomFsBlockCache> Cache;
+        std::vector<CtrRomFsWarmRange> Ranges;
+        size_t RangeIndex = 0U;
+        uint64_t OffsetWithinRange = 0U;
+        size_t MaxCachedBlocksCap = 0U;
+    };
+
     void Loop() {
 #if defined(__SWITCH__)
         (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x32);
         (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
 #endif
+        constexpr uint64_t kBackgroundSliceBytes =
+            static_cast<uint64_t>(CtrRomFsBlockCache::kMaxWarmChunkBlocks) *
+            static_cast<uint64_t>(CtrRomFsBlockCache::kBlockBytes);
         std::unique_lock lock(mMutex);
         for (;;) {
             mWake.wait(lock, [this] {
-                return mStop || !mJobs.empty() || !mPrefetchJobs.empty();
+                return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
+                       (!mBackgroundWarmJobs.empty() && mDrainWaiters == 0U);
             });
             if (mStop) {
                 return;
             }
-            std::shared_ptr<CtrRomFsWarmJob> job;
-            if (!mJobs.empty()) {
-                job = std::move(mJobs.front());
-                mJobs.pop_front();
-            } else {
-                job = std::move(mPrefetchJobs.front());
-                mPrefetchJobs.pop_front();
+            if (!mJobs.empty() || !mPrefetchJobs.empty()) {
+                std::shared_ptr<CtrRomFsWarmJob> job;
+                if (!mJobs.empty()) {
+                    job = std::move(mJobs.front());
+                    mJobs.pop_front();
+                } else {
+                    job = std::move(mPrefetchJobs.front());
+                    mPrefetchJobs.pop_front();
+                }
+                mBusy = true;
+                mBusyIsBackground = false;
+                lock.unlock();
+                const auto start = std::chrono::steady_clock::now();
+                if (job->FileBackend != nullptr) {
+                    static_cast<void>(job->FileBackend->WarmRange(job->Offset, job->Size));
+                } else if (job->Cache != nullptr) {
+                    static_cast<void>(job->Cache->Warm(job->Offset, job->Size, &mStopAtomic));
+                }
+                auto& counters = GetHitchFileReadCounters();
+                counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
+                counters.BackgroundNanoseconds.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - start)
+                                              .count()),
+                    std::memory_order_relaxed);
+                job->Done.store(true, std::memory_order_release);
+                lock.lock();
+                mBusy = false;
+                mIdle.notify_all();
+                continue;
+            }
+
+            // Lowest priority: process at most one 128 KiB slice from the head
+            // background warm batch before re-checking high-priority queues.
+            auto& batch = mBackgroundWarmJobs.front();
+            while (batch.RangeIndex < batch.Ranges.size() &&
+                   batch.OffsetWithinRange >= batch.Ranges[batch.RangeIndex].Size) {
+                ++batch.RangeIndex;
+                batch.OffsetWithinRange = 0U;
+            }
+            if (batch.RangeIndex >= batch.Ranges.size() || !batch.Cache) {
+                mBackgroundWarmJobs.pop_front();
+                mIdle.notify_all();
+                continue;
+            }
+            const auto& curRange = batch.Ranges[batch.RangeIndex];
+            const uint64_t remaining = curRange.Size - batch.OffsetWithinRange;
+            const size_t sliceSize =
+                static_cast<size_t>(std::min<uint64_t>(remaining, kBackgroundSliceBytes));
+            const uint64_t sliceOffset = curRange.Offset + batch.OffsetWithinRange;
+            batch.OffsetWithinRange += sliceSize;
+            while (batch.RangeIndex < batch.Ranges.size() &&
+                   batch.OffsetWithinRange >= batch.Ranges[batch.RangeIndex].Size) {
+                ++batch.RangeIndex;
+                batch.OffsetWithinRange = 0U;
+            }
+            const uint64_t batchId = batch.Id;
+            std::shared_ptr<CtrRomFsBlockCache> bgCache = batch.Cache;
+            const size_t bgCap = batch.MaxCachedBlocksCap;
+            if (batch.RangeIndex >= batch.Ranges.size()) {
+                mBackgroundWarmJobs.pop_front();
             }
             mBusy = true;
+            mBusyIsBackground = true;
             lock.unlock();
-            const auto start = std::chrono::steady_clock::now();
-            if (job->FileBackend != nullptr) {
-                static_cast<void>(job->FileBackend->WarmRange(job->Offset, job->Size));
-            } else if (job->Cache != nullptr) {
-                static_cast<void>(job->Cache->Warm(job->Offset, job->Size));
+
+            bool dropBatch = false;
+            if (bgCap > 0U && bgCache->CachedBlockCount() >= bgCap) {
+                dropBatch = true;
+            } else {
+                const auto start = std::chrono::steady_clock::now();
+                const bool ok = bgCache->Warm(sliceOffset, sliceSize, &mStopAtomic);
+                auto& counters = GetHitchFileReadCounters();
+                counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
+                counters.BackgroundNanoseconds.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - start)
+                                              .count()),
+                    std::memory_order_relaxed);
+                if (!ok && mStopAtomic.load(std::memory_order_acquire)) {
+                    dropBatch = true;
+                }
             }
-            auto& counters = GetHitchFileReadCounters();
-            counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
-            counters.BackgroundNanoseconds.fetch_add(
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                          std::chrono::steady_clock::now() - start)
-                                          .count()),
-                std::memory_order_relaxed);
-            job->Done.store(true, std::memory_order_release);
+
             lock.lock();
+            if (dropBatch && !mBackgroundWarmJobs.empty() &&
+                mBackgroundWarmJobs.front().Id == batchId) {
+                mBackgroundWarmJobs.pop_front();
+            }
             mBusy = false;
+            mBusyIsBackground = false;
             mIdle.notify_all();
         }
     }
@@ -1781,9 +1962,14 @@ class CtrRomFsWarmWorker {
     std::condition_variable mIdle;
     std::deque<std::shared_ptr<CtrRomFsWarmJob>> mJobs;
     std::deque<std::shared_ptr<CtrRomFsWarmJob>> mPrefetchJobs;
+    std::deque<BackgroundWarmBatch> mBackgroundWarmJobs;
     std::thread mThread;
+    uint64_t mNextBackgroundBatchId = 0U;
+    uint32_t mDrainWaiters = 0U;
     bool mBusy = false;
+    bool mBusyIsBackground = false;
     bool mStop = false;
+    std::atomic<bool> mStopAtomic{false};
 };
 
 struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {

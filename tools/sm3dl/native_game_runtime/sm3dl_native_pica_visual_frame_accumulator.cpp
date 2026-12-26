@@ -522,6 +522,8 @@ std::vector<Sm3dlPicaVisualFrame> Sm3dlPicaVisualFrameAccumulator::FinishFrames(
         frame.DisplayTransfers.assign(mPendingDisplayTransfers.begin() + firstTransfer,
                                       mPendingDisplayTransfers.begin() + transfer);
         frame.DependencyExecutedThroughDraw = executedThroughDraw;
+        frame.DependencyExecutedNamespace =
+            executedThroughDraw.has_value() ? mDependencyExecutedNamespace : 0U;
         frame.DependencyExecutedTransfers =
             std::min(executedTransfers, transfer) - std::min(executedTransfers, firstTransfer);
         frames.push_back(std::move(frame));
@@ -677,7 +679,8 @@ bool Sm3dlPicaVisualFrameAccumulator::ResolveDeferredDraws(
 
 void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(
     bool executedOnGpu,
-    std::optional<uint64_t> throughCompletionId) {
+    std::optional<uint64_t> throughCompletionId,
+    uint64_t executedNamespace) {
     for (auto& transfer : mPendingDisplayTransfers) {
         if (transfer.Transfer.TextureCopyBytes != 0U &&
             (!throughCompletionId.has_value() ||
@@ -686,6 +689,9 @@ void Sm3dlPicaVisualFrameAccumulator::CompleteDependencyWork(
             if (executedOnGpu &&
                 transfer.CompletionId > mDependencyExecutedThroughCompletionId) {
                 mDependencyExecutedThroughCompletionId = transfer.CompletionId;
+                if (executedNamespace != 0U) {
+                    mDependencyExecutedNamespace = executedNamespace;
+                }
             }
         }
     }
@@ -708,6 +714,7 @@ bool Sm3dlPicaVisualFrameAccumulator::RestoreState(
     mPendingDisplayTransfers = std::move(state.PendingDisplayTransfers);
     mDependencyExecutedThroughCompletionId =
         state.DependencyExecutedThroughCompletionId;
+    mDependencyExecutedNamespace = 0U;
     return true;
 }
 

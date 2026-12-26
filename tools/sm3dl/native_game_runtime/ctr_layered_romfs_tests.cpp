@@ -1465,6 +1465,127 @@ void TestDualPayloadCodePatchPlannerAndRomFsPrecedence() {
             "user mods/ strictly override code patch companion RomFS");
 }
 
+void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
+    TempDirGuard tmp("boot_warm_planner");
+    const auto hotA = MakePattern(96U * 1024U, 0x31U);
+    const auto hotB = MakePattern(80U * 1024U, 0x57U);
+    const auto patchedOrig = MakePattern(1024U, 0x12U);
+    const auto patchedNew = MakePattern(1024U, 0xA5U);
+
+    SyntheticRomFsBuilder builder;
+    builder.AddFile("Core/hot_a.bin", hotA);
+    builder.AddFile("Stage/hot_b.bin", hotB);
+    builder.AddFile("Patch/override.bin", patchedOrig);
+
+    const auto romfsPath = tmp.Path / "boot_warm.romfs";
+    WriteBytes(romfsPath, builder.Build(/*wrapIvfc=*/true));
+
+    auto planFn = [](const StarboardCtr::TitleRomFsReader& reader,
+                     std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+                     uint64_t* outSyncPrefixBytes) {
+        if (outSyncPrefixBytes != nullptr) {
+            *outSyncPrefixBytes = 64U * 1024U;
+        }
+        for (std::string_view path : {"Core/hot_a.bin", "Patch/override.bin", "Stage/hot_b.bin"}) {
+            uint64_t absOff = 0U;
+            uint64_t sz = 0U;
+            if (reader.LocateFile(reader.Context, path, &absOff, &sz) && sz > 0U) {
+                outRanges.push_back(StarboardCtr::TitleRomFsWarmRange{absOff, sz});
+            }
+        }
+    };
+
+    // 1. Standalone metadata-only PlanCtrBootRomFsWarmRanges reads zero payloads.
+    {
+        CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.PlanBootWarmRanges = planFn;
+        std::vector<StarboardCtr::TitleRomFsWarmRange> ranges;
+        uint64_t syncPrefix = 0U;
+        std::string err;
+        Require(PlanCtrBootRomFsWarmRanges(opts, ranges, &syncPrefix, &err) && err.empty(),
+                "PlanCtrBootRomFsWarmRanges failed");
+        Require(syncPrefix == 64U * 1024U && ranges.size() == 3U &&
+                    ranges[0].Size == hotA.size() &&
+                    ranges[1].Size == patchedOrig.size() &&
+                    ranges[2].Size == hotB.size(),
+                "PlanCtrBootRomFsWarmRanges returned unexpected ranges or sync prefix");
+    }
+
+    // 2. DiscoverAndBuildCtrMods with PlanBootWarmRanges only (no mods/virtual
+    //    files) preserves RomFs == nullptr fast-path bypass while populating warm ranges.
+    {
+        CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.PlanBootWarmRanges = planFn;
+        std::string err;
+        const auto discovered = DiscoverAndBuildCtrMods(opts, &err);
+        Require(err.empty() && discovered.RomFs == nullptr,
+                "PlanBootWarmRanges-only discovery must keep RomFs nullptr fast-path bypass");
+        Require(discovered.BootWarmSyncPrefixBytes == 64U * 1024U &&
+                    discovered.BootWarmRanges.size() == 3U,
+                "PlanBootWarmRanges-only discovery did not populate BootWarmRanges");
+    }
+
+    // 3. Combined BuildVirtualFiles + PlanBootWarmRanges + shared RuntimeBaseRomFsFile:
+    //    - Build() uses lightweight sequential stream and leaves runtime block cache empty.
+    //    - PlanBootWarmRanges skips files already overridden by BuildVirtualFiles.
+    //    - Warming the shared block cache satisfies subsequent CtrLayeredRomFs reads
+    //      from RAM with zero extra disk reads.
+    {
+        auto sharedBlockCache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(romfsPath);
+        auto runtimeBacking = Sm3dlNativeGame::WrapCtrRomFsBackingFile(sharedBlockCache);
+        Require(runtimeBacking != nullptr, "WrapCtrRomFsBackingFile returned null");
+
+        CtrLayeredRomFsBuildOptions opts{};
+        opts.BaseRomFsPath = romfsPath;
+        opts.RuntimeBaseRomFsFile = runtimeBacking;
+        opts.BuildVirtualFiles = [&patchedNew](
+                                     const StarboardCtr::TitleRomFsReader&,
+                                     std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) {
+            StarboardCtr::TitleVirtualRomFsFile vf{};
+            vf.Path = "Patch/override.bin";
+            vf.VirtualSize = patchedNew.size();
+            vf.StaticData = patchedNew;
+            outFiles.push_back(std::move(vf));
+        };
+        opts.PlanBootWarmRanges = planFn;
+
+        std::string err;
+        const auto discovered = DiscoverAndBuildCtrMods(opts, &err);
+        Require(err.empty() && discovered.RomFs != nullptr,
+                "DiscoverAndBuildCtrMods with virtual override + warm planner failed");
+        Require(sharedBlockCache->CachedBlockCount() == 0U &&
+                    sharedBlockCache->StreamReadCallCount() == 0U,
+                "CtrLayeredRomFs::Build polluted shared RuntimeBaseRomFsFile cache during Build()");
+        Require(discovered.BootWarmRanges.size() == 2U &&
+                    discovered.BootWarmRanges[0].Size == hotA.size() &&
+                    discovered.BootWarmRanges[1].Size == hotB.size(),
+                "PlanBootWarmRanges did not exclude virtual-overridden file");
+
+        std::vector<Sm3dlNativeGame::CtrRomFsWarmRange> workerRanges;
+        for (const auto& r : discovered.BootWarmRanges) {
+            workerRanges.push_back(Sm3dlNativeGame::CtrRomFsWarmRange{r.AbsoluteOffset, r.Size});
+        }
+        {
+            Sm3dlNativeGame::CtrRomFsWarmWorker worker;
+            worker.SubmitBackgroundWarmRanges(sharedBlockCache, workerRanges, /*maxCachedBlocksCap=*/16U);
+            worker.DrainAll();
+        }
+        const uint64_t diskReadsAfterWarm = sharedBlockCache->StreamReadCallCount();
+        Require(diskReadsAfterWarm > 0U && sharedBlockCache->CachedBlockCount() > 0U,
+                "background warm did not populate shared block cache");
+
+        Level3RomFsVerifier verifier(*discovered.RomFs);
+        Require(verifier.ReadVerified("Core/hot_a.bin") == hotA &&
+                    verifier.ReadVerified("Stage/hot_b.bin") == hotB &&
+                    verifier.ReadVerified("Patch/override.bin") == patchedNew,
+                "CtrLayeredRomFs read mismatch after background warm");
+        Require(sharedBlockCache->StreamReadCallCount() == diskReadsAfterWarm,
+                "CtrLayeredRomFs base reads missed RAM cache after shared background warm");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1479,6 +1600,7 @@ int main() {
     TestLazyVirtualRomFsAsyncWarmAndCache();
     TestLazyVirtualRomFsSequentialPrefetchGroup();
     TestDualPayloadCodePatchPlannerAndRomFsPrecedence();
+    TestBootRomFsWarmPlannerAndSharedRuntimeBacking();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);
