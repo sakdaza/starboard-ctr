@@ -32,8 +32,43 @@ struct OverlayLocalState {
         TitleOverlayRegions{};
     size_t TitleOverlayRegionCount = 0U;
     float TitleOverlayVisualAlpha = 1.0F;
-    float ShortcutHintBottomLeftStack = 0.0F;
+    Detail::ShortcutHintOverlayMetrics ShortcutHint{};
+    StarboardCtr::CutsceneSkipPillLayout CutsceneSkipPill{};
 };
+
+[[nodiscard]] bool FontHasAllUtf8Glyphs(ImFont* font, std::string_view text) noexcept {
+    if (font == nullptr || text.empty()) return true;
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    const auto* end = p + text.size();
+    while (p < end) {
+        uint32_t cp = 0U;
+        if (*p < 0x80U) {
+            cp = *p++;
+        } else if ((*p & 0xE0U) == 0xC0U && p + 1 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                 (static_cast<uint32_t>(p[1]) & 0x3FU);
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && p + 2 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[2]) & 0x3FU);
+            p += 3;
+        } else if ((*p & 0xF8U) == 0xF0U && p + 3 < end) {
+            cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                 ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                 ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                 (static_cast<uint32_t>(p[3]) & 0x3FU);
+            p += 4;
+        } else {
+            return false;
+        }
+        if (cp <= 0x20U) continue;
+        if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
 
 OverlayLocalState& OverlayState() noexcept {
     static OverlayLocalState* s = new OverlayLocalState();
@@ -43,8 +78,8 @@ OverlayLocalState& OverlayState() noexcept {
 } // namespace
 
 namespace Detail {
-float& ShortcutHintBottomLeftStackRef() noexcept {
-    return OverlayState().ShortcutHintBottomLeftStack;
+ShortcutHintOverlayMetrics& ShortcutHintOverlayMetricsRef() noexcept {
+    return OverlayState().ShortcutHint;
 }
 } // namespace Detail
 
@@ -238,12 +273,12 @@ void DrawTouchFocusHighlight(uint32_t width,
 void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool topLeft) {
     const auto snap = Detail::SnapshotForOverlay(); auto& ov = OverlayState();
     if (!snap.Initialised || width == 0U || height == 0U || snap.MenuOpen || snap.MiiPickerOpen) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
     strength = std::clamp(strength, 0.0F, 1.0F);
     if (strength <= 0.01F) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
 
@@ -257,17 +292,53 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     ImFont* font = Detail::ResolveBodyFont(snap.Fonts, hud.FontSize);
     if (font == nullptr) font = ImGui::GetFont();
     if (font == nullptr) {
-        ov.ShortcutHintBottomLeftStack = 0.0F;
+        ov.ShortcutHint = {};
         return;
     }
 
     const ShortcutCombo combo = snap.ActiveShortcutCombo;
     const bool isStickClick = (combo == ShortcutCombo::L3R3);
     const std::string uiLang = ActiveUiLanguageCode();
-    const char* rawSettingsText = TranslateUiCStr("Settings", uiLang);
-    std::string settingsThaiScratch;
-    const std::string_view settingsView = Detail::TranslateThaiUiView(std::string_view(rawSettingsText), settingsThaiScratch);
-    const ImVec2 settingsSz(Detail::MeasureThaiAwareTextWidth(font, hud.FontSize, settingsView), hud.FontSize);
+    const char* settingsText = TranslateUiCStr("Settings", uiLang);
+    // Avoid rendering "??" on CJK/Cyrillic builds when neither a game font nor
+    // a Switch shared system font covers the translated word (e.g. headless emu).
+    if (settingsText != nullptr) {
+        bool allGlyphsPresent = true;
+        const auto* p = reinterpret_cast<const unsigned char*>(settingsText);
+        while (*p != 0U) {
+            uint32_t cp = 0U;
+            if (*p < 0x80U) {
+                cp = *p++;
+            } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                     (static_cast<uint32_t>(p[1]) & 0x3FU);
+                p += 2;
+            } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[2]) & 0x3FU);
+                p += 3;
+            } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0U && p[2] != 0U && p[3] != 0U) {
+                cp = ((static_cast<uint32_t>(p[0]) & 0x07U) << 18U) |
+                     ((static_cast<uint32_t>(p[1]) & 0x3FU) << 12U) |
+                     ((static_cast<uint32_t>(p[2]) & 0x3FU) << 6U) |
+                     (static_cast<uint32_t>(p[3]) & 0x3FU);
+                p += 4;
+            } else {
+                allGlyphsPresent = false;
+                break;
+            }
+            if (cp <= 0x20U) continue;
+            if (cp > 0xFFFFU || font->FindGlyphNoFallback(static_cast<ImWchar>(cp)) == nullptr) {
+                allGlyphsPresent = false;
+                break;
+            }
+        }
+        if (!allGlyphsPresent) {
+            settingsText = "Settings";
+        }
+    }
+    const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
 
     const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
     const ImVec2 plusTxtSz = font->CalcTextSizeA(plusSz, FLT_MAX, 0.0F, "+");
@@ -326,29 +397,35 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
                             : std::max(hud.PillHeight, std::round(capH + hud.PadY * 2.0F));
     const float pillW = std::round(hud.PadX * 2.0F + comboW + chevGap + chevW + chevGap + settingsSz.x);
 
-    // Place cleanly in the bottom corner; stack vertically above any FPS/GPU
-    // pills occupying that corner and record the bottom-left stack height so
-    // update/status toasts always stack cleanly above this pill.
+    // Place cleanly in the corner; stack vertically above any FPS/GPU pills
+    // occupying that corner and record the exact corner stack height and right
+    // edge so update/status toasts always stack cleanly clear of this pill.
     float pMinX = hud.MarginX;
     float pMinY = std::round(h - hud.MarginY - pillH);
+    bool placedBottomLeft = false;
     if (topLeft) {
         pMinX = hud.MarginX;
         pMinY = hud.MarginY;
-        ov.ShortcutHintBottomLeftStack = pillH + hud.Gap;
     } else if (snap.FpsCounterPosition == 2) {
         pMinX = std::round(w - hud.MarginX - pillW);
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
-        ov.ShortcutHintBottomLeftStack = 0.0F;
     } else {
         float blStack = 0.0F;
         if (snap.FpsCounterPosition == 1) blStack += hud.PillHeight + hud.Gap;
         if (snap.GpuTime) blStack += hud.PillHeight + hud.Gap;
         pMinX = hud.MarginX;
         pMinY = std::round(h - hud.MarginY - blStack - pillH);
-        ov.ShortcutHintBottomLeftStack = pillH + hud.Gap;
+        placedBottomLeft = true;
     }
     pMinX = std::clamp(pMinX, hud.MarginX, std::max(hud.MarginX, w - hud.MarginX - pillW));
     pMinY = std::max(hud.MarginY, pMinY);
+    if (topLeft) {
+        ov.ShortcutHint = {0.0F, 0.0F, pillH + hud.Gap};
+    } else if (placedBottomLeft) {
+        ov.ShortcutHint = {pillH + hud.Gap, pMinX + pillW, 0.0F};
+    } else {
+        ov.ShortcutHint = {};
+    }
 
     const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
@@ -496,8 +573,8 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 
     const float sx = std::round(x);
     const float textY = std::round(midY - hud.FontSize * 0.50F);
-    Detail::AddThaiAwareText(list, font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsView, 0.0F);
-    Detail::AddThaiAwareText(list, font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsView, 0.0F);
+    list->AddText(font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
+    list->AddText(font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsText);
 }
 
 
@@ -551,26 +628,21 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
 
     [[nodiscard]] StarboardCtr::TitleOverlaySize MeasureText(StarboardCtr::TitleOverlayFont font, float size,
                                                              std::string_view text) override {
-        if (text.empty()) return {0.0F, size};
-        std::string scratch;
-        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
-        ImFont* used = Font(font, size, tr);
-        if (used == nullptr) return {0.0F, size};
-        const float w = Detail::MeasureThaiAwareTextWidth(used, size, tr);
-        return {w + (HeadingInBodyFont(font, tr) ? HeadingShift(size) : 0.0F), size};
+        ImFont* used = Font(font, size, text);
+        if (used == nullptr || text.empty()) return {0.0F, size};
+        const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
+        return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
     }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
-        if (text.empty()) return;
-        std::string scratch;
-        const std::string_view tr = Detail::TranslateThaiUiView(text, scratch);
-        ImFont* used = Font(font, size, tr);
-        if (used == nullptr) return;
-        const float w = wrapWidth > 0.0F ? wrapWidth : 0.0F;
-        Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x), std::round(y)), colour, tr, w);
-        if (HeadingInBodyFont(font, tr)) {
-            Detail::AddThaiAwareText(mList, used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
-                                     tr, w);
+        ImFont* used = Font(font, size, text);
+        if (used == nullptr || text.empty()) return;
+        mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
+                       text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+        if (HeadingInBodyFont(font, text)) {
+            // The body face has one weight: a second pass makes the heading.
+            mList->AddText(used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
+                           text.data(), text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
         }
     }
 
@@ -712,6 +784,158 @@ void ClearTitleOverlayScreenRegions() {
 std::span<const StarboardCtr::TitleOverlayScreenRegion> TitleOverlayScreenRegions() {
     const auto& ov = OverlayState();
     return {ov.TitleOverlayRegions.data(), ov.TitleOverlayRegionCount};
+}
+
+void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
+                             const StarboardCtr::CutsceneSkipFrameState& state,
+                             double seconds) {
+    const auto snap = Detail::SnapshotForOverlay();
+    auto& ov = OverlayState();
+    const float alpha = std::clamp(state.Alpha, 0.0F, 1.0F);
+    if (!snap.Initialised || snap.MenuOpen || snap.MiiPickerOpen ||
+        width == 0U || height == 0U || !state.Visible ||
+        alpha <= StarboardCtr::CutsceneSkipController::kVisibleAlphaEpsilon) {
+        ov.CutsceneSkipPill = {};
+        return;
+    }
+
+    const float w = static_cast<float>(width);
+    const float h = static_cast<float>(height);
+    const float s = h / 720.0F;
+    const auto hud = ComputeCornerHudPillMetrics(h);
+    const float baseFontSz = std::max(14.0F, std::round(19.0F * s));
+    ImFont* font = Detail::ResolveBodyFont(snap.Fonts, baseFontSz);
+    if (font == nullptr) font = ImGui::GetFont();
+    if (font == nullptr) {
+        ov.CutsceneSkipPill = {};
+        return;
+    }
+
+    const char* labelKey = StarboardCtr::CutsceneSkipLabelKey(state);
+    const std::string uiLang = ActiveUiLanguageCode();
+    const char* labelText = TranslateUiCStr(labelKey, uiLang);
+    if (labelText == nullptr || labelText[0] == '\0' || !FontHasAllUtf8Glyphs(font, labelText)) {
+        labelText = labelKey;
+    }
+
+    const ImVec2 baseTextSz = font->CalcTextSizeA(baseFontSz, FLT_MAX, 0.0F, labelText);
+    const auto layout = StarboardCtr::ComputeCutsceneSkipPillLayout(
+        w, h, baseTextSz.x, alpha, snap.FpsCounterPosition == 2,
+        hud.PillHeight, hud.MarginY, hud.Gap);
+    if (!layout.Valid()) {
+        ov.CutsceneSkipPill = {};
+        return;
+    }
+    ov.CutsceneSkipPill = layout;
+
+    const auto scaledAlpha = [alpha](int baseAlpha) noexcept {
+        return std::clamp(static_cast<int>(std::lround(static_cast<float>(baseAlpha) * alpha)), 0, 255);
+    };
+
+    // Derive accent hue from active title theme, lifting very dark rims so
+    // borders and circular hold progress arcs remain vivid on dark glass.
+    const uint32_t themeAccent = StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
+    int accR = static_cast<int>(themeAccent & 0xFFU);
+    int accG = static_cast<int>((themeAccent >> 8U) & 0xFFU);
+    int accB = static_cast<int>((themeAccent >> 16U) & 0xFFU);
+    const float accLuma = 0.299F * static_cast<float>(accR) +
+                          0.587F * static_cast<float>(accG) +
+                          0.114F * static_cast<float>(accB);
+    if (accLuma < 110.0F) {
+        accR = std::min(255, accR + (255 - accR) / 2);
+        accG = std::min(255, accG + (255 - accG) / 2);
+        accB = std::min(255, accB + (255 - accB) / 2);
+    }
+
+    const float holdFrac = state.Skipping ? 1.0F : std::clamp(state.HoldProgress, 0.0F, 1.0F);
+    const bool isHoldMode = state.Mode == StarboardCtr::CutsceneSkipTriggerMode::HoldPlus;
+    float borderPulse = 1.0F;
+    if (!state.Skipping) {
+        if (isHoldMode) {
+            const float idlePulse = 0.48F + 0.20F * static_cast<float>(std::sin(seconds * 3.2));
+            borderPulse = idlePulse + (1.0F - idlePulse) * holdFrac;
+        } else {
+            borderPulse = 0.64F + 0.36F * static_cast<float>(std::sin(seconds * 4.5));
+        }
+    }
+
+    const ImVec2 pMin(layout.X, layout.Y);
+    const ImVec2 pMax(layout.X + layout.W, layout.Y + layout.H);
+    const float radius = layout.Rounding;
+
+    ImDrawList* list = ImGui::GetForegroundDrawList();
+    // 1. Soft elevation shadow.
+    list->AddRectFilled(
+        ImVec2(pMin.x + 2.0F * s, pMin.y + 3.0F * s),
+        ImVec2(pMax.x + 2.0F * s, pMax.y + 3.0F * s),
+        IM_COL32(4, 8, 14, scaledAlpha(164)), radius);
+
+    // 2. Dark translucent native Switch pill body + subtle hold glow wash.
+    list->AddRectFilled(pMin, pMax, IM_COL32(14, 20, 32, scaledAlpha(226)), radius);
+    if (isHoldMode && holdFrac > 0.005F) {
+        const int washAlpha = scaledAlpha(static_cast<int>(std::lround(34.0F * holdFrac)));
+        list->AddRectFilled(pMin, pMax, IM_COL32(accR, accG, accB, washAlpha), radius);
+    }
+
+    // 3. Subtle pulsing accent rim.
+    const float borderThickness =
+        std::max(1.5F, ((isHoldMode ? (1.8F + 0.7F * holdFrac) : 2.1F) * s));
+    const int rimAlpha = scaledAlpha(static_cast<int>(std::lround(238.0F * borderPulse)));
+    list->AddRect(pMin, pMax, IM_COL32(accR, accG, accB, rimAlpha), radius, 0, borderThickness);
+
+    // 4. HoldPlus progress ring track + clockwise animated arc around (+) badge.
+    const ImVec2 badgeCentre(layout.BadgeCenterX, layout.BadgeCenterY);
+    if (isHoldMode) {
+        const float trackStroke = std::max(1.6F, 2.0F * s);
+        list->AddCircle(badgeCentre, layout.RingRadius, IM_COL32(255, 255, 255, scaledAlpha(54)), 36,
+                        trackStroke);
+        if (holdFrac > 0.005F) {
+            constexpr float kHalfPi = 1.57079632679F;
+            constexpr float kTwoPi = 6.28318530718F;
+            const float arcStroke = std::max(2.2F, 2.8F * s);
+            const int segs = std::max(8, static_cast<int>(std::ceil(36.0F * holdFrac)));
+            list->PathClear();
+            list->PathArcTo(badgeCentre, layout.RingRadius, -kHalfPi, -kHalfPi + kTwoPi * holdFrac, segs);
+            list->PathStroke(IM_COL32(accR, accG, accB, scaledAlpha(252)), 0, arcStroke);
+        }
+    }
+
+    // 5. Crisp circular Switch (+) button badge with alpha-safe shadow.
+    const float pressScale = state.PlusHeld ? 0.94F : 1.0F;
+    const float badgeRadius = layout.BadgeSize * (isHoldMode ? 0.42F : 0.46F) * pressScale;
+    const float badgeStroke = std::max(1.2F, layout.BadgeSize * 0.072F);
+    list->AddCircleFilled(
+        ImVec2(badgeCentre.x, badgeCentre.y + std::max(1.0F, 1.4F * s)),
+        badgeRadius, IM_COL32(0, 0, 0, scaledAlpha(96)), 28);
+    list->AddCircleFilled(badgeCentre, badgeRadius, IM_COL32(252, 254, 255, scaledAlpha(255)), 28);
+    list->AddCircle(badgeCentre, badgeRadius - badgeStroke * 0.35F,
+                    IM_COL32(34, 42, 56, scaledAlpha(248)), 28, badgeStroke);
+    const float arm = badgeRadius * 0.48F;
+    const float thick = std::max(1.6F, badgeRadius * 0.24F);
+    const ImU32 plusInk = IM_COL32(26, 34, 48, scaledAlpha(255));
+    list->AddRectFilled(
+        ImVec2(badgeCentre.x - arm, badgeCentre.y - thick * 0.5F),
+        ImVec2(badgeCentre.x + arm, badgeCentre.y + thick * 0.5F), plusInk, thick * 0.35F);
+    list->AddRectFilled(
+        ImVec2(badgeCentre.x - thick * 0.5F, badgeCentre.y - arm),
+        ImVec2(badgeCentre.x + thick * 0.5F, badgeCentre.y + arm), plusInk, thick * 0.35F);
+
+    // 6. Auto-fitted localized label with soft drop shadow.
+    float drawFontSz = layout.FontSize;
+    ImVec2 drawTextSz = baseTextSz;
+    if (drawTextSz.x > layout.TextMaxW && drawTextSz.x > 0.0F) {
+        drawFontSz = std::max(11.5F * s, layout.FontSize * (layout.TextMaxW / drawTextSz.x));
+        drawTextSz = font->CalcTextSizeA(drawFontSz, FLT_MAX, 0.0F, labelText);
+    }
+    const ImVec2 textPos(std::round(layout.TextX),
+                         std::round(layout.BadgeCenterY - drawTextSz.y * 0.52F));
+    list->AddText(font, drawFontSz, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+                  IM_COL32(0, 0, 0, scaledAlpha(190)), labelText);
+    list->AddText(font, drawFontSz, textPos, IM_COL32(246, 250, 255, scaledAlpha(252)), labelText);
+}
+
+StarboardCtr::CutsceneSkipPillLayout LastCutsceneSkipPillLayout() noexcept {
+    return OverlayState().CutsceneSkipPill;
 }
 
 ImFont* ResolveMenuBodyFont(float size) {
