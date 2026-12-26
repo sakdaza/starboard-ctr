@@ -396,6 +396,45 @@ public:
   [[nodiscard]] InterpolatedSampleLevel Level() const noexcept {
     return mLevel;
   }
+  // Exact non-mutating prediction of whether the next Decide() call will drop
+  // the in-between frame (level == Dropped without recovering or probing).
+  // Used on step frames to skip Prepare()/Sample() and async StepPrePrepare
+  // when no in-between sample will be rendered.
+  [[nodiscard]] bool NextInBetweenWillDrop() const noexcept {
+    if (mLevel != InterpolatedSampleLevel::Dropped ||
+        !mConfig.KeepGameSpeed || !mDropAllowed || mStepCostMs <= 0.0) {
+      return false;
+    }
+    const auto preferred = PreferredLevel();
+    const double budget = mDecisionBudgetMs;
+    const auto index = [](InterpolatedSampleLevel level) {
+      return static_cast<uint8_t>(level);
+    };
+    for (auto level : {InterpolatedSampleLevel::Full,
+                       InterpolatedSampleLevel::Reduced}) {
+      if (index(level) < index(preferred))
+        continue;
+      if (level == InterpolatedSampleLevel::Reduced && !mReducedAvailable)
+        continue;
+      if (mStepCostMs + Estimate(level) <= mConfig.RecoverFraction * budget) {
+        return false;
+      }
+    }
+    const bool probingActive = mProbing.has_value() && (mProbeAge + 1U <= 8U);
+    if (!probingActive) {
+      auto probe = InterpolatedSampleLevel::Reduced;
+      if (!mReducedAvailable)
+        probe = InterpolatedSampleLevel::Full;
+      if ((mBelowPreferred + 1U >= mConfig.ProbeInterval ||
+           !mMeasured[index(probe)]) &&
+          index(probe) >= index(preferred) &&
+          (mStepCostMs + Estimate(probe) <= 1.25 * budget ||
+           mStepCostMs < 0.75 * budget)) {
+        return false;
+      }
+    }
+    return true;
+  }
   [[nodiscard]] bool ReducedAvailable() const noexcept {
     return mReducedAvailable;
   }

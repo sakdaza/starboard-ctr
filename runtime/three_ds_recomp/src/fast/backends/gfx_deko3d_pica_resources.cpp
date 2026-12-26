@@ -443,6 +443,16 @@ bool PicaResources::Init(Device& device) {
             mGpuScaleForceConfigValue = ResolveGpuScaleForceWorldTextures(gpuScaleForceDefault, true, line);
         }
     }
+    const bool gpuScaleForceLarge2dDefault = GpuScaleForceLargeUnreplaced2d();
+    if (ConfigFilePresent("gpu_scaleforce_2d")) {
+        if (std::ifstream sf2dCfg(SwitchPath("config/gpu_scaleforce_2d")); sf2dCfg) {
+            std::string line;
+            std::getline(sf2dCfg, line);
+            mGpuScaleForceLarge2dConfigPresent = true;
+            mGpuScaleForceLarge2dConfigValue =
+                ResolveGpuScaleForceLargeUnreplaced2d(gpuScaleForceLarge2dDefault, true, line);
+        }
+    }
     mGpuScaleForceScaleOverride = 0U;
     if (ConfigFilePresent("gpu_scaleforce_scale")) {
         if (std::ifstream sfScaleCfg(SwitchPath("config/gpu_scaleforce_scale")); sfScaleCfg) {
@@ -452,7 +462,8 @@ bool PicaResources::Init(Device& device) {
         }
     }
     const bool gpuScaleForceEffective =
-        mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : gpuScaleForceDefault;
+        (mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : gpuScaleForceDefault) ||
+        (mGpuScaleForceLarge2dConfigPresent ? mGpuScaleForceLarge2dConfigValue : gpuScaleForceLarge2dDefault);
     // Plan the Deko3D texture residency budget from effective Switch RAM
     // (min(process total, newlib heap cap)), active texture mode, and optional
     // config/deko3d_tex_budget_mb or config/gl_texture_budget_mb overrides.
@@ -1121,10 +1132,9 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
     sampler.lodClampMin = 0.0F;
     sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
     // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
-    // to texture(..., bias) / textureLod(...), so keep native sampler lodBias
-    // at 0.0F and only apply DRS compensation (key.DrsLodBiasQuarters <= 0) for
-    // multi-level HD pack replacements when dynamic resolution dips below native.
-    sampler.lodBias = static_cast<float>(key.DrsLodBiasQuarters) * 0.25F;
+    // to texture(..., bias) / textureLod(...); never go negative on sampler
+    // lodBias so high-resolution 4K mip chains stay free of Nyquist shimmer.
+    sampler.lodBias = std::max(0.0F, static_cast<float>(key.DrsLodBiasQuarters) * 0.25F);
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
     std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));
@@ -1501,7 +1511,10 @@ void PicaResources::BeginFrame(uint64_t frame) {
     mFrameUiUpscaleActive = UiUpscaleActive();
     const bool gpuScaleForceWanted =
         mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : GpuScaleForceWorldTextures();
+    const bool gpuScaleForceLarge2dWanted =
+        mGpuScaleForceLarge2dConfigPresent ? mGpuScaleForceLarge2dConfigValue : GpuScaleForceLargeUnreplaced2d();
     mFrameGpuScaleForceActive = mGpuScaleForceShadersReady && gpuScaleForceWanted;
+    mFrameGpuScaleForceLarge2dActive = mGpuScaleForceShadersReady && gpuScaleForceLarge2dWanted;
     SetGpuScaleForceDynamicDirtyActive(mFrameGpuScaleForceActive);
     mFrameWorldUpscaleActive =
         mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
@@ -3152,9 +3165,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
     const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
     const bool unsupportedWrap = (wrapS == PicaWrap::Unsupported || wrapT == PicaWrap::Unsupported);
+    const bool allowLargeUnreplaced2d =
+        mFrameGpuScaleForceLarge2dActive && levels == 1U && view.MinMipLevel == 0U && !unsupportedWrap;
+    const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
+        mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
+        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false);
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
-    if (mFrameUiUpscaleActive && !unsupportedWrap) {
+    if (mFrameUiUpscaleActive && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
         if (is2dUi) {
             upscaleFactor = Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
         } else if (allowWorldUpscale && view.PhysicalAddress != 0U) {
@@ -3164,9 +3182,6 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     }
     const bool wantUpscale = upscaleFactor > 1U;
     const bool wantUiUpscale = wantUpscale && !isWorldUpscale;
-    const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
-        mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false);
     const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
     const uint8_t upscaleModeCode =
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
@@ -3201,7 +3216,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool trackMediumScaleForceDynamic =
         wantGpuScaleForceBase && view.PhysicalAddress != 0U && view.Width <= kPicaScaleForceDynamicDimThreshold &&
         view.Height <= kPicaScaleForceDynamicDimThreshold &&
-        static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U;
+        (is2dUi || static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
     if (isWorldUpscale || trackMediumScaleForceDynamic) {
         auto& stability = mAddressStability[addrKey];
         ObservePicaAddressStability(stability, contentHash, mFrame);
@@ -3217,7 +3232,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
-                                       replTex.ReplacementWidth, replTex.ReplacementHeight)) {
+                                       replTex.ReplacementWidth, replTex.ReplacementHeight,
+                                       allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false)) {
             uint64_t* sfLastUsed = nullptr;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
@@ -3234,7 +3250,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         return replHandle;
     };
     auto maybeScaleForceNative = [&](Texture& nativeTex, DkResHandle nativeHandle) -> DkResHandle {
-        if (wantGpuScaleForceBase && !(packActive && nativeTex.PackPending) &&
+        if (wantGpuScaleForceBase && !(is2dUi && worldAddrDynamic) &&
+            !(packActive && nativeTex.PackPending) &&
             nativeTex.ImageSlot != kFallbackColorImage) {
             uint64_t* sfLastUsed = nullptr;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
@@ -5332,7 +5349,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         // replacements for UI use opacity-correct filtering (UiTexture).
         const bool is2dUi =
             (need2dUiClass ||
-             ((mFrameUiUpscaleActive || mFrameTexturePackActive || mFrameGpuScaleForceActive) &&
+             ((mFrameUiUpscaleActive || mFrameTexturePackActive || mFrameGpuScaleForceActive ||
+               mFrameGpuScaleForceLarge2dActive) &&
               !draw.Textures.empty()))
                 ? Is2dUiOrArtworkDraw(draw)
                 : false;

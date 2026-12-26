@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1497,13 +1498,13 @@ void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
 
     // 1. Standalone metadata-only PlanCtrBootRomFsWarmRanges reads zero payloads.
     {
-        CtrLayeredRomFsBuildOptions opts{};
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
         opts.BaseRomFsPath = romfsPath;
         opts.PlanBootWarmRanges = planFn;
         std::vector<StarboardCtr::TitleRomFsWarmRange> ranges;
         uint64_t syncPrefix = 0U;
         std::string err;
-        Require(PlanCtrBootRomFsWarmRanges(opts, ranges, &syncPrefix, &err) && err.empty(),
+        Require(Sm3dlNativeGame::PlanCtrBootRomFsWarmRanges(opts, ranges, &syncPrefix, &err) && err.empty(),
                 "PlanCtrBootRomFsWarmRanges failed");
         Require(syncPrefix == 64U * 1024U && ranges.size() == 3U &&
                     ranges[0].Size == hotA.size() &&
@@ -1515,11 +1516,11 @@ void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
     // 2. DiscoverAndBuildCtrMods with PlanBootWarmRanges only (no mods/virtual
     //    files) preserves RomFs == nullptr fast-path bypass while populating warm ranges.
     {
-        CtrLayeredRomFsBuildOptions opts{};
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
         opts.BaseRomFsPath = romfsPath;
         opts.PlanBootWarmRanges = planFn;
         std::string err;
-        const auto discovered = DiscoverAndBuildCtrMods(opts, &err);
+        const auto discovered = Sm3dlNativeGame::DiscoverAndBuildCtrMods(opts, &err);
         Require(err.empty() && discovered.RomFs == nullptr,
                 "PlanBootWarmRanges-only discovery must keep RomFs nullptr fast-path bypass");
         Require(discovered.BootWarmSyncPrefixBytes == 64U * 1024U &&
@@ -1537,7 +1538,7 @@ void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
         auto runtimeBacking = Sm3dlNativeGame::WrapCtrRomFsBackingFile(sharedBlockCache);
         Require(runtimeBacking != nullptr, "WrapCtrRomFsBackingFile returned null");
 
-        CtrLayeredRomFsBuildOptions opts{};
+        Sm3dlNativeGame::CtrLayeredRomFsBuildOptions opts{};
         opts.BaseRomFsPath = romfsPath;
         opts.RuntimeBaseRomFsFile = runtimeBacking;
         opts.BuildVirtualFiles = [&patchedNew](
@@ -1552,7 +1553,7 @@ void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
         opts.PlanBootWarmRanges = planFn;
 
         std::string err;
-        const auto discovered = DiscoverAndBuildCtrMods(opts, &err);
+        const auto discovered = Sm3dlNativeGame::DiscoverAndBuildCtrMods(opts, &err);
         Require(err.empty() && discovered.RomFs != nullptr,
                 "DiscoverAndBuildCtrMods with virtual override + warm planner failed");
         Require(sharedBlockCache->CachedBlockCount() == 0U &&
@@ -1586,6 +1587,61 @@ void TestBootRomFsWarmPlannerAndSharedRuntimeBacking() {
     }
 }
 
+void TestWarmWorkerPacedBackgroundPreemptedByUrgentRead() {
+    TempDirGuard tmp("ctr_warm_worker_pacing_preempt");
+    const std::filesystem::path backingPath = tmp.Path / "backing.bin";
+    constexpr size_t kFileBytes = 512U * 1024U; // 4 x 128 KiB chunks
+    std::vector<uint8_t> payload(kFileBytes);
+    for (size_t i = 0U; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+    }
+    WriteBytes(backingPath, payload);
+
+    auto cache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(backingPath);
+    Sm3dlNativeGame::CtrRomFsWarmWorker worker;
+    worker.SetBackgroundPacingForTest(std::chrono::milliseconds(200),
+                                      std::chrono::milliseconds(150));
+
+    const std::array<Sm3dlNativeGame::CtrRomFsWarmRange, 1> bgRanges{{
+        {0U, 3U * 128U * 1024U},
+    }};
+    worker.SubmitBackgroundWarmRanges(cache, bgRanges, /*maxCachedBlocksCap=*/64U);
+
+    // Wait for the first 128 KiB background chunk to complete so the worker
+    // enters its 200 ms inter-chunk microSD pacing wait.
+    const auto waitFirstStart = std::chrono::steady_clock::now();
+    while (cache->StreamReadCallCount() == 0U &&
+           std::chrono::steady_clock::now() - waitFirstStart < std::chrono::milliseconds(1000)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    Require(cache->StreamReadCallCount() >= 1U && worker.BackgroundWarmPending(),
+            "first background warm chunk did not start or enter pacing sleep");
+
+    // Submit an urgent parked guest read on the 4th 128 KiB region while the
+    // worker is sleeping in the 200 ms background pacing interval; it must
+    // preempt immediately without waiting out the 200 ms sleep.
+    const auto urgentStart = std::chrono::steady_clock::now();
+    auto urgentJob = worker.Submit(cache, 3U * 128U * 1024U, 64U * 1024U);
+    while (!urgentJob->Done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - urgentStart < std::chrono::milliseconds(1000)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto urgentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - urgentStart)
+                              .count();
+    Require(urgentJob->Done.load(std::memory_order_acquire),
+            "urgent read did not complete");
+    Require(urgentMs < 120,
+            "urgent read waited out background warm pacing sleep instead of preempting immediately");
+
+    // Switch to short pacing so DrainAll finishes the remaining background chunks fast.
+    worker.SetBackgroundPacingForTest(std::chrono::milliseconds(1),
+                                      std::chrono::milliseconds(1));
+    worker.DrainAll();
+    Require(!worker.BackgroundWarmPending() && cache->CachedBlockCount() >= 7U,
+            "background warm did not finish cleanly after urgent preemption");
+}
+
 } // namespace
 
 int main() {
@@ -1601,6 +1657,7 @@ int main() {
     TestLazyVirtualRomFsSequentialPrefetchGroup();
     TestDualPayloadCodePatchPlannerAndRomFsPrecedence();
     TestBootRomFsWarmPlannerAndSharedRuntimeBacking();
+    TestWarmWorkerPacedBackgroundPreemptedByUrgentRead();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

@@ -373,14 +373,13 @@ enum class VsyncClockSource : uint8_t { None = 0, DisplayEvent = 1, Acquire = 2 
 // a dock/undock or boot hitch fills a 3-image NVFlinger swapchain to depth 2,
 // locking in +16.67 ms hidden queue latency and starving Stage 2 frame delay).
 //
-// On DisplayEvent, normal heavy 8.5-13 ms docked GPU frames can pipeline past
-// VBlank without being stuck in a 2-deep FIFO, so DisplayEvent only drains on
-// two unmistakable hard-stuck FIFO-2 signatures while !tailFinishedBeforeSwap:
+// On DisplayEvent, DisplayEvent drains on two unmistakable hard-stuck FIFO-2
+// signatures while !tailFinishedBeforeSwap:
 //  1. Sustained CPU dequeue block (cpuAcquireWaitMs in [1.6, 20.0] ms) with
 //     gpuBusyMs < 12.0 ms for kDisplayEventCpuConsecutiveFrames (30 frames).
-//  2. Sustained light-GPU NVFlinger lock (gpuBusyMs < 8.0 ms,
-//     gpuAcquireWaitMs in [6.0, 20.0] ms, gpuBusyMs + gpuAcquireWaitMs >= 15.0)
-//     for kDisplayEventGpuConsecutiveFrames (60 frames), with a 300-frame
+//  2. Sustained NVFlinger GPU-acquire FIFO-2 lock (gpuBusyMs < 13.0 ms,
+//     gpuAcquireWaitMs in [3.0, 20.0] ms, gpuBusyMs + gpuAcquireWaitMs >= 14.5)
+//     for kDisplayEventGpuConsecutiveFrames (12 frames), with a 300-frame
 //     cooldown.
 class SwapchainBacklogDrainTracker {
 public:
@@ -391,11 +390,11 @@ public:
   static constexpr uint32_t kCooldownFrames = 120U;
 
   static constexpr double kDisplayEventMaxCpuBlockGpuBusyMs = 12.0;
-  static constexpr double kDisplayEventMaxGpuLockBusyMs = 8.0;
-  static constexpr double kDisplayEventMinGpuAcquireWaitMs = 6.0;
-  static constexpr double kDisplayEventMinTotalSpanMs = 15.0;
+  static constexpr double kDisplayEventMaxGpuLockBusyMs = 13.0;
+  static constexpr double kDisplayEventMinGpuAcquireWaitMs = 3.0;
+  static constexpr double kDisplayEventMinTotalSpanMs = 14.5;
   static constexpr uint32_t kDisplayEventCpuConsecutiveFrames = 30U;
-  static constexpr uint32_t kDisplayEventGpuConsecutiveFrames = 60U;
+  static constexpr uint32_t kDisplayEventGpuConsecutiveFrames = 12U;
   static constexpr uint32_t kDisplayEventCooldownFrames = 300U;
 
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,

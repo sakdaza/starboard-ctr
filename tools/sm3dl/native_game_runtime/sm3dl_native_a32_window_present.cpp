@@ -309,9 +309,15 @@ void ResetRenderHeadroomTiming() noexcept {
 // Render thread. The transition between the two newest game frames is
 // prepared and continuous: an in-between picture can be sampled from it.
 bool NativeA32WindowSession::InBetweenVisualSampleReady() const {
-  return visualInterpolationEnabled && latestVisualTransitionContinuous &&
-         previousVisualFrame != nullptr && latestVisualFrame != nullptr &&
-         prePreparedStep.Frame == nullptr &&
+  if (!visualInterpolationEnabled || latestVisualFrame == nullptr ||
+      prePreparedStep.Frame != nullptr) {
+    return false;
+  }
+  if (droppedInterpolationOnLatestStep) {
+    return lastPresentedVisual.has_value();
+  }
+  return latestVisualTransitionContinuous &&
+         previousVisualFrame != nullptr &&
          preparedVisualTransition.Ready();
 }
 
@@ -323,12 +329,11 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
     uint64_t &reducedRefusedThisFrame) {
   auto &api = *apiPointer;
   bool presentedVisualSample = false;
-  const float sampleAlpha =
-      visualSampleCadence.Resolve(
-          false, visualInterpolationAlpha);
-  auto &sample = preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha)
-                     ? visualFrameStepViewScratch
-                     : visualFrameSampleScratch;
+  const bool transitionAvailable =
+      !droppedInterpolationOnLatestStep &&
+      previousVisualFrame != nullptr &&
+      latestVisualFrame != nullptr &&
+      preparedVisualTransition.Ready();
   // Paced: the in-between frame at full or reduced resolution, or
   // dropped (the step image again) when the pair would not fit.
   // config/fps60_mode: at the locked 30 every in-between frame is
@@ -338,6 +343,9 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
       cadenceGovernor.DropsInBetween()
           ? Sm3dlNativeGame::InterpolatedSampleLevel::Dropped
           : interpolationPacing.Decide();
+  if (!transitionAvailable) {
+    level = Sm3dlNativeGame::InterpolatedSampleLevel::Dropped;
+  }
   if (level == Sm3dlNativeGame::InterpolatedSampleLevel::Dropped) {
     if (lastPresentedVisual.has_value() &&
         picaPresentationScheduler.HasSnapshot(
@@ -357,49 +365,56 @@ bool NativeA32WindowSession::PresentInBetweenVisualSample(
       renderFrameKind = static_cast<uint8_t>(
           Sm3dlNativeGame::RenderFrameKind::Dropped);
       presentedVisualSample = true;
-    } else {
+    } else if (transitionAvailable) {
       level = Sm3dlNativeGame::InterpolatedSampleLevel::Full;
     }
   }
-  if (!presentedVisualSample &&
-      preparedVisualTransition.Sample(
-          *previousVisualFrame, *latestVisualFrame, sampleAlpha,
-          sample, &visualInterpolationTiming)) {
-    uint64_t sampleNamespace = kVisualInterpolationRenderTargetNamespace;
-    if (level == Sm3dlNativeGame::InterpolatedSampleLevel::Reduced) {
-      if (Sm3dlNativeGame::SampleSuitsReducedReplay(
-              sample, reducedReplayScratch)) {
-        sampleNamespace = kReducedVisualRenderTargetNamespace;
-      } else {
-        level = Sm3dlNativeGame::InterpolatedSampleLevel::Full;
-        ++reducedRefusedThisFrame;
+  if (!presentedVisualSample && transitionAvailable) {
+    const float sampleAlpha =
+        visualSampleCadence.Resolve(
+            false, visualInterpolationAlpha);
+    auto &sample = preparedVisualTransition.SampleViewsWholeFrame(sampleAlpha)
+                       ? visualFrameStepViewScratch
+                       : visualFrameSampleScratch;
+    if (preparedVisualTransition.Sample(
+            *previousVisualFrame, *latestVisualFrame, sampleAlpha,
+            sample, &visualInterpolationTiming)) {
+      uint64_t sampleNamespace = kVisualInterpolationRenderTargetNamespace;
+      if (level == Sm3dlNativeGame::InterpolatedSampleLevel::Reduced) {
+        if (Sm3dlNativeGame::SampleSuitsReducedReplay(
+                sample, reducedReplayScratch)) {
+          sampleNamespace = kReducedVisualRenderTargetNamespace;
+        } else {
+          level = Sm3dlNativeGame::InterpolatedSampleLevel::Full;
+          ++reducedRefusedThisFrame;
+        }
       }
+      const auto temporalSample =
+          Fast::Sm3dl::BuildNativeFrameTemporalSample(
+              frameCompositionPolicy,
+              Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                  Transition,
+              previousVisualFrame->Sequence,
+              latestVisualFrame->Sequence,
+              visualContinuityEpoch, sampleAlpha,
+              static_cast<float>(presentationElapsedSeconds));
+      ApplyPresentRect(sample.TopTransfer, gRenderThreadTopPresentRect);
+      ExecuteVisualSample(
+          sample,
+          Sm3dlNativeGame::
+              Sm3dlPicaPresentationExecutionKind::RepeatedFrame,
+          true, temporalSample, sampleNamespace);
+      renderFrameKind = static_cast<uint8_t>(
+          Sm3dlNativeGame::RenderFrameKindOf(level));
+      ++visualStats.SamplesPresented;
+      visualStats.SampleDrawCount += sample.Draws.size();
+      visualStats.InterpolatedDrawCount += sample.InterpolatedDraws;
+      visualStats.InterpolatedPerInstanceVertexDrawCount +=
+          sample.InterpolatedPerInstanceVertexDraws;
+      visualStats.InterpolatedPerVertexDrawCount +=
+          sample.InterpolatedPerVertexDraws;
+      presentedVisualSample = true;
     }
-    const auto temporalSample =
-        Fast::Sm3dl::BuildNativeFrameTemporalSample(
-            frameCompositionPolicy,
-            Fast::Sm3dl::NativeFrameTemporalSampleKind::
-                Transition,
-            previousVisualFrame->Sequence,
-            latestVisualFrame->Sequence,
-            visualContinuityEpoch, sampleAlpha,
-            static_cast<float>(presentationElapsedSeconds));
-    ApplyPresentRect(sample.TopTransfer, gRenderThreadTopPresentRect);
-    ExecuteVisualSample(
-        sample,
-        Sm3dlNativeGame::
-            Sm3dlPicaPresentationExecutionKind::RepeatedFrame,
-        true, temporalSample, sampleNamespace);
-    renderFrameKind = static_cast<uint8_t>(
-        Sm3dlNativeGame::RenderFrameKindOf(level));
-    ++visualStats.SamplesPresented;
-    visualStats.SampleDrawCount += sample.Draws.size();
-    visualStats.InterpolatedDrawCount += sample.InterpolatedDraws;
-    visualStats.InterpolatedPerInstanceVertexDrawCount +=
-        sample.InterpolatedPerInstanceVertexDraws;
-    visualStats.InterpolatedPerVertexDrawCount +=
-        sample.InterpolatedPerVertexDraws;
-    presentedVisualSample = true;
   }
   return presentedVisualSample;
 }
@@ -867,11 +882,16 @@ void NativeA32WindowSession::PresentVisualFrame(
             }
           }
         }
-        if (completedFrame != nullptr && supersededFrames == nullptr &&
-            guestInterpolationEnabled) {
-          PublishPendingPrePrepare(completedFrame);
+        if (completedFrame != nullptr) {
+          const uint64_t expectedPrevSeq = lastSubmittedPrePrepareSeq;
+          lastSubmittedPrePrepareSeq = completedFrame->Sequence;
+          if (supersededFrames == nullptr && guestInterpolationEnabled) {
+            PublishPendingPrePrepare(completedFrame, expectedPrevSeq);
+          } else {
+            PublishPendingPrePrepare(nullptr, 0U);
+          }
         } else if (supersededFrames != nullptr || !guestInterpolationEnabled) {
-          PublishPendingPrePrepare(nullptr);
+          PublishPendingPrePrepare(nullptr, 0U);
         }
         const bool livePreviewMenuPaused =
             Sm3dlNativeGame::SettingsMenuRuntime::IsOpen() &&
@@ -906,10 +926,20 @@ void NativeA32WindowSession::PresentVisualFrame(
         } renderCost{renderFrameCpuMs};
         GpuFrameTimer().BeginFrame();
         EnsureInterpolationPacing();
+        const bool dropInBetweenThisStep =
+            visualInterpolationEnabled &&
+            Sm3dlNativeGame::ShouldBypassInterpolationStepPrepare(
+                cadenceGovernor.DropsInBetween(),
+                interpolationPacing.NextInBetweenWillDrop());
+        if (completedFrame != nullptr && visualInterpolationEnabled) {
+          interpolationBypassForPrePrepare.store(dropInBetweenThisStep,
+                                                 std::memory_order_release);
+        }
         PrePreparedStepState activePrePrep{};
         bool prePrepHit = false;
         if (asyncPrePrepareThread.joinable()) {
           const bool allowConsume =
+              !dropInBetweenThisStep &&
               completedFrame != nullptr &&
               supersededFrames == nullptr &&
               visualInterpolationEnabled &&
@@ -918,6 +948,7 @@ void NativeA32WindowSession::PresentVisualFrame(
               completedFrame, allowConsume, activePrePrep);
         } else {
           prePrepHit =
+              !dropInBetweenThisStep &&
               completedFrame != nullptr &&
               prePreparedStep.Frame != nullptr &&
               prePreparedStep.Frame.get() == completedFrame.get() &&
@@ -932,7 +963,9 @@ void NativeA32WindowSession::PresentVisualFrame(
             activePrePrep.Frame.reset();
           } else if (completedFrame != nullptr) {
             if (prePreparedStep.Frame != nullptr) {
-              ++prePreparePolicy.Stats.DiscardedMismatch;
+              if (!dropInBetweenThisStep) {
+                ++prePreparePolicy.Stats.DiscardedMismatch;
+              }
               preparedVisualTransition.Reset();
               prePreparedStep = {};
             }
@@ -942,6 +975,7 @@ void NativeA32WindowSession::PresentVisualFrame(
             if (pendingPrePrepareFrame != nullptr &&
                 pendingPrePrepareFrame->Sequence <= completedFrame->Sequence) {
               pendingPrePrepareFrame.reset();
+              pendingPrePrepareExpectedPrevSeq = 0U;
             }
           }
         }
@@ -1144,6 +1178,9 @@ void NativeA32WindowSession::PresentVisualFrame(
               latestVisualFrame = std::move(currentVisualFrame);
               PublishAsyncLatestFrame(latestVisualFrame);
               latestVisualTransitionContinuous = false;
+              droppedInterpolationOnLatestStep = false;
+              interpolationBypassForPrePrepare.store(false,
+                                                     std::memory_order_release);
             } else {
               // Retire S-2 before ExecuteVisualSample so PinGpuCopyResources
               // does not keep the superseded frame's raw-copy surfaces pinned
@@ -1152,8 +1189,15 @@ void NativeA32WindowSession::PresentVisualFrame(
                 retiredVisualFrame = std::move(previousVisualFrame);
               }
               bool resynchronizeVisualNamespace =
-                  latestVisualFrame == nullptr;
-              if (latestVisualFrame != nullptr) {
+                  latestVisualFrame == nullptr || dropInBetweenThisStep;
+              bool publishedAsyncLatestEarly = false;
+              if (dropInBetweenThisStep) {
+                latestVisualTransitionContinuous = false;
+                droppedInterpolationOnLatestStep = true;
+              } else {
+                droppedInterpolationOnLatestStep = false;
+              }
+              if (!dropInBetweenThisStep && latestVisualFrame != nullptr) {
                 const bool transitionPrepared =
                     prePrepHit
                         ? activePrePrep.TransitionPrepared
@@ -1283,6 +1327,12 @@ void NativeA32WindowSession::PresentVisualFrame(
                   });
                 }
                 if (continuousTransition && visualSampleReady) {
+                  // currentVisualFrame is resolved/immutable and
+                  // preparedVisualTransition is finalized for this step: publish
+                  // it now so StepPrePrepare overlaps Frame N+1 with Core-2 draw
+                  // submission of Frame N instead of stalling on stale N-1.
+                  PublishAsyncLatestFrame(currentVisualFrame);
+                  publishedAsyncLatestEarly = true;
                   const auto temporalSample =
                       Fast::Sm3dl::BuildNativeFrameTemporalSample(
                           frameCompositionPolicy,
@@ -1345,8 +1395,11 @@ void NativeA32WindowSession::PresentVisualFrame(
                 const auto temporalSample =
                     Fast::Sm3dl::BuildNativeFrameTemporalSample(
                         frameCompositionPolicy,
-                        Fast::Sm3dl::NativeFrameTemporalSampleKind::
-                            Resynchronized,
+                        dropInBetweenThisStep
+                            ? Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                  Authoritative
+                            : Fast::Sm3dl::NativeFrameTemporalSampleKind::
+                                  Resynchronized,
                         currentVisualFrame->Sequence,
                         currentVisualFrame->Sequence,
                         visualContinuityEpoch, 1.0F,
@@ -1358,7 +1411,11 @@ void NativeA32WindowSession::PresentVisualFrame(
                     Sm3dlNativeGame::
                         Sm3dlPicaPresentationExecutionKind::CurrentFrame,
                     true, temporalSample);
-                ++visualStats.NamespaceResyncCount;
+                if (dropInBetweenThisStep) {
+                  ++visualStats.DirectFramesPresented;
+                } else {
+                  ++visualStats.NamespaceResyncCount;
+                }
                 ++visualStats.SamplesPresented;
                 visualStats.SampleDrawCount += sample.Draws.size();
                 presentedVisualSample = true;
@@ -1372,7 +1429,9 @@ void NativeA32WindowSession::PresentVisualFrame(
                 latestVisualTransitionContinuous = false;
               }
               latestVisualFrame = std::move(currentVisualFrame);
-              PublishAsyncLatestFrame(latestVisualFrame);
+              if (!publishedAsyncLatestEarly) {
+                PublishAsyncLatestFrame(latestVisualFrame);
+              }
             }
           }
         }

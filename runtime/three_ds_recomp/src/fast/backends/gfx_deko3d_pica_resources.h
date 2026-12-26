@@ -852,9 +852,12 @@ class PicaResources {
     bool mFrameUiUpscaleActive = false;        // per-frame snapshot of UiUpscaleActive()
     bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
     bool mFrameGpuScaleForceActive = false;    // per-frame snapshot of GPU 2-pass ScaleForce world texture upscaling
+    bool mFrameGpuScaleForceLarge2dActive = false; // per-frame snapshot of static GPU ScaleForce on large 2D art
     bool mGpuScaleForceShadersReady = false;   // scanout_vsh + scaleforce force/apply loaded in ShaderStore
     bool mGpuScaleForceConfigPresent = false;  // config/gpu_scaleforce file exists
     bool mGpuScaleForceConfigValue = false;    // parsed config/gpu_scaleforce override ("0"/"1")
+    bool mGpuScaleForceLarge2dConfigPresent = false; // config/gpu_scaleforce_2d file exists
+    bool mGpuScaleForceLarge2dConfigValue = false;   // parsed config/gpu_scaleforce_2d override ("0"/"1")
     uint32_t mGpuScaleForceScaleOverride = 0U; // config/gpu_scaleforce_scale override (0=auto, 2, 4)
     bool mDocked = false;                      // Switch docked vs handheld mode for ScaleForce scale selection
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()

@@ -954,17 +954,25 @@ void NativeA32WindowSession::AsyncPrePrepareWorkerLoop() {
       std::unique_lock lock(prePrepareMutex);
       prePrepareCv.wait(lock, [&] {
         return prePrepareClosed ||
-               (pendingPrePrepareFrame != nullptr &&
-                asyncPrePrepareLatestFrame != nullptr &&
-                Sm3dlNativeGame::Sm3dlPicaVisualLeadMode() <= 1 &&
-                pendingPrePrepareFrame->Sequence >
-                    asyncPrePrepareLatestFrame->Sequence &&
-                asyncCompletedStep.Frame.get() !=
-                    pendingPrePrepareFrame.get());
+               Sm3dlNativeGame::CanStartAsyncStepPrePrepare(
+                   pendingPrePrepareFrame != nullptr,
+                   asyncPrePrepareLatestFrame != nullptr,
+                   interpolationBypassForPrePrepare.load(
+                       std::memory_order_acquire),
+                   asyncCompletedStep.Frame != nullptr,
+                   Sm3dlNativeGame::Sm3dlPicaVisualLeadMode(),
+                   pendingPrePrepareFrame != nullptr
+                       ? pendingPrePrepareFrame->Sequence
+                       : 0U,
+                   pendingPrePrepareExpectedPrevSeq,
+                   asyncPrePrepareLatestFrame != nullptr
+                       ? asyncPrePrepareLatestFrame->Sequence
+                       : 0U);
       });
       if (prePrepareClosed) break;
       prev = asyncPrePrepareLatestFrame;
       cur = std::move(pendingPrePrepareFrame);
+      pendingPrePrepareExpectedPrevSeq = 0U;
       leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
       stage2 = prePreparePolicy.Stage2SampleEnabled();
       asyncCompletedStep = {};
@@ -1039,18 +1047,27 @@ void NativeA32WindowSession::PublishAsyncLatestFrame(
 }
 
 void NativeA32WindowSession::PublishPendingPrePrepare(
-    const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) {
+    const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame,
+    uint64_t expectedPrevSeq) {
   if (!stepPrePrepareEnabled ||
       renderStream.CurrentMode() !=
           Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker) {
     return;
   }
+  const bool bypass =
+      interpolationBypassForPrePrepare.load(std::memory_order_acquire);
   {
     std::lock_guard lock(prePrepareMutex);
     if (prePrepareClosed) return;
-    pendingPrePrepareFrame = frame;
+    if (bypass || frame == nullptr) {
+      pendingPrePrepareFrame.reset();
+      pendingPrePrepareExpectedPrevSeq = 0U;
+    } else {
+      pendingPrePrepareFrame = frame;
+      pendingPrePrepareExpectedPrevSeq = expectedPrevSeq;
+    }
   }
-  if (frame != nullptr) {
+  if (!bypass && frame != nullptr) {
     prePrepareCv.notify_one();
   }
 }
@@ -1082,6 +1099,7 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
       pendingPrePrepareFrame != nullptr &&
       pendingPrePrepareFrame->Sequence <= completedFrame->Sequence) {
     pendingPrePrepareFrame.reset();
+    pendingPrePrepareExpectedPrevSeq = 0U;
   }
   const int leadMode = Sm3dlNativeGame::Sm3dlPicaVisualLeadMode();
   const bool hit =
@@ -1113,7 +1131,9 @@ bool NativeA32WindowSession::ConsumeAsyncPrePreparedStep(
   if (asyncCompletedStep.Frame != nullptr &&
       completedFrame != nullptr &&
       asyncCompletedStep.Frame->Sequence <= completedFrame->Sequence) {
-    ++prePreparePolicy.Stats.DiscardedMismatch;
+    if (allowConsume) {
+      ++prePreparePolicy.Stats.DiscardedMismatch;
+    }
     asyncCompletedStep = {};
     asyncPreparedTransition.Reset();
   }
@@ -1125,6 +1145,7 @@ void NativeA32WindowSession::CancelPendingPrePrepare() noexcept {
     std::lock_guard lock(prePrepareMutex);
     prePrepareClosed = true;
     pendingPrePrepareFrame.reset();
+    pendingPrePrepareExpectedPrevSeq = 0U;
     asyncPrePrepareLatestFrame.reset();
   }
   prePrepareCv.notify_all();
@@ -1141,8 +1162,11 @@ void NativeA32WindowSession::ClearPrePreparedStep() noexcept {
     preparedVisualTransition.Reset();
   }
   prePreparedStep = {};
+  droppedInterpolationOnLatestStep = false;
+  interpolationBypassForPrePrepare.store(false, std::memory_order_release);
   std::unique_lock lock(prePrepareMutex);
   pendingPrePrepareFrame.reset();
+  pendingPrePrepareExpectedPrevSeq = 0U;
   asyncPrePrepareLatestFrame.reset();
   if (asyncPrePrepareRunning) {
     const uint32_t handle =

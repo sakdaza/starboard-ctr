@@ -954,6 +954,12 @@ struct CtrRomFsBlockCache {
                                         std::memory_order_relaxed);
     }
 
+    // True while a synchronous guest read on StreamMutex is actively reading
+    // from the backing file so background warm jobs can yield microSD bandwidth.
+    [[nodiscard]] bool HasActiveSyncRead() const noexcept {
+        return ActiveSyncReads.load(std::memory_order_acquire) != 0U;
+    }
+
     // True when a read of [offset, offset + size) would go to the card and
     // Warm can fill it: the range is valid, small enough for the cache and
     // at least one of its blocks is missing.
@@ -1830,6 +1836,19 @@ class CtrRomFsWarmWorker {
         });
     }
 
+    static constexpr std::chrono::milliseconds kDefaultBackgroundChunkPace{8};
+    static constexpr std::chrono::milliseconds kDefaultUrgentReadBackoff{50};
+
+    void SetBackgroundPacingForTest(std::chrono::milliseconds chunkPace,
+                                    std::chrono::milliseconds urgentBackoff) {
+        {
+            std::scoped_lock lock(mMutex);
+            mBackgroundChunkPace = std::max(std::chrono::milliseconds::zero(), chunkPace);
+            mUrgentReadBackoff = std::max(std::chrono::milliseconds::zero(), urgentBackoff);
+        }
+        mWake.notify_all();
+    }
+
     bool BackgroundWarmPending() {
         std::scoped_lock lock(mMutex);
         return !mBackgroundWarmJobs.empty() || mBusyIsBackground;
@@ -1847,26 +1866,45 @@ class CtrRomFsWarmWorker {
 
     void Loop() {
 #if defined(__SWITCH__)
-        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x32);
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1U << 2);
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
 #endif
         constexpr uint64_t kBackgroundSliceBytes =
             static_cast<uint64_t>(CtrRomFsBlockCache::kMaxWarmChunkBlocks) *
             static_cast<uint64_t>(CtrRomFsBlockCache::kBlockBytes);
+        auto nextBackgroundWarmAllowed = std::chrono::steady_clock::time_point::min();
         std::unique_lock lock(mMutex);
         for (;;) {
-            mWake.wait(lock, [this] {
-                return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
-                       (!mBackgroundWarmJobs.empty() && mDrainWaiters == 0U);
-            });
             if (mStop) {
                 return;
             }
-            if (!mJobs.empty() || !mPrefetchJobs.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            const bool hasUrgentOrPrefetch = !mJobs.empty() || !mPrefetchJobs.empty();
+            const bool bgQueuedAndAllowed = !mBackgroundWarmJobs.empty() && mDrainWaiters == 0U;
+            if (!hasUrgentOrPrefetch &&
+                (!bgQueuedAndAllowed || now < nextBackgroundWarmAllowed)) {
+                if (bgQueuedAndAllowed) {
+                    const auto wakeAt = nextBackgroundWarmAllowed;
+                    mWake.wait_until(lock, wakeAt, [this, wakeAt] {
+                        return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
+                               mBackgroundWarmJobs.empty() || mDrainWaiters != 0U ||
+                               std::chrono::steady_clock::now() >= wakeAt;
+                    });
+                } else {
+                    mWake.wait(lock, [this] {
+                        return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
+                               (!mBackgroundWarmJobs.empty() && mDrainWaiters == 0U);
+                    });
+                }
+                continue;
+            }
+            if (hasUrgentOrPrefetch) {
                 std::shared_ptr<CtrRomFsWarmJob> job;
+                bool isUrgentJob = false;
                 if (!mJobs.empty()) {
                     job = std::move(mJobs.front());
                     mJobs.pop_front();
+                    isUrgentJob = true;
                 } else {
                     job = std::move(mPrefetchJobs.front());
                     mPrefetchJobs.pop_front();
@@ -1889,13 +1927,18 @@ class CtrRomFsWarmWorker {
                     std::memory_order_relaxed);
                 job->Done.store(true, std::memory_order_release);
                 lock.lock();
+                if (isUrgentJob && mUrgentReadBackoff > std::chrono::milliseconds::zero()) {
+                    nextBackgroundWarmAllowed =
+                        std::chrono::steady_clock::now() + mUrgentReadBackoff;
+                }
                 mBusy = false;
                 mIdle.notify_all();
                 continue;
             }
 
             // Lowest priority: process at most one 128 KiB slice from the head
-            // background warm batch before re-checking high-priority queues.
+            // background warm batch before re-checking high-priority queues,
+            // pacing microSD chunks so live guest/pack I/O is never starved.
             auto& batch = mBackgroundWarmJobs.front();
             while (batch.RangeIndex < batch.Ranges.size() &&
                    batch.OffsetWithinRange >= batch.Ranges[batch.RangeIndex].Size) {
@@ -1905,6 +1948,12 @@ class CtrRomFsWarmWorker {
             if (batch.RangeIndex >= batch.Ranges.size() || !batch.Cache) {
                 mBackgroundWarmJobs.pop_front();
                 mIdle.notify_all();
+                continue;
+            }
+            if (batch.Cache->HasActiveSyncRead() &&
+                mUrgentReadBackoff > std::chrono::milliseconds::zero()) {
+                nextBackgroundWarmAllowed =
+                    std::chrono::steady_clock::now() + mUrgentReadBackoff;
                 continue;
             }
             const auto& curRange = batch.Ranges[batch.RangeIndex];
@@ -1929,18 +1978,23 @@ class CtrRomFsWarmWorker {
             lock.unlock();
 
             bool dropBatch = false;
+            bool hitDisk = false;
             if (bgCap > 0U && bgCache->CachedBlockCount() >= bgCap) {
                 dropBatch = true;
             } else {
+                const uint64_t readsBefore = bgCache->StreamReadCallCount();
                 const auto start = std::chrono::steady_clock::now();
                 const bool ok = bgCache->Warm(sliceOffset, sliceSize, &mStopAtomic);
-                auto& counters = GetHitchFileReadCounters();
-                counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
-                counters.BackgroundNanoseconds.fetch_add(
-                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                              std::chrono::steady_clock::now() - start)
-                                              .count()),
-                    std::memory_order_relaxed);
+                hitDisk = bgCache->StreamReadCallCount() != readsBefore;
+                if (hitDisk) {
+                    auto& counters = GetHitchFileReadCounters();
+                    counters.BackgroundCalls.fetch_add(1U, std::memory_order_relaxed);
+                    counters.BackgroundNanoseconds.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - start)
+                                                  .count()),
+                        std::memory_order_relaxed);
+                }
                 if (!ok && mStopAtomic.load(std::memory_order_acquire)) {
                     dropBatch = true;
                 }
@@ -1950,6 +2004,10 @@ class CtrRomFsWarmWorker {
             if (dropBatch && !mBackgroundWarmJobs.empty() &&
                 mBackgroundWarmJobs.front().Id == batchId) {
                 mBackgroundWarmJobs.pop_front();
+            }
+            if (hitDisk && mBackgroundChunkPace > std::chrono::milliseconds::zero()) {
+                nextBackgroundWarmAllowed =
+                    std::chrono::steady_clock::now() + mBackgroundChunkPace;
             }
             mBusy = false;
             mBusyIsBackground = false;
@@ -1964,6 +2022,8 @@ class CtrRomFsWarmWorker {
     std::deque<std::shared_ptr<CtrRomFsWarmJob>> mPrefetchJobs;
     std::deque<BackgroundWarmBatch> mBackgroundWarmJobs;
     std::thread mThread;
+    std::chrono::milliseconds mBackgroundChunkPace = kDefaultBackgroundChunkPace;
+    std::chrono::milliseconds mUrgentReadBackoff = kDefaultUrgentReadBackoff;
     uint64_t mNextBackgroundBatchId = 0U;
     uint32_t mDrainWaiters = 0U;
     bool mBusy = false;

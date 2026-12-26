@@ -1298,6 +1298,37 @@ struct PicaScanoutUvParams {
 };
 static_assert(sizeof(PicaScanoutUvParams) == 48);
 
+// Identity-orientation UV payload for the 1-draw 3D fullscreen shader pass
+// that seeds 2DMS ColorMsaa from 1x Color (using scanout_vsh + scanout_fxaa_fsh
+// with Reserved=1.0 to disable portrait/landscape transpose and RcpTex=0.0 so
+// scanout_fxaa_fsh skips the FXAA branch and emits an exact 1-tap copy).
+[[nodiscard]] constexpr PicaScanoutUvParams BuildPicaMsaaSeedUvParams(
+    uint32_t width, uint32_t height, uint32_t allocWidth, uint32_t allocHeight, bool clipYNegated) noexcept {
+    PicaScanoutUvParams uv{};
+    if (width == 0U || height == 0U || allocWidth == 0U || allocHeight == 0U) {
+        return uv;
+    }
+    const float rcpW = 1.0F / static_cast<float>(allocWidth);
+    const float rcpH = 1.0F / static_cast<float>(allocHeight);
+    const float clampedW = static_cast<float>(width < allocWidth ? width : allocWidth);
+    const float clampedH = static_cast<float>(height < allocHeight ? height : allocHeight);
+    const float scaleU = clampedW * rcpW;
+    const float scaleV = clampedH * rcpH;
+    uv.Flip = clipYNegated ? 1.0F : 0.0F;
+    uv.Reserved = 1.0F;
+    uv.ScaleU = scaleU;
+    uv.ScaleV = scaleV;
+    uv.OffsetU = 0.0F;
+    uv.OffsetV = 0.0F;
+    uv.MinU = 0.5F * rcpW;
+    uv.MinV = 0.5F * rcpH;
+    uv.MaxU = (scaleU - 0.5F * rcpW) > uv.MinU ? (scaleU - 0.5F * rcpW) : uv.MinU;
+    uv.MaxV = (scaleV - 0.5F * rcpH) > uv.MinV ? (scaleV - 0.5F * rcpH) : uv.MinV;
+    uv.RcpTexU = 0.0F;
+    uv.RcpTexV = 0.0F;
+    return uv;
+}
+
 // Uniform payload for tools/sm3dl/deko3d_scanout/scanout_post_fsh.glsl (the
 // 3D-only remaster pass, config/post_grade): the scanout UV block, then the
 // post parameters as three std140 vec4s.

@@ -574,6 +574,7 @@ private:
   // so destroying ~140+ plans stays off rt_ms_step and the step swap deadline.
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> retiredVisualFrame;
   bool latestVisualTransitionContinuous = false;
+  bool droppedInterpolationOnLatestStep = false;
   uint64_t visualContinuityEpoch = 1U;
   std::map<uint32_t, Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission> displayTransfersByOutput;
   uint64_t lastSubmittedDrawId = 0;
@@ -645,8 +646,11 @@ private:
   std::condition_variable prePrepareDoneCv;
   bool prePrepareClosed = false;
   bool asyncPrePrepareRunning = false;
+  std::atomic<bool> interpolationBypassForPrePrepare{false};
   std::atomic<uint32_t> asyncPrePrepareThreadHandle{0U};
   double lastStepPrePrepareWaitMs = 0.0;
+  uint64_t lastSubmittedPrePrepareSeq = 0U;
+  uint64_t pendingPrePrepareExpectedPrevSeq = 0U;
   std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame> pendingPrePrepareFrame;
   std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame> asyncPrePrepareLatestFrame;
   Sm3dlNativeGame::Sm3dlPicaPreparedVisualTransition asyncPreparedTransition;
@@ -671,7 +675,8 @@ private:
   void PublishAsyncLatestFrame(
       const std::shared_ptr<const Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame) noexcept;
   void PublishPendingPrePrepare(
-      const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame);
+      const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& frame,
+      uint64_t expectedPrevSeq = 0U);
   bool ConsumeAsyncPrePreparedStep(
       const std::shared_ptr<Sm3dlNativeGame::Sm3dlPicaVisualFrame>& completedFrame,
       bool allowConsume,

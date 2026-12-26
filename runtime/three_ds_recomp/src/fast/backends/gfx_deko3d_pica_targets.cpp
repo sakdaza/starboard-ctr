@@ -316,6 +316,7 @@ bool PicaTargets::SetDepthSamplingEnabled(bool enabled) {
 }
 
 bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* targetRebound) {
+    (void)fullExtent;
     if (mDevice == nullptr) {
         target.MsaaColorDirty = false;
         return false;
@@ -326,39 +327,23 @@ bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* 
     }
     if (target.MsaaColorDirty && target.MsaaSamples > 1U &&
         target.MsaaMemory != nullptr && target.Memory != nullptr) {
-        const uint32_t contentW = fullExtent ? target.Extent.Width : PicaPostPassContentWidth(target.Extent);
-        const PicaRect drawnRect = target.MsaaDrawnBoundsValid
-                                       ? PicaRect{target.MsaaDrawnMinX, target.MsaaDrawnMinY,
-                                                  target.MsaaDrawnMaxX - target.MsaaDrawnMinX,
-                                                  target.MsaaDrawnMaxY - target.MsaaDrawnMinY}
-                                       : PicaRect{};
-        const PicaRect rect = PlanPicaMsaaResolveRect(
-            contentW, target.Extent.Height, target.Alloc.Width, target.Alloc.Height, fullExtent,
-            target.PrimaryTransferRectValid ? &target.PrimaryTransferRect : nullptr,
-            target.MsaaDrawnBoundsValid ? &drawnRect : nullptr);
-        if (rect.Width <= 0 || rect.Height <= 0) {
-            target.MsaaColorDirty = false;
-            return false;
-        }
-        const DkImageRect blitRect = {static_cast<uint32_t>(rect.X), static_cast<uint32_t>(rect.Y), 0U,
-                                      static_cast<uint32_t>(rect.Width), static_cast<uint32_t>(rect.Height), 1U};
         // GPU-only Maxwell barrier: drain Subch 0 3D ROP writes to ColorMsaa before
-        // Subch 3 2D-engine sub-rect MSAA resolve (dkCmdBufBlitImage with
-        // FilterLinear scales 2DMS srcRect by sample grid identically to ResolveImage),
-        // then drain Subch 3 writes to 1x Color before subsequent 3D/TEX reads.
+        // Subch 3 2D-engine hardware resolve (dkCmdBufResolveImage), then drain
+        // Subch 3 writes to 1x Color before subsequent 3D/TEX reads.
+        // Using dkCmdBufResolveImage (OriginCenter, full-surface) instead of
+        // dkCmdBufBlitImage(2DMS->2D) ensures 100% compliance on both Tegra X1
+        // GM20B (including HwCompression CBC) and Vulkan/MoltenVK.
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
-        dkCmdBufBlitImage(cmd, &target.ColorMsaaView, &blitRect, &target.ColorView, &blitRect,
-                          DkBlitFlag_FilterLinear, 0U);
+        dkCmdBufResolveImage(cmd, &target.ColorMsaaView, &target.ColorView);
         dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
         target.MsaaColorDirty = false;
         target.Pending1xColorClear = false;
         ++mStats.MsaaResolves;
-        mDevice->Checkpoint("msaa.resolve", static_cast<uint64_t>(rect.Width),
-                            static_cast<uint64_t>(rect.Height));
+        mDevice->Checkpoint("msaa.resolve", target.Alloc.Width, target.Alloc.Height);
         return true;
     }
     target.MsaaColorDirty = false;
@@ -389,34 +374,6 @@ bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* 
         }
     }
     return false;
-}
-
-bool PicaTargets::SeedMsaaFrom1xBackdrop(PicaTarget& target) {
-    if (target.MsaaSamples <= 1U || target.MsaaMemory == nullptr || target.Memory == nullptr || mDevice == nullptr) {
-        return false;
-    }
-    DkCmdBuf cmd = mDevice->Cmd();
-    if (cmd == nullptr) {
-        return false;
-    }
-    const uint32_t width =
-        std::min(target.Extent.Width > 0U ? target.Extent.Width : target.Alloc.Width, target.Alloc.Width);
-    const uint32_t height =
-        std::min(target.Extent.Height > 0U ? target.Extent.Height : target.Alloc.Height, target.Alloc.Height);
-    if (width == 0U || height == 0U) {
-        return false;
-    }
-    const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice->ClearRenderTargetDirty();
-    mDevice->ClearCompressedTargetDirty();
-    dkCmdBufBlitImage(cmd, &target.ColorView, &rect, &target.ColorMsaaView, &rect,
-                      DkBlitFlag_FilterNearest, 0U);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice->ClearRenderTargetDirty();
-    mDevice->ClearCompressedTargetDirty();
-    mDevice->Checkpoint("msaa.seed", width, height);
-    return true;
 }
 
 void PicaTargets::ReleaseTargetMsaa(PicaTarget& target) {
@@ -1495,21 +1452,32 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
     return true;
 }
 
+uint32_t PicaTargets::EnsureColorSlot(PicaTarget& target) {
+    if (target.ColorSlot < PicaResources::kMaxImages) {
+        return target.ColorSlot;
+    }
+    if (mResources == nullptr || target.Memory == nullptr) {
+        return PicaResources::kMaxImages;
+    }
+    const uint32_t colorSlot = mResources->AllocateImageSlot();
+    if (colorSlot >= PicaResources::kMaxImages) {
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no descriptor slot for colour target");
+        }
+        return PicaResources::kMaxImages;
+    }
+    target.ColorSlot = colorSlot;
+    mResources->WriteImageDescriptor(target.ColorSlot, target.Color);
+    return target.ColorSlot;
+}
+
 bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
     if (mDevice == nullptr || mResources == nullptr || target.Memory == nullptr ||
         target.Alloc.Width == 0U || target.Alloc.Height == 0U) {
         return false;
     }
-    if (target.ColorSlot >= PicaResources::kMaxImages) {
-        const uint32_t colorSlot = mResources->AllocateImageSlot();
-        if (colorSlot >= PicaResources::kMaxImages) {
-            if (mStats.Failures++ < 10U) {
-                Log("targets: no descriptor slot for colour target FXAA");
-            }
-            return false;
-        }
-        target.ColorSlot = colorSlot;
-        mResources->WriteImageDescriptor(target.ColorSlot, target.Color);
+    if (EnsureColorSlot(target) >= PicaResources::kMaxImages) {
+        return false;
     }
     if (target.FxaaAltMemory != nullptr && target.FxaaAltSlot < PicaResources::kMaxImages &&
         target.FxaaAltWidth == target.Alloc.Width && target.FxaaAltHeight == target.Alloc.Height) {

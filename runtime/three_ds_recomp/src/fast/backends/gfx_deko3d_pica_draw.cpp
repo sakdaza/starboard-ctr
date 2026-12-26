@@ -400,6 +400,91 @@ void GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot(void* user, char* outBuf, s
         static_cast<unsigned long long>(self->mCounters.PicaDrawsIssued));
 }
 
+bool GfxRenderingAPIDeko3d::SeedPicaTargetMsaaFrom1xBackdrop(PicaTarget& target) {
+    if (mScanoutVertex == nullptr || mScanoutFxaaFragment == nullptr ||
+        target.MsaaSamples <= 1U || target.MsaaMemory == nullptr || target.Memory == nullptr) {
+        return false;
+    }
+    const uint32_t allocW = target.Alloc.Width;
+    const uint32_t allocH = target.Alloc.Height;
+    const uint32_t width =
+        std::min(target.Extent.Width > 0U ? target.Extent.Width : allocW, allocW);
+    const uint32_t height =
+        std::min(target.Extent.Height > 0U ? target.Extent.Height : allocH, allocH);
+    if (allocW == 0U || allocH == 0U || width == 0U || height == 0U) {
+        return false;
+    }
+    const uint32_t colorSlot = mTargets.EnsureColorSlot(target);
+    if (colorSlot >= PicaResources::kMaxImages) {
+        return false;
+    }
+    const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+    if (params.Cpu == nullptr) {
+        return false;
+    }
+    const PicaScanoutUvParams uvParams = BuildPicaMsaaSeedUvParams(
+        width, height, allocW, allocH, Deko3d::ClipYSwizzleNegates(mFlipY));
+    std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
+
+    DkCmdBuf cmd = mDevice.Cmd();
+    // Order prior 1x 3D ROP backdrop writes before TEX samples ColorView;
+    // also flush descriptors/code if EnsureColorSlot wrote a fresh image slot.
+    const Deko3d::PicaPostFxBarrierPlan preSeed =
+        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), mShaders.TakeCodeWritten());
+    if (preSeed.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preSeed.Mode), preSeed.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+
+    BindMultisampleMode(target.MsaaSamples);
+    const DkImageView* colors[] = {&target.ColorMsaaView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+    const DkScissor scissor = {0U, 0U, width, height};
+    dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height));
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+
+    const DkShader* shaders[] = {mScanoutVertex, mScanoutFxaaFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(colorSlot, mNearestClampSampler));
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
+    if (target.HwCompressed) {
+        mDevice.NoteCompressedTargetWrite();
+    }
+    mDevice.Checkpoint("msaa.seed", width, height);
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mBoundTargetIsMsaa = false;
+    mBoundDepthIsMsaa = false;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+    return true;
+}
+
 void GfxRenderingAPIDeko3d::ActivatePicaTargetMsaa(PicaTarget& target, PicaDepthTarget* depth) {
     if (target.MsaaSamples <= 1U || target.MsaaMemory == nullptr || target.MsaaActive) {
         return;
@@ -469,7 +554,7 @@ void GfxRenderingAPIDeko3d::ActivatePicaTargetMsaa(PicaTarget& target, PicaDepth
         mDevice.Mark(Deko3d::Device::GpuMark::Fill);
     } else if (target.MsaaHas1xBackdrop) {
         MarkDrawRun();
-        (void)mTargets.SeedMsaaFrom1xBackdrop(target);
+        (void)SeedPicaTargetMsaaFrom1xBackdrop(target);
         target.MsaaHas1xBackdrop = false;
         target.MsaaColorDirty = true;
     }
@@ -2423,8 +2508,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 target.MsaaDrawnMaxY = std::max(target.MsaaDrawnMaxY, vy1);
             }
         }
-    } else if (!target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
-               merger.ColorMask != 0U) {
+    } else if (Deko3d::PicaTargetMsaaShouldRecord1xDraw(isLowerPass, target.MsaaActive, target.MsaaSamples,
+                                                       target.MsaaMemory != nullptr, merger.ColorMask)) {
         if (target.MsaaPendingActivation) {
             target.MsaaPendingColorClear = false;
             target.MsaaHas1xBackdrop = true;

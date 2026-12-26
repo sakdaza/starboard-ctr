@@ -839,7 +839,59 @@ void TestGpuVariantTuner() {
   }
 }
 
+void TestNextInBetweenWillDropMatchesDecide() {
+  // Steady Full mode never predicts a drop.
+  auto gov = Make();
+  for (int i = 0; i < 10; ++i) {
+    gov.ObserveStep(10.0);
+    CHECK(!gov.NextInBetweenWillDrop());
+    const auto level = gov.Decide();
+    CHECK(level == InterpolatedSampleLevel::Full);
+    gov.ObserveInterpolated(level, 10.0);
+  }
+  // Drive into Dropped with heavy step frames (22 ms step, 22 ms full).
+  for (int i = 0; i < 10; ++i) {
+    Pair(gov, 22.0, [](auto level) { return Costs(level, 22.0, 15.0); });
+  }
+  CHECK(gov.Level() == InterpolatedSampleLevel::Dropped);
+
+  // Over 150 heavy pairs (including ProbeInterval boundaries), every time
+  // NextInBetweenWillDrop() returns true, Decide() MUST return Dropped.
+  int predictedDrops = 0;
+  for (int i = 0; i < 150; ++i) {
+    gov.ObserveStep(22.0);
+    const bool predicted = gov.NextInBetweenWillDrop();
+    const auto actual = gov.Decide();
+    if (predicted) {
+      CHECK(actual == InterpolatedSampleLevel::Dropped);
+      ++predictedDrops;
+    }
+    gov.ObserveInterpolated(actual, Costs(actual, 22.0, 15.0));
+  }
+  CHECK(predictedDrops >= 140);
+
+  // When step cost drops light enough to recover (10 ms), NextInBetweenWillDrop()
+  // turns false before Decide() recovers so the step frame runs Prepare() cleanly!
+  bool recoveredCleanly = false;
+  for (int i = 0; i < 20; ++i) {
+    gov.ObserveStep(10.0);
+    const bool predicted = gov.NextInBetweenWillDrop();
+    const auto actual = gov.Decide();
+    if (predicted) {
+      CHECK(actual == InterpolatedSampleLevel::Dropped);
+    }
+    if (actual == InterpolatedSampleLevel::Full) {
+      CHECK(!predicted);
+      recoveredCleanly = true;
+      break;
+    }
+    gov.ObserveInterpolated(actual, Costs(actual, 10.0, 7.0));
+  }
+  CHECK(recoveredCleanly);
+}
+
 int main() {
+  TestNextInBetweenWillDropMatchesDecide();
   TestGpuVariantTuner();
   TestMarginDropsPairsNearTheBudget();
   TestNoMeasurementsKeepsPreferredLevel();

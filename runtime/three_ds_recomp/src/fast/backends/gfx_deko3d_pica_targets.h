@@ -325,6 +325,7 @@ class PicaTargets {
     // The colour/depth surfaces of a key, created (and cleared like GL: colour
     // 0, depth 1, stencil 0) on first use; nullptr when the memory ran out.
     PicaTarget* Get(const PicaColorTargetKey& key, bool* created);
+    uint32_t EnsureColorSlot(PicaTarget& target);
     bool EnsureFxaaAlt(PicaTarget& target);
     // Image slot through which the post pass samples a depth target (kMaxImages: none free).
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
@@ -393,14 +394,11 @@ class PicaTargets {
     // HwCompression (CBC). Toggling retires mismatched depth targets cleanly.
     bool SetDepthSamplingEnabled(bool enabled);
     [[nodiscard]] bool DepthSamplingEnabled() const noexcept { return mDepthSamplingEnabled; }
-    // Resolves target.ColorMsaa -> target.Color via sub-rect hardware
-    // dkCmdBufBlitImage(..., DkBlitFlag_FilterLinear, 0) when target.MsaaColorDirty
-    // is set, or materializes a deferred 1x color clear when Pending1xColorClear
-    // is set without any MSAA writes. Sets *targetRebound = true if 1x clear bound RTs.
+    // Resolves target.ColorMsaa -> target.Color via hardware dkCmdBufResolveImage
+    // when target.MsaaColorDirty is set, or materializes a deferred 1x color clear
+    // when Pending1xColorClear is set without any MSAA writes. Sets
+    // *targetRebound = true if 1x clear bound RTs.
     bool ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent = false, bool* targetRebound = nullptr);
-    // Seeds 2DMS ColorMsaa from 1x Color via 2D->2DMS nearest blit when a
-    // top-screen pass draws a 2D backdrop before its first 3D MSAA draw.
-    bool SeedMsaaFrom1xBackdrop(PicaTarget& target);
     // Retires MSAA surfaces on a target reclassified as secondary lower-screen.
     void ReleaseTargetMsaa(PicaTarget& target);
     // Lazily allocates hardware MSAA surfaces on an eligible primary top-screen

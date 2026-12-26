@@ -100,12 +100,55 @@ void TestStagedSplitDecision() {
     Require(policy.CanStartSample(remainingMs), "stage 2 fits in 6.7 ms");
 }
 
+void TestDroppedBypassAndSequenceTracking() {
+    using Sm3dlNativeGame::CanStartAsyncStepPrePrepare;
+    using Sm3dlNativeGame::ShouldBypassInterpolationStepPrepare;
+
+    Require(!ShouldBypassInterpolationStepPrepare(false, false) &&
+                ShouldBypassInterpolationStepPrepare(true, false) &&
+                ShouldBypassInterpolationStepPrepare(false, true) &&
+                ShouldBypassInterpolationStepPrepare(true, true),
+            "ShouldBypassInterpolationStepPrepare triggers on locked-30 or Dropped pacing");
+
+    // Late render thread (latestSeq = 10 while Frame 11 is still in flight and
+    // Frame 12 is queued with expectedPrevSeq = 11): MUST NOT prepare (10 -> 12)
+    // which would guarantee a preprep_mis discard!
+    Require(!CanStartAsyncStepPrePrepare(
+                /*hasPending=*/true, /*hasLatest=*/true, /*bypassInterpolation=*/false,
+                /*hasUnconsumedCompleted=*/false, /*leadMode=*/1,
+                /*pendingSeq=*/12U, /*expectedPrevSeq=*/11U, /*latestSeq=*/10U),
+            "stale N-1 base frame must not start pre-prepare for N+1");
+
+    // Once Render publishes Frame 11 (latestSeq == expectedPrevSeq == 11), start immediately.
+    Require(CanStartAsyncStepPrePrepare(
+                true, true, false, false, 1, 12U, 11U, 11U),
+            "matching base frame starts pre-prepare immediately");
+
+    // Bypass/Dropped mode suppresses async pre-prepare completely (0% wasted worker CPU).
+    Require(!CanStartAsyncStepPrePrepare(
+                true, true, /*bypassInterpolation=*/true, false, 1, 12U, 11U, 11U),
+            "Dropped bypass suppresses async pre-prepare");
+
+    // Unconsumed completed step is protected from clobbering.
+    Require(!CanStartAsyncStepPrePrepare(
+                true, true, false, /*hasUnconsumedCompleted=*/true, 1, 12U, 11U, 11U),
+            "unconsumed completed pre-prepare must not be clobbered");
+
+    // Post-reset fallback (expectedPrevSeq == 0) still accepts pendingSeq > latestSeq.
+    Require(CanStartAsyncStepPrePrepare(
+                true, true, false, false, 0, 12U, 0U, 11U) &&
+                !CanStartAsyncStepPrePrepare(true, true, false, false, 2, 12U, 11U, 11U) &&
+                !CanStartAsyncStepPrePrepare(true, true, false, false, 1, 11U, 11U, 11U),
+            "post-reset fallback, leadMode<=1 guard, and monotonic seq guard enforced");
+}
+
 } // namespace
 
 int main() {
     TestDefaultBudgetGuards();
     TestAdaptiveEmaTracking();
     TestStagedSplitDecision();
+    TestDroppedBypassAndSequenceTracking();
     std::printf("sm3dl_native_step_preprepare_tests: PASS\n");
     return 0;
 }

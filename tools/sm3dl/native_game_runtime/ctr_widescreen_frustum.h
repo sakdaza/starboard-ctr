@@ -60,6 +60,8 @@ public:
     static constexpr uint32_t kMaxDisableHoldRefreshes = 360U;
     static constexpr float kDisableAboveDrawsPerRefresh = 220.0F;
     static constexpr float kEnableBelowDrawsPerRefresh = 160.0F;
+    static constexpr float kCourseGameplayMinDrawsPerRefresh = 60.0F;
+    static constexpr float kFlapLatchFactor = 0.75F;
     // Reduced far-clip expansion cap when a heavy opening vista exceeds the
     // draw-pressure budget (>440 draws/step) or during the opening 0.4s of a
     // course entry: still 3.25x stock 3DS far-clip (6500 vs 2000) so nothing
@@ -71,12 +73,17 @@ public:
     // Called when transitioning into a course so heavy opening flyovers (like
     // W1-1 FirstStage at ~600 draws/step) start lean on frame 0 instead of
     // paying +14% vertical overscan and 6.5x far-clip for the first 8 refreshes.
-    // Light courses smoothly re-enable the margin after kCourseEntryHoldRefreshes.
+    // The opening hold waits for real gameplay draws (>= 60/refresh) before
+    // counting down so dark fades, title cards, and low-draw intros never burn
+    // the hold before gameplay frame 1.
     void NotifyCourseEntry() noexcept {
         mEnabled = false;
         mHold = kCourseEntryHoldRefreshes;
         mDisableHold = kMinimumHoldRefreshes;
         mRefreshesSinceEnable = kFlapWindowRefreshes;
+        mEnableBaselineDraws = 0.0F;
+        mFlapLatchThreshold = kEnableBelowDrawsPerRefresh;
+        mAwaitingCourseGameplay = true;
         mWindowDraws = 0U;
         mWindowRefreshes = 0U;
     }
@@ -93,11 +100,14 @@ public:
         }
         mWindowDraws += totalDraws - mLastTotal;
         mLastTotal = totalDraws;
-        if (mHold != 0U) --mHold;
+        if (!mAwaitingCourseGameplay && mHold != 0U) {
+            --mHold;
+        }
         if (mEnabled && mRefreshesSinceEnable < kFlapWindowRefreshes) {
             ++mRefreshesSinceEnable;
             if (mRefreshesSinceEnable >= kFlapWindowRefreshes) {
                 mDisableHold = kMinimumHoldRefreshes;
+                mFlapLatchThreshold = kEnableBelowDrawsPerRefresh;
             }
         }
         if (++mWindowRefreshes < kWindowRefreshes) return;
@@ -105,13 +115,24 @@ public:
         mWindowDraws = 0U;
         mWindowRefreshes = 0U;
         mLastMean = mean;
+        if (mAwaitingCourseGameplay) {
+            if (mean < kCourseGameplayMinDrawsPerRefresh) {
+                return;
+            }
+            mAwaitingCourseGameplay = false;
+            mHold = (mHold > kWindowRefreshes) ? (mHold - kWindowRefreshes) : 0U;
+        }
         if (mHold != 0U) return;
         if (mEnabled && mean > kDisableAboveDrawsPerRefresh) {
             mEnabled = false;
             // If re-enabling the margin + far-clip immediately blew past the
-            // draw budget (e.g. a >50% vista draw delta), back off the disable
-            // hold so the scene cannot flap at 1 Hz.
+            // draw budget (e.g. a 128 <-> 259 vista delta), tighten the enable
+            // latch below the baseline that triggered the flap and back off the
+            // disable hold so stationary vistas never oscillate again.
             if (mRefreshesSinceEnable < kFlapWindowRefreshes) {
+                const float tightened = std::min(kEnableBelowDrawsPerRefresh,
+                                                 mEnableBaselineDraws * kFlapLatchFactor);
+                mFlapLatchThreshold = std::min(mFlapLatchThreshold, tightened);
                 mDisableHold = std::min(kMaxDisableHoldRefreshes,
                                         mDisableHold < kFlapWindowRefreshes
                                             ? kFlapWindowRefreshes
@@ -121,9 +142,13 @@ public:
             }
             mHold = mDisableHold;
             ++mSwitches;
-        } else if (!mEnabled && mean < kEnableBelowDrawsPerRefresh) {
+        } else if (!mEnabled && mean < mFlapLatchThreshold) {
             mEnabled = true;
-            mHold = kMinimumHoldRefreshes;
+            mEnableBaselineDraws = mean;
+            // Do not lock mHold against disabling on false -> true so an
+            // immediate >220 blow-up aborts in 1 window (~0.13s) instead of
+            // stalling for 64 refreshes (~1.07s).
+            mHold = 0U;
             mRefreshesSinceEnable = 0U;
             ++mSwitches;
         }
@@ -131,17 +156,21 @@ public:
 
     [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
     [[nodiscard]] float LastMeanDraws() const noexcept { return mLastMean; }
+    [[nodiscard]] float FlapLatchThreshold() const noexcept { return mFlapLatchThreshold; }
     [[nodiscard]] uint64_t Switches() const noexcept { return mSwitches; }
 
 private:
     bool mEnabled = true;
     bool mHasLast = false;
+    bool mAwaitingCourseGameplay = false;
     uint64_t mLastTotal = 0U;
     uint64_t mWindowDraws = 0U;
     uint32_t mWindowRefreshes = 0U;
     uint32_t mHold = 0U;
     uint32_t mDisableHold = kMinimumHoldRefreshes;
     uint32_t mRefreshesSinceEnable = kFlapWindowRefreshes;
+    float mEnableBaselineDraws = 0.0F;
+    float mFlapLatchThreshold = kEnableBelowDrawsPerRefresh;
     float mLastMean = 0.0F;
     uint64_t mSwitches = 0U;
 };

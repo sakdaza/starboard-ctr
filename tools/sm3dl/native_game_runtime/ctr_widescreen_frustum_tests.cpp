@@ -1715,12 +1715,19 @@ int main() {
         Require(!gate.Enabled() && gate.Switches() == 1U, "no flutter: the lighter picture does not re-enable it");
         run(16U, 100U);
         Require(gate.Enabled() && gate.Switches() == 2U, "a light picture re-enables the margin");
+        // An immediate >220 blow-up aborts in the first full 8-refresh window (well below 60) and tightens the flap latch.
         run(16U, 300U);
-        Require(gate.Enabled() && gate.Switches() == 2U, "no second switch inside the hold time");
-        run(120U, 300U);
-        Require(!gate.Enabled() && gate.Switches() == 3U, "a lasting heavy picture drops it again");
-        run(600U, 140U);
-        Require(gate.Enabled(), "a light scene gets the margin back");
+        Require(!gate.Enabled() && gate.Switches() == 3U && gate.FlapLatchThreshold() <= 75.5F,
+                "immediate >220 blow-up aborts in 1 window and tightens the flap latch");
+        // While latched at 75.0, 140 stays disabled even past the 180-refresh hold.
+        run(240U, 140U);
+        Require(!gate.Enabled() && gate.Switches() == 3U, "latched vista does not re-enable above tightened threshold");
+        // Dropping below 75 re-enables once hold has cleared, and 180 stable refreshes clear the latch back to 160.0.
+        run(16U, 70U);
+        Require(gate.Enabled(), "light room below latch re-enables smoothly");
+        run(180U, 70U);
+        Require(gate.Enabled() && std::fabs(gate.FlapLatchThreshold() - CtrShadowMarginGate::kEnableBelowDrawsPerRefresh) < 1e-4F,
+                "180 stable refreshes clear latch back to default 160.0");
         const uint64_t switchesBefore = gate.Switches();
         // With the margin the same view draws ~14% more (~160->182/refresh): still under 220/refresh.
         run(600U, 182U);
@@ -1750,9 +1757,46 @@ int main() {
                     CtrShadowMarginGate::kHeavyVistaFarFactorCap < 6.5F,
                 "heavy vista far-clip cap stays well above stock 3DS while below 6.5x");
 
-        // Flap backoff: when enabling the shadow margin + 6.5x far-clip pushes a vista
-        // over 220 draws/refresh (e.g. 140 off <-> 260 on), the disable hold backs off
-        // up to kMaxDisableHoldRefreshes (360 = 6s) instead of flapping at 1 Hz (~14 switches in 15s).
+        // (a) Course-entry intro guard: 11s (660 refreshes) of dark fade / title card / flyover
+        // at 45 draws/refresh (< 60) must NOT burn NotifyCourseEntry()'s hold before gameplay frame 1!
+        gate.Reset();
+        total = 0U;
+        gate.Observe(total);
+        gate.NotifyCourseEntry();
+        run(660U, 45U);
+        Require(!gate.Enabled() && gate.Switches() == 0U,
+                "11s low-draw intro (<60 draws/refresh) must not burn course-entry hold or enable sm=1");
+        // Gameplay frame 1 jumps to 128 draws/refresh (or 259 if sm=1 were active): stays sm=0!
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            total += gate.Enabled() ? 259U : 128U;
+            gate.Observe(total);
+            Require(!gate.Enabled(), "gameplay opening frames stay sm=0 after long low-draw intro");
+        }
+
+        // (b) Stationary 5-Castle vista (128 off <-> 259 on): latches cleanly at 128*0.75=96.0
+        // after at most 1 short 8-refresh probe and NEVER oscillates again over 30s (1800 refreshes).
+        uint32_t enabledRefreshes = 0U;
+        for (uint32_t i = 0U; i < 1800U; ++i) {
+            total += gate.Enabled() ? 259U : 128U;
+            gate.Observe(total);
+            if (gate.Enabled()) {
+                ++enabledRefreshes;
+            }
+        }
+        Require(!gate.Enabled() && gate.Switches() == 2U && enabledRefreshes <= 8U &&
+                    std::fabs(gate.FlapLatchThreshold() - 96.0F) < 0.5F,
+                "5-Castle 128<->259 vista latches at ~96 draws/refresh after 1 short 8-refresh probe with zero oscillation");
+
+        // (c) Walking from the latched vista to a light room (< 96, e.g. 80 draws/refresh)
+        // re-enables smoothly and clears the latch back to 160 after 180 stable refreshes.
+        run(200U, 80U);
+        Require(gate.Enabled(), "walking into <96 light room re-enables shadow margin");
+        run(180U, 92U);
+        Require(gate.Enabled() &&
+                    std::fabs(gate.FlapLatchThreshold() - CtrShadowMarginGate::kEnableBelowDrawsPerRefresh) < 1e-4F,
+                "180 stable refreshes clear the flap latch back to default 160.0");
+
+        // Flap backoff + latch: 140 off <-> 260 on must never oscillate at 1 Hz.
         gate.Reset();
         total = 0U;
         uint32_t maxConsecutiveDisabled = 0U;
@@ -1767,9 +1811,9 @@ int main() {
                 curDisabled = 0U;
             }
         }
-        Require(gate.Switches() <= 7U &&
+        Require(gate.Switches() <= 3U &&
                     maxConsecutiveDisabled >= CtrShadowMarginGate::kMaxDisableHoldRefreshes,
-                "flapping vista (140 off <-> 260 on) must back off to kMaxDisableHoldRefreshes instead of flapping at 1 Hz");
+                "flapping vista (140 off <-> 260 on) latches after one 8-refresh probe and never flaps");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

@@ -263,6 +263,56 @@ int main() {
         Require(cpuBoost.Observe(true), "cpu boost did not activate at threshold");
         Require(!cpuBoost.Observe(false), "cpu boost did not turn off immediately on gameplay refresh");
 
+        // Low-draw, high-guest-CPU loading spinner detector (e.g. MSR black Chozo spinner:
+        // draws <= 16 and guest_ms >= 22 ms for >= 2 consecutive refreshes -> 1785 MHz FastLoad;
+        // exits smoothly once draws > 24 or guest_ms < 14 ms).
+        Sm3dlNativeGame::NativeLoadCpuBoost spinnerBoost;
+        spinnerBoost.SetEnabled(true);
+        // Fast 2D menus (draws = 8, guest_ms = 5 ms) must NEVER engage FastLoad.
+        for (int i = 0; i < 5; ++i) {
+            Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.005, 0.011, true, false, 8U),
+                    "fast low-draw 2D menu engaged FastLoad");
+        }
+        // Heavy 3D gameplay (draws = 100, guest_ms = 35 ms) must NEVER engage FastLoad.
+        for (int i = 0; i < 5; ++i) {
+            Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 100U),
+                    "heavy 3D scene engaged FastLoad");
+        }
+        // Sustained spinner load (draws = 8, guest_ms = 35 ms): frame 1 arms, frame 2 engages!
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 8U),
+                "spinner FastLoad engaged on single refresh before 2-frame threshold");
+        Require(spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 8U),
+                "spinner FastLoad did not engage on 2nd consecutive qualifying refresh");
+        // Holds seamlessly across alternating 0..24 draws and guest_ms >= 14 ms.
+        Require(spinnerBoost.ObserveRefresh(false, false, false, 0.015, 0.011, true, false, 0U),
+                "spinner FastLoad dropped prematurely on 0-draw 15 ms refresh");
+        Require(spinnerBoost.ObserveRefresh(true, false, false, 0.014, 0.011, true, false, 24U),
+                "spinner FastLoad dropped prematurely at hold boundary (24 draws, 14 ms)");
+        // Exits immediately once draws > 24 (3D level starts rendering).
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 25U),
+                "spinner FastLoad did not exit immediately when draws exceeded 24");
+        // Re-engage, then verify immediate exit once guest_ms drops below 14 ms.
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.022, 0.011, true, false, 16U),
+                "spinner re-engage fired too early");
+        Require(spinnerBoost.ObserveRefresh(true, false, false, 0.022, 0.011, true, false, 16U),
+                "spinner did not re-engage at 16 draws / 22 ms");
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.013, 0.011, true, false, 8U),
+                "spinner FastLoad did not exit immediately when guest_ms dropped below 14 ms");
+        // Respects 30 s maximum cap (kMaximumRefreshes) and locks out until non-spinner refresh.
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U),
+                "cap test frame 1");
+        Require(spinnerBoost.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U),
+                "cap test frame 2");
+        for (uint32_t i = Sm3dlNativeGame::NativeLoadCpuBoost::kSpinnerOnAfterRefreshes;
+             i < Sm3dlNativeGame::NativeLoadCpuBoost::kMaximumRefreshes; ++i) {
+            Require(spinnerBoost.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U),
+                    "spinner dropped before kMaximumRefreshes");
+        }
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U),
+                "spinner did not stop at kMaximumRefreshes");
+        Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U),
+                "spinner re-entered immediately after kMaximumRefreshes lockout");
+
         // Boot FastLoad lease publishes active state and release generation for DRS suppression.
         const uint64_t relBefore = Sm3dlNativeGame::SwitchFastLoadReleaseCount();
         Require(!Sm3dlNativeGame::IsSwitchFastLoadBoostActive(), "fast load must start inactive");

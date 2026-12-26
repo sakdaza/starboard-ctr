@@ -67,6 +67,10 @@ inline std::atomic<bool>& GpuScaleForceWorldTexturesFlag() noexcept {
     static std::atomic<bool> enabled{false};
     return enabled;
 }
+inline std::atomic<bool>& GpuScaleForceLargeUnreplaced2dFlag() noexcept {
+    static std::atomic<bool> enabled{false};
+    return enabled;
+}
 inline std::atomic<bool>& GpuScaleForceDynamicDirtyActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
@@ -252,6 +256,18 @@ inline void SetGpuScaleForceWorldTextures(bool enabled) noexcept {
 
 [[nodiscard]] inline bool GpuScaleForceWorldTextures() noexcept {
     return detail::GpuScaleForceWorldTexturesFlag().load(std::memory_order_acquire);
+}
+
+// Title opt-in for one-shot static GPU single-pass xBRZ Freescale upscaling of
+// large (128..512 px) unreplaced non-font color 2D artwork (e.g. postcards,
+// illustrations) without affecting fonts, tiny HUD icons, dynamic textures,
+// render targets, or HD pack replacements.
+inline void SetGpuScaleForceLargeUnreplaced2d(bool enabled) noexcept {
+    detail::GpuScaleForceLargeUnreplaced2dFlag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool GpuScaleForceLargeUnreplaced2d() noexcept {
+    return detail::GpuScaleForceLargeUnreplaced2dFlag().load(std::memory_order_acquire);
 }
 
 // Live status set by Deko3D when the incremental dirty-tile dynamic atlas path

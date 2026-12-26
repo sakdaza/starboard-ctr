@@ -494,6 +494,12 @@ struct TitleHooks {
     // bypass GPU upscaling untouched, and config/gpu_scaleforce ("0"/"1") can
     // override at runtime.
     bool GpuScaleForceWorldTextures = false;
+    // Opt in to one-shot static GPU single-pass xBRZ Freescale upscaling on
+    // deko3d for large (128..512 px) unreplaced non-font color 2D artwork
+    // (e.g. postcards, illustrations) without touching fonts (A4/A8/L4/L8/LA4/LA8),
+    // tiny HUD icons, dynamic textures, render targets, or HD pack replacements.
+    // Off by default; runtime config/gpu_scaleforce_2d ("0"/"1") can override.
+    bool GpuScaleForceLargeUnreplaced2d = false;
     // Optional sub-tile HD pack compositing rules for dynamically rewritten
     // VRAM atlases. Titles may populate this statically or call
     // Fast::Deko3d::SetDynamicAtlasSubTileReplacements() after RomFS mount.

@@ -30,11 +30,26 @@ class NativeLoadCpuBoost {
     // draining (~133 ms at 60 Hz) before FastLoad may drop GPU clocks to
     // 76.8 MHz, preventing first-scene uber-shader frames from stalling 10x.
     static constexpr uint32_t kGpuDrainGraceRefreshes = 8U;
+    // Low-draw, high-guest-CPU loading spinner detector (e.g. black loading
+    // screen with a small animated 2D spinner drawing <= 16 quads while CPU
+    // decompression spends >= 22 ms/refresh): engages Horizon OS 1785 MHz
+    // FastLoad after 2 consecutive qualifying refreshes and exits immediately
+    // once drawCount > 24 or guest time drops below 14 ms.
+    static constexpr uint32_t kSpinnerMaxEnterDraws = 16U;
+    static constexpr uint32_t kSpinnerMaxHoldDraws = 24U;
+    static constexpr double kSpinnerMinEnterGuestSeconds = 0.022;
+    static constexpr double kSpinnerMinHoldGuestSeconds = 0.014;
+    static constexpr uint32_t kSpinnerOnAfterRefreshes = 2U;
+    static constexpr uint32_t kUnknownDrawCount = ~uint32_t{0};
 
     void SetEnabled(bool enabled) noexcept {
         mEnabled = enabled;
         if (!enabled) {
             mRun = 0U;
+            mSpinnerRun = 0U;
+            mSpinnerTotalRun = 0U;
+            mSpinnerActive = false;
+            mSpinnerLockedOut = false;
             mGpuDrainGrace = 0U;
             mWanted = false;
         }
@@ -47,6 +62,8 @@ class NativeLoadCpuBoost {
     bool Observe(bool loadingRefresh) noexcept {
         if (!mEnabled || !loadingRefresh) {
             mRun = 0U;
+            mSpinnerActive = false;
+            mSpinnerTotalRun = 0U;
             mWanted = false;
             return false;
         }
@@ -56,19 +73,70 @@ class NativeLoadCpuBoost {
     }
 
     // Hardware-safe refresh observation: Horizon OS throttles the GPU to
-    // 76.8 MHz in FastLoad mode, so any refresh with active native draws
-    // (hadDraws == true) must immediately cancel/forbid FastLoad. On pure
-    // zero-draw refreshes, engage FastLoad after kOnAfterRefreshes consecutive
-    // refreshes when either load boost ran slices, a low-priority loader
-    // remained ready (even on a catch-up or over-budget pass), a foreground
-    // blackout decompression hit the guest wall-clock yield cap, or the
-    // zero-draw refresh itself stalled >= loadBoostBudgetSeconds.
+    // 76.8 MHz in FastLoad mode, so normal 3D/gameplay refreshes immediately
+    // cancel/forbid FastLoad. Engages FastLoad on:
+    //  1) Sustained low-draw, high-guest-CPU loading spinner screens
+    //     (draws <= 16 and guest_ms >= 22 ms for >= 2 consecutive refreshes;
+    //      exits immediately once draws > 24 or guest_ms < 14 ms), OR
+    //  2) Pure zero-draw loading refreshes after kOnAfterRefreshes (or an
+    //     immediate slow >= 35 ms zero-draw stall) once GPU draws have drained.
     bool ObserveRefresh(bool hadDraws, bool refreshBoosted,
                         bool lowPriorityReady,
                         double refreshElapsedSeconds,
                         double loadBoostBudgetSeconds,
                         bool gpuDrawsInFlight = false,
-                        bool foregroundBlackoutYielded = false) noexcept {
+                        bool foregroundBlackoutYielded = false,
+                        uint32_t drawCount = kUnknownDrawCount) noexcept {
+        if (!mEnabled) {
+            mRun = 0U;
+            mSpinnerRun = 0U;
+            mSpinnerTotalRun = 0U;
+            mSpinnerActive = false;
+            mSpinnerLockedOut = false;
+            mGpuDrainGrace = 0U;
+            mWanted = false;
+            return false;
+        }
+        const uint32_t effectiveDraws =
+            (drawCount != kUnknownDrawCount)
+                ? drawCount
+                : (hadDraws ? (kSpinnerMaxHoldDraws + 1U) : 0U);
+        const bool spinnerHoldEligible =
+            effectiveDraws <= kSpinnerMaxHoldDraws &&
+            refreshElapsedSeconds >= kSpinnerMinHoldGuestSeconds;
+        if (!spinnerHoldEligible) {
+            mSpinnerLockedOut = false;
+        }
+        if (mSpinnerActive) {
+            if (spinnerHoldEligible && mSpinnerTotalRun < kMaximumRefreshes) {
+                ++mSpinnerTotalRun;
+                mRun = 0U;
+                mGpuDrainGrace = 0U;
+                mWanted = true;
+                return true;
+            }
+            if (spinnerHoldEligible && mSpinnerTotalRun >= kMaximumRefreshes) {
+                mSpinnerLockedOut = true;
+            }
+            mSpinnerActive = false;
+            mSpinnerRun = 0U;
+            mSpinnerTotalRun = 0U;
+            mWanted = false;
+        } else if (!mSpinnerLockedOut &&
+                   effectiveDraws <= kSpinnerMaxEnterDraws &&
+                   refreshElapsedSeconds >= kSpinnerMinEnterGuestSeconds) {
+            ++mSpinnerRun;
+            if (mSpinnerRun >= kSpinnerOnAfterRefreshes) {
+                mSpinnerActive = true;
+                mSpinnerTotalRun = mSpinnerRun;
+                mRun = 0U;
+                mGpuDrainGrace = 0U;
+                mWanted = true;
+                return true;
+            }
+        } else {
+            mSpinnerRun = 0U;
+        }
         if (gpuDrawsInFlight) {
             mGpuDrainGrace = kGpuDrainGraceRefreshes;
             return Observe(false);
@@ -83,7 +151,7 @@ class NativeLoadCpuBoost {
         const bool slowZeroDrawStall =
             loadBoostBudgetSeconds > 0.0 &&
             refreshElapsedSeconds >= kSlowZeroDrawImmediateSeconds;
-        if (mEnabled && slowZeroDrawStall && mRun + 1U < kOnAfterRefreshes) {
+        if (slowZeroDrawStall && mRun + 1U < kOnAfterRefreshes) {
             mRun = kOnAfterRefreshes - 1U;
         }
         const bool zeroDrawLoading =
@@ -98,6 +166,10 @@ class NativeLoadCpuBoost {
     bool mEnabled = false;
     bool mWanted = false;
     uint32_t mRun = 0U;
+    uint32_t mSpinnerRun = 0U;
+    uint32_t mSpinnerTotalRun = 0U;
+    bool mSpinnerActive = false;
+    bool mSpinnerLockedOut = false;
     uint32_t mGpuDrainGrace = 0U;
 };
 

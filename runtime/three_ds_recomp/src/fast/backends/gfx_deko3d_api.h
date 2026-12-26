@@ -239,6 +239,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     void BindMultisampleMode(uint8_t samples);
+    bool SeedPicaTargetMsaaFrom1xBackdrop(Deko3d::PicaTarget& target);
     void ActivatePicaTargetMsaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
     bool ResolvePicaTargetMsaaIfDirty(Deko3d::PicaTarget& target, bool exitMsaa = false, bool fullExtent = false);
     static void FormatDiagnosticSnapshot(void* user, char* outBuf, size_t outBufSize);

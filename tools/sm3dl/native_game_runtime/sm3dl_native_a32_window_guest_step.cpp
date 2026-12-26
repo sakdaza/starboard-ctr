@@ -1928,9 +1928,18 @@ void NativeA32WindowSession::RunGuestRefresh(
   loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
-  // 76.8 MHz (10x slower when docked), so only activate it during dark
-  // zero-draw loading refreshes, never during visible transitions or scenes.
+  // 76.8 MHz (10x slower when docked), so activate it only during zero-draw
+  // loading refreshes or sustained low-draw (<= 16 quads), high-CPU (>= 22 ms)
+  // loading spinner screens, never during normal 3D gameplay scenes.
+  const uint32_t refreshDrawCount = static_cast<uint32_t>(
+      std::min<size_t>(activeRefreshTraceDraws,
+                       Sm3dlNativeGame::NativeLoadCpuBoost::kUnknownDrawCount - 1U));
+  const bool lowDrawSpinnerCandidate =
+      refreshDrawCount <= Sm3dlNativeGame::NativeLoadCpuBoost::kSpinnerMaxHoldDraws &&
+      submissionQueue.PendingDraws().size() <=
+          Sm3dlNativeGame::NativeLoadCpuBoost::kSpinnerMaxHoldDraws;
   bool gpuDrawsInFlight =
+      !lowDrawSpinnerCandidate ||
       activeRefreshTraceDraws > 0U || !submissionQueue.PendingDraws().empty() ||
       (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending()));
   if (!gpuDrawsInFlight) {
@@ -1947,7 +1956,7 @@ void NativeA32WindowSession::RunGuestRefresh(
           activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           refreshTotalSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0,
-          gpuDrawsInFlight, foregroundBlackoutYielded);
+          gpuDrawsInFlight, foregroundBlackoutYielded, refreshDrawCount);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();

@@ -20,6 +20,34 @@
 
 namespace Sm3dlNativeGame {
 
+// Returns true when no in-between interpolated frame will be rendered after
+// the current step frame (either cadence governor locked at 30 Hz or pacing
+// governor stays in Dropped without recovering/probing). Step frames then
+// bypass Prepare()/Sample() and async StepPrePrepare completely.
+[[nodiscard]] constexpr bool ShouldBypassInterpolationStepPrepare(
+    bool cadenceDropsInBetween, bool pacingNextInBetweenWillDrop) noexcept {
+    return cadenceDropsInBetween || pacingNextInBetweenWillDrop;
+}
+
+// Pure gate for AsyncPrePrepareWorkerLoop: ensures StepPrePrepare never burns
+// CPU during Dropped/bypass mode, never overwrites an unconsumed completed
+// step, and never prepares against a stale N-1 base frame when Frame N is
+// still in flight ahead of pending Frame N+1 (eliminating preprep_mis spirals).
+[[nodiscard]] constexpr bool CanStartAsyncStepPrePrepare(
+    bool hasPending, bool hasLatest, bool bypassInterpolation,
+    bool hasUnconsumedCompleted, int leadMode,
+    uint64_t pendingSeq, uint64_t expectedPrevSeq,
+    uint64_t latestSeq) noexcept {
+    if (!hasPending || !hasLatest || bypassInterpolation ||
+        hasUnconsumedCompleted || leadMode > 1 || pendingSeq <= latestSeq) {
+        return false;
+    }
+    if (expectedPrevSeq != 0U && latestSeq != expectedPrevSeq) {
+        return false;
+    }
+    return true;
+}
+
 struct VisualStepPrePrepareStats {
     uint64_t Attempts = 0U;
     uint64_t PrepareRuns = 0U;

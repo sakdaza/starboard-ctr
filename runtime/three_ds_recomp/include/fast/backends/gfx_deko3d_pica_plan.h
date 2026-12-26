@@ -159,14 +159,7 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         key.MaxLevel <= key.MinLevel) {
         return 1.0F;
     }
-    float effective = level < 16.0F ? level : 16.0F;
-    // When DRS has lowered resolution to relieve GPU bandwidth, cap anisotropy
-    // at 4x (cutting texture-unit fetch amplification in half) while keeping
-    // full configured anisotropy at native resolution.
-    if (key.DrsLodBiasQuarters < 0 && effective > kPicaDrsMaxAnisotropy) {
-        effective = kPicaDrsMaxAnisotropy;
-    }
-    return effective;
+    return level < 16.0F ? level : 16.0F;
 }
 
 // mipLevels: levels actually uploaded (PicaTextureMipCount).
@@ -210,10 +203,11 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
         // Clamp guest PICA LOD bias (both positive blur and negative sharpen
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
-        // replacements so high-res ground/moss textures never shimmer.
+        // replacements and keep DrsLodBiasQuarters = 0 so 2048px 4K ground,
+        // floor, desk, and grass textures never alias or shimmer below Nyquist.
         key.LodBiasRaw = 0;
-        key.DrsLodBiasQuarters = static_cast<int8_t>(
-            std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0));
+        (void)drsLodBiasQuarters;
+        key.DrsLodBiasQuarters = 0;
     }
     return key;
 }
@@ -3193,19 +3187,59 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
     return docked ? 4U : 2U;
 }
 
-// Pure eligibility gate for real-time GPU 2-Pass ScaleForce texture upscaling:
-// - Requires opt-in enabled (default false so titles without opt-in stay untouched).
-// - Excludes 2D UI/HUD textures and render-target/framebuffer textures.
-// - Accepts native textures in [16..1024] on both axes (both unmipmapped
-//   dynamic tileset atlases and mipmapped 3D actor textures).
-// - Accepts 1.0x same-resolution texture-pack replacements (e.g. denoised-only
-//   pack files) so they upscale cleanly, while >= 2x HD pack replacements
-//   bypass ScaleForce untouched.
+// Runtime config/gpu_scaleforce_2d ("0" disables, "1" or empty enables)
+// overrides the TitleHooks::GpuScaleForceLargeUnreplaced2d default.
+[[nodiscard]] constexpr bool ResolveGpuScaleForceLargeUnreplaced2d(bool titleHookDefault, bool configPresent,
+                                                                   std::string_view configText) noexcept {
+    if (!configPresent) {
+        return titleHookDefault;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(configText);
+    return trimmed.empty() || trimmed.front() != '0';
+}
+
+inline constexpr uint32_t kPicaScaleForceLarge2dMinDim = 128U;
+inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
+
+// PICA200 single- and two-channel font/glyph/mask formats (LA8=5, L8=7, A8=8,
+// LA4=9, L4=10, A4=11) stay on the alpha-aware UI upscaler and never run GPU
+// ScaleForce.
+[[nodiscard]] constexpr bool IsPicaScaleForceFontOrMaskFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 5U || nativeFormat == 7U || nativeFormat == 8U ||
+           nativeFormat == 9U || nativeFormat == 10U || nativeFormat == 11U;
+}
+
+// Pure eligibility gate for real-time GPU single-pass xBRZ ScaleForce texture
+// upscaling:
+// - Excludes render-target/framebuffer textures unconditionally.
+// - For 2D UI/artwork draws: disabled by default unless allowLargeUnreplaced2d
+//   is opted in, and even then strictly accepts static, unreplaced, non-font
+//   color artwork in [128..512] on both axes (0.00 ms per-frame after one-shot
+//   static upscale).
+// - For 3D world/prop/atlas draws: requires enabled (default false), accepts
+//   native textures in [16..1024] on both axes and 1.0x same-resolution pack
+//   replacements, while >= 2x HD pack replacements bypass ScaleForce untouched.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
                                                         bool hasReplacement = false, uint32_t replacementWidth = 0U,
-                                                        uint32_t replacementHeight = 0U) noexcept {
-    if (!enabled || is2dUi || isRenderTarget) {
+                                                        uint32_t replacementHeight = 0U,
+                                                        bool allowLargeUnreplaced2d = false,
+                                                        uint8_t nativeFormat = 0U,
+                                                        bool isDynamic = false) noexcept {
+    if (isRenderTarget) {
+        return false;
+    }
+    if (is2dUi) {
+        if (!allowLargeUnreplaced2d || hasReplacement || isDynamic ||
+            IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
+            return false;
+        }
+        return nativeWidth >= kPicaScaleForceLarge2dMinDim &&
+               nativeHeight >= kPicaScaleForceLarge2dMinDim &&
+               nativeWidth <= kPicaScaleForceLarge2dMaxDim &&
+               nativeHeight <= kPicaScaleForceLarge2dMaxDim;
+    }
+    if (!enabled) {
         return false;
     }
     if (nativeWidth < kPicaScaleForceMinDim || nativeHeight < kPicaScaleForceMinDim ||
@@ -4061,6 +4095,15 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
            !msaaActive && !saw3dDrawSinceClear;
 }
 
+// True when a 1x colour draw on an MSAA-capable target belongs to the top
+// screen (not a shared-target <=320 lower-screen pass) and should either mark a
+// 1x backdrop before 3D MSAA activation or note a post-exit 1x colour draw.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldRecord1xDraw(bool isLowerPass, bool msaaActive,
+                                                             uint8_t msaaSamples, bool hasMsaaSurface,
+                                                             uint8_t colorMask) noexcept {
+    return !isLowerPass && !msaaActive && msaaSamples > 1U && hasMsaaSurface && colorMask != 0U;
+}
+
 // Host-testable model of lazy 3D hardware MSAA activation + deferred color
 // clear lifecycle (mirrors PicaTarget + GfxRenderingAPIDeko3d transitions).
 struct PicaTargetLazyMsaaState {
@@ -4102,10 +4145,9 @@ constexpr void PicaTargetLazyMsaaOnDraw(PicaTargetLazyMsaaState& state,
             state.Pending1xClear = false;
             ++state.Color1xClearCount;
         }
-        if (writesColor && state.PendingActivation) {
-            state.PendingMsaaClear = false;
-            state.Has1xBackdrop = true;
-        }
+        // Lower-screen passes on a shared top+bottom target (e.g. 256x320 inside
+        // 256x416) render strictly to 1x ColorView and must never clear
+        // PendingMsaaClear or falsely arm Has1xBackdrop for the top screen.
         return;
     }
     if (PicaTargetMsaaShouldActivateOnDraw(state.Samples, state.Samples > 1U, state.PendingActivation,

@@ -3844,18 +3844,21 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   const auto nativeRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, 0);
   const auto drsRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 6U, -3);
   const auto singleLevelRepl = MakePicaReplacementSamplerKey(view, 512U, 512U, 1U, -3);
-  Require(nativeRepl.DrsLodBiasQuarters == 0 && drsRepl.DrsLodBiasQuarters == -3 &&
+  Require(nativeRepl.DrsLodBiasQuarters == 0 && drsRepl.DrsLodBiasQuarters == 0 &&
               singleLevelRepl.DrsLodBiasQuarters == 0,
-          "DRS LOD bias applies only to multi-level HD replacements");
+          "multi-level HD replacements clamp DRS LOD bias to 0 so 4K textures never shimmer below Nyquist");
+  PicaSamplerKey negativeBiasKey = nativeRepl;
+  negativeBiasKey.DrsLodBiasQuarters = -3;
   PicaSamplerKeyHash samplerHash;
-  Require(!(nativeRepl == drsRepl) && samplerHash(nativeRepl) != samplerHash(drsRepl),
+  Require(!(nativeRepl == negativeBiasKey) && samplerHash(nativeRepl) != samplerHash(negativeBiasKey),
           "DRS LOD bias differentiates sampler keys and hashes");
   Require(PicaSamplerMaxAnisotropy(nativeRepl, 8.0F) == 8.0F &&
-              PicaSamplerMaxAnisotropy(drsRepl, 8.0F) == 4.0F &&
-              PicaSamplerMaxAnisotropy(drsRepl, 16.0F) == 4.0F &&
-              PicaSamplerMaxAnisotropy(drsRepl, 2.0F) == 2.0F &&
-              PicaSamplerMaxAnisotropy(drsRepl, 1.0F) == 1.0F,
-          "DRS dip caps anisotropy at 4x while preserving native 8x/16x and lower user settings");
+              PicaSamplerMaxAnisotropy(drsRepl, 8.0F) == 8.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 8.0F) == 8.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 16.0F) == 16.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 2.0F) == 2.0F &&
+              PicaSamplerMaxAnisotropy(negativeBiasKey, 1.0F) == 1.0F,
+          "PicaSamplerMaxAnisotropy preserves full configured 8x/16x anisotropy across DRS scales");
   Require(PackPicaTextureKeyMode(0U, 0) == 0x0U && PackPicaTextureKeyMode(1U, 0) == 0x1U &&
               PackPicaTextureKeyMode(2U, 0) == 0x2U && PackPicaTextureKeyMode(0U, -3) == 0xCU &&
               PackPicaTextureKeyMode(2U, -2) == 0xAU,
@@ -4463,6 +4466,34 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               !ShouldGpuScaleForceTexture(true, false, false, 2048U, 1024U, false, 0U, 0U) &&
               !ShouldGpuScaleForceTexture(true, false, false, 1024U, 2048U, false, 0U, 0U),
           "rejects textures below 16 px or above 1024 px");
+
+  // 2a. Optional static GPU ScaleForce on large unreplaced non-font 2D color art (128..512 px).
+  Require(!ResolveGpuScaleForceLargeUnreplaced2d(false, false, "") &&
+              ResolveGpuScaleForceLargeUnreplaced2d(true, false, "") &&
+              ResolveGpuScaleForceLargeUnreplaced2d(false, true, "1\n") &&
+              ResolveGpuScaleForceLargeUnreplaced2d(false, true, "") &&
+              !ResolveGpuScaleForceLargeUnreplaced2d(true, true, "0\n"),
+          "config/gpu_scaleforce_2d cleanly overrides TitleHooks::GpuScaleForceLargeUnreplaced2d");
+  Require(IsPicaScaleForceFontOrMaskFormat(5U) && IsPicaScaleForceFontOrMaskFormat(7U) &&
+              IsPicaScaleForceFontOrMaskFormat(8U) && IsPicaScaleForceFontOrMaskFormat(9U) &&
+              IsPicaScaleForceFontOrMaskFormat(10U) && IsPicaScaleForceFontOrMaskFormat(11U) &&
+              !IsPicaScaleForceFontOrMaskFormat(0U) && !IsPicaScaleForceFontOrMaskFormat(12U) &&
+              !IsPicaScaleForceFontOrMaskFormat(13U),
+          "IsPicaScaleForceFontOrMaskFormat excludes LA8/L8/A8/LA4/L4/A4 fonts and masks");
+  Require(ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U, true, 0U, false) &&
+              ShouldGpuScaleForceTexture(false, true, false, 512U, 256U, false, 0U, 0U, true, 12U, false) &&
+              ShouldGpuScaleForceTexture(false, true, false, 512U, 512U, false, 0U, 0U, true, 13U, false),
+          "opt-in large unreplaced 2D color art (128..512) accepted even when world ScaleForce is off");
+  Require(!ShouldGpuScaleForceTexture(false, true, false, 64U, 64U, false, 0U, 0U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 128U, 64U, false, 0U, 0U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 1024U, 512U, false, 0U, 0U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 11U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 9U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 256U, 256U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, true, 1024U, 1024U, true, 0U, false) &&
+              !ShouldGpuScaleForceTexture(false, true, false, 256U, 256U, false, 0U, 0U, true, 0U, true) &&
+              !ShouldGpuScaleForceTexture(false, true, true, 256U, 256U, false, 0U, 0U, true, 0U, false),
+          "large 2D ScaleForce rejects tiny icons, >512 sheets, fonts/masks, pack replacements, dynamic textures, and RTTs");
 
   // 2b. Scale factor policy (4x docked / 2x handheld on >512 atlases, 4x on <=512, config override).
   Require(ParseGpuScaleForceScaleOverride("") == 0U && ParseGpuScaleForceScaleOverride("0") == 0U &&
@@ -6171,7 +6202,7 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
                 top3d.MsaaClearCount == 1U && top3d.Color1xClearCount == 0U && top3d.SeedBlitCount == 0U,
             "top-screen 3D + 2D HUD frame performs exactly 1 MSAA clear and 1 MSAA resolve");
 
-    // 2D backdrop BEFORE 3D world geometry: 1x clear + 1x backdrop -> seed blit to MSAA -> 1 resolve!
+    // 2D backdrop BEFORE 3D world geometry: 1x clear + 1x backdrop -> 3D shader seed to MSAA -> 1 resolve!
     PicaTargetLazyMsaaState backdrop3d{};
     backdrop3d.Samples = 4U;
     PicaTargetLazyMsaaNoteColorClear(backdrop3d);
@@ -6181,6 +6212,49 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
     Require(backdropResolved && backdrop3d.ResolveCount == 1U && backdrop3d.MsaaClearCount == 0U &&
                 backdrop3d.Color1xClearCount == 1U && backdrop3d.SeedBlitCount == 1U,
             "2D backdrop before 3D world seeds MSAA cleanly from 1x ColorView before resolving once");
+
+    // Shared-target NSMB2 sequence: clear -> lower 256x320 bottom screen -> lower transfer
+    // (exitMsaa=false) -> top 256x400 3D draw -> top resolve. Lower pass must NEVER clear
+    // PendingMsaaClear or falsely arm Has1xBackdrop for the top screen!
+    PicaTargetLazyMsaaState sharedLowerThenTop{};
+    sharedLowerThenTop.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(sharedLowerThenTop);
+    PicaTargetLazyMsaaOnDraw(sharedLowerThenTop, /*is3dWorld=*/true, 416U, 320.0F);
+    const bool lowerXfer = PicaTargetLazyMsaaConsumeResolveOrClear(sharedLowerThenTop, /*exitMsaa=*/false);
+    Require(!lowerXfer && sharedLowerThenTop.PendingMsaaClear && !sharedLowerThenTop.Has1xBackdrop &&
+                sharedLowerThenTop.Color1xClearCount == 1U && sharedLowerThenTop.MsaaClearCount == 0U &&
+                sharedLowerThenTop.SeedBlitCount == 0U,
+            "lower-screen draw on shared target preserves PendingMsaaClear and does not arm Has1xBackdrop");
+    PicaTargetLazyMsaaOnDraw(sharedLowerThenTop, /*is3dWorld=*/true, 416U, 400.0F);
+    const bool topXfer = PicaTargetLazyMsaaConsumeResolveOrClear(sharedLowerThenTop, /*exitMsaa=*/true);
+    Require(topXfer && sharedLowerThenTop.MsaaClearCount == 1U && sharedLowerThenTop.SeedBlitCount == 0U &&
+                sharedLowerThenTop.ResolveCount == 1U,
+            "subsequent top-screen 3D pass uses deferred MSAA clear instead of false 1x backdrop seed");
+
+    // PicaTargetMsaaShouldRecord1xDraw excludes isLowerPass explicitly.
+    Require(!PicaTargetMsaaShouldRecord1xDraw(/*isLowerPass=*/true, false, 4U, true, 0xFU) &&
+                !PicaTargetMsaaShouldRecord1xDraw(false, /*msaaActive=*/true, 4U, true, 0xFU) &&
+                !PicaTargetMsaaShouldRecord1xDraw(false, false, 1U, true, 0xFU) &&
+                !PicaTargetMsaaShouldRecord1xDraw(false, false, 4U, false, 0xFU) &&
+                !PicaTargetMsaaShouldRecord1xDraw(false, false, 4U, true, 0U) &&
+                PicaTargetMsaaShouldRecord1xDraw(false, false, 4U, true, 0xFU),
+            "PicaTargetMsaaShouldRecord1xDraw guards 1x backdrop tracking against shared lower-screen draws");
+
+    // BuildPicaMsaaSeedUvParams: identity UV (Reserved=1, no transpose) + 1-tap FXAA bypass (RcpTex=0).
+    const PicaScanoutUvParams seedFull = BuildPicaMsaaSeedUvParams(1080U, 1920U, 1080U, 1920U, true);
+    Require(seedFull.Flip == 1.0F && seedFull.Reserved == 1.0F &&
+                std::fabs(seedFull.ScaleU - 1.0F) < 1e-6F && std::fabs(seedFull.ScaleV - 1.0F) < 1e-6F &&
+                seedFull.OffsetU == 0.0F && seedFull.OffsetV == 0.0F &&
+                seedFull.RcpTexU == 0.0F && seedFull.RcpTexV == 0.0F &&
+                seedFull.MinU > 0.0F && seedFull.MaxU < 1.0F &&
+                seedFull.MinV > 0.0F && seedFull.MaxV < 1.0F,
+            "BuildPicaMsaaSeedUvParams produces identity non-transposed 1-tap UV payload");
+    const PicaScanoutUvParams seedDrs = BuildPicaMsaaSeedUvParams(720U, 1280U, 1080U, 1920U, false);
+    Require(seedDrs.Flip == 0.0F && seedDrs.Reserved == 1.0F &&
+                std::fabs(seedDrs.ScaleU - (720.0F / 1080.0F)) < 1e-6F &&
+                std::fabs(seedDrs.ScaleV - (1280.0F / 1920.0F)) < 1e-6F &&
+                seedDrs.RcpTexU == 0.0F && seedDrs.RcpTexV == 0.0F,
+            "BuildPicaMsaaSeedUvParams scales and clamps DRS sub-rects cleanly");
   }
 }
 

@@ -244,6 +244,7 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
     visualContinuityTracker = {};
     preparedVisualTransition.Reset();
     ClearPrePreparedStep();
+    lastSubmittedPrePrepareSeq = 0U;
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();
@@ -288,6 +289,8 @@ void NativeA32WindowSession::RestoreSavestatePicaVisualReplayState(const Sm3dlNa
       state.LatestTransitionContinuous;
   preparedVisualTransition.Reset();
   ClearPrePreparedStep();
+  lastSubmittedPrePrepareSeq =
+      latestVisualFrame != nullptr ? latestVisualFrame->Sequence : 0U;
   PublishAsyncLatestFrame(latestVisualFrame);
   visualSampleCadence.Reset();
   if (latestVisualTransitionContinuous &&
@@ -812,6 +815,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     visualContinuityTracker = {};
     preparedVisualTransition.Reset();
     ClearPrePreparedStep();
+    lastSubmittedPrePrepareSeq = 0U;
     latestVisualFrame.reset();
     previousVisualFrame.reset();
     retiredVisualFrame.reset();

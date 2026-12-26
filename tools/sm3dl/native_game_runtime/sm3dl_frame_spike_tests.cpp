@@ -665,14 +665,13 @@ void TestShouldDrainFullSwapchainOnLock() {
               "backlog tracker must not fire on <3 image swapchain");
     }
     tracker.Reset();
-    // DisplayEvent (hardware vsync) must never trigger +1 period drains even
-    // when pipelined GPU frames finish after swap (prevents periodic 33.3 ms
-    // / 17.2 ms pill spikes on Switch hardware VSync).
+    // DisplayEvent (hardware vsync) must never trigger +1 period drains on
+    // healthy on-time frames or low-acquire-wait pipelined frames.
     for (uint32_t i = 0U; i < 120U; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 6.5, 8.3, 9.5, true),
               "DisplayEvent healthy frames must never trigger backlog drain");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 8.5, 9.2, false),
-              "DisplayEvent pipelined frames must never trigger +1 period backlog drain");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.2, 11.5, 2.0, false),
+              "DisplayEvent low-acquire-wait pipelined frames must never trigger +1 period backlog drain");
     }
     Require(tracker.Streak() == 0U && tracker.Cooldown() == 0U,
             "DisplayEvent must keep backlog drain tracker idle");
@@ -728,24 +727,38 @@ void TestShouldDrainFullSwapchainOnLock() {
               "DisplayEvent backlog drain respects 300-frame cooldown");
     }
 
-    // 2) Sustained light-GPU NVFlinger lock (light docked capture: acqc=0.13 ms,
-    //    busy=6.37 ms, acqw=11.38 ms, tailLate) drains after 60 consecutive frames.
+    // 2) Sustained NVFlinger FIFO-2 lock (both light-GPU 6.37+11.38 ms and
+    //    post-level-entry docked 10.7+4.9 ms signatures) drains after 12 consecutive frames.
     tracker.Reset();
     for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventGpuConsecutiveFrames; ++i) {
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.13, 6.37, 11.38, false),
-              "DisplayEvent light-GPU FIFO-2 waits for full 60-frame streak");
+              "DisplayEvent light-GPU FIFO-2 waits for full 12-frame streak");
     }
     Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.13, 6.37, 11.38, false),
-            "DisplayEvent sustained light-GPU FIFO-2 drains after 60 consecutive frames");
+            "DisplayEvent sustained light-GPU FIFO-2 drains after 12 consecutive frames");
 
-    // 3) Heavy docked frames (busy >= 8.0 ms with normal acqc < 1.6 ms)
-    //    and on-time frames (tailFinishedBeforeSwap == true) NEVER trigger drain.
+    // Exact SM3DL 5-Castle post-spike FIFO-2 lock: gpuBusyMs=10.7, gpuAcquireWaitMs=4.9,
+    // tailFinishedBeforeSwap=false for 12 frames triggers a drain.
+    tracker.Reset();
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventGpuConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.7, 4.9, false),
+              "DisplayEvent 10.7+4.9 FIFO-2 lock waits for full 12-frame streak");
+    }
+    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.7, 4.9, false) &&
+                tracker.Cooldown() == SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames,
+            "DisplayEvent sustained 10.7+4.9 FIFO-2 lock triggers drain on frame 12");
+
+    // 3) Healthy FIFO-1 on-time frames (gpuBusyMs=11.5, gpuAcquireWaitMs=0.2, tailFinished=true),
+    //    genuinely GPU-bound frames (gpuBusyMs=14.0 >= 13.0, gpuAcquireWaitMs=3.5), and
+    //    low-acquire-wait frames (< 3.0 ms) NEVER trigger a drain.
     tracker.Reset();
     for (uint32_t i = 0U; i < 180U; ++i) {
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.21, 11.8, 0.0, true),
-              "heavy docked on-time frame must never drain");
-      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.5, 6.2, false),
-              "heavy >= 8 ms pipelined GPU frame with low CPU acquire wait must never drain");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.21, 11.5, 0.2, true),
+              "healthy FIFO-1 on-time frame must never drain");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 14.0, 3.5, false),
+              "genuinely GPU-bound (>=13 ms) frame must never drain");
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.15, 11.0, 2.5, false),
+              "low gpuAcquireWaitMs (<3 ms) frame must never drain");
       Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.11, 2.02, 2.55, true),
               "light on-time frame with small acquire wait must never drain");
     }

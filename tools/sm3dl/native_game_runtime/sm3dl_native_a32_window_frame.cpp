@@ -461,6 +461,9 @@ bool NativeA32WindowSession::RunFrame() {
     presentationPacingPolicy = requestedPresentationPolicy;
     guestCompositionPolicy = requestedCompositionPolicy;
     guestInterpolationEnabled = requestedInterpolationEnabled;
+    if (previousInterpolationEnabled != requestedInterpolationEnabled) {
+      lastSubmittedPrePrepareSeq = 0U;
+    }
     renderStream.Submit([&, requestedPresentationPolicy,
                          requestedCompositionPolicy,
                          requestedInterpolationEnabled,
@@ -3798,7 +3801,8 @@ bool NativeA32WindowSession::RunFrame() {
           presentedKind ==
               static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped);
       const bool allowStepPrePrepare =
-          stepPrePrepareEnabled && !cadenceThirtyPair && isInBetweenPicture;
+          stepPrePrepareEnabled && !cadenceThirtyPair && isInBetweenPicture &&
+          !interpolationBypassForPrePrepare.load(std::memory_order_acquire);
       struct PacerBeforeWait {
         NativeA32WindowSession* Session;
         uint64_t Serial;
