@@ -479,6 +479,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         std::span<const CtrRomFsWarmRange> ranges,
         uint64_t syncPrefixBytes = 0U,
         size_t maxCachedBlocksCap = 0U);
+    void SetBootRomFsWarmDeferred(bool deferred);
     void WaitForBootRomFsWarmForTesting();
     [[nodiscard]] bool IsBootRomFsWarmPending() const;
     // Optional interactive software keyboard handler (e.g. native Switch swkbd).
@@ -1167,6 +1168,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool mSaveRootConfirmed = false;
     bool mSaveSlotMiisSyncedFromBoot = false;
     bool mPlayCoinsExtDataReady = false;
+    bool mBootRomFsWarmDeferred = false;
     std::optional<std::array<uint32_t, 4>> mCachedSaveFormatInfo;
 };
 

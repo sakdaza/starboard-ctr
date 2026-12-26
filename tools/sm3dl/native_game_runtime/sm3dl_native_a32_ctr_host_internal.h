@@ -1849,6 +1849,21 @@ class CtrRomFsWarmWorker {
         mWake.notify_all();
     }
 
+    void SetBackgroundWarmDeferred(bool deferred) {
+        if (mBackgroundWarmDeferred.load(std::memory_order_acquire) == deferred) {
+            return;
+        }
+        const bool prev = mBackgroundWarmDeferred.exchange(deferred, std::memory_order_acq_rel);
+        if (prev && !deferred) {
+            std::scoped_lock lock(mMutex);
+            mWake.notify_all();
+        }
+    }
+
+    bool BackgroundWarmDeferred() const noexcept {
+        return mBackgroundWarmDeferred.load(std::memory_order_acquire);
+    }
+
     bool BackgroundWarmPending() {
         std::scoped_lock lock(mMutex);
         return !mBackgroundWarmJobs.empty() || mBusyIsBackground;
@@ -1866,7 +1881,10 @@ class CtrRomFsWarmWorker {
 
     void Loop() {
 #if defined(__SWITCH__)
-        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1U << 2);
+        // Pin to Core 1 (matching ShaderStore::CompileWorker) at lowest background
+        // priority 0x3B so Render Thread (Core 2) and Game Thread (Core 0) are never
+        // preempted by speculative RomFS warming.
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
         (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
 #endif
         constexpr uint64_t kBackgroundSliceBytes =
@@ -1880,7 +1898,9 @@ class CtrRomFsWarmWorker {
             }
             const auto now = std::chrono::steady_clock::now();
             const bool hasUrgentOrPrefetch = !mJobs.empty() || !mPrefetchJobs.empty();
-            const bool bgQueuedAndAllowed = !mBackgroundWarmJobs.empty() && mDrainWaiters == 0U;
+            const bool bgDeferred = mBackgroundWarmDeferred.load(std::memory_order_acquire);
+            const bool bgQueuedAndAllowed =
+                !mBackgroundWarmJobs.empty() && mDrainWaiters == 0U && !bgDeferred;
             if (!hasUrgentOrPrefetch &&
                 (!bgQueuedAndAllowed || now < nextBackgroundWarmAllowed)) {
                 if (bgQueuedAndAllowed) {
@@ -1888,12 +1908,14 @@ class CtrRomFsWarmWorker {
                     mWake.wait_until(lock, wakeAt, [this, wakeAt] {
                         return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
                                mBackgroundWarmJobs.empty() || mDrainWaiters != 0U ||
+                               mBackgroundWarmDeferred.load(std::memory_order_acquire) ||
                                std::chrono::steady_clock::now() >= wakeAt;
                     });
                 } else {
                     mWake.wait(lock, [this] {
                         return mStop || !mJobs.empty() || !mPrefetchJobs.empty() ||
-                               (!mBackgroundWarmJobs.empty() && mDrainWaiters == 0U);
+                               (!mBackgroundWarmJobs.empty() && mDrainWaiters == 0U &&
+                                !mBackgroundWarmDeferred.load(std::memory_order_acquire));
                     });
                 }
                 continue;
@@ -2030,6 +2052,7 @@ class CtrRomFsWarmWorker {
     bool mBusyIsBackground = false;
     bool mStop = false;
     std::atomic<bool> mStopAtomic{false};
+    std::atomic<bool> mBackgroundWarmDeferred{false};
 };
 
 struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {

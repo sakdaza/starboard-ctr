@@ -233,10 +233,21 @@ CtrBootRomFsWarmSummary NativeA32CtrHostServices::StartBootRomFsBackgroundWarm(
         if (!mRomFsWarmWorker) {
             mRomFsWarmWorker = std::make_shared<CtrRomFsWarmWorker>();
         }
+        mRomFsWarmWorker->SetBackgroundWarmDeferred(mBootRomFsWarmDeferred);
         mRomFsWarmWorker->SubmitBackgroundWarmRanges(
             std::move(backing), asyncRanges, effectiveCap);
     }
     return summary;
+}
+
+void NativeA32CtrHostServices::SetBootRomFsWarmDeferred(bool deferred) {
+    if (mBootRomFsWarmDeferred == deferred) {
+        return;
+    }
+    mBootRomFsWarmDeferred = deferred;
+    if (mRomFsWarmWorker) {
+        mRomFsWarmWorker->SetBackgroundWarmDeferred(deferred);
+    }
 }
 
 void NativeA32CtrHostServices::WaitForBootRomFsWarmForTesting() {

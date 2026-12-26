@@ -727,7 +727,8 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
                                               static_cast<float>(hitchGuestSpike.MaxAotNanoseconds) / 1.0e6F,
                                               hitchGuestSpike.MaxSvcImmediate,
                                               hitchGuestSpike.MaxSvcPc,
-                                              static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F};
+                                              static_cast<float>(hitchGuestSpike.MaxSvcNanoseconds) / 1.0e6F,
+                                              hitchInputDelayMs};
     if (auto line = hitchRecorder.Observe(now, hitchPresents, 1000.0 / rateHz, sample)) {
       (void)hitchWriter->Push(std::move(*line));
       for (size_t cause = 0U; cause < hitchCounts.size(); ++cause)

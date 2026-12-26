@@ -1,3 +1,4 @@
+#include "ctr_single_screen_layout.h"
 #include "sm3dl_native_controller_tap_latch.h"
 #include "sm3dl_native_hid_edge_capture.h"
 #include "sm3dl_native_a32_input.h"
@@ -625,6 +626,49 @@ void TestSingleScreenInput() {
                 Require(cooled.Stage1DelayMs(Bucket::SingleStep) == 0.0 &&
                             cooled.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "CoolForSceneTransition clears Stage 1 and Stage 2 across stage boundaries");
+
+                // Fix C: Fade/blackout/transition and explicit non-gameplay menu/title
+                // scenes suppress InputFrameDelay and keep it cooled so frame +165 after
+                // a dark intro fade never fires a stale 9-11 ms sleep onto gameplay, while
+                // Unknown / Course / Map gameplay keeps 100% of InputFrameDelay!
+                Require(CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Title) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::TitleMenu) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::FileSelect) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::FileInfo) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Menu) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Dialog) &&
+                            CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Window),
+                        "explicit non-gameplay menu/title scenes must suppress InputFrameDelay");
+                Require(!CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Unknown) &&
+                            !CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Course) &&
+                            !CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Map) &&
+                            !CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::Pause) &&
+                            !CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene::MapPause),
+                        "Unknown and active gameplay scenes must NOT suppress InputFrameDelay");
+                Require(InputFrameDelay::ShouldSuppressForVisualState(true, false, false, false) &&
+                            InputFrameDelay::ShouldSuppressForVisualState(false, true, false, false) &&
+                            InputFrameDelay::ShouldSuppressForVisualState(false, false, true, false) &&
+                            InputFrameDelay::ShouldSuppressForVisualState(false, false, false, true) &&
+                            !InputFrameDelay::ShouldSuppressForVisualState(false, false, false, false),
+                        "ShouldSuppressForVisualState gates fade, blackout, transition, and menu scenes");
+                {
+                    // Simulate 165 dark intro fade frames (high slack) where visual-state
+                    // suppression cools InputFrameDelay each frame: first gameplay frame (+165)
+                    // must start at 0.0 ms delay instead of firing a 9-11 ms stall.
+                    InputFrameDelay fadeSim;
+                    fadeSim.SetUnifiedAdaptiveEnabled(true);
+                    fadeSim.SetCrossBoundaryEnabled(true);
+                    for (int f = 0; f < 165; ++f) {
+                        const bool suppressed = InputFrameDelay::ShouldSuppressForVisualState(
+                            /*upperFadeActive=*/true, false, false, false);
+                        if (suppressed) {
+                            fadeSim.CoolForSceneTransition();
+                        }
+                        fadeSim.Observe(Bucket::SingleStep, 14.0, 0.0);
+                    }
+                    Require(fadeSim.DelayMs(Bucket::SingleStep) == 0.0,
+                            "first gameplay frame after dark fade must have 0.0 ms input delay");
+                }
             }
 
             // Unified adaptive low-latency mode:

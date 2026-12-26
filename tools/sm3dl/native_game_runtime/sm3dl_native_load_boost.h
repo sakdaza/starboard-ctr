@@ -46,7 +46,7 @@ class NativeLoadBoost {
     // the 16.67 ms deadline while letting background streaming threads use
     // idle Core 0 time without adding render or input latency.
     static constexpr double kDefaultNative60HzPostPresentBudgetMilliseconds = 10.5;
-    static constexpr double kDefaultActiveDrawBudgetMilliseconds = 9.0;
+    static constexpr double kDefaultActiveDrawBudgetMilliseconds = 4.5;
     // 30 Hz pair-mode loading/transition budgets (33.33 ms step window):
     // dark 0-draw loading screens spend up to 20 ms draining background loaders,
     // while light animated cards with draws (<= 32 draws, e.g. World Info) cap

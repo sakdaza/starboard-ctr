@@ -61,7 +61,7 @@ int main() {
     now += 0.055; sample.GameBusyMs = 10.0;
     line = recorder.Observe(now, 4, kTarget, sample);
     Require(line && line->find("cause=render") != std::string::npos, "render");
-    // 40 ms (1.2× the target) is not a hitch yet; few textures are not a burst.
+    // 40 ms (1.2x the target) is not a hitch yet; few textures are not a burst.
     now += 0.040; sample.TexturesCreated += 3;
     Require(!recorder.Observe(now, 5, kTarget, sample), "below the threshold");
     // (The picture with the worker's card reads still had the logic over
@@ -203,14 +203,16 @@ int main() {
     sample.SvcTopImm = 0x32U;
     sample.SvcTopPc = 0x00234560U;
     sample.SvcTopMs = 2.15F;
+    sample.InputDelayMs = 6.25;
     t += 0.0195;
     auto hitchLine = recorder.Observe(t, 12, kTarget60, sample);
     Require(hitchLine && hitchLine->find("pacer_ms=5.25 kind=step drs=3.75 prepass=1 tail_late=1") !=
                              std::string::npos,
             "extended hitch fields logged");
     Require(hitchLine->find("guest_top=00123456->00123490@00100000:14.25") != std::string::npos &&
-                hitchLine->find("svc_top=0x32@00234560:2.15") != std::string::npos,
-            "guest_top and svc_top logged on hitch");
+                hitchLine->find("svc_top=0x32@00234560:2.15") != std::string::npos &&
+                hitchLine->find("delay_ms=6.25") != std::string::npos,
+            "guest_top, svc_top, and delay_ms logged on hitch");
     const std::string marker = FormatHitchMarker(42U, 1.25, "stage", "Overworld_A16");
     Require(marker == "marker frame=42 t=1.250 event=stage detail=Overworld_A16\n",
             "FormatHitchMarker format");

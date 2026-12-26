@@ -155,8 +155,24 @@ int main() {
         // 12,000 on zero-draw and 30 Hz pair-mode light loading screens.
         Require(NativeLoadBoost::kNative60HzForegroundResumeBackgroundQuantum == 256U,
                 "60 Hz foreground resume background quantum mismatch");
-        Require(NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds == 9.0,
+        Require(NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds == 4.5,
                 "30 Hz active draw budget default mismatch");
+        {
+            NativeLoadBoost worldMapBoost;
+            worldMapBoost.SetBudgetMilliseconds(
+                NativeLoadBoost::kDefaultBudgetMilliseconds);
+            worldMapBoost.SetDrawBudgetMilliseconds(
+                NativeLoadBoost::kDefaultActiveDrawBudgetMilliseconds);
+            Require(worldMapBoost.Allows(true, 0.0040, /*catchingUp=*/false, /*hadDraws=*/true),
+                    "30 Hz active-draw / World Map boost inside 4.5 ms cap was blocked");
+            Require(!worldMapBoost.Allows(true, 0.0046, /*catchingUp=*/false, /*hadDraws=*/true),
+                    "30 Hz active-draw / World Map boost past 4.5 ms cap was allowed");
+            Require(worldMapBoost.Allows(true, 0.0105, /*catchingUp=*/false, /*hadDraws=*/false),
+                    "30 Hz zero-draw loading screen must retain full 11 ms budget");
+            Require(worldMapBoost.Allows(true, 0.0195, /*catchingUp=*/false, /*hadDraws=*/false,
+                                         /*pair30HzLightLoad=*/true),
+                    "30 Hz pair zero-draw loading screen must retain full 20 ms budget");
+        }
         Require(NativeLoadBoost::kDefault30HzLoadScreenBudgetMilliseconds == 20.0,
                 "30 Hz pair load-screen budget default mismatch");
         Require(NativeLoadBoost::kDefault30HzLightDrawLoadBudgetMilliseconds == 9.0,

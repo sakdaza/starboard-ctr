@@ -86,6 +86,7 @@ struct HitchSample {
   uint32_t SvcTopImm = 0U;
   uint32_t SvcTopPc = 0U;
   float SvcTopMs = 0.0F;
+  double InputDelayMs = -1.0;
 };
 
 // Format a timeline state-change marker for logs/hitches.txt so automated
@@ -249,6 +250,12 @@ public:
                 static_cast<unsigned>(sample.SvcTopImm),
                 static_cast<unsigned>(sample.SvcTopPc),
                 static_cast<double>(sample.SvcTopMs));
+            if (added > 0) n += added;
+          }
+          if (sample.InputDelayMs >= 0.0 && static_cast<size_t>(n) < cap) {
+            const int added = std::snprintf(
+                buf + n, cap - static_cast<size_t>(n),
+                " delay_ms=%.2f", sample.InputDelayMs);
             if (added > 0) n += added;
           }
         }

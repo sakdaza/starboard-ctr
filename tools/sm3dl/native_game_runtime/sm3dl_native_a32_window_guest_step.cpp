@@ -1718,15 +1718,17 @@ void NativeA32WindowSession::RunGuestRefresh(
       const bool native60HzLightLoad =
           native60Hz && activeRefreshTraceDraws <= kNative60HzLightLoadMaxDraws;
       const bool boostHasDraws =
-          activeRefreshHadNativeDraws && !native60HzLightLoad &&
+          (activeRefreshHadNativeDraws || previousRefreshHadHeavyDraws) &&
+          !native60HzLightLoad &&
           (!preparationScreenStorage.has_value() || preparationScreenStorage->Done());
       // On 30 Hz titles running a normal 2-refresh pair step (33.33 ms window),
       // dark 0-draw loading screens spend up to 20 ms draining background
       // loaders, while light animated loading cards (1..32 draws, e.g. World
-      // Info) cap at 12 ms so 60 Hz presentation is not starved into 21-29 ms
-      // hitches.
+      // Info) cap at 9 ms so 60 Hz presentation is not starved into 21-29 ms
+      // hitches. Exclude non-step refreshes immediately after a heavy-draw
+      // refresh (e.g. live World Map) so pre-stage SZS loads obey the active-draw cap.
       const bool pair30HzLightLoad =
-          !native60Hz && pair30HzStep &&
+          !native60Hz && pair30HzStep && !previousRefreshHadHeavyDraws &&
           (!boostHasDraws || activeRefreshTraceDraws <= 32U);
       const bool loadBoostHasDraws =
           pair30HzLightLoad ? (activeRefreshTraceDraws > 0U) : boostHasDraws;

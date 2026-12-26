@@ -4104,6 +4104,20 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     return !isLowerPass && !msaaActive && msaaSamples > 1U && hasMsaaSurface && colorMask != 0U;
 }
 
+// True when a non-lower-screen draw writes to the bound depth/stencil buffer
+// (including full-screen colour+depth clear quads with DepthCompare == Always)
+// or is an active depth/stencil prepass with colour writes disabled, and
+// therefore must activate hardware MSAA so DepthMsaaView stays coherent with
+// subsequent 3D MSAA draws instead of leaving stale previous-frame Z.
+[[nodiscard]] constexpr bool PicaDrawRequiresMsaaForDepthOrStencil(
+    bool hasDepthTarget, bool depthOnly, uint8_t colorMask,
+    bool depthWriteEnabled, bool stencilWrites, bool depthStencilInert) noexcept {
+    if (hasDepthTarget && (depthWriteEnabled || stencilWrites)) {
+        return true;
+    }
+    return (depthOnly || colorMask == 0U) && !depthStencilInert;
+}
+
 // Host-testable model of lazy 3D hardware MSAA activation + deferred color
 // clear lifecycle (mirrors PicaTarget + GfxRenderingAPIDeko3d transitions).
 struct PicaTargetLazyMsaaState {
@@ -4114,6 +4128,7 @@ struct PicaTargetLazyMsaaState {
     bool PendingMsaaClear = false;
     bool Pending1xClear = false;
     bool Has1xBackdrop = false;
+    bool PresentedSinceRearm = false;
     uint32_t MsaaClearCount = 0U;
     uint32_t Color1xClearCount = 0U;
     uint32_t SeedBlitCount = 0U;
@@ -4124,12 +4139,14 @@ constexpr void PicaTargetLazyMsaaRearm(PicaTargetLazyMsaaState& state) noexcept 
     state.Active = false;
     state.PendingActivation = state.Samples > 1U;
     state.Has1xBackdrop = false;
+    state.PresentedSinceRearm = false;
 }
 
 constexpr void PicaTargetLazyMsaaNoteColorClear(PicaTargetLazyMsaaState& state) noexcept {
     state.Active = false;
     state.ColorDirty = false;
     state.Has1xBackdrop = false;
+    state.PresentedSinceRearm = false;
     state.PendingActivation = state.Samples > 1U;
     state.PendingMsaaClear = state.Samples > 1U;
     state.Pending1xClear = true;
@@ -4139,7 +4156,8 @@ constexpr void PicaTargetLazyMsaaOnDraw(PicaTargetLazyMsaaState& state,
                                         bool is3dWorld,
                                         uint32_t framebufferHeight,
                                         float viewportHeight,
-                                        bool writesColor = true) noexcept {
+                                        bool writesColor = true,
+                                        bool writesDepthOrStencil = false) noexcept {
     if (IsPicaSharedTargetLowerScreenDraw(framebufferHeight, viewportHeight, state.Active, false)) {
         if (state.Pending1xClear) {
             state.Pending1xClear = false;
@@ -4150,8 +4168,16 @@ constexpr void PicaTargetLazyMsaaOnDraw(PicaTargetLazyMsaaState& state,
         // PendingMsaaClear or falsely arm Has1xBackdrop for the top screen.
         return;
     }
+    const bool triggersMsaa = is3dWorld || writesDepthOrStencil;
+    const bool primaryTopViewport = framebufferHeight > 320U && viewportHeight > 320.5F;
+    if (triggersMsaa && primaryTopViewport &&
+        PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+            state.Samples, state.Samples > 1U, state.Active || state.PendingActivation,
+            false, false, state.PresentedSinceRearm)) {
+        PicaTargetLazyMsaaRearm(state);
+    }
     if (PicaTargetMsaaShouldActivateOnDraw(state.Samples, state.Samples > 1U, state.PendingActivation,
-                                           is3dWorld, framebufferHeight, viewportHeight)) {
+                                           triggersMsaa, framebufferHeight, viewportHeight)) {
         state.PendingActivation = false;
         state.Active = true;
         if (state.PendingMsaaClear) {

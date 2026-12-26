@@ -319,6 +319,32 @@ inline constexpr size_t kCtrSingleScreenSceneCount = 13;
     }
 }
 
+// Explicit non-gameplay menu/title scenes where InputFrameDelay must stay
+// cooled and suppressed so idle menu slack never carries over as a 9-11 ms
+// stall on the first frame after entering a menu or starting a course.
+// Unknown is intentionally excluded because titles without a single-screen
+// scene classifier report Unknown during active gameplay.
+[[nodiscard]] constexpr bool CtrSceneSuppressesInputFrameDelay(CtrSingleScreenScene scene) noexcept {
+    switch (scene) {
+        case CtrSingleScreenScene::Title:
+        case CtrSingleScreenScene::TitleMenu:
+        case CtrSingleScreenScene::FileSelect:
+        case CtrSingleScreenScene::FileInfo:
+        case CtrSingleScreenScene::Menu:
+        case CtrSingleScreenScene::Dialog:
+        case CtrSingleScreenScene::Window:
+            return true;
+        case CtrSingleScreenScene::Unknown:
+        case CtrSingleScreenScene::Course:
+        case CtrSingleScreenScene::Pause:
+        case CtrSingleScreenScene::Map:
+        case CtrSingleScreenScene::MapPause:
+        case CtrSingleScreenScene::PhotoAlbumMenu:
+        default:
+            return false;
+    }
+}
+
 struct CtrTitleSliderLatch {
     bool BootWindowOver = false;
     // Returns whether the 3D slider should be up this step.

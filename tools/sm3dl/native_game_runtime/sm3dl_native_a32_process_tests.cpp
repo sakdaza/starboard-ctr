@@ -2590,6 +2590,107 @@ void TestRunWallDeadlineAndCumulativeBudget() {
                    host.SvcCalls > 0U && host.SvcCalls <= 6U,
                "cumulative block cap must bound Run() across repeated Svc continue");
     }
+
+    // 5. Fix D: When the primary thread enters Wait via ExitKind::Svc and only
+    //    a background thread (priority > primary) remains Ready, Run() with
+    //    wallDeadline == nullptr (or yieldOnBackgroundOnly == true) MUST yield
+    //    immediately instead of executing up to 1024 background SVCs unbounded!
+    // 6. When boostLowPriorityThreads runs the background thread with an
+    //    explicit boostDeadline (yieldOnBackgroundOnly == false), Run() checks
+    //    *wallDeadline on EVERY ExitKind::Svc transition (not only every 4th)
+    //    so slow Yaz0/FS SVCs cannot overrun the refresh budget.
+    {
+        class BgYieldHost final : public Sm3dlNativeGame::NativeA32HostServices {
+          public:
+            uint32_t PrimaryWaits = 0U;
+            uint32_t BgSvcCalls = 0U;
+            uint32_t BgSleepMicroseconds = 0U;
+
+            Sm3dlNativeGame::NativeA32HostResult HandleSvc(
+                uint32_t immediate, sm3dl::recomp::a32::GuestState& state,
+                Sm3dlNativeGame::NativeA32Memory& memory,
+                Sm3dlNativeGame::NativeA32HostContext& context) override {
+                static_cast<void>(state);
+                static_cast<void>(memory);
+                static_cast<void>(context);
+                if (immediate == 5U) {
+                    ++PrimaryWaits;
+                    return {Sm3dlNativeGame::NativeA32HostAction::Wait};
+                }
+                if (immediate == 4U) {
+                    ++BgSvcCalls;
+                    if (BgSleepMicroseconds > 0U) {
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(BgSleepMicroseconds));
+                    }
+                    return {Sm3dlNativeGame::NativeA32HostAction::Resume};
+                }
+                return {Sm3dlNativeGame::NativeA32HostAction::Fault,
+                        std::nullopt, 0, "unexpected SVC in BgYieldHost"};
+            }
+
+            Sm3dlNativeGame::NativeA32HostResult HandleFallback(
+                sm3dl::recomp::a32::FallbackReason, uint32_t,
+                const sm3dl::recomp::a32::PackedOp&,
+                sm3dl::recomp::a32::GuestState&,
+                Sm3dlNativeGame::NativeA32Memory&) override {
+                return {Sm3dlNativeGame::NativeA32HostAction::Fault,
+                        std::nullopt, 0, "unexpected fallback in BgYieldHost"};
+            }
+        };
+
+        constexpr uint32_t kPrimaryThumb = 0x00003100U;
+        const std::array<uint8_t, 8> primaryWaitLoop{
+            0x05, 0xDF, // svc #5 (primary waits)
+            0xFD, 0xE7, // b kPrimaryThumb
+            0x00, 0x00, 0x00, 0x00,
+        };
+        BgYieldHost host;
+        Sm3dlNativeGame::NativeA32Process proc(emptyRegistry, host);
+        std::string error;
+        Expect(proc.MapRegion({"bg_thumb", kThumb, thumbLoop.size(), false, true, thumbLoop}, &error) &&
+                   proc.MapRegion({"pri_thumb", kPrimaryThumb, primaryWaitLoop.size(), false, true,
+                                   primaryWaitLoop},
+                                  &error) &&
+                   proc.MapRegion({"data", kData, 0x100U, true, false, {}}, &error) &&
+                   proc.CreatePrimaryThread(
+                       {kPrimaryThumb | 1U, kStack, 0x1000U, kTls, 0x1000U, 0, 0U,
+                        0x10U, 0x03C00010U, 48U},
+                       &error),
+               "setup Fix D background-yield test process");
+        const auto bgThread = proc.CreateThread(
+            {kThumb | 1U, 0U, kData + 0x100U, 0x10U, 0x03C00000U, 52U}, &error);
+        Expect(bgThread.has_value(), "create background loader thread");
+
+        // Primary waits via svc #5 with wallDeadline == nullptr and
+        // yieldOnBackgroundOnly == true (RunUntilGuestWait foreground path):
+        // must yield immediately before running any background loader SVC!
+        const auto nullDeadlineYield = proc.Run(10000U, 1024U, nullptr, /*yieldOnBackgroundOnly=*/true);
+        Expect(nullDeadlineYield.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   host.PrimaryWaits == 1U && host.BgSvcCalls == 0U &&
+                   proc.OnlyBackgroundThreadsReady(),
+               "Run(wallDeadline=nullptr, yieldOnBackgroundOnly=true) must yield immediately when primary waits and only background thread is Ready");
+
+        // Resuming primary with a distant foreground deadline + yieldOnBackgroundOnly=true
+        // must also yield immediately when primary waits again!
+        Expect(proc.ResumePrimaryThread(std::nullopt, &error), "resume primary thread");
+        const auto distant = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto fgCapYield = proc.Run(10000U, 1024U, &distant, /*yieldOnBackgroundOnly=*/true);
+        Expect(fgCapYield.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   host.PrimaryWaits == 2U && host.BgSvcCalls == 0U &&
+                   proc.OnlyBackgroundThreadsReady(),
+               "Run(yieldOnBackgroundOnly=true) must yield immediately when only background thread is Ready");
+
+        // Boost slice (yieldOnBackgroundOnly=false) with a 2 ms boostDeadline and a
+        // 5 ms background SVC must check *wallDeadline right after SVC #1 (not after 4!).
+        host.BgSleepMicroseconds = 5000U;
+        const auto boostDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+        const auto boostRun = proc.Run(10000U, 1024U, &boostDeadline, /*yieldOnBackgroundOnly=*/false);
+        Expect(boostRun.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded &&
+                   host.BgSvcCalls == 1U,
+               "background boost slice must check wallDeadline after every ExitKind::Svc");
+    }
 }
 
 } // namespace

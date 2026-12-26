@@ -2186,6 +2186,7 @@ void NativeA32WindowSession::Setup() {
     for (const auto &r : romFsModResult.BootWarmRanges) {
       warmRanges.push_back(Sm3dlNativeGame::CtrRomFsWarmRange{r.AbsoluteOffset, r.Size});
     }
+    hostServices.SetBootRomFsWarmDeferred(true);
     const auto warmSummary = hostServices.StartBootRomFsBackgroundWarm(
         manifest->RomFsImagePath, warmRanges, romFsModResult.BootWarmSyncPrefixBytes);
     std::fprintf(stderr,

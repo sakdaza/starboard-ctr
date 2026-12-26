@@ -6240,6 +6240,87 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
                 PicaTargetMsaaShouldRecord1xDraw(false, false, 4U, true, 0xFU),
             "PicaTargetMsaaShouldRecord1xDraw guards 1x backdrop tracking against shared lower-screen draws");
 
+    // Clear-less sky+depth clear quad (ColorMask != 0, DepthWriteEnabled = true,
+    // DepthCompare = Always, is3dWorld = false, !isLowerPass): MUST activate MSAA immediately
+    // so Z = 1.0 writes into DepthMsaaView instead of leaving stale previous-frame MSAA depth!
+    // Pure-2D UI (!DepthWriteEnabled && !stencilWrites) and shared-target <=320 lower passes
+    // MUST remain at 1x.
+    Require(PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/true, /*stencilWrites=*/false, /*depthStencilInert=*/false),
+            "colour+depth clear quad with DepthWriteEnabled must require MSAA activation");
+    Require(PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/false, /*stencilWrites=*/true, /*depthStencilInert=*/false),
+            "colour+stencil draw with stencil writes must require MSAA activation");
+    Require(!PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*depthStencilInert=*/true),
+            "pure-2D UI draw without depth or stencil writes must stay 1x");
+    Require(!PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/false, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                /*depthWriteEnabled=*/true, /*stencilWrites=*/true, /*depthStencilInert=*/false),
+            "draw without a bound depth target must not trigger depth-write MSAA activation");
+    Require(PicaDrawRequiresMsaaForDepthOrStencil(
+                /*hasDepthTarget=*/true, /*depthOnly=*/true, /*colorMask=*/0U,
+                /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*depthStencilInert=*/false) &&
+                !PicaDrawRequiresMsaaForDepthOrStencil(
+                    /*hasDepthTarget=*/true, /*depthOnly=*/true, /*colorMask=*/0U,
+                    /*depthWriteEnabled=*/false, /*stencilWrites=*/false, /*depthStencilInert=*/true),
+            "depth-only prepass activates MSAA only when depth/stencil is non-inert");
+
+    {
+      // Clear-less 3D lifecycle (fills=0 clears=0): Frame 1 starts with sky+depth clear quad,
+      // then 3D geometry, then HUD split, then top transfer; Frame 2 post-transfer re-arms on the
+      // next sky+depth clear quad with zero stale DepthMsaaView and zero 1x backdrop seed!
+      PicaTargetLazyMsaaState clearless{};
+      clearless.Samples = 4U;
+      PicaTargetLazyMsaaRearm(clearless);
+      // Draw #1: sky+depth clear quad (is3dWorld=false, writesDepthOrStencil=true)
+      PicaTargetLazyMsaaOnDraw(clearless, /*is3dWorld=*/false, 416U, 400.0F,
+                               /*writesColor=*/true, /*writesDepthOrStencil=*/true);
+      Require(clearless.Active && clearless.ColorDirty && !clearless.Has1xBackdrop && clearless.SeedBlitCount == 0U,
+              "clear-less sky+depth clear quad must activate MSAA on draw #1 without 1x backdrop seed");
+      // Draw #2: 3D world geometry renders cleanly in MSAA
+      PicaTargetLazyMsaaOnDraw(clearless, /*is3dWorld=*/true, 416U, 400.0F, true, true);
+      // HUD split resolves once and exits MSAA
+      const bool frame1HudSplit = PicaTargetLazyMsaaConsumeResolveOrClear(clearless, /*exitMsaa=*/true);
+      PicaTargetLazyMsaaOnDraw(clearless, /*is3dWorld=*/false, 416U, 400.0F, true, false); // pure 2D HUD
+      Require(frame1HudSplit && !clearless.Active && clearless.ResolveCount == 1U,
+              "clear-less frame 1 resolves once at HUD split and keeps 2D HUD at 1x");
+      // Top display transfer marks PresentedSinceRearm (no clears before frame 2)
+      clearless.PresentedSinceRearm = true;
+      // Frame 2 Draw #1: sky+depth clear quad re-arms and activates MSAA immediately!
+      PicaTargetLazyMsaaOnDraw(clearless, /*is3dWorld=*/false, 416U, 400.0F,
+                               /*writesColor=*/true, /*writesDepthOrStencil=*/true);
+      Require(clearless.Active && clearless.ColorDirty && !clearless.PresentedSinceRearm && clearless.SeedBlitCount == 0U,
+              "post-transfer sky+depth clear quad must re-arm and activate MSAA on frame 2");
+      const bool frame2Resolved = PicaTargetLazyMsaaConsumeResolveOrClear(clearless, /*exitMsaa=*/true);
+      Require(frame2Resolved && clearless.ResolveCount == 2U,
+              "clear-less frame 2 resolves cleanly");
+
+      // Shared-target <=320 lower pass with depth writes MUST still stay 1x!
+      PicaTargetLazyMsaaState lowerDepth{};
+      lowerDepth.Samples = 4U;
+      PicaTargetLazyMsaaRearm(lowerDepth);
+      PicaTargetLazyMsaaOnDraw(lowerDepth, /*is3dWorld=*/false, 416U, 320.0F,
+                               /*writesColor=*/true, /*writesDepthOrStencil=*/true);
+      Require(!lowerDepth.Active && !lowerDepth.ColorDirty && lowerDepth.PendingActivation,
+              "shared-target <=320 lower-screen draw with depth writes must stay 1x");
+
+      // Depth-writing non-3D draw followed only by pure-2D UI (no 3D draw) resolves cleanly at transfer!
+      PicaTargetLazyMsaaState depthOnly2dFrame{};
+      depthOnly2dFrame.Samples = 4U;
+      PicaTargetLazyMsaaRearm(depthOnly2dFrame);
+      PicaTargetLazyMsaaOnDraw(depthOnly2dFrame, /*is3dWorld=*/false, 416U, 400.0F,
+                               /*writesColor=*/true, /*writesDepthOrStencil=*/true);
+      PicaTargetLazyMsaaOnDraw(depthOnly2dFrame, /*is3dWorld=*/false, 416U, 400.0F,
+                               /*writesColor=*/true, /*writesDepthOrStencil=*/false);
+      const bool transferResolved = PicaTargetLazyMsaaConsumeResolveOrClear(depthOnly2dFrame, false);
+      Require(transferResolved && !depthOnly2dFrame.ColorDirty && depthOnly2dFrame.ResolveCount == 1U,
+              "depth-writing clear quad plus pure-2D UI resolves cleanly at transfer without stranding");
+    }
+
     // BuildPicaMsaaSeedUvParams: identity UV (Reserved=1, no transpose) + 1-tap FXAA bypass (RcpTex=0).
     const PicaScanoutUvParams seedFull = BuildPicaMsaaSeedUvParams(1080U, 1920U, 1080U, 1920U, true);
     Require(seedFull.Flip == 1.0F && seedFull.Reserved == 1.0F &&

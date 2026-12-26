@@ -371,9 +371,7 @@ RunUntilGuestWait(
     }
   };
   updateEarliestDeadline(secondaryDeadline);
-  if (activeSecondaryQuantum != 0U) {
-    updateEarliestDeadline(deadline);
-  }
+  updateEarliestDeadline(deadline);
   Sm3dlNativeGame::ScopedNativeSecondaryYieldDeadline secondaryYieldScope(
       activeSecondaryYieldDeadlineNs);
   struct DeferSecondaryScope {
@@ -425,7 +423,9 @@ RunUntilGuestWait(
   }
   const std::chrono::steady_clock::time_point *const runWallDeadline =
       processWallDeadline.has_value() ? &*processWallDeadline : nullptr;
-  auto result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline);
+  const bool yieldOnBackgroundOnly = (deadline == nullptr);
+  auto result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline,
+                            yieldOnBackgroundOnly);
   slowGuest();
   while (result.Kind == Sm3dlNativeGame::NativeA32ProcessRunKind::Yielded) {
     // Low-priority workers may poll indefinitely. Once the foreground is
@@ -495,7 +495,8 @@ RunUntilGuestWait(
       }
       throw std::runtime_error("guest did not reach a wait boundary within diagnostic deadline");
     }
-    result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline);
+    result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline,
+                         yieldOnBackgroundOnly);
     slowGuest();
   }
   return result;

@@ -1642,6 +1642,56 @@ void TestWarmWorkerPacedBackgroundPreemptedByUrgentRead() {
             "background warm did not finish cleanly after urgent preemption");
 }
 
+void TestWarmWorkerColdBootDeferralAllowsUrgentReads() {
+    TempDirGuard tmp("ctr_warm_worker_defer");
+    const std::filesystem::path backingPath = tmp.Path / "backing.bin";
+    constexpr size_t kFileBytes = 384U * 1024U; // 3 x 128 KiB chunks
+    std::vector<uint8_t> payload(kFileBytes);
+    for (size_t i = 0U; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 19U + 5U) & 0xFFU);
+    }
+    WriteBytes(backingPath, payload);
+
+    auto cache = std::make_shared<Sm3dlNativeGame::CtrRomFsBlockCache>(backingPath);
+    Sm3dlNativeGame::CtrRomFsWarmWorker worker;
+    worker.SetBackgroundPacingForTest(std::chrono::milliseconds(1),
+                                      std::chrono::milliseconds(1));
+    worker.SetBackgroundWarmDeferred(true);
+    Require(worker.BackgroundWarmDeferred(), "worker should report deferred state");
+
+    const std::array<Sm3dlNativeGame::CtrRomFsWarmRange, 1> bgRanges{{
+        {0U, 2U * 128U * 1024U},
+    }};
+    worker.SubmitBackgroundWarmRanges(cache, bgRanges, /*maxCachedBlocksCap=*/64U);
+
+    // While deferred, background warm chunks must NOT touch disk.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    Require(cache->StreamReadCallCount() == 0U && cache->CachedBlockCount() == 0U &&
+                worker.BackgroundWarmPending(),
+            "deferred background warm must not execute while cold-boot deferral is active");
+
+    // Urgent parked guest reads MUST still execute immediately while deferred!
+    const auto urgentStart = std::chrono::steady_clock::now();
+    auto urgentJob = worker.Submit(cache, 2U * 128U * 1024U, 64U * 1024U);
+    while (!urgentJob->Done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() - urgentStart < std::chrono::milliseconds(500)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(urgentJob->Done.load(std::memory_order_acquire),
+            "urgent read was blocked by background warm deferral");
+    const uint64_t readsAfterUrgent = cache->StreamReadCallCount();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    Require(cache->StreamReadCallCount() == readsAfterUrgent && worker.BackgroundWarmPending(),
+            "background warm resumed prematurely while still deferred");
+
+    // Clearing deferral wakes the worker promptly and drains all background ranges.
+    worker.SetBackgroundWarmDeferred(false);
+    Require(!worker.BackgroundWarmDeferred(), "worker should report cleared deferral");
+    worker.DrainAll();
+    Require(!worker.BackgroundWarmPending() && cache->CachedBlockCount() >= 5U,
+            "background warm did not dispatch promptly after clearing deferral");
+}
+
 } // namespace
 
 int main() {
@@ -1658,6 +1708,7 @@ int main() {
     TestDualPayloadCodePatchPlannerAndRomFsPrecedence();
     TestBootRomFsWarmPlannerAndSharedRuntimeBacking();
     TestWarmWorkerPacedBackgroundPreemptedByUrgentRead();
+    TestWarmWorkerColdBootDeferralAllowsUrgentReads();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "ctr_layered_romfs_tests: %d failure(s)\n", gFailures);

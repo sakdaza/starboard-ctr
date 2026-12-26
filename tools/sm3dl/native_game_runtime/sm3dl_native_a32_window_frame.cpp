@@ -675,12 +675,13 @@ bool NativeA32WindowSession::RunFrame() {
       const auto guestSpike = processStorage.has_value()
                                   ? processStorage->TakeGuestSpikeProfile()
                                   : Sm3dlNativeGame::NativeA32GuestSpikeProfile{};
-      renderStream.Submit([&, busyMs, guestMs, guestSpike,
+      renderStream.Submit([&, busyMs, guestMs, inputDelayMs, guestSpike,
                            refreshes = previous.Refreshes,
                            step = hostFrameCompletedStep] {
         cadenceGovernor.ObserveGameFrame(busyMs, guestMs, refreshes, step);
         hitchGameBusyMs = busyMs;
         hitchGuestMs = guestMs;
+        hitchInputDelayMs = inputDelayMs;
         hitchGuestSpike = guestSpike;
       });
 #if defined(__SWITCH__)
@@ -701,6 +702,12 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Updating shaders", 3.0F);
     }
 #endif
+    if (hostServicesStorage.has_value()) {
+      const bool deferRomFsWarm =
+          runFrameCount < 180U ||
+          ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().HasPendingLoads();
+      hostServicesStorage->SetBootRomFsWarmDeferred(deferRomFsWarm);
+    }
     previous.Valid = true;
     previous.Start = presentationTime;
     previous.GuestSeconds = phaseTiming.GuestSeconds;
@@ -1654,6 +1661,17 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
     }
   }
+  const bool nonGameplayUiScene =
+      singleScreenComposerStorage.has_value() &&
+      Sm3dlNativeGame::CtrSceneSuppressesInputFrameDelay(
+          singleScreenComposerStorage->Scene());
+  const bool suppressDelayForVisualState =
+      Sm3dlNativeGame::InputFrameDelay::ShouldSuppressForVisualState(
+          lastFrameUpperFadeActive, lastFrameOpaqueBlackout,
+          lastFrameSceneTransitionActive, nonGameplayUiScene);
+  if (suppressDelayForVisualState) {
+    inputFrameDelay.CoolForSceneTransition();
+  }
   inputFrameDelay.SetUnifiedAdaptiveEnabled(inputFrameDelayAdaptiveConfigured);
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
@@ -1675,6 +1693,7 @@ bool NativeA32WindowSession::RunFrame() {
   const bool delayEligible =
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
       !Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
+      !suppressDelayForVisualState &&
       !resumeDiscontinuity && guestRefreshesDue > 0U &&
       hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
       (suppressFrameDelayFn == nullptr || !suppressFrameDelayFn());

@@ -1833,16 +1833,33 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         PreservePicaDirectSnapshotsAtAddress(draw.RenderTargetNamespace,
                                              draw.FramebufferColorPhysicalAddress);
     }
+    const bool stencilWrites = draw.Stencil.Enabled && draw.Stencil.WriteMask != 0U &&
+                               !(draw.Stencil.Fail == Renderer3ds::PicaStencilAction::Keep &&
+                                 draw.Stencil.DepthFail == Renderer3ds::PicaStencilAction::Keep &&
+                                 draw.Stencil.Pass == Renderer3ds::PicaStencilAction::Keep);
     const bool depthStencilInert =
         !draw.DepthWriteEnabled && !draw.Stencil.Enabled &&
         (!draw.DepthTestEnabled || draw.DepthCompare == Renderer3ds::PicaCompareFunction::Always);
     const bool isLowerPass = Deko3d::IsPicaSharedTargetLowerScreenDraw(
         draw.FramebufferHeight, draw.ViewportHeight, target.MsaaActive, target.Saw3dDrawSinceClear);
-    if (!isLowerPass && (draw.DepthOnly || merger.ColorMask == 0U) && !depthStencilInert &&
-        Deko3d::PicaTargetMsaaShouldActivateOnDraw(target.MsaaSamples, target.MsaaMemory != nullptr,
-                                                   target.MsaaPendingActivation, true,
-                                                   draw.FramebufferHeight, draw.ViewportHeight)) {
-        ActivatePicaTargetMsaa(target, depth);
+    const bool primaryTopViewport =
+        draw.FramebufferHeight > 320U && draw.ViewportHeight > 320.5F;
+    if (!isLowerPass && primaryTopViewport &&
+        Deko3d::PicaDrawRequiresMsaaForDepthOrStencil(
+            depth != nullptr, draw.DepthOnly, merger.ColorMask,
+            draw.DepthWriteEnabled, stencilWrites, depthStencilInert)) {
+        if (Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+                target.MsaaSamples, target.MsaaMemory != nullptr,
+                target.MsaaActive || target.MsaaPendingActivation,
+                target.SecondaryLowerScreen, target.RawCopy1xPending,
+                target.PresentedSinceLastRearm)) {
+            Deko3d::RearmPicaTargetPostPass(target);
+        }
+        if (Deko3d::PicaTargetMsaaShouldActivateOnDraw(target.MsaaSamples, target.MsaaMemory != nullptr,
+                                                       target.MsaaPendingActivation, true,
+                                                       draw.FramebufferHeight, draw.ViewportHeight)) {
+            ActivatePicaTargetMsaa(target, depth);
+        }
     }
     if (needFxaaClass && merger.ColorMask != 0U && !isLowerPass) {
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);

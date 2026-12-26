@@ -678,7 +678,8 @@ NativeA32ProcessRunResult NativeA32Process::ApplyHostResult(
 
 NativeA32ProcessRunResult NativeA32Process::Run(
     uint32_t blockLimitPerDispatch, uint32_t maxHostTransitions,
-    const std::chrono::steady_clock::time_point* wallDeadline) {
+    const std::chrono::steady_clock::time_point* wallDeadline,
+    bool yieldOnBackgroundOnly) {
     CpuPhaseProbe::Scope cpuRun(CpuPhaseProbe::Phase::GuestScheduler);
     if (mTimingEnabled) {
         ++mTimingStats.ProcessRunCalls;
@@ -704,6 +705,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
         return {NativeA32ProcessRunKind::Yielded, {}, 0U, {}};
     }
+    const bool shouldYieldOnBackgroundOnly = yieldOnBackgroundOnly;
     uint32_t cumulativeBlocks = 0U;
     uint32_t transitionsSinceClockCheck = 0U;
     for (uint32_t transitions = 0; transitions < maxHostTransitions;
@@ -779,11 +781,16 @@ NativeA32ProcessRunResult NativeA32Process::Run(
             if (cumulativeBlocks >= blockLimitPerDispatch) {
                 return true;
             }
-            if (transitionsSinceClockCheck >= 4U || dispatchConsumed >= 1024U) {
+            if (transitionsSinceClockCheck >= 4U || dispatchConsumed >= 1024U ||
+                OnlyBackgroundThreadsReady()) {
                 transitionsSinceClockCheck = 0U;
                 return std::chrono::steady_clock::now() >= *wallDeadline;
             }
             return false;
+        };
+        const auto shouldYieldAfterTransition = [&]() noexcept -> bool {
+            return (shouldYieldOnBackgroundOnly && OnlyBackgroundThreadsReady()) ||
+                   wallDeadlineOrBudgetReached();
         };
         if (timed) {
             const uint64_t nanoseconds = ElapsedNanoseconds(dispatchStart);
@@ -812,7 +819,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 if ((result.Kind == NativeA32ProcessRunKind::Waiting ||
                      result.Kind == NativeA32ProcessRunKind::Terminated) &&
                     SelectReadyThread()) {
-                    if (wallDeadlineOrBudgetReached()) {
+                    if (shouldYieldAfterTransition()) {
                         CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
                         return {NativeA32ProcessRunKind::Yielded, exit,
                                 transitions + 1U, {}};
@@ -831,7 +838,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 return result;
             }
             SelectReadyThread();
-            if (wallDeadlineOrBudgetReached()) {
+            if (shouldYieldAfterTransition()) {
                 CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
                 return {NativeA32ProcessRunKind::Yielded, exit,
                         transitions + 1U, {}};
@@ -890,7 +897,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 if ((result.Kind == NativeA32ProcessRunKind::Waiting ||
                      result.Kind == NativeA32ProcessRunKind::Terminated) &&
                     SelectReadyThread()) {
-                    if (wallDeadlineOrBudgetReached()) {
+                    if (shouldYieldAfterTransition()) {
                         CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
                         return {NativeA32ProcessRunKind::Yielded, exit,
                                 transitions + 1U, {}};
@@ -915,7 +922,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
                 return result;
             }
             SelectReadyThread();
-            if (wallDeadlineOrBudgetReached()) {
+            if (shouldYieldAfterTransition()) {
                 CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
                 return {NativeA32ProcessRunKind::Yielded, exit,
                         transitions + 1U, {}};
@@ -929,7 +936,7 @@ NativeA32ProcessRunResult NativeA32Process::Run(
         if (exit.kind == sm3dl::recomp::a32::ExitKind::Wait) {
             CurrentThreadStatus() = NativeA32ThreadStatus::Waiting;
             if (SelectReadyThread()) {
-                if (wallDeadlineOrBudgetReached()) {
+                if (shouldYieldAfterTransition()) {
                     CurrentThreadStatus() = NativeA32ThreadStatus::Ready;
                     return {NativeA32ProcessRunKind::Yielded, exit,
                             transitions + 1U, {}};

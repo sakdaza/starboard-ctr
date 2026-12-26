@@ -434,6 +434,15 @@ class InputFrameDelay {
         }
     }
 
+    // Returns true when InputFrameDelay must stay cooled and suppressed due to
+    // an active fade/blackout/scene transition or an explicit non-gameplay UI
+    // scene (Title, FileSelect, Menu, Dialog, etc.).
+    [[nodiscard]] static constexpr bool ShouldSuppressForVisualState(
+        bool upperFadeActive, bool opaqueBlackout, bool sceneTransitionActive,
+        bool nonGameplayUiScene) noexcept {
+        return upperFadeActive || opaqueBlackout || sceneTransitionActive || nonGameplayUiScene;
+    }
+
     // Clears all cadence buckets (e.g. on focus resume or presentation mode switch).
     void Reset() noexcept {
         for (auto& state : mBuckets) {
