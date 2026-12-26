@@ -1487,6 +1487,71 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     return false;
 }
 
+// Dedicated top-screen Z24S8 depth / DepthMsaa HwCompression policy:
+// Maxwell CBC depth compression (Z24S8_2CZ / Z24S8_MS4_2CZ) cuts 4x MSAA depth
+// clear and bandwidth cost dramatically, and is safe whenever the depth target
+// is never sampled via TEX (i.e. !depthSamplingEnabled: no Depth AO and no
+// depth-attenuated CAS). Any runtime toggle that enables depth sampling retires
+// compressed depth targets and recreates them uncompressed before TEX binds.
+[[nodiscard]] constexpr bool ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode mode,
+                                                             bool docked,
+                                                             bool abCycleToggled,
+                                                             bool depthSamplingEnabled,
+                                                             bool isTopScreenTarget) noexcept {
+    if (!isTopScreenTarget || depthSamplingEnabled) {
+        return false;
+    }
+    return ResolveDeko3dSurfaceHwCompression(mode, docked, abCycleToggled,
+                                             Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+}
+
+// Fixed-capacity, allocation-free ring buffer recording recent Deko3D GPU
+// checkpoints so first-time queue error-state detection logs an exact trail of
+// recent operations without needing sync_check enabled.
+struct Deko3dCheckpointEntry {
+    const char* What = nullptr;
+    uint64_t A = 0U;
+    uint64_t B = 0U;
+    uint64_t Frame = 0U;
+    uint64_t Submit = 0U;
+};
+
+template <size_t Capacity = 16U>
+class Deko3dCheckpointRing {
+  public:
+    static_assert(Capacity > 0U && (Capacity & (Capacity - 1U)) == 0U, "Capacity must be a power of two");
+
+    constexpr void Reset() noexcept {
+        mEntries = {};
+        mWriteCount = 0U;
+    }
+
+    constexpr void Push(const char* what, uint64_t a, uint64_t b, uint64_t frame, uint64_t submit) noexcept {
+        mEntries[mWriteCount & (Capacity - 1U)] = {what, a, b, frame, submit};
+        ++mWriteCount;
+    }
+
+    [[nodiscard]] constexpr size_t Size() const noexcept {
+        return mWriteCount < Capacity ? static_cast<size_t>(mWriteCount) : Capacity;
+    }
+
+    [[nodiscard]] constexpr uint64_t TotalCount() const noexcept { return mWriteCount; }
+
+    // 0 = oldest retained entry, Size() - 1 = most recent entry.
+    [[nodiscard]] constexpr Deko3dCheckpointEntry At(size_t index) const noexcept {
+        const size_t count = Size();
+        if (index >= count) {
+            return {};
+        }
+        const uint64_t start = mWriteCount - count;
+        return mEntries[(start + index) & (Capacity - 1U)];
+    }
+
+  private:
+    std::array<Deko3dCheckpointEntry, Capacity> mEntries{};
+    uint64_t mWriteCount = 0U;
+};
+
 // GM20B ROP -> TEX barrier mode: ALWAYS upgrade to DkBarrier_Full + Image | L2Cache.
 // Hardware traces proved that even with HwCompression OFF, libdeko3d's
 // DkBarrier_Fragments + L2Cache emits an un-WFI'd Subch-6 MemOpB(L2SysmemInvalidate)
@@ -3284,11 +3349,21 @@ struct PicaScaleForceSlotDecision {
     bool ReplacesExistingAllocation = false;
 };
 
+// Minimum completed host frames before a dynamic ScaleForce slot may be taken
+// over by a different atlas or evicted/replaced (matches Device::kFramesInFlight
+// so in-flight Frame N-1 Subch-0 TEX reads can never race slot reuse or free).
+inline constexpr uint64_t kPicaScaleForceDynamicIdleFrames = 2U;
+
 // Pure fixed-capacity dynamic ScaleForce slot pool planner (host-unit-tested).
 // Guarantees zero per-mutation DkMemBlock churn for animated 1024x1024 atlases
 // and reuses same-size idle slots across level transitions.
 class PicaScaleForceDynamicSlotPool {
   public:
+    [[nodiscard]] static constexpr bool IsSlotIdleForReuse(uint64_t lastUsedFrame, uint64_t currentFrame) noexcept {
+        return currentFrame >= kPicaScaleForceDynamicIdleFrames &&
+               lastUsedFrame <= currentFrame - kPicaScaleForceDynamicIdleFrames;
+    }
+
     explicit constexpr PicaScaleForceDynamicSlotPool(
         uint64_t budgetBytes = kPicaScaleForceDynamicBudgetBytes) noexcept
         : mBudgetBytes(budgetBytes) {}
@@ -3334,8 +3409,8 @@ class PicaScaleForceDynamicSlotPool {
         uint64_t oldestSameDimFrame = ~0ULL;
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
             const PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
-            if (slot.Allocated && slot.DstWidth == dstW && slot.DstHeight == dstH && slot.LastUsedFrame < frame &&
-                slot.LastUsedFrame < oldestSameDimFrame) {
+            if (slot.Allocated && slot.DstWidth == dstW && slot.DstHeight == dstH &&
+                IsSlotIdleForReuse(slot.LastUsedFrame, frame) && slot.LastUsedFrame < oldestSameDimFrame) {
                 oldestSameDimFrame = slot.LastUsedFrame;
                 bestSameDim = i;
             }
@@ -3367,7 +3442,7 @@ class PicaScaleForceDynamicSlotPool {
         uint64_t oldestFrame = ~0ULL;
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
             const PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
-            if (!slot.Allocated || slot.LastUsedFrame >= frame) {
+            if (!slot.Allocated || !IsSlotIdleForReuse(slot.LastUsedFrame, frame)) {
                 continue;
             }
             const uint64_t afterFree = mTotalBytes >= slot.Bytes ? (mTotalBytes - slot.Bytes) : 0U;
@@ -3423,7 +3498,8 @@ class PicaScaleForceDynamicSlotPool {
         size_t best = kPicaScaleForceDynamicMaxSlots;
         uint64_t oldest = ~0ULL;
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
-            if (mSlots[i].Allocated && mSlots[i].LastUsedFrame < frame && mSlots[i].LastUsedFrame < oldest) {
+            if (mSlots[i].Allocated && IsSlotIdleForReuse(mSlots[i].LastUsedFrame, frame) &&
+                mSlots[i].LastUsedFrame < oldest) {
                 oldest = mSlots[i].LastUsedFrame;
                 best = i;
             }
@@ -3957,6 +4033,132 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     }
     PicaTargetMsaaRearm(state);
     return true;
+}
+
+// Gate for lazy 3D hardware MSAA activation: MSAA activates strictly when the
+// first 3D world draw (or 3D depth prepass) targets a primary top-screen
+// viewport (framebufferHeight > 320 and viewportHeight > 320.5). Clear-only
+// wipes, pure 2D screens, and <=320-height lower-screen passes on shared
+// top+bottom targets (e.g. 256x320 inside a 256x416 buffer) stay 1x with zero
+// MSAA clears, draws, or resolves.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldActivateOnDraw(uint8_t msaaSamples,
+                                                                bool hasMsaaSurface,
+                                                                bool msaaPendingActivation,
+                                                                bool is3dOrDepthPrepass,
+                                                                uint32_t framebufferHeight,
+                                                                float viewportHeight) noexcept {
+    return msaaSamples > 1U && hasMsaaSurface && msaaPendingActivation && is3dOrDepthPrepass &&
+           framebufferHeight > 320U && viewportHeight > 320.5F;
+}
+
+// True when a draw into a shared top+bottom target belongs to a <=320-height
+// lower-screen pass before any top-screen 3D/MSAA pass has started on it.
+[[nodiscard]] constexpr bool IsPicaSharedTargetLowerScreenDraw(uint32_t framebufferHeight,
+                                                               float viewportHeight,
+                                                               bool msaaActive,
+                                                               bool saw3dDrawSinceClear) noexcept {
+    return framebufferHeight > 320U && viewportHeight > 0.0F && viewportHeight <= 320.5F &&
+           !msaaActive && !saw3dDrawSinceClear;
+}
+
+// Host-testable model of lazy 3D hardware MSAA activation + deferred color
+// clear lifecycle (mirrors PicaTarget + GfxRenderingAPIDeko3d transitions).
+struct PicaTargetLazyMsaaState {
+    uint8_t Samples = 1U;
+    bool Active = false;
+    bool PendingActivation = false;
+    bool ColorDirty = false;
+    bool PendingMsaaClear = false;
+    bool Pending1xClear = false;
+    bool Has1xBackdrop = false;
+    uint32_t MsaaClearCount = 0U;
+    uint32_t Color1xClearCount = 0U;
+    uint32_t SeedBlitCount = 0U;
+    uint32_t ResolveCount = 0U;
+};
+
+constexpr void PicaTargetLazyMsaaRearm(PicaTargetLazyMsaaState& state) noexcept {
+    state.Active = false;
+    state.PendingActivation = state.Samples > 1U;
+    state.Has1xBackdrop = false;
+}
+
+constexpr void PicaTargetLazyMsaaNoteColorClear(PicaTargetLazyMsaaState& state) noexcept {
+    state.Active = false;
+    state.ColorDirty = false;
+    state.Has1xBackdrop = false;
+    state.PendingActivation = state.Samples > 1U;
+    state.PendingMsaaClear = state.Samples > 1U;
+    state.Pending1xClear = true;
+}
+
+constexpr void PicaTargetLazyMsaaOnDraw(PicaTargetLazyMsaaState& state,
+                                        bool is3dWorld,
+                                        uint32_t framebufferHeight,
+                                        float viewportHeight,
+                                        bool writesColor = true) noexcept {
+    if (IsPicaSharedTargetLowerScreenDraw(framebufferHeight, viewportHeight, state.Active, false)) {
+        if (state.Pending1xClear) {
+            state.Pending1xClear = false;
+            ++state.Color1xClearCount;
+        }
+        if (writesColor && state.PendingActivation) {
+            state.PendingMsaaClear = false;
+            state.Has1xBackdrop = true;
+        }
+        return;
+    }
+    if (PicaTargetMsaaShouldActivateOnDraw(state.Samples, state.Samples > 1U, state.PendingActivation,
+                                           is3dWorld, framebufferHeight, viewportHeight)) {
+        state.PendingActivation = false;
+        state.Active = true;
+        if (state.PendingMsaaClear) {
+            state.PendingMsaaClear = false;
+            state.Pending1xClear = false;
+            state.Has1xBackdrop = false;
+            state.ColorDirty = true;
+            ++state.MsaaClearCount;
+        } else if (state.Has1xBackdrop) {
+            state.Has1xBackdrop = false;
+            state.ColorDirty = true;
+            ++state.SeedBlitCount;
+        }
+    }
+    if (state.Active) {
+        if (writesColor) {
+            state.ColorDirty = true;
+        }
+        return;
+    }
+    if (state.Pending1xClear) {
+        state.Pending1xClear = false;
+        ++state.Color1xClearCount;
+    }
+    if (writesColor && state.PendingActivation) {
+        state.PendingMsaaClear = false;
+        state.Has1xBackdrop = true;
+    }
+}
+
+constexpr bool PicaTargetLazyMsaaConsumeResolveOrClear(PicaTargetLazyMsaaState& state,
+                                                       bool exitMsaa) noexcept {
+    bool resolved = false;
+    if (state.ColorDirty && state.Samples > 1U) {
+        state.ColorDirty = false;
+        state.Pending1xClear = false;
+        ++state.ResolveCount;
+        resolved = true;
+    } else if (state.Pending1xClear) {
+        state.Pending1xClear = false;
+        ++state.Color1xClearCount;
+    }
+    if (exitMsaa) {
+        state.Active = false;
+        state.PendingActivation = false;
+        state.PendingMsaaClear = false;
+        state.Has1xBackdrop = false;
+    }
+    return resolved;
 }
 
 // ---- reusable copy-surface & derived-copy GPU image pool policy ------------

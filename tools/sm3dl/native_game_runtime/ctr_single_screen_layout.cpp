@@ -1430,6 +1430,11 @@ bool CtrSingleScreenSceneMovesUpperElements(CtrSingleScreenScene scene) noexcept
 
 bool CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene scene, uint16_t textureWidth,
                                       uint16_t textureHeight) noexcept {
+    if (scene == CtrSingleScreenScene::Unknown) {
+        // Guide3D bottom-right "3D" indicator (64x32) also appears in testing /
+        // non-Course rooms whose lower screen lacks Course HUD elements.
+        return textureWidth == 64U && textureHeight == 32U;
+    }
     if (scene != CtrSingleScreenScene::Course) return CtrSingleScreenSceneMovesUpperElements(scene);
     // 3D hints (64x32, 32x32, 8x8), PictureFont20 HUD counters (32x256),
     // coin sparkle (16x16 / 32x32 / 64x64), Telescope/Cannon scope mask
@@ -1506,7 +1511,10 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
         placement.WideSide = 0.0F;
         return placement;
     }
-    if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
+    const bool hide3dHints =
+        scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause ||
+        (scene == CtrSingleScreenScene::Unknown && !courseResultTransition && !upperCurtainActive);
+    if (hide3dHints &&
         ((kCourse3dHintRightRegion.Contains(upperBounds, 0.0F) && (!textureKnown || wideIconTexture)) ||
          (kCourse3dHintLeftRegion.Contains(upperBounds, 0.0F) && (!textureKnown || hintTexture)))) {
         placement.Hidden = true;

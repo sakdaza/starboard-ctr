@@ -1305,6 +1305,29 @@ void TestCourseHintIcons() {
     // and clear marks are in the bottom strip).
     Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, CtrLowerScreenRect{322.0F, 188.0F, 356.0F, 220.0F}).Hidden,
             "the hint icon rule applies on the map");
+
+    // GBAtemp #17: testing room / Unknown scene also hides the 3DS Guide3D (64x32)
+    // and GuideView3D icons without affecting Title/FileSelect/Map or WipeCurtain.
+    Require(CtrSingleScreenUpperRuleMayApply(CtrSingleScreenScene::Unknown, 64U, 32U),
+            "Unknown scene must measure 64x32 Guide3D icon textures");
+    Require(PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown,
+                                       CtrLowerScreenRect{356.0F, 188.0F, 390.0F, 220.0F}, 64U, 32U).Hidden &&
+                PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown,
+                                           CtrLowerScreenRect{2.0F, 158.0F, 66.0F, 190.0F}, 64U, 32U).Hidden &&
+                PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown,
+                                           CtrLowerScreenRect{17.0F, 194.0F, 49.0F, 226.0F}, 32U, 32U).Hidden,
+            "Guide3D / GuideView3D 3D indicator must stay hidden in Unknown / testing-room scenes");
+    Require(!PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown,
+                                        CtrLowerScreenRect{356.0F, 188.0F, 390.0F, 220.0F}, 64U, 32U,
+                                        false, false, false, 1.0F, false, 0U, nullptr, false,
+                                        /*upperCurtainActive=*/true).Hidden &&
+                !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown,
+                                            CtrLowerScreenRect{356.0F, 188.0F, 390.0F, 220.0F}, 32U, 32U).Hidden &&
+                !PlaceCtrUpperScreenElement(CtrSingleScreenScene::Title,
+                                            CtrLowerScreenRect{356.0F, 188.0F, 390.0F, 220.0F}, 64U, 32U).Hidden &&
+                !PlaceCtrUpperScreenElement(CtrSingleScreenScene::FileSelect,
+                                            CtrLowerScreenRect{356.0F, 188.0F, 390.0F, 220.0F}, 64U, 32U).Hidden,
+            "Unknown 3D-hint hiding must not hide curtains, non-64x32 icons, Title, or FileSelect UI");
 }
 
 // The cutscene frame's top bar, and which scenes hide their lower-screen

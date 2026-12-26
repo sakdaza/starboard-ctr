@@ -226,15 +226,18 @@ void PicaTargets::SetDocked(bool docked) {
                 ++it;
             }
         }
-        if (mMsaaSamples > 1U) {
-            for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
-                if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height,
-                                             Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
-                    (void)RetireDepthTarget(it->second);
-                    it = mDepthTargets.erase(it);
-                } else {
-                    ++it;
-                }
+        for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+            const bool isTop = IsPicaTopScreenTargetExtent(
+                it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+            const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
+                mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+                mDepthSamplingEnabled, isTop);
+            if (it->second.HwCompressed != wantDepthComp ||
+                (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
+                (void)RetireDepthTarget(it->second);
+                it = mDepthTargets.erase(it);
+            } else {
+                ++it;
             }
         }
         RebuildColorAddressFilter();
@@ -277,14 +280,43 @@ bool PicaTargets::SetMsaaSamples(uint8_t samples) {
         RebuildColorAddressFilter();
     }
     Log("targets: msaa %s (%s%s)",
-        mMsaaSamples == 4U ? "4x" : (mMsaaSamples == 2U ? "2x" : "off"),
+        mMsaaSamples == 8U ? "8x" : (mMsaaSamples == 4U ? "4x" : (mMsaaSamples == 2U ? "2x" : "off")),
         mDocked ? "docked" : "handheld", retiredAny ? ", recreated top-screen targets" : "");
     return true;
 }
 
-bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target) {
-    if (!target.MsaaColorDirty || target.MsaaSamples <= 1U ||
-        target.MsaaMemory == nullptr || target.Memory == nullptr || mDevice == nullptr) {
+bool PicaTargets::SetDepthSamplingEnabled(bool enabled) {
+    if (enabled == mDepthSamplingEnabled) {
+        return false;
+    }
+    mDepthSamplingEnabled = enabled;
+    InvalidateTargetL1();
+    bool retiredAny = false;
+    for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+        const bool isTop = IsPicaTopScreenTargetExtent(
+            it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
+            mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+            mDepthSamplingEnabled, isTop);
+        if (it->second.HwCompressed != wantDepthComp ||
+            (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
+            (void)RetireDepthTarget(it->second);
+            it = mDepthTargets.erase(it);
+            retiredAny = true;
+        } else {
+            ++it;
+        }
+    }
+    if (retiredAny) {
+        Log("targets: depth sampling %s -> recreated depth targets (cbc %s)",
+            mDepthSamplingEnabled ? "on" : "off",
+            (!mDepthSamplingEnabled && mCompressionActive) ? "on" : "off");
+    }
+    return retiredAny;
+}
+
+bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target, bool fullExtent, bool* targetRebound) {
+    if (mDevice == nullptr) {
         target.MsaaColorDirty = false;
         return false;
     }
@@ -292,26 +324,109 @@ bool PicaTargets::ResolveMsaaIfDirty(PicaTarget& target) {
     if (cmd == nullptr) {
         return false;
     }
-    // GPU-only Maxwell barrier: drain Subch 0 3D ROP writes to ColorMsaa before
-    // Subch 3 2D-engine hardware resolve, then drain Subch 3 resolve writes to
-    // 1x Color before subsequent 3D/TEX reads (never L2Cache on GPU-only paths).
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice->ClearRenderTargetDirty();
-    mDevice->ClearCompressedTargetDirty();
-    dkCmdBufResolveImage(cmd, &target.ColorMsaaView, &target.ColorView);
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice->ClearRenderTargetDirty();
-    mDevice->ClearCompressedTargetDirty();
+    if (target.MsaaColorDirty && target.MsaaSamples > 1U &&
+        target.MsaaMemory != nullptr && target.Memory != nullptr) {
+        const uint32_t contentW = fullExtent ? target.Extent.Width : PicaPostPassContentWidth(target.Extent);
+        const PicaRect drawnRect = target.MsaaDrawnBoundsValid
+                                       ? PicaRect{target.MsaaDrawnMinX, target.MsaaDrawnMinY,
+                                                  target.MsaaDrawnMaxX - target.MsaaDrawnMinX,
+                                                  target.MsaaDrawnMaxY - target.MsaaDrawnMinY}
+                                       : PicaRect{};
+        const PicaRect rect = PlanPicaMsaaResolveRect(
+            contentW, target.Extent.Height, target.Alloc.Width, target.Alloc.Height, fullExtent,
+            target.PrimaryTransferRectValid ? &target.PrimaryTransferRect : nullptr,
+            target.MsaaDrawnBoundsValid ? &drawnRect : nullptr);
+        if (rect.Width <= 0 || rect.Height <= 0) {
+            target.MsaaColorDirty = false;
+            return false;
+        }
+        const DkImageRect blitRect = {static_cast<uint32_t>(rect.X), static_cast<uint32_t>(rect.Y), 0U,
+                                      static_cast<uint32_t>(rect.Width), static_cast<uint32_t>(rect.Height), 1U};
+        // GPU-only Maxwell barrier: drain Subch 0 3D ROP writes to ColorMsaa before
+        // Subch 3 2D-engine sub-rect MSAA resolve (dkCmdBufBlitImage with
+        // FilterLinear scales 2DMS srcRect by sample grid identically to ResolveImage),
+        // then drain Subch 3 writes to 1x Color before subsequent 3D/TEX reads.
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
+        dkCmdBufBlitImage(cmd, &target.ColorMsaaView, &blitRect, &target.ColorView, &blitRect,
+                          DkBlitFlag_FilterLinear, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
+        target.MsaaColorDirty = false;
+        target.Pending1xColorClear = false;
+        ++mStats.MsaaResolves;
+        mDevice->Checkpoint("msaa.resolve", static_cast<uint64_t>(rect.Width),
+                            static_cast<uint64_t>(rect.Height));
+        return true;
+    }
     target.MsaaColorDirty = false;
-    ++mStats.MsaaResolves;
-    mDevice->Checkpoint("msaa.resolve", target.Alloc.Width, target.Alloc.Height);
+    if (target.Pending1xColorClear && target.Memory != nullptr) {
+        const PicaRect clearRect = PlanPicaColorClearRect(
+            target.HwCompressed, target.Extent.Width, target.Extent.Height, target.Alloc.Width, target.Alloc.Height);
+        BindTargetMsaaState(cmd, 1U);
+        const DkImageView* colors[] = {&target.ColorView};
+        dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        const DkScissor scissor = {static_cast<uint32_t>(clearRect.X), static_cast<uint32_t>(clearRect.Y),
+                                   static_cast<uint32_t>(clearRect.Width), static_cast<uint32_t>(clearRect.Height)};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, target.Pending1xColorClearRgba[0],
+                                target.Pending1xColorClearRgba[1], target.Pending1xColorClearRgba[2],
+                                target.Pending1xColorClearRgba[3]);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        mDevice->NoteRenderTargetWrite();
+        if (target.HwCompressed) {
+            mDevice->NoteCompressedTargetWrite();
+        }
+        target.Pending1xColorClear = false;
+        target.ColorClearValid = true;
+        target.ColorClearRgba = target.Pending1xColorClearRgba;
+        target.ColorClearWidth = static_cast<uint32_t>(clearRect.Width);
+        target.ColorClearHeight = static_cast<uint32_t>(clearRect.Height);
+        if (targetRebound != nullptr) {
+            *targetRebound = true;
+        }
+    }
+    return false;
+}
+
+bool PicaTargets::SeedMsaaFrom1xBackdrop(PicaTarget& target) {
+    if (target.MsaaSamples <= 1U || target.MsaaMemory == nullptr || target.Memory == nullptr || mDevice == nullptr) {
+        return false;
+    }
+    DkCmdBuf cmd = mDevice->Cmd();
+    if (cmd == nullptr) {
+        return false;
+    }
+    const uint32_t width =
+        std::min(target.Extent.Width > 0U ? target.Extent.Width : target.Alloc.Width, target.Alloc.Width);
+    const uint32_t height =
+        std::min(target.Extent.Height > 0U ? target.Extent.Height : target.Alloc.Height, target.Alloc.Height);
+    if (width == 0U || height == 0U) {
+        return false;
+    }
+    const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
+    dkCmdBufBlitImage(cmd, &target.ColorView, &rect, &target.ColorMsaaView, &rect,
+                      DkBlitFlag_FilterNearest, 0U);
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
+    mDevice->Checkpoint("msaa.seed", width, height);
     return true;
 }
 
 void PicaTargets::ReleaseTargetMsaa(PicaTarget& target) {
     if (target.MsaaMemory == nullptr && target.MsaaSamples <= 1U) {
         target.MsaaActive = false;
+        target.MsaaPendingActivation = false;
         target.MsaaColorDirty = false;
+        target.MsaaPendingColorClear = false;
+        target.MsaaHas1xBackdrop = false;
+        target.MsaaDrawnBoundsValid = false;
         return;
     }
     (void)ResolveMsaaIfDirty(target);
@@ -323,7 +438,11 @@ void PicaTargets::ReleaseTargetMsaa(PicaTarget& target) {
     target.MsaaBytes = 0U;
     target.MsaaSamples = 1U;
     target.MsaaActive = false;
+    target.MsaaPendingActivation = false;
     target.MsaaColorDirty = false;
+    target.MsaaPendingColorClear = false;
+    target.MsaaHas1xBackdrop = false;
+    target.MsaaDrawnBoundsValid = false;
     target.PresentedSinceLastRearm = false;
     target.Saw1xColorDrawSinceMsaaExit = false;
     target.RawCopy1xPending = false;
@@ -354,8 +473,12 @@ bool PicaTargets::EnsureTargetMsaa(const PicaColorTargetKey& key, PicaTarget& ta
     dkImageViewDefaults(&target.ColorMsaaView, &target.ColorMsaa);
     target.MsaaBytes = msaaBytes;
     target.MsaaSamples = mMsaaSamples;
-    target.MsaaActive = true;
+    target.MsaaActive = false;
+    target.MsaaPendingActivation = true;
     target.MsaaColorDirty = false;
+    target.MsaaPendingColorClear = false;
+    target.MsaaHas1xBackdrop = false;
+    target.MsaaDrawnBoundsValid = false;
     target.PresentedSinceLastRearm = false;
     target.Saw1xColorDrawSinceMsaaExit = false;
     target.RawCopy1xPending = false;
@@ -416,7 +539,13 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
     target.MsaaBytes = 0U;
     target.MsaaSamples = 1U;
     target.MsaaActive = false;
+    target.MsaaPendingActivation = false;
     target.MsaaColorDirty = false;
+    target.MsaaPendingColorClear = false;
+    target.Pending1xColorClear = false;
+    target.MsaaHas1xBackdrop = false;
+    target.MsaaDrawnBoundsValid = false;
+    target.PrimaryTransferRectValid = false;
     target.PresentedSinceLastRearm = false;
     target.Saw1xColorDrawSinceMsaaExit = false;
     target.RawCopy1xPending = false;
@@ -446,7 +575,13 @@ uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
     target.MsaaBytes = 0U;
     target.MsaaSamples = 1U;
     target.MsaaActive = false;
+    target.MsaaPendingActivation = false;
     target.MsaaColorDirty = false;
+    target.MsaaPendingColorClear = false;
+    target.Pending1xColorClear = false;
+    target.MsaaHas1xBackdrop = false;
+    target.MsaaDrawnBoundsValid = false;
+    target.PrimaryTransferRectValid = false;
     return totalBytes;
 }
 
@@ -470,6 +605,9 @@ void PicaTargets::DestroyDepthTarget(PicaDepthTarget& depth) noexcept {
     depth.Bytes = 0U;
     depth.MsaaBytes = 0U;
     depth.MsaaSamples = 1U;
+    depth.HwCompressed = false;
+    depth.MsaaHwCompressed = false;
+    depth.PendingMsaaClear = false;
     depth.Pending1xClear = false;
 }
 
@@ -489,6 +627,9 @@ uint64_t PicaTargets::RetireDepthTarget(PicaDepthTarget& depth) {
     depth.Bytes = 0U;
     depth.MsaaBytes = 0U;
     depth.MsaaSamples = 1U;
+    depth.HwCompressed = false;
+    depth.MsaaHwCompressed = false;
+    depth.PendingMsaaClear = false;
     depth.Pending1xClear = false;
     return totalBytes;
 }
@@ -497,7 +638,7 @@ uint32_t PicaTargets::EnsureDepthSampleSlot(PicaDepthTarget& depth) {
     if (depth.SampleSlot != PicaResources::kMaxImages) {
         return depth.SampleSlot;
     }
-    if (mResources == nullptr || depth.Memory == nullptr) {
+    if (mResources == nullptr || depth.Memory == nullptr || depth.HwCompressed) {
         return PicaResources::kMaxImages;
     }
     const uint32_t slot = mResources->AllocateImageSlot();
@@ -514,7 +655,7 @@ uint32_t PicaTargets::EnsureDepthMsaaSampleSlot(PicaDepthTarget& depth) {
     if (depth.MsaaSampleSlot != PicaResources::kMaxImages) {
         return depth.MsaaSampleSlot;
     }
-    if (mResources == nullptr || depth.MsaaMemory == nullptr || depth.MsaaSamples <= 1U) {
+    if (mResources == nullptr || depth.MsaaMemory == nullptr || depth.MsaaSamples <= 1U || depth.MsaaHwCompressed) {
         return PicaResources::kMaxImages;
     }
     const uint32_t slot = mResources->AllocateImageSlot();
@@ -909,15 +1050,18 @@ void PicaTargets::BeginFrame(uint64_t frame) {
                 ++it;
             }
         }
-        if (mMsaaSamples > 1U) {
-            for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
-                if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height,
-                                             Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight)) {
-                    (void)RetireDepthTarget(it->second);
-                    it = mDepthTargets.erase(it);
-                } else {
-                    ++it;
-                }
+        for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
+            const bool isTop = IsPicaTopScreenTargetExtent(
+                it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+            const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
+                mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+                mDepthSamplingEnabled, isTop);
+            if (it->second.HwCompressed != wantDepthComp ||
+                (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
+                (void)RetireDepthTarget(it->second);
+                it = mDepthTargets.erase(it);
+            } else {
+                ++it;
             }
         }
         RebuildColorAddressFilter();
@@ -1013,6 +1157,8 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         return nullptr;
     }
     target.Alloc = target.Extent;
+    target.NativeWidth = key.Width;
+    target.NativeHeight = key.Height;
     target.DynamicEligible = isTopTarget;
     target.HwCompressed = useHwCompression;
     target.Id = mNextId++;
@@ -1501,10 +1647,17 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     const float nsScale = NamespaceScale(key.Namespace);
     depth.Alloc = PlanPicaTargetExtent(key.Width, key.Height, nsScale, mWidescreenFactor,
                                        Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
-    // Keep Z24S8 depth targets uncompressed: Depth AO samples Z24S8 directly
-    // via TEX, where Tegra X1 HwCompression requires explicit decompression.
+    const bool isTopDepth = IsPicaTopScreenTargetExtent(
+        key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+    // Enable Maxwell CBC depth compression (Z24S8_2CZ / Z24S8_MS4_2CZ) whenever
+    // FB compression is active and depth sampling (AO / depth-CAS) is off.
+    const bool useDepthHwComp = ResolveDeko3dDepthHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        mDepthSamplingEnabled, isTopDepth);
+    const uint32_t depthFlags =
+        DkImageFlags_UsageRender | (useDepthHwComp ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
     ImagePlacement depthPlacement{
-        MakeLayout(mDevice->Handle(), DkImageFormat_Z24S8, DkImageFlags_UsageRender, depth.Alloc.Width,
+        MakeLayout(mDevice->Handle(), DkImageFormat_Z24S8, depthFlags, depth.Alloc.Width,
                    depth.Alloc.Height)};
     uint64_t bytes = 0U;
     if (!Place({&depthPlacement}, bytes) ||
@@ -1518,6 +1671,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
         }
         return nullptr;
     }
+    depth.HwCompressed = useDepthHwComp;
     depth.Bytes = bytes;
     depth.LastUsedFrame = mFrame;
     mStats.TargetBytes += bytes;
@@ -1534,16 +1688,17 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     dkCmdBufSetScissors(cmd, 0, &scissor, 1);
     dkCmdBufClearDepthStencil(cmd, true, 1.0F, 0xFF, 0);
     mDevice->NoteRenderTargetWrite();
+    if (stored.HwCompressed) {
+        mDevice->NoteCompressedTargetWrite();
+    }
     const bool msaaEligible =
         mMsaaSamples > 1U &&
         IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
                                  kTopScreenPhysicalHeight);
     if (msaaEligible) {
-        // Keep Z24S8 MSAA depth uncompressed (DkImageFlags_UsageRender only) so
-        // the 2DMS -> 2D depth resolve shader can sample it cleanly via TEX
-        // without requiring a Maxwell hardware decompression pass.
-        constexpr uint32_t kMsaaDepthFlags = DkImageFlags_UsageRender;
-        ImagePlacement msaaDepth{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_Z24S8, kMsaaDepthFlags,
+        const uint32_t msaaDepthFlags =
+            DkImageFlags_UsageRender | (useDepthHwComp ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+        ImagePlacement msaaDepth{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_Z24S8, msaaDepthFlags,
                                                 stored.Alloc.Width, stored.Alloc.Height, mMsaaSamples)};
         uint64_t msaaBytes = 0U;
         if (Place({&msaaDepth}, msaaBytes) &&
@@ -1552,6 +1707,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
                                                     "depth target msaa")) != nullptr) {
             dkImageInitialize(&stored.DepthMsaa, &msaaDepth.Layout, stored.MsaaMemory, msaaDepth.Offset);
             dkImageViewDefaults(&stored.DepthMsaaView, &stored.DepthMsaa);
+            stored.MsaaHwCompressed = useDepthHwComp;
             stored.MsaaBytes = msaaBytes;
             stored.MsaaSamples = mMsaaSamples;
             mStats.TargetBytes += msaaBytes;
@@ -1564,6 +1720,9 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
             dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
             BindTargetMsaaState(cmd, 1U);
             mDevice->NoteRenderTargetWrite();
+            if (stored.MsaaHwCompressed) {
+                mDevice->NoteCompressedTargetWrite();
+            }
         } else if (mStats.Failures++ < 10U) {
             Log("targets: no memory for %ux%u %ux MSAA depth target, falling back to 1x",
                 stored.Alloc.Width, stored.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
@@ -1579,16 +1738,18 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     stored.DepthClearHeight = stored.Alloc.Height;
     if (mDepthTargets.size() <= 32U) {
         if (stored.MsaaSamples > 1U) {
-            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s, msaa %ux), %llu KiB (+%llu KiB msaa)",
+            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s%s, msaa %ux), %llu KiB (+%llu KiB msaa)",
                 stored.Alloc.Width, stored.Alloc.Height, key.Width, key.Height,
                 static_cast<unsigned long long>(key.Namespace), key.DepthAddress,
-                stored.Alloc.Wide ? ", wide" : "", static_cast<unsigned>(stored.MsaaSamples),
+                stored.Alloc.Wide ? ", wide" : "", stored.MsaaHwCompressed ? ", cbc" : "",
+                static_cast<unsigned>(stored.MsaaSamples),
                 static_cast<unsigned long long>(bytes >> 10),
                 static_cast<unsigned long long>(stored.MsaaBytes >> 10));
         } else {
-            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s), %llu KiB", stored.Alloc.Width,
+            Log("targets: depth %ux%u (native %ux%u, ns %llu, depth %08x%s%s), %llu KiB", stored.Alloc.Width,
                 stored.Alloc.Height, key.Width, key.Height, static_cast<unsigned long long>(key.Namespace),
-                key.DepthAddress, stored.Alloc.Wide ? ", wide" : "", static_cast<unsigned long long>(bytes >> 10));
+                key.DepthAddress, stored.Alloc.Wide ? ", wide" : "", stored.HwCompressed ? ", cbc" : "",
+                static_cast<unsigned long long>(bytes >> 10));
         }
     }
     mLastDepthKey = key;
@@ -1698,14 +1859,16 @@ bool PicaTargets::ApplyDynamicScale(const PicaColorTargetKey& key, PicaTarget& t
     const DkImageView* colors[] = {&target.ColorView};
     dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
     dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+    target.PrimaryTransferRectValid = false;
+    target.MsaaDrawnBoundsValid = false;
+    target.Pending1xColorClear = false;
+    target.MsaaHas1xBackdrop = false;
     if (target.MsaaMemory != nullptr && target.MsaaSamples > 1U) {
-        BindTargetMsaaState(cmd, target.MsaaSamples);
-        const DkImageView* msaaColors[] = {&target.ColorMsaaView};
-        dkCmdBufBindRenderTargets(cmd, msaaColors, 1, nullptr);
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
-        BindTargetMsaaState(cmd, 1U);
         target.MsaaColorDirty = false;
-        target.MsaaActive = true;
+        target.MsaaActive = false;
+        target.MsaaPendingActivation = true;
+        target.MsaaPendingColorClear = true;
+        target.MsaaPendingColorClearRgba = {0.0F, 0.0F, 0.0F, 1.0F};
     }
     dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -1761,6 +1924,8 @@ bool PicaTargets::ApplyDynamicScaleAtColorClear(const PicaColorTargetKey& key, P
         target.Extent.ScaleY = static_cast<float>(extent.Height) / static_cast<float>(key.Height);
     }
     target.ColorClearValid = false;
+    target.PrimaryTransferRectValid = false;
+    target.MsaaDrawnBoundsValid = false;
     PicaGlDynamicScale::gState.Applied.fetch_add(1U, std::memory_order_relaxed);
     if (target.LastDepthKey.has_value()) {
         if (PicaDepthTarget* depth = FindDepth(*target.LastDepthKey); depth != nullptr) {
@@ -1990,7 +2155,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     }
     const PicaColorTargetKey sourceKey = *targets.SourceKey;
     PicaTarget& sourceTarget = *targets.SourceTarget;
-    (void)ResolveMsaaIfDirty(sourceTarget);
+    (void)ResolveMsaaIfDirty(sourceTarget, true);
     const bool opaqueAlpha = !PicaRawCopy::FramebufferFormatCarriesAlpha(sourceKey.ColorFormat);
     PicaResources::ImageSlabBlock alloc;
     DkImage image{};
@@ -2085,7 +2250,12 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         dstTarget->LastUsedFrame = mFrame;
         dstTarget->FxaaAppliedSinceClear = false;
         dstTarget->MsaaActive = false;
+        dstTarget->MsaaPendingActivation = false;
         dstTarget->MsaaColorDirty = false;
+        dstTarget->MsaaPendingColorClear = false;
+        dstTarget->Pending1xColorClear = false;
+        dstTarget->MsaaHas1xBackdrop = false;
+        dstTarget->MsaaDrawnBoundsValid = false;
         dstTarget->RawCopy1xPending = true;
         BumpTargetWrite(*dstTarget);
     }
@@ -2782,7 +2952,8 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
 }
 
 DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureView& texture,
-                                                    uint64_t renderTargetNamespace, bool* unprocessed3d) {
+                                                    uint64_t renderTargetNamespace, bool* unprocessed3d,
+                                                    bool* targetRebound) {
     const PicaColorTargetKey* bestKey = nullptr;
     PicaTarget* best = nullptr;
     const auto order = [](const PicaColorTargetKey& key) {
@@ -2990,7 +3161,7 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
                                          !PicaRawCopy::FramebufferFormatCarriesAlpha(bestKey->ColorFormat));
     }
     if (snapshot.TargetId != best->Id || snapshot.WriteSerial != best->WriteSerial) {
-        (void)ResolveMsaaIfDirty(*best);
+        (void)ResolveMsaaIfDirty(*best, true, targetRebound);
         DkCmdBuf cmd = mDevice->Cmd();
         // 2D-engine dkCmdBufBlitImage runs on Subch 3 (FERMI_TWOD_A): drain
         // prior 3D ROP writes with GPU-only DkBarrier_Full + Image (never

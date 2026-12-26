@@ -104,6 +104,7 @@ struct DeviceStats {
 
 using AcquireHook = void (*)(bool after);
 using PreSubmitCallback = void (*)(void* user);
+using DiagnosticSnapshotCallback = void (*)(void* user, char* outBuf, size_t outBufSize);
 
 class Device {
   public:
@@ -186,6 +187,16 @@ class Device {
         mPreSubmitCallback = callback;
         mPreSubmitUser = user;
     }
+    // Optional hook invoked once when dkQueueIsInErrorState(mQueue) is first
+    // detected, formatting active target/shader state into the diagnostic log.
+    void SetDiagnosticSnapshotCallback(DiagnosticSnapshotCallback callback, void* user) noexcept {
+        mDiagnosticSnapshotCallback = callback;
+        mDiagnosticSnapshotUser = user;
+    }
+    // Returns true if mQueue is null or in error state; logs a rich diagnostic
+    // snapshot cleanly once on first detection without spamming.
+    [[nodiscard]] bool CheckQueueError(const char* where) noexcept;
+    [[nodiscard]] bool QueueInErrorState() const noexcept { return mQueueErrorLogged; }
     // Signals the slot's fence, submits and presents (a frame that never
     // used the window acquires it here).
     void EndFrame(AcquireHook hook);
@@ -215,8 +226,10 @@ class Device {
     // queue in error state is named in deko3d.txt (slow; diagnosis only).
     [[nodiscard]] bool SyncCheck() const noexcept { return mSyncCheck; }
     // True only at the checkpoint where the queue failed (the caller can log
-    // what it recorded).
+    // what it recorded). Always records into the lock-free 16-entry ring so
+    // first-time queue error detection reports the exact recent GPU trail.
     bool Checkpoint(const char* what, uint64_t a = 0, uint64_t b = 0) {
+        mCheckpointRing.Push(what, a, b, mFrame, mStats.Submits);
         if (!mSyncCheck) [[likely]] {
             return false;
         }
@@ -235,6 +248,7 @@ class Device {
     bool EnsureSwapchain();
     StreamSpan StreamSlow(uint32_t size, uint32_t alignment);
     bool CheckpointSlow(const char* what, uint64_t a, uint64_t b);
+    void LogQueueErrorSnapshot(const char* where) noexcept;
 
     // Marks inside a frame's scene part (perf.txt gpu_fill_ms, gpu_draw_ms,
     // gpu_barrier_ms): each is a GPU timestamp taken when the work recorded
@@ -352,6 +366,9 @@ class Device {
     DkFence mThumbFence{};
     std::atomic<bool> mThumbCaptureRequested{false};
     std::atomic<bool> mThumbInFlight{false};
+    bool mThumbPendingSubmit = false;
+    bool mQueueErrorLogged = false;
+    Deko3dCheckpointRing<16U> mCheckpointRing{};
     DkSwapchain mSwapchain = nullptr;
     std::array<DkImage, kMaxSwapchainImages> mSwapchainImages{};
     std::array<DkImageView, kMaxSwapchainImages> mSwapchainViews{};
@@ -413,6 +430,8 @@ class Device {
     uint32_t mStreamBlockBytes = kStreamBlockBytes;
     PreSubmitCallback mPreSubmitCallback = nullptr;
     void* mPreSubmitUser = nullptr;
+    DiagnosticSnapshotCallback mDiagnosticSnapshotCallback = nullptr;
+    void* mDiagnosticSnapshotUser = nullptr;
     DeviceStats mStats{};
 };
 

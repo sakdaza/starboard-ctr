@@ -32,24 +32,30 @@ inline constexpr uint32_t kCoopMaxExtraPorts = 3U;
 // Switch Npad player slots (No1..NoN, plus Handheld) the console's own
 // controller screens offer for this program (the HOME menu "Change Grip/Order"
 // pairing screen shows one slot per supported Npad id). SDL's Switch joystick
-// driver supports all eight at start-up, so with co-op on the pairing screen
-// showed 8 players for a 2-player game (Akokoo rc.9 item 2). With extra ports
-// wanted, only Player 1 plus those ports are offered; with none, the eight of
-// the single-player default stay, so swapping controllers keeps working.
+// driver supports all eight at start-up, so the pairing screen showed 8 players
+// even on 1P/2P 3DS titles. With extra ports wanted, only Player 1 plus those
+// ports are offered; with none, cap at kSwitchNpadDefaultMaxPlayers (2) so
+// single-player controller swaps still work without ever showing 8 slots.
 inline constexpr uint32_t kSwitchNpadMaxPlayers = 8U;
-[[nodiscard]] constexpr uint32_t CoopSupportedNpadPlayers(uint32_t extraPorts) noexcept {
+inline constexpr uint32_t kSwitchNpadDefaultMaxPlayers = 2U;
+[[nodiscard]] constexpr uint32_t CoopSupportedNpadPlayers(
+    uint32_t extraPorts, uint32_t defaultMaxPlayers = kSwitchNpadDefaultMaxPlayers) noexcept {
     if (extraPorts == 0U) {
-        return kSwitchNpadMaxPlayers;
+        if (defaultMaxPlayers == 0U) {
+            return 1U;
+        }
+        return defaultMaxPlayers > kSwitchNpadMaxPlayers ? kSwitchNpadMaxPlayers : defaultMaxPlayers;
     }
     return 1U + (extraPorts > kCoopMaxExtraPorts ? kCoopMaxExtraPorts : extraPorts);
 }
 
 // Clamps Switch Controller Support applet min/max player counts so SDL2's
-// hardcoded 8-player pairing popup matches the active co-op player count (2P
-// for SM3DL co-op, 8P when co-op is off for single-player controller swaps).
+// hardcoded 8-player pairing popup matches the active player cap (2P for
+// 1P/2P titles even when co-op is off, or 1 + extraPorts for 3P/4P co-op).
 inline void ClampSwitchControllerSupportPlayerCounts(
-    uint32_t extraPorts, int8_t& playerCountMin, int8_t& playerCountMax) noexcept {
-    const int8_t limit = static_cast<int8_t>(CoopSupportedNpadPlayers(extraPorts));
+    uint32_t extraPorts, int8_t& playerCountMin, int8_t& playerCountMax,
+    uint32_t defaultMaxPlayers = kSwitchNpadDefaultMaxPlayers) noexcept {
+    const int8_t limit = static_cast<int8_t>(CoopSupportedNpadPlayers(extraPorts, defaultMaxPlayers));
     if (playerCountMax <= 0 || playerCountMax > limit) {
         playerCountMax = limit;
     }

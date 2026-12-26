@@ -313,7 +313,7 @@ std::mutex gEarlyBootMutex;
 EarlyBootState gEarlyBoot;
 
 void DestroyEarlyBootPresenterLocked() noexcept {
-    if (gEarlyBoot.Queue != nullptr) {
+    if (gEarlyBoot.Queue != nullptr && !dkQueueIsInErrorState(gEarlyBoot.Queue)) {
         dkQueueWaitIdle(gEarlyBoot.Queue);
     }
     gEarlyBoot.FenceArmed = false;
@@ -664,9 +664,14 @@ void EarlyBootEndFrame() noexcept {
     dkCmdBufBarrier(gEarlyBoot.Cmd, DkBarrier_Full, 0U);
     dkCmdBufSignalFence(gEarlyBoot.Cmd, &gEarlyBoot.Fence, true);
     const DkCmdList list = dkCmdBufFinishList(gEarlyBoot.Cmd);
+    if (dkQueueIsInErrorState(gEarlyBoot.Queue)) {
+        return;
+    }
     dkQueueSubmitCommands(gEarlyBoot.Queue, list);
     dkQueueFlush(gEarlyBoot.Queue);
-    dkQueuePresentImage(gEarlyBoot.Queue, gEarlyBoot.Swapchain, slot);
+    if (!dkQueueIsInErrorState(gEarlyBoot.Queue)) {
+        dkQueuePresentImage(gEarlyBoot.Queue, gEarlyBoot.Swapchain, slot);
+    }
     gEarlyBoot.FenceArmed = true;
 }
 
@@ -978,6 +983,7 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
         const std::lock_guard<std::mutex> lock(mThumbMutex);
         mThumbCaptureRequested.store(false, std::memory_order_release);
         mThumbInFlight.store(false, std::memory_order_release);
+        mThumbPendingSubmit = false;
     }
     if (mReadback != nullptr) {
         dkMemBlockDestroy(mReadback);
@@ -1071,7 +1077,8 @@ bool Device::Resize(uint32_t width, uint32_t height, std::string* error) {
 }
 
 bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
-    if (mDevice == nullptr || mWindowSlot < 0 || rgb == nullptr || width == 0U || height == 0U) {
+    if (mDevice == nullptr || mWindowSlot < 0 || rgb == nullptr || width == 0U || height == 0U ||
+        CheckQueueError("read_window")) {
         return false;
     }
     if (mReadback == nullptr) {
@@ -1091,6 +1098,9 @@ bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
     dkCmdBufCopyImageToBuffer(mCmd, &view, &rect, &destination, 0);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     Submit();
+    if (CheckQueueError("read_window.wait")) {
+        return false;
+    }
     dkQueueWaitIdle(mQueue);
     const auto* source = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(mReadback));
     for (uint32_t y = 0; y < height; ++y) {
@@ -1111,7 +1121,8 @@ bool Device::ReadWindowRgb8(uint32_t width, uint32_t height, uint8_t* rgb) {
 }
 
 bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t height, std::vector<uint8_t>& outRgba) {
-    if (mDevice == nullptr || mCmd == nullptr || mQueue == nullptr || width == 0U || height == 0U) {
+    if (mDevice == nullptr || mCmd == nullptr || mQueue == nullptr || width == 0U || height == 0U ||
+        CheckQueueError("read_image")) {
         return false;
     }
     const uint64_t bytes = uint64_t{width} * height * 4U;
@@ -1120,7 +1131,9 @@ bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t he
     }
     if (mRawReadback == nullptr || mRawReadbackBytes < bytes) {
         if (mRawReadback != nullptr) {
-            dkQueueWaitIdle(mQueue);
+            if (!CheckQueueError("read_image.realloc")) {
+                dkQueueWaitIdle(mQueue);
+            }
             dkMemBlockDestroy(mRawReadback);
             mRawReadback = nullptr;
             mRawReadbackBytes = 0U;
@@ -1139,6 +1152,9 @@ bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t he
     dkCmdBufCopyImageToBuffer(mCmd, &view, &rect, &destination, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     Submit();
+    if (CheckQueueError("read_image.wait")) {
+        return false;
+    }
     dkQueueWaitIdle(mQueue);
     outRgba.resize(static_cast<size_t>(bytes));
     std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mRawReadback), static_cast<size_t>(bytes));
@@ -1160,7 +1176,11 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     if (mDevice == nullptr || !mFrameOpen || mWindowSlot < 0 || mWidth == 0U || mHeight == 0U) {
         return;
     }
-    if (mThumbInFlight.load(std::memory_order_acquire)) {
+    if (mThumbPendingSubmit || mThumbInFlight.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (CheckQueueError("thumb")) {
+        mThumbCaptureRequested.store(false, std::memory_order_release);
         return;
     }
     if (!mThumbCaptureRequested.exchange(false, std::memory_order_acq_rel)) {
@@ -1216,8 +1236,12 @@ void Device::RecordPendingAsyncThumbnailIfRequested() {
     const DkCopyBuf dstBuf{dkMemBlockGetGpuAddr(mThumbStaging), 0U, 0U};
     dkCmdBufCopyImageToBuffer(mCmd, &mThumbImageView, &dstRect, &dstBuf, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    mThumbFence = {};
     dkCmdBufSignalFence(mCmd, &mThumbFence, false);
-    mThumbInFlight.store(true, std::memory_order_release);
+    // Defer publishing mThumbInFlight until Device::Submit() has actually
+    // submitted and flushed mCmd to mQueue so Core 0 never calls dkFenceWait
+    // on an unsubmitted DkFence.
+    mThumbPendingSubmit = true;
 }
 
 bool Device::TryConsumeAsyncThumbnail(std::vector<uint8_t>& outRgba,
@@ -1259,15 +1283,18 @@ void Device::Destroy() noexcept {
     }
     mPreSubmitCallback = nullptr;
     mPreSubmitUser = nullptr;
+    mDiagnosticSnapshotCallback = nullptr;
+    mDiagnosticSnapshotUser = nullptr;
     StopPresentThread();
     FlushLog();
-    if (mQueue != nullptr) {
+    if (mQueue != nullptr && !dkQueueIsInErrorState(mQueue)) {
         dkQueueWaitIdle(mQueue);
     }
     {
         const std::lock_guard<std::mutex> lock(mThumbMutex);
         mThumbCaptureRequested.store(false, std::memory_order_release);
         mThumbInFlight.store(false, std::memory_order_release);
+        mThumbPendingSubmit = false;
         if (mThumbStaging != nullptr) {
             dkMemBlockDestroy(mThumbStaging);
             mThumbStaging = nullptr;
@@ -1340,6 +1367,50 @@ void Device::Destroy() noexcept {
     mWindowSlot = -1;
     mRenderTargetDirty = false;
     mCompressedTargetDirty = false;
+    mQueueErrorLogged = false;
+    mCheckpointRing.Reset();
+}
+
+void Device::LogQueueErrorSnapshot(const char* where) noexcept {
+    const uint32_t cmdUsed = mSlot < kFramesInFlight ? mSlots[mSlot].CommandUsed : 0U;
+    Log("gpu queue error at %s: frame=%llu submits=%llu slot=%u win_slot=%d cmd_used=%u "
+        "overflows=%llu stream_blocks=%llu fence_timeouts=%llu checkpoints=%llu",
+        where != nullptr ? where : "?", static_cast<unsigned long long>(mFrame),
+        static_cast<unsigned long long>(mStats.Submits), mSlot, mWindowSlot, cmdUsed,
+        static_cast<unsigned long long>(mStats.CommandOverflows),
+        static_cast<unsigned long long>(mStats.StreamBlocks),
+        static_cast<unsigned long long>(mStats.FenceTimeouts),
+        static_cast<unsigned long long>(mCheckpointRing.TotalCount()));
+    if (mDiagnosticSnapshotCallback != nullptr) {
+        char diagBuf[384]{};
+        mDiagnosticSnapshotCallback(mDiagnosticSnapshotUser, diagBuf, sizeof(diagBuf));
+        if (diagBuf[0] != '\0') {
+            Log("gpu queue error state: %s", diagBuf);
+        }
+    }
+    const size_t count = mCheckpointRing.Size();
+    for (size_t i = 0U; i < count; ++i) {
+        const Deko3dCheckpointEntry cp = mCheckpointRing.At(i);
+        Log("gpu queue error cp[%zu/%zu]: frame=%llu submit=%llu %s(0x%llx, 0x%llx)", i + 1U, count,
+            static_cast<unsigned long long>(cp.Frame), static_cast<unsigned long long>(cp.Submit),
+            cp.What != nullptr ? cp.What : "?", static_cast<unsigned long long>(cp.A),
+            static_cast<unsigned long long>(cp.B));
+    }
+    FlushDirectLog();
+}
+
+bool Device::CheckQueueError(const char* where) noexcept {
+    if (mQueue == nullptr) {
+        return true;
+    }
+    if (!dkQueueIsInErrorState(mQueue)) {
+        return false;
+    }
+    if (!mQueueErrorLogged) {
+        mQueueErrorLogged = true;
+        LogQueueErrorSnapshot(where);
+    }
+    return true;
 }
 
 void Device::AddCommandMemory(void* user, DkCmdBuf, size_t minimumSize) {
@@ -1475,6 +1546,15 @@ void Device::Submit() {
     if (mPreSubmitCallback != nullptr) {
         mPreSubmitCallback(mPreSubmitUser);
     }
+    if (CheckQueueError("submit.pre")) {
+        if (mCmd != nullptr) {
+            (void)dkCmdBufFinishList(mCmd);
+        }
+        mRenderTargetDirty = false;
+        mCompressedTargetDirty = false;
+        mThumbPendingSubmit = false;
+        return;
+    }
     if (ShouldEmitPreSubmitRenderBarrier(mRenderTargetDirty || mCompressedTargetDirty) && mCmd != nullptr) {
         // Drain all in-flight 3D ROP writes (uncompressed AND compressed) before
         // dkQueueFlush emits Queue::postSubmitFlush()'s un-WFI'd Subch-6
@@ -1484,9 +1564,23 @@ void Device::Submit() {
         mCompressedTargetDirty = false;
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);
+    if (CheckQueueError("submit.cmd")) {
+        mThumbPendingSubmit = false;
+        return;
+    }
     dkQueueSubmitCommands(mQueue, list);
-    dkQueueFlush(mQueue);
+    if (!CheckQueueError("submit.flush")) {
+        dkQueueFlush(mQueue);
+    }
+    const bool queueErrored = CheckQueueError("submit.post");
     ++mStats.Submits;
+    if (mThumbPendingSubmit) {
+        mThumbPendingSubmit = false;
+        if (!queueErrored) {
+            const std::lock_guard<std::mutex> lock(mThumbMutex);
+            mThumbInFlight.store(true, std::memory_order_release);
+        }
+    }
 }
 
 bool Device::SubmitScenePart(GpuMark ended) {
@@ -1602,7 +1696,7 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
                                       mTimestampsGpu + mSlot * kTimestampSlotBytes + kTimestampBytes);
             }
             Submit();
-            if (GetPreSwapchainCreateCallback() != nullptr && mQueue != nullptr) {
+            if (GetPreSwapchainCreateCallback() != nullptr && !CheckQueueError("acquire.pre_wait")) {
                 dkQueueWaitIdle(mQueue);
             }
             if (!EnsureSwapchain()) {
@@ -1650,7 +1744,12 @@ const DkImageView& Device::AcquireWindow(AcquireHook hook) {
         if (mFrame < 2U) {
             Log("frame %llu: acquiring a window image", static_cast<unsigned long long>(mFrame + 1U));
         }
-        mWindowSlot = dkQueueAcquireImage(mQueue, mSwapchain);
+        if (CheckQueueError("acquire.image")) {
+            mWindowSlot = 0;
+        } else {
+            mWindowSlot = dkQueueAcquireImage(mQueue, mSwapchain);
+            (void)CheckQueueError("acquire.post");
+        }
         if (mFrame < 2U) {
             Log("frame %llu: window image %d", static_cast<unsigned long long>(mFrame + 1U), mWindowSlot);
         }
@@ -1727,16 +1826,7 @@ void Device::EndFrame(AcquireHook hook) {
         }
     }
     const uint64_t presentBegin = NowNanoseconds();
-    const bool queueErrorBeforePresent = dkQueueIsInErrorState(mQueue);
-    if (queueErrorBeforePresent) {
-        static bool reportedBeforePresent = false;
-        if (!reportedBeforePresent) {
-            reportedBeforePresent = true;
-            Log("frame %llu: queue entered error state before present (submits %llu, slot %d); skipping present",
-                static_cast<unsigned long long>(mFrame), static_cast<unsigned long long>(mStats.Submits), mWindowSlot);
-            FlushDirectLog();
-        }
-    }
+    const bool queueErrorBeforePresent = CheckQueueError("present.pre");
     if (queueErrorBeforePresent) {
         mPreHandoffRenderPending = false;
     } else if (mPreHandoffRenderPending) {
@@ -1744,25 +1834,32 @@ void Device::EndFrame(AcquireHook hook) {
         // Finish Frame 1 GPU rendering into mSwapchainImages[0] while the CPU
         // loading screen is still live so the bqDisconnect -> present gap is
         // sub-millisecond with an already-signaled GPU fence.
-        dkQueueWaitIdle(mQueue);
-        if (EnsureSwapchain() && mSwapchain != nullptr) {
+        if (!CheckQueueError("handoff.wait")) {
+            dkQueueWaitIdle(mQueue);
+        }
+        if (!CheckQueueError("handoff.swapchain") && EnsureSwapchain() && mSwapchain != nullptr) {
             dkSwapchainSetSwapInterval(mSwapchain, 0);
             const int acquiredSlot = dkQueueAcquireImage(mQueue, mSwapchain);
-            if (acquiredSlot >= 0 && acquiredSlot < static_cast<int>(mSwapchainCount)) {
+            if (!CheckQueueError("handoff.acquire") && acquiredSlot >= 0 &&
+                acquiredSlot < static_cast<int>(mSwapchainCount)) {
                 if (acquiredSlot != 0) {
                     const DkImageRect rect{0, 0, 0, mWidth, mHeight, 1};
                     dkCmdBufCopyImage(mCmd, &mSwapchainViews[0], &rect,
                                       &mSwapchainViews[static_cast<size_t>(acquiredSlot)], &rect, 0);
                     Submit();
-                    dkQueueWaitIdle(mQueue);
+                    if (!CheckQueueError("handoff.copy_wait")) {
+                        dkQueueWaitIdle(mQueue);
+                    }
                 }
                 mWindowSlot = acquiredSlot;
-                if (mPresentThreaded) {
-                    QueuePresent(mWindowSlot);
-                } else {
-                    dkQueuePresentImage(mQueue, mSwapchain, mWindowSlot);
+                if (!CheckQueueError("handoff.present")) {
+                    if (mPresentThreaded) {
+                        QueuePresent(mWindowSlot);
+                    } else {
+                        dkQueuePresentImage(mQueue, mSwapchain, mWindowSlot);
+                    }
                 }
-            } else {
+            } else if (!QueueInErrorState()) {
                 Log("dkQueueAcquireImage returned %d during handoff", acquiredSlot);
             }
             dkSwapchainSetSwapInterval(mSwapchain, 1);
@@ -1771,19 +1868,13 @@ void Device::EndFrame(AcquireHook hook) {
         QueueMailbox();
     } else if (mPresentThreaded) {
         QueuePresent(mWindowSlot);
-    } else {
+    } else if (!CheckQueueError("present.direct")) {
         dkQueuePresentImage(mQueue, mSwapchain, mWindowSlot);
     }
     const uint64_t presentNs = NowNanoseconds() - presentBegin;
     NoteCpuWait(gPresentWait, presentNs);
     gLastSwap.PresentMs = static_cast<float>(static_cast<double>(presentNs) / 1.0e6);
-    if (dkQueueIsInErrorState(mQueue)) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
-            Log("frame %llu: queue in error state after present", static_cast<unsigned long long>(mFrame));
-        }
-    }
+    (void)CheckQueueError("present.post");
     mWindowSlot = -1;
     mFrameOpen = false;
     ++mFrame;
@@ -1862,6 +1953,9 @@ void Device::PresentLoop() {
 }
 
 void Device::QueuePresent(int windowSlot) {
+    if (CheckQueueError("queue_present")) {
+        return;
+    }
     // dkQueuePresentImage without the queue-buffer IPC: a fence after the
     // frame's work, flushed, handed to the present thread.
     DkFence fence{};
@@ -1933,7 +2027,7 @@ bool Device::CreateMailbox(const DkImageLayoutMaker& windowLayout) {
 }
 
 void Device::DestroyMailbox() noexcept {
-    if (mPresentQueue != nullptr) {
+    if (mPresentQueue != nullptr && !dkQueueIsInErrorState(mPresentQueue)) {
         dkQueueWaitIdle(mPresentQueue);
     }
     if (mPresentCmd != nullptr) {
@@ -1973,7 +2067,7 @@ int Device::AcquireMailbox() {
         wait = mMailboxCopiedSet[static_cast<size_t>(image)];
         copied = mMailboxCopied[static_cast<size_t>(image)];
     }
-    if (wait) {
+    if (wait && !CheckQueueError("mailbox.acquire")) {
         dkQueueWaitFence(mQueue, &copied);
     }
     return image;
@@ -1982,6 +2076,9 @@ int Device::AcquireMailbox() {
 // Render thread: the frame drawn into mWindowSlot becomes the newest one; the
 // one still waiting (if any) is dropped and its image is free again.
 void Device::QueueMailbox() {
+    if (CheckQueueError("mailbox.queue")) {
+        return;
+    }
     DkFence drawn{};
     dkQueueSignalFence(mQueue, &drawn, true);
     {
@@ -2024,6 +2121,11 @@ void Device::MailboxLoop() {
         if (mPresentCmdFenceSet[half]) {
             dkFenceWait(&mPresentCmdFence[half], -1);
         }
+        if (mPresentQueue == nullptr || dkQueueIsInErrorState(mPresentQueue)) {
+            lock.lock();
+            mMailboxCopying = -1;
+            continue;
+        }
         dkCmdBufClear(mPresentCmd);
         dkCmdBufAddMemory(mPresentCmd, mPresentCommandMemory, half * kPresentCommandBytes, kPresentCommandBytes);
         dkQueueWaitFence(mPresentQueue, &dequeued);
@@ -2031,15 +2133,25 @@ void Device::MailboxLoop() {
         const DkImageRect rect{0, 0, 0, mWidth, mHeight, 1};
         dkCmdBufCopyImage(mPresentCmd, &mMailboxViews[static_cast<size_t>(image)], &rect,
                           &mSwapchainViews[static_cast<size_t>(slot)], &rect, 0);
-        dkQueueSubmitCommands(mPresentQueue, dkCmdBufFinishList(mPresentCmd));
+        const DkCmdList presentList = dkCmdBufFinishList(mPresentCmd);
+        if (dkQueueIsInErrorState(mPresentQueue)) {
+            lock.lock();
+            mMailboxCopying = -1;
+            continue;
+        }
+        dkQueueSubmitCommands(mPresentQueue, presentList);
         DkFence copied{};
-        dkQueueSignalFence(mPresentQueue, &copied, true);
+        if (!dkQueueIsInErrorState(mPresentQueue)) {
+            dkQueueSignalFence(mPresentQueue, &copied, true);
+        }
         mPresentCmdFence[half] = copied;
-        mPresentCmdFenceSet[half] = true;
+        mPresentCmdFenceSet[half] = !dkQueueIsInErrorState(mPresentQueue);
         gMailboxCopies.fetch_add(1, std::memory_order_relaxed);
 
         const uint64_t begin = NowNanoseconds();
-        dkQueuePresentImage(mPresentQueue, mSwapchain, slot);
+        if (!dkQueueIsInErrorState(mPresentQueue)) {
+            dkQueuePresentImage(mPresentQueue, mSwapchain, slot);
+        }
         const uint64_t queueNs = NowNanoseconds() - begin;
         NoteCpuWait(gQueueBufferWait, queueNs);
         gLastQueueBufferNs.store(queueNs, std::memory_order_relaxed);
@@ -2060,7 +2172,7 @@ void Device::WaitPresent() {
 }
 
 void Device::WaitIdle() {
-    if (mQueue != nullptr) {
+    if (!CheckQueueError("wait_idle")) {
         dkQueueWaitIdle(mQueue);
     }
 }
@@ -2277,12 +2389,14 @@ bool Device::CheckpointSlow(const char* what, uint64_t a, uint64_t b) {
         return false;
     }
     const uint64_t waitBegin = NowNanoseconds();
-    dkQueueWaitIdle(mQueue);
+    if (!CheckQueueError("checkpoint.wait")) {
+        dkQueueWaitIdle(mQueue);
+    }
     const uint64_t waitMs = (NowNanoseconds() - waitBegin) / 1000000U;
     if (mSyncTraceFrom != 0U && waitMs >= 200U) {
         Log("sync trace: %s took %llu ms", name, static_cast<unsigned long long>(waitMs));
     }
-    if (dkQueueIsInErrorState(mQueue)) {
+    if (CheckQueueError("checkpoint.post")) {
         mSyncFailed = true;
         mSyncFailurePending = true;
         Log("sync check: the queue failed at %s, checkpoint %llu of frame %llu; the one before was %s", name,

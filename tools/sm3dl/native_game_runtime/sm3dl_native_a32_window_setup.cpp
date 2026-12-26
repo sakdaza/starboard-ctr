@@ -673,10 +673,10 @@ void NativeA32WindowSession::Setup() {
   // with process mount, Deko3D renderer init, shader loading, UI init, audio
   // init, and save backup; joined cleanly before initial savestate load or
   // guest execution opens RomFS/ExeFS.
-  ScopedThreadJoin romFsSetupThread;
   Sm3dlNativeGame::CtrLayeredRomFsDiscoveryResult romFsModResult{};
   std::string romFsModError;
   std::atomic<bool> romFsSetupDone{true};
+  ScopedThreadJoin romFsSetupThread;
   if (pendingRomFsModOptions.has_value()) {
     pendingRomFsModOptions->RuntimeBaseRomFsFile =
         hostServices.SharedRomFsBackingFile(pendingRomFsModOptions->BaseRomFsPath);

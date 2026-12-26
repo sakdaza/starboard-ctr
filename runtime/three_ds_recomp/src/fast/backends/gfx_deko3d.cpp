@@ -132,6 +132,7 @@ void GfxRenderingAPIDeko3d::Init() {
     if (!mDevice.Create(width, height, &error)) {
         throw std::runtime_error(error);
     }
+    mDevice.SetDiagnosticSnapshotCallback(&GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot, this);
     const double devMs = elapsedMs(tDev);
     Deko3d::Log("backend %s (built %s %s)", kDeko3dBuildTag, __DATE__, __TIME__);
     Deko3d::FlushDirectLog();
@@ -253,6 +254,7 @@ void GfxRenderingAPIDeko3d::OnResize() {
             const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
                 mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
                 Deko3d::LiveDeko3dMsaaModeOverride());
+            (void)mTargets.SetDepthSamplingEnabled(depthSampling);
             (void)mTargets.SetMsaaSamples(
                 Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, docked, depthSampling));
         }
@@ -324,8 +326,10 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
             mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
             Deko3d::LiveDeko3dMsaaModeOverride());
+        const bool depthSampling = FrameDepthSamplingNeeded();
+        (void)mTargets.SetDepthSamplingEnabled(depthSampling);
         (void)mTargets.SetMsaaSamples(
-            Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, FrameDepthSamplingNeeded()));
+            Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, depthSampling));
         mShaders.NotifyHostFrame(mResourcesFrame);
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost =
@@ -404,7 +408,7 @@ void GfxRenderingAPIDeko3d::EndFrame() {
         mResources.PublishPendingReplacementUploads();
         if (mDevice.FrameOpen()) {
             mTargets.ForEach([&](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
-                if (target.MsaaColorDirty) [[unlikely]] {
+                if (target.MsaaColorDirty || target.Pending1xColorClear) [[unlikely]] {
                     ResolvePicaTargetMsaaIfDirty(target, false);
                 }
             });

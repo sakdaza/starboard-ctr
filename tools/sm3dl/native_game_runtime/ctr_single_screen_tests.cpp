@@ -8833,6 +8833,60 @@ void TestHardwarePolishComposer() {
         FeedCustomLowerFrame(stream, courseLower, 7U, {upperCoins});
         (void)fixture.Queue->TakePendingBatch();
         Require(composer.Scene() == CtrSingleScreenScene::Course, "Course not restored after transition");
+
+        // GH #107c: letterboxed cutscene bars suppress Far/Very Far course camera zoom & pitch
+        // to Normal (1.0 / 0.0) and smoothly restore them once gameplay resumes.
+        {
+            const auto cinemaBars = makeUpperOrthoTex({0.0F, 0.0F, 400.0F, 240.0F}, 8U, 8U);
+            auto cinemaBars12 = cinemaBars;
+            cinemaBars12.Registers[0x228U] = 12U;
+            // Baseline gameplay frame: 3D draw gets configured zoom (0.90) & pitch (0.15).
+            FeedCustomLowerFrame(stream, courseLower, 8U, {make3dPerspDraw(), upperCoins});
+            {
+                const auto batch = fixture.Queue->TakePendingBatch();
+                const auto& draw3d = batch.Draws[2];
+                Require(Near(draw3d.Packet.VertexShader.FloatUniforms[86][0], 0.90F, 1e-4F) &&
+                            Near(draw3d.Packet.VertexShader.FloatUniforms[86][3], 0.15F, 1e-4F),
+                        "GH #107c baseline Course 3D draw did not apply camera zoom/pitch");
+            }
+            // Cutscene starts (frame 9 draws 3D then 12-vertex CinemaFrame bars); frame 10 continues
+            // the letterboxed cutscene: 3D draw on frame 10 MUST suppress zoom to 1.0 and pitch to 0.0!
+            FeedCustomLowerFrame(stream, courseLower, 9U, {make3dPerspDraw(), cinemaBars12});
+            (void)fixture.Queue->TakePendingBatch();
+            Require(composer.CutsceneBarsShown(), "GH #107c letterbox bars were not detected");
+            FeedCustomLowerFrame(stream, courseLower, 10U, {make3dPerspDraw(), cinemaBars12});
+            {
+                const auto batch = fixture.Queue->TakePendingBatch();
+                const auto& draw3d = batch.Draws[2];
+                Require(Near(draw3d.Packet.VertexShader.FloatUniforms[86][0], 1.00F, 1e-4F) &&
+                            Near(draw3d.Packet.VertexShader.FloatUniforms[86][3], 0.00F, 1e-4F),
+                        "GH #107c letterbox cutscene did not suppress camera zoom/pitch to 1.0/0.0");
+            }
+            // Cutscene ends on frame 11: frame 11 finishes at 1.0, frame 12 begins smooth restore
+            // (strictly between 0.90 and 1.00), and by frame 19 zoom/pitch fully restore to 0.90/0.15.
+            FeedCustomLowerFrame(stream, courseLower, 11U, {make3dPerspDraw(), upperCoins});
+            (void)fixture.Queue->TakePendingBatch();
+            FeedCustomLowerFrame(stream, courseLower, 12U, {make3dPerspDraw(), upperCoins});
+            {
+                const auto batch = fixture.Queue->TakePendingBatch();
+                const float z = batch.Draws[2].Packet.VertexShader.FloatUniforms[86][0];
+                const float p = batch.Draws[2].Packet.VertexShader.FloatUniforms[86][3];
+                Require(z > 0.905F && z < 0.995F && p > 0.005F && p < 0.145F,
+                        "GH #107c camera zoom/pitch did not ramp smoothly after cutscene bars cleared");
+            }
+            for (unsigned f = 13U; f <= 18U; ++f) {
+                FeedCustomLowerFrame(stream, courseLower, f, {make3dPerspDraw(), upperCoins});
+                (void)fixture.Queue->TakePendingBatch();
+            }
+            FeedCustomLowerFrame(stream, courseLower, 19U, {make3dPerspDraw(), upperCoins});
+            {
+                const auto batch = fixture.Queue->TakePendingBatch();
+                const auto& draw3d = batch.Draws[2];
+                Require(Near(draw3d.Packet.VertexShader.FloatUniforms[86][0], 0.90F, 1e-4F) &&
+                            Near(draw3d.Packet.VertexShader.FloatUniforms[86][3], 0.15F, 1e-4F),
+                        "GH #107c camera zoom/pitch did not fully restore after cutscene exit");
+            }
+        }
         FeedCustomLowerFrame(stream, courseLower, 8U, {upperCoins});
         {
             const auto batch = fixture.Queue->TakePendingBatch();

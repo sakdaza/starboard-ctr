@@ -557,6 +557,11 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mDropUpperDraw = false;
     // This frame's upper pass drew the cutscene frame's top bar.
     bool mCutsceneBarsThisFrame = false;
+    // Previous frame's raw upper cutscene-bar flag (independent of lower scene
+    // hide rules) and smooth zoom restore factor [0, 1] when leaving a cutscene.
+    bool mLastUpperCutsceneBars = false;
+    float mCutsceneCameraZoomBlend = 1.0F;
+    static constexpr float kCutsceneCameraZoomRestoreStep = 0.125F;
     // This frame's upper pass drew a fullscreen telescope / cannon scope mask.
     bool mScopeOverlayThisFrame = false;
     // Smooth binocular / cannon scope Course HUD tuck-away transition:

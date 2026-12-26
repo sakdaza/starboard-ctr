@@ -1062,11 +1062,12 @@ void NativeA32WindowSession::PresentVisualFrame(
             // If FlushNativeDependencies already drew this frame's prefix into
             // presentationRenderTargetNamespace, keep the same scale for its suffix.
             const bool dependencyPrefixInPresentation =
-                skipNativeReplay && !visualInterpolationEnabled &&
+                skipNativeReplay &&
                 (currentVisualFrame->HasDependencyPrefixInNamespace(
                      presentationRenderTargetNamespace) ||
-                 (currentVisualFrame->DependencyExecutedThroughDraw
-                      .has_value() &&
+                 (!visualInterpolationEnabled &&
+                  currentVisualFrame->DependencyExecutedThroughDraw
+                       .has_value() &&
                   currentVisualFrame->DependencyExecutedNamespace == 0U &&
                   lastDependencyFlushNamespace ==
                       presentationRenderTargetNamespace));
@@ -1335,7 +1336,10 @@ void NativeA32WindowSession::PresentVisualFrame(
               }
               if (resynchronizeVisualNamespace &&
                   Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(
-                      *currentVisualFrame, sample)) {
+                      *currentVisualFrame, sample,
+                      skipNativeReplay &&
+                          currentVisualFrame->HasDependencyPrefixInNamespace(
+                              presentationRenderTargetNamespace))) {
                 preparedVisualTransition.Reset();
                 ++visualContinuityEpoch;
                 const auto temporalSample =
@@ -1779,11 +1783,12 @@ void NativeA32WindowSession::PresentVisualFrame(
                         kNativeDependencyRenderTargetNamespace);
                   }
                   const bool drainedPrefixInPresentation =
-                      skipNativeReplay && !visualInterpolationEnabled &&
+                      skipNativeReplay &&
                       (drainedCompletedFrame->HasDependencyPrefixInNamespace(
                            presentationRenderTargetNamespace) ||
-                       (drainedCompletedFrame->DependencyExecutedThroughDraw
-                            .has_value() &&
+                       (!visualInterpolationEnabled &&
+                        drainedCompletedFrame->DependencyExecutedThroughDraw
+                             .has_value() &&
                         drainedCompletedFrame->DependencyExecutedNamespace ==
                             0U &&
                         lastDependencyFlushNamespace ==
@@ -2313,7 +2318,7 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
     auto &process = *processStorage;
     const bool installLazyReadback = api.SupportsPicaRawCopyReadback();
     const uint64_t dependencyNamespace =
-        (skipNativeReplay && !visualInterpolationEnabled)
+        (skipNativeReplay && !guestInterpolationEnabled)
             ? kVisualInterpolationRenderTargetNamespace
             : kNativeDependencyRenderTargetNamespace;
     for (const auto &transfer : dependencySampleScratch.DisplayTransfers) {

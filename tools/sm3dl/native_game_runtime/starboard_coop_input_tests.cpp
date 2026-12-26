@@ -297,18 +297,24 @@ void TestPauseAndReserveItemParity() {
     CHECK(!AnyJoinedCoopPortTriggersPause());
 }
 
-// Akokoo rc.9 item 2: the console's pairing screen offers Player 1 plus the
-// co-op ports (2 for SM3DL), and the full eight when co-op is off.
+// GBAtemp #6 & Akokoo rc.9 item 2: the console's pairing screen caps slots to
+// the title's supported player count (default 2P instead of SDL2's hardcoded 8
+// when co-op is off, or 1 + extraPorts when co-op is active).
 void TestSupportedNpadPlayers() {
-    CHECK(StarboardCtr::CoopSupportedNpadPlayers(0U) == StarboardCtr::kSwitchNpadMaxPlayers);
+    CHECK(StarboardCtr::kSwitchNpadDefaultMaxPlayers == 2U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(0U) == 2U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(0U, 1U) == 1U);
+    CHECK(StarboardCtr::CoopSupportedNpadPlayers(0U, StarboardCtr::kSwitchNpadMaxPlayers) ==
+          StarboardCtr::kSwitchNpadMaxPlayers);
     CHECK(StarboardCtr::kSwitchNpadMaxPlayers == 8U);
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(1U) == 2U);
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(2U) == 3U);
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(StarboardCtr::kCoopMaxExtraPorts) == 1U + StarboardCtr::kCoopMaxExtraPorts);
     CHECK(StarboardCtr::CoopSupportedNpadPlayers(99U) == 1U + StarboardCtr::kCoopMaxExtraPorts);
+    static_assert(StarboardCtr::CoopSupportedNpadPlayers(0U) == 2U, "co-op off defaults to 2 pairing slots instead of 8");
     static_assert(StarboardCtr::CoopSupportedNpadPlayers(1U) == 2U, "SM3DL co-op offers exactly two pairing slots");
     // SDL2's SWITCH_UpdateControllerSupport hardcodes player_count_max = 8:
-    // ClampSwitchControllerSupportPlayerCounts must clamp it to 2 during co-op.
+    // ClampSwitchControllerSupportPlayerCounts clamps it to 2 for both co-op on (1 extra) and default co-op off.
     int8_t minP = 0;
     int8_t maxP = 8;
     StarboardCtr::ClampSwitchControllerSupportPlayerCounts(1U, minP, maxP);
@@ -320,7 +326,11 @@ void TestSupportedNpadPlayers() {
     minP = 0;
     maxP = 8;
     StarboardCtr::ClampSwitchControllerSupportPlayerCounts(0U, minP, maxP);
-    CHECK(minP == 0 && maxP == 8);
+    CHECK(minP == 0 && maxP == 2);
+    minP = 0;
+    maxP = 8;
+    StarboardCtr::ClampSwitchControllerSupportPlayerCounts(0U, minP, maxP, 1U);
+    CHECK(minP == 0 && maxP == 1);
 }
 
 } // namespace

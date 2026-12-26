@@ -500,28 +500,74 @@ struct PicaRect {
     bool operator==(const PicaRect&) const = default;
 };
 
+// Maxwell GM20B HwCompression (CBC) tile alignment for partial DRS clears
+// across 1x/2x/4x/8x 32bpp color and Z24S8 surfaces (64x16 pixels = exact
+// integer multiple of 16x16 ROP tiles and 1x..8x MSAA GOB boundaries).
+inline constexpr uint32_t kMaxwellCompClearAlignX = 64U;
+inline constexpr uint32_t kMaxwellCompClearAlignY = 16U;
+
+[[nodiscard]] constexpr PicaRect PlanPicaAlignedClearRect(bool hwCompressed,
+                                                          uint32_t x0,
+                                                          uint32_t y0,
+                                                          uint32_t x1,
+                                                          uint32_t y1,
+                                                          uint32_t allocWidth,
+                                                          uint32_t allocHeight) noexcept {
+    if (allocWidth == 0U || allocHeight == 0U) {
+        return {};
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+    }
+    uint32_t cx0 = x0 < allocWidth ? x0 : allocWidth;
+    uint32_t cy0 = y0 < allocHeight ? y0 : allocHeight;
+    uint32_t cx1 = x1 < allocWidth ? x1 : allocWidth;
+    uint32_t cy1 = y1 < allocHeight ? y1 : allocHeight;
+    if (hwCompressed) {
+        cx0 &= ~(kMaxwellCompClearAlignX - 1U);
+        cy0 &= ~(kMaxwellCompClearAlignY - 1U);
+        cx1 = std::min<uint32_t>(allocWidth,
+                                 (cx1 + kMaxwellCompClearAlignX - 1U) & ~(kMaxwellCompClearAlignX - 1U));
+        cy1 = std::min<uint32_t>(allocHeight,
+                                 (cy1 + kMaxwellCompClearAlignY - 1U) & ~(kMaxwellCompClearAlignY - 1U));
+    }
+    if (cx1 <= cx0 || cy1 <= cy0) {
+        return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+    }
+    return {static_cast<int32_t>(cx0), static_cast<int32_t>(cy0),
+            static_cast<int32_t>(cx1 - cx0), static_cast<int32_t>(cy1 - cy0)};
+}
+
 // Clear scissor for ApplyPicaColorFill / ClearPicaRenderTarget: when Maxwell
-// HwCompression is enabled on the target, clear the FULL allocation so partial
-// or unaligned DRS sub-rect clears cannot leave stale C32_2CRA compression tags
-// outside target.Extent. Uncompressed targets clear target.Extent as before.
+// HwCompression is enabled on the target, align the active DRS sub-rectangle
+// outward to 64x16 compression-tile boundaries inside Alloc (falling back to
+// full Alloc if Extent is unset) so DRS below 4.5x never wastes fill bandwidth
+// clearing unused pixels while keeping C32_2CRA CBC tags coherent.
 [[nodiscard]] constexpr PicaRect PlanPicaColorClearRect(bool hwCompressed,
                                                         uint32_t extentWidth,
                                                         uint32_t extentHeight,
                                                         uint32_t allocWidth,
                                                         uint32_t allocHeight) noexcept {
     if (hwCompressed && allocWidth > 0U && allocHeight > 0U) {
-        return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+        if (extentWidth == 0U || extentHeight == 0U) {
+            return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+        }
+        return PlanPicaAlignedClearRect(true, 0U, 0U, extentWidth, extentHeight, allocWidth, allocHeight);
     }
     return {0, 0, static_cast<int32_t>(extentWidth), static_cast<int32_t>(extentHeight)};
 }
 
 // Depth-buffer clear scissor rectangle: clear only the active DRS sub-rectangle
-// (matching paired target.Extent) instead of the full 1080p Z24S8 allocation
-// when dynamic resolution is active (falls back to alloc when active is unset).
+// (matching paired target.Extent), aligned outward to 64x16 Maxwell CBC tile
+// boundaries when HwCompression is enabled on the depth target.
 [[nodiscard]] constexpr PicaRect PlanPicaDepthClearRect(uint32_t allocWidth, uint32_t allocHeight,
-                                                        uint32_t activeWidth, uint32_t activeHeight) noexcept {
+                                                        uint32_t activeWidth, uint32_t activeHeight,
+                                                        bool hwCompressed = false) noexcept {
     const uint32_t w = (activeWidth > 0U && activeWidth < allocWidth) ? activeWidth : allocWidth;
     const uint32_t h = (activeHeight > 0U && activeHeight < allocHeight) ? activeHeight : allocHeight;
+    if (hwCompressed) {
+        return PlanPicaAlignedClearRect(true, 0U, 0U, w, h, allocWidth, allocHeight);
+    }
     return {0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
 }
 
@@ -965,6 +1011,90 @@ struct PicaTransferPlan {
     plan.Flip = PicaTransferFlipFromFlags(transfer.Flags);
     plan.Valid = plan.SourceWidth > 0U && plan.SourceHeight > 0U;
     return plan;
+}
+
+// Computes the exact host texel rectangle read from a source render target by a
+// display transfer (accounting for SourceY, SourceWidth/Height, and optional
+// ScanoutCrop + Flip). Used on 256x416 padded top targets to trim unused 16px
+// overscan padding from MSAA resolves without ever clipping active content.
+[[nodiscard]] constexpr PicaRect PlanPicaTransferReadRect(
+    const PicaTransferPlan& plan, uint32_t targetExtentWidth, uint32_t targetExtentHeight,
+    uint16_t cropX = 0U, uint16_t cropY = 0U, uint16_t cropW = 0U, uint16_t cropH = 0U) noexcept {
+    if (!plan.Valid || targetExtentWidth == 0U || targetExtentHeight == 0U) {
+        return {};
+    }
+    uint32_t x0 = 0U;
+    uint32_t y0 = plan.SourceY;
+    uint32_t x1 = std::min<uint32_t>(plan.SourceWidth, targetExtentWidth);
+    uint32_t y1 = std::min<uint32_t>(plan.SourceY + plan.SourceHeight, targetExtentHeight);
+    const bool hasCrop =
+        plan.OutputWidth > 0U && plan.OutputHeight > 0U && cropW > 0U && cropH > 0U &&
+        static_cast<uint32_t>(cropX) + cropW <= plan.OutputWidth &&
+        static_cast<uint32_t>(cropY) + cropH <= plan.OutputHeight &&
+        (cropX != 0U || cropY != 0U || cropW != plan.OutputWidth || cropH != plan.OutputHeight);
+    if (hasCrop) {
+        const uint32_t vFirst = plan.Flip ? (plan.OutputHeight - cropY - cropH) : cropY;
+        const uint32_t cx0 = static_cast<uint32_t>(
+            (static_cast<uint64_t>(cropX) * plan.SourceWidth) / plan.OutputWidth);
+        const uint32_t cx1 = static_cast<uint32_t>(
+            (static_cast<uint64_t>(cropX + cropW) * plan.SourceWidth + plan.OutputWidth - 1U) /
+            plan.OutputWidth);
+        const uint32_t cy0 = static_cast<uint32_t>(
+            (static_cast<uint64_t>(vFirst) * plan.SourceHeight) / plan.OutputHeight);
+        const uint32_t cy1 = static_cast<uint32_t>(
+            (static_cast<uint64_t>(vFirst + cropH) * plan.SourceHeight + plan.OutputHeight - 1U) /
+            plan.OutputHeight);
+        x0 = std::min<uint32_t>(cx0, targetExtentWidth);
+        x1 = std::min<uint32_t>(cx1, targetExtentWidth);
+        y0 = std::min<uint32_t>(plan.SourceY + cy0, targetExtentHeight);
+        y1 = std::min<uint32_t>(plan.SourceY + cy1, targetExtentHeight);
+    }
+    if (x1 <= x0 || y1 <= y0) {
+        return {};
+    }
+    return {static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+            static_cast<int32_t>(x1 - x0), static_cast<int32_t>(y1 - y0)};
+}
+
+// Computes the exact sub-rectangle to resolve from 2DMS ColorMsaa -> 1x Color
+// via dkCmdBufBlitImage(..., DkBlitFlag_FilterLinear, 0). Restricts resolves to
+// active DRS Extent (honoring SsaaHalfX content width and optional tracked
+// 256x416 overscan bounds unioned with MSAA drawn viewport bounds + 4px guard
+// margin), clamped strictly inside [0, allocWidth) x [0, allocHeight).
+[[nodiscard]] constexpr PicaRect PlanPicaMsaaResolveRect(
+    uint32_t contentWidth, uint32_t extentHeight,
+    uint32_t allocWidth, uint32_t allocHeight,
+    bool fullExtent = false,
+    const PicaRect* primaryTransferRect = nullptr,
+    const PicaRect* drawnBoundsRect = nullptr) noexcept {
+    if (allocWidth == 0U || allocHeight == 0U) {
+        return {};
+    }
+    const uint32_t maxW = (contentWidth > 0U && contentWidth < allocWidth) ? contentWidth : allocWidth;
+    const uint32_t maxH = (extentHeight > 0U && extentHeight < allocHeight) ? extentHeight : allocHeight;
+    if (fullExtent || primaryTransferRect == nullptr ||
+        primaryTransferRect->Width <= 0 || primaryTransferRect->Height <= 0) {
+        return {0, 0, static_cast<int32_t>(maxW), static_cast<int32_t>(maxH)};
+    }
+    constexpr int32_t kGuardPx = 4;
+    int32_t rx0 = std::max<int32_t>(0, primaryTransferRect->X - kGuardPx);
+    int32_t ry0 = std::max<int32_t>(0, primaryTransferRect->Y - kGuardPx);
+    int32_t rx1 = std::min<int32_t>(static_cast<int32_t>(maxW),
+                                    primaryTransferRect->X + primaryTransferRect->Width + kGuardPx);
+    int32_t ry1 = std::min<int32_t>(static_cast<int32_t>(maxH),
+                                    primaryTransferRect->Y + primaryTransferRect->Height + kGuardPx);
+    if (drawnBoundsRect != nullptr && drawnBoundsRect->Width > 0 && drawnBoundsRect->Height > 0) {
+        rx0 = std::min<int32_t>(rx0, std::max<int32_t>(0, drawnBoundsRect->X));
+        ry0 = std::min<int32_t>(ry0, std::max<int32_t>(0, drawnBoundsRect->Y));
+        rx1 = std::max<int32_t>(rx1, std::min<int32_t>(static_cast<int32_t>(maxW),
+                                                       drawnBoundsRect->X + drawnBoundsRect->Width));
+        ry1 = std::max<int32_t>(ry1, std::min<int32_t>(static_cast<int32_t>(maxH),
+                                                       drawnBoundsRect->Y + drawnBoundsRect->Height));
+    }
+    if (rx1 <= rx0 || ry1 <= ry0) {
+        return {0, 0, static_cast<int32_t>(maxW), static_cast<int32_t>(maxH)};
+    }
+    return {rx0, ry0, rx1 - rx0, ry1 - ry0};
 }
 
 // Whether a plain (non-TextureCopy, non-CopyDisplayTransfer) PICA display

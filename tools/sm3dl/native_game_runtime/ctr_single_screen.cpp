@@ -472,6 +472,8 @@ void CtrSingleScreenComposer::Reset() {
     mDropUpperDraw = false;
     mUpperFlatCandidate = false;
     mCutsceneBarsThisFrame = false;
+    mLastUpperCutsceneBars = false;
+    mCutsceneCameraZoomBlend = 1.0F;
     mScopeOverlayThisFrame = false;
     mScopeHudHideProgress = 0.0F;
     mScopeExitHoldFrames = 0U;
@@ -2133,14 +2135,20 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             const bool inCourseCameraScene =
                 mUpperScene == CtrSingleScreenScene::Course ||
                 mUpperScene == CtrSingleScreenScene::Pause;
+            const bool cutsceneBarsActive =
+                mCutsceneBarsThisFrame || mLastUpperCutsceneBars ||
+                mLastCutsceneBars.load(std::memory_order_relaxed);
             const bool applyCourseCamera =
-                inCourseCameraScene &&
+                inCourseCameraScene && !cutsceneBarsActive &&
                 !CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) && !coinShinePiece;
+            const float zoomBlend = applyCourseCamera ? mCutsceneCameraZoomBlend : 0.0F;
+            const float targetCamZoom = mCourseCameraZoom.load(std::memory_order_relaxed);
+            const float targetCamPitch = mCourseCameraPitch.load(std::memory_order_relaxed);
             const float camZoom = applyCourseCamera
-                                      ? mCourseCameraZoom.load(std::memory_order_relaxed)
+                                      ? (1.0F + (targetCamZoom - 1.0F) * zoomBlend)
                                       : 1.0F;
             const float camPitch = applyCourseCamera
-                                       ? mCourseCameraPitch.load(std::memory_order_relaxed)
+                                       ? (targetCamPitch * zoomBlend)
                                        : 0.0F;
             if (!wide && camZoom == 1.0F && camPitch == 0.0F) return;
             // Stretched over the widened target; the row of the presented
@@ -3564,6 +3572,12 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     // it was always false and the hints stayed over cutscenes).
     mLastCutsceneBars.store(mCutsceneBarsThisFrame && CtrSingleScreenSceneHidesUnderCutsceneBars(mScene),
                             std::memory_order_relaxed);
+    mLastUpperCutsceneBars = mCutsceneBarsThisFrame;
+    if (mCutsceneBarsThisFrame) {
+        mCutsceneCameraZoomBlend = 0.0F;
+    } else if (mCutsceneCameraZoomBlend < 1.0F) {
+        mCutsceneCameraZoomBlend = std::min(1.0F, mCutsceneCameraZoomBlend + kCutsceneCameraZoomRestoreStep);
+    }
     mCutsceneBarsThisFrame = false;
     mLastScopeOverlay.store(mScopeOverlayThisFrame, std::memory_order_relaxed);
     const CtrSingleScreenScene nextSceneForScope = mForcedScene.value_or(shown);

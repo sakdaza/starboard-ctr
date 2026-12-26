@@ -4174,12 +4174,17 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
                                                 Deko3dImageSurfaceRole::MailboxImage),
           "mailbox HwCompression defaults OFF and stays docked-only unless forced");
 
-  // 5. Full-alloc clear rect when HwCompression is active, extent rect otherwise.
+  // 5. 64x16 Maxwell CBC-aligned partial DRS clear rect when HwCompression is
+  //    active (falling back to full Alloc if Extent is unset), extent rect otherwise.
   const auto compClear = PlanPicaColorClearRect(true, 900U, 1500U, 1080U, 1800U);
+  const auto compClamped = PlanPicaColorClearRect(true, 1050U, 1795U, 1080U, 1800U);
+  const auto compUnset = PlanPicaColorClearRect(true, 0U, 0U, 1080U, 1800U);
   const auto rawClear = PlanPicaColorClearRect(false, 900U, 1500U, 1080U, 1800U);
-  Require(compClear == Fast::Deko3d::PicaRect{0, 0, 1080, 1800} &&
+  Require(compClear == Fast::Deko3d::PicaRect{0, 0, 960, 1504} &&
+              compClamped == Fast::Deko3d::PicaRect{0, 0, 1080, 1800} &&
+              compUnset == Fast::Deko3d::PicaRect{0, 0, 1080, 1800} &&
               rawClear == Fast::Deko3d::PicaRect{0, 0, 900, 1500},
-          "compressed color clears cover full target allocation; uncompressed clears cover extent");
+          "compressed color clears align DRS extent outward to 64x16 CBC tiles inside Alloc; uncompressed clears cover extent");
 
   // 6. DRS FxaaAlt clear fires on BOTH shrink AND grow (any scale change).
   Require(ShouldClearFxaaAltOnDrsChange(3.75F, 4.50F, true) &&
@@ -4204,12 +4209,14 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
               ShouldEmitPreSubmitCompressedBarrier(true),
           "GM20B ROP->TEX and 2D-blit barriers unconditionally use DkBarrier_Full, and pre-submit emits WFI on any dirty RT");
 
-  // 8. Active DRS depth-clear scissor rect and blackout post-FX skip.
+  // 8. Active DRS depth-clear scissor rect (including 64x16 CBC alignment) and blackout post-FX skip.
   Require(PlanPicaDepthClearRect(1080U, 1920U, 600U, 1067U) == Fast::Deko3d::PicaRect{0, 0, 600, 1067} &&
+              PlanPicaDepthClearRect(1080U, 1920U, 600U, 1067U, true) == Fast::Deko3d::PicaRect{0, 0, 640, 1072} &&
               PlanPicaDepthClearRect(1080U, 1920U, 0U, 0U) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
+              PlanPicaDepthClearRect(1080U, 1920U, 0U, 0U, true) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
               PlanPicaDepthClearRect(1080U, 1920U, 1200U, 2000U) == Fast::Deko3d::PicaRect{0, 0, 1080, 1920} &&
               !ShouldSkipBlackoutPostEffects(false) && ShouldSkipBlackoutPostEffects(true),
-          "depth clear scissors strictly to active DRS extent and solid blackouts skip bloom/AO post-FX");
+          "depth clear scissors strictly to active DRS extent (64x16-aligned when CBC) and solid blackouts skip bloom/AO post-FX");
 
   // 9. Mid-frame texture/LUT uploads and descriptor writes MUST always
   //    invalidate L2Cache alongside Image/Descriptors so GpuCached Stream
@@ -4614,21 +4621,44 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               "dynamic 4x atlas slot pool memory never grows across repeated mutations");
     }
 
-    // Level transition to a new guest address with identical 4096x4096 extent
-    // on a subsequent frame reuses the existing 4096x4096 slot 0 in place.
+    // BUG-2 regression: 1-frame reuse/takeover/eviction MUST be refused so
+    // Frame N-1 Subch-0 TEX reads never race Subch-4 writes or slot retirement;
+    // reuse/eviction is only allowed once >= kPicaScaleForceDynamicIdleFrames (2)
+    // frames have elapsed.
+    static_assert(kPicaScaleForceDynamicIdleFrames == 2U);
+    Require(!PicaScaleForceDynamicSlotPool::IsSlotIdleForReuse(115U, 115U) &&
+                !PicaScaleForceDynamicSlotPool::IsSlotIdleForReuse(115U, 116U) &&
+                PicaScaleForceDynamicSlotPool::IsSlotIdleForReuse(115U, 117U),
+            "dynamic ScaleForce slot requires >= 2 completed frames before takeover/eviction");
     const PicaScaleForceDynamicKey nextLevelKey{0x18500000U, 1024U, 1024U, 13U};
+    const auto tooSoonSameDim =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 116U, 4096U, 4096U, kAtlas4xBytes);
+    Require(tooSoonSameDim.Action == PicaScaleForceSlotAction::Unavailable &&
+                pool.FindEvictableIdleSlot(116U) == kPicaScaleForceDynamicMaxSlots,
+            "1-frame-old 64 MiB dynamic ScaleForce slot refuses same-dim takeover and eviction");
+
+    // Level transition to a new guest address with identical 4096x4096 extent
+    // once >= 2 frames have elapsed reuses the existing 4096x4096 slot 0 in place.
     const auto transition = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, 4096U, 4096U, kAtlas4xBytes);
     Require(transition.Action == PicaScaleForceSlotAction::ReuseInPlace && transition.SlotIndex == 0U &&
                 pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
             "same-size docked 4x dynamic atlas at a new address reuses idle slot 0 with zero churn");
 
-    // Undocking (docked 4096x4096 -> handheld 2048x2048) cleanly replaces idle
+    // 1 frame after frame 200 (frame 201), slot 0 is still in flight on the GPU:
+    // undocking replacement MUST be refused (budget 72 MiB cannot fit 64 + 16 MiB).
+    const auto undockTooSoon =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
+    Require(undockTooSoon.Action == PicaScaleForceSlotAction::Unavailable &&
+                pool.FindEvictableIdleSlot(201U) == kPicaScaleForceDynamicMaxSlots,
+            "undocking refuses to evict 1-frame-old in-flight 64 MiB slot");
+
+    // Once >= 2 frames have elapsed (frame 202), undocking cleanly replaces idle
     // slot 0 and reclaims 48 MiB of VRAM.
-    const auto undock = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
+    const auto undock = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U, kAtlas2xBytes);
     Require(undock.Action == PicaScaleForceSlotAction::AllocateNew && undock.SlotIndex == 0U &&
                 undock.ReplacesExistingAllocation,
-            "undocking replaces idle 64 MiB 4x slot with 16 MiB 2x slot");
-    pool.CommitAllocation(undock.SlotIndex, nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U,
+            "undocking replaces >=2-frame-idle 64 MiB 4x slot with 16 MiB 2x slot");
+    pool.CommitAllocation(undock.SlotIndex, nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U,
                           kAtlas2xBytes);
     Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
             "dynamic pool shrinks to 16 MiB after undocking");
@@ -4637,23 +4667,27 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     // instead of clobbering active slot 0.
     const PicaScaleForceDynamicKey secondSameFrameKey{0x18900000U, 1024U, 1024U, 13U};
     const auto second =
-        pool.Acquire(secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
+        pool.Acquire(secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U, kAtlas2xBytes);
     Require(second.Action == PicaScaleForceSlotAction::AllocateNew && second.SlotIndex == 1U &&
                 !second.ReplacesExistingAllocation,
             "second simultaneous handheld 2x atlas in same frame allocates slot 1");
-    pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U,
+    pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U,
                           kAtlas2xBytes);
     Require(pool.AllocatedSlots() == 2U && pool.TotalBytes() == 2U * kAtlas2xBytes,
             "two concurrent handheld 2048x2048 slots occupy 32 MiB inside 72 MiB budget");
 
-    // Touching slot 0 via its L1 LastUsedFrame pointer protects it from eviction on frame 202.
-    *pool.MutableLastUsedFrame(0U) = 202U;
-    Require(pool.FindEvictableIdleSlot(202U) == 1U,
-            "L1-touched slot 0 stays protected while idle slot 1 is evictable");
+    // On frame 203 (only 1 frame elapsed), neither slot is evictable.
+    Require(pool.FindEvictableIdleSlot(203U) == kPicaScaleForceDynamicMaxSlots,
+            "1-frame-old dynamic ScaleForce slots stay non-evictable");
+    // Touching slot 0 via its L1 LastUsedFrame pointer protects it from eviction on frame 204
+    // while 2-frame-idle slot 1 becomes evictable.
+    *pool.MutableLastUsedFrame(0U) = 204U;
+    Require(pool.FindEvictableIdleSlot(204U) == 1U,
+            "L1-touched slot 0 stays protected while >=2-frame-idle slot 1 is evictable");
 
     // InvalidateSlotContent forces a re-render on the next acquisition of the same hash.
     pool.InvalidateSlotContent(0U);
-    const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 203U, 2048U, 2048U, kAtlas2xBytes);
+    const auto reRender = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 205U, 2048U, 2048U, kAtlas2xBytes);
     Require(reRender.Action == PicaScaleForceSlotAction::ReuseInPlace && reRender.SlotIndex == 0U,
             "invalidated dynamic slot re-renders on next acquisition even for identical hash");
 
@@ -6011,7 +6045,147 @@ void TestPass2HardwareHitchKillersAndZeroLossPost() {
   }
 }
 
+void TestMsaaPerfOptimizationsAndSafetyGuards() {
+  using namespace Fast::Deko3d;
+
+  // 1. Deko3dCheckpointRing wrap-around preserves the newest 16 checkpoints in FIFO order.
+  {
+    Deko3dCheckpointRing<16U> ring;
+    Require(ring.Size() == 0U && ring.TotalCount() == 0U, "fresh checkpoint ring starts empty");
+    for (uint64_t i = 0U; i < 20U; ++i) {
+      ring.Push("cp", i, i * 10U, 100U + i, 200U + i);
+    }
+    Require(ring.Size() == 16U && ring.TotalCount() == 20U, "checkpoint ring saturates at capacity 16");
+    for (size_t i = 0U; i < ring.Size(); ++i) {
+      const auto e = ring.At(i);
+      Require(e.A == 4U + i && e.B == (4U + i) * 10U &&
+                  e.Frame == 104U + i && e.Submit == 204U + i,
+              "checkpoint ring yields oldest-to-newest entries after wrap-around");
+    }
+    ring.Reset();
+    Require(ring.Size() == 0U && ring.TotalCount() == 0U, "checkpoint ring Reset() clears state");
+  }
+
+  // 2. Depth / DepthMsaa HwCompression (CBC) policy: enabled strictly on top-screen
+  //    targets when FB compression is active AND depth sampling (AO / depth-CAS) is off.
+  {
+    Require(ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, false, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, true, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, false, false) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, true, false, false, true) &&
+                ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, false, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, true, true),
+            "Depth/DepthMsaa HwCompression enables only on top-screen targets when !depthSamplingEnabled");
+  }
+
+  // 3. MSAA sub-rect resolve planner (DRS sub-rect, SsaaHalfX, 256x416 overscan trim, fullExtent).
+  {
+    // DRS sub-rect (720x1200 inside 1080x1920 Alloc): resolves strictly active Extent.
+    const PicaRect drsRect = PlanPicaMsaaResolveRect(720U, 1200U, 1080U, 1920U);
+    Require(drsRect == PicaRect{0, 0, 720, 1200},
+            "MSAA resolve clamps strictly to active DRS Extent instead of full Alloc");
+
+    // 512x400 SsaaHalfX (contentWidth 1080 inside 1152x1920 Alloc): skips 72px stride padding.
+    const PicaRect halfXRect = PlanPicaMsaaResolveRect(1080U, 1920U, 1152U, 1920U);
+    Require(halfXRect == PicaRect{0, 0, 1080, 1920},
+            "MSAA resolve honors SsaaHalfX active content width");
+
+    // 256x416 padded top target (1152x1997 docked) with SourceY=77 (top 240x400 transfer):
+    // PlanPicaTransferReadRect computes exact read rect, PlanPicaMsaaResolveRect adds 4px guard
+    // and unions with drawn bounds without clipping.
+    PicaTransferPlan nsmb2Plan{};
+    nsmb2Plan.Valid = true;
+    nsmb2Plan.OutputWidth = 240U;
+    nsmb2Plan.OutputHeight = 400U;
+    nsmb2Plan.SourceY = 77U;
+    nsmb2Plan.SourceWidth = 1080U;
+    nsmb2Plan.SourceHeight = 1920U;
+    const PicaRect readRect = PlanPicaTransferReadRect(nsmb2Plan, 1152U, 1997U);
+    Require(readRect == PicaRect{0, 77, 1080, 1920},
+            "PlanPicaTransferReadRect tracks exact 256x416 SourceY=77 transfer rect");
+    const PicaRect trimmed = PlanPicaMsaaResolveRect(1152U, 1997U, 1152U, 1997U, false, &readRect, nullptr);
+    Require(trimmed == PicaRect{0, 73, 1084, 1924},
+            "256x416 MSAA resolve trims dead overscan strip with 4px guard clamped to extent");
+
+    // SourceY=0 layout with slightly wider drawn bounds: drawn bounds are preserved via union.
+    const PicaRect readY0{0, 0, 1080, 1920};
+    const PicaRect drawn{0, 0, 1096, 1936};
+    const PicaRect unioned = PlanPicaMsaaResolveRect(1152U, 1997U, 1152U, 1997U, false, &readY0, &drawn);
+    Require(unioned == PicaRect{0, 0, 1096, 1936},
+            "256x416 MSAA resolve unions tracked drawn bounds so active geometry is never clipped");
+
+    // fullExtent override (raw copy / direct RTT snapshot) always resolves full content extent.
+    const PicaRect full = PlanPicaMsaaResolveRect(1152U, 1997U, 1152U, 1997U, true, &readRect, &drawn);
+    Require(full == PicaRect{0, 0, 1152, 1997},
+            "fullExtent override resolves full target extent for raw copies and direct RTT snapshots");
+  }
+
+  // 4. Lazy 3D MSAA state machine: clear-only / 2D-only / <=320 lower passes incur
+  //    0 MSAA clears and 0 MSAA resolves; top-screen 3D passes incur exactly 1 resolve.
+  {
+    // Clear-only wipe frame: 0 MSAA clears, 0 resolves, 1 deferred 1x clear materialized at present.
+    PicaTargetLazyMsaaState wipe{};
+    wipe.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(wipe);
+    Require(wipe.MsaaClearCount == 0U && wipe.Color1xClearCount == 0U && !wipe.Active,
+            "deferred color clear emits zero GPU clears before draws or transfer");
+    const bool wipeResolved = PicaTargetLazyMsaaConsumeResolveOrClear(wipe, true);
+    Require(!wipeResolved && wipe.ResolveCount == 0U && wipe.MsaaClearCount == 0U &&
+                wipe.Color1xClearCount == 1U,
+            "clear-only frame materializes 1x clear only with zero MSAA clear or resolve");
+
+    // Pure 2D top screen (e.g. menu/title): 0 MSAA clears, 0 resolves, 1x clear + 1x draws.
+    PicaTargetLazyMsaaState pure2d{};
+    pure2d.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(pure2d);
+    PicaTargetLazyMsaaOnDraw(pure2d, /*is3dWorld=*/false, 416U, 400.0F);
+    PicaTargetLazyMsaaOnDraw(pure2d, /*is3dWorld=*/false, 416U, 400.0F);
+    const bool pure2dResolved = PicaTargetLazyMsaaConsumeResolveOrClear(pure2d, true);
+    Require(!pure2dResolved && pure2d.ResolveCount == 0U && pure2d.MsaaClearCount == 0U &&
+                pure2d.Color1xClearCount == 1U && pure2d.SeedBlitCount == 0U,
+            "pure 2D frame runs strictly at 1x with zero MSAA clears or resolves");
+
+    // Shared-target 256x320 lower screen pass (e.g. NSMB2 180b8000): even if draws
+    // look 3D, viewportHeight <= 320 stays 1x with 0 MSAA clears and 0 resolves!
+    PicaTargetLazyMsaaState lowerShared{};
+    lowerShared.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(lowerShared);
+    PicaTargetLazyMsaaOnDraw(lowerShared, /*is3dWorld=*/true, 416U, 320.0F);
+    PicaTargetLazyMsaaOnDraw(lowerShared, /*is3dWorld=*/false, 416U, 320.0F);
+    const bool lowerResolved = PicaTargetLazyMsaaConsumeResolveOrClear(lowerShared, true);
+    Require(!lowerResolved && lowerShared.ResolveCount == 0U && lowerShared.MsaaClearCount == 0U &&
+                lowerShared.Color1xClearCount == 1U && lowerShared.SeedBlitCount == 0U,
+            "shared-target <=320 bottom-screen pass bypasses MSAA completely (0 clears, 0 resolves)");
+
+    // Top-screen 3D world pass followed by 2D HUD split: 1 MSAA clear, 0 1x clears, 1 resolve!
+    PicaTargetLazyMsaaState top3d{};
+    top3d.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(top3d);
+    PicaTargetLazyMsaaOnDraw(top3d, /*is3dWorld=*/true, 416U, 400.0F);
+    PicaTargetLazyMsaaOnDraw(top3d, /*is3dWorld=*/true, 416U, 400.0F);
+    const bool hudSplitResolved = PicaTargetLazyMsaaConsumeResolveOrClear(top3d, true);
+    PicaTargetLazyMsaaOnDraw(top3d, /*is3dWorld=*/false, 416U, 400.0F); // HUD at 1x
+    const bool xferResolved = PicaTargetLazyMsaaConsumeResolveOrClear(top3d, false);
+    Require(hudSplitResolved && !xferResolved && top3d.ResolveCount == 1U &&
+                top3d.MsaaClearCount == 1U && top3d.Color1xClearCount == 0U && top3d.SeedBlitCount == 0U,
+            "top-screen 3D + 2D HUD frame performs exactly 1 MSAA clear and 1 MSAA resolve");
+
+    // 2D backdrop BEFORE 3D world geometry: 1x clear + 1x backdrop -> seed blit to MSAA -> 1 resolve!
+    PicaTargetLazyMsaaState backdrop3d{};
+    backdrop3d.Samples = 4U;
+    PicaTargetLazyMsaaNoteColorClear(backdrop3d);
+    PicaTargetLazyMsaaOnDraw(backdrop3d, /*is3dWorld=*/false, 400U, 400.0F);
+    PicaTargetLazyMsaaOnDraw(backdrop3d, /*is3dWorld=*/true, 400U, 400.0F);
+    const bool backdropResolved = PicaTargetLazyMsaaConsumeResolveOrClear(backdrop3d, true);
+    Require(backdropResolved && backdrop3d.ResolveCount == 1U && backdrop3d.MsaaClearCount == 0U &&
+                backdrop3d.Color1xClearCount == 1U && backdrop3d.SeedBlitCount == 1U,
+            "2D backdrop before 3D world seeds MSAA cleanly from 1x ColorView before resolving once");
+  }
+}
+
 int main() {
+  TestMsaaPerfOptimizationsAndSafetyGuards();
   TestPass2HardwareHitchKillersAndZeroLossPost();
   TestDeko3dConfigDirIndex();
   TestSuperWave3VisualParityAndShaderBytecodeAudit();

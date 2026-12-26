@@ -2704,6 +2704,12 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                                 dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
                             }
                         }
+                        // Order Subch-4 copy-engine writes behind any in-flight
+                        // Subch-0 TEX reads on this live dynamic source image
+                        // (Frame N-1 ScaleForce pass may still be sampling it).
+                        dkCmdBufBarrier(mDevice->Cmd(), DkBarrier_Full, 0U);
+                        mDevice->ClearRenderTargetDirty();
+                        mDevice->ClearCompressedTargetDirty();
                         offset = 0U;
                         for (const DirtyAtlasRect& r : mDirtyAtlasPlanScratch.DirtyRects) {
                             offset = AlignUp(offset, kStagingAlignment);
@@ -2850,6 +2856,13 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
         }
     }
+    static_assert(kPicaScaleForceDynamicIdleFrames == kFramesInFlight,
+                  "ScaleForce dynamic slot retirement must match Device::kFramesInFlight");
+    // Drain prior Subch-0 TEX reads on this live dynamic source image before
+    // Subch-4 copy-engine overwrites it in place.
+    dkCmdBufBarrier(mDevice->Cmd(), DkBarrier_Full, 0U);
+    mDevice->ClearRenderTargetDirty();
+    mDevice->ClearCompressedTargetDirty();
     DkImageView srcView;
     dkImageViewDefaults(&srcView, &src.Image);
     srcView.mipLevelOffset = 0U;
@@ -4255,6 +4268,9 @@ DkResHandle PicaResources::UploadReplacement(
     if (!bypassUploadCapBase &&
         !AllowsReplacementTextureUpload(usedBytesThisFrame, srcBaseBytes, replacementBytesPerFrame,
                                         usedUploadNsThisFrame, replacementUploadBudgetNs)) {
+        if (mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U) {
+            mOptionalUploadDeferredThisFrame = true;
+        }
         NoteReplacementUploadDeferredThisFrame();
         return 0U;
     }
@@ -4369,6 +4385,9 @@ DkResHandle PicaResources::UploadReplacement(
     if (!bypassUploadCap &&
         !AllowsReplacementTextureUpload(usedBytesFull, stagingBytes, replacementBytesPerFrame,
                                         usedUploadNsThisFrame, replacementUploadBudgetNs)) {
+        if (mReplacementBytesThisFrame == 0U && mReplacementUploadNsThisFrame == 0U) {
+            mOptionalUploadDeferredThisFrame = true;
+        }
         NoteReplacementUploadDeferredThisFrame();
         return 0U; // the native texture is drawn this frame; the next frames upload it
     }
