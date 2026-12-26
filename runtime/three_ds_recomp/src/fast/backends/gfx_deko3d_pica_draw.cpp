@@ -2881,8 +2881,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // SharedOutput recency window lapsed on sub-60 Hz scenes such as NSMB2's
     // 20 Hz World Map), so never scan its live target out for an unpresented
     // transfer whose display snapshot was invalidated.
-    const bool multiScreenTarget =
-        IsMultiScreenOutputTarget(source->SharedOutput, mDevice.Frame(), source->SharedOutputLastFrame);
+    const bool multiScreenTarget = IsPicaSharedMultiScreenTarget(
+        source->HasPrimaryTopTransfer,
+        mTargets.ColorAddressShared(key->Namespace, key->ColorAddress),
+        source->SharedOutput, mDevice.Frame(), source->SharedOutputLastFrame);
     const bool displayInvalidated =
         capturedDisplay != nullptr && capturedDisplay->LastCompletionId == 0U &&
         (sharedColorTarget || multiScreenTarget ||
@@ -4366,7 +4368,11 @@ void GfxRenderingAPIDeko3d::DiscardSupersededPrimarySnapshot(uint64_t renderTarg
     mTargets.ForEach([&](const PicaColorTargetKey& key, PicaTarget& target) {
         if (key.Namespace == renderTargetNamespace && key.ColorAddress == colorPhysicalAddress &&
             target.PendingDirectSnapshot.has_value() &&
-            (target.PendingDirectSnapshot->AfterPrimaryPresent || target.SecondaryLowerScreen)) {
+            ShouldDiscardPicaDirectSnapshotTarget(
+                target.PendingDirectSnapshot->AfterPrimaryPresent,
+                target.SecondaryLowerScreen,
+                target.HasPrimaryTopTransfer,
+                mTargets.ColorAddressShared(key.Namespace, key.ColorAddress))) {
             target.PendingDirectSnapshot.reset();
         }
     });

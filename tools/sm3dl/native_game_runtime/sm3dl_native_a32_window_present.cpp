@@ -2594,7 +2594,11 @@ void NativeA32WindowSession::ExecuteVisualSample(const Sm3dlNativeGame::Sm3dlPic
   const double elapsed = FastSecondsSince(started);
   if (present) {
     capturedTemporalSample = temporalSample;
-    lastPresentedVisual.emplace(sample.TopTransfer, renderTargetNamespace);
+    const auto &presentedTop =
+        picaPresentationScheduler.LastPresentedTopTransfer().has_value()
+            ? *picaPresentationScheduler.LastPresentedTopTransfer()
+            : sample.TopTransfer;
+    lastPresentedVisual.emplace(presentedTop, renderTargetNamespace);
     ApplyPresentRect(lastPresentedVisual->first, {});
   }
   rendererTiming->PicaBackendSeconds += elapsed;

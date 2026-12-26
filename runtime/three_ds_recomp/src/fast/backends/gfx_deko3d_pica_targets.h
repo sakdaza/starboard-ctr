@@ -491,6 +491,8 @@ class PicaTargets {
         uint32_t ImageSlot = PicaResources::kMaxImages;
         bool OpaqueAlpha = false;
         uint32_t AllocationBytes = 0U;
+        PicaColorTargetKey SourceKey{};
+        uint64_t SourceVersion = 0U;
         PicaRawCopy::CopySurfaceMeta Meta;
         std::vector<uint8_t> MaterializedNativeBytes;
     };

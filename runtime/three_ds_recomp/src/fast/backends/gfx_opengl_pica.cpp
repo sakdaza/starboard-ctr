@@ -696,6 +696,8 @@ struct PicaGlTexture {
 struct PicaGlCopySurface {
     GLuint Framebuffer = 0U;
     GLuint Texture = 0U;
+    PicaGlTargetKey SourceKey{};
+    uint64_t SourceVersion = 0U;
     PicaRawCopy::CopySurfaceMeta Meta;
     uint8_t LastWrapS = 0xFFU;
     uint8_t LastWrapT = 0xFFU;
@@ -5461,20 +5463,26 @@ bool GfxRenderingAPIOGL::SubmitPicaRawTextureCopy(
         if (previous != mNativePica->HandledRawCopies.end() &&
             previous->second.first == transfer.CompletionId &&
             existingProducer != mNativePica->CopyProducers.end()) {
-            if (const auto hit =
-                    mNativePica->CopySurfaces.find(existingProducer->second);
-                hit != mNativePica->CopySurfaces.end()) {
+            const auto hit =
+                mNativePica->CopySurfaces.find(existingProducer->second);
+            const bool surfaceFound = hit != mNativePica->CopySurfaces.end();
+            const auto liveSrc =
+                surfaceFound ? mNativePica->Targets.find(hit->second.SourceKey)
+                             : mNativePica->Targets.end();
+            if (surfaceFound &&
+                (liveSrc == mNativePica->Targets.end() ||
+                 liveSrc->second.Version == hit->second.SourceVersion)) {
                 hit->second.Meta.LastUsedFrame = mNativePica->Frame;
-            }
-            if (transfer.MaterializeGuest && !previous->second.second) {
-                if (mPhysicalMemoryComplete &&
-                    !mPhysicalMemoryComplete(transfer.CompletionId)) {
-                    throw std::runtime_error(
-                        "raw PICA copy completion failed");
+                if (transfer.MaterializeGuest && !previous->second.second) {
+                    if (mPhysicalMemoryComplete &&
+                        !mPhysicalMemoryComplete(transfer.CompletionId)) {
+                        throw std::runtime_error(
+                            "raw PICA copy completion failed");
+                    }
+                    previous->second.second = true;
                 }
-                previous->second.second = true;
+                return true;
             }
-            return true;
         }
 
         std::vector<PicaRawCopy::TargetCandidate> candidates;
@@ -5518,6 +5526,8 @@ bool GfxRenderingAPIOGL::SubmitPicaRawTextureCopy(
 
         PicaGlCopySurface surface;
         const uint64_t identity = mNativePica->NextCopySurfaceIdentity++;
+        surface.SourceKey = sourceKey;
+        surface.SourceVersion = sourceTarget.Version;
         surface.Meta.Identity = identity;
         surface.Meta.Namespace = transfer.RenderTargetNamespace;
         surface.Meta.CompletionId = transfer.CompletionId;

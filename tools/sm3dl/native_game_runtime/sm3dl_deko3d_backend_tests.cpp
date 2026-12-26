@@ -1759,6 +1759,33 @@ void TestTransferAndScanout() {
   Require(!IsMultiScreenOutputTarget(false, 100U, 100U) &&
               !IsMultiScreenOutputTarget(true, 99U, 100U),
           "multi-screen target requires a latch and monotonic frame stamps");
+  // Dedicated lower-screen target (!HasPrimaryTopTransfer && !ColorAddressShared)
+  // must NOT be treated as a shared multi-screen buffer (unblocking 60 FPS
+  // interpolated updates), while a shared top+bottom target preserves CoW protection.
+  Require(!IsPicaSharedMultiScreenTarget(/*hasPrimaryTopTransfer=*/false,
+                                         /*colorAddressShared=*/false,
+                                         /*sharedOutput=*/true, 103U, 100U),
+          "dedicated lower target must not latch multi-screen snapshot lock");
+  Require(IsPicaSharedMultiScreenTarget(/*hasPrimaryTopTransfer=*/true,
+                                        /*colorAddressShared=*/false,
+                                        /*sharedOutput=*/true, 103U, 100U) &&
+              IsPicaSharedMultiScreenTarget(/*hasPrimaryTopTransfer=*/false,
+                                            /*colorAddressShared=*/true,
+                                            /*sharedOutput=*/true, 103U, 100U),
+          "shared top+bottom or aliased target retains multi-screen snapshot protection");
+  Require(ShouldDiscardPicaDirectSnapshotTarget(false, false, false, false) &&
+              !ShouldDiscardPicaDirectSnapshotTarget(false, false, true, false) &&
+              !ShouldDiscardPicaDirectSnapshotTarget(false, false, false, true) &&
+              ShouldDiscardPicaDirectSnapshotTarget(true, false, true, true) &&
+              ShouldDiscardPicaDirectSnapshotTarget(false, true, true, true),
+          "dedicated non-shared lower target supersedes direct snapshot while shared primary stays protected");
+  // PlanRawCopy source-version dedup: skip only when live source target Version
+  // is unchanged (or evicted), never when an interpolated pass re-rendered it.
+  Require(ShouldSkipRawCopyForSourceVersion(true, true, 5U, 5U) &&
+              !ShouldSkipRawCopyForSourceVersion(true, true, 6U, 5U) &&
+              ShouldSkipRawCopyForSourceVersion(true, false, 0U, 5U) &&
+              !ShouldSkipRawCopyForSourceVersion(false, true, 5U, 5U),
+          "raw copy dedup must re-capture whenever live source target Version advances");
   // Copy-on-write direct snapshot preservation on color-writing draws (same target
   // and aliased sibling targets sharing the same VRAM address, e.g. NSMB2 pipe
   // transition where lower screen draws an opaque quad over shared 0x180b8000

@@ -144,6 +144,7 @@ bool Sm3dlPicaPresentationScheduler::RestoreState(
   mUpperSnapshotTargets.clear();
   mLiveOnlyUpperSnapshotTargets.clear();
   mLatestNonPrimaryTransfers.clear();
+  mLastPresentedTopTransfer.reset();
   mPresentationSerial.reset();
   mExecutedDrawsThisPresentation.clear();
   return true;
@@ -1332,6 +1333,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     markUpperSnapshotTarget(MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace));
   }
   size_t primaryInputUpperLcdTransferCount = 0U;
+  size_t deferredPrimaryTransferIndex = transfers.size();
   if (presentation && !topInTransfers && sample.TopTransfer.InputPhysicalAddress != 0U) {
     for (size_t i = 0U; i < transfers.size(); ++i) {
       if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[i] != 0U) ||
@@ -1344,8 +1346,51 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           t.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
           !TransferOutputRead(sample, t)) {
         ++primaryInputUpperLcdTransferCount;
+        deferredPrimaryTransferIndex = i;
       }
     }
+  }
+  // On 60 FPS Interpolated/Repeated samples where GSP presents one ring slot
+  // behind PICA (!topInTransfers), promote the single freshly-rendered deferred
+  // primary upper-LCD ring transfer as effectiveTop so both Step (alpha=0.5)
+  // and In-Between (alpha=1.0) scan out their freshly rendered color target
+  // directly instead of presenting prior Frame N twice and discarding alpha=0.5.
+  std::optional<Sm3dlPicaDisplayTransferSubmission> promotedTop;
+  if ((kind == Sm3dlPicaPresentationExecutionKind::InterpolatedFrame ||
+       kind == Sm3dlPicaPresentationExecutionKind::RepeatedFrame) &&
+      present && !topInTransfers && primaryInputUpperLcdTransferCount == 1U &&
+      deferredPrimaryTransferIndex < transfers.size()) {
+    const auto &candidate = transfers[deferredPrimaryTransferIndex];
+    if (candidate.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
+        candidate.Transfer.InputSize == sample.TopTransfer.Transfer.InputSize &&
+        candidate.Transfer.OutputSize == sample.TopTransfer.Transfer.OutputSize &&
+        candidate.Transfer.Flags == sample.TopTransfer.Transfer.Flags) {
+      Sm3dlPicaDisplayTransferSubmission promoted = candidate;
+      promoted.ScanoutCropX = sample.TopTransfer.ScanoutCropX;
+      promoted.ScanoutCropY = sample.TopTransfer.ScanoutCropY;
+      promoted.ScanoutCropWidth = sample.TopTransfer.ScanoutCropWidth;
+      promoted.ScanoutCropHeight = sample.TopTransfer.ScanoutCropHeight;
+      promoted.ScanoutSourceX = sample.TopTransfer.ScanoutSourceX;
+      promoted.ScanoutSourceY = sample.TopTransfer.ScanoutSourceY;
+      promoted.ScanoutSourceWidth = sample.TopTransfer.ScanoutSourceWidth;
+      promoted.ScanoutSourceHeight = sample.TopTransfer.ScanoutSourceHeight;
+      promoted.PictureInPictureHeightFraction =
+          sample.TopTransfer.PictureInPictureHeightFraction;
+      promoted.PresentRectX = sample.TopTransfer.PresentRectX;
+      promoted.PresentRectY = sample.TopTransfer.PresentRectY;
+      promoted.PresentRectWidth = sample.TopTransfer.PresentRectWidth;
+      promoted.PresentRectHeight = sample.TopTransfer.PresentRectHeight;
+      promoted.PresentRoundMask = sample.TopTransfer.PresentRoundMask;
+      promotedTop.emplace(std::move(promoted));
+    }
+  }
+  const Sm3dlPicaDisplayTransferSubmission &effectiveTop =
+      promotedTop.has_value() ? *promotedTop : sample.TopTransfer;
+  const bool effectiveTopInTransfers = topInTransfers || promotedTop.has_value();
+  if (presentation && promotedTop.has_value() &&
+      effectiveTop.OutputPhysicalAddress != 0U &&
+      effectiveTop.Transfer.TextureCopyBytes == 0U) {
+    markUpperSnapshotTarget(MakeSnapshotTarget(effectiveTop, renderTargetNamespace));
   }
   // When no lower-screen overlay/modal/minimap is needed during presentation,
   // proactively purge stale lower-screen snapshots in this namespace even on
@@ -1354,7 +1399,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   // upper LCD snapshots so delayed GSP top swaps never lose their captured picture.
   if (presentation && !mBottomDisplayTransferNeeded) {
     const SnapshotTarget topTarget =
-        MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+        MakeSnapshotTarget(effectiveTop, renderTargetNamespace);
     bool erasedAny = false;
     for (auto it = mSnapshotCompletions.begin();
          it != mSnapshotCompletions.end();) {
@@ -1368,7 +1413,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     if (erasedAny || !mNonPrimarySnapshotsInvalidated) {
       backend.InvalidateNonPrimaryPicaDisplaySnapshots(
-          renderTargetNamespace, sample.TopTransfer.OutputPhysicalAddress);
+          renderTargetNamespace, effectiveTop.OutputPhysicalAddress);
       mLatestNonPrimaryTransfers.erase(renderTargetNamespace);
       for (auto &slot : mFreshNonPrimaryOutputs) {
         slot.store(0U, std::memory_order_release);
@@ -1491,7 +1536,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       }
     }
     if (presentation && mDeadUpperSkippedCount > 0U &&
-        !SameTransfer(transfer, sample.TopTransfer) &&
+        !SameTransfer(transfer, effectiveTop) &&
         !transfer.InputCopyReferences.empty()) {
       for (const auto& ref : transfer.InputCopyReferences) {
         if (WasDeadUpperSkippedCompletion(ref.CompletionId)) {
@@ -1511,7 +1556,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
             BottomSkipTracker::TransferAction::Skip) {
       ++mStats.BottomSkipMissingSources;
       mBottomSkipMissing.fetch_add(1U, std::memory_order_relaxed);
-      if (SameTransfer(transfer, sample.TopTransfer))
+      if (SameTransfer(transfer, effectiveTop))
         topSourceSkipped = true;
       return true;
     }
@@ -1550,13 +1595,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // and unpresented secondary right-eye/capture transfers when another upper
     // transfer shares the same color buffer.
     const bool isDeferredPrimaryRingUpperTransfer =
-        !topInTransfers &&
+        !effectiveTopInTransfers &&
         transfer.InputPhysicalAddress != 0U &&
-        transfer.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
+        transfer.InputPhysicalAddress == effectiveTop.InputPhysicalAddress &&
         (isUpperSnapshotTarget(candidateTarget) ||
          primaryInputUpperLcdTransferCount == 1U);
     if (presentation && isUpperLcdTransfer &&
-        !SameTransfer(transfer, sample.TopTransfer) &&
+        !SameTransfer(transfer, effectiveTop) &&
         !TransferOutputRead(sample, transfer) &&
         !transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx) &&
         !isDeferredPrimaryRingUpperTransfer) {
@@ -1568,7 +1613,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     if (presentation && mBottomDisplayHeld && mBottomDisplayTransferNeeded &&
         isLowerLcdTransfer &&
-        !SameTransfer(transfer, sample.TopTransfer) &&
+        !SameTransfer(transfer, effectiveTop) &&
         !TransferOutputRead(sample, transfer) &&
         mSnapshotCompletions.find(MakeSnapshotTarget(
             transfer, renderTargetNamespace)) != mSnapshotCompletions.end()) {
@@ -1576,12 +1621,12 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     if (presentation && !mBottomDisplayTransferNeeded &&
         isLowerLcdTransfer &&
-        !SameTransfer(transfer, sample.TopTransfer) &&
+        !SameTransfer(transfer, effectiveTop) &&
         !TransferOutputRead(sample, transfer)) {
       // Purge lower-screen snapshots in this namespace so neither lower
       // double-buffer can keep a stale frame when the lower overlay opens,
       // while keeping triple-buffered upper LCD snapshots intact.
-      const SnapshotTarget topTarget = MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace);
+      const SnapshotTarget topTarget = MakeSnapshotTarget(effectiveTop, renderTargetNamespace);
       const SnapshotTarget lowerTarget = MakeSnapshotTarget(transfer, renderTargetNamespace);
       unmarkUpperSnapshotTarget(lowerTarget);
       unmarkLiveOnlyUpperSnapshotTarget(lowerTarget);
@@ -1600,7 +1645,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // target that currently holds only an un-cleared primary upper-screen pass
     // (e.g. a transient transition frame with zero lower draws or clears).
     if (presentation && isLowerLcdTransfer &&
-        !SameTransfer(transfer, sample.TopTransfer) &&
+        !SameTransfer(transfer, effectiveTop) &&
         !TransferOutputRead(sample, transfer) &&
         isColorTargetUpperOnly(transfer.InputPhysicalAddress)) {
       return true;
@@ -1623,7 +1668,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     const SnapshotTarget executedTarget = MakeSnapshotTarget(transfer, renderTargetNamespace);
     mSnapshotCompletions[executedTarget] = transfer.CompletionId;
-    if (SameTransfer(transfer, sample.TopTransfer) || isUpperLcdTransfer) {
+    if (SameTransfer(transfer, effectiveTop) || isUpperLcdTransfer) {
       markUpperSnapshotTarget(executedTarget);
       if (sharedColorTarget) {
         unmarkLiveOnlyUpperSnapshotTarget(executedTarget);
@@ -1634,7 +1679,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       unmarkUpperSnapshotTarget(executedTarget);
       unmarkLiveOnlyUpperSnapshotTarget(executedTarget);
     }
-    if (presentation && !SameTransfer(transfer, sample.TopTransfer) &&
+    if (presentation && !SameTransfer(transfer, effectiveTop) &&
         isLowerLcdTransfer) {
       mNonPrimarySnapshotsInvalidated = false;
       auto &latest = mLatestNonPrimaryTransfers[renderTargetNamespace];
@@ -1670,7 +1715,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
     ++mStats.DisplaySnapshotsExecuted;
     topSnapshotExecuted =
-        topSnapshotExecuted || SameTransfer(transfer, sample.TopTransfer);
+        topSnapshotExecuted || SameTransfer(transfer, effectiveTop);
     return true;
   };
 
@@ -1682,21 +1727,21 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   } releaseFrameStableUniforms{backend};
 
   const bool topAlreadySnapshottedFromPriorFrame =
-      presentation && !topInTransfers &&
-      sample.TopTransfer.CompletionId != 0U &&
-      HasSnapshot(sample.TopTransfer, renderTargetNamespace);
+      presentation && !effectiveTopInTransfers &&
+      effectiveTop.CompletionId != 0U &&
+      HasSnapshot(effectiveTop, renderTargetNamespace);
   const bool topPriorSnapshotLiveOnly =
       topAlreadySnapshottedFromPriorFrame &&
       isLiveOnlyUpperSnapshotTarget(
-          MakeSnapshotTarget(sample.TopTransfer, renderTargetNamespace));
+          MakeSnapshotTarget(effectiveTop, renderTargetNamespace));
   const bool unlistedTopNeedsSnapshot =
-      presentation && !topInTransfers && !topAlreadySnapshottedFromPriorFrame &&
-      sample.TopTransfer.InputPhysicalAddress != 0U &&
-      sample.TopTransfer.Transfer.TextureCopyBytes == 0U;
+      presentation && !effectiveTopInTransfers && !topAlreadySnapshottedFromPriorFrame &&
+      effectiveTop.InputPhysicalAddress != 0U &&
+      effectiveTop.Transfer.TextureCopyBytes == 0U;
   const bool topNeedsPreLowerSnapshot =
       (unlistedTopNeedsSnapshot || topPriorSnapshotLiveOnly) &&
-      sample.TopTransfer.InputPhysicalAddress != 0U &&
-      sample.TopTransfer.Transfer.TextureCopyBytes == 0U;
+      effectiveTop.InputPhysicalAddress != 0U &&
+      effectiveTop.Transfer.TextureCopyBytes == 0U;
   const auto isLowerStyleDrawFor = [](const Sm3dlPicaVisualDrawView &view,
                                       const Sm3dlPicaVulkanDrawPlan &plan) noexcept -> bool {
     const auto &fb = plan.State.Framebuffer;
@@ -1713,15 +1758,15 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   const auto formatBppForTop = [](uint32_t fmt) noexcept -> uint64_t {
     return fmt == 0U ? 4U : (fmt == 1U ? 3U : (fmt <= 4U ? 2U : 4U));
   };
-  const uint64_t topXferStart = sample.TopTransfer.InputPhysicalAddress;
+  const uint64_t topXferStart = effectiveTop.InputPhysicalAddress;
   const uint64_t topXferEnd = [&]() noexcept -> uint64_t {
     if (topXferStart == 0U) return 0U;
-    const uint32_t inW = sample.TopTransfer.Transfer.InputSize & 0xFFFFU;
-    const uint32_t inH = sample.TopTransfer.Transfer.InputSize >> 16U;
+    const uint32_t inW = effectiveTop.Transfer.InputSize & 0xFFFFU;
+    const uint32_t inH = effectiveTop.Transfer.InputSize >> 16U;
     const uint64_t bytes =
         (inW != 0U && inH != 0U)
             ? static_cast<uint64_t>(inW) * static_cast<uint64_t>(inH) *
-                  formatBppForTop((sample.TopTransfer.Transfer.Flags >> 8U) & 7U)
+                  formatBppForTop((effectiveTop.Transfer.Flags >> 8U) & 7U)
             : 1U;
     return topXferStart + std::max<uint64_t>(bytes, 1U);
   }();
@@ -1733,31 +1778,38 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   const uint64_t lastSampleDrawId =
       !sample.Draws.empty() ? sample.Draws.back().BasePlan->SubmissionId : 0U;
   const bool unlistedTopHasInSampleSubmissionId =
-      unlistedTopNeedsSnapshot && sample.TopTransfer.AfterDrawSubmissionId != 0U &&
+      unlistedTopNeedsSnapshot && effectiveTop.AfterDrawSubmissionId != 0U &&
       !sample.Draws.empty() &&
-      sample.TopTransfer.AfterDrawSubmissionId >= firstSampleDrawId &&
-      sample.TopTransfer.AfterDrawSubmissionId <= lastSampleDrawId;
+      effectiveTop.AfterDrawSubmissionId >= firstSampleDrawId &&
+      effectiveTop.AfterDrawSubmissionId <= lastSampleDrawId;
   bool topTargetWrittenByUpperDraw = false;
 
   // This execution list will draw and present fresh transfers at the end,
   // superseding the previous frame's post-present direct snapshots on those
   // colour targets (avoiding wasted CoW blits on the first draw/fill).
-  // Never discard a prior frame's primary snapshot when sample.TopTransfer is
+  // Never discard a prior frame's primary snapshot when effectiveTop is
   // not in this sample's DisplayTransfers and already holds a valid snapshot
   // (e.g. triple-buffered upper swaps across wantCompose true->false): letting
   // Deko3D CoW-preserve it prevents lower-screen passes from clobbering it.
   if (present && presentation && !mSkipBottomScreen) {
-    if (sample.TopTransfer.InputPhysicalAddress != 0U &&
+    if (effectiveTop.InputPhysicalAddress != 0U &&
         !topAlreadySnapshottedFromPriorFrame) {
       backend.DiscardSupersededPrimarySnapshot(
-          renderTargetNamespace, sample.TopTransfer.InputPhysicalAddress);
+          renderTargetNamespace, effectiveTop.InputPhysicalAddress);
     }
-    for (const auto &xfer : transfers) {
-      if (xfer.Transfer.TextureCopyBytes == 0U &&
-          xfer.InputPhysicalAddress != 0U &&
-          xfer.InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
-        backend.DiscardSupersededPrimarySnapshot(
-            renderTargetNamespace, xfer.InputPhysicalAddress);
+    if (!mBottomDisplayHeld && mBottomDisplayTransferNeeded) {
+      for (size_t i = 0U; i < transfers.size(); ++i) {
+        if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[i] != 0U) ||
+            (mDeadUpperSkip.Active && mDeadUpperSkip.SkipTransfer[i] != 0U)) {
+          continue;
+        }
+        const auto &xfer = transfers[i];
+        if (xfer.Transfer.TextureCopyBytes == 0U &&
+            xfer.InputPhysicalAddress != 0U &&
+            xfer.InputPhysicalAddress != effectiveTop.InputPhysicalAddress) {
+          backend.DiscardSupersededPrimarySnapshot(
+              renderTargetNamespace, xfer.InputPhysicalAddress);
+        }
       }
     }
   }
@@ -1766,7 +1818,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (!topNeedsPreLowerSnapshot || topSnapshotExecuted) {
       return true;
     }
-    return submitTransfer(sample.TopTransfer, nextDrawPos, nextFillIdx);
+    return submitTransfer(effectiveTop, nextDrawPos, nextFillIdx);
   };
 
   const auto drainFillsAndTransfers = [&](uint64_t limitDrawId, size_t nextDrawPos,
@@ -1777,7 +1829,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           (trailing || transfers[transferIndex].AfterDrawSubmissionId < limitDrawId);
       const bool hasUnlistedTop =
           unlistedTopHasInSampleSubmissionId && !topSnapshotExecuted &&
-          (trailing || sample.TopTransfer.AfterDrawSubmissionId < limitDrawId);
+          (trailing || effectiveTop.AfterDrawSubmissionId < limitDrawId);
       const bool hasFill =
           fillIndex < fills.size() &&
           (trailing || fills[fillIndex].BeforeDrawSubmissionId <= limitDrawId);
@@ -1787,11 +1839,11 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       const Sm3dlPicaDisplayTransferSubmission *nextXfer = nullptr;
       bool nextXferIsUnlistedTop = false;
       if (hasTransfer && hasUnlistedTop) {
-        if (sample.TopTransfer.AfterDrawSubmissionId < transfers[transferIndex].AfterDrawSubmissionId ||
-            (sample.TopTransfer.AfterDrawSubmissionId == transfers[transferIndex].AfterDrawSubmissionId &&
-             sample.TopTransfer.CompletionId != 0U && transfers[transferIndex].CompletionId != 0U &&
-             sample.TopTransfer.CompletionId < transfers[transferIndex].CompletionId)) {
-          nextXfer = &sample.TopTransfer;
+        if (effectiveTop.AfterDrawSubmissionId < transfers[transferIndex].AfterDrawSubmissionId ||
+            (effectiveTop.AfterDrawSubmissionId == transfers[transferIndex].AfterDrawSubmissionId &&
+             effectiveTop.CompletionId != 0U && transfers[transferIndex].CompletionId != 0U &&
+             effectiveTop.CompletionId < transfers[transferIndex].CompletionId)) {
+          nextXfer = &effectiveTop;
           nextXferIsUnlistedTop = true;
         } else {
           nextXfer = &transfers[transferIndex];
@@ -1799,7 +1851,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       } else if (hasTransfer) {
         nextXfer = &transfers[transferIndex];
       } else if (hasUnlistedTop) {
-        nextXfer = &sample.TopTransfer;
+        nextXfer = &effectiveTop;
         nextXferIsUnlistedTop = true;
       }
       bool runFillFirst = false;
@@ -1961,7 +2013,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       }
     }
     if (unlistedTopHasInSampleSubmissionId && !topSnapshotExecuted &&
-        sample.TopTransfer.AfterDrawSubmissionId == draw.SubmissionId) {
+        effectiveTop.AfterDrawSubmissionId == draw.SubmissionId) {
       if (!flushUnlistedTopIfPending(position + 1U, fillIndex)) {
         return false;
       }
@@ -1990,7 +2042,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     return true;
   }
   if (!topSnapshotExecuted && !topAlreadySnapshottedFromPriorFrame && !topSourceSkipped) {
-    if (!submitTransfer(sample.TopTransfer, sample.Draws.size(), fills.size())) {
+    if (!submitTransfer(effectiveTop, sample.Draws.size(), fills.size())) {
       return false;
     }
   } else {
@@ -2004,11 +2056,12 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     {
       OptionalTimer timer(mTimings.Enabled, mTimings.PresentTransferSeconds);
       if (!SubmitSm3dlPicaVulkanDisplayTransfer(
-              backend, sample.TopTransfer, true, error,
+              backend, effectiveTop, true, error,
               renderTargetNamespace)) {
         return false;
       }
     }
+    mLastPresentedTopTransfer = effectiveTop;
     ++mStats.PresentedTransfers;
   }
   return true;
@@ -2097,6 +2150,7 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mUpperSnapshotTargets.clear();
   mLiveOnlyUpperSnapshotTargets.clear();
   mLatestNonPrimaryTransfers.clear();
+  mLastPresentedTopTransfer.reset();
   mNonPrimarySnapshotsInvalidated = false;
   for (auto &slot : mFreshNonPrimaryOutputs) {
     slot.store(0U, std::memory_order_release);

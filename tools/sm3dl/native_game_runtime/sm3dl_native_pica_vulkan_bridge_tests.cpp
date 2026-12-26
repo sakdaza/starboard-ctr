@@ -2986,6 +2986,89 @@ int main() {
                             posSnap7 < posFill7,
                         "lower memory fill on live-only shared color target must snapshot TopTransfer before clearing");
             }
+
+            // Frame 8: On InterpolatedFrame and RepeatedFrame with !topInTransfers
+            // and a single matching deferred primary upper-LCD ring transfer,
+            // Execute promotes the freshly rendered deferred transfer to
+            // effectiveTop (inheriting crop/PresentRect and updating
+            // LastPresentedTopTransfer), while CurrentFrame keeps TopTransfer.
+            {
+                ringBackend.Operations.clear();
+                const auto xferA8 = makeUpperXfer(1279U, 1309U, kRingA);
+                const auto xferB8 = makeUpperXfer(1280U, 1310U, kRingB);
+                auto priorTop8 = xferA8;
+                priorTop8.ScanoutCropX = 4U;
+                priorTop8.ScanoutCropY = 8U;
+                priorTop8.ScanoutCropWidth = 232U;
+                priorTop8.ScanoutCropHeight = 384U;
+                priorTop8.PresentRectX = 0.05F;
+                priorTop8.PresentRectY = 0.10F;
+                priorTop8.PresentRectWidth = 0.90F;
+                priorTop8.PresentRectHeight = 0.80F;
+                priorTop8.PresentRoundMask = 0.25F;
+                ringScheduler.Capture(makeUpperDraw(
+                    1310U, 200.0F, 1U,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionDomain::Scene,
+                    Sm3dlNativeGame::Sm3dlPicaCompositionLayer::OpaqueWorld));
+                ringScheduler.Capture(xferB8);
+                auto f8 = ringScheduler.FinishFrame(priorTop8);
+                Require(f8.has_value(), "ring interpolated deferred frame missing");
+                Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s8;
+                Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f8, s8), "ring sample 8 missing");
+
+                // Step (InterpolatedFrame): must present fresh xferB8, not stale xferA8!
+                ringScheduler.BeginPresentation(1280U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s8, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::InterpolatedFrame,
+                            true, &error),
+                        error);
+                const std::string presentB8 = "present:" + std::to_string(xferB8.CompletionId);
+                const std::string presentA8 = "present:" + std::to_string(xferA8.CompletionId);
+                Require(std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                  presentB8) != ringBackend.Operations.end() &&
+                            std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                      presentA8) == ringBackend.Operations.end(),
+                        "InterpolatedFrame must present freshly rendered deferred ring transfer instead of stale TopTransfer");
+                Require(ringScheduler.LastPresentedTopTransfer().has_value() &&
+                            ringScheduler.LastPresentedTopTransfer()->CompletionId == xferB8.CompletionId &&
+                            ringScheduler.LastPresentedTopTransfer()->ScanoutCropX == 4U &&
+                            ringScheduler.LastPresentedTopTransfer()->ScanoutCropHeight == 384U &&
+                            ringScheduler.LastPresentedTopTransfer()->PresentRectWidth == 0.90F &&
+                            ringScheduler.LastPresentedTopTransfer()->PresentRoundMask == 0.25F &&
+                            ringScheduler.HasSnapshot(*ringScheduler.LastPresentedTopTransfer(), 18U),
+                        "LastPresentedTopTransfer must carry promoted transfer with inherited crop/PresentRect and valid snapshot");
+
+                // In-Between (RepeatedFrame): must ALSO present fresh xferB8!
+                ringBackend.Operations.clear();
+                ringScheduler.BeginPresentation(1281U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s8, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::RepeatedFrame,
+                            true, &error),
+                        error);
+                Require(std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                  presentB8) != ringBackend.Operations.end() &&
+                            std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                      presentA8) == ringBackend.Operations.end(),
+                        "RepeatedFrame must present freshly rendered deferred ring transfer instead of stale TopTransfer");
+
+                // CurrentFrame (30 FPS): keeps presenting priorTop8 (unchanged behavior).
+                ringBackend.Operations.clear();
+                ringScheduler.BeginPresentation(1282U);
+                Require(ringScheduler.Execute(
+                            ringBackend, s8, 18U,
+                            Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                            true, &error),
+                        error);
+                Require(std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                  presentA8) != ringBackend.Operations.end() &&
+                            std::find(ringBackend.Operations.begin(), ringBackend.Operations.end(),
+                                      presentB8) == ringBackend.Operations.end() &&
+                            ringScheduler.LastPresentedTopTransfer().has_value() &&
+                            ringScheduler.LastPresentedTopTransfer()->CompletionId == xferA8.CompletionId,
+                        "CurrentFrame must preserve priorTop8 presentation semantics");
+            }
         }
 
         // 4) A lower transfer reading a shared 240x400 color target that received only

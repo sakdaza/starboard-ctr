@@ -4104,6 +4104,16 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     return !isLowerPass && !msaaActive && msaaSamples > 1U && hasMsaaSurface && colorMask != 0U;
 }
 
+// True when PlanRawCopy may skip re-capturing a raw TextureCopy with a matching
+// ProducerKey/CompletionId: only when the captured copy surface still exists
+// and its live source render target has not advanced to a newer Version (e.g.
+// an In-Between 60 FPS interpolated replay re-rendering the source buffer).
+[[nodiscard]] constexpr bool ShouldSkipRawCopyForSourceVersion(
+    bool surfaceFound, bool liveSourceFound,
+    uint64_t liveSourceVersion, uint64_t capturedSourceVersion) noexcept {
+    return surfaceFound && (!liveSourceFound || liveSourceVersion == capturedSourceVersion);
+}
+
 // True when a non-lower-screen draw writes to the bound depth/stencil buffer
 // (including full-screen colour+depth clear quads with DepthCompare == Always)
 // or is an active depth/stencil prepass with colour writes disabled, and

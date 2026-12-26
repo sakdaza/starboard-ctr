@@ -1262,6 +1262,29 @@ constexpr uint64_t kSharedOutputMultiScreenExpiryFrames = 30U;
            (currentFrame - lastSharedFrame) <= kSharedOutputMultiScreenExpiryFrames;
 }
 
+// True when a target genuinely shares VRAM between the primary top screen and
+// a secondary/lower screen (or an aliased sibling colour target) AND recently
+// fed a multi-screen output. Dedicated lower-screen targets (which never fed
+// a primary top transfer and do not alias another colour target) return false
+// so interpolated 60 FPS lower-screen updates are never frozen on Step's snapshot.
+[[nodiscard]] constexpr bool IsPicaSharedMultiScreenTarget(
+    bool hasPrimaryTopTransfer, bool colorAddressShared,
+    bool sharedOutput, uint64_t frame, uint64_t sharedOutputLastFrame) noexcept {
+    return (hasPrimaryTopTransfer || colorAddressShared) &&
+           IsMultiScreenOutputTarget(sharedOutput, frame, sharedOutputLastFrame);
+}
+
+// True when DiscardSupersededPrimarySnapshot may drop a target's pending
+// direct-scanout CoW snapshot at the start of a fresh presented execution list:
+// post-present primary targets, secondary lower targets, and dedicated
+// non-shared lower targets all supersede cleanly on the next rendered pass.
+[[nodiscard]] constexpr bool ShouldDiscardPicaDirectSnapshotTarget(
+    bool afterPrimaryPresent, bool secondaryLowerScreen,
+    bool hasPrimaryTopTransfer, bool colorAddressShared) noexcept {
+    return afterPrimaryPresent || secondaryLowerScreen ||
+           (!hasPrimaryTopTransfer && !colorAddressShared);
+}
+
 // Preserve a target's pending copy-on-write direct snapshot before any draw
 // that writes colour pixels into it (opaque or blended); depth-only prepass
 // draws and colour-mask-zero stencil/depth draws leave colour untouched.

@@ -168,6 +168,13 @@ public:
   // to an older swapchain slot.
   std::optional<Sm3dlPicaDisplayTransferSubmission>
   LatestNonPrimaryTransfer(uint64_t renderTargetNamespace) const;
+  // The actual top transfer presented by the most recent Execute(..., present=true)
+  // call (may be a promoted deferred primary ring transfer on Interpolated/Repeated
+  // samples so PresentExisting and live-preview reuse the valid presented snapshot).
+  [[nodiscard]] const std::optional<Sm3dlPicaDisplayTransferSubmission> &
+  LastPresentedTopTransfer() const noexcept {
+    return mLastPresentedTopTransfer;
+  }
 
   void SetTimingEnabled(bool enabled) noexcept;
   // config/skip_bottom_screen (TopScreen profile): presentation samples
@@ -282,6 +289,7 @@ private:
   std::vector<SnapshotTarget> mLiveOnlyUpperSnapshotTargets;
   std::map<uint64_t, Sm3dlPicaDisplayTransferSubmission>
       mLatestNonPrimaryTransfers;
+  std::optional<Sm3dlPicaDisplayTransferSubmission> mLastPresentedTopTransfer;
   bool mSkipBottomScreen = false;
   bool mBottomDisplayTransferNeeded = true;
   bool mBottomDisplayHeld = false;

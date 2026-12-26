@@ -2063,15 +2063,21 @@ bool PicaTargets::PlanRawCopy(const GfxNativePicaDisplayTransferView& transfer, 
     const auto existingProducer = mCopyProducers.find(producerKey);
     if (previous != mHandledRawCopies.end() && previous->second.first == transfer.CompletionId &&
         existingProducer != mCopyProducers.end()) {
-        if (const auto hit = mCopySurfaces.find(existingProducer->second); hit != mCopySurfaces.end()) {
+        const auto hit = mCopySurfaces.find(existingProducer->second);
+        const bool surfaceFound = hit != mCopySurfaces.end();
+        const auto liveSrc = surfaceFound ? mTargets.find(hit->second.SourceKey) : mTargets.end();
+        if (ShouldSkipRawCopyForSourceVersion(
+                surfaceFound, liveSrc != mTargets.end(),
+                liveSrc != mTargets.end() ? liveSrc->second.Version : 0U,
+                surfaceFound ? hit->second.SourceVersion : 0U)) {
             hit->second.Meta.LastUsedFrame = mFrame;
+            if (transfer.MaterializeGuest && !previous->second.second) {
+                needsGuestComplete = true;
+                previous->second.second = true;
+            }
+            alreadyHandled = true;
+            return true;
         }
-        if (transfer.MaterializeGuest && !previous->second.second) {
-            needsGuestComplete = true;
-            previous->second.second = true;
-        }
-        alreadyHandled = true;
-        return true;
     }
 
     std::vector<PicaRawCopy::TargetCandidate> candidates;
@@ -2144,6 +2150,8 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
     local.ImageSlot = slot;
     local.OpaqueAlpha = opaqueAlpha;
     local.AllocationBytes = allocBytes;
+    local.SourceKey = sourceKey;
+    local.SourceVersion = sourceTarget.Version;
     local.Meta.Identity = identity;
     local.Meta.Namespace = transfer.RenderTargetNamespace;
     local.Meta.CompletionId = transfer.CompletionId;
