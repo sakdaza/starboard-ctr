@@ -192,6 +192,29 @@ std::optional<std::vector<uint8_t>> FindNarcFile(std::span<const uint8_t> d, std
     const size_t fntSize = Le32(d, p + 4);
     const size_t fnt = p + 8;
     const size_t gmif = p + fntSize + 8;
+    if (name == "@largest-font") {
+        size_t bestStart = 0U;
+        size_t bestStop = 0U;
+        for (size_t fileId = 0U; fileId < count; ++fileId) {
+            if (!Has(d, fat + 8U * fileId, 8U)) break;
+            const size_t start = gmif + Le32(d, fat + 8U * fileId);
+            const size_t stop = gmif + Le32(d, fat + 8U * fileId + 4U);
+            if (stop < start || !Has(d, start, stop - start) || (stop - start) < 0x14U) continue;
+            if (std::memcmp(d.data() + start, "CFNT", 4U) != 0 &&
+                std::memcmp(d.data() + start, "FFNT", 4U) != 0) {
+                continue;
+            }
+            if (stop - start > bestStop - bestStart) {
+                bestStart = start;
+                bestStop = stop;
+            }
+        }
+        if (bestStop > bestStart) {
+            return std::vector<uint8_t>(d.begin() + static_cast<std::ptrdiff_t>(bestStart),
+                                        d.begin() + static_cast<std::ptrdiff_t>(bestStop));
+        }
+        return std::nullopt;
+    }
     std::optional<std::vector<uint8_t>> result;
     // Directory ids are 0xF000 + index; entries are 8 bytes (subtable
     // offset, first file id, parent).

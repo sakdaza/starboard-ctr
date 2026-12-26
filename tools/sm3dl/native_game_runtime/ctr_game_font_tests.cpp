@@ -160,6 +160,66 @@ std::vector<uint8_t> MakeHashOnlySarc(const std::vector<std::vector<uint8_t>>& e
     return s;
 }
 
+std::vector<uint8_t> MakeSyntheticNarc(
+    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files) {
+    // Build BTAF (12 + 8*N bytes)
+    std::vector<uint8_t> btaf;
+    btaf.insert(btaf.end(), {'B', 'T', 'A', 'F'});
+    PushLe32(btaf, static_cast<uint32_t>(12U + files.size() * 8U));
+    PushLe16(btaf, static_cast<uint16_t>(files.size()));
+    PushLe16(btaf, 0U);
+    uint32_t dataCursor = 0U;
+    std::vector<uint8_t> gmifPayload;
+    for (const auto& [name, bytes] : files) {
+        (void)name;
+        PushLe32(btaf, dataCursor);
+        dataCursor += static_cast<uint32_t>(bytes.size());
+        PushLe32(btaf, dataCursor);
+        gmifPayload.insert(gmifPayload.end(), bytes.begin(), bytes.end());
+        while ((dataCursor & 3U) != 0U) {
+            gmifPayload.push_back(0U);
+            ++dataCursor;
+        }
+    }
+
+    // Build BTNF (8-byte header + 8-byte root dir entry + subtable)
+    std::vector<uint8_t> btnfBody;
+    PushLe32(btnfBody, 8U); // subtable offset from fnt start
+    PushLe16(btnfBody, 0U); // first file id
+    PushLe16(btnfBody, 1U); // total directory count
+    for (const auto& [name, bytes] : files) {
+        (void)bytes;
+        btnfBody.push_back(static_cast<uint8_t>(name.size()));
+        btnfBody.insert(btnfBody.end(), name.begin(), name.end());
+    }
+    btnfBody.push_back(0U); // end of root subtable
+    while ((btnfBody.size() & 3U) != 0U) btnfBody.push_back(0U);
+
+    std::vector<uint8_t> btnf;
+    btnf.insert(btnf.end(), {'B', 'T', 'N', 'F'});
+    PushLe32(btnf, static_cast<uint32_t>(8U + btnfBody.size()));
+    btnf.insert(btnf.end(), btnfBody.begin(), btnfBody.end());
+
+    // Build GMIF
+    std::vector<uint8_t> gmif;
+    gmif.insert(gmif.end(), {'G', 'M', 'I', 'F'});
+    PushLe32(gmif, static_cast<uint32_t>(8U + gmifPayload.size()));
+    gmif.insert(gmif.end(), gmifPayload.begin(), gmifPayload.end());
+
+    // Assemble NARC header (0x10 bytes) + chunks
+    std::vector<uint8_t> narc;
+    narc.insert(narc.end(), {'N', 'A', 'R', 'C'});
+    PushLe16(narc, 0xFEFFU);
+    PushLe16(narc, 0x0100U);
+    PushLe32(narc, static_cast<uint32_t>(0x10U + btaf.size() + btnf.size() + gmif.size()));
+    PushLe16(narc, 0x0010U); // header size
+    PushLe16(narc, 3U);      // chunk count
+    narc.insert(narc.end(), btaf.begin(), btaf.end());
+    narc.insert(narc.end(), btnf.begin(), btnf.end());
+    narc.insert(narc.end(), gmif.begin(), gmif.end());
+    return narc;
+}
+
 } // namespace
 
 int main() {
@@ -192,6 +252,27 @@ int main() {
     const auto parsedPicked = Sm3dlNativeGame::ParseCtrFont(*picked, &err);
     Require(parsedPicked.has_value() && parsedPicked->Find('A') != nullptr,
             "picked @largest-font must parse cleanly");
+
+    // NARC named lookup (regional MessageFontAsiaCommon.bcfnt) + "@largest-font" fallback.
+    const auto cfntSmall = MakeSyntheticFont(false);
+    auto cfntAsia = MakeSyntheticFont(false);
+    cfntAsia.resize(cfntAsia.size() + 128U, 0U);
+    const auto narc = MakeSyntheticNarc({
+        {"NotAFont.bin", junk},
+        {"LCFont.bcfnt", cfntSmall},
+        {"MessageFontAsiaCommon.bcfnt", cfntAsia},
+    });
+    const auto namedAsia = Sm3dlNativeGame::FindCtrSarcFile(narc, "MessageFontAsiaCommon.bcfnt");
+    Require(namedAsia.has_value() && namedAsia->size() == cfntAsia.size(),
+            "NARC named lookup must find MessageFontAsiaCommon.bcfnt");
+    Require(!Sm3dlNativeGame::FindCtrSarcFile(narc, "MessageFont18.bcfnt").has_value(),
+            "NARC lookup for absent MessageFont18.bcfnt must return nullopt");
+    const auto largestNarc = Sm3dlNativeGame::FindCtrSarcFile(narc, "@largest-font");
+    Require(largestNarc.has_value() && largestNarc->size() == cfntAsia.size(),
+            "NARC @largest-font must ignore larger non-font blobs and pick largest CFNT/FFNT");
+    const auto parsedAsia = Sm3dlNativeGame::ParseCtrFont(*largestNarc, &err);
+    Require(parsedAsia.has_value() && parsedAsia->Find('A') != nullptr,
+            "NARC @largest-font result must parse cleanly");
 
     std::puts("ctr_game_font_tests: ok");
     return 0;

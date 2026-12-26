@@ -364,8 +364,9 @@ struct NativeA32CtrHostConfig {
     };
     bool RetainFullSvcHistory = false;
     // CTR RTC published in the shared page (0x1FF81000), in milliseconds
-    // of local time since the CTR "1900" epoch, which nn::fnd::DateTime
-    // places 36525 days before 2000-01-01 (ms since 2000 + 3155760000000).
+    // of local time since the Gregorian 1900-01-01 00:00:00 epoch, which
+    // nn::fnd::DateTime places 36524 days before 2000-01-01 (ms since 2000 +
+    // 3155673600000; 1900 is not a Gregorian leap year).
     // Unset follows the host's local wall clock (the Switch user clock and
     // time zone). Set, the RTC is this base plus the virtual ARM11 clock,
     // so probes, parity runs and replays stay deterministic.
@@ -397,6 +398,12 @@ bool CtrSvcTraceMatches(const std::vector<std::string>& rules, std::string_view 
 // The 3D slider the title reads from the shared page (0 to 1; 0 at start).
 // Any thread; written to guest memory at the next shared-page refresh.
 void SetNativeA32CtrHost3dSlider(float value) noexcept;
+
+// Converts a local wall-clock timestamp (milliseconds since Unix epoch
+// 1970-01-01 00:00:00) into the CTR shared-page RTC epoch (milliseconds since
+// exact Gregorian 1900-01-01 00:00:00 = +2208988800000 ms).
+[[nodiscard]] uint64_t CtrSharedPageDateTimeFromUnixLocalMilliseconds(
+    int64_t unixLocalMilliseconds) noexcept;
 
 // A range of the CTR address space as QueryMemory reports it.
 struct CtrMemoryRange {

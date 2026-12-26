@@ -52,14 +52,12 @@ layout(std140, binding = 0) uniform ScanoutParams {
     vec4 pica_post7;  // xy: active bloom sub-rect UV scale, zw: active bloom max UV (min = xy - zw)
     vec4 pica_post8;  // x: precomputed CAS peak (-1/mix(8,5,cas)), y: 1/max(GiBlackFade,1/256), z: AO far invSpan, w: AO farLo
     vec4 pica_post9;  // x: Glamayre GI contrast/multiplicative mode (0 = legacy), y: AO convex shine (0 = off), z: CAS far depth attenuation [0,1], w: CAS far depth ref
-    vec4 pica_post10; // x: pure edge-only silhouette post-AA strength [0,1] on MSAA targets (subpix=0, zero interior blur)
+    vec4 pica_post10; // x: pure edge-only silhouette post-AA strength [0,1] on MSAA targets, y: FXAA subpix cap [0,1] (default 0.40)
 };
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
-vec3 CasRgb(vec3 c, vec3 n, vec3 s, vec3 w0, vec3 e) {
-    vec3 mn = min(c, min(min(n, s), min(w0, e)));
-    vec3 mx = max(c, max(max(n, s), max(w0, e)));
+vec3 CasRgb(vec3 c, vec3 n, vec3 s, vec3 w0, vec3 e, vec3 mn, vec3 mx) {
     vec3 span = mx - mn;
     // Single warp-wide flat-region early-out (sky, water, solid walls) skips
     // all 9 SFU ops without divergent per-channel branches.
@@ -130,21 +128,22 @@ vec3 Lightroom(vec3 c) {
     float x = (h < 2.0 / 12.0) ? (h * 12.0) : (h * 6.0 + 1.0);
     float seg = min(floor(x), 6.0);
     float t = clamp(x - seg, 0.0, 1.0);
-    int a = int(seg);
 
-    // No dynamic vec4 component indexing (uam quirk): compute laneA once and
-    // rotate cyclicly (laneA.wxyz) for b = a + 1 (saves 13 ops per pixel).
+    // No dynamic vec4 component indexing (uam quirk): compute laneA in float
+    // (exact 0/1 indicator for integer seg in 0..6, eliminating F2I/ISETP/I2F)
+    // and rotate cyclically (laneA.wxyz) for b = a + 1.
     // Exact cancellation of s = chroma / cRange:
     // cRange * clamp((chroma / cRange) * sat, 0, 1) == min(chroma * sat, cRange)
     // eliminates 1 MUFU.RCP and 2 MULs per pixel, and hoisting "+ l" saves 3 ADDs.
-    vec4 laneA = vec4(equal(ivec4(a & 3), ivec4(0, 1, 2, 3)));
-    bool hiA = a >= 4;
+    bool hiA = seg >= 4.0;
+    float fa = hiA ? (seg - 4.0) : seg;
+    vec4 laneA = clamp(vec4(1.0) - abs(vec4(fa) - vec4(0.0, 1.0, 2.0, 3.0)), 0.0, 1.0);
     float ha = dot(hiA ? pica_lr_hue[1] : pica_lr_hue[0], laneA);
     float sa = dot(hiA ? pica_lr_sat[1] : pica_lr_sat[0], laneA);
     vec3 ca = HueUnitOffset(ha) * min(chroma * sa, cRange);
 
     vec4 laneB = laneA.wxyz;
-    bool hiB = a >= 3;
+    bool hiB = seg >= 3.0;
     float hb = dot(hiB ? pica_lr_hue[1] : pica_lr_hue[0], laneB);
     float sb = dot(hiB ? pica_lr_sat[1] : pica_lr_sat[0], laneB);
     vec3 cb = HueUnitOffset(hb) * min(chroma * sb, cRange);
@@ -175,23 +174,17 @@ vec2 BilateralAo(float d0, vec2 bUv) {
     // Tap order matches GLSL gather convention:
     // x=(i0,j0+1), y=(i0+1,j0+1), z=(i0+1,j0), w=(i0,j0).
     vec2 uv00 = (i0 + vec2(0.5, 0.5)) * pica_post6.zw;
-    vec2 uv10 = uv00 + vec2(pica_post6.z, 0.0);
-    vec2 uv01 = uv00 + vec2(0.0, pica_post6.w);
     vec2 uv11 = uv00 + pica_post6.zw;
-    vec3 t01 = texture(pica_ao, uv01).rgb;
+    vec3 t01 = texture(pica_ao, vec2(uv00.x, uv11.y)).rgb;
     vec3 t11 = texture(pica_ao, uv11).rgb;
-    vec3 t10 = texture(pica_ao, uv10).rgb;
+    vec3 t10 = texture(pica_ao, vec2(uv11.x, uv00.y)).rgb;
     vec3 t00 = texture(pica_ao, uv00).rgb;
     vec4 occs = vec4(t01.r, t11.r, t10.r, t00.r);
     vec4 es = vec4(t01.g, t11.g, t10.g, t00.g);
     vec4 cvxs = vec4(t01.b, t11.b, t10.b, t00.b);
 
-    vec4 spatialW = vec4(
-        (1.0 - f.x) * f.y,
-        f.x * f.y,
-        f.x * (1.0 - f.y),
-        (1.0 - f.x) * (1.0 - f.y)
-    );
+    vec2 f1 = vec2(1.0) - f;
+    vec4 spatialW = vec4(f1.x * f.y, f.x * f.y, f.x * f1.y, f1.x * f1.y);
     float invTol = pica_post4.y / max(e0, 1.0e-6);
     vec4 diff = abs(es - vec4(signedE0));
     vec4 u = clamp(vec4(1.0) - diff * invTol, vec4(0.0), vec4(1.0));
@@ -229,6 +222,8 @@ void main() {
         vec3 cS = texture(pica_scanout, vec2(baseUv.x, min(baseUv.y + pica_clamp.w, pica_clamp.y))).rgb;
         vec3 cW = texture(pica_scanout, vec2(max(baseUv.x - pica_clamp.z, pica_offset.z), baseUv.y)).rgb;
         vec3 cE = texture(pica_scanout, vec2(min(baseUv.x + pica_clamp.z, pica_clamp.x), baseUv.y)).rgb;
+        vec3 rgbMin = min(color, min(min(cN, cS), min(cW, cE)));
+        vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
         bool edge = false;
         float kMin = 0.0;
         float kMax = 0.0;
@@ -242,14 +237,12 @@ void main() {
             float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
             float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
             float lumaRange = lumaMax - lumaMin;
-            vec3 rgbMin = min(color, min(min(cN, cS), min(cW, cE)));
-            vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
             vec3 rgbSpan = rgbMax - rgbMin;
             float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
             float edgeRange = max(lumaRange, chromaRange * 0.65);
             edge = edgeRange >= max(0.0625, lumaMax * 0.125);
             if (chromaRange > lumaRange * 1.5) {
-                edgeWeights = (rgbSpan.r >= rgbSpan.g && rgbSpan.r >= rgbSpan.b)
+                edgeWeights = (rgbSpan.r >= chromaRange)
                                   ? vec3(1.0, 0.0, 0.0)
                                   : ((rgbSpan.g >= rgbSpan.b) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
                 kMin = dot(rgbMin, edgeWeights);
@@ -268,7 +261,7 @@ void main() {
         // strictly inside Maxwell's 12 KB L1 I-cache.
         vec3 casDelta = vec3(0.0);
         if (!doFxaa && pica_post0.y > 0.0) {
-            casDelta = CasRgb(color, cN, cS, cW, cE);
+            casDelta = CasRgb(color, cN, cS, cW, cE, rgbMin, rgbMax);
         }
         float kM = 0.0;
         float kN = 0.0;
@@ -293,8 +286,10 @@ void main() {
                 float kTop = kNW + kNE;
                 float kBot = kSW + kSE;
                 vec2 dir = vec2(kBot - kTop, (kNW + kSW) - (kNE + kSE));
+                vec2 absDir = abs(dir);
+                float dirGrad = max(absDir.x, absDir.y);
                 float dirReduce = max((kTop + kBot) * (0.25 * 0.125), 1.0 / 128.0);
-                float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+                float rcpDirMin = 1.0 / (min(absDir.x, absDir.y) + dirReduce);
                 dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * pica_clamp.zw;
                 vec2 dir6 = dir * (1.0 / 6.0);
                 vec2 dir2 = dir * 0.5;
@@ -309,17 +304,20 @@ void main() {
                 float kB = dot(rgbB, edgeWeights);
                 float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
                 float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
-                color = (kB < rangeMin || kB > rangeMax) ? rgbA : rgbB;
+                bool inRange = (kB >= rangeMin && kB <= rangeMax);
+                // rangeMax - rangeMin >= edgeRange >= 0.0625 on every edge pixel.
+                float blendW = clamp(inRange ? (dirGrad / (rangeMax - rangeMin)) : 0.0, pica_post10.y, 1.0);
+                color = mix(color, inRange ? rgbB : rgbA, blendW);
             } else {
                 // Pure Edge-Only Silhouette Post-AA (subpix = 0.0):
                 // Walks the coherent tangent span along 4x/8x MSAA silhouette edges
                 // without applying any 3x3 lowpass subpixel blur, leaving isolated
                 // 1-pixel interior texture details 100% untouched.
                 float edgeVert = abs(kNW - 2.0 * kN + kNE) +
-                                 abs(2.0 * kW - 4.0 * kM + 2.0 * kE) +
+                                 2.0 * abs(kW - 2.0 * kM + kE) +
                                  abs(kSW - 2.0 * kS + kSE);
                 float edgeHorz = abs(kNW - 2.0 * kW + kSW) +
-                                 abs(2.0 * kN - 4.0 * kM + 2.0 * kS) +
+                                 2.0 * abs(kN - 2.0 * kM + kS) +
                                  abs(kNE - 2.0 * kE + kSE);
                 bool isHorz = edgeHorz >= edgeVert;
                 float kNeg = isHorz ? kN : kW;
@@ -360,14 +358,13 @@ void main() {
                     }
                 }
                 float spanLen = dstN + dstP;
-                bool isDirN = dstN < dstP;
-                float nearEnd = isDirN ? endN : endP;
+                float nearEnd = (dstN < dstP) ? endN : endP;
                 bool goodSpan = ((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0);
-                float pixelOffset = (goodSpan && spanLen >= 3.0) ? (0.5 - min(dstN, dstP) / spanLen) : 0.0;
-                if (pixelOffset > 0.0) {
-                    color = SampleClamped(baseUv + normalStep * (pixelOffset * pica_post10.x)).rgb;
-                }
-                if (spanLen >= 3.0 && (goodSpan || pixelOffset > 0.0)) {
+                if (goodSpan && spanLen >= 3.0) {
+                    float pixelOffset = 0.5 - min(dstN, dstP) / spanLen;
+                    if (pixelOffset > 0.0) {
+                        color = SampleClamped(baseUv + normalStep * (pixelOffset * pica_post10.x)).rgb;
+                    }
                     casDelta *= (1.0 - pica_post10.x);
                 }
             }
@@ -407,21 +404,22 @@ void main() {
             float localLuma = clamp(bloom.a, 0.0, 1.0);
             float ft = clamp(luma * pica_post8.y, 0.0, 1.0);
             float fade = ft * ft * (3.0 - 2.0 * ft);
+            float invLuma = 1.0 - luma;
+            float baseFill = pica_post3.x * localLuma * invLuma * fade;
             if (pica_post9.x > 0.0) {
                 // Glamayre multiplicative colored bounce + adaptive local contrast:
                 // purely multiplicative so black (0,0,0) stays true black, shadow
                 // crevices deepen relative to the local neighborhood, and lit surfaces
                 // pick up warm/colored bounce from the blurred bloom image.
                 float bloomMax = max(bloom.r, max(bloom.g, bloom.b));
-                vec3 bounceHue = (bloomMax > 1.0 / 256.0)
-                                     ? mix(vec3(1.0), bloom.rgb / bloomMax, pica_post3.y)
-                                     : vec3(1.0);
-                float bounceAmt = pica_post3.x * localLuma * (1.0 - luma) * fade;
                 float contrastGain = clamp(1.0 + pica_post9.x * (luma - localLuma) * 2.0, 0.5, 1.5);
-                color = clamp(color * (vec3(contrastGain) + bounceHue * bounceAmt), 0.0, 1.0);
+                // Exact fold of color * (contrastGain + mix(1, bloom/bloomMax, giSat) * baseFill).
+                bool hasHue = bloomMax > 1.0 / 256.0;
+                float bounceSat = hasHue ? (baseFill * pica_post3.y / bloomMax) : 0.0;
+                float bounceBase = contrastGain + baseFill * (hasHue ? (1.0 - pica_post3.y) : 1.0);
+                color = clamp(color * (vec3(bounceBase) + bloom.rgb * bounceSat), 0.0, 1.0);
             } else {
-                float invLuma = 1.0 - luma;
-                float fill = pica_post3.x * localLuma * (invLuma * invLuma) * fade;
+                float fill = baseFill * invLuma;
                 float peak = max(color.r, max(color.g, color.b));
                 float giSat = pica_post3.y;
                 // Exact fold: color + fill * mix(1, color/peak, giSat)

@@ -1,23 +1,24 @@
 // CTR host services: the RTC published in the shared page (0x1FF81000).
 //
-// The title reads the date only through nn::fnd::DateTime::GetNow (EUR
-// 004538D8): svcGetSystemTick, then the DateTime slot selected by bit 0 of
+// CTR SDK titles read the wall clock through nn::fnd::DateTime::GetNow:
+// svcGetSystemTick, then the DateTime slot selected by bit 0 of
 // date_time_counter (0x1FF81000) at 0x1FF81020 + slot * 0x20:
-//   +0x00 u64 date_time    ms since 1900-01-01 00:00, local time
+//   +0x00 u64 date_time    ms since 1900-01-01 00:00:00, local time
 //   +0x08 u64 update_tick  system tick at which date_time was sampled
 //   +0x10 u64 tick_to_second_coefficient  (268111856, the ARM11 clock)
 //   +0x18 u64 tick_offset  (0)
-// and extrapolates date_time + (tick - update_tick) / coefficient. The
-// kernel/PTM write the inactive slot and then bump the counter; Azahar's
-// SharedPage::Handler::UpdateTimeCallback follows the same protocol.
+// and extrapolate date_time + (tick - update_tick) / coefficient. The
+// kernel/PTM write the inactive slot and then bump the counter.
 //
-// Epoch: GetNow converts to its own DateTime (ms since 2000-01-01) by
-// taking date_time modulo DateTime(2100,1,1) - DateTime(2000,1,1), i.e.
-// 36525 days (00453B08, remainder of __aeabi_ldivmod). The "1900" of the
-// shared page is therefore 36525 days before 2000-01-01 (100 Julian
-// years), not the Gregorian 36524. Azahar's 3155673600000 base makes this
-// title read the previous day (verified by running 004538D8, 0044A4AC and
-// the SDK year/month/day getters under Unicorn); 3155760000000 is exact.
+// Epoch: the 3DS shared page epoch is exact Gregorian 1900-01-01 00:00:00,
+// which is 36524 days (3155673600000 ms) before 2000-01-01 00:00:00 (1900 is
+// not a Gregorian leap year) and 25567 days (2208988800 s) before the Unix
+// epoch 1970-01-01 00:00:00. At CRT startup (.init_array), the CTR SDK
+// initializes nn::fnd::DateTime::MIN to -3155673600000 ms (-36524 days from
+// 2000-01-01). DateTime::GetNow wraps (shared_page_ms - 3155673600000) modulo
+// 36525 days (the 2000..2099 span, which includes leap year 2000) and then
+// adds DateTime::MIN (-3155673600000) back, so every date in 2000..2099 maps
+// cleanly to (shared_page_ms - 3155673600000) ms since 2000-01-01.
 #include "sm3dl_native_a32_ctr_host_internal.h"
 
 #include <ctime>
@@ -40,11 +41,12 @@ constexpr uint32_t kSharedPageAddress = 0x1FF81000U;
 constexpr uint32_t kSharedPageDateTimeCounter = kSharedPageAddress + 0x00U;
 constexpr uint32_t kSharedPageDateTimeSlots = kSharedPageAddress + 0x20U;
 constexpr uint32_t kSharedPageDateTimeSlotSize = 0x20U;
-// CTR page epoch to the Unix epoch: 36525 days to 2000-01-01 (see above)
-// minus the 10957 days from 1970-01-01 to 2000-01-01.
+// Exact Gregorian seconds from 1900-01-01 00:00:00 to 1970-01-01 00:00:00:
+// 36524 days (1900..2000; 1900 is not a leap year) minus 10957 days
+// (1970..2000) = 25567 days = 2208988800 seconds.
 constexpr int64_t kUnixEpochFromCtrEpochSeconds =
-    36525LL * 86400LL - 946684800LL;
-static_assert(kUnixEpochFromCtrEpochSeconds == 2209075200LL);
+    36524LL * 86400LL - 946684800LL;
+static_assert(kUnixEpochFromCtrEpochSeconds == 2208988800LL);
 
 uint64_t TicksToMilliseconds(uint64_t ticks) {
     return (ticks / kCtrArm11TicksPerSecond) * 1000ULL +
@@ -92,14 +94,19 @@ uint64_t HostLocalDateTimeMilliseconds() {
     const int64_t utcSeconds = utcMilliseconds >= 0
                                    ? utcMilliseconds / 1000
                                    : (utcMilliseconds - 999) / 1000;
-    const int64_t local = utcMilliseconds +
-                          (HostUtcOffsetSeconds(utcSeconds) +
-                           kUnixEpochFromCtrEpochSeconds) *
-                              1000;
-    return local > 0 ? static_cast<uint64_t>(local) : 0U;
+    const int64_t localUnixMilliseconds =
+        utcMilliseconds + HostUtcOffsetSeconds(utcSeconds) * 1000LL;
+    return CtrSharedPageDateTimeFromUnixLocalMilliseconds(localUnixMilliseconds);
 }
 
 } // namespace
+
+uint64_t CtrSharedPageDateTimeFromUnixLocalMilliseconds(
+    int64_t unixLocalMilliseconds) noexcept {
+    const int64_t ctrMs =
+        unixLocalMilliseconds + kUnixEpochFromCtrEpochSeconds * 1000LL;
+    return ctrMs > 0 ? static_cast<uint64_t>(ctrMs) : 0ULL;
+}
 
 uint64_t NativeA32CtrHostServices::CtrDateTimeMilliseconds() const {
     if (mConfig.FixedDateTimeMilliseconds.has_value()) {

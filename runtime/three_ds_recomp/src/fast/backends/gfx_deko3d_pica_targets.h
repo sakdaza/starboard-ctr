@@ -129,6 +129,9 @@ struct PicaTarget {
     uint8_t MsaaSamples = 1U;
     bool MsaaActive = false;
     bool MsaaColorDirty = false;
+    bool PresentedSinceLastRearm = false;
+    bool Saw1xColorDrawSinceMsaaExit = false;
+    bool RawCopy1xPending = false;
     // Exact color-fill deduplication state: cleared on any draw/copy/post write.
     bool ColorClearValid = false;
     std::array<float, 4> ColorClearRgba{0.0F, 0.0F, 0.0F, 0.0F};
@@ -145,6 +148,9 @@ inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
     target.Saw3dDrawSinceClear = false;
     target.FxaaAppliedSinceClear = false;
     target.PostArmedByComposite = false;
+    target.PresentedSinceLastRearm = false;
+    target.Saw1xColorDrawSinceMsaaExit = false;
+    target.RawCopy1xPending = false;
     target.MsaaActive = target.MsaaSamples > 1U && target.MsaaMemory != nullptr;
 }
 
@@ -362,6 +368,9 @@ class PicaTargets {
     bool ResolveMsaaIfDirty(PicaTarget& target);
     // Retires MSAA surfaces on a target reclassified as secondary lower-screen.
     void ReleaseTargetMsaa(PicaTarget& target);
+    // Lazily allocates hardware MSAA surfaces on an eligible primary top-screen
+    // target (e.g. a shared target promoted back from SecondaryLowerScreen).
+    bool EnsureTargetMsaa(const PicaColorTargetKey& key, PicaTarget& target);
 
     PicaDisplay* GetDisplay(uint64_t targetNamespace, uint32_t outputAddress, uint32_t width, uint32_t height,
                             uint32_t allocWidth, uint32_t allocHeight);

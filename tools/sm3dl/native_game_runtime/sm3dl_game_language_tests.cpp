@@ -1,6 +1,7 @@
 // Tests of the game language file, non-throwing RomFS language detection,
 // Switch system-language mapping, and language resolution (sm3dl_game_language.h).
 #include "sm3dl_game_language.h"
+#include "starboard_title_hooks.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+using Sm3dlNativeGame::BuildGameLanguagesFromCodes;
 using Sm3dlNativeGame::CtrLanguageCodeFromSystemId;
 using Sm3dlNativeGame::DetectGameLanguages;
 using Sm3dlNativeGame::GameLanguage;
@@ -24,6 +26,7 @@ using Sm3dlNativeGame::MapSwitchSetLanguageToCtrSystemId;
 using Sm3dlNativeGame::NormalizeSupportedLanguageCode;
 using Sm3dlNativeGame::QuerySwitchSystemLanguageId;
 using Sm3dlNativeGame::ResolveGameLanguage;
+using Sm3dlNativeGame::ResolveSystemRegionFromMask;
 using Sm3dlNativeGame::ResolveUiLanguageCode;
 using Sm3dlNativeGame::TryDetectGameLanguages;
 
@@ -781,6 +784,216 @@ void TestResolveUiLanguage() {
             "invalid override falls back to system language");
 }
 
+void TestLanguageAndRegionAuditFixes(const std::filesystem::path& root) {
+    // Audit Gap #1a: optional TitleHooks::DetectRomFsLanguages callback receives
+    // RomFS reader + TitleId and resolves exact per-region languages and region.
+    {
+        SyntheticRomFsBuilder rom;
+        rom.AddFile("system/localization/eu_english.txt", 4096U);
+        rom.AddFile("system/localization/eu_french.txt", 4096U);
+        rom.AddFile("system/localization/us_english.txt", 4096U);
+        rom.AddFile("system/localization/us_spanish.txt", 4096U);
+        const auto flatPath = root / "flat_loc_hook.bin";
+        WriteBytes(flatPath, rom.Build(/*wrapIvfc=*/true));
+
+        struct HookGuard {
+            StarboardCtr::TitleHooks Saved;
+            HookGuard() : Saved(StarboardCtr::GetTitleHooks()) {}
+            ~HookGuard() { StarboardCtr::SetTitleHooks(Saved); }
+        } guard;
+
+        auto hooks = StarboardCtr::GetTitleHooks();
+        hooks.DetectRomFsLanguages = [](const StarboardCtr::TitleRomFsReader& reader,
+                                        std::optional<uint64_t> titleId,
+                                        std::vector<std::string>& outCodes,
+                                        std::optional<uint8_t>& outRegion) -> bool {
+            uint64_t off = 0U, sz = 0U;
+            if (!reader.LocateFile(reader.Context, "system/localization/eu_english.txt", &off, &sz) || sz < 256U) {
+                return false;
+            }
+            std::vector<std::string> listed;
+            reader.ListFiles(reader.Context, "/system/localization", listed);
+            if (listed.size() < 4U) {
+                return false;
+            }
+            if (titleId == std::optional<uint64_t>{0x0000000000000001ULL}) {
+                outCodes = {"en", "fr", "es"};
+                outRegion = 1U; // USA
+                return true;
+            }
+            if (titleId == std::optional<uint64_t>{0x0000000000000002ULL}) {
+                outCodes = {"en", "fr", "de", "it", "es", "nl"};
+                outRegion = 2U; // EUR
+                return true;
+            }
+            return false;
+        };
+        StarboardCtr::SetTitleHooks(hooks);
+
+        std::string err;
+        std::optional<uint8_t> region;
+        uint32_t mask = 0U;
+        const auto usLangs = TryDetectGameLanguages(
+            flatPath, 0U, 0U, &err, &region, uint64_t{0x0000000000000001ULL}, &mask);
+        Require(err.empty() && region == std::optional<uint8_t>{1U} && mask == (1U << 1U) &&
+                    MatchesExpectedLanguages(usLangs, {{"en", "English", 1U},
+                                                       {"fr", "French", 2U},
+                                                       {"es", "Spanish", 5U}}),
+                "Gap #1 hook: USA TitleId must resolve exact US languages and USA region");
+
+        const auto euLangs = TryDetectGameLanguages(
+            flatPath, 0U, 0U, &err, &region, uint64_t{0x0000000000000002ULL}, &mask);
+        Require(err.empty() && region == std::optional<uint8_t>{2U} && mask == (1U << 2U) &&
+                    euLangs.size() == 6U && euLangs[0].Code == "en" && euLangs[5].Code == "nl",
+                "Gap #1 hook: EUR TitleId must resolve exact EU languages and EUR region");
+    }
+
+    // Audit Gap #1b: generic /system/localization/*.txt fallback without hook.
+    {
+        // JP build: packs/system/fonts_jp.pkg selects Japanese + JPN(0) even when
+        // Western *.txt files are present alongside it.
+        SyntheticRomFsBuilder jpRom;
+        jpRom.AddFile("system/localization/eu_english.txt", 4096U);
+        jpRom.AddFile("system/localization/japanese.txt", 4096U);
+        jpRom.AddFile("packs/system/fonts_jp.pkg", 1024U);
+        const auto jpPath = root / "flat_loc_jp.bin";
+        WriteBytes(jpPath, jpRom.Build(/*wrapIvfc=*/true));
+        std::string err;
+        std::optional<uint8_t> region;
+        const auto jpLangs = TryDetectGameLanguages(jpPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{0U} &&
+                    MatchesExpectedLanguages(jpLangs, {{"ja", "Japanese", 0U}}),
+                "Gap #1 generic: fonts_jp.pkg must detect Japanese and JPN(0)");
+
+        // EU flat build: excludes 8-byte eu_portuguese.txt stub and fontless japanese.txt.
+        SyntheticRomFsBuilder euRom;
+        euRom.AddFile("system/localization/eu_english.txt", 4096U);
+        euRom.AddFile("system/localization/eu_french.txt", 4096U);
+        euRom.AddFile("system/localization/eu_german.txt", 4096U);
+        euRom.AddFile("system/localization/eu_italian.txt", 4096U);
+        euRom.AddFile("system/localization/eu_spanish.txt", 4096U);
+        euRom.AddFile("system/localization/eu_dutch.txt", 4096U);
+        euRom.AddFile("system/localization/eu_portuguese.txt", 8U); // stub
+        euRom.AddFile("system/localization/japanese.txt", 4096U);   // no fonts_jp.pkg
+        const auto euPath = root / "flat_loc_eu.bin";
+        WriteBytes(euPath, euRom.Build(/*wrapIvfc=*/true));
+        const auto euLangs = TryDetectGameLanguages(euPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{2U} &&
+                    MatchesExpectedLanguages(euLangs, {{"en", "English", 1U},
+                                                       {"fr", "French", 2U},
+                                                       {"de", "German", 3U},
+                                                       {"it", "Italian", 4U},
+                                                       {"es", "Spanish", 5U},
+                                                       {"nl", "Dutch", 8U}}),
+                "Gap #1 generic: EU flat localization detects 6 real languages and excludes stub pt / fontless ja");
+    }
+
+    // Audit Gap #8: stubbed message/eu/eud.gmsg (< 256 KiB alongside >= 512 KiB eue.gmsg)
+    // must exclude Dutch so Dutch consoles do not boot into blank text.
+    {
+        SyntheticRomFsBuilder stubNlRom;
+        stubNlRom.AddFile("layout/EU_English/a.bin", 64U);
+        stubNlRom.AddFile("layout/EU_French/a.bin", 64U);
+        stubNlRom.AddFile("layout/EU_Dutch/a.bin", 64U);
+        stubNlRom.AddFile("message/eu/eud.gmsg", 123064U);
+        stubNlRom.AddFile("message/eu/eue.gmsg", 600000U);
+        const auto stubPath = root / "stub_dutch_eu.bin";
+        WriteBytes(stubPath, stubNlRom.Build(/*wrapIvfc=*/false));
+        std::string err;
+        std::optional<uint8_t> region;
+        const auto langs = TryDetectGameLanguages(stubPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{2U} &&
+                    MatchesExpectedLanguages(langs, {{"en", "English", 1U}, {"fr", "French", 2U}}),
+                "Gap #8: stubbed eud.gmsg (<256 KiB) must exclude nl");
+
+        // Non-stub Dutch message table (>= 256 KiB) must be preserved.
+        SyntheticRomFsBuilder fullNlRom;
+        fullNlRom.AddFile("layout/EU_English/a.bin", 64U);
+        fullNlRom.AddFile("layout/EU_Dutch/a.bin", 64U);
+        fullNlRom.AddFile("message/eu/eud.gmsg", 600000U);
+        fullNlRom.AddFile("message/eu/eue.gmsg", 600000U);
+        const auto fullPath = root / "full_dutch_eu.bin";
+        WriteBytes(fullPath, fullNlRom.Build(/*wrapIvfc=*/false));
+        const auto fullLangs = TryDetectGameLanguages(fullPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{2U} &&
+                    MatchesExpectedLanguages(fullLangs, {{"en", "English", 1U}, {"nl", "Dutch", 8U}}),
+                "Gap #8: full eud.gmsg (>=256 KiB) must keep nl");
+    }
+
+    // Audit Gap #9: leftover 4-file JpJapanese stub alongside full CnSimpChinese
+    // (with FileSelect.szs / CourseSelectBG.szs) must be excluded, restoring CHN(4),
+    // while 3-file US/EU/JP layouts without FileSelect.szs stay intact.
+    {
+        SyntheticRomFsBuilder cnRom;
+        cnRom.AddFile("LocalizedData/CnSimpChinese/LayoutData/Font.szs", 64U);
+        cnRom.AddFile("LocalizedData/CnSimpChinese/LayoutData/FileSelect.szs", 64U);
+        cnRom.AddFile("LocalizedData/CnSimpChinese/LayoutData/CourseSelectBG.szs", 64U);
+        cnRom.AddFile("LocalizedData/CnSimpChinese/MessageData/SystemMessage.szs", 64U);
+        cnRom.AddFile("LocalizedData/JpJapanese/LayoutData/Font.szs", 64U);
+        cnRom.AddFile("LocalizedData/JpJapanese/LayoutData/TrialRating.szs", 64U);
+        cnRom.AddFile("LocalizedData/JpJapanese/MessageData/LayoutMessage.szs", 64U);
+        cnRom.AddFile("LocalizedData/JpJapanese/MessageData/SystemMessage.szs", 64U);
+        const auto cnPath = root / "cn_with_jp_stub.bin";
+        WriteBytes(cnPath, cnRom.Build(/*wrapIvfc=*/true));
+        std::string err;
+        std::optional<uint8_t> region;
+        const auto cnLangs = TryDetectGameLanguages(cnPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{4U} &&
+                    MatchesExpectedLanguages(cnLangs, {{"zh-Hans", "Chinese", 6U}}),
+                "Gap #9: 4-file JpJapanese stub must be ignored alongside full CnSimpChinese, restoring CHN(4)");
+
+        // 3-file US layout (no FileSelect.szs in LocalizedData) keeps all 3 languages + USA(1).
+        SyntheticRomFsBuilder usRom;
+        for (const char* dir : {"UsEnglish", "UsFrench", "UsSpanish"}) {
+            usRom.AddFile(std::string("LocalizedData/") + dir + "/LayoutData/Font.szs", 64U);
+            usRom.AddFile(std::string("LocalizedData/") + dir + "/MessageData/LayoutMessage.szs", 64U);
+            usRom.AddFile(std::string("LocalizedData/") + dir + "/MessageData/SystemMessage.szs", 64U);
+        }
+        const auto usPath = root / "us_3file.bin";
+        WriteBytes(usPath, usRom.Build(/*wrapIvfc=*/true));
+        const auto usLangs = TryDetectGameLanguages(usPath, 0U, 0U, &err, &region);
+        Require(err.empty() && region == std::optional<uint8_t>{1U} &&
+                    MatchesExpectedLanguages(usLangs, {{"en", "English", 1U},
+                                                       {"fr", "French", 2U},
+                                                       {"es", "Spanish", 5U}}),
+                "Gap #9: 3-file US LocalizedData layout must preserve all languages and USA(1)");
+    }
+
+    // Audit Gap #10: Dual-Chinese CN_Chinese + TW_Chinese (regionMask = 0x50)
+    // resolves to 4 (CHN) for zh-Hans and 6 (TWN) otherwise (never EUR/nullopt).
+    {
+        SyntheticRomFsBuilder dualCnTw;
+        dualCnTw.AddFile("Message/CN_Chinese/BigRed.msbp", 64U);
+        dualCnTw.AddFile("Message/TW_Chinese/BigRed.msbp", 64U);
+        const auto dualPath = root / "dual_cn_tw.bin";
+        WriteBytes(dualPath, dualCnTw.Build(/*wrapIvfc=*/true));
+        std::string err;
+        std::optional<uint8_t> region;
+        uint32_t mask = 0U;
+        const auto langs = TryDetectGameLanguages(dualPath, 0U, 0U, &err, &region, std::nullopt, &mask);
+        constexpr uint32_t kDualMask = (1U << 4U) | (1U << 6U);
+        Require(err.empty() && mask == kDualMask && region == std::optional<uint8_t>{6U} &&
+                    MatchesExpectedLanguages(langs, {{"zh-Hans", "Chinese", 6U},
+                                                     {"zh-Hant", "Traditional Chinese", 11U}}),
+                "Gap #10: dual CN+TW cart must detect zh-Hans+zh-Hant, mask 0x50, default region TWN(6)");
+        Require(ResolveSystemRegionFromMask(kDualMask, "zh-Hans") == std::optional<uint8_t>{4U} &&
+                    ResolveSystemRegionFromMask(kDualMask, "zh-Hant") == std::optional<uint8_t>{6U} &&
+                    ResolveSystemRegionFromMask(kDualMask, "") == std::optional<uint8_t>{6U} &&
+                    ResolveSystemRegionFromMask(1U << 5U, "ko") == std::optional<uint8_t>{5U} &&
+                    !ResolveSystemRegionFromMask((1U << 1U) | (1U << 2U), "en").has_value(),
+                "Gap #10: ResolveSystemRegionFromMask picks CHN(4) for zh-Hans and TWN(6) otherwise");
+    }
+
+    // BuildGameLanguagesFromCodes deduplicates and sorts canonically (English first).
+    {
+        const auto built = BuildGameLanguagesFromCodes({"ja", "FR", "en", "fr", "unknown"});
+        Require(MatchesExpectedLanguages(built, {{"en", "English", 1U},
+                                                 {"fr", "French", 2U},
+                                                 {"ja", "Japanese", 0U}}),
+                "BuildGameLanguagesFromCodes deduplicates and sorts canonically");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -943,6 +1156,7 @@ int main() {
     }
 
     TestRomFsDetection(root);
+    TestLanguageAndRegionAuditFixes(root);
     TestSwitchLanguageMapping();
     TestResolveGameLanguage();
     TestResolveUiLanguage();

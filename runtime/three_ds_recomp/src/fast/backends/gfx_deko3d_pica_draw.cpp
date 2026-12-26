@@ -374,6 +374,7 @@ bool GfxRenderingAPIDeko3d::ResolvePicaTargetMsaaIfDirty(PicaTarget& target, boo
     }
     if (exitMsaa && target.MsaaActive) {
         target.MsaaActive = false;
+        target.Saw1xColorDrawSinceMsaaExit = false;
         target.ColorClearValid = false;
         if (mBoundTarget == &target && mBoundTargetIsMsaa) {
             mBoundTarget = nullptr;
@@ -745,6 +746,19 @@ void GfxRenderingAPIDeko3d::ApplyPicaColorFill(const GfxNativePicaMemoryFillView
 
 void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView& fill, const PicaDepthTargetKey& key,
                                                PicaDepthTarget& depth) {
+    const auto rearmPairedTargetsOnDepthClear = [&]() {
+        mTargets.ForEach([&](const PicaColorTargetKey&, PicaTarget& target) {
+            if (!target.LastDepthKey.has_value() || !(*target.LastDepthKey == key)) {
+                return;
+            }
+            if (Deko3d::PicaTargetMsaaShouldRearmOnDepthClear(
+                    target.MsaaSamples, target.MsaaMemory != nullptr, target.MsaaActive,
+                    target.SecondaryLowerScreen, target.RawCopy1xPending,
+                    target.PresentedSinceLastRearm, target.Saw1xColorDrawSinceMsaaExit)) {
+                Deko3d::RearmPicaTargetPostPass(target);
+            }
+        });
+    };
     const auto [depthValue, stencil] = DecodePicaClearDepthStencil(fill, key.DepthFormat);
     const uint8_t stencilMask = PicaDepthFillClearsStencil(key.DepthFormat) ? 0xFF : 0x00;
     const Deko3d::PicaRect clearRect = Deko3d::PlanPicaDepthClearRect(
@@ -758,6 +772,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
                           depth.DepthClearStencilMask == stencilMask && depth.DepthClearStencil == stencil &&
                           depth.DepthClearWidth >= clearW && depth.DepthClearHeight >= clearH;
     if (repeated) {
+        rearmPairedTargetsOnDepthClear();
         ++mCounters.PicaDepthFillsRepeated;
         ++mCounters.PicaFills;
         return;
@@ -785,6 +800,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
     depth.DepthClearStencil = stencil;
     depth.DepthClearWidth = clearW;
     depth.DepthClearHeight = clearH;
+    rearmPairedTargetsOnDepthClear();
     ++mCounters.PicaFills;
     mDevice.Mark(Deko3d::Device::GpuMark::Fill);
     mDevice.Checkpoint("fill.depth", fill.StartPhysicalAddress, fill.EndPhysicalAddress);
@@ -1221,11 +1237,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     // screen by construction even when it is landscape (e.g. a 2x horizontal
     // AA buffer, native 512x400 -> 2304x1920 docked). Dedicated secondary
     // lower-screen targets never run a 2nd full Bloom/AO/Post pass.
+    const bool canRearmMsaaPostTransfer = Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+        target->MsaaSamples, target->MsaaMemory != nullptr, target->MsaaActive,
+        target->SecondaryLowerScreen, target->RawCopy1xPending, target->PresentedSinceLastRearm);
     const bool needFxaaClass = Deko3d::PicaDrawNeedsFxaaClass(
         target->SecondaryLowerScreen, draw.DepthOnly, draw.ColorWriteMask,
         target->Extent.Width, target->Extent.Height, target->Extent.Wide,
         target->Saw3dDrawSinceClear, target->FxaaAppliedSinceClear,
-        FramePostPassActive(), target->MsaaActive);
+        FramePostPassActive(), target->MsaaActive || canRearmMsaaPostTransfer);
     bool is2dUi = false;
     const size_t fragmentUsedBytes =
         uberPlan.DisableFragmentUniformTrim ? PicaGlUniformTrim::kAll : program.FragmentUsedBytes;
@@ -1455,6 +1474,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     if (needFxaaClass && merger.ColorMask != 0U) {
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
+            if (Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+                    target.MsaaSamples, target.MsaaMemory != nullptr, target.MsaaActive,
+                    target.SecondaryLowerScreen, target.RawCopy1xPending,
+                    target.PresentedSinceLastRearm)) {
+                Deko3d::RearmPicaTargetPostPass(target);
+            }
             target.Saw3dDrawSinceClear = true;
             target.PostArmedByComposite = false;
         } else if (!target.Saw3dDrawSinceClear &&
@@ -2081,6 +2106,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     if (mBoundTargetIsMsaa && merger.ColorMask != 0U) {
         target.MsaaColorDirty = true;
+    } else if (!target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
+               merger.ColorMask != 0U) {
+        target.Saw1xColorDrawSinceMsaaExit = true;
     }
     return true;
 }
@@ -2363,6 +2391,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     // config/deko3d_direct_scanout "0" forces copies on every transfer.
     if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace && plan.OutputHeight > 320U) {
         source->HasPrimaryTopTransfer = true;
+        source->PresentedSinceLastRearm = true;
         if (source->SecondaryLowerScreen) {
             source->SecondaryLowerScreen = false;
             source->SecondaryDesiredScale = 0.0F;
@@ -2370,6 +2399,14 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 key->Width, key->Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
             if (std::abs(source->Extent.Scale - source->Alloc.Scale) > 0.01F) {
                 source->Extent = source->Alloc;
+            }
+            if (mTargets.EnsureTargetMsaa(*key, *source)) {
+                mBoundTarget = nullptr;
+                mBoundDepth = nullptr;
+                mBoundTargetIsMsaa = false;
+                mBoundDepthIsMsaa = false;
+                mDrawState.MultisampleValid = false;
+                mDrawState.ScissorValid = false;
             }
         }
     } else if (!source->HasPrimaryTopTransfer &&

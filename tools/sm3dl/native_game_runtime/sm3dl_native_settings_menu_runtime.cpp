@@ -2527,8 +2527,14 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     }
     cache.Attempted = true;
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const auto& langState = Get();
+    const std::string_view activeLang = !langState.SelectedUiLanguageCode.empty()
+                                            ? std::string_view(langState.SelectedUiLanguageCode)
+                                            : std::string_view(langState.ActiveBootLanguageCode);
     const std::vector<std::string_view> configuredArchives = titleId.GameFontArchives();
-    const std::vector<std::string_view> archives = ExpandGameFontArchiveCandidates(configuredArchives);
+    const std::vector<std::string_view> expandedArchives = ExpandGameFontArchiveCandidates(configuredArchives);
+    const std::vector<std::string_view> archives =
+        PrioritizeGameFontArchiveCandidatesForLanguage(expandedArchives, activeLang);
     const bool looseRomFsFonts =
         configuredArchives.empty() && !titleId.TitleFontName.empty() && !titleId.TextFontName.empty() &&
         (titleId.TitleFontName.find('/') != std::string_view::npos ||
@@ -2541,9 +2547,7 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     const std::string textFontName(titleId.TextFontName);
     const std::string smallFontName(titleId.SmallFontName);
     if (looseRomFsFonts) {
-        const auto loadLoose = [&](const std::string& rawPath) -> std::optional<CtrFont> {
-            const std::string path =
-                (!rawPath.empty() && rawPath.front() == '/') ? rawPath.substr(1U) : rawPath;
+        const auto loadLoosePath = [&](const std::string& path) -> std::optional<CtrFont> {
             const auto raw = ReadCtrRomFsFile(image, offset, size, path, &cache.Error);
             if (!raw.has_value()) {
                 return std::nullopt;
@@ -2559,14 +2563,37 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
             }
             return ParseCtrFont(*raw, &cache.Error);
         };
-        cache.Archive = titleFontName;
-        cache.Title = loadLoose(titleFontName);
+        const auto loadLooseWithFallback = [&](std::string_view configured,
+                                               std::string& outLoadedPath) -> std::optional<CtrFont> {
+            const std::vector<std::string> candidates = BuildLooseFontPathCandidates(configured, activeLang);
+            for (const std::string& candidate : candidates) {
+                if (auto parsed = loadLoosePath(candidate); parsed.has_value()) {
+                    outLoadedPath = candidate;
+                    return parsed;
+                }
+            }
+            return std::nullopt;
+        };
+        std::string loadedTitlePath;
+        cache.Title = loadLooseWithFallback(titleFontName, loadedTitlePath);
+        cache.Archive = loadedTitlePath.empty() ? titleFontName : loadedTitlePath;
         if (!cache.Title.has_value()) {
             return;
         }
-        cache.Text = loadLoose(textFontName);
+        std::string loadedTextPath;
+        cache.Text = loadLooseWithFallback(textFontName, loadedTextPath);
         if (!smallFontName.empty()) {
-            cache.Small = loadLoose(smallFontName);
+            const std::vector<std::string> smallCandidates = BuildLooseFontPathCandidates(smallFontName, activeLang);
+            for (const std::string& candidate : smallCandidates) {
+                if (!loadedTextPath.empty() && candidate == loadedTextPath && cache.Text.has_value()) {
+                    cache.Small = cache.Text;
+                    break;
+                }
+                if (auto parsed = loadLoosePath(candidate); parsed.has_value()) {
+                    cache.Small = std::move(parsed);
+                    break;
+                }
+            }
         }
         return;
     }
@@ -2601,6 +2628,7 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
     if (!cache.Title.has_value() || !decompressedArchive.has_value()) {
         return;
     }
+    std::string_view loadedTextCandidate;
     const std::vector<std::string_view> textCandidates = BuildTextFontNameCandidates(textFontName);
     for (const std::string_view textCandidate : textCandidates) {
         if (textCandidate == titleFontName) {
@@ -2608,11 +2636,25 @@ void PreloadGameFontsFromRomFs(const std::filesystem::path& image, uint64_t offs
         }
         cache.Text = parseFromArchive(*decompressedArchive, textCandidate);
         if (cache.Text.has_value()) {
+            loadedTextCandidate = textCandidate;
             break;
         }
     }
     if (!smallFontName.empty()) {
-        cache.Small = parseFromArchive(*decompressedArchive, smallFontName);
+        const std::vector<std::string_view> smallCandidates = BuildTextFontNameCandidates(smallFontName);
+        for (const std::string_view smallCandidate : smallCandidates) {
+            if (smallCandidate == titleFontName) {
+                continue;
+            }
+            if (!loadedTextCandidate.empty() && smallCandidate == loadedTextCandidate && cache.Text.has_value()) {
+                cache.Small = cache.Text;
+                break;
+            }
+            cache.Small = parseFromArchive(*decompressedArchive, smallCandidate);
+            if (cache.Small.has_value()) {
+                break;
+            }
+        }
     }
 }
 

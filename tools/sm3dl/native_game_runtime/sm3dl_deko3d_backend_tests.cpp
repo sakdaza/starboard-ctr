@@ -1166,8 +1166,9 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, CasFarFade) == 264 &&
                 offsetof(PicaScanoutPostParams, CasFarRef) == 268 &&
                 offsetof(PicaScanoutPostParams, EdgeAa) == 272 &&
+                offsetof(PicaScanoutPostParams, FxaaSubpix) == 276 &&
                 sizeof(PicaScanoutPostParams) == 288 && sizeof(PicaScanoutPostParams) <= 512U,
-            "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3/edgeaa fields match scanout_post_fsh.glsl std140 layout");
+            "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3/edgeaa/subpix fields match scanout_post_fsh.glsl std140 layout");
     // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
                 bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
@@ -5427,6 +5428,12 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutRoundFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutPostFragmentDksh, sizeof(kScanoutPostFragmentDksh), 1U,
             "kScanoutPostFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t postCodeSz = 0U;
+    std::memcpy(&postCodeSz, kScanoutPostFragmentDksh + 12U, sizeof(postCodeSz));
+    Require(postCodeSz <= 12288U,
+            "kScanoutPostFragmentDksh code section must fit strictly inside Maxwell 12 KB L1 I-cache");
+  }
   auditDksh(kScanoutAoFragmentDksh, sizeof(kScanoutAoFragmentDksh), 1U,
             "kScanoutAoFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutBloomDownFragmentDksh, sizeof(kScanoutBloomDownFragmentDksh), 1U,
@@ -5695,6 +5702,49 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
             "post-resolve 1x 2D HUD draws do not re-dirty MSAA");
     PicaTargetMsaaRearm(st);
     Require(st.Active && !st.ColorDirty, "Rearm re-enables MSAA cleanly for next frame or clear");
+
+    // Skybox / depth-only-clear frame re-arm: Frame 1 renders 3D -> HUD split exits MSAA ->
+    // 1x HUD draws -> primary top-screen display transfer -> Frame 2 clears ONLY depth (no
+    // colour fill). MSAA must cleanly re-arm on Frame 2's depth clear (and Frame 3's
+    // post-transfer 3D draw if depth clear is also skipped), while mid-frame post-HUD 3D
+    // overlays (before display transfer) and un-cleared 1x raw-copy backdrops stay 1x.
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/true) && !st.Active,
+            "Frame 1 HUD split resolves and exits MSAA");
+    // Mid-frame 1x HUD draw followed by mid-frame depth clear (before display transfer) must
+    // NOT re-arm MSAA and clobber the 1x HUD underneath.
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(st.Saw1xColorDrawSinceExit && !PicaTargetMsaaTryRearmOnDepthClear(st),
+            "mid-frame post-HUD depth clear before display transfer must keep 1x mode");
+    // Primary top-screen display transfer closes Frame 1 -> Frame 2 depth-only clear re-arms MSAA!
+    PicaTargetMsaaNotePrimaryTransfer(st);
+    Require(PicaTargetMsaaTryRearmOnDepthClear(st) && st.Active && !st.ColorDirty &&
+                !st.PresentedSinceRearm && !st.Saw1xColorDrawSinceExit,
+            "Frame 2 depth-only clear after primary transfer must re-arm MSAA cleanly");
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/true) && !st.Active,
+            "Frame 2 MSAA resolves cleanly after depth-clear re-arm");
+    // Secondary lower-screen target must never re-arm on depth clear.
+    PicaTargetMsaaNotePrimaryTransfer(st);
+    Require(!PicaTargetMsaaTryRearmOnDepthClear(st, /*secondaryLowerScreen=*/true) && !st.Active,
+            "secondary lower-screen target must not re-arm MSAA on depth clear");
+    // Post-transfer 3D draw re-arms MSAA even if a skybox frame skips both colour and depth clears.
+    Require(PicaTargetMsaaTryRearmOnPostTransfer3dDraw(st) && st.Active && !st.PresentedSinceRearm,
+            "post-transfer 3D draw must re-arm MSAA on skybox frames without clears");
+    // Raw copy into 1x Color sets RawCopy1xPending and blocks blind depth-clear re-arm until colour clear.
+    PicaTargetMsaaNoteRawCopy1x(st);
+    PicaTargetMsaaNotePrimaryTransfer(st);
+    Require(!st.Active && st.RawCopy1xPending &&
+                !PicaTargetMsaaTryRearmOnDepthClear(st) &&
+                !PicaTargetMsaaTryRearmOnPostTransfer3dDraw(st),
+            "raw-copy 1x backdrop must stay 1x until explicit colour clear/frame re-arm");
+    // Immediate depth-clear after HUD-less MSAA exit (no 1x HUD draws landed) also re-arms cleanly.
+    PicaTargetMsaaRearm(st);
+    PicaTargetMsaaNoteClearOrDraw(st, true);
+    Require(PicaTargetMsaaConsumeResolve(st, /*exitMsaaAfterResolve=*/true) && !st.Active &&
+                !st.Saw1xColorDrawSinceExit &&
+                PicaTargetMsaaTryRearmOnDepthClear(st) && st.Active,
+            "depth clear after HUD-less MSAA exit without intervening 1x colour draws re-arms MSAA");
   }
 
   // 5. FXAA is bypassed on MSAA-resolved targets (2x/4x/8x) while preserving
@@ -5737,6 +5787,30 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
     EnablePicaScanoutPostEdgeAa(fxaaPost, parsedEdge, 4U);
     Require(fxaaPost.Fxaa == 1.0F && fxaaPost.EdgeAa == 0.0F,
             "EnablePicaScanoutPostEdgeAa stays zero when full FXAA is already enabled");
+
+    // FXAA subpix / fxaasubpix tunable: defaults to 0.40F, parses [0, 1], rejects out-of-range,
+    // round-trips through FormatPicaPostTuning (omitted when default), and writes FxaaSubpix UBO lane.
+    Require(std::fabs(defEdge.FxaaSubpix - kPicaFxaaSubpix) < 1e-6F &&
+                std::fabs(kPicaFxaaSubpix - 0.40F) < 1e-6F,
+            "FXAA subpix defaults to clean 0.40F");
+    const PicaPostTuning subpixShort = ParsePicaPostTuning("subpix=0.25");
+    const PicaPostTuning subpixLong = ParsePicaPostTuning("fxaasubpix=0.0");
+    const PicaPostTuning subpixLegacy = ParsePicaPostTuning("subpix=1.0");
+    const PicaPostTuning subpixBad = ParsePicaPostTuning("subpix=-0.1 fxaasubpix=1.5");
+    Require(std::fabs(subpixShort.FxaaSubpix - 0.25F) < 1e-6F &&
+                std::fabs(subpixLong.FxaaSubpix - 0.0F) < 1e-6F &&
+                std::fabs(subpixLegacy.FxaaSubpix - 1.0F) < 1e-6F &&
+                std::fabs(subpixBad.FxaaSubpix - kPicaFxaaSubpix) < 1e-6F,
+            "subpix/fxaasubpix parses [0, 1] and rejects out-of-range values");
+    const std::string fmtSubpix = FormatPicaPostTuning(subpixShort);
+    Require(fmtSubpix.find("subpix=") != std::string::npos &&
+                std::fabs(ParsePicaPostTuning(fmtSubpix).FxaaSubpix - 0.25F) < 1e-4F &&
+                FormatPicaPostTuning(defEdge).find("subpix=") == std::string::npos,
+            "FormatPicaPostTuning round-trips non-default subpix and omits default 0.40");
+    const PicaScanoutPostParams subpixPost = BuildPicaScanoutPostParams(uv, true, false, false, subpixShort);
+    Require(std::fabs(subpixPost.FxaaSubpix - 0.25F) < 1e-6F &&
+                std::fabs(BuildPicaScanoutPostParams(uv, true, true, true).FxaaSubpix - 0.40F) < 1e-6F,
+            "BuildPicaScanoutPostParams populates FxaaSubpix UBO lane cleanly");
   }
 
   // 6. Atomic TitleHooks default MSAA storage defaults to 0 (off) and round-trips cleanly.

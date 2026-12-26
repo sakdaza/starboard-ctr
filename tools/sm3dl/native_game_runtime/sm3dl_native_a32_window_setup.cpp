@@ -328,9 +328,11 @@ void NativeA32WindowSession::Setup() {
   // skipping system-language lookup on deterministic benchmarks/timelines.
   std::string langDetectError;
   std::optional<uint8_t> detectedSystemRegion;
+  uint32_t detectedRegionMask = 0U;
   auto detectedLanguages = Sm3dlNativeGame::TryDetectGameLanguages(
       manifest->RomFsImagePath, manifest->RomFsImageOffset,
-      manifest->RomFsImageSize, &langDetectError, &detectedSystemRegion);
+      manifest->RomFsImageSize, &langDetectError, &detectedSystemRegion,
+      manifest->TitleId, &detectedRegionMask);
   if (detectedLanguages.empty()) {
     detectedLanguages.push_back({"en", "English", 1U});
   }
@@ -382,6 +384,14 @@ void NativeA32WindowSession::Setup() {
       languageJsonPath, detectedLanguages, legacyLanguageJsonPath,
       activeLanguage.SystemId);
   hostConfig.SystemLanguage = activeLanguage.SystemId;
+  if (detectedRegionMask != 0U) {
+    if (const auto refinedRegion =
+            Sm3dlNativeGame::ResolveSystemRegionFromMask(detectedRegionMask,
+                                                         activeLanguage.Code);
+        refinedRegion.has_value()) {
+      detectedSystemRegion = refinedRegion;
+    }
+  }
   if (detectedSystemRegion.has_value()) {
     hostConfig.SystemRegion = *detectedSystemRegion;
   }

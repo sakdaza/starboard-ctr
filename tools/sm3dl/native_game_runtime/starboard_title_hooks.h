@@ -443,6 +443,16 @@ struct TitleHooks {
     bool (*BuildLegacyVirtualRomFsFiles)(const TitleRomFsReader& reader,
                                          uint32_t candidateIndex,
                                          std::vector<TitleVirtualRomFsFile>& outFiles) = nullptr;
+    // Optional RomFS language and 3DS CFG system-region detector invoked before
+    // generic directory scanning (for titles using flat file-based localization
+    // tables or identical cross-region files disambiguated by TitleId/packs).
+    // Returns true when handled and populates outLanguageCodes (canonical BCP-47
+    // codes) and optional outSystemRegion (0=JPN, 1=USA, 2=EUR, 4=CHN, 5=KOR,
+    // 6=TWN).
+    bool (*DetectRomFsLanguages)(const TitleRomFsReader& reader,
+                                 std::optional<uint64_t> titleId,
+                                 std::vector<std::string>& outLanguageCodes,
+                                 std::optional<uint8_t>& outSystemRegion) = nullptr;
     // Optional minimum 3DS application FCRAM size in bytes (e.g. 96 MiB =
     // 0x06000000U, standard CTR Memory Mode 2). When larger than the process
     // manifest's default 64 MiB linear heap, Starboard expands LinearHeapSize,

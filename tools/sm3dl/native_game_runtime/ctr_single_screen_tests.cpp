@@ -2309,6 +2309,70 @@ void TestMapCurtainWipeClippingAndHints() {
                 "disarmed map fade re-emitted patches after curtain completed");
     }
 
+    // Issue #107a regression: while mUpperScene is still Map and WipeCurtain is
+    // active with IntroCounter = 0.80, the Best Time pill halves (x=72..200,
+    // 200..328) and Best Time text/digits (x=93..280, 278..306, all y=187.2..212.8)
+    // must all receive the EXACT same curtain-scaled viewport; RefineUpperPlacement
+    // must NOT hijack MsgTime/MsgTimeCounter into the Map Star Medal total column.
+    {
+        auto makeLayoutRect = [&](Rect r, uint16_t tw, uint16_t th) {
+            Sm3dlPicaDrawPacket pkt = makeLayoutCurtain(0.0F);
+            const float ndcMaxX = 1.0F - r.Top / 120.0F;
+            const float ndcMinX = 1.0F - r.Bottom / 120.0F;
+            const float ndcMaxY = 1.0F - r.Left / 200.0F;
+            const float ndcMinY = 1.0F - r.Right / 200.0F;
+            const float spanX = ndcMaxX - ndcMinX;
+            const float spanY = ndcMaxY - ndcMinY;
+            const float centerX = 0.5F * (ndcMaxX + ndcMinX);
+            const float centerY = 0.5F * (ndcMaxY + ndcMinY);
+            pkt.VertexShader.FloatUniforms[8] = {0.0F, 0.0F, -1.0F, 1.0F};
+            pkt.VertexShader.FloatUniforms[9] = {-spanX, -spanY, 0.5F * spanX, 0.5F * spanY};
+            pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, -centerX, 0.0F};
+            pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, -centerY, 0.0F};
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(tw) << 16U) | static_cast<uint32_t>(th);
+            return pkt;
+        };
+        CtrUpperPanelScaleConfig introCfg{};
+        introCfg.IntroCounter = 0.80F;
+        composer.SetUpperPanelScaleConfig(introCfg);
+        // Re-settle Map scene with a real Map Star Medal total so Map refinement
+        // state (mMapMedalTotal*, mMapLives*) is populated just like live play.
+        const auto mapMedalTotal = makeLayoutRect({160.0F, 212.0F, 240.0F, 232.0F}, 128U, 128U);
+        const auto mapLivesHud = makeLayoutRect({310.0F, 8.0F, 390.0F, 32.0F}, 32U, 256U);
+        for (unsigned f = 17U; f <= 20U; ++f) {
+            FeedCustomLowerFrame(stream, mapLower, f, {upperMapWorldHud, mapLivesHud, mapMedalTotal});
+            (void)fixture.Queue->TakePendingBatch();
+        }
+        // Now WipeCurtain closes over the Map (centered at x=200 -> left=-200..600)
+        // and draws PicTimeBaseL, PicTimeBaseR, MsgTime, MsgTimeCounter.
+        const auto curtain = makeLayoutCurtain(-200.0F);
+        const auto pillL = makeLayoutRect({72.0F, 187.2F, 200.0F, 212.8F}, 64U, 128U);
+        const auto pillR = makeLayoutRect({200.0F, 187.2F, 328.0F, 212.8F}, 64U, 128U);
+        const auto msgTime = makeLayoutRect({93.0F, 187.2F, 280.0F, 212.8F}, 128U, 128U);
+        const auto msgDigits = makeLayoutRect({278.0F, 187.2F, 306.0F, 212.8F}, 128U, 128U);
+        FeedCustomLowerFrame(stream, mapLower, 21U, {curtain, pillL, pillR, msgTime, msgDigits});
+        const auto batch = fixture.Queue->TakePendingBatch();
+        // Draws 0..1: base upper; Draw 2: curtain; Draws 3..6: pillL, pillR, msgTime, msgDigits.
+        Require(composer.UpperCurtainActive() && batch.Draws.size() >= 7U,
+                "Map-scene WipeCurtain Best Time frame did not emit expected draws");
+        const auto& vpPillL = batch.Draws[3].State.Viewport;
+        const auto& vpPillR = batch.Draws[4].State.Viewport;
+        const auto& vpMsgTime = batch.Draws[5].State.Viewport;
+        const auto& vpMsgDigits = batch.Draws[6].State.Viewport;
+        const auto sameViewport = [](const Sm3dlPicaViewportState& a, const Sm3dlPicaViewportState& b) {
+            return a.CornerX == b.CornerX && a.CornerY == b.CornerY &&
+                   Near(a.HalfWidth, b.HalfWidth, 1e-3F) && Near(a.HalfHeight, b.HalfHeight, 1e-3F);
+        };
+        Require(sameViewport(vpPillL, vpPillR) &&
+                    sameViewport(vpPillL, vpMsgTime) &&
+                    sameViewport(vpPillL, vpMsgDigits),
+                "Map-scene WipeCurtain Best Time text/digits must share exact viewport with pill halves");
+        Require(Near(vpPillL.HalfWidth, 120.0F * 0.80F, 1e-2F) &&
+                    Near(vpPillL.HalfHeight, 200.0F * 0.80F, 1e-2F),
+                "Map-scene WipeCurtain Best Time viewport must scale cleanly by 0.80x");
+        composer.SetUpperPanelScaleConfig(CtrUpperPanelScaleConfig{});
+    }
+
     // Widescreen (16:9 -> wideFactor 16/15): a partial WipeCurtain at upper.Left=220
     // is centered (presentedLeft = 220 + centred = 233.333), NOT stretched by wideFactor
     // (220 * 16/15 = 234.667).

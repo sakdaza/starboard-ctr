@@ -77,6 +77,7 @@ void main() {
             vec2 dir;
             dir.x = -((kNW + kNE) - (kSW + kSE));
             dir.y =  ((kNW + kSW) - (kNE + kSE));
+            float dirGrad = max(abs(dir.x), abs(dir.y));
 
             float dirReduce = max((kNW + kNE + kSW + kSE) * (0.25 * 0.125), 1.0 / 128.0);
             float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
@@ -94,7 +95,9 @@ void main() {
             float kB = dot(rgbB, edgeWeights);
             float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
             float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
-            finalRgb = (kB < rangeMin || kB > rangeMax) ? rgbA : rgbB;
+            bool inRange = (kB >= rangeMin && kB <= rangeMax);
+            float edgeBlend = inRange ? clamp(dirGrad / max(rangeMax - rangeMin, 1.0 / 64.0), 0.0, 1.0) : 0.0;
+            finalRgb = mix(finalRgb, inRange ? rgbB : rgbA, max(edgeBlend, 0.40));
         }
     }
     pica_color = vec4(finalRgb, rgbaM.a);

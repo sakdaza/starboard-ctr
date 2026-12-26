@@ -1611,6 +1611,13 @@ void CtrSingleScreenComposer::RefineUpperPlacement(const Sm3dlPicaDecodedDrawSta
                                                    bool hideUpperHud, float hudScale, bool stretched,
                                                    CtrUpperScreenPlacement& placement,
                                                    bool recordStats) noexcept {
+    // Once the transition WipeCurtain is active on the upper screen, all
+    // subsequent layout draws belong to the curtain overlay (world title,
+    // lives, Star Medals, Best Time pill and text) and must never be refined
+    // by underlying World Map, Course, or File Select HUD rules.
+    if (mUpperCurtain.Active) {
+        return;
+    }
     if (mUpperScene == CtrSingleScreenScene::Course && !stretched && placement.Moves) {
         const float scopeProgress = UpperScopeHudHideProgress();
         if (scopeProgress >= 0.99F) {
@@ -1882,9 +1889,10 @@ bool CtrSingleScreenComposer::MoveUpperLayoutDraw(const DrawView& draw, bool wid
     if (!placement.Moves) return false;
     const float wf = wide ? mWideFactor : 1.0F;
     CtrHudViewportLinear hudLinear{};
-    if (effectiveUpperScene == CtrSingleScreenScene::Course || effectiveUpperScene == CtrSingleScreenScene::Pause ||
-        effectiveUpperScene == CtrSingleScreenScene::Map || effectiveUpperScene == CtrSingleScreenScene::MapPause ||
-        (effectiveUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse)) {
+    if (!mUpperCurtain.Active &&
+        (effectiveUpperScene == CtrSingleScreenScene::Course || effectiveUpperScene == CtrSingleScreenScene::Pause ||
+         effectiveUpperScene == CtrSingleScreenScene::Map || effectiveUpperScene == CtrSingleScreenScene::MapPause ||
+         (effectiveUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse))) {
         auto p1 = PlaceCtrUpperScreenElement(effectiveUpperScene, upper, state.Textures[0].Width,
                                              state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
                                              mResultTransitionFromCourse, 1.0F, false, state.VertexInput.VertexCount,
@@ -2434,11 +2442,12 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         }
         if (!placed.Placement.Stretch && placement.Moves) {
             CtrHudViewportLinear hudLinear{};
-            if (effectiveUpperScene == CtrSingleScreenScene::Course ||
-                effectiveUpperScene == CtrSingleScreenScene::Pause ||
-                effectiveUpperScene == CtrSingleScreenScene::Map ||
-                effectiveUpperScene == CtrSingleScreenScene::MapPause ||
-                (effectiveUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse)) {
+            if (!mUpperCurtain.Active &&
+                (effectiveUpperScene == CtrSingleScreenScene::Course ||
+                 effectiveUpperScene == CtrSingleScreenScene::Pause ||
+                 effectiveUpperScene == CtrSingleScreenScene::Map ||
+                 effectiveUpperScene == CtrSingleScreenScene::MapPause ||
+                 (effectiveUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse))) {
                 auto p1 = PlaceCtrUpperScreenElement(effectiveUpperScene, upper, state.Textures[0].Width,
                                                      state.Textures[0].Height, coveredByWindow, effectiveScopeActive,
                                                      mResultTransitionFromCourse, 1.0F, false, placed.VertexCount,

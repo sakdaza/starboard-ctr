@@ -1835,8 +1835,35 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
     return out;
 }
 
-// Builds fallback SARC entry names when a regional dump renames MessageFont18.bcfnt
-// (for example MessageFont16.bcfnt or MessageFont20.bcfnt in CJK releases).
+// Prioritizes matching CJK regional font archive candidates when the active UI
+// language is Simplified Chinese, Traditional Chinese, or Korean so a regional
+// dump that also carries a leftover stub archive loads its own CJK font first.
+[[nodiscard]] inline std::vector<std::string_view> PrioritizeGameFontArchiveCandidatesForLanguage(
+    std::span<const std::string_view> archives, std::string_view activeLanguageCode) {
+    std::vector<std::string_view> out(archives.begin(), archives.end());
+    const auto matchesActive = [&](std::string_view path) noexcept {
+        if (activeLanguageCode == "zh-Hans") {
+            return path.find("/CnSimpChinese/") != std::string_view::npos ||
+                   path.find("/CnChinese/") != std::string_view::npos;
+        }
+        if (activeLanguageCode == "zh-Hant") {
+            return path.find("/TwTradChinese/") != std::string_view::npos ||
+                   path.find("/TwChinese/") != std::string_view::npos;
+        }
+        if (activeLanguageCode == "ko") {
+            return path.find("/KrKorean/") != std::string_view::npos;
+        }
+        return false;
+    };
+    if (activeLanguageCode == "zh-Hans" || activeLanguageCode == "zh-Hant" || activeLanguageCode == "ko") {
+        std::stable_partition(out.begin(), out.end(), matchesActive);
+    }
+    return out;
+}
+
+// Builds fallback SARC/NARC entry names when a regional dump renames
+// MessageFont18.bcfnt (for example MessageFontAsiaCommon.bcfnt in KR/TW/CN
+// releases, or MessageFont16.bcfnt / MessageFont20.bcfnt / MessageFont14.bcfnt).
 [[nodiscard]] inline std::vector<std::string_view> BuildTextFontNameCandidates(
     std::string_view configuredTextFontName) {
     std::vector<std::string_view> out;
@@ -1849,10 +1876,77 @@ inline constexpr uint16_t kBig5CommonTraditionalChineseRanges[] = {
     pushUnique(configuredTextFontName);
     if (configuredTextFontName.starts_with("MessageFont") &&
         configuredTextFontName.ends_with(".bcfnt")) {
+        pushUnique("MessageFontAsiaCommon.bcfnt");
         pushUnique("MessageFont16.bcfnt");
         pushUnique("MessageFont20.bcfnt");
         pushUnique("MessageFont14.bcfnt");
         pushUnique("@largest-font");
+    }
+    return out;
+}
+
+// Builds fallback loose RomFS .bcfnt paths when regional releases insert a
+// region tag (Kr / Tw / Cn) or change the point size before ".bcfnt" (e.g.
+// Font/TitleFont32.bcfnt -> Font/TitleFontKr32.bcfnt, Font/TitleFontTw32.bcfnt,
+// Font/TitleFontCn32.bcfnt; Font/MessageFont20.bcfnt -> Font/MessageFontTw16.bcfnt,
+// Font/MessageFontCn16.bcfnt, Font/MessageFontKr16.bcfnt). Strips any leading
+// '/' for RomFS lookup and selects Cn vs Tw priority from activeLanguageCode
+// when both exist on dual-Chinese cartridges.
+[[nodiscard]] inline std::vector<std::string> BuildLooseFontPathCandidates(
+    std::string_view configuredPath, std::string_view activeLanguageCode = {}) {
+    std::vector<std::string> out;
+    if (configuredPath.empty()) {
+        return out;
+    }
+    while (!configuredPath.empty() && configuredPath.front() == '/') {
+        configuredPath.remove_prefix(1U);
+    }
+    if (configuredPath.empty()) {
+        return out;
+    }
+    const auto pushUnique = [&](std::string candidate) {
+        if (candidate.empty()) return;
+        if (std::find(out.begin(), out.end(), candidate) == out.end()) {
+            out.push_back(std::move(candidate));
+        }
+    };
+    pushUnique(std::string(configuredPath));
+    constexpr std::string_view kExt = ".bcfnt";
+    if (!configuredPath.ends_with(kExt)) {
+        return out;
+    }
+    const size_t slash = configuredPath.rfind('/');
+    const std::string_view dir =
+        (slash == std::string_view::npos) ? std::string_view{} : configuredPath.substr(0U, slash + 1U);
+    const std::string_view base =
+        configuredPath.substr(dir.size(), configuredPath.size() - dir.size() - kExt.size());
+    size_t digitPos = base.size();
+    while (digitPos > 0U && base[digitPos - 1U] >= '0' && base[digitPos - 1U] <= '9') {
+        --digitPos;
+    }
+    const std::string_view stem = base.substr(0U, digitPos);
+    const std::string_view digits = base.substr(digitPos);
+    if (stem.empty() || digits.empty()) {
+        return out;
+    }
+    std::array<std::string_view, 3> regionOrder{"Kr", "Tw", "Cn"};
+    if (activeLanguageCode == "zh-Hans") {
+        regionOrder = {"Cn", "Tw", "Kr"};
+    } else if (activeLanguageCode == "zh-Hant") {
+        regionOrder = {"Tw", "Cn", "Kr"};
+    }
+    const bool isMessageFont = stem.starts_with("MessageFont");
+    for (const std::string_view reg : regionOrder) {
+        std::string sameSize;
+        sameSize.reserve(dir.size() + stem.size() + reg.size() + digits.size() + kExt.size());
+        sameSize.append(dir).append(stem).append(reg).append(digits).append(kExt);
+        pushUnique(std::move(sameSize));
+        if (isMessageFont && digits != "16") {
+            std::string size16;
+            size16.reserve(dir.size() + stem.size() + reg.size() + 2U + kExt.size());
+            size16.append(dir).append(stem).append(reg).append("16").append(kExt);
+            pushUnique(std::move(size16));
+        }
     }
     return out;
 }

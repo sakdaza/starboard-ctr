@@ -385,6 +385,23 @@ void TestUpperPanelScale() {
                                                    false, false, false, 1.0F, false, 12U, &liveCfg, false, true, 320.0F);
     Require(pSlide.Moves && Near(pSlide.AnchorX, 320.0F, 1e-3F) && Near(pSlide.Scale, 0.80F, 1e-4F),
             "sliding WipeCurtain counter must track curtain centre cleanly");
+    // Level intro launched from World Map (scene == Map with upperCurtainActive == true):
+    // Best Time pill halves (x=72..200, 200..328) and text/digits (x=93..280, 278..306)
+    // must all receive identical 0.80x curtain scaling around (200, 134) without triggering
+    // World Map bottom-centre medal-total relocation.
+    const CtrLowerScreenRect mapBestPillL{72.0F, 187.2F, 200.0F, 212.8F};
+    const CtrLowerScreenRect mapBestPillR{200.0F, 187.2F, 328.0F, 212.8F};
+    const CtrLowerScreenRect mapBestLabel{93.0F, 187.2F, 280.0F, 212.8F};
+    const CtrLowerScreenRect mapBestDigits{278.0F, 187.2F, 306.0F, 212.8F};
+    for (const auto& rect : {mapBestPillL, mapBestPillR, mapBestLabel, mapBestDigits}) {
+        const auto p = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Map, rect, 128U, 128U,
+                                                  false, false, false, 1.0F, false, 12U, &liveCfg, false, true, 200.0F);
+        Require(p.Moves && !p.Hidden && Near(p.Scale, 0.80F, 1e-4F) &&
+                    Near(p.AnchorX, 200.0F, 1e-3F) && Near(p.TargetX, 200.0F, 1e-3F) &&
+                    Near(p.AnchorY, 134.0F, 1e-3F) && Near(p.TargetY, 134.0F, 1e-3F) &&
+                    Near(p.WideSide, 0.0F, 1e-4F),
+                "Map-scene WipeCurtain Best Time pill and text must share identical 0.80x centre placement");
+    }
     // Respawn CounterMarioInfo (without curtain) also scales to 0.80x.
     const CtrLowerScreenRect respawnLives{148.0F, 105.5F, 252.0F, 134.5F};
     const auto pRespawn = PlaceCtrUpperScreenElement(CtrSingleScreenScene::Unknown, respawnLives, 32U, 256U,

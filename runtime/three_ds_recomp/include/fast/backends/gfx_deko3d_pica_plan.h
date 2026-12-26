@@ -3807,6 +3807,9 @@ struct PicaTargetMsaaState {
     uint8_t Samples = 1U;
     bool Active = false;
     bool ColorDirty = false;
+    bool PresentedSinceRearm = false;
+    bool Saw1xColorDrawSinceExit = false;
+    bool RawCopy1xPending = false;
 };
 
 [[nodiscard]] constexpr bool PicaTargetMsaaNeedsResolve(const PicaTargetMsaaState& state) noexcept {
@@ -3814,8 +3817,13 @@ struct PicaTargetMsaaState {
 }
 
 constexpr void PicaTargetMsaaNoteClearOrDraw(PicaTargetMsaaState& state, bool writesColor) noexcept {
-    if (state.Active && state.Samples > 1U && writesColor) {
+    if (!writesColor || state.Samples <= 1U) {
+        return;
+    }
+    if (state.Active) {
         state.ColorDirty = true;
+    } else {
+        state.Saw1xColorDrawSinceExit = true;
     }
 }
 
@@ -3827,6 +3835,9 @@ constexpr void PicaTargetMsaaNoteClearOrDraw(PicaTargetMsaaState& state, bool wr
     const bool resolve = PicaTargetMsaaNeedsResolve(state);
     state.ColorDirty = false;
     if (exitMsaaAfterResolve) {
+        if (state.Active) {
+            state.Saw1xColorDrawSinceExit = false;
+        }
         state.Active = false;
     }
     return resolve;
@@ -3834,6 +3845,68 @@ constexpr void PicaTargetMsaaNoteClearOrDraw(PicaTargetMsaaState& state, bool wr
 
 constexpr void PicaTargetMsaaRearm(PicaTargetMsaaState& state) noexcept {
     state.Active = state.Samples > 1U;
+    state.PresentedSinceRearm = false;
+    state.Saw1xColorDrawSinceExit = false;
+    state.RawCopy1xPending = false;
+}
+
+constexpr void PicaTargetMsaaNotePrimaryTransfer(PicaTargetMsaaState& state) noexcept {
+    state.PresentedSinceRearm = true;
+}
+
+constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept {
+    state.Active = false;
+    state.ColorDirty = false;
+    state.RawCopy1xPending = true;
+}
+
+// Skybox / depth-only-clear frame re-arm predicate: returns true iff a paired
+// primary top-screen colour target whose MSAA exited at the previous frame's
+// HUD split (or HUD-less post pass) should re-arm MSAA when a depth clear fires
+// on its paired depth buffer without an intervening colour clear. Preserves 1x
+// mode for mid-frame post-HUD 3D overlays (before display transfer) and for
+// targets carrying an un-cleared 1x raw-copy backdrop.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldRearmOnDepthClear(
+    uint8_t msaaSamples, bool hasMsaaSurface, bool msaaActive,
+    bool secondaryLowerScreen, bool rawCopy1xPending,
+    bool presentedSinceLastRearm, bool saw1xColorDrawSinceMsaaExit) noexcept {
+    return msaaSamples > 1U && hasMsaaSurface && !msaaActive &&
+           !secondaryLowerScreen && !rawCopy1xPending &&
+           (presentedSinceLastRearm || !saw1xColorDrawSinceMsaaExit);
+}
+
+// Re-arm predicate for the first 3D scene draw after a primary top-screen
+// display transfer when the new frame skips both colour and depth clears.
+[[nodiscard]] constexpr bool PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+    uint8_t msaaSamples, bool hasMsaaSurface, bool msaaActive,
+    bool secondaryLowerScreen, bool rawCopy1xPending,
+    bool presentedSinceLastRearm) noexcept {
+    return msaaSamples > 1U && hasMsaaSurface && !msaaActive &&
+           !secondaryLowerScreen && !rawCopy1xPending &&
+           presentedSinceLastRearm;
+}
+
+[[nodiscard]] constexpr bool PicaTargetMsaaTryRearmOnDepthClear(
+    PicaTargetMsaaState& state, bool secondaryLowerScreen = false) noexcept {
+    if (!PicaTargetMsaaShouldRearmOnDepthClear(
+            state.Samples, state.Samples > 1U, state.Active, secondaryLowerScreen,
+            state.RawCopy1xPending, state.PresentedSinceRearm,
+            state.Saw1xColorDrawSinceExit)) {
+        return false;
+    }
+    PicaTargetMsaaRearm(state);
+    return true;
+}
+
+[[nodiscard]] constexpr bool PicaTargetMsaaTryRearmOnPostTransfer3dDraw(
+    PicaTargetMsaaState& state, bool secondaryLowerScreen = false) noexcept {
+    if (!PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+            state.Samples, state.Samples > 1U, state.Active, secondaryLowerScreen,
+            state.RawCopy1xPending, state.PresentedSinceRearm)) {
+        return false;
+    }
+    PicaTargetMsaaRearm(state);
+    return true;
 }
 
 // ---- reusable copy-surface & derived-copy GPU image pool policy ------------

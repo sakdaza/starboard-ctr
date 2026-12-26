@@ -20,12 +20,30 @@ struct GameLanguage {
 // detected languages deduplicated by Code in deterministic order (English first
 // when present). When outSystemRegion is non-null, sets it to the 3DS CFG
 // region ID (0=JPN, 1=USA, 2=EUR, 4=CHN, 5=KOR, 6=TWN) whenever a single
-// unambiguous region is detected in the RomFS layout. Returns an empty vector
-// on failure and populates *error if set.
+// unambiguous region (or dual-Chinese CHN+TWN mask) is detected in the RomFS
+// layout. When outRegionMask is non-null, writes the detected region bitmask
+// so callers can refine multi-region masks (e.g. CHN|TWN = 0x50) once the
+// active language is chosen. Returns an empty vector on failure and populates
+// *error if set.
 std::vector<GameLanguage>
 TryDetectGameLanguages(const std::filesystem::path &romfs, uint64_t offset = 0,
                        uint64_t size = 0, std::string *error = nullptr,
-                       std::optional<uint8_t> *outSystemRegion = nullptr) noexcept;
+                       std::optional<uint8_t> *outSystemRegion = nullptr,
+                       std::optional<uint64_t> titleId = std::nullopt,
+                       uint32_t *outRegionMask = nullptr) noexcept;
+
+// Resolves a 3DS CFG region ID (0=JPN, 1=USA, 2=EUR, 4=CHN, 5=KOR, 6=TWN) from
+// a detected region bitmask and optional active language code. Single-bit masks
+// resolve directly; dual-Chinese masks (CHN | TWN = 0x50) resolve to 4 (CHN)
+// for "zh-Hans" and 6 (TWN) otherwise.
+std::optional<uint8_t>
+ResolveSystemRegionFromMask(uint32_t regionMask,
+                            std::string_view activeLanguageCode = {}) noexcept;
+
+// Builds canonical deduplicated GameLanguage entries (English first when
+// present) from raw BCP-47 language codes.
+std::vector<GameLanguage>
+BuildGameLanguagesFromCodes(const std::vector<std::string> &codes) noexcept;
 
 // Throwing wrapper around TryDetectGameLanguages for CLI tools.
 std::vector<GameLanguage>

@@ -324,6 +324,58 @@ void PicaTargets::ReleaseTargetMsaa(PicaTarget& target) {
     target.MsaaSamples = 1U;
     target.MsaaActive = false;
     target.MsaaColorDirty = false;
+    target.PresentedSinceLastRearm = false;
+    target.Saw1xColorDrawSinceMsaaExit = false;
+    target.RawCopy1xPending = false;
+}
+
+bool PicaTargets::EnsureTargetMsaa(const PicaColorTargetKey& key, PicaTarget& target) {
+    if (mMsaaSamples <= 1U || target.MsaaMemory != nullptr || mDevice == nullptr ||
+        !IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
+                                  kTopScreenPhysicalHeight, target.SecondaryLowerScreen)) {
+        return false;
+    }
+    const uint32_t msaaFlags =
+        kDefaultRenderFlags | (target.HwCompressed ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+    ImagePlacement msaaColor{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, msaaFlags,
+                                            target.Alloc.Width, target.Alloc.Height, mMsaaSamples)};
+    uint64_t msaaBytes = 0U;
+    if (!Place({&msaaColor}, msaaBytes) ||
+        (target.MsaaMemory = mDevice->MakeBlock(static_cast<uint32_t>(msaaBytes),
+                                                DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
+                                                "render target msaa")) == nullptr) {
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no memory for %ux%u %ux MSAA colour target, falling back to 1x",
+                target.Alloc.Width, target.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
+        }
+        return false;
+    }
+    dkImageInitialize(&target.ColorMsaa, &msaaColor.Layout, target.MsaaMemory, msaaColor.Offset);
+    dkImageViewDefaults(&target.ColorMsaaView, &target.ColorMsaa);
+    target.MsaaBytes = msaaBytes;
+    target.MsaaSamples = mMsaaSamples;
+    target.MsaaActive = true;
+    target.MsaaColorDirty = false;
+    target.PresentedSinceLastRearm = false;
+    target.Saw1xColorDrawSinceMsaaExit = false;
+    target.RawCopy1xPending = false;
+    mStats.TargetBytes += msaaBytes;
+    mStats.LiveTargetBytes += msaaBytes;
+    mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
+    DkCmdBuf cmd = mDevice->Cmd();
+    BindTargetMsaaState(cmd, target.MsaaSamples);
+    const DkImageView* msaaColors[] = {&target.ColorMsaaView};
+    dkCmdBufBindRenderTargets(cmd, msaaColors, 1, nullptr);
+    const DkScissor fullScissor = {0, 0, target.Alloc.Width, target.Alloc.Height};
+    dkCmdBufSetScissors(cmd, 0, &fullScissor, 1);
+    dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+    dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+    BindTargetMsaaState(cmd, 1U);
+    mDevice->NoteRenderTargetWrite();
+    if (target.HwCompressed) {
+        mDevice->NoteCompressedTargetWrite();
+    }
+    return true;
 }
 
 void PicaTargets::ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays) {
@@ -365,6 +417,9 @@ void PicaTargets::DestroyTarget(PicaTarget& target) noexcept {
     target.MsaaSamples = 1U;
     target.MsaaActive = false;
     target.MsaaColorDirty = false;
+    target.PresentedSinceLastRearm = false;
+    target.Saw1xColorDrawSinceMsaaExit = false;
+    target.RawCopy1xPending = false;
 }
 
 uint64_t PicaTargets::RetireTarget(PicaTarget& target) {
@@ -992,46 +1047,7 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     if (stored.HwCompressed) {
         mDevice->NoteCompressedTargetWrite();
     }
-    const bool msaaEligible =
-        mMsaaSamples > 1U &&
-        IsPicaTargetMsaaEligible(key.Width, key.Height, Sm3dl::NativeTopScreenTargetWidth(),
-                                 kTopScreenPhysicalHeight);
-    if (msaaEligible) {
-        const uint32_t msaaFlags =
-            kDefaultRenderFlags | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
-        ImagePlacement msaaColor{MakeMsaaLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, msaaFlags,
-                                                stored.Alloc.Width, stored.Alloc.Height, mMsaaSamples)};
-        uint64_t msaaBytes = 0U;
-        if (Place({&msaaColor}, msaaBytes) &&
-            (stored.MsaaMemory = mDevice->MakeBlock(static_cast<uint32_t>(msaaBytes),
-                                                    DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
-                                                    "render target msaa")) != nullptr) {
-            dkImageInitialize(&stored.ColorMsaa, &msaaColor.Layout, stored.MsaaMemory, msaaColor.Offset);
-            dkImageViewDefaults(&stored.ColorMsaaView, &stored.ColorMsaa);
-            stored.MsaaBytes = msaaBytes;
-            stored.MsaaSamples = mMsaaSamples;
-            stored.MsaaActive = true;
-            stored.MsaaColorDirty = false;
-            mStats.TargetBytes += msaaBytes;
-            mStats.LiveTargetBytes += msaaBytes;
-            mStats.PeakLiveTargetBytes = std::max(mStats.PeakLiveTargetBytes, mStats.LiveTargetBytes);
-            BindTargetMsaaState(cmd, stored.MsaaSamples);
-            const DkImageView* msaaColors[] = {&stored.ColorMsaaView};
-            dkCmdBufBindRenderTargets(cmd, msaaColors, 1, nullptr);
-            const DkScissor fullScissor = {0, 0, stored.Alloc.Width, stored.Alloc.Height};
-            dkCmdBufSetScissors(cmd, 0, &fullScissor, 1);
-            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
-            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-            BindTargetMsaaState(cmd, 1U);
-            mDevice->NoteRenderTargetWrite();
-            if (stored.HwCompressed) {
-                mDevice->NoteCompressedTargetWrite();
-            }
-        } else if (mStats.Failures++ < 10U) {
-            Log("targets: no memory for %ux%u %ux MSAA colour target, falling back to 1x",
-                stored.Alloc.Width, stored.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
-        }
-    }
+    (void)EnsureTargetMsaa(key, stored);
     BumpTargetWrite(stored);
     if (mStats.TargetsCreated <= 32U) {
         if (stored.MsaaSamples > 1U) {
@@ -2070,6 +2086,7 @@ bool PicaTargets::CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfe
         dstTarget->FxaaAppliedSinceClear = false;
         dstTarget->MsaaActive = false;
         dstTarget->MsaaColorDirty = false;
+        dstTarget->RawCopy1xPending = true;
         BumpTargetWrite(*dstTarget);
     }
     if (hasDestinationUpdates) {

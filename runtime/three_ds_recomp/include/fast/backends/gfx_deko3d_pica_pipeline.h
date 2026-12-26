@@ -1221,9 +1221,10 @@ struct PicaScanoutPostParams {
     float AoShine = 0.0F;          // convex ridge highlight pop from half-res AO .b channel (0 = off)
     float CasFarFade = 0.0F;       // depth-attenuated CAS reduction on distant pixels [0, 1] (0 = off)
     float CasFarRef = 0.0F;        // far depth reference e0 for CAS attenuation (default AoFar or 0.010)
-    // pica_post10: pure edge-only silhouette post-AA (subpix=0) for hardware MSAA targets.
+    // pica_post10: pure edge-only silhouette post-AA (subpix=0) for hardware MSAA targets,
+    // plus FXAA subpixel/interior blend cap [0, 1] for 1x FXAA targets (default 0.40).
     float EdgeAa = 0.0F;           // edge-only tangent smoothing strength on MSAA targets [0, 1] (0 = off)
-    float ReservedPost10Y = 0.0F;
+    float FxaaSubpix = 0.40F;      // FXAA non-coherent/subpixel blend cap [0, 1] (default 0.40; 1.0 = legacy)
     float ReservedPost10Z = 0.0F;
     float ReservedPost10W = 0.0F;
 };
@@ -1315,6 +1316,10 @@ inline constexpr float kPicaGradeSaturation = -0.12F;
 inline constexpr float kPicaGradeVibrance = 0.15F;
 inline constexpr float kPicaSharpenStrength = 0.75F;
 inline constexpr float kPicaSharpenLimit = 0.10F;
+// Clean FXAA subpixel / interior blend cap [0, 1]: coherent edges keep full
+// 1.0 smoothing while isolated 1-px interior texture details cap blur at 0.40
+// instead of smearing fine relief and fabric at legacy 1.0.
+inline constexpr float kPicaFxaaSubpix = 0.40F;
 
 // Look values that config/post_tune can override, for A/B sweeps and for a
 // title's own look ("lift=1.0 gi=0.4 gisat=0.5 gifade=0.1"; any subset,
@@ -1369,13 +1374,16 @@ struct PicaPostTuning {
     // bloomwide [0, 1]: 1/16 wide atmospheric halo composite weight into Bloom[2];
     // casfar [0, 1]: depth-attenuated CAS reduction on distant background pixels;
     // edgeaa [0, 1]: pure edge-only silhouette post-AA (subpix=0, zero interior
-    // texture blur) + silhouette CAS attenuation on hardware MSAA targets.
+    // texture blur) + silhouette CAS attenuation on hardware MSAA targets;
+    // subpix / fxaasubpix [0, 1]: FXAA subpixel/interior blend cap (default 0.40;
+    // 0.0 = coherent edges only, 1.0 = legacy full FXAA blend).
     float GiContrast = 0.0F;
     float AoShine = 0.0F;
     float BloomAdapt = 0.0F;
     float BloomWide = 0.0F;
     float CasFarFade = 0.0F;
     float EdgeAa = 0.0F;
+    float FxaaSubpix = kPicaFxaaSubpix;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
@@ -1547,6 +1555,8 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
             tuning.CasFarFade = v;
         } else if (key == "edgeaa" && v <= 1.0F) {
             tuning.EdgeAa = v;
+        } else if ((key == "subpix" || key == "fxaasubpix") && v <= 1.0F) {
+            tuning.FxaaSubpix = v;
         }
     }
     return tuning;
@@ -1593,6 +1603,14 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
                                      static_cast<double>(std::clamp(tuning.EdgeAa, 0.0F, 1.0F)));
         if (en > 0 && static_cast<size_t>(en) < sizeof(eaBuf)) {
             out.append(eaBuf, static_cast<size_t>(en));
+        }
+    }
+    if (std::fabs(tuning.FxaaSubpix - kPicaFxaaSubpix) > 1.0e-4F) {
+        char spBuf[32];
+        const int sn = std::snprintf(spBuf, sizeof(spBuf), " subpix=%.4g",
+                                     static_cast<double>(std::clamp(tuning.FxaaSubpix, 0.0F, 1.0F)));
+        if (sn > 0 && static_cast<size_t>(sn) < sizeof(spBuf)) {
+            out.append(spBuf, static_cast<size_t>(sn));
         }
     }
     return out;
@@ -1814,6 +1832,7 @@ struct PicaLightroomBands {
     params.Uv = uv;
     params.Fxaa = fxaa ? 1.0F : 0.0F;
     params.Grade = grade ? 1.0F : 0.0F;
+    params.FxaaSubpix = std::clamp(tuning.FxaaSubpix, 0.0F, 1.0F);
     if (grade) {
         params.SharpenStrength = tuning.SharpenStrength;
         params.SharpenLimit = tuning.SharpenLimit;

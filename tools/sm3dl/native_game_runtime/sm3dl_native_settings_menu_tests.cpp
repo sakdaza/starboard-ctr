@@ -2399,13 +2399,58 @@ int main() {
                         expanded[expanded.size() - 1U] == "LocalizedData/CnChinese/LayoutData/Font.szs",
                     "cjk: SM3DL archive expansion preserves configured order and adds TW/CN regional fallbacks");
             const auto textNames = BuildTextFontNameCandidates("MessageFont18.bcfnt");
-            Require(textNames.size() == 5U &&
+            Require(textNames.size() == 6U &&
                         textNames[0] == "MessageFont18.bcfnt" &&
-                        textNames[1] == "MessageFont16.bcfnt" &&
-                        textNames[2] == "MessageFont20.bcfnt" &&
-                        textNames[3] == "MessageFont14.bcfnt" &&
-                        textNames[4] == "@largest-font",
-                    "cjk: message font candidate chain handles regional MessageFont16/20/14/@largest-font fallbacks");
+                        textNames[1] == "MessageFontAsiaCommon.bcfnt" &&
+                        textNames[2] == "MessageFont16.bcfnt" &&
+                        textNames[3] == "MessageFont20.bcfnt" &&
+                        textNames[4] == "MessageFont14.bcfnt" &&
+                        textNames[5] == "@largest-font",
+                    "cjk: message font candidate chain handles AsiaCommon and regional fallbacks");
+
+            // Archive prioritization brings the active CJK region's Font.szs ahead of others.
+            const auto zhHansArchives = PrioritizeGameFontArchiveCandidatesForLanguage(expanded, "zh-Hans");
+            Require(!zhHansArchives.empty() &&
+                        zhHansArchives[0] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs",
+                    "cjk: zh-Hans prioritizes CnSimpChinese archive");
+            const auto zhHantArchives = PrioritizeGameFontArchiveCandidatesForLanguage(expanded, "zh-Hant");
+            Require(!zhHantArchives.empty() &&
+                        zhHantArchives[0] == "LocalizedData/TwTradChinese/LayoutData/Font.szs",
+                    "cjk: zh-Hant prioritizes TwTradChinese archive");
+            const auto koArchives = PrioritizeGameFontArchiveCandidatesForLanguage(expanded, "ko");
+            Require(!koArchives.empty() &&
+                        koArchives[0] == "LocalizedData/KrKorean/LayoutData/Font.szs",
+                    "cjk: ko prioritizes KrKorean archive");
+            const auto enArchives = PrioritizeGameFontArchiveCandidatesForLanguage(expanded, "en");
+            Require(enArchives == expanded,
+                    "cjk: non-CJK language preserves configured archive order");
+
+            // Loose RomFS .bcfnt regional fallback (Kr/Tw/Cn + 16pt message fallback, dual-Chinese aware).
+            const auto looseTitleKo = BuildLooseFontPathCandidates("Font/TitleFont32.bcfnt", "ko");
+            Require(looseTitleKo.size() == 4U &&
+                        looseTitleKo[0] == "Font/TitleFont32.bcfnt" &&
+                        looseTitleKo[1] == "Font/TitleFontKr32.bcfnt" &&
+                        looseTitleKo[2] == "Font/TitleFontTw32.bcfnt" &&
+                        looseTitleKo[3] == "Font/TitleFontCn32.bcfnt",
+                    "cjk: loose title font appends Kr/Tw/Cn regional variants");
+            const auto looseMsgHans = BuildLooseFontPathCandidates("Font/MessageFont20.bcfnt", "zh-Hans");
+            Require(looseMsgHans.size() == 7U &&
+                        looseMsgHans[0] == "Font/MessageFont20.bcfnt" &&
+                        looseMsgHans[1] == "Font/MessageFontCn20.bcfnt" &&
+                        looseMsgHans[2] == "Font/MessageFontCn16.bcfnt" &&
+                        looseMsgHans[3] == "Font/MessageFontTw20.bcfnt" &&
+                        looseMsgHans[4] == "Font/MessageFontTw16.bcfnt" &&
+                        looseMsgHans[5] == "Font/MessageFontKr20.bcfnt" &&
+                        looseMsgHans[6] == "Font/MessageFontKr16.bcfnt",
+                    "cjk: loose zh-Hans message font prioritizes Cn before Tw with 16pt fallback");
+            const auto looseMsgHant = BuildLooseFontPathCandidates("/Font/MessageFont20.bcfnt", "zh-Hant");
+            Require(looseMsgHant.size() == 7U &&
+                        looseMsgHant[0] == "Font/MessageFont20.bcfnt" &&
+                        looseMsgHant[1] == "Font/MessageFontTw20.bcfnt" &&
+                        looseMsgHant[2] == "Font/MessageFontTw16.bcfnt" &&
+                        looseMsgHant[3] == "Font/MessageFontCn20.bcfnt" &&
+                        looseMsgHant[4] == "Font/MessageFontCn16.bcfnt",
+                    "cjk: loose zh-Hant message font strips leading slash and prioritizes Tw before Cn");
         }
     }
 
