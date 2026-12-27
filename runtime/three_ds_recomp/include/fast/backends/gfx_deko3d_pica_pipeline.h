@@ -2459,15 +2459,22 @@ inline void SetPicaScanoutPostMsaaMaxCoord(PicaScanoutPostParams& params, uint32
 
 // Pure eligibility predicate for the fused 2x MSAA resolve + 3D remaster post
 // pass (scanout_post_msaa_fsh.glsl) paired with direct half-res MSAA depth AO
-// (scanout_ao_msaa_fsh.glsl). Eliminates standalone color resolve, FxaaAlt
-// allocation/swap, and Z24S8 depth resolve on eligible 2x MSAA frames.
+// (scanout_ao_msaa_fsh.glsl) and direct 2x MSAA bloom downsample
+// (scanout_bloom_down_msaa_fsh.glsl). Eliminates standalone color resolve,
+// FxaaAlt allocation/swap, and Z24S8 depth resolve on eligible 2x MSAA frames
+// (including EdgeAA and Bloom/Fake GI).
 [[nodiscard]] constexpr bool CanUseFusedMsaa2xPostPass(
     uint8_t msaaSamples, bool hasMsaaMemory, bool has1xMemory, bool msaaColorDirty, bool postArmedByComposite,
     bool usePostShader, bool needBloomImage, bool wantEdgeAa, bool hasPostMsaaShader, bool wantAo,
     bool wantDepthCas, bool hasSceneDepth, uint8_t sceneDepthMsaaSamples, bool sceneDepthHasMsaaMemory,
-    bool sceneDepthMsaaHwCompressed, bool sceneDepthPendingMsaaClear, bool hasAoMsaaShader) noexcept {
+    bool sceneDepthMsaaHwCompressed, bool sceneDepthPendingMsaaClear, bool hasAoMsaaShader,
+    bool hasBloomDownMsaaShader) noexcept {
+    (void)wantEdgeAa;
     if (msaaSamples != 2U || !hasMsaaMemory || !has1xMemory || !msaaColorDirty || postArmedByComposite ||
-        !usePostShader || needBloomImage || wantEdgeAa || !hasPostMsaaShader) {
+        !usePostShader || !hasPostMsaaShader) {
+        return false;
+    }
+    if (needBloomImage && !hasBloomDownMsaaShader) {
         return false;
     }
     if (wantAo || wantDepthCas) {

@@ -275,7 +275,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // Gaussian into mTargets.Bloom(). Returns false if shaders/images missing.
     bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
                          Deko3d::PicaBloomPlan* planOut = nullptr, bool sourceHwCompressed = false,
-                         bool applyGrade = true);
+                         bool applyGrade = true, bool sourceIsMsaa = false);
     // Half-resolution depth crease AO pass (config/post_ao, independent of
     // config/post_grade): evaluates crease AO at 1/4 pixel count into
     // mTargets.Ao() (RGBA16F), bilaterally upsampled in scanout_post_fsh.glsl
@@ -393,6 +393,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutPostFragment = nullptr;  // config/post_grade
     const DkShader* mScanoutAoFragment = nullptr;    // config/post_ao (half-res crease AO)
     const DkShader* mScanoutBloomDownFragment = nullptr;
+    const DkShader* mScanoutBloomDownMsaaFragment = nullptr;
     const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mScanoutXbrzFreescaleFragment = nullptr;
     const DkShader* mScanoutDepthResolveFragment = nullptr;

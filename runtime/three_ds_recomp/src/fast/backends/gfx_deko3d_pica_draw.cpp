@@ -75,6 +75,7 @@ constexpr uint64_t kScanoutPostMsaaFragmentKey = 0xDE0C3D5CA0000010ULL;
 constexpr uint64_t kScanoutSmaaEdgeFragmentKey = 0xDE0C3D5CA0000011ULL;
 constexpr uint64_t kScanoutSmaaWeightFragmentKey = 0xDE0C3D5CA0000012ULL;
 constexpr uint64_t kScanoutSmaaBlendFragmentKey = 0xDE0C3D5CA0000013ULL;
+constexpr uint64_t kScanoutBloomDownMsaaFragmentKey = 0xDE0C3D5CA0000014ULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -346,6 +347,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         mShaders.Embedded(kScanoutAoFragmentKey, std::span<const uint8_t>(kScanoutAoFragmentDksh));
     mScanoutBloomDownFragment =
         mShaders.Embedded(kScanoutBloomDownFragmentKey, std::span<const uint8_t>(kScanoutBloomDownFragmentDksh));
+    mScanoutBloomDownMsaaFragment = mShaders.Embedded(
+        kScanoutBloomDownMsaaFragmentKey, std::span<const uint8_t>(kScanoutBloomDownMsaaFragmentDksh));
     mScanoutBloomBlurFragment =
         mShaders.Embedded(kScanoutBloomBlurFragmentKey, std::span<const uint8_t>(kScanoutBloomBlurFragmentDksh));
     mScanoutXbrzFreescaleFragment = mShaders.Embedded(
@@ -3335,8 +3338,10 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
 }
 
 bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv,
-                                            PicaBloomPlan* planOut, bool sourceHwCompressed, bool applyGrade) {
-    if (mScanoutVertex == nullptr || mScanoutBloomDownFragment == nullptr || mScanoutBloomBlurFragment == nullptr ||
+                                            PicaBloomPlan* planOut, bool sourceHwCompressed, bool applyGrade,
+                                            bool sourceIsMsaa) {
+    const DkShader* downShader = sourceIsMsaa ? mScanoutBloomDownMsaaFragment : mScanoutBloomDownFragment;
+    if (mScanoutVertex == nullptr || downShader == nullptr || mScanoutBloomBlurFragment == nullptr ||
         sourceSlot >= PicaResources::kMaxImages || sourceUv.RcpTexU <= 0.0F || sourceUv.RcpTexV <= 0.0F) {
         return false;
     }
@@ -3417,12 +3422,13 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
         const DkShader* shaders[] = {mScanoutVertex,
-                                     pass == 0 ? mScanoutBloomDownFragment : mScanoutBloomBlurFragment};
+                                     pass == 0 ? downShader : mScanoutBloomBlurFragment};
         dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
         dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0,
                                   params.Gpu + static_cast<DkGpuAddr>(pass) * DK_UNIFORM_BUF_ALIGNMENT,
                                   DK_UNIFORM_BUF_ALIGNMENT);
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(inputs[pass], mLinearClampSampler));
+        const uint32_t passSampler = (pass == 0 && sourceIsMsaa) ? mNearestClampSampler : mLinearClampSampler;
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(inputs[pass], passSampler));
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         mDevice.NoteRenderTargetWrite();
     }
@@ -4017,10 +4023,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const bool wantDepthCas = sharpen && !skipBlackoutPostFx && mPostTuning.CasFarFade > 0.0F &&
                               mPostTuning.AoDepthMode <= 1U && hasMatchingDepth;
 
-    // Fused 2x MSAA resolve + 3D remaster post + direct half-res MSAA depth AO:
-    // eliminates standalone color resolve, FxaaAlt allocation/swap, and Z24S8
-    // depth resolve by reading ColorMsaa/DepthMsaa (2DMS) directly and writing
-    // into 1x target.ColorView in a single pass.
+    // Fused 2x MSAA resolve + 3D remaster post (including EdgeAA and Bloom/GI)
+    // + direct half-res MSAA depth AO: eliminates standalone color resolve,
+    // FxaaAlt allocation/swap, and Z24S8 depth resolve by reading
+    // ColorMsaa/DepthMsaa (2DMS) directly and writing into 1x target.ColorView.
     bool useFusedMsaa2x = Deko3d::CanUseFusedMsaa2xPostPass(
         target.MsaaSamples, target.MsaaMemory != nullptr, target.Memory != nullptr, target.MsaaColorDirty,
         target.PostArmedByComposite, usePostShader, needBloomImage, wantEdgeAa,
@@ -4029,7 +4035,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         sceneDepth != nullptr && sceneDepth->MsaaMemory != nullptr,
         sceneDepth != nullptr && sceneDepth->MsaaHwCompressed,
         sceneDepth != nullptr && sceneDepth->PendingMsaaClear,
-        mScanoutAoMsaaFragment != nullptr);
+        mScanoutAoMsaaFragment != nullptr,
+        mScanoutBloomDownMsaaFragment != nullptr && mScanoutBloomBlurFragment != nullptr);
     uint32_t fusedColorMsaaSlot = PicaResources::kMaxImages;
     uint32_t fusedDepthMsaaSlot = PicaResources::kMaxImages;
     if (useFusedMsaa2x) {
@@ -4065,8 +4072,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         AlignUp(static_cast<uint32_t>(sizeof(PicaScanoutPostParams)), DK_UNIFORM_BUF_ALIGNMENT);
 
     if (useFusedMsaa2x) {
-        // Close any open draw run before direct MSAA AO + fused resolve/post.
+        // Close any open draw run before direct MSAA Bloom/AO + fused resolve/post.
         MarkDrawRun();
+        PicaBloomPlan bloomPlan{};
+        const bool bloomRendered =
+            needBloomImage &&
+            RenderPicaBloom(fusedColorMsaaSlot, uvParams, &bloomPlan, target.HwCompressed, grade,
+                            /*sourceIsMsaa=*/true);
+        const bool bloomPost = bloomMode && (!needBloomImage || bloomRendered);
         PicaAoPlan aoPlan{};
         bool aoRendered = false;
         if (wantAo) {
@@ -4126,9 +4139,15 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
         const float currentScale = PicaTargetNominalScale(target.Extent);
         PicaScanoutPostParams post =
-            BuildPicaScanoutPostParams(uvParams, /*fxaa=*/false, grade, /*bloom=*/false, mPostTuning, sharpen);
+            BuildPicaScanoutPostParams(uvParams, /*fxaa=*/false, grade, bloomPost, mPostTuning, sharpen);
         ApplyPicaDrsCasAttenuation(post, currentScale);
+        if (wantEdgeAa) {
+            EnablePicaScanoutPostEdgeAa(post, mPostTuning, target.MsaaSamples);
+        }
         SetPicaScanoutPostMsaaMaxCoord(post, contentW, contentH);
+        if (bloomRendered) {
+            SetPicaScanoutPostBloomSubrect(post, bloomPlan);
+        }
         if (aoRendered) {
             EnablePicaScanoutPostAo(post, mPostTuning,
                                     mPostTuning.AoRadius * currentScale * rcpW,
@@ -4146,6 +4165,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, kPostUboBytes);
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 0,
                             dkMakeTextureHandle(fusedColorMsaaSlot, mNearestClampSampler));
+        const uint32_t boundBloomSlot =
+            bloomRendered ? mTargets.Bloom().ResultSlot() : PicaResources::kFallbackColorImage;
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 1,
+                            dkMakeTextureHandle(boundBloomSlot, mLinearClampSampler));
         const uint32_t boundDepthMsaaSlot = (aoRendered || wantDepthCas) ? fusedDepthMsaaSlot : fusedColorMsaaSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 2,
                             dkMakeTextureHandle(boundDepthMsaaSlot, mNearestClampSampler));

@@ -1,50 +1,64 @@
 #version 460
-// Fused 2x MSAA resolve + 3D remaster post pass for deko3d (no Bloom, no EdgeAA/FXAA).
-// Reads 2x MSAA color (binding 0, sampler2DMS) and writes directly into 1x target.ColorView,
-// eliminating the standalone MSAA color resolve pass, the FxaaAlt render target allocation/swap,
-// and (paired with scanout_ao_msaa_fsh.glsl) the standalone Z24S8 MSAA depth resolve pass.
+// Fused 2x MSAA resolve + 3D remaster post pass for deko3d (supports EdgeAA,
+// CAS + casfar, Grade, Bloom + Fake GI, half-res MSAA Depth AO + Shine, and
+// Lightroom). Reads 2x MSAA color (binding 0, sampler2DMS) and writes directly
+// into 1x target.ColorView, eliminating the standalone MSAA color resolve pass,
+// the FxaaAlt render target allocation/swap, and (paired with
+// scanout_ao_msaa_fsh.glsl and scanout_bloom_down_msaa_fsh.glsl) the standalone
+// Z24S8 MSAA depth resolve pass.
 //
 // Reuses PicaScanoutPostParams verbatim:
-//   pica_post10.zw = max valid pixel coordinate (contentW - 1, contentH - 1).
+//   pica_post10.xy = EdgeAA strength [0, 1], subpix cap [0, 1] (0.15 on 2x MSAA)
+//   pica_post10.zw = max valid pixel coordinate (contentW - 1, contentH - 1)
 //
 // uam safety invariants:
 // - Zero early return statements inside main() (single pica_color write + single EXIT).
-// - No TLD4S / textureGather, 0 B scratch, <= 12,288 B Maxwell code size.
+// - No TLD4S / textureGather, 0 B scratch, <= 12,288 B DKSH / Maxwell code size.
 layout(binding = 0) uniform sampler2DMS pica_color_ms;
+layout(binding = 1) uniform sampler2D pica_bloom;
 layout(binding = 2) uniform sampler2DMS pica_depth_ms;
 layout(binding = 3) uniform sampler2D pica_ao;
 layout(std140, binding = 0) uniform ScanoutParams {
-    vec4 pica_params;
-    vec4 pica_offset;
-    vec4 pica_clamp;
+    vec4 pica_params; // x: flip (0/1), y: 1=in-target identity UV, zw: uv scale
+    vec4 pica_offset; // xy: uv offset, zw: min uv clamp
+    vec4 pica_clamp;  // xy: max uv clamp, zw: (1/allocW, 1/allocH)
     vec4 pica_post0;  // x: fxaa (unused), y: sharpen strength [0,1], z: sharpen max change, w: grade (0/1)
     vec4 pica_post1;  // x: exposure multiplier, y: gamma, z: saturation, w: vibrance
-    vec4 pica_post2;  // x: mid-tone lift k, y: bloom mix (unused), z: lightroom (0/1), w: AO distance fade
+    vec4 pica_post2;  // x: mid-tone lift k, y: bloom mix (0 = off), z: lightroom (0/1), w: AO distance fade
     vec4 pica_lr_hue[2];
     vec4 pica_lr_sat[2];
-    vec4 pica_post3;  // xyz: fake GI (unused), w: debug view (0 off, 1 AO, 2 depth)
+    vec4 pica_post3;  // x: fake GI strength (0 = off), y: GI saturation [0,1], z: GI black-fade, w: debug view (0 off, 1 AO, 2 depth)
     vec4 pica_post4;  // x: AO strength (0 = off), y: bilateral 1/tolRel, z: max relative depth gap, w: AO light reduce
     vec4 pica_post5;  // xy: half-res AO content scale (0.5*contentW, 0.5*contentH), z: far depth pivot, w: depth sign
     vec4 pica_post6;  // xy: unused here, zw: (1/aoAllocW, 1/aoAllocH)
-    vec4 pica_post7;  // bloom sub-rect (unused)
-    vec4 pica_post8;  // x: precomputed CAS peak, y: unused, z: AO far invSpan, w: AO farLo
-    vec4 pica_post9;  // x: unused, y: AO convex shine (0 = off), z: CAS far depth attenuation, w: CAS far depth ref
-    vec4 pica_post10; // xy: unused, zw: max valid pixel coord (contentW - 1, contentH - 1)
+    vec4 pica_post7;  // xy: active bloom sub-rect UV scale, zw: active bloom max UV (min = xy - zw)
+    vec4 pica_post8;  // x: precomputed CAS peak, y: 1/max(GiBlackFade,1/256), z: AO far invSpan, w: AO farLo
+    vec4 pica_post9;  // x: Glamayre GI contrast/multiplicative mode, y: AO convex shine, z: CAS far depth atten, w: CAS far depth ref
+    vec4 pica_post10; // x: EdgeAA strength [0,1], y: EdgeAA subpix cap [0,1], zw: max valid pixel coord (contentW - 1, contentH - 1)
 };
+layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
 vec4 Resolve2(ivec2 q) {
     return 0.5 * (texelFetch(pica_color_ms, q, 0) + texelFetch(pica_color_ms, q, 1));
 }
 
-vec3 CasRgb(vec3 c, vec3 n, vec3 s, vec3 w0, vec3 e, vec3 mn, vec3 mx) {
+vec3 Resolve2Rgb(ivec2 q) {
+    return 0.5 * (texelFetch(pica_color_ms, q, 0).rgb + texelFetch(pica_color_ms, q, 1).rgb);
+}
+
+float Resolve2Proj(ivec2 q, vec3 w) {
+    return 0.5 * (dot(texelFetch(pica_color_ms, q, 0).rgb, w) + dot(texelFetch(pica_color_ms, q, 1).rgb, w));
+}
+
+vec3 CasRgbSum(vec3 c, vec3 cSum, vec3 mn, vec3 mx) {
     vec3 span = mx - mn;
     if (max(span.r, max(span.g, span.b)) <= 0.0) {
         return vec3(0.0);
     }
     vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1.0 / 256.0)), vec3(0.0), vec3(1.0)));
     vec3 wt = amp * pica_post8.x;
-    vec3 delta = ((n + s + w0 + e - 4.0 * c) * wt) / (vec3(1.0) + 4.0 * wt);
+    vec3 delta = ((cSum - 4.0 * c) * wt) / (vec3(1.0) + 4.0 * wt);
     return clamp(delta, vec3(-pica_post0.z), vec3(pica_post0.z));
 }
 
@@ -157,22 +171,145 @@ void main() {
     vec3 color = rgbaM.rgb;
     float centerDepth = -1.0;
 
-    if (pica_post0.y > 0.0) {
-        vec3 cN = Resolve2(ivec2(p.x, max(p.y - 1, 0))).rgb;
-        vec3 cS = Resolve2(ivec2(p.x, min(p.y + 1, maxCoord.y))).rgb;
-        vec3 cW = Resolve2(ivec2(max(p.x - 1, 0), p.y)).rgb;
-        vec3 cE = Resolve2(ivec2(min(p.x + 1, maxCoord.x), p.y)).rgb;
-        vec3 rgbMin = min(color, min(min(cN, cS), min(cW, cE)));
-        vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
-        vec3 casDelta = CasRgb(color, cN, cS, cW, cE, rgbMin, rgbMax);
-        if (pica_post9.z > 0.0) {
-            centerDepth = texelFetch(pica_depth_ms, p, 0).r;
-            float centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
-            float nt = clamp(centerE0 / max(pica_post9.w, 1.0e-6) - 0.2, 0.0, 1.0);
-            float nearW = nt * nt * (3.0 - 2.0 * nt);
-            casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
+    if (pica_post10.x > 0.0 || pica_post0.y > 0.0) {
+        // Uniform-bounded 4-cardinal loop keeps only 1 neighbor vec3 live at a time
+        // (eliminating 12 cardinal RGB GPRs and 6 TXFs of code size).
+        vec3 rgbMin = color;
+        vec3 rgbMax = color;
+        vec3 cSum = vec3(0.0);
+        float lumaM = Luma(color);
+        float lumaMin = lumaM;
+        float lumaMax = lumaM;
+        int cardN = int(step(0.0, pica_post10.x + pica_post0.y)) * 4;
+        for (int i = 0; i < cardN; ++i) {
+            ivec2 off = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
+            vec3 cn = Resolve2Rgb(clamp(p + off, ivec2(0), maxCoord));
+            rgbMin = min(rgbMin, cn);
+            rgbMax = max(rgbMax, cn);
+            cSum += cn;
+            float ln = Luma(cn);
+            lumaMin = min(lumaMin, ln);
+            lumaMax = max(lumaMax, ln);
         }
-        color += casDelta;
+        bool edge = false;
+        float edgeRange = 0.0;
+        vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
+        if (pica_post10.x > 0.0) {
+            float lumaRange = lumaMax - lumaMin;
+            vec3 rgbSpan = rgbMax - rgbMin;
+            float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
+            edgeRange = max(lumaRange, chromaRange * 0.65);
+            edge = edgeRange >= max(0.0625, lumaMax * 0.125);
+            if (chromaRange > lumaRange * 1.5) {
+                edgeWeights = (rgbSpan.r >= chromaRange)
+                                  ? vec3(1.0, 0.0, 0.0)
+                                  : ((rgbSpan.g >= rgbSpan.b) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+            }
+        }
+        vec3 casDelta = vec3(0.0);
+        if (pica_post0.y > 0.0) {
+            casDelta = CasRgbSum(color, cSum, rgbMin, rgbMax);
+        }
+        if (edge) {
+            int unitU = int(step(0.0, pica_post10.x));
+            float kM = dot(color, edgeWeights);
+            // Branchless 8-neighbor projection loop (4 L1-cached cardinals + 4 diagonals)
+            // computes kN/kS/kW/kE and diagonal row/col sums via a single Resolve2Proj site.
+            float kN = 0.0;
+            float kS = 0.0;
+            float kW = 0.0;
+            float kE = 0.0;
+            float kTop = 0.0;
+            float kBot = 0.0;
+            float kLeft = 0.0;
+            float kRight = 0.0;
+            int n8 = unitU * 8;
+            for (int d = 0; d < n8; ++d) {
+                int s = (d & 1) * 2 - 1;
+                int ox = (d < 2) ? 0 : s;
+                int oy = (d < 2) ? s : ((d < 4) ? 0 : ((d < 6) ? -1 : 1));
+                float kv = Resolve2Proj(clamp(p + ivec2(ox, oy), ivec2(0), maxCoord), edgeWeights);
+                kN = (d == 0) ? kv : kN;
+                kS = (d == 1) ? kv : kS;
+                kW = (d == 2) ? kv : kW;
+                kE = (d == 3) ? kv : kE;
+                float dk = (d >= 4) ? kv : 0.0;
+                kBot += (d >= 6) ? dk : 0.0;
+                kTop += (d < 6) ? dk : 0.0;
+                kRight += ((d & 1) != 0) ? dk : 0.0;
+                kLeft += ((d & 1) == 0) ? dk : 0.0;
+            }
+            float subpixOffset = 0.0;
+            if (pica_post10.y > 0.0) {
+                float kAvg = (2.0 * (kN + kS + kW + kE) + (kTop + kBot)) * (1.0 / 12.0);
+                float subpix = clamp(abs(kAvg - kM) / max(edgeRange, 0.0625), 0.0, 1.0);
+                float subpixSmooth = (-2.0 * subpix + 3.0) * subpix * subpix;
+                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.5;
+            }
+            float edgeVert = abs(kTop - 2.0 * kN) +
+                             2.0 * abs(kW - 2.0 * kM + kE) +
+                             abs(kBot - 2.0 * kS);
+            float edgeHorz = abs(kLeft - 2.0 * kW) +
+                             2.0 * abs(kN - 2.0 * kM + kS) +
+                             abs(kRight - 2.0 * kE);
+            bool isHorz = edgeHorz >= edgeVert;
+            float kNeg = isHorz ? kN : kW;
+            float kPos = isHorz ? kS : kE;
+            float gradNeg = abs(kNeg - kM);
+            float gradPos = abs(kPos - kM);
+            bool steepNeg = gradNeg >= gradPos;
+            float gradScaled = 0.25 * max(gradNeg, gradPos);
+            float kLocalAvg = 0.5 * ((steepNeg ? kNeg : kPos) + kM);
+            bool centerLess = kM < kLocalAvg;
+            ivec2 normalStep = isHorz ? ivec2(0, steepNeg ? -1 : 1) : ivec2(steepNeg ? -1 : 1, 0);
+            // Uniform-bounded 2-side x 4-step tangent span walk (dst = 1, 2, 3, 5; up to 10 px).
+            // Walks both opposite directions along normalStep.yx without storing separate
+            // dstN/dstP/endN/endP/doneN/doneP state, keeping peak GPRs at 38 (75% SM occ).
+            int spanSum = 0;
+            int minDst = 99;
+            float nearEnd = 0.0;
+            int maxDst = unitU * 5;
+            for (int side = -1; side <= unitU; side += 2) {
+                int dst = 1;
+                float endVal = 0.0;
+                for (; dst <= maxDst; dst += (dst < 3) ? 1 : 2) {
+                    ivec2 q = p + normalStep.yx * (side * dst);
+                    float p0 = Resolve2Proj(clamp(q, ivec2(0), maxCoord), edgeWeights);
+                    float p1 = Resolve2Proj(clamp(q + normalStep, ivec2(0), maxCoord), edgeWeights);
+                    endVal = 0.5 * (p0 + p1) - kLocalAvg;
+                    if (abs(endVal) >= gradScaled || dst >= 5) {
+                        break;
+                    }
+                }
+                if (dst <= minDst) {
+                    minDst = dst;
+                    nearEnd = endVal;
+                }
+                spanSum += dst;
+            }
+            float spanLen = float(spanSum);
+            bool goodSpan = centerLess != (nearEnd < 0.0);
+            bool hasSpan = goodSpan && spanLen >= 2.0;
+            float pixelOffset = hasSpan ? max(0.0, 0.5 - float(minDst) / spanLen) : 0.0;
+            float finalOffset = max(pixelOffset, subpixOffset);
+            if (finalOffset > 0.0) {
+                color = mix(color, Resolve2Rgb(clamp(p + normalStep, ivec2(0), maxCoord)),
+                            finalOffset * pica_post10.x);
+            }
+            if (hasSpan) {
+                casDelta *= (1.0 - pica_post10.x);
+            }
+        }
+        if (pica_post0.y > 0.0) {
+            if (pica_post9.z > 0.0) {
+                centerDepth = texelFetch(pica_depth_ms, p, 0).r;
+                float centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
+                float nt = clamp(centerE0 / max(pica_post9.w, 1.0e-6) - 0.2, 0.0, 1.0);
+                float nearW = nt * nt * (3.0 - 2.0 * nt);
+                casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
+            }
+            color += casDelta;
+        }
     }
 
     if (pica_post0.w != 0.0) {
@@ -181,29 +318,66 @@ void main() {
 
     bool debugOverride = false;
     vec3 debugRgb = vec3(0.0);
+    bool wantGi = pica_post3.x > 0.0 || pica_post9.x > 0.0;
     bool wantAoPass = pica_post4.x > 0.0 || pica_post9.y > 0.0;
-    if (wantAoPass) {
-        float d0 = (centerDepth >= 0.0) ? centerDepth : texelFetch(pica_depth_ms, p, 0).r;
-        if (pica_post3.w == 2.0) {
-            debugOverride = true;
-            debugRgb = vec3(d0, fract(d0 * 32.0), clamp(abs(d0 - pica_post5.z) * 16.0, 0.0, 1.0));
-        } else {
-            vec2 aoVal = BilateralAo(d0, vec2(p));
-            if (pica_post3.w == 1.0) {
-                debugOverride = true;
-                debugRgb = vec3(1.0 - aoVal.x);
+    if (pica_post2.y > 0.0 || wantGi || wantAoPass) {
+        vec4 bloom = vec4(0.0);
+        if (pica_post2.y > 0.0 || wantGi) {
+            vec2 bUv = pica_uv;
+            if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
+            vec2 bloomMin = pica_post7.xy - pica_post7.zw;
+            vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
+            bloom = texture(pica_bloom, bloomUv);
+        }
+        if (wantGi) {
+            color = clamp(color, 0.0, 1.0);
+            float luma = Luma(color);
+            float localLuma = clamp(bloom.a, 0.0, 1.0);
+            float ft = clamp(luma * pica_post8.y, 0.0, 1.0);
+            float fade = ft * ft * (3.0 - 2.0 * ft);
+            float invLuma = 1.0 - luma;
+            float baseFill = pica_post3.x * localLuma * invLuma * fade;
+            if (pica_post9.x > 0.0) {
+                float bloomMax = max(bloom.r, max(bloom.g, bloom.b));
+                float contrastGain = clamp(1.0 + pica_post9.x * (luma - localLuma) * 2.0, 0.5, 1.5);
+                bool hasHue = bloomMax > 1.0 / 256.0;
+                float bounceSat = hasHue ? (baseFill * pica_post3.y / bloomMax) : 0.0;
+                float bounceBase = contrastGain + baseFill * (hasHue ? (1.0 - pica_post3.y) : 1.0);
+                color = clamp(color * (vec3(bounceBase) + bloom.rgb * bounceSat), 0.0, 1.0);
             } else {
-                color = clamp(color, 0.0, 1.0);
-                float aoLuma = Luma(color);
-                if (pica_post4.x > 0.0 && aoVal.x > 0.0) {
-                    float ao = pica_post4.x * aoVal.x * (1.0 - pica_post4.w * aoLuma);
-                    color *= 1.0 - clamp(ao, 0.0, 1.0);
-                }
-                if (pica_post9.y > 0.0 && aoVal.y > 0.0) {
-                    float lumaGuard = clamp(aoLuma * 4.0, 0.0, 1.0) * (1.0 - 0.5 * aoLuma);
-                    color = clamp(color * (1.0 + pica_post9.y * aoVal.y * lumaGuard), 0.0, 1.0);
+                float fill = baseFill * invLuma;
+                float peak = max(color.r, max(color.g, color.b));
+                float giSat = pica_post3.y;
+                float fillHue = (fill * giSat) / max(peak, 1.0 / 256.0);
+                color = color * (1.0 + fillHue) + vec3(fill * (1.0 - giSat));
+            }
+        }
+        if (wantAoPass) {
+            float d0 = (centerDepth >= 0.0) ? centerDepth : texelFetch(pica_depth_ms, p, 0).r;
+            if (pica_post3.w == 2.0) {
+                debugOverride = true;
+                debugRgb = vec3(d0, fract(d0 * 32.0), clamp(abs(d0 - pica_post5.z) * 16.0, 0.0, 1.0));
+            } else {
+                vec2 aoVal = BilateralAo(d0, vec2(p));
+                if (pica_post3.w == 1.0) {
+                    debugOverride = true;
+                    debugRgb = vec3(1.0 - aoVal.x);
+                } else {
+                    color = clamp(color, 0.0, 1.0);
+                    float aoLuma = Luma(color);
+                    if (pica_post4.x > 0.0 && aoVal.x > 0.0) {
+                        float ao = pica_post4.x * aoVal.x * (1.0 - pica_post4.w * aoLuma);
+                        color *= 1.0 - clamp(ao, 0.0, 1.0);
+                    }
+                    if (pica_post9.y > 0.0 && aoVal.y > 0.0) {
+                        float lumaGuard = clamp(aoLuma * 4.0, 0.0, 1.0) * (1.0 - 0.5 * aoLuma);
+                        color = clamp(color * (1.0 + pica_post9.y * aoVal.y * lumaGuard), 0.0, 1.0);
+                    }
                 }
             }
+        }
+        if (!debugOverride && pica_post2.y > 0.0) {
+            color += (bloom.rgb * pica_post2.y) * (vec3(1.0) - color);
         }
     }
 

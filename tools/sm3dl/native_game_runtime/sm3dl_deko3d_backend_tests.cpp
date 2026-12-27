@@ -1120,6 +1120,7 @@ void TestTransferAndScanout() {
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kDepthOnlyFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutPostFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownFragmentDksh)) &&
+              DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh)) &&
               DkshLayoutValid(std::span<const uint8_t>(Fast::Deko3d::kScanoutBloomBlurFragmentDksh)),
           "embedded deko3d scanout, FXAA, post-grade and bloom DKSH blobs pass layout validation");
   {
@@ -5650,6 +5651,8 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutAoFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutBloomDownFragmentDksh, sizeof(kScanoutBloomDownFragmentDksh), 1U,
             "kScanoutBloomDownFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutBloomDownMsaaFragmentDksh, sizeof(kScanoutBloomDownMsaaFragmentDksh), 1U,
+            "kScanoutBloomDownMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutBloomBlurFragmentDksh, sizeof(kScanoutBloomBlurFragmentDksh), 1U,
             "kScanoutBloomBlurFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutXbrzFreescaleFragmentDksh, sizeof(kScanoutXbrzFreescaleFragmentDksh), 1U,
@@ -5662,6 +5665,12 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutAoMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutPostMsaaFragmentDksh, sizeof(kScanoutPostMsaaFragmentDksh), 1U,
             "kScanoutPostMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t postMsaaCodeSz = 0U;
+    std::memcpy(&postMsaaCodeSz, kScanoutPostMsaaFragmentDksh + 12U, sizeof(postMsaaCodeSz));
+    Require(postMsaaCodeSz <= 12288U,
+            "kScanoutPostMsaaFragmentDksh code section must fit strictly inside Maxwell 12 KB L1 I-cache");
+  }
   auditDksh(kScanoutSmaaEdgeFragmentDksh, sizeof(kScanoutSmaaEdgeFragmentDksh), 1U,
             "kScanoutSmaaEdgeFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutSmaaWeightFragmentDksh, sizeof(kScanoutSmaaWeightFragmentDksh), 1U,
@@ -6778,6 +6787,9 @@ int main() {
                 12288U, 48U, "kScanoutAoMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutPostMsaaFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostMsaaFragmentDksh),
                 12288U, 48U, "kScanoutPostMsaaFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh,
+                sizeof(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh),
+                8192U, 32U, "kScanoutBloomDownMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutColorResolveFragmentDksh, sizeof(Fast::Deko3d::kScanoutColorResolveFragmentDksh),
                 4096U, 32U, "kScanoutColorResolveFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh),
@@ -6824,49 +6836,55 @@ int main() {
         }
       }
 
-      // Wave 3 Part B: CanUseFusedMsaa2xPostPass predicate + UBO packing helpers.
+      // Wave 3 Part B + Wave 4A: CanUseFusedMsaa2xPostPass predicate (EdgeAA + direct MSAA Bloom)
+      // + non-overlapping Post10 UBO packing helpers.
       {
-        // Eligible: 2x MSAA, dirty color, post shader, no bloom/edgeAa, uncompressed 2x depth with AO shader.
+        // Eligible: 2x MSAA, dirty color, post shader, EdgeAA + Bloom/GI + AO + casfar all active.
+        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, true, true, true,
+                                          true, true, true, 2U, true, false, false, true, true),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA + EdgeAA + Bloom/GI + grade/CAS/AO/casfar");
+        // Eligible: 2x MSAA + EdgeAA without bloom (even without bloom MSAA shader).
+        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, true, true,
+                                          true, true, true, 2U, true, false, false, true, false),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA + wantEdgeAa without bloom");
+        // Eligible: 2x MSAA + Bloom/GI with bloom MSAA shader and without depth.
+        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, true, false, true,
+                                          false, false, false, 1U, false, true, true, false, true),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA + needBloomImage when bloom MSAA shader ready");
+        // Eligible when neither AO nor depth-CAS nor bloom is needed.
         Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                          true, true, true, 2U, true, false, false, true),
-                "CanUseFusedMsaa2xPostPass allows 2x MSAA + grade/CAS/AO/casfar");
-        // Eligible when neither AO nor depth-CAS is needed (even without scene depth or AO MSAA shader).
-        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                          false, false, false, 1U, false, true, true, false),
-                "CanUseFusedMsaa2xPostPass allows 2x MSAA grade/CAS without depth");
+                                          false, false, false, 1U, false, true, true, false, false),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA grade/CAS without depth or bloom");
         // Rejected cases:
-        Require(!CanUseFusedMsaa2xPostPass(4U, true, true, true, false, true, false, false, true,
-                                           false, false, false, 4U, true, false, false, true),
+        Require(!CanUseFusedMsaa2xPostPass(4U, true, true, true, false, true, true, true, true,
+                                           false, false, false, 4U, true, false, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects 4x MSAA");
         Require(!CanUseFusedMsaa2xPostPass(1U, true, true, true, false, true, false, false, true,
-                                           false, false, false, 1U, false, false, false, true),
+                                           false, false, false, 1U, false, false, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects 1x non-MSAA");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, false, false, true, false, false, true,
-                                           false, false, false, 2U, true, false, false, true),
+                                           false, false, false, 2U, true, false, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects clean MsaaColorDirty=false");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, true, true, false, false, true,
-                                           false, false, false, 2U, true, false, false, true),
+                                           false, false, false, 2U, true, false, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects PostArmedByComposite");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, true, false, true,
-                                           false, false, false, 2U, true, false, false, true),
-                "CanUseFusedMsaa2xPostPass rejects needBloomImage");
-        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, true, true,
-                                           false, false, false, 2U, true, false, false, true),
-                "CanUseFusedMsaa2xPostPass rejects wantEdgeAa");
-        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, false,
-                                           false, false, false, 2U, true, false, false, true),
+                                           false, false, false, 2U, true, false, false, true, false),
+                "CanUseFusedMsaa2xPostPass rejects needBloomImage when bloom MSAA shader is missing");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, true, false,
+                                           false, false, false, 2U, true, false, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects missing PostMsaa shader");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                           true, false, true, 2U, true, true, false, true),
+                                           true, false, true, 2U, true, true, false, true, true),
                 "CanUseFusedMsaa2xPostPass rejects compressed MsaaHwCompressed depth");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                           true, false, true, 2U, true, false, true, true),
+                                           true, false, true, 2U, true, false, true, true, true),
                 "CanUseFusedMsaa2xPostPass rejects PendingMsaaClear depth");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                           true, false, true, 2U, true, false, false, false),
+                                           true, false, true, 2U, true, false, false, false, true),
                 "CanUseFusedMsaa2xPostPass rejects missing AoMsaa shader when wantAo");
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
-                                           false, true, true, 1U, false, false, false, false),
+                                           false, true, true, 1U, false, false, false, false, true),
                 "CanUseFusedMsaa2xPostPass rejects 1x depth when wantDepthCas");
 
         PicaAoPassParams aoParams{};
@@ -6875,10 +6893,23 @@ int main() {
                     aoParams.Reserved2 == 1079.0F && aoParams.Reserved3 == 1919.0F,
                 "ConfigurePicaAoPassParamsForMsaa packs pixel radius and maxCoord");
 
+        // Post10[0..1] (EdgeAa, FxaaSubpix) and Post10[2..3] (MsaaMaxCoord) must coexist without overlap.
+        const PicaPostTuning edgeTuning = ParsePicaPostTuning("edgeaa=0.85");
         PicaScanoutPostParams postParams{};
+        EnablePicaScanoutPostEdgeAa(postParams, edgeTuning, 2U);
         SetPicaScanoutPostMsaaMaxCoord(postParams, 1080U, 1920U);
-        Require(postParams.ReservedPost10Z == 1079.0F && postParams.ReservedPost10W == 1919.0F,
-                "SetPicaScanoutPostMsaaMaxCoord packs maxCoord into ReservedPost10Z/W");
+        Require(std::fabs(postParams.EdgeAa - 0.85F) < 1e-6F &&
+                    std::fabs(postParams.FxaaSubpix - 0.15F) < 1e-6F &&
+                    postParams.ReservedPost10Z == 1079.0F && postParams.ReservedPost10W == 1919.0F,
+                "Post10[0..1] (EdgeAa/Subpix) and Post10[2..3] (MsaaMaxCoord) coexist without clobbering");
+
+        PicaScanoutPostParams postParamsRev{};
+        SetPicaScanoutPostMsaaMaxCoord(postParamsRev, 1152U, 1997U);
+        EnablePicaScanoutPostEdgeAa(postParamsRev, edgeTuning, 2U);
+        Require(std::fabs(postParamsRev.EdgeAa - 0.85F) < 1e-6F &&
+                    std::fabs(postParamsRev.FxaaSubpix - 0.15F) < 1e-6F &&
+                    postParamsRev.ReservedPost10Z == 1151.0F && postParamsRev.ReservedPost10W == 1996.0F,
+                "Post10[0..1] and Post10[2..3] coexist cleanly regardless of setter call order");
       }
 
       // Wave 3B: Clean-room analytical SMAA 1x config, activation, zero-allocation, and trapezoid math.

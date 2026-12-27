@@ -341,14 +341,21 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         }
         mShaders.NotifyHostFrame(mResourcesFrame);
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
-            const bool wantPost =
-                ((mFrameFxaaActive || mFrameSmaaActive) && mTargets.MsaaSamples() <= 1U) ||
-                (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
-                (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr);
-            const bool wantBloom = mFrameBloomActive && mScanoutPostFragment != nullptr;
+            const bool wantBloom =
+                mFrameBloomActive && Deko3d::PicaPostNeedsBloomImage(mPostTuning) && mScanoutPostFragment != nullptr;
             const bool wantAo = mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F) &&
                                 mScanoutPostFragment != nullptr && mScanoutAoFragment != nullptr;
-            mTargets.PrewarmOnePostImage(wantPost, wantBloom, wantAo);
+            const bool fusedMsaaLikely =
+                mTargets.MsaaSamples() == 2U && mScanoutPostMsaaFragment != nullptr &&
+                (!wantBloom ||
+                 (mScanoutBloomDownMsaaFragment != nullptr && mScanoutBloomBlurFragment != nullptr)) &&
+                (!wantAo || mScanoutAoMsaaFragment != nullptr);
+            const bool wantFxaaAlt =
+                !fusedMsaaLikely &&
+                (((mFrameFxaaActive || mFrameSmaaActive) && mTargets.MsaaSamples() <= 1U) ||
+                 (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
+                 (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr));
+            mTargets.PrewarmOnePostImage(wantFxaaAlt, wantBloom, wantAo);
         }
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by
         // its first 3D draw and spent by its first HUD draw. A colour clear or
