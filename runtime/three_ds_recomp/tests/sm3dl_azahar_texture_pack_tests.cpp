@@ -4442,3 +4442,418 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, TexCacheBurstOverflowSpilloverSaturatesAllFiles) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_burst";
+    const auto cacheDir = Root / "texcache_burst";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    auto makeNativeBytes = [](uint32_t tag) {
+        std::vector<uint8_t> bytes(256U);
+        for (size_t i = 0U; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 23U + tag * 41U + (tag >> 3U)) & 0xFFU);
+        }
+        return bytes;
+    };
+    auto makeColoredRgba = [](uint32_t w, uint32_t h, uint32_t tag, bool translucent) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x + tag * 7U) & 0xFFU);
+                rgba[off + 1U] = static_cast<uint8_t>((y + tag * 13U) & 0xFFU);
+                rgba[off + 2U] = static_cast<uint8_t>(255U - ((x + y) & 0xFFU));
+                rgba[off + 3U] = (translucent && ((x + y) & 7U) == 0U) ? 140U : 255U;
+            }
+        }
+        return rgba;
+    };
+
+    // 40 textures exceed the 32-job in-RAM queue cap in a single burst.
+    constexpr size_t kBurstCount = 40U;
+    std::vector<std::vector<uint8_t>> nativePayloads;
+    std::vector<bool> translucentFlags;
+    nativePayloads.reserve(kBurstCount);
+    translucentFlags.reserve(kBurstCount);
+    for (size_t i = 0U; i < kBurstCount; ++i) {
+        auto native = makeNativeBytes(static_cast<uint32_t>(i + 1U));
+        const uint64_t hash = AzaharCityHash64(native);
+        const bool translucent = (i % 3U) == 0U;
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hash, 0U, 0U),
+                              256U, 256U, makeColoredRgba(256U, 256U, static_cast<uint32_t>(i), translucent));
+        nativePayloads.push_back(std::move(native));
+        translucentFlags.push_back(translucent);
+    }
+
+    // Pass 1: Hold transition sync so the background encoder pauses while the
+    // entire 40-texture burst arrives, forcing 32 in RAM + 8 in spillover.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetSceneTransitionSync(true);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        for (size_t i = 0U; i < kBurstCount; ++i) {
+            (void)rt.ResolveOrQueue({64U, 64U, 0U, 0U, nativePayloads[i], {}});
+        }
+        rt.WaitForPendingLoads();
+
+        const auto queuedStats = rt.TexCacheQueueStatsForTest();
+        EXPECT_EQ(queuedStats.InRamJobs, 32U);
+        EXPECT_EQ(queuedStats.InRamHighPriorityJobs, 32U);
+        EXPECT_EQ(queuedStats.SpilloverJobs, kBurstCount - 32U);
+        EXPECT_LE(queuedStats.InRamQueuedBytes, 96ULL << 20);
+
+        rt.SetSceneTransitionSync(false);
+        rt.WaitForPendingTexCacheEncodes();
+
+        const auto drainedStats = rt.TexCacheQueueStatsForTest();
+        EXPECT_EQ(drainedStats.InRamJobs, 0U);
+        EXPECT_EQ(drainedStats.SpilloverJobs, 0U);
+        EXPECT_EQ(drainedStats.InRamQueuedBytes, 0U);
+        EXPECT_EQ(drainedStats.SpilloverRehydrations, kBurstCount - 32U);
+
+        const auto status = rt.Snapshot();
+        EXPECT_EQ(status.TexCacheHits, 0U);
+        EXPECT_EQ(status.TexCacheEncoded, kBurstCount);
+    }
+
+    // Pass 2: Every single one of the 40 textures must now hit .sbt cache (100% saturation).
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        for (size_t i = 0U; i < kBurstCount; ++i) {
+            const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativePayloads[i], {}});
+            ASSERT_NE(repl, nullptr);
+            EXPECT_EQ(repl->Format, translucentFlags[i] ? AzaharTexturePixelFormat::Bc3Rgba
+                                                        : AzaharTexturePixelFormat::Bc1Rgb);
+            EXPECT_EQ(repl->MipLevelCount(), 9U);
+        }
+        EXPECT_EQ(rt.Snapshot().TexCacheHits, kBurstCount);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TexCacheHighPriorityDemotesLowPriorityToSpilloverWithoutDrops) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_priority";
+    const auto cacheDir = Root / "texcache_priority";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    auto makeNativeBytes = [](uint32_t tag) {
+        std::vector<uint8_t> bytes(256U);
+        for (size_t i = 0U; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 29U + tag * 53U) & 0xFFU);
+        }
+        return bytes;
+    };
+    auto makeColoredRgba = [](uint32_t w, uint32_t h, uint32_t tag) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x + tag * 17U) & 0xFFU);
+                rgba[off + 1U] = static_cast<uint8_t>((y + tag * 31U) & 0xFFU);
+                rgba[off + 2U] = static_cast<uint8_t>((x ^ y ^ (tag * 11U)) & 0xFFU);
+                rgba[off + 3U] = 255U;
+            }
+        }
+        return rgba;
+    };
+
+    // 5 low-priority non-blocking boot prewarm world textures + 4 high-priority
+    // live demand-loaded world textures. Each 256x256 mipmapped RGBA8 texture is
+    // ~341 KiB, so a 1100 KiB byte cap fits at most 3 textures in RAM at once.
+    constexpr size_t kLowCount = 5U;
+    constexpr size_t kHighCount = 4U;
+    constexpr uint64_t kTightByteCap = 1100ULL << 10;
+
+    std::vector<std::vector<uint8_t>> lowNatives;
+    std::vector<AzaharBootPrewarmSeed> lowSeeds;
+    std::vector<std::vector<uint8_t>> highNatives;
+    for (size_t i = 0U; i < kLowCount; ++i) {
+        auto native = makeNativeBytes(static_cast<uint32_t>(100U + i));
+        const uint64_t hash = AzaharCityHash64(native);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hash, 0U, 0U),
+                              256U, 256U, makeColoredRgba(256U, 256U, static_cast<uint32_t>(100U + i)));
+        lowSeeds.push_back({hash, true, 64U, 64U, 0U, /*UiTexture=*/false, /*Blocking=*/false});
+        lowNatives.push_back(std::move(native));
+    }
+    for (size_t i = 0U; i < kHighCount; ++i) {
+        auto native = makeNativeBytes(static_cast<uint32_t>(200U + i));
+        const uint64_t hash = AzaharCityHash64(native);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hash, 0U, 0U),
+                              256U, 256U, makeColoredRgba(256U, 256U, static_cast<uint32_t>(200U + i)));
+        highNatives.push_back(std::move(native));
+    }
+
+    {
+        AzaharTexturePackRuntime rt;
+        rt.SetTexCacheQueueLimitsForTest(/*maxJobs=*/8U, kTightByteCap);
+        rt.SetSceneTransitionSync(true);
+        rt.SetBootPrewarmSeeds(lowSeeds);
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        // Low-priority boot prewarm filled the 1100 KiB cap (3 in RAM, 2 in spillover).
+        const auto afterLow = rt.TexCacheQueueStatsForTest();
+        EXPECT_EQ(afterLow.InRamJobs, 3U);
+        EXPECT_EQ(afterLow.InRamHighPriorityJobs, 0U);
+        EXPECT_EQ(afterLow.SpilloverJobs, 2U);
+        EXPECT_LE(afterLow.InRamQueuedBytes, kTightByteCap);
+
+        // High-priority demand burst arrives while worker is paused: first 3 demote
+        // all 3 low-priority jobs from RAM into spillover; 4th overflows to spillover.
+        for (size_t i = 0U; i < kHighCount; ++i) {
+            (void)rt.ResolveOrQueue({64U, 64U, 0U, 0U, highNatives[i], {}});
+        }
+        rt.WaitForPendingLoads();
+
+        const auto afterHigh = rt.TexCacheQueueStatsForTest();
+        EXPECT_EQ(afterHigh.InRamJobs, 3U);
+        EXPECT_EQ(afterHigh.InRamHighPriorityJobs, 3U);
+        EXPECT_EQ(afterHigh.SpilloverJobs, kLowCount + (kHighCount - 3U));
+        EXPECT_EQ(afterHigh.SpilloverDemotions, 3U);
+        EXPECT_LE(afterHigh.InRamQueuedBytes, kTightByteCap);
+
+        rt.SetSceneTransitionSync(false);
+        rt.WaitForPendingTexCacheEncodes();
+
+        const auto drained = rt.TexCacheQueueStatsForTest();
+        EXPECT_EQ(drained.InRamJobs, 0U);
+        EXPECT_EQ(drained.SpilloverJobs, 0U);
+        EXPECT_EQ(drained.InRamQueuedBytes, 0U);
+        EXPECT_EQ(drained.SpilloverRehydrations, kLowCount + (kHighCount - 3U));
+        EXPECT_EQ(rt.Snapshot().TexCacheEncoded, kLowCount + kHighCount);
+    }
+
+    // Verify both demand and demoted prewarm textures are valid .sbt cache hits.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 128ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        for (const auto& native : lowNatives) {
+            const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, native, {}});
+            ASSERT_NE(repl, nullptr);
+            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc1Rgb);
+        }
+        for (const auto& native : highNatives) {
+            const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, native, {}});
+            ASSERT_NE(repl, nullptr);
+            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc1Rgb);
+        }
+        EXPECT_EQ(rt.Snapshot().TexCacheHits, kLowCount + kHighCount);
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TexCacheSpilloverPromotionDeduplicatesAcrossQueues) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_dedup";
+    const auto cacheDir = Root / "texcache_dedup";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    auto makeNativeBytes = [](uint32_t tag) {
+        std::vector<uint8_t> bytes(256U);
+        for (size_t i = 0U; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 13U + tag * 61U) & 0xFFU);
+        }
+        return bytes;
+    };
+    auto makeColoredRgba = [](uint32_t w, uint32_t h, uint32_t tag) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x + tag * 19U) & 0xFFU);
+                rgba[off + 1U] = static_cast<uint8_t>((y + tag * 23U) & 0xFFU);
+                rgba[off + 2U] = 180U;
+                rgba[off + 3U] = 255U;
+            }
+        }
+        return rgba;
+    };
+
+    constexpr size_t kCount = 4U;
+    std::vector<std::vector<uint8_t>> natives;
+    std::vector<uint64_t> hashes;
+    std::vector<AzaharBootPrewarmSeed> seeds;
+    for (size_t i = 0U; i < kCount; ++i) {
+        auto native = makeNativeBytes(static_cast<uint32_t>(300U + i));
+        const uint64_t hash = AzaharCityHash64(native);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hash, 0U, 0U),
+                              256U, 256U, makeColoredRgba(256U, 256U, static_cast<uint32_t>(300U + i)));
+        seeds.push_back({hash, true, 64U, 64U, 0U, /*UiTexture=*/false, /*Blocking=*/false});
+        hashes.push_back(hash);
+        natives.push_back(std::move(native));
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetTexCacheQueueLimitsForTest(/*maxJobs=*/2U, 64ULL << 20);
+    rt.SetSceneTransitionSync(true);
+    rt.SetBootPrewarmSeeds(seeds);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .TextureCacheEnabled = true,
+        .TextureCacheDirectory = cacheDir,
+        .TextureCacheMaxBytes = 128ULL << 20,
+    });
+    rt.WaitForPendingLoads();
+
+    // 2 in RAM (low priority), 2 in spillover.
+    const auto beforePromo = rt.TexCacheQueueStatsForTest();
+    EXPECT_EQ(beforePromo.InRamJobs, 2U);
+    EXPECT_EQ(beforePromo.InRamHighPriorityJobs, 0U);
+    EXPECT_EQ(beforePromo.SpilloverJobs, 2U);
+
+    // Release cached replacement for the last texture (in spillover) and re-request
+    // it as a live high-priority demand load; it must promote to RAM without duping.
+    rt.ReleaseCachedReplacement(hashes.back());
+    (void)rt.ResolveOrQueue({64U, 64U, 0U, 0U, natives.back(), {}});
+    rt.WaitForPendingLoads();
+
+    const auto afterPromo = rt.TexCacheQueueStatsForTest();
+    EXPECT_EQ(afterPromo.InRamJobs, 2U);
+    EXPECT_EQ(afterPromo.InRamHighPriorityJobs, 1U);
+    EXPECT_EQ(afterPromo.SpilloverJobs, 2U);
+
+    rt.SetSceneTransitionSync(false);
+    rt.WaitForPendingTexCacheEncodes();
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, kCount);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TexCacheClearAndGenerationInvalidationDiscardsSpilloverCleanly) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_clear";
+    const auto cacheDir = Root / "texcache_clear";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    auto makeNativeBytes = [](uint32_t tag) {
+        std::vector<uint8_t> bytes(256U);
+        for (size_t i = 0U; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 17U + tag * 47U) & 0xFFU);
+        }
+        return bytes;
+    };
+    auto makeColoredRgba = [](uint32_t w, uint32_t h, uint32_t tag) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x + tag * 21U) & 0xFFU);
+                rgba[off + 1U] = static_cast<uint8_t>((y + tag * 11U) & 0xFFU);
+                rgba[off + 2U] = 96U;
+                rgba[off + 3U] = 255U;
+            }
+        }
+        return rgba;
+    };
+
+    constexpr size_t kCount = 6U;
+    std::vector<std::vector<uint8_t>> natives;
+    for (size_t i = 0U; i < kCount; ++i) {
+        auto native = makeNativeBytes(static_cast<uint32_t>(400U + i));
+        const uint64_t hash = AzaharCityHash64(native);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hash, 0U, 0U),
+                              256U, 256U, makeColoredRgba(256U, 256U, static_cast<uint32_t>(400U + i)));
+        natives.push_back(std::move(native));
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetTexCacheQueueLimitsForTest(/*maxJobs=*/2U, 64ULL << 20);
+    rt.SetSceneTransitionSync(true);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+        .TextureCacheEnabled = true,
+        .TextureCacheDirectory = cacheDir,
+        .TextureCacheMaxBytes = 128ULL << 20,
+    });
+    rt.WaitForPendingLoads();
+
+    for (size_t i = 0U; i < kCount; ++i) {
+        (void)rt.ResolveOrQueue({64U, 64U, 0U, 0U, natives[i], {}});
+    }
+    rt.WaitForPendingLoads();
+
+    const auto queued = rt.TexCacheQueueStatsForTest();
+    EXPECT_EQ(queued.InRamJobs, 2U);
+    EXPECT_EQ(queued.SpilloverJobs, kCount - 2U);
+
+    // Generation bump via SetDownscaleShift clears both in-RAM and spillover queues.
+    rt.SetDownscaleShift(1U);
+    const auto cleared = rt.TexCacheQueueStatsForTest();
+    EXPECT_EQ(cleared.InRamJobs, 0U);
+    EXPECT_EQ(cleared.SpilloverJobs, 0U);
+    EXPECT_EQ(cleared.InRamQueuedBytes, 0U);
+
+    rt.SetSceneTransitionSync(false);
+    rt.WaitForPendingTexCacheEncodes();
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+
+    // Re-queue at full resolution, then disable texcache and shutdown with spillover active.
+    rt.SetDownscaleShift(0U);
+    rt.SetSceneTransitionSync(true);
+    for (size_t i = 0U; i < kCount; ++i) {
+        (void)rt.ResolveOrQueue({64U, 64U, 0U, 0U, natives[i], {}});
+    }
+    rt.WaitForPendingLoads();
+    EXPECT_EQ(rt.TexCacheQueueStatsForTest().SpilloverJobs, kCount - 2U);
+
+    rt.SetTextureCacheEnabled(false);
+    EXPECT_EQ(rt.TexCacheQueueStatsForTest().InRamJobs, 0U);
+    EXPECT_EQ(rt.TexCacheQueueStatsForTest().SpilloverJobs, 0U);
+    rt.SetSceneTransitionSync(false);
+    rt.WaitForPendingTexCacheEncodes();
+    rt.Shutdown();
+    EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+}

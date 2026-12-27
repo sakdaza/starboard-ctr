@@ -591,6 +591,15 @@ inline constexpr uint16_t kAzaharProactiveSmallMaxDimension = 512U;
 // live-frame stalls or native-before-HD pop-in.
 [[nodiscard]] bool IsProactiveUiTexturePath(std::string_view genericPath) noexcept;
 
+struct AzaharTexCacheQueueStatsForTest {
+    size_t InRamJobs = 0;
+    size_t InRamHighPriorityJobs = 0;
+    uint64_t InRamQueuedBytes = 0;
+    size_t SpilloverJobs = 0;
+    size_t SpilloverDemotions = 0;
+    size_t SpilloverRehydrations = 0;
+};
+
 class AzaharTexturePackRuntime final {
   public:
     AzaharTexturePackRuntime();
@@ -727,6 +736,8 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;
     void SetProactivePrewarmBudgetBytesForTest(uint64_t budgetBytes) noexcept;
     void SetEnforceSwitchTextureLimitsForTest(bool enabled) noexcept;
+    void SetTexCacheQueueLimitsForTest(size_t maxJobs, uint64_t maxBytes) noexcept;
+    [[nodiscard]] AzaharTexCacheQueueStatsForTest TexCacheQueueStatsForTest() const noexcept;
     void WaitForProactivePrewarm();
     [[nodiscard]] std::vector<AzaharMaterialCatalogEntry> MaterialCatalog() const;
     // Image imports share the existing pack worker; no file decoding in UI/frame code.
