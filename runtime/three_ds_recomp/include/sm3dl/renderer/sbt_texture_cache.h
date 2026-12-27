@@ -25,6 +25,7 @@ inline constexpr uint32_t kSbtFlagDownscaleShiftMask = 3U << 1U;
 inline constexpr uint32_t kSbtFlagMaxWorldDimPos = 4U;
 inline constexpr uint32_t kSbtFlagMaxWorldDimMask = 0xFFFU << 4U;
 inline constexpr uint32_t kSbtFlagPcPrebaked = 1U << 16U;
+inline constexpr uint32_t kSbtFlagAutoCodecBc7 = 1U << 17U;
 
 inline constexpr uint64_t kDefaultTextureCacheMaxBytes = 1024ULL << 20; // 1024 MiB
 
@@ -47,13 +48,15 @@ static_assert(sizeof(SbtFileHeader) == 64U);
 
 [[nodiscard]] constexpr uint32_t MakeSbtEncodeFlags(bool flipPngFiles, uint8_t downscaleShift,
                                                     uint32_t maxWorldDimension,
-                                                    bool pcPrebaked = false) noexcept {
+                                                    bool pcPrebaked = false,
+                                                    bool autoCodecBc7 = true) noexcept {
     const uint32_t clampedShift = std::min<uint32_t>(downscaleShift, 2U);
     const uint32_t clampedDim = std::min<uint32_t>(maxWorldDimension, 4096U);
     return (flipPngFiles ? kSbtFlagFlipPng : 0U) |
            ((clampedShift << kSbtFlagDownscaleShiftPos) & kSbtFlagDownscaleShiftMask) |
            (((clampedDim >> 4U) << kSbtFlagMaxWorldDimPos) & kSbtFlagMaxWorldDimMask) |
-           (pcPrebaked ? kSbtFlagPcPrebaked : 0U);
+           (pcPrebaked ? kSbtFlagPcPrebaked : 0U) |
+           ((!pcPrebaked && autoCodecBc7) ? kSbtFlagAutoCodecBc7 : 0U);
 }
 
 [[nodiscard]] constexpr uint32_t SbtFormatBlockBytes(uint8_t format) noexcept {
@@ -187,7 +190,7 @@ struct SbtLoadedTexture {
 [[nodiscard]] bool QueryFileSizeAndMtime(const std::filesystem::path& path, uint64_t& outSize,
                                          int64_t& outMtimeSec) noexcept;
 
-// Clean-room BC1 / BC3 encoder (bit-identical scalar and ARM64 NEON implementations).
+// Clean-room BC1 / BC3 / BC7 Mode 6 encoder (bit-identical scalar and ARM64 NEON implementations).
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaScalar(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlphaNeon(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
 [[nodiscard]] bool Rgba8HasNonOpaqueAlpha(const uint8_t* rgba8, uint32_t width, uint32_t height) noexcept;
@@ -200,6 +203,10 @@ void EncodeBc3BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
                           uint8_t out16[16]) noexcept;
 void EncodeBc3BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
                         uint8_t out16[16]) noexcept;
+void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
+                          uint8_t out16[16]) noexcept;
+void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
+                        uint8_t out16[16]) noexcept;
 
 [[nodiscard]] bool EncodeRgba8ToBc1(const uint8_t* rgba8, uint32_t width, uint32_t height,
                                     std::vector<uint8_t>& out, SbtYieldCallback yieldCb = nullptr,
@@ -207,9 +214,14 @@ void EncodeBc3BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 [[nodiscard]] bool EncodeRgba8ToBc3(const uint8_t* rgba8, uint32_t width, uint32_t height,
                                     std::vector<uint8_t>& out, SbtYieldCallback yieldCb = nullptr,
                                     void* yieldUser = nullptr);
+[[nodiscard]] bool EncodeRgba8ToBc7(const uint8_t* rgba8, uint32_t width, uint32_t height,
+                                    std::vector<uint8_t>& out, SbtYieldCallback yieldCb = nullptr,
+                                    void* yieldUser = nullptr);
 [[nodiscard]] bool EncodeRgba8ToBc1Scalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
                                           std::vector<uint8_t>& out);
 [[nodiscard]] bool EncodeRgba8ToBc3Scalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
+                                          std::vector<uint8_t>& out);
+[[nodiscard]] bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t height,
                                           std::vector<uint8_t>& out);
 
 [[nodiscard]] bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash,

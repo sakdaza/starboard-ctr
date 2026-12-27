@@ -1,4 +1,5 @@
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/sbt_texture_cache.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 #include "fast/backends/gfx_deko3d.h"
 
@@ -4337,8 +4338,25 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         EXPECT_EQ(status.TexCacheEncoded, 2U);
     }
 
-    // Pass 2: fresh runtime hits .sbt cache (BC1 for opaque, BC3 for translucent, full 9-level mip chain).
+    // Pass 2: fresh runtime hits .sbt cache (BC7 for both opaque and translucent, full 9-level mip chain).
     {
+        // Confirm on-disk .sbt headers record kSbtFormatBc7Rgba + kSbtFlagAutoCodecBc7.
+        size_t sbtCount = 0U;
+        for (const auto& entry : std::filesystem::directory_iterator(cacheDir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".sbt") {
+                continue;
+            }
+            std::ifstream in(entry.path(), std::ios::binary);
+            std::array<uint8_t, 64> rawHdr{};
+            in.read(reinterpret_cast<char*>(rawHdr.data()), static_cast<std::streamsize>(rawHdr.size()));
+            const auto hdr = DeserializeSbtHeader(rawHdr);
+            EXPECT_EQ(hdr.Magic, kSbtMagic);
+            EXPECT_EQ(hdr.Format, kSbtFormatBc7Rgba);
+            EXPECT_NE(hdr.EncodeFlags & kSbtFlagAutoCodecBc7, 0U);
+            ++sbtCount;
+        }
+        EXPECT_EQ(sbtCount, 2U);
+
         AzaharTexturePackRuntime rt;
         rt.Configure({
             .LoadCustomTextures = true,
@@ -4354,15 +4372,15 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
 
         const auto rOpaque = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
         ASSERT_NE(rOpaque, nullptr);
-        EXPECT_EQ(rOpaque->Format, AzaharTexturePixelFormat::Bc1Rgb);
+        EXPECT_EQ(rOpaque->Format, AzaharTexturePixelFormat::Bc7Rgba);
         EXPECT_TRUE(rOpaque->IsBlockCompressed());
-        EXPECT_EQ(rOpaque->BlockBytes(), 8U);
+        EXPECT_EQ(rOpaque->BlockBytes(), 16U);
         EXPECT_EQ(rOpaque->MipLevelCount(), 9U);
         EXPECT_EQ(rOpaque->BasePixelSpan().size(), rOpaque->ExpectedLevelBytes(256U, 256U));
 
         const auto rAlpha = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeAlpha, {}});
         ASSERT_NE(rAlpha, nullptr);
-        EXPECT_EQ(rAlpha->Format, AzaharTexturePixelFormat::Bc3Rgba);
+        EXPECT_EQ(rAlpha->Format, AzaharTexturePixelFormat::Bc7Rgba);
         EXPECT_TRUE(rAlpha->IsBlockCompressed());
         EXPECT_EQ(rAlpha->BlockBytes(), 16U);
         EXPECT_EQ(rAlpha->MipLevelCount(), 9U);
@@ -4547,8 +4565,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, TexCacheBurstOverflowSpilloverSaturatesAllFil
         for (size_t i = 0U; i < kBurstCount; ++i) {
             const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativePayloads[i], {}});
             ASSERT_NE(repl, nullptr);
-            EXPECT_EQ(repl->Format, translucentFlags[i] ? AzaharTexturePixelFormat::Bc3Rgba
-                                                        : AzaharTexturePixelFormat::Bc1Rgb);
+            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc7Rgba);
             EXPECT_EQ(repl->MipLevelCount(), 9U);
         }
         EXPECT_EQ(rt.Snapshot().TexCacheHits, kBurstCount);
@@ -4676,12 +4693,12 @@ TEST_F(Sm3dlAzaharTexturePackTest, TexCacheHighPriorityDemotesLowPriorityToSpill
         for (const auto& native : lowNatives) {
             const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, native, {}});
             ASSERT_NE(repl, nullptr);
-            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc1Rgb);
+            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc7Rgba);
         }
         for (const auto& native : highNatives) {
             const auto repl = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, native, {}});
             ASSERT_NE(repl, nullptr);
-            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc1Rgb);
+            EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::Bc7Rgba);
         }
         EXPECT_EQ(rt.Snapshot().TexCacheHits, kLowCount + kHighCount);
     }

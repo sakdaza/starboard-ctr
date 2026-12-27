@@ -6700,8 +6700,7 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 if (ok &&
                     job.Rgba8->size() >= static_cast<size_t>(job.Width) * static_cast<size_t>(job.Height) * 4U) {
-                    const bool hasAlpha = Rgba8HasNonOpaqueAlpha(job.Rgba8->data(), job.Width, job.Height);
-                    const uint8_t sbtFormat = hasAlpha ? kSbtFormatBc3Rgba : kSbtFormatBc1Rgb;
+                    const uint8_t sbtFormat = kSbtFormatBc7Rgba;
                     const uint32_t blockBytes = SbtFormatBlockBytes(sbtFormat);
                     const uint32_t extraCount =
                         job.ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(job.ExtraMipsRgba8->size()) : 0U;
@@ -6715,9 +6714,7 @@ class AzaharTexturePackRuntime::Impl {
                             return false;
                         }
                         mipEncoded.clear();
-                        const bool encOk = hasAlpha
-                                               ? EncodeRgba8ToBc3(rgba, w, h, mipEncoded, checkContinue, &yieldCtx)
-                                               : EncodeRgba8ToBc1(rgba, w, h, mipEncoded, checkContinue, &yieldCtx);
+                        const bool encOk = EncodeRgba8ToBc7(rgba, w, h, mipEncoded, checkContinue, &yieldCtx);
                         if (!encOk) {
                             return false;
                         }

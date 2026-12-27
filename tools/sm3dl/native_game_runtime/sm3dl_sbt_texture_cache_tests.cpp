@@ -308,6 +308,241 @@ void TestBc3QualityAndParity() {
     }
 }
 
+void TestBc7QualityAndParity() {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Solid blocks: mixed parity (even/odd channels), all-even, all-odd, and exact 0/255 alpha.
+    {
+        const std::array<std::array<uint8_t, 4>, 4> solidColors{{
+            {132U, 201U, 44U, 255U}, // mixed parity opaque (0 error expected!)
+            {64U, 128U, 192U, 254U}, // all even
+            {65U, 129U, 193U, 255U}, // all odd
+            {10U, 200U, 151U, 0U},   // fully transparent
+        }};
+        for (const auto& c : solidColors) {
+            std::vector<uint8_t> solid(16U * 16U * 4U);
+            for (size_t i = 0U; i < 16U * 16U; ++i) {
+                solid[i * 4U + 0U] = c[0];
+                solid[i * 4U + 1U] = c[1];
+                solid[i * 4U + 2U] = c[2];
+                solid[i * 4U + 3U] = c[3];
+            }
+            std::vector<uint8_t> encNeon, encScalar;
+            Require(EncodeRgba8ToBc7(solid.data(), 16U, 16U, encNeon), "BC7 solid encode neon");
+            Require(EncodeRgba8ToBc7Scalar(solid.data(), 16U, 16U, encScalar), "BC7 solid encode scalar");
+            Require(encNeon == encScalar, "BC7 solid NEON vs scalar bit parity");
+            Require(encNeon.size() == 16U * 16U, "BC7 solid output byte size");
+            Require((encNeon[0] & 0x7FU) == 0x40U, "BC7 solid uses mode 6");
+            std::vector<uint32_t> dec(16U * 16U);
+            Require(decode_bc7(encNeon.data(), 16U, 16U, dec.data()) == 1, "texture2ddecoder decode_bc7 solid");
+            if (c[3] > 0U) {
+                Require(ComputeRgbPsnr(solid, dec, 16U, 16U) >= 55.0, "BC7 solid RGB PSNR >= 55 dB");
+            }
+            Require(ComputeAlphaPsnr(solid, dec, 16U, 16U) >= 55.0, "BC7 solid Alpha PSNR >= 55 dB");
+            const uint32_t px = dec[0];
+            Require(static_cast<uint8_t>((px >> 24U) & 0xFFU) == c[3], "BC7 solid preserves exact alpha");
+            if (c[3] > 0U) {
+                Require(static_cast<uint8_t>((px >> 16U) & 0xFFU) == c[0] &&
+                            static_cast<uint8_t>((px >> 8U) & 0xFFU) == c[1] &&
+                            static_cast<uint8_t>((px >> 0U) & 0xFFU) == c[2],
+                        "BC7 solid constant block decodes with 0 error");
+            }
+        }
+    }
+
+    // 2a. Smooth 1D RGB gradients across all 4 correlation directions: PSNR >= 48 dB + exact opaque alpha.
+    {
+        constexpr uint32_t kW = 64U;
+        constexpr uint32_t kH = 64U;
+        std::vector<uint8_t> grad1d(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint8_t u = static_cast<uint8_t>((x * 255U) / (kW - 1U));
+                if (y < 16U) {
+                    // Positive RGB correlation
+                    grad1d[off + 0U] = u;
+                    grad1d[off + 1U] = static_cast<uint8_t>(u / 2U + 64U);
+                    grad1d[off + 2U] = static_cast<uint8_t>(u / 3U + 120U);
+                } else if (y < 32U) {
+                    // Negative RG correlation
+                    grad1d[off + 0U] = static_cast<uint8_t>(255U - u);
+                    grad1d[off + 1U] = u;
+                    grad1d[off + 2U] = u;
+                } else if (y < 48U) {
+                    // Constant G, negative RB correlation
+                    grad1d[off + 0U] = u;
+                    grad1d[off + 1U] = 128U;
+                    grad1d[off + 2U] = static_cast<uint8_t>(255U - u);
+                } else {
+                    // Vertical shading ramp
+                    const uint8_t v = static_cast<uint8_t>((y * 255U) / (kH - 1U));
+                    grad1d[off + 0U] = v;
+                    grad1d[off + 1U] = static_cast<uint8_t>(255U - v / 2U);
+                    grad1d[off + 2U] = static_cast<uint8_t>(v / 2U + 32U);
+                }
+                grad1d[off + 3U] = 255U;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc7(grad1d.data(), kW, kH, encNeon), "BC7 1D gradient encode neon");
+        Require(EncodeRgba8ToBc7Scalar(grad1d.data(), kW, kH, encScalar), "BC7 1D gradient encode scalar");
+        Require(encNeon == encScalar, "BC7 1D gradient NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc7(encNeon.data(), kW, kH, dec.data()) == 1, "texture2ddecoder decode_bc7 1D gradient");
+        const double psnr = ComputeRgbPsnr(grad1d, dec, kW, kH);
+        Require(psnr >= 48.0, "BC7 smooth RGB gradient PSNR >= 48 dB");
+        for (size_t i = 0U; i < dec.size(); ++i) {
+            if (static_cast<uint8_t>((dec[i] >> 24U) & 0xFFU) != 255U) {
+                Require(false, "BC7 opaque gradient preserves exact alpha 255");
+                break;
+            }
+        }
+    }
+
+    // 2b. Smooth RGBA gradient (RGB + Alpha varying smoothly): RGB PSNR >= 45 dB, Alpha PSNR >= 48 dB.
+    {
+        constexpr uint32_t kW = 64U;
+        constexpr uint32_t kH = 64U;
+        std::vector<uint8_t> gradRgba(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint8_t u = static_cast<uint8_t>((x * 255U) / (kW - 1U));
+                gradRgba[off + 0U] = u;
+                gradRgba[off + 1U] = static_cast<uint8_t>(255U - u / 2U);
+                gradRgba[off + 2U] = static_cast<uint8_t>(64U + u / 2U);
+                gradRgba[off + 3U] = u;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc7(gradRgba.data(), kW, kH, encNeon), "BC7 RGBA gradient encode neon");
+        Require(EncodeRgba8ToBc7Scalar(gradRgba.data(), kW, kH, encScalar), "BC7 RGBA gradient encode scalar");
+        Require(encNeon == encScalar, "BC7 RGBA gradient NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc7(encNeon.data(), kW, kH, dec.data()) == 1, "texture2ddecoder decode_bc7 RGBA gradient");
+        Require(ComputeRgbPsnr(gradRgba, dec, kW, kH, /*ignoreTransparent=*/true) >= 45.0,
+                "BC7 smooth RGBA gradient RGB PSNR >= 45 dB");
+        Require(ComputeAlphaPsnr(gradRgba, dec, kW, kH) >= 48.0,
+                "BC7 smooth RGBA gradient Alpha PSNR >= 48 dB");
+    }
+
+    // 3. Alpha cutout with hostile transparent magenta padding: visible RGB PSNR >= 45 dB, err <= 4, exact 0/255 alpha.
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        std::vector<uint8_t> cutout(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint32_t bx = x & 3U;
+                if (bx == 0U) {
+                    // Transparent with hostile magenta RGB
+                    cutout[off + 0U] = 255U;
+                    cutout[off + 1U] = 0U;
+                    cutout[off + 2U] = 255U;
+                    cutout[off + 3U] = 0U;
+                } else if (bx == 1U) {
+                    cutout[off + 0U] = 40U;
+                    cutout[off + 1U] = 180U;
+                    cutout[off + 2U] = 60U;
+                    cutout[off + 3U] = 96U;
+                } else if (bx == 2U) {
+                    cutout[off + 0U] = 50U;
+                    cutout[off + 1U] = 200U;
+                    cutout[off + 2U] = 70U;
+                    cutout[off + 3U] = 176U;
+                } else {
+                    cutout[off + 0U] = 60U;
+                    cutout[off + 1U] = 220U;
+                    cutout[off + 2U] = 80U;
+                    cutout[off + 3U] = 255U;
+                }
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc7(cutout.data(), kW, kH, encNeon), "BC7 cutout encode neon");
+        Require(EncodeRgba8ToBc7Scalar(cutout.data(), kW, kH, encScalar), "BC7 cutout encode scalar");
+        Require(encNeon == encScalar, "BC7 cutout NEON vs scalar bit parity");
+
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc7(encNeon.data(), kW, kH, dec.data()) == 1, "texture2ddecoder decode_bc7 cutout");
+        const double rgbPsnr = ComputeRgbPsnr(cutout, dec, kW, kH, /*ignoreTransparent=*/true);
+        const double alphaPsnr = ComputeAlphaPsnr(cutout, dec, kW, kH);
+        Require(rgbPsnr >= 45.0, "BC7 cutout visible RGB PSNR >= 45 dB");
+        Require(alphaPsnr >= 34.0, "BC7 cutout sharp 4-step Alpha PSNR >= 34 dB");
+        bool badVisible = false;
+        bool badAlphaExtremes = false;
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                const uint32_t px = dec[idx];
+                const uint8_t decA = static_cast<uint8_t>((px >> 24U) & 0xFFU);
+                if ((x & 3U) == 0U && decA != 0U) {
+                    badAlphaExtremes = true;
+                }
+                if ((x & 3U) == 3U && decA != 255U) {
+                    badAlphaExtremes = true;
+                }
+                if (cutout[idx * 4U + 3U] == 0U) {
+                    continue;
+                }
+                const int dr = std::abs(static_cast<int>(cutout[idx * 4U + 0U]) - static_cast<int>((px >> 16U) & 0xFFU));
+                const int dg = std::abs(static_cast<int>(cutout[idx * 4U + 1U]) - static_cast<int>((px >> 8U) & 0xFFU));
+                const int db = std::abs(static_cast<int>(cutout[idx * 4U + 2U]) - static_cast<int>((px >> 0U) & 0xFFU));
+                if (dr > 4 || dg > 4 || db > 4) {
+                    badVisible = true;
+                }
+            }
+        }
+        Require(!badAlphaExtremes, "BC7 cutout preserves exact 0 and 255 alpha");
+        Require(!badVisible, "BC7 visible texel RGB error <= 4 despite a==0 magenta");
+    }
+
+    // 4. Random / multi-color RGBA + opaque blocks + 2x2 and 1x1 mip tails.
+    {
+        for (const bool withAlpha : {false, true}) {
+            for (const auto [w, h] : std::array<std::pair<uint32_t, uint32_t>, 4>{{{32U, 32U}, {4U, 4U}, {2U, 2U}, {1U, 1U}}}) {
+                std::vector<uint8_t> img;
+                FillPseudoRandomRgba(img, w, h, withAlpha, 0xBEEF1234U ^ (w * 29U + h) ^ (withAlpha ? 0x5555U : 0U));
+                std::vector<uint8_t> encNeon, encScalar;
+                Require(EncodeRgba8ToBc7(img.data(), w, h, encNeon), "BC7 random/tail encode neon");
+                Require(EncodeRgba8ToBc7Scalar(img.data(), w, h, encScalar), "BC7 random/tail encode scalar");
+                Require(encNeon == encScalar, "BC7 random/tail NEON vs scalar bit parity");
+                Require(encNeon.size() == SbtMipLevelBytes(w, h, 16U), "BC7 random/tail exact byte size");
+                std::vector<uint32_t> dec(static_cast<size_t>(w) * h);
+                Require(decode_bc7(encNeon.data(), w, h, dec.data()) == 1,
+                        "texture2ddecoder decode_bc7 random/tail");
+                if (w >= 32U && !withAlpha) {
+                    std::vector<uint8_t> encBc1;
+                    std::vector<uint32_t> decBc1(static_cast<size_t>(w) * h);
+                    Require(EncodeRgba8ToBc1(img.data(), w, h, encBc1) &&
+                                decode_bc1(encBc1.data(), static_cast<long>(w), static_cast<long>(h), decBc1.data()) == 1,
+                            "BC1 baseline on 32x32 noisy block");
+                    const double psnrBc7 = ComputeRgbPsnr(img, dec, w, h);
+                    const double psnrBc1 = ComputeRgbPsnr(img, decBc1, w, h);
+                    Require(psnrBc7 >= 25.0 && psnrBc7 > psnrBc1, "BC7 beats BC1 on 32x32 noisy opaque texture");
+                }
+                if (w == 1U && h == 1U) {
+                    const uint32_t px = dec[0];
+                    const int dr = std::abs(static_cast<int>(img[0]) - static_cast<int>((px >> 16U) & 0xFFU));
+                    const int dg = std::abs(static_cast<int>(img[1]) - static_cast<int>((px >> 8U) & 0xFFU));
+                    const int db = std::abs(static_cast<int>(img[2]) - static_cast<int>((px >> 0U) & 0xFFU));
+                    const int da = std::abs(static_cast<int>(img[3]) - static_cast<int>((px >> 24U) & 0xFFU));
+                    Require(dr <= 1 && dg <= 1 && db <= 1 && da <= 1, "BC7 1x1 tail error <= 1");
+                }
+            }
+        }
+        // Cooperative yield callback aborts cleanly.
+        std::vector<uint8_t> img;
+        FillPseudoRandomRgba(img, 32U, 512U, false, 0x13572468U);
+        std::vector<uint8_t> aborted;
+        auto abortAfterFirstCheck = [](void*) -> bool { return false; };
+        Require(!EncodeRgba8ToBc7(img.data(), 32U, 512U, aborted, abortAfterFirstCheck, nullptr),
+                "BC7 yield callback aborts encode cleanly");
+    }
+}
+
 void TestSbtFormatAndDiskCache() {
     using namespace Sm3dl::Renderer;
 
@@ -404,6 +639,44 @@ void TestSbtFormatAndDiskCache() {
                 "PC-prebaked BC7 format and base mip size");
     }
 
+    // 3b. Legacy on-Switch BC1/BC3 .sbt (without kSbtFlagAutoCodecBc7) is automatically rejected
+    //     for refresh while new on-Switch BC7 .sbt hits cleanly.
+    {
+        const uint64_t upgradeHash = SbtCanonicalPathHash("world/clocktown_brick.png");
+        const uint32_t legacyFlags = MakeSbtEncodeFlags(true, 0U, 1024U, /*pcPrebaked=*/false, /*autoCodecBc7=*/false);
+        const uint32_t bc7AutoFlags = MakeSbtEncodeFlags(true, 0U, 1024U);
+        Require((legacyFlags & kSbtFlagAutoCodecBc7) == 0U && (bc7AutoFlags & kSbtFlagAutoCodecBc7) != 0U,
+                "kSbtFlagAutoCodecBc7 distinguishes new BC7 auto-bake from legacy BC1/BC3 cache");
+
+        std::vector<uint8_t> legacyPayload(static_cast<size_t>(SbtTotalPayloadBytes(16U, 16U, 5U, 8U)), 0x11U);
+        SbtFileHeader legacyHdr{};
+        legacyHdr.Format = kSbtFormatBc1Rgb;
+        legacyHdr.MipCount = 5U;
+        legacyHdr.Width = 16U;
+        legacyHdr.Height = 16U;
+        legacyHdr.SrcFileSize = 77777ULL;
+        legacyHdr.SrcMtimeSec = 1711111111LL;
+        legacyHdr.SrcPathHash = upgradeHash;
+        legacyHdr.EncodeFlags = legacyFlags;
+        Require(WriteSbtFileAtomic(root, upgradeHash, legacyHdr, legacyPayload), "write legacy BC1 .sbt");
+
+        SbtLoadedTexture loadedLegacy{};
+        Require(!TryLoadSbtFile(root, upgradeHash, 77777ULL, 1711111111LL, bc7AutoFlags, true, loadedLegacy),
+                "stale legacy BC1 .sbt automatically misses under BC7 auto-bake flags");
+
+        std::vector<uint8_t> newBc7Payload(static_cast<size_t>(SbtTotalPayloadBytes(16U, 16U, 5U, 16U)), 0x40U);
+        SbtFileHeader newHdr = legacyHdr;
+        newHdr.Format = kSbtFormatBc7Rgba;
+        newHdr.EncodeFlags = bc7AutoFlags;
+        Require(WriteSbtFileAtomic(root, upgradeHash, newHdr, newBc7Payload), "overwrite with auto-baked BC7 .sbt");
+
+        SbtLoadedTexture loadedNew{};
+        Require(TryLoadSbtFile(root, upgradeHash, 77777ULL, 1711111111LL, bc7AutoFlags, true, loadedNew),
+                "auto-baked BC7 .sbt hits cleanly");
+        Require(loadedNew.Format == kSbtFormatBc7Rgba && loadedNew.BasePixels->size() == 256U,
+                "auto-baked BC7 .sbt format and base size");
+    }
+
     // 4. Corruption rejection: flip 1 bit in payload -> checksum fails.
     {
         std::fstream f(finalPath, std::ios::binary | std::ios::in | std::ios::out);
@@ -472,27 +745,34 @@ void Benchmark1024x1024() {
     std::vector<uint8_t> imgOpaque, imgAlpha;
     FillPseudoRandomRgba(imgOpaque, kDim, kDim, false, 0xA1B2C3D4U);
     FillPseudoRandomRgba(imgAlpha, kDim, kDim, true, 0x56789ABCU);
-    std::vector<uint8_t> outBc1, outBc3, outBc1Scalar, outBc3Scalar;
+    std::vector<uint8_t> outBc1, outBc3, outBc7, outBc1Scalar, outBc3Scalar, outBc7Scalar;
 
     const auto t0 = std::chrono::steady_clock::now();
     Require(EncodeRgba8ToBc1(imgOpaque.data(), kDim, kDim, outBc1), "bench 1024x1024 BC1");
     const auto t1 = std::chrono::steady_clock::now();
     Require(EncodeRgba8ToBc3(imgAlpha.data(), kDim, kDim, outBc3), "bench 1024x1024 BC3");
     const auto t2 = std::chrono::steady_clock::now();
-    Require(EncodeRgba8ToBc1Scalar(imgOpaque.data(), kDim, kDim, outBc1Scalar), "bench 1024x1024 BC1 scalar");
+    Require(EncodeRgba8ToBc7(imgOpaque.data(), kDim, kDim, outBc7), "bench 1024x1024 BC7");
     const auto t3 = std::chrono::steady_clock::now();
-    Require(EncodeRgba8ToBc3Scalar(imgAlpha.data(), kDim, kDim, outBc3Scalar), "bench 1024x1024 BC3 scalar");
+    Require(EncodeRgba8ToBc1Scalar(imgOpaque.data(), kDim, kDim, outBc1Scalar), "bench 1024x1024 BC1 scalar");
     const auto t4 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc3Scalar(imgAlpha.data(), kDim, kDim, outBc3Scalar), "bench 1024x1024 BC3 scalar");
+    const auto t5 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc7Scalar(imgOpaque.data(), kDim, kDim, outBc7Scalar), "bench 1024x1024 BC7 scalar");
+    const auto t6 = std::chrono::steady_clock::now();
 
     Require(outBc1 == outBc1Scalar, "1024x1024 BC1 NEON == scalar bit parity");
     Require(outBc3 == outBc3Scalar, "1024x1024 BC3 NEON == scalar bit parity");
+    Require(outBc7 == outBc7Scalar, "1024x1024 BC7 NEON == scalar bit parity");
 
     const double bc1Ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double bc3Ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-    const double bc1ScalarMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    const double bc3ScalarMs = std::chrono::duration<double, std::milli>(t4 - t3).count();
-    std::printf("sm3dl_sbt_texture_cache_tests: 1024x1024 BC1=%.2f ms (scalar=%.2f ms), BC3=%.2f ms (scalar=%.2f ms)\n",
-                bc1Ms, bc1ScalarMs, bc3Ms, bc3ScalarMs);
+    const double bc7Ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const double bc1ScalarMs = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    const double bc3ScalarMs = std::chrono::duration<double, std::milli>(t5 - t4).count();
+    const double bc7ScalarMs = std::chrono::duration<double, std::milli>(t6 - t5).count();
+    std::printf("sm3dl_sbt_texture_cache_tests: 1024x1024 BC1=%.2f ms (scalar=%.2f ms), BC3=%.2f ms (scalar=%.2f ms), BC7=%.2f ms (scalar=%.2f ms)\n",
+                bc1Ms, bc1ScalarMs, bc3Ms, bc3ScalarMs, bc7Ms, bc7ScalarMs);
 }
 
 } // namespace
@@ -500,6 +780,7 @@ void Benchmark1024x1024() {
 int main() {
     TestBc1QualityAndParity();
     TestBc3QualityAndParity();
+    TestBc7QualityAndParity();
     TestSbtFormatAndDiskCache();
     Benchmark1024x1024();
     if (gFailures != 0) {

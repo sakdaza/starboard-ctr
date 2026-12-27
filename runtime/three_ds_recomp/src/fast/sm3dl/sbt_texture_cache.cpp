@@ -309,6 +309,306 @@ inline void EncodeBc3AlphaBlockScalar(const uint8_t a[16], uint8_t out8[8]) noex
     }
 }
 
+inline constexpr uint8_t kBc7Weights4[16] = {
+    0U, 4U, 9U, 13U, 17U, 21U, 26U, 30U,
+    34U, 38U, 43U, 47U, 51U, 55U, 60U, 64U,
+};
+
+inline constexpr int32_t kBc7MidSum4[15] = {
+    4, 13, 22, 30, 38, 47, 56, 64, 72, 81, 90, 98, 106, 115, 124,
+};
+
+[[nodiscard]] inline uint8_t SolveBc7LeastSquaresChannel(int64_t num, int64_t det) noexcept {
+    if (num <= 0) {
+        return 0U;
+    }
+    const int64_t value = (num * 128 + det) / (det * 2);
+    if (value >= 255) {
+        return 255U;
+    }
+    return static_cast<uint8_t>(value);
+}
+
+[[nodiscard]] inline uint8_t ChooseBc7EndpointPBit(uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                                   bool opaque) noexcept {
+    if (opaque || a == 255U) {
+        return 1U;
+    }
+    if (a == 0U) {
+        return 0U;
+    }
+    const uint32_t oddScore = (r & 1U) + (g & 1U) + (b & 1U) + ((a & 1U) << 1U);
+    return oddScore >= 3U ? 1U : 0U;
+}
+
+inline void QuantizeBc7Endpoint(uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a, uint8_t p) noexcept {
+    if (p != 0U) {
+        r |= 1U;
+        g |= 1U;
+        b |= 1U;
+        a |= 1U;
+    } else {
+        r &= 0xFEU;
+        g &= 0xFEU;
+        b &= 0xFEU;
+        a &= 0xFEU;
+    }
+}
+
+inline void BuildBc7Palette16(uint8_t e0r, uint8_t e0g, uint8_t e0b, uint8_t e0a,
+                              uint8_t e1r, uint8_t e1g, uint8_t e1b, uint8_t e1a,
+                              uint8_t palR[16], uint8_t palG[16], uint8_t palB[16],
+                              uint8_t palA[16]) noexcept {
+    for (uint32_t k = 0U; k < 16U; ++k) {
+        const uint32_t wb = kBc7Weights4[k];
+        const uint32_t wa = 64U - wb;
+        palR[k] = static_cast<uint8_t>((wa * e0r + wb * e1r + 32U) >> 6U);
+        palG[k] = static_cast<uint8_t>((wa * e0g + wb * e1g + 32U) >> 6U);
+        palB[k] = static_cast<uint8_t>((wa * e0b + wb * e1b + 32U) >> 6U);
+        palA[k] = static_cast<uint8_t>((wa * e0a + wb * e1a + 32U) >> 6U);
+    }
+}
+
+inline void PackBc7Mode6Block(uint8_t e0r, uint8_t e0g, uint8_t e0b, uint8_t e0a,
+                              uint8_t e1r, uint8_t e1g, uint8_t e1b, uint8_t e1a,
+                              const uint8_t idxIn[16], uint8_t out16[16]) noexcept {
+    uint8_t idx[16];
+    if (idxIn[0] >= 8U) {
+        std::swap(e0r, e1r);
+        std::swap(e0g, e1g);
+        std::swap(e0b, e1b);
+        std::swap(e0a, e1a);
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            idx[i] = static_cast<uint8_t>(15U - idxIn[i]);
+        }
+    } else {
+        std::memcpy(idx, idxIn, 16U);
+    }
+
+    const uint64_t p0 = static_cast<uint64_t>(e0r & 1U);
+    const uint64_t p1 = static_cast<uint64_t>(e1r & 1U);
+    uint64_t lo = 0x40ULL; // Mode 6 (bits 0..6 = 0b1000000)
+    lo |= static_cast<uint64_t>(e0r >> 1U) << 7U;
+    lo |= static_cast<uint64_t>(e1r >> 1U) << 14U;
+    lo |= static_cast<uint64_t>(e0g >> 1U) << 21U;
+    lo |= static_cast<uint64_t>(e1g >> 1U) << 28U;
+    lo |= static_cast<uint64_t>(e0b >> 1U) << 35U;
+    lo |= static_cast<uint64_t>(e1b >> 1U) << 42U;
+    lo |= static_cast<uint64_t>(e0a >> 1U) << 49U;
+    lo |= static_cast<uint64_t>(e1a >> 1U) << 56U;
+    lo |= p0 << 63U;
+
+    uint64_t hi = p1; // Bit 64
+    hi |= static_cast<uint64_t>(idx[0] & 7U) << 1U; // Bits 65..67 (3-bit anchor index)
+    for (uint32_t i = 1U; i < 16U; ++i) {
+        hi |= static_cast<uint64_t>(idx[i] & 15U) << (i * 4U); // Bits 68..127
+    }
+
+    StoreLe64(out16 + 0U, lo);
+    StoreLe64(out16 + 8U, hi);
+}
+
+inline void PackBc7ConstantBlock(uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t out16[16]) noexcept {
+    const uint8_t p = r & 1U;
+    if ((g & 1U) == p && (b & 1U) == p && (a & 1U) == p) {
+        const uint8_t zeroIdx[16] = {};
+        PackBc7Mode6Block(r, g, b, a, r, g, b, a, zeroIdx, out16);
+        return;
+    }
+    const bool preferZeroExact = (a == 0U) || (r != 255U && g != 255U && b != 255U && a != 255U);
+    auto splitChannel = [preferZeroExact](uint8_t v, uint8_t& e0, uint8_t& e1) noexcept {
+        if (preferZeroExact) {
+            if ((v & 1U) == 0U) {
+                e0 = v;
+                e1 = static_cast<uint8_t>(v + 1U);
+            } else if (v < 255U) {
+                e0 = static_cast<uint8_t>(v - 1U);
+                e1 = static_cast<uint8_t>(v + 2U);
+            } else {
+                e0 = 254U;
+                e1 = 255U;
+            }
+        } else {
+            if ((v & 1U) != 0U) {
+                e0 = v;
+                e1 = static_cast<uint8_t>(v - 1U);
+            } else if (v > 0U) {
+                e0 = static_cast<uint8_t>(v + 1U);
+                e1 = static_cast<uint8_t>(v - 2U);
+            } else {
+                e0 = 1U;
+                e1 = 0U;
+            }
+        }
+    };
+    uint8_t e0r = 0U, e1r = 0U, e0g = 0U, e1g = 0U, e0b = 0U, e1b = 0U, e0a = 0U, e1a = 0U;
+    splitChannel(r, e0r, e1r);
+    splitChannel(g, e0g, e1g);
+    splitChannel(b, e0b, e1b);
+    splitChannel(a, e0a, e1a);
+    const uint8_t idx7[16] = {7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U, 7U};
+    PackBc7Mode6Block(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, idx7, out16);
+}
+
+[[nodiscard]] inline uint32_t ScoreBc7Mode6Scalar(const uint8_t r[16], const uint8_t g[16],
+                                                  const uint8_t b[16], const uint8_t a[16],
+                                                  const uint8_t active[16], bool opaque, bool hasZeroAlpha,
+                                                  uint8_t e0r, uint8_t e0g, uint8_t e0b, uint8_t e0a,
+                                                  uint8_t e1r, uint8_t e1g, uint8_t e1b, uint8_t e1a,
+                                                  uint8_t outIdx[16]) noexcept {
+    const int32_t dR = static_cast<int32_t>(e1r) - static_cast<int32_t>(e0r);
+    const int32_t dG = static_cast<int32_t>(e1g) - static_cast<int32_t>(e0g);
+    const int32_t dB = static_cast<int32_t>(e1b) - static_cast<int32_t>(e0b);
+    const int32_t dA = static_cast<int32_t>(e1a) - static_cast<int32_t>(e0a);
+    const int32_t len2 = dR * dR + dG * dG + dB * dB + (opaque ? 0 : (2 * dA * dA));
+
+    if (len2 == 0) {
+        uint32_t totalErr = 0U;
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            outIdx[i] = 0U;
+            if (active[i] != 0U) {
+                const int32_t er = static_cast<int32_t>(r[i]) - static_cast<int32_t>(e0r);
+                const int32_t eg = static_cast<int32_t>(g[i]) - static_cast<int32_t>(e0g);
+                const int32_t eb = static_cast<int32_t>(b[i]) - static_cast<int32_t>(e0b);
+                totalErr += static_cast<uint32_t>(er * er + eg * eg + eb * eb);
+            }
+            if (!opaque) {
+                const int32_t ea = static_cast<int32_t>(a[i]) - static_cast<int32_t>(e0a);
+                totalErr += static_cast<uint32_t>(2 * ea * ea);
+            }
+        }
+        return totalErr;
+    }
+
+    uint8_t palR[16], palG[16], palB[16], palA[16];
+    BuildBc7Palette16(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, palR, palG, palB, palA);
+
+    int32_t thresh[15];
+    for (uint32_t m = 0U; m < 15U; ++m) {
+        thresh[m] = kBc7MidSum4[m] * len2;
+    }
+    const uint8_t zeroAlphaIdx = (e0a <= e1a) ? 0U : 15U;
+    const int32_t dA2 = opaque ? 0 : (dA * 2);
+
+    uint32_t totalErr = 0U;
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        uint32_t k = 0U;
+        if (hasZeroAlpha && active[i] == 0U) {
+            k = zeroAlphaIdx;
+        } else {
+            int32_t dot = (static_cast<int32_t>(r[i]) - static_cast<int32_t>(e0r)) * dR +
+                          (static_cast<int32_t>(g[i]) - static_cast<int32_t>(e0g)) * dG +
+                          (static_cast<int32_t>(b[i]) - static_cast<int32_t>(e0b)) * dB;
+            if (!opaque) {
+                dot += (static_cast<int32_t>(a[i]) - static_cast<int32_t>(e0a)) * dA2;
+            }
+            const int32_t dot128 = dot << 7;
+            if (dot128 > thresh[7]) k += 8U;
+            if (dot128 > thresh[k + 3U]) k += 4U;
+            if (dot128 > thresh[k + 1U]) k += 2U;
+            if (dot128 > thresh[k]) k += 1U;
+        }
+        outIdx[i] = static_cast<uint8_t>(k);
+        if (active[i] != 0U) {
+            const int32_t er = static_cast<int32_t>(r[i]) - static_cast<int32_t>(palR[k]);
+            const int32_t eg = static_cast<int32_t>(g[i]) - static_cast<int32_t>(palG[k]);
+            const int32_t eb = static_cast<int32_t>(b[i]) - static_cast<int32_t>(palB[k]);
+            totalErr += static_cast<uint32_t>(er * er + eg * eg + eb * eb);
+        }
+        if (!opaque) {
+            const int32_t ea = static_cast<int32_t>(a[i]) - static_cast<int32_t>(palA[k]);
+            totalErr += static_cast<uint32_t>(2 * ea * ea);
+        }
+    }
+    return totalErr;
+}
+
+inline bool RefineBc7EndpointsLeastSquares(const uint8_t r[16], const uint8_t g[16], const uint8_t b[16],
+                                           const uint8_t a[16], const uint8_t active[16], bool opaque,
+                                           const uint8_t idx[16],
+                                           uint8_t& ioE0r, uint8_t& ioE0g, uint8_t& ioE0b, uint8_t& ioE0a,
+                                           uint8_t& ioE1r, uint8_t& ioE1g, uint8_t& ioE1b,
+                                           uint8_t& ioE1a) noexcept {
+    int64_t aaRgb = 0, bbRgb = 0, abRgb = 0;
+    int64_t xr = 0, xg = 0, xb = 0;
+    int64_t yr = 0, yg = 0, yb = 0;
+    int64_t aaA = 0, bbA = 0, abA = 0;
+    int64_t xa = 0, ya = 0;
+
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        const int64_t wb = static_cast<int64_t>(kBc7Weights4[idx[i]]);
+        const int64_t wa = 64 - wb;
+        const int64_t w2a = wa * wa;
+        const int64_t w2b = wb * wb;
+        const int64_t wab = wa * wb;
+        if (active[i] != 0U) {
+            aaRgb += w2a;
+            bbRgb += w2b;
+            abRgb += wab;
+            const int64_t ri = static_cast<int64_t>(r[i]);
+            const int64_t gi = static_cast<int64_t>(g[i]);
+            const int64_t bi = static_cast<int64_t>(b[i]);
+            xr += wa * ri;
+            xg += wa * gi;
+            xb += wa * bi;
+            yr += wb * ri;
+            yg += wb * gi;
+            yb += wb * bi;
+        }
+        if (!opaque) {
+            aaA += w2a;
+            bbA += w2b;
+            abA += wab;
+            const int64_t ai = static_cast<int64_t>(a[i]);
+            xa += wa * ai;
+            ya += wb * ai;
+        }
+    }
+
+    const int64_t detRgb = aaRgb * bbRgb - abRgb * abRgb;
+    const int64_t detA = opaque ? 0 : (aaA * bbA - abA * abA);
+    if (detRgb <= 0 && detA <= 0) {
+        return false;
+    }
+
+    uint8_t ne0r = ioE0r, ne0g = ioE0g, ne0b = ioE0b, ne0a = ioE0a;
+    uint8_t ne1r = ioE1r, ne1g = ioE1g, ne1b = ioE1b, ne1a = ioE1a;
+    if (detRgb > 0) {
+        ne0r = SolveBc7LeastSquaresChannel(bbRgb * xr - abRgb * yr, detRgb);
+        ne0g = SolveBc7LeastSquaresChannel(bbRgb * xg - abRgb * yg, detRgb);
+        ne0b = SolveBc7LeastSquaresChannel(bbRgb * xb - abRgb * yb, detRgb);
+        ne1r = SolveBc7LeastSquaresChannel(aaRgb * yr - abRgb * xr, detRgb);
+        ne1g = SolveBc7LeastSquaresChannel(aaRgb * yg - abRgb * xg, detRgb);
+        ne1b = SolveBc7LeastSquaresChannel(aaRgb * yb - abRgb * xb, detRgb);
+    }
+    if (opaque) {
+        ne0a = 255U;
+        ne1a = 255U;
+    } else if (detA > 0) {
+        ne0a = SolveBc7LeastSquaresChannel(bbA * xa - abA * ya, detA);
+        ne1a = SolveBc7LeastSquaresChannel(aaA * ya - abA * xa, detA);
+    }
+
+    const uint8_t p0 = ChooseBc7EndpointPBit(ne0r, ne0g, ne0b, ne0a, opaque);
+    const uint8_t p1 = ChooseBc7EndpointPBit(ne1r, ne1g, ne1b, ne1a, opaque);
+    QuantizeBc7Endpoint(ne0r, ne0g, ne0b, ne0a, p0);
+    QuantizeBc7Endpoint(ne1r, ne1g, ne1b, ne1a, p1);
+
+    if (ne0r == ioE0r && ne0g == ioE0g && ne0b == ioE0b && ne0a == ioE0a &&
+        ne1r == ioE1r && ne1g == ioE1g && ne1b == ioE1b && ne1a == ioE1a) {
+        return false;
+    }
+    ioE0r = ne0r;
+    ioE0g = ne0g;
+    ioE0b = ne0b;
+    ioE0a = ne0a;
+    ioE1r = ne1r;
+    ioE1g = ne1g;
+    ioE1b = ne1b;
+    ioE1a = ne1a;
+    return true;
+}
+
 #if defined(__aarch64__) && defined(__ARM_NEON)
 
 [[nodiscard]] inline uint32_t NeonDotU8(uint8x16_t a, uint8x16_t b) noexcept {
@@ -487,6 +787,108 @@ inline void EncodeBc3AlphaBlockNeon(uint8x16_t va, uint8_t out8[8]) noexcept {
     for (uint32_t b = 0U; b < 6U; ++b) {
         out8[2U + b] = static_cast<uint8_t>((bestBits >> (b * 8U)) & 0xFFU);
     }
+}
+
+[[nodiscard]] inline uint32_t ScoreBc7Mode6Neon(uint8x16_t vr, uint8x16_t vg, uint8x16_t vb, uint8x16_t va,
+                                                uint8x16_t vmask, bool opaque, bool hasZeroAlpha,
+                                                uint8_t e0r, uint8_t e0g, uint8_t e0b, uint8_t e0a,
+                                                uint8_t e1r, uint8_t e1g, uint8_t e1b, uint8_t e1a,
+                                                uint8_t outIdx[16]) noexcept {
+    const int32_t dR = static_cast<int32_t>(e1r) - static_cast<int32_t>(e0r);
+    const int32_t dG = static_cast<int32_t>(e1g) - static_cast<int32_t>(e0g);
+    const int32_t dB = static_cast<int32_t>(e1b) - static_cast<int32_t>(e0b);
+    const int32_t dA = static_cast<int32_t>(e1a) - static_cast<int32_t>(e0a);
+    const int32_t len2 = dR * dR + dG * dG + dB * dB + (opaque ? 0 : (2 * dA * dA));
+
+    if (len2 == 0) {
+        std::memset(outIdx, 0, 16U);
+        const uint8x16_t er = vandq_u8(vabdq_u8(vr, vdupq_n_u8(e0r)), vmask);
+        const uint8x16_t eg = vandq_u8(vabdq_u8(vg, vdupq_n_u8(e0g)), vmask);
+        const uint8x16_t eb = vandq_u8(vabdq_u8(vb, vdupq_n_u8(e0b)), vmask);
+        uint32_t totalErr = NeonDotU8(er, er) + NeonDotU8(eg, eg) + NeonDotU8(eb, eb);
+        if (!opaque) {
+            const uint8x16_t ea = vabdq_u8(va, vdupq_n_u8(e0a));
+            totalErr += NeonDotU8(ea, ea) * 2U;
+        }
+        return totalErr;
+    }
+
+    alignas(16) uint8_t palR[16], palG[16], palB[16], palA[16];
+    BuildBc7Palette16(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, palR, palG, palB, palA);
+
+    const int16x8_t ve0r = vdupq_n_s16(static_cast<int16_t>(e0r));
+    const int16x8_t ve0g = vdupq_n_s16(static_cast<int16_t>(e0g));
+    const int16x8_t ve0b = vdupq_n_s16(static_cast<int16_t>(e0b));
+    const int16x8_t drLo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vr))), ve0r);
+    const int16x8_t drHi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vr))), ve0r);
+    const int16x8_t dgLo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vg))), ve0g);
+    const int16x8_t dgHi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vg))), ve0g);
+    const int16x8_t dbLo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vb))), ve0b);
+    const int16x8_t dbHi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vb))), ve0b);
+
+    const int16x4_t vdR = vdup_n_s16(static_cast<int16_t>(dR));
+    const int16x4_t vdG = vdup_n_s16(static_cast<int16_t>(dG));
+    const int16x4_t vdB = vdup_n_s16(static_cast<int16_t>(dB));
+
+    int32x4_t dot0 = vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(drLo), vdR), vget_low_s16(dgLo), vdG),
+                               vget_low_s16(dbLo), vdB);
+    int32x4_t dot1 = vmlal_s16(vmlal_s16(vmull_s16(vget_high_s16(drLo), vdR), vget_high_s16(dgLo), vdG),
+                               vget_high_s16(dbLo), vdB);
+    int32x4_t dot2 = vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(drHi), vdR), vget_low_s16(dgHi), vdG),
+                               vget_low_s16(dbHi), vdB);
+    int32x4_t dot3 = vmlal_s16(vmlal_s16(vmull_s16(vget_high_s16(drHi), vdR), vget_high_s16(dgHi), vdG),
+                               vget_high_s16(dbHi), vdB);
+
+    if (!opaque) {
+        const int16x8_t ve0a = vdupq_n_s16(static_cast<int16_t>(e0a));
+        const int16x8_t daLo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(va))), ve0a);
+        const int16x8_t daHi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(va))), ve0a);
+        const int16x4_t vdA2 = vdup_n_s16(static_cast<int16_t>(dA * 2));
+        dot0 = vmlal_s16(dot0, vget_low_s16(daLo), vdA2);
+        dot1 = vmlal_s16(dot1, vget_high_s16(daLo), vdA2);
+        dot2 = vmlal_s16(dot2, vget_low_s16(daHi), vdA2);
+        dot3 = vmlal_s16(dot3, vget_high_s16(daHi), vdA2);
+    }
+
+    dot0 = vshlq_n_s32(dot0, 7);
+    dot1 = vshlq_n_s32(dot1, 7);
+    dot2 = vshlq_n_s32(dot2, 7);
+    dot3 = vshlq_n_s32(dot3, 7);
+
+    uint32x4_t idx0 = vdupq_n_u32(0U);
+    uint32x4_t idx1 = vdupq_n_u32(0U);
+    uint32x4_t idx2 = vdupq_n_u32(0U);
+    uint32x4_t idx3 = vdupq_n_u32(0U);
+    for (uint32_t m = 0U; m < 15U; ++m) {
+        const int32x4_t vt = vdupq_n_s32(kBc7MidSum4[m] * len2);
+        idx0 = vsubq_u32(idx0, vcgtq_s32(dot0, vt));
+        idx1 = vsubq_u32(idx1, vcgtq_s32(dot1, vt));
+        idx2 = vsubq_u32(idx2, vcgtq_s32(dot2, vt));
+        idx3 = vsubq_u32(idx3, vcgtq_s32(dot3, vt));
+    }
+
+    const uint16x8_t iLo = vcombine_u16(vmovn_u32(idx0), vmovn_u32(idx1));
+    const uint16x8_t iHi = vcombine_u16(vmovn_u32(idx2), vmovn_u32(idx3));
+    uint8x16_t idxVec = vcombine_u8(vmovn_u16(iLo), vmovn_u16(iHi));
+    if (hasZeroAlpha) {
+        const uint8x16_t zeroIdx = vdupq_n_u8(e0a <= e1a ? 0U : 15U);
+        idxVec = vbslq_u8(vmask, idxVec, zeroIdx);
+    }
+    vst1q_u8(outIdx, idxVec);
+
+    const uint8x16_t pR = vqtbl1q_u8(vld1q_u8(palR), idxVec);
+    const uint8x16_t pG = vqtbl1q_u8(vld1q_u8(palG), idxVec);
+    const uint8x16_t pB = vqtbl1q_u8(vld1q_u8(palB), idxVec);
+    const uint8x16_t er = vandq_u8(vabdq_u8(vr, pR), vmask);
+    const uint8x16_t eg = vandq_u8(vabdq_u8(vg, pG), vmask);
+    const uint8x16_t eb = vandq_u8(vabdq_u8(vb, pB), vmask);
+    uint32_t totalErr = NeonDotU8(er, er) + NeonDotU8(eg, eg) + NeonDotU8(eb, eb);
+    if (!opaque) {
+        const uint8x16_t pA = vqtbl1q_u8(vld1q_u8(palA), idxVec);
+        const uint8x16_t ea = vabdq_u8(va, pA);
+        totalErr += NeonDotU8(ea, ea) * 2U;
+    }
+    return totalErr;
 }
 
 #endif // __aarch64__ && __ARM_NEON
@@ -902,6 +1304,284 @@ void EncodeBc3BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, u
 #endif
 }
 
+void EncodeBc7BlockScalar(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
+                          uint8_t out16[16]) noexcept {
+    uint8_t block[64];
+    FetchBlock4x4(rgba8, width, height, x0, y0, block);
+
+    uint8_t r[16], g[16], b[16], a[16], active[16];
+    uint8_t minA = 255U, maxA = 0U;
+    uint32_t activeCount = 0U;
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        r[i] = block[i * 4U + 0U];
+        g[i] = block[i * 4U + 1U];
+        b[i] = block[i * 4U + 2U];
+        const uint8_t ai = block[i * 4U + 3U];
+        a[i] = ai;
+        if (ai < minA) minA = ai;
+        if (ai > maxA) maxA = ai;
+        const uint8_t w = (ai > 0U) ? 1U : 0U;
+        active[i] = w;
+        activeCount += w;
+    }
+    if (activeCount == 0U) {
+        PackBc7ConstantBlock(0U, 0U, 0U, 0U, out16);
+        return;
+    }
+
+    const bool opaque = (minA == 255U && maxA == 255U);
+    const bool hasZeroAlpha = (minA == 0U);
+    if (!hasZeroAlpha) {
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            active[i] = 1U;
+        }
+        activeCount = 16U;
+    }
+
+    uint8_t minR = 255U, maxR = 0U;
+    uint8_t minG = 255U, maxG = 0U;
+    uint8_t minB = 255U, maxB = 0U;
+    int32_t sumR = 0, sumG = 0, sumB = 0, sumA = 0;
+    int32_t sumRG = 0, sumRB = 0, sumGB = 0;
+    int32_t sumRA = 0, sumGA = 0, sumBA = 0;
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        if (active[i] == 0U) {
+            continue;
+        }
+        const uint8_t ri = r[i];
+        const uint8_t gi = g[i];
+        const uint8_t bi = b[i];
+        const uint8_t ai = a[i];
+        if (ri < minR) minR = ri;
+        if (ri > maxR) maxR = ri;
+        if (gi < minG) minG = gi;
+        if (gi > maxG) maxG = gi;
+        if (bi < minB) minB = bi;
+        if (bi > maxB) maxB = bi;
+        sumR += ri;
+        sumG += gi;
+        sumB += bi;
+        sumRG += static_cast<int32_t>(ri) * static_cast<int32_t>(gi);
+        sumRB += static_cast<int32_t>(ri) * static_cast<int32_t>(bi);
+        sumGB += static_cast<int32_t>(gi) * static_cast<int32_t>(bi);
+        if (!opaque) {
+            sumA += ai;
+            sumRA += static_cast<int32_t>(ri) * static_cast<int32_t>(ai);
+            sumGA += static_cast<int32_t>(gi) * static_cast<int32_t>(ai);
+            sumBA += static_cast<int32_t>(bi) * static_cast<int32_t>(ai);
+        }
+    }
+
+    if (minR == maxR && minG == maxG && minB == maxB && minA == maxA) {
+        PackBc7ConstantBlock(minR, minG, minB, minA, out16);
+        return;
+    }
+
+    uint8_t e0r = minR, e1r = maxR;
+    uint8_t e0g = minG, e1g = maxG;
+    uint8_t e0b = minB, e1b = maxB;
+    uint8_t e0a = minA, e1a = maxA;
+
+    const int32_t n = static_cast<int32_t>(activeCount);
+    const int32_t covRG = n * sumRG - sumR * sumG;
+    const int32_t covRB = n * sumRB - sumR * sumB;
+    const int32_t covGB = n * sumGB - sumG * sumB;
+    const int32_t covRA = opaque ? 0 : (n * sumRA - sumR * sumA);
+    const int32_t covGA = opaque ? 0 : (n * sumGA - sumG * sumA);
+    const int32_t covBA = opaque ? 0 : (n * sumBA - sumB * sumA);
+
+    const uint32_t spanR = static_cast<uint32_t>(maxR - minR);
+    const uint32_t spanG = static_cast<uint32_t>(maxG - minG);
+    const uint32_t spanB = static_cast<uint32_t>(maxB - minB);
+    const uint32_t spanA = opaque ? 0U : static_cast<uint32_t>(maxA - minA);
+    if (spanG >= spanR && spanG >= spanB && spanG >= spanA) {
+        if (covRG < 0) std::swap(e0r, e1r);
+        if (covGB < 0) std::swap(e0b, e1b);
+        if (covGA < 0) std::swap(e0a, e1a);
+    } else if (spanR >= spanB && spanR >= spanA) {
+        if (covRG < 0) std::swap(e0g, e1g);
+        if (covRB < 0) std::swap(e0b, e1b);
+        if (covRA < 0) std::swap(e0a, e1a);
+    } else if (spanB >= spanA) {
+        if (covRB < 0) std::swap(e0r, e1r);
+        if (covGB < 0) std::swap(e0g, e1g);
+        if (covBA < 0) std::swap(e0a, e1a);
+    } else {
+        if (covRA < 0) std::swap(e0r, e1r);
+        if (covGA < 0) std::swap(e0g, e1g);
+        if (covBA < 0) std::swap(e0b, e1b);
+    }
+
+    const uint8_t p0 = ChooseBc7EndpointPBit(e0r, e0g, e0b, e0a, opaque);
+    const uint8_t p1 = ChooseBc7EndpointPBit(e1r, e1g, e1b, e1a, opaque);
+    QuantizeBc7Endpoint(e0r, e0g, e0b, e0a, p0);
+    QuantizeBc7Endpoint(e1r, e1g, e1b, e1a, p1);
+
+    uint8_t bestIdx[16];
+    uint32_t bestErr = ScoreBc7Mode6Scalar(r, g, b, a, active, opaque, hasZeroAlpha,
+                                           e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx);
+
+    for (uint32_t pass = 0U; pass < 2U && bestErr > 0U; ++pass) {
+        uint8_t ne0r = e0r, ne0g = e0g, ne0b = e0b, ne0a = e0a;
+        uint8_t ne1r = e1r, ne1g = e1g, ne1b = e1b, ne1a = e1a;
+        if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, opaque, bestIdx,
+                                            ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a)) {
+            break;
+        }
+        uint8_t refIdx[16];
+        const uint32_t refErr = ScoreBc7Mode6Scalar(r, g, b, a, active, opaque, hasZeroAlpha,
+                                                    ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a, refIdx);
+        if (refErr < bestErr) {
+            bestErr = refErr;
+            e0r = ne0r; e0g = ne0g; e0b = ne0b; e0a = ne0a;
+            e1r = ne1r; e1g = ne1g; e1b = ne1b; e1a = ne1a;
+            std::memcpy(bestIdx, refIdx, 16U);
+        } else {
+            break;
+        }
+    }
+
+    PackBc7Mode6Block(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx, out16);
+}
+
+void EncodeBc7BlockNeon(const uint8_t* rgba8, uint32_t width, uint32_t height, uint32_t x0, uint32_t y0,
+                        uint8_t out16[16]) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    alignas(16) uint8_t block[64];
+    FetchBlock4x4(rgba8, width, height, x0, y0, block);
+    const uint8x16x4_t px = vld4q_u8(block);
+    const uint8x16_t vr = px.val[0];
+    const uint8x16_t vg = px.val[1];
+    const uint8x16_t vb = px.val[2];
+    const uint8x16_t va = px.val[3];
+
+    const uint8_t minA = vminvq_u8(va);
+    const uint8_t maxA = vmaxvq_u8(va);
+    if (maxA == 0U) {
+        PackBc7ConstantBlock(0U, 0U, 0U, 0U, out16);
+        return;
+    }
+
+    const bool opaque = (minA == 255U && maxA == 255U);
+    const bool hasZeroAlpha = (minA == 0U);
+    uint8x16_t vmask = vdupq_n_u8(0xFFU);
+    uint32_t activeCount = 16U;
+    if (hasZeroAlpha) {
+        vmask = vcgtq_u8(va, vdupq_n_u8(0U));
+        activeCount = vaddlvq_u8(vandq_u8(vmask, vdupq_n_u8(1U)));
+    }
+
+    const uint8x16_t v255 = vdupq_n_u8(255U);
+    const uint8x16_t v0 = vdupq_n_u8(0U);
+    const uint8_t minR = vminvq_u8(vbslq_u8(vmask, vr, v255));
+    const uint8_t maxR = vmaxvq_u8(vbslq_u8(vmask, vr, v0));
+    const uint8_t minG = vminvq_u8(vbslq_u8(vmask, vg, v255));
+    const uint8_t maxG = vmaxvq_u8(vbslq_u8(vmask, vg, v0));
+    const uint8_t minB = vminvq_u8(vbslq_u8(vmask, vb, v255));
+    const uint8_t maxB = vmaxvq_u8(vbslq_u8(vmask, vb, v0));
+
+    if (minR == maxR && minG == maxG && minB == maxB && minA == maxA) {
+        PackBc7ConstantBlock(minR, minG, minB, minA, out16);
+        return;
+    }
+
+    const uint8x16_t vrAct = vandq_u8(vr, vmask);
+    const uint8x16_t vgAct = vandq_u8(vg, vmask);
+    const uint8x16_t vbAct = vandq_u8(vb, vmask);
+    const int32_t sumR = static_cast<int32_t>(vaddlvq_u8(vrAct));
+    const int32_t sumG = static_cast<int32_t>(vaddlvq_u8(vgAct));
+    const int32_t sumB = static_cast<int32_t>(vaddlvq_u8(vbAct));
+    const int32_t sumRG = static_cast<int32_t>(NeonDotU8(vrAct, vgAct));
+    const int32_t sumRB = static_cast<int32_t>(NeonDotU8(vrAct, vbAct));
+    const int32_t sumGB = static_cast<int32_t>(NeonDotU8(vgAct, vbAct));
+
+    int32_t sumA = 0, sumRA = 0, sumGA = 0, sumBA = 0;
+    if (!opaque) {
+        const uint8x16_t vaAct = vandq_u8(va, vmask);
+        sumA = static_cast<int32_t>(vaddlvq_u8(vaAct));
+        sumRA = static_cast<int32_t>(NeonDotU8(vrAct, vaAct));
+        sumGA = static_cast<int32_t>(NeonDotU8(vgAct, vaAct));
+        sumBA = static_cast<int32_t>(NeonDotU8(vbAct, vaAct));
+    }
+
+    uint8_t e0r = minR, e1r = maxR;
+    uint8_t e0g = minG, e1g = maxG;
+    uint8_t e0b = minB, e1b = maxB;
+    uint8_t e0a = minA, e1a = maxA;
+
+    const int32_t n = static_cast<int32_t>(activeCount);
+    const int32_t covRG = n * sumRG - sumR * sumG;
+    const int32_t covRB = n * sumRB - sumR * sumB;
+    const int32_t covGB = n * sumGB - sumG * sumB;
+    const int32_t covRA = opaque ? 0 : (n * sumRA - sumR * sumA);
+    const int32_t covGA = opaque ? 0 : (n * sumGA - sumG * sumA);
+    const int32_t covBA = opaque ? 0 : (n * sumBA - sumB * sumA);
+
+    const uint32_t spanR = static_cast<uint32_t>(maxR - minR);
+    const uint32_t spanG = static_cast<uint32_t>(maxG - minG);
+    const uint32_t spanB = static_cast<uint32_t>(maxB - minB);
+    const uint32_t spanA = opaque ? 0U : static_cast<uint32_t>(maxA - minA);
+    if (spanG >= spanR && spanG >= spanB && spanG >= spanA) {
+        if (covRG < 0) std::swap(e0r, e1r);
+        if (covGB < 0) std::swap(e0b, e1b);
+        if (covGA < 0) std::swap(e0a, e1a);
+    } else if (spanR >= spanB && spanR >= spanA) {
+        if (covRG < 0) std::swap(e0g, e1g);
+        if (covRB < 0) std::swap(e0b, e1b);
+        if (covRA < 0) std::swap(e0a, e1a);
+    } else if (spanB >= spanA) {
+        if (covRB < 0) std::swap(e0r, e1r);
+        if (covGB < 0) std::swap(e0g, e1g);
+        if (covBA < 0) std::swap(e0a, e1a);
+    } else {
+        if (covRA < 0) std::swap(e0r, e1r);
+        if (covGA < 0) std::swap(e0g, e1g);
+        if (covBA < 0) std::swap(e0b, e1b);
+    }
+
+    const uint8_t p0 = ChooseBc7EndpointPBit(e0r, e0g, e0b, e0a, opaque);
+    const uint8_t p1 = ChooseBc7EndpointPBit(e1r, e1g, e1b, e1a, opaque);
+    QuantizeBc7Endpoint(e0r, e0g, e0b, e0a, p0);
+    QuantizeBc7Endpoint(e1r, e1g, e1b, e1a, p1);
+
+    alignas(16) uint8_t bestIdx[16];
+    uint32_t bestErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, opaque, hasZeroAlpha,
+                                         e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx);
+
+    if (bestErr > 0U) {
+        alignas(16) uint8_t r[16], g[16], b[16], a[16], active[16];
+        vst1q_u8(r, vr);
+        vst1q_u8(g, vg);
+        vst1q_u8(b, vb);
+        vst1q_u8(a, va);
+        vst1q_u8(active, vandq_u8(vmask, vdupq_n_u8(1U)));
+        for (uint32_t pass = 0U; pass < 2U && bestErr > 0U; ++pass) {
+            uint8_t ne0r = e0r, ne0g = e0g, ne0b = e0b, ne0a = e0a;
+            uint8_t ne1r = e1r, ne1g = e1g, ne1b = e1b, ne1a = e1a;
+            if (!RefineBc7EndpointsLeastSquares(r, g, b, a, active, opaque, bestIdx,
+                                                ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a)) {
+                break;
+            }
+            alignas(16) uint8_t refIdx[16];
+            const uint32_t refErr = ScoreBc7Mode6Neon(vr, vg, vb, va, vmask, opaque, hasZeroAlpha,
+                                                      ne0r, ne0g, ne0b, ne0a, ne1r, ne1g, ne1b, ne1a, refIdx);
+            if (refErr < bestErr) {
+                bestErr = refErr;
+                e0r = ne0r; e0g = ne0g; e0b = ne0b; e0a = ne0a;
+                e1r = ne1r; e1g = ne1g; e1b = ne1b; e1a = ne1a;
+                std::memcpy(bestIdx, refIdx, 16U);
+            } else {
+                break;
+            }
+        }
+    }
+
+    PackBc7Mode6Block(e0r, e0g, e0b, e0a, e1r, e1g, e1b, e1a, bestIdx, out16);
+#else
+    EncodeBc7BlockScalar(rgba8, width, height, x0, y0, out16);
+#endif
+}
+
 bool EncodeRgba8ToBc1(const uint8_t* rgba8, uint32_t width, uint32_t height, std::vector<uint8_t>& out,
                       SbtYieldCallback yieldCb, void* yieldUser) {
     if (rgba8 == nullptr || width == 0U || height == 0U) {
@@ -990,6 +1670,50 @@ bool EncodeRgba8ToBc3Scalar(const uint8_t* rgba8, uint32_t width, uint32_t heigh
     return true;
 }
 
+bool EncodeRgba8ToBc7(const uint8_t* rgba8, uint32_t width, uint32_t height, std::vector<uint8_t>& out,
+                      SbtYieldCallback yieldCb, void* yieldUser) {
+    if (rgba8 == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    const uint32_t blkW = (width + 3U) / 4U;
+    const uint32_t blkH = (height + 3U) / 4U;
+    out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
+    uint8_t* dst = out.data();
+    for (uint32_t by = 0U; by < blkH; ++by) {
+        if (yieldCb != nullptr && by > 0U && (by & 63U) == 0U) {
+            if (!yieldCb(yieldUser)) {
+                return false;
+            }
+        }
+        const uint32_t y0 = by * 4U;
+        for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            EncodeBc7BlockNeon(rgba8, width, height, bx * 4U, y0, dst);
+#else
+            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+#endif
+        }
+    }
+    return true;
+}
+
+bool EncodeRgba8ToBc7Scalar(const uint8_t* rgba8, uint32_t width, uint32_t height, std::vector<uint8_t>& out) {
+    if (rgba8 == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    const uint32_t blkW = (width + 3U) / 4U;
+    const uint32_t blkH = (height + 3U) / 4U;
+    out.resize(static_cast<size_t>(blkW) * static_cast<size_t>(blkH) * 16U);
+    uint8_t* dst = out.data();
+    for (uint32_t by = 0U; by < blkH; ++by) {
+        const uint32_t y0 = by * 4U;
+        for (uint32_t bx = 0U; bx < blkW; ++bx, dst += 16U) {
+            EncodeBc7BlockScalar(rgba8, width, height, bx * 4U, y0, dst);
+        }
+    }
+    return true;
+}
+
 bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash, uint64_t expectedSrcFileSize,
                     int64_t expectedSrcMtimeSec, uint32_t expectedEncodeFlags, bool generateMipmaps,
                     SbtLoadedTexture& out) {
@@ -1026,7 +1750,10 @@ bool TryLoadSbtFile(const std::filesystem::path& cacheDir, uint64_t srcPathHash,
         return false;
     }
     const bool pcPrebaked = (header.EncodeFlags & kSbtFlagPcPrebaked) != 0U;
-    if ((header.EncodeFlags & ~kSbtFlagPcPrebaked) != (expectedEncodeFlags & ~kSbtFlagPcPrebaked)) {
+    const uint32_t flagCompareMask = pcPrebaked
+                                         ? ~(kSbtFlagPcPrebaked | kSbtFlagAutoCodecBc7)
+                                         : ~kSbtFlagPcPrebaked;
+    if ((header.EncodeFlags & flagCompareMask) != (expectedEncodeFlags & flagCompareMask)) {
         return false;
     }
     if (!pcPrebaked && header.SrcMtimeSec != expectedSrcMtimeSec) {
