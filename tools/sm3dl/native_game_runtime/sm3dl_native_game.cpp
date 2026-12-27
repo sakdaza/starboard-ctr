@@ -968,10 +968,15 @@ int main(int argc, char** argv) {
                             });
                             addEntry(libcFns.SeadSlotArrayFindPc, &sm3dl_fast_sead_slot_array_find_entry, "sead_slot_find");
                             addEntry(libcFns.NwBchRelocatePc, &sm3dl_fast_nw_bch_relocate_entry, "nw_bch_reloc");
+                            addEntry(libcFns.NwBchUnrelocatePc, &sm3dl_fast_nw_bch_unrelocate_entry, "nw_bch_unreloc");
+                            addEntry(libcFns.ResDicFindIndexPc, &sm3dl_fast_res_dic_find_index_entry, "res_dic_find");
                             if (libcFns.KclCollisionInitPc != 0U) {
                                 patches.push_back({libcFns.KclCollisionInitPc,
                                                    reinterpret_cast<uintptr_t>(&sm3dl_fast_kcl_init_entry),
                                                    "kcl_init", false});
+                                patches.push_back({libcFns.KclCollisionInitPc + 0x8CU,
+                                                   reinterpret_cast<uintptr_t>(&sm3dl_fast_kcl_init_resume_entry),
+                                                   "kcl_init_resume", false});
                             }
                             Sm3dlNativeGame::SetCtrFastThumbTargets({
                                 libcFns.CxaGuardAcquirePc,
@@ -1029,7 +1034,7 @@ int main(int argc, char** argv) {
                                 "csent=0x%08X cs16=0x%08X cslev=0x%08X cxa=0x%08X vct=0x%08X vdt=0x%08X "
                                 "tpnz=0x%08X tmcmp=0x%08X twlen=0x%08X twncmp=0x%08X "
                                 "eflk=0x%08X slnk=0x%08X epair=0x%08X spair=0x%08X rtab=0x%08X "
-                                "ssaf=0x%08X bchr=0x%08X kcl=0x%08X%s\n",
+                                "ssaf=0x%08X bchr=0x%08X bchu=0x%08X rdic=0x%08X kcl=0x%08X%s\n",
                                 libcFns.Count(), libcFns.MemcpyPc, libcFns.MemcpyV6Pc, libcFns.Memcpy4Pc,
                                 libcFns.MemmovePc, libcFns.MemclrPc, libcFns.Memclr4Pc,
                                 libcFns.MemsetPc, libcFns.IdivmodPc, libcFns.UidivmodPc,
@@ -1067,6 +1072,8 @@ int main(int argc, char** argv) {
                                 libcFns.ResTableFindPc,
                                 libcFns.SeadSlotArrayFindPc,
                                 libcFns.NwBchRelocatePc,
+                                libcFns.NwBchUnrelocatePc,
+                                libcFns.ResDicFindIndexPc,
                                 libcFns.KclCollisionInitPc,
                                 bootPatchCacheHit ? " (cached)" : "");
                         }

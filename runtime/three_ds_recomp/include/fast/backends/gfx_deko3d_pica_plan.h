@@ -3782,16 +3782,46 @@ inline constexpr float kPicaSceneCompositeMinCoverage = 0.9F;
 // the pass, so the pass output is painted over and never shown (a magenta
 // clear after the pass never reaches the screen). Such a repaint owes the
 // pass again to the repainted picture; the HUD after it stays out of it.
-[[nodiscard]] constexpr bool RepaintsPassedPicaScene(bool copySampled, size_t textureCount, float viewportX,
-                                                     float viewportY, float viewportWidth, float viewportHeight,
-                                                     uint32_t framebufferWidth, uint32_t framebufferHeight,
-                                                     bool targetSaw3d, bool targetPassed) noexcept {
-    return copySampled && textureCount == 1U && targetSaw3d && targetPassed && framebufferWidth != 0U &&
+[[nodiscard]] constexpr bool IsFullViewportPicaCopyRepaint(bool copySampled, size_t textureCount, float viewportX,
+                                                           float viewportY, float viewportWidth, float viewportHeight,
+                                                           uint32_t framebufferWidth, uint32_t framebufferHeight) noexcept {
+    return copySampled && textureCount == 1U && framebufferWidth != 0U &&
            framebufferHeight != 0U && viewportX > -0.5F && viewportX < 0.5F && viewportY > -0.5F &&
            viewportY < 0.5F && viewportWidth > static_cast<float>(framebufferWidth) - 0.5F &&
            viewportWidth < static_cast<float>(framebufferWidth) + 1.0F &&
            viewportHeight > static_cast<float>(framebufferHeight) - 0.5F &&
            viewportHeight < static_cast<float>(framebufferHeight) + 1.0F;
+}
+
+[[nodiscard]] constexpr bool RepaintsPassedPicaScene(bool copySampled, size_t textureCount, float viewportX,
+                                                     float viewportY, float viewportWidth, float viewportHeight,
+                                                     uint32_t framebufferWidth, uint32_t framebufferHeight,
+                                                     bool targetSaw3d, bool targetPassed) noexcept {
+    return targetSaw3d && targetPassed &&
+           IsFullViewportPicaCopyRepaint(copySampled, textureCount, viewportX, viewportY, viewportWidth,
+                                         viewportHeight, framebufferWidth, framebufferHeight);
+}
+
+// Under config/post_repaint, once a target has recently received a
+// full-viewport copy repaint, suppress any pre-repaint ApplyTargetFxaa pass
+// that would be 100% overwritten by the repaint quad; ApplyTargetFxaa then
+// runs once per frame right after the repaint (or at no-HUD transfer).
+[[nodiscard]] constexpr bool ShouldDeferPicaPostPassUntilRepaint(
+    bool postRepaintEnabled, bool repaintedSinceClear,
+    uint64_t currentFrame, uint64_t lastRepaintFrame) noexcept {
+    constexpr uint64_t kRepaintExpectWindowFrames = 2U;
+    return postRepaintEnabled && !repaintedSinceClear &&
+           lastRepaintFrame != 0U && currentFrame <= lastRepaintFrame + kRepaintExpectWindowFrames;
+}
+
+// Under config/post_repaint, never allocate FxaaAlt or run ApplyTargetFxaa on
+// an offscreen intermediate bloom/composite target that is never transferred
+// to the top LCD directly.
+[[nodiscard]] constexpr bool ShouldSkipOffscreenPicaPostPass(
+    bool postRepaintEnabled, bool hasPrimaryTopTransfer,
+    bool postArmedByComposite, bool namespaceHasPrimaryTopTarget) noexcept {
+    return postRepaintEnabled && !hasPrimaryTopTransfer &&
+           (postArmedByComposite || namespaceHasPrimaryTopTarget);
 }
 
 // ---- compiled DKSH RAM preload cache --------------------------------------
@@ -4341,7 +4371,7 @@ constexpr bool PicaTargetLazyMsaaConsumeResolveOrClear(PicaTargetLazyMsaaState& 
 // ---- reusable copy-surface & derived-copy GPU image pool policy ------------
 
 inline constexpr size_t kPicaCopyImagePoolMaxEntries = 24U;
-inline constexpr uint64_t kPicaCopyImagePoolMaxBytes = 32ULL << 20;
+inline constexpr uint64_t kPicaCopyImagePoolMaxBytes = 48ULL << 20;
 inline constexpr uint64_t kPicaCopyImagePoolIdleFrames = 120U;
 
 struct PicaCopyImagePoolMeta {

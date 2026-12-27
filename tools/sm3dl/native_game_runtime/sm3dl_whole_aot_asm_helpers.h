@@ -286,6 +286,20 @@ Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_nw_slnk_find_fast_c(
 Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_res_table_find_fast_c(
     Sm3dlNativeGame::Sm3dlWholeAotContext* context,
     Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_nw_bch_unrelocate_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_res_dic_find_index_fast_c(
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
+Sm3dlNativeGame::Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_resume_fast_c(
+    sm3dl::recomp::a32::GuestState* guest,
+    Sm3dlNativeGame::Sm3dlWholeAotContext* context,
+    Sm3dlNativeGame::Sm3dlAotArchitecturalState* state) noexcept;
 
 #if defined(__aarch64__) && defined(__ELF__)
 void sm3dl_fast_yaz0_decomp_entry() noexcept;
@@ -359,7 +373,10 @@ void sm3dl_fast_nw_strpair_u16max_entry() noexcept;
 void sm3dl_fast_res_table_find_entry() noexcept;
 void sm3dl_fast_sead_slot_array_find_entry() noexcept;
 void sm3dl_fast_nw_bch_relocate_entry() noexcept;
+void sm3dl_fast_nw_bch_unrelocate_entry() noexcept;
+void sm3dl_fast_res_dic_find_index_entry() noexcept;
 void sm3dl_fast_kcl_init_entry() noexcept;
+void sm3dl_fast_kcl_init_resume_entry() noexcept;
 #endif
 
 } // extern "C"

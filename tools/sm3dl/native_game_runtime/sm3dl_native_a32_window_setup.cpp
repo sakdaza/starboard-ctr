@@ -668,6 +668,10 @@ void NativeA32WindowSession::Setup() {
           return memory.ObserveWrites(aliasAddress, aliasSize);
         });
   };
+  hostConfig.HasRawCopyProducers = [this]() -> bool {
+    return submissionQueueStorage.has_value() &&
+           submissionQueueStorage->HasRawCopyProducers();
+  };
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
   // Overlap layered RomFS discovery / virtual-file build / boot warm planning
   // with process mount, Deko3D renderer init, shader loading, UI init, audio

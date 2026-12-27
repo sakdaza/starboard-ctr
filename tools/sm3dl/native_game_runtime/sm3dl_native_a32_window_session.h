@@ -336,6 +336,8 @@ private:
   };
   bool DrainSubmittedPicaWork(std::string *errorOut,
                               DrainSubmittedPicaWorkResult *resultOut = nullptr);
+  void ArmLazyRawCopyReadback(
+      const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer);
   bool FlushNativeDependencies();
   // Render thread: configures the paced interpolation once the backend and
   // the pacer rate are known (and again if the rate changes).

@@ -29,7 +29,8 @@
 
 namespace Fast::Deko3d {
 
-[[nodiscard]] inline DkMultisampleState MakeDkMultisampleState(uint8_t samples) noexcept {
+[[nodiscard]] inline DkMultisampleState MakeDkMultisampleState(uint8_t samples,
+                                                                 bool alphaToCoverage = false) noexcept {
     DkMultisampleState state{};
     dkMultisampleStateDefaults(&state);
     DkMsMode mode = DkMsMode_1x;
@@ -42,6 +43,7 @@ namespace Fast::Deko3d {
     }
     state.mode = mode;
     state.rasterizerMode = mode;
+    state.alphaToCoverageEnable = (samples > 1U && alphaToCoverage) ? 1U : 0U;
     dkMultisampleStateSetLocations(&state, nullptr, 0U);
     return state;
 }
@@ -73,6 +75,8 @@ struct PicaTarget {
     bool HasPrimaryTopTransfer = false;
     bool SecondaryLowerScreen = false;
     float SecondaryDesiredScale = 0.0F;
+    uint64_t SecondaryLastPresentFrame = 0U;
+    float SecondaryFrameMaxPresentScale = 0.0F;
     uint32_t ScaleSerial = 0;
     // Unique per created target and bumped by every write to Color: the
     // identity of the content a display copy read (GL: Id/Version).
@@ -109,6 +113,11 @@ struct PicaTarget {
     // Engine) and not by 3D draws: this target's depth is not that scene's, so
     // the pass runs without the depth AO.
     bool PostArmedByComposite = false;
+    // Under config/post_repaint, tracks whether a full-viewport copy
+    // repaint already arrived in this clear/frame and the most recent frame
+    // that saw one (so discarded pre-repaint Pass #1 ApplyTargetFxaa is skipped).
+    bool RepaintedSinceClear = false;
+    uint64_t LastRepaintFrame = 0U;
     // Lazily allocated alternate colour surface for zero-blit ping-pong FXAA.
     DkMemBlock FxaaAltMemory = nullptr;
     DkImage FxaaAltColor{};
@@ -127,6 +136,7 @@ struct PicaTarget {
     DkMemBlock MsaaMemory = nullptr;
     DkImage ColorMsaa{};
     DkImageView ColorMsaaView{};
+    uint32_t MsaaSampleSlot = PicaResources::kMaxImages;
     uint64_t MsaaBytes = 0U;
     uint8_t MsaaSamples = 1U;
     bool MsaaActive = false;
@@ -163,6 +173,7 @@ inline void RearmPicaTargetPostPass(PicaTarget& target) noexcept {
     target.Saw3dDrawSinceClear = false;
     target.FxaaAppliedSinceClear = false;
     target.PostArmedByComposite = false;
+    target.RepaintedSinceClear = false;
     target.PresentedSinceLastRearm = false;
     target.Saw1xColorDrawSinceMsaaExit = false;
     target.RawCopy1xPending = false;
@@ -331,6 +342,11 @@ class PicaTargets {
     uint32_t EnsureDepthSampleSlot(PicaDepthTarget& depth);
     // Image slot through which the 2DMS -> 2D depth resolve pass samples DepthMsaa.
     uint32_t EnsureDepthMsaaSampleSlot(PicaDepthTarget& depth);
+    // Image slot through which the sub-rect 2DMS -> 2D colour resolve pass samples ColorMsaa.
+    uint32_t EnsureColorMsaaSampleSlot(PicaTarget& target);
+    void NoteMsaaResolve() noexcept { ++mStats.MsaaResolves; }
+    // True once any target in targetNamespace has latched HasPrimaryTopTransfer.
+    [[nodiscard]] bool HasPrimaryTopTargetInNamespace(uint64_t targetNamespace) const noexcept;
     bool EnsureBloom(uint32_t width, uint32_t height);
     bool EnsureBloomWide(uint32_t width, uint32_t height);
     bool EnsureAo(uint32_t width, uint32_t height);
@@ -446,7 +462,7 @@ class PicaTargets {
                      PicaRawCopy::RawCopyPlan& plan, bool& alreadyHandled, bool& needsGuestComplete,
                      std::string* error);
     bool CaptureRawCopy(const GfxNativePicaDisplayTransferView& transfer, const PicaRawCopyTargets& targets,
-                        PicaRawCopy::RawCopyPlan&& plan, std::string* error);
+                        PicaRawCopy::RawCopyPlan&& plan, bool* targetRebound, std::string* error);
     // A tiled -> tiled display transfer whose source is owned by copy
     // producers: derives the source with the copy-consumer resolver, runs the
     // optional 2:1 box downscale as a linear GPU blit into a new copy surface
@@ -491,6 +507,14 @@ class PicaTargets {
         uint32_t ImageSlot = PicaResources::kMaxImages;
         bool OpaqueAlpha = false;
         uint32_t AllocationBytes = 0U;
+        bool CleanBackground = false;
+        bool CleanBackgroundOpaqueAlpha = false;
+        uint32_t WrittenMinX = 0U;
+        uint32_t WrittenMinY = 0U;
+        uint32_t WrittenMaxX = 0U;
+        uint32_t WrittenMaxY = 0U;
+        bool BaseChecked = false;
+        bool BaseHasNonZero = false;
         PicaColorTargetKey SourceKey{};
         uint64_t SourceVersion = 0U;
         PicaRawCopy::CopySurfaceMeta Meta;

@@ -901,11 +901,27 @@ void TestCopyDisplayTransferPlan() {
                 plan.VerticalShift == 1U && plan.OutputSpan.ByteCount == 120U * 200U * 4U,
             "2x2 downscale shape");
     view.Flags = 0x00000020U;
-    Require(PlanCopyDisplayTransfer(view, plan, &error) && !plan.Linear && plan.OutputWidth == 240U,
-            "1:1 transfer copies nearest");
-    for (const uint32_t bad : {0x00000021U, 0x00000022U, 0x00000000U, 0x00001020U, 0x03000020U}) {
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && !plan.Linear && !plan.InputLinear &&
+                !plan.OutputLinear && plan.OutputWidth == 240U,
+            "1:1 tiled->tiled transfer copies nearest");
+    // Block-to-Linear (dontSwizzle=0, inputLinear=0): RGBA8 and RGB565 framebuffer capture.
+    view.Flags = 0x00000000U;
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && !plan.InputLinear && plan.OutputLinear &&
+                plan.FramebufferFormat == 0U && plan.OutputWidth == 240U && plan.OutputHeight == 400U,
+            "B2L RGBA8 transfer must plan with OutputLinear=true");
+    view.Flags = 0x00002200U;
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && !plan.InputLinear && plan.OutputLinear &&
+                plan.FramebufferFormat == 3U && plan.OutputSpan.ByteCount == 240U * 400U * 2U,
+            "B2L RGB565 transfer must plan with OutputLinear=true");
+    // Linear-to-Block (dontSwizzle=0, inputLinear=1, scaling=0).
+    view.Flags = 0x00002202U;
+    Require(PlanCopyDisplayTransfer(view, plan, &error) && plan.InputLinear && !plan.OutputLinear &&
+                plan.FramebufferFormat == 3U && !plan.Linear,
+            "L2B RGB565 unscaled transfer must plan with InputLinear=true");
+    // Flipped, linear-to-linear, scaled L2B, format-changing, and invalid scaling stay rejected.
+    for (const uint32_t bad : {0x00000021U, 0x00000022U, 0x01002202U, 0x00001020U, 0x03000020U}) {
         view.Flags = bad;
-        Require(!PlanCopyDisplayTransfer(view, plan, &error), "flipped/linear/format-changing transfer was planned");
+        Require(!PlanCopyDisplayTransfer(view, plan, &error), "flipped/invalid/format-changing transfer was planned");
     }
     view.Flags = 0x01000020U;
     view.InputWidth = 8U; // 8 >> 1 is not tile aligned
@@ -994,6 +1010,158 @@ void TestSortedCopyReferenceIdentityAndMultiSpanFastPath() {
             "overlapping producer spans must still be rejected");
 }
 
+void TestPoTPaddedDirectBindAndLinearEncode() {
+    gSection = "pot_padded_direct_bind_and_linear_encode";
+    PicaDisplayTransferView xfer{};
+    xfer.RenderTargetNamespace = 2U;
+    xfer.CompletionId = 900U;
+    xfer.AfterDrawSubmissionId = 1500U;
+    xfer.InputPhysicalAddress = 0x1808CA00U;
+    xfer.OutputPhysicalAddress = 0x18148200U;
+    xfer.OutputWidth = 480U; // 7680 B per tile-row (240x8x4)
+    xfer.OutputHeight = 32U; // 512 B gap per tile-row -> 256 stride
+    xfer.TextureCopyBytes = 240U * 400U * 4U;
+
+    const auto potPlan = PlanRawCopyPoTPadding(
+        xfer, 0x1808CA00U, 240U, 400U, 0U, 1080U, 1800U, false);
+    Require(potPlan.Enabled && potPlan.PaddedTextureWidth == 256U &&
+                potPlan.PaddedTextureHeight == 512U &&
+                potPlan.ContentImageWidth == 1080U && potPlan.ContentImageHeight == 1800U &&
+                potPlan.PaddedImageWidth == 1152U && potPlan.PaddedImageHeight == 2304U,
+            "240x400 strided copy must plan exact 256x512 PoT-padded capture");
+
+    // Non-zero source offset, partial copy, or destination updates must fail closed.
+    Require(!PlanRawCopyPoTPadding(xfer, 0x1808CA00U, 240U, 400U, 0U, 1080U, 1800U, true).Enabled,
+            "destination-target update must reject PoT-padded DirectBind");
+    auto partialXfer = xfer;
+    partialXfer.TextureCopyBytes = 240U * 200U * 4U;
+    Require(!PlanRawCopyPoTPadding(partialXfer, 0x1808CA00U, 240U, 400U, 0U, 1080U, 1800U, false).Enabled,
+            "partial copy must reject PoT-padded DirectBind");
+    auto offsetXfer = xfer;
+    offsetXfer.InputPhysicalAddress += 64U;
+    Require(!PlanRawCopyPoTPadding(offsetXfer, 0x1808CA00U, 240U, 400U, 0U, 1080U, 1800U, false).Enabled,
+            "non-zero source offset must reject PoT-padded DirectBind");
+
+    // Contiguous 256x400 -> 256x512 PoT height padding also plans cleanly.
+    PicaDisplayTransferView hPadXfer{};
+    hPadXfer.InputPhysicalAddress = 0x1808CA00U;
+    hPadXfer.OutputPhysicalAddress = 0x18538A00U;
+    hPadXfer.TextureCopyBytes = 256U * 400U * 4U;
+    const auto hPadPlan = PlanRawCopyPoTPadding(
+        hPadXfer, 0x1808CA00U, 256U, 400U, 0U, 768U, 1200U, false);
+    Require(hPadPlan.Enabled && hPadPlan.PaddedTextureWidth == 256U &&
+                hPadPlan.PaddedTextureHeight == 512U &&
+                hPadPlan.PaddedImageWidth == 768U && hPadPlan.PaddedImageHeight == 1536U,
+            "256x400 contiguous copy must plan 256x512 height-padded DirectBind");
+
+    // ResolveCopyConsumer on a PoT-padded CopySurfaceMeta:
+    // - 256x512 consumer -> DirectBind = true (paddedMatch)
+    // - 240x400 consumer -> DirectBind = false (must crop ContentImageWidth x ContentImageHeight, never stretch!)
+    // - 128x128 consumer -> DirectBind = false
+    std::vector<PicaRawCopySpan> spans;
+    uint64_t inEnd = 0U, outEnd = 0U;
+    Require(WalkRawCopySpans(xfer, spans, inEnd, outEnd), "walk 240x400 strided spans");
+    CopySurfaceMeta paddedMeta{};
+    paddedMeta.Identity = 777U;
+    paddedMeta.Namespace = 2U;
+    paddedMeta.CompletionId = 900U;
+    paddedMeta.AfterDrawSubmissionId = 1500U;
+    paddedMeta.DestinationAddress = xfer.OutputPhysicalAddress;
+    paddedMeta.SourceAddress = xfer.InputPhysicalAddress;
+    paddedMeta.SourceWidth = 240U;
+    paddedMeta.SourceHeight = 400U;
+    paddedMeta.SourceFormat = 0U;
+    paddedMeta.ImageWidth = potPlan.PaddedImageWidth;
+    paddedMeta.ImageHeight = potPlan.PaddedImageHeight;
+    paddedMeta.ContentImageWidth = potPlan.ContentImageWidth;
+    paddedMeta.ContentImageHeight = potPlan.ContentImageHeight;
+    paddedMeta.PaddedTextureWidth = potPlan.PaddedTextureWidth;
+    paddedMeta.PaddedTextureHeight = potPlan.PaddedTextureHeight;
+    paddedMeta.Spans = spans;
+
+    std::vector<PicaTextureCopyReference> refs;
+    for (const auto& s : spans) {
+        refs.push_back({900U, 1500U, s.DestinationAddress, s.ByteCount});
+    }
+    PicaTextureView potView{};
+    potView.PhysicalAddress = xfer.OutputPhysicalAddress;
+    potView.Width = 256U;
+    potView.Height = 512U;
+    potView.NativeFormat = 0U;
+    potView.CopyReferences = refs;
+    CopyConsumerResolution potRes;
+    std::string err;
+    Require(ResolveCopyConsumer(potView, 2U, 1U, [&](const ProducerKey&) { return &paddedMeta; }, potRes, &err) &&
+                potRes.DirectBind && potRes.DirectSurfaceIdentity == 777U,
+            "256x512 consumer of PoT-padded 256x512 surface must take zero-copy DirectBind");
+
+    // Consumer with non-zero destination offset must NOT DirectBind.
+    PicaTextureView shiftedView = potView;
+    shiftedView.PhysicalAddress -= 64U * 4U; // shifts destination by 1 tile (+8 X)
+    CopyConsumerResolution shiftedRes;
+    if (ResolveCopyConsumer(shiftedView, 2U, 1U, [&](const ProducerKey&) { return &paddedMeta; }, shiftedRes, &err)) {
+        Require(!shiftedRes.DirectBind, "non-zero destination offset must not DirectBind");
+    }
+
+    // 240x400 consumer of a 256x512-padded surface must NOT DirectBind (would mis-scale UVs).
+    PicaDisplayTransferView flat240Xfer{};
+    flat240Xfer.RenderTargetNamespace = 2U;
+    flat240Xfer.CompletionId = 901U;
+    flat240Xfer.AfterDrawSubmissionId = 1501U;
+    flat240Xfer.InputPhysicalAddress = 0x1808CA00U;
+    flat240Xfer.OutputPhysicalAddress = 0x18248200U;
+    flat240Xfer.TextureCopyBytes = 256U * 400U * 4U;
+    std::vector<PicaRawCopySpan> flatSpans;
+    Require(WalkRawCopySpans(flat240Xfer, flatSpans, inEnd, outEnd), "walk flat spans");
+    CopySurfaceMeta hPaddedMeta = paddedMeta;
+    hPaddedMeta.CompletionId = 901U;
+    hPaddedMeta.AfterDrawSubmissionId = 1501U;
+    hPaddedMeta.DestinationAddress = flat240Xfer.OutputPhysicalAddress;
+    hPaddedMeta.SourceWidth = 256U;
+    hPaddedMeta.SourceHeight = 400U;
+    hPaddedMeta.ImageWidth = hPadPlan.PaddedImageWidth;
+    hPaddedMeta.ImageHeight = hPadPlan.PaddedImageHeight;
+    hPaddedMeta.ContentImageWidth = hPadPlan.ContentImageWidth;
+    hPaddedMeta.ContentImageHeight = hPadPlan.ContentImageHeight;
+    hPaddedMeta.PaddedTextureWidth = 256U;
+    hPaddedMeta.PaddedTextureHeight = 512U;
+    hPaddedMeta.Spans = flatSpans;
+    const std::array<PicaTextureCopyReference, 1> flatRef{{{901U, 1501U, flat240Xfer.OutputPhysicalAddress, 256U * 400U * 4U}}};
+    PicaTextureView exact256x400View{};
+    exact256x400View.PhysicalAddress = flat240Xfer.OutputPhysicalAddress;
+    exact256x400View.Width = 256U;
+    exact256x400View.Height = 400U;
+    exact256x400View.NativeFormat = 0U;
+    exact256x400View.CopyReferences = flatRef;
+    CopyConsumerResolution exactRes;
+    Require(ResolveCopyConsumer(exact256x400View, 2U, 1U, [&](const ProducerKey&) { return &hPaddedMeta; }, exactRes, &err) &&
+                !exactRes.DirectBind && exactRes.ImageWidth == 768U && exactRes.ImageHeight == 1200U,
+            "unpadded 256x400 consumer of 256x512-padded surface must not DirectBind and must use ContentImage extent");
+
+    // EncodePicaLinearFramebuffer: exact row-major RGB565 and RGBA8 output.
+    const std::array<uint8_t, 2U * 2U * 4U> rgba = {
+        255U, 0U,   0U,   255U, // (0,0) red
+        0U,   255U, 0U,   255U, // (1,0) green
+        0U,   0U,   255U, 255U, // (0,1) blue
+        255U, 255U, 255U, 128U, // (1,1) white/half-alpha
+    };
+    std::vector<uint8_t> linearRgb565;
+    Require(Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 3U, linearRgb565) &&
+                linearRgb565.size() == 8U,
+            "EncodePicaLinearFramebuffer RGB565 size");
+    const auto rd16 = [&](size_t idx) {
+        return static_cast<uint16_t>(linearRgb565[idx * 2U] | (uint16_t{linearRgb565[idx * 2U + 1U]} << 8U));
+    };
+    Require(rd16(0U) == 0xF800U && rd16(1U) == 0x07E0U && rd16(2U) == 0x001FU && rd16(3U) == 0xFFFFU,
+            "EncodePicaLinearFramebuffer RGB565 pixels must be row-major");
+    std::vector<uint8_t> linearRgba8;
+    Require(Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 0U, linearRgba8) &&
+                linearRgba8.size() == 16U &&
+                linearRgba8[0] == 255U && linearRgba8[1] == 0U && linearRgba8[2] == 0U && linearRgba8[3] == 255U &&
+                linearRgba8[12] == 128U && linearRgba8[13] == 255U && linearRgba8[14] == 255U && linearRgba8[15] == 255U,
+            "EncodePicaLinearFramebuffer RGBA8 pixels must be ABGR byte-order row-major");
+}
+
 } // namespace
 
 int main() {
@@ -1006,6 +1174,7 @@ int main() {
     TestMaterializedSpanReadback();
     TestCopyDisplayTransferPlan();
     TestSortedCopyReferenceIdentityAndMultiSpanFastPath();
+    TestPoTPaddedDirectBindAndLinearEncode();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

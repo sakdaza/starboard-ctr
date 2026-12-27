@@ -3135,6 +3135,20 @@ int main(int argc, char** argv) {
                         spScope.Hid.CirclePadY == -spBase.Hid.CirclePadY,
                     "Southpaw CirclePad must invert once (not double-invert) inside scope overlays");
         }
+        {
+            // InputFrameDelay::ShouldCoolForRawCopy: cool immediately on deferred readback,
+            // B2L capture, or isolated raw copy (>= 8 frames since last), while never cooling
+            // steady per-frame bloom raw copies (< 8 frames).
+            using Sm3dlNativeGame::InputFrameDelay;
+            Require(InputFrameDelay::ShouldCoolForRawCopy(true, false, false, 1U) &&
+                        InputFrameDelay::ShouldCoolForRawCopy(false, true, false, 1U) &&
+                        InputFrameDelay::ShouldCoolForRawCopy(false, false, true, 8U) &&
+                        InputFrameDelay::ShouldCoolForRawCopy(false, false, true, UINT64_MAX) &&
+                        !InputFrameDelay::ShouldCoolForRawCopy(false, false, true, 1U) &&
+                        !InputFrameDelay::ShouldCoolForRawCopy(false, false, true, 7U) &&
+                        !InputFrameDelay::ShouldCoolForRawCopy(false, false, false, 100U),
+                    "ShouldCoolForRawCopy must cool on deferred resolve/B2L/isolated copy but keep steady bloom copies running");
+        }
     }
 
     std::error_code ignored;

@@ -1837,6 +1837,8 @@ class CtrRomFsWarmWorker {
     }
 
     static constexpr std::chrono::milliseconds kDefaultBackgroundChunkPace{8};
+    static constexpr std::chrono::milliseconds kFastBackgroundChunkPace{2};
+    static constexpr uint64_t kFastBackgroundSliceBytes = 256ULL * 1024ULL;
     static constexpr std::chrono::milliseconds kDefaultUrgentReadBackoff{50};
 
     void SetBackgroundPacingForTest(std::chrono::milliseconds chunkPace,
@@ -1847,6 +1849,21 @@ class CtrRomFsWarmWorker {
             mUrgentReadBackoff = std::max(std::chrono::milliseconds::zero(), urgentBackoff);
         }
         mWake.notify_all();
+    }
+
+    void SetBackgroundWarmFastMode(bool fastMode) {
+        if (mBackgroundWarmFastMode.load(std::memory_order_acquire) == fastMode) {
+            return;
+        }
+        const bool prev = mBackgroundWarmFastMode.exchange(fastMode, std::memory_order_acq_rel);
+        if (!prev && fastMode) {
+            std::scoped_lock lock(mMutex);
+            mWake.notify_all();
+        }
+    }
+
+    [[nodiscard]] bool BackgroundWarmFastMode() const noexcept {
+        return mBackgroundWarmFastMode.load(std::memory_order_acquire);
     }
 
     void SetBackgroundWarmDeferred(bool deferred) {
@@ -1978,10 +1995,14 @@ class CtrRomFsWarmWorker {
                     std::chrono::steady_clock::now() + mUrgentReadBackoff;
                 continue;
             }
+            const bool fastMode = mBackgroundWarmFastMode.load(std::memory_order_acquire);
+            const uint64_t targetSliceBytes =
+                fastMode ? std::max(kBackgroundSliceBytes, kFastBackgroundSliceBytes)
+                         : kBackgroundSliceBytes;
             const auto& curRange = batch.Ranges[batch.RangeIndex];
             const uint64_t remaining = curRange.Size - batch.OffsetWithinRange;
             const size_t sliceSize =
-                static_cast<size_t>(std::min<uint64_t>(remaining, kBackgroundSliceBytes));
+                static_cast<size_t>(std::min<uint64_t>(remaining, targetSliceBytes));
             const uint64_t sliceOffset = curRange.Offset + batch.OffsetWithinRange;
             batch.OffsetWithinRange += sliceSize;
             while (batch.RangeIndex < batch.Ranges.size() &&
@@ -2028,8 +2049,14 @@ class CtrRomFsWarmWorker {
                 mBackgroundWarmJobs.pop_front();
             }
             if (hitDisk && mBackgroundChunkPace > std::chrono::milliseconds::zero()) {
-                nextBackgroundWarmAllowed =
-                    std::chrono::steady_clock::now() + mBackgroundChunkPace;
+                const bool fastPace = mBackgroundWarmFastMode.load(std::memory_order_acquire);
+                const auto effectivePace =
+                    fastPace ? std::min(mBackgroundChunkPace, kFastBackgroundChunkPace)
+                             : mBackgroundChunkPace;
+                if (effectivePace > std::chrono::milliseconds::zero()) {
+                    nextBackgroundWarmAllowed =
+                        std::chrono::steady_clock::now() + effectivePace;
+                }
             }
             mBusy = false;
             mBusyIsBackground = false;
@@ -2053,6 +2080,7 @@ class CtrRomFsWarmWorker {
     bool mStop = false;
     std::atomic<bool> mStopAtomic{false};
     std::atomic<bool> mBackgroundWarmDeferred{false};
+    std::atomic<bool> mBackgroundWarmFastMode{false};
 };
 
 struct NativeA32CtrHostServices::RomFsBackingFile : public CtrRomFsBlockCache {

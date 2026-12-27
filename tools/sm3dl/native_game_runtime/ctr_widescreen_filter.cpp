@@ -71,11 +71,16 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperModalPanelSeenThisPass = false;
     mUpperModalSuppressGracePasses = 0U;
     mUpperDimScrimSeenThisPass = false;
+    mUpperDimScrimIsStageFadeCurtainThisPass = false;
     mUpperPostDialogDimScrimSeenThisPass = false;
     mUpperFullscreenFadeCoverSeenThisPass = false;
     mUpperOpaqueFullscreenFadeSeenThisPass = false;
     mUpperSolidBlackoutSeenThisPass = false;
     mUpperFadeAlphaThisPass = 0.0F;
+    mPrevUpperFadeAlpha = 0.0F;
+    mUpperFadeCurtainArmed = false;
+    mUpperFadeCurtainDescending = false;
+    mUpperFadeCurtainSameAlphaPasses = 0U;
     mUpperFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperOpaqueFullscreenFadeActive.store(false, std::memory_order_relaxed);
     mUpperSolidBlackoutActive.store(false, std::memory_order_relaxed);
@@ -91,6 +96,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mUpperCenterDialogGracePasses = 0U;
     mCurrentUpperProbeMask = 0U;
     mLastUpperProbeMask = 0U;
+    mPublishedUpperProbeMask.store(0U, std::memory_order_relaxed);
     mCurrentLowerPopupActive = false;
     mCurrentLowerDimOverlaySeen = false;
     mLastLowerDimOverlaySeen = false;
@@ -204,6 +210,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
     mLastLowerHudPresenceMask.store(prevPresenceHud, std::memory_order_relaxed);
     mLowerHudAbsentFrames.store(prevAbsentFrames, std::memory_order_relaxed);
     mLastUpperProbeMask = prevUpperProbeMask;
+    mPublishedUpperProbeMask.store(prevUpperProbeMask, std::memory_order_relaxed);
     mLastLowerRegionLeft = prevLowerRegionLeft;
     mLastLowerRegionLeftValid = prevLowerRegionLeftValid;
     mLastUpperXScale = prevLastUpperXScale;
@@ -454,16 +461,61 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 : 0U;
             mUpperBandDialogActive.store(mUpperBandDialogSeenThisPass, std::memory_order_relaxed);
             const bool suppressFadeAlphaForUiScrim =
-                (mUpperPauseMenuSeenThisPass || mUpperBandDialogSeenThisPass) &&
+                (mUpperPauseMenuSeenThisPass ||
+                 (mUpperBandDialogSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass)) &&
                 !mUpperOpaqueFullscreenFadeSeenThisPass;
             const float publishedUpperFadeAlpha =
                 suppressFadeAlphaForUiScrim ? 0.0F : std::clamp(mUpperFadeAlphaThisPass, 0.0F, 1.0F);
             mUpperFadeAlpha.store(publishedUpperFadeAlpha, std::memory_order_relaxed);
+            if (mUpperPauseMenuSeenThisPass || mUpperCenterModalSeenThisPass ||
+                mUpperPostDialogDimScrimSeenThisPass ||
+                (!mUpperDimScrimIsStageFadeCurtainThisPass &&
+                 (mUpperBandDialogSeenThisPass || mUpperWideOverlaySeenThisPass))) {
+                mUpperFadeCurtainArmed = false;
+                mUpperFadeCurtainDescending = false;
+                mUpperFadeCurtainSameAlphaPasses = 0U;
+                mPrevUpperFadeAlpha = 0.0F;
+            } else if (mUpperOpaqueFullscreenFadeSeenThisPass || publishedUpperFadeAlpha >= 0.85F) {
+                const bool steppedDown =
+                    (mUpperFadeCurtainArmed || mUpperFadeCurtainDescending) &&
+                    publishedUpperFadeAlpha < mPrevUpperFadeAlpha - 0.005F;
+                mUpperFadeCurtainArmed = true;
+                mUpperFadeCurtainDescending = steppedDown;
+                mUpperFadeCurtainSameAlphaPasses = 0U;
+                mPrevUpperFadeAlpha = std::max(publishedUpperFadeAlpha, 0.85F);
+            } else if (mUpperFadeCurtainArmed || mUpperFadeCurtainDescending) {
+                if (publishedUpperFadeAlpha <= 0.02F) {
+                    if (mUpper3dSceneSeenThisPass) {
+                        mUpperFadeCurtainArmed = false;
+                        mUpperFadeCurtainDescending = false;
+                        mUpperFadeCurtainSameAlphaPasses = 0U;
+                        mPrevUpperFadeAlpha = 0.0F;
+                    }
+                } else if (publishedUpperFadeAlpha < mPrevUpperFadeAlpha - 0.005F) {
+                    mUpperFadeCurtainArmed = false;
+                    mUpperFadeCurtainDescending = true;
+                    mUpperFadeCurtainSameAlphaPasses = 0U;
+                    mPrevUpperFadeAlpha = publishedUpperFadeAlpha;
+                } else if (mUpperFadeCurtainDescending &&
+                           publishedUpperFadeAlpha <= mPrevUpperFadeAlpha + 0.005F &&
+                           mUpperFadeCurtainSameAlphaPasses == 0U) {
+                    mUpperFadeCurtainSameAlphaPasses = 1U;
+                    mPrevUpperFadeAlpha = publishedUpperFadeAlpha;
+                } else {
+                    mUpperFadeCurtainArmed = false;
+                    mUpperFadeCurtainDescending = false;
+                    mUpperFadeCurtainSameAlphaPasses = 0U;
+                    mPrevUpperFadeAlpha = publishedUpperFadeAlpha;
+                }
+            } else {
+                mPrevUpperFadeAlpha = publishedUpperFadeAlpha;
+            }
             mUpperFadeAlphaThisPass = 0.0F;
             mUpperBandDialogSeenThisPass = false;
             mUpperDialogTransformHeldLastPass = mUpperDialogTransformHeldThisPass;
             mUpperDialogTransformHeldThisPass = false;
             mLastUpperProbeMask = mCurrentUpperProbeMask;
+            mPublishedUpperProbeMask.store(mLastUpperProbeMask, std::memory_order_relaxed);
             mCurrentUpperProbeMask = 0U;
             mUpperWideOverlayActive.store(mUpperWideOverlaySeenThisPass,
                                           std::memory_order_relaxed);
@@ -474,6 +526,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mUpperPostDialogDimScrimActive.store(mUpperPostDialogDimScrimSeenThisPass,
                                                  std::memory_order_relaxed);
             mUpperDimScrimSeenThisPass = false;
+            mUpperDimScrimIsStageFadeCurtainThisPass = false;
             mUpperPostDialogDimScrimSeenThisPass = false;
             mUpperPauseMenuSeenThisPass = false;
             mUpperCenterModalSeenThisPass = false;
@@ -1862,19 +1915,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                         IsStandardFragmentOperation(registers) &&
                         !IsAlphaTestNever(registers) &&
                         CoversFullUpperScissor(registers);
-                    // Textured fullscreen post-process quads (live offscreen RTT
-                    // composites, or engine bloom composites on titles with
-                    // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
-                    if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
-                        IsAlphaBlendedDimQuad(registers) &&
-                        (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
-                        mUpperDimScrimSeenThisPass = true;
-                        if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                            mUpperCenterDialogSeenThisPass) {
-                            mUpperPostDialogDimScrimSeenThisPass = true;
-                        }
-                    }
                     bool isRealOpaqueFadeOrBlackout = false;
+                    float measuredFadeOpacity = 0.0F;
+                    bool hasMeasuredFadeOpacity = false;
                     if (canCoverFullRgb && !isAdditivePost) {
                         const uint32_t tex0Dim = registers[0x082U];
                         const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
@@ -1904,6 +1947,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                                                 defaultAttrs, indexed, pagedRegisters),
                                       0.0F, 1.0F)
                                 : 0.0F;
+                        measuredFadeOpacity = fadeOpacity;
+                        hasMeasuredFadeOpacity = isAlphaFadeQuad;
                         isRealOpaqueFadeOrBlackout =
                             isCaptureFadeQuad || isOpaquePost3dFade ||
                             (isAlphaFadeQuad && fadeOpacity >= kUpperOpaqueFadeMinAlpha);
@@ -1918,6 +1963,29 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                             } else if (isAlphaFadeQuad && fadeOpacity > kUpperFadeCoverMinAlpha) {
                                 mUpperFadeAlphaThisPass = std::max(mUpperFadeAlphaThisPass, fadeOpacity);
                             }
+                        }
+                    }
+                    // Textured fullscreen post-process quads (live offscreen RTT
+                    // composites, or engine bloom composites on titles with
+                    // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
+                    // A descending area-entry stage fade-in curtain is also distinct
+                    // from a Pause/Submenu dim scrim so stage banners scale on frame 1.
+                    if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
+                        IsAlphaBlendedDimQuad(registers) &&
+                        (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
+                        const bool postDialog =
+                            mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                            mUpperCenterDialogSeenThisPass;
+                        const bool descendingStageFade =
+                            !postDialog && hasMeasuredFadeOpacity &&
+                            IsDescendingStageFadeCurtain(measuredFadeOpacity);
+                        const bool hadNonCurtainScrim =
+                            mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
+                        mUpperDimScrimSeenThisPass = true;
+                        mUpperDimScrimIsStageFadeCurtainThisPass =
+                            descendingStageFade && !hadNonCurtainScrim;
+                        if (postDialog) {
+                            mUpperPostDialogDimScrimSeenThisPass = true;
                         }
                     }
                     const bool isPauseDimScrim =
@@ -2131,19 +2199,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 IsStandardFragmentOperation(registers) &&
                 !IsAlphaTestNever(registers) &&
                 CoversFullUpperScissor(registers);
-            // Textured fullscreen post-process quads (live offscreen RTT
-            // composites, or engine bloom composites on titles with
-            // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
-            if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
-                IsAlphaBlendedDimQuad(registers) &&
-                (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
-                mUpperDimScrimSeenThisPass = true;
-                if (mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                    mUpperCenterDialogSeenThisPass) {
-                    mUpperPostDialogDimScrimSeenThisPass = true;
-                }
-            }
             bool isRealOpaqueFadeOrBlackout = false;
+            float measuredFadeOpacity = 0.0F;
+            bool hasMeasuredFadeOpacity = false;
             if (canCoverFullRgb && !isAdditivePost) {
                 const uint32_t tex0Dim = registers[0x082U];
                 const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
@@ -2184,6 +2242,8 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                                                               defaultAttrs, indexed, pagedRegisters),
                                                     0.0F, 1.0F)
                                               : 0.0F;
+                measuredFadeOpacity = fadeOpacity;
+                hasMeasuredFadeOpacity = isAlphaFadeForAlphaPublish;
                 const bool isAlphaDimPost3dFade =
                     isAlphaDimCandidate && fadeOpacity > kUpperFadeCoverMinAlpha;
                 isRealOpaqueFadeOrBlackout =
@@ -2210,6 +2270,29 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                                     defaultAttrs, indexed, pagedRegisters))) {
                         mUpperSolidBlackoutSeenThisPass = true;
                     }
+                }
+            }
+            // Textured fullscreen post-process quads (live offscreen RTT
+            // composites, or engine bloom composites on titles with
+            // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
+            // A descending area-entry stage fade-in curtain is also distinct
+            // from a Pause/Submenu dim scrim so stage banners scale on frame 1.
+            if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
+                IsAlphaBlendedDimQuad(registers) &&
+                (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
+                const bool postDialog =
+                    mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                    mUpperCenterDialogSeenThisPass;
+                const bool descendingStageFade =
+                    !postDialog && hasMeasuredFadeOpacity &&
+                    IsDescendingStageFadeCurtain(measuredFadeOpacity);
+                const bool hadNonCurtainScrim =
+                    mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
+                mUpperDimScrimSeenThisPass = true;
+                mUpperDimScrimIsStageFadeCurtainThisPass =
+                    descendingStageFade && !hadNonCurtainScrim;
+                if (postDialog) {
+                    mUpperPostDialogDimScrimSeenThisPass = true;
                 }
             }
             const bool isPauseDimScrim =
@@ -2439,14 +2522,16 @@ void CtrWidescreenFilter::NoteUpperPassOverlayBounds(const std::array<uint32_t, 
     if (!isDepthlessColorOverlay || IsAdditiveBlendQuad(registers)) {
         return;
     }
-    if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
+    const bool nonCurtainDimScrim =
+        mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
+    if (mUpperTransfersThisFrame == 0U && nonCurtainDimScrim &&
         drawW >= 120.0F && drawW < 380.0F && drawH >= 28.0F && drawH < 210.0F) {
         mUpperPauseMenuSeenThisPass = true;
     }
     if (drawW >= 200.0F && drawH >= 48.0F && drawH < 210.0F) {
         mUpperWideOverlaySeenThisPass = true;
     }
-    if (mUpperTransfersThisFrame == 0U && mUpperDimScrimSeenThisPass &&
+    if (mUpperTransfersThisFrame == 0U && nonCurtainDimScrim &&
         drawW >= 165.0F && drawH >= 32.0F && drawH < 180.0F &&
         drawW >= drawH * 1.4F &&
         top >= 18.0F && top < 112.0F && bottom > 116.0F && bottom < 220.0F) {
@@ -2477,7 +2562,7 @@ void CtrWidescreenFilter::NoteUpperPassOverlayBounds(const std::array<uint32_t, 
         // sitting in the vertical band between top and bottom dialog zones,
         // without a preceding dim scrim) scale consistently via UpperDialogTransform
         // so they never render oversized unpaused or jump when Pause opens.
-        if (!isWideBottomBandPlank && !mUpperDimScrimSeenThisPass &&
+        if (!isWideBottomBandPlank && !nonCurtainDimScrim &&
             drawW >= 220.0F && drawW >= drawH * 1.4F && drawH < 110.0F &&
             top >= 60.0F && top <= 112.0F && bottom >= 136.0F && bottom <= 170.0F) {
             mUpperCenterDialogSeenThisPass = true;
@@ -3012,8 +3097,10 @@ bool CtrWidescreenFilter::TryApplyUpperDialogTransform(const std::array<uint32_t
         }
         return false;
     }
+    const bool blockingDimScrim =
+        mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
     if (!bandDialog && !keepLowerMenuBottomBar &&
-        (mUpperDimScrimSeenThisPass ||
+        (blockingDimScrim ||
          (!preScrimOfPostDialogModal &&
           mUpperPauseDimActive.load(std::memory_order_relaxed)))) {
         if (!(lowerModalActive && upper3dSceneRecent)) {

@@ -1982,20 +1982,97 @@ inline void ReleasePicaGroupBytes(uint64_t& live, uint64_t& owned) noexcept {
            isReplacePresentation && framePostPassActive;
 }
 
+// Dedicated lower-screen target latch: includes both sub-rect transfers out of
+// a 240x400 target (targetHeight > outputHeight) and dedicated 240x320 lower
+// targets (targetHeight == outputHeight <= 320), never latching on primary top.
+[[nodiscard]] constexpr bool ShouldLatchPicaSecondaryLowerScreen(
+    bool hasPrimaryTopTransfer, uint32_t outputHeight, uint32_t targetHeight) noexcept {
+    return !hasPrimaryTopTransfer && outputHeight <= 320U && targetHeight >= outputHeight;
+}
+
 // Desired internal resolution scale for a dedicated secondary lower-screen
-// target: capped <= 2.0x while hidden (!present) or shown in a compact PiP /
-// corner panel (< 45% viewport height), and restored to full Alloc.Scale only
-// when actively presented as a large or centered overlay.
+// target:
+// - Tiny corner PiP minimap (< 25% viewport height, uncropped equivalent):
+//   capped <= 1.5x (360x480 for <= 270 px tall panel, >1.33x supersampled).
+// - Hidden (!present) or compact panel (< 45% viewport height): capped <= 2.0x.
+// - Full Map / large or centered overlay (>= 45% height): full Alloc.Scale.
 [[nodiscard]] inline float ResolvePicaSecondaryLowerScale(float allocScale, bool present,
                                                           bool isCenteredOverlay,
-                                                          float presentRectHeight) noexcept {
+                                                          float presentRectHeight,
+                                                          float pipHeightFraction = 0.0F,
+                                                          float cropHeightFraction = 1.0F) noexcept {
     if (!present) {
         return std::min<float>(allocScale, 2.0F);
     }
+    const float safeCrop =
+        (std::isfinite(cropHeightFraction) && cropHeightFraction > 0.05F && cropHeightFraction <= 1.0F)
+            ? cropHeightFraction
+            : 1.0F;
+    float displayHeight = 0.0F;
+    if (std::isfinite(presentRectHeight) && presentRectHeight > 0.0F) {
+        displayHeight = presentRectHeight;
+    } else if (!isCenteredOverlay && std::isfinite(pipHeightFraction) && pipHeightFraction > 0.0F) {
+        displayHeight = pipHeightFraction;
+    }
+    const float effectiveHeight = displayHeight / safeCrop;
+    if (effectiveHeight > 0.0F && effectiveHeight < 0.25F) {
+        return std::min<float>(allocScale, 1.5F);
+    }
     const bool compactView =
-        !isCenteredOverlay &&
-        (!std::isfinite(presentRectHeight) || presentRectHeight <= 0.0F || presentRectHeight < 0.45F);
+        (!isCenteredOverlay && (effectiveHeight <= 0.0F || effectiveHeight < 0.45F)) ||
+        (isCenteredOverlay && effectiveHeight > 0.0F && effectiveHeight < 0.45F);
     return compactView ? std::min<float>(allocScale, 2.0F) : allocScale;
+}
+
+// Hysteresis wrapper for SecondaryDesiredScale so non-presented execute steps
+// (!present) never bounce a recently presented secondary target's scale back
+// to 2.0x between frames, and multiple sub-regions in the same frame keep the
+// highest required scale.
+inline void UpdatePicaSecondaryDesiredScale(float allocScale, bool present, bool isCenteredOverlay,
+                                            float presentRectHeight, float pipHeightFraction,
+                                            float cropHeightFraction, uint64_t currentFrame,
+                                            uint64_t& lastPresentFrame, float& frameMaxPresentScale,
+                                            float& desiredScale) noexcept {
+    constexpr uint64_t kHiddenDecayFrames = 4U;
+    const float resolved = ResolvePicaSecondaryLowerScale(
+        allocScale, present, isCenteredOverlay, presentRectHeight, pipHeightFraction, cropHeightFraction);
+    if (present) {
+        if (lastPresentFrame == currentFrame && currentFrame != 0U) {
+            frameMaxPresentScale = std::max(frameMaxPresentScale, resolved);
+        } else {
+            lastPresentFrame = currentFrame;
+            frameMaxPresentScale = resolved;
+        }
+        desiredScale = frameMaxPresentScale;
+        return;
+    }
+    if (lastPresentFrame == 0U || currentFrame > lastPresentFrame + kHiddenDecayFrames) {
+        desiredScale = resolved;
+    }
+}
+
+// Sub-rect 3D fullscreen shader MSAA resolve avoids resolving dead DRS padding
+// pixels whenever active content extent is smaller than the backing allocation.
+[[nodiscard]] constexpr bool ShouldUseSubRectShaderMsaaResolve(
+    uint32_t resolveW, uint32_t resolveH, uint32_t allocW, uint32_t allocH, uint8_t msaaSamples) noexcept {
+    return msaaSamples > 1U && resolveW > 0U && resolveH > 0U &&
+           resolveW <= allocW && resolveH <= allocH &&
+           (resolveW < allocW || resolveH < allocH);
+}
+
+// Enable hardware MSAA alpha-to-coverage exclusively on 3D cutout alpha-tested
+// non-blended geometry (vines, foliage, fences) so silhouette edges receive
+// smooth sub-pixel coverage without affecting 2D UI or blended sprites.
+[[nodiscard]] constexpr bool ShouldEnablePicaMsaaAlphaToCoverage(
+    uint8_t boundMsaaSamples, bool depthOnly, uint8_t colorMask, bool alphaTestEnabled,
+    Renderer3ds::PicaCompareFunction alphaCompare, bool blendEnabled, bool is2dUi,
+    uint8_t fragmentOperationMode) noexcept {
+    if (boundMsaaSamples <= 1U || depthOnly || (colorMask & 0x7U) == 0U ||
+        !alphaTestEnabled || blendEnabled || is2dUi || fragmentOperationMode != 0U) {
+        return false;
+    }
+    return alphaCompare == Renderer3ds::PicaCompareFunction::Greater ||
+           alphaCompare == Renderer3ds::PicaCompareFunction::GreaterOrEqual;
 }
 
 // Skip lazy Z24S8 depth-target allocation (~8.19 MiB at docked 4.5x) on draws

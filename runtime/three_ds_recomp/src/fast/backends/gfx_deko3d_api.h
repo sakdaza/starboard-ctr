@@ -238,12 +238,13 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void InitPica();
     bool SubmitPicaRawTextureCopy(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
     bool SubmitPicaCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, std::string* error);
-    void BindMultisampleMode(uint8_t samples);
+    void BindMultisampleMode(uint8_t samples, bool alphaToCoverage = false);
     bool SeedPicaTargetMsaaFrom1xBackdrop(Deko3d::PicaTarget& target);
     void ActivatePicaTargetMsaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
+    bool ResolvePicaColorMsaaSubRect(Deko3d::PicaTarget& target, uint32_t resolveW, uint32_t resolveH);
     bool ResolvePicaTargetMsaaIfDirty(Deko3d::PicaTarget& target, bool exitMsaa = false, bool fullExtent = false);
     static void FormatDiagnosticSnapshot(void* user, char* outBuf, size_t outBufSize);
-    void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth);
+    void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth, bool alphaToCoverage = false);
     void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth, bool useMsaa = false);
     bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);
     bool ApplyPendingPicaDepthFills(const Deko3d::PicaDepthTargetKey& key, Deko3d::PicaDepthTarget& depth);
@@ -260,7 +261,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         const Deko3d::PicaOutputMergerPlan& merger,
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth, bool anyCopyReference,
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
-                        bool noColorShader = false, bool repaintsPassedScene = false);
+                        bool noColorShader = false, bool repaintsPassedScene = false,
+                        uint64_t targetNamespace = 0U);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // 3D bloom pass (config/post_bloom, independent of config/post_grade):
     // threshold + 1/8 downsample of the source content rect, then a separable
@@ -381,6 +383,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutBloomBlurFragment = nullptr;
     const DkShader* mScanoutXbrzFreescaleFragment = nullptr;
     const DkShader* mScanoutDepthResolveFragment = nullptr;
+    const DkShader* mScanoutColorResolveFragment = nullptr;
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps
@@ -477,6 +480,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         DkGpuAddr IndexStream = DK_GPU_ADDR_INVALID;
         bool MultisampleValid = false;
         uint8_t MultisampleSamples = 1U;
+        bool MultisampleAlphaToCoverage = false;
 
         void Reset() noexcept { *this = Deko3dDrawStateCache{}; }
     };

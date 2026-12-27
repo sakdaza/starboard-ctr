@@ -4176,6 +4176,7 @@ class AzaharTexturePackRuntime::Impl {
                 mLoadJobs.push_back(std::move(job));
             }
             ++mPendingLoads;
+            ++mPendingDemandLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_all();
         } else if (request.UiTexture && mPendingLoadGenerations.contains(lookupHash)) {
@@ -4226,6 +4227,7 @@ class AzaharTexturePackRuntime::Impl {
             patchJob.DeferredPatchBase = readyIt->second;
             mLoadJobs.push_front(std::move(patchJob));
             ++mPendingLoads;
+            ++mPendingDemandLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_all();
         }
@@ -4317,6 +4319,7 @@ class AzaharTexturePackRuntime::Impl {
                 mLoadJobs.push_back(std::move(job));
             }
             ++mPendingLoads;
+            ++mPendingDemandLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_all();
         }
@@ -4445,6 +4448,7 @@ class AzaharTexturePackRuntime::Impl {
             mPendingMaterialGenerations.emplace(lookupHash, mGeneration);
             mLoadJobs.push_back(std::move(job));
             ++mPendingLoads;
+            ++mPendingDemandLoads;
             SyncPendingLoadsLocked();
             mWorkAvailable.notify_all();
         }
@@ -4592,6 +4596,9 @@ class AzaharTexturePackRuntime::Impl {
     bool HasPendingLoads() const noexcept {
         return mHasPendingLoadsAtomic.load(std::memory_order_acquire);
     }
+    bool HasPendingDemandLoads() const noexcept {
+        return mHasPendingDemandLoadsAtomic.load(std::memory_order_acquire);
+    }
     uint32_t PendingLoadsCount() const noexcept {
         return mPendingLoadsCountAtomic.load(std::memory_order_acquire);
     }
@@ -4635,6 +4642,7 @@ class AzaharTexturePackRuntime::Impl {
         std::scoped_lock lock(mMutex);
         mLoadJobs.push_back(std::move(job));
         ++mPendingLoads;
+        ++mPendingDemandLoads;
         SyncPendingLoadsLocked();
         mWorkAvailable.notify_all();
         return result;
@@ -4710,8 +4718,12 @@ class AzaharTexturePackRuntime::Impl {
     void SyncLoadedTexturesLocked() noexcept {
         mLoadedTexturesAtomic.store(static_cast<uint64_t>(mReplacementCache.size()), std::memory_order_release);
     }
+    static constexpr bool IsDemandLoadJob(const LoadJob& job) noexcept {
+        return !job.IsProactivePrewarm && !(job.IsBootPrewarm && !job.IsBootPrewarmBlocking);
+    }
     void SyncPendingLoadsLocked() noexcept {
         mHasPendingLoadsAtomic.store(mPendingLoads != 0U, std::memory_order_release);
+        mHasPendingDemandLoadsAtomic.store(mPendingDemandLoads != 0U, std::memory_order_release);
         mPendingLoadsCountAtomic.store(
             static_cast<uint32_t>(std::min<size_t>(mPendingLoads, UINT32_MAX)),
             std::memory_order_release);
@@ -5061,6 +5073,7 @@ class AzaharTexturePackRuntime::Impl {
                             ++mPendingLoads;
                             ++queuedPrewarm;
                             if (item.Blocking) {
+                                ++mPendingDemandLoads;
                                 ++queuedBlocking;
                             }
                         }
@@ -5126,6 +5139,9 @@ class AzaharTexturePackRuntime::Impl {
             job.EditorImage->set_value(std::move(result));
             std::scoped_lock lock(mMutex);
             --mPendingLoads;
+            if (mPendingDemandLoads > 0U) {
+                --mPendingDemandLoads;
+            }
             SyncPendingLoadsLocked();
             mIdle.notify_all();
             return;
@@ -5149,6 +5165,9 @@ class AzaharTexturePackRuntime::Impl {
                 mLastError = std::move(failure);
             }
             --mPendingLoads;
+            if (mPendingDemandLoads > 0U) {
+                --mPendingDemandLoads;
+            }
             SyncPendingLoadsLocked();
             mIdle.notify_all();
             return;
@@ -5284,6 +5303,9 @@ class AzaharTexturePackRuntime::Impl {
             }
         }
         --mPendingLoads;
+        if (IsDemandLoadJob(job) && mPendingDemandLoads > 0U) {
+            --mPendingDemandLoads;
+        }
         SyncPendingLoadsLocked();
         mIdle.notify_all();
     }
@@ -5322,6 +5344,9 @@ class AzaharTexturePackRuntime::Impl {
                             }
                         }
                         --mPendingLoads;
+                        if (IsDemandLoadJob(load) && mPendingDemandLoads > 0U) {
+                            --mPendingDemandLoads;
+                        }
                         SyncPendingLoadsLocked();
                         mIdle.notify_all();
                         continue;
@@ -5389,6 +5414,9 @@ class AzaharTexturePackRuntime::Impl {
                         }
                     }
                     --mPendingLoads;
+                    if (IsDemandLoadJob(load) && mPendingDemandLoads > 0U) {
+                        --mPendingDemandLoads;
+                    }
                     SyncPendingLoadsLocked();
                     mIdle.notify_all();
                     continue;
@@ -5475,6 +5503,9 @@ class AzaharTexturePackRuntime::Impl {
                             }
                         }
                         --mPendingLoads;
+                        if (IsDemandLoadJob(load) && mPendingDemandLoads > 0U) {
+                            --mPendingDemandLoads;
+                        }
                         SyncPendingLoadsLocked();
                         mIdle.notify_all();
                         lock.unlock();
@@ -5795,6 +5826,7 @@ class AzaharTexturePackRuntime::Impl {
         for (auto it = blockingItems.rbegin(); it != blockingItems.rend(); ++it) {
             mLoadJobs.push_front(makeJob(*it));
             ++mPendingLoads;
+            ++mPendingDemandLoads;
             ++queuedPrewarm;
             ++queuedBlocking;
         }
@@ -5886,6 +5918,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<uint64_t> mGenerationAtomic{1U};
     std::atomic<uint64_t> mLoadedTexturesAtomic{0U};
     std::atomic<bool> mHasPendingLoadsAtomic{false};
+    std::atomic<bool> mHasPendingDemandLoadsAtomic{false};
     std::atomic<uint32_t> mPendingLoadsCountAtomic{0U};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
     std::atomic<bool> mSceneTransitionSyncAtomic{false};
@@ -5939,7 +5972,7 @@ class AzaharTexturePackRuntime::Impl {
     size_t mProactiveInFlight = 0U;
     std::atomic<size_t> mProactivePrewarmLoadedCount{0U};
     std::deque<DumpJob> mDumpJobs;
-    size_t mPendingLoads = 0U, mPendingDumps = 0U, mDumpedCount = 0U, mUnsupportedFiles = 0U;
+    size_t mPendingLoads = 0U, mPendingDemandLoads = 0U, mPendingDumps = 0U, mDumpedCount = 0U, mUnsupportedFiles = 0U;
     std::string mLastError;
 };
 
@@ -6133,6 +6166,10 @@ uint64_t AzaharTexturePackRuntime::LoadedTexturesCount() const noexcept {
 
 bool AzaharTexturePackRuntime::HasPendingLoads() const noexcept {
     return mImpl->HasPendingLoads();
+}
+
+bool AzaharTexturePackRuntime::HasPendingDemandLoads() const noexcept {
+    return mImpl->HasPendingDemandLoads();
 }
 
 uint32_t AzaharTexturePackRuntime::PendingLoadsCount() const noexcept {

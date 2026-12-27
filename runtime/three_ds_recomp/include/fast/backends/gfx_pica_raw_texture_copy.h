@@ -376,6 +376,8 @@ struct CopyDisplayTransferPlan {
     uint16_t OutputHeight = 0;
     Renderer3ds::PicaRawCopySpan OutputSpan;
     bool Linear = false;
+    bool InputLinear = false;
+    bool OutputLinear = false;
 };
 
 inline bool PlanCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& transfer,
@@ -391,12 +393,21 @@ inline bool PlanCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& 
         return fail("display transfer carries no input copy references");
     }
     const uint32_t flags = transfer.Flags;
+    const bool flipVertically = (flags & 1U) != 0U;
+    const bool inputLinear = (flags & 2U) != 0U;
+    const bool cropInputLines = (flags & 4U) != 0U;
+    const bool textureCopy = (flags & 8U) != 0U;
+    const bool dontSwizzle = (flags & 0x20U) != 0U;
     const uint32_t inputFormat = (flags >> 8U) & 7U;
     const uint32_t outputFormat = (flags >> 12U) & 7U;
     const uint32_t scaling = (flags >> 24U) & 3U;
-    if ((flags & 0x0FU) != 0U || (flags & 0x20U) == 0U || scaling > 2U || inputFormat > 4U ||
-        inputFormat != outputFormat) {
-        return fail("only an unflipped tiled -> tiled same-format transfer runs from copy producers");
+    const bool tiledToTiled = !inputLinear && dontSwizzle;
+    const bool blockToLinear = !inputLinear && !dontSwizzle;
+    const bool linearToBlock = inputLinear && !dontSwizzle && scaling == 0U;
+    if (flipVertically || cropInputLines || textureCopy ||
+        !(tiledToTiled || blockToLinear || linearToBlock) ||
+        scaling > 2U || inputFormat > 4U || inputFormat != outputFormat) {
+        return fail("only unflipped same-format tiled/B2L/L2B transfers run from copy producers");
     }
     out.HorizontalShift = scaling != 0U ? 1U : 0U;
     out.VerticalShift = scaling == 2U ? 1U : 0U;
@@ -419,10 +430,100 @@ inline bool PlanCopyDisplayTransfer(const Renderer3ds::PicaDisplayTransferView& 
     out.OutputSpan = {transfer.OutputPhysicalAddress, transfer.OutputPhysicalAddress,
                       outputWidth * outputHeight * ColorBytesPerPixel(out.FramebufferFormat)};
     out.Linear = scaling != 0U;
+    out.InputLinear = inputLinear;
+    out.OutputLinear = blockToLinear;
     if (error != nullptr) {
         error->clear();
     }
     return true;
+}
+
+struct RawCopyPoTPaddingPlan {
+    bool Enabled = false;
+    uint16_t PaddedTextureWidth = 0;
+    uint16_t PaddedTextureHeight = 0;
+    uint32_t PaddedImageWidth = 0;
+    uint32_t PaddedImageHeight = 0;
+    uint32_t ContentImageWidth = 0;
+    uint32_t ContentImageHeight = 0;
+};
+
+[[nodiscard]] constexpr bool IsPicaCopyPowerOfTwo(uint32_t v) noexcept {
+    return v != 0U && (v & (v - 1U)) == 0U;
+}
+
+[[nodiscard]] constexpr uint32_t NextPicaCopyPowerOfTwo(uint32_t v) noexcept {
+    if (v <= 8U) return 8U;
+    uint32_t p = 8U;
+    while (p < v && p < 1024U) {
+        p <<= 1U;
+    }
+    return p;
+}
+
+// Plans zero-copy PoT-padded capture directly into PicaCopySurface when a full
+// render target (e.g. 240x400) is copied into a larger power-of-two PICA
+// texture layout (e.g. 256x512 via strided TextureCopy, or 256x400 -> 256x512).
+// Capturing and edge-padding once at CaptureRawCopy time lets consumers take
+// DirectBind with zero derived-image allocation, zero re-blit, and zero extra
+// DkBarrier_Full, while staying 100% shader-ABI and wrap-mode compatible.
+[[nodiscard]] inline RawCopyPoTPaddingPlan PlanRawCopyPoTPadding(
+    const Renderer3ds::PicaDisplayTransferView& transfer,
+    uint32_t sourceAddress, uint16_t sourceWidth, uint16_t sourceHeight, uint8_t sourceFormat,
+    uint32_t contentImageWidth, uint32_t contentImageHeight,
+    bool hasDestinationUpdates) noexcept {
+    RawCopyPoTPaddingPlan plan{};
+    if (hasDestinationUpdates || sourceWidth == 0U || sourceHeight == 0U ||
+        contentImageWidth == 0U || contentImageHeight == 0U ||
+        sourceFormat > 4U || (sourceWidth & 7U) != 0U || (sourceHeight & 7U) != 0U) {
+        return plan;
+    }
+    const uint64_t bpp = ColorBytesPerPixel(sourceFormat);
+    const uint64_t fullSourceBytes = uint64_t{sourceWidth} * sourceHeight * bpp;
+    if (transfer.InputPhysicalAddress != sourceAddress ||
+        transfer.TextureCopyBytes != fullSourceBytes ||
+        transfer.InputHeight != 0U) {
+        return plan;
+    }
+    const uint64_t tileRowBytes = uint64_t{sourceWidth} * 8U * bpp;
+    uint32_t paddedW = 0U;
+    uint32_t paddedH = 0U;
+    if (transfer.OutputHeight != 0U) {
+        const uint64_t stripBytes = uint64_t{transfer.OutputWidth} * 16U;
+        const uint64_t gapBytes = uint64_t{transfer.OutputHeight} * 16U;
+        if (stripBytes != tileRowBytes || (gapBytes % (8U * bpp)) != 0U) {
+            return plan;
+        }
+        const uint64_t stridePx = uint64_t{sourceWidth} + gapBytes / (8U * bpp);
+        if (stridePx <= sourceWidth || stridePx > 1024U || !IsPicaCopyPowerOfTwo(static_cast<uint32_t>(stridePx))) {
+            return plan;
+        }
+        paddedW = static_cast<uint32_t>(stridePx);
+        paddedH = NextPicaCopyPowerOfTwo(sourceHeight);
+    } else if (IsPicaCopyPowerOfTwo(sourceWidth) && !IsPicaCopyPowerOfTwo(sourceHeight)) {
+        paddedW = sourceWidth;
+        paddedH = NextPicaCopyPowerOfTwo(sourceHeight);
+    } else {
+        return plan;
+    }
+    if ((paddedW == sourceWidth && paddedH == sourceHeight) ||
+        paddedW > 1024U || paddedH > 1024U || !IsPicaCopyPowerOfTwo(paddedH)) {
+        return plan;
+    }
+    const uint64_t scaledW = (uint64_t{paddedW} * contentImageWidth + sourceWidth - 1U) / sourceWidth;
+    const uint64_t scaledH = (uint64_t{paddedH} * contentImageHeight + sourceHeight - 1U) / sourceHeight;
+    if (scaledW < contentImageWidth || scaledH < contentImageHeight ||
+        scaledW > 4096U || scaledH > 4096U) {
+        return plan;
+    }
+    plan.Enabled = true;
+    plan.PaddedTextureWidth = static_cast<uint16_t>(paddedW);
+    plan.PaddedTextureHeight = static_cast<uint16_t>(paddedH);
+    plan.PaddedImageWidth = static_cast<uint32_t>(scaledW);
+    plan.PaddedImageHeight = static_cast<uint32_t>(scaledH);
+    plan.ContentImageWidth = contentImageWidth;
+    plan.ContentImageHeight = contentImageHeight;
+    return plan;
 }
 
 struct ProducerKey {
@@ -449,13 +550,31 @@ struct CopySurfaceMeta {
     uint8_t SourceFormat = 0;
     uint32_t ImageWidth = 0;
     uint32_t ImageHeight = 0;
+    // When non-zero, this surface was captured directly into a PoT-padded
+    // image (ImageWidth x ImageHeight) covering PaddedTextureWidth x
+    // PaddedTextureHeight native texels, with the active source content in
+    // [0..ContentImageWidth) x [0..ContentImageHeight).
+    uint32_t ContentImageWidth = 0;
+    uint32_t ContentImageHeight = 0;
+    uint16_t PaddedTextureWidth = 0;
+    uint16_t PaddedTextureHeight = 0;
     uint64_t CapturedFrame = 0;
     uint64_t LastUsedFrame = 0;
     // The source held a 3D scene that the 3D-only post pass had not run on
     // yet when this copy was taken (its target saw 3D draws and no post pass;
     // or, for a copy of a copy, its source surface was such a copy).
     bool Unprocessed3d = false;
+    // True when produced by a Block-to-Linear DisplayTransfer so lazy CPU
+    // readback encodes linear row-major pixels instead of 8x8 Morton tiles.
+    bool OutputLinear = false;
     std::vector<Renderer3ds::PicaRawCopySpan> Spans;
+
+    [[nodiscard]] constexpr uint32_t EffectiveContentImageWidth() const noexcept {
+        return ContentImageWidth != 0U ? ContentImageWidth : ImageWidth;
+    }
+    [[nodiscard]] constexpr uint32_t EffectiveContentImageHeight() const noexcept {
+        return ContentImageHeight != 0U ? ContentImageHeight : ImageHeight;
+    }
 };
 
 // Prefers the producer captured in key.Namespace; falls back to another
@@ -634,10 +753,12 @@ struct ScaledBlitRect {
         return static_cast<uint32_t>(std::min<uint64_t>(scaled, imageExtent));
     };
     ScaledBlitRect rect;
-    rect.SourceX0 = scaleEdge(region.SourceX, surface.ImageWidth, surface.SourceWidth);
-    rect.SourceY0 = scaleEdge(region.SourceY, surface.ImageHeight, surface.SourceHeight);
-    rect.SourceX1 = scaleEdge(region.SourceX + region.Width, surface.ImageWidth, surface.SourceWidth);
-    rect.SourceY1 = scaleEdge(region.SourceY + region.Height, surface.ImageHeight, surface.SourceHeight);
+    const uint32_t srcContentW = surface.EffectiveContentImageWidth();
+    const uint32_t srcContentH = surface.EffectiveContentImageHeight();
+    rect.SourceX0 = scaleEdge(region.SourceX, srcContentW, surface.SourceWidth);
+    rect.SourceY0 = scaleEdge(region.SourceY, srcContentH, surface.SourceHeight);
+    rect.SourceX1 = scaleEdge(region.SourceX + region.Width, srcContentW, surface.SourceWidth);
+    rect.SourceY1 = scaleEdge(region.SourceY + region.Height, srcContentH, surface.SourceHeight);
     rect.DestinationX0 = scaleEdge(region.DestinationX, destinationImageWidth, destinationNativeWidth);
     rect.DestinationY0 = scaleEdge(region.DestinationY, destinationImageHeight, destinationNativeHeight);
     rect.DestinationX1 = scaleEdge(region.DestinationX + region.Width, destinationImageWidth, destinationNativeWidth);
@@ -832,9 +953,11 @@ inline bool ResolveCopyConsumer(const Renderer3ds::PicaTextureView& texture, uin
         }
         out.Groups[index].Regions = std::move(regions);
         const uint64_t scaledWidth =
-            (uint64_t{texture.Width} * producer.ImageWidth + producer.SourceWidth - 1U) / producer.SourceWidth;
+            (uint64_t{texture.Width} * producer.EffectiveContentImageWidth() + producer.SourceWidth - 1U) /
+            producer.SourceWidth;
         const uint64_t scaledHeight =
-            (uint64_t{texture.Height} * producer.ImageHeight + producer.SourceHeight - 1U) / producer.SourceHeight;
+            (uint64_t{texture.Height} * producer.EffectiveContentImageHeight() + producer.SourceHeight - 1U) /
+            producer.SourceHeight;
         imageWidth = std::max(imageWidth, static_cast<uint32_t>(scaledWidth));
         imageHeight = std::max(imageHeight, static_cast<uint32_t>(scaledHeight));
     }
@@ -847,9 +970,18 @@ inline bool ResolveCopyConsumer(const Renderer3ds::PicaTextureView& texture, uin
     if (out.Groups.size() == 1U && out.Groups.front().Regions.size() == 1U) {
         const CopySurfaceMeta& onlySurface = *groupedSurfaces.front();
         const auto& region = out.Groups.front().Regions.front();
+        const bool isPaddedSurface =
+            onlySurface.PaddedTextureWidth != 0U && onlySurface.PaddedTextureHeight != 0U;
+        const bool exactMatch =
+            !isPaddedSurface &&
+            texture.Width == onlySurface.SourceWidth && texture.Height == onlySurface.SourceHeight;
+        const bool paddedMatch =
+            isPaddedSurface &&
+            texture.Width == onlySurface.PaddedTextureWidth &&
+            texture.Height == onlySurface.PaddedTextureHeight;
         if (region.SourceX == 0U && region.SourceY == 0U && region.DestinationX == 0U && region.DestinationY == 0U &&
             region.Width == onlySurface.SourceWidth && region.Height == onlySurface.SourceHeight &&
-            texture.Width == onlySurface.SourceWidth && texture.Height == onlySurface.SourceHeight) {
+            (exactMatch || paddedMatch)) {
             out.DirectBind = true;
             out.DirectSurfaceIdentity = onlySurface.Identity;
         }

@@ -1151,8 +1151,12 @@ size_t ApplySwitchElfAotProloguePatches(
         }
         uint32_t ownerEntry = 0U;
         uint32_t execOff = 0U;
-        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.GuestPc, ownerEntry, execOff) ||
-            ownerEntry != patch.GuestPc) {
+        if (!LookupRustAotDispatchEntry(materializedImage, table, patch.GuestPc, ownerEntry, execOff)) {
+            continue;
+        }
+        const bool isSubEntryPatch = !patch.PatchAtEntry && ownerEntry != patch.GuestPc &&
+                                     patch.GuestPc > ownerEntry;
+        if (ownerEntry != patch.GuestPc && !isSubEntryPatch) {
             continue;
         }
         const uint64_t fnOff = execOff;
@@ -1162,6 +1166,142 @@ size_t ApplySwitchElfAotProloguePatches(
         const auto fnWord = [&](uint32_t idx) noexcept -> uint32_t {
             return ReadPatchLe32(materializedImage.data() + fnOff + static_cast<uint64_t>(idx) * 4U);
         };
+        if (isSubEntryPatch) {
+            // Mid-function resume sub-entry patch (e.g. KclCollisionInit + 0x8C
+            // after operator new[] returns across BlockLimit/SVC): validate the
+            // owner function's 48-byte prologue and binary-search resume jump
+            // table, resolve the exact target block for delta = GuestPc - ownerEntry,
+            // verify the target block header and clearance, and emit the 16-byte
+            // trampoline directly at tgtOff.
+            if (fnWord(0U) != 0xA9BD63F7U ||
+                fnWord(1U) != 0xA9016BF9U ||
+                fnWord(2U) != 0xA90273FBU) {
+                continue;
+            }
+            uint32_t subTbnzIdx = 0U;
+            for (uint32_t idx = 3U; idx <= 12U; ++idx) {
+                if ((fnWord(idx) & 0xFFF8001FU) == 0x37000000U) {
+                    subTbnzIdx = idx;
+                    break;
+                }
+            }
+            if (subTbnzIdx == 0U) {
+                continue;
+            }
+            int64_t subResumeWord = 0;
+            if (!decodePcRelBranchTargetWord(static_cast<int64_t>(subTbnzIdx),
+                                             fnWord(subTbnzIdx), subResumeWord) ||
+                subResumeWord <= static_cast<int64_t>(subTbnzIdx + 4U)) {
+                continue;
+            }
+            const uint64_t maxWordsInImage = (materializedImage.size() - fnOff) / 4U;
+            const uint64_t resumeScanEnd = std::min<uint64_t>(
+                static_cast<uint64_t>(subResumeWord) + 32U, maxWordsInImage);
+            int64_t jumpTableOff = -1;
+            uint32_t jumpTableCount = 0U;
+            for (uint64_t idx = static_cast<uint64_t>(subResumeWord);
+                 idx + 3U < resumeScanEnd; ++idx) {
+                const uint32_t w0 = fnWord(static_cast<uint32_t>(idx));
+                const uint32_t w1 = fnWord(static_cast<uint32_t>(idx + 1U));
+                const uint32_t w2 = fnWord(static_cast<uint32_t>(idx + 2U));
+                const uint32_t w3 = fnWord(static_cast<uint32_t>(idx + 3U));
+                if ((w0 & 0x9F00001FU) == 0x1000000CU && // adr x12, #imm21
+                    w1 == 0x2A1F03EAU &&                 // mov w10, wzr
+                    (w2 & 0xFFE0001FU) == 0x5280000BU && // movz w11, #imm16
+                    w3 == 0x6B0B015FU) {                 // cmp w10, w11
+                    const uint32_t immlo = (w0 >> 29U) & 0x3U;
+                    const uint32_t immhi = (w0 >> 5U) & 0x7FFFFU;
+                    int32_t imm = static_cast<int32_t>((immhi << 2U) | immlo);
+                    if ((imm & (1 << 20)) != 0) {
+                        imm |= static_cast<int32_t>(0xFFE00000U);
+                    }
+                    jumpTableOff =
+                        static_cast<int64_t>(fnOff + idx * 4U) + static_cast<int64_t>(imm);
+                    jumpTableCount = (w2 >> 5U) & 0xFFFFU;
+                    break;
+                }
+            }
+            if (jumpTableOff < 0 || jumpTableCount == 0U) {
+                continue;
+            }
+            const uint64_t tblOff = static_cast<uint64_t>(jumpTableOff);
+            if (tblOff > materializedImage.size() ||
+                static_cast<uint64_t>(jumpTableCount) * 8U > materializedImage.size() - tblOff) {
+                continue;
+            }
+            const uint32_t wantDelta = patch.GuestPc - ownerEntry;
+            int64_t targetOff = -1;
+            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                const uint32_t delta = ReadPatchLe32(
+                    materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U);
+                if (delta == wantDelta) {
+                    const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
+                        materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
+                    targetOff = jumpTableOff + static_cast<int64_t>(rel);
+                    break;
+                }
+            }
+            const uint64_t minSubOff = fnOff + static_cast<uint64_t>(subTbnzIdx + 5U) * 4U;
+            if (targetOff < static_cast<int64_t>(minSubOff) ||
+                (static_cast<uint64_t>(targetOff) & 3U) != 0U ||
+                static_cast<uint64_t>(targetOff) + 16U > materializedImage.size()) {
+                continue;
+            }
+            const uint64_t tgtOff = static_cast<uint64_t>(targetOff);
+            const uint64_t resumeByteOff = fnOff + static_cast<uint64_t>(subResumeWord) * 4U;
+            if (resumeByteOff >= tgtOff && resumeByteOff < tgtOff + 16U) {
+                continue;
+            }
+            bool overlapOtherTarget = false;
+            for (uint32_t j = 0U; j < jumpTableCount; ++j) {
+                const int32_t rel = static_cast<int32_t>(ReadPatchLe32(
+                    materializedImage.data() + tblOff + static_cast<uint64_t>(j) * 8U + 4U));
+                const int64_t otherOff = jumpTableOff + static_cast<int64_t>(rel);
+                if (otherOff > targetOff && otherOff < targetOff + 16) {
+                    overlapOtherTarget = true;
+                    break;
+                }
+            }
+            if (overlapOtherTarget) {
+                continue;
+            }
+            const uint32_t bw0 = ReadPatchLe32(materializedImage.data() + tgtOff + 0U);
+            const uint32_t bw1 = ReadPatchLe32(materializedImage.data() + tgtOff + 4U);
+            const uint32_t bw2 = ReadPatchLe32(materializedImage.data() + tgtOff + 8U);
+            const uint32_t bw3 = ReadPatchLe32(materializedImage.data() + tgtOff + 12U);
+            const bool hdrDirect =
+                (bw0 & 0xFF00001FU) == 0x34000004U && bw1 == 0x51000484U;
+            const bool hdrWithLdur =
+                bw0 == 0xF85E02C3U && (bw1 & 0xFF00001FU) == 0x34000004U &&
+                bw2 == 0x51000484U;
+            if (!hdrDirect && !hdrWithLdur) {
+                continue;
+            }
+            const uint32_t tailStart = hdrWithLdur ? 3U : 2U;
+            const std::array<uint32_t, 4> blockWords{bw0, bw1, bw2, bw3};
+            bool blockBodySafe = true;
+            for (uint32_t wIdx = tailStart; wIdx < 4U; ++wIdx) {
+                const uint32_t w = blockWords[wIdx];
+                if ((w >> 26U) == 0x05U || (w & 0xFE1F0000U) == 0xD61F0000U) {
+                    blockBodySafe = false;
+                    break;
+                }
+                if ((w & 0xFF00001FU) == 0x34000004U && wIdx + 1U < 4U &&
+                    blockWords[wIdx + 1U] == 0x51000484U) {
+                    blockBodySafe = false;
+                    break;
+                }
+            }
+            if (!blockBodySafe) {
+                continue;
+            }
+            uint8_t* const site = materializedImage.data() + tgtOff;
+            WritePatchLe32(site + 0U, 0x58000050U);
+            WritePatchLe32(site + 4U, 0xD61F0200U);
+            WritePatchLe64(site + 8U, static_cast<uint64_t>(patch.TargetHostAddress));
+            ++applied;
+            continue;
+        }
         if (patch.PatchAtEntry) {
             // Validate that fnOff is a genuine fast-ABI compiled guest function
             // entry (either contains `tbnz w0, #0, <resume_disp>` within words

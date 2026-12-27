@@ -722,6 +722,62 @@ int main(int argc, char** argv) {
                         "dispatch entry pointing inside multi-entry stub must be rejected");
                 // Restore 2-entry dispatch table for subsequent imm32 tests.
                 WriteU32(synth, kPageOff + 4U, 2U);
+
+                // Mid-function sub-entry jump-table patch (KclCollisionInitPc + 0x8C):
+                // owner function at kFnSubOwnerOff has 48-byte stp x23..x28 prologue,
+                // tbnz w0, #0 -> resume dispatcher with {delta=0x8C, rel} pointing to
+                // target block starting with cbz w4; sub w4, w4, #1.
+                constexpr uint64_t kFnSubOwnerOff = 0x0C00U;
+                constexpr uint64_t kSubBlockOff = kFnSubOwnerOff + 0x40U;
+                constexpr uint64_t kSubResumeOff = kFnSubOwnerOff + 0x80U;
+                constexpr uint64_t kSubTblOff = kFnSubOwnerOff + 0x90U;
+                WriteU32(synth, kPageOff + 4U, 4U);
+                WriteU32(synth, kDispOff + 24U, 0x00100600U);
+                WriteU32(synth, kDispOff + 28U, 0x00100600U);
+                WriteU32(synth, kDispOff + 32U, static_cast<uint32_t>(kFnSubOwnerOff));
+                WriteU32(synth, kDispOff + 36U, 0x0010068CU);
+                WriteU32(synth, kDispOff + 40U, 0x00100600U);
+                WriteU32(synth, kDispOff + 44U, static_cast<uint32_t>(kFnSubOwnerOff));
+                // Owner prologue + tbnz to +0x80 (+28 words from +16B -> +128B)
+                WriteU32(synth, kFnSubOwnerOff + 0U, 0xA9BD63F7U);  // stp x23, x24, [sp, #-48]!
+                WriteU32(synth, kFnSubOwnerOff + 4U, 0xA9016BF9U);  // stp x25, x26, [sp, #16]
+                WriteU32(synth, kFnSubOwnerOff + 8U, 0xA90273FBU);  // stp x27, x28, [sp, #32]
+                WriteU32(synth, kFnSubOwnerOff + 12U, 0x29406AA6U); // ldp w6, w26, [x21]
+                WriteU32(synth, kFnSubOwnerOff + 16U, 0x37000380U); // tbnz w0, #0, +28 words (+112B -> +0x80)
+                WriteU32(synth, kFnSubOwnerOff + 20U, 0xF85E02C3U); // ldur x3, [x22, #-32]
+                WriteU32(synth, kFnSubOwnerOff + 24U, 0x34000BE4U); // cbz w4, ...
+                WriteU32(synth, kFnSubOwnerOff + 28U, 0x51000484U); // sub w4, w4, #1
+                WriteU32(synth, kFnSubOwnerOff + 32U, 0xB94036A9U); // ldr w9, [x21, #52]
+                // Target block at +0x40: cbz w4; sub w4; body words
+                WriteU32(synth, kSubBlockOff + 0U, 0x340008A4U);    // cbz w4, ...
+                WriteU32(synth, kSubBlockOff + 4U, 0x51000484U);    // sub w4, w4, #1
+                WriteU32(synth, kSubBlockOff + 8U, 0xB94002A6U);    // ldr w6, [x21]
+                WriteU32(synth, kSubBlockOff + 12U, 0x710000DFU);   // cmp w6, #0
+                // Resume dispatcher at +0x80: adr x12, #16 (+0x90); mov w10, wzr; movz w11, #1; cmp w10, w11
+                WriteU32(synth, kSubResumeOff + 0U, 0x1000008CU);
+                WriteU32(synth, kSubResumeOff + 4U, 0x2A1F03EAU);
+                WriteU32(synth, kSubResumeOff + 8U, 0x5280002BU);
+                WriteU32(synth, kSubResumeOff + 12U, 0x6B0B015FU);
+                // Jump table at +0x90: {delta=0x8C, rel = +0x40 - +0x90 = -0x50}
+                WriteU32(synth, kSubTblOff + 0U, 0x8CU);
+                WriteU32(synth, kSubTblOff + 4U, static_cast<uint32_t>(-0x50));
+                constexpr uintptr_t kOwnerTarget = 0x7222334455ULL;
+                constexpr uintptr_t kResumeTarget = 0x7266778899ULL;
+                const std::array<SwitchElfAotProloguePatch, 2> kclPairPatches{{
+                    {0x00100600U, kOwnerTarget, "kcl_init", false},
+                    {0x0010068CU, kResumeTarget, "kcl_init_resume", false},
+                }};
+                Require(ApplySwitchElfAotProloguePatches(synth, kSynthBias, kQueryOff, kclPairPatches) == 2U,
+                        "both owner entry and mid-function sub-entry resume patch must apply");
+                Require(readU32(kFnSubOwnerOff + 20U) == 0x58000050U &&
+                            readU32(kFnSubOwnerOff + 24U) == 0xD61F0200U &&
+                            readU64(kFnSubOwnerOff + 28U) == kOwnerTarget &&
+                            readU32(kSubBlockOff + 0U) == 0x58000050U &&
+                            readU32(kSubBlockOff + 4U) == 0xD61F0200U &&
+                            readU64(kSubBlockOff + 8U) == kResumeTarget,
+                        "mid-function sub-entry trampoline mismatch at jump-table target");
+                // Restore 2-entry dispatch table for subsequent imm32 tests.
+                WriteU32(synth, kPageOff + 4U, 2U);
             }
 
             // Load-time AOT immediate-constant patching (ApplySwitchElfAotImm32Patches):

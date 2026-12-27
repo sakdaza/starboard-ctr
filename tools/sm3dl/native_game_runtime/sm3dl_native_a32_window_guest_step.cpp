@@ -1119,6 +1119,12 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
       }
     }
     picaPresentationScheduler.Capture(transfer);
+    if (transfer.Transfer.TextureCopyBytes == 0U &&
+        !transfer.InputCopyReferences.empty() && skipNativeReplay &&
+        apiPointer != nullptr && !apiPointer->PicaNativeNamespaceObservable() &&
+        apiPointer->SupportsPicaRawCopyReadback()) {
+      ArmLazyRawCopyReadback(transfer);
+    }
     if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
       if (!hostServices.SignalPicaInterrupt(
               process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {

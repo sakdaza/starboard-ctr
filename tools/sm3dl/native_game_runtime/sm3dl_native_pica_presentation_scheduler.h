@@ -369,5 +369,8 @@ void NotifySm3dlPicaDepthPrepassSceneChange() noexcept;
 // The settings menu's row "Depth-only pass first": 0 auto, 1 off, 2 on.
 [[nodiscard]] int Sm3dlPicaConfiguredDepthPrepassMenuValue();
 void SetSm3dlPicaDepthPrepassMenuValue(int value);
+size_t PlanSm3dlPicaDepthPrepassForTesting(
+    const Sm3dlPicaVisualFrameViewSample &sample,
+    std::vector<uint32_t> &prepassOut);
 
 } // namespace Sm3dlNativeGame

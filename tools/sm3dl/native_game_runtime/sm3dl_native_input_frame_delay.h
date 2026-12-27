@@ -471,6 +471,17 @@ class InputFrameDelay {
                nonGameplayUiScene || cutsceneOrWipeActive;
     }
 
+    // Returns true when InputFrameDelay should cool immediately because a
+    // deferred raw-copy CPU readback, a Block-to-Linear screen capture, or an
+    // isolated (non-steady-state) raw copy occurred. Steady per-frame bloom
+    // copies (framesSinceLastRawCopy < 8) do not suppress InputFrameDelay.
+    [[nodiscard]] static constexpr bool ShouldCoolForRawCopy(
+        bool deferredReadResolved, bool b2lCopyCaptured,
+        bool rawCopyCaptured, uint64_t framesSinceLastRawCopy) noexcept {
+        return deferredReadResolved || b2lCopyCaptured ||
+               (rawCopyCaptured && framesSinceLastRawCopy >= 8U);
+    }
+
     // Clears all cadence buckets (e.g. on focus resume or presentation mode switch).
     void Reset() noexcept {
         for (auto& state : mBuckets) {

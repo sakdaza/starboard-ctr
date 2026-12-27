@@ -312,6 +312,9 @@ struct NativeA32CtrHostConfig {
     // raw-copy DisplayTransfer jobs to the async GX worker.
     std::function<bool(uint32_t guestAddress, size_t byteCount)>
         ObserveRawCopyDestination;
+    // Fast lock-free query returning true when at least one raw-copy GPU
+    // producer is active (gates async pre-observation of B2L/L2B transfers).
+    std::function<bool()> HasRawCopyProducers;
     NativeA32CtrPicaBridge* PicaBridge = nullptr;
     const Sm3dlPicaCompositionDomain* PicaCompositionDomain = nullptr;
     Sm3dlPicaCommandListCompositionProvider* PicaCompositionProvider = nullptr;
@@ -480,8 +483,25 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
         uint64_t syncPrefixBytes = 0U,
         size_t maxCachedBlocksCap = 0U);
     void SetBootRomFsWarmDeferred(bool deferred);
+    void SetBootRomFsWarmFastMode(bool fastMode);
     void WaitForBootRomFsWarmForTesting();
     [[nodiscard]] bool IsBootRomFsWarmPending() const;
+
+    struct BootRomFsWarmPolicy {
+        bool Defer = false;
+        bool FastMode = false;
+    };
+    // Resolves whether background RomFS warming should defer (very early cold
+    // boot or active foreground demand HD texture loads -- never background HD
+    // prewarm) or accelerate (2 ms / 256 KiB slices during Title / File Select
+    // and early boot menus so RomFS is warm before gameplay begins).
+    [[nodiscard]] static constexpr BootRomFsWarmPolicy ResolveBootRomFsWarmPolicy(
+        uint32_t runFrameCount, size_t lastDraws,
+        bool hasPendingDemandHdLoads) noexcept {
+        const bool defer = runFrameCount < 60U || hasPendingDemandHdLoads;
+        const bool fastMode = !defer && (runFrameCount < 900U || lastDraws <= 48U);
+        return {defer, fastMode};
+    }
     // Optional interactive software keyboard handler (e.g. native Switch swkbd).
     // When unset or returning Handled == false, falls back to kDefaultConsoleUsername.
     void SetSoftwareKeyboardHandler(CtrSoftwareKeyboardHandler handler) {
@@ -1169,6 +1189,7 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
     bool mSaveSlotMiisSyncedFromBoot = false;
     bool mPlayCoinsExtDataReady = false;
     bool mBootRomFsWarmDeferred = false;
+    bool mBootRomFsWarmFastMode = false;
     std::optional<std::array<uint32_t, 4>> mCachedSaveFormatInfo;
 };
 

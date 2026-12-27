@@ -2353,6 +2353,154 @@ void NativeA32WindowSession::PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPic
   }
 }
 
+void NativeA32WindowSession::ArmLazyRawCopyReadback(
+    const Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission &transfer) {
+  if (!picaMemoryViewStorage.has_value() || !processStorage.has_value() ||
+      apiPointer == nullptr || !apiPointer->SupportsPicaRawCopyReadback()) {
+    return;
+  }
+  const uint64_t dependencyNamespace =
+      (skipNativeReplay && !guestInterpolationEnabled)
+          ? kVisualInterpolationRenderTargetNamespace
+          : kNativeDependencyRenderTargetNamespace;
+  auto &picaMemoryView = *picaMemoryViewStorage;
+  std::vector<std::pair<uint32_t, size_t>> ranges;
+  bool aliasesOk = true;
+  if (transfer.Transfer.TextureCopyBytes != 0U) {
+    Fast::Renderer3ds::PicaDisplayTransferView spanView{};
+    spanView.RenderTargetNamespace = dependencyNamespace;
+    spanView.CompletionId = transfer.CompletionId;
+    spanView.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
+    spanView.InputPhysicalAddress = transfer.InputPhysicalAddress;
+    spanView.OutputPhysicalAddress = transfer.OutputPhysicalAddress;
+    spanView.InputWidth =
+        static_cast<uint16_t>(transfer.Transfer.InputSize & 0xFFFFU);
+    spanView.InputHeight =
+        static_cast<uint16_t>(transfer.Transfer.InputSize >> 16U);
+    spanView.OutputWidth =
+        static_cast<uint16_t>(transfer.Transfer.OutputSize & 0xFFFFU);
+    spanView.OutputHeight =
+        static_cast<uint16_t>(transfer.Transfer.OutputSize >> 16U);
+    spanView.Flags = transfer.Transfer.Flags;
+    spanView.TextureCopyBytes = transfer.Transfer.TextureCopyBytes;
+    std::vector<Fast::Renderer3ds::PicaRawCopySpan> spans;
+    uint64_t inputEnd = 0U;
+    uint64_t outputEnd = 0U;
+    if (!Fast::PicaRawCopy::WalkRawCopySpans(spanView, spans, inputEnd,
+                                             outputEnd, nullptr)) {
+      return;
+    }
+    ranges.reserve(spans.size());
+    for (const auto &span : spans) {
+      if (!picaMemoryView.ForEachGuestAlias(
+              span.DestinationAddress, span.ByteCount,
+              [&](uint32_t address, size_t size) {
+                ranges.emplace_back(address, size);
+                return true;
+              })) {
+        aliasesOk = false;
+        break;
+      }
+    }
+  } else if (!transfer.InputCopyReferences.empty()) {
+    const uint64_t outBytes =
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferOutputBytes(transfer.Transfer);
+    if (outBytes == 0U || outBytes > 0x7FFFFFFFULL) {
+      return;
+    }
+    aliasesOk = picaMemoryView.ForEachGuestAlias(
+        transfer.OutputPhysicalAddress, static_cast<size_t>(outBytes),
+        [&](uint32_t address, size_t size) {
+          ranges.emplace_back(address, size);
+          return true;
+        });
+  } else {
+    return;
+  }
+  if (!aliasesOk || ranges.empty()) {
+    return;
+  }
+  const uint64_t completionId = transfer.CompletionId;
+  const uint64_t afterDrawId = transfer.AfterDrawSubmissionId;
+  (void)processStorage->Memory().DeferWritesBatch(
+      ranges,
+      [this, dependencyNamespace, completionId, afterDrawId](
+          std::span<const std::pair<uint32_t, std::span<uint8_t>>> batchSpans)
+          -> bool {
+        if (!picaMemoryViewStorage.has_value() ||
+            renderStream.ShutdownRequested()) {
+          return false;
+        }
+        // If the guest CPU actually reads back a deferred raw copy while async
+        // GX is active, synchronize pending GX work once for the whole batch.
+        const bool fromQueueLockedThread =
+            submissionQueueStorage.has_value() &&
+            submissionQueueStorage->IsLockedByCurrentThread();
+        if (hostServicesStorage.has_value() && processStorage.has_value() &&
+            !renderStream.InCommand() && !fromQueueLockedThread) {
+          hostServicesStorage->SynchronizePicaAsync(processStorage->Memory());
+        }
+        std::vector<std::pair<uint32_t, std::span<uint8_t>>> physicalSpans;
+        physicalSpans.reserve(batchSpans.size());
+        for (const auto &[guestAddress, bytes] : batchSpans) {
+          const auto physical =
+              picaMemoryViewStorage->TranslateGuest(guestAddress, bytes.size());
+          if (!physical) {
+            return false;
+          }
+          physicalSpans.emplace_back(*physical, bytes);
+        }
+        auto preCollectedGuestRefs = CollectGuestCopyReferences();
+        auto &renderApi = *apiPointer;
+        const auto executeAndReadAll = [&]() -> bool {
+          Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazySample;
+          if (picaPresentationScheduler.ViewUnexecutedRawCopyWork(
+                  completionId, lazySample)) {
+            uint64_t lastDraw = 0U;
+            for (const auto &draw : lazySample.Draws) {
+              if (draw.BasePlan != nullptr) {
+                lastDraw = std::max(lastDraw, draw.BasePlan->SubmissionId);
+              }
+            }
+            if (!picaPresentationScheduler.ResolveDeferredDraws(
+                    lastDraw,
+                    [&](Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan &plan) {
+                      return Sm3dlNativeGame::ResolveSm3dlPicaDeferredDrawPlan(
+                          plan, &renderError);
+                    })) {
+              return false;
+            }
+            guestCopyReferences = std::move(preCollectedGuestRefs);
+            PinGpuCopyResources(lazySample);
+            if (!picaPresentationScheduler.Execute(
+                    renderApi, lazySample, dependencyNamespace,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::
+                        DependencyFlush,
+                    false, &renderError)) {
+              return false;
+            }
+            lastDependencyFlushNamespace = dependencyNamespace;
+          }
+          for (const auto &[physicalAddress, bytes] : physicalSpans) {
+            if (!renderApi.ReadPicaRawTextureCopyBytes(
+                    dependencyNamespace, completionId, afterDrawId,
+                    physicalAddress, bytes, &renderError)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (renderStream.InCommand() ||
+            renderStream.CurrentMode() ==
+                Sm3dlNativeGame::NativeRenderCommandStream::Mode::Inline) {
+          return executeAndReadAll();
+        }
+        bool readOk = false;
+        renderStream.Run([&] { readOk = executeAndReadAll(); });
+        return readOk;
+      });
+}
+
 bool NativeA32WindowSession::FlushNativeDependencies() {
   auto &api = *apiPointer;
   // The accumulator is guest-owned, so whether there is dependency work is
@@ -2368,134 +2516,10 @@ bool NativeA32WindowSession::FlushNativeDependencies() {
     auto &hostServices = *hostServicesStorage;
     auto &process = *processStorage;
     const bool installLazyReadback = api.SupportsPicaRawCopyReadback();
-    const uint64_t dependencyNamespace =
-        (skipNativeReplay && !guestInterpolationEnabled)
-            ? kVisualInterpolationRenderTargetNamespace
-            : kNativeDependencyRenderTargetNamespace;
     for (const auto &transfer : dependencySampleScratch.DisplayTransfers) {
       if (transfer.Transfer.TextureCopyBytes != 0U) {
         if (installLazyReadback) {
-          Fast::Renderer3ds::PicaDisplayTransferView spanView{};
-          spanView.RenderTargetNamespace = dependencyNamespace;
-          spanView.CompletionId = transfer.CompletionId;
-          spanView.AfterDrawSubmissionId = transfer.AfterDrawSubmissionId;
-          spanView.InputPhysicalAddress = transfer.InputPhysicalAddress;
-          spanView.OutputPhysicalAddress = transfer.OutputPhysicalAddress;
-          spanView.InputWidth =
-              static_cast<uint16_t>(transfer.Transfer.InputSize & 0xFFFFU);
-          spanView.InputHeight =
-              static_cast<uint16_t>(transfer.Transfer.InputSize >> 16U);
-          spanView.OutputWidth =
-              static_cast<uint16_t>(transfer.Transfer.OutputSize & 0xFFFFU);
-          spanView.OutputHeight =
-              static_cast<uint16_t>(transfer.Transfer.OutputSize >> 16U);
-          spanView.Flags = transfer.Transfer.Flags;
-          spanView.TextureCopyBytes = transfer.Transfer.TextureCopyBytes;
-          std::vector<Fast::Renderer3ds::PicaRawCopySpan> spans;
-          uint64_t inputEnd = 0U;
-          uint64_t outputEnd = 0U;
-          if (picaMemoryViewStorage.has_value() &&
-              Fast::PicaRawCopy::WalkRawCopySpans(spanView, spans, inputEnd,
-                                                  outputEnd, nullptr)) {
-            auto &picaMemoryView = *picaMemoryViewStorage;
-            std::vector<std::pair<uint32_t, size_t>> ranges;
-            bool aliasesOk = true;
-            for (const auto &span : spans) {
-              if (!picaMemoryView.ForEachGuestAlias(
-                      span.DestinationAddress, span.ByteCount,
-                      [&](uint32_t address, size_t size) {
-                        ranges.emplace_back(address, size);
-                        return true;
-                      })) {
-                aliasesOk = false;
-                break;
-              }
-            }
-            if (aliasesOk && !ranges.empty()) {
-              const uint64_t completionId = transfer.CompletionId;
-              const uint64_t afterDrawId = transfer.AfterDrawSubmissionId;
-              (void)process.Memory().DeferWrites(
-                  ranges,
-                  [this, dependencyNamespace, completionId, afterDrawId](
-                      uint32_t address, std::span<uint8_t> bytes) -> bool {
-                    if (!picaMemoryViewStorage.has_value() ||
-                        renderStream.ShutdownRequested()) {
-                      return false;
-                    }
-                    // If the guest CPU actually reads back a deferred raw copy
-                    // while async GX is active, synchronize pending GX work first.
-                    // Never wait on the GX worker from inside a queue-locked GX
-                    // callback itself.
-                    const bool fromQueueLockedThread =
-                        submissionQueueStorage.has_value() &&
-                        submissionQueueStorage->IsLockedByCurrentThread();
-                    if (hostServicesStorage.has_value() &&
-                        processStorage.has_value() &&
-                        !renderStream.InCommand() &&
-                        !fromQueueLockedThread) {
-                      hostServicesStorage->SynchronizePicaAsync(
-                          processStorage->Memory());
-                    }
-                    const auto physical = picaMemoryViewStorage->TranslateGuest(
-                        address, bytes.size());
-                    if (!physical) {
-                      return false;
-                    }
-                    // Snapshot guest copy references on the calling thread before
-                    // dispatching onto the render thread so the render thread never
-                    // acquires the submission queue mutex (avoids AB-BA deadlock when
-                    // a GX worker thread triggers a lazy readback).
-                    auto preCollectedGuestRefs = CollectGuestCopyReferences();
-                    auto &renderApi = *apiPointer;
-                    const auto executeAndRead = [&]() -> bool {
-                      Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample lazySample;
-                      if (picaPresentationScheduler.ViewUnexecutedRawCopyWork(
-                              completionId, lazySample)) {
-                        uint64_t lastDraw = 0U;
-                        for (const auto &draw : lazySample.Draws) {
-                          if (draw.BasePlan != nullptr) {
-                            lastDraw =
-                                std::max(lastDraw, draw.BasePlan->SubmissionId);
-                          }
-                        }
-                        if (!picaPresentationScheduler.ResolveDeferredDraws(
-                                lastDraw,
-                                [&](Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan
-                                        &plan) {
-                                  return Sm3dlNativeGame::
-                                      ResolveSm3dlPicaDeferredDrawPlan(
-                                          plan, &renderError);
-                                })) {
-                          return false;
-                        }
-                        guestCopyReferences = std::move(preCollectedGuestRefs);
-                        PinGpuCopyResources(lazySample);
-                        if (!picaPresentationScheduler.Execute(
-                                renderApi, lazySample, dependencyNamespace,
-                                Sm3dlNativeGame::
-                                    Sm3dlPicaPresentationExecutionKind::
-                                        DependencyFlush,
-                                false, &renderError)) {
-                          return false;
-                        }
-                        lastDependencyFlushNamespace = dependencyNamespace;
-                      }
-                      return renderApi.ReadPicaRawTextureCopyBytes(
-                          dependencyNamespace, completionId, afterDrawId,
-                          *physical, bytes, &renderError);
-                    };
-                    if (renderStream.InCommand() ||
-                        renderStream.CurrentMode() ==
-                            Sm3dlNativeGame::NativeRenderCommandStream::Mode::
-                                Inline) {
-                      return executeAndRead();
-                    }
-                    bool readOk = false;
-                    renderStream.Run([&] { readOk = executeAndRead(); });
-                    return readOk;
-                  });
-            }
-          }
+          ArmLazyRawCopyReadback(transfer);
         }
         if (transfer.SignalInterrupt) {
           if (!hostServices.SignalPicaInterrupt(

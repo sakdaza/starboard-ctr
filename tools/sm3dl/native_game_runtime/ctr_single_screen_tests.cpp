@@ -11489,6 +11489,105 @@ int main() {
                             "pure-2D fullscreen menu without 3D draws must keep Ui domain and never tag Atmosphere");
                     finishLowerPass();
                 }
+
+                // Wave 2B: descending stage fade-in curtain vs Pause dim scrim + LastUpperProbeMask().
+                {
+                    CtrWidescreenFilter bannerWf(q, view, 4.0F / 3.0F);
+                    CtrTitleProfile::UpperDialogTransform bannerTx{};
+                    bannerTx.Enabled = true;
+                    bannerTx.SrcLeft = 40.0F;
+                    bannerTx.SrcTop = 150.0F;
+                    bannerTx.SrcRight = 360.0F;
+                    bannerTx.SrcBottom = 230.0F;
+                    bannerTx.Scale = 0.66F;
+                    bannerTx.AnchorX = 200.0F;
+                    bannerTx.AnchorY = 190.0F;
+                    bannerTx.TargetX = 200.0F;
+                    bannerTx.TargetY = 200.0F;
+                    bannerWf.SetUpperDialogTransform(bannerTx);
+
+                    CtrTitleProfile::UpperDrawProbe probe{};
+                    probe.SrcLeft = 10.0F; probe.SrcTop = 10.0F;
+                    probe.SrcRight = 80.0F; probe.SrcBottom = 60.0F;
+                    probe.MinDrawWidth = 20.0F; probe.MaxDrawWidth = 60.0F;
+                    probe.MinDrawHeight = 10.0F; probe.MaxDrawHeight = 40.0F;
+                    probe.TexturedOnly = false;
+                    bannerWf.SetUpperDrawProbes(&probe, 1U);
+
+                    // Frame 0: opaque area-entry blackout (alpha=255) arms descending stage curtain.
+                    Require(bannerWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperFullQuad(true, 255U), &err), err);
+                    Require(bannerWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(bannerWf.LastUpperProbeMask() == 0U, "no upper probe hit on blackout frame");
+                    Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+
+                    // Frame 1: descending fade-in curtain (alpha=200 < 255) + textured area-entry
+                    // stage banner (240x52) + probe quad -> banner MUST transform at 0.66x on Frame 1,
+                    // must NOT latch UpperPauseDimActive, AND probe bit 0 must publish!
+                    auto makeStageBanner = [&]() {
+                        auto pkt = makeUpperSubRect(80.0F, 162.0F, 320.0F, 214.0F, false);
+                        pkt.Registers[0x080U] = 0x01U;
+                        return pkt;
+                    };
+                    const uint64_t txBefore = bannerWf.Stats().TransformedUpperDialogDraws;
+                    Require(bannerWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperFullQuad(true, 200U), &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeStageBanner(), &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperSubRect(20.0F, 20.0F, 60.0F, 40.0F, false), &err), err);
+                    Require(bannerWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(bannerWf.Stats().TransformedUpperDialogDraws == txBefore + 1U,
+                            "descending stage fade-in curtain must NOT block stage banner UpperDialogTransform on frame 1");
+                    Require(!bannerWf.UpperPauseDimActive(),
+                            "descending stage fade-in curtain with stage banner must not latch UpperPauseDimActive");
+                    Require(bannerWf.LastUpperProbeMask() == 1U,
+                            "LastUpperProbeMask must publish hit upper probe bitmask");
+                    Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+
+                    // Frame 2: curtain continues descending (alpha=140 < 200) with a CENTER-band
+                    // textured stage banner (240x66 at y=86..152, NOT a bottom band dialog!) ->
+                    // banner must transform via UpperDialogTransform centerActive on frame 2 too!
+                    auto makeCenterStageBanner = [&]() {
+                        auto pkt = makeUpperSubRect(80.0F, 86.0F, 320.0F, 152.0F, false);
+                        pkt.Registers[0x080U] = 0x01U;
+                        return pkt;
+                    };
+                    const uint64_t txBeforeF2 = bannerWf.Stats().TransformedUpperDialogDraws;
+                    Require(bannerWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperFullQuad(true, 140U), &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeCenterStageBanner(), &err), err);
+                    Require(bannerWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(bannerWf.Stats().TransformedUpperDialogDraws == txBeforeF2 + 1U,
+                            "continued descending stage fade-in curtain must keep transforming center stage banner");
+                    Require(!bannerWf.UpperPauseDimActive(),
+                            "continued descending stage fade-in curtain must not latch UpperPauseDimActive");
+                    Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+
+                    // Clear curtain on rendered 3D frame (no fade quad).
+                    Require(bannerWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(bannerWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+
+                    // Non-curtain Pause dim scrim (alpha=140 from 0.0) with a non-band center modal
+                    // MUST still block UpperDialogTransform and latch UpperPauseDimActive!
+                    const uint64_t txBeforePause = bannerWf.Stats().TransformedUpperDialogDraws;
+                    Require(bannerWf.SubmitDrawPacket(upperDraw, &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperFullQuad(true, 140U), &err), err);
+                    auto pauseModal = makeUpperSubRect(100.0F, 90.0F, 300.0F, 155.0F, false);
+                    pauseModal.Registers[0x080U] = 0x01U;
+                    Require(bannerWf.SubmitDrawPacket(pauseModal, &err), err);
+                    Require(bannerWf.SubmitDrawPacket(makeUpperSubRect(100.0F, 170.0F, 300.0F, 210.0F, false), &err), err);
+                    Require(bannerWf.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                    Require(bannerWf.Stats().TransformedUpperDialogDraws == txBeforePause,
+                            "Pause dim scrim (not descending from blackout) must still hold UpperDialogTransform");
+                    Require(bannerWf.UpperPauseDimActive(),
+                            "Pause dim scrim with modal must still latch UpperPauseDimActive");
+                    Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+                }
             }
         }
 

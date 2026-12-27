@@ -3767,6 +3767,79 @@ void TestDrawPacketCompactCowAndFrontendFastPath() {
     }
 }
 
+void TestPlanDepthPrepassUnblocked() {
+    constexpr uint32_t kTopColor = 0x1808CA00U;
+    constexpr uint32_t kTopDepth = 0x18200000U;
+    constexpr uint32_t kLowerColor = 0x18600000U;
+    constexpr uint32_t kLowerOut = 0x18650000U;
+
+    auto makeWorldDraw = [&](uint64_t id, uint8_t colorMask) {
+        Sm3dlPicaVulkanDrawPlan p{};
+        p.SubmissionId = id;
+        p.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        p.State.Framebuffer.DepthPhysicalAddress = kTopDepth;
+        p.State.Framebuffer.Width = 240U;
+        p.State.Framebuffer.Height = 400U;
+        p.State.Framebuffer.ColorFormat = 0U;
+        p.State.Framebuffer.DepthFormat = 3U;
+        p.State.OutputMerger.FragmentOperationMode = 0U;
+        p.State.OutputMerger.ColorWriteMask = colorMask;
+        p.State.OutputMerger.Depth.TestEnabled = true;
+        p.State.OutputMerger.Depth.WriteEnabled = true;
+        p.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunc::LessOrEqual;
+        p.State.OutputMerger.Stencil.TestEnabled = false;
+        p.State.OutputMerger.AlphaTest.Enabled = false;
+        p.State.OutputMerger.Blend.Enabled = false;
+        p.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOp::Copy;
+        p.FragmentShader.Source = "void main() { outColor = vec4(1.0); }";
+        return p;
+    };
+
+    Sm3dlPicaVulkanDrawPlan d0 = makeWorldDraw(10U, 0x7U);  // RGB-only opaque world draw
+    Sm3dlPicaVulkanDrawPlan d1 = makeWorldDraw(11U, 0x0U);  // color-mask-0 depth-only -> skip in prepass
+    Sm3dlPicaVulkanDrawPlan d2 = makeWorldDraw(12U, 0xFU);  // RGBA opaque world
+    Sm3dlPicaVulkanDrawPlan d3 = makeWorldDraw(13U, 0x7U);  // after top copy -> truncated
+
+    // Unrelated lower-screen transfer after draw 10 must NOT truncate top prepass.
+    Sm3dlPicaDisplayTransferSubmission lowerXfer{};
+    lowerXfer.AfterDrawSubmissionId = 10U;
+    lowerXfer.InputPhysicalAddress = kLowerColor;
+    lowerXfer.OutputPhysicalAddress = kLowerOut;
+    lowerXfer.Transfer.InputSize = (320U << 16U) | 240U;
+    lowerXfer.Transfer.OutputSize = (320U << 16U) | 240U;
+
+    // Unrelated lower-screen memory fill before draw 12 must NOT truncate top prepass.
+    Sm3dlPicaMemoryFillSubmission lowerFill{};
+    lowerFill.BeforeDrawSubmissionId = 12U;
+    lowerFill.StartPhysicalAddress = kLowerColor;
+    lowerFill.EndPhysicalAddress = kLowerColor + 0x10000U;
+
+    // Top-target raw copy after draw 12 MUST truncate before draw 13.
+    Sm3dlPicaDisplayTransferSubmission topCopy{};
+    topCopy.AfterDrawSubmissionId = 12U;
+    topCopy.InputPhysicalAddress = kTopColor;
+    topCopy.OutputPhysicalAddress = 0x18500000U;
+    topCopy.Transfer.TextureCopyBytes = 240U * 400U * 4U;
+
+    const std::array<Sm3dlPicaDisplayTransferSubmission, 2> xfers{lowerXfer, topCopy};
+    const std::array<Sm3dlPicaMemoryFillSubmission, 1> fills{lowerFill};
+
+    Sm3dlPicaVisualFrameViewSample sample{};
+    sample.TopTransfer.InputPhysicalAddress = kTopColor;
+    sample.Draws.push_back({.BasePlan = &d0});
+    sample.Draws.push_back({.BasePlan = &d1});
+    sample.Draws.push_back({.BasePlan = &d2});
+    sample.Draws.push_back({.BasePlan = &d3});
+    sample.DisplayTransfers = xfers;
+    sample.MemoryFills = fills;
+
+    std::vector<uint32_t> prepass;
+    const size_t at = PlanSm3dlPicaDepthPrepassForTesting(sample, prepass);
+    Require(at == 0U && prepass.size() == 2U && prepass[0] == 0U && prepass[1] == 2U,
+            "PlanDepthPrepass must ignore unrelated lower transfers/fills, allow RGB-only 0x7 draws, "
+            "skip ColorWriteMask==0 draws, and still truncate at top-target copies");
+}
+
 } // namespace
 
 int main() {
@@ -3780,6 +3853,7 @@ int main() {
     TestIncrementalDrawStateAndFloat24SimdEquivalence();
     TestSmallResourceVectorAndOverrideMaskEquivalence();
     TestDrawPacketCompactCowAndFrontendFastPath();
+    TestPlanDepthPrepassUnblocked();
     std::puts("sm3dl_pica_draw_copy_equivalence_tests: ok");
     return 0;
 }

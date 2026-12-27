@@ -723,6 +723,15 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // Needs SetGpuRawTextureCopies and a backend that resolves
     // PicaDisplayTransferView::InputCopyReferences (deko3d).
     void SetGpuRawCopyDisplayTransfers(bool enabled) noexcept { mGpuRawCopyDisplayTransfers = enabled; }
+    [[nodiscard]] bool HasRawCopyProducers() const noexcept {
+        return mHasRawCopyProducers.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t RawCopyCaptureCount() const noexcept {
+        return mRawCopyCaptures.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t RawCopyB2lCaptureCount() const noexcept {
+        return mRawCopyB2lCaptures.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool DefersGpuBackedDisplayTransfers() const noexcept {
         return mDeferGpuBackedDisplayTransfers;
     }
@@ -1188,11 +1197,13 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
         uint64_t AfterDrawSubmissionId = 0;
         uint32_t MinAddress = 0;
         uint64_t MaxEnd = 0;
+        bool OutputLinear = false;
         std::vector<RawCopySpan> Owned;
 
         bool operator==(const RawCopyProducer& other) const noexcept {
             return CompletionId == other.CompletionId &&
                    AfterDrawSubmissionId == other.AfterDrawSubmissionId &&
+                   OutputLinear == other.OutputLinear &&
                    Owned.size() == other.Owned.size() &&
                    std::equal(Owned.begin(), Owned.end(), other.Owned.begin(),
                               [](const RawCopySpan& a, const RawCopySpan& b) {
@@ -1237,7 +1248,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool RegisterRawCopyProducer(uint64_t completionId,
                                  uint64_t afterDrawSubmissionId,
                                  std::span<const RawCopySpan> destinations,
-                                 std::string* error);
+                                 std::string* error,
+                                 bool outputLinear = false);
     void InvalidateRawCopyOwnership(uint32_t physicalAddress,
                                     size_t byteCount);
     void RefreshRawCopySpanCache();
@@ -1346,6 +1358,8 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     mutable std::mutex mPendingMutex;
     std::atomic<bool> mHasPending{false};
     std::atomic<bool> mHasRawCopyProducers{false};
+    std::atomic<uint64_t> mRawCopyCaptures{0U};
+    std::atomic<uint64_t> mRawCopyB2lCaptures{0U};
     std::vector<Sm3dlPicaHardwareRegisterWrite> mHardwareWrites;
     std::vector<Sm3dlPicaDrawSubmission> mStagedDraws;
     std::vector<Sm3dlPicaDrawSubmission> mPendingDraws;

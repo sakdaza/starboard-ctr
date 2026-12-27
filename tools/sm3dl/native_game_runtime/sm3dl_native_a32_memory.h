@@ -223,6 +223,20 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         }
         return group[guestPage & FastGroupPageMask].WriteGeneration;
     }
+    // Fast read-only query of one 4 KiB guest page's WriteGeneration (0 if
+    // untracked, unmapped, or if writable pointers have escaped).
+    [[nodiscard]] uint64_t FastPageWriteGeneration(size_t guestPage) const noexcept {
+        if (!mRangeVersionsValid || !mEscapedWritePointers.empty() ||
+            guestPage >= PageCount) [[unlikely]] {
+            return 0U;
+        }
+        const FastPage* group =
+            mFastPageGroups[guestPage >> (FastGroupShift - PageShift)].get();
+        if (group == nullptr) [[unlikely]] {
+            return 0U;
+        }
+        return group[guestPage & FastGroupPageMask].WriteGeneration;
+    }
     [[nodiscard]] bool HasDeferredWrites() const noexcept {
         return !mDeferredWrites.empty();
     }
@@ -252,8 +266,12 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     // The reader owns the immutable producer until its last range is consumed
     // or overwritten. All ranges are validated before publishing any write.
     using DeferredRead = std::function<bool(uint32_t, std::span<uint8_t>)>;
+    using DeferredBatchRead = std::function<bool(
+        std::span<const std::pair<uint32_t, std::span<uint8_t>>>)>;
     bool DeferWrites(std::span<const std::pair<uint32_t, size_t>> ranges,
                      DeferredRead reader);
+    bool DeferWritesBatch(std::span<const std::pair<uint32_t, size_t>> ranges,
+                          DeferredBatchRead reader);
     bool MaterializeDeferredWrites() const;
     // Synchronous, read-only view: callers must finish consuming it before
     // executing guest code, device work, or another memory operation.
@@ -866,7 +884,11 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         uint32_t Address = 0;
         size_t Size = 0;
         std::shared_ptr<const DeferredRead> Reader;
+        std::shared_ptr<const DeferredBatchRead> BatchReader;
     };
+    bool DeferWritesInternal(std::span<const std::pair<uint32_t, size_t>> ranges,
+                             std::shared_ptr<const DeferredRead> reader,
+                             std::shared_ptr<const DeferredBatchRead> batchReader);
     mutable std::vector<DeferredWrite> mDeferredWrites;
     mutable std::vector<size_t> mDeferredPages;
     // Top-3 largest mapped regions (sorted descending by byte size) packed into

@@ -6602,6 +6602,109 @@ int main() {
             "ApplyPicaDrsCasAttenuation scales Sharpening even with Color grading Off");
     Require(sizeof(Fast::Deko3d::kScanoutPostFragmentDksh) <= 12288U,
             "kScanoutPostFragmentDksh stays strictly within 12,288 B Maxwell L1 I-cache limit");
+
+    // Wave 2B: SecondaryLowerScreen >= latch, PiP corner scale cap + hysteresis,
+    // mPostRepaint pre-repaint defer & offscreen target skip, sub-rect MSAA
+    // resolve, MSAA cutout alphaToCoverage, and rebuilt DKSH audit.
+    {
+      // Dedicated 240x320 lower target (minimap): targetHeight == outputHeight == 320.
+      Require(ShouldLatchPicaSecondaryLowerScreen(false, 320U, 320U) &&
+                  ShouldLatchPicaSecondaryLowerScreen(false, 320U, 400U) &&
+                  !ShouldLatchPicaSecondaryLowerScreen(true, 320U, 320U) &&
+                  !ShouldLatchPicaSecondaryLowerScreen(false, 400U, 400U) &&
+                  !ShouldLatchPicaSecondaryLowerScreen(false, 320U, 256U),
+              "ShouldLatchPicaSecondaryLowerScreen must latch 240x320 dedicated lower targets (>=)");
+
+      // Tiny corner PiP (< 0.25F height) caps at 1.5x; compact panel (< 0.45F) caps at 2.0x;
+      // full map / centered overlay (>= 0.45F) restores full allocScale (4.5x).
+      Require(std::fabs(ResolvePicaSecondaryLowerScale(4.5F, true, false, 0.20F, 0.0F, 1.0F) - 1.5F) < 0.001F &&
+                  std::fabs(ResolvePicaSecondaryLowerScale(4.5F, true, false, 0.0F, 0.20F, 1.0F) - 1.5F) < 0.001F &&
+                  std::fabs(ResolvePicaSecondaryLowerScale(4.5F, true, false, 0.35F, 0.0F, 1.0F) - 2.0F) < 0.001F &&
+                  std::fabs(ResolvePicaSecondaryLowerScale(4.5F, true, true, 0.80F, 0.0F, 1.0F) - 4.5F) < 0.001F &&
+                  std::fabs(ResolvePicaSecondaryLowerScale(1.0F, true, false, 0.20F, 0.0F, 1.0F) - 1.0F) < 0.001F,
+              "ResolvePicaSecondaryLowerScale must cap tiny PiP minimap to 1.5x and restore allocScale for full map");
+
+      // Hysteresis: non-presented execute steps (!present) keep recent PiP scale for <= 4 frames
+      // without bouncing back to 2.0x; presenting a large overlay immediately restores allocScale.
+      uint64_t lastPresentFrame = 0U;
+      float frameMaxScale = 0.0F;
+      float desired = 2.0F;
+      UpdatePicaSecondaryDesiredScale(4.5F, true, false, 0.20F, 0.0F, 1.0F, 10U,
+                                      lastPresentFrame, frameMaxScale, desired);
+      Require(std::fabs(desired - 1.5F) < 0.001F && lastPresentFrame == 10U,
+              "PiP corner present latches desired scale to 1.5x");
+      for (uint64_t f = 11U; f <= 14U; ++f) {
+        UpdatePicaSecondaryDesiredScale(4.5F, false, false, 0.0F, 0.0F, 1.0F, f,
+                                        lastPresentFrame, frameMaxScale, desired);
+        Require(std::fabs(desired - 1.5F) < 0.001F,
+                "non-presented frames within hysteresis window must not bounce PiP scale to 2.0x");
+      }
+      UpdatePicaSecondaryDesiredScale(4.5F, false, false, 0.0F, 0.0F, 1.0F, 15U,
+                                      lastPresentFrame, frameMaxScale, desired);
+      Require(std::fabs(desired - 2.0F) < 0.001F,
+              "after >4 hidden frames desired scale settles cleanly to hidden cap 2.0x");
+      UpdatePicaSecondaryDesiredScale(4.5F, true, true, 0.75F, 0.0F, 1.0F, 16U,
+                                      lastPresentFrame, frameMaxScale, desired);
+      Require(std::fabs(desired - 4.5F) < 0.001F,
+              "full map overlay immediately restores full allocScale");
+
+      // Post-repaint: defer Pass #1 pre-repaint FXAA on primary top target and
+      // never allocate/run FXAA on offscreen intermediate targets.
+      Require(IsFullViewportPicaCopyRepaint(true, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U) &&
+                  !IsFullViewportPicaCopyRepaint(false, 1U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U) &&
+                  !IsFullViewportPicaCopyRepaint(true, 2U, 0.0F, 0.0F, 240.0F, 400.0F, 240U, 400U) &&
+                  !IsFullViewportPicaCopyRepaint(true, 1U, 0.0F, 0.0F, 120.0F, 200.0F, 240U, 400U),
+              "IsFullViewportPicaCopyRepaint must match only single-texture fullscreen copy repaints");
+      Require(ShouldDeferPicaPostPassUntilRepaint(true, false, 101U, 100U) &&
+                  ShouldDeferPicaPostPassUntilRepaint(true, false, 102U, 100U) &&
+                  !ShouldDeferPicaPostPassUntilRepaint(true, false, 103U, 100U) &&
+                  !ShouldDeferPicaPostPassUntilRepaint(true, true, 101U, 100U) &&
+                  !ShouldDeferPicaPostPassUntilRepaint(false, false, 101U, 100U),
+              "ShouldDeferPicaPostPassUntilRepaint must defer Pass #1 pre-repaint FXAA only before repaint within window");
+      Require(ShouldSkipOffscreenPicaPostPass(true, false, true, false) &&
+                  ShouldSkipOffscreenPicaPostPass(true, false, false, true) &&
+                  !ShouldSkipOffscreenPicaPostPass(true, true, true, true) &&
+                  !ShouldSkipOffscreenPicaPostPass(false, false, true, true) &&
+                  !ShouldSkipOffscreenPicaPostPass(true, false, false, false),
+              "ShouldSkipOffscreenPicaPostPass must skip offscreen intermediate targets under mPostRepaint");
+
+      // Sub-rect shader MSAA color resolve & cutout alpha-to-coverage guards.
+      Require(ShouldUseSubRectShaderMsaaResolve(720U, 1280U, 1080U, 1920U, 4U) &&
+                  !ShouldUseSubRectShaderMsaaResolve(1080U, 1920U, 1080U, 1920U, 4U) &&
+                  !ShouldUseSubRectShaderMsaaResolve(720U, 1280U, 1080U, 1920U, 1U),
+              "ShouldUseSubRectShaderMsaaResolve must trigger only when MSAA > 1 and DRS content < alloc");
+      using Fast::Renderer3ds::PicaCompareFunction;
+      Require(ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
+                  ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0x7U, true, PicaCompareFunction::GreaterOrEqual, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(1U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, true, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, false, PicaCompareFunction::Greater, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::NotEqual, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, true, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, true, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 3U),
+              "ShouldEnablePicaMsaaAlphaToCoverage must activate only for 3D non-blended Greater/GE alpha-tested MSAA draws");
+
+      // DKSH binary header verification (magic, 0 scratch, GPR/size limits).
+      auto checkDksh = [](const uint8_t* data, size_t size, size_t maxBytes, uint32_t maxGprs, const char* name) {
+        Require(size >= 128U && size <= maxBytes, name);
+        Require(data[0] == 'D' && data[1] == 'K' && data[2] == 'S' && data[3] == 'H', name);
+        uint32_t progOff = 0U;
+        std::memcpy(&progOff, data + 0x1CU, sizeof(progOff));
+        Require(progOff + 0x20U <= size, name);
+        uint32_t numGprs = 0U, scratchLo = 0U, scratchHi = 0U;
+        std::memcpy(&numGprs, data + progOff + 0x10U, sizeof(numGprs));
+        std::memcpy(&scratchLo, data + progOff + 0x18U, sizeof(scratchLo));
+        std::memcpy(&scratchHi, data + progOff + 0x1CU, sizeof(scratchHi));
+        Require(numGprs <= maxGprs && scratchLo == 0U && scratchHi == 0U, name);
+      };
+      checkDksh(Fast::Deko3d::kScanoutPostFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostFragmentDksh),
+                12288U, 48U, "kScanoutPostFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutColorResolveFragmentDksh, sizeof(Fast::Deko3d::kScanoutColorResolveFragmentDksh),
+                4096U, 32U, "kScanoutColorResolveFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh, sizeof(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh),
+                65536U, 96U, "kScanoutXbrzFreescaleFragmentDksh limits");
+    }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;

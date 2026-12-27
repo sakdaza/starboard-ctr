@@ -307,9 +307,10 @@ void main() {
     float maxAlphaD = (alphaFloor < 0.5)
                           ? max(max(max(abs(E.a - B.a), abs(E.a - D.a)),
                                     max(abs(E.a - F.a), abs(E.a - H.a))),
-                                abs(E.a - diagTap.a))
+                                max(max(abs(E.a - A.a), abs(E.a - C.a)),
+                                    max(abs(E.a - G.a), abs(E.a - I.a))))
                           : 0.0;
-    float contrast = max(maxD, maxAlphaD * 1.5);
+    float contrast = max(maxD, maxAlphaD * 2.0);
     float edgeWeight = max(smoothstep(0.08, 0.25, contrast),
                            maxBlendRatio * smoothstep(0.04, 0.14, contrast));
     resPm = mix(bilinPm, resPm, edgeWeight);
@@ -318,7 +319,10 @@ void main() {
     if (alphaFloor > 0.5) {
         res = resPm;
     } else if (resPm.a >= 0.002) {
-        res = vec4(resPm.rgb / resPm.a, resPm.a);
+        float sharpA = clamp((resPm.a - 0.12) * (1.0 / 0.76), 0.0, 1.0);
+        float cutoutMix = smoothstep(0.65, 0.88, maxAlphaD);
+        float finalA = mix(resPm.a, sharpA, cutoutMix);
+        res = vec4(resPm.rgb / resPm.a, finalA);
     } else {
         vec3 bleedSum = A.rgb * A.a + B.rgb * B.a + C.rgb * C.a +
                         D.rgb * D.a + E.rgb * E.a + F.rgb * F.a +

@@ -69,6 +69,7 @@ constexpr uint64_t kScanoutBloomBlurFragmentKey = 0xDE0C3D5CA000000AULL;
 constexpr uint64_t kScanoutAoFragmentKey = 0xDE0C3D5CA000000BULL;
 constexpr uint64_t kScanoutXbrzFreescaleFragmentKey = 0xDE0C3D5CA000000CULL;
 constexpr uint64_t kScanoutDepthResolveFragmentKey = 0xDE0C3D5CA000000DULL;
+constexpr uint64_t kScanoutColorResolveFragmentKey = 0xDE0C3D5CA000000EULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -344,6 +345,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutXbrzFreescaleFragmentKey, std::span<const uint8_t>(kScanoutXbrzFreescaleFragmentDksh));
     mScanoutDepthResolveFragment = mShaders.Embedded(
         kScanoutDepthResolveFragmentKey, std::span<const uint8_t>(kScanoutDepthResolveFragmentDksh));
+    mScanoutColorResolveFragment = mShaders.Embedded(
+        kScanoutColorResolveFragmentKey, std::span<const uint8_t>(kScanoutColorResolveFragmentDksh));
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
     Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu xbrz %s",
@@ -358,15 +361,18 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 mCullInvert ? 1 : 0, mFlipY ? 1 : 0, mPicaLean ? 1 : 0);
 }
 
-void GfxRenderingAPIDeko3d::BindMultisampleMode(uint8_t samples) {
+void GfxRenderingAPIDeko3d::BindMultisampleMode(uint8_t samples, bool alphaToCoverage) {
     const uint8_t normalized = (samples == 8U || samples == 4U || samples == 2U) ? samples : 1U;
-    if (mDrawState.MultisampleValid && mDrawState.MultisampleSamples == normalized) {
+    const bool effectiveA2c = normalized > 1U && alphaToCoverage;
+    if (mDrawState.MultisampleValid && mDrawState.MultisampleSamples == normalized &&
+        mDrawState.MultisampleAlphaToCoverage == effectiveA2c) {
         return;
     }
-    const DkMultisampleState ms = Deko3d::MakeDkMultisampleState(normalized);
+    const DkMultisampleState ms = Deko3d::MakeDkMultisampleState(normalized, effectiveA2c);
     dkCmdBufBindMultisampleState(mDevice.Cmd(), &ms);
     mDrawState.MultisampleValid = true;
     mDrawState.MultisampleSamples = normalized;
+    mDrawState.MultisampleAlphaToCoverage = effectiveA2c;
 }
 
 void GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot(void* user, char* outBuf, size_t outBufSize) {
@@ -562,12 +568,105 @@ void GfxRenderingAPIDeko3d::ActivatePicaTargetMsaa(PicaTarget& target, PicaDepth
     }
 }
 
+bool GfxRenderingAPIDeko3d::ResolvePicaColorMsaaSubRect(PicaTarget& target, uint32_t resolveW, uint32_t resolveH) {
+    if (mScanoutVertex == nullptr || mScanoutColorResolveFragment == nullptr || target.MsaaSamples <= 1U ||
+        target.MsaaMemory == nullptr || target.Memory == nullptr || resolveW == 0U || resolveH == 0U) {
+        return false;
+    }
+    const uint32_t msaaSlot = mTargets.EnsureColorMsaaSampleSlot(target);
+    if (msaaSlot >= PicaResources::kMaxImages) {
+        return false;
+    }
+    const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
+    if (params.Cpu == nullptr) {
+        return false;
+    }
+    const std::array<float, 4> resolveParams{static_cast<float>(target.MsaaSamples), 0.0F, 0.0F, 0.0F};
+    std::memcpy(params.Cpu, resolveParams.data(), sizeof(resolveParams));
+
+    DkCmdBuf cmd = mDevice.Cmd();
+    const Deko3d::PicaPostFxBarrierPlan preResolve =
+        Deko3d::PlanPicaPostFxBarrier(mResources.TakeDescriptorWritten(), mShaders.TakeCodeWritten());
+    if (preResolve.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(preResolve.Mode), preResolve.Flags);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+
+    BindMultisampleMode(1U);
+    const DkImageView* colors[] = {&target.ColorView};
+    dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+    const DkScissor whole = {0U, 0U, resolveW, resolveH};
+    dkCmdBufSetScissors(cmd, 0, &whole, 1);
+    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(resolveW), static_cast<float>(resolveH));
+
+    DkRasterizerState rasterizer;
+    dkRasterizerStateDefaults(&rasterizer);
+    rasterizer.cullMode = DkFace_None;
+    dkCmdBufBindRasterizerState(cmd, &rasterizer);
+    DkDepthStencilState depthStencil;
+    dkDepthStencilStateDefaults(&depthStencil);
+    depthStencil.depthTestEnable = 0;
+    depthStencil.depthWriteEnable = 0;
+    depthStencil.stencilTestEnable = 0;
+    dkCmdBufBindDepthStencilState(cmd, &depthStencil);
+    DkColorState colorState;
+    dkColorStateDefaults(&colorState);
+    dkCmdBufBindColorState(cmd, &colorState);
+    DkColorWriteState writeState;
+    dkColorWriteStateDefaults(&writeState);
+    dkCmdBufBindColorWriteState(cmd, &writeState);
+    dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
+    dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+
+    const DkShader* shaders[] = {mScanoutVertex, mScanoutColorResolveFragment};
+    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, DK_UNIFORM_BUF_ALIGNMENT);
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(msaaSlot, mNearestClampSampler));
+    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+    mDevice.NoteRenderTargetWrite();
+    if (target.HwCompressed) {
+        mDevice.NoteCompressedTargetWrite();
+    }
+
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    mDevice.ClearRenderTargetDirty();
+    mDevice.ClearCompressedTargetDirty();
+    target.MsaaColorDirty = false;
+    target.Pending1xColorClear = false;
+    mTargets.NoteMsaaResolve();
+    mDevice.Checkpoint("msaa.resolve.subrect", resolveW, resolveH);
+
+    const bool swizzleSet = mDrawState.ViewportSwizzleSet;
+    mBoundTarget = nullptr;
+    mBoundDepth = nullptr;
+    mBoundTargetIsMsaa = false;
+    mBoundDepthIsMsaa = false;
+    mDrawState.Reset();
+    mDrawState.ViewportSwizzleSet = swizzleSet;
+    return true;
+}
+
 bool GfxRenderingAPIDeko3d::ResolvePicaTargetMsaaIfDirty(PicaTarget& target, bool exitMsaa, bool fullExtent) {
     bool resolved = false;
     bool rebound = false;
     if (target.MsaaColorDirty || target.Pending1xColorClear) {
         MarkDrawRun();
-        resolved = mTargets.ResolveMsaaIfDirty(target, fullExtent, &rebound);
+        const uint32_t resolveW = fullExtent ? target.Alloc.Width
+                                             : std::min(target.Extent.Width > 0U ? target.Extent.Width : target.Alloc.Width,
+                                                        target.Alloc.Width);
+        const uint32_t resolveH = fullExtent ? target.Alloc.Height
+                                             : std::min(target.Extent.Height > 0U ? target.Extent.Height : target.Alloc.Height,
+                                                        target.Alloc.Height);
+        if (target.MsaaColorDirty &&
+            Deko3d::ShouldUseSubRectShaderMsaaResolve(resolveW, resolveH, target.Alloc.Width, target.Alloc.Height,
+                                                      target.MsaaSamples) &&
+            ResolvePicaColorMsaaSubRect(target, resolveW, resolveH)) {
+            resolved = true;
+        } else {
+            resolved = mTargets.ResolveMsaaIfDirty(target, fullExtent, &rebound);
+        }
     }
     if (rebound) {
         mBoundTarget = nullptr;
@@ -596,7 +695,7 @@ bool GfxRenderingAPIDeko3d::ResolvePicaTargetMsaaIfDirty(PicaTarget& target, boo
     return resolved;
 }
 
-void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* depth) {
+void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* depth, bool alphaToCoverage) {
     const bool wantMsaa =
         target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
         (depth == nullptr || (depth->MsaaSamples == target.MsaaSamples && depth->MsaaMemory != nullptr));
@@ -717,10 +816,10 @@ void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* 
         }
         if (mBoundTarget == &target && mBoundDepth == depth && mBoundTargetIsMsaa == wantMsaa &&
             mBoundDepthIsMsaa == wantMsaa) {
-            BindMultisampleMode(samples);
+            BindMultisampleMode(samples, alphaToCoverage);
             return;
         }
-        BindMultisampleMode(samples);
+        BindMultisampleMode(samples, alphaToCoverage);
         const DkImageView* colors[] = {wantMsaa ? &target.ColorMsaaView : &target.ColorView};
         const DkImageView* depthView = wantMsaa ? &depth->DepthMsaaView : &depth->DepthView;
         dkCmdBufBindRenderTargets(mDevice.Cmd(), colors, 1, depthView);
@@ -732,10 +831,10 @@ void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* 
     }
     if (mBoundTarget == &target && mBoundTargetIsMsaa == wantMsaa &&
         (mBoundDepth == nullptr || mBoundDepthIsMsaa == wantMsaa)) {
-        BindMultisampleMode(samples);
+        BindMultisampleMode(samples, alphaToCoverage);
         return;
     }
-    BindMultisampleMode(samples);
+    BindMultisampleMode(samples, alphaToCoverage);
     const DkImageView* colors[] = {wantMsaa ? &target.ColorMsaaView : &target.ColorView};
     dkCmdBufBindRenderTargets(mDevice.Cmd(), colors, 1, nullptr);
     mBoundTarget = &target;
@@ -1577,18 +1676,22 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     } else if (hasCopiedTextures) {
         mDrawState.TexturesValid = false;
     }
-    // config/post_repaint: a full-viewport copy repaint over a picture that
-    // already had the pass hides the pass (MSR); re-arm it so it runs on the
-    // repainted picture at the next HUD draw (or at the HUD-less transfer).
+    // config/post_repaint: a full-viewport copy repaint over a 3D target
+    // replaces the pre-repaint picture; record the repaint so pre-repaint
+    // ApplyTargetFxaa is skipped on steady-state frames and runs once after
+    // the repaint at the next HUD draw (or at the HUD-less transfer).
     const bool repaintScene =
         mPostRepaint && hasCopiedTextures && FramePostPassActive() &&
-        Deko3d::RepaintsPassedPicaScene(anyCopyReference, draw.Textures.size(), draw.ViewportX, draw.ViewportY,
-                                        draw.ViewportWidth, draw.ViewportHeight, draw.FramebufferWidth,
-                                        draw.FramebufferHeight, target->Saw3dDrawSinceClear,
-                                        target->FxaaAppliedSinceClear);
+        target->Saw3dDrawSinceClear &&
+        Deko3d::IsFullViewportPicaCopyRepaint(anyCopyReference, draw.Textures.size(), draw.ViewportX, draw.ViewportY,
+                                              draw.ViewportWidth, draw.ViewportHeight, draw.FramebufferWidth,
+                                              draw.FramebufferHeight);
     if (repaintScene) {
+        const bool wasPassed = target->FxaaAppliedSinceClear;
+        target->RepaintedSinceClear = true;
+        target->LastRepaintFrame = mDevice.Frame();
         target->FxaaAppliedSinceClear = false;
-        if (mPostRepaintLogs < 2U) [[unlikely]] {
+        if (wasPassed && mPostRepaintLogs < 2U) [[unlikely]] {
             ++mPostRepaintLogs;
             Deko3d::Log("pica: remaster pass re-armed by a full-viewport copy repaint (target %ux%u)",
                         target->Extent.Width, target->Extent.Height);
@@ -1629,7 +1732,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     ++mCounters.PicaDrawsPrepared;
     mDevice.Checkpoint("prepare", mCalls.Draws, draw.VertexCount);
     if (RecordPicaDraw(draw, program, merger, *target, depth, anyCopyReference, copySourceUnprocessed3d,
-                       needFxaaClass, is2dUi, noColorShader, repaintScene)) {
+                       needFxaaClass, is2dUi, noColorShader, repaintScene, colorKey.Namespace)) {
         ++mCounters.PicaDrawsIssued;
     }
     mDevice.Checkpoint("draw", mCalls.Draws, draw.VertexCount);
@@ -1644,7 +1747,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                            const Deko3d::PicaOutputMergerPlan& merger,
                                            PicaTarget& target, PicaDepthTarget* depth, bool anyCopyReference,
                                            bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
-                                           bool noColorShader, bool repaintsPassedScene) {
+                                           bool noColorShader, bool repaintsPassedScene, uint64_t targetNamespace) {
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
@@ -1892,15 +1995,25 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             target.PostArmedByComposite = true;
             ++mCounters.PicaPostCompositeArms;
         } else if (repaintsPassedScene) {
-            // The repaint is the scene itself (config/post_repaint): the
-            // re-armed pass runs after it, at the next HUD draw.
+            // The repaint is a fullscreen 2D textured quad replacing the scene
+            // (config/post_repaint): exit MSAA so it renders directly into 1x
+            // Color without wasting 2x-4x fillrate or a second MSAA resolve.
+            if (target.MsaaActive) {
+                ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
+            }
         } else if (is2dUi && !(mPostRepaint && anyCopyReference) &&
                    !Deko3d::IsPicaPostProcessDrawForFxaa(draw, merger.ColorMask, anyCopyReference,
                                                          viewport.X, viewport.Y, viewport.Width, viewport.Height,
                                                          dkScissor.width, dkScissor.height,
                                                          target.Extent.Width, target.Extent.Height)) {
             const bool needMsaaSplit = target.MsaaActive && target.Saw3dDrawSinceClear;
+            const bool deferPostForRepaint = Deko3d::ShouldDeferPicaPostPassUntilRepaint(
+                mPostRepaint, target.RepaintedSinceClear, mDevice.Frame(), target.LastRepaintFrame);
+            const bool skipOffscreenPost = Deko3d::ShouldSkipOffscreenPicaPostPass(
+                mPostRepaint, target.HasPrimaryTopTransfer, target.PostArmedByComposite,
+                mTargets.HasPrimaryTopTargetInNamespace(targetNamespace));
             const bool needPostPass =
+                !deferPostForRepaint && !skipOffscreenPost &&
                 PicaPostPassDue(target.Saw3dDrawSinceClear, target.FxaaAppliedSinceClear, FramePostPassActive());
             if (needMsaaSplit) {
                 ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
@@ -1926,10 +2039,19 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     DkCmdBuf cmd = mDevice.Cmd();
     FlushPicaInvalidations();
     mDevice.Checkpoint("draw.barrier");
-    if (depth == nullptr || (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr))) {
-        BindPicaTarget(target, nullptr);
+    const bool bindDepthless = depth == nullptr || (depthStencilInert && (mBoundTarget != &target || mBoundDepth == nullptr));
+    const uint8_t effectiveDrawSamples =
+        (target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
+         (bindDepthless || (depth->MsaaSamples == target.MsaaSamples && depth->MsaaMemory != nullptr)))
+            ? target.MsaaSamples
+            : 1U;
+    const bool wantAlphaToCoverage = Deko3d::ShouldEnablePicaMsaaAlphaToCoverage(
+        effectiveDrawSamples, draw.DepthOnly, merger.ColorMask, draw.AlphaTestEnabled,
+        draw.AlphaCompare, merger.BlendEnable, is2dUi, draw.FragmentOperationMode);
+    if (bindDepthless) {
+        BindPicaTarget(target, nullptr, wantAlphaToCoverage);
     } else {
-        BindPicaTarget(target, depth);
+        BindPicaTarget(target, depth, wantAlphaToCoverage);
         if (!depthStencilInert) {
             depth->DepthClearValid = false;
         }
@@ -2603,7 +2725,8 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
             ResolvePicaTargetMsaaIfDirty(*dstTarget, /*exitMsaa=*/true, /*fullExtent=*/true);
         }
     }
-    if (!mTargets.CaptureRawCopy(transfer, rawTargets, std::move(plan), &why)) {
+    bool rawCopyTargetRebound = false;
+    if (!mTargets.CaptureRawCopy(transfer, rawTargets, std::move(plan), &rawCopyTargetRebound, &why)) {
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("raw copy failed: %s", why.c_str());
         }
@@ -2612,7 +2735,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaRawTextureCopy(const GfxNativePicaDisplayT
         }
         return false;
     }
-    if (!rawTargets.RetiredTargets.empty()) {
+    if (rawCopyTargetRebound || !rawTargets.RetiredTargets.empty()) {
         mBoundTarget = nullptr;
         mBoundDepth = nullptr;
         mBoundTargetIsMsaa = false;
@@ -2855,17 +2978,27 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
                 mDrawState.ScissorValid = false;
             }
         }
-    } else if (!source->HasPrimaryTopTransfer &&
-               plan.OutputHeight <= 320U && key->Height > plan.OutputHeight) {
+    } else if (Deko3d::ShouldLatchPicaSecondaryLowerScreen(
+                   source->HasPrimaryTopTransfer, plan.OutputHeight, key->Height)) {
         source->SecondaryLowerScreen = true;
         source->DynamicEligible = false;
         mTargets.ReleaseTargetMsaa(*source);
     }
     if (source->SecondaryLowerScreen) {
-        source->SecondaryDesiredScale = Deko3d::ResolvePicaSecondaryLowerScale(
+        float cropHeightFraction = 1.0F;
+        if (transfer.ScanoutSourceWidth > 0.0F && transfer.ScanoutSourceHeight > 0.0F && plan.OutputWidth > 0U) {
+            cropHeightFraction = std::clamp(
+                transfer.ScanoutSourceWidth / static_cast<float>(plan.OutputWidth), 0.05F, 1.0F);
+        } else if (transfer.ScanoutCropWidth > 0U && transfer.ScanoutCropHeight > 0U && plan.OutputWidth > 0U) {
+            cropHeightFraction = std::clamp(
+                static_cast<float>(transfer.ScanoutCropWidth) / static_cast<float>(plan.OutputWidth), 0.05F, 1.0F);
+        }
+        Deko3d::UpdatePicaSecondaryDesiredScale(
             source->Alloc.Scale, transfer.Present,
             transfer.PresentationMode == GfxNativePicaPresentationMode::CenteredOverlay,
-            transfer.PresentRectHeight);
+            transfer.PresentRectHeight, transfer.PictureInPictureHeightFraction, cropHeightFraction,
+            mDevice.Frame(), source->SecondaryLastPresentFrame, source->SecondaryFrameMaxPresentScale,
+            source->SecondaryDesiredScale);
     }
     const bool allowSubRectDirect =
         source->SecondaryLowerScreen && !source->HasPrimaryTopTransfer;

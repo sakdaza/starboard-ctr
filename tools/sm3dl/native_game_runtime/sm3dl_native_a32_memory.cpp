@@ -1385,7 +1385,8 @@ void NativeA32Memory::DiscardDeferredWrites(uint32_t address, size_t size) const
         const uint64_t writeEnd = uint64_t{write.Address} + write.Size;
         if (write.Address < address && writeEnd > end) {
             DeferredWrite right{static_cast<uint32_t>(end),
-                                static_cast<size_t>(writeEnd - end), write.Reader};
+                                static_cast<size_t>(writeEnd - end),
+                                write.Reader, write.BatchReader};
             write.Size = address - write.Address;
             mDeferredWrites.insert(mDeferredWrites.begin() + index + 1, std::move(right));
             break;
@@ -1405,7 +1406,23 @@ void NativeA32Memory::DiscardDeferredWrites(uint32_t address, size_t size) const
 
 bool NativeA32Memory::DeferWrites(
     std::span<const std::pair<uint32_t, size_t>> ranges, DeferredRead reader) {
-    if (!reader || ranges.empty() || mTraceWriteFingerprint) return false;
+    if (!reader) return false;
+    return DeferWritesInternal(
+        ranges, std::make_shared<const DeferredRead>(std::move(reader)), nullptr);
+}
+
+bool NativeA32Memory::DeferWritesBatch(
+    std::span<const std::pair<uint32_t, size_t>> ranges, DeferredBatchRead reader) {
+    if (!reader) return false;
+    return DeferWritesInternal(
+        ranges, nullptr, std::make_shared<const DeferredBatchRead>(std::move(reader)));
+}
+
+bool NativeA32Memory::DeferWritesInternal(
+    std::span<const std::pair<uint32_t, size_t>> ranges,
+    std::shared_ptr<const DeferredRead> owner,
+    std::shared_ptr<const DeferredBatchRead> batchOwner) {
+    if ((!owner && !batchOwner) || ranges.empty() || mTraceWriteFingerprint) return false;
     GuestMemoryBeforeTableChange();
     for (const auto& [address, size] : ranges) {
         if (!RangeFits(address, size) || !IsWritable(address, size) ||
@@ -1415,7 +1432,6 @@ bool NativeA32Memory::DeferWrites(
                     return RangesOverlap(address, size, escaped.first, escaped.second);
                 })) return false;
     }
-    auto owner = std::make_shared<const DeferredRead>(std::move(reader));
     // Sort and coalesce incoming ranges so we merge with sorted mDeferredWrites
     // in one O(N + M) pass instead of N separate erase/shift loops.
     std::vector<std::pair<uint32_t, size_t>> incoming(ranges.begin(), ranges.end());
@@ -1459,7 +1475,7 @@ bool NativeA32Memory::DeferWrites(
         }
         if (oldIdx >= mDeferredWrites.size()) {
             const auto& r = incoming[incIdx++];
-            merged.push_back({r.first, r.second, owner});
+            merged.push_back({r.first, r.second, owner, batchOwner});
             continue;
         }
         auto& oldW = mDeferredWrites[oldIdx];
@@ -1471,7 +1487,7 @@ bool NativeA32Memory::DeferWrites(
             merged.push_back(std::move(oldW));
             ++oldIdx;
         } else if (newHigh <= oldLow) {
-            merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner});
+            merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner, batchOwner});
             ++incIdx;
         } else {
             // Overlap: emit any prefix of oldW strictly before newLow, emit
@@ -1479,11 +1495,12 @@ bool NativeA32Memory::DeferWrites(
             // and trim or discard oldW.
             if (oldLow < newLow) {
                 merged.push_back({static_cast<uint32_t>(oldLow),
-                                  static_cast<size_t>(newLow - oldLow), oldW.Reader});
+                                  static_cast<size_t>(newLow - oldLow),
+                                  oldW.Reader, oldW.BatchReader});
             }
             if (oldHigh > newHigh) {
                 // oldW extends past newHigh: emit new range now, trim oldW to suffix.
-                merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner});
+                merged.push_back({incoming[incIdx].first, incoming[incIdx].second, owner, batchOwner});
                 oldW.Address = static_cast<uint32_t>(newHigh);
                 oldW.Size = static_cast<size_t>(oldHigh - newHigh);
                 ++incIdx;
@@ -1562,6 +1579,30 @@ bool NativeA32Memory::ResolveDeferredRead(uint32_t address, size_t size) const {
                     return uint64_t{write.Address} + write.Size <= target;
                 });
             if (found == mDeferredWrites.end() || found->Address >= end) return true;
+            if (found->BatchReader != nullptr) {
+                const auto batchReader = found->BatchReader;
+                std::vector<std::pair<uint32_t, std::span<uint8_t>>> batchSpans;
+                batchSpans.reserve(mDeferredWrites.size());
+                for (const auto& entry : mDeferredWrites) {
+                    if (entry.BatchReader != batchReader) continue;
+                    auto* region = const_cast<NativeA32Memory*>(this)->FindRegion(
+                        entry.Address, entry.Size);
+                    if (!region) return false;
+                    batchSpans.emplace_back(
+                        entry.Address,
+                        std::span<uint8_t>(
+                            region->Bytes.data() + (entry.Address - region->BaseAddress),
+                            entry.Size));
+                }
+                gDeferredReadResolves.fetch_add(1U, std::memory_order_relaxed);
+                if (!(*batchReader)(batchSpans)) return false;
+                GuestMemoryBeforeTableChange();
+                std::erase_if(mDeferredWrites, [&](const DeferredWrite& entry) {
+                    return entry.BatchReader == batchReader;
+                });
+                ReleaseDeferredPageTraps();
+                continue;
+            }
             const uint32_t low = std::max(address, found->Address);
             const size_t count = static_cast<size_t>(
                 std::min(end, uint64_t{found->Address} + found->Size) - low);

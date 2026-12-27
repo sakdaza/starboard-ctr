@@ -2821,6 +2821,42 @@ Sm3dlWholeAotFlow sm3dl_native_nw_bch_relocate_fast_c(
 }
 
 __attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_nw_bch_unrelocate_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t status = 0U;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastNwBchUnrelocate(
+            context->Memory, state->R[1], state->R[2], state->R[3],
+            status, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = status;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_res_dic_find_index_fast_c(
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (context == nullptr || state == nullptr) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    uint32_t foundIndex = 0xFFFFU;
+    uint32_t faultAddress = 0U;
+    if (!ExecuteCtrFastResDicFindIndex(
+            context->Memory, state->R[0], state->R[1], state->R[2],
+            foundIndex, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, state->R[14], faultAddress);
+    }
+    state->R[0] = foundIndex;
+    return {Sm3dlWholeAotFlowKind::Returned, state->R[14], 0U};
+}
+
+__attribute__((used))
 Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_fast_c(
     a32::GuestState* guest,
     Sm3dlWholeAotContext* context,
@@ -2937,6 +2973,65 @@ Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_fast_c(
         --context->BlocksRemaining;
     }
     return {Sm3dlWholeAotFlowKind::Returned, origLr, 0U};
+}
+
+// Mid-function resume HLE at KclCollisionInitPc + 0x8C after operator new[]
+// returns across a BlockLimit or SVC, preventing fallback to guest AOT code.
+__attribute__((used))
+Sm3dlWholeAotFlow sm3dl_native_kcl_collision_init_resume_fast_c(
+    a32::GuestState* guest,
+    Sm3dlWholeAotContext* context,
+    Sm3dlAotArchitecturalState* state) noexcept {
+    if (guest == nullptr || context == nullptr || state == nullptr ||
+        gSm3dlFastKclCollisionInitPc == 0U || gSm3dlFastKclCollisionInitGlobAddr == 0U) {
+        return {Sm3dlWholeAotFlowKind::Unsupported, 0U, 0U};
+    }
+    const uint32_t resumePc = gSm3dlFastKclCollisionInitPc + 0x8CU;
+    const uint32_t allocPtr = state->R[0];
+    const uint32_t thisPtr = state->R[4];
+    const uint32_t kclData = state->R[5];
+    const int32_t triCount = static_cast<int32_t>(state->R[6]);
+    const uint32_t curSp = state->R[13];
+
+    NativeA32Memory& memory = context->Memory;
+    uint32_t faultAddress = 0U;
+    uint32_t frameWords[12]{};
+    if (!memory.ReadWordsFast(curSp, frameWords, 12U)) {
+        for (uint32_t k = 0U; k < 12U; ++k) {
+            if (!memory.ReadFast<uint32_t>(curSp + k * 4U, &frameWords[k], &faultAddress)) {
+                return sm3dl_asm_memory_fault(context, resumePc, faultAddress);
+            }
+        }
+    }
+    if (allocPtr != 0U && triCount > 0) {
+        if (!memory.FillGuestBytes(allocPtr, static_cast<uint32_t>(triCount) << 3U, 0U, &faultAddress) ||
+            !memory.WriteFast<uint32_t>(thisPtr + 204U, allocPtr, &faultAddress) ||
+            !memory.WriteFast<uint32_t>(thisPtr + 200U, static_cast<uint32_t>(triCount), &faultAddress)) {
+            return sm3dl_asm_memory_fault(context, resumePc, faultAddress);
+        }
+    }
+    if (!ExecuteCtrFastKclCollisionFinish(
+            memory, thisPtr, kclData, gSm3dlFastKclCollisionInitGlobAddr, faultAddress)) {
+        return sm3dl_asm_memory_fault(context, resumePc, faultAddress);
+    }
+    state->R[0] = gSm3dlFastKclCollisionInitGlobAddr;
+    guest->vfp[16] = frameWords[0];
+    guest->vfp[17] = frameWords[1];
+    guest->vfp[18] = frameWords[2];
+    guest->vfp[19] = frameWords[3];
+    state->R[4] = frameWords[4];
+    state->R[5] = frameWords[5];
+    state->R[6] = frameWords[6];
+    state->R[7] = frameWords[7];
+    state->R[8] = frameWords[8];
+    state->R[9] = frameWords[9];
+    state->R[10] = frameWords[10];
+    state->R[13] = curSp + 48U;
+    state->R[14] = frameWords[11];
+    if (context->BlocksRemaining != 0U) {
+        --context->BlocksRemaining;
+    }
+    return {Sm3dlWholeAotFlowKind::Returned, frameWords[11], 0U};
 }
 
 } // extern "C"
@@ -5675,6 +5770,16 @@ __asm__(
     ".type sm3dl_fast_nw_bch_relocate_entry, %function\n"
     "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_bch_relocate_entry, sm3dl_native_nw_bch_relocate_fast_c\n"
     ".size sm3dl_fast_nw_bch_relocate_entry, .-sm3dl_fast_nw_bch_relocate_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_nw_bch_unrelocate_entry\n"
+    ".type sm3dl_fast_nw_bch_unrelocate_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_nw_bch_unrelocate_entry, sm3dl_native_nw_bch_unrelocate_fast_c\n"
+    ".size sm3dl_fast_nw_bch_unrelocate_entry, .-sm3dl_fast_nw_bch_unrelocate_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_res_dic_find_index_entry\n"
+    ".type sm3dl_fast_res_dic_find_index_entry, %function\n"
+    "SM3DL_FAST_SLOW_TRAMP sm3dl_fast_res_dic_find_index_entry, sm3dl_native_res_dic_find_index_fast_c\n"
+    ".size sm3dl_fast_res_dic_find_index_entry, .-sm3dl_fast_res_dic_find_index_entry\n"
     // Mid-function-resumable (PatchAtEntry=false) KCL collision init HLE.
     ".balign 16\n"
     ".global sm3dl_fast_kcl_init_entry\n"
@@ -5695,5 +5800,24 @@ __asm__(
     "  ldp  x23, x24, [sp], #48\n"
     "  ret\n"
     ".size sm3dl_fast_kcl_init_entry, .-sm3dl_fast_kcl_init_entry\n"
+    ".balign 16\n"
+    ".global sm3dl_fast_kcl_init_resume_entry\n"
+    ".type sm3dl_fast_kcl_init_resume_entry, %function\n"
+    "sm3dl_fast_kcl_init_resume_entry:\n"
+    "  ldr  x0, [sp, #0]\n"
+    "  stp  x29, x30, [sp, #-16]!\n"
+    "  mov  x29, sp\n"
+    "  str  w4, [x20, #76]\n"
+    "  mov  x1, x20\n"
+    "  mov  x2, x21\n"
+    "  bl   sm3dl_native_kcl_collision_init_resume_fast_c\n"
+    "  ldr  w4, [x20, #76]\n"
+    "  ldur x3, [x22, #-32]\n"
+    "  ldp  x29, x30, [sp], #16\n"
+    "  ldp  x27, x28, [sp, #32]\n"
+    "  ldp  x25, x26, [sp, #16]\n"
+    "  ldp  x23, x24, [sp], #48\n"
+    "  ret\n"
+    ".size sm3dl_fast_kcl_init_resume_entry, .-sm3dl_fast_kcl_init_resume_entry\n"
 );
 #endif

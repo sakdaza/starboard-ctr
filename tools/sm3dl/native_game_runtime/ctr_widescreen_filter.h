@@ -388,6 +388,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         return mLastMatchedLowerHudMask.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] uint8_t LastUpperProbeMask() const noexcept {
+        return mPublishedUpperProbeMask.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] int ActiveAutoModeIndex() const noexcept {
         return mActiveAutoModeIndex.load(std::memory_order_relaxed);
     }
@@ -1123,7 +1127,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return false;
         }
         const bool dimScrim =
-            mUpperDimScrimSeenThisPass || mUpperPauseDimActive.load(std::memory_order_relaxed);
+            (mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass) ||
+            mUpperPauseDimActive.load(std::memory_order_relaxed);
         const bool centerModal =
             mUpperCenterModalSeenThisPass ||
             mUpperCenterModalActive.load(std::memory_order_relaxed) ||
@@ -1464,6 +1469,20 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mInterleavedRightEyeUnsafe = true;
         }
     }
+    [[nodiscard]] bool IsDescendingStageFadeCurtain(float fadeOpacity) const noexcept {
+        if ((!mUpperFadeCurtainArmed && !mUpperFadeCurtainDescending) ||
+            mUpperPauseMenuSeenThisPass || mUpperBandDialogSeenThisPass ||
+            mUpperCenterModalSeenThisPass || mUpperWideOverlaySeenThisPass) {
+            return false;
+        }
+        if (fadeOpacity < mPrevUpperFadeAlpha - 0.005F) {
+            return true;
+        }
+        return mUpperFadeCurtainDescending && fadeOpacity < 0.99F &&
+               fadeOpacity <= mPrevUpperFadeAlpha + 0.005F &&
+               mUpperFadeCurtainSameAlphaPasses == 0U;
+    }
+
     bool mUpperWideOverlaySeenThisPass = false;
     bool mUpperBottomDialogSeenThisPass = false;
     bool mUpperTopDialogSeenThisPass = false;
@@ -1471,11 +1490,17 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperModalPanelSeenThisPass = false;
     uint8_t mUpperModalSuppressGracePasses = 0U;
     bool mUpperDimScrimSeenThisPass = false;
+    bool mUpperDimScrimIsStageFadeCurtainThisPass = false;
     bool mUpperPostDialogDimScrimSeenThisPass = false;
     bool mUpperFullscreenFadeCoverSeenThisPass = false;
     bool mUpperOpaqueFullscreenFadeSeenThisPass = false;
     bool mUpperSolidBlackoutSeenThisPass = false;
     float mUpperFadeAlphaThisPass = 0.0F;
+    float mPrevUpperFadeAlpha = 0.0F;
+    bool mUpperFadeCurtainArmed = false;
+    bool mUpperFadeCurtainDescending = false;
+    uint8_t mUpperFadeCurtainSameAlphaPasses = 0U;
+    std::atomic<uint8_t> mPublishedUpperProbeMask{0U};
     std::atomic<bool> mUpperFullscreenFadeActive{false};
     std::atomic<bool> mUpperOpaqueFullscreenFadeActive{false};
     std::atomic<bool> mUpperSolidBlackoutActive{false};

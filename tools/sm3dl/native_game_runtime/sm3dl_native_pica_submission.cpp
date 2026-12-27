@@ -2151,7 +2151,8 @@ bool Sm3dlNativePicaSubmissionQueue::OverlapsAnyRawCopyProducer(
 
 bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
     uint64_t completionId, uint64_t afterDrawSubmissionId,
-    std::span<const RawCopySpan> destinations, std::string* error) {
+    std::span<const RawCopySpan> destinations, std::string* error,
+    bool outputLinear) {
     if (completionId == 0U) {
         SetError(error, "raw PICA texture copy has no completion identity");
         return false;
@@ -2170,6 +2171,7 @@ bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
     RawCopyProducer producer;
     producer.CompletionId = completionId;
     producer.AfterDrawSubmissionId = afterDrawSubmissionId;
+    producer.OutputLinear = outputLinear;
     producer.Owned.reserve(destinations.size());
     const bool skipObserve = mNextRawCopyPreObserved;
     for (const auto& span : destinations) {
@@ -2205,6 +2207,10 @@ bool Sm3dlNativePicaSubmissionQueue::RegisterRawCopyProducer(
     mRawCopyProducers.push_back(std::move(producer));
     RefreshRawCopySpanCache();
     mHasRawCopyProducers.store(true, std::memory_order_release);
+    mRawCopyCaptures.fetch_add(1U, std::memory_order_relaxed);
+    if (outputLinear) {
+        mRawCopyB2lCaptures.fetch_add(1U, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -3817,10 +3823,15 @@ bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
     const uint32_t inputFormat = (flags >> 8U) & 7U;
     const uint32_t outputFormat = (flags >> 12U) & 7U;
     const uint32_t scaling = (flags >> 24U) & 3U;
-    // Only the tiled -> tiled form (no flip, no format change) is the same
-    // picture as a sampled copy surface; everything else keeps the CPU path.
-    if (flipVertically || inputLinear || cropInputLines || textureCopy ||
-        !dontSwizzle || scaling > 2U || inputFormat > 4U ||
+    const bool tiledToTiled = !inputLinear && dontSwizzle;
+    const bool blockToLinear = !inputLinear && !dontSwizzle;
+    const bool linearToBlock = inputLinear && !dontSwizzle && scaling == 0U;
+    // Unflipped same-format tiled->tiled, Block-to-Linear (framebuffer capture
+    // into linear VRAM), and Linear-to-Block (from an earlier B2L GPU producer) stay
+    // GPU-resident with lazy CPU readback instead of stalling on dkQueueWaitIdle.
+    if (flipVertically || cropInputLines || textureCopy ||
+        !(tiledToTiled || blockToLinear || linearToBlock) ||
+        scaling > 2U || inputFormat > 4U ||
         inputFormat != outputFormat) {
         return reject("shape");
     }
@@ -3869,6 +3880,24 @@ bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
     if (references.empty() || coveredBytes * 2U < inputBytes) {
         return reject("coverage");
     }
+    if (linearToBlock) {
+        bool allLinear = true;
+        for (const auto& reference : references) {
+            const auto prod = std::find_if(
+                mRawCopyProducers.begin(), mRawCopyProducers.end(),
+                [&](const RawCopyProducer& p) {
+                    return p.CompletionId == reference.CompletionId &&
+                           p.AfterDrawSubmissionId == reference.AfterDrawSubmissionId;
+                });
+            if (prod == mRawCopyProducers.end() || !prod->OutputLinear) {
+                allLinear = false;
+                break;
+            }
+        }
+        if (!allLinear) {
+            return reject("l2b_non_linear_src");
+        }
+    }
     std::sort(references.begin(), references.end(),
               [](const auto& a, const auto& b) { return a.PhysicalAddress < b.PhysicalAddress; });
     const uint64_t completionId = mNextCompletionId;
@@ -3877,7 +3906,7 @@ bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
     std::string registerError;
     if (!RegisterRawCopyProducer(completionId, afterDrawSubmissionId,
                                  std::span<const RawCopySpan>(&destination, 1U),
-                                 &registerError)) {
+                                 &registerError, blockToLinear)) {
         // An unobservable destination cannot be promised to the GPU: the
         // portable CPU path stays authoritative for this transfer.
         return reject("register");
@@ -4469,6 +4498,7 @@ nlohmann::json Sm3dlNativePicaSubmissionQueue::EncodeRawStateSnapshot(
         rawCopyProducers.push_back(
             {{"completion_id", producer.CompletionId},
              {"after_draw_submission_id", producer.AfterDrawSubmissionId},
+             {"output_linear", producer.OutputLinear},
              {"spans", std::move(spans)}});
     }
     return {
@@ -4699,6 +4729,7 @@ bool Sm3dlNativePicaSubmissionQueue::RestoreState(
                     encoded.at("completion_id").get<uint64_t>();
                 producer.AfterDrawSubmissionId =
                     encoded.at("after_draw_submission_id").get<uint64_t>();
+                producer.OutputLinear = encoded.value("output_linear", false);
                 const auto& encodedSpans = encoded.at("spans");
                 if (!encodedSpans.is_array() || encodedSpans.empty() ||
                     encodedSpans.size() > kMaximumRawCopySpansPerProducer ||

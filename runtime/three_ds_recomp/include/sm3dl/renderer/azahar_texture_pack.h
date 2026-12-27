@@ -669,6 +669,10 @@ class AzaharTexturePackRuntime final {
     [[nodiscard]] uint64_t PackGeneration() const noexcept;
     [[nodiscard]] uint64_t LoadedTexturesCount() const noexcept;
     [[nodiscard]] bool HasPendingLoads() const noexcept;
+    // True only when foreground on-demand texture/material/editor loads or
+    // blocking boot prewarm items are queued (excludes low-priority background
+    // boot prewarm and proactive prewarm so RomFS warming is never starved).
+    [[nodiscard]] bool HasPendingDemandLoads() const noexcept;
     [[nodiscard]] uint32_t PendingLoadsCount() const noexcept;
     [[nodiscard]] size_t ProactivePrewarmLoadedCount() const noexcept;
     [[nodiscard]] uint64_t ProactivePrewarmResidentBytes() const noexcept;

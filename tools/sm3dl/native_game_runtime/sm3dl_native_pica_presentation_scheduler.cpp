@@ -887,14 +887,80 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
   }
   if (first >= draws.size()) return draws.size();
   const auto &planA = *draws[first].BasePlan;
+  const uint32_t colorAddr = planA.State.Framebuffer.ColorPhysicalAddress;
+  const uint32_t depthAddr = planA.State.Framebuffer.DepthPhysicalAddress;
+  const auto fbColorBpp = [](uint8_t fmt) noexcept -> uint64_t {
+    if (fmt == 0U) return 4U;
+    if (fmt == 1U) return 3U;
+    return 2U;
+  };
+  const auto fbDepthBpp = [](uint8_t fmt) noexcept -> uint64_t {
+    return fmt == 0U ? 2U : (fmt == 2U ? 3U : 4U);
+  };
+  const uint64_t fbPixels =
+      uint64_t{planA.State.Framebuffer.Width} * uint64_t{planA.State.Framebuffer.Height};
+  const uint64_t colorEnd =
+      uint64_t{colorAddr} + std::max<uint64_t>(fbPixels * fbColorBpp(planA.State.Framebuffer.ColorFormat), 1U);
+  const uint64_t depthEnd =
+      depthAddr != 0U
+          ? uint64_t{depthAddr} + std::max<uint64_t>(fbPixels * fbDepthBpp(planA.State.Framebuffer.DepthFormat), 1U)
+          : 0U;
+  const auto overlapsPrimaryTarget = [&](uint64_t start, uint64_t end) noexcept -> bool {
+    if (end <= start) return false;
+    if (start < colorEnd && end > uint64_t{colorAddr}) return true;
+    if (depthAddr != 0U && start < depthEnd && end > uint64_t{depthAddr}) return true;
+    return false;
+  };
+  const auto transferSpanBytes = [](uint32_t sizeField, uint32_t fmt, uint32_t texCopyBytes,
+                                    uint32_t scalingShiftH, uint32_t scalingShiftV) noexcept -> uint64_t {
+    if (texCopyBytes != 0U) {
+      const uint64_t stripBytes = uint64_t{sizeField & 0xFFFFU} * 16U;
+      const uint64_t gapBytes = uint64_t{sizeField >> 16U} * 16U;
+      if (stripBytes == 0U || gapBytes == 0U) return texCopyBytes;
+      const uint64_t strips = (texCopyBytes + stripBytes - 1U) / stripBytes;
+      return uint64_t{texCopyBytes} + (strips > 0U ? (strips - 1U) * gapBytes : 0U);
+    }
+    const uint64_t w = (sizeField & 0xFFFFU) >> scalingShiftH;
+    const uint64_t h = (sizeField >> 16U) >> scalingShiftV;
+    const uint64_t bpp = fmt == 0U ? 4U : (fmt == 1U ? 3U : 2U);
+    return std::max<uint64_t>(w * h * bpp, 1U);
+  };
   uint64_t limit = std::numeric_limits<uint64_t>::max();
   for (const auto &fill : sample.MemoryFills) {
-    if (fill.BeforeDrawSubmissionId > planA.SubmissionId)
-      limit = std::min<uint64_t>(limit, fill.BeforeDrawSubmissionId);
+    if (fill.BeforeDrawSubmissionId > planA.SubmissionId) {
+      if (fill.EndPhysicalAddress <= fill.StartPhysicalAddress ||
+          overlapsPrimaryTarget(fill.StartPhysicalAddress, fill.EndPhysicalAddress)) {
+        limit = std::min<uint64_t>(limit, fill.BeforeDrawSubmissionId);
+      }
+    }
   }
   for (const auto &transfer : sample.DisplayTransfers) {
-    if (transfer.AfterDrawSubmissionId >= planA.SubmissionId)
-      limit = std::min<uint64_t>(limit, transfer.AfterDrawSubmissionId);
+    if (transfer.AfterDrawSubmissionId >= planA.SubmissionId) {
+      const uint32_t scaling = (transfer.Transfer.Flags >> 24U) & 3U;
+      const uint32_t hShift = scaling != 0U ? 1U : 0U;
+      const uint32_t vShift = scaling == 2U ? 1U : 0U;
+      const uint64_t inSpan = transferSpanBytes(
+          transfer.Transfer.InputSize, (transfer.Transfer.Flags >> 8U) & 7U,
+          transfer.Transfer.TextureCopyBytes, 0U, 0U);
+      const uint64_t outSpan = transferSpanBytes(
+          transfer.Transfer.OutputSize, (transfer.Transfer.Flags >> 12U) & 7U,
+          transfer.Transfer.TextureCopyBytes, hShift, vShift);
+      const bool touchesTarget =
+          (transfer.InputPhysicalAddress != 0U &&
+           overlapsPrimaryTarget(transfer.InputPhysicalAddress,
+                                 uint64_t{transfer.InputPhysicalAddress} + inSpan)) ||
+          (transfer.OutputPhysicalAddress != 0U &&
+           overlapsPrimaryTarget(transfer.OutputPhysicalAddress,
+                                 uint64_t{transfer.OutputPhysicalAddress} + outSpan)) ||
+          (transfer.InputPhysicalAddress == 0U && transfer.OutputPhysicalAddress == 0U);
+      if (touchesTarget) {
+        const uint64_t afterLimit =
+            transfer.AfterDrawSubmissionId < std::numeric_limits<uint64_t>::max()
+                ? (transfer.AfterDrawSubmissionId + 1U)
+                : transfer.AfterDrawSubmissionId;
+        limit = std::min<uint64_t>(limit, afterLimit);
+      }
+    }
   }
   // Advance past leading unconditional full-screen clear/sky draws (depth write
   // with compare Always, and either no stencil or stencil compare Always) so
@@ -943,7 +1009,7 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
     if (!merger.Depth.TestEnabled || !merger.Depth.WriteEnabled ||
         (merger.Depth.Compare != Sm3dlPicaCompareFunction::Less &&
          merger.Depth.Compare != Sm3dlPicaCompareFunction::LessOrEqual) ||
-        !OpaqueBlend(merger.Blend) || merger.ColorWriteMask != 0xFU ||
+        !OpaqueBlend(merger.Blend) || merger.ColorWriteMask == 0U ||
         (!merger.Blend.Enabled && merger.LogicOperation != Sm3dlPicaLogicOperation::Copy) ||
         merger.FragmentOperationMode != 0U ||
         effectiveAlphaTest ||
@@ -2374,6 +2440,19 @@ std::string Sm3dlPicaDepthPrepassAutoReport() {
                 static_cast<unsigned long long>(tuner.ChecksConfirmed.load(std::memory_order_relaxed)),
                 tuner.LastMeanA.load(std::memory_order_relaxed), tuner.LastMeanB.load(std::memory_order_relaxed));
   return text;
+}
+
+size_t PlanSm3dlPicaDepthPrepassForTesting(
+    const Sm3dlPicaVisualFrameViewSample &sample,
+    std::vector<uint32_t> &prepassOut) {
+  return PlanDepthPrepass(
+      sample, [](size_t) { return false; },
+      [](const Sm3dlPicaVulkanDrawPlan &plan) {
+        const std::string_view text = plan.ResolvedFragmentShaderSource();
+        return !text.empty() && text.find("discard") == std::string_view::npos &&
+               text.find("gl_FragDepth") == std::string_view::npos;
+      },
+      prepassOut);
 }
 
 } // namespace Sm3dlNativeGame

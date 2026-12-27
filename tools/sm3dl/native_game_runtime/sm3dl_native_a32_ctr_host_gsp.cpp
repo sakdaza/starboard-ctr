@@ -160,6 +160,13 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
                 memory, static_cast<uint8_t>(
                             Sm3dlPicaInterruptId::Ppf));
         }
+        if (submitted &&
+            (packet.Control & 0xFFU) ==
+                static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
+            submissionResult.DisplayTransferCpuCopySuppressed &&
+            mConfig.OnDeferredRawTextureCopy) {
+            submitted = mConfig.OnDeferredRawTextureCopy(&picaError);
+        }
     } else if (submitted &&
                (packet.Control & 0xFFU) ==
                    static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
@@ -438,6 +445,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
 #if !defined(SM3DL_CTR_HOST_SERVICE_PICA_ONLY)
             thread_local std::vector<NativePicaGxJob> pendingGxBatch;
             pendingGxBatch.clear();
+            bool sawTextureCopyInBurst = false;
             const auto flushGxBatch = [&] {
                 if (!pendingGxBatch.empty() && mConfig.PicaAsync != nullptr) {
                     mConfig.PicaAsync->SubmitBatch(pendingGxBatch);
@@ -637,6 +645,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                             if (allObserved) {
                                 queueable = true;
                                 rawCopyObserved = true;
+                                sawTextureCopyInBurst = true;
                             }
                         }
                     }
@@ -650,12 +659,46 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
                         if (commandId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
                             mConfig.ObserveRawCopyDestination) {
                             const uint32_t flags = packet.Parameters[4];
+                            const bool flipVertically = (flags & 1U) != 0U;
+                            const bool inputLinear = (flags & 2U) != 0U;
+                            const bool cropInputLines = (flags & 4U) != 0U;
+                            const bool textureCopy = (flags & 8U) != 0U;
+                            const bool dontSwizzle = (flags & 0x20U) != 0U;
                             const uint32_t scaling = (flags >> 24U) & 3U;
                             const uint32_t inputFormat = (flags >> 8U) & 7U;
                             const uint32_t outputFormat = (flags >> 12U) & 7U;
-                            if ((flags & 0x0FU) == 0U && (flags & 0x20U) != 0U &&
+                            const bool tiledToTiled = !inputLinear && dontSwizzle;
+                            const bool b2lOrL2b =
+                                (!inputLinear && !dontSwizzle) ||
+                                (inputLinear && !dontSwizzle && scaling == 0U);
+                            bool isLcdTarget = false;
+                            if (b2lOrL2b) {
+                                const uint32_t dstAddr = packet.Parameters[1];
+                                for (const auto& screen : mGspScreens) {
+                                    for (const auto& slot : screen.Slots) {
+                                        if (!slot.Configured) {
+                                            continue;
+                                        }
+                                        if (dstAddr == slot.AddressLeft ||
+                                            dstAddr == slot.AddressRight) {
+                                            isLcdTarget = true;
+                                            break;
+                                        }
+                                    }
+                                    if (isLcdTarget) {
+                                        break;
+                                    }
+                                }
+                            }
+                            const bool hasRawCopySource =
+                                sawTextureCopyInBurst ||
+                                (mConfig.HasRawCopyProducers && mConfig.HasRawCopyProducers());
+                            const bool shouldPreObserve =
+                                !flipVertically && !cropInputLines && !textureCopy &&
                                 scaling <= 2U && inputFormat <= 4U &&
-                                inputFormat == outputFormat) {
+                                inputFormat == outputFormat &&
+                                (tiledToTiled || (b2lOrL2b && !isLcdTarget && hasRawCopySource));
+                            if (shouldPreObserve) {
                                 const uint32_t hShift = scaling != 0U ? 1U : 0U;
                                 const uint32_t vShift = scaling == 2U ? 1U : 0U;
                                 const uint32_t outW =

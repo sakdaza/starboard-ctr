@@ -703,10 +703,13 @@ bool NativeA32WindowSession::RunFrame() {
     }
 #endif
     if (hostServicesStorage.has_value()) {
-      const bool deferRomFsWarm =
-          runFrameCount < 180U ||
-          ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().HasPendingLoads();
-      hostServicesStorage->SetBootRomFsWarmDeferred(deferRomFsWarm);
+      const auto romFsWarmPolicy =
+          Sm3dlNativeGame::NativeA32CtrHostServices::ResolveBootRomFsWarmPolicy(
+              runFrameCount, activeRefreshTraceDraws,
+              ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance()
+                  .HasPendingDemandLoads());
+      hostServicesStorage->SetBootRomFsWarmDeferred(romFsWarmPolicy.Defer);
+      hostServicesStorage->SetBootRomFsWarmFastMode(romFsWarmPolicy.FastMode);
     }
     previous.Valid = true;
     previous.Start = presentationTime;
@@ -1685,10 +1688,55 @@ bool NativeA32WindowSession::RunFrame() {
   static std::string lastDelayStageName;
   static Sm3dlNativeGame::CtrSingleScreenScene lastDelayComposerScene =
       Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+  static uint64_t lastDelayDeferredResolves = 0U;
+  static uint64_t lastDelayRawCopyCaptures = 0U;
+  static uint64_t lastDelayB2lCaptures = 0U;
+  static uint64_t lastDelayRawCopyFrame = 0U;
   if (runFrameCount == 0U || resumeDiscontinuity) {
     inputFrameDelay.Reset();
     lastDelayStageName.clear();
     lastDelayComposerScene = Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
+    lastDelayDeferredResolves = Sm3dlNativeGame::NativeA32DeferredReadResolves();
+    lastDelayRawCopyCaptures =
+        submissionQueueStorage.has_value()
+            ? submissionQueueStorage->RawCopyCaptureCount()
+            : 0U;
+    lastDelayB2lCaptures =
+        submissionQueueStorage.has_value()
+            ? submissionQueueStorage->RawCopyB2lCaptureCount()
+            : 0U;
+    lastDelayRawCopyFrame = 0U;
+  }
+  const uint64_t nowDeferredResolves =
+      Sm3dlNativeGame::NativeA32DeferredReadResolves();
+  const uint64_t nowRawCopyCaptures =
+      submissionQueueStorage.has_value()
+          ? submissionQueueStorage->RawCopyCaptureCount()
+          : 0U;
+  const uint64_t nowB2lCaptures =
+      submissionQueueStorage.has_value()
+          ? submissionQueueStorage->RawCopyB2lCaptureCount()
+          : 0U;
+  const bool deferredReadResolved =
+      nowDeferredResolves != lastDelayDeferredResolves;
+  const bool rawCopyCaptured = nowRawCopyCaptures != lastDelayRawCopyCaptures;
+  const bool b2lCopyCaptured = nowB2lCaptures != lastDelayB2lCaptures;
+  const uint64_t framesSinceLastRawCopy =
+      (lastDelayRawCopyFrame == 0U || runFrameCount < lastDelayRawCopyFrame)
+          ? UINT64_MAX
+          : static_cast<uint64_t>(runFrameCount - lastDelayRawCopyFrame);
+  const bool suppressDelayForRawCopy =
+      Sm3dlNativeGame::InputFrameDelay::ShouldCoolForRawCopy(
+          deferredReadResolved, b2lCopyCaptured, rawCopyCaptured,
+          framesSinceLastRawCopy);
+  lastDelayDeferredResolves = nowDeferredResolves;
+  lastDelayRawCopyCaptures = nowRawCopyCaptures;
+  lastDelayB2lCaptures = nowB2lCaptures;
+  if (rawCopyCaptured) {
+    lastDelayRawCopyFrame = runFrameCount;
+  }
+  if (suppressDelayForRawCopy) {
+    inputFrameDelay.CoolForSceneTransition();
   }
   if (const auto stageFn = StarboardCtr::GetTitleHooks().Cheats.CurrentStageName;
       stageFn != nullptr) {
@@ -1753,7 +1801,7 @@ bool NativeA32WindowSession::RunFrame() {
   const bool delayEligible =
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
       !Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
-      !suppressDelayForVisualState &&
+      !suppressDelayForVisualState && !suppressDelayForRawCopy &&
       !resumeDiscontinuity && guestRefreshesDue > 0U &&
       hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
       (suppressFrameDelayFn == nullptr || !suppressFrameDelayFn());
@@ -2231,6 +2279,7 @@ bool NativeA32WindowSession::RunFrame() {
                                       probeQuads[i].Right, probeQuads[i].Bottom};
       }
       overlayInput.LowerMarkCount = static_cast<uint8_t>(probeQuadCount);
+      overlayInput.UpperProbeMask = widescreenFilterStorage->LastUpperProbeMask();
       const auto popup = widescreenFilterStorage->LastLowerPopupBounds();
       overlayInput.LowerPopupActive = popup.Active;
       overlayInput.LowerPopupSrcLeft = popup.SrcLeft;
