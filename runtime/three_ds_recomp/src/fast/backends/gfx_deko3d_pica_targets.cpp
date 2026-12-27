@@ -421,7 +421,7 @@ bool PicaTargets::EnsureTargetMsaa(const PicaColorTargetKey& key, PicaTarget& ta
         (target.MsaaMemory = mDevice->MakeBlock(static_cast<uint32_t>(msaaBytes),
                                                 DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image,
                                                 "render target msaa")) == nullptr) {
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory for %ux%u %ux MSAA colour target, falling back to 1x",
                 target.Alloc.Width, target.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
         }
@@ -715,7 +715,7 @@ bool PicaTargets::AcquireCopyImage(uint32_t width, uint32_t height, bool opaqueA
         if (slot < PicaResources::kMaxImages) {
             mResources->FreeImageSlot(slot);
         }
-        ++mStats.Failures;
+        (void)mStats.RecordOomFailure();
         return false;
     }
     dkImageInitialize(&imageOut, &layout, alloc.Memory, alloc.Offset());
@@ -1170,7 +1170,7 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
         (target.Memory = mDevice->MakeBlock(static_cast<uint32_t>(bytes),
                                             DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "render target")) ==
             nullptr) {
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory for a %ux%u colour target (%zu live, %llu MiB)", target.Extent.Width,
                 target.Extent.Height, mTargets.size(), static_cast<unsigned long long>(mStats.LiveTargetBytes >> 20));
         }
@@ -1311,7 +1311,7 @@ bool PicaTargets::EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t hei
         uint64_t bytes = 0U;
         if (!Place({&image}, bytes)) {
             DestroyBloomSlot(frameSlot, true);
-            ++mStats.Failures;
+            (void)mStats.RecordOomFailure();
             return false;
         }
         const uint32_t slot = mResources->AllocateImageSlot();
@@ -1322,7 +1322,7 @@ bool PicaTargets::EnsureBloomSlot(size_t frameSlot, uint32_t width, uint32_t hei
         if (memory == nullptr) {
             mResources->FreeImageSlot(slot);
             DestroyBloomSlot(frameSlot, true);
-            if (mStats.Failures++ < 10U) {
+            if (mStats.RecordOomFailure() < 10U) {
                 Log("targets: no memory or slot for a %ux%u bloom image", width, height);
             }
             return false;
@@ -1382,7 +1382,7 @@ bool PicaTargets::EnsureBloomWideSlot(size_t frameSlot, uint32_t width, uint32_t
         uint64_t bytes = 0U;
         if (!Place({&image}, bytes)) {
             DestroyBloomWideSlot(frameSlot, true);
-            ++mStats.Failures;
+            (void)mStats.RecordOomFailure();
             return false;
         }
         const uint32_t slot = mResources->AllocateImageSlot();
@@ -1393,7 +1393,7 @@ bool PicaTargets::EnsureBloomWideSlot(size_t frameSlot, uint32_t width, uint32_t
         if (memory == nullptr) {
             mResources->FreeImageSlot(slot);
             DestroyBloomWideSlot(frameSlot, true);
-            if (mStats.Failures++ < 10U) {
+            if (mStats.RecordOomFailure() < 10U) {
                 Log("targets: no memory or slot for a %ux%u wide bloom image", width, height);
             }
             return false;
@@ -1473,7 +1473,7 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
         MakeLayout(mDevice->Handle(), DkImageFormat_RGBA16_Float, kDefaultRenderFlags, width, height)};
     uint64_t bytes = 0U;
     if (!Place({&image}, bytes)) {
-        ++mStats.Failures;
+        (void)mStats.RecordOomFailure();
         return false;
     }
     const uint32_t slot = mResources->AllocateImageSlot();
@@ -1483,7 +1483,7 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
                             : nullptr;
     if (memory == nullptr) {
         mResources->FreeImageSlot(slot);
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory or slot for a %ux%u half-res AO image", width, height);
         }
         return false;
@@ -1567,7 +1567,7 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
     uint64_t edgesBytes = 0U;
     uint64_t weightsBytes = 0U;
     if (!Place({&edgesPlacement}, edgesBytes) || !Place({&weightsPlacement}, weightsBytes)) {
-        ++mStats.Failures;
+        (void)mStats.RecordOomFailure();
         return false;
     }
     const uint32_t edgesSlot = mResources->AllocateImageSlot();
@@ -1591,7 +1591,7 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
         }
         mResources->FreeImageSlot(edgesSlot);
         mResources->FreeImageSlot(weightsSlot);
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory or slot for %ux%u SMAA working images", width, height);
         }
         return false;
@@ -1643,7 +1643,7 @@ uint32_t PicaTargets::EnsureColorSlot(PicaTarget& target) {
     }
     const uint32_t colorSlot = mResources->AllocateImageSlot();
     if (colorSlot >= PicaResources::kMaxImages) {
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no descriptor slot for colour target");
         }
         return PicaResources::kMaxImages;
@@ -1682,12 +1682,12 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
                                   target.Alloc.Width, target.Alloc.Height)};
     uint64_t bytes = 0U;
     if (!Place({&alt}, bytes)) {
-        ++mStats.Failures;
+        (void)mStats.RecordOomFailure();
         return false;
     }
     const uint32_t altSlot = mResources->AllocateImageSlot();
     if (altSlot >= PicaResources::kMaxImages) {
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no descriptor slot for %ux%u FXAA target", target.Alloc.Width, target.Alloc.Height);
         }
         return false;
@@ -1696,7 +1696,7 @@ bool PicaTargets::EnsureFxaaAlt(PicaTarget& target) {
                                            DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "fxaa alt target");
     if (memory == nullptr) {
         mResources->FreeImageSlot(altSlot);
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory for a %ux%u FXAA alt target (%zu live, %llu MiB)", target.Alloc.Width,
                 target.Alloc.Height, mTargets.size(),
                 static_cast<unsigned long long>(mStats.LiveTargetBytes >> 20));
@@ -1814,7 +1814,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
         (depth.Memory = mDevice->MakeBlock(static_cast<uint32_t>(bytes),
                                            DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "depth target")) ==
             nullptr) {
-        if (mStats.Failures++ < 10U) {
+        if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory for a %ux%u depth target (%zu live, %llu MiB)", depth.Alloc.Width,
                 depth.Alloc.Height, mDepthTargets.size(),
                 static_cast<unsigned long long>(mStats.LiveTargetBytes >> 20));
@@ -1873,7 +1873,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
             if (stored.MsaaHwCompressed) {
                 mDevice->NoteCompressedTargetWrite();
             }
-        } else if (mStats.Failures++ < 10U) {
+        } else if (mStats.RecordOomFailure() < 10U) {
             Log("targets: no memory for %ux%u %ux MSAA depth target, falling back to 1x",
                 stored.Alloc.Width, stored.Alloc.Height, static_cast<unsigned>(mMsaaSamples));
         }
@@ -2179,7 +2179,7 @@ PicaDisplay* PicaTargets::GetDisplay(uint64_t targetNamespace, uint32_t outputAd
         if (slot < PicaResources::kMaxImages) {
             mResources->FreeImageSlot(slot);
         }
-        ++mStats.Failures;
+        (void)mStats.RecordOomFailure();
         mDisplays.erase(found);
         return nullptr;
     }
@@ -2569,7 +2569,7 @@ void PicaTargets::RegisterCopyProducer(const PicaRawCopy::ProducerKey& producerK
 bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferView& transfer, bool* targetRebound,
                                              std::string* error) {
     const auto fail = [&](const std::string& message) {
-        ++mStats.Failures;
+        (void)mStats.RecordCopyRejection();
         if (error != nullptr) {
             *error = message;
         }
@@ -2581,11 +2581,10 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
         return fail(why);
     }
     PicaRawCopy::CopyConsumerResolution resolution;
-    const auto findSurface = [&](const PicaRawCopy::ProducerKey& key) -> const PicaRawCopy::CopySurfaceMeta* {
-        return PicaRawCopy::FindCopyProducerSurface(mCopyProducers, mCopySurfaces, key);
-    };
-    if (!PicaRawCopy::ResolveCopyConsumer(plan.Source, transfer.RenderTargetNamespace, 1U, findSurface, resolution,
-                                          &why)) {
+    uint64_t resolvedNamespace = transfer.RenderTargetNamespace;
+    if (!PicaRawCopy::ResolveCopyConsumerWithNamespaceFallback(
+            plan.Source, transfer.RenderTargetNamespace, 1U, mCopyProducers, mCopySurfaces, resolution,
+            resolvedNamespace, &why)) {
         return fail("copy display transfer source: " + why);
     }
     const bool isDownsample = (plan.HorizontalShift > 0U || plan.VerticalShift > 0U);
@@ -2599,7 +2598,7 @@ bool PicaTargets::CaptureCopyDisplayTransfer(const GfxNativePicaDisplayTransferV
     if (!directFromProducer) {
         // Builds (or reuses) the derived source picture, edge-padded like a
         // sampled bloom source; a direct bind reuses the producer surface itself.
-        if (ResolveCopyTexture(plan.Source, transfer.RenderTargetNamespace, targetRebound) == 0U) {
+        if (ResolveCopyTexture(plan.Source, resolvedNamespace, targetRebound) == 0U) {
             return fail("copy display transfer source image");
         }
         if (resolution.DirectBind) {
@@ -2831,7 +2830,7 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
         const auto scratchAlloc =
             mResources->AllocateImageBlock(static_cast<uint32_t>(scratchBytes), scratchAlign, "raw copy readback");
         if (!scratchAlloc.Valid()) {
-            ++mStats.Failures;
+            (void)mStats.RecordOomFailure();
             if (error != nullptr) {
                 *error = "deko3d raw copy readback scratch memory";
             }
@@ -3354,7 +3353,7 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
                         if (slot < PicaResources::kMaxImages) {
                             mResources->FreeImageSlot(slot);
                         }
-                        ++mStats.Failures;
+                        (void)mStats.RecordOomFailure();
                         return 0U;
                     }
                     snapshot.Allocation = alloc;
@@ -3427,7 +3426,7 @@ DkResHandle PicaTargets::ResolveDirectTargetTexture(const GfxNativePicaTextureVi
             if (slot < PicaResources::kMaxImages) {
                 mResources->FreeImageSlot(slot);
             }
-            ++mStats.Failures;
+            (void)mStats.RecordOomFailure();
             return 0U;
         }
         snapshot.Allocation = alloc;

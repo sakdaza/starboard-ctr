@@ -577,10 +577,12 @@ struct CopySurfaceMeta {
     }
 };
 
-// Prefers the producer captured in key.Namespace; falls back to another
-// namespace's capture of the same (CompletionId, AfterDrawSubmissionId) when a
-// superseded 30 fps frame ran DependencyFlush in namespace 1 without replaying
-// in the visual namespace.
+// Prefers the producer captured in key.Namespace; falls back to a unique
+// capture of the same (CompletionId, AfterDrawSubmissionId) in another
+// namespace when a superseded 30 fps frame ran DependencyFlush in namespace 1
+// without replaying in the visual namespace (or vice versa under
+// skipNativeReplay). Ambiguous matches across multiple other namespaces fail
+// closed (std::nullopt).
 template <typename ProducerMap, typename SurfaceMap>
 [[nodiscard]] inline std::optional<uint64_t> FindCopyProducerIdentity(const ProducerMap& producers,
                                                                       const SurfaceMap& surfaces,
@@ -590,14 +592,18 @@ template <typename ProducerMap, typename SurfaceMap>
             return exact->second;
         }
     }
+    std::optional<uint64_t> fallback;
     for (const auto& [candidateKey, identity] : producers) {
         if (candidateKey.CompletionId == key.CompletionId &&
             candidateKey.AfterDrawSubmissionId == key.AfterDrawSubmissionId &&
             surfaces.find(identity) != surfaces.end()) {
-            return identity;
+            if (fallback.has_value() && *fallback != identity) {
+                return std::nullopt;
+            }
+            fallback = identity;
         }
     }
-    return std::nullopt;
+    return fallback;
 }
 
 template <typename ProducerMap, typename SurfaceMap>
@@ -990,6 +996,113 @@ inline bool ResolveCopyConsumer(const Renderer3ds::PicaTextureView& texture, uin
         error->clear();
     }
     return true;
+}
+
+// Resolves a copy consumer preferring preferredNamespace; when a reference is
+// missing in preferredNamespace (for example skipNativeReplay registered the
+// producer in namespace 2 while DependencyFlush runs in namespace 1), falls
+// back to the unique matching (CompletionId, AfterDrawSubmissionId) producer
+// namespace and reports that namespace in resolvedNamespace so downstream
+// derived-copy lookup (ResolveCopyTexture) matches ReferenceIdentity exactly.
+template <typename ProducerMap, typename SurfaceMap>
+inline bool ResolveCopyConsumerWithNamespaceFallback(
+    const Renderer3ds::PicaTextureView& texture, uint64_t preferredNamespace, uint32_t mipLevels,
+    const ProducerMap& producers, const SurfaceMap& surfaces, CopyConsumerResolution& out,
+    uint64_t& resolvedNamespace, std::string* error = nullptr) {
+    out = {};
+    resolvedNamespace = preferredNamespace;
+    const auto findExactSurface = [&](const ProducerKey& key) -> const CopySurfaceMeta* {
+        const auto exact = producers.find(key);
+        if (exact == producers.end()) {
+            return nullptr;
+        }
+        const auto surface = surfaces.find(exact->second);
+        return surface != surfaces.end() ? &surface->second.Meta : nullptr;
+    };
+    std::string primaryError;
+    if (ResolveCopyConsumer(texture, preferredNamespace, mipLevels, findExactSurface, out, &primaryError)) {
+        if (error != nullptr) {
+            error->clear();
+        }
+        return true;
+    }
+    if (texture.CopyReferences.empty()) {
+        if (error != nullptr) {
+            *error = primaryError;
+        }
+        return false;
+    }
+
+    const auto& firstRef = texture.CopyReferences.front();
+    std::vector<uint64_t> candidateNamespaces;
+    for (const auto& [candidateKey, identity] : producers) {
+        if (candidateKey.Namespace == preferredNamespace ||
+            candidateKey.CompletionId != firstRef.CompletionId ||
+            candidateKey.AfterDrawSubmissionId != firstRef.AfterDrawSubmissionId ||
+            surfaces.find(identity) == surfaces.end()) {
+            continue;
+        }
+        if (std::find(candidateNamespaces.begin(), candidateNamespaces.end(), candidateKey.Namespace) ==
+            candidateNamespaces.end()) {
+            candidateNamespaces.push_back(candidateKey.Namespace);
+        }
+    }
+
+    std::optional<uint64_t> uniqueFallbackNs;
+    bool ambiguousFallback = false;
+    for (const uint64_t candidateNs : candidateNamespaces) {
+        bool coversAll = true;
+        for (const auto& ref : texture.CopyReferences) {
+            if (findExactSurface(ProducerKey{candidateNs, ref.CompletionId, ref.AfterDrawSubmissionId}) == nullptr) {
+                coversAll = false;
+                break;
+            }
+        }
+        if (!coversAll) {
+            continue;
+        }
+        if (uniqueFallbackNs.has_value()) {
+            ambiguousFallback = true;
+            break;
+        }
+        uniqueFallbackNs = candidateNs;
+    }
+    if (ambiguousFallback) {
+        if (error != nullptr) {
+            *error = "copy producer cross-namespace fallback is ambiguous";
+        }
+        return false;
+    }
+    if (uniqueFallbackNs.has_value()) {
+        std::string fallbackError;
+        if (ResolveCopyConsumer(texture, *uniqueFallbackNs, mipLevels, findExactSurface, out, &fallbackError)) {
+            resolvedNamespace = *uniqueFallbackNs;
+            if (error != nullptr) {
+                error->clear();
+            }
+            return true;
+        }
+        if (error != nullptr) {
+            *error = fallbackError;
+        }
+        return false;
+    }
+
+    const auto findFallbackSurface = [&](const ProducerKey& key) -> const CopySurfaceMeta* {
+        return FindCopyProducerSurface(producers, surfaces, key);
+    };
+    std::string mixedError;
+    if (ResolveCopyConsumer(texture, preferredNamespace, mipLevels, findFallbackSurface, out, &mixedError)) {
+        resolvedNamespace = preferredNamespace;
+        if (error != nullptr) {
+            error->clear();
+        }
+        return true;
+    }
+    if (error != nullptr) {
+        *error = primaryError.empty() ? mixedError : primaryError;
+    }
+    return false;
 }
 
 // Collects the identities of copy surfaces that are older than completedFrame,

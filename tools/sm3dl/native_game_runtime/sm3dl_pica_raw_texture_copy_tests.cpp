@@ -1138,28 +1138,128 @@ void TestPoTPaddedDirectBindAndLinearEncode() {
                 !exactRes.DirectBind && exactRes.ImageWidth == 768U && exactRes.ImageHeight == 1200U,
             "unpadded 256x400 consumer of 256x512-padded surface must not DirectBind and must use ContentImage extent");
 
-    // EncodePicaLinearFramebuffer: exact row-major RGB565 and RGBA8 output.
+    // EncodePicaLinearFramebuffer: exact flipped row-major RGB565 and RGBA8 output.
     const std::array<uint8_t, 2U * 2U * 4U> rgba = {
         255U, 0U,   0U,   255U, // (0,0) red
         0U,   255U, 0U,   255U, // (1,0) green
         0U,   0U,   255U, 255U, // (0,1) blue
         255U, 255U, 255U, 128U, // (1,1) white/half-alpha
     };
-    std::vector<uint8_t> linearRgb565;
-    Require(Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 3U, linearRgb565) &&
-                linearRgb565.size() == 8U,
-            "EncodePicaLinearFramebuffer RGB565 size");
+    const std::vector<uint8_t> linearRgb565 =
+        Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 2U, 2U, 3U);
+    Require(linearRgb565.size() == 8U, "EncodePicaLinearFramebuffer RGB565 size");
     const auto rd16 = [&](size_t idx) {
         return static_cast<uint16_t>(linearRgb565[idx * 2U] | (uint16_t{linearRgb565[idx * 2U + 1U]} << 8U));
     };
-    Require(rd16(0U) == 0xF800U && rd16(1U) == 0x07E0U && rd16(2U) == 0x001FU && rd16(3U) == 0xFFFFU,
-            "EncodePicaLinearFramebuffer RGB565 pixels must be row-major");
-    std::vector<uint8_t> linearRgba8;
-    Require(Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 0U, linearRgba8) &&
-                linearRgba8.size() == 16U &&
-                linearRgba8[0] == 255U && linearRgba8[1] == 0U && linearRgba8[2] == 0U && linearRgba8[3] == 255U &&
-                linearRgba8[12] == 128U && linearRgba8[13] == 255U && linearRgba8[14] == 255U && linearRgba8[15] == 255U,
-            "EncodePicaLinearFramebuffer RGBA8 pixels must be ABGR byte-order row-major");
+    Require(rd16(0U) == 0x001FU && rd16(1U) == 0xFFFFU && rd16(2U) == 0xF800U && rd16(3U) == 0x07E0U,
+            "EncodePicaLinearFramebuffer RGB565 pixels must be flipped row-major");
+    const std::vector<uint8_t> linearRgba8 =
+        Fast::Renderer3ds::EncodePicaLinearFramebuffer(rgba, 2U, 2U, 2U, 2U, 0U);
+    Require(linearRgba8.size() == 16U &&
+                linearRgba8[0] == 255U && linearRgba8[1] == 255U && linearRgba8[2] == 0U && linearRgba8[3] == 0U &&
+                linearRgba8[4] == 128U && linearRgba8[5] == 255U && linearRgba8[6] == 255U && linearRgba8[7] == 255U &&
+                linearRgba8[8] == 255U && linearRgba8[9] == 0U && linearRgba8[10] == 0U && linearRgba8[11] == 255U &&
+                linearRgba8[12] == 255U && linearRgba8[13] == 0U && linearRgba8[14] == 255U && linearRgba8[15] == 0U,
+            "EncodePicaLinearFramebuffer RGBA8 pixels must be ABGR byte-order flipped row-major");
+}
+
+void TestCrossNamespaceCopyConsumerFallback() {
+    gSection = "cross_namespace_copy_consumer_fallback";
+    struct SurfaceEntry {
+        CopySurfaceMeta Meta;
+    };
+    std::map<uint64_t, SurfaceEntry> surfaces;
+    std::map<ProducerKey, uint64_t> producers;
+
+    const auto makeMeta = [](uint64_t id, uint64_t ns, uint64_t compId, uint64_t afterDraw,
+                             uint32_t dstAddr, uint32_t srcAddr, uint32_t bytes) {
+        CopySurfaceMeta meta{};
+        meta.Identity = id;
+        meta.Namespace = ns;
+        meta.CompletionId = compId;
+        meta.AfterDrawSubmissionId = afterDraw;
+        meta.DestinationAddress = dstAddr;
+        meta.SourceAddress = srcAddr;
+        meta.SourceWidth = 256U;
+        meta.SourceHeight = 256U;
+        meta.SourceFormat = 0U;
+        meta.ImageWidth = 512U;
+        meta.ImageHeight = 512U;
+        meta.Spans.push_back({srcAddr, dstAddr, bytes});
+        return meta;
+    };
+
+    constexpr uint32_t kBytes = 256U * 256U * 4U;
+    surfaces[10U] = {makeMeta(10U, 2U, 701U, 88U, 0x18500000U, 0x18000000U, kBytes)};
+    producers[{2U, 701U, 88U}] = 10U;
+
+    const std::array<PicaTextureCopyReference, 1> refs{{{701U, 88U, 0x18500000U, kBytes}}};
+    PicaTextureView view{};
+    view.PhysicalAddress = 0x18500000U;
+    view.Width = 256U;
+    view.Height = 256U;
+    view.NativeFormat = 0U;
+    view.CopyReferences = refs;
+
+    // 1. Producer registered only in ns 2 (e.g. skipNativeReplay), consumer
+    //    resolving in ns 1 (e.g. FlushNativeDependencies): falls back cleanly to
+    //    ns 2 and reports resolvedNamespace = 2 with matching ReferenceIdentity.
+    CopyConsumerResolution res;
+    uint64_t resolvedNs = 0U;
+    std::string err;
+    Require(ResolveCopyConsumerWithNamespaceFallback(view, 1U, 1U, producers, surfaces, res, resolvedNs, &err),
+            ("cross-namespace fallback failed: " + err).c_str());
+    Require(resolvedNs == 2U && res.DirectBind && res.DirectSurfaceIdentity == 10U &&
+                res.ReferenceIdentity == ComputeCopyReferenceIdentity(view, 2U),
+            "unique cross-namespace fallback must resolve in producer namespace 2 with matching ReferenceIdentity");
+
+    // 2. Ambiguous cross-namespace fallback (ns 2 and ns 3 both hold distinct
+    //    surfaces for the same CompletionId/AfterDrawSubmissionId, queried from
+    //    ns 1): fails closed in both ResolveCopyConsumerWithNamespaceFallback
+    //    and FindCopyProducerIdentity.
+    surfaces[11U] = {makeMeta(11U, 3U, 701U, 88U, 0x18500000U, 0x18000000U, kBytes)};
+    producers[{3U, 701U, 88U}] = 11U;
+    Require(!FindCopyProducerIdentity(producers, surfaces, ProducerKey{1U, 701U, 88U}).has_value(),
+            "FindCopyProducerIdentity must reject ambiguous cross-namespace matches");
+    Require(!ResolveCopyConsumerWithNamespaceFallback(view, 1U, 1U, producers, surfaces, res, resolvedNs, &err) &&
+                err.find("ambiguous") != std::string::npos,
+            "ResolveCopyConsumerWithNamespaceFallback must reject ambiguous multi-namespace fallback");
+
+    // 3. Exact match in preferredNamespace always wins even when other namespaces exist.
+    surfaces[12U] = {makeMeta(12U, 1U, 701U, 88U, 0x18500000U, 0x18000000U, kBytes)};
+    producers[{1U, 701U, 88U}] = 12U;
+    Require(ResolveCopyConsumerWithNamespaceFallback(view, 1U, 1U, producers, surfaces, res, resolvedNs, &err) &&
+                resolvedNs == 1U && res.DirectSurfaceIdentity == 12U &&
+                res.ReferenceIdentity == ComputeCopyReferenceIdentity(view, 1U),
+            "exact preferredNamespace match must win over other namespaces");
+
+    // 4. Mixed multi-producer across ns 1 and ns 2 (slice 0 in ns 1, slice 1
+    //    uniquely in ns 2, queried from ns 1): resolves cleanly in ns 1.
+    constexpr uint32_t kHalfBytes = 256U * 128U * 4U;
+    CopySurfaceMeta slice0 = makeMeta(20U, 1U, 800U, 10U, 0x18600000U, 0x18000000U, kHalfBytes);
+    CopySurfaceMeta slice1 = makeMeta(21U, 2U, 801U, 11U, 0x18600000U + kHalfBytes,
+                                      0x18000000U + kHalfBytes, kHalfBytes);
+    surfaces[20U] = {slice0};
+    surfaces[21U] = {slice1};
+    producers[{1U, 800U, 10U}] = 20U;
+    producers[{2U, 801U, 11U}] = 21U;
+    const std::array<PicaTextureCopyReference, 2> mixedRefs{{
+        {800U, 10U, 0x18600000U, kHalfBytes},
+        {801U, 11U, 0x18600000U + kHalfBytes, kHalfBytes},
+    }};
+    PicaTextureView mixedView = view;
+    mixedView.PhysicalAddress = 0x18600000U;
+    mixedView.CopyReferences = mixedRefs;
+    Require(ResolveCopyConsumerWithNamespaceFallback(mixedView, 1U, 1U, producers, surfaces, res, resolvedNs, &err) &&
+                resolvedNs == 1U && res.Groups.size() == 2U,
+            "mixed multi-producer across preferredNamespace and unique fallback namespace must resolve");
+
+    // 5. Unknown producer in all namespaces fails cleanly.
+    const std::array<PicaTextureCopyReference, 1> missingRef{{{999U, 999U, 0x18500000U, kBytes}}};
+    PicaTextureView missingView = view;
+    missingView.CopyReferences = missingRef;
+    Require(!ResolveCopyConsumerWithNamespaceFallback(missingView, 1U, 1U, producers, surfaces, res, resolvedNs, &err),
+            "missing producer must fail cleanly");
 }
 
 } // namespace
@@ -1175,6 +1275,7 @@ int main() {
     TestCopyDisplayTransferPlan();
     TestSortedCopyReferenceIdentityAndMultiSpanFastPath();
     TestPoTPaddedDirectBindAndLinearEncode();
+    TestCrossNamespaceCopyConsumerFallback();
     std::puts("sm3dl_pica_raw_texture_copy_tests: ok");
     return 0;
 }

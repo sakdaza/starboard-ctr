@@ -353,9 +353,13 @@ add_executable(sm3dl_native_settings_menu_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/starboard_ui_i18n.cpp)
 sm3dl_target_defaults(sm3dl_native_settings_menu_tests FOLDER Tests)
 
-# The right-eye draw list switch (ctr_right_eye_skip.h).
+# The right-eye draw list switch (ctr_right_eye_skip.h) and interleaved
+# right-eye filter skip rules (ctr_widescreen_filter.h).
 add_executable(ctr_right_eye_skip_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/ctr_right_eye_skip_tests.cpp)
+target_link_libraries(ctr_right_eye_skip_tests PRIVATE
+    sm3dl_native_pica_submission
+    sm3dl_native_pica_vulkan_plan)
 sm3dl_target_defaults(ctr_right_eye_skip_tests FOLDER Tests)
 
 # The 16:9 widescreen CPU frustum hook (ctr_widescreen_frustum.h).

@@ -7041,6 +7041,30 @@ int main() {
           }
         }
       }
+      // Target failure accounting: non-OOM copy-plan/producer-lookup rejections
+      // must never inflate OomFailures or OutOfMemoryEvents (gl_oom) or starve
+      // the genuine OOM diagnostic log budget.
+      {
+        using Fast::Deko3d::ComputeDeko3dOutOfMemoryEvents;
+        using Fast::Deko3d::PicaTargetFailureAccounting;
+        using Fast::Deko3d::PicaTargetFailureKind;
+
+        PicaTargetFailureAccounting stats{};
+        for (uint64_t i = 0U; i < 15U; ++i) {
+          Require(stats.Record(PicaTargetFailureKind::NonOomCopyRejection) == i,
+                  "non-OOM copy rejection returns its own prior bucket count");
+        }
+        Require(stats.CopyRejections == 15U && stats.Failures == 15U && stats.OomFailures == 0U &&
+                    ComputeDeko3dOutOfMemoryEvents(0U, stats.OomFailures) == 0U,
+                "non-OOM copy rejections must never report OomFailures or OutOfMemoryEvents");
+
+        Require(stats.Record(PicaTargetFailureKind::OomAllocation) == 0U &&
+                    stats.Record(PicaTargetFailureKind::OomAllocation) == 1U,
+                "first genuine OOM allocation starts at prior count 0 independent of prior copy rejections");
+        Require(stats.OomFailures == 2U && stats.CopyRejections == 15U && stats.Failures == 17U &&
+                    ComputeDeko3dOutOfMemoryEvents(3U, stats.OomFailures) == 5U,
+                "OutOfMemoryEvents sums stream failures and genuine target OomFailures only");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

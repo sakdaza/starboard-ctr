@@ -3001,4 +3001,33 @@ struct PicaSmaaTrapezoidWeights {
     return {std::clamp(wPos, 0.0F, 0.5F), std::clamp(wNeg, 0.0F, 0.5F)};
 }
 
+// Target failure accounting: separates genuine GPU memory/descriptor allocation
+// failures (which drive OutOfMemoryEvents / gl_oom) from non-OOM copy-plan or
+// producer-lookup rejections.
+enum class PicaTargetFailureKind : uint8_t {
+    OomAllocation = 0,
+    NonOomCopyRejection = 1,
+};
+
+struct PicaTargetFailureAccounting {
+    uint64_t Failures = 0;
+    uint64_t OomFailures = 0;
+    uint64_t CopyRejections = 0;
+
+    // Records a failure and returns the prior count for that specific bucket
+    // (used to cap diagnostic log bursts per bucket independently).
+    constexpr uint64_t Record(PicaTargetFailureKind kind) noexcept {
+        ++Failures;
+        if (kind == PicaTargetFailureKind::OomAllocation) {
+            return OomFailures++;
+        }
+        return CopyRejections++;
+    }
+};
+
+[[nodiscard]] constexpr uint64_t ComputeDeko3dOutOfMemoryEvents(
+    uint64_t streamFailures, uint64_t targetOomFailures) noexcept {
+    return streamFailures + targetOomFailures;
+}
+
 } // namespace Fast::Deko3d

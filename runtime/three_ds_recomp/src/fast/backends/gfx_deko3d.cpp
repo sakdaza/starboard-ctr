@@ -678,7 +678,8 @@ GfxNativePicaBackendStats GfxRenderingAPIDeko3d::GetNativePicaBackendStats() con
         stats.TextureCreateNanoseconds = res.TextureCreateNanoseconds;
         stats.TexturesDecodedOnRenderThread = res.TexturesDecodedOnRenderThread;
         stats.ProgramLoadNanoseconds = mCounters.ProgramLoadNanoseconds;
-        stats.OutOfMemoryEvents = res.StreamFailures + mTargets.Stats().Failures;
+        stats.OutOfMemoryEvents =
+            Deko3d::ComputeDeko3dOutOfMemoryEvents(res.StreamFailures, mTargets.Stats().OomFailures);
         stats.PicaDraws = mCounters.PicaDrawsIssued;
         stats.PicaPresents = mCalls.Presents;
     }
@@ -1179,7 +1180,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
                 "fused_msaa_post=%llu direct_msaa_ao=%llu smaa=%llu "
                 "fills=%llu depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
-                "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu; "
+                "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu copy_rej=%llu; "
                 "slabs image=%zu(s=%zu,l=%zu) geometry=%zu (%llu MiB) live_copies=%zu derived=%zu ret=%zu",
                 when, static_cast<unsigned long long>(mCounters.PicaDrawsIssued),
                 static_cast<unsigned long long>(mCounters.PicaDrawsSkipped),
@@ -1206,7 +1207,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(targets.LiveTargetBytes >> 20),
                 static_cast<unsigned long long>(targets.PeakLiveTargetBytes >> 20),
                 static_cast<unsigned long long>(targets.DisplaysCreated),
-                static_cast<unsigned long long>(targets.Failures), mResources.ImageSlabCount(),
+                static_cast<unsigned long long>(targets.OomFailures),
+                static_cast<unsigned long long>(targets.CopyRejections), mResources.ImageSlabCount(),
                 mResources.SmallImageSlabCount(), mResources.LargeImageSlabCount(),
                 mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20),
                 mTargets.LiveCopySurfaces(), mTargets.LiveDerivedCopies(), mTargets.RetiredBlocks());

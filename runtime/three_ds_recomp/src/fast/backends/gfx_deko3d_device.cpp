@@ -496,6 +496,16 @@ bool EarlyBootStart(uint32_t canvasWidth, uint32_t canvasHeight) noexcept {
     const uint32_t swapWidth = docked ? 1920U : 1280U;
     const uint32_t swapHeight = docked ? 1080U : 720U;
 
+    // When HOS firmware version is unavailable (0, e.g., emulators without
+    // installed firmware), libnx nvGpuChannelKickoff() falls back to legacy
+    // HOS < 4.0 nvioctlChannel_SubmitGpfifo(), which hard-rejects > 512
+    // GPFIFO entries with LibnxError_BadInput and triggers
+    // dk::detail::Queue::flush abort. Real Switch always has a non-zero
+    // hosversionGet(), so real hardware is untouched.
+    if (hosversionGet() == 0U) {
+        hosversionSet(MAKEHOSVERSION(19, 0, 0));
+    }
+
     DkDeviceMaker deviceMaker;
     dkDeviceMakerDefaults(&deviceMaker);
     deviceMaker.cbDebug = &DebugCallback;
@@ -812,6 +822,16 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         mPreHandoffRenderPending = false;
         SetLastTailFinishedBeforeSwap(false);
     } else {
+        // When HOS firmware version is unavailable (0, e.g., emulators without
+        // installed firmware), libnx nvGpuChannelKickoff() falls back to legacy
+        // HOS < 4.0 nvioctlChannel_SubmitGpfifo(), which hard-rejects > 512
+        // GPFIFO entries with LibnxError_BadInput and triggers
+        // dk::detail::Queue::flush abort. Real Switch always has a non-zero
+        // hosversionGet(), so real hardware is untouched.
+        if (hosversionGet() == 0U) {
+            hosversionSet(MAKEHOSVERSION(19, 0, 0));
+        }
+
         DkDeviceMaker deviceMaker;
         dkDeviceMakerDefaults(&deviceMaker);
         deviceMaker.cbDebug = &DebugCallback;

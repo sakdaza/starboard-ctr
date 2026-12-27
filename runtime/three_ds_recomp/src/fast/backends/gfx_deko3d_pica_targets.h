@@ -270,7 +270,24 @@ struct PicaTargetStats {
     uint64_t RawCopiesCaptured = 0;
     uint64_t RawCopiesDerived = 0;
     uint64_t MsaaResolves = 0;
-    uint64_t Failures = 0;
+    uint64_t Failures = 0;        // total target/copy failures (OomFailures + CopyRejections)
+    uint64_t OomFailures = 0;     // genuine GPU memory / descriptor allocation failures
+    uint64_t CopyRejections = 0;  // non-OOM copy-plan or producer-lookup rejections
+
+    constexpr uint64_t RecordFailure(PicaTargetFailureKind kind) noexcept {
+        PicaTargetFailureAccounting accounting{Failures, OomFailures, CopyRejections};
+        const uint64_t prior = accounting.Record(kind);
+        Failures = accounting.Failures;
+        OomFailures = accounting.OomFailures;
+        CopyRejections = accounting.CopyRejections;
+        return prior;
+    }
+    constexpr uint64_t RecordOomFailure() noexcept {
+        return RecordFailure(PicaTargetFailureKind::OomAllocation);
+    }
+    constexpr uint64_t RecordCopyRejection() noexcept {
+        return RecordFailure(PicaTargetFailureKind::NonOomCopyRejection);
+    }
 };
 
 // Three non-aliasing RGBA16F bloom images per frame-in-flight slot:

@@ -367,6 +367,16 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mFilterSkipsRightEye.store(enabled, std::memory_order_relaxed);
     }
 
+    [[nodiscard]] bool InterleavedRightEyeSkipArmed() const noexcept {
+        return mInterleavedRightEyeColorPhys != 0U && !mInterleavedRightEyeUnsafe;
+    }
+    [[nodiscard]] bool InterleavedRightEyeSkipUnsafe() const noexcept {
+        return mInterleavedRightEyeUnsafe;
+    }
+    [[nodiscard]] bool InterleavedRightEyeColorDirty() const noexcept {
+        return mInterleavedRightEyeColorDirty;
+    }
+
     void SetUpperTargetWidth(uint32_t width) noexcept {
         mUpperTargetWidth = (width == 480U || width == 512U) ? width : 240U;
         mLastUpperXScale = (mUpperTargetWidth >= 480U) ? 2.0F : 1.0F;
@@ -519,8 +529,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
                 const float vpHalfW = Float24(registers[0x041U]);
                 const float vpHeight = Float24(registers[0x043U]) * 2.0F;
-                if (!IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW)) {
-                    ++mStats.DroppedRightEyeDraws;
+                const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW);
+                if (ShouldDropInterleavedRightEyeDraw(registers, colorPhys, isLowerDraw)) {
                     return true;
                 }
             }
@@ -1421,8 +1431,68 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mInterleavedRightEyeCandidatePhys = 0U;
     uint8_t mInterleavedRightEyeConfirmStreak = 0U;
     bool mInterleavedRightEyeUnsafe = false;
+    // True while mInterleavedRightEyeColorPhys holds skipped right-eye state
+    // (as opposed to clean Eye-1 depthless scratch/post contents).
+    bool mInterleavedRightEyeColorDirty = false;
     std::array<TaintedRightEyeRange, 8> mTaintedRightEyeRanges{};
     uint8_t mTaintedRightEyeRangeCount = 0U;
+    [[nodiscard]] bool IsCleanInterleavedRightEyeScratchDraw(
+        const std::array<uint32_t, 0x300>& registers) const noexcept {
+        // After Eye 1's LCD transfer has already been submitted, we are strictly
+        // in the sequential right-eye pass and never in an Eye-1 scratch pass.
+        if (mSkippingRightEye) {
+            return false;
+        }
+        // Depth test (0x107 bit 0) and depth write (0x107 bit 12) must both be off.
+        if ((registers[0x107U] & 0x1001U) != 0U) {
+            return false;
+        }
+        // Must sample at least one enabled texture unit (0x080 bits 0..2).
+        const uint32_t texEnable = registers[0x080U] & 0x7U;
+        if (texEnable == 0U) {
+            return false;
+        }
+        // Blend (0x100 bit 8): if mInterleavedRightEyeColorPhys currently holds
+        // skipped right-eye contents, only an unblended overwrite transitions it
+        // cleanly back to Eye-1 scratch state. Subsequent depthless draws in the
+        // same clean scratch pass may blend once dirty is false.
+        const bool blendEnabled = (registers[0x100U] & 0x0100U) != 0U;
+        if (mInterleavedRightEyeColorDirty && blendEnabled) {
+            return false;
+        }
+        // Reject any draw sampling mInterleavedRightEyeColorPhys or a tainted range.
+        constexpr std::array<uint16_t, 3> kTexAddrRegs{0x085U, 0x095U, 0x09DU};
+        for (size_t u = 0U; u < kTexAddrRegs.size(); ++u) {
+            if ((texEnable & (1U << u)) == 0U) {
+                continue;
+            }
+            const uint32_t texPhys = (registers[kTexAddrRegs[u]] & 0x0FFFFFFFU) * 8U;
+            if (texPhys == mInterleavedRightEyeColorPhys ||
+                OverlapsTaintedRightEye(texPhys, 16U)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Shared between ShouldDropDrawEarly and PrepareDraw so both paths always
+    // agree on draw disposition and mInterleavedRightEyeColorDirty. Idempotent
+    // when returning false so early check + PrepareDraw on the same draw match.
+    [[nodiscard]] bool ShouldDropInterleavedRightEyeDraw(
+        const std::array<uint32_t, 0x300>& registers,
+        uint32_t colorPhys, bool isLowerDraw) noexcept {
+        if (!mFilterSkipsRightEye.load(std::memory_order_relaxed) ||
+            mInterleavedRightEyeColorPhys == 0U || isLowerDraw ||
+            colorPhys != mInterleavedRightEyeColorPhys) {
+            return false;
+        }
+        if (IsCleanInterleavedRightEyeScratchDraw(registers)) {
+            mInterleavedRightEyeColorDirty = false;
+            return false;
+        }
+        mInterleavedRightEyeColorDirty = true;
+        ++mStats.DroppedRightEyeDraws;
+        return true;
+    }
     void AddTaintedRightEyeRange(uint32_t begin, uint32_t size) noexcept {
         if (begin == 0U || size == 0U) return;
         const uint64_t end64 = uint64_t{begin} + size;
@@ -1463,6 +1533,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         mInterleavedRightEyeColorPhys = 0U;
         mInterleavedRightEyeCandidatePhys = 0U;
         mInterleavedRightEyeConfirmStreak = 0U;
+        mInterleavedRightEyeColorDirty = false;
         if (!markUnsafe) {
             mTaintedRightEyeRangeCount = 0U;
         } else {
