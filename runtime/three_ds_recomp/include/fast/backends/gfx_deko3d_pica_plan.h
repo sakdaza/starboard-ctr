@@ -154,6 +154,10 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     }
 }
 
+[[nodiscard]] constexpr uint8_t EffectiveDeko3dAnisotropy(uint8_t configuredAniso, bool docked) noexcept {
+    return docked ? configuredAniso : std::min<uint8_t>(configuredAniso, 4U);
+}
+
 [[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(const PicaSamplerKey& key, float level) noexcept {
     if (level <= 1.0F || !key.MinLinear || !key.MagLinear || key.Mip == PicaMipFilter::None ||
         key.MaxLevel <= key.MinLevel) {
@@ -1528,14 +1532,15 @@ enum class Deko3dImageSurfaceRole : uint8_t {
 [[nodiscard]] constexpr bool ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode mode,
                                                                bool docked,
                                                                bool abCycleToggled,
-                                                               Deko3dImageSurfaceRole role) noexcept {
+                                                               Deko3dImageSurfaceRole role,
+                                                               uint8_t msaaSamples = 1U) noexcept {
     switch (role) {
     case Deko3dImageSurfaceRole::TopScreenDedicatedTarget:
     case Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt: {
         if (mode == Deko3dFbCompressionMode::ForceAll) {
             return !abCycleToggled;
         }
-        if (!docked) {
+        if (!docked && msaaSamples <= 1U) {
             return false;
         }
         const bool base = mode == Deko3dFbCompressionMode::DockedOnly;
@@ -1543,7 +1548,7 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     }
     case Deko3dImageSurfaceRole::MailboxImage:
         return mode == Deko3dFbCompressionMode::ForceAll ||
-               (mode == Deko3dFbCompressionMode::DockedOnly && docked);
+               (mode == Deko3dFbCompressionMode::DockedOnly && (docked || msaaSamples > 1U));
     case Deko3dImageSurfaceRole::NonTopDedicatedTarget:
     case Deko3dImageSurfaceRole::SharedSlabDisplay:
     case Deko3dImageSurfaceRole::SharedSlabDirectRttSnapshot:
@@ -1554,7 +1559,7 @@ enum class Deko3dImageSurfaceRole : uint8_t {
 }
 
 // Dedicated top-screen Z24S8 depth / DepthMsaa HwCompression policy:
-// Maxwell CBC depth compression (Z24S8_2CZ / Z24S8_MS4_2CZ) cuts 4x MSAA depth
+// Maxwell CBC depth compression (Z24S8_2CZ / Z24S8_MS4_2CZ) cuts MSAA depth
 // clear and bandwidth cost dramatically, and is safe whenever the depth target
 // is never sampled via TEX (i.e. !depthSamplingEnabled: no Depth AO and no
 // depth-attenuated CAS). Any runtime toggle that enables depth sampling retires
@@ -1563,12 +1568,14 @@ enum class Deko3dImageSurfaceRole : uint8_t {
                                                              bool docked,
                                                              bool abCycleToggled,
                                                              bool depthSamplingEnabled,
-                                                             bool isTopScreenTarget) noexcept {
+                                                             bool isTopScreenTarget,
+                                                             uint8_t msaaSamples = 1U) noexcept {
     if (!isTopScreenTarget || depthSamplingEnabled) {
         return false;
     }
     return ResolveDeko3dSurfaceHwCompression(mode, docked, abCycleToggled,
-                                             Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+                                             Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
+                                             msaaSamples);
 }
 
 // Fixed-capacity, allocation-free ring buffer recording recent Deko3D GPU

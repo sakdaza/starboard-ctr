@@ -5049,26 +5049,44 @@ int main() {
                         kApmHandheldGpu460Ram1600,
                     "Auto RAM steps 1331 -> 1600 on 6th consecutive frame > 86% while at 460 MHz");
 
-            // Auto RAM step-DOWN: needs >= 900 consecutive frames < 68%, OR opaqueBlackout < 72%.
-            for (uint32_t i = 0U; i < 899U; ++i) {
-                Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            // Auto RAM step-DOWN: needs >= 300 consecutive frames with smoothed util < 72%,
+            // OR opaqueBlackout < 76%. Test at 11.76 ms (70.56% < 72%), with a single-frame
+            // 12.5 ms (75%) ripple that must NOT reset the EMA-smoothed countdown.
+            for (uint32_t i = 0U; i < 299U; ++i) {
+                const double frameMs = (i == 150U) ? 12.5 : 11.76;
+                Require(ctrl.Update(false, frameMs, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1600,
-                        "Auto RAM holds 1600 MHz for first 899 calm frames (zero mid-level EMC ping-pong)");
+                        "Auto RAM holds 1600 MHz for first 299 calm frames (< 72% EMA)");
             }
-            Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            Require(ctrl.Update(false, 11.76, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
-                    "Auto RAM steps 1600 -> 1331 on 900th calm frame < 68%");
+                    "Auto RAM steps 1600 -> 1331 on 300th calm frame under 72% smoothed util");
 
-            // DRS drop while at 460 MHz steps RAM up immediately; opaqueBlackout < 72% drops RAM cleanly.
+            // Transient DRS drop (< 10 consecutive frames) while at 460 MHz must NOT latch 1600 MHz RAM;
+            // 10 consecutive drsDropped frames boost RAM cleanly, and opaqueBlackout < 76% releases it.
+            for (uint32_t i = 0U; i < 9U; ++i) {
+                Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "transient drsDropped (< 10 consecutive frames) holds 1331 MHz RAM");
+            }
+            // A non-DRS frame resets the consecutive DRS counter.
+            Require(ctrl.Update(false, 13.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "non-DRS frame clears consecutive DRS RAM boost counter");
+            for (uint32_t i = 0U; i < 9U; ++i) {
+                Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "first 9 consecutive drsDropped frames stay at 1331 MHz RAM");
+            }
             Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
-                    "drsDropped while at 460 MHz immediately boosts RAM to 1600 MHz");
-            Require(ctrl.Update(false, 12.5, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                    "10th consecutive drsDropped frame at 460 MHz boosts RAM to 1600 MHz");
+            Require(ctrl.Update(false, 13.0, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
-                    "opaqueBlackout at 75% (>= 72%) keeps 1600 MHz RAM");
-            Require(ctrl.Update(false, 11.0, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                    "opaqueBlackout at 78% (>= 76%) keeps 1600 MHz RAM");
+            Require(ctrl.Update(false, 12.2, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
-                    "opaqueBlackout under 72% cleanly releases 1600 -> 1331 MHz RAM");
+                    "opaqueBlackout under 76% cleanly releases 1600 -> 1331 MHz RAM");
 
             // Manual pins: 307, 384, 460+1331, 460+1600, 460+Auto.
             Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz307, HandheldRamMode::Auto) ==
@@ -5085,9 +5103,14 @@ int main() {
             Require(ctrl.Update(false, 4.0, kBudget, false, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
                     "460 + Auto drops to 460/1331 on calm blackout");
-            Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
+            for (uint32_t i = 0U; i < 9U; ++i) {
+                Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "460 + Auto holds 1331 MHz for first 9 consecutive DRS drops");
+            }
+            Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
-                    "460 + Auto boosts to 460/1600 under DRS drop");
+                    "460 + Auto boosts to 460/1600 on 10th consecutive DRS drop");
 
             // Missing/zero GPU timestamps must NEVER falsely step Auto GPU or RAM down.
             {
@@ -5098,10 +5121,16 @@ int main() {
                                 kApmHandheldGpu460Ram1331,
                             "Auto GPU never steps down on missing/zero GPU timestamps");
                 }
+                for (uint32_t i = 0U; i < 9U; ++i) {
+                    Require(noTsCtrl.Update(false, 0.0, kBudget, true, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331,
+                            "first 9 drsDropped frames without GPU timestamps hold 1331 MHz RAM");
+                }
                 Require(noTsCtrl.Update(false, 0.0, kBudget, true, false,
                                         HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1600,
-                        "drsDropped still boosts RAM to 1600 MHz even without GPU timestamps");
+                        "10th consecutive drsDropped boosts RAM to 1600 MHz even without GPU timestamps");
                 for (uint32_t i = 0U; i < 1000U; ++i) {
                     Require(noTsCtrl.Update(false, 0.0, kBudget, false, true,
                                             HandheldGpuMode::Auto, HandheldRamMode::Auto) ==

@@ -359,12 +359,7 @@ class PicaResources {
         std::vector<PendingSubTileBlit> SubTileBlits;
     };
 
-    void SetDocked(bool docked) noexcept {
-        if (mDocked != docked) {
-            mDocked = docked;
-            InvalidateTextureL1();
-        }
-    }
+    void SetDocked(bool docked) noexcept;
     void SetGpuScaleForceShadersReady(bool ready) noexcept { mGpuScaleForceShadersReady = ready; }
     [[nodiscard]] bool GpuScaleForceActiveThisFrame() const noexcept { return mFrameGpuScaleForceActive; }
     [[nodiscard]] bool HasPendingScaleForceJobs() const noexcept { return !mPendingScaleForceJobs.empty(); }
@@ -428,6 +423,7 @@ class PicaResources {
         }
     }
     void WriteImageDescriptor(uint32_t slot, const DkImage& image, bool forceAlphaOne = false);
+    void WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& key) noexcept;
     // The descriptor slot of a sampler state (deduplicated).
     uint32_t SamplerSlot(const PicaSamplerKey& key);
 

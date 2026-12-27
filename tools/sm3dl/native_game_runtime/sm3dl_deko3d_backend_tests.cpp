@@ -4291,7 +4291,7 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
             "dedicated top-screen Color/FxaaAlt HwCompression is default OFF and strictly docked-gated unless forced");
   }
 
-  // 4. Mailbox images follow docked gating too (never handheld unless ForceAll).
+  // 4. Mailbox images follow docked/MSAA gating too (never 1x handheld unless ForceAll).
   Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, false,
                                              Deko3dImageSurfaceRole::MailboxImage) &&
               !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false,
@@ -4299,8 +4299,50 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
               ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false,
                                                 Deko3dImageSurfaceRole::MailboxImage) &&
               ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false,
-                                                Deko3dImageSurfaceRole::MailboxImage),
-          "mailbox HwCompression defaults OFF and stays docked-only unless forced");
+                                                Deko3dImageSurfaceRole::MailboxImage) &&
+              ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false,
+                                                Deko3dImageSurfaceRole::MailboxImage, 2U) &&
+              !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false,
+                                                 Deko3dImageSurfaceRole::MailboxImage, 2U),
+          "mailbox HwCompression stays docked-or-MSAA gated unless forced");
+
+  // 4b. Handheld MSAA Maxwell CBC: DockedOnly keeps 1x handheld uncompressed,
+  //     enables 2x/4x MSAA handheld color/FxaaAlt/depth (when depth sampling is off),
+  //     and still respects Off (false) and ForceAll (true).
+  for (const auto role : {Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
+                          Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt}) {
+    Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 1U) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 2U) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 4U) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, true, role, 2U) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role, 2U) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role, 4U) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role, 1U) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role, 2U),
+            "DockedOnly enables lossless CBC for 2x/4x handheld MSAA while keeping 1x handheld uncompressed and respecting Off/ForceAll");
+  }
+  Require(!ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 1U) &&
+              ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 2U) &&
+              ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 4U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, true, true, 2U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, false, 2U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, false, false, false, true, 2U) &&
+              ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, false, true, 1U),
+          "depth HwCompression enables for 2x/4x handheld MSAA top-screen targets only when depth sampling is off");
+
+  // 4c. Handheld anisotropy cap: docked preserves configured aniso, handheld caps <= 4x.
+  Require(Fast::Deko3d::EffectiveDeko3dAnisotropy(0U, true) == 0U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(0U, false) == 0U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(1U, false) == 1U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(2U, true) == 2U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(2U, false) == 2U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(4U, true) == 4U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(4U, false) == 4U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(8U, true) == 8U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(8U, false) == 4U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(16U, true) == 16U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(16U, false) == 4U,
+          "EffectiveDeko3dAnisotropy caps anisotropy to <= 4x in handheld while preserving docked config");
 
   // 5. 64x16 Maxwell CBC-aligned partial DRS clear rect when HwCompression is
   //    active (falling back to full Alloc if Extent is unset), extent rect otherwise.

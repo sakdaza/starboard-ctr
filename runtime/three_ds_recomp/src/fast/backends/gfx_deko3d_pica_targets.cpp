@@ -22,6 +22,23 @@
 namespace Fast::Deko3d {
 namespace {
 
+const char* FbCompressionReason(bool active, Deko3dFbCompressionMode mode, bool docked,
+                                uint8_t msaaSamples) noexcept {
+    if (!active) {
+        return "off";
+    }
+    if (mode == Deko3dFbCompressionMode::ForceAll) {
+        return "on (force)";
+    }
+    if (docked) {
+        return "on (docked)";
+    }
+    if (msaaSamples > 1U) {
+        return "on (handheld msaa)";
+    }
+    return "on";
+}
+
 struct ImagePlacement {
     DkImageLayout Layout{};
     uint32_t Offset = 0;
@@ -126,16 +143,16 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
             static_cast<unsigned long long>(policy.MinIdleFrames));
     }
     mCompressionActive = ResolveDeko3dSurfaceHwCompression(
-        mCompressionMode, mDocked, false, Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+        mCompressionMode, mDocked, false, Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
     mScale = std::max(scale, 1.0F);
     mWidescreenFactor = std::max(widescreenFactor, 1.0F);
     const char* modeText =
         mCompressionMode == Deko3dFbCompressionMode::ForceAll
             ? "force"
-            : (mCompressionMode == Deko3dFbCompressionMode::DockedOnly ? "docked-only" : "off");
-    Log("targets: resolution scale %.2f, widescreen factor %.3f, fb compression %s (active %s)",
+            : (mCompressionMode == Deko3dFbCompressionMode::DockedOnly ? "docked-or-msaa" : "off");
+    Log("targets: resolution scale %.2f, widescreen factor %.3f, fb compression %s (%s)",
         static_cast<double>(mScale), static_cast<double>(mWidescreenFactor), modeText,
-        mCompressionActive ? "on" : "off");
+        FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples));
     // Dynamic resolution lowers the configured scale, never raises it (no
     // SMAA/FXAA here, whose images would have the source's extent).
     PicaGlDynamicScale::gState.MaxScale = mScale;
@@ -213,7 +230,7 @@ void PicaTargets::SetDocked(bool docked) {
     mDocked = docked;
     const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
         mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-        Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
     if (wantCompression != mCompressionActive) {
         mCompressionActive = wantCompression;
         InvalidateTargetL1();
@@ -231,7 +248,7 @@ void PicaTargets::SetDocked(bool docked) {
                 it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
             const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
                 mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-                mDepthSamplingEnabled, isTop);
+                mDepthSamplingEnabled, isTop, mMsaaSamples);
             if (it->second.HwCompressed != wantDepthComp ||
                 (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
                 (void)RetireDepthTarget(it->second);
@@ -242,7 +259,8 @@ void PicaTargets::SetDocked(bool docked) {
         }
         RebuildColorAddressFilter();
         Log("targets: dock state %s -> fb compression %s (top-screen targets only)",
-            mDocked ? "docked" : "handheld", mCompressionActive ? "on" : "off");
+            mDocked ? "docked" : "handheld",
+            FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples));
     }
 }
 
@@ -252,12 +270,21 @@ bool PicaTargets::SetMsaaSamples(uint8_t samples) {
         return false;
     }
     mMsaaSamples = normalized;
+    const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
+    const bool compressionChanged = (wantCompression != mCompressionActive);
+    mCompressionActive = wantCompression;
     InvalidateTargetL1();
     bool retiredAny = false;
     for (auto it = mTargets.begin(); it != mTargets.end();) {
-        if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
+        const bool msaaChanged =
+            IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
                                      kTopScreenPhysicalHeight, it->second.SecondaryLowerScreen) &&
-            it->second.MsaaSamples != mMsaaSamples) {
+            it->second.MsaaSamples != mMsaaSamples;
+        const bool isTop = IsPicaTopScreenTargetExtent(
+            it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        if (msaaChanged || (compressionChanged && isTop)) {
             (void)RetireTarget(it->second);
             it = mTargets.erase(it);
             retiredAny = true;
@@ -266,9 +293,17 @@ bool PicaTargets::SetMsaaSamples(uint8_t samples) {
         }
     }
     for (auto it = mDepthTargets.begin(); it != mDepthTargets.end();) {
-        if (IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
+        const bool isTop = IsPicaTopScreenTargetExtent(
+            it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
+        const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
+            mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+            mDepthSamplingEnabled, isTop, mMsaaSamples);
+        const bool msaaChanged =
+            IsPicaTargetMsaaEligible(it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(),
                                      kTopScreenPhysicalHeight) &&
-            it->second.MsaaSamples != mMsaaSamples) {
+            it->second.MsaaSamples != mMsaaSamples;
+        if (msaaChanged || it->second.HwCompressed != wantDepthComp ||
+            (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
             (void)RetireDepthTarget(it->second);
             it = mDepthTargets.erase(it);
             retiredAny = true;
@@ -279,9 +314,11 @@ bool PicaTargets::SetMsaaSamples(uint8_t samples) {
     if (retiredAny) {
         RebuildColorAddressFilter();
     }
-    Log("targets: msaa %s (%s%s)",
+    Log("targets: msaa %s (%s, fb compression %s%s)",
         mMsaaSamples == 8U ? "8x" : (mMsaaSamples == 4U ? "4x" : (mMsaaSamples == 2U ? "2x" : "off")),
-        mDocked ? "docked" : "handheld", retiredAny ? ", recreated top-screen targets" : "");
+        mDocked ? "docked" : "handheld",
+        FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples),
+        retiredAny ? ", recreated top-screen targets" : "");
     return true;
 }
 
@@ -297,7 +334,7 @@ bool PicaTargets::SetDepthSamplingEnabled(bool enabled) {
             it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
         const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
             mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-            mDepthSamplingEnabled, isTop);
+            mDepthSamplingEnabled, isTop, mMsaaSamples);
         if (it->second.HwCompressed != wantDepthComp ||
             (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
             (void)RetireDepthTarget(it->second);
@@ -1052,12 +1089,12 @@ void PicaTargets::BeginFrame(uint64_t frame) {
     // retired at or before it is no longer read.
     ReclaimRetiredCopies();
     EvictIdleTargets();
-    // Comparison cycle / dock gating: HwCompression applies strictly to
-    // dedicated-DkMemBlock top-screen Color + FxaaAlt targets (never handheld
-    // unless ForceAll, and never shared mImageSlabs).
+    // Comparison cycle / dock+MSAA gating: HwCompression applies strictly to
+    // dedicated-DkMemBlock top-screen Color + FxaaAlt targets (docked or MSAA,
+    // or ForceAll; never 1x handheld unless ForceAll, and never shared mImageSlabs).
     const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
         mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-        Deko3dImageSurfaceRole::TopScreenDedicatedTarget);
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
     if (wantCompression != mCompressionActive) {
         mCompressionActive = wantCompression;
         InvalidateTargetL1();
@@ -1075,7 +1112,7 @@ void PicaTargets::BeginFrame(uint64_t frame) {
                 it->first.Width, it->first.Height, Sm3dl::NativeTopScreenTargetWidth(), kTopScreenPhysicalHeight);
             const bool wantDepthComp = ResolveDeko3dDepthHwCompression(
                 mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-                mDepthSamplingEnabled, isTop);
+                mDepthSamplingEnabled, isTop, mMsaaSamples);
             if (it->second.HwCompressed != wantDepthComp ||
                 (it->second.MsaaSamples > 1U && it->second.MsaaHwCompressed != wantDepthComp)) {
                 (void)RetireDepthTarget(it->second);
@@ -1085,7 +1122,8 @@ void PicaTargets::BeginFrame(uint64_t frame) {
             }
         }
         RebuildColorAddressFilter();
-        Log("targets: fb compression %s (top-screen targets made again)", mCompressionActive ? "on" : "off");
+        Log("targets: fb compression %s (top-screen targets made again)",
+            FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples));
     }
 }
 
@@ -1160,7 +1198,8 @@ PicaTarget* PicaTargets::Get(const PicaColorTargetKey& key, bool* created) {
     const bool useHwCompression = ResolveDeko3dSurfaceHwCompression(
         mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
         isTopTarget ? Deko3dImageSurfaceRole::TopScreenDedicatedTarget
-                    : Deko3dImageSurfaceRole::NonTopDedicatedTarget);
+                    : Deko3dImageSurfaceRole::NonTopDedicatedTarget,
+        mMsaaSamples);
     const uint32_t colorFlags =
         kDefaultRenderFlags | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
     ImagePlacement color{MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, colorFlags, target.Extent.Width,
@@ -1803,7 +1842,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
     // FB compression is active and depth sampling (AO / depth-CAS) is off.
     const bool useDepthHwComp = ResolveDeko3dDepthHwCompression(
         mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
-        mDepthSamplingEnabled, isTopDepth);
+        mDepthSamplingEnabled, isTopDepth, mMsaaSamples);
     const uint32_t depthFlags =
         DkImageFlags_UsageRender | (useDepthHwComp ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
     ImagePlacement depthPlacement{

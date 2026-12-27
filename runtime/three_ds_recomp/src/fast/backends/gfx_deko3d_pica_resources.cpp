@@ -525,10 +525,13 @@ bool PicaResources::Init(Device& device) {
         }
     }
     device.SetPreSubmitCallback(&PicaResources::PreSubmitFlushCallback, this);
-    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB (%s), uniform trim %d, aniso %ux, gpu_scaleforce %d%s",
+    const uint8_t configuredAniso = static_cast<uint8_t>(std::clamp(mMaxAnisotropy, 0.0F, 16.0F));
+    Log("resources: %u image / %u sampler descriptors, texture budget %llu MiB (%s), uniform trim %d, aniso %ux (handheld %ux), gpu_scaleforce %d%s",
         kMaxImages, kMaxSamplers, static_cast<unsigned long long>(mBudgetBytes >> 20),
         MemoryPolicy::TextureBudgetTierName(budgetPlan.Tier), mUniformTrim ? 1 : 0,
-        static_cast<unsigned>(mMaxAnisotropy), gpuScaleForceEffective ? 1 : 0,
+        static_cast<unsigned>(configuredAniso),
+        static_cast<unsigned>(EffectiveDeko3dAnisotropy(configuredAniso, false)),
+        gpuScaleForceEffective ? 1 : 0,
         mGpuScaleForceConfigPresent ? " (config)" : "");
     return true;
 }
@@ -1140,6 +1143,53 @@ void PicaResources::WriteImageDescriptor(uint32_t slot, const DkImage& image, bo
     mDescriptorWritten = true;
 }
 
+void PicaResources::SetDocked(bool docked) noexcept {
+    if (mDocked == docked) {
+        return;
+    }
+    mDocked = docked;
+    InvalidateTextureL1();
+    if (mSamplerDescriptors != nullptr && !mSamplers.empty()) {
+        for (const auto& [key, slot] : mSamplers) {
+            if (slot < kMaxSamplers) {
+                WriteSamplerDescriptor(slot, key);
+            }
+        }
+    }
+}
+
+void PicaResources::WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& key) noexcept {
+    DkSampler sampler;
+    dkSamplerDefaults(&sampler);
+    sampler.minFilter = key.MinLinear ? DkFilter_Linear : DkFilter_Nearest;
+    sampler.magFilter = key.MagLinear ? DkFilter_Linear : DkFilter_Nearest;
+    sampler.mipFilter = ToDkMipFilter(key.Mip);
+    sampler.wrapMode[0] = ToDkWrap(key.WrapS);
+    sampler.wrapMode[1] = ToDkWrap(key.WrapT);
+    sampler.wrapMode[2] = DkWrapMode_ClampToEdge;
+    if (key.WrapS == PicaWrap::ClampToBorder || key.WrapT == PicaWrap::ClampToBorder) {
+        const auto border = DecodePicaBorderColor(key.BorderColor);
+        for (size_t i = 0U; i < 4U; ++i) {
+            sampler.borderColor[i].value_f = border[i];
+        }
+    }
+    const uint8_t configuredAniso = static_cast<uint8_t>(std::clamp(mMaxAnisotropy, 0.0F, 16.0F));
+    const float effectiveAniso = static_cast<float>(EffectiveDeko3dAnisotropy(configuredAniso, mDocked));
+    sampler.maxAnisotropy = PicaSamplerMaxAnisotropy(key, effectiveAniso);
+    // The image view starts at MinLevel (GL_TEXTURE_BASE_LEVEL), so the LOD
+    // range is relative to it, as in GL.
+    sampler.lodClampMin = 0.0F;
+    sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
+    // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
+    // to texture(..., bias) / textureLod(...); never go negative on sampler
+    // lodBias so high-resolution 4K mip chains stay free of Nyquist shimmer.
+    sampler.lodBias = std::max(0.0F, static_cast<float>(key.DrsLodBiasQuarters) * 0.25F);
+    DkSamplerDescriptor descriptor;
+    dkSamplerDescriptorInitialize(&descriptor, &sampler);
+    std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));
+    mDescriptorWritten = true;
+}
+
 uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
     if (mLastSamplerValid && mLastSamplerKey == key) {
         return mLastSamplerSlot;
@@ -1157,38 +1207,12 @@ uint32_t PicaResources::SamplerSlot(const PicaSamplerKey& key) {
         }
         return kNearestSampler;
     }
-    DkSampler sampler;
-    dkSamplerDefaults(&sampler);
-    sampler.minFilter = key.MinLinear ? DkFilter_Linear : DkFilter_Nearest;
-    sampler.magFilter = key.MagLinear ? DkFilter_Linear : DkFilter_Nearest;
-    sampler.mipFilter = ToDkMipFilter(key.Mip);
-    sampler.wrapMode[0] = ToDkWrap(key.WrapS);
-    sampler.wrapMode[1] = ToDkWrap(key.WrapT);
-    sampler.wrapMode[2] = DkWrapMode_ClampToEdge;
-    if (key.WrapS == PicaWrap::ClampToBorder || key.WrapT == PicaWrap::ClampToBorder) {
-        const auto border = DecodePicaBorderColor(key.BorderColor);
-        for (size_t i = 0U; i < 4U; ++i) {
-            sampler.borderColor[i].value_f = border[i];
-        }
-    }
-    sampler.maxAnisotropy = PicaSamplerMaxAnisotropy(key, mMaxAnisotropy);
-    // The image view starts at MinLevel (GL_TEXTURE_BASE_LEVEL), so the LOD
-    // range is relative to it, as in GL.
-    sampler.lodClampMin = 0.0F;
-    sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
-    // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
-    // to texture(..., bias) / textureLod(...); never go negative on sampler
-    // lodBias so high-resolution 4K mip chains stay free of Nyquist shimmer.
-    sampler.lodBias = std::max(0.0F, static_cast<float>(key.DrsLodBiasQuarters) * 0.25F);
-    DkSamplerDescriptor descriptor;
-    dkSamplerDescriptorInitialize(&descriptor, &sampler);
-    std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));
+    WriteSamplerDescriptor(slot, key);
     mSamplers.emplace(key, slot);
     mLastSamplerValid = true;
     mLastSamplerKey = key;
     mLastSamplerSlot = slot;
     mStats.Samplers = mSamplers.size();
-    mDescriptorWritten = true;
     return slot;
 }
 
