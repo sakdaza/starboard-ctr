@@ -163,6 +163,16 @@ class PullSwitchSessionTests(unittest.TestCase):
         self.assertEqual(len(res["black_flashes"]), 1)
         self.assertEqual(res["black_flashes"][0]["start_index"], 4)
 
+    def test_cli_requires_host_without_local_dir(self) -> None:
+        import os
+        from unittest import mock
+
+        env = {k: v for k, v in os.environ.items() if k != "SWITCH_HOST"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(SystemExit) as ctx:
+                pss.main(["demo"])
+            self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,10 @@ include `LICENSES/GPL-3.0.txt`, this file and every file named here.
 | --- | --- | --- |
 | [This runtime (TriAevum descendant)](https://github.com/coccofresco/TriAevum) | GPL-3.0-or-later | `LICENSES/GPL-3.0.txt` |
 | [Azahar](https://github.com/azahar-emu/azahar) PICA and audio subsets | GPL-2.0-or-later | `tools/sm3dl/third_party/azahar_audio/LICENSE.txt` |
+| xBRZ Freescale shader ([Azahar](https://github.com/azahar-emu/azahar) / Zenju / Hyllian) | GPL-2.0-or-later | `tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl`, `tools/sm3dl/third_party/azahar_audio/LICENSE.txt` |
 | [nihstro](https://github.com/neobrain/nihstro) subset | BSD-3-Clause | `tools/sm3dl/third_party/azahar_pica/NIHSTRO_LICENSE.txt` |
+| [texture2ddecoder](https://github.com/K0lb3/texture2ddecoder) (ASTC / BCn texture decoders) | MIT (Copyright 2020 K0lb3) | `LICENSES/third_party/texture2ddecoder-LICENSE.txt` |
+| `ctr_open_source_archives` / `shared_font.romfs` ([Azahar](https://github.com/azahar-emu/azahar) / `citra_system_archives`, Montserrat + GNU Unifont) | GPL-2.0-or-later; SIL OFL 1.1 (Montserrat); GPL-2.0-or-later with GNU Font Embedding Exception (GNU Unifont) | `LICENSES/third_party/OFL-1.1-Montserrat.txt`, `LICENSES/third_party/Unifont-LICENSE-GPL-2.0.txt` |
 | [libultraship](https://github.com/Kenix3/libultraship) | MIT | `runtime/three_ds_recomp/LICENSE` |
 | Dear ImGui | MIT | `LICENSES/third_party/imgui-LICENSE.txt` |
 | nlohmann/json | MIT | `LICENSES/nlohmann-json-MIT.txt` |
@@ -64,23 +67,20 @@ their imported source.
 | Original TriAevum contributions | GPL-3.0-or-later | `LICENSES/GPL-3.0.txt` and this file |
 | Azahar PICA subset | GPL-2.0-or-later | File headers and `tools/sm3dl/third_party/azahar_audio/LICENSE.txt` |
 | Azahar audio subset | GPL-2.0-or-later | `tools/sm3dl/third_party/azahar_audio/LICENSE.txt` |
+| xBRZ Freescale shader (Azahar / Zenju / Hyllian) | GPL-2.0-or-later | `tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl` and `tools/sm3dl/third_party/azahar_audio/LICENSE.txt` |
 | nihstro subset | BSD-3-Clause | `tools/sm3dl/third_party/azahar_pica/NIHSTRO_LICENSE.txt` |
+| texture2ddecoder (ASTC / BCn decoders) | MIT (Copyright 2020 K0lb3) | `LICENSES/third_party/texture2ddecoder-LICENSE.txt` and `tools/sm3dl/third_party/texture2ddecoder/LICENSE` |
+| `ctr_open_source_archives` / `shared_font.romfs` (Montserrat + GNU Unifont) | GPL-2.0-or-later; SIL OFL 1.1; GPL-2.0-or-later with Font Embedding Exception | `LICENSES/third_party/OFL-1.1-Montserrat.txt`, `LICENSES/third_party/Unifont-LICENSE-GPL-2.0.txt` |
 | libultraship | MIT | `runtime/three_ds_recomp/LICENSE` |
-| NVIDIA NRI | MIT | `LICENSES/NRI-MIT.txt` and pinned upstream source |
-| TriAevum DLSS module (separately licensed) | MIT for its integration code; NVIDIA's NGX SDK library linked into it under NVIDIA's terms | `LICENSES/dlss-LICENSE.md` |
-| NVIDIA DLSS SDK (NGX library, `nvngx_dlss` runtime) | NVIDIA RTX SDKs licence | `LICENSES/NVIDIA-DLSS-SDK-LICENSE.txt`, copied by the packager from the SDK |
-| AMD FidelityFX SDK FSR runtime (`amd_fidelityfx_vk.dll`) | MIT | `LICENSES/FidelityFX-SDK-MIT.txt` |
-| Godot Engine contact shadows port | MIT | `LICENSES/Godot-MIT.txt` and the ported file headers |
+| NVIDIA NRI (desktop-only, unused on Switch) | MIT | `LICENSES/NRI-MIT.txt` and pinned upstream source |
+| TriAevum DLSS module (desktop-only, unused on Switch; separately licensed) | MIT for its integration code; NVIDIA's NGX SDK library linked into it under NVIDIA's terms | `LICENSES/dlss-LICENSE.md` |
+| AMD FidelityFX SDK FSR runtime (desktop-only, unused on Switch) | MIT | `LICENSES/FidelityFX-SDK-MIT.txt` |
+| Godot Engine contact shadows port (desktop-only, unused on Switch) | MIT | `LICENSES/Godot-MIT.txt` and the ported file headers |
 | SDL2 2.32.10 (statically linked) | zlib | `LICENSES/SDL2-zlib.txt` |
 | SDL_GameControllerDB mappings | zlib | `LICENSES/SDL-GameControllerDB-zlib.txt` |
 | Zstandard 1.5.6 (statically linked) | BSD-3-Clause (upstream is dual BSD/GPL-2.0; used under BSD) | `LICENSES/zstd-BSD-3-Clause.txt` |
-| Microsoft Visual C++ runtime for shaderc | Microsoft runtime redistribution terms | `LICENSES/Microsoft-Visual-Cpp-Runtime.md` |
 | NXVK probe | GPL-2.0-or-later | `ports/switch_vulkan_probe/COPYING` |
-| shaderc shared runtime | Apache-2.0 | `LICENSES/shaderc-Apache-2.0.txt` |
-| CPython 3.13 runtime embedded by Forge | Python Software Foundation License | `LICENSES/Python-3.13.txt` |
-| Capstone 5.0.7 embedded by Forge | BSD-style | `LICENSES/Capstone-BSD.txt` |
-| PyInstaller 6.16.0 bootloader | GPL-2.0-or-later with bootloader exception | `LICENSES/PyInstaller-GPL-2.0-or-later-with-bootloader-exception.txt` |
-| LLVM 22 Forge tools (`llc`, `lld-link`) | Apache-2.0 WITH LLVM-exception | `LICENSES/shaderc-Apache-2.0.txt` plus `LICENSES/LLVM-exception.txt` |
+| shaderc compiler integration (desktop-only, unused on Switch) | Apache-2.0 | `LICENSES/shaderc-Apache-2.0.txt` |
 
 The public packager must include `LICENSES/GPL-3.0.txt` and copy applicable donor
 texts into its own `LICENSES` directory. This index does not replace any
@@ -269,11 +269,25 @@ or was adapted against [Azahar Emulator](https://github.com/azahar-emu/azahar).
   revision `e9b14fd1d9a115b21d3321b6f967407582d2c08c`, generated by
   [citra_system_archives](https://github.com/B3n30/citra_system_archives)
   (GPL v2; its tools say "or any later version"). The shared font glyphs are
-  rasterized from Montserrat (SIL OFL 1.1) and GNU Unifont (GPL-2.0-or-later
-  with the GNU Font Embedding Exception). License texts, hashes and origin are
-  in that directory's `README.md`. `sm3dl_native_a32_ctr_system_archives.cpp`
-  adapts Azahar's `DecompressLZ11` and `BCFNT::RelocateSharedFont`
-  (GPL-2.0-or-later).
+  rasterized from Montserrat (SIL OFL 1.1, copied to
+  `LICENSES/third_party/OFL-1.1-Montserrat.txt`) and GNU Unifont
+  (GPL-2.0-or-later with the GNU Font Embedding Exception, copied to
+  `LICENSES/third_party/Unifont-LICENSE-GPL-2.0.txt`). License texts, hashes
+  and origin are in that directory's `README.md`.
+  `sm3dl_native_a32_ctr_system_archives.cpp` adapts Azahar's `DecompressLZ11`
+  and `BCFNT::RelocateSharedFont` (GPL-2.0-or-later).
+- `tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl` adapts Azahar
+  Emulator's single-pass xBRZ Freescale fragment shader (based on xBRZ by
+  Zenju and xBR/xBRZ-Freescale by Hyllian, GPL-2.0-or-later) for Maxwell
+  deko3d GLSL 460.
+
+## texture2ddecoder
+
+`tools/sm3dl/third_party/texture2ddecoder` imports the ASTC and BCn texture
+decoders from [K0lb3/texture2ddecoder](https://github.com/K0lb3/texture2ddecoder),
+licensed under the MIT License, Copyright (c) 2020 K0lb3. The license text is
+kept in `tools/sm3dl/third_party/texture2ddecoder/LICENSE` and copied to
+`LICENSES/third_party/texture2ddecoder-LICENSE.txt` for binary distributions.
 
 Azahar's license text and source availability requirements apply to combined
 distributions that consume these files.
@@ -492,39 +506,14 @@ These references do not grant permission to redistribute the original mod
 archive. Project-authored reverse engineering and typed source changes remain
 traceable through this repository's Git history.
 
-## Forge and runtime binary dependencies
+## nlohmann/json and shaderc
 
-Windows `TriAevumForge.exe` embeds CPython 3.13; the initial Linux Forge build
-embeds CPython 3.12. Both include Capstone 5.0.7 and the PyInstaller
-6.16.0 bootloader. Their license texts, including PyInstaller's bootloader
-exception, are distributed under `LICENSES/`. PyInstaller is a packaging tool;
-its presence does not change the license selected for TriAevum source.
-
-Developer-only Forge build commands can invoke LLVM 22 tools `clang-cl.exe`,
-`llvm-lib.exe` and `lld-link.exe`. LLVM is licensed under Apache-2.0 WITH
-LLVM-exception; the Apache 2.0 text and LLVM exception are distributed under
-`LICENSES/`. These tools, their compiler-rt builtins and the whole-AOT support
-archive are title-neutral and contain no game code or content.
-
-Portable Forge builds include [certifi](https://github.com/certifi/python-certifi)
-2026.7.22 and its Mozilla root certificate collection to verify HTTPS downloads
-independently of the build host's OpenSSL CA paths. Certifi is MPL-2.0 licensed;
-its distribution metadata and license are included in the frozen bundle.
-Certificate and hostname verification remain enabled.
-
-Forge embeds the minimal nlohmann/json forward-declaration headers needed by
-the generated source interface. nlohmann/json is MIT licensed, copyright
-2013-2025 Niels Lohmann; its notice is distributed as
-`LICENSES/nlohmann-json-MIT.txt`.
-
-The Windows runtime package includes `shaderc_shared.dll` from the pinned
-Vulkan SDK used for the release build. shaderc is licensed under Apache-2.0;
-the applicable license is distributed as `LICENSES/shaderc-Apache-2.0.txt`.
-Its Visual C++ runtime dependencies (`msvcp140.dll`, `vcruntime140.dll`,
-`vcruntime140_1.dll`) are deployed beside the executable from Visual Studio's
-redistributable directory; see `LICENSES/Microsoft-Visual-Cpp-Runtime.md`.
-The system Vulkan loader and display driver are machine prerequisites and are
-not redistributed by TriAevum.
+The runtime uses [nlohmann/json](https://github.com/nlohmann/json) (MIT
+License, copyright 2013-2025 Niels Lohmann; notice in
+`LICENSES/nlohmann-json-MIT.txt`). Optional desktop Vulkan shader compilation
+(`runtime/three_ds_recomp/src/fast/renderer/shaderc_compiler.cpp`, unused in
+Switch builds) references shaderc (Apache-2.0; notice in
+`LICENSES/shaderc-Apache-2.0.txt`).
 
 ## NXVK Switch compatibility adapter
 

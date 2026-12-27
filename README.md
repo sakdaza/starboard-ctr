@@ -16,7 +16,7 @@ Shared Nintendo 3DS runtime for native Nintendo Switch ports in [Starboard](http
 | **3DS Services** | Kernel, threads, filesystem, savedata, HID/motion, GSP, and Y2R |
 | **Graphics** | PICA200 renderer for [`deko3d`](https://github.com/devkitPro/deko3d), host shader precompiler, 2D UI upscaling, 60 fps interpolation, and single-screen layout |
 | **Audio** | 48 kHz DSP audio mixing and Switch output |
-| **Switch Frontend** | Title module loader, official `FastLoad` startup, in-game settings menu, and self-updater |
+| **Switch Frontend** | Title module loader, fast native startup, in-game settings menu, and self-updater |
 
 ## Using in a Port
 
@@ -33,6 +33,7 @@ See [`PORTING.md`](PORTING.md) for a walkthrough of bringing up a new 3DS title.
 
 > [!IMPORTANT]
 > Contains no game files, assets, firmware, or encryption keys.
+> Not affiliated with Nintendo. Nintendo 3DS and Nintendo Switch are trademarks of Nintendo.
 
 Licensed under [GPL-3.0-or-later](LICENSE). Built on [TriAevum](https://github.com/coccofresco/TriAevum) with components from [Azahar](https://github.com/azahar-emu/azahar), [nihstro](https://github.com/neobrain/nihstro), [libultraship](https://github.com/Kenix3/libultraship), [devkitPro](https://github.com/devkitPro), and [switchbrew](https://github.com/switchbrew) (see [LICENSES/README.md](LICENSES/README.md)).
 

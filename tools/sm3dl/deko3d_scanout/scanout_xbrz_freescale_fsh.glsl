@@ -1,8 +1,12 @@
 #version 460
 // Real-time single-pass Maxwell GPU xBRZ Freescale texture upscaler.
-// Ported from Azahar Emulator's xBRZ Freescale fragment shader (GPLv2+ /
-// Deko3D GLSL 460) for razor-sharp vector-reconstructed diagonal and curved
-// edges at 4x (docked) and 2x (handheld) without a Pass-1 force scratch
+// Upstream attribution: adapted from Azahar Emulator's xBRZ Freescale GLSL
+// fragment shader (https://github.com/azahar-emu/azahar), based on xBRZ by
+// Zenju and xBR/xBRZ-Freescale by Hyllian, licensed under GPL-2.0-or-later
+// (GPLv2+).
+//
+// Ported to Deko3D GLSL 460 for razor-sharp vector-reconstructed diagonal and
+// curved edges at 4x (docked) and 2x (handheld) without a Pass-1 force scratch
 // target. Supports scissored sub-rectangle draws over a full-target triangle
 // so dirty dynamic-atlas regions align to exact source texels.
 //

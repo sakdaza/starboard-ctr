@@ -30,7 +30,7 @@ import check_frame_glitches as cfg  # noqa: E402
 
 DEFAULT_ROOT = SCRIPT_DIR.parents[2]
 DEFAULT_STAGING_DIR = pathlib.Path("/tmp/switch_staging")
-DEFAULT_HOST = "192.168.0.244"
+DEFAULT_HOST = os.environ.get("SWITCH_HOST", "")
 DEFAULT_PORT = 5000
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
@@ -233,6 +233,9 @@ def deploy_verified_nros(
         report["passed"] = True
         return report
 
+    if not host:
+        raise ValueError("Switch FTP host is required (pass --host <ip> or set SWITCH_HOST)")
+
     ftp = ftp_factory()
     ftp.connect(host, port, timeout=timeout)
     ftp.login()
@@ -275,8 +278,9 @@ def deploy_verified_nros(
 
 def format_deploy_table(report: dict[str, Any]) -> str:
     mode = "DRY-RUN" if report["dry_run"] else ("PASS" if report["passed"] else "FAIL")
+    dest = f"ftp://{report['host']}:{report['port']}" if report["host"] else "(no host)"
     lines = [
-        f"=== Starboard Verified Switch Deploy ({mode}) -> ftp://{report['host']}:{report['port']} ===",
+        f"=== Starboard Verified Switch Deploy ({mode}) -> {dest} ===",
         "| Port | Live Version | Remote Path | Size | SHA-256 | Status |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
@@ -298,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--ports", action="append", default=None, help="Comma-separated port slugs to deploy (default: staged allowed NROs)")
     ap.add_argument("--staging-dir", type=pathlib.Path, default=DEFAULT_STAGING_DIR, help="Directory holding staged <slug>.nro files")
-    ap.add_argument("--host", default=DEFAULT_HOST, help=f"Switch FTP host IP (default: {DEFAULT_HOST})")
+    ap.add_argument("--host", default=os.environ.get("SWITCH_HOST", ""), help="Switch FTP host IP (or set SWITCH_HOST)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Switch FTP port (default: {DEFAULT_PORT})")
     ap.add_argument("--allow-release-version", action="store_true", help="Allow release NACP versions without -dev.<hash>")
     ap.add_argument("--dry-run", action="store_true", help="Run full whitelist + NRO hygiene preflight without connecting to FTP")
@@ -326,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
         if not slugs:
             print(f"error: no staged allowed <slug>.nro files found in {args.staging_dir}", file=sys.stderr)
             return 2
+
+    if not args.dry_run and not args.host:
+        print("error: Switch FTP host required (pass --host <ip> or set SWITCH_HOST)", file=sys.stderr)
+        return 2
 
     report = deploy_verified_nros(
         slugs,

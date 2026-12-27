@@ -14,6 +14,7 @@ import collections
 import ftplib
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
@@ -639,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("game", help="App folder slug under /switch/<slug>/")
     ap.add_argument("--since", default=None, help="Only pull Album media >= YYYYMMDDHHMMSS")
-    ap.add_argument("--host", default="192.168.0.244", help="Switch FTP host (default: 192.168.0.244)")
+    ap.add_argument("--host", default=os.environ.get("SWITCH_HOST", ""), help="Switch FTP host (or set SWITCH_HOST)")
     ap.add_argument("--port", type=int, default=5000, help="Switch FTP port (default: 5000)")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Destination directory for pulled session")
     ap.add_argument("--local-dir", type=pathlib.Path, default=None, help="Analyze an already-pulled local directory (no FTP)")
@@ -659,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         mp4s = sorted(p for p in out_dir.rglob("*.mp4") if p.is_file())
     else:
+        if not args.host:
+            ap.error("Switch FTP host is required when --local-dir is not set (pass --host <ip> or set SWITCH_HOST)")
         out_dir = args.out or pathlib.Path(f"switch-session-{args.game}")
         out_dir.mkdir(parents=True, exist_ok=True)
         ftp = ftplib.FTP()

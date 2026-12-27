@@ -176,10 +176,44 @@ class DeploySwitchTests(unittest.TestCase):
                 ["port_a"],
                 staging_dir=staging,
                 allowed_slugs=allowed,
+                host="192.0.2.10",
                 ftp_factory=lambda: ftp_bad,
             )
             self.assertFalse(res_bad["passed"])
             self.assertEqual(res_bad["items"][0]["status"], "SIZE-MISMATCH")
+
+            # Live deploy with empty host must fail clearly.
+            with self.assertRaises(ValueError):
+                ds.deploy_verified_nros(
+                    ["port_a"],
+                    staging_dir=staging,
+                    allowed_slugs=allowed,
+                    host="",
+                    ftp_factory=lambda: _FakeFtp(),
+                )
+
+    def test_cli_requires_host_unless_dry_run(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            staging = pathlib.Path(td)
+            (staging / "port_a.nro").write_bytes(_make_synthetic_nro(version="0.5.2-dev.abcde"))
+            env = {k: v for k, v in os.environ.items() if k != "SWITCH_HOST"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = ds.main([
+                    "--ports", "port_a",
+                    "--staging-dir", str(staging),
+                    "--allowed-slugs", "port_a",
+                ])
+                self.assertEqual(rc, 2)
+                rc_dry = ds.main([
+                    "--ports", "port_a",
+                    "--staging-dir", str(staging),
+                    "--allowed-slugs", "port_a",
+                    "--dry-run",
+                ])
+                self.assertEqual(rc_dry, 0)
 
 
 if __name__ == "__main__":
