@@ -993,19 +993,12 @@ std::vector<Row> MakeRows() {
             ramRow.DefaultValue = 0;
             rows.push_back(std::move(ramRow));
 
-            Row texCacheRow;
-            texCacheRow.Key = texCacheRow.File = "texcache";
-            texCacheRow.Label = "Texture compression cache";
-            texCacheRow.When = Applies::Now;
-            texCacheRow.Values = {
-                {"Off", std::string("0"), 0U},
-                {"On", std::nullopt, 0U},
-            };
             const auto texCacheText = ReadSetting("texcache", "SM3DL_TEXCACHE");
             const bool texCacheOn =
                 !texCacheText.has_value() || texCacheText->empty() || (*texCacheText)[0] != '0';
-            texCacheRow.Configured = texCacheRow.Current = texCacheOn ? 1 : 0;
-            texCacheRow.DefaultValue = 1;
+            Row texCacheRow =
+                OnOff("texcache", "Texture compression cache", Applies::Now, texCacheOn, 0U, std::string("0"));
+            texCacheRow.Values[1].FileText = std::nullopt;
             rows.push_back(std::move(texCacheRow));
         }
     }

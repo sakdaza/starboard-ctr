@@ -2900,7 +2900,21 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.DepthWriteEnabled = false;
     d.Stencil.Enabled = true;
     Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 with stencil and no ortho is not 2D UI");
+    // Orthographic stencil-tested shadow volume darken pass (SM3DL Mario drop shadow)
+    // must remain 3D so MSAA does not resolve and switch to empty 1x stencil.
+    std::array<float, 16> orthoMat = {
+        0.005F, 0.0F, 0.0F, -1.0F,
+        0.0F, 0.00833333F, 0.0F, -1.0F,
+        0.0F, 0.0F, -1.0F, 0.0F,
+        0.0F, 0.0F, 0.0F, 1.0F,
+    };
+    std::vector<uint8_t> orthoUniforms(Fast::Sm3dl::kPicaPackedVertexFloatOffset + 64U, 0U);
+    std::memcpy(orthoUniforms.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset, orthoMat.data(), sizeof(orthoMat));
+    d.VertexUniformBytes = orthoUniforms;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d), "placement 0 ortho with stencil is 3D shadow volume, not 2D UI");
     d.Stencil.Enabled = false;
+    Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 0 ortho without stencil is 2D UI");
+    d.VertexUniformBytes = {};
     Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 0 depthless without stencil is 2D");
   }
 

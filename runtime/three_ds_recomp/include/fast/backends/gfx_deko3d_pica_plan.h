@@ -3275,11 +3275,11 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
         std::memcpy(rows.data(), matPtr, sizeof(rows));
         return Sm3dl::DecodeGlProjection(rows).Shape == Sm3dl::GlProjectionShape::Orthographic;
     };
-    if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
-        return true;
-    }
     if (draw.Stencil.Enabled) {
         return false;
+    }
+    if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
+        return true;
     }
     return !effectiveDepthTest;
 }

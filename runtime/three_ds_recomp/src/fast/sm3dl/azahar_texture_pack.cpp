@@ -4433,13 +4433,15 @@ class AzaharTexturePackRuntime::Impl {
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
         const bool preferSyncActive = mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
-        const bool persistUi = request.UiTexture || preferSyncActive;
-        if (persistUi && !mPrewarmCachePath.empty()) {
+        const bool recordForBootPrewarm = request.UiTexture || preferSyncActive;
+        if (recordForBootPrewarm && !mPrewarmCachePath.empty()) {
             bool alreadySeen = false;
             for (BootPrewarmEntry& existing : mObservedBootPrewarm) {
                 if (existing.Hash == lookupHash) {
                     alreadySeen = true;
-                    existing.UiTexture = existing.UiTexture || persistUi;
+                    // Preserve the true UiTexture flag (never poison 3D world
+                    // textures with ui=1 just because they loaded during boot).
+                    existing.UiTexture = existing.UiTexture || request.UiTexture;
                     break;
                 }
             }
@@ -4450,7 +4452,7 @@ class AzaharTexturePackRuntime::Impl {
                     request.Width,
                     request.Height,
                     request.NativeFormat,
-                    persistUi,
+                    request.UiTexture,
                 };
                 if (mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
                     mObservedBootPrewarm.push_back(entry);
@@ -4470,13 +4472,18 @@ class AzaharTexturePackRuntime::Impl {
             chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash, mConfiguration.GenerateMipmaps,
             mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, request.UiTexture,
             mConfiguration.MaxWorldDimension);
-        // A UI-quality decode also satisfies a non-UI request for the same file.
+        // Only let a UI-quality decode satisfy a non-UI world draw when world
+        // draws do not require mipmaps or BCn texture-cache compression;
+        // otherwise a stale ui=1 prewarm entry would bypass mipmaps and texcache.
+        const bool allowUiCacheForWorld =
+            !mConfiguration.GenerateMipmaps && !mConfiguration.TextureCacheEnabled;
         const uint64_t uiSourceId =
-            request.UiTexture ? sourceId
-                              : ReplacementSourceId(chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash,
-                                                    mConfiguration.GenerateMipmaps, mConfiguration.CompactFormats,
-                                                    mConfiguration.DownscaleShift, mScanEpoch, true,
-                                                    mConfiguration.MaxWorldDimension);
+            (request.UiTexture || !allowUiCacheForWorld)
+                ? sourceId
+                : ReplacementSourceId(chosenTexture.Path, chosenTexture.FlipPngFiles, chosenUseNewHash,
+                                      mConfiguration.GenerateMipmaps, mConfiguration.CompactFormats,
+                                      mConfiguration.DownscaleShift, mScanEpoch, true,
+                                      mConfiguration.MaxWorldDimension);
         if (request.LoadedSourceId != 0U &&
             (request.LoadedSourceId == sourceId || request.LoadedSourceId == uiSourceId)) {
             // The packs were reordered or toggled, and this texture still
@@ -4484,11 +4491,16 @@ class AzaharTexturePackRuntime::Impl {
             return {AzaharTextureResolveState::Unchanged, lookupHash, nullptr, true, chosenUseNewHash};
         }
         const auto cached = mReplacementCache.find(lookupHash);
+        const bool worldNeedsUpgradeFromUi =
+            !request.UiTexture && cached != mReplacementCache.end() && cached->second->UiTexture &&
+            ((mConfiguration.GenerateMipmaps && cached->second->MipLevelCount() <= 1U) ||
+             (mConfiguration.TextureCacheEnabled && !cached->second->IsBlockCompressed()));
         const bool cachedStale =
             cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
             cached->second->UseNewHash != chosenUseNewHash ||
             cached->second->SourcePath != chosenTexture.Path ||
             (request.UiTexture && !cached->second->UiTexture) ||
+            worldNeedsUpgradeFromUi ||
             IsReplacementColorTransformStale(*cached->second);
         if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
