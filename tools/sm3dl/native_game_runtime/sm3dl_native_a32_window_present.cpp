@@ -611,6 +611,8 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   gLastPairedPictureHeadroom.GpuFinishedBeforeSwap = pairedGpuOnTime;
   gLastPairedPictureHeadroom.DeadlineMissed =
       deadlineMissed || pairedPresentOrVsyncMissed || pairedStepLate;
+  gLastPairedPictureHeadroom.GpuMs = spikeGpuMs;
+  gLastPairedPictureHeadroom.PeriodMs = pairedPeriodMs;
   ObserveFrameSpike(presentedKind, false, pacerWaitMs,
                     spikeGuestFrame, false);
   // Advance HD Rumble after present timing/cadence telemetry so Horizon HID

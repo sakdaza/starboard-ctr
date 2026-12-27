@@ -2060,19 +2060,26 @@ inline void UpdatePicaSecondaryDesiredScale(float allocScale, bool present, bool
            (resolveW < allocW || resolveH < allocH);
 }
 
-// Enable hardware MSAA alpha-to-coverage exclusively on 3D cutout alpha-tested
-// non-blended geometry (vines, foliage, fences) so silhouette edges receive
-// smooth sub-pixel coverage without affecting 2D UI or blended sprites.
+// Hardware MSAA alpha-to-coverage is permanently disabled for PICA200 draws:
+// PICA fragment shaders already execute exact fixed-function alphaTest discard,
+// whereas non-blended opaque 3D meshes frequently leave non-1.0 values (0.0..0.75
+// bloom/rim/lighting/material weights) in out.a while passing Greater/GE alpha
+// test. Enabling hardware alphaToCoverage turns those opaque meshes into 2x2
+// dithered checkerboard transparency or 0%-coverage invisible geometry with no
+// depth writes.
 [[nodiscard]] constexpr bool ShouldEnablePicaMsaaAlphaToCoverage(
     uint8_t boundMsaaSamples, bool depthOnly, uint8_t colorMask, bool alphaTestEnabled,
     Renderer3ds::PicaCompareFunction alphaCompare, bool blendEnabled, bool is2dUi,
     uint8_t fragmentOperationMode) noexcept {
-    if (boundMsaaSamples <= 1U || depthOnly || (colorMask & 0x7U) == 0U ||
-        !alphaTestEnabled || blendEnabled || is2dUi || fragmentOperationMode != 0U) {
-        return false;
-    }
-    return alphaCompare == Renderer3ds::PicaCompareFunction::Greater ||
-           alphaCompare == Renderer3ds::PicaCompareFunction::GreaterOrEqual;
+    (void)boundMsaaSamples;
+    (void)depthOnly;
+    (void)colorMask;
+    (void)alphaTestEnabled;
+    (void)alphaCompare;
+    (void)blendEnabled;
+    (void)is2dUi;
+    (void)fragmentOperationMode;
+    return false;
 }
 
 // Skip lazy Z24S8 depth-target allocation (~8.19 MiB at docked 4.5x) on draws

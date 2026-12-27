@@ -4272,6 +4272,8 @@ bool NativeA32WindowSession::RunFrame() {
       sample.PrePrepareWaitMs = stepPrePrepareWaitMs;
       sample.GpuFinishedBeforeSwap = gpuOnTime;
       sample.DeadlineMissed = headroomDeadlineMissed;
+      sample.GpuMs = spikeGpuMs;
+      sample.PeriodMs = periodMs;
       if (pairing && LastPairedPictureHeadroom().Valid) {
         sample.PacerWaitMs =
             std::min(sample.PacerWaitMs, LastPairedPictureHeadroom().PacerWaitMs);
@@ -4281,6 +4283,13 @@ bool NativeA32WindowSession::RunFrame() {
             sample.GpuFinishedBeforeSwap && LastPairedPictureHeadroom().GpuFinishedBeforeSwap;
         sample.DeadlineMissed =
             sample.DeadlineMissed || LastPairedPictureHeadroom().DeadlineMissed;
+        sample.GpuMs =
+            std::max(sample.GpuMs, LastPairedPictureHeadroom().GpuMs);
+        if (LastPairedPictureHeadroom().PeriodMs > 0.0) {
+          sample.PeriodMs = sample.PeriodMs > 0.0
+                                ? std::min(sample.PeriodMs, LastPairedPictureHeadroom().PeriodMs)
+                                : LastPairedPictureHeadroom().PeriodMs;
+        }
       }
       gRenderHeadroomQueue.Push(delayBucket, sample);
     }

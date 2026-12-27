@@ -469,6 +469,9 @@ class PicaResources {
         uint32_t DstHeight = 0U;
         uint64_t Bytes = 0U;
         uint64_t LastUsedFrame = 0U;
+        uint32_t BandCount = 0U;
+        uint32_t NextBand = 0U;
+        uint64_t LastBandFrame = ~0ULL;
         bool ColorTransformMatched = false;
         bool Rendered = false;
     };
@@ -752,7 +755,8 @@ class PicaResources {
                                                 bool allowColdPackProbe = false);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
-                                        bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame);
+                                        bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
+                                        bool* outDeferred = nullptr);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -926,6 +930,7 @@ class PicaResources {
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
     std::array<ScaleForceDynamicSource, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSources{};
     PicaScaleForceDynamicSlotPool mScaleForceDynamicPool{};
+    PicaScaleForceFrameBudget mScaleForceBudget{};
     std::unordered_map<PicaScaleForceStaticKey, ScaleForceTarget, PicaScaleForceStaticKeyHash> mScaleForceStatic;
     std::vector<PicaScaleForceStaticKey> mScaleForceStaticEvictions;
     std::vector<PendingScaleForceJob> mPendingScaleForceJobs;

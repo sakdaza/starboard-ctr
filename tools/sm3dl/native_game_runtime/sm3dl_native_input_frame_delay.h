@@ -94,6 +94,8 @@ class InputFrameDelay {
         bool GpuFinishedBeforeSwap = false;
         bool DeadlineMissed = false;
         double PrePrepareWaitMs = 0.0;
+        double GpuMs = 0.0;
+        double PeriodMs = 0.0;
     };
 
     static constexpr size_t kBucketCount = 4U;
@@ -119,6 +121,8 @@ class InputFrameDelay {
     static constexpr double kStage1RenderStepDownMs = 1.0;
     static constexpr double kStage1RenderRecoveryStepMs = 1.0;
     static constexpr uint32_t kStage1RenderRecoveryPasses = 6U;
+    static constexpr double kStage1GpuFullHeadroomMs = 6.0;
+    static constexpr double kStage1GpuFloorMs = 3.0;
 
     // Unified adaptive low-latency constants (active when
     // SetUnifiedAdaptiveEnabled(true)).
@@ -139,6 +143,39 @@ class InputFrameDelay {
 
     [[nodiscard]] static constexpr double TotalCapMsForBucket(CadenceBucket bucket) noexcept {
         return bucket == CadenceBucket::Pair ? kPairTotalDelayCapMs : kTotalDelayCapMs;
+    }
+
+    // Computes a GPU-budgeted ceiling for Stage 1 pre-boundary delay from
+    // remaining GPU headroom inside the presentation period (periodMs - gpuMs).
+    // When GPU work leaves >= 6.0 ms before VSync (e.g. <= 10.67 ms at 60 Hz),
+    // Stage 1 is uncapped; as GPU load approaches the VSync deadline (12-14 ms
+    // at 60 Hz), Stage 1 tapers smoothly to 0.0 ms so game-thread delay never
+    // starves the render thread or pushes heavy GPU scanout past VSync.
+    [[nodiscard]] static constexpr double ComputeStage1GpuCapMsFromFree(
+        double gpuFreeMs, double stage1CapMs) noexcept {
+        if (!(stage1CapMs > 0.0)) {
+            return 0.0;
+        }
+        if (gpuFreeMs >= kStage1GpuFullHeadroomMs) {
+            return stage1CapMs;
+        }
+        if (gpuFreeMs <= kStage1GpuFloorMs) {
+            return 0.0;
+        }
+        const double t =
+            (gpuFreeMs - kStage1GpuFloorMs) /
+            (kStage1GpuFullHeadroomMs - kStage1GpuFloorMs);
+        return stage1CapMs * t * t;
+    }
+
+    [[nodiscard]] static inline double ComputeStage1GpuCapMs(
+        double periodMs, double gpuMs, double stage1CapMs) noexcept {
+        if (!(gpuMs > 0.0) || !(periodMs > 0.0) ||
+            !std::isfinite(gpuMs) || !std::isfinite(periodMs)) {
+            return std::max(0.0, stage1CapMs);
+        }
+        return ComputeStage1GpuCapMsFromFree(
+            std::max(0.0, periodMs - gpuMs), std::max(0.0, stage1CapMs));
     }
 
     [[nodiscard]] double ActiveCapMsForBucket(CadenceBucket bucket) const noexcept {
@@ -292,14 +329,28 @@ class InputFrameDelay {
             !std::isfinite(sample.PrePrepareWaitMs);
         const double prePrepareWaitMs =
             (!invalid && sample.PrePrepareWaitMs > 0.0) ? sample.PrePrepareWaitMs : 0.0;
+        const bool hasGpuTiming =
+            !invalid && std::isfinite(sample.GpuMs) && sample.GpuMs > 0.0 &&
+            std::isfinite(sample.PeriodMs) && sample.PeriodMs > 0.0;
+        const double gpuFreeMs =
+            hasGpuTiming ? std::max(0.0, sample.PeriodMs - sample.GpuMs) : 0.0;
+        if (hasGpuTiming) {
+            state.GpuFree[state.GpuFreeNext] = gpuFreeMs;
+            state.GpuFreeNext = (state.GpuFreeNext + 1U) % kWindow;
+            state.GpuFreeCount = std::min(state.GpuFreeCount + 1U, kWindow);
+        }
         const bool prePrepareStarved = sample.DeadlineMissed && prePrepareWaitMs > 0.25;
         const bool gpuOrDeadlineLate =
             invalid || !sample.GpuFinishedBeforeSwap || sample.DeadlineMissed;
+        const bool gpuTightLate =
+            !invalid && !sample.GpuFinishedBeforeSwap &&
+            (sample.GpuWallSlackMs < kRenderMarginMs ||
+             (hasGpuTiming && gpuFreeMs < kStage1GpuFullHeadroomMs));
         const bool stage1CausalLate =
             invalid ||
             ((sample.DeadlineMissed || !sample.GpuFinishedBeforeSwap) &&
              sample.RenderIdleMs > 0.25) ||
-            prePrepareStarved;
+            prePrepareStarved || gpuTightLate;
         const bool tightSlack =
             !invalid && (sample.PacerWaitMs < kRenderMinSafeSlackMs ||
                          sample.GpuWallSlackMs < kRenderMinSafeSlackMs);
@@ -310,7 +361,7 @@ class InputFrameDelay {
             state.RenderCount = 0U;
             if (stage1CausalLate) {
                 state.Stage1RenderCleanStreak = 0U;
-                if (stage2AlreadyOff || prePrepareStarved) {
+                if (stage2AlreadyOff || prePrepareStarved || gpuTightLate) {
                     const double stepDown = prePrepareStarved
                         ? std::max(kStage1RenderStepDownMs, prePrepareWaitMs)
                         : kStage1RenderStepDownMs;
@@ -381,9 +432,15 @@ class InputFrameDelay {
             const double span = static_cast<double>(kWindow - kWarmupMinPasses);
             extraMargin = kWarmupExtraMarginMs * (remaining / span);
         }
+        const double baseCap = ActiveCapMsForBucket(bucket);
+        const double gpuCap =
+            (state.GpuFreeCount > 0U)
+                ? ComputeStage1GpuCapMsFromFree(MinGpuFree(state), baseCap)
+                : baseCap;
+        const double effectiveCap = std::min(baseCap, gpuCap);
         const double raw = std::clamp(
             smallest - kMarginMs - extraMargin - mExtraSafetyMarginMs, 0.0,
-            ActiveCapMsForBucket(bucket));
+            effectiveCap);
         return std::max(0.0, raw - state.Stage1RenderPenaltyMs);
     }
 
@@ -396,6 +453,9 @@ class InputFrameDelay {
         if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
         if (state.Stage1RenderPenaltyMs > 0.0) return 0.0;
         if (state.RenderCooldown > 0U || state.RenderCount < kWindow) return 0.0;
+        if (state.GpuFreeCount > 0U && MinGpuFree(state) < kStage1GpuFullHeadroomMs) {
+            return 0.0;
+        }
         const double smallestRender = MinRenderHeadroom(state);
         if (!mUnifiedAdaptiveEnabled) {
             return std::clamp(smallestRender - kRenderMarginMs - mExtraSafetyMarginMs,
@@ -418,10 +478,10 @@ class InputFrameDelay {
             }
         }
         const double endToEndMargin = kAdaptiveEndToEndMarginMs + mExtraSafetyMarginMs;
+        if (smallestRender <= endToEndMargin) {
+            return 0.0;
+        }
         if (mExtraSafetyMarginMs > 0.0) {
-            if (smallestRender <= endToEndMargin) {
-                return 0.0;
-            }
             const double extraStage2 = std::min(smallestRender - endToEndMargin, maxSafeCross);
             const double cappedTotal =
                 std::min(stage1 + extraStage2, ActiveTotalCapMsForBucket(bucket));
@@ -454,6 +514,8 @@ class InputFrameDelay {
         for (auto& state : mBuckets) {
             state.Count = 0U;
             state.RenderCount = 0U;
+            state.GpuFreeCount = 0U;
+            state.GpuFreeNext = 0U;
             state.Cooldown = std::max(state.Cooldown, kSceneTransitionCooldownPasses);
             state.RenderCooldown = std::max(state.RenderCooldown, kSceneTransitionCooldownPasses);
             state.Stage1RenderPenaltyMs = 0.0;
@@ -505,6 +567,9 @@ class InputFrameDelay {
         size_t RenderNext = 0U;
         size_t RenderCount = 0U;
         uint32_t RenderCooldown = 0U;
+        std::array<double, kWindow> GpuFree{};
+        size_t GpuFreeNext = 0U;
+        size_t GpuFreeCount = 0U;
         double Stage1RenderPenaltyMs = 0.0;
         uint32_t Stage1RenderCleanStreak = 0U;
     };
@@ -521,6 +586,14 @@ class InputFrameDelay {
         double smallest = state.RenderHeadroom[0];
         for (size_t index = 1U; index < state.RenderCount; ++index) {
             smallest = std::min(smallest, state.RenderHeadroom[index]);
+        }
+        return smallest;
+    }
+
+    [[nodiscard]] static double MinGpuFree(const BucketState& state) noexcept {
+        double smallest = state.GpuFree[0];
+        for (size_t index = 1U; index < state.GpuFreeCount; ++index) {
+            smallest = std::min(smallest, state.GpuFree[index]);
         }
         return smallest;
     }

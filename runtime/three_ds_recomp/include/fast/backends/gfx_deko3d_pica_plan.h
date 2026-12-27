@@ -3744,6 +3744,140 @@ class PicaScaleForceDynamicSlotPool {
     std::array<PicaScaleForceDynamicSlotMeta, kPicaScaleForceDynamicMaxSlots> mSlots{};
 };
 
+// Per-frame GPU ScaleForce xBRZ pass and output-pixel budget plus horizontal
+// band-slicing for large (> budget) static/dynamic textures so texture bursts
+// and 2048x2048+ upscales stay within ~1.5-2.0 ms GPU cost per live frame
+// instead of spiking 30-50 ms during area/stage loads.
+inline constexpr uint32_t kPicaScaleForceMaxPassesHandheld = 4U;
+inline constexpr uint32_t kPicaScaleForceMaxPassesDocked = 6U;
+inline constexpr uint32_t kPicaScaleForceMaxPassesBlackout = 16U;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsHandheld = 512ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsDocked = 1024ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutHandheld = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 4ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kPicaScaleForceMaxBands = 16U;
+
+struct PicaScaleForceBandRect {
+    uint32_t X = 0U;
+    uint32_t Y = 0U;
+    uint32_t W = 0U;
+    uint32_t H = 0U;
+
+    [[nodiscard]] constexpr uint64_t Pixels() const noexcept {
+        return static_cast<uint64_t>(W) * static_cast<uint64_t>(H);
+    }
+
+    constexpr bool operator==(const PicaScaleForceBandRect&) const noexcept = default;
+};
+
+[[nodiscard]] constexpr uint32_t ComputePicaScaleForceBandCount(uint32_t dstW, uint32_t dstH,
+                                                                uint32_t scaleFactor,
+                                                                uint64_t maxPixelsPerFrame) noexcept {
+    if (dstW == 0U || dstH == 0U || maxPixelsPerFrame == 0U) {
+        return 1U;
+    }
+    const uint64_t totalPixels = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH);
+    if (totalPixels <= maxPixelsPerFrame) {
+        return 1U;
+    }
+    const uint32_t safeScale = scaleFactor > 0U ? scaleFactor : 1U;
+    const uint32_t srcRows = dstH / safeScale;
+    if (srcRows < 2U) {
+        return 1U;
+    }
+    const uint64_t rawBands = (totalPixels + maxPixelsPerFrame - 1ULL) / maxPixelsPerFrame;
+    const uint32_t maxBands = std::min<uint32_t>(kPicaScaleForceMaxBands, srcRows);
+    return static_cast<uint32_t>(std::clamp<uint64_t>(rawBands, 2ULL, static_cast<uint64_t>(maxBands)));
+}
+
+[[nodiscard]] constexpr PicaScaleForceBandRect ComputePicaScaleForceBandRect(uint32_t dstW, uint32_t dstH,
+                                                                             uint32_t scaleFactor,
+                                                                             uint32_t bandIndex,
+                                                                             uint32_t bandCount) noexcept {
+    if (dstW == 0U || dstH == 0U) {
+        return {};
+    }
+    if (bandCount <= 1U) {
+        return {0U, 0U, dstW, dstH};
+    }
+    const uint32_t clampedIdx = std::min(bandIndex, bandCount - 1U);
+    const uint32_t safeScale = scaleFactor > 0U ? scaleFactor : 1U;
+    const uint32_t srcRows = dstH / safeScale;
+    if (srcRows < bandCount) {
+        const uint32_t y0 = (dstH * clampedIdx) / bandCount;
+        const uint32_t y1 = (clampedIdx + 1U == bandCount) ? dstH : ((dstH * (clampedIdx + 1U)) / bandCount);
+        return {0U, y0, dstW, y1 > y0 ? (y1 - y0) : 0U};
+    }
+    const uint32_t srcY0 = (srcRows * clampedIdx) / bandCount;
+    const uint32_t srcY1 = (clampedIdx + 1U == bandCount) ? srcRows : ((srcRows * (clampedIdx + 1U)) / bandCount);
+    const uint32_t y0 = srcY0 * safeScale;
+    const uint32_t y1 = (clampedIdx + 1U == bandCount) ? dstH : (srcY1 * safeScale);
+    return {0U, y0, dstW, y1 > y0 ? (y1 - y0) : 0U};
+}
+
+class PicaScaleForceFrameBudget {
+  public:
+    constexpr void BeginFrame(bool docked, bool opaqueBlackout) noexcept {
+        mUsedPasses = 0U;
+        mUsedPixels = 0U;
+        if (opaqueBlackout) {
+            mMaxPasses = kPicaScaleForceMaxPassesBlackout;
+            mMaxPixels = docked ? kPicaScaleForceMaxPixelsBlackoutDocked
+                                : kPicaScaleForceMaxPixelsBlackoutHandheld;
+        } else {
+            mMaxPasses = docked ? kPicaScaleForceMaxPassesDocked : kPicaScaleForceMaxPassesHandheld;
+            mMaxPixels = docked ? kPicaScaleForceMaxPixelsDocked : kPicaScaleForceMaxPixelsHandheld;
+        }
+    }
+
+    [[nodiscard]] constexpr bool CanConsume(uint64_t pixels) const noexcept {
+        if (pixels == 0U) {
+            return true;
+        }
+        if (mUsedPasses >= mMaxPasses) {
+            return false;
+        }
+        if (mUsedPixels + pixels <= mMaxPixels) {
+            return true;
+        }
+        // Guarantee forward progress for a single max-banded strip when nothing
+        // has spent GPU ScaleForce budget yet this frame.
+        return mUsedPasses == 0U && mUsedPixels == 0U;
+    }
+
+    [[nodiscard]] constexpr bool TryConsume(uint64_t pixels) noexcept {
+        if (!CanConsume(pixels)) {
+            return false;
+        }
+        if (pixels > 0U) {
+            ++mUsedPasses;
+            mUsedPixels += pixels;
+        }
+        return true;
+    }
+
+    constexpr void RecordPixels(uint64_t pixels) noexcept {
+        if (pixels > 0U) {
+            ++mUsedPasses;
+            mUsedPixels += pixels;
+        }
+    }
+
+    [[nodiscard]] constexpr uint32_t MaxPasses() const noexcept { return mMaxPasses; }
+    [[nodiscard]] constexpr uint64_t MaxPixels() const noexcept { return mMaxPixels; }
+    [[nodiscard]] constexpr uint32_t UsedPasses() const noexcept { return mUsedPasses; }
+    [[nodiscard]] constexpr uint64_t UsedPixels() const noexcept { return mUsedPixels; }
+    [[nodiscard]] constexpr uint64_t RemainingPixels() const noexcept {
+        return mMaxPixels > mUsedPixels ? (mMaxPixels - mUsedPixels) : 0U;
+    }
+
+  private:
+    uint32_t mMaxPasses = kPicaScaleForceMaxPassesHandheld;
+    uint64_t mMaxPixels = kPicaScaleForceMaxPixelsHandheld;
+    uint32_t mUsedPasses = 0U;
+    uint64_t mUsedPixels = 0U;
+};
+
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
 // draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always
 // draws (such as 0x1F40 layout panes) as 3D world geometry.
@@ -4409,6 +4543,27 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
         return true;
     }
     return (depthOnly || colorMask == 0U) && !depthStencilInert;
+}
+
+// A non-UI draw that writes depth or uses stencil on a bound 3D depth target
+// belongs to the active 3D MSAA depth/stencil pass and must never trigger a
+// mid-frame 3D->2D MSAA exit split (which would leave it and later 3D draws
+// testing against an unresolved 1x DepthView lacking DepthMsaaView contents).
+[[nodiscard]] constexpr bool PicaDrawBlocksMsaaExitSplit(
+    bool hasDepthTarget, bool depthOnly, uint8_t colorMask,
+    bool depthWriteEnabled, bool stencilEnabled, bool depthStencilInert,
+    Renderer3ds::PicaCompositionDomain compositionDomain,
+    Renderer3ds::PicaCompositionLayer compositionLayer,
+    uint8_t widescreenPlacement) noexcept {
+    if (compositionDomain == Renderer3ds::PicaCompositionDomain::Ui ||
+        compositionDomain == Renderer3ds::PicaCompositionDomain::Screen ||
+        compositionLayer == Renderer3ds::PicaCompositionLayer::Ui ||
+        widescreenPlacement == 2U) {
+        return false;
+    }
+    return PicaDrawRequiresMsaaForDepthOrStencil(
+        hasDepthTarget, depthOnly, colorMask, depthWriteEnabled,
+        stencilEnabled, depthStencilInert);
 }
 
 // Host-testable model of lazy 3D hardware MSAA activation + deferred color

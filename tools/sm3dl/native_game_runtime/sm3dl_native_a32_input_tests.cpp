@@ -903,6 +903,114 @@ void TestSingleScreenInput() {
                 Require(spikeRecovery.DeadlineMisses == 0U &&
                             spikeRecovery.PostSpikeGpuLates == 0U,
                         "unified adaptive backoff recovers immediately from sudden 5.3 -> 13.2 ms GPU+GX spike with 0 deadline misses");
+
+                // 6) GPU-aware Stage 1 cap & zero Stage 2 margin-stealing on tight
+                //    high-GPU / low-CPU 60fps scenes (e.g. cpu=4-5 ms, gpu=12.3-13.4 ms).
+                {
+                    constexpr double kPeriod60 = 1000.0 / 60.0;
+                    Require(std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 5.3, 14.0) - 14.0) < 1e-9 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 10.5, 14.0) - 14.0) < 1e-9 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 12.3, 14.0) <= 3.1 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 13.4, 14.0) <= 0.25 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 14.0, 14.0) == 0.0 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(1000.0 / 30.0, 13.4, 14.0) - 14.0) < 1e-9,
+                            "ComputeStage1GpuCapMs leaves <=10.67 ms 60fps and 30fps uncapped while cooling 12.3-14.0 ms GPU smoothly");
+
+                    // Unified mode with smallestRender <= endToEndMargin (2.75 ms)
+                    // must return 0.0 Stage 2 even when mExtraSafetyMarginMs == 0.0.
+                    InputFrameDelay tightNative60;
+                    tightNative60.SetUnifiedAdaptiveEnabled(true);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        tightNative60.Observe(Bucket::Native30, 11.5, 0.0);
+                        tightNative60.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 11.0, 2.2, true, false, 0.0, 12.3, kPeriod60});
+                    }
+                    Require(tightNative60.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
+                                tightNative60.Stage1DelayMs(Bucket::Native30) <= 3.1 &&
+                                tightNative60.DelayMs(Bucket::Native30) <= 3.1,
+                            "high-GPU / low-CPU 60fps (cpu=5 ms, gpu=12.3 ms) zeroes Stage 2 and cools Stage 1 <= 3.1 ms");
+
+                    // Tight-GPU early_tail_late (!GpuFinishedBeforeSwap with tight
+                    // GpuWallSlackMs / heavy GpuMs) backs Stage 1 down even when RenderIdleMs == 0.
+                    for (int i = 0; i < 4; ++i) {
+                        tightNative60.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 10.0, 1.5, false, false, 0.0, 12.8, kPeriod60});
+                    }
+                    Require(tightNative60.DelayMs(Bucket::Native30) == 0.0,
+                            "repeated tight-GPU early_tail_late cools Stage 1 all the way to 0.0 ms");
+
+                    // Closed-loop 60fps simulation of high-GPU / low-CPU scene
+                    // (guest=4-5 ms with +1.5 ms jitter, rt=2.5 ms, gpu=12.3..13.4 ms):
+                    // must cool frame delay so steady-state early_tail_late == 0.
+                    InputFrameDelay highGpuSim;
+                    highGpuSim.SetUnifiedAdaptiveEnabled(true);
+                    double prevHandoffMs = 0.0;
+                    double prevRenderEndMs = kPeriod60;
+                    double prevRenderIdleMs = 0.0;
+                    bool prevCrossActive = false;
+                    bool hasPendingRender = false;
+                    Headroom pendingRender{};
+                    uint32_t steadyTailLates = 0U;
+                    double steadyDelaySum = 0.0;
+                    uint32_t steadyCount = 0U;
+                    for (uint32_t f = 0U; f < 240U; ++f) {
+                        if (hasPendingRender) {
+                            highGpuSim.ObserveRenderHeadroom(Bucket::Native30, pendingRender);
+                            hasPendingRender = false;
+                        }
+                        const double guestMs = 4.2 + ((f % 7U == 0U) ? 1.8 : ((f % 3U) * 0.25));
+                        const double rtMs = 2.4 + ((f % 5U) * 0.15);
+                        const double gpuMs = 12.3 + ((f % 6U == 0U) ? 1.1 : ((f % 3U) * 0.25));
+
+                        const double startOffset = prevRenderIdleMs;
+                        const double s1 = highGpuSim.Stage1DelayMs(Bucket::Native30);
+                        const double total = highGpuSim.DelayMs(Bucket::Native30);
+                        const double s2 = std::max(0.0, total - s1);
+                        const double sleepMs = std::max(0.0, total - startOffset);
+
+                        const double pollMs = prevHandoffMs + sleepMs;
+                        const double submitEnterMs = pollMs + guestMs;
+                        const double submitWaitMs =
+                            submitEnterMs <= prevRenderEndMs ? (prevRenderEndMs - submitEnterMs) : 0.0;
+                        const double handoffMs = std::max(prevRenderEndMs, submitEnterMs);
+                        const double renderIdleMs =
+                            submitEnterMs > prevRenderEndMs ? (submitEnterMs - prevRenderEndMs) : 0.0;
+
+                        const double deadlineMs = prevRenderEndMs + kPeriod60;
+                        const double cpuEndMs = handoffMs + rtMs;
+                        const double pacerWaitMs = std::max(0.0, deadlineMs - cpuEndMs - 0.25);
+                        const bool missed = (cpuEndMs + 0.25) > deadlineMs;
+                        const double renderLeadMs = std::min(rtMs * 0.5, 4.0);
+                        const double gpuFinishMs = std::max(
+                            handoffMs + renderLeadMs + gpuMs, handoffMs + rtMs + 1.5);
+                        const bool gpuOnTime = gpuFinishMs <= deadlineMs;
+                        const double actualSwapMs = missed ? (cpuEndMs + 0.25) : deadlineMs;
+                        const double wallSlackMs = ComputeRenderGpuWallSlackMs(
+                            kPeriod60, renderIdleMs, rtMs, gpuMs, pacerWaitMs, 0.25);
+
+                        pendingRender = {renderIdleMs, pacerWaitMs, wallSlackMs, gpuOnTime,
+                                         missed, 0.0, gpuMs, kPeriod60};
+                        hasPendingRender = true;
+
+                        const double effDelay = startOffset + sleepMs;
+                        const double expCross = std::max(
+                            s2, prevCrossActive ? std::max(0.0, startOffset - s1) : 0.0);
+                        highGpuSim.Observe(Bucket::Native30, submitWaitMs, effDelay, expCross, renderIdleMs);
+
+                        if (f >= 30U) {
+                            if (!gpuOnTime) ++steadyTailLates;
+                            steadyDelaySum += sleepMs;
+                            ++steadyCount;
+                        }
+                        prevHandoffMs = handoffMs;
+                        prevRenderEndMs = actualSwapMs;
+                        prevRenderIdleMs = renderIdleMs;
+                        prevCrossActive = expCross > 0.0;
+                    }
+                    const double avgSteadyDelay = steadyDelaySum / static_cast<double>(steadyCount);
+                    Require(steadyTailLates == 0U && avgSteadyDelay <= 3.0,
+                            "high-GPU / low-CPU 60fps simulation cools frame delay and keeps early_tail_late == 0");
+                }
             }
         }
 

@@ -6802,8 +6802,9 @@ int main() {
                   !ShouldUseSubRectShaderMsaaResolve(720U, 1280U, 1080U, 1920U, 1U),
               "ShouldUseSubRectShaderMsaaResolve must trigger only when MSAA > 1 and DRS content < alloc");
       using Fast::Renderer3ds::PicaCompareFunction;
-      Require(ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
-                  ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0x7U, true, PicaCompareFunction::GreaterOrEqual, false, false, 0U) &&
+      Require(!ShouldEnablePicaMsaaAlphaToCoverage(2U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
+                  !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0x7U, true, PicaCompareFunction::GreaterOrEqual, false, false, 0U) &&
                   !ShouldEnablePicaMsaaAlphaToCoverage(1U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
                   !ShouldEnablePicaMsaaAlphaToCoverage(4U, true, 0xFU, true, PicaCompareFunction::Greater, false, false, 0U) &&
                   !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, false, PicaCompareFunction::Greater, false, false, 0U) &&
@@ -6811,7 +6812,97 @@ int main() {
                   !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, true, false, 0U) &&
                   !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, true, 0U) &&
                   !ShouldEnablePicaMsaaAlphaToCoverage(4U, false, 0xFU, true, PicaCompareFunction::Greater, false, false, 3U),
-              "ShouldEnablePicaMsaaAlphaToCoverage must activate only for 3D non-blended Greater/GE alpha-tested MSAA draws");
+              "ShouldEnablePicaMsaaAlphaToCoverage must stay disabled so PICA non-blended alphaTest meshes with out.a < 1 never stipple or vanish");
+
+      // Mid-frame MSAA depth/stencil coherence guard: non-UI depth-writing or
+      // stencil draws must block premature 3D->2D MSAA exit splits while
+      // explicit UI draws and depthless draws still split normally.
+      using Fast::Deko3d::PicaDrawBlocksMsaaExitSplit;
+      using Fast::Renderer3ds::PicaCompositionDomain;
+      using Fast::Renderer3ds::PicaCompositionLayer;
+      Require(PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                          PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
+                  PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, true, false,
+                                              PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
+                  !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, true,
+                                               PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
+                  !PicaDrawBlocksMsaaExitSplit(false, false, 0xFU, true, false, false,
+                                               PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
+                  !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                               PicaCompositionDomain::Ui, PicaCompositionLayer::Unknown, 0U) &&
+                  !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                               PicaCompositionDomain::Unknown, PicaCompositionLayer::Ui, 0U) &&
+                  !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
+                                               PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 2U),
+              "PicaDrawBlocksMsaaExitSplit blocks premature MSAA exit on non-UI depth/stencil draws while preserving UI splits");
+
+      // Per-frame GPU ScaleForce xBRZ pixel/pass budget & horizontal band slicer.
+      {
+        using Fast::Deko3d::ComputePicaScaleForceBandCount;
+        using Fast::Deko3d::ComputePicaScaleForceBandRect;
+        using Fast::Deko3d::PicaScaleForceFrameBudget;
+        using Fast::Deko3d::kPicaScaleForceMaxPassesHandheld;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsHandheld;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsDocked;
+
+        // 1) Burst of 128x128 -> 512x512 (262K px each) textures paces cleanly
+        //    at 2 textures/frame handheld (524K px) and 4 textures/frame docked (1.05M px).
+        PicaScaleForceFrameBudget hhBudget{};
+        hhBudget.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+        const uint64_t tex512Px = 512ULL * 512ULL;
+        Require(hhBudget.TryConsume(tex512Px) && hhBudget.TryConsume(tex512Px) &&
+                    !hhBudget.TryConsume(tex512Px) &&
+                    hhBudget.UsedPasses() == 2U && hhBudget.UsedPixels() == kPicaScaleForceMaxPixelsHandheld,
+                "handheld ScaleForce frame budget caps 512x512 bursts at 2 passes (524K px) per live frame");
+        PicaScaleForceFrameBudget dockedBudget{};
+        dockedBudget.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
+        for (uint32_t i = 0U; i < 4U; ++i) {
+          Require(dockedBudget.TryConsume(tex512Px), "docked ScaleForce budget allows four 512x512 passes");
+        }
+        Require(!dockedBudget.TryConsume(tex512Px) &&
+                    dockedBudget.UsedPixels() == kPicaScaleForceMaxPixelsDocked,
+                "docked ScaleForce budget stops cleanly at 1.05M px per live frame");
+
+        // 2) Small texture bursts (256x256 = 65K px) cap cleanly at MaxPasses (4 handheld).
+        hhBudget.BeginFrame(false, false);
+        const uint64_t tex256Px = 256ULL * 256ULL;
+        for (uint32_t i = 0U; i < kPicaScaleForceMaxPassesHandheld; ++i) {
+          Require(hhBudget.TryConsume(tex256Px), "small ScaleForce passes fit within pass limit");
+        }
+        Require(!hhBudget.TryConsume(tex256Px) && hhBudget.UsedPasses() == kPicaScaleForceMaxPassesHandheld,
+                "ScaleForce frame budget caps small-texture bursts by pass count");
+
+        // 3) Dynamic atlas RecordPixels throttles additional static ScaleForce passes in the same frame.
+        hhBudget.BeginFrame(false, false);
+        hhBudget.RecordPixels(kPicaScaleForceMaxPixelsHandheld);
+        Require(!hhBudget.CanConsume(tex256Px) && !hhBudget.TryConsume(tex256Px),
+                "dynamic atlas ScaleForce pixels count against the frame budget");
+
+        // 4) Opaque blackout expands budget while staying bounded.
+        PicaScaleForceFrameBudget blackoutBudget{};
+        blackoutBudget.BeginFrame(false, true);
+        Require(blackoutBudget.MaxPixels() > kPicaScaleForceMaxPixelsHandheld &&
+                    blackoutBudget.MaxPasses() > kPicaScaleForceMaxPassesHandheld,
+                "opaque blackout expands ScaleForce frame budget cleanly");
+
+        // 5) Large single textures (512x512 -> 2048x2048 = 4.19M px) slice into
+        //    scale-aligned horizontal bands covering exact [0, dstH) within budget.
+        const uint32_t hhBands = ComputePicaScaleForceBandCount(2048U, 2048U, 4U, kPicaScaleForceMaxPixelsHandheld);
+        const uint32_t dockBands = ComputePicaScaleForceBandCount(2048U, 2048U, 4U, kPicaScaleForceMaxPixelsDocked);
+        const uint32_t smallBands = ComputePicaScaleForceBandCount(512U, 512U, 4U, kPicaScaleForceMaxPixelsHandheld);
+        Require(hhBands == 8U && dockBands == 4U && smallBands == 1U,
+                "ComputePicaScaleForceBandCount slices 2048x2048 into 8 handheld / 4 docked bands and keeps <=512x512 single-pass");
+        uint32_t coveredY = 0U;
+        for (uint32_t b = 0U; b < hhBands; ++b) {
+          const auto rect = ComputePicaScaleForceBandRect(2048U, 2048U, 4U, b, hhBands);
+          Require(rect.X == 0U && rect.W == 2048U && rect.Y == coveredY && rect.H > 0U &&
+                      (rect.Y % 4U) == 0U && (rect.H % 4U) == 0U &&
+                      rect.Pixels() <= kPicaScaleForceMaxPixelsHandheld,
+                  "each handheld ScaleForce band is contiguous, scale-aligned, and within frame pixel budget");
+          coveredY += rect.H;
+        }
+        Require(coveredY == 2048U, "ScaleForce bands cover exact full target height");
+      }
 
       // DKSH binary header verification (magic, 0 scratch, GPR/size limits).
       auto checkDksh = [](const uint8_t* data, size_t size, size_t maxBytes, uint32_t maxGprs, const char* name) {

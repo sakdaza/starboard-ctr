@@ -23,6 +23,8 @@ struct PairedPictureHeadroom {
   double GpuWallSlackMs = 0.0;
   bool GpuFinishedBeforeSwap = false;
   bool DeadlineMissed = false;
+  double GpuMs = 0.0;
+  double PeriodMs = 0.0;
 };
 
 struct DualScreenOverlayState {

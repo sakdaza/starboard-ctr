@@ -723,6 +723,12 @@ void GfxRenderingAPIDeko3d::BindPicaTarget(PicaTarget& target, PicaDepthTarget* 
     const bool wantMsaa =
         target.MsaaActive && target.MsaaSamples > 1U && target.MsaaMemory != nullptr &&
         (depth == nullptr || (depth->MsaaSamples == target.MsaaSamples && depth->MsaaMemory != nullptr));
+    if (!wantMsaa && target.MsaaActive && target.MsaaColorDirty) {
+        // Defensive coherence guard: if a paired depth target lacks MSAA
+        // backing (e.g. OOM fallback), resolve ColorMsaa -> 1x Color before
+        // binding 1x ColorView so subsequent draws do not get clobbered.
+        (void)ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
+    }
     const uint8_t samples = wantMsaa ? target.MsaaSamples : 1U;
     if (!wantMsaa && target.Pending1xColorClear) {
         // Materialize deferred 1x colour clear before a 1x draw (2D UI or
@@ -1550,6 +1556,12 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
             }
             depth->DepthClearWidth = clearW;
             depth->DepthClearHeight = clearH;
+            if (depthUseMsaa) {
+                depth->Pending1xClear = true;
+                depth->Pending1xClearDepth = depth->DepthClearDepth;
+                depth->Pending1xClearStencilMask = depth->DepthClearStencilMask;
+                depth->Pending1xClearStencil = depth->DepthClearStencil;
+            }
         }
     }
     if (draw.FragmentOperationMode == 3U) {
@@ -2028,6 +2040,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 ResolvePicaTargetMsaaIfDirty(target, /*exitMsaa=*/true);
             }
         } else if (is2dUi && !(mPostRepaint && anyCopyReference) &&
+                   !Deko3d::PicaDrawBlocksMsaaExitSplit(
+                       depth != nullptr, draw.DepthOnly, merger.ColorMask,
+                       draw.DepthWriteEnabled, draw.Stencil.Enabled, depthStencilInert,
+                       draw.CompositionDomain, draw.Composition.Layer, draw.WidescreenPlacement) &&
                    !Deko3d::IsPicaPostProcessDrawForFxaa(draw, merger.ColorMask, anyCopyReference,
                                                          viewport.X, viewport.Y, viewport.Width, viewport.Height,
                                                          dkScissor.width, dkScissor.height,
