@@ -5331,6 +5331,18 @@ int main() {
             Require(onText.has_value() && *onText == "1",
                     "code_patch_enabled On writes '1' to config/code_patch_enabled");
         }
+        // Lazy Save states slot refresh policy: never touch microSD when Settings
+        // is closed, when opening onto Video/Display/Performance/System, or when
+        // Save states is already clean; refresh only when open on Save states + dirty.
+        {
+            using Sm3dlNativeGame::SettingsMenu::ShouldRefreshSavestateSlotsNow;
+            Require(!ShouldRefreshSavestateSlotsNow(false, false, true) &&
+                        !ShouldRefreshSavestateSlotsNow(false, true, true) &&
+                        !ShouldRefreshSavestateSlotsNow(true, false, true) &&
+                        !ShouldRefreshSavestateSlotsNow(true, true, false) &&
+                        ShouldRefreshSavestateSlotsNow(true, true, true),
+                    "ShouldRefreshSavestateSlotsNow defers microSD scans off menu open on non-Save-states tabs and clean revisits");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

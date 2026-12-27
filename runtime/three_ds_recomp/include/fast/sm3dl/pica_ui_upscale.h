@@ -716,6 +716,14 @@ inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint
     }
 }
 
+// Signed-distance half-width (in output pixels) for implicit-SDF smoothstep
+// contour reconstruction. Standard 1-zone UI masks keep 0.68 px; 2-zone
+// bordered A4 fonts widen the transition band by ~29% (0.88 px) so curved
+// strokes stay smoothly anti-aliased instead of stepping toward hard binary
+// edges while preserving crisp outlines and exact 0 / border / 255 plateaus.
+inline constexpr float kPicaUiDefaultContourHalfWidth = 0.68F;
+inline constexpr float kPicaUiTwoZoneContourHalfWidth = 0.88F;
+
 // L1-cache-resident streaming 1-channel Smooth-Contour kernel:
 // Native-scale edge confidence map -> 4-row horizontal Mitchell ring ->
 // 3-row vertical Mitchell ring -> implicit-SDF smoothstep AA -> optional Mip1.
@@ -724,7 +732,8 @@ inline void BleedRgbIntoZeroAlpha(std::vector<uint8_t>& rPlane, std::vector<uint
 // airbrushed clouds, haze, and feathered decals remain smooth.
 inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t height, uint32_t scale,
                                  PicaUiWrapMode wrapS, PicaUiWrapMode wrapT, uint8_t* dst,
-                                 uint8_t* mip1Dst = nullptr, PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+                                 uint8_t* mip1Dst = nullptr, PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui,
+                                 float contourHalfWidth = kPicaUiDefaultContourHalfWidth) {
     const uint32_t outW = width * scale;
     const uint32_t outH = height * scale;
     const uint32_t mip1W = outW >> 1U;
@@ -949,8 +958,9 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
             const float f = static_cast<float>(cVal) * kInv4080;
             const float gradMag = std::sqrt(static_cast<float>(igx * igx + igy * igy)) * kInvGradQ4;
             const float d = (f - 0.5F) / std::max(gradMag, 0.11F);
-            constexpr float kHalfWidth = 0.68F;
-            const float t = std::clamp((d + kHalfWidth) / (2.0F * kHalfWidth), 0.0F, 1.0F);
+            const float halfWidth =
+                (contourHalfWidth > 0.0F) ? contourHalfWidth : kPicaUiDefaultContourHalfWidth;
+            const float t = std::clamp((d + halfWidth) / (2.0F * halfWidth), 0.0F, 1.0F);
             float fSharp = t * t * (3.0F - 2.0F * t);
             fSharp = std::clamp(fSharp, loClamp, hiClamp);
             outRow[ox] = FloatToByte(f + (fSharp - f) * conf);
@@ -1107,9 +1117,11 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
 
 inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t height, uint32_t scale, bool repeatS,
                                  bool repeatT, uint8_t* dst, uint8_t* mip1Dst = nullptr,
-                                 PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui) {
+                                 PicaUiUpscaleMode mode = PicaUiUpscaleMode::Ui,
+                                 float contourHalfWidth = kPicaUiDefaultContourHalfWidth) {
     UpscaleScalarContour(src, width, height, scale, repeatS ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp,
-                         repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, dst, mip1Dst, mode);
+                         repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, dst, mip1Dst, mode,
+                         contourHalfWidth);
 }
 
 struct Rgb3 {
@@ -1635,8 +1647,10 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
             }
             std::vector<uint8_t> out0(outPixels);
             std::vector<uint8_t> out1(outPixels);
-            Detail::UpscaleScalarContour(zone0.data(), width, height, scale, wrapS, wrapT, out0.data(), nullptr, mode);
-            Detail::UpscaleScalarContour(zone1.data(), width, height, scale, wrapS, wrapT, out1.data(), nullptr, mode);
+            Detail::UpscaleScalarContour(zone0.data(), width, height, scale, wrapS, wrapT, out0.data(), nullptr, mode,
+                                         Detail::kPicaUiTwoZoneContourHalfWidth);
+            Detail::UpscaleScalarContour(zone1.data(), width, height, scale, wrapS, wrapT, out1.data(), nullptr, mode,
+                                         Detail::kPicaUiTwoZoneContourHalfWidth);
             const float w0 = static_cast<float>(borderPeak) * (1.0F / 255.0F);
             const float w1 = static_cast<float>(topSpan) * (1.0F / 255.0F);
             uint8_t* dstBase = out.CompactPixels.data();

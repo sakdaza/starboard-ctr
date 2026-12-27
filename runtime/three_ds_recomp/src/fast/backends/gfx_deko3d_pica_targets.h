@@ -445,8 +445,10 @@ class PicaTargets {
     bool SetNamespaceScale(uint64_t targetNamespace, float scale);
     void ReconfigureScale(float scale, float widescreenFactor, bool preserveDisplays = false);
     // The operation mode the targets are made for: HwCompression defaults to
-    // DockedOnly (dedicated top-screen Color + FxaaAlt in docked mode only;
-    // handheld and shared mImageSlabs stay uncompressed unless explicitly forced).
+    // enabled on dedicated top-screen Color, FxaaAlt, and non-sampled Depth
+    // targets across docked, handheld MSAA, and handheld 1x (shared mImageSlabs
+    // and non-top targets stay strictly uncompressed; config/deko3d_fb_compression
+    // = 0 disables everywhere).
     void SetDocked(bool docked);
     [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
     // Hardware MSAA sample count for eligible primary top-screen targets (1 = off, 2 = 2x, 4 = 4x, 8 = 8x).

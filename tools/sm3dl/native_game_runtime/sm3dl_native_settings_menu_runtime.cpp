@@ -297,18 +297,28 @@ void SetStatusToast(State& state, std::string message, float durationSeconds,
                   std::chrono::duration<float>(clampedSec));
 }
 
+bool IsOnSavestatesCategory(const State& state) {
+    const auto& cats = state.TheMenu.Categories();
+    const size_t activeCat = state.TheMenu.ActiveCategory();
+    return activeCat < cats.size() && cats[activeCat] == "Save states";
+}
+
 void RefreshSavestateSlotCache(State& state) {
+    state.SavestateSlotsDirty.store(false, std::memory_order_release);
     const bool hadSnapshots = !state.RewindSnapshots.empty();
     const bool wasOnNewest =
         hadSnapshots &&
         IsLatestRewindSnapshotIndex(state.RewindSelectedIndex, state.RewindSnapshots.size());
+    std::vector<State::AutoSavestateSlotInfo> prevRewindSnapshots = std::move(state.RewindSnapshots);
+    state.RewindSnapshots.clear();
     for (auto& info : state.SavestateSlotInfos) {
         info.Occupied = false;
         info.StatusText = "Empty";
     }
-    state.RewindSnapshots.clear();
-    state.RewindAtlasDirty = true;
     if (state.Savestates == nullptr) {
+        if (!prevRewindSnapshots.empty()) {
+            state.RewindAtlasDirty = true;
+        }
         state.RewindSelectedIndex = 0;
         state.RewindScrollPos = 0.0F;
         return;
@@ -380,6 +390,22 @@ void RefreshSavestateSlotCache(State& state) {
             state.RewindSnapshots.push_back(std::move(info));
         }
     }
+    bool rewindChanged = (prevRewindSnapshots.size() != state.RewindSnapshots.size());
+    if (!rewindChanged) {
+        for (size_t i = 0U; i < state.RewindSnapshots.size(); ++i) {
+            const auto& a = prevRewindSnapshots[i];
+            const auto& b = state.RewindSnapshots[i];
+            if (a.RingIndex != b.RingIndex || a.FilePath != b.FilePath ||
+                a.ThumbnailPath != b.ThumbnailPath || a.HasThumbnail != b.HasThumbnail ||
+                a.StatusText != b.StatusText) {
+                rewindChanged = true;
+                break;
+            }
+        }
+    }
+    if (rewindChanged) {
+        state.RewindAtlasDirty = true;
+    }
     if (state.RewindSnapshots.empty()) {
         state.RewindSelectedIndex = 0;
         state.RewindScrollPos = 0.0F;
@@ -393,6 +419,13 @@ void RefreshSavestateSlotCache(State& state) {
             state.RewindScrollPos =
                 std::clamp(state.RewindScrollPos, 0.0F, static_cast<float>(newestIdx));
         }
+    }
+}
+
+void RefreshSavestateSlotCacheIfNeeded(State& state) {
+    if (ShouldRefreshSavestateSlotsNow(state.TheMenu.Open(), IsOnSavestatesCategory(state),
+                                       state.SavestateSlotsDirty.load(std::memory_order_acquire))) {
+        RefreshSavestateSlotCache(state);
     }
 }
 
@@ -3833,7 +3866,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.TheMenu.SetShortcutCombo(
             static_cast<ShortcutCombo>(std::clamp(row->Current, 0, 3)));
     }
-    RefreshSavestateSlotCache(state);
+    // Defer savestate directory scan until the user opens the Save states tab
+    // so neither boot nor opening Settings onto other tabs stalls on microSD.
+    state.SavestateSlotsDirty.store(true, std::memory_order_release);
     if (const Row* row = state.TheMenu.Find("bottom_screen_style")) state.BottomScreenStyle = row->Current;
     if (const Row* row = state.TheMenu.Find("audio_volume")) {
         SetHostAudioVolumePercent(row->Current * 10);
@@ -4797,7 +4832,7 @@ bool Sample(Buttons buttons) {
                     switchToRewind ? SavestateSubView::Rewind : SavestateSubView::Manual;
                 ApplySavestateSubViewVisibility(state.TheMenu, true, state.ActiveSavestateSubView);
                 if (switchToRewind) {
-                    RefreshSavestateSlotCache(state);
+                    RefreshSavestateSlotCacheIfNeeded(state);
                     const int newestIdx =
                         DefaultRewindSelectedIndex(state.RewindSnapshots.size());
                     state.RewindSelectedIndex = newestIdx;
@@ -5037,6 +5072,7 @@ bool Sample(Buttons buttons) {
     } else if (wasOpen && state.TheMenu.Open()) {
         if (state.TheMenu.ActiveCategory() != prevCategory) {
             StarboardCtr::TriggerUiSfx(StarboardCtr::UiSfxEvent::Tab);
+            RefreshSavestateSlotCacheIfNeeded(state);
         } else if (state.TheMenu.ActiveSubPage() != prevSubPage) {
             StarboardCtr::TriggerUiSfx(prevSubPage.empty() ? StarboardCtr::UiSfxEvent::Confirm
                                                            : StarboardCtr::UiSfxEvent::Cancel);
@@ -5089,7 +5125,7 @@ bool Sample(Buttons buttons) {
                                                         : StarboardCtr::UiSfxEvent::Close);
         if (state.TheMenu.Open()) {
             SyncControlRowsFromRuntime(state);
-            RefreshSavestateSlotCache(state);
+            RefreshSavestateSlotCacheIfNeeded(state);
         } else {
             if (state.ButtonMapCapturing && state.ControlConfig != nullptr) {
                 state.ControlConfig->CancelBindingCapture();
@@ -5128,6 +5164,11 @@ bool Sample(Buttons buttons) {
             }
         }
 #endif
+    }
+    // Catch any category change (including touch/scripted switches) or
+    // background auto-save completion while viewing the Save states tab.
+    if (state.TheMenu.Open()) {
+        RefreshSavestateSlotCacheIfNeeded(state);
     }
     // Optional controller quick-save / quick-load shortcuts (L3 + L / L3 + R).
     // OFF by default (config/savestate_shortcuts == 0 or absent) so normal
@@ -5353,7 +5394,8 @@ void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library) {
     if (state.Initialised) {
         ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
                                         state.ActiveSavestateSubView);
-        RefreshSavestateSlotCache(state);
+        state.SavestateSlotsDirty.store(true, std::memory_order_release);
+        RefreshSavestateSlotCacheIfNeeded(state);
     }
 }
 bool SavestateShortcutsOn() { return Get().SavestateShortcuts; }
@@ -5373,10 +5415,14 @@ bool MenuShortcutUsesLRStartSelect() {
     return Get().TheMenu.ShortcutUsesLRStartSelect();
 }
 uint64_t LiveDisplayRevision() noexcept { return Get().LiveDisplayRevision.load(std::memory_order_acquire); }
+void MarkSavestateSlotsDirty() noexcept {
+    Get().SavestateSlotsDirty.store(true, std::memory_order_release);
+}
 void RefreshSavestateSlots() {
     State& state = Get();
+    state.SavestateSlotsDirty.store(true, std::memory_order_release);
     if (state.Initialised) {
-        RefreshSavestateSlotCache(state);
+        RefreshSavestateSlotCacheIfNeeded(state);
     }
 }
 void MarkSavestateBannerShown() noexcept { Get().SavestateBannerShown.store(true, std::memory_order_release); }

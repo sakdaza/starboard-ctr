@@ -1037,12 +1037,11 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
       inFlightAutoSaveRingIndex = -1;
       if (autoOk) {
         // Ring update + PruneAutoSaves already executed on the Core-2 worker
-        // thread via OnWriteSucceededBackground. Only refresh menu slot cards
-        // if the settings menu is actually open (opening the menu refreshes
-        // them on demand), keeping active gameplay Core-0 SD I/O strictly zero.
-        if (Sm3dlNativeGame::SettingsMenuRuntime::IsOpen()) {
-          Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
-        }
+        // thread via OnWriteSucceededBackground. Mark slot cache dirty with
+        // zero SD I/O; RefreshSavestateSlots() refreshes immediately only when
+        // Settings is open on the Save states tab, keeping gameplay and opens
+        // onto other tabs completely free of microSD stalls.
+        Sm3dlNativeGame::SettingsMenuRuntime::RefreshSavestateSlots();
         if (Sm3dlNativeGame::SettingsMenuRuntime::AutoSaveToastOn()) {
           Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(
               "Auto-saved", 1.8F,

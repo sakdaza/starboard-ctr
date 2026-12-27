@@ -2929,19 +2929,22 @@ bool NativeA32WindowSession::RunFrame() {
       ? programPreparation->PreparationStatus()
       : Fast::Renderer3ds::PicaPreparationStatus{};
   {
-    // Hold the boot loading screen while installed HD texture packs finish
-    // indexing and decoding their critical blocking boot set (blocking UI/title
-    // seeds; non-blocking world seeds continue decoding in the background).
-    // Capped at 2.5 s so cold boot stays snappy instead of stalling for 6 s.
+    // Hold the boot loading screen briefly while installed HD texture packs
+    // finish indexing / decoding their critical blocking boot set (early pack
+    // init has already overlapped with renderer setup). Bound the extra hold
+    // to <= 250 ms once indexed (<= 600 ms while cold-indexing) so large 4K
+    // packs never add a 2.5 s cold-boot stall; remaining blocking seeds keep
+    // decoding at high worker priority during the guest's boot/logo sequence.
     static const auto kPackPrewarmBootStart = std::chrono::steady_clock::now();
     static bool sPackPrewarmDoneRecorded = false;
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - kPackPrewarmBootStart).count();
+    auto& packRt = Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     uint32_t packDone = 0U;
     uint32_t packTotal = 0U;
-    if (elapsedMs < 2500 &&
-        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().BootPrewarmProgress(
-            packDone, packTotal)) {
+    const bool prewarmInProgress = packRt.BootPrewarmProgress(packDone, packTotal);
+    if (Fast::Deko3d::ShouldHoldBootForTexturePackPrewarm(
+            elapsedMs, prewarmInProgress, packDone, packTotal, packRt.IsIndexReady())) {
       preparationStatus.TextureParts = static_cast<size_t>(packTotal);
       preparationStatus.PreparedTextureParts = static_cast<size_t>(packDone);
       preparationStatus.TexturesReady = false;

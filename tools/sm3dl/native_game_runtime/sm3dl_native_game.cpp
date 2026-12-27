@@ -1138,12 +1138,12 @@ int main(int argc, char** argv) {
 #endif
 #endif
 #if defined(__SWITCH__)
-        // Start shader-pack prefetch (read + index parse) and HD texture-pack
-        // indexing now that the sequential AOT plugin read has completed, so
-        // they overlap cleanly with RomFS/manifest mount, SDL/audio init, and
-        // Deko3D device/swapchain creation without saturating the SD bus earlier.
-        Fast::Deko3dBeginPrefetchShaderPack();
-        Fast::Deko3dBeginEarlyTexturePackInit();
+        // Verify the shader precompile stamp FIRST while the microSD bus is
+        // idle (a warm-boot stamp check takes only a few ms and must precede
+        // shader-pack prefetch so a recipe update never races a background
+        // reader), then launch shader-pack prefetch and HD texture-pack
+        // indexing in parallel with RomFS/manifest mount, SDL/audio init, and
+        // Deko3D device/swapchain creation.
         {
             const std::filesystem::path manifestDir =
                 launch.A32ProcessManifestPath.empty()
@@ -1161,6 +1161,8 @@ int main(int argc, char** argv) {
             }
         }
         (void)Sm3dlNativeGame::RecordBootTimelineStage("shader_precompile_checked");
+        Fast::Deko3dBeginPrefetchShaderPack();
+        Fast::Deko3dBeginEarlyTexturePackInit();
         WriteSwitchBootStatus("launching");
 #endif
         ConfigurePicaAotShaders(launch);

@@ -397,6 +397,7 @@ struct State {
     };
     std::array<SavestateSlotInfo, kSavestateSlotCount> SavestateSlotInfos{};
     std::vector<AutoSavestateSlotInfo> RewindSnapshots;
+    std::atomic<bool> SavestateSlotsDirty{true};
     int RewindSelectedIndex = 0;
     float RewindScrollPos = 0.0F;
     int RewindMoveDir = 0;

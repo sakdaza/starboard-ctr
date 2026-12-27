@@ -4273,22 +4273,22 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
     }
   }
 
-  // 3. Dedicated top-screen targets + FxaaAlt: default OFF in both handheld and
-  //    docked; '1' (DockedOnly) activates ONLY when docked (never handheld);
-  //    A/B cycle toggle only flips in docked mode (never enables handheld).
+  // 3. Dedicated top-screen targets + FxaaAlt: default (DockedOnly) activates
+  //    lossless CBC across docked, handheld MSAA, and handheld 1x; Off ('0')
+  //    disables everywhere; A/B cycle flips cleanly in both docked and handheld.
   for (const auto role : {Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
                           Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt}) {
     Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, false, role) &&
-                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, true, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, true, role) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, true, true, role) &&
-                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role) &&
+                ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, true, role) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, role) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, true, true, role) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, true, false, role),
-            "dedicated top-screen Color/FxaaAlt HwCompression is default OFF and strictly docked-gated unless forced");
+            "dedicated top-screen Color/FxaaAlt HwCompression enables on docked + handheld 1x, honors Off ('0'), and supports A/B toggle");
   }
 
   // 4. Mailbox images follow docked/MSAA gating too (never 1x handheld unless ForceAll).
@@ -4306,29 +4306,51 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
                                                  Deko3dImageSurfaceRole::MailboxImage, 2U),
           "mailbox HwCompression stays docked-or-MSAA gated unless forced");
 
-  // 4b. Handheld MSAA Maxwell CBC: DockedOnly keeps 1x handheld uncompressed,
-  //     enables 2x/4x MSAA handheld color/FxaaAlt/depth (when depth sampling is off),
-  //     and still respects Off (false) and ForceAll (true).
+  // 4b. Handheld 1x + MSAA Maxwell CBC: default enables lossless CBC for 1x, 2x,
+  //     and 4x handheld top-screen color/FxaaAlt/depth (when depth sampling is off),
+  //     while respecting Off ('0'), A/B toggle, depth-sampling exclusion, and ForceAll.
   for (const auto role : {Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
                           Deko3dImageSurfaceRole::TopScreenDedicatedFxaaAlt}) {
-    Require(!ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 1U) &&
+    Require(ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 1U) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 2U) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, role, 4U) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, true, role, 1U) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::DockedOnly, false, true, role, 2U) &&
+                !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role, 1U) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role, 2U) &&
                 !ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::Off, false, false, role, 4U) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role, 1U) &&
                 ResolveDeko3dSurfaceHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, role, 2U),
-            "DockedOnly enables lossless CBC for 2x/4x handheld MSAA while keeping 1x handheld uncompressed and respecting Off/ForceAll");
+            "default CBC enables lossless compression for 1x/2x/4x handheld top-screen targets while respecting Off/AB/ForceAll");
   }
-  Require(!ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 1U) &&
+  Require(ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 1U) &&
               ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 2U) &&
               ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true, 4U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, true, true, 1U) &&
               !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, true, true, 2U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, false, 1U) &&
               !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, false, 2U) &&
+              !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, false, false, false, true, 1U) &&
               !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, false, false, false, true, 2U) &&
               ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, false, true, 1U),
-          "depth HwCompression enables for 2x/4x handheld MSAA top-screen targets only when depth sampling is off");
+          "depth HwCompression enables for 1x/2x/4x handheld top-screen targets only when depth sampling is off and CBC is not Off");
+
+  // 4d. Boot texture-pack prewarm hold budget: bounded to <= 250 ms once indexed
+  //     and <= 600 ms while cold-indexing so massive 4K packs never stall boot 2.5 s.
+  {
+    using Fast::Deko3d::kBootPackPrewarmIndexMaxHoldMs;
+    using Fast::Deko3d::kBootPackPrewarmMaxHoldMs;
+    using Fast::Deko3d::ShouldHoldBootForTexturePackPrewarm;
+    Require(kBootPackPrewarmMaxHoldMs <= 250 && kBootPackPrewarmIndexMaxHoldMs <= 600 &&
+                !ShouldHoldBootForTexturePackPrewarm(0, false, 0U, 10U, true) &&
+                ShouldHoldBootForTexturePackPrewarm(0, true, 2U, 10U, true) &&
+                ShouldHoldBootForTexturePackPrewarm(kBootPackPrewarmMaxHoldMs - 1, true, 2U, 10U, true) &&
+                !ShouldHoldBootForTexturePackPrewarm(kBootPackPrewarmMaxHoldMs, true, 2U, 10U, true) &&
+                !ShouldHoldBootForTexturePackPrewarm(50, true, 10U, 10U, true) &&
+                ShouldHoldBootForTexturePackPrewarm(kBootPackPrewarmMaxHoldMs + 50, true, 0U, 1U, false) &&
+                !ShouldHoldBootForTexturePackPrewarm(kBootPackPrewarmIndexMaxHoldMs, true, 0U, 1U, false),
+            "ShouldHoldBootForTexturePackPrewarm bounds indexed wait to 250 ms and cold-index wait to 600 ms");
+  }
 
   // 4c. Handheld anisotropy cap: docked preserves configured aniso, handheld caps <= 4x.
   Require(Fast::Deko3d::EffectiveDeko3dAnisotropy(0U, true) == 0U &&
@@ -6328,12 +6350,14 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
   {
     Require(ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, false, true) &&
                 !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, true, true) &&
-                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true) &&
+                ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, false, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, false, false, true, true) &&
                 !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::DockedOnly, true, false, false, false) &&
                 !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, true, false, false, true) &&
+                !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::Off, false, false, false, true) &&
                 ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, false, true) &&
                 !ResolveDeko3dDepthHwCompression(Deko3dFbCompressionMode::ForceAll, false, false, true, true),
-            "Depth/DepthMsaa HwCompression enables only on top-screen targets when !depthSamplingEnabled");
+            "Depth/DepthMsaa HwCompression enables on docked + handheld top-screen targets only when !depthSamplingEnabled and not Off");
   }
 
   // 3. MSAA sub-rect resolve planner (DRS sub-rect, SsaaHalfX, 256x416 overscan trim, fullExtent).

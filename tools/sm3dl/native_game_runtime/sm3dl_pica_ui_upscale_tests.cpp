@@ -856,20 +856,74 @@ int main() {
         };
         Check(sampleOut(4U, 4U) == 0U && sampleOut(32U, 64U) == 136U && sampleOut(64U, 64U) == 255U,
               "2-zone bordered A4 preserves exact 0 background, 136 border plateau, and 255 core");
-        // Verify BOTH transitions (0 -> 136 outer border and 136 -> 255 inner core) are crisp (<= 3 intermediate px).
+        // Verify BOTH transitions (0 -> 136 outer border and 136 -> 255 inner core)
+        // are smoothly anti-aliased (9%..91% coverage band has 2..4 px, whereas
+        // harsh 0.68 had 0 px) while staying crisp (<= 4 px).
         uint32_t outerAaPx = 0U;
         uint32_t innerAaPx = 0U;
         for (uint32_t x = 0U; x < 64U; ++x) {
             const uint8_t a = sampleOut(x, 64U);
-            if (a > 14U && a < 122U) {
+            if (a >= 12U && a <= 124U) {
                 ++outerAaPx;
             }
-            if (a > 150U && a < 241U) {
+            if (a >= 148U && a <= 243U) {
                 ++innerAaPx;
             }
         }
-        Check(outerAaPx <= 3U && innerAaPx <= 3U,
-              "2-zone bordered A4 sharpens both outer border (0->136) and inner core (136->255) transitions");
+        Check(outerAaPx >= 2U && outerAaPx <= 4U && innerAaPx >= 2U && innerAaPx <= 4U,
+              "2-zone bordered A4 softens both outer border (0->136) and inner core (136->255) into crisp 2..4 px AA bands");
+
+        // Curved circular 2-zone bordered glyph: verify the ~29% wider 0.88 half-width
+        // produces strictly smoother intermediate AA coverage along curved rims than
+        // the harsher 0.68 default half-width while preserving exact 0 / 136 / 255 levels.
+        auto curvedRgba = MakeRgba(kW, kH, 0U, 0U, 0U, 0U);
+        std::vector<uint8_t> curvedZone0(kW * kH, 0U);
+        std::vector<uint8_t> curvedZone1(kW * kH, 0U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const float dx = static_cast<float>(x) + 0.5F - 16.0F;
+                const float dy = static_cast<float>(y) + 0.5F - 16.0F;
+                const float r = std::sqrt(dx * dx + dy * dy);
+                const uint8_t a = (r <= 6.5F) ? 255U : ((r <= 11.5F) ? 136U : 0U);
+                curvedRgba[(static_cast<size_t>(y) * kW + x) * 4U + 3U] = a;
+                curvedZone0[static_cast<size_t>(y) * kW + x] = (a >= 136U) ? 255U : 0U;
+                curvedZone1[static_cast<size_t>(y) * kW + x] = (a == 255U) ? 255U : 0U;
+            }
+        }
+        PicaUiUpscaleResult curvedOut;
+        Check(UpscalePicaUiForFormat(curvedRgba, 11U, kW, kH, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::Clamp,
+                                     curvedOut, PicaUiUpscaleMode::Ui),
+              "curved 2-zone bordered A4 4x upscale succeeds");
+        std::vector<uint8_t> harshZ0(128U * 128U, 0U);
+        std::vector<uint8_t> harshZ1(128U * 128U, 0U);
+        Fast::Sm3dl::Detail::UpscaleScalarContour(curvedZone0.data(), kW, kH, 4U, PicaUiWrapMode::Clamp,
+                                                  PicaUiWrapMode::Clamp, harshZ0.data(), nullptr,
+                                                  PicaUiUpscaleMode::Ui,
+                                                  Fast::Sm3dl::Detail::kPicaUiDefaultContourHalfWidth);
+        Fast::Sm3dl::Detail::UpscaleScalarContour(curvedZone1.data(), kW, kH, 4U, PicaUiWrapMode::Clamp,
+                                                  PicaUiWrapMode::Clamp, harshZ1.data(), nullptr,
+                                                  PicaUiUpscaleMode::Ui,
+                                                  Fast::Sm3dl::Detail::kPicaUiDefaultContourHalfWidth);
+        uint32_t softMidAa = 0U;
+        uint32_t harshMidAa = 0U;
+        for (size_t i = 0U; i < 128U * 128U; ++i) {
+            const uint8_t softV = curvedOut.CompactPixels[i];
+            const float harshComb = static_cast<float>(harshZ0[i]) * (136.0F / 255.0F) +
+                                    static_cast<float>(harshZ1[i]) * (119.0F / 255.0F);
+            const uint8_t harshV = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(harshComb)), 0, 255));
+            if ((softV > 14U && softV < 122U) || (softV > 150U && softV < 241U)) {
+                ++softMidAa;
+            }
+            if ((harshV > 14U && harshV < 122U) || (harshV > 150U && harshV < 241U)) {
+                ++harshMidAa;
+            }
+        }
+        const auto sampleCurved = [&](uint32_t x, uint32_t y) -> uint8_t {
+            return curvedOut.CompactPixels[static_cast<size_t>(y) * curvedOut.Width + x];
+        };
+        Check(sampleCurved(4U, 4U) == 0U && sampleCurved(64U, 64U) == 255U && sampleCurved(64U, 28U) == 136U &&
+                  softMidAa > harshMidAa,
+              "curved 2-zone bordered A4 preserves exact plateaus while widening curved-rim AA band over 0.68 default");
 
         // 1-zone antialiased font (0, smooth AA ramp, 255) must NOT false-trigger 2-zone detection.
         std::vector<uint8_t> oneZonePlane(kW * kH, 0U);

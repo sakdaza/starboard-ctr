@@ -302,6 +302,17 @@ inline constexpr std::array<int, 5> kAutoSaveIntervalMinutes{0, 1, 3, 5, 10};
     return kAutoSaveIntervalPresetsSec.back();
 }
 
+// Only touch the savestates folder on disk when the Settings menu is open,
+// currently viewing the "Save states" tab, and the slot cache has been marked
+// dirty (at startup or after a manual/auto savestate mutation). Keeping the
+// refresh lazy eliminates synchronous microSD directory/stat stalls when
+// opening Settings onto Video, Display, Performance, Controls, or System.
+[[nodiscard]] constexpr bool ShouldRefreshSavestateSlotsNow(bool menuOpen,
+                                                            bool onSavestatesTab,
+                                                            bool dirty) noexcept {
+    return menuOpen && onSavestatesTab && dirty;
+}
+
 // Optional "Auto-saved" toast notice (default OFF). Persisted in
 // config/autosave_toast (desktop: SM3DL_AUTOSAVE_TOAST); only explicit "1"/on
 // enables the subtle neutral top-right notice.

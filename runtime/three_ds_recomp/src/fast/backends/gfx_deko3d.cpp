@@ -135,20 +135,19 @@ void GfxRenderingAPIDeko3d::Init() {
     mDevice.SetDiagnosticSnapshotCallback(&GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot, this);
     const double devMs = elapsedMs(tDev);
     Deko3d::Log("backend %s (built %s %s)", kDeko3dBuildTag, __DATE__, __TIME__);
-    Deko3d::FlushDirectLog();
     const auto tShaders = std::chrono::steady_clock::now();
     if (!mShaders.Init(mDevice)) {
+        Deko3d::FlushDirectLog();
         throw std::runtime_error("deko3d: shader code memory");
     }
     const double shadersMs = elapsedMs(tShaders);
-    Deko3d::FlushDirectLog();
     const auto tRes = std::chrono::steady_clock::now();
     if (!mResources.Init(mDevice)) {
         Deko3d::Log("init failed: descriptor/fallback memory");
+        Deko3d::FlushDirectLog();
         throw std::runtime_error("deko3d: descriptor/fallback memory");
     }
     const double resMs = elapsedMs(tRes);
-    Deko3d::FlushDirectLog();
     mDeviceReady = true;
     gDeko3dWindowWidth.store(width, std::memory_order_release);
     gDeko3dWindowHeight.store(height, std::memory_order_release);

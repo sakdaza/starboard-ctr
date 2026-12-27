@@ -206,8 +206,12 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime);
 // Injects the active save-state library so the Save states tab is shown.
 void SetSavestateLibrary(std::shared_ptr<SavestateLibrary> library);
-// Refreshes Save states tab slot occupancy and timestamps from disk.
+// Refreshes Save states tab slot occupancy and timestamps from disk (lazily
+// deferred if the Settings menu is closed or on another category).
 void RefreshSavestateSlots();
+// Marks Save states slot metadata dirty with zero SD I/O so the next visit to
+// the Save states tab refreshes cleanly.
+void MarkSavestateSlotsDirty() noexcept;
 // Coordinates the visible "Saving state..." / "Loading state..." banner frame
 // between SettingsMenuRuntime and ServiceSavestateRequests().
 void MarkSavestateBannerShown() noexcept;

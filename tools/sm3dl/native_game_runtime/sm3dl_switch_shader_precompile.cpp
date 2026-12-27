@@ -26,6 +26,8 @@
 
 #if defined(__SWITCH__)
 #include "starboard_title_identity.h"
+#include <dirent.h>
+#include <sys/stat.h>
 #include <switch.h>
 #endif
 
@@ -3050,6 +3052,9 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     return true;
 #else
     const auto readSwitchFlagDefaultOn = [&](const char* name) -> bool {
+        if (!SwitchBootConfigFilePresent(name)) {
+            return true;
+        }
         if (std::FILE* f = std::fopen((switchRootDir / "config" / name).c_str(), "rb")) {
             const int ch = std::fgetc(f);
             std::fclose(f);
@@ -3058,6 +3063,9 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         return true;
     };
     const auto readFastMathV8Override = [&]() -> FastMathV8Override {
+        if (!SwitchBootConfigFilePresent("shader_fast_v8")) {
+            return FastMathV8Override::Auto;
+        }
         if (std::FILE* f = std::fopen((switchRootDir / "config" / "shader_fast_v8").c_str(), "rb")) {
             const int ch = std::fgetc(f);
             std::fclose(f);
@@ -3070,30 +3078,63 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const bool fastMath = readSwitchFlagDefaultOn("shader_fast");
     const FastMathV8Override v8Override = readFastMathV8Override();
     const std::filesystem::path cacheDir = switchRootDir / "shadercache";
-    const std::filesystem::path packPath = cacheDir / (fastMath ? "deko3d-fast.pack" : "deko3d.pack");
-    const std::filesystem::path stampPath = cacheDir / (fastMath ? "precompile-fast.stamp" : "precompile-exact.stamp");
-    const std::filesystem::path partPath = cacheDir / (fastMath ? "deko3d-fast.pack.part" : "deko3d.pack.part");
-    const std::filesystem::path partStampPath =
-        cacheDir / (fastMath ? "precompile-fast.part.stamp" : "precompile-exact.part.stamp");
-    const std::filesystem::path v8BgPartPath = cacheDir / "deko3d-fast.v8.part";
-    const std::filesystem::path v8BgStampPath = cacheDir / "precompile-fast.v8.part.stamp";
+    const char* packFileName = fastMath ? "deko3d-fast.pack" : "deko3d.pack";
+    const char* stampFileName = fastMath ? "precompile-fast.stamp" : "precompile-exact.stamp";
+    const char* partFileName = fastMath ? "deko3d-fast.pack.part" : "deko3d.pack.part";
+    const char* partStampFileName = fastMath ? "precompile-fast.part.stamp" : "precompile-exact.part.stamp";
+    const char* v8BgPartFileName = "deko3d-fast.v8.part";
+    const char* v8BgStampFileName = "precompile-fast.v8.part.stamp";
+    const std::filesystem::path packPath = cacheDir / packFileName;
+    const std::filesystem::path stampPath = cacheDir / stampFileName;
+    const std::filesystem::path partPath = cacheDir / partFileName;
+    const std::filesystem::path partStampPath = cacheDir / partStampFileName;
+    const std::filesystem::path v8BgPartPath = cacheDir / v8BgPartFileName;
+    const std::filesystem::path v8BgStampPath = cacheDir / v8BgStampFileName;
     const std::filesystem::path compiledDir = cacheDir / "compiled";
 
-    std::error_code ec;
+    // Single readdir sweep of shadercache/ to check pack, stamp, and leftover
+    // partial files without per-file stat() or unconditional FAT32 unlink()s.
+    bool sawPack = false;
+    bool sawStamp = false;
+    bool sawPart = false;
+    bool sawPartStamp = false;
+    bool sawV8BgPart = false;
+    bool sawV8BgStamp = false;
+    if (DIR* dir = ::opendir(cacheDir.c_str())) {
+        while (const dirent* ent = ::readdir(dir)) {
+            const char* name = ent->d_name;
+            if (name == nullptr) continue;
+            if (std::strcmp(name, packFileName) == 0) sawPack = true;
+            else if (std::strcmp(name, stampFileName) == 0) sawStamp = true;
+            else if (std::strcmp(name, partFileName) == 0) sawPart = true;
+            else if (std::strcmp(name, partStampFileName) == 0) sawPartStamp = true;
+            else if (std::strcmp(name, v8BgPartFileName) == 0) sawV8BgPart = true;
+            else if (std::strcmp(name, v8BgStampFileName) == 0) sawV8BgStamp = true;
+        }
+        ::closedir(dir);
+    }
+
     bool hasValidExistingPack = false;
-    if (std::filesystem::is_regular_file(packPath, ec) && std::filesystem::file_size(packPath, ec) >= 16U) {
-        uint32_t magic = 0U;
-        std::ifstream pf(packPath, std::ios::binary);
-        if (pf.read(reinterpret_cast<char*>(&magic), sizeof(magic)) &&
-            magic == Fast::Deko3d::kShaderPackMagic) {
-            hasValidExistingPack = true;
+    if (sawPack) {
+        struct stat packSt{};
+        if (::stat(packPath.c_str(), &packSt) == 0 && S_ISREG(packSt.st_mode) && packSt.st_size >= 16) {
+            if (std::FILE* pf = std::fopen(packPath.c_str(), "rb")) {
+                uint32_t magic = 0U;
+                if (std::fread(&magic, 1U, sizeof(magic), pf) == sizeof(magic) &&
+                    magic == Fast::Deko3d::kShaderPackMagic) {
+                    hasValidExistingPack = true;
+                }
+                std::fclose(pf);
+            }
         }
     }
     std::string existingStamp;
     uint32_t existingStampRecipe = 0U;
-    if (std::ifstream sf(stampPath, std::ios::binary); sf) {
-        existingStamp.assign((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
-        (void)ParseShaderPrecompileStampRecipeVersion(existingStamp, existingStampRecipe);
+    if (sawStamp) {
+        if (std::ifstream sf(stampPath, std::ios::binary); sf) {
+            existingStamp.assign((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+            (void)ParseShaderPrecompileStampRecipeVersion(existingStamp, existingStampRecipe);
+        }
     }
 
     const auto applyExistingPackDialect = [&]() {
@@ -3113,16 +3154,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE skipped (config/shader_precompile=0)\n");
         return true;
     }
-    if (!std::filesystem::exists(romfsPath, ec) || !std::filesystem::exists(codeBinPath, ec)) {
+    struct stat romfsSt{};
+    struct stat codeSt{};
+    if (::stat(romfsPath.c_str(), &romfsSt) != 0 || ::stat(codeBinPath.c_str(), &codeSt) != 0) {
         (void)applyExistingPackDialect();
         return true;
     }
-    const uint64_t romfsSize = std::filesystem::is_regular_file(romfsPath, ec)
-                                   ? std::filesystem::file_size(romfsPath, ec)
-                                   : 0U;
-    const uint64_t codeSize = std::filesystem::is_regular_file(codeBinPath, ec)
-                                  ? std::filesystem::file_size(codeBinPath, ec)
-                                  : 0U;
+    const uint64_t romfsSize =
+        (S_ISREG(romfsSt.st_mode) && romfsSt.st_size > 0) ? static_cast<uint64_t>(romfsSt.st_size) : 0U;
+    const uint64_t codeSize =
+        (S_ISREG(codeSt.st_mode) && codeSt.st_size > 0) ? static_cast<uint64_t>(codeSt.st_size) : 0U;
     const std::string uamIdentity = Fast::Deko3d::ShaderCompilerIdentity();
     const bool forceFastV8Upgrade = (v8Override == FastMathV8Override::ForceV8);
     const uint32_t minCompatibleRecipe = EffectiveMinCompatibleShaderRecipeVersion(
@@ -3135,13 +3176,14 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
             const bool useV8 = applyExistingPackDialect();
-            // Clean any leftover boot partial logs from an earlier interrupted upgrade.
+            // Clean any leftover boot partial logs only when actually present
+            // in shadercache/ (avoids 4 unconditional FAT32 unlink IPCs per boot).
             std::error_code rmEc;
-            std::filesystem::remove(partPath, rmEc);
-            std::filesystem::remove(partStampPath, rmEc);
+            if (sawPart) std::filesystem::remove(partPath, rmEc);
+            if (sawPartStamp) std::filesystem::remove(partStampPath, rmEc);
             if (existingStampRecipe >= kSwitchShaderPrecompileRecipeVersion) {
-                std::filesystem::remove(v8BgPartPath, rmEc);
-                std::filesystem::remove(v8BgStampPath, rmEc);
+                if (sawV8BgPart) std::filesystem::remove(v8BgPartPath, rmEc);
+                if (sawV8BgStamp) std::filesystem::remove(v8BgStampPath, rmEc);
             } else if (ShouldStartBackgroundV8Upgrade(
                            true, true, readSwitchFlagDefaultOn("shader_bg_upgrade"), fastMath,
                            hasValidExistingPack, existingStampRecipe, v8Override)) {
@@ -3251,6 +3293,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             }
         }
     }
+    std::error_code ec;
     if (std::filesystem::is_directory(compiledDir, ec)) {
         if (compilerId != nullptr && compilerId[0] != '\0') {
             (void)Fast::Deko3d::ResetCompiledCacheForCompiler(compiledDir, compilerId);

@@ -333,28 +333,60 @@ std::vector<AutoSavestateRingEntry> SavestateLibrary::ListAutoSavesNewestFirst(
     seqCopy = mAutoRingWriteSequence;
   }
   std::vector<AutoSavestateRingEntry> entries;
+  if (directory.empty()) {
+    return entries;
+  }
+  // Single directory sweep (instead of 20 * 4 individual stat() calls): gather
+  // all existing autoN.sm3dlsav files and paired autoN.thumb sidecars in one
+  // readdir pass so listing snapshots on microSD stays fast even with 20 slots.
+  std::array<bool, kAutoSavestateMaxRingSlotCount> hasState{};
+  std::array<bool, kAutoSavestateMaxRingSlotCount> hasThumb{};
+  std::array<uint64_t, kAutoSavestateMaxRingSlotCount> sizes{};
+  std::array<std::filesystem::file_time_type, kAutoSavestateMaxRingSlotCount>
+      mtimes{};
+  std::error_code dirEc;
+  if (!std::filesystem::is_directory(directory, dirEc) || dirEc) {
+    return entries;
+  }
+  for (std::filesystem::directory_iterator it(directory, dirEc), end;
+       !dirEc && it != end; it.increment(dirEc)) {
+    std::error_code entryEc;
+    if (!it->is_regular_file(entryEc) || entryEc) {
+      continue;
+    }
+    const std::string name = PathToUtf8(it->path().filename());
+    const int stateIdx = ParseAutoSaveRingIndex(name, kSavestateExtension);
+    if (stateIdx >= 0 && stateIdx < kAutoSavestateMaxRingSlotCount) {
+      const auto slot = static_cast<size_t>(stateIdx);
+      hasState[slot] = true;
+      std::error_code sizeEc;
+      const auto sz = it->file_size(sizeEc);
+      sizes[slot] = sizeEc ? 0U : static_cast<uint64_t>(sz);
+      std::error_code timeEc;
+      mtimes[slot] = it->last_write_time(timeEc);
+      continue;
+    }
+    const int thumbIdx =
+        ParseAutoSaveRingIndex(name, kSavestateThumbnailExtension);
+    if (thumbIdx >= 0 && thumbIdx < kAutoSavestateMaxRingSlotCount) {
+      hasThumb[static_cast<size_t>(thumbIdx)] = true;
+    }
+  }
   entries.reserve(static_cast<size_t>(kAutoSavestateMaxRingSlotCount));
   for (int i = 0; i < kAutoSavestateMaxRingSlotCount; ++i) {
-    const auto path = directory / AutoSaveFileNameForRingIndex(i);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+    const auto slot = static_cast<size_t>(i);
+    if (!hasState[slot]) {
       continue;
     }
     AutoSavestateRingEntry entry;
     entry.RingIndex = i;
-    entry.Path = path;
-    entry.ThumbnailPath = SavestateThumbnailPath(path);
+    entry.Path = directory / AutoSaveFileNameForRingIndex(i);
+    entry.ThumbnailPath = SavestateThumbnailPath(entry.Path);
     entry.Occupied = true;
-    entry.WriteSequence = seqCopy[static_cast<size_t>(i)];
-    std::error_code thumbEc;
-    entry.HasThumbnail =
-        std::filesystem::is_regular_file(entry.ThumbnailPath, thumbEc) &&
-        !thumbEc;
-    std::error_code sizeEc;
-    entry.Bytes = std::filesystem::file_size(entry.Path, sizeEc);
-    if (sizeEc) entry.Bytes = 0U;
-    std::error_code timeEc;
-    entry.Modified = std::filesystem::last_write_time(entry.Path, timeEc);
+    entry.HasThumbnail = hasThumb[slot];
+    entry.Bytes = sizes[slot];
+    entry.Modified = mtimes[slot];
+    entry.WriteSequence = seqCopy[slot];
     entries.push_back(std::move(entry));
   }
   std::sort(entries.begin(), entries.end(),

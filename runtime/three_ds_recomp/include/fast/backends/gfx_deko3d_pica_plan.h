@@ -1476,12 +1476,17 @@ constexpr uint32_t kMaxDeko3dSwapchainImages = 4U;
     return !trimmed.empty() && trimmed.front() == '1';
 }
 
-// config/deko3d_fb_compression: off by default on Tegra X1 Maxwell until
-// docked A/B verification passes with all 4 GM20B sync & slab hazards closed.
-// - absent / "0" / empty: Off (default).
-// - "1": DockedOnly (dedicated top-screen Color + FxaaAlt only when docked;
-//   handheld stays uncompressed where real-hardware A/B proved it +0.16 ms slower).
-// - "force" / "all" / "2": ForceAll (explicit diagnostic override for handheld A/B).
+// config/deko3d_fb_compression: lossless Maxwell GM20B ROP CBC compression for
+// dedicated-DkMemBlock top-screen targets (never shared mImageSlabs). After
+// unified DkBarrier_Full + Image GPU-only ROP->TEX barriers (zero L2Cache
+// flush) and unconditional pre-submit WFI, lossless CBC incurs zero extra
+// barrier overhead on handheld 1x while cutting 720p/SMAA/FXAA/post-FX DRAM
+// bandwidth alongside docked and MSAA.
+// - absent / "1" / empty: DockedOnly (default enabled for all dedicated
+//   top-screen Color, FxaaAlt, and non-sampled Depth targets across docked,
+//   handheld MSAA, and handheld 1x; MailboxImage remains docked-or-MSAA).
+// - "0": Off (explicit disable everywhere).
+// - "force" / "all" / "2": ForceAll (also forces MailboxImage on handheld 1x).
 enum class Deko3dFbCompressionMode : uint8_t {
     Off = 0,
     DockedOnly = 1,
@@ -1540,9 +1545,6 @@ enum class Deko3dImageSurfaceRole : uint8_t {
         if (mode == Deko3dFbCompressionMode::ForceAll) {
             return !abCycleToggled;
         }
-        if (!docked && msaaSamples <= 1U) {
-            return false;
-        }
         const bool base = mode == Deko3dFbCompressionMode::DockedOnly;
         return base != abCycleToggled;
     }
@@ -1576,6 +1578,29 @@ enum class Deko3dImageSurfaceRole : uint8_t {
     return ResolveDeko3dSurfaceHwCompression(mode, docked, abCycleToggled,
                                              Deko3dImageSurfaceRole::TopScreenDedicatedTarget,
                                              msaaSamples);
+}
+
+// Boot-time HD texture pack prewarm hold policy for the main render loop.
+// Early pack indexing & decoding already run concurrently during host/renderer
+// init (~1.5-2.0 s before the first main-loop frame). Once the pack index is
+// ready, bound any extra blocking hold to <= 250 ms so large 4K packs never
+// stall cold boot for 2.5 s; remaining blocking/background UI seeds continue
+// decoding at high worker priority across Switch cores 1|2 during the guest's
+// own boot/logo sequence before Title/File Select draws. While the pack index
+// itself is still finishing (cold uncached scan), allow up to 600 ms.
+inline constexpr int64_t kBootPackPrewarmMaxHoldMs = 250;
+inline constexpr int64_t kBootPackPrewarmIndexMaxHoldMs = 600;
+
+[[nodiscard]] constexpr bool ShouldHoldBootForTexturePackPrewarm(int64_t elapsedMs,
+                                                                 bool prewarmInProgress,
+                                                                 uint32_t packDone,
+                                                                 uint32_t packTotal,
+                                                                 bool indexReady) noexcept {
+    if (!prewarmInProgress) {
+        return false;
+    }
+    const int64_t budgetMs = indexReady ? kBootPackPrewarmMaxHoldMs : kBootPackPrewarmIndexMaxHoldMs;
+    return elapsedMs < budgetMs && (packTotal == 0U || packDone < packTotal);
 }
 
 // Fixed-capacity, allocation-free ring buffer recording recent Deko3D GPU

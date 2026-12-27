@@ -36,7 +36,7 @@ const char* FbCompressionReason(bool active, Deko3dFbCompressionMode mode, bool 
     if (msaaSamples > 1U) {
         return "on (handheld msaa)";
     }
-    return "on";
+    return "on (handheld 1x)";
 }
 
 struct ImagePlacement {
@@ -106,12 +106,12 @@ constexpr uint32_t kDefaultRenderFlags = DkImageFlags_UsageRender | DkImageFlags
 bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, float widescreenFactor) {
     mDevice = &device;
     mResources = &resources;
-    // Maxwell ROP delta colour compression defaults to DockedOnly (dedicated
-    // top-screen Color + FxaaAlt in docked mode only; handheld stays
-    // uncompressed where hardware A/B proved it slightly slower, and shared
-    // mImageSlabs never enable compression).
-    // config/deko3d_fb_compression = "0" disables; "1" = DockedOnly; "2"/"force"
-    // overrides handheld gating for diagnostics.
+    // Maxwell ROP lossless CBC compression defaults to enabled on dedicated
+    // top-screen Color, FxaaAlt, and non-sampled Depth targets across docked,
+    // handheld MSAA, and handheld 1x (shared mImageSlabs and non-top targets
+    // stay strictly uncompressed).
+    // config/deko3d_fb_compression = "0" disables; "1" = default top-screen;
+    // "2"/"force" also forces MailboxImage compression on handheld 1x.
     mCompressionMode = Deko3dFbCompressionMode::DockedOnly;
     if (ConfigFilePresent("deko3d_fb_compression")) {
         if (std::FILE* comp = std::fopen(SwitchPath("config/deko3d_fb_compression").c_str(), "rb")) {
@@ -149,7 +149,7 @@ bool PicaTargets::Init(Device& device, PicaResources& resources, float scale, fl
     const char* modeText =
         mCompressionMode == Deko3dFbCompressionMode::ForceAll
             ? "force"
-            : (mCompressionMode == Deko3dFbCompressionMode::DockedOnly ? "docked-or-msaa" : "off");
+            : (mCompressionMode == Deko3dFbCompressionMode::DockedOnly ? "top-screen" : "off");
     Log("targets: resolution scale %.2f, widescreen factor %.3f, fb compression %s (%s)",
         static_cast<double>(mScale), static_cast<double>(mWidescreenFactor), modeText,
         FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples));
@@ -1089,9 +1089,9 @@ void PicaTargets::BeginFrame(uint64_t frame) {
     // retired at or before it is no longer read.
     ReclaimRetiredCopies();
     EvictIdleTargets();
-    // Comparison cycle / dock+MSAA gating: HwCompression applies strictly to
-    // dedicated-DkMemBlock top-screen Color + FxaaAlt targets (docked or MSAA,
-    // or ForceAll; never 1x handheld unless ForceAll, and never shared mImageSlabs).
+    // Comparison cycle / policy gating: HwCompression applies strictly to
+    // dedicated-DkMemBlock top-screen Color + FxaaAlt + non-sampled Depth
+    // targets (never shared mImageSlabs or non-top targets).
     const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
         mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
         Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
