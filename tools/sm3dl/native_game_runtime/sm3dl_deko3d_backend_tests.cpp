@@ -4699,13 +4699,20 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               ResolveGpuScaleForceFactor(1024U, 1024U, false) == 2U &&
               ResolveGpuScaleForceFactor(512U, 1024U, false) == 2U,
           "non-dirty-tile >512 textures resolve to 4x docked and 2x handheld");
-  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true, 0U, /*dirtyTileEligible=*/true) == 2U &&
-              ResolveGpuScaleForceFactor(1024U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 2U &&
-              ResolveGpuScaleForceFactor(1024U, 512U, true, 0U, /*dirtyTileEligible=*/true) == 2U &&
-              ResolveGpuScaleForceFactor(512U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 2U &&
+  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 512U, true, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(512U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
               ResolveGpuScaleForceFactor(512U, 512U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, true, 2U, /*dirtyTileEligible=*/true) == 2U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 2U, /*dirtyTileEligible=*/true) == 2U &&
               ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U, /*dirtyTileEligible=*/true) == 4U,
-          "dirty-tile dynamic atlases >= 1024px cap at 2x (2048x2048, 16 MiB) unless explicitly overridden");
+          "dirty-tile dynamic atlases run at true 4x (4096x4096) docked and handheld unless overridden to 2x");
+  Require(Fast::Deko3d::ResolveScaleForceDynamicAtlasMipLevels(true, 4096U, 4096U) == 3U &&
+              Fast::Deko3d::ResolveScaleForceDynamicAtlasMipLevels(true, 2048U, 2048U) == 3U &&
+              Fast::Deko3d::ResolveScaleForceDynamicAtlasMipLevels(true, 1024U, 1024U) == 1U &&
+              Fast::Deko3d::ResolveScaleForceDynamicAtlasMipLevels(false, 4096U, 4096U) == 1U,
+          "ResolveScaleForceDynamicAtlasMipLevels allocates Mip0..2 strictly for >=2048 dirty-tile dynamic atlases");
   Require(ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U) == 4U &&
               ResolveGpuScaleForceFactor(128U, 128U, true, 2U) == 2U,
           "explicit config/gpu_scaleforce_scale overrides automatic docked/handheld scale");
@@ -4732,6 +4739,12 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     Require(outKey.MinLinear && outKey.MagLinear && outKey.Mip == PicaMipFilter::None &&
                 outKey.WrapS == PicaWrap::Repeat && outKey.WrapT == PicaWrap::MirroredRepeat,
             "ScaleForce output sampler preserves wrap modes with Linear filtering");
+    const PicaSamplerKey mipOutKey = MakeScaleForceOutputSamplerKey(tex, 4096U, 4096U, 3U);
+    Require(mipOutKey.MinLinear && mipOutKey.MagLinear && mipOutKey.Mip == PicaMipFilter::Linear &&
+                mipOutKey.MinLevel == 0U && mipOutKey.MaxLevel == 2U && mipOutKey.LodBiasRaw == 0 &&
+                mipOutKey.DrsLodBiasQuarters == 0 && mipOutKey.WrapS == PicaWrap::Repeat &&
+                mipOutKey.WrapT == PicaWrap::MirroredRepeat,
+            "mipmapped ScaleForce output sampler enables linear Mip0..2 filtering with clamped LOD bias");
 
     const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, 4096U, 2048U, true);
     Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
@@ -4802,30 +4815,34 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
             "PicaTextureKey distinguishes GPU ScaleForce mode 3 from native, UI, and CPU world modes");
   }
 
-  // 4. Reusable dynamic-atlas slot pool (72 MiB budget): repeated mutations of
-  //    a docked 4x 1024x1024 -> 4096x4096 (64 MiB) atlas reuse slot 0 with zero
-  //    memory growth, and dock <-> handheld switches cleanly resize in place.
+  // 4. Reusable dynamic-atlas slot pool (128 MiB budget): repeated mutations of
+  //    a 4x 1024x1024 -> 4096x4096 Mip0..2 (~84 MiB) atlas reuse slot 0 with
+  //    zero memory growth, spare headroom accommodates secondary atlases, and
+  //    in-flight 1-frame-old slots are never evicted prematurely.
   {
-    constexpr uint64_t kAtlas4xBytes = 64ULL << 20;
+    constexpr uint64_t kAtlas4xMipBytes = 84ULL << 20;
     constexpr uint64_t kAtlas2xBytes = 16ULL << 20;
-    Require(kPicaScaleForceDynamicBudgetBytes == (72ULL << 20),
-            "dynamic ScaleForce pool budget holds one 64 MiB 4096x4096 atlas plus headroom");
+    constexpr uint64_t kLargeAltBytes = 64ULL << 20;
+    Require(kPicaScaleForceDynamicBudgetBytes >= (128ULL << 20),
+            "dynamic ScaleForce pool budget >= 128 MiB holds 84 MiB 4096x4096 Mip0..2 atlas plus spare slots");
     PicaScaleForceDynamicSlotPool pool(kPicaScaleForceDynamicBudgetBytes);
     const PicaScaleForceDynamicKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
     const uint8_t wrapClamp = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
 
-    // First docked upload allocates slot 0 (64 MiB, 4096x4096).
-    const auto first = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U, kAtlas4xBytes);
+    // First upload allocates slot 0 (84 MiB, 4096x4096 Mip0..2).
+    const auto first = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U, kAtlas4xMipBytes, 3U);
     Require(first.Action == PicaScaleForceSlotAction::AllocateNew && first.SlotIndex == 0U &&
                 !first.ReplacesExistingAllocation,
-            "first docked 1024x1024 -> 4096x4096 atlas allocates slot 0");
-    pool.CommitAllocation(first.SlotIndex, atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U, kAtlas4xBytes);
-    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
-            "dynamic pool records 1 allocated 64 MiB docked 4x slot");
+            "first 1024x1024 -> 4096x4096 Mip0..2 atlas allocates slot 0");
+    pool.CommitAllocation(first.SlotIndex, atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, 10U, 4096U, 4096U,
+                          kAtlas4xMipBytes, 3U);
+    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xMipBytes &&
+                pool.Slot(0U).MipLevels == 3U,
+            "dynamic pool records 1 allocated 84 MiB 4x Mip0..2 slot");
 
     // Unchanged hash on subsequent steady frames hits clean (0 GPU passes, 0 allocations).
     for (uint64_t frame = 11U; frame <= 15U; ++frame) {
-      const auto hit = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xBytes);
+      const auto hit = pool.Acquire(atlasKey, 0xAAAA0001ULL, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xMipBytes, 3U);
       Require(hit.Action == PicaScaleForceSlotAction::HitClean && hit.SlotIndex == 0U,
               "steady frames with identical contentHash hit clean with zero ScaleForce passes");
     }
@@ -4835,11 +4852,11 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     for (uint64_t step = 0U; step < 100U; ++step) {
       const uint64_t frame = 16U + step;
       const uint64_t hash = 0xBBBB0000ULL + (step % 8U);
-      const auto mut = pool.Acquire(atlasKey, hash, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xBytes);
+      const auto mut = pool.Acquire(atlasKey, hash, 0U, wrapClamp, frame, 4096U, 4096U, kAtlas4xMipBytes, 3U);
       Require(mut.Action == PicaScaleForceSlotAction::ReuseInPlace && mut.SlotIndex == 0U &&
                   !mut.ReplacesExistingAllocation,
               "repeated dynamic 4x atlas mutations reuse slot 0 in place");
-      Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
+      Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xMipBytes,
               "dynamic 4x atlas slot pool memory never grows across repeated mutations");
     }
 
@@ -4854,36 +4871,44 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
             "dynamic ScaleForce slot requires >= 2 completed frames before takeover/eviction");
     const PicaScaleForceDynamicKey nextLevelKey{0x18500000U, 1024U, 1024U, 13U};
     const auto tooSoonSameDim =
-        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 116U, 4096U, 4096U, kAtlas4xBytes);
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 116U, 4096U, 4096U, kAtlas4xMipBytes, 3U);
     Require(tooSoonSameDim.Action == PicaScaleForceSlotAction::Unavailable &&
                 pool.FindEvictableIdleSlot(116U) == kPicaScaleForceDynamicMaxSlots,
-            "1-frame-old 64 MiB dynamic ScaleForce slot refuses same-dim takeover and eviction");
+            "1-frame-old 84 MiB dynamic ScaleForce slot refuses same-dim takeover and eviction");
 
-    // Level transition to a new guest address with identical 4096x4096 extent
-    // once >= 2 frames have elapsed reuses the existing 4096x4096 slot 0 in place.
-    const auto transition = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, 4096U, 4096U, kAtlas4xBytes);
+    // Level transition to a new guest address with identical 4096x4096 Mip0..2 extent
+    // once >= 2 frames have elapsed reuses the existing slot 0 in place.
+    const auto transition =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 200U, 4096U, 4096U, kAtlas4xMipBytes, 3U);
     Require(transition.Action == PicaScaleForceSlotAction::ReuseInPlace && transition.SlotIndex == 0U &&
-                pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xBytes,
-            "same-size docked 4x dynamic atlas at a new address reuses idle slot 0 with zero churn");
+                pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas4xMipBytes,
+            "same-size 4x Mip0..2 dynamic atlas at a new address reuses idle slot 0 with zero churn");
 
     // 1 frame after frame 200 (frame 201), slot 0 is still in flight on the GPU:
-    // undocking replacement MUST be refused (budget 72 MiB cannot fit 64 + 16 MiB).
-    const auto undockTooSoon =
-        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 2048U, 2048U, kAtlas2xBytes);
-    Require(undockTooSoon.Action == PicaScaleForceSlotAction::Unavailable &&
+    // an allocation exceeding remaining headroom (84 + 64 > 128 MiB) MUST refuse eviction,
+    // while a smaller secondary atlas (16 MiB, 84 + 16 <= 128 MiB) fits in spare slot 1.
+    const auto overBudgetTooSoon =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 201U, 4096U, 4096U, kLargeAltBytes, 1U);
+    Require(overBudgetTooSoon.Action == PicaScaleForceSlotAction::Unavailable &&
                 pool.FindEvictableIdleSlot(201U) == kPicaScaleForceDynamicMaxSlots,
-            "undocking refuses to evict 1-frame-old in-flight 64 MiB slot");
+            "over-budget allocation refuses to evict 1-frame-old in-flight 84 MiB slot and never aliases mip counts");
 
-    // Once >= 2 frames have elapsed (frame 202), undocking cleanly replaces idle
-    // slot 0 and reclaims 48 MiB of VRAM.
-    const auto undock = pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U, kAtlas2xBytes);
+    // Once >= 2 frames have elapsed (frame 202), replacing with a 2x override
+    // (2048x2048, 16 MiB) or a different mip count fits cleanly without racing slot 0.
+    const auto spareOrReplace =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U, kAtlas2xBytes, 1U);
+    Require(spareOrReplace.Action == PicaScaleForceSlotAction::AllocateNew &&
+                spareOrReplace.SlotIndex < kPicaScaleForceDynamicMaxSlots,
+            "128 MiB budget accommodates secondary dynamic slot cleanly");
+    const auto undock =
+        pool.Acquire(nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 4096U, 4096U, kLargeAltBytes, 1U);
     Require(undock.Action == PicaScaleForceSlotAction::AllocateNew && undock.SlotIndex == 0U &&
                 undock.ReplacesExistingAllocation,
-            "undocking replaces >=2-frame-idle 64 MiB 4x slot with 16 MiB 2x slot");
+            "once >= 2 idle frames elapse, over-budget allocation cleanly replaces idle slot 0");
     pool.CommitAllocation(undock.SlotIndex, nextLevelKey, 0xCCCC0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U,
-                          kAtlas2xBytes);
-    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes,
-            "dynamic pool shrinks to 16 MiB after undocking");
+                          kAtlas2xBytes, 1U);
+    Require(pool.AllocatedSlots() == 1U && pool.TotalBytes() == kAtlas2xBytes && pool.Slot(0U).MipLevels == 1U,
+            "CommitAllocation updates slot mip count and shrinks pool to 16 MiB");
 
     // A second simultaneous handheld 2x atlas in the SAME frame allocates slot 1
     // instead of clobbering active slot 0.
@@ -4896,7 +4921,7 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     pool.CommitAllocation(second.SlotIndex, secondSameFrameKey, 0xDDDD0001ULL, 0U, wrapClamp, 202U, 2048U, 2048U,
                           kAtlas2xBytes);
     Require(pool.AllocatedSlots() == 2U && pool.TotalBytes() == 2U * kAtlas2xBytes,
-            "two concurrent handheld 2048x2048 slots occupy 32 MiB inside 72 MiB budget");
+            "two concurrent handheld 2048x2048 slots occupy 32 MiB inside 128 MiB budget");
 
     // On frame 203 (only 1 frame elapsed), neither slot is evictable.
     Require(pool.FindEvictableIdleSlot(203U) == kPicaScaleForceDynamicMaxSlots,
@@ -5370,6 +5395,59 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
     Require(!smallProg.Active() && single.BandCount == 1U && !single.NeedsSeedBlit &&
                 single.DstRect == (DirtyAtlasRect{0U, 0U, 1024U, 1024U}),
             "atlases below 2048x2048 execute single-shot without band slicing");
+
+    // Opaque blackout refresh completes a 4096x4096 atlas in a single full pass
+    // (instant during black transitions like iris wipes, zero seed-blit frames).
+    ProgressiveAtlasRefreshState blackoutProg{};
+    const ProgressiveAtlasBand blackoutBand =
+        blackoutProg.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/50U, /*opaqueBlackout=*/true);
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, true) == 1U &&
+                !blackoutProg.Active() && blackoutBand.BandCount == 1U && !blackoutBand.NeedsSeedBlit &&
+                blackoutBand.DstRect == (DirtyAtlasRect{0U, 0U, 4096U, 4096U}),
+            "opaque blackout executes full 4096x4096 dynamic atlas refresh in 1 instant pass");
+
+    // Dirty-rect Mip0..2 hardware 2D downsample alignment, halo expansion, and clamping.
+    {
+      using Fast::Deko3d::ComputeScaleForceMipDownsampleRects;
+      const auto full = ComputeScaleForceMipDownsampleRects({0U, 0U, 4096U, 4096U}, 4096U, 4096U);
+      Require(!full.Empty() &&
+                  full.Mip0 == (DirtyAtlasRect{0U, 0U, 4096U, 4096U}) &&
+                  full.Mip1 == (DirtyAtlasRect{0U, 0U, 2048U, 2048U}) &&
+                  full.Mip2 == (DirtyAtlasRect{0U, 0U, 1024U, 1024U}),
+              "full 4096x4096 mip downsample rects map exactly to 4096 -> 2048 -> 1024");
+
+      const auto interior = ComputeScaleForceMipDownsampleRects({128U, 256U, 64U, 64U}, 4096U, 4096U);
+      Require(!interior.Empty() &&
+                  interior.Mip0 == (DirtyAtlasRect{124U, 252U, 72U, 72U}) &&
+                  interior.Mip1 == (DirtyAtlasRect{62U, 126U, 36U, 36U}) &&
+                  interior.Mip2 == (DirtyAtlasRect{31U, 63U, 18U, 18U}),
+              "interior dirty tile expands by >= 4 px (1 Mip2 texel) on all sides aligned to 4-px bounds");
+
+      const auto topLeft = ComputeScaleForceMipDownsampleRects({0U, 0U, 32U, 32U}, 4096U, 4096U);
+      Require(!topLeft.Empty() &&
+                  topLeft.Mip0 == (DirtyAtlasRect{0U, 0U, 36U, 36U}) &&
+                  topLeft.Mip1 == (DirtyAtlasRect{0U, 0U, 18U, 18U}) &&
+                  topLeft.Mip2 == (DirtyAtlasRect{0U, 0U, 9U, 9U}),
+              "top-left dirty tile clamps cleanly at 0 without underflow");
+
+      const auto botRight = ComputeScaleForceMipDownsampleRects({4064U, 4064U, 32U, 32U}, 4096U, 4096U);
+      Require(!botRight.Empty() &&
+                  botRight.Mip0 == (DirtyAtlasRect{4060U, 4060U, 36U, 36U}) &&
+                  botRight.Mip1 == (DirtyAtlasRect{2030U, 2030U, 18U, 18U}) &&
+                  botRight.Mip2 == (DirtyAtlasRect{1015U, 1015U, 9U, 9U}),
+              "bottom-right dirty tile clamps cleanly at dstW/dstH without out-of-bounds");
+
+      const auto unaligned = ComputeScaleForceMipDownsampleRects({130U, 258U, 30U, 30U}, 4096U, 4096U);
+      Require(!unaligned.Empty() && (unaligned.Mip0.X & 3U) == 0U && (unaligned.Mip0.Y & 3U) == 0U &&
+                  (unaligned.Mip0.W & 3U) == 0U && (unaligned.Mip0.H & 3U) == 0U &&
+                  unaligned.Mip0.X <= 126U && unaligned.Mip0.X + unaligned.Mip0.W >= 164U &&
+                  unaligned.Mip1.W * 2U == unaligned.Mip0.W && unaligned.Mip2.W * 4U == unaligned.Mip0.W,
+              "unaligned dirty sub-rect snaps outward to 4-px boundaries with exact 2:1 Mip1/Mip2 ratios");
+
+      Require(ComputeScaleForceMipDownsampleRects({0U, 0U, 0U, 64U}, 4096U, 4096U).Empty() &&
+                  ComputeScaleForceMipDownsampleRects({4096U, 0U, 32U, 32U}, 4096U, 4096U).Empty(),
+              "empty or out-of-bounds dirty rects return empty mip downsample rects");
+    }
   }
 }
 

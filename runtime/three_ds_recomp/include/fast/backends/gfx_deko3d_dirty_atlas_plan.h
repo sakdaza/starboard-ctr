@@ -399,8 +399,9 @@ inline constexpr uint32_t kProgressiveAtlasMaxBands = 16U;
 
 [[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
                                                                   uint32_t scaleFactor,
-                                                                  bool docked) noexcept {
-    if (srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
+                                                                  bool docked,
+                                                                  bool opaqueBlackout = false) noexcept {
+    if (opaqueBlackout || srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
         return 1U;
     }
     const uint64_t dstPixels =
@@ -453,11 +454,13 @@ struct ProgressiveAtlasRefreshState {
     }
 
     // Starts a full refresh and returns Band 0 (or the full atlas as a single
-    // 1-of-1 band with NeedsSeedBlit=false when below the threshold).
+    // 1-of-1 band with NeedsSeedBlit=false when below the threshold or during
+    // an opaque blackout transition).
     [[nodiscard]] constexpr ProgressiveAtlasBand Begin(uint32_t srcW, uint32_t srcH, uint32_t scaleFactor,
-                                                       bool docked, uint64_t frame) noexcept {
+                                                       bool docked, uint64_t frame,
+                                                       bool opaqueBlackout = false) noexcept {
         Reset();
-        const uint32_t bands = ComputeProgressiveAtlasBandCount(srcW, srcH, scaleFactor, docked);
+        const uint32_t bands = ComputeProgressiveAtlasBandCount(srcW, srcH, scaleFactor, docked, opaqueBlackout);
         if (bands <= 1U) {
             return {0U, 1U, {0U, 0U, srcW, srcH}, {0U, 0U, srcW * scaleFactor, srcH * scaleFactor}, false};
         }
@@ -496,6 +499,54 @@ struct ProgressiveAtlasRefreshState {
         return true;
     }
 };
+
+    // Dirty-rect hardware 2D linear downsample rects for Mip0..2 on 4x dynamic
+    // atlases. Expands the dirty Mip-0 rect by 4 px (>= 2 Mip-1 texels, >= 1
+    // Mip-2 texel) and aligns outward to 4-px boundaries clamped to [0, dstW]
+    // x [0, dstH] so Mip 0 -> Mip 1 and Mip 1 -> Mip 2 blits have exact 2:1
+    // integer bounds with zero seam bleed across dirty tile boundaries.
+    struct ScaleForceMipDownsampleRects {
+        DirtyAtlasRect Mip0{};
+        DirtyAtlasRect Mip1{};
+        DirtyAtlasRect Mip2{};
+
+        [[nodiscard]] constexpr bool Empty() const noexcept {
+            return Mip0.Empty() || Mip1.Empty() || Mip2.Empty();
+        }
+        constexpr bool operator==(const ScaleForceMipDownsampleRects&) const noexcept = default;
+    };
+
+    [[nodiscard]] constexpr ScaleForceMipDownsampleRects ComputeScaleForceMipDownsampleRects(
+        const DirtyAtlasRect& dirtyMip0, uint32_t dstW, uint32_t dstH) noexcept {
+        if (dirtyMip0.Empty() || dstW < 4U || dstH < 4U || (dstW & 3U) != 0U || (dstH & 3U) != 0U) {
+            return {};
+        }
+        const uint32_t clampedX0 = std::min(dirtyMip0.X, dstW);
+        const uint32_t clampedY0 = std::min(dirtyMip0.Y, dstH);
+        const uint64_t endX64 = static_cast<uint64_t>(dirtyMip0.X) + static_cast<uint64_t>(dirtyMip0.W);
+        const uint64_t endY64 = static_cast<uint64_t>(dirtyMip0.Y) + static_cast<uint64_t>(dirtyMip0.H);
+        const uint32_t clampedX1 = static_cast<uint32_t>(std::min<uint64_t>(endX64, static_cast<uint64_t>(dstW)));
+        const uint32_t clampedY1 = static_cast<uint32_t>(std::min<uint64_t>(endY64, static_cast<uint64_t>(dstH)));
+        if (clampedX1 <= clampedX0 || clampedY1 <= clampedY0) {
+            return {};
+        }
+        const uint32_t x0 = (clampedX0 > 4U) ? ((clampedX0 - 4U) & ~3U) : 0U;
+        const uint32_t y0 = (clampedY0 > 4U) ? ((clampedY0 - 4U) & ~3U) : 0U;
+        const uint32_t x1 = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(dstW), (static_cast<uint64_t>(clampedX1) + 7ULL) & ~3ULL));
+        const uint32_t y1 = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(dstH), (static_cast<uint64_t>(clampedY1) + 7ULL) & ~3ULL));
+        if (x1 <= x0 || y1 <= y0) {
+            return {};
+        }
+        const uint32_t w0 = x1 - x0;
+        const uint32_t h0 = y1 - y0;
+        return {
+            {x0, y0, w0, h0},
+            {x0 >> 1U, y0 >> 1U, w0 >> 1U, h0 >> 1U},
+            {x0 >> 2U, y0 >> 2U, w0 >> 2U, h0 >> 2U},
+        };
+    }
 
 // ---- Title-agnostic sub-tile HD texture-pack compositing API --------------
 

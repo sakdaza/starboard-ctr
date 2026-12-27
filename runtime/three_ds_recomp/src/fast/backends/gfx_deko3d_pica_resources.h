@@ -350,6 +350,7 @@ class PicaResources {
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
+        uint8_t MipLevels = 1U;
         bool IsDynamicSlot = false;
         bool SkipUpscale = false;
         bool SeedBlitFromDynamicSource = false;
@@ -367,7 +368,8 @@ class PicaResources {
         return mPendingScaleForceJobs;
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
-                                                        DkImageView& outView) const noexcept;
+                                                        DkImageView& outView,
+                                                        uint32_t mipLevel = 0U) const noexcept;
     [[nodiscard]] bool BuildDynamicSourceView(size_t slotIndex, DkImageView& outView) const noexcept;
     [[nodiscard]] bool BuildSubTilePackView(const PendingSubTilePackKey& packKey,
                                             DkImageView& outView) const noexcept;
@@ -467,6 +469,7 @@ class PicaResources {
         uint32_t ImageSlot = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
+        uint8_t MipLevels = 1U;
         uint64_t Bytes = 0U;
         uint64_t LastUsedFrame = 0U;
         uint32_t BandCount = 0U;
@@ -527,6 +530,7 @@ class PicaResources {
         DkResHandle Handle = 0;
         Texture* Entry = nullptr;
         uint64_t* ExtraLastUsedFrame = nullptr;
+        bool MultiLevel = false;
     };
     static constexpr size_t kTextureL1Ways = 4U;
     static constexpr size_t kTextureL1Sets = 256U;
@@ -544,7 +548,8 @@ class PicaResources {
         return static_cast<size_t>((h >> 54U) & mask);
     }
     void InsertTextureL1(size_t setIdx, uint64_t contentHash, const PicaTextureKey& key, DkResHandle handle,
-                         Texture* entry, uint64_t* extraLastUsedFrame = nullptr) noexcept {
+                         Texture* entry, uint64_t* extraLastUsedFrame = nullptr,
+                         bool multiLevel = false) noexcept {
         TextureL1Set& set = mTextureL1[setIdx];
         size_t pos = kTextureL1Ways - 1U;
         for (size_t w = 0U; w < kTextureL1Ways; ++w) {
@@ -558,7 +563,7 @@ class PicaResources {
             set.Ways[j] = set.Ways[j - 1U];
         }
         set.Hashes[0] = contentHash;
-        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame};
+        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame, multiLevel};
     }
 
     struct LutL1Entry {
@@ -735,7 +740,8 @@ class PicaResources {
                                   Texture** storedOut = nullptr);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
-    bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight);
+    bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
+                                uint32_t mipLevels = 1U);
     void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;
     void RetireScaleForceTarget(ScaleForceTarget& target, uint64_t retiredFrame);
     bool CreateDynamicSourceImage(ScaleForceDynamicSource& source, uint32_t srcWidth, uint32_t srcHeight);
@@ -752,7 +758,8 @@ class PicaResources {
     void EvictScaleForceStatic();
     DkResHandle TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                                 size_t l1Slot, const PicaTextureKey& l1Key,
-                                                bool allowColdPackProbe = false);
+                                                bool allowColdPackProbe = false,
+                                                bool* multiLevelOut = nullptr);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,

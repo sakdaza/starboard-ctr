@@ -3342,7 +3342,7 @@ inline constexpr uint32_t kPicaScaleForceMinDim = 16U;
 inline constexpr uint32_t kPicaScaleForceMaxDim = 1024U;
 inline constexpr uint32_t kPicaScaleForceDynamicDimThreshold = 512U;
 inline constexpr size_t kPicaScaleForceDynamicMaxSlots = 8U;
-inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 72ULL << 20;
+inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 128ULL << 20;
 inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 96ULL << 20;
 inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
 
@@ -3372,9 +3372,11 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
 
 // Target upscale factor for GPU single-pass xBRZ Freescale:
 // - Textures <= 512x512 always upscale 4x (max 2048x2048 = 16 MiB).
-// - Dirty-tile-eligible dynamic atlases >= 1024px cap at 2x (max 2048x2048 =
-//   16 MiB instead of 4096x4096 = 64 MiB) for 4x lower Tegra X1 L2/DRAM
-//   bandwidth while preserving crisp xBRZ vector edges at 1080p.
+// - Dirty-tile-eligible dynamic atlases (e.g. 1024x1024 stage tile atlases)
+//   upscale 4x (4096x4096 with Mip0..2) in both docked and handheld so 4x HD
+//   sub-tile pack strips composite 1:1 without downsampling and unreplaced
+//   tiles get full 4x xBRZ sharpness, while progressive band slicing and
+//   dirty-rect Mip0..2 keep frame times and handheld L2/DRAM bandwidth low.
 // - Non-dirty-tile > 512 textures remain 4x docked / 2x handheld.
 [[nodiscard]] constexpr uint32_t ResolveGpuScaleForceFactor(uint32_t width, uint32_t height, bool docked,
                                                             uint32_t configOverride = 0U,
@@ -3386,9 +3388,24 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
         return 4U;
     }
     if (dirtyTileEligible) {
-        return (width >= 1024U || height >= 1024U) ? 2U : 4U;
+        return 4U;
     }
     return docked ? 4U : 2U;
+}
+
+inline constexpr uint32_t kPicaScaleForceDynamicAtlasMipLevels = 3U;
+
+// Large dirty-tile dynamic atlases (>= 2048x2048, e.g. 4x 4096x4096 stage
+// atlases) allocate Mip0..2 (3 levels: 4096 -> 2048 -> 1024) updated via fast
+// dirty-rect 2D linear blits so handheld 720p sampling hits Mip 0/1 with zero
+// minification shimmer and lower Tegra X1 L2/DRAM bandwidth.
+[[nodiscard]] constexpr uint32_t ResolveScaleForceDynamicAtlasMipLevels(bool dirtyTileDynamicAtlas,
+                                                                        uint32_t dstWidth,
+                                                                        uint32_t dstHeight) noexcept {
+    if (dirtyTileDynamicAtlas && dstWidth >= 2048U && dstHeight >= 2048U) {
+        return kPicaScaleForceDynamicAtlasMipLevels;
+    }
+    return 1U;
 }
 
 // Runtime config/gpu_scaleforce_2d ("0" disables, "1" or empty enables)
@@ -3489,11 +3506,13 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 
 // Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
-// filtering for non-integer 720p/1080p presentation.
+// filtering (and linear mipmap filtering across Mip0..N-1 when mipLevels > 1)
+// for non-integer 720p/1080p presentation.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                       uint32_t dstWidth,
-                                                                      uint32_t dstHeight) noexcept {
-    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, 1U, 0);
+                                                                      uint32_t dstHeight,
+                                                                      uint32_t mipLevels = 1U) noexcept {
+    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
 }
 
 // Uniform block matching tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl.
@@ -3569,6 +3588,7 @@ struct PicaScaleForceDynamicSlotMeta {
     uint64_t LastUsedFrame = 0U;
     uint32_t DstWidth = 0U;
     uint32_t DstHeight = 0U;
+    uint8_t MipLevels = 1U;
     uint64_t Bytes = 0U;
     bool Allocated = false;
     bool Rendered = false;
@@ -3622,12 +3642,15 @@ class PicaScaleForceDynamicSlotPool {
     [[nodiscard]] constexpr PicaScaleForceSlotDecision Acquire(const PicaScaleForceDynamicKey& key,
                                                                uint64_t contentHash, uint64_t packSourceId,
                                                                uint8_t wrapFlags, uint64_t frame, uint32_t dstW,
-                                                               uint32_t dstH, uint64_t requiredBytes) noexcept {
-        // 1) Exact (PhysicalAddress, Width, Height, NativeFormat, DstWidth, DstHeight) hit:
+                                                               uint32_t dstH, uint64_t requiredBytes,
+                                                               uint8_t mipLevels = 1U) noexcept {
+        const uint8_t safeMips = mipLevels > 0U ? mipLevels : 1U;
+        // 1) Exact (PhysicalAddress, Width, Height, NativeFormat, DstWidth, DstHeight, MipLevels) hit:
         //    reuse slot in place across repeated dynamic mutations with zero allocations.
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
             PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
-            if (!slot.Allocated || !(slot.Key == key) || slot.DstWidth != dstW || slot.DstHeight != dstH) {
+            if (!slot.Allocated || !(slot.Key == key) || slot.DstWidth != dstW || slot.DstHeight != dstH ||
+                slot.MipLevels != safeMips) {
                 continue;
             }
             slot.LastUsedFrame = frame;
@@ -3641,13 +3664,13 @@ class PicaScaleForceDynamicSlotPool {
             slot.Rendered = true;
             return {i, PicaScaleForceSlotAction::ReuseInPlace, false};
         }
-        // 2) Reuse an idle allocated slot with matching 2x dimensions (e.g. a
+        // 2) Reuse an idle allocated slot with matching output dimensions and mip count (e.g. a
         //    new level's 1024x1024 tileset loaded at a new guest address).
         size_t bestSameDim = kPicaScaleForceDynamicMaxSlots;
         uint64_t oldestSameDimFrame = ~0ULL;
         for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
             const PicaScaleForceDynamicSlotMeta& slot = mSlots[i];
-            if (slot.Allocated && slot.DstWidth == dstW && slot.DstHeight == dstH &&
+            if (slot.Allocated && slot.DstWidth == dstW && slot.DstHeight == dstH && slot.MipLevels == safeMips &&
                 IsSlotIdleForReuse(slot.LastUsedFrame, frame) && slot.LastUsedFrame < oldestSameDimFrame) {
                 oldestSameDimFrame = slot.LastUsedFrame;
                 bestSameDim = i;
@@ -3698,7 +3721,7 @@ class PicaScaleForceDynamicSlotPool {
 
     constexpr void CommitAllocation(size_t slotIndex, const PicaScaleForceDynamicKey& key, uint64_t contentHash,
                                     uint64_t packSourceId, uint8_t wrapFlags, uint64_t frame, uint32_t dstWidth,
-                                    uint32_t dstHeight, uint64_t actualBytes) noexcept {
+                                    uint32_t dstHeight, uint64_t actualBytes, uint8_t mipLevels = 1U) noexcept {
         if (slotIndex >= kPicaScaleForceDynamicMaxSlots) {
             return;
         }
@@ -3715,6 +3738,7 @@ class PicaScaleForceDynamicSlotPool {
         slot.LastUsedFrame = frame;
         slot.DstWidth = dstWidth;
         slot.DstHeight = dstHeight;
+        slot.MipLevels = mipLevels > 0U ? mipLevels : 1U;
         slot.Bytes = actualBytes;
         slot.Allocated = true;
         slot.Rendered = true;

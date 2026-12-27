@@ -2015,10 +2015,12 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
     mStats.TextureBytes = mTextureBytes;
 }
 
-bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight) {
+bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
+                                           uint32_t mipLevels) {
     if (mDevice == nullptr || dstWidth == 0U || dstHeight == 0U) {
         return false;
     }
+    const uint32_t safeMips = std::clamp<uint32_t>(mipLevels, 1U, kMaxPicaMipLevels);
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, mDevice->Handle());
     // Uncompressed RGBA8 render target + 2D engine usage (strictly no
@@ -2027,8 +2029,8 @@ bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t ds
     maker.format = DkImageFormat_RGBA8_Unorm;
     maker.dimensions[0] = dstWidth;
     maker.dimensions[1] = dstHeight;
-    maker.mipLevels = 1U;
-    if (PicaDekoTileHeightShift(dstHeight) != PicaDekoDefaultTileHeightShift(dstHeight)) {
+    maker.mipLevels = safeMips;
+    if (safeMips == 1U && PicaDekoTileHeightShift(dstHeight) != PicaDekoDefaultTileHeightShift(dstHeight)) {
         maker.flags |= DkImageFlags_CustomTileSize;
         maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(dstHeight));
     }
@@ -2054,6 +2056,7 @@ bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t ds
     WriteImageDescriptor(target.ImageSlot, target.Image);
     target.DstWidth = dstWidth;
     target.DstHeight = dstHeight;
+    target.MipLevels = static_cast<uint8_t>(safeMips);
     target.BandCount = 0U;
     target.NextBand = 0U;
     target.LastBandFrame = ~0ULL;
@@ -2064,7 +2067,8 @@ bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t ds
 }
 
 bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
-                                                     DkImageView& outView) const noexcept {
+                                                     DkImageView& outView,
+                                                     uint32_t mipLevel) const noexcept {
     const ScaleForceTarget* target = nullptr;
     if (job.IsDynamicSlot) {
         if (job.DynamicSlotIndex >= kPicaScaleForceDynamicMaxSlots) {
@@ -2078,11 +2082,12 @@ bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob&
         }
         target = &found->second;
     }
-    if (!target->Allocation.Valid() || target->DstWidth != job.DstWidth || target->DstHeight != job.DstHeight) {
+    if (!target->Allocation.Valid() || target->DstWidth != job.DstWidth || target->DstHeight != job.DstHeight ||
+        mipLevel >= target->MipLevels) {
         return false;
     }
     dkImageViewDefaults(&outView, &target->Image);
-    outView.mipLevelOffset = 0U;
+    outView.mipLevelOffset = mipLevel;
     outView.mipLevelCount = 1U;
     return true;
 }
@@ -2543,7 +2548,8 @@ void PicaResources::DiscardPendingScaleForceJobs() noexcept {
 DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::PicaTextureView& view,
                                                            uint64_t contentHash, size_t l1Slot,
                                                            const PicaTextureKey& l1Key,
-                                                           bool allowColdPackProbe) {
+                                                           bool allowColdPackProbe,
+                                                           bool* multiLevelOut) {
     if (mDevice == nullptr || view.Width < kPicaScaleForceMinDim || view.Height < kPicaScaleForceMinDim ||
         view.Width > kPicaScaleForceMaxDim || view.Height > kPicaScaleForceMaxDim ||
         (view.Width % kDirtyAtlasTileSize) != 0U || (view.Height % kDirtyAtlasTileSize) != 0U ||
@@ -2561,9 +2567,10 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         view.Width, view.Height, mDocked, mGpuScaleForceScaleOverride, /*dirtyTileEligible=*/true);
     const uint32_t dstW = static_cast<uint32_t>(view.Width) * scale;
     const uint32_t dstH = static_cast<uint32_t>(view.Height) * scale;
+    const uint32_t mipLevels = ResolveScaleForceDynamicAtlasMipLevels(/*dirtyTileDynamicAtlas=*/true, dstW, dstH);
     const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
     const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
-    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH);
+    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH, mipLevels);
 
     DkImageLayoutMaker sizeMaker;
     dkImageLayoutMakerDefaults(&sizeMaker, mDevice->Handle());
@@ -2571,8 +2578,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     sizeMaker.format = DkImageFormat_RGBA8_Unorm;
     sizeMaker.dimensions[0] = dstW;
     sizeMaker.dimensions[1] = dstH;
-    sizeMaker.mipLevels = 1U;
-    if (PicaDekoTileHeightShift(dstH) != PicaDekoDefaultTileHeightShift(dstH)) {
+    sizeMaker.mipLevels = mipLevels;
+    if (mipLevels == 1U && PicaDekoTileHeightShift(dstH) != PicaDekoDefaultTileHeightShift(dstH)) {
         sizeMaker.flags |= DkImageFlags_CustomTileSize;
         sizeMaker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(dstH));
     }
@@ -2593,7 +2600,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     for (size_t i = 0U; i < kPicaScaleForceDynamicMaxSlots; ++i) {
         const PicaScaleForceDynamicSlotMeta& meta = mScaleForceDynamicPool.Slot(i);
         if (meta.Allocated && meta.Key == dynKey && meta.DstWidth == dstW && meta.DstHeight == dstH &&
-            meta.Rendered) {
+            meta.MipLevels == mipLevels && meta.Rendered) {
             existingSlotIdx = i;
             prevMatchedSameKey = true;
             prevWrapFlags = meta.LastWrapFlags;
@@ -2602,7 +2609,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     }
 
     PicaScaleForceSlotDecision decision = mScaleForceDynamicPool.Acquire(
-        dynKey, contentHash, /*packSourceId=*/0U, wrapFlags, mFrame, dstW, dstH, requiredBytes);
+        dynKey, contentHash, /*packSourceId=*/0U, wrapFlags, mFrame, dstW, dstH, requiredBytes,
+        static_cast<uint8_t>(mipLevels));
     while (decision.Action == PicaScaleForceSlotAction::Unavailable &&
            requiredBytes <= mScaleForceDynamicPool.BudgetBytes() &&
            mScaleForceDynamicPool.TotalBytes() > mScaleForceDynamicPool.BudgetBytes() - requiredBytes) {
@@ -2617,7 +2625,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         RetireDynamicSourceImage(mScaleForceDynamicSources[evictIdx], evictFrame);
         mScaleForceDynamicPool.ReleaseSlot(evictIdx);
         decision = mScaleForceDynamicPool.Acquire(
-            dynKey, contentHash, /*packSourceId=*/0U, wrapFlags, mFrame, dstW, dstH, requiredBytes);
+            dynKey, contentHash, /*packSourceId=*/0U, wrapFlags, mFrame, dstW, dstH, requiredBytes,
+            static_cast<uint8_t>(mipLevels));
     }
     if (decision.Action == PicaScaleForceSlotAction::Unavailable ||
         decision.SlotIndex >= kPicaScaleForceDynamicMaxSlots) {
@@ -2642,7 +2651,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 src.ProgressiveRefresh.Reset();
             }
         }
-        if (!CreateScaleForceTarget(slot, dstW, dstH)) {
+        if (!CreateScaleForceTarget(slot, dstW, dstH, mipLevels)) {
             if (decision.ReplacesExistingAllocation) {
                 mScaleForceDynamicPool.ReleaseSlot(slotIdx);
                 mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceDynamicSourceBytes +
@@ -2652,7 +2661,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         }
         mScaleForceDynamicBytes += slot.Bytes;
         mScaleForceDynamicPool.CommitAllocation(slotIdx, dynKey, contentHash, /*packSourceId=*/0U, wrapFlags, mFrame,
-                                                dstW, dstH, slot.Bytes);
+                                                dstW, dstH, slot.Bytes, slot.MipLevels);
         mStats.ScaleForceBytes = mScaleForceDynamicBytes + mScaleForceDynamicSourceBytes + mScaleForceStaticBytes +
                                  mSubTilePackImageBytes;
     }
@@ -2682,6 +2691,10 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     slot.LastUsedFrame = mFrame;
     slot.ColorTransformMatched = false;
     slot.Rendered = true;
+    const bool isMultiLevel = slot.MipLevels > 1U;
+    if (multiLevelOut != nullptr && isMultiLevel) {
+        *multiLevelOut = true;
+    }
 
     const DkResHandle outHandle = dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
     const DirtyAtlasRect fullSrcRect{0U, 0U, view.Width, view.Height};
@@ -2708,6 +2721,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 job.SrcHeight = view.Height;
                 job.DstWidth = dstW;
                 job.DstHeight = dstH;
+                job.MipLevels = slot.MipLevels;
                 job.IsDynamicSlot = true;
                 job.DynamicSlotIndex = slotIdx;
                 job.ScissorRects.push_back(band.DstRect);
@@ -2717,7 +2731,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 ++mStats.ScaleForcePassesQueued;
                 ++mStats.ScaleForceIncrementalPasses;
                 if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-                    InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr);
+                    InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
                 }
                 return outHandle;
             }
@@ -2745,6 +2759,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 blitJob.SrcHeight = view.Height;
                 blitJob.DstWidth = dstW;
                 blitJob.DstHeight = dstH;
+                blitJob.MipLevels = slot.MipLevels;
                 blitJob.IsDynamicSlot = true;
                 blitJob.SkipUpscale = true;
                 blitJob.DynamicSlotIndex = slotIdx;
@@ -2753,7 +2768,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             }
         }
         if (!src.PendingSubTilePackRetry) {
-            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr);
+            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
         }
         return outHandle;
     };
@@ -2884,6 +2899,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         job.SrcHeight = view.Height;
                         job.DstWidth = dstW;
                         job.DstHeight = dstH;
+                        job.MipLevels = slot.MipLevels;
                         job.IsDynamicSlot = true;
                         job.DynamicSlotIndex = slotIdx;
                         uint64_t dirtyPixels = 0U;
@@ -2898,7 +2914,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         ++mStats.ScaleForceIncrementalPasses;
                         ++mStats.ScaleForceDynamicReuses;
                         if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-                            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr);
+                            InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr,
+                                            isMultiLevel);
                         }
                         return outHandle;
                     }
@@ -3010,7 +3027,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     src.LastRawValid = true;
 
     const ProgressiveAtlasBand band0 =
-        src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame);
+        src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame, Deko3dOpaqueBlackoutActive());
 
     std::vector<PendingSubTileBlit> blits;
     bool anyPending = false;
@@ -3029,6 +3046,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     job.SrcHeight = view.Height;
     job.DstWidth = dstW;
     job.DstHeight = dstH;
+    job.MipLevels = slot.MipLevels;
     job.IsDynamicSlot = true;
     job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
     job.DynamicSlotIndex = slotIdx;
@@ -3048,7 +3066,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         ++mStats.ScaleForceDynamicReuses;
     }
     if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr);
+        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
     }
     return outHandle;
 }
@@ -3390,6 +3408,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                         *multiLevelReplacementOut = true;
                     }
                 }
+                if (multiLevelReplacementOut != nullptr && set.Ways[w].MultiLevel) {
+                    *multiLevelReplacementOut = true;
+                }
                 if (set.Ways[w].ExtraLastUsedFrame != nullptr) {
                     *set.Ways[w].ExtraLastUsedFrame = mFrame;
                 }
@@ -3591,8 +3612,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     }
                 }
                 if (enterDirty) {
-                    if (const DkResHandle dirtyHandle =
-                            TryResolveDirtyTileDynamicAtlas(view, contentHash, l1Slot, key, coldProbe)) {
+                    if (const DkResHandle dirtyHandle = TryResolveDirtyTileDynamicAtlas(
+                            view, contentHash, l1Slot, key, coldProbe, multiLevelReplacementOut)) {
                         return dirtyHandle;
                     }
                 }
