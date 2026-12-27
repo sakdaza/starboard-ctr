@@ -2437,6 +2437,51 @@ inline void SetPicaScanoutPostHalfResAo(PicaScanoutPostParams& params, const Pic
     params.AoInvHalfAsym = 1.0F / static_cast<float>(plan.AllocHeight);
 }
 
+// Reuses PicaAoPassParams for scanout_ao_msaa_fsh.glsl (direct 2DMS depth
+// sampling): packs pixel-space AO tap radius in pica_ao1.xy and max valid
+// full-res pixel coordinate (contentW - 1, contentH - 1) in pica_ao3.xy.
+inline void ConfigurePicaAoPassParamsForMsaa(PicaAoPassParams& params, uint32_t contentWidth,
+                                             uint32_t contentHeight, float stepPxX, float stepPxY) noexcept {
+    params.AoStepU = stepPxX;
+    params.AoStepV = stepPxY;
+    params.Reserved2 = static_cast<float>(contentWidth > 0U ? (contentWidth - 1U) : 0U);
+    params.Reserved3 = static_cast<float>(contentHeight > 0U ? (contentHeight - 1U) : 0U);
+}
+
+// Reuses PicaScanoutPostParams::ReservedPost10Z/W for scanout_post_msaa_fsh.glsl
+// (fused 2x MSAA resolve + post): packs max valid pixel coordinate (contentW - 1,
+// contentH - 1) for clamped texelFetch on sampler2DMS.
+inline void SetPicaScanoutPostMsaaMaxCoord(PicaScanoutPostParams& params, uint32_t contentWidth,
+                                           uint32_t contentHeight) noexcept {
+    params.ReservedPost10Z = static_cast<float>(contentWidth > 0U ? (contentWidth - 1U) : 0U);
+    params.ReservedPost10W = static_cast<float>(contentHeight > 0U ? (contentHeight - 1U) : 0U);
+}
+
+// Pure eligibility predicate for the fused 2x MSAA resolve + 3D remaster post
+// pass (scanout_post_msaa_fsh.glsl) paired with direct half-res MSAA depth AO
+// (scanout_ao_msaa_fsh.glsl). Eliminates standalone color resolve, FxaaAlt
+// allocation/swap, and Z24S8 depth resolve on eligible 2x MSAA frames.
+[[nodiscard]] constexpr bool CanUseFusedMsaa2xPostPass(
+    uint8_t msaaSamples, bool hasMsaaMemory, bool has1xMemory, bool msaaColorDirty, bool postArmedByComposite,
+    bool usePostShader, bool needBloomImage, bool wantEdgeAa, bool hasPostMsaaShader, bool wantAo,
+    bool wantDepthCas, bool hasSceneDepth, uint8_t sceneDepthMsaaSamples, bool sceneDepthHasMsaaMemory,
+    bool sceneDepthMsaaHwCompressed, bool sceneDepthPendingMsaaClear, bool hasAoMsaaShader) noexcept {
+    if (msaaSamples != 2U || !hasMsaaMemory || !has1xMemory || !msaaColorDirty || postArmedByComposite ||
+        !usePostShader || needBloomImage || wantEdgeAa || !hasPostMsaaShader) {
+        return false;
+    }
+    if (wantAo || wantDepthCas) {
+        if (!hasSceneDepth || sceneDepthMsaaSamples <= 1U || !sceneDepthHasMsaaMemory ||
+            sceneDepthMsaaHwCompressed || sceneDepthPendingMsaaClear) {
+            return false;
+        }
+        if (wantAo && !hasAoMsaaShader) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // CPU reference of BilateralAo in scanout_post_fsh.glsl.
 // occs / signedEs follow GLSL textureGather order:
 //   [0]=(i0, j0+1), [1]=(i0+1, j0+1), [2]=(i0+1, j0), [3]=(i0, j0).

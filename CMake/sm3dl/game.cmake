@@ -79,6 +79,18 @@ target_include_directories(sm3dl_deko3d_memory_policy_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/three_ds_recomp/include)
 sm3dl_target_defaults(sm3dl_deko3d_memory_policy_tests NO_WARNING_OVERRIDE FOLDER Tests)
 
+# Clean-room BC1/BC3 encoder & SBT1 persistent texture cache (verified against texture2ddecoder).
+add_executable(sm3dl_sbt_texture_cache_tests EXCLUDE_FROM_ALL
+    tools/sm3dl/native_game_runtime/sm3dl_sbt_texture_cache_tests.cpp
+    runtime/three_ds_recomp/src/fast/sm3dl/sbt_texture_cache.cpp
+)
+target_compile_features(sm3dl_sbt_texture_cache_tests PRIVATE cxx_std_20)
+target_include_directories(sm3dl_sbt_texture_cache_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/three_ds_recomp/include)
+target_link_libraries(sm3dl_sbt_texture_cache_tests PRIVATE
+    sm3dl_texture2ddecoder)
+sm3dl_target_defaults(sm3dl_sbt_texture_cache_tests NO_WARNING_OVERRIDE FOLDER Tests)
+
 # Raw render-target texture copies for OpenGL and deko3d (header-only rules).
 add_executable(sm3dl_pica_raw_texture_copy_tests EXCLUDE_FROM_ALL
     tools/sm3dl/native_game_runtime/sm3dl_pica_raw_texture_copy_tests.cpp

@@ -1,0 +1,511 @@
+#include "sm3dl/renderer/sbt_texture_cache.h"
+#include "bcn.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <utime.h>
+#endif
+
+namespace {
+
+int gFailures = 0;
+
+void Require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        ++gFailures;
+    }
+}
+
+double ComputeRgbPsnr(const std::vector<uint8_t>& origRgba, const std::vector<uint32_t>& decBgra,
+                      uint32_t width, uint32_t height, bool ignoreTransparent = false) {
+    double mse = 0.0;
+    uint64_t count = 0U;
+    const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0U; i < n; ++i) {
+        const uint8_t a = origRgba[i * 4U + 3U];
+        if (ignoreTransparent && a == 0U) {
+            continue;
+        }
+        const uint32_t px = decBgra[i];
+        const int db = static_cast<int>(origRgba[i * 4U + 2U]) - static_cast<int>((px >> 0U) & 0xFFU);
+        const int dg = static_cast<int>(origRgba[i * 4U + 1U]) - static_cast<int>((px >> 8U) & 0xFFU);
+        const int dr = static_cast<int>(origRgba[i * 4U + 0U]) - static_cast<int>((px >> 16U) & 0xFFU);
+        mse += static_cast<double>(dr * dr + dg * dg + db * db);
+        count += 3U;
+    }
+    if (count == 0U || mse <= 0.0) {
+        return 99.0;
+    }
+    mse /= static_cast<double>(count);
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+double ComputeAlphaPsnr(const std::vector<uint8_t>& origRgba, const std::vector<uint32_t>& decBgra,
+                        uint32_t width, uint32_t height) {
+    double mse = 0.0;
+    const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+    for (size_t i = 0U; i < n; ++i) {
+        const uint32_t px = decBgra[i];
+        const int da = static_cast<int>(origRgba[i * 4U + 3U]) - static_cast<int>((px >> 24U) & 0xFFU);
+        mse += static_cast<double>(da * da);
+    }
+    if (n == 0U || mse <= 0.0) {
+        return 99.0;
+    }
+    mse /= static_cast<double>(n);
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+void FillPseudoRandomRgba(std::vector<uint8_t>& rgba, uint32_t width, uint32_t height, bool withAlpha,
+                          uint32_t seed) {
+    rgba.resize(static_cast<size_t>(width) * height * 4U);
+    uint32_t s = seed;
+    auto nextByte = [&]() -> uint8_t {
+        s = s * 1664525U + 1013904223U;
+        return static_cast<uint8_t>((s >> 24U) & 0xFFU);
+    };
+    for (uint32_t y = 0U; y < height; ++y) {
+        for (uint32_t x = 0U; x < width; ++x) {
+            const size_t off = (static_cast<size_t>(y) * width + x) * 4U;
+            // Smooth base + local noise to mimic textured 3D surfaces.
+            const uint32_t gx = (x * 255U) / std::max<uint32_t>(1U, width - 1U);
+            const uint32_t gy = (y * 255U) / std::max<uint32_t>(1U, height - 1U);
+            rgba[off + 0U] = static_cast<uint8_t>((gx * 3U + nextByte()) / 4U);
+            rgba[off + 1U] = static_cast<uint8_t>((gy * 3U + nextByte()) / 4U);
+            rgba[off + 2U] = static_cast<uint8_t>(((255U - gx) * 3U + nextByte()) / 4U);
+            rgba[off + 3U] = withAlpha ? nextByte() : 255U;
+        }
+    }
+}
+
+void TestBc1QualityAndParity() {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Solid color block: exact 565 round-trip, c0 == c1, indices == 0.
+    {
+        std::vector<uint8_t> solid(16U * 16U * 4U);
+        for (size_t i = 0U; i < 16U * 16U; ++i) {
+            solid[i * 4U + 0U] = 132U;
+            solid[i * 4U + 1U] = 200U;
+            solid[i * 4U + 2U] = 44U;
+            solid[i * 4U + 3U] = 255U;
+        }
+        Require(!Rgba8HasNonOpaqueAlphaScalar(solid.data(), 16U, 16U), "solid opaque scalar opacity check");
+        Require(!Rgba8HasNonOpaqueAlphaNeon(solid.data(), 16U, 16U), "solid opaque neon opacity check");
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc1(solid.data(), 16U, 16U, encNeon), "BC1 solid encode neon");
+        Require(EncodeRgba8ToBc1Scalar(solid.data(), 16U, 16U, encScalar), "BC1 solid encode scalar");
+        Require(encNeon == encScalar, "BC1 solid NEON vs scalar bit parity");
+        Require(encNeon.size() == 16U * 8U, "BC1 solid output byte size");
+        Require(encNeon[0] == encNeon[2] && encNeon[1] == encNeon[3] && encNeon[4] == 0U && encNeon[5] == 0U &&
+                    encNeon[6] == 0U && encNeon[7] == 0U,
+                "BC1 solid constant-block fast path emits c0==c1 and 0 indices");
+        std::vector<uint32_t> dec(16U * 16U);
+        Require(decode_bc1(encNeon.data(), 16, 16, dec.data()) == 1, "texture2ddecoder decode_bc1 solid");
+        Require(ComputeRgbPsnr(solid, dec, 16U, 16U) >= 42.0, "BC1 solid PSNR >= 42 dB");
+    }
+
+    // 2. Smooth gradient + opposing diagonal correlations (negative RG, GB, RB covariance).
+    {
+        constexpr uint32_t kW = 64U;
+        constexpr uint32_t kH = 64U;
+        std::vector<uint8_t> grad(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint8_t u = static_cast<uint8_t>((x * 255U) / (kW - 1U));
+                const uint8_t v = static_cast<uint8_t>((y * 255U) / (kH - 1U));
+                if (y < 16U) {
+                    // Positive RG/GB correlation
+                    grad[off + 0U] = u;
+                    grad[off + 1U] = u;
+                    grad[off + 2U] = v;
+                } else if (y < 32U) {
+                    // Negative RG correlation
+                    grad[off + 0U] = static_cast<uint8_t>(255U - u);
+                    grad[off + 1U] = u;
+                    grad[off + 2U] = u;
+                } else if (y < 48U) {
+                    // Constant G, negative RB correlation
+                    grad[off + 0U] = u;
+                    grad[off + 1U] = 128U;
+                    grad[off + 2U] = static_cast<uint8_t>(255U - u);
+                } else {
+                    // Mixed 2D gradient
+                    grad[off + 0U] = u;
+                    grad[off + 1U] = v;
+                    grad[off + 2U] = static_cast<uint8_t>((u + 255U - v) / 2U);
+                }
+                grad[off + 3U] = 255U;
+            }
+        }
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc1(grad.data(), kW, kH, encNeon), "BC1 gradient encode neon");
+        Require(EncodeRgba8ToBc1Scalar(grad.data(), kW, kH, encScalar), "BC1 gradient encode scalar");
+        Require(encNeon == encScalar, "BC1 gradient NEON vs scalar bit parity");
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc1(encNeon.data(), kW, kH, dec.data()) == 1, "texture2ddecoder decode_bc1 gradient");
+        const double psnr = ComputeRgbPsnr(grad, dec, kW, kH);
+        Require(psnr >= 36.0, "BC1 gradient PSNR >= 36 dB");
+    }
+
+    // 3. Random textured blocks + 2x2 and 1x1 mip tails: strict bit parity + decode_bc1 verification.
+    {
+        for (const auto [w, h] : std::array<std::pair<uint32_t, uint32_t>, 4>{{{32U, 32U}, {4U, 4U}, {2U, 2U}, {1U, 1U}}}) {
+            std::vector<uint8_t> img;
+            FillPseudoRandomRgba(img, w, h, false, 0x12345678U ^ (w * 31U + h));
+            std::vector<uint8_t> encNeon, encScalar;
+            Require(EncodeRgba8ToBc1(img.data(), w, h, encNeon), "BC1 mip/tail encode neon");
+            Require(EncodeRgba8ToBc1Scalar(img.data(), w, h, encScalar), "BC1 mip/tail encode scalar");
+            Require(encNeon == encScalar, "BC1 mip/tail NEON vs scalar bit parity");
+            Require(encNeon.size() == SbtMipLevelBytes(w, h, 8U), "BC1 mip/tail exact byte size");
+            std::vector<uint32_t> dec(static_cast<size_t>(w) * h);
+            Require(decode_bc1(encNeon.data(), static_cast<long>(w), static_cast<long>(h), dec.data()) == 1,
+                    "texture2ddecoder decode_bc1 mip/tail");
+            const double psnr = ComputeRgbPsnr(img, dec, w, h);
+            if (w >= 32U) {
+                Require(psnr >= 24.0, "BC1 32x32 noisy gradient PSNR >= 24 dB");
+            } else if (w == 1U && h == 1U) {
+                const uint32_t px = dec[0];
+                const int dr = std::abs(static_cast<int>(img[0]) - static_cast<int>((px >> 16U) & 0xFFU));
+                const int dg = std::abs(static_cast<int>(img[1]) - static_cast<int>((px >> 8U) & 0xFFU));
+                const int db = std::abs(static_cast<int>(img[2]) - static_cast<int>((px >> 0U) & 0xFFU));
+                Require(psnr >= 36.0 && dr <= 4 && dg <= 2 && db <= 4,
+                        "BC1 1x1 tail matches closest RGB565 value");
+            }
+        }
+        // Smooth 2x2 and 1x1 mip tails (correlated natural colors) verify exact edge-clamped encoding.
+        const std::vector<uint8_t> mip2x2 = {
+            40U, 120U, 200U, 255U, 60U, 140U, 220U, 255U,
+            50U, 130U, 210U, 255U, 70U, 150U, 230U, 255U,
+        };
+        std::vector<uint8_t> enc2x2, enc2x2Scalar;
+        Require(EncodeRgba8ToBc1(mip2x2.data(), 2U, 2U, enc2x2) &&
+                    EncodeRgba8ToBc1Scalar(mip2x2.data(), 2U, 2U, enc2x2Scalar) && enc2x2 == enc2x2Scalar,
+                "BC1 smooth 2x2 tail parity");
+        std::vector<uint32_t> dec2x2(4U);
+        Require(decode_bc1(enc2x2.data(), 2, 2, dec2x2.data()) == 1 &&
+                    ComputeRgbPsnr(mip2x2, dec2x2, 2U, 2U) >= 40.0,
+                "BC1 smooth 2x2 tail PSNR >= 40 dB");
+    }
+}
+
+void TestBc3QualityAndParity() {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Alpha cutout with exact 0, exact 255, and interior translucent fringes (6-alpha mode)
+    //    plus garbage magenta RGB inside a==0 pixels (must NOT corrupt visible colors).
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        std::vector<uint8_t> cutout(kW * kH * 4U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t off = (static_cast<size_t>(y) * kW + x) * 4U;
+                const uint32_t bx = x & 3U;
+                if (bx == 0U) {
+                    // Transparent with hostile magenta RGB
+                    cutout[off + 0U] = 255U;
+                    cutout[off + 1U] = 0U;
+                    cutout[off + 2U] = 255U;
+                    cutout[off + 3U] = 0U;
+                } else if (bx == 1U) {
+                    cutout[off + 0U] = 40U;
+                    cutout[off + 1U] = 180U;
+                    cutout[off + 2U] = 60U;
+                    cutout[off + 3U] = 96U;
+                } else if (bx == 2U) {
+                    cutout[off + 0U] = 50U;
+                    cutout[off + 1U] = 200U;
+                    cutout[off + 2U] = 70U;
+                    cutout[off + 3U] = 176U;
+                } else {
+                    cutout[off + 0U] = 60U;
+                    cutout[off + 1U] = 220U;
+                    cutout[off + 2U] = 80U;
+                    cutout[off + 3U] = 255U;
+                }
+            }
+        }
+        Require(Rgba8HasNonOpaqueAlphaScalar(cutout.data(), kW, kH), "cutout scalar detects non-opaque alpha");
+        Require(Rgba8HasNonOpaqueAlphaNeon(cutout.data(), kW, kH), "cutout neon detects non-opaque alpha");
+
+        std::vector<uint8_t> encNeon, encScalar;
+        Require(EncodeRgba8ToBc3(cutout.data(), kW, kH, encNeon), "BC3 cutout encode neon");
+        Require(EncodeRgba8ToBc3Scalar(cutout.data(), kW, kH, encScalar), "BC3 cutout encode scalar");
+        Require(encNeon == encScalar, "BC3 cutout NEON vs scalar bit parity");
+        // Verify 6-alpha mode (a0 <= a1) was chosen for exact 0/255 preservation.
+        Require(encNeon[0] <= encNeon[1], "BC3 cutout selects 6-alpha mode for exact 0/255 + interior");
+
+        std::vector<uint32_t> dec(kW * kH);
+        Require(decode_bc3(encNeon.data(), kW, kH, dec.data()) == 1, "texture2ddecoder decode_bc3 cutout");
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const uint32_t px = dec[static_cast<size_t>(y) * kW + x];
+                const uint8_t decA = static_cast<uint8_t>((px >> 24U) & 0xFFU);
+                if ((x & 3U) == 0U) {
+                    Require(decA == 0U, "BC3 cutout preserves exact alpha 0");
+                } else if ((x & 3U) == 3U) {
+                    Require(decA == 255U, "BC3 cutout preserves exact alpha 255");
+                }
+            }
+        }
+        const double rgbPsnr = ComputeRgbPsnr(cutout, dec, kW, kH, /*ignoreTransparent=*/true);
+        const double alphaPsnr = ComputeAlphaPsnr(cutout, dec, kW, kH);
+        Require(rgbPsnr >= 39.0, "BC3 visible RGB unaffected by transparent magenta texels (PSNR >= 39 dB)");
+        Require(alphaPsnr >= 45.0, "BC3 cutout alpha PSNR >= 45 dB");
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                if (cutout[idx * 4U + 3U] == 0U) {
+                    continue;
+                }
+                const uint32_t px = dec[idx];
+                const int dr = std::abs(static_cast<int>(cutout[idx * 4U + 0U]) - static_cast<int>((px >> 16U) & 0xFFU));
+                const int dg = std::abs(static_cast<int>(cutout[idx * 4U + 1U]) - static_cast<int>((px >> 8U) & 0xFFU));
+                const int db = std::abs(static_cast<int>(cutout[idx * 4U + 2U]) - static_cast<int>((px >> 0U) & 0xFFU));
+                Require(dr <= 8 && dg <= 8 && db <= 8, "BC3 visible texel RGB error <= 8 despite a==0 magenta");
+            }
+        }
+    }
+
+    // 2. Smooth alpha gradient + random RGBA + 2x2 / 1x1 mip tails.
+    {
+        for (const auto [w, h] : std::array<std::pair<uint32_t, uint32_t>, 4>{{{32U, 32U}, {4U, 4U}, {2U, 2U}, {1U, 1U}}}) {
+            std::vector<uint8_t> img;
+            FillPseudoRandomRgba(img, w, h, true, 0xCAFEBABEU ^ (w * 17U + h));
+            std::vector<uint8_t> encNeon, encScalar;
+            Require(EncodeRgba8ToBc3(img.data(), w, h, encNeon), "BC3 random/tail encode neon");
+            Require(EncodeRgba8ToBc3Scalar(img.data(), w, h, encScalar), "BC3 random/tail encode scalar");
+            Require(encNeon == encScalar, "BC3 random/tail NEON vs scalar bit parity");
+            Require(encNeon.size() == SbtMipLevelBytes(w, h, 16U), "BC3 random/tail exact byte size");
+            std::vector<uint32_t> dec(static_cast<size_t>(w) * h);
+            Require(decode_bc3(encNeon.data(), static_cast<long>(w), static_cast<long>(h), dec.data()) == 1,
+                    "texture2ddecoder decode_bc3 random/tail");
+            Require(ComputeAlphaPsnr(img, dec, w, h) >= 25.0, "BC3 random/tail alpha PSNR >= 25 dB");
+        }
+    }
+
+    // 3. Single non-opaque pixel at end of odd-sized buffer (exercises NEON scalar tail).
+    {
+        std::vector<uint8_t> tail(19U * 1U * 4U, 255U);
+        Require(!Rgba8HasNonOpaqueAlphaNeon(tail.data(), 19U, 1U), "all-opaque 19px NEON tail");
+        tail[18U * 4U + 3U] = 254U;
+        Require(Rgba8HasNonOpaqueAlphaNeon(tail.data(), 19U, 1U), "non-opaque at 19th pixel NEON tail");
+    }
+}
+
+void TestSbtFormatAndDiskCache() {
+    using namespace Sm3dl::Renderer;
+
+    // Config parsers & canonical path hash.
+    Require(ParseTextureCacheEnabled("") && ParseTextureCacheEnabled("1") && ParseTextureCacheEnabled("on"),
+            "ParseTextureCacheEnabled truthy");
+    Require(!ParseTextureCacheEnabled("0") && !ParseTextureCacheEnabled("off") && !ParseTextureCacheEnabled("false"),
+            "ParseTextureCacheEnabled falsy");
+    Require(ParseTextureCacheMaxBytes("") == kDefaultTextureCacheMaxBytes &&
+                ParseTextureCacheMaxBytes("512") == (512ULL << 20) &&
+                ParseTextureCacheMaxBytes("2048") == (2048ULL << 20),
+            "ParseTextureCacheMaxBytes values");
+    Require(SbtCanonicalPathHash("PackA\\Sub/Tex1_Foo.PNG") == SbtCanonicalPathHash("./packa/sub/tex1_foo.png"),
+            "SbtCanonicalPathHash normalizes case, slashes, and leading ./");
+
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("sm3dl_sbt_cache_test_" + std::to_string(suffix));
+    std::filesystem::create_directories(root);
+
+    // 1. Round-trip BC1 full mip chain (16x16 -> 5 mips: 16, 8, 4, 2, 1).
+    const uint64_t pathHash = SbtCanonicalPathHash("world/grass_01.png");
+    const uint32_t flags = MakeSbtEncodeFlags(true, 0U, 1024U, false);
+    const uint32_t mipCount = SbtExpectedMipCount(16U, 16U, true);
+    Require(mipCount == 5U, "16x16 mip count is 5");
+    const uint64_t totalBytes = SbtTotalPayloadBytes(16U, 16U, mipCount, 8U);
+    std::vector<uint8_t> payload(static_cast<size_t>(totalBytes));
+    for (size_t i = 0U; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+
+    SbtFileHeader hdr{};
+    hdr.Format = kSbtFormatBc1Rgb;
+    hdr.MipCount = static_cast<uint8_t>(mipCount);
+    hdr.Width = 16U;
+    hdr.Height = 16U;
+    hdr.SrcFileSize = 123456ULL;
+    hdr.SrcMtimeSec = 1700000000LL;
+    hdr.SrcPathHash = pathHash;
+    hdr.EncodeFlags = flags;
+    hdr.PayloadBytes = payload.size();
+
+    uint64_t writtenBytes = 0U;
+    Require(WriteSbtFileAtomic(root, pathHash, hdr, payload, &writtenBytes), "WriteSbtFileAtomic succeeds");
+    Require(writtenBytes == 64U + payload.size(), "WriteSbtFileAtomic reports exact byte count");
+    const std::filesystem::path finalPath = root / SbtCacheFilename(pathHash);
+    const std::filesystem::path tmpPath = root / (SbtCacheFilename(pathHash) + ".tmp");
+    Require(std::filesystem::exists(finalPath) && !std::filesystem::exists(tmpPath),
+            "WriteSbtFileAtomic leaves final .sbt and zero .sbt.tmp");
+
+    SbtLoadedTexture loaded{};
+    Require(TryLoadSbtFile(root, pathHash, 123456ULL, 1700000000LL, flags, true, loaded),
+            "TryLoadSbtFile round-trip hit");
+    Require(loaded.Format == kSbtFormatBc1Rgb && loaded.Width == 16U && loaded.Height == 16U &&
+                loaded.BasePixels != nullptr && loaded.BasePixels->size() == 128U &&
+                loaded.ExtraMips != nullptr && loaded.ExtraMips->size() == 4U &&
+                (*loaded.ExtraMips)[3].size() == 8U,
+            "TryLoadSbtFile slices base + 4 mips including 1x1 tail");
+
+    // 2. Rejection on wrong size, wrong mtime, wrong flags.
+    SbtLoadedTexture bad{};
+    Require(!TryLoadSbtFile(root, pathHash, 999999ULL, 1700000000LL, flags, true, bad),
+            "TryLoadSbtFile rejects SrcFileSize mismatch");
+    Require(!TryLoadSbtFile(root, pathHash, 123456ULL, 1700000001LL, flags, true, bad),
+            "TryLoadSbtFile rejects SrcMtimeSec mismatch");
+    Require(!TryLoadSbtFile(root, pathHash, 123456ULL, 1700000000LL, MakeSbtEncodeFlags(true, 1U, 1024U), true, bad),
+            "TryLoadSbtFile rejects DownscaleShift flag mismatch");
+    Require(!TryLoadSbtFile(root, pathHash, 123456ULL, 1700000000LL, MakeSbtEncodeFlags(false, 0U, 1024U), true, bad),
+            "TryLoadSbtFile rejects FlipPngFiles flag mismatch");
+    Require(!TryLoadSbtFile(root, pathHash, 123456ULL, 1700000000LL, MakeSbtEncodeFlags(true, 0U, 512U), true, bad),
+            "TryLoadSbtFile rejects MaxWorldDimension flag mismatch");
+
+    // 3. PC-prebaked BC7 with SrcMtimeSec == 0 + kSbtFlagPcPrebaked accepted for any source mtime.
+    {
+        const uint64_t bc7Hash = SbtCanonicalPathHash("world/hero_bc7.png");
+        const uint32_t bc7Flags = MakeSbtEncodeFlags(true, 0U, 1024U, /*pcPrebaked=*/true);
+        const uint64_t bc7Bytes = SbtTotalPayloadBytes(16U, 16U, 5U, 16U);
+        std::vector<uint8_t> bc7Payload(static_cast<size_t>(bc7Bytes), 0xA5U);
+        SbtFileHeader bc7Hdr{};
+        bc7Hdr.Format = kSbtFormatBc7Rgba;
+        bc7Hdr.MipCount = 5U;
+        bc7Hdr.Width = 16U;
+        bc7Hdr.Height = 16U;
+        bc7Hdr.SrcFileSize = 654321ULL;
+        bc7Hdr.SrcMtimeSec = 0;
+        bc7Hdr.SrcPathHash = bc7Hash;
+        bc7Hdr.EncodeFlags = bc7Flags;
+        Require(WriteSbtFileAtomic(root, bc7Hash, bc7Hdr, bc7Payload), "WriteSbtFileAtomic PC-prebaked BC7");
+        SbtLoadedTexture loadedBc7{};
+        Require(TryLoadSbtFile(root, bc7Hash, 654321ULL, 1799999999LL,
+                               MakeSbtEncodeFlags(true, 0U, 1024U, false), true, loadedBc7),
+                "PC-prebaked BC7 tolerates arbitrary SrcMtimeSec when kSbtFlagPcPrebaked set");
+        Require(loadedBc7.Format == kSbtFormatBc7Rgba && loadedBc7.BasePixels->size() == 256U,
+                "PC-prebaked BC7 format and base mip size");
+    }
+
+    // 4. Corruption rejection: flip 1 bit in payload -> checksum fails.
+    {
+        std::fstream f(finalPath, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekg(80);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(80);
+        f.write(&b, 1);
+        f.close();
+        Require(!TryLoadSbtFile(root, pathHash, 123456ULL, 1700000000LL, flags, true, bad),
+                "TryLoadSbtFile rejects corrupted payload checksum");
+    }
+
+    // 5. Orphaned *.sbt.tmp cleanup.
+    {
+        const std::filesystem::path orphan = root / "deadbeefdeadbeef.sbt.tmp";
+        std::ofstream out(orphan, std::ios::binary);
+        out << "partial";
+        out.close();
+        Require(std::filesystem::exists(orphan), "orphan .sbt.tmp created");
+        CleanupOrphanedSbtTempFiles(root);
+        Require(!std::filesystem::exists(orphan), "CleanupOrphanedSbtTempFiles removes orphan");
+        Require(std::filesystem::exists(finalPath), "CleanupOrphanedSbtTempFiles preserves .sbt");
+    }
+
+    // 6. Quota eviction (oldest-mtime evicted first).
+    {
+        const std::filesystem::path qDir = root / "quota";
+        std::filesystem::create_directories(qDir);
+        const std::array<uint64_t, 3> hashes{111ULL, 222ULL, 333ULL};
+        const std::array<time_t, 3> times{1700000100, 1700000200, 1700000300};
+        std::vector<uint8_t> bigPayload(4096U, 0x3CU);
+        for (size_t i = 0U; i < 3U; ++i) {
+            SbtFileHeader qh{};
+            qh.Format = kSbtFormatBc1Rgb;
+            qh.MipCount = 1U;
+            qh.Width = 64U;
+            qh.Height = 64U;
+            qh.SrcFileSize = 1000U;
+            qh.SrcMtimeSec = 1000;
+            qh.EncodeFlags = flags;
+            Require(WriteSbtFileAtomic(qDir, hashes[i], qh, bigPayload), "quota file write");
+#if !defined(_WIN32)
+            struct utimbuf tb{times[i], times[i]};
+            (void)::utime((qDir / SbtCacheFilename(hashes[i])).c_str(), &tb);
+#endif
+        }
+        const uint64_t oneFileBytes = 64U + bigPayload.size();
+        const uint64_t remaining = EnforceSbtCacheQuota(qDir, oneFileBytes * 2U);
+        Require(remaining <= oneFileBytes * 2U, "EnforceSbtCacheQuota enforces maxBytes");
+        Require(!std::filesystem::exists(qDir / SbtCacheFilename(hashes[0])),
+                "EnforceSbtCacheQuota evicts oldest file");
+        Require(std::filesystem::exists(qDir / SbtCacheFilename(hashes[1])) &&
+                    std::filesystem::exists(qDir / SbtCacheFilename(hashes[2])),
+                "EnforceSbtCacheQuota retains newer files");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+void Benchmark1024x1024() {
+    using namespace Sm3dl::Renderer;
+    constexpr uint32_t kDim = 1024U;
+    std::vector<uint8_t> imgOpaque, imgAlpha;
+    FillPseudoRandomRgba(imgOpaque, kDim, kDim, false, 0xA1B2C3D4U);
+    FillPseudoRandomRgba(imgAlpha, kDim, kDim, true, 0x56789ABCU);
+    std::vector<uint8_t> outBc1, outBc3, outBc1Scalar, outBc3Scalar;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc1(imgOpaque.data(), kDim, kDim, outBc1), "bench 1024x1024 BC1");
+    const auto t1 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc3(imgAlpha.data(), kDim, kDim, outBc3), "bench 1024x1024 BC3");
+    const auto t2 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc1Scalar(imgOpaque.data(), kDim, kDim, outBc1Scalar), "bench 1024x1024 BC1 scalar");
+    const auto t3 = std::chrono::steady_clock::now();
+    Require(EncodeRgba8ToBc3Scalar(imgAlpha.data(), kDim, kDim, outBc3Scalar), "bench 1024x1024 BC3 scalar");
+    const auto t4 = std::chrono::steady_clock::now();
+
+    Require(outBc1 == outBc1Scalar, "1024x1024 BC1 NEON == scalar bit parity");
+    Require(outBc3 == outBc3Scalar, "1024x1024 BC3 NEON == scalar bit parity");
+
+    const double bc1Ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double bc3Ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double bc1ScalarMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const double bc3ScalarMs = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    std::printf("sm3dl_sbt_texture_cache_tests: 1024x1024 BC1=%.2f ms (scalar=%.2f ms), BC3=%.2f ms (scalar=%.2f ms)\n",
+                bc1Ms, bc1ScalarMs, bc3Ms, bc3ScalarMs);
+}
+
+} // namespace
+
+int main() {
+    TestBc1QualityAndParity();
+    TestBc3QualityAndParity();
+    TestSbtFormatAndDiskCache();
+    Benchmark1024x1024();
+    if (gFailures != 0) {
+        std::fprintf(stderr, "sm3dl_sbt_texture_cache_tests: %d failure(s)\n", gFailures);
+        return 1;
+    }
+    std::puts("sm3dl_sbt_texture_cache_tests: ok");
+    return 0;
+}

@@ -10,6 +10,7 @@
 #include "fast/sm3dl/pica_texture_predecode.h"
 #include "fast/sm3dl/pica_ui_upscale.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
+#include "sm3dl/renderer/sbt_texture_cache.h"
 #include "gfx_opengl_pica_residency.h"
 #include "gfx_opengl_pica_uniform_trim.h"
 
@@ -202,9 +203,18 @@ void ExpandCompactR8Rg8ToRgba8(::Sm3dl::Renderer::AzaharTexturePixelFormat fmt, 
                 dst32[i] = (a << 24U) | (l * 0x00010101U);
             }
             break;
+        case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
+        case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
+        case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
         case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
     }
 }
+
+static_assert(static_cast<uint32_t>(DkImageFormat_RGB_BC1) == kDkImageFormatRgbBc1);
+static_assert(static_cast<uint32_t>(DkImageFormat_RGBA_BC1) == kDkImageFormatRgbaBc1);
+static_assert(static_cast<uint32_t>(DkImageFormat_RGBA_BC3) == kDkImageFormatRgbaBc3);
+static_assert(static_cast<uint32_t>(DkImageFormat_RGBA_BC7_Unorm) == kDkImageFormatRgbaBc7Unorm);
+static_assert(static_cast<uint32_t>(DkImageFormat_RGB_ETC2) == kDkImageFormatRgbEtc2);
 
 PicaSamplerKey NearestClampKey() {
     return {};
@@ -843,6 +853,36 @@ uint32_t ReadTexturePackWorldMaxDimConfig() {
     return 0U;
 }
 
+bool ReadTextureCacheEnabledConfig() {
+    if (ConfigFilePresent("texcache")) {
+        if (std::ifstream cfg(SwitchPath("config/texcache")); cfg) {
+            std::string line;
+            if (std::getline(cfg, line)) {
+                return ::Sm3dl::Renderer::ParseTextureCacheEnabled(line);
+            }
+        }
+    }
+    if (const char* env = std::getenv("SM3DL_TEXCACHE"); env != nullptr && *env != '\0') {
+        return ::Sm3dl::Renderer::ParseTextureCacheEnabled(env);
+    }
+    return true;
+}
+
+uint64_t ReadTextureCacheMaxBytesConfig() {
+    if (ConfigFilePresent("texcache_max_mb")) {
+        if (std::ifstream cfg(SwitchPath("config/texcache_max_mb")); cfg) {
+            std::string line;
+            if (std::getline(cfg, line)) {
+                return ::Sm3dl::Renderer::ParseTextureCacheMaxBytes(line);
+            }
+        }
+    }
+    if (const char* env = std::getenv("SM3DL_TEXCACHE_MAX_MB"); env != nullptr && *env != '\0') {
+        return ::Sm3dl::Renderer::ParseTextureCacheMaxBytes(env);
+    }
+    return ::Sm3dl::Renderer::kDefaultTextureCacheMaxBytes;
+}
+
 void PicaResources::EnsureTexturePackConfigured() {
     if (!mTexturePack || mTexturePackRuntimeConfigured || mTexturePackDir.empty()) {
         return;
@@ -861,6 +901,9 @@ void PicaResources::EnsureTexturePackConfigured() {
     configuration.DownscaleShift = TexturePackDownscaleShift();
     configuration.MaxWorldDimension = ReadTexturePackWorldMaxDimConfig();
     configuration.LoadDirectory = mTexturePackDir;
+    configuration.TextureCacheEnabled = ReadTextureCacheEnabledConfig();
+    configuration.TextureCacheDirectory = SwitchPath("texcache");
+    configuration.TextureCacheMaxBytes = ReadTextureCacheMaxBytesConfig();
     if (mTexturePackConfigured) {
         configuration.PrewarmCachePath = SwitchPath("shadercache/pack_boot_prewarm.txt");
     }
@@ -1157,9 +1200,10 @@ bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t
     maker.dimensions[0] = width;
     maker.dimensions[1] = height;
     maker.mipLevels = levels;
-    // Heights 6 to 8 (rows of 4x4 blocks for ETC2): the block deko3d sizes the
-    // image with (PicaDekoTileHeightShift).
-    const uint32_t rows = format == DkImageFormat_RGB_ETC2 ? (height + 3U) / 4U : height;
+    // Heights 6 to 8 (rows of 4x4 blocks for ETC2/BC1/BC3/BC7): the block
+    // deko3d sizes the image with (PicaDekoTileHeightShift).
+    const uint32_t rows =
+        IsBlockCompressed4x4DkFormat(static_cast<uint32_t>(format)) ? (height + 3U) / 4U : height;
     if (PicaDekoTileHeightShift(rows) != PicaDekoDefaultTileHeightShift(rows)) {
         maker.flags |= DkImageFlags_CustomTileSize;
         maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(rows));
@@ -2182,7 +2226,8 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
     }
     auto resolved = packRuntime.ResolveByHashOrQueue(
         rule.PackSourceHash, static_cast<uint16_t>(rule.PackSourceWidth),
-        static_cast<uint16_t>(rule.PackSourceHeight), rule.PackSourceFormat, /*prioritizeFront=*/false);
+        static_cast<uint16_t>(rule.PackSourceHeight), rule.PackSourceFormat, /*prioritizeFront=*/false,
+        /*allowTexCache=*/false);
     if (resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending) {
         outPending = true;
         return false;
@@ -2191,6 +2236,9 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
         return false;
     }
     const auto& replacement = *resolved.Replacement;
+    if (replacement.IsBlockCompressed()) {
+        return false;
+    }
     const std::span<const uint8_t> srcPixels = replacement.BasePixelSpan();
     const uint64_t pixelCount = static_cast<uint64_t>(replacement.Width) * static_cast<uint64_t>(replacement.Height);
     const uint64_t srcBytes = pixelCount * replacement.BytesPerPixel();
@@ -4396,9 +4444,10 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             continue;
         }
         const std::span<const uint8_t> basePixels = replacement.BasePixelSpan();
+        const bool isBlockCompressed = replacement.IsBlockCompressed();
         const uint32_t srcBpp = replacement.BytesPerPixel();
-        const uint64_t pixelCount = static_cast<uint64_t>(replacement.Width) * replacement.Height;
-        const uint64_t srcBaseBytes = pixelCount * srcBpp;
+        const uint32_t srcBlockBytes = replacement.BlockBytes();
+        const uint64_t srcBaseBytes = replacement.ExpectedLevelBytes(replacement.Width, replacement.Height);
         if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes == 0U || srcBaseBytes > UINT32_MAX) {
             mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             continue;
@@ -4411,6 +4460,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
                 dkFormat = DkImageFormat_RG8_Unorm;
                 break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb: dkFormat = DkImageFormat_RGB_BC1; break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba: dkFormat = DkImageFormat_RGBA_BC3; break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba: dkFormat = DkImageFormat_RGBA_BC7_Unorm; break;
             case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
         }
         const uint32_t availableLevels = std::min<uint32_t>(replacement.MipLevelCount(), kMaxPicaMipLevels);
@@ -4419,8 +4471,14 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
             levels = srcBaseBytes <= (8ULL << 20) ? std::min<uint32_t>(availableLevels, 3U) : 1U;
         }
         std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
-        uint32_t stagingBytes =
-            PlanPicaPackedMips(replacement.Width, replacement.Height, levels, srcBpp, kStagingAlignment, mips);
+        auto planPreUploadMips = [&](uint32_t mipLevels) {
+            return isBlockCompressed
+                       ? PlanPicaBlockCompressedMips(replacement.Width, replacement.Height, mipLevels, srcBlockBytes,
+                                                     kStagingAlignment, mips)
+                       : PlanPicaPackedMips(replacement.Width, replacement.Height, mipLevels, srcBpp,
+                                            kStagingAlignment, mips);
+        };
+        uint32_t stagingBytes = planPreUploadMips(levels);
         if (stagingBytes == 0U) {
             mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
             continue;
@@ -4429,16 +4487,14 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         if (levels > 1U) {
             if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(levels - 1U)) {
                 levels = 1U;
-                stagingBytes =
-                    PlanPicaPackedMips(replacement.Width, replacement.Height, 1U, srcBpp, kStagingAlignment, mips);
+                stagingBytes = planPreUploadMips(1U);
             } else {
                 for (uint32_t level = 1U; level < levels; ++level) {
                     const uint64_t expectedSrcMip =
-                        static_cast<uint64_t>(mips[level].Width) * mips[level].Height * srcBpp;
+                        replacement.ExpectedLevelBytes(mips[level].Width, mips[level].Height);
                     if ((*extraMips)[level - 1U].size() < expectedSrcMip) {
                         levels = level;
-                        stagingBytes = PlanPicaPackedMips(replacement.Width, replacement.Height, levels, srcBpp,
-                                                          kStagingAlignment, mips);
+                        stagingBytes = planPreUploadMips(levels);
                         break;
                     }
                 }
@@ -4525,6 +4581,9 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
                 imageView.swizzle[2] = DkImageSwizzle_Red;
                 imageView.swizzle[3] = DkImageSwizzle_Green;
                 break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
             case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
         }
         DkImageDescriptor descriptor;
@@ -4590,10 +4649,12 @@ DkResHandle PicaResources::UploadReplacement(
     }
     const auto& replacement = *replacementPtr;
     const std::span<const uint8_t> basePixels = replacement.BasePixelSpan();
+    const bool isBlockCompressed = replacement.IsBlockCompressed();
     const uint32_t srcBpp = replacement.BytesPerPixel();
+    const uint32_t srcBlockBytes = replacement.BlockBytes();
     const uint64_t pixelCount = static_cast<uint64_t>(replacement.Width) * replacement.Height;
-    const uint64_t srcBaseBytes = pixelCount * srcBpp;
-    if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes > UINT32_MAX) {
+    const uint64_t srcBaseBytes = replacement.ExpectedLevelBytes(replacement.Width, replacement.Height);
+    if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes == 0U || srcBaseBytes > UINT32_MAX) {
         return 0U;
     }
     // Fast-path adoption of idle-boot pre-uploaded HD textures (0 bytes staged,
@@ -4753,11 +4814,16 @@ DkResHandle PicaResources::UploadReplacement(
         return 0U;
     }
     const bool runRenderThreadColorTransform = applyColorTransform && !preTransformedByWorker;
+    if (isBlockCompressed && runRenderThreadColorTransform) {
+        packRuntime.RetireReplacement(replacement.NativeHash, std::move(replacementPtr));
+        return 0U;
+    }
     const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
     const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
     const bool nonZeroBorder =
         (wrapS == PicaWrap::ClampToBorder || wrapT == PicaWrap::ClampToBorder) && view.BorderColor != 0U;
-    const bool expandToRgba8 = (replacement.Format != ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8) &&
+    const bool expandToRgba8 = !isBlockCompressed &&
+                               (replacement.Format != ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8) &&
                                (runRenderThreadColorTransform || nonZeroBorder);
 
     DkImageFormat dkFormat = DkImageFormat_RGBA8_Unorm;
@@ -4774,10 +4840,22 @@ DkResHandle PicaResources::UploadReplacement(
                 dkFormat = DkImageFormat_RG8_Unorm;
                 uploadBpp = 2U;
                 break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
+                dkFormat = DkImageFormat_RGB_BC1;
+                uploadBpp = 0U;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
+                dkFormat = DkImageFormat_RGBA_BC3;
+                uploadBpp = 0U;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
+                dkFormat = DkImageFormat_RGBA_BC7_Unorm;
+                uploadBpp = 0U;
+                break;
             case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
         }
     }
-    const uint64_t uploadBaseBytes = pixelCount * uploadBpp;
+    const uint64_t uploadBaseBytes = expandToRgba8 ? (pixelCount * 4ULL) : srcBaseBytes;
     if (uploadBaseBytes == 0U || uploadBaseBytes > UINT32_MAX) {
         return 0U;
     }
@@ -4800,8 +4878,14 @@ DkResHandle PicaResources::UploadReplacement(
             is2dUi ? 1 : 0);
     }
     std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
-    uint32_t stagingBytes =
-        PlanPicaPackedMips(replacement.Width, replacement.Height, levels, uploadBpp, kStagingAlignment, mips);
+    auto planUploadMips = [&](uint32_t mipLevels) {
+        return isBlockCompressed
+                   ? PlanPicaBlockCompressedMips(replacement.Width, replacement.Height, mipLevels, srcBlockBytes,
+                                                 kStagingAlignment, mips)
+                   : PlanPicaPackedMips(replacement.Width, replacement.Height, mipLevels, uploadBpp,
+                                        kStagingAlignment, mips);
+    };
+    uint32_t stagingBytes = planUploadMips(levels);
     if (stagingBytes == 0U) {
         return 0U;
     }
@@ -4809,16 +4893,14 @@ DkResHandle PicaResources::UploadReplacement(
     if (levels > 1U) {
         if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(levels - 1U)) {
             levels = 1U;
-            stagingBytes =
-                PlanPicaPackedMips(replacement.Width, replacement.Height, 1U, uploadBpp, kStagingAlignment, mips);
+            stagingBytes = planUploadMips(1U);
         } else {
             for (uint32_t level = 1U; level < levels; ++level) {
                 const uint64_t expectedSrcMip =
-                    static_cast<uint64_t>(mips[level].Width) * mips[level].Height * srcBpp;
+                    replacement.ExpectedLevelBytes(mips[level].Width, mips[level].Height);
                 if ((*extraMips)[level - 1U].size() < expectedSrcMip) {
                     levels = level;
-                    stagingBytes = PlanPicaPackedMips(replacement.Width, replacement.Height, levels, uploadBpp,
-                                                      kStagingAlignment, mips);
+                    stagingBytes = planUploadMips(levels);
                     break;
                 }
             }
@@ -4978,6 +5060,9 @@ DkResHandle PicaResources::UploadReplacement(
                 imageView.swizzle[2] = DkImageSwizzle_Red;
                 imageView.swizzle[3] = DkImageSwizzle_Green;
                 break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc1Rgb:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc3Rgba:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Bc7Rgba:
             case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
         }
     }
@@ -6026,6 +6111,9 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
         configuration.DownscaleShift = Deko3d::TexturePackDownscaleShift();
         configuration.MaxWorldDimension = Deko3d::ReadTexturePackWorldMaxDimConfig();
         configuration.LoadDirectory = std::move(packDir);
+        configuration.TextureCacheEnabled = Deko3d::ReadTextureCacheEnabledConfig();
+        configuration.TextureCacheDirectory = Deko3d::SwitchPath("texcache");
+        configuration.TextureCacheMaxBytes = Deko3d::ReadTextureCacheMaxBytesConfig();
         if (hdTexturesEnabled) {
             configuration.PrewarmCachePath = Deko3d::SwitchPath("shadercache/pack_boot_prewarm.txt");
         }

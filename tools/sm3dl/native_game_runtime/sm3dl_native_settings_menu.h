@@ -2443,6 +2443,9 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"handheld_ram", "System",
                           "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
                           "performance"});
+    placements.push_back({"texcache", "System",
+                          "Cache compressed world HD textures for faster loads and higher FPS",
+                          "performance"});
     if (p.HasSwitchUpdater) {
         placements.push_back({"subpage_updates", "System",
                               "Check for updates, auto-check on launch, and update channel"});

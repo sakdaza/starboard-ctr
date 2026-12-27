@@ -1,4 +1,5 @@
 #include "sm3dl/renderer/azahar_texture_pack.h"
+#include "sm3dl/renderer/sbt_texture_cache.h"
 #include "sm3dl/renderer/texture_color_transform.h"
 #include "fast/renderer/content_hash.h"
 #include "azahar_pbr_materials.h"
@@ -491,7 +492,7 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
     }
     auto updated = std::make_shared<AzaharTextureReplacement>(base);
     updated->PendingAlphaGlyphPatch = false;
-    if (base.Width == 0U || base.Height == 0U || nativeBytes.empty() ||
+    if (base.IsBlockCompressed() || base.Width == 0U || base.Height == 0U || nativeBytes.empty() ||
         !IsAlphaAtlasNativeFormat(nativeFormat) || nativeW < 32U || nativeH < 32U ||
         base.Width < static_cast<uint32_t>(nativeW) * 2U ||
         base.Height < static_cast<uint32_t>(nativeH) * 2U ||
@@ -883,6 +884,12 @@ AzaharTexturePackConfiguration NormalizeConfiguration(AzaharTexturePackConfigura
     }
     if (!configuration.DumpDirectory.empty()) {
         configuration.DumpDirectory = configuration.DumpDirectory.lexically_normal();
+    }
+    if (!configuration.TextureCacheDirectory.empty()) {
+        configuration.TextureCacheDirectory = configuration.TextureCacheDirectory.lexically_normal();
+    }
+    if (configuration.TextureCacheMaxBytes == 0U) {
+        configuration.TextureCacheMaxBytes = kDefaultTextureCacheMaxBytes;
     }
     if (const char* titleId = std::getenv("SM3DL_AZAHAR_TITLE_ID"); titleId != nullptr && *titleId != '\0') {
         try {
@@ -2675,12 +2682,133 @@ constexpr bool kDefaultEnforceSwitchTextureLimits = true;
 constexpr bool kDefaultEnforceSwitchTextureLimits = false;
 #endif
 
+struct TexCacheDecodeOptions {
+    bool Enabled = false;
+    bool AllowTexCache = true;
+    std::filesystem::path CacheDirectory;
+    std::filesystem::path PackRootDirectory;
+    uint64_t MaxBytes = kDefaultTextureCacheMaxBytes;
+};
+
+struct TexCacheEncodeJob {
+    uint64_t Generation = 0U;
+    uint64_t SrcPathHash = 0U;
+    uint64_t SrcFileSize = 0U;
+    int64_t SrcMtimeSec = 0;
+    uint32_t EncodeFlags = 0U;
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+    uint64_t MaxBytes = kDefaultTextureCacheMaxBytes;
+    uint64_t EstimatedBytes = 0U;
+    std::filesystem::path CacheDirectory;
+    std::shared_ptr<const std::vector<uint8_t>> Rgba8;
+    std::shared_ptr<const std::vector<std::vector<uint8_t>>> ExtraMipsRgba8;
+};
+
+uint64_t ComputeTexCachePathHash(const std::filesystem::path& filePath,
+                                 const std::filesystem::path& packRoot) noexcept {
+    std::string relStr;
+    if (!packRoot.empty()) {
+        const std::filesystem::path rel = filePath.lexically_relative(packRoot);
+        if (!rel.empty()) {
+            relStr = rel.generic_string();
+            if (relStr == "." || relStr.starts_with("..")) {
+                relStr.clear();
+            }
+        }
+    }
+    if (relStr.empty()) {
+        relStr = filePath.generic_string();
+    }
+    return SbtCanonicalPathHash(relStr);
+}
+
 std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const IndexedTexture& indexed, uint64_t hash, uint64_t generation, bool generateMipmaps = false,
     uint8_t downscaleShift = 0U, uint16_t nativeWidth = 0U, uint16_t nativeHeight = 0U,
     bool compactFormats = false, uint64_t sourceId = 0U, uint8_t nativeFormat = 0xFFU,
     std::span<const uint8_t> nativeBytes = {}, bool uiTexture = false, uint32_t maxWorldDimension = 0U,
-    bool enforceSwitchLimits = kDefaultEnforceSwitchTextureLimits) {
+    bool enforceSwitchLimits = kDefaultEnforceSwitchTextureLimits,
+    const TexCacheDecodeOptions* texCache = nullptr, bool* outTexCacheHit = nullptr,
+    TexCacheEncodeJob* outTexCacheEncodeJob = nullptr) {
+    if (outTexCacheHit != nullptr) {
+        *outTexCacheHit = false;
+    }
+    const auto& ctHooks = GetTextureColorTransformHooks();
+    bool wantColorTransform = false;
+    uint64_t ctNativeHash = 0U;
+    uint64_t ctLegacyHash = 0U;
+    uint64_t ctAppliedRevision = 0U;
+    if (ctHooks.ShouldTransform() && (!ctHooks.NeedsLegacyHash || !indexed.UseNewHash)) {
+        const uint64_t candNative = indexed.UseNewHash ? hash : 0U;
+        const uint64_t candLegacy = indexed.UseNewHash ? 0U : hash;
+        if (ctHooks.MatchesTexture(candNative, candLegacy)) {
+            wantColorTransform = true;
+            ctNativeHash = candNative;
+            ctLegacyHash = candLegacy;
+            ctAppliedRevision = ctHooks.Revision();
+        }
+    }
+
+    const bool texCacheEligiblePre =
+        texCache != nullptr && texCache->Enabled && texCache->AllowTexCache &&
+        !texCache->CacheDirectory.empty() && !uiTexture && !wantColorTransform &&
+        !IsAlphaAtlasNativeFormat(nativeFormat);
+    uint64_t texCachePathHash = 0U;
+    uint64_t texCacheSrcSize = 0U;
+    int64_t texCacheSrcMtime = 0;
+    uint32_t texCacheEncodeFlags = 0U;
+    bool texCacheStatOk = false;
+    if (texCacheEligiblePre) {
+        texCachePathHash = ComputeTexCachePathHash(indexed.Path, texCache->PackRootDirectory);
+        texCacheStatOk = QueryFileSizeAndMtime(indexed.Path, texCacheSrcSize, texCacheSrcMtime);
+        texCacheEncodeFlags = MakeSbtEncodeFlags(indexed.FlipPngFiles, downscaleShift, maxWorldDimension);
+        if (texCacheStatOk) {
+            SbtLoadedTexture cached{};
+            if (TryLoadSbtFile(texCache->CacheDirectory, texCachePathHash, texCacheSrcSize, texCacheSrcMtime,
+                               texCacheEncodeFlags, generateMipmaps, cached) &&
+                std::max(cached.Width, cached.Height) >= 256U && (cached.Width % 4U) == 0U &&
+                (cached.Height % 4U) == 0U && cached.BasePixels != nullptr) {
+                AzaharTexturePixelFormat bcFmt = AzaharTexturePixelFormat::Rgba8;
+                if (cached.Format == kSbtFormatBc1Rgb) {
+                    bcFmt = AzaharTexturePixelFormat::Bc1Rgb;
+                } else if (cached.Format == kSbtFormatBc3Rgba) {
+                    bcFmt = AzaharTexturePixelFormat::Bc3Rgba;
+                } else if (cached.Format == kSbtFormatBc7Rgba) {
+                    bcFmt = AzaharTexturePixelFormat::Bc7Rgba;
+                }
+                if (IsBlockCompressedAzaharFormat(bcFmt)) {
+                    auto replacement = std::make_shared<AzaharTextureReplacement>();
+                    replacement->Width = cached.Width;
+                    replacement->Height = cached.Height;
+                    replacement->NativeHash = hash;
+                    replacement->Format = bcFmt;
+#if defined(__SWITCH__)
+                    replacement->PixelContentHash = 0U;
+#else
+                    replacement->PixelContentHash = AzaharCityHash64(std::span<const uint8_t>(*cached.BasePixels));
+#endif
+                    replacement->Generation = generation;
+                    replacement->UseNewHash = indexed.UseNewHash;
+                    replacement->PendingAlphaGlyphPatch = false;
+                    replacement->GenerateMipmaps = generateMipmaps;
+                    replacement->CompactFormats = compactFormats;
+                    replacement->UiTexture = false;
+                    replacement->ColorTransformApplied = false;
+                    replacement->ColorTransformRevision = 0U;
+                    replacement->CompactPixels = std::move(cached.BasePixels);
+                    replacement->CompactExtraMips = std::move(cached.ExtraMips);
+                    replacement->SourcePath = indexed.Path;
+                    replacement->SourceId = sourceId;
+                    if (outTexCacheHit != nullptr) {
+                        *outTexCacheHit = true;
+                    }
+                    return replacement;
+                }
+            }
+        }
+    }
+
     // 2D UI art and alpha/luminance atlases use opacity-correct filtering:
     // alpha-weighted box filters, plus colour bleed into fully transparent
     // texels, so HD UI keeps clean edges at every mip level. 3D textures keep
@@ -2804,22 +2932,6 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         // edge colours a few texels into the transparent area first.
         uint8_t* rgbaPtr = decoded != nullptr ? decoded.get() : pixels->data();
         (void)BleedTransparentRgba8(rgbaPtr, curW, curH, 4U);
-    }
-
-    const auto& ctHooks = GetTextureColorTransformHooks();
-    bool wantColorTransform = false;
-    uint64_t ctNativeHash = 0U;
-    uint64_t ctLegacyHash = 0U;
-    uint64_t ctAppliedRevision = 0U;
-    if (ctHooks.ShouldTransform() && (!ctHooks.NeedsLegacyHash || !indexed.UseNewHash)) {
-        const uint64_t candNative = indexed.UseNewHash ? hash : 0U;
-        const uint64_t candLegacy = indexed.UseNewHash ? 0U : hash;
-        if (ctHooks.MatchesTexture(candNative, candLegacy)) {
-            wantColorTransform = true;
-            ctNativeHash = candNative;
-            ctLegacyHash = candLegacy;
-            ctAppliedRevision = ctHooks.Revision();
-        }
     }
 
     AzaharTexturePixelFormat pixelFormat = AzaharTexturePixelFormat::Rgba8;
@@ -2957,6 +3069,29 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->CompactExtraMips = std::move(compactExtraMips);
     replacement->SourcePath = indexed.Path;
     replacement->SourceId = sourceId;
+    if (texCacheEligiblePre && texCacheStatOk && outTexCacheEncodeJob != nullptr &&
+        pixelFormat == AzaharTexturePixelFormat::Rgba8 && !wantColorTransform && !uiTexture &&
+        !IsAlphaAtlasNativeFormat(nativeFormat) && std::max(curW, curH) >= 256U && (curW % 4U) == 0U &&
+        (curH % 4U) == 0U && replacement->Rgba8 != nullptr) {
+        outTexCacheEncodeJob->Generation = generation;
+        outTexCacheEncodeJob->SrcPathHash = texCachePathHash;
+        outTexCacheEncodeJob->SrcFileSize = texCacheSrcSize;
+        outTexCacheEncodeJob->SrcMtimeSec = texCacheSrcMtime;
+        outTexCacheEncodeJob->EncodeFlags = texCacheEncodeFlags;
+        outTexCacheEncodeJob->Width = curW;
+        outTexCacheEncodeJob->Height = curH;
+        outTexCacheEncodeJob->MaxBytes = texCache->MaxBytes;
+        outTexCacheEncodeJob->CacheDirectory = texCache->CacheDirectory;
+        outTexCacheEncodeJob->Rgba8 = replacement->Rgba8;
+        outTexCacheEncodeJob->ExtraMipsRgba8 = replacement->ExtraMipsRgba8;
+        uint64_t est = replacement->Rgba8->size();
+        if (replacement->ExtraMipsRgba8 != nullptr) {
+            for (const auto& mip : *replacement->ExtraMipsRgba8) {
+                est += mip.size();
+            }
+        }
+        outTexCacheEncodeJob->EstimatedBytes = est;
+    }
     return replacement;
 }
 
@@ -2991,6 +3126,7 @@ struct LoadJob {
     bool IsBootPrewarmBlocking = false;
     bool IsProactivePrewarm = false;
     bool UiTexture = false;
+    bool AllowTexCache = true;
 };
 
 uint64_t ReplacementDecodedBytes(const AzaharTextureReplacement& repl) noexcept {
@@ -3522,6 +3658,9 @@ void CompactRgba8ToFormat(std::span<const uint8_t> rgba8, AzaharTexturePixelForm
         case AzaharTexturePixelFormat::Rgba8:
             out.assign(rgba8.begin(), rgba8.end());
             break;
+        case AzaharTexturePixelFormat::Bc1Rgb:
+        case AzaharTexturePixelFormat::Bc3Rgba:
+        case AzaharTexturePixelFormat::Bc7Rgba: break;
     }
 }
 
@@ -3643,6 +3782,19 @@ class AzaharTexturePackRuntime::Impl {
         }
         mWorkAvailable.notify_all();
         mIdle.notify_all();
+        {
+            std::scoped_lock tcLock(mTexCacheMutex);
+            mTexCacheStopping = true;
+            mTexCacheStoppingAtomic.store(true, std::memory_order_release);
+            mTexCacheJobs.clear();
+            mTexCacheQueuedHashes.clear();
+            mTexCacheQueuedBytes = 0U;
+        }
+        mTexCacheCv.notify_all();
+        mTexCacheIdleCv.notify_all();
+        if (mTexCacheWorker.joinable()) {
+            mTexCacheWorker.join();
+        }
         if (mTransitionDecodeWorker.joinable()) {
             mTransitionDecodeWorker.join();
         }
@@ -3659,69 +3811,72 @@ class AzaharTexturePackRuntime::Impl {
 
     void Configure(AzaharTexturePackConfiguration configuration) {
         configuration = NormalizeConfiguration(std::move(configuration));
-        std::scoped_lock lock(mMutex);
-        if (mConfigured && configuration == mConfiguration) return;
-        mConfiguration = std::move(configuration);
-        mConfigured = true;
-        mConfiguredAtomic.store(true, std::memory_order_release);
-        mLoadCustomAtomic.store(mConfiguration.LoadCustomTextures, std::memory_order_release);
-        if (mConfiguration.LoadCustomTextures) {
-            mBootPrewarmPendingIndex.store(true, std::memory_order_release);
-            mBootPrewarmTotal.store(0U, std::memory_order_release);
-            mBootPrewarmDone.store(0U, std::memory_order_release);
-            mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
-            mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
-        } else {
-            mBootPrewarmPendingIndex.store(false, std::memory_order_release);
-            mBootPrewarmTotal.store(0U, std::memory_order_release);
-            mBootPrewarmDone.store(0U, std::memory_order_release);
-            mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
-            mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
+        {
+            std::scoped_lock lock(mMutex);
+            if (mConfigured && configuration == mConfiguration) return;
+            mConfiguration = std::move(configuration);
+            mConfigured = true;
+            mConfiguredAtomic.store(true, std::memory_order_release);
+            mLoadCustomAtomic.store(mConfiguration.LoadCustomTextures, std::memory_order_release);
+            if (mConfiguration.LoadCustomTextures) {
+                mBootPrewarmPendingIndex.store(true, std::memory_order_release);
+                mBootPrewarmTotal.store(0U, std::memory_order_release);
+                mBootPrewarmDone.store(0U, std::memory_order_release);
+                mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
+                mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
+            } else {
+                mBootPrewarmPendingIndex.store(false, std::memory_order_release);
+                mBootPrewarmTotal.store(0U, std::memory_order_release);
+                mBootPrewarmDone.store(0U, std::memory_order_release);
+                mBootPrewarmBlockingTotal.store(0U, std::memory_order_release);
+                mBootPrewarmBlockingDone.store(0U, std::memory_order_release);
+            }
+            BumpGenerationLocked();
+            ++mMaterialRevision;
+            mPreview.reset();
+            mPreviewSeamStatus.clear();
+            mIndexReady = false;
+            mIndexReadyAtomic.store(false, std::memory_order_release);
+            mHasModernTexturesAtomic.store(false, std::memory_order_release);
+            mHasLegacyTexturesAtomic.store(false, std::memory_order_release);
+            mHasIndexedTexturesAtomic.store(false, std::memory_order_release);
+            mDiscoveredPacks.clear();
+            mModernIndex.clear();
+            mLegacyIndex.clear();
+            mModernTextureShapes.clear();
+            mModernHasUnclassifiedShape = false;
+            mLegacyTextureShapes.clear();
+            mLegacyHasUnclassifiedShape = false;
+            mHasAutoHashTextures = false;
+            mMaterialIndex.clear();
+            mReplacementCache.clear();
+            mProactivePrewarmJobs.clear();
+            mProactiveResidentSizes.clear();
+            mProactiveResidentBytes = 0U;
+            SyncLoadedTexturesLocked();
+            mMaterialCache.clear();
+            mPendingLoadGenerations.clear();
+            mPendingAlphaPatchHashes.clear();
+            mPendingMaterialGenerations.clear();
+            mFailedLoadHashes.clear();
+            mFailedMaterialHashes.clear();
+            mDumpedHashes.clear();
+            const auto title = Hex16(mConfiguration.TitleId);
+            mLoadDirectory = mConfiguration.LoadDirectory.empty()
+                ? mConfiguration.UserDirectory / "load" / "textures" / title : mConfiguration.LoadDirectory;
+            mDumpDirectory = mConfiguration.DumpDirectory.empty()
+                ? mConfiguration.UserDirectory / "dump" / "textures" / title : mConfiguration.DumpDirectory;
+            if (mPrewarmCachePath != mConfiguration.PrewarmCachePath) {
+                mPrewarmCachePath = mConfiguration.PrewarmCachePath;
+                mObservedBootPrewarm.clear();
+                mSavedBootPrewarm.clear();
+                mBootPrewarmQueued = false;
+                RebuildBootPrewarmHashSetLocked();
+            }
+            InvalidateScanLocked();
+            RequestRebuildLocked();
         }
-        BumpGenerationLocked();
-        ++mMaterialRevision;
-        mPreview.reset();
-        mPreviewSeamStatus.clear();
-        mIndexReady = false;
-        mIndexReadyAtomic.store(false, std::memory_order_release);
-        mHasModernTexturesAtomic.store(false, std::memory_order_release);
-        mHasLegacyTexturesAtomic.store(false, std::memory_order_release);
-        mHasIndexedTexturesAtomic.store(false, std::memory_order_release);
-        mDiscoveredPacks.clear();
-        mModernIndex.clear();
-        mLegacyIndex.clear();
-        mModernTextureShapes.clear();
-        mModernHasUnclassifiedShape = false;
-        mLegacyTextureShapes.clear();
-        mLegacyHasUnclassifiedShape = false;
-        mHasAutoHashTextures = false;
-        mMaterialIndex.clear();
-        mReplacementCache.clear();
-        mProactivePrewarmJobs.clear();
-        mProactiveResidentSizes.clear();
-        mProactiveResidentBytes = 0U;
-        SyncLoadedTexturesLocked();
-        mMaterialCache.clear();
-        mPendingLoadGenerations.clear();
-        mPendingAlphaPatchHashes.clear();
-        mPendingMaterialGenerations.clear();
-        mFailedLoadHashes.clear();
-        mFailedMaterialHashes.clear();
-        mDumpedHashes.clear();
-        const auto title = Hex16(mConfiguration.TitleId);
-        mLoadDirectory = mConfiguration.LoadDirectory.empty()
-            ? mConfiguration.UserDirectory / "load" / "textures" / title : mConfiguration.LoadDirectory;
-        mDumpDirectory = mConfiguration.DumpDirectory.empty()
-            ? mConfiguration.UserDirectory / "dump" / "textures" / title : mConfiguration.DumpDirectory;
-        if (mPrewarmCachePath != mConfiguration.PrewarmCachePath) {
-            mPrewarmCachePath = mConfiguration.PrewarmCachePath;
-            mObservedBootPrewarm.clear();
-            mSavedBootPrewarm.clear();
-            mBootPrewarmQueued = false;
-            RebuildBootPrewarmHashSetLocked();
-        }
-        InvalidateScanLocked();
-        RequestRebuildLocked();
+        ClearTexCacheQueue();
     }
 
     void Reload() {
@@ -3737,27 +3892,59 @@ class AzaharTexturePackRuntime::Impl {
 
     void SetDownscaleShift(uint8_t shift) {
         shift = std::min<uint8_t>(shift, 2U);
-        std::scoped_lock lock(mMutex);
-        if (mConfiguration.DownscaleShift == shift) return;
-        mConfiguration.DownscaleShift = shift;
-        BumpGenerationLocked();
-        ++mMaterialRevision;
-        mReplacementCache.clear();
-        mProactivePrewarmJobs.clear();
-        mProactiveResidentSizes.clear();
-        mProactiveResidentBytes = 0U;
-        SyncLoadedTexturesLocked();
-        mMaterialCache.clear();
-        mPendingLoadGenerations.clear();
-        mPendingAlphaPatchHashes.clear();
-        mPendingMaterialGenerations.clear();
-        mFailedLoadHashes.clear();
-        mFailedMaterialHashes.clear();
+        {
+            std::scoped_lock lock(mMutex);
+            if (mConfiguration.DownscaleShift == shift) return;
+            mConfiguration.DownscaleShift = shift;
+            BumpGenerationLocked();
+            ++mMaterialRevision;
+            mReplacementCache.clear();
+            mProactivePrewarmJobs.clear();
+            mProactiveResidentSizes.clear();
+            mProactiveResidentBytes = 0U;
+            SyncLoadedTexturesLocked();
+            mMaterialCache.clear();
+            mPendingLoadGenerations.clear();
+            mPendingAlphaPatchHashes.clear();
+            mPendingMaterialGenerations.clear();
+            mFailedLoadHashes.clear();
+            mFailedMaterialHashes.clear();
+        }
+        ClearTexCacheQueue();
     }
 
     uint8_t DownscaleShift() const {
         std::scoped_lock lock(mMutex);
         return mConfiguration.DownscaleShift;
+    }
+
+    void SetTextureCacheEnabled(bool enabled) {
+        {
+            std::scoped_lock lock(mMutex);
+            if (mConfiguration.TextureCacheEnabled == enabled) {
+                return;
+            }
+            mConfiguration.TextureCacheEnabled = enabled;
+            BumpGenerationLocked();
+            ++mMaterialRevision;
+            mReplacementCache.clear();
+            mProactivePrewarmJobs.clear();
+            mProactiveResidentSizes.clear();
+            mProactiveResidentBytes = 0U;
+            SyncLoadedTexturesLocked();
+            mMaterialCache.clear();
+            mPendingLoadGenerations.clear();
+            mPendingAlphaPatchHashes.clear();
+            mPendingMaterialGenerations.clear();
+            mFailedLoadHashes.clear();
+            mFailedMaterialHashes.clear();
+        }
+        ClearTexCacheQueue();
+    }
+
+    bool TextureCacheEnabled() const {
+        std::scoped_lock lock(mMutex);
+        return mConfiguration.TextureCacheEnabled;
     }
 
     void SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
@@ -4392,7 +4579,7 @@ class AzaharTexturePackRuntime::Impl {
 
     AzaharTextureResolveResult ResolveByHashOrQueue(uint64_t packHash, uint16_t nativeWidth,
                                                     uint16_t nativeHeight, uint8_t nativeFormat,
-                                                    bool prioritizeFront) {
+                                                    bool prioritizeFront, bool allowTexCache = true) {
         if (packHash == 0U) {
             return {AzaharTextureResolveState::Missing, 0U, nullptr};
         }
@@ -4466,6 +4653,7 @@ class AzaharTexturePackRuntime::Impl {
             job.NativeHeight = nativeHeight;
             job.NativeFormat = nativeFormat;
             job.UiTexture = false;
+            job.AllowTexCache = allowTexCache;
             job.SourceId = sourceId;
             job.Texture = chosenTexture;
             job.Texture.UseNewHash = chosenUseNewHash;
@@ -4640,6 +4828,8 @@ class AzaharTexturePackRuntime::Impl {
         status.IndexPending = mRebuildRequested || mBuilding;
         status.IndexScanReuses = static_cast<size_t>(mScanReuses);
         status.DiskIndexCacheHits = static_cast<size_t>(mDiskIndexCacheHits);
+        status.TexCacheHits = mTexCacheHitsAtomic.load(std::memory_order_acquire);
+        status.TexCacheEncoded = mTexCacheEncodedAtomic.load(std::memory_order_acquire);
         status.IndexedMaterials = mMaterialIndex.size();
         status.LoadedMaterials = mMaterialCache.size();
         status.FailedMaterials = mFailedMaterialHashes.size();
@@ -4832,6 +5022,12 @@ class AzaharTexturePackRuntime::Impl {
     void WaitForPendingLoads() {
         std::unique_lock lock(mMutex);
         mIdle.wait(lock, [&] { return mStopping || (!mBuilding && !mRebuildRequested && mPendingLoads == 0U); });
+    }
+    void WaitForPendingTexCacheEncodes() {
+        std::unique_lock lock(mTexCacheMutex);
+        mTexCacheIdleCv.wait(lock, [&] {
+            return mTexCacheStopping || (mTexCacheJobs.empty() && !mTexCacheActive);
+        });
     }
     bool WaitForPendingLoads(double maxWaitMs) {
         auto isDrained = [&] {
@@ -5347,14 +5543,23 @@ class AzaharTexturePackRuntime::Impl {
                 return;
             }
             std::shared_ptr<const AzaharTextureReplacement> replacement;
+            TexCacheDecodeOptions texCacheOpts = CaptureTexCacheDecodeOptions(job.AllowTexCache);
+            bool texCacheHit = false;
+            TexCacheEncodeJob encodeJob{};
             try {
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
                                                 job.NativeBytes, job.UiTexture, job.MaxWorldDimension,
-                                                mEnforceSwitchLimits.load(std::memory_order_acquire));
+                                                mEnforceSwitchLimits.load(std::memory_order_acquire),
+                                                &texCacheOpts, &texCacheHit, &encodeJob);
             } catch (const std::exception&) {
                 replacement.reset();
+            }
+            if (texCacheHit) {
+                mTexCacheHitsAtomic.fetch_add(1U, std::memory_order_acq_rel);
+            } else if (encodeJob.Rgba8 != nullptr) {
+                EnqueueTexCacheJob(std::move(encodeJob));
             }
             std::scoped_lock lock(mMutex);
             if (mProactiveInFlight > 0U) {
@@ -5410,11 +5615,20 @@ class AzaharTexturePackRuntime::Impl {
                 }
                 material = std::move(decoded);
             } else {
+                const TexCacheDecodeOptions texCacheOpts = CaptureTexCacheDecodeOptions(job.AllowTexCache);
+                bool texCacheHit = false;
+                TexCacheEncodeJob encodeJob{};
                 replacement = DecodeReplacement(job.Texture, job.Hash, job.Generation, job.GenerateMipmaps,
                                                 job.DownscaleShift, job.NativeWidth, job.NativeHeight,
                                                 job.CompactFormats, job.SourceId, job.NativeFormat,
                                                 job.NativeBytes, job.UiTexture, job.MaxWorldDimension,
-                                                mEnforceSwitchLimits.load(std::memory_order_acquire));
+                                                mEnforceSwitchLimits.load(std::memory_order_acquire),
+                                                &texCacheOpts, &texCacheHit, &encodeJob);
+                if (texCacheHit) {
+                    mTexCacheHitsAtomic.fetch_add(1U, std::memory_order_acq_rel);
+                } else if (encodeJob.Rgba8 != nullptr) {
+                    EnqueueTexCacheJob(std::move(encodeJob));
+                }
             }
         } catch (const std::exception& exception) { failure = exception.what(); }
         std::scoped_lock lock(mMutex);
@@ -6045,11 +6259,232 @@ class AzaharTexturePackRuntime::Impl {
         mObservedBootPrewarm = std::move(combined);
     }
 
+    [[nodiscard]] TexCacheDecodeOptions CaptureTexCacheDecodeOptions(bool allowTexCache) const {
+        TexCacheDecodeOptions opts{};
+        std::scoped_lock lock(mMutex);
+        opts.Enabled = mConfiguration.TextureCacheEnabled;
+        opts.AllowTexCache = allowTexCache;
+        opts.CacheDirectory = mConfiguration.TextureCacheDirectory;
+        opts.PackRootDirectory = mLoadDirectory;
+        opts.MaxBytes = mConfiguration.TextureCacheMaxBytes;
+        return opts;
+    }
+
+    [[nodiscard]] bool ShouldYieldTexCache() const noexcept {
+        return mHasPendingDemandLoadsAtomic.load(std::memory_order_acquire) ||
+               mSyncWaiters.load(std::memory_order_acquire) != 0U ||
+               mSceneTransitionSyncAtomic.load(std::memory_order_acquire) ||
+               mTransitionCurtainDrainAtomic.load(std::memory_order_acquire) ||
+               mBootPrewarmPendingIndex.load(std::memory_order_acquire) ||
+               (mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
+                mBootPrewarmBlockingDone.load(std::memory_order_acquire));
+    }
+
+    void ClearTexCacheQueue() {
+        {
+            std::scoped_lock lock(mTexCacheMutex);
+            mTexCacheJobs.clear();
+            mTexCacheQueuedHashes.clear();
+            mTexCacheQueuedBytes = 0U;
+        }
+        mTexCacheCv.notify_all();
+        mTexCacheIdleCv.notify_all();
+    }
+
+    void EnqueueTexCacheJob(TexCacheEncodeJob&& job) {
+        if (job.Rgba8 == nullptr || job.CacheDirectory.empty() || job.Width == 0U || job.Height == 0U) {
+            return;
+        }
+#if defined(__SWITCH__)
+        constexpr size_t kMaxTexCacheQueueJobs = 8U;
+        constexpr uint64_t kMaxTexCacheQueueBytes = 24ULL << 20;
+#else
+        constexpr size_t kMaxTexCacheQueueJobs = 16U;
+        constexpr uint64_t kMaxTexCacheQueueBytes = 64ULL << 20;
+#endif
+        {
+            std::scoped_lock lock(mTexCacheMutex);
+            if (mTexCacheStopping) {
+                return;
+            }
+            if (mTexCacheJobs.size() >= kMaxTexCacheQueueJobs ||
+                mTexCacheQueuedBytes + job.EstimatedBytes > kMaxTexCacheQueueBytes ||
+                mTexCacheActiveHash == job.SrcPathHash ||
+                mTexCacheQueuedHashes.contains(job.SrcPathHash)) {
+                return;
+            }
+            if (!mTexCacheWorker.joinable()) {
+                mTexCacheWorker = std::thread([this] { TexCacheWorkerMain(); });
+            }
+            mTexCacheQueuedBytes += job.EstimatedBytes;
+            mTexCacheQueuedHashes.insert(job.SrcPathHash);
+            mTexCacheJobs.push_back(std::move(job));
+        }
+        mTexCacheCv.notify_one();
+    }
+
+    void TexCacheWorkerMain() {
+#if defined(__SWITCH__)
+        (void)svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+        // Cores 1|2 only, strictly never Core 0 (game/render priority).
+        (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x6);
+#endif
+        std::filesystem::path lastCleanedDir;
+        uint64_t cachedBytesEstimate = 0U;
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> mipEncoded;
+        for (;;) {
+            TexCacheEncodeJob job;
+            {
+                std::unique_lock lock(mTexCacheMutex);
+                mTexCacheCv.wait(lock, [&] { return mTexCacheStopping || !mTexCacheJobs.empty(); });
+                if (mTexCacheStopping) {
+                    return;
+                }
+                if (ShouldYieldTexCache()) {
+                    mTexCacheCv.wait_for(lock, std::chrono::milliseconds(10),
+                                         [&] { return mTexCacheStopping || !ShouldYieldTexCache(); });
+                    continue;
+                }
+                if (mTexCacheJobs.empty()) {
+                    continue;
+                }
+                job = std::move(mTexCacheJobs.front());
+                mTexCacheJobs.pop_front();
+                mTexCacheQueuedHashes.erase(job.SrcPathHash);
+                mTexCacheQueuedBytes -= std::min(mTexCacheQueuedBytes, job.EstimatedBytes);
+                mTexCacheActive = true;
+                mTexCacheActiveHash = job.SrcPathHash;
+            }
+
+            if (job.CacheDirectory != lastCleanedDir) {
+                CleanupOrphanedSbtTempFiles(job.CacheDirectory);
+                cachedBytesEstimate = ScanSbtCacheBytes(job.CacheDirectory);
+                lastCleanedDir = job.CacheDirectory;
+            }
+
+            struct YieldCtx {
+                Impl* Self = nullptr;
+                uint64_t Generation = 0U;
+            } yieldCtx{this, job.Generation};
+            auto checkContinue = [](void* user) -> bool {
+                auto* ctx = static_cast<YieldCtx*>(user);
+                Impl* self = ctx->Self;
+                if (self->mTexCacheStoppingAtomic.load(std::memory_order_acquire) ||
+                    ctx->Generation != self->mGenerationAtomic.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                while (self->ShouldYieldTexCache()) {
+                    std::unique_lock lock(self->mTexCacheMutex);
+                    self->mTexCacheCv.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                        return self->mTexCacheStopping || !self->ShouldYieldTexCache();
+                    });
+                    if (self->mTexCacheStopping ||
+                        ctx->Generation != self->mGenerationAtomic.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            bool ok = checkContinue(&yieldCtx);
+            if (ok && job.Rgba8 != nullptr &&
+                job.Rgba8->size() >= static_cast<size_t>(job.Width) * static_cast<size_t>(job.Height) * 4U) {
+                const bool hasAlpha = Rgba8HasNonOpaqueAlpha(job.Rgba8->data(), job.Width, job.Height);
+                const uint8_t sbtFormat = hasAlpha ? kSbtFormatBc3Rgba : kSbtFormatBc1Rgb;
+                const uint32_t blockBytes = SbtFormatBlockBytes(sbtFormat);
+                const uint32_t extraCount =
+                    job.ExtraMipsRgba8 != nullptr ? static_cast<uint32_t>(job.ExtraMipsRgba8->size()) : 0U;
+                const uint32_t mipCount = std::min<uint32_t>(1U + extraCount, kSbtMaxMipLevels);
+                const uint64_t expectedTotal = SbtTotalPayloadBytes(job.Width, job.Height, mipCount, blockBytes);
+                payload.clear();
+                payload.reserve(static_cast<size_t>(expectedTotal));
+
+                auto encodeLevel = [&](const uint8_t* rgba, uint32_t w, uint32_t h) -> bool {
+                    if (!checkContinue(&yieldCtx)) {
+                        return false;
+                    }
+                    mipEncoded.clear();
+                    const bool encOk = hasAlpha
+                                           ? EncodeRgba8ToBc3(rgba, w, h, mipEncoded, checkContinue, &yieldCtx)
+                                           : EncodeRgba8ToBc1(rgba, w, h, mipEncoded, checkContinue, &yieldCtx);
+                    if (!encOk) {
+                        return false;
+                    }
+                    payload.insert(payload.end(), mipEncoded.begin(), mipEncoded.end());
+                    return true;
+                };
+
+                ok = encodeLevel(job.Rgba8->data(), job.Width, job.Height);
+                uint32_t w = job.Width;
+                uint32_t h = job.Height;
+                for (uint32_t level = 1U; ok && level < mipCount; ++level) {
+                    w = std::max<uint32_t>(1U, w >> 1U);
+                    h = std::max<uint32_t>(1U, h >> 1U);
+                    const auto& mipVec = (*job.ExtraMipsRgba8)[level - 1U];
+                    if (mipVec.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4U) {
+                        ok = false;
+                        break;
+                    }
+                    ok = encodeLevel(mipVec.data(), w, h);
+                }
+
+                if (ok && payload.size() == expectedTotal) {
+                    SbtFileHeader header{};
+                    header.Format = sbtFormat;
+                    header.MipCount = static_cast<uint8_t>(mipCount);
+                    header.Width = job.Width;
+                    header.Height = job.Height;
+                    header.SrcFileSize = job.SrcFileSize;
+                    header.SrcMtimeSec = job.SrcMtimeSec;
+                    header.SrcPathHash = job.SrcPathHash;
+                    header.EncodeFlags = job.EncodeFlags;
+                    header.PayloadBytes = payload.size();
+                    uint64_t writtenBytes = 0U;
+                    if (WriteSbtFileAtomic(job.CacheDirectory, job.SrcPathHash, header, payload, &writtenBytes)) {
+                        mTexCacheEncodedAtomic.fetch_add(1U, std::memory_order_acq_rel);
+                        cachedBytesEstimate += writtenBytes;
+                        if (cachedBytesEstimate > job.MaxBytes) {
+                            cachedBytesEstimate = EnforceSbtCacheQuota(job.CacheDirectory, job.MaxBytes);
+                        }
+                    }
+                }
+            }
+            // Drop pixel buffers outside mutex before marking idle.
+            job.Rgba8.reset();
+            job.ExtraMipsRgba8.reset();
+            if (payload.capacity() > (4U << 20)) {
+                std::vector<uint8_t>().swap(payload);
+            }
+            if (mipEncoded.capacity() > (4U << 20)) {
+                std::vector<uint8_t>().swap(mipEncoded);
+            }
+            {
+                std::scoped_lock lock(mTexCacheMutex);
+                mTexCacheActive = false;
+                mTexCacheActiveHash = 0U;
+            }
+            mTexCacheIdleCv.notify_all();
+        }
+    }
+
     mutable std::mutex mMutex;
     mutable std::condition_variable mWorkAvailable, mIdle;
+    mutable std::mutex mTexCacheMutex;
+    mutable std::condition_variable mTexCacheCv, mTexCacheIdleCv;
     std::thread mWorker;
     std::thread mDecodeWorker;
     std::thread mTransitionDecodeWorker;
+    std::thread mTexCacheWorker;
+    bool mTexCacheStopping = false;
+    bool mTexCacheActive = false;
+    uint64_t mTexCacheActiveHash = 0U;
+    uint64_t mTexCacheQueuedBytes = 0U;
+    std::deque<TexCacheEncodeJob> mTexCacheJobs;
+    std::unordered_set<uint64_t> mTexCacheQueuedHashes;
+    std::atomic<bool> mTexCacheStoppingAtomic{false};
+    std::atomic<size_t> mTexCacheHitsAtomic{0U};
+    std::atomic<size_t> mTexCacheEncodedAtomic{0U};
     bool mStopping = false, mConfigured = false, mIndexReady = false;
     bool mRebuildRequested = false, mBuilding = false;
     std::atomic<bool> mConfiguredAtomic{false};
@@ -6158,6 +6593,14 @@ uint8_t AzaharTexturePackRuntime::DownscaleShift() const {
     return mImpl->DownscaleShift();
 }
 
+void AzaharTexturePackRuntime::SetTextureCacheEnabled(bool enabled) {
+    mImpl->SetTextureCacheEnabled(enabled);
+}
+
+bool AzaharTexturePackRuntime::TextureCacheEnabled() const {
+    return mImpl->TextureCacheEnabled();
+}
+
 void AzaharTexturePackRuntime::SetPreferSyncUiPackDecode(bool enabled) noexcept {
     mImpl->SetPreferSyncUiPackDecode(enabled);
 }
@@ -6245,8 +6688,9 @@ AzaharTexturePackRuntime::ResolveOrQueue(
 AzaharTextureResolveResult
 AzaharTexturePackRuntime::ResolveByHashOrQueue(
     uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
-    uint8_t nativeFormat, bool prioritizeFront) {
-    return mImpl->ResolveByHashOrQueue(packHash, nativeWidth, nativeHeight, nativeFormat, prioritizeFront);
+    uint8_t nativeFormat, bool prioritizeFront, bool allowTexCache) {
+    return mImpl->ResolveByHashOrQueue(packHash, nativeWidth, nativeHeight, nativeFormat, prioritizeFront,
+                                       allowTexCache);
 }
 
 AzaharTextureResolveResult
@@ -6387,6 +6831,10 @@ void AzaharTexturePackRuntime::WaitForPendingLoads() {
 
 bool AzaharTexturePackRuntime::WaitForPendingLoads(double maxWaitMs) {
     return mImpl->WaitForPendingLoads(maxWaitMs);
+}
+
+void AzaharTexturePackRuntime::WaitForPendingTexCacheEncodes() {
+    mImpl->WaitForPendingTexCacheEncodes();
 }
 
 void AzaharTexturePackRuntime::Shutdown() {

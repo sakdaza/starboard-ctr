@@ -23,7 +23,24 @@ enum class AzaharTexturePixelFormat : uint8_t {
     R8Luminance = 2,
     Rg8LuminanceAlpha = 3,
     R8WhiteAlpha = 4,
+    Bc1Rgb = 5,
+    Bc3Rgba = 6,
+    Bc7Rgba = 7,
 };
+
+[[nodiscard]] constexpr bool IsBlockCompressedAzaharFormat(AzaharTexturePixelFormat format) noexcept {
+    return format == AzaharTexturePixelFormat::Bc1Rgb || format == AzaharTexturePixelFormat::Bc3Rgba ||
+           format == AzaharTexturePixelFormat::Bc7Rgba;
+}
+
+[[nodiscard]] constexpr uint32_t AzaharFormatBlockBytes(AzaharTexturePixelFormat format) noexcept {
+    switch (format) {
+        case AzaharTexturePixelFormat::Bc1Rgb: return 8U;
+        case AzaharTexturePixelFormat::Bc3Rgba:
+        case AzaharTexturePixelFormat::Bc7Rgba: return 16U;
+        default: return 0U;
+    }
+}
 
 struct AzaharSwitchTextureLimits {
     uint32_t MaxDimension = 2048U;
@@ -168,6 +185,10 @@ struct AzaharTexturePackConfiguration {
     // is active so subsequent boots pre-decode intro/title/menu textures in the
     // background as soon as the pack index is ready.
     std::filesystem::path PrewarmCachePath;
+    // Automatic persistent hardware-compressed texture cache (texcache/*.sbt).
+    bool TextureCacheEnabled = false;
+    std::filesystem::path TextureCacheDirectory;
+    uint64_t TextureCacheMaxBytes = 1024ULL << 20;
 
     bool operator==(const AzaharTexturePackConfiguration&) const = default;
 };
@@ -238,15 +259,38 @@ struct AzaharTextureReplacement {
     // within one scan of the pack folder. Never 0 for a pack texture.
     uint64_t SourceId = 0;
 
-    [[nodiscard]] uint32_t BytesPerPixel() const noexcept {
+    [[nodiscard]] constexpr bool IsBlockCompressed() const noexcept {
+        return IsBlockCompressedAzaharFormat(Format);
+    }
+
+    [[nodiscard]] constexpr uint32_t BlockBytes() const noexcept {
+        return AzaharFormatBlockBytes(Format);
+    }
+
+    [[nodiscard]] constexpr uint32_t BytesPerPixel() const noexcept {
         switch (Format) {
             case AzaharTexturePixelFormat::R8Alpha:
             case AzaharTexturePixelFormat::R8Luminance:
             case AzaharTexturePixelFormat::R8WhiteAlpha: return 1U;
             case AzaharTexturePixelFormat::Rg8LuminanceAlpha: return 2U;
+            case AzaharTexturePixelFormat::Bc1Rgb:
+            case AzaharTexturePixelFormat::Bc3Rgba:
+            case AzaharTexturePixelFormat::Bc7Rgba: return 0U;
             case AzaharTexturePixelFormat::Rgba8: break;
         }
         return 4U;
+    }
+
+    [[nodiscard]] constexpr uint64_t ExpectedLevelBytes(uint32_t w, uint32_t h) const noexcept {
+        if (w == 0U || h == 0U) {
+            return 0U;
+        }
+        if (IsBlockCompressed()) {
+            const uint64_t blkW = (static_cast<uint64_t>(w) + 3ULL) / 4ULL;
+            const uint64_t blkH = (static_cast<uint64_t>(h) + 3ULL) / 4ULL;
+            return blkW * blkH * static_cast<uint64_t>(BlockBytes());
+        }
+        return static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * static_cast<uint64_t>(BytesPerPixel());
     }
 
     [[nodiscard]] std::span<const uint8_t> BasePixelSpan() const noexcept {
@@ -451,6 +495,8 @@ struct AzaharTexturePackStatus {
     // Index rebuilds that loaded a validated pack_index.v1.cache snapshot
     // from disk instead of parsing pack.json / materials / texture filenames.
     size_t DiskIndexCacheHits = 0;
+    size_t TexCacheHits = 0;
+    size_t TexCacheEncoded = 0;
     size_t IndexedMaterials = 0;
     size_t LoadedMaterials = 0;
     size_t FailedMaterials = 0;
@@ -563,6 +609,9 @@ class AzaharTexturePackRuntime final {
     // rescanning the pack directory; bumps generation and clears decoded caches.
     void SetDownscaleShift(uint8_t shift);
     [[nodiscard]] uint8_t DownscaleShift() const;
+    // Live toggle for the persistent hardware-compressed texture cache (texcache/).
+    void SetTextureCacheEnabled(bool enabled);
+    [[nodiscard]] bool TextureCacheEnabled() const;
     // Hints that non-gameplay title/menu screens are active so 2D UI pack
     // textures may wait briefly for first-frame HD readiness.
     void SetPreferSyncUiPackDecode(bool enabled) noexcept;
@@ -632,7 +681,7 @@ class AzaharTexturePackRuntime final {
     // dynamic-atlas sub-tile HD pack compositing.
     [[nodiscard]] AzaharTextureResolveResult
     ResolveByHashOrQueue(uint64_t packHash, uint16_t nativeWidth, uint16_t nativeHeight,
-                         uint8_t nativeFormat, bool prioritizeFront = false);
+                         uint8_t nativeFormat, bool prioritizeFront = false, bool allowTexCache = true);
     [[nodiscard]] AzaharTextureResolveResult
     PollQueued(uint64_t nativeHash, uint32_t syncWaitMs = 0U) const;
     // Waits briefly for the initial pack index scan to finish during non-gameplay
@@ -694,6 +743,8 @@ class AzaharTexturePackRuntime final {
     // Bounded wait for queued index builds and replacement decodes to finish.
     // Returns true when drained (zero pending loads), false if maxWaitMs elapsed.
     [[nodiscard]] bool WaitForPendingLoads(double maxWaitMs);
+    // Intended for deterministic tests: waits for background .sbt encodes to drain.
+    void WaitForPendingTexCacheEncodes();
     void Shutdown();
 
   private:

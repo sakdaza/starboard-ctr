@@ -992,6 +992,21 @@ std::vector<Row> MakeRows() {
             ramRow.Configured = ramRow.Current = static_cast<int>(ramMode);
             ramRow.DefaultValue = 0;
             rows.push_back(std::move(ramRow));
+
+            Row texCacheRow;
+            texCacheRow.Key = texCacheRow.File = "texcache";
+            texCacheRow.Label = "Texture compression cache";
+            texCacheRow.When = Applies::Now;
+            texCacheRow.Values = {
+                {"Off", std::string("0"), 0U},
+                {"On", std::nullopt, 0U},
+            };
+            const auto texCacheText = ReadSetting("texcache", "SM3DL_TEXCACHE");
+            const bool texCacheOn =
+                !texCacheText.has_value() || texCacheText->empty() || (*texCacheText)[0] != '0';
+            texCacheRow.Configured = texCacheRow.Current = texCacheOn ? 1 : 0;
+            texCacheRow.DefaultValue = 1;
+            rows.push_back(std::move(texCacheRow));
         }
     }
     {
@@ -3303,6 +3318,9 @@ void Apply(State& state, const Change& change) {
         state.HandheldRamMode.store(static_cast<uint8_t>(std::clamp(row.Current, 0, 2)),
                                     std::memory_order_release);
     }
+    if (row.Key == "texcache") {
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row.Current == 1);
+    }
     if (row.Key == "hd_textures") {
         const uint8_t shift = (row.Current == 1) ? 1U : 0U;
         state.HdTextureScaleShift = shift;
@@ -3797,6 +3815,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     if (const Row* row = state.TheMenu.Find("handheld_ram")) {
         state.HandheldRamMode.store(static_cast<uint8_t>(std::clamp(row->Current, 0, 2)),
                                     std::memory_order_release);
+    }
+    if (const Row* row = state.TheMenu.Find("texcache")) {
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row->Current == 1);
     }
     if (const auto packPrefsText = ReadMultilineSetting("texture_packs", "SM3DL_TEXTURE_PACKS");
         packPrefsText.has_value()) {

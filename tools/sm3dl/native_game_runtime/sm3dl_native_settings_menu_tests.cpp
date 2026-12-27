@@ -2627,6 +2627,15 @@ int main() {
                 hRam.Configured = hRam.Current = 0;
                 hRam.DefaultValue = 0;
                 rows.push_back(std::move(hRam));
+
+                Row texCache;
+                texCache.Key = texCache.File = "texcache";
+                texCache.Label = "Texture compression cache";
+                texCache.When = Applies::Now;
+                texCache.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
+                texCache.Configured = texCache.Current = 1;
+                texCache.DefaultValue = 1;
+                rows.push_back(std::move(texCache));
             }
             rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
             {
@@ -2922,7 +2931,7 @@ int main() {
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
             Require(countInCategory(menu, "System") == 4U, "single-screen: System has 4 top-level rows (Language, Performance >, Updates >, Reset all)");
-            Require(countInSubPage(menu, "System", "performance") == 2U, "single-screen: System > Performance has 2 rows (Handheld GPU, Handheld RAM)");
+            Require(countInSubPage(menu, "System", "performance") == 3U, "single-screen: System > Performance has 3 rows (Handheld GPU, Handheld RAM, Texture compression cache)");
             Require(countInSubPage(menu, "System", "updates") == 3U, "single-screen: System > Updates has 3 rows (dev locked)");
             Require(countInCategory(menu, "Advanced") == 0U, "single-screen: Advanced hidden by default");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-manual");
@@ -3188,7 +3197,7 @@ int main() {
             Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
             Require(countInCategory(menu, "System") == 4U, "native-60: System has 4 top-level rows (incl. Performance >)");
-            Require(countInSubPage(menu, "System", "performance") == 2U, "native-60: System > Performance has 2 rows");
+            Require(countInSubPage(menu, "System", "performance") == 3U, "native-60: System > Performance has 3 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "native-60");
         }
 
@@ -3250,7 +3259,7 @@ int main() {
                     "hud_mode summary: Master mode shows 'Master'");
             Require(countInCategory(menu, "Camera") == 4U, "dual-screen: Camera has 4 rows with motion ON");
             Require(countInCategory(menu, "System") == 6U, "dual-screen Mii+Performance+Updates: System has 6 top-level rows");
-            Require(countInSubPage(menu, "System", "performance") == 2U, "dual-screen: System > Performance has 2 rows");
+            Require(countInSubPage(menu, "System", "performance") == 3U, "dual-screen: System > Performance has 3 rows");
             Require(countInSubPage(menu, "System", "updates") == 4U, "dual-screen Dev: System > Updates has 4 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "dual-screen-mii-dev");
         }
@@ -4626,6 +4635,15 @@ int main() {
                 ram.Configured = ram.Current = 0;
                 ram.DefaultValue = 0;
                 rows.push_back(std::move(ram));
+
+                Row texCache;
+                texCache.Key = texCache.File = "texcache";
+                texCache.Label = "Texture compression cache";
+                texCache.When = Applies::Now;
+                texCache.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
+                texCache.Configured = texCache.Current = 1;
+                texCache.DefaultValue = 1;
+                rows.push_back(std::move(texCache));
             }
             rows.push_back(mkBool("post_grade", "Color grading"));
             rows.push_back(mkBool("post_sharpen", "Sharpening"));
@@ -4685,8 +4703,15 @@ int main() {
                         menu.Find("handheld_gpu") != nullptr &&
                         menu.Find("handheld_gpu")->SubPage == "performance" &&
                         menu.Find("handheld_ram") != nullptr &&
-                        menu.Find("handheld_ram")->SubPage == "performance",
-                    "System > Performance sub-page exposes Handheld GPU and Handheld RAM");
+                        menu.Find("handheld_ram")->SubPage == "performance" &&
+                        menu.Find("texcache") != nullptr &&
+                        menu.Find("texcache")->Category == "System" &&
+                        menu.Find("texcache")->SubPage == "performance" &&
+                        menu.Find("texcache")->Label == "Texture compression cache" &&
+                        menu.Find("texcache")->DefaultValue == 1 &&
+                        menu.Find("texcache")->Description ==
+                            "Cache compressed world HD textures for faster loads and higher FPS",
+                    "System > Performance sub-page exposes Handheld GPU, Handheld RAM, and Texture compression cache");
             Require(FormatPerformanceSubPageSummary(menu) == "Auto",
                     "Performance summary defaults to Auto");
             (void)menu.SetRowValue("handheld_gpu", 1);
@@ -4841,7 +4866,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 15> kWave2c1Keys{
+            constexpr std::array<const char*, 17> kWave2c1Keys{
                 "Anti-aliasing",
                 "2x MSAA",
                 "4x MSAA",
@@ -4857,6 +4882,8 @@ int main() {
                 "1600 MHz",
                 "Official Switch handheld profiles (not overclocking). Docked unchanged.",
                 "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
+                "Texture compression cache",
+                "Cache compressed world HD textures for faster loads and higher FPS",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kWave2c1Keys) {
@@ -4866,6 +4893,13 @@ int main() {
                     Require(std::string_view(tr).find('&') == std::string_view::npos,
                             (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
                 }
+                Require(std::string_view(TranslateUiText("Texture compression cache", lang)) !=
+                            "Texture compression cache",
+                        (std::string("texcache label untranslated for ") + lang).c_str());
+                Require(std::string_view(TranslateUiText(
+                            "Cache compressed world HD textures for faster loads and higher FPS", lang)) !=
+                            "Cache compressed world HD textures for faster loads and higher FPS",
+                        (std::string("texcache footer untranslated for ") + lang).c_str());
             }
         }
         // With code patch installed: System exposes code_patch_enabled cleanly with Off/On persistence.

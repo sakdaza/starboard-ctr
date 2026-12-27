@@ -725,6 +725,7 @@ add_executable(sm3dl_graphics_foundation_tests
     ../src/fast/sm3dl/display_effect_resources.cpp
     ../src/fast/sm3dl/ambient_occlusion_composite.cpp
     ../src/fast/sm3dl/azahar_texture_pack.cpp
+    ../src/fast/sm3dl/sbt_texture_cache.cpp
     ../src/fast/sm3dl/azahar_pbr_materials.cpp
     ../src/fast/sm3dl/grass_persistent_placement_cache.cpp
     ../src/fast/sm3dl/grass_async_placement_builder.cpp

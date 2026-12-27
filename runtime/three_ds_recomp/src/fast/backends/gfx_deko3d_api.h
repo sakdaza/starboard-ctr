@@ -79,6 +79,8 @@ struct Deko3dBackendCounters {
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
+    uint64_t PicaFusedMsaaPostPasses = 0; // fused 2x MSAA resolve + post passes into 1x Color
+    uint64_t PicaDirectMsaaAoPasses = 0;  // direct half-res AO passes sampling 2DMS depth
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
@@ -272,9 +274,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                          bool applyGrade = true);
     // Half-resolution depth crease AO pass (config/post_ao, independent of
     // config/post_grade): evaluates crease AO at 1/4 pixel count into
-    // mTargets.Ao() (RG16F), bilaterally upsampled in scanout_post_fsh.glsl.
+    // mTargets.Ao() (RGBA16F), bilaterally upsampled in scanout_post_fsh.glsl
+    // (or scanout_post_msaa_fsh.glsl when depthIsMsaa is true).
     bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
-                             const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr);
+                             const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr,
+                             bool depthIsMsaa = false);
     // Hardware 2DMS -> 2D depth resolve pass: copies sample 0 of DepthMsaa into
     // 1x DepthStencil so Depth AO and casfar work alongside hardware 2x/4x/8x MSAA.
     bool ResolvePicaDepthMsaaForSampling(Deko3d::PicaDepthTarget& depth, uint32_t contentW, uint32_t contentH);
@@ -384,6 +388,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutXbrzFreescaleFragment = nullptr;
     const DkShader* mScanoutDepthResolveFragment = nullptr;
     const DkShader* mScanoutColorResolveFragment = nullptr;
+    const DkShader* mScanoutAoMsaaFragment = nullptr;   // direct half-res MSAA depth AO
+    const DkShader* mScanoutPostMsaaFragment = nullptr; // fused 2x MSAA resolve + post
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

@@ -4236,3 +4236,209 @@ TEST_F(Sm3dlAzaharTexturePackTest, NormalizesTwoZoneBorderedFontPlateauAndGenera
     EXPECT_EQ(oneBase[static_cast<size_t>(10U) * kHdW + 10U], 179U);
     EXPECT_EQ(oneBase[static_cast<size_t>(28U) * kHdW + 28U], 255U);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAndRespectsQualityGuards) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack";
+    const auto cacheDir = Root / "texcache";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    auto makeNativeBytes = [](uint8_t tag) {
+        std::vector<uint8_t> bytes(256U);
+        for (size_t i = 0U; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<uint8_t>((i * 19U + tag * 37U) & 0xFFU);
+        }
+        return bytes;
+    };
+    auto makeColoredRgba = [](uint32_t w, uint32_t h, bool translucent) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x * 255U) / std::max<uint32_t>(1U, w - 1U));
+                rgba[off + 1U] = static_cast<uint8_t>((y * 255U) / std::max<uint32_t>(1U, h - 1U));
+                rgba[off + 2U] = static_cast<uint8_t>(255U - rgba[off + 0U]);
+                rgba[off + 3U] = (translucent && ((x + y) & 7U) == 0U) ? 128U : 255U;
+            }
+        }
+        return rgba;
+    };
+
+    const auto nativeOpaque = makeNativeBytes(1U);
+    const auto nativeAlpha = makeNativeBytes(2U);
+    const auto nativeUi = makeNativeBytes(3U);
+    const auto nativeSmall = makeNativeBytes(4U);
+    const auto nativeNonMult4 = makeNativeBytes(5U);
+    const auto nativeSubTile = makeNativeBytes(6U);
+    const uint64_t hashOpaque = AzaharCityHash64(nativeOpaque);
+    const uint64_t hashAlpha = AzaharCityHash64(nativeAlpha);
+    const uint64_t hashUi = AzaharCityHash64(nativeUi);
+    const uint64_t hashSmall = AzaharCityHash64(nativeSmall);
+    const uint64_t hashNonMult4 = AzaharCityHash64(nativeNonMult4);
+    const uint64_t hashSubTile = AzaharCityHash64(nativeSubTile);
+
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashOpaque, 0U, 0U),
+                          256U, 256U, makeColoredRgba(256U, 256U, false));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashAlpha, 0U, 0U),
+                          256U, 256U, makeColoredRgba(256U, 256U, true));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashUi, 0U, 0U),
+                          256U, 256U, makeColoredRgba(256U, 256U, false));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashSmall, 0U, 0U),
+                          128U, 128U, makeColoredRgba(128U, 128U, false));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashNonMult4, 0U, 0U),
+                          258U, 256U, makeColoredRgba(258U, 256U, false));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashSubTile, 0U, 0U),
+                          256U, 256U, makeColoredRgba(256U, 256U, false));
+
+    // Pass 1: cold miss decodes RGBA8 immediately, encodes eligible world textures silently in background.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto rOpaque = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
+        ASSERT_NE(rOpaque, nullptr);
+        EXPECT_EQ(rOpaque->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto rAlpha = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeAlpha, {}});
+        ASSERT_NE(rAlpha, nullptr);
+        EXPECT_EQ(rAlpha->Format, AzaharTexturePixelFormat::Rgba8);
+
+        // Quality guards: UI, <256px, non-multiple-of-4, and allowTexCache=false must NEVER be cached.
+        const auto rUi = rt.ResolveAndMaybeDump({.Width = 64U, .Height = 64U, .NativeFormat = 0U,
+                                                 .NativeBytes = nativeUi, .UiTexture = true});
+        ASSERT_NE(rUi, nullptr);
+        EXPECT_EQ(rUi->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto rSmall = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeSmall, {}});
+        ASSERT_NE(rSmall, nullptr);
+        EXPECT_EQ(rSmall->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto rNonMult4 = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeNonMult4, {}});
+        ASSERT_NE(rNonMult4, nullptr);
+        EXPECT_EQ(rNonMult4->Format, AzaharTexturePixelFormat::Rgba8);
+
+        (void)rt.ResolveByHashOrQueue(hashSubTile, 64U, 64U, 0U, false, /*allowTexCache=*/false);
+        rt.WaitForPendingLoads();
+
+        rt.WaitForPendingTexCacheEncodes();
+        const auto status = rt.Snapshot();
+        EXPECT_EQ(status.TexCacheHits, 0U);
+        EXPECT_EQ(status.TexCacheEncoded, 2U);
+    }
+
+    // Pass 2: fresh runtime hits .sbt cache (BC1 for opaque, BC3 for translucent, full 9-level mip chain).
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto rOpaque = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
+        ASSERT_NE(rOpaque, nullptr);
+        EXPECT_EQ(rOpaque->Format, AzaharTexturePixelFormat::Bc1Rgb);
+        EXPECT_TRUE(rOpaque->IsBlockCompressed());
+        EXPECT_EQ(rOpaque->BlockBytes(), 8U);
+        EXPECT_EQ(rOpaque->MipLevelCount(), 9U);
+        EXPECT_EQ(rOpaque->BasePixelSpan().size(), rOpaque->ExpectedLevelBytes(256U, 256U));
+
+        const auto rAlpha = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeAlpha, {}});
+        ASSERT_NE(rAlpha, nullptr);
+        EXPECT_EQ(rAlpha->Format, AzaharTexturePixelFormat::Bc3Rgba);
+        EXPECT_TRUE(rAlpha->IsBlockCompressed());
+        EXPECT_EQ(rAlpha->BlockBytes(), 16U);
+        EXPECT_EQ(rAlpha->MipLevelCount(), 9U);
+        EXPECT_EQ(rAlpha->BasePixelSpan().size(), rAlpha->ExpectedLevelBytes(256U, 256U));
+
+        // Guarded textures still decode as RGBA8 (never cached).
+        const auto rUi = rt.ResolveAndMaybeDump({.Width = 64U, .Height = 64U, .NativeFormat = 0U,
+                                                 .NativeBytes = nativeUi, .UiTexture = true});
+        ASSERT_NE(rUi, nullptr);
+        EXPECT_EQ(rUi->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto rSmall = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeSmall, {}});
+        ASSERT_NE(rSmall, nullptr);
+        EXPECT_EQ(rSmall->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto rNonMult4 = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeNonMult4, {}});
+        ASSERT_NE(rNonMult4, nullptr);
+        EXPECT_EQ(rNonMult4->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto status = rt.Snapshot();
+        EXPECT_EQ(status.TexCacheHits, 2U);
+
+        // Live toggle off bypasses cached .sbt and returns RGBA8.
+        rt.SetTextureCacheEnabled(false);
+        EXPECT_FALSE(rt.TextureCacheEnabled());
+        const auto rOpaqueOff = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
+        ASSERT_NE(rOpaqueOff, nullptr);
+        EXPECT_EQ(rOpaqueOff->Format, AzaharTexturePixelFormat::Rgba8);
+
+        // Re-enable and change DownscaleShift -> EncodeFlags mismatch causes miss, then re-encodes at 128x128 (still <256px so stays RGBA8!).
+        rt.SetTextureCacheEnabled(true);
+        rt.SetDownscaleShift(1U);
+        const auto rHalf = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
+        ASSERT_NE(rHalf, nullptr);
+        EXPECT_EQ(rHalf->Width, 128U);
+        EXPECT_EQ(rHalf->Height, 128U);
+        EXPECT_EQ(rHalf->Format, AzaharTexturePixelFormat::Rgba8);
+    }
+
+    // Pass 3: Active TextureColorTransformHooks bypasses .sbt hit and never overwrites cache.
+    {
+        struct ScopedCtGuard {
+            ~ScopedCtGuard() { SetTextureColorTransformHooks({}); }
+        } ctGuard;
+        static uint64_t gTargetHash = 0U;
+        gTargetHash = hashOpaque;
+        TextureColorTransformHooks hooks{};
+        hooks.HasActiveTransform = []() noexcept { return true; };
+        hooks.MatchesTexture = [](uint64_t nativeHash, uint64_t) noexcept { return nativeHash == gTargetHash; };
+        hooks.TransformRgba8 = [](uint64_t, uint64_t, uint32_t w, uint32_t h, uint8_t* rgba) noexcept {
+            for (size_t i = 0U; i < static_cast<size_t>(w) * h * 4U; i += 4U) {
+                rgba[i] = static_cast<uint8_t>(255U - rgba[i]);
+            }
+        };
+        hooks.Revision = []() noexcept { return uint64_t{7U}; };
+        SetTextureColorTransformHooks(hooks);
+
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto rCt = rt.ResolveAndMaybeDump({64U, 64U, 0U, 0U, nativeOpaque, {}});
+        ASSERT_NE(rCt, nullptr);
+        EXPECT_EQ(rCt->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_TRUE(rCt->ColorTransformApplied);
+        rt.WaitForPendingTexCacheEncodes();
+        EXPECT_EQ(rt.Snapshot().TexCacheHits, 0U);
+        EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+    }
+}

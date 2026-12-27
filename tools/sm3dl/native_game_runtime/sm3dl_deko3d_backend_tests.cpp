@@ -6741,10 +6741,106 @@ int main() {
       };
       checkDksh(Fast::Deko3d::kScanoutPostFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostFragmentDksh),
                 12288U, 48U, "kScanoutPostFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutAoMsaaFragmentDksh, sizeof(Fast::Deko3d::kScanoutAoMsaaFragmentDksh),
+                12288U, 48U, "kScanoutAoMsaaFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutPostMsaaFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostMsaaFragmentDksh),
+                12288U, 48U, "kScanoutPostMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutColorResolveFragmentDksh, sizeof(Fast::Deko3d::kScanoutColorResolveFragmentDksh),
                 4096U, 32U, "kScanoutColorResolveFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh, sizeof(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh),
                 65536U, 96U, "kScanoutXbrzFreescaleFragmentDksh limits");
+
+      // Wave 3 Part A: PlanPicaBlockCompressedMips & IsBlockCompressed4x4DkFormat GOB-height guard.
+      {
+        std::array<PicaMipPlan, kMaxPicaMipLevels> bcMips{};
+        const uint32_t bc1Total = PlanPicaBlockCompressedMips(1024U, 1024U, 11U, 8U, 256U, bcMips);
+        Require(bc1Total > 0U && bcMips[0].Width == 1024U && bcMips[0].Bytes == 524288U &&
+                    bcMips[9].Width == 2U && bcMips[9].Height == 2U && bcMips[9].Bytes == 8U &&
+                    (bcMips[9].Offset % 256U) == 0U &&
+                    bcMips[10].Width == 1U && bcMips[10].Height == 1U && bcMips[10].Bytes == 8U &&
+                    (bcMips[10].Offset % 256U) == 0U,
+                "PlanPicaBlockCompressedMips BC1 1024x1024 full chain down to 2x2 and 1x1 tails");
+        const uint32_t bc3Total = PlanPicaBlockCompressedMips(512U, 256U, 10U, 16U, 256U, bcMips);
+        Require(bc3Total > 0U && bcMips[0].Bytes == 131072U && bcMips[9].Width == 1U &&
+                    bcMips[9].Height == 1U && bcMips[9].Bytes == 16U,
+                "PlanPicaBlockCompressedMips BC3 512x256 full chain");
+        Require(PlanPicaBlockCompressedMips(256U, 256U, 1U, 4U, 256U, bcMips) == 0U &&
+                    PlanPicaBlockCompressedMips(0U, 256U, 1U, 8U, 256U, bcMips) == 0U,
+                "PlanPicaBlockCompressedMips rejects invalid block bytes and zero dimensions");
+
+        Require(IsBlockCompressed4x4DkFormat(kDkImageFormatRgbEtc2) &&
+                    IsBlockCompressed4x4DkFormat(kDkImageFormatRgbBc1) &&
+                    IsBlockCompressed4x4DkFormat(kDkImageFormatRgbaBc1) &&
+                    IsBlockCompressed4x4DkFormat(kDkImageFormatRgbaBc3) &&
+                    IsBlockCompressed4x4DkFormat(kDkImageFormatRgbaBc7Unorm) &&
+                    !IsBlockCompressed4x4DkFormat(28U) && !IsBlockCompressed4x4DkFormat(1U) &&
+                    !IsBlockCompressed4x4DkFormat(13U),
+                "IsBlockCompressed4x4DkFormat covers ETC2/BC1/BC3/BC7 and rejects unpacked formats");
+        // Verify GOB-height bug window on block rows 6..8 (texel heights 24..32 for 4x4 BC/ETC2).
+        for (uint32_t h = 24U; h <= 32U; ++h) {
+          const uint32_t blkRows = (h + 3U) / 4U;
+          Require(blkRows >= 6U && blkRows <= 8U &&
+                      PicaDekoTileHeightShift(blkRows) != PicaDekoDefaultTileHeightShift(blkRows),
+                  "BC/ETC2 block-row GOB-height guard catches heights 24..32");
+        }
+      }
+
+      // Wave 3 Part B: CanUseFusedMsaa2xPostPass predicate + UBO packing helpers.
+      {
+        // Eligible: 2x MSAA, dirty color, post shader, no bloom/edgeAa, uncompressed 2x depth with AO shader.
+        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                          true, true, true, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA + grade/CAS/AO/casfar");
+        // Eligible when neither AO nor depth-CAS is needed (even without scene depth or AO MSAA shader).
+        Require(CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                          false, false, false, 1U, false, true, true, false),
+                "CanUseFusedMsaa2xPostPass allows 2x MSAA grade/CAS without depth");
+        // Rejected cases:
+        Require(!CanUseFusedMsaa2xPostPass(4U, true, true, true, false, true, false, false, true,
+                                           false, false, false, 4U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects 4x MSAA");
+        Require(!CanUseFusedMsaa2xPostPass(1U, true, true, true, false, true, false, false, true,
+                                           false, false, false, 1U, false, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects 1x non-MSAA");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, false, false, true, false, false, true,
+                                           false, false, false, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects clean MsaaColorDirty=false");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, true, true, false, false, true,
+                                           false, false, false, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects PostArmedByComposite");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, true, false, true,
+                                           false, false, false, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects needBloomImage");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, true, true,
+                                           false, false, false, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects wantEdgeAa");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, false,
+                                           false, false, false, 2U, true, false, false, true),
+                "CanUseFusedMsaa2xPostPass rejects missing PostMsaa shader");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                           true, false, true, 2U, true, true, false, true),
+                "CanUseFusedMsaa2xPostPass rejects compressed MsaaHwCompressed depth");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                           true, false, true, 2U, true, false, true, true),
+                "CanUseFusedMsaa2xPostPass rejects PendingMsaaClear depth");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                           true, false, true, 2U, true, false, false, false),
+                "CanUseFusedMsaa2xPostPass rejects missing AoMsaa shader when wantAo");
+        Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
+                                           false, true, true, 1U, false, false, false, false),
+                "CanUseFusedMsaa2xPostPass rejects 1x depth when wantDepthCas");
+
+        PicaAoPassParams aoParams{};
+        ConfigurePicaAoPassParamsForMsaa(aoParams, 1080U, 1920U, 6.0F, 6.5F);
+        Require(aoParams.AoStepU == 6.0F && aoParams.AoStepV == 6.5F &&
+                    aoParams.Reserved2 == 1079.0F && aoParams.Reserved3 == 1919.0F,
+                "ConfigurePicaAoPassParamsForMsaa packs pixel radius and maxCoord");
+
+        PicaScanoutPostParams postParams{};
+        SetPicaScanoutPostMsaaMaxCoord(postParams, 1080U, 1920U);
+        Require(postParams.ReservedPost10Z == 1079.0F && postParams.ReservedPost10W == 1919.0F,
+                "SetPicaScanoutPostMsaaMaxCoord packs maxCoord into ReservedPost10Z/W");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

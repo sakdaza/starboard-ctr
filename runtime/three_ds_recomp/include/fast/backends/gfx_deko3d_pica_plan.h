@@ -906,6 +906,75 @@ struct PicaMipPlan {
     return static_cast<uint32_t>(offset);
 }
 
+// deko3d DkImageFormat values for 4x4 block-compressed textures (verified by
+// static_assert in gfx_deko3d_pica_resources.cpp against libnx deko3d.h).
+inline constexpr uint32_t kDkImageFormatRgbBc1 = 56U;
+inline constexpr uint32_t kDkImageFormatRgbaBc1 = 57U;
+inline constexpr uint32_t kDkImageFormatRgbaBc3 = 59U;
+inline constexpr uint32_t kDkImageFormatRgbBc1Srgb = 60U;
+inline constexpr uint32_t kDkImageFormatRgbaBc1Srgb = 61U;
+inline constexpr uint32_t kDkImageFormatRgbaBc3Srgb = 63U;
+inline constexpr uint32_t kDkImageFormatRgbaBc7Unorm = 68U;
+inline constexpr uint32_t kDkImageFormatRgbaBc7UnormSrgb = 69U;
+inline constexpr uint32_t kDkImageFormatRgbEtc2 = 124U;
+inline constexpr uint32_t kDkImageFormatRgbPtaEtc2 = 125U;
+inline constexpr uint32_t kDkImageFormatRgbaEtc2 = 126U;
+inline constexpr uint32_t kDkImageFormatRgbEtc2Srgb = 127U;
+inline constexpr uint32_t kDkImageFormatRgbPtaEtc2Srgb = 128U;
+inline constexpr uint32_t kDkImageFormatRgbaEtc2Srgb = 129U;
+
+// True for 4x4 block-compressed DkImageFormat values where block-linear GOB
+// height selection (PicaDekoTileHeightShift) operates on block rows
+// `(height + 3) / 4` rather than texel rows `height`.
+[[nodiscard]] constexpr bool IsBlockCompressed4x4DkFormat(uint32_t dkFormat) noexcept {
+    switch (dkFormat) {
+        case kDkImageFormatRgbBc1:
+        case kDkImageFormatRgbaBc1:
+        case kDkImageFormatRgbaBc3:
+        case kDkImageFormatRgbBc1Srgb:
+        case kDkImageFormatRgbaBc1Srgb:
+        case kDkImageFormatRgbaBc3Srgb:
+        case kDkImageFormatRgbaBc7Unorm:
+        case kDkImageFormatRgbaBc7UnormSrgb:
+        case kDkImageFormatRgbEtc2:
+        case kDkImageFormatRgbPtaEtc2:
+        case kDkImageFormatRgbaEtc2:
+        case kDkImageFormatRgbEtc2Srgb:
+        case kDkImageFormatRgbPtaEtc2Srgb:
+        case kDkImageFormatRgbaEtc2Srgb: return true;
+        default: return false;
+    }
+}
+
+// Block-compressed (4x4) staging layout of a mip chain with `bytesPerBlock`
+// in {8, 16} (BC1/ETC2 = 8 B, BC3/BC7 = 16 B), each level `alignment`-aligned.
+// Returns total bytes (0 for invalid or oversized).
+[[nodiscard]] inline uint32_t PlanPicaBlockCompressedMips(uint32_t width, uint32_t height, uint32_t levels,
+                                                          uint32_t bytesPerBlock, uint32_t alignment,
+                                                          std::array<PicaMipPlan, kMaxPicaMipLevels>& out) {
+    if (width == 0U || height == 0U || levels == 0U || levels > kMaxPicaMipLevels || alignment == 0U ||
+        (bytesPerBlock != 8U && bytesPerBlock != 16U)) {
+        return 0U;
+    }
+    uint64_t offset = 0U;
+    for (uint32_t level = 0U; level < levels; ++level) {
+        auto& mip = out[level];
+        mip.Width = std::max(1U, width >> level);
+        mip.Height = std::max(1U, height >> level);
+        offset = (offset + alignment - 1U) / alignment * alignment;
+        const uint64_t blkW = (static_cast<uint64_t>(mip.Width) + 3ULL) / 4ULL;
+        const uint64_t blkH = (static_cast<uint64_t>(mip.Height) + 3ULL) / 4ULL;
+        const uint64_t levelBytes = blkW * blkH * static_cast<uint64_t>(bytesPerBlock);
+        if (offset > 0xFFFFFFFFULL || levelBytes > 0xFFFFFFFFULL || offset + levelBytes > 0xFFFFFFFFULL) {
+            return 0U;
+        }
+        mip.Offset = static_cast<uint32_t>(offset);
+        mip.Bytes = static_cast<uint32_t>(levelBytes);
+        offset += levelBytes;
+    }
+    return static_cast<uint32_t>(offset);
+}
+
 // RGBA8 staging layout of a mip chain, each level `alignment`-aligned.
 // Returns the total bytes (0 for an empty or oversized chain).
 [[nodiscard]] inline uint32_t PlanPicaRgba8Mips(uint32_t width, uint32_t height, uint32_t levels,

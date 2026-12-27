@@ -1161,6 +1161,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCalls.CompletionsTaken));
     Deko3d::Log("pica (%s): draws issued=%llu skipped=%llu shadow_producers=%llu no_effect=%llu; transfers=%llu "
                 "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
+                "fused_msaa_post=%llu direct_msaa_ao=%llu "
                 "fills=%llu depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
                 "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu; "
                 "slabs image=%zu(s=%zu,l=%zu) geometry=%zu (%llu MiB) live_copies=%zu derived=%zu ret=%zu",
@@ -1176,6 +1177,8 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(targets.RawCopiesDerived),
                 static_cast<unsigned long long>(mCounters.PicaScanouts),
                 static_cast<unsigned long long>(targets.MsaaResolves),
+                static_cast<unsigned long long>(mCounters.PicaFusedMsaaPostPasses),
+                static_cast<unsigned long long>(mCounters.PicaDirectMsaaAoPasses),
                 static_cast<unsigned long long>(mCounters.PicaFills),
                 static_cast<unsigned long long>(mCounters.PicaDepthFillsRepeated),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),

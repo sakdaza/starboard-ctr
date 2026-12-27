@@ -228,6 +228,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT THREE_DS_RECOMP_ENABLE_VU
         "sm3dl/presentation_settings_transaction.cpp"
         "sm3dl/reflection_material_editor.cpp"
         "sm3dl/reflection_material_profile.cpp"
+        "sm3dl/sbt_texture_cache.cpp"
         "sm3dl/smaa_lookup_data.cpp"
         "sm3dl/spatial_aa.cpp"
         "sm3dl/texture_assignment_model.cpp"
