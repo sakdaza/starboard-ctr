@@ -1600,13 +1600,20 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     }
 
     [[nodiscard]] static bool DrawFullyOverwritesColor(const std::array<uint32_t, 0x300>& registers) noexcept {
+        if (!WritesAllRgbChannels(registers)) {
+            return false;
+        }
         if ((registers[0x100U] & 0x0100U) == 0U) {
             return true;
         }
         const uint32_t blendFactors = registers[0x101U];
+        const uint32_t colorEq = blendFactors & 7U;
+        const uint32_t alphaEq = (blendFactors >> 8U) & 7U;
+        const uint32_t srcRgb = (blendFactors >> 16U) & 0xFU;
         const uint32_t dstRgb = (blendFactors >> 20U) & 0xFU;
         const uint32_t dstAlpha = (blendFactors >> 28U) & 0xFU;
-        return dstRgb == 0U && dstAlpha == 0U;
+        return colorEq == 0U && alphaEq == 0U &&
+               srcRgb != 0U && dstRgb == 0U && dstAlpha == 0U;
     }
 
     [[nodiscard]] static uint32_t FramebufferColorBytes(

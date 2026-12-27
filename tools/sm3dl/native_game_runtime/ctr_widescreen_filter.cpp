@@ -2469,24 +2469,37 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     // Textured fullscreen post-process quads (live offscreen RTT
                     // composites, or engine bloom composites on titles with
                     // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
+                    // Near-transparent (opacity <= 0.06) fullscreen fade/wipe quads
+                    // are also ignored so invisible transition quads never latch
+                    // UpperDimModalScale or pause dimming on title logos/overlays.
                     // A descending area-entry stage fade-in curtain is also distinct
                     // from a Pause/Submenu dim scrim so stage banners scale on frame 1.
+                    constexpr float kUpperDimScrimMinAlpha = 0.06F;
                     if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
                         IsAlphaBlendedDimQuad(registers) &&
                         (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
-                        const bool postDialog =
-                            mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                            mUpperCenterDialogSeenThisPass;
-                        const bool descendingStageFade =
-                            !postDialog && hasMeasuredFadeOpacity &&
-                            IsDescendingStageFadeCurtain(measuredFadeOpacity);
-                        const bool hadNonCurtainScrim =
-                            mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
-                        mUpperDimScrimSeenThisPass = true;
-                        mUpperDimScrimIsStageFadeCurtainThisPass =
-                            descendingStageFade && !hadNonCurtainScrim;
-                        if (postDialog) {
-                            mUpperPostDialogDimScrimSeenThisPass = true;
+                        const float dimScrimOpacity =
+                            hasMeasuredFadeOpacity
+                                ? measuredFadeOpacity
+                                : std::clamp(
+                                      EstimateDimOverlayOpacity(registers, shader, floatUniforms,
+                                                                defaultAttrs, indexed, pagedRegisters),
+                                      0.0F, 1.0F);
+                        if (dimScrimOpacity > kUpperDimScrimMinAlpha) {
+                            const bool postDialog =
+                                mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                                mUpperCenterDialogSeenThisPass;
+                            const bool descendingStageFade =
+                                !postDialog && hasMeasuredFadeOpacity &&
+                                IsDescendingStageFadeCurtain(measuredFadeOpacity);
+                            const bool hadNonCurtainScrim =
+                                mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
+                            mUpperDimScrimSeenThisPass = true;
+                            mUpperDimScrimIsStageFadeCurtainThisPass =
+                                descendingStageFade && !hadNonCurtainScrim;
+                            if (postDialog) {
+                                mUpperPostDialogDimScrimSeenThisPass = true;
+                            }
                         }
                     }
                     const bool isPauseDimScrim =
@@ -2776,24 +2789,37 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             // Textured fullscreen post-process quads (live offscreen RTT
             // composites, or engine bloom composites on titles with
             // LowerHudSuppressOnFullscreenFade=false) are never dim scrims.
+            // Near-transparent (opacity <= 0.06) fullscreen fade/wipe quads
+            // are also ignored so invisible transition quads never latch
+            // UpperDimModalScale or pause dimming on title logos/overlays.
             // A descending area-entry stage fade-in curtain is also distinct
             // from a Pause/Submenu dim scrim so stage banners scale on frame 1.
+            constexpr float kUpperDimScrimMinAlpha = 0.06F;
             if (mUpperTransfersThisFrame == 0U && canCoverFullRgb &&
                 IsAlphaBlendedDimQuad(registers) &&
                 (!texEnabled || (mLowerHudSuppressOnFullscreenFade && !samplesLiveRtt))) {
-                const bool postDialog =
-                    mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
-                    mUpperCenterDialogSeenThisPass;
-                const bool descendingStageFade =
-                    !postDialog && hasMeasuredFadeOpacity &&
-                    IsDescendingStageFadeCurtain(measuredFadeOpacity);
-                const bool hadNonCurtainScrim =
-                    mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
-                mUpperDimScrimSeenThisPass = true;
-                mUpperDimScrimIsStageFadeCurtainThisPass =
-                    descendingStageFade && !hadNonCurtainScrim;
-                if (postDialog) {
-                    mUpperPostDialogDimScrimSeenThisPass = true;
+                const float dimScrimOpacity =
+                    hasMeasuredFadeOpacity
+                        ? measuredFadeOpacity
+                        : std::clamp(
+                              EstimateDimOverlayOpacity(registers, shader, floatUniforms,
+                                                        defaultAttrs, indexed, pagedRegisters),
+                              0.0F, 1.0F);
+                if (dimScrimOpacity > kUpperDimScrimMinAlpha) {
+                    const bool postDialog =
+                        mUpperBandDialogSeenThisPass || mUpperBottomDialogSeenThisPass ||
+                        mUpperCenterDialogSeenThisPass;
+                    const bool descendingStageFade =
+                        !postDialog && hasMeasuredFadeOpacity &&
+                        IsDescendingStageFadeCurtain(measuredFadeOpacity);
+                    const bool hadNonCurtainScrim =
+                        mUpperDimScrimSeenThisPass && !mUpperDimScrimIsStageFadeCurtainThisPass;
+                    mUpperDimScrimSeenThisPass = true;
+                    mUpperDimScrimIsStageFadeCurtainThisPass =
+                        descendingStageFade && !hadNonCurtainScrim;
+                    if (postDialog) {
+                        mUpperPostDialogDimScrimSeenThisPass = true;
+                    }
                 }
             }
             const bool isPauseDimScrim =
@@ -3054,7 +3080,9 @@ void CtrWidescreenFilter::NoteUpperPassOverlayBounds(const std::array<uint32_t, 
     if (mUpperTransfersThisFrame == 0U && !mUpperPostDialogDimScrimSeenThisPass &&
         isDepthlessColorOverlay && isTextured && dialogCentered &&
         ((drawW >= 180.0F && drawH >= 42.0F && drawH < 210.0F) || isWideBottomBandPlank)) {
-        if (top >= 40.0F && bottom >= 165.0F) {
+        const float centerY = (top + bottom) * 0.5F;
+        if (bottom >= 165.0F &&
+            (top >= 100.0F || (top >= 40.0F && bottom >= 190.0F && centerY >= 130.0F))) {
             mUpperBottomDialogSeenThisPass = true;
         }
         if (!isWideBottomBandPlank && drawW >= 220.0F && drawW >= drawH * 1.4F &&

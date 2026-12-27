@@ -6682,6 +6682,43 @@ void TestCtrWidescreenFilter() {
                 (void)queue.TakePendingBatch();
                 Require(drsFilter.UpperPauseDimActive() && drsFilter.UpperCenterModalActive(),
                         "actual Pause menu over dim scrim must still set UpperPauseDimActive to freeze DRS");
+
+                // Zero-alpha fullscreen transition quad (<= 0.06 opacity) before a centered
+                // title logo must NOT latch dim scrim, pause dim, or UpperBottomDialogActive,
+                // whereas a tall bottom-anchored signpost box (top=58..bottom=228) MUST still
+                // latch UpperBottomDialogActive.
+                CtrWidescreenFilter titleLogoFilter(queue, mem, kWide);
+                titleLogoFilter.SetUpperDimModalScale(0.66F);
+                Require(titleLogoFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "title zero-alpha 3d");
+                auto zeroAlphaQuad = makeDimScrim();
+                zeroAlphaQuad.Registers[0x080U] = 0x00U;
+                zeroAlphaQuad.Registers[0x101U] = (13U << 20U) | (12U << 16U); // ConstantAlpha blend
+                zeroAlphaQuad.Registers[0x103U] = 0x00000000U;                 // alpha = 0.0
+                Require(titleLogoFilter.SubmitDrawPacket(zeroAlphaQuad), "title zero-alpha quad");
+                // Centered title logo [53..309, 51..179] (centerY=115, above bottom dialog band)
+                Require(titleLogoFilter.SubmitDrawPacket(makeUpperPerspDepthless(53.0F, 51.0F, 309.0F, 179.0F)),
+                        "title centered logo");
+                Require(titleLogoFilter.SubmitDisplayTransfer(upperXfer, &deferred), "title zero-alpha u");
+                Require(titleLogoFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "title zero-alpha l");
+                (void)queue.TakePendingBatch();
+                Require(!titleLogoFilter.UpperDimScrimActive() &&
+                            !titleLogoFilter.UpperPauseDimActive() &&
+                            !titleLogoFilter.UpperCenterModalActive() &&
+                            !titleLogoFilter.UpperBottomDialogActive(),
+                        "zero-alpha fullscreen quad + centered title logo must not latch dim scrim, modal, or bottom dialog");
+
+                // Tall bottom-anchored dialog/signpost [40..360, 58..228] (centerY=143, bottom=228)
+                // must still activate UpperBottomDialogActive.
+                Require(titleLogoFilter.SubmitDrawPacket(makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true)),
+                        "tall bottom dialog 3d");
+                Require(titleLogoFilter.SubmitDrawPacket(makeUpperPerspDepthless(40.0F, 58.0F, 360.0F, 228.0F)),
+                        "tall bottom dialog box");
+                Require(titleLogoFilter.SubmitDisplayTransfer(upperXfer, &deferred), "tall bottom dialog u");
+                Require(titleLogoFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "tall bottom dialog l");
+                (void)queue.TakePendingBatch();
+                Require(titleLogoFilter.UpperBottomDialogActive(),
+                        "tall bottom-anchored dialog box must still latch UpperBottomDialogActive");
             }
         }
     }
