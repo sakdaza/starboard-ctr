@@ -554,12 +554,11 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
                              ? 4U
                              : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
     const uint64_t updatedBaseBytes = static_cast<uint64_t>(base.Width) * base.Height * bpp;
-    const bool allowCompactUiMips =
-        base.UiTexture && pixelFormat != AzaharTexturePixelFormat::Rgba8 && updatedBaseBytes <= (8ULL << 20);
+    const bool allowUiMips = base.UiTexture && updatedBaseBytes <= (8ULL << 20);
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    if (base.GenerateMipmaps && (!base.UiTexture || allowCompactUiMips) && (base.Width > 1U || base.Height > 1U)) {
-        const uint32_t maxReplacementMipLevels = allowCompactUiMips ? 3U : 12U;
+    if (base.GenerateMipmaps && (!base.UiTexture || allowUiMips) && (base.Width > 1U || base.Height > 1U)) {
+        const uint32_t maxReplacementMipLevels = allowUiMips ? 3U : 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData = pixelFormat == AzaharTexturePixelFormat::Rgba8 ? rgbaOut->data() : compactOut->data();
         uint32_t prevW = base.Width;
@@ -3027,16 +3026,15 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     }
 
     const uint64_t curBaseBytes = static_cast<uint64_t>(curW) * curH * bpp;
-    const bool allowCompactUiMips =
-        uiTexture && pixelFormat != AzaharTexturePixelFormat::Rgba8 && curBaseBytes <= (8ULL << 20);
+    const bool allowUiMips = uiTexture && curBaseBytes <= (8ULL << 20);
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    // Full-color 2D UI textures are sampled near 1:1 with level-0 transparent-edge
-    // bleed; skip deep RGBA8 mip chains on UI while allowing up to 3 compact levels
-    // (Mip0..2, <= 8 MiB base) on R8/RG8 font & mask sheets so minified dialogue
-    // text filters cleanly without aliasing.
-    if (generateMipmaps && (!uiTexture || allowCompactUiMips) && (curW > 1U || curH > 1U)) {
-        const uint32_t maxReplacementMipLevels = allowCompactUiMips ? 3U : 12U;
+    // Allow up to 3 alpha-weighted mip levels (Mip0..2, <= 8 MiB base) on ALL
+    // 2D UI textures (both color RGBA8 HUD icons and compact R8/RG8 font/mask
+    // sheets) so 4K HD UI art minifies cleanly at 720p handheld without
+    // aliasing or transparent-edge halos, while capping > 8 MiB giant sheets.
+    if (generateMipmaps && (!uiTexture || allowUiMips) && (curW > 1U || curH > 1U)) {
+        const uint32_t maxReplacementMipLevels = allowUiMips ? 3U : 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData =
             pixelFormat == AzaharTexturePixelFormat::Rgba8 ? pixels->data() : compactPixels->data();

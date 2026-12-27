@@ -2686,10 +2686,13 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
         EXPECT_EQ(px[3], 0U) << x;
     }
     EXPECT_EQ(texel(*ui.Replacement, 24U, 5U)[1], 255U);
-    // Opaque texels are unchanged, and UI textures skip CPU mipmap chains.
+    // Opaque texels are unchanged, and RGBA8 UI textures <= 8 MiB generate
+    // alpha-weighted Mip0..2 (2 extra mips) for clean 720p minification.
     EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[0], 220U);
     EXPECT_EQ(texel(*ui.Replacement, 15U, 5U)[3], 255U);
-    EXPECT_EQ(ui.Replacement->ExtraMipsRgba8, nullptr);
+    ASSERT_NE(ui.Replacement->ExtraMipsRgba8, nullptr);
+    EXPECT_EQ(ui.Replacement->ExtraMipsRgba8->size(), 2U);
+    EXPECT_EQ(ui.Replacement->MipLevelCount(), 3U);
     EXPECT_EQ(ui.Replacement->CompactExtraMips, nullptr);
 
     // A world request that already shows the UI decode stays Unchanged.
@@ -4873,4 +4876,102 @@ TEST_F(Sm3dlAzaharTexturePackTest, TexCacheClearAndGenerationInvalidationDiscard
     rt.WaitForPendingTexCacheEncodes();
     rt.Shutdown();
     EXPECT_EQ(rt.Snapshot().TexCacheEncoded, 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, ColorRgba8UiTextureGeneratesAlphaWeightedMip0To2AndCapsGiantSheets) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_ui_mips";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    // 1. Color RGBA8 HUD icon (256x256 = 256 KiB <= 8 MiB): opaque green square in
+    //    center surrounded by hostile magenta (255, 0, 255, 0) transparent padding.
+    //    Must generate Mip0..2 (ExtraMipsRgba8->size() == 2) with alpha-weighted
+    //    downscaling so edge texels in Mip1/Mip2 stay pure green (0 magenta bleed!).
+    std::vector<uint8_t> nativeIcon(64U * 64U * 4U, 0x33U);
+    const uint64_t hashIcon = AzaharCityHash64(nativeIcon);
+    std::vector<uint8_t> iconRgba(256U * 256U * 4U);
+    for (uint32_t y = 0U; y < 256U; ++y) {
+        for (uint32_t x = 0U; x < 256U; ++x) {
+            const size_t off = (static_cast<size_t>(y) * 256U + x) * 4U;
+            const bool inside = (x >= 64U && x < 192U && y >= 64U && y < 192U);
+            if (inside) {
+                iconRgba[off + 0U] = 30U;
+                iconRgba[off + 1U] = 220U;
+                iconRgba[off + 2U] = 40U;
+                iconRgba[off + 3U] = 255U;
+            } else {
+                // Hostile magenta in fully transparent region
+                iconRgba[off + 0U] = 255U;
+                iconRgba[off + 1U] = 0U;
+                iconRgba[off + 2U] = 255U;
+                iconRgba[off + 3U] = 0U;
+            }
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashIcon, 0U, 0U), 256U, 256U, iconRgba);
+
+    // 2. Giant RGBA8 UI sheet (2048x2048 = 16 MiB > 8 MiB): stays capped at Mip0 only.
+    std::vector<uint8_t> nativeGiant(64U * 64U * 4U, 0x77U);
+    const uint64_t hashGiant = AzaharCityHash64(nativeGiant);
+    std::vector<uint8_t> giantRgba(2048U * 2048U * 4U);
+    for (size_t i = 0U; i < 2048U * 2048U; ++i) {
+        giantRgba[i * 4U + 0U] = 200U;
+        giantRgba[i * 4U + 1U] = 100U;
+        giantRgba[i * 4U + 2U] = 50U;
+        giantRgba[i * 4U + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, hashGiant, 0U, 0U), 2048U, 2048U, giantRgba);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto rIcon = rt.ResolveAndMaybeDump({
+        .Width = 64U, .Height = 64U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeIcon, .UiTexture = true,
+    });
+    ASSERT_NE(rIcon, nullptr);
+    EXPECT_EQ(rIcon->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(rIcon->MipLevelCount(), 3U);
+    ASSERT_NE(rIcon->ExtraMipsRgba8, nullptr);
+    ASSERT_EQ(rIcon->ExtraMipsRgba8->size(), 2U);
+    EXPECT_EQ((*rIcon->ExtraMipsRgba8)[0].size(), 128U * 128U * 4U);
+    EXPECT_EQ((*rIcon->ExtraMipsRgba8)[1].size(), 64U * 64U * 4U);
+    // Verify boundary texels in Mip1 (32,32) and Mip2 (16,16) keep pure green
+    // with zero magenta contamination from adjacent a==0 transparent texels.
+    const auto& mip1 = (*rIcon->ExtraMipsRgba8)[0];
+    const size_t m1Off = (static_cast<size_t>(32U) * 128U + 32U) * 4U;
+    EXPECT_EQ(mip1[m1Off + 0U], 30U);
+    EXPECT_EQ(mip1[m1Off + 1U], 220U);
+    EXPECT_EQ(mip1[m1Off + 2U], 40U);
+    EXPECT_EQ(mip1[m1Off + 3U], 255U);
+    // Exterior transparent border adjacent to icon edge inherits green (no magenta halo).
+    const size_t m1BorderOff = (static_cast<size_t>(31U) * 128U + 32U) * 4U;
+    EXPECT_EQ(mip1[m1BorderOff + 0U], 30U);
+    EXPECT_EQ(mip1[m1BorderOff + 1U], 220U);
+    EXPECT_EQ(mip1[m1BorderOff + 2U], 40U);
+    EXPECT_EQ(mip1[m1BorderOff + 3U], 0U);
+
+    const auto& mip2 = (*rIcon->ExtraMipsRgba8)[1];
+    const size_t m2Off = (static_cast<size_t>(16U) * 64U + 16U) * 4U;
+    EXPECT_EQ(mip2[m2Off + 0U], 30U);
+    EXPECT_EQ(mip2[m2Off + 1U], 220U);
+    EXPECT_EQ(mip2[m2Off + 2U], 40U);
+    EXPECT_EQ(mip2[m2Off + 3U], 255U);
+
+    const auto rGiant = rt.ResolveAndMaybeDump({
+        .Width = 64U, .Height = 64U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeGiant, .UiTexture = true,
+    });
+    ASSERT_NE(rGiant, nullptr);
+    EXPECT_EQ(rGiant->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(rGiant->MipLevelCount(), 1U);
+    EXPECT_EQ(rGiant->ExtraMipsRgba8, nullptr);
 }

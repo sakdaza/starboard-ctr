@@ -2597,26 +2597,26 @@ constexpr uint64_t kBoostedReplacementBytesPerFrame = 64ULL << 20;
 // Live 3D world gameplay textures decode asynchronously without blocking (0 ms).
 // Mid-gameplay 2D UI draws cap synchronous waits to <= 2 ms so active 60 FPS
 // gameplay never stalls on SD PNG decoding. Dedicated Title / File Select / Menu
-// screens (preferSyncPack=true) restore the v0.2.0 45 ms per-texture / 60 ms
-// per-frame sync wait budgets (and 32 MiB / 32 ms upload budgets) so first-frame
-// HD title logos and File Select cards render crisply with zero blurry flash.
-// Opaque fullscreen blackouts (UpperOpaqueFullscreenFadeActive), curtain drains,
-// and loading phases strictly time-slice per-frame uploads (<= 2.5-3.0 ms,
-// <= 12-16 MiB) and sync waits (<= 6 ms) so EVERY fade/curtain frame stays
-// under 16.67 ms (60 Hz) and DSP audio never conceals or glitches while
-// workers drain replacements smoothly across consecutive 16.7 ms frames.
+// screens (preferSyncPack=true) cap sync waits to <= 3 ms per texture / 4 ms
+// per frame and uploads to <= 4 ms per frame so animated slides stay locked
+// 60 FPS while cached/prewarmed small UI sheets still resolve same-frame.
+// Opaque fullscreen blackouts (UpperSolidBlackoutActive / curtain drains)
+// strictly time-slice per-frame uploads (<= 2.5-3.0 ms, <= 12-16 MiB) and
+// sync waits (<= 6 ms) so EVERY fade/curtain frame stays under 16.67 ms (60 Hz)
+// and DSP audio never conceals or glitches while workers drain replacements
+// smoothly across consecutive 16.7 ms frames.
 constexpr uint32_t kLiveFrameSyncPackWaitBudgetMs = 0U;
 constexpr uint32_t kLive2dUiPackWaitBudgetMs = 2U;
 constexpr uint64_t kLive2dUiPackFrameWaitBudgetNs = 2'000'000ULL;
-constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 45U;
-constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 60'000'000ULL;
+constexpr uint32_t kPreferSyncUiPackWaitBudgetMs = 3U;
+constexpr uint64_t kPreferSyncUiPackFrameWaitBudgetNs = 4'000'000ULL;
 constexpr uint32_t kTransitionSyncPackWaitBudgetMs = 6U;
 constexpr uint64_t kTransitionSyncPackFrameWaitBudgetNs = 6'000'000ULL;
 constexpr uint64_t kTransitionShaderCompileWaitBudgetNs = 6'000'000ULL;
 // Cap cumulative render-thread time spent uploading HD texture replacements
 // per frame so bursts of large textures spread cleanly across 60 Hz frames.
 constexpr uint64_t kNormalReplacementUploadBudgetNs = 2'500'000ULL;
-constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 32'000'000ULL;
+constexpr uint64_t kPreferSyncUiPackUploadBudgetNs = 4'000'000ULL;
 constexpr uint64_t kTransitionSyncPackUploadBudgetNs = 2'500'000ULL;
 constexpr uint64_t kTransitionCurtainDrainPackUploadBudgetNs = 3'000'000ULL;
 constexpr uint64_t kBoostedReplacementUploadBudgetNs = 20'000'000ULL;
@@ -2685,7 +2685,7 @@ inline constexpr uint64_t kSmallLive2dUiBypassBudgetNs = 3'000'000ULL;
         return false;
     }
     if (preferSyncPack) {
-        return true;
+        return usedUploadNsThisFrame < kPreferSyncUiPackUploadBudgetNs;
     }
     if (curtainDrain) {
         return false;
@@ -2931,11 +2931,11 @@ class TransitionCurtainDrainState {
     uint32_t mDrainingProgressFrames = 0U;
 };
 
-// Starboard-wide Black-Curtain HD Readiness Hold tracker: active during opaque
-// blackout or fade-curtain frames AND for up to kExitGraceFrames (2) frames
-// exiting blackout while pending HD pack loads or GPU uploads exist, bounded by
-// kDefaultCapMs (200 ms) per transition so live gameplay never blocks and no
-// transition can ever hang.
+// Starboard-wide Black-Curtain HD Readiness Hold tracker: active strictly
+// during genuine opaque solid-black frames (never on translucent fade-ins or
+// visible post-blackout frames), bounded by kDefaultCapMs (200 ms) per
+// transition and time-sliced per frame (<= 6 ms render wait) so live gameplay
+// and animated level starts never freeze and DSP audio never underruns.
 struct CurtainHdReadinessSignals {
     bool OpaqueBlackout = false;
     bool UpperFadeActive = false;
@@ -2954,7 +2954,7 @@ struct CurtainHdReadinessDecision {
 class CurtainHdReadinessTracker {
   public:
     static constexpr double kDefaultCapMs = 200.0;
-    static constexpr uint32_t kExitGraceFrames = 2U;
+    static constexpr uint32_t kExitGraceFrames = 0U;
 
     [[nodiscard]] constexpr CurtainHdReadinessDecision Observe(
         const CurtainHdReadinessSignals& sig) noexcept {
@@ -2962,31 +2962,21 @@ class CurtainHdReadinessTracker {
             Reset();
             return {};
         }
-        const bool inCurtain = sig.OpaqueBlackout || sig.UpperFadeActive;
-        if (inCurtain) {
+        if (sig.OpaqueBlackout) {
             bool resetBudget = false;
-            if (!mWasInCurtain && mExitFramesRemaining == 0U) {
+            if (!mWasInCurtain) {
                 mRemainingBudgetMs = kDefaultCapMs;
                 resetBudget = true;
             }
             mWasInCurtain = true;
-            mExitFramesRemaining = kExitGraceFrames;
+            mExitFramesRemaining = 0U;
             const bool active = mRemainingBudgetMs > 0.0;
             return {active, resetBudget, false, mRemainingBudgetMs};
         }
-        if (mWasInCurtain) {
-            mWasInCurtain = false;
-        }
-        if (mExitFramesRemaining > 0U) {
-            --mExitFramesRemaining;
-            const bool pendingWork = sig.HasPendingLoads || sig.HasPendingGpuUploads;
-            if (!pendingWork) {
-                mExitFramesRemaining = 0U;
-                return {false, false, false, 0.0};
-            }
-            const bool active = mRemainingBudgetMs > 0.0;
-            return {active, false, active, mRemainingBudgetMs};
-        }
+        // Immediately disarm as soon as opaque blackout ends so visible frames
+        // animating in (e.g. level start or fade-in) never block synchronously.
+        mWasInCurtain = false;
+        mExitFramesRemaining = 0U;
         mRemainingBudgetMs = 0.0;
         return {false, false, false, 0.0};
     }
@@ -3019,13 +3009,25 @@ class CurtainHdReadinessTracker {
     double mRemainingBudgetMs = 0.0;
 };
 
-[[nodiscard]] constexpr uint32_t EffectiveCurtainHdSyncWaitMs(bool curtainHdDrainActive,
-                                                              uint64_t remainingUs) noexcept {
-    if (!curtainHdDrainActive || remainingUs == 0U) {
+inline constexpr uint32_t kCurtainHdDrainPerFrameWaitCapMs = 6U;
+inline constexpr uint64_t kCurtainHdDrainPerFrameWaitCapNs = 6'000'000ULL;
+inline constexpr uint64_t kCurtainHdDrainPerFrameWaitCapUs = 6'000ULL;
+inline constexpr uint64_t kCurtainHdDrainPrePresentCapUs = 4'000ULL;
+
+[[nodiscard]] constexpr uint32_t EffectiveCurtainHdSyncWaitMs(
+    bool curtainHdDrainActive, uint64_t remainingUs,
+    bool opaqueBlackoutActive = true, uint64_t usedWaitNsThisFrame = 0U) noexcept {
+    if (!curtainHdDrainActive || !opaqueBlackoutActive || remainingUs == 0U ||
+        usedWaitNsThisFrame >= kCurtainHdDrainPerFrameWaitCapNs) {
         return 0U;
     }
-    const uint64_t roundedMs = (remainingUs + 999ULL) / 1000ULL;
-    return roundedMs > 200ULL ? 200U : static_cast<uint32_t>(roundedMs);
+    const uint64_t remainingTransitionMs = (remainingUs + 999ULL) / 1000ULL;
+    const uint64_t remainingFrameNs = kCurtainHdDrainPerFrameWaitCapNs - usedWaitNsThisFrame;
+    const uint64_t remainingFrameMs = (remainingFrameNs + 999'999ULL) / 1'000'000ULL;
+    const uint64_t boundedMs = std::min<uint64_t>(
+        std::min<uint64_t>(remainingTransitionMs, remainingFrameMs),
+        static_cast<uint64_t>(kCurtainHdDrainPerFrameWaitCapMs));
+    return static_cast<uint32_t>(boundedMs);
 }
 
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {

@@ -3305,14 +3305,27 @@ bool NativeA32WindowSession::RunFrame() {
         activateGuiFrameLateIfNeeded(lateChromeNeeded);
       }
 #endif
-      // Starboard-wide Black-Curtain HD Readiness Hold (all titles): while
-      // behind a blackout/fade curtain OR on the first 2 frames exiting
-      // blackout while replacement loads/uploads are pending, drain decodes
-      // and GPU uploads synchronously up to 200 ms per transition so frame 1
-      // out of blackout displays crisp HD textures; live gameplay never blocks.
+      // Starboard-wide Black-Curtain HD Readiness Hold (all titles): strictly
+      // while covered by a genuine current-frame opaque solid-black curtain,
+      // drain decodes and GPU uploads in bounded per-frame slices (<= 4 ms
+      // pre-present + <= 6 ms in-present, up to 200 ms total per transition)
+      // so room-transition blackouts drain smoothly at 60 Hz while visible
+      // fade-ins and level starts never stall.
       {
         auto &packRuntime =
             ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const bool lcdForceBlack =
+            hostServicesStorage.has_value() &&
+            hostServicesStorage->LcdForceBlack();
+        const bool opaqueBlackoutNow =
+            lcdForceBlack ||
+            transitionCurtainDrain.Holding() ||
+            (singleScreenComposerStorage.has_value() &&
+             singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+            (widescreenFilterStorage.has_value() &&
+             widescreenFilterStorage->UpperSolidBlackoutActive());
+        Fast::SetDeko3dOpaqueBlackoutActive(
+            opaqueBlackoutNow || titleOverlayLastResult.OpaqueFullscreen);
         const bool packActiveForReadiness =
             preparationScreen.Done() && !settingsMenuOpen &&
             !holdPreservedTopAfterSavestateLoad &&
@@ -3323,18 +3336,8 @@ bool NativeA32WindowSession::RunFrame() {
           curtainHdReadiness.SyncRemainingMs(
               static_cast<double>(Fast::Deko3d::CurtainHdDrainRemainingUs()) /
               1000.0);
-          const bool lcdForceBlack =
-              hostServicesStorage.has_value() &&
-              hostServicesStorage->LcdForceBlack();
-          const bool opaqueBlackoutNow =
-              lcdForceBlack || lastFrameOpaqueBlackout ||
-              transitionCurtainDrain.Holding() ||
-              (singleScreenComposerStorage.has_value() &&
-               singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
-              (widescreenFilterStorage.has_value() &&
-               widescreenFilterStorage->UpperSolidBlackoutActive());
           const bool upperFadeNow =
-              opaqueBlackoutNow || lastFrameUpperFadeActive ||
+              opaqueBlackoutNow ||
               (singleScreenComposerStorage.has_value() &&
                (singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F ||
                 singleScreenComposerStorage->UpperCurtainActive())) ||
@@ -3354,14 +3357,16 @@ bool NativeA32WindowSession::RunFrame() {
             Fast::Deko3d::ResetCurtainHdDrainBudget(
                 Fast::Deko3d::kCurtainHdDrainCapUs);
           }
-          Fast::Deko3d::SetCurtainHdDrainActive(readiness.Active);
-          if (readiness.Active && hasPendingLoads) {
+          Fast::Deko3d::SetCurtainHdDrainActive(readiness.Active && opaqueBlackoutNow);
+          if (readiness.Active && opaqueBlackoutNow && hasPendingLoads) {
             const uint64_t remainingUs =
                 Fast::Deko3d::CurtainHdDrainRemainingUs();
-            if (remainingUs > 0U) {
+            const uint64_t sliceUs = std::min<uint64_t>(
+                remainingUs, Fast::Deko3d::kCurtainHdDrainPrePresentCapUs);
+            if (sliceUs > 0U) {
               const auto waitStart = std::chrono::steady_clock::now();
               (void)packRuntime.WaitForPendingLoads(
-                  static_cast<double>(remainingUs) / 1000.0);
+                  static_cast<double>(sliceUs) / 1000.0);
               const uint64_t elapsedUs = static_cast<uint64_t>(
                   std::chrono::duration_cast<std::chrono::microseconds>(
                       std::chrono::steady_clock::now() - waitStart)

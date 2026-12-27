@@ -3477,7 +3477,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool curtainHdDrain = CurtainHdDrainActive();
+        const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
+        const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
         const bool curtainDrain = packRuntime.TransitionCurtainDrainActive();
         const bool transitionSync = packRuntime.SceneTransitionSync() || curtainDrain || curtainHdDrain;
         const bool transitionBlockingWait = !curtainDrain && packRuntime.SceneTransitionBlockingWait();
@@ -3530,7 +3531,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                 transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
             const uint32_t curtainWaitMs =
-                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs(),
+                                             opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
             const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3587,7 +3589,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
                 resolved.NativeHashAvailable) {
                 const uint32_t remWaitMs =
-                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(),
+                                                 opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
                 if (remWaitMs != 0U) {
                     const auto remStart = std::chrono::steady_clock::now();
                     auto polled = packRuntime.PollQueued(resolved.NativeHash, remWaitMs);
@@ -3642,7 +3645,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                                 mSyncPackWaitUsedNsThisFrame);
         const uint32_t curtainPollWaitMs =
             (!alreadyHasReplacement && curtainHdDrain)
-                ? EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs())
+                ? EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(),
+                                               opaqueBlackout, mSyncPackWaitUsedNsThisFrame)
                 : 0U;
         const uint32_t pollWaitMs = std::max(basePollWaitMs, curtainPollWaitMs);
         const auto pollWaitStart =
@@ -3921,7 +3925,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     ::Sm3dl::Renderer::AzaharTextureRequest deferredPackRequest{};
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool curtainHdDrain = CurtainHdDrainActive();
+        const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
+        const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
         const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
         const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
@@ -3944,7 +3949,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                     transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
                 const uint32_t curtainWaitMs =
-                    EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+                    EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs(),
+                                                 opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
                 const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
                 const auto waitStart =
                     syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3983,7 +3989,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
                     pack.NativeHashAvailable) {
                     const uint32_t remWaitMs =
-                        EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                        EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(),
+                                                     opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
                     if (remWaitMs != 0U) {
                         const auto remStart = std::chrono::steady_clock::now();
                         auto polled = packRuntime.PollQueued(pack.NativeHash, remWaitMs);
@@ -4107,7 +4114,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-            const bool curtainHdDrain = CurtainHdDrainActive();
+            const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
+            const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
             const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
             const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
@@ -4115,7 +4123,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                 transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
             const uint32_t curtainWaitMs =
-                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs(),
+                                             opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
             const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4147,7 +4156,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
                 pack.NativeHashAvailable) {
                 const uint32_t remWaitMs =
-                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(),
+                                                 opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
                 if (remWaitMs != 0U) {
                     const auto remStart = std::chrono::steady_clock::now();
                     auto polled = packRuntime.PollQueued(pack.NativeHash, remWaitMs);
@@ -4628,9 +4638,11 @@ DkResHandle PicaResources::UploadReplacement(
     }
     const bool livePreviewBoosted = TexturePackLivePreviewBoost();
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-    const bool curtainHdDrain = !livePreviewBoosted && CurtainHdDrainActive();
+    const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
+    const bool curtainHdDrain = !livePreviewBoosted && CurtainHdDrainActive() && opaqueBlackout;
     if (curtainHdDrain && (replacementPtr->PendingAlphaGlyphPatch || upgradePending)) {
-        const uint32_t waitMs = EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+        const uint32_t waitMs = EffectiveCurtainHdSyncWaitMs(
+            true, CurtainHdDrainRemainingUs(), opaqueBlackout, mSyncPackWaitUsedNsThisFrame);
         if (waitMs != 0U) {
             const auto waitStart = std::chrono::steady_clock::now();
             auto polled = packRuntime.PollQueued(replacementPtr->NativeHash, waitMs);

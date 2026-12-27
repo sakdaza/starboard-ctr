@@ -1516,10 +1516,10 @@ void TestTransferAndScanout() {
   Require(!Fast::Deko3d::HasInstalledTexturePack(), "SetTexturePackDetected(false) clears installed pack flag");
   Require(!Fast::Deko3d::TexturePackLivePreviewBoost(), "live preview boost defaults to off");
   Require(Fast::Deko3d::kLiveFrameSyncPackWaitBudgetMs == 0U, "live 3D frames never block on texture-pack waits");
-  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs == 45U &&
-              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs == 60'000'000ULL &&
+  Require(Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs == 3U &&
+              Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs == 4'000'000ULL &&
               Fast::Deko3d::kPreferSyncUiPackBytesPerFrame == (32ULL << 20) &&
-              Fast::Deko3d::kPreferSyncUiPackUploadBudgetNs == 32'000'000ULL &&
+              Fast::Deko3d::kPreferSyncUiPackUploadBudgetNs == 4'000'000ULL &&
               Fast::Deko3d::kLive2dUiPackWaitBudgetMs == 2U &&
               Fast::Deko3d::kLive2dUiPackFrameWaitBudgetNs == 2'000'000ULL &&
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(0ULL) == Fast::Deko3d::kPreferSyncUiPackWaitBudgetMs &&
@@ -1528,16 +1528,16 @@ void TestTransferAndScanout() {
               Fast::Deko3d::RemainingSyncPackWaitBudgetMs(Fast::Deko3d::kPreferSyncUiPackFrameWaitBudgetNs) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, false, 0ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, false, 0ULL) == 0U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 0ULL) == 45U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 59'000'000ULL) == 1U &&
-              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 60'000'000ULL) == 0U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 0ULL) == 3U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 3'000'000ULL) == 1U &&
+              Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, true, true, 4'000'000ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 0ULL) == 2U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(false, false, true, 2'000'000ULL) == 0U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, false, false, 0ULL) ==
                   Fast::Deko3d::kTransitionSyncPackWaitBudgetMs &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 5'000'000ULL) == 1U &&
               Fast::Deko3d::EffectiveSyncPackWaitBudgetMs(true, true, true, 6'000'000ULL) == 0U,
-          "preferSyncPack grants 45ms/60ms sync wait strictly to 2D UI draws while live 3D textures never block");
+          "preferSyncPack caps 2D UI sync wait to 3ms/4ms and upload to 4ms so animated slides stay 60 FPS");
   Require(Fast::Deko3d::ResolveDeko3dFbCompression(false, "") &&
               Fast::Deko3d::ResolveDeko3dFbCompression(true, "") &&
               !Fast::Deko3d::ResolveDeko3dFbCompression(true, "0\n") &&
@@ -6101,8 +6101,12 @@ void TestPass2HardwareHitchKillersAndZeroLossPost() {
   // all paced 3 ms/frame uploads finish).
   Require(!ShouldBypassReplacementUploadCap(false, true, false, false, 64ULL << 10),
           "preferSyncPack never bypasses upload cap for 3D world textures");
-  Require(ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20),
-          "preferSyncPack bypasses upload cap for 2D UI textures");
+  Require(ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20) &&
+              ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20,
+                                               kPreferSyncUiPackUploadBudgetNs - 1U) &&
+              !ShouldBypassReplacementUploadCap(false, true, false, true, 8ULL << 20,
+                                                kPreferSyncUiPackUploadBudgetNs),
+          "preferSyncPack bypasses 2D UI byte cap while frame upload time remains under 4 ms");
   Require(!ShouldBypassReplacementUploadCap(false, false, true, true, 8ULL << 20) &&
               !ShouldBypassReplacementUploadCap(false, false, true, true, 256ULL << 10),
           "curtainDrain paces 2D UI textures under the 3 ms curtain budget instead of unbounded spikes");
@@ -6604,7 +6608,8 @@ int main() {
                 EffectiveCurtainHdSyncWaitMs(liveDecision.Active, kCurtainHdDrainCapUs) == 0U,
             "curtain HD readiness: normal live gameplay never blocks on async decodes");
 
-    // (b) Blackout/fade curtain resets 200 ms cap and drains cleanly across blackout + 2 exit frames.
+    // (b) Genuine opaque blackout resets 200 ms transition cap; translucent fade alone
+    //     and non-blackout visible frames after blackout ends disarm immediately (0 exit grace).
     const auto enterBlack = tracker.Observe({
         .OpaqueBlackout = true,
         .UpperFadeActive = true,
@@ -6614,46 +6619,38 @@ int main() {
     });
     Require(enterBlack.Active && enterBlack.ResetBudget && enterBlack.RemainingBudgetMs == 200.0 &&
                 !enterBlack.ExitGraceFrame,
-            "curtain HD readiness: fresh blackout arms active hold and resets 200 ms cap");
+            "curtain HD readiness: fresh opaque blackout arms active hold and resets 200 ms cap");
     tracker.ConsumeMs(40.0);
     const auto stillBlack = tracker.Observe({
-        .OpaqueBlackout = false,
+        .OpaqueBlackout = true,
         .UpperFadeActive = true,
         .PackActive = true,
         .HasPendingLoads = true,
         .HasPendingGpuUploads = true,
     });
     Require(stillBlack.Active && !stillBlack.ResetBudget && stillBlack.RemainingBudgetMs == 160.0,
-            "curtain HD readiness: continuing fade keeps remaining budget without resetting");
+            "curtain HD readiness: continuing opaque blackout keeps remaining budget without resetting");
+    const auto translucentFadeOnly = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = true,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = true,
+    });
+    Require(!translucentFadeOnly.Active && !translucentFadeOnly.ExitGraceFrame &&
+                translucentFadeOnly.RemainingBudgetMs == 0.0,
+            "curtain HD readiness: translucent fade without opaque blackout disarms immediately");
     const auto exit1 = tracker.Observe({
         .OpaqueBlackout = false,
         .UpperFadeActive = false,
         .PackActive = true,
         .HasPendingLoads = true,
-        .HasPendingGpuUploads = false,
-    });
-    Require(exit1.Active && exit1.ExitGraceFrame && exit1.RemainingBudgetMs == 160.0,
-            "curtain HD readiness: exit frame 1 stays active while pending loads exist");
-    const auto exit2 = tracker.Observe({
-        .OpaqueBlackout = false,
-        .UpperFadeActive = false,
-        .PackActive = true,
-        .HasPendingLoads = false,
         .HasPendingGpuUploads = true,
     });
-    Require(exit2.Active && exit2.ExitGraceFrame,
-            "curtain HD readiness: exit frame 2 stays active while pending GPU uploads exist");
-    const auto exit3 = tracker.Observe({
-        .OpaqueBlackout = false,
-        .UpperFadeActive = false,
-        .PackActive = true,
-        .HasPendingLoads = true,
-        .HasPendingGpuUploads = true,
-    });
-    Require(!exit3.Active,
-            "curtain HD readiness: frame 3 after blackout resumes non-blocking live gameplay");
+    Require(!exit1.Active && !exit1.ExitGraceFrame,
+            "curtain HD readiness: first visible frame after blackout never blocks synchronously");
 
-    // (c) Bounded 200 ms safety cap prevents any hang across game + render threads.
+    // (c) Bounded 200 ms transition safety cap + 6 ms per-frame slice cap.
     const auto enter2 = tracker.Observe({.OpaqueBlackout = true, .PackActive = true, .HasPendingLoads = true});
     Require(enter2.Active && enter2.ResetBudget, "curtain HD readiness: next transition resets 200 ms budget");
     tracker.ConsumeMs(250.0);
@@ -6661,16 +6658,22 @@ int main() {
     Require(!capped.Active && capped.RemainingBudgetMs == 0.0,
             "curtain HD readiness: exhausting 200 ms cap stops blocking immediately");
 
-    // Shared atomic budget helpers clamp cleanly without underflow.
+    // Shared atomic budget helpers clamp cleanly, respect per-frame 6 ms slice, and gate on opaque blackout.
     ResetCurtainHdDrainBudget(kCurtainHdDrainCapUs);
     SetCurtainHdDrainActive(true);
     Require(CurtainHdDrainActive() && CurtainHdDrainRemainingUs() == kCurtainHdDrainCapUs &&
-                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 200U,
-            "curtain HD readiness: shared atomic budget initializes to 200 ms");
-    Require(ConsumeCurtainHdDrainUs(50'000ULL) == 150'000ULL &&
-                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 150U &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), true, 0ULL) ==
+                    kCurtainHdDrainPerFrameWaitCapMs &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), false, 0ULL) == 0U &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), true,
+                                             kCurtainHdDrainPerFrameWaitCapNs - 1'000'000ULL) == 1U &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), true,
+                                             kCurtainHdDrainPerFrameWaitCapNs) == 0U,
+            "curtain HD readiness: wait slices cap at 6 ms/frame and return 0 ms when not opaque-black");
+    Require(ConsumeCurtainHdDrainUs(197'000ULL) == 3'000ULL &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), true, 0ULL) == 3U &&
                 ConsumeCurtainHdDrainUs(500'000ULL) == 0ULL &&
-                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 0U,
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs(), true, 0ULL) == 0U,
             "curtain HD readiness: ConsumeCurtainHdDrainUs deducts and clamps cleanly at 0");
     SetCurtainHdDrainActive(false);
 
