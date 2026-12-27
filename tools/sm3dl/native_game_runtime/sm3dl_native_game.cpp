@@ -284,8 +284,6 @@ int main(int argc, char** argv) {
         StarboardCtr::GetTitleHooks().GpuScaleForceWorldTextures);
     Fast::Deko3d::SetGpuScaleForceLargeUnreplaced2d(
         StarboardCtr::GetTitleHooks().GpuScaleForceLargeUnreplaced2d);
-    Fast::Deko3d::SetGpuScaleForceSmallUnreplaced3dMaxDim(
-        StarboardCtr::GetTitleHooks().GpuScaleForceSmallUnreplaced3dMaxDim);
     Fast::Deko3d::SetDefaultDeko3dMsaaMode(
         StarboardCtr::GetTitleHooks().DefaultDeko3dMsaa);
     {

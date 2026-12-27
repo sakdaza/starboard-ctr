@@ -1125,139 +1125,11 @@ bool IsOnly128x128Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
     return sawEnabled;
 }
 
-// Resolves per-draw 2D flat-row taint facts on demand when the title does not
-// use CtrSingleScreenComposer (e.g. CtrWidescreenFilter titles where
-// draw.State.FlatRows.Known is false). Uses static vertex-program taint with a
-// tiny thread-local L1 cache so steady-state overhead is O(1) and only pure
-// position/color uniform rows are ever blended (never UVs or discrete rows).
-bool ResolveDrawFlatRowFacts(const Sm3dlPicaVulkanDrawPlan& draw,
-                             Sm3dlPicaFlatRowFacts& out) noexcept {
-    if (draw.State.FlatRows.Known) {
-        out = draw.State.FlatRows;
-        return true;
-    }
-    const auto& program = draw.VertexShader.TemporalProgram;
-    if (!program || !program->ProgramWords || !program->SwizzleWords ||
-        program->ProgramWords->empty() || draw.State.ShaderInterface.GeometryShaderEnabled) {
-        out = {};
-        return false;
-    }
-    struct FlatTaintL1Entry {
-        const std::vector<uint32_t>* ProgPtr = nullptr;
-        const std::vector<uint32_t>* SwizPtr = nullptr;
-        uint32_t MainOffset = 0U;
-        uint32_t BooleanMask = 0U;
-        std::array<std::array<uint32_t, 4>, 4> RawInts{};
-        std::array<std::array<uint8_t, 2>, 24> Sem{};
-        bool StaticTaint = false;
-        Sm3dlPicaFlatRowFacts Facts{};
-    };
-    static thread_local std::array<FlatTaintL1Entry, 64> flatTaintL1{};
-    const auto* progPtr = program->ProgramWords.get();
-    const auto* swizPtr = program->SwizzleWords.get();
-    const auto& rawInts = draw.VertexShader.Uniforms.Integers;
-    const auto& outSem = program->OutputSemantics;
-    const size_t l1Idx =
-        ((reinterpret_cast<uintptr_t>(progPtr) >> 4U) ^
-         (static_cast<uintptr_t>(program->MainOffset) * 31U) ^
-         static_cast<uintptr_t>(draw.VertexShader.Uniforms.BooleanMask)) &
-        (flatTaintL1.size() - 1U);
-    auto& slot = flatTaintL1[l1Idx];
-    if (slot.ProgPtr == progPtr && slot.SwizPtr == swizPtr &&
-        slot.MainOffset == program->MainOffset &&
-        slot.BooleanMask == draw.VertexShader.Uniforms.BooleanMask &&
-        (slot.StaticTaint || Sm3dlPicaBytesEqualFixed16<64>(&slot.RawInts, &rawInts)) &&
-        Sm3dlPicaBytesEqualFixed16<48>(&slot.Sem, &outSem)) {
-        out = slot.Facts;
-        return out.Known;
-    }
-
-    std::array<bool, 16> bools{};
-    for (size_t i = 0U; i < 16U; ++i) {
-        bools[i] = ((draw.VertexShader.Uniforms.BooleanMask >> i) & 1U) != 0U;
-    }
-    std::array<std::array<uint8_t, 4>, 4> ints{};
-    for (size_t i = 0U; i < 4U; ++i) {
-        for (size_t c = 0U; c < 4U; ++c) {
-            ints[i][c] = static_cast<uint8_t>(rawInts[i][c] & 0xFFU);
-        }
-    }
-    PicaVertexProgramCpuTaint taint{};
-    PicaVertexProgramCpuInput cpuIn{};
-    cpuIn.Program = *program->ProgramWords;
-    cpuIn.Swizzles = *program->SwizzleWords;
-    const uint64_t progId = TemporalProgramCpuIdentity(*program);
-    cpuIn.ProgramIdentity = progId;
-    cpuIn.SwizzleIdentity = progId;
-    cpuIn.FloatUniforms = &draw.VertexShader.Uniforms.Floats;
-    cpuIn.IntegerUniforms = &ints;
-    cpuIn.BooleanUniforms = &bools;
-    cpuIn.EntryPoint = program->MainOffset;
-    bool isStaticTaint = false;
-    const PicaVertexProgramCpuTaint* resolved = TryGetStaticPicaVertexProgramTaint(cpuIn);
-    if (resolved != nullptr) {
-        isStaticTaint = true;
-    } else {
-        std::array<std::array<float, 4>, 16> taintInput{};
-        for (size_t r = 0U; r < 16U; ++r) {
-            taintInput[r] = {0.25F + 0.03F * static_cast<float>(r),
-                             0.5F - 0.02F * static_cast<float>(r),
-                             0.75F + 0.01F * static_cast<float>(r), 1.0F};
-        }
-        cpuIn.Taint = &taint;
-        const auto res = EvaluatePicaVertexProgramOnCpu(cpuIn, taintInput);
-        if (res.Completed) {
-            resolved = &taint;
-        }
-    }
-    Sm3dlPicaFlatRowFacts facts{};
-    if (resolved != nullptr) {
-        std::array<uint64_t, 2> vertexPosition{};
-        std::array<uint64_t, 2> vertexColor{};
-        std::array<uint64_t, 2> otherRows{};
-        bool hasPositionOutput = false;
-        for (size_t s = 0U; s < 24U; ++s) {
-            const auto [reg, comp] = outSem[s];
-            if (reg >= 16U || comp >= 4U) continue;
-            const auto& r = resolved->Outputs[reg][comp];
-            if (s <= 3U) {
-                hasPositionOutput = true;
-                vertexPosition[0] |= r[0];
-                vertexPosition[1] |= r[1];
-            } else if (s >= 8U && s <= 11U) {
-                vertexColor[0] |= r[0];
-                vertexColor[1] |= r[1];
-            } else {
-                otherRows[0] |= r[0];
-                otherRows[1] |= r[1];
-            }
-        }
-        if (hasPositionOutput) {
-            for (size_t w = 0U; w < 2U; ++w) {
-                facts.PositionOnly[w] =
-                    vertexPosition[w] & ~vertexColor[w] & ~otherRows[w] & ~resolved->Discrete[w];
-                facts.ColorOnly[w] =
-                    vertexColor[w] & ~vertexPosition[w] & ~otherRows[w] & ~resolved->Discrete[w];
-            }
-            facts.Read = resolved->Read;
-            facts.Discrete = resolved->Discrete;
-            facts.IndexedRead = resolved->IndexedRead;
-            facts.Known = true;
-        }
-    }
-    slot = {progPtr, swizPtr, program->MainOffset, draw.VertexShader.Uniforms.BooleanMask,
-            rawInts, outSem, isStaticTaint, facts};
-    out = facts;
-    return out.Known;
-}
-
 bool HasFlatBasisScaleChange(const Sm3dlPicaVulkanDrawPlan& previous,
                              const Sm3dlPicaVulkanDrawPlan& current) noexcept {
-    Sm3dlPicaFlatRowFacts before{};
-    Sm3dlPicaFlatRowFacts after{};
-    if (!ResolveDrawFlatRowFacts(previous, before) ||
-        !ResolveDrawFlatRowFacts(current, after) ||
-        before.Read != after.Read) {
+    const auto& before = previous.State.FlatRows;
+    const auto& after = current.State.FlatRows;
+    if (!before.Known || !after.Known || before.Read != after.Read) {
         return false;
     }
     const auto& from = previous.VertexShader.Uniforms.Floats;
@@ -1318,11 +1190,9 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         return false;
     };
     if (!FlatBlendEnabled()) return false;
-    Sm3dlPicaFlatRowFacts before{};
-    Sm3dlPicaFlatRowFacts after{};
-    if (!ResolveDrawFlatRowFacts(previous, before) ||
-        !ResolveDrawFlatRowFacts(current, after) ||
-        before.Read != after.Read) {
+    const auto& before = previous.State.FlatRows;
+    const auto& after = current.State.FlatRows;
+    if (!before.Known || !after.Known || before.Read != after.Read) {
         return false;
     }
     if (!allowPositionPerVertex && !FlatSameGeometryOrColorOnly(previous, current)) {

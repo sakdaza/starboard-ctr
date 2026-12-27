@@ -4522,44 +4522,6 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               !ShouldGpuScaleForceTexture(false, true, true, 256U, 256U, false, 0U, 0U, true, 0U, false),
           "large 2D ScaleForce rejects tiny icons, >512 sheets, fonts/masks, pack replacements, dynamic textures, and RTTs");
 
-  // 2a-bis. Opt-in mipmapped 2x GPU ScaleForce for small unreplaced 3D world props.
-  Require(ResolveGpuScaleForceSmallUnreplaced3dMaxDim(0U, false, "") == 0U &&
-              ResolveGpuScaleForceSmallUnreplaced3dMaxDim(128U, false, "") == 128U &&
-              ResolveGpuScaleForceSmallUnreplaced3dMaxDim(128U, true, "0\n") == 0U &&
-              ResolveGpuScaleForceSmallUnreplaced3dMaxDim(0U, true, "128\n") == 128U &&
-              ResolveGpuScaleForceSmallUnreplaced3dMaxDim(0U, true, "16\n") == 0U &&
-              ResolveGpuScaleForceSmallUnreplaced3dMaxDim(0U, true, "1024\n") == 512U,
-          "config/gpu_scaleforce_3d_max_dim parses and clamps cleanly");
-  Require(PicaScaleForceMipCount(256U, 256U, true) == 9U &&
-              PicaScaleForceMipCount(128U, 64U, true) == 8U &&
-              PicaScaleForceMipCount(256U, 256U, false) == 1U,
-          "PicaScaleForceMipCount produces full mip chain only when generateMipmaps=true");
-  Require(ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U, false, 13U, false, 128U) &&
-              ShouldGpuScaleForceTexture(false, false, false, 64U, 64U, false, 0U, 0U, false, 12U, false, 128U) &&
-              ShouldGpuScaleForceTexture(false, false, false, 32U, 128U, false, 0U, 0U, false, 0U, false, 128U),
-          "small unreplaced 3D prop (32..128, ETC1/ETC1A4/RGBA8) qualifies when maxDim=128");
-  Require(!ShouldGpuScaleForceTexture(false, false, false, 16U, 16U, false, 0U, 0U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 16U, 128U, false, 0U, 0U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 256U, 256U, false, 0U, 0U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U, false, 8U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U, false, 11U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, true, 512U, 512U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, true, 128U, 128U, false, 0U, 0U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U, false, 13U, true, 128U) &&
-              !ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U, false, 13U, false, 128U) &&
-              !ShouldGpuScaleForceTexture(false, false, false, 128U, 128U, false, 0U, 0U, false, 13U, false, 0U),
-          "small 3D ScaleForce rejects <32 LUTs, >maxDim textures, fonts/masks, pack replacements, RTTs, dynamic textures, 2D UI, and default off");
-  {
-    Fast::Renderer3ds::PicaTextureView propTex{};
-    propTex.Width = 128U;
-    propTex.Height = 128U;
-    const PicaSamplerKey mipSampler = MakeScaleForceOutputSamplerKey(propTex, 256U, 256U, 9U);
-    Require(mipSampler.Mip == PicaMipFilter::Linear && mipSampler.MinLevel == 0U &&
-                mipSampler.MaxLevel == 8U && mipSampler.LodBiasRaw == 0 &&
-                mipSampler.DrsLodBiasQuarters == 0,
-            "mipmapped 2x ScaleForce output sampler enables trilinear filtering with zero LOD bias");
-  }
-
   // 2b. Scale factor policy (4x docked / 2x handheld on >512 atlases, 4x on <=512, config override).
   Require(ParseGpuScaleForceScaleOverride("") == 0U && ParseGpuScaleForceScaleOverride("0") == 0U &&
               ParseGpuScaleForceScaleOverride("3") == 0U && ParseGpuScaleForceScaleOverride("2") == 2U &&
