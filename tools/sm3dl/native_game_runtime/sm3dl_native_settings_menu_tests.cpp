@@ -4956,6 +4956,27 @@ int main() {
                         kApmHandheldGpu460Ram1600,
                     "460 + Auto boosts to 460/1600 under DRS drop");
 
+            // Missing/zero GPU timestamps must NEVER falsely step Auto GPU or RAM down.
+            {
+                HandheldClockController noTsCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 400U; ++i) {
+                    Require(noTsCtrl.Update(false, 0.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331,
+                            "Auto GPU never steps down on missing/zero GPU timestamps");
+                }
+                Require(noTsCtrl.Update(false, 0.0, kBudget, true, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1600,
+                        "drsDropped still boosts RAM to 1600 MHz even without GPU timestamps");
+                for (uint32_t i = 0U; i < 1000U; ++i) {
+                    Require(noTsCtrl.Update(false, 0.0, kBudget, false, true,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1600,
+                            "Auto RAM never releases 1600 MHz on missing/zero GPU timestamps");
+                }
+            }
+
             // ResolveSwitchClockDisplayInfo & FormatSwitchClockOverlayText coverage.
             {
                 char buf[64]{};

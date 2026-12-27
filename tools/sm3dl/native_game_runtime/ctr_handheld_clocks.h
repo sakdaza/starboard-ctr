@@ -219,7 +219,8 @@ class HandheldClockController {
         }
 
         const double budget = (frameBudgetMs > 0.0) ? frameBudgetMs : (1000.0 / 60.0);
-        const double util = (gpuMs > 0.0) ? (gpuMs / budget) : 0.0;
+        const bool hasGpuSample = (gpuMs > 0.0) && (gpuMs < 1.0e6);
+        const double util = hasGpuSample ? (gpuMs / budget) : 0.0;
 
         // Manual 1600 MHz RAM requires Horizon's official 460/1600 profile.
         if (ramMode == HandheldRamMode::Mhz1600) {
@@ -256,7 +257,7 @@ class HandheldClockController {
             mGpuTier = 2U;
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
-            StepAutoRam(util, drsDropped, opaqueBlackout);
+            StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
             return CurrentConfig();
         }
 
@@ -274,7 +275,7 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             if (ramMode == HandheldRamMode::Auto) {
-                StepAutoRam(util, drsDropped, opaqueBlackout);
+                StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
             }
             return CurrentConfig();
         }
@@ -288,7 +289,7 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             if (ramMode == HandheldRamMode::Auto) {
-                StepAutoRam(util, drsDropped, opaqueBlackout);
+                StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
             }
             return CurrentConfig();
         }
@@ -322,7 +323,7 @@ class HandheldClockController {
 
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
         if (wasAt460 && ramMode == HandheldRamMode::Auto) {
-            StepAutoRam(util, drsDropped, opaqueBlackout);
+            StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
             if (mRam1600) {
                 mGpuLowFrames = 0U;
                 return CurrentConfig();
@@ -330,11 +331,11 @@ class HandheldClockController {
         }
 
         // Conservative GPU step-DOWN (460 -> 384 under < 52%, 384 -> 307 under < 48%)
-        // after >= 180 consecutive calm frames.
+        // after >= 180 consecutive calm frames with a valid GPU timestamp.
         if (mGpuTier > 0U) {
             const double downThreshold =
                 (mGpuTier == 2U) ? kGpuStepDownFrom460Fraction : kGpuStepDownFrom384Fraction;
-            if (!drsDropped && util < downThreshold) {
+            if (hasGpuSample && !drsDropped && util < downThreshold) {
                 ++mGpuLowFrames;
                 if (mGpuLowFrames >= kGpuStepDownFrames) {
                     --mGpuTier;
@@ -380,7 +381,8 @@ class HandheldClockController {
         mRamLowFrames = 0U;
     }
 
-    void StepAutoRam(double util, bool drsDropped, bool opaqueBlackout) noexcept {
+    void StepAutoRam(bool hasGpuSample, double util, bool drsDropped,
+                     bool opaqueBlackout) noexcept {
         if (!mRam1600) {
             mRamLowFrames = 0U;
             if (drsDropped) {
@@ -388,7 +390,7 @@ class HandheldClockController {
                 mRamHighFrames = 0U;
                 return;
             }
-            if (util > kRamStepUpFraction) {
+            if (hasGpuSample && util > kRamStepUpFraction) {
                 ++mRamHighFrames;
                 if (mRamHighFrames >= kRamStepUpFrames) {
                     mRam1600 = true;
@@ -402,15 +404,16 @@ class HandheldClockController {
 
         // Currently at 1600 MHz RAM: step back down to 1331 MHz only after
         // >= 900 consecutive frames under < 68% budget OR during an invisible
-        // opaqueBlackout curtain under < 72% budget.
+        // opaqueBlackout curtain under < 72% budget (never on missing GPU timing).
         mRamHighFrames = 0U;
-        if (opaqueBlackout && !drsDropped && util < kRamStepDownBlackoutFraction) {
+        if (hasGpuSample && opaqueBlackout && !drsDropped &&
+            util < kRamStepDownBlackoutFraction) {
             mRam1600 = false;
             mRamLowFrames = 0U;
             mGpuLowFrames = 0U;
             return;
         }
-        if (!drsDropped && util < kRamStepDownFraction) {
+        if (hasGpuSample && !drsDropped && util < kRamStepDownFraction) {
             ++mRamLowFrames;
             if (mRamLowFrames >= kRamStepDownFrames) {
                 mRam1600 = false;
