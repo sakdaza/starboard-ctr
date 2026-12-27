@@ -1453,11 +1453,6 @@ bool NativeA32WindowSession::RunFrame() {
   if (!fpsCounterOn) {
     fpsCounterWasOn = false;
   }
-  bool fpsPillDrawn = false;
-  bool fpsPillRight = false;
-  float fpsPillMinX = 0.0F;
-  float fpsPillMinY = 0.0F;
-  float fpsPillW = 0.0F;
   if (guiFrameActive && fpsCounterOn) {
     static Sm3dlNativeGame::FpsCounter fpsCounter;
     if (!fpsCounterWasOn || !preparationScreen.Done() || resetFpsCounterAfterResume) {
@@ -1505,17 +1500,14 @@ bool NativeA32WindowSession::RunFrame() {
     drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
                       IM_COL32(0, 0, 0, 200), fpsCounter.Text());
     drawList->AddText(font, hud.FontSize, textPos, IM_COL32(255, 244, 110, 255), fpsCounter.Text());
-    fpsPillDrawn = true;
-    fpsPillRight = fpsRight;
-    fpsPillMinX = fpsMinX;
-    fpsPillMinY = fpsMinY;
-    fpsPillW = pillW;
   }
   // config/clock_overlay: live CPU, GPU, and RAM clock speeds corner pill
   // (sys-clk measured values when present, otherwise docked stock or active
-  // official Horizon OS nn::apm handheld profile). Placed side-by-side with the
-  // FPS pill on the same bottom row when both are active so neither pill rises
-  // into game HUD elements (e.g. SM3DL Reserve Item ring / D-pad prompt).
+  // official Horizon OS nn::apm handheld profile). Placed in the opposite
+  // bottom corner from the FPS pill when both are active (bottom-right when
+  // FPS is bottom-left, bottom-left when FPS is bottom-right or off) so
+  // bottom-center HUD strips stay clear while keeping both corners below
+  // game HUDs.
   static bool hasClockPollStamp = false;
   static FastClockStamp lastClockPoll{};
   if (!clockOverlayOn) {
@@ -1553,25 +1545,22 @@ bool NativeA32WindowSession::RunFrame() {
                               : ImVec2(hud.FontSize * 14.0F, hud.FontSize);
     const float pillW = textSz.x + hud.PadX * 2.0F;
     const float pillH = hud.PillHeight;
-    float clockMinX = 0.0F;
-    float clockMinY = 0.0F;
-    if (fpsPillDrawn) {
-      clockMinX = fpsPillRight
-                      ? std::round(fpsPillMinX - hud.Gap - pillW)
-                      : std::round(fpsPillMinX + fpsPillW + hud.Gap);
-      clockMinY = fpsPillMinY;
-    } else {
-      const float avoidLeftPx =
-          (!titleProfile.FpsCounterTopLeft &&
-           titleOverlayLastResult.BottomLeftFpsAvoidWidth > 0.0F)
-              ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
-                           (static_cast<float>(height) / 720.0F))
-              : 0.0F;
-      clockMinX = std::max(hud.MarginX, avoidLeftPx);
-      clockMinY = titleProfile.FpsCounterTopLeft
-                      ? hud.MarginY
-                      : std::round(static_cast<float>(height) - hud.MarginY - bottomHudLift - pillH);
-    }
+    const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
+    const bool clockRight = (fpsPos == 1);
+    const bool clockTopLeft = (!clockRight && titleProfile.FpsCounterTopLeft);
+    const float avoidLeftPx =
+        (!clockRight && !titleProfile.FpsCounterTopLeft &&
+         titleOverlayLastResult.BottomLeftFpsAvoidWidth > 0.0F)
+            ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
+                         (static_cast<float>(height) / 720.0F))
+            : 0.0F;
+    const float clockMinX = clockRight
+                                ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
+                                : std::max(hud.MarginX, avoidLeftPx);
+    const float clockMinY = clockTopLeft
+                                ? hud.MarginY
+                                : std::round(static_cast<float>(height) - hud.MarginY -
+                                             bottomHudLift - pillH);
     const ImVec2 pMin(clockMinX, clockMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
     const float radius = pillH * 0.35F;
@@ -1594,7 +1583,7 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
     const float abFont = std::max(16.0F, static_cast<float>(height) / 20.0F);
     const int abFpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
-    const bool hasLeftCornerPillRow = (abFpsPos == 1) || (clockOverlayOn && abFpsPos != 2);
+    const bool hasLeftCornerPillRow = (abFpsPos == 1) || clockOverlayOn;
     const float fpsStack = hasLeftCornerPillRow ? (hud.PillHeight + hud.Gap) : 0.0F;
     const float abY = titleProfile.FpsCounterTopLeft
                           ? (hud.MarginY + fpsStack)

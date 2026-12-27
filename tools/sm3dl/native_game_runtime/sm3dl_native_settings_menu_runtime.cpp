@@ -5236,7 +5236,7 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                                   ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, text)
                                   : ImVec2(hud.FontSize * 6.0F, hud.FontSize);
         const bool hasBottomLeftPillRow =
-            (state.FpsCounterPosition == 1) || (state.ClockOverlay && state.FpsCounterPosition != 2);
+            (state.FpsCounterPosition == 1) || state.ClockOverlay;
         const float stackY = (overlayTopLeft ? 0.0F : bottomHudLift) +
                              (hasBottomLeftPillRow ? (hud.PillHeight + hud.Gap) : 0.0F);
         const float pMinY = overlayTopLeft

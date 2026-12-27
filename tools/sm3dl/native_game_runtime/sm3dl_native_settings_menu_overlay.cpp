@@ -407,7 +407,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         pMinX = hud.MarginX;
         pMinY = hud.MarginY;
     } else if (snap.FpsCounterPosition == 2) {
-        // Clock pill sits side-by-side left of the FPS pill on the same row.
+        // FPS pill occupies bottom-right (clock pill sits opposite at bottom-left).
         pMinX = std::round(w - hud.MarginX - pillW);
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
     } else {
@@ -820,8 +820,10 @@ void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
     }
 
     const ImVec2 baseTextSz = font->CalcTextSizeA(baseFontSz, FLT_MAX, 0.0F, labelText);
+    const bool hasBottomRightPill =
+        (snap.FpsCounterPosition == 2) || (snap.ClockOverlay && snap.FpsCounterPosition == 1);
     const auto layout = StarboardCtr::ComputeCutsceneSkipPillLayout(
-        w, h, baseTextSz.x, alpha, snap.FpsCounterPosition == 2,
+        w, h, baseTextSz.x, alpha, hasBottomRightPill,
         hud.PillHeight, hud.MarginY, hud.Gap);
     if (!layout.Valid()) {
         ov.CutsceneSkipPill = {};
