@@ -412,7 +412,10 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         pMinY = std::round(h - hud.MarginY - hud.PillHeight - hud.Gap - pillH);
     } else {
         float blStack = 0.0F;
-        if (snap.FpsCounterPosition == 1 || snap.ClockOverlay) blStack += hud.PillHeight + hud.Gap;
+        if (snap.FpsCounterPosition == 1 ||
+            ClockOverlayOnBottomLeft(snap.ClockOverlay, snap.FpsCounterPosition)) {
+            blStack += hud.PillHeight + hud.Gap;
+        }
         if (snap.GpuTime) blStack += hud.PillHeight + hud.Gap;
         pMinX = hud.MarginX;
         pMinY = std::round(h - hud.MarginY - blStack - pillH);
@@ -821,7 +824,8 @@ void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
 
     const ImVec2 baseTextSz = font->CalcTextSizeA(baseFontSz, FLT_MAX, 0.0F, labelText);
     const bool hasBottomRightPill =
-        (snap.FpsCounterPosition == 2) || (snap.ClockOverlay && snap.FpsCounterPosition == 1);
+        (snap.FpsCounterPosition == 2) ||
+        ClockOverlayOnBottomRight(snap.ClockOverlay, snap.FpsCounterPosition);
     const auto layout = StarboardCtr::ComputeCutsceneSkipPillLayout(
         w, h, baseTextSz.x, alpha, hasBottomRightPill,
         hud.PillHeight, hud.MarginY, hud.Gap);

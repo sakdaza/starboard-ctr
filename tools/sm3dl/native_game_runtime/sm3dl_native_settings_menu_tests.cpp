@@ -5240,6 +5240,20 @@ int main() {
                             hostLive.RamMhz == -1 && !hostLive.Real,
                         "non-Switch ReadSwitchClockLiveReading returns empty reading");
                 FormatSwitchClockOverlayText(docked, nullptr, 0U);
+
+                // Clock pill corner placement: bottom-right when FPS is Off (0)
+                // or Bottom-Left (1); shifts to bottom-left only when FPS is
+                // Bottom-Right (2).
+                Require(!ClockOverlayOnBottomRight(false, 0) && !ClockOverlayOnBottomLeft(false, 0) &&
+                            !ClockOverlayOnBottomRight(false, 1) && !ClockOverlayOnBottomLeft(false, 1) &&
+                            !ClockOverlayOnBottomRight(false, 2) && !ClockOverlayOnBottomLeft(false, 2),
+                        "disabled clock overlay occupies neither corner");
+                Require(ClockOverlayOnBottomRight(true, 0) && !ClockOverlayOnBottomLeft(true, 0),
+                        "standalone clock overlay defaults to bottom-right");
+                Require(ClockOverlayOnBottomRight(true, 1) && !ClockOverlayOnBottomLeft(true, 1),
+                        "clock overlay sits bottom-right opposite bottom-left FPS pill");
+                Require(!ClockOverlayOnBottomRight(true, 2) && ClockOverlayOnBottomLeft(true, 2),
+                        "clock overlay shifts to bottom-left opposite bottom-right FPS pill");
             }
         }
 

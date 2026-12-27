@@ -1503,11 +1503,10 @@ bool NativeA32WindowSession::RunFrame() {
   }
   // config/clock_overlay: live CPU, GPU, and RAM clock speeds corner pill
   // (sys-clk measured values when present, otherwise docked stock or active
-  // official Horizon OS nn::apm handheld profile). Placed in the opposite
-  // bottom corner from the FPS pill when both are active (bottom-right when
-  // FPS is bottom-left, bottom-left when FPS is bottom-right or off) so
-  // bottom-center HUD strips stay clear while keeping both corners below
-  // game HUDs.
+  // official Horizon OS nn::apm handheld profile). Placed in the bottom-right
+  // corner by default (when FPS is off or bottom-left) so bottom-left game HUD
+  // slots stay clear, shifting to bottom-left only when FPS occupies
+  // bottom-right.
   static bool hasClockPollStamp = false;
   static FastClockStamp lastClockPoll{};
   if (!clockOverlayOn) {
@@ -1546,7 +1545,7 @@ bool NativeA32WindowSession::RunFrame() {
     const float pillW = textSz.x + hud.PadX * 2.0F;
     const float pillH = hud.PillHeight;
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
-    const bool clockRight = (fpsPos == 1);
+    const bool clockRight = Sm3dlNativeGame::ClockOverlayOnBottomRight(true, fpsPos);
     const bool clockTopLeft = (!clockRight && titleProfile.FpsCounterTopLeft);
     const float avoidLeftPx =
         (!clockRight && !titleProfile.FpsCounterTopLeft &&
@@ -1583,7 +1582,8 @@ bool NativeA32WindowSession::RunFrame() {
         Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
     const float abFont = std::max(16.0F, static_cast<float>(height) / 20.0F);
     const int abFpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
-    const bool hasLeftCornerPillRow = (abFpsPos == 1) || clockOverlayOn;
+    const bool hasLeftCornerPillRow =
+        (abFpsPos == 1) || Sm3dlNativeGame::ClockOverlayOnBottomLeft(clockOverlayOn, abFpsPos);
     const float fpsStack = hasLeftCornerPillRow ? (hud.PillHeight + hud.Gap) : 0.0F;
     const float abY = titleProfile.FpsCounterTopLeft
                           ? (hud.MarginY + fpsStack)

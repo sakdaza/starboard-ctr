@@ -548,4 +548,19 @@ inline void FormatSwitchClockOverlayText(
                   info.CpuMhz, info.GpuMhz, info.RamMhz);
 }
 
+// Corner placement policy for the live clock speeds pill:
+// - Bottom-right by default when the FPS counter is Off (0) or Bottom-Left (1)
+//   so bottom-left HUD items (e.g. reserve-item slots) stay completely clear.
+// - Shifts opposite to bottom-left only when the FPS counter occupies
+//   Bottom-Right (2).
+[[nodiscard]] constexpr bool ClockOverlayOnBottomRight(
+    bool clockOverlayOn, int fpsCounterPosition) noexcept {
+    return clockOverlayOn && (fpsCounterPosition != 2);
+}
+
+[[nodiscard]] constexpr bool ClockOverlayOnBottomLeft(
+    bool clockOverlayOn, int fpsCounterPosition) noexcept {
+    return clockOverlayOn && (fpsCounterPosition == 2);
+}
+
 } // namespace Sm3dlNativeGame
