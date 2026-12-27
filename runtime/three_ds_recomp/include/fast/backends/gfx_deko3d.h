@@ -71,6 +71,10 @@ inline std::atomic<bool>& GpuScaleForceLargeUnreplaced2dFlag() noexcept {
     static std::atomic<bool> enabled{false};
     return enabled;
 }
+inline std::atomic<uint32_t>& GpuScaleForceSmallUnreplaced3dMaxDimAtom() noexcept {
+    static std::atomic<uint32_t> maxDim{0U};
+    return maxDim;
+}
 inline std::atomic<bool>& GpuScaleForceDynamicDirtyActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
@@ -268,6 +272,16 @@ inline void SetGpuScaleForceLargeUnreplaced2d(bool enabled) noexcept {
 
 [[nodiscard]] inline bool GpuScaleForceLargeUnreplaced2d() noexcept {
     return detail::GpuScaleForceLargeUnreplaced2dFlag().load(std::memory_order_acquire);
+}
+
+// Title opt-in max dimension (0 = off, e.g. 128) for one-shot static mipmapped
+// 2x GPU xBRZ ScaleForce upscaling of small unreplaced 3D world props.
+inline void SetGpuScaleForceSmallUnreplaced3dMaxDim(uint32_t maxDim) noexcept {
+    detail::GpuScaleForceSmallUnreplaced3dMaxDimAtom().store(maxDim, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint32_t GpuScaleForceSmallUnreplaced3dMaxDim() noexcept {
+    return detail::GpuScaleForceSmallUnreplaced3dMaxDimAtom().load(std::memory_order_acquire);
 }
 
 // Live status set by Deko3D when the incremental dirty-tile dynamic atlas path

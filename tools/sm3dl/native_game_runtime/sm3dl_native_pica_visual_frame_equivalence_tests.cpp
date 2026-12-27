@@ -1424,6 +1424,127 @@ int main(int argc, char** argv) {
             "a matching or sampling path was never exercised");
     TestSyntheticLightingRevisionMemo();
     TestNonNw4cFlatOrthoUvGuard();
+    // 2D ortho UI card sliding horizontally across frames N -> N+1 without
+    // CtrSingleScreenComposer (draw.State.FlatRows.Known == false): static
+    // vertex-program taint resolves PositionOnly rows so translation blends
+    // smoothly at alpha = 0.5 on both top (480x400) and dedicated lower
+    // (240x320) screens while UV uniform rows stay crisp and unblended.
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+        SetSm3dlPicaVisualWeakPairPolicy(1);
+        auto slideProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        slideProg->OutputSemantics[0] = {0U, 0U};  // PosX -> o0.x
+        slideProg->OutputSemantics[1] = {0U, 1U};  // PosY -> o0.y
+        slideProg->OutputSemantics[2] = {0U, 2U};  // PosZ -> o0.z
+        slideProg->OutputSemantics[3] = {0U, 3U};  // PosW -> o0.w
+        slideProg->OutputSemantics[12] = {1U, 0U}; // TexCoord0U -> o1.x
+        slideProg->OutputSemantics[13] = {1U, 1U}; // TexCoord0V -> o1.y
+        // Swizzle descriptors: identity src1/src2 swizzle (0x1B = xyzw) with
+        // single-component dest masks for o0.x/y/z/w and xy for o1.xy.
+        const auto makeDesc = [](uint32_t destMask) -> uint32_t {
+            return (destMask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        };
+        slideProg->SwizzleWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            makeDesc(0x8U), // desc 0: .x
+            makeDesc(0x4U), // desc 1: .y
+            makeDesc(0x2U), // desc 2: .z
+            makeDesc(0x1U), // desc 3: .w
+            makeDesc(0xCU), // desc 4: .xy
+        });
+        const auto dp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2, uint32_t desc) -> uint32_t {
+            return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) |
+                   ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+        };
+        const auto addOp = [](uint32_t dest, uint32_t cRow, uint32_t src2, uint32_t desc) -> uint32_t {
+            return (0x00U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) |
+                   ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+        };
+        // o0 = dp4(c16..c19, v0); o1.xy = c10.xy + v1.xy; end
+        slideProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            dp4(0U, 16U, 0U, 0U),
+            dp4(0U, 17U, 0U, 1U),
+            dp4(0U, 18U, 0U, 2U),
+            dp4(0U, 19U, 0U, 3U),
+            addOp(1U, 10U, 1U, 4U),
+            0x22U << 26U,
+        });
+        const auto makeSlideCard = [&](uint64_t subId, uint64_t vkey, uint64_t fkey,
+                                       uint32_t fbW, uint32_t fbH, float txClip, float uvOff) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = subId;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+            plan.VertexShader.StateKey = vkey;
+            plan.FragmentShader.StateKey = fkey;
+            plan.VertexShader.TemporalProgram = slideProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = (fbH == 320U) ? (kTopColor + 0x200000U) : kTopColor;
+            plan.State.Framebuffer.Width = fbW;
+            plan.State.Framebuffer.Height = fbH;
+            plan.State.Viewport.HalfWidth = static_cast<float>(fbW) * 0.5F;
+            plan.State.Viewport.HalfHeight = static_cast<float>(fbH) * 0.5F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.Viewport.WidePlacement = 2U;
+            plan.State.OutputMerger.ColorWriteMask = 0x0FU;
+            plan.State.OutputMerger.Depth.TestEnabled = false;
+            plan.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+            plan.State.FlatRows.Known = false;
+            plan.VertexCount = 4U;
+            struct CardVert { float x, y, z, w, u, v; };
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(CardVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(4U * sizeof(CardVert));
+            for (size_t i = 0U; i < 4U; ++i) {
+                CardVert vert{(i % 2U == 0U ? 0.0F : 64.0F), (i < 2U ? 0.0F : 32.0F), 0.0F, 1.0F,
+                              (i % 2U == 0U ? 0.0F : 1.0F), (i < 2U ? 0.0F : 1.0F)};
+                std::memcpy(vb.Bytes.data() + i * sizeof(CardVert), &vert, sizeof(CardVert));
+            }
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 4U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 16U});
+            auto& fl = plan.VertexShader.Uniforms.Floats;
+            // Ortho matrix at c16..c19 with horizontal slide in c17[3] (1/200 px scale -> +0.10 = +20 px).
+            fl[16U] = {0.0F, -1.0F / 120.0F, 0.0F, 1.0F};
+            fl[17U] = {1.0F / 200.0F, 0.0F, 0.0F, txClip};
+            fl[18U] = {0.0F, 0.0F, -1.0F, 0.0F};
+            fl[19U] = {0.0F, 0.0F, 0.0F, 1.0F};
+            fl[10U] = {uvOff, 0.0F, 0.0F, 0.0F};
+            return plan;
+        };
+
+        Sm3dlPicaVisualFrame fPrev, fCur;
+        fPrev.Sequence = 901U;
+        fCur.Sequence = 902U;
+        fPrev.TopTransfer.InputPhysicalAddress = kTopColor;
+        fCur.TopTransfer.InputPhysicalAddress = kTopColor;
+        // Draw 0: top screen (480x400) UI card sliding from -0.60 -> -0.50 (+20 px), UV stepping 0.0 -> 0.25.
+        fPrev.Draws.push_back(makeSlideCard(1U, 5001U, 6001U, 480U, 400U, -0.60F, 0.0F));
+        fCur.Draws.push_back(makeSlideCard(101U, 5001U, 6001U, 480U, 400U, -0.50F, 0.25F));
+        // Draw 1: dedicated lower screen (240x320) UI card sliding from -0.40 -> -0.30 (+20 px).
+        fPrev.Draws.push_back(makeSlideCard(2U, 5002U, 6002U, 240U, 320U, -0.40F, 0.0F));
+        fCur.Draws.push_back(makeSlideCard(102U, 5002U, 6002U, 240U, 320U, -0.30F, 0.50F));
+
+        Sm3dlPicaPreparedVisualTransition prep;
+        Require(prep.Prepare(fPrev, fCur), "slide-in transition prepare failed");
+        Sm3dlPicaVisualFrameViewSample mid;
+        Require(prep.Sample(fPrev, fCur, 0.5F, mid, nullptr), "slide-in transition sample failed");
+        const auto readRow = [&](size_t idx, size_t row, size_t comp) {
+            const auto& v = mid.Draws[idx];
+            const auto& fl = v.VertexUniforms ? v.VertexUniforms->Floats : v.BasePlan->VertexShader.Uniforms.Floats;
+            return fl[row][comp];
+        };
+        Require(std::fabs(readRow(0U, 17U, 3U) - (-0.55F)) < 1.0e-4F,
+                "top 2D ortho UI slide-in must interpolate smoothly at alpha=0.5 without CtrSingleScreenComposer");
+        Require(std::fabs(readRow(0U, 10U, 0U) - 0.25F) < 1.0e-4F,
+                "top 2D ortho UI UV uniform row must remain unblended");
+        Require(std::fabs(readRow(1U, 17U, 3U) - (-0.35F)) < 1.0e-4F,
+                "lower 240x320 2D ortho UI slide-in must interpolate smoothly at alpha=0.5");
+        Require(std::fabs(readRow(1U, 10U, 0U) - 0.50F) < 1.0e-4F,
+                "lower 2D ortho UI UV uniform row must remain unblended");
+        SetSm3dlPicaVisualWeakPairPolicy(-1);
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    }
     TestNonNw4cCameraCutDetection();
     TestWarmShaderStateMapPlanLookup();
     std::puts("sm3dl_native_pica_visual_frame_equivalence_tests: ok");

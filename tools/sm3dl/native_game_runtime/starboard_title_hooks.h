@@ -500,6 +500,12 @@ struct TitleHooks {
     // tiny HUD icons, dynamic textures, render targets, or HD pack replacements.
     // Off by default; runtime config/gpu_scaleforce_2d ("0"/"1") can override.
     bool GpuScaleForceLargeUnreplaced2d = false;
+    // Optional opt-in maximum dimension (e.g. 128) for one-shot static mipmapped
+    // 2x GPU xBRZ ScaleForce upscaling of small unreplaced 3D world prop textures
+    // (min(w,h) >= 32, max(w,h) <= cap, excluding fonts/masks, dynamic textures,
+    // render targets, and HD pack replacements). 0 = off; runtime
+    // config/gpu_scaleforce_3d_max_dim can override.
+    uint32_t GpuScaleForceSmallUnreplaced3dMaxDim = 0U;
     // Optional sub-tile HD pack compositing rules for dynamically rewritten
     // VRAM atlases. Titles may populate this statically or call
     // Fast::Deko3d::SetDynamicAtlasSubTileReplacements() after RomFS mount.

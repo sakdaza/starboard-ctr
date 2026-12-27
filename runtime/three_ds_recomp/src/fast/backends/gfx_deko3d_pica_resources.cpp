@@ -453,6 +453,16 @@ bool PicaResources::Init(Device& device) {
                 ResolveGpuScaleForceLargeUnreplaced2d(gpuScaleForceLarge2dDefault, true, line);
         }
     }
+    const uint32_t gpuScaleForceSmall3dDefault = GpuScaleForceSmallUnreplaced3dMaxDim();
+    if (ConfigFilePresent("gpu_scaleforce_3d_max_dim")) {
+        if (std::ifstream sf3dCfg(SwitchPath("config/gpu_scaleforce_3d_max_dim")); sf3dCfg) {
+            std::string line;
+            std::getline(sf3dCfg, line);
+            mGpuScaleForceSmall3dConfigPresent = true;
+            mGpuScaleForceSmall3dConfigValue =
+                ResolveGpuScaleForceSmallUnreplaced3dMaxDim(gpuScaleForceSmall3dDefault, true, line);
+        }
+    }
     mGpuScaleForceScaleOverride = 0U;
     if (ConfigFilePresent("gpu_scaleforce_scale")) {
         if (std::ifstream sfScaleCfg(SwitchPath("config/gpu_scaleforce_scale")); sfScaleCfg) {
@@ -1513,8 +1523,14 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mGpuScaleForceConfigPresent ? mGpuScaleForceConfigValue : GpuScaleForceWorldTextures();
     const bool gpuScaleForceLarge2dWanted =
         mGpuScaleForceLarge2dConfigPresent ? mGpuScaleForceLarge2dConfigValue : GpuScaleForceLargeUnreplaced2d();
+    const uint32_t gpuScaleForceSmall3dWanted =
+        mGpuScaleForceSmall3dConfigPresent ? mGpuScaleForceSmall3dConfigValue : GpuScaleForceSmallUnreplaced3dMaxDim();
     mFrameGpuScaleForceActive = mGpuScaleForceShadersReady && gpuScaleForceWanted;
     mFrameGpuScaleForceLarge2dActive = mGpuScaleForceShadersReady && gpuScaleForceLarge2dWanted;
+    mFrameGpuScaleForceSmall3dMaxDim =
+        (mGpuScaleForceShadersReady && gpuScaleForceSmall3dWanted >= kPicaScaleForceSmall3dMinDim)
+            ? std::min(gpuScaleForceSmall3dWanted, kPicaScaleForceSmall3dMaxDimCap)
+            : 0U;
     SetGpuScaleForceDynamicDirtyActive(mFrameGpuScaleForceActive);
     mFrameWorldUpscaleActive =
         mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
@@ -1921,10 +1937,12 @@ void PicaResources::TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey&
     mStats.TextureBytes = mTextureBytes;
 }
 
-bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight) {
+bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
+                                           uint32_t mipLevels) {
     if (mDevice == nullptr || dstWidth == 0U || dstHeight == 0U) {
         return false;
     }
+    const uint32_t clampedMips = std::clamp<uint32_t>(mipLevels, 1U, kMaxPicaMipLevels);
     DkImageLayoutMaker maker;
     dkImageLayoutMakerDefaults(&maker, mDevice->Handle());
     // Uncompressed RGBA8 render target + 2D engine usage (strictly no
@@ -1933,8 +1951,8 @@ bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t ds
     maker.format = DkImageFormat_RGBA8_Unorm;
     maker.dimensions[0] = dstWidth;
     maker.dimensions[1] = dstHeight;
-    maker.mipLevels = 1U;
-    if (PicaDekoTileHeightShift(dstHeight) != PicaDekoDefaultTileHeightShift(dstHeight)) {
+    maker.mipLevels = clampedMips;
+    if (clampedMips == 1U && PicaDekoTileHeightShift(dstHeight) != PicaDekoDefaultTileHeightShift(dstHeight)) {
         maker.flags |= DkImageFlags_CustomTileSize;
         maker.tileSize = static_cast<DkTileSize>(PicaDekoTileHeightShift(dstHeight));
     }
@@ -1960,14 +1978,15 @@ bool PicaResources::CreateScaleForceTarget(ScaleForceTarget& target, uint32_t ds
     WriteImageDescriptor(target.ImageSlot, target.Image);
     target.DstWidth = dstWidth;
     target.DstHeight = dstHeight;
+    target.MipLevels = clampedMips;
     target.Bytes = target.Allocation.Slab.Valid()
                        ? target.Allocation.Slab.Size
                        : AlignUp(static_cast<uint32_t>(size), DK_MEMBLOCK_ALIGNMENT);
     return true;
 }
 
-bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
-                                                     DkImageView& outView) const noexcept {
+bool PicaResources::BuildPendingScaleForceMipView(const PendingScaleForceJob& job, uint32_t mipLevel,
+                                                  DkImageView& outView) const noexcept {
     const ScaleForceTarget* target = nullptr;
     if (job.IsDynamicSlot) {
         if (job.DynamicSlotIndex >= kPicaScaleForceDynamicMaxSlots) {
@@ -1981,13 +2000,19 @@ bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob&
         }
         target = &found->second;
     }
-    if (!target->Allocation.Valid() || target->DstWidth != job.DstWidth || target->DstHeight != job.DstHeight) {
+    if (!target->Allocation.Valid() || target->DstWidth != job.DstWidth || target->DstHeight != job.DstHeight ||
+        mipLevel >= target->MipLevels) {
         return false;
     }
     dkImageViewDefaults(&outView, &target->Image);
-    outView.mipLevelOffset = 0U;
+    outView.mipLevelOffset = mipLevel;
     outView.mipLevelCount = 1U;
     return true;
+}
+
+bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
+                                                     DkImageView& outView) const noexcept {
+    return BuildPendingScaleForceMipView(job, 0U, outView);
 }
 
 bool PicaResources::BuildDynamicSourceView(size_t slotIndex, DkImageView& outView) const noexcept {
@@ -2934,7 +2959,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                                    uint32_t srcImageSlot, uint64_t packSourceId,
                                                    bool colorTransformMatched, bool isReplacement, bool addrDynamic,
-                                                   uint64_t** outLastUsedFrame) {
+                                                   uint64_t** outLastUsedFrame, uint32_t forcedScale,
+                                                   bool generateMipmaps) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -2944,16 +2970,19 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         return 0U;
     }
     const uint32_t scale =
-        ResolveGpuScaleForceFactor(view.Width, view.Height, mDocked, mGpuScaleForceScaleOverride);
+        forcedScale > 0U ? forcedScale
+                         : ResolveGpuScaleForceFactor(view.Width, view.Height, mDocked, mGpuScaleForceScaleOverride);
     const uint32_t dstW = static_cast<uint32_t>(view.Width) * scale;
     const uint32_t dstH = static_cast<uint32_t>(view.Height) * scale;
+    const uint32_t mipLevels = PicaScaleForceMipCount(dstW, dstH, generateMipmaps);
     const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
     const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
-    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH);
+    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH, mipLevels);
     const bool useDynamicPool =
-        view.Width > kPicaScaleForceDynamicDimThreshold || view.Height > kPicaScaleForceDynamicDimThreshold ||
-        (addrDynamic && !isReplacement &&
-         static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
+        !generateMipmaps &&
+        (view.Width > kPicaScaleForceDynamicDimThreshold || view.Height > kPicaScaleForceDynamicDimThreshold ||
+         (addrDynamic && !isReplacement &&
+          static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U));
 
     if (useDynamicPool) {
         DkImageLayoutMaker sizeMaker;
@@ -3083,7 +3112,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
     const PicaScaleForceStaticKey staticKey{
         contentHash, packSourceId, view.Width, view.Height, view.NativeFormat, wrapFlags,
-        static_cast<uint8_t>(scale),
+        static_cast<uint8_t>(scale), static_cast<uint8_t>(mipLevels),
     };
     if (const auto found = mScaleForceStatic.find(staticKey); found != mScaleForceStatic.end()) {
         ScaleForceTarget& entry = found->second;
@@ -3098,6 +3127,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             job.SrcHeight = view.Height;
             job.DstWidth = dstW;
             job.DstHeight = dstH;
+            job.MipLevels = entry.MipLevels;
             job.IsDynamicSlot = false;
             job.StaticKey = staticKey;
             mPendingScaleForceJobs.push_back(std::move(job));
@@ -3111,7 +3141,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         return dkMakeTextureHandle(entry.ImageSlot, SamplerSlot(outSamplerKey));
     }
 
-    const uint64_t estBytes = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
+    const uint64_t baseBytes = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
+    const uint64_t estBytes = mipLevels > 1U ? ((baseBytes * 4ULL) / 3ULL) : baseBytes;
     if (mScaleForceStaticBytes + estBytes > kPicaScaleForceStaticBudgetBytes ||
         mScaleForceStatic.size() >= kPicaScaleForceStaticMaxEntries) {
         EvictScaleForceStatic();
@@ -3126,7 +3157,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     if (!emplaced) {
         return 0U;
     }
-    if (!CreateScaleForceTarget(inserted->second, dstW, dstH)) {
+    if (!CreateScaleForceTarget(inserted->second, dstW, dstH, mipLevels)) {
         mScaleForceStatic.erase(inserted);
         return 0U;
     }
@@ -3144,6 +3175,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     job.SrcHeight = view.Height;
     job.DstWidth = dstW;
     job.DstHeight = dstH;
+    job.MipLevels = mipLevels;
     job.IsDynamicSlot = false;
     job.StaticKey = staticKey;
     mPendingScaleForceJobs.push_back(std::move(job));
@@ -3167,9 +3199,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool unsupportedWrap = (wrapS == PicaWrap::Unsupported || wrapT == PicaWrap::Unsupported);
     const bool allowLargeUnreplaced2d =
         mFrameGpuScaleForceLarge2dActive && levels == 1U && view.MinMipLevel == 0U && !unsupportedWrap;
+    const uint32_t allowSmallUnreplaced3dMaxDim =
+        (!mFrameGpuScaleForceActive && view.MinMipLevel == 0U && !unsupportedWrap)
+            ? mFrameGpuScaleForceSmall3dMaxDim
+            : 0U;
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false);
+        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false,
+        allowSmallUnreplaced3dMaxDim);
+    const bool smallUnreplaced3dScaleForce =
+        wantGpuScaleForceBase && !is2dUi && !mFrameGpuScaleForceActive && allowSmallUnreplaced3dMaxDim > 0U;
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
     if (mFrameUiUpscaleActive && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
@@ -3216,7 +3255,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool trackMediumScaleForceDynamic =
         wantGpuScaleForceBase && view.PhysicalAddress != 0U && view.Width <= kPicaScaleForceDynamicDimThreshold &&
         view.Height <= kPicaScaleForceDynamicDimThreshold &&
-        (is2dUi || static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
+        (is2dUi || smallUnreplaced3dScaleForce ||
+         static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
     if (isWorldUpscale || trackMediumScaleForceDynamic) {
         auto& stability = mAddressStability[addrKey];
         ObservePicaAddressStability(stability, contentHash, mFrame);
@@ -3250,13 +3290,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         return replHandle;
     };
     auto maybeScaleForceNative = [&](Texture& nativeTex, DkResHandle nativeHandle) -> DkResHandle {
-        if (wantGpuScaleForceBase && !(is2dUi && worldAddrDynamic) &&
+        if (wantGpuScaleForceBase && !((is2dUi || smallUnreplaced3dScaleForce) && worldAddrDynamic) &&
             !(packActive && nativeTex.PackPending) &&
             nativeTex.ImageSlot != kFallbackColorImage) {
             uint64_t* sfLastUsed = nullptr;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
-                    /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed)) {
+                    /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed,
+                    smallUnreplaced3dScaleForce ? 2U : 0U, smallUnreplaced3dScaleForce)) {
                 InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed);
                 return sfHandle;
             }
@@ -5350,7 +5391,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         const bool is2dUi =
             (need2dUiClass ||
              ((mFrameUiUpscaleActive || mFrameTexturePackActive || mFrameGpuScaleForceActive ||
-               mFrameGpuScaleForceLarge2dActive) &&
+               mFrameGpuScaleForceLarge2dActive || mFrameGpuScaleForceSmall3dMaxDim > 0U) &&
               !draw.Textures.empty()))
                 ? Is2dUiOrArtworkDraw(draw)
                 : false;

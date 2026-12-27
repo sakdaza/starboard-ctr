@@ -344,6 +344,7 @@ class PicaResources {
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
+        uint32_t MipLevels = 1U;
         bool IsDynamicSlot = false;
         bool SkipUpscale = false;
         bool SeedBlitFromDynamicSource = false;
@@ -367,6 +368,8 @@ class PicaResources {
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
                                                         DkImageView& outView) const noexcept;
+    [[nodiscard]] bool BuildPendingScaleForceMipView(const PendingScaleForceJob& job, uint32_t mipLevel,
+                                                     DkImageView& outView) const noexcept;
     [[nodiscard]] bool BuildDynamicSourceView(size_t slotIndex, DkImageView& outView) const noexcept;
     [[nodiscard]] bool BuildSubTilePackView(const PendingSubTilePackKey& packKey,
                                             DkImageView& outView) const noexcept;
@@ -465,6 +468,7 @@ class PicaResources {
         uint32_t ImageSlot = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
+        uint32_t MipLevels = 1U;
         uint64_t Bytes = 0U;
         uint64_t LastUsedFrame = 0U;
         bool ColorTransformMatched = false;
@@ -730,7 +734,8 @@ class PicaResources {
                                   Texture** storedOut = nullptr);
     DkResHandle UploadUpscaledResult(const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
                                      const Sm3dl::PicaUiUpscaleResult& upscaled, Texture** storedOut = nullptr);
-    bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight);
+    bool CreateScaleForceTarget(ScaleForceTarget& target, uint32_t dstWidth, uint32_t dstHeight,
+                                uint32_t mipLevels = 1U);
     void DestroyScaleForceTarget(ScaleForceTarget& target) noexcept;
     void RetireScaleForceTarget(ScaleForceTarget& target, uint64_t retiredFrame);
     bool CreateDynamicSourceImage(ScaleForceDynamicSource& source, uint32_t srcWidth, uint32_t srcHeight);
@@ -750,7 +755,8 @@ class PicaResources {
                                                 bool allowColdPackProbe = false);
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
-                                        bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame);
+                                        bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
+                                        uint32_t forcedScale = 0U, bool generateMipmaps = false);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -853,11 +859,14 @@ class PicaResources {
     bool mFrameWorldUpscaleActive = false;     // per-frame snapshot of mFrameUiUpscaleActive && title opt-in
     bool mFrameGpuScaleForceActive = false;    // per-frame snapshot of GPU 2-pass ScaleForce world texture upscaling
     bool mFrameGpuScaleForceLarge2dActive = false; // per-frame snapshot of static GPU ScaleForce on large 2D art
+    uint32_t mFrameGpuScaleForceSmall3dMaxDim = 0U; // per-frame snapshot of static mipmapped 2x ScaleForce on small 3D props
     bool mGpuScaleForceShadersReady = false;   // scanout_vsh + scaleforce force/apply loaded in ShaderStore
     bool mGpuScaleForceConfigPresent = false;  // config/gpu_scaleforce file exists
     bool mGpuScaleForceConfigValue = false;    // parsed config/gpu_scaleforce override ("0"/"1")
     bool mGpuScaleForceLarge2dConfigPresent = false; // config/gpu_scaleforce_2d file exists
     bool mGpuScaleForceLarge2dConfigValue = false;   // parsed config/gpu_scaleforce_2d override ("0"/"1")
+    bool mGpuScaleForceSmall3dConfigPresent = false; // config/gpu_scaleforce_3d_max_dim file exists
+    uint32_t mGpuScaleForceSmall3dConfigValue = 0U;  // parsed config/gpu_scaleforce_3d_max_dim override
     uint32_t mGpuScaleForceScaleOverride = 0U; // config/gpu_scaleforce_scale override (0=auto, 2, 4)
     bool mDocked = false;                      // Switch docked vs handheld mode for ScaleForce scale selection
     bool mFrameTexturePackActive = false;      // per-frame snapshot of TexturePackActive()

@@ -3200,6 +3200,52 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
 
 inline constexpr uint32_t kPicaScaleForceLarge2dMinDim = 128U;
 inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
+inline constexpr uint32_t kPicaScaleForceSmall3dMinDim = 32U;
+inline constexpr uint32_t kPicaScaleForceSmall3dMaxDimCap = 512U;
+
+[[nodiscard]] constexpr uint32_t ResolveGpuScaleForceSmallUnreplaced3dMaxDim(
+    uint32_t titleHookDefault, bool configPresent, std::string_view configText) noexcept {
+    const uint32_t clampedDefault =
+        (titleHookDefault >= kPicaScaleForceSmall3dMinDim &&
+         titleHookDefault <= kPicaScaleForceSmall3dMaxDimCap)
+            ? titleHookDefault
+            : 0U;
+    if (!configPresent) {
+        return clampedDefault;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(configText);
+    if (trimmed.empty()) {
+        return clampedDefault;
+    }
+    uint32_t parsed = 0U;
+    for (const char ch : trimmed) {
+        if (ch < '0' || ch > '9') {
+            return clampedDefault;
+        }
+        parsed = parsed * 10U + static_cast<uint32_t>(ch - '0');
+        if (parsed > kPicaScaleForceSmall3dMaxDimCap) {
+            return kPicaScaleForceSmall3dMaxDimCap;
+        }
+    }
+    if (parsed == 0U) {
+        return 0U;
+    }
+    return parsed >= kPicaScaleForceSmall3dMinDim ? parsed : 0U;
+}
+
+[[nodiscard]] constexpr uint32_t PicaScaleForceMipCount(uint32_t dstWidth, uint32_t dstHeight,
+                                                        bool generateMipmaps) noexcept {
+    if (!generateMipmaps || dstWidth == 0U || dstHeight == 0U) {
+        return 1U;
+    }
+    uint32_t dim = dstWidth > dstHeight ? dstWidth : dstHeight;
+    uint32_t levels = 1U;
+    while (dim > 1U && levels < kMaxPicaMipLevels) {
+        dim >>= 1U;
+        ++levels;
+    }
+    return levels;
+}
 
 // PICA200 single- and two-channel font/glyph/mask formats (LA8=5, L8=7, A8=8,
 // LA4=9, L4=10, A4=11) stay on the alpha-aware UI upscaler and never run GPU
@@ -3209,6 +3255,23 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
            nativeFormat == 9U || nativeFormat == 10U || nativeFormat == 11U;
 }
 
+// Opt-in one-shot static mipmapped 2x GPU ScaleForce for small unreplaced 3D
+// world prop textures: min(w,h) >= 32 and max(w,h) <= small3dMaxDim, strictly
+// excluding fonts/masks, render targets, dynamic textures, and HD replacements.
+[[nodiscard]] constexpr bool IsSmallUnreplaced3dScaleForceEligible(
+    uint32_t small3dMaxDim, bool is2dUi, bool isRenderTarget,
+    uint32_t nativeWidth, uint32_t nativeHeight,
+    bool hasReplacement, uint8_t nativeFormat, bool isDynamic) noexcept {
+    if (is2dUi || isRenderTarget || hasReplacement || isDynamic ||
+        small3dMaxDim < kPicaScaleForceSmall3dMinDim ||
+        IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
+        return false;
+    }
+    const uint32_t minDim = nativeWidth < nativeHeight ? nativeWidth : nativeHeight;
+    const uint32_t maxDim = nativeWidth > nativeHeight ? nativeWidth : nativeHeight;
+    return minDim >= kPicaScaleForceSmall3dMinDim && maxDim <= small3dMaxDim;
+}
+
 // Pure eligibility gate for real-time GPU single-pass xBRZ ScaleForce texture
 // upscaling:
 // - Excludes render-target/framebuffer textures unconditionally.
@@ -3216,16 +3279,18 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 //   is opted in, and even then strictly accepts static, unreplaced, non-font
 //   color artwork in [128..512] on both axes (0.00 ms per-frame after one-shot
 //   static upscale).
-// - For 3D world/prop/atlas draws: requires enabled (default false), accepts
-//   native textures in [16..1024] on both axes and 1.0x same-resolution pack
-//   replacements, while >= 2x HD pack replacements bypass ScaleForce untouched.
+// - For 3D world/prop/atlas draws: when enabled, accepts native textures in
+//   [16..1024] and 1.0x pack replacements; when disabled and
+//   smallUnreplaced3dMaxDim >= 32, accepts static unreplaced non-font 3D props
+//   with min(w,h) >= 32 and max(w,h) <= smallUnreplaced3dMaxDim for mipmapped 2x.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
                                                         bool hasReplacement = false, uint32_t replacementWidth = 0U,
                                                         uint32_t replacementHeight = 0U,
                                                         bool allowLargeUnreplaced2d = false,
                                                         uint8_t nativeFormat = 0U,
-                                                        bool isDynamic = false) noexcept {
+                                                        bool isDynamic = false,
+                                                        uint32_t smallUnreplaced3dMaxDim = 0U) noexcept {
     if (isRenderTarget) {
         return false;
     }
@@ -3240,7 +3305,9 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                nativeHeight <= kPicaScaleForceLarge2dMaxDim;
     }
     if (!enabled) {
-        return false;
+        return IsSmallUnreplaced3dScaleForceEligible(smallUnreplaced3dMaxDim, false, false,
+                                                     nativeWidth, nativeHeight, hasReplacement,
+                                                     nativeFormat, isDynamic);
     }
     if (nativeWidth < kPicaScaleForceMinDim || nativeHeight < kPicaScaleForceMinDim ||
         nativeWidth > kPicaScaleForceMaxDim || nativeHeight > kPicaScaleForceMaxDim) {
@@ -3288,8 +3355,9 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // filtering for non-integer 720p/1080p presentation.
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                       uint32_t dstWidth,
-                                                                      uint32_t dstHeight) noexcept {
-    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, 1U, 0);
+                                                                      uint32_t dstHeight,
+                                                                      uint32_t mipLevels = 1U) noexcept {
+    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
 }
 
 // Uniform block matching tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl.
@@ -3327,6 +3395,7 @@ struct PicaScaleForceStaticKey {
     uint8_t Format = 0U;
     uint8_t WrapFlags = 0U;
     uint8_t ScaleFactor = 4U;
+    uint8_t MipLevels = 1U;
 
     constexpr bool operator==(const PicaScaleForceStaticKey&) const noexcept = default;
 };
@@ -3341,6 +3410,7 @@ struct PicaScaleForceStaticKeyHash {
         mix((static_cast<uint64_t>(key.Width) << 40U) | (static_cast<uint64_t>(key.Height) << 24U) |
             (static_cast<uint64_t>(key.Format) << 16U) | (static_cast<uint64_t>(key.WrapFlags) << 8U) |
             key.ScaleFactor);
+        mix(key.MipLevels);
         return static_cast<size_t>(value ^ (value >> 32U));
     }
 };

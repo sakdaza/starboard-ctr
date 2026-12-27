@@ -3551,6 +3551,32 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
                 mResources.NoteSubTileBlitExecuted();
             }
         }
+        if (job.MipLevels > 1U && !job.SkipUpscale) {
+            // Generate full hardware mipmap chain once on static creation via
+            // cascaded Subch 3 2D-engine linear downsample blits (mip 0 -> N-1).
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice.ClearRenderTargetDirty();
+            uint32_t srcW = job.DstWidth;
+            uint32_t srcH = job.DstHeight;
+            for (uint32_t level = 1U; level < job.MipLevels; ++level) {
+                const uint32_t dstW = std::max<uint32_t>(1U, srcW >> 1U);
+                const uint32_t dstH = std::max<uint32_t>(1U, srcH >> 1U);
+                DkImageView mipSrcView{};
+                DkImageView mipDstView{};
+                if (!mResources.BuildPendingScaleForceMipView(job, level - 1U, mipSrcView) ||
+                    !mResources.BuildPendingScaleForceMipView(job, level, mipDstView)) {
+                    break;
+                }
+                const DkImageRect srcRect = {0U, 0U, 0U, srcW, srcH, 1U};
+                const DkImageRect dstRect = {0U, 0U, 0U, dstW, dstH, 1U};
+                dkCmdBufBlitImage(cmd, &mipSrcView, &srcRect, &mipDstView, &dstRect,
+                                  DkBlitFlag_FilterLinear, 0U);
+                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                srcW = dstW;
+                srcH = dstH;
+            }
+            mDevice.NoteRenderTargetWrite();
+        }
         mDevice.Checkpoint("xbrz", job.DstWidth, job.DstHeight);
     }
 
