@@ -1181,9 +1181,11 @@ void PicaResources::WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& 
     sampler.lodClampMin = 0.0F;
     sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
     // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
-    // to texture(..., bias) / textureLod(...); never go negative on sampler
-    // lodBias so high-resolution 4K mip chains stay free of Nyquist shimmer.
-    sampler.lodBias = std::max(0.0F, static_cast<float>(key.DrsLodBiasQuarters) * 0.25F);
+    // to texture(..., bias) / textureLod(...). 4K HD packs keep
+    // DrsLodBiasQuarters = 0 (zero Nyquist shimmer); multi-mip xBRZ dynamic
+    // atlases opt into kScaleForceDynamicAtlasLodBiasQuarters (-0.75) so 720p
+    // handheld samples crisp Mip 0 instead of box-blurred Mip 1/2.
+    sampler.lodBias = std::clamp(static_cast<float>(key.DrsLodBiasQuarters) * 0.25F, -1.0F, 4.0F);
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
     std::memcpy(&mSamplerDescriptors[slot], &descriptor, sizeof(descriptor));

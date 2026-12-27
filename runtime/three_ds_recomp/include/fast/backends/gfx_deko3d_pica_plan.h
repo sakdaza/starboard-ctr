@@ -3504,6 +3504,13 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     return key;
 }
 
+// Negative sampler LOD bias (-0.75) for multi-mip 4x xBRZ dynamic atlases
+// (4096x4096 Mip0..2): at 720p handheld (~48px tile over 96px Mip0 tile),
+// natural LOD is +1.00..+1.13 which otherwise samples 100% box-blurred Mip1/2
+// and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
+// still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
+inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
+
 // Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
 // filtering (and linear mipmap filtering across Mip0..N-1 when mipLevels > 1)
@@ -3512,7 +3519,11 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                                                                       uint32_t dstWidth,
                                                                       uint32_t dstHeight,
                                                                       uint32_t mipLevels = 1U) noexcept {
-    return MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
+    PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
+    if (mipLevels > 1U) {
+        key.DrsLodBiasQuarters = kScaleForceDynamicAtlasLodBiasQuarters;
+    }
+    return key;
 }
 
 // Uniform block matching tools/sm3dl/deko3d_scanout/scanout_xbrz_freescale_fsh.glsl.

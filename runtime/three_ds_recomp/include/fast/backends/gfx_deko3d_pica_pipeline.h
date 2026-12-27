@@ -2135,6 +2135,36 @@ struct PicaLightroomBands {
     return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F || tuning.GiContrast > 0.0F;
 }
 
+// True when Grade() / Lightroom() in the post shader performs any non-identity
+// color transform for the current tuning and bloom mode. When false (and no
+// CAS/Bloom/AO/EdgeAA is active), 2x+ MSAA targets bypass the post fragment
+// shader completely and resolve directly via fixed-function hardware resolve.
+[[nodiscard]] inline bool IsPicaPostGradeNonIdentity(const PicaPostTuning& tuning, bool bloomMode) noexcept {
+    const float effectiveLift = bloomMode ? tuning.Lift : 1.15F;
+    return std::fabs(tuning.Exposure - 1.0F) > 1.0e-4F ||
+           std::fabs(tuning.Gamma - 1.0F) > 1.0e-4F ||
+           std::fabs(tuning.Saturation) > 1.0e-4F ||
+           std::fabs(tuning.Vibrance) > 1.0e-4F ||
+           std::fabs(effectiveLift - 1.0F) > 1.0e-4F ||
+           (bloomMode && tuning.LightroomStrength > 1.0e-4F);
+}
+
+// Active output scissor for fullscreen in-target post/resolve passes: on padded
+// single-eye top targets (e.g. 256x416 presenting 240x400), restricts fragment
+// execution to the visible PrimaryTransferRect (saving ~10.9% shaded pixels)
+// without changing gl_FragCoord.xy or viewport UV mapping.
+[[nodiscard]] constexpr PicaRect PlanPicaPostPassScissor(uint32_t contentW, uint32_t contentH,
+                                                         bool primaryTransferRectValid,
+                                                         const PicaRect& primaryTransferRect) noexcept {
+    if (primaryTransferRectValid && primaryTransferRect.X >= 0 && primaryTransferRect.Y >= 0 &&
+        primaryTransferRect.Width > 0 && primaryTransferRect.Height > 0 &&
+        static_cast<uint64_t>(primaryTransferRect.X) + static_cast<uint64_t>(primaryTransferRect.Width) <= contentW &&
+        static_cast<uint64_t>(primaryTransferRect.Y) + static_cast<uint64_t>(primaryTransferRect.Height) <= contentH) {
+        return primaryTransferRect;
+    }
+    return {0, 0, static_cast<int32_t>(contentW), static_cast<int32_t>(contentH)};
+}
+
 // Independent 3D post pass parameters:
 // - grade (config/post_grade): filmic tone-map stage + Lightroom palette.
 //   When false, passes identity grade uniforms (Grade=0, Exposure=1, Gamma=1,
@@ -2494,6 +2524,16 @@ inline void SetPicaScanoutPostMsaaMaxCoord(PicaScanoutPostParams& params, uint32
         }
     }
     return true;
+}
+
+// Pure selector for the lean ~12-GPR 2x MSAA resolve + Grade-only fragment
+// shader (scanout_resolve_grade_msaa_fsh.glsl) when fused 2x MSAA post only
+// applies color grading (no EdgeAA, CAS, Bloom/GI, Depth AO, or Lightroom).
+[[nodiscard]] constexpr bool CanUseFastMsaa2xResolveGradePass(
+    bool useFusedMsaa2x, bool grade, bool sharpen, bool bloomPost, bool aoRendered,
+    bool wantEdgeAa, bool wantDepthCas, bool lightroomActive, bool hasFastShader) noexcept {
+    return useFusedMsaa2x && grade && hasFastShader &&
+           !sharpen && !bloomPost && !aoRendered && !wantEdgeAa && !wantDepthCas && !lightroomActive;
 }
 
 // CPU reference of BilateralAo in scanout_post_fsh.glsl.

@@ -76,6 +76,7 @@ constexpr uint64_t kScanoutSmaaEdgeFragmentKey = 0xDE0C3D5CA0000011ULL;
 constexpr uint64_t kScanoutSmaaWeightFragmentKey = 0xDE0C3D5CA0000012ULL;
 constexpr uint64_t kScanoutSmaaBlendFragmentKey = 0xDE0C3D5CA0000013ULL;
 constexpr uint64_t kScanoutBloomDownMsaaFragmentKey = 0xDE0C3D5CA0000014ULL;
+constexpr uint64_t kScanoutResolveGradeMsaaFragmentKey = 0xDE0C3D5CA0000015ULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -361,6 +362,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutAoMsaaFragmentKey, std::span<const uint8_t>(kScanoutAoMsaaFragmentDksh));
     mScanoutPostMsaaFragment = mShaders.Embedded(
         kScanoutPostMsaaFragmentKey, std::span<const uint8_t>(kScanoutPostMsaaFragmentDksh));
+    mScanoutResolveGradeMsaaFragment = mShaders.Embedded(
+        kScanoutResolveGradeMsaaFragmentKey, std::span<const uint8_t>(kScanoutResolveGradeMsaaFragmentDksh));
     mScanoutSmaaEdgeFragment = mShaders.Embedded(
         kScanoutSmaaEdgeFragmentKey, std::span<const uint8_t>(kScanoutSmaaEdgeFragmentDksh));
     mScanoutSmaaWeightFragment = mShaders.Embedded(
@@ -4096,9 +4099,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         target.FxaaAppliedSinceClear = true;
         return;
     }
-    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr;
-    const bool sharpen = mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F && mScanoutPostFragment != nullptr;
     const bool bloomMode = mFrameBloomActive && mScanoutPostFragment != nullptr && !skipBlackoutPostFx;
+    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr &&
+                       Deko3d::IsPicaPostGradeNonIdentity(mPostTuning, bloomMode);
+    const bool sharpen = mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F && mScanoutPostFragment != nullptr;
     const bool hasMatchingDepth = sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
                                   sceneDepth->Alloc.Height == allocH;
     const bool wantAo = mFrameAoActive && mScanoutPostFragment != nullptr && !skipBlackoutPostFx &&
@@ -4214,7 +4218,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
         const DkImageView* colors[] = {&target.ColorView};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
-        const DkScissor whole = {0, 0, contentW, contentH};
+        const Deko3d::PicaRect postScissor = Deko3d::PlanPicaPostPassScissor(
+            contentW, contentH, target.PrimaryTransferRectValid, target.PrimaryTransferRect);
+        const DkScissor whole = {static_cast<uint32_t>(postScissor.X), static_cast<uint32_t>(postScissor.Y),
+                                 static_cast<uint32_t>(postScissor.Width), static_cast<uint32_t>(postScissor.Height)};
         dkCmdBufSetScissors(cmd, 0, &whole, 1);
 
         DkRasterizerState rasterizer;
@@ -4260,20 +4267,28 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         }
         std::memcpy(params.Cpu, &post, sizeof(post));
 
-        const DkShader* shaders[] = {mScanoutVertex, mScanoutPostMsaaFragment};
+        const bool useFastResolveGrade = Deko3d::CanUseFastMsaa2xResolveGradePass(
+            /*useFusedMsaa2x=*/true, grade, sharpen, bloomPost, aoRendered, wantEdgeAa, wantDepthCas,
+            post.Lightroom != 0.0F, mScanoutResolveGradeMsaaFragment != nullptr);
+        const DkShader* shaders[] = {
+            mScanoutVertex,
+            useFastResolveGrade ? mScanoutResolveGradeMsaaFragment : mScanoutPostMsaaFragment,
+        };
         dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
         dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, kPostUboBytes);
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 0,
                             dkMakeTextureHandle(fusedColorMsaaSlot, mNearestClampSampler));
-        const uint32_t boundBloomSlot =
-            bloomRendered ? mTargets.Bloom().ResultSlot() : PicaResources::kFallbackColorImage;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 1,
-                            dkMakeTextureHandle(boundBloomSlot, mLinearClampSampler));
-        const uint32_t boundDepthMsaaSlot = (aoRendered || wantDepthCas) ? fusedDepthMsaaSlot : fusedColorMsaaSlot;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 2,
-                            dkMakeTextureHandle(boundDepthMsaaSlot, mNearestClampSampler));
-        const uint32_t boundAoSlot = aoRendered ? mTargets.Ao().Slot : PicaResources::kFallbackColorImage;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(boundAoSlot, mNearestClampSampler));
+        if (!useFastResolveGrade) {
+            const uint32_t boundBloomSlot =
+                bloomRendered ? mTargets.Bloom().ResultSlot() : PicaResources::kFallbackColorImage;
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 1,
+                                dkMakeTextureHandle(boundBloomSlot, mLinearClampSampler));
+            const uint32_t boundDepthMsaaSlot = (aoRendered || wantDepthCas) ? fusedDepthMsaaSlot : fusedColorMsaaSlot;
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 2,
+                                dkMakeTextureHandle(boundDepthMsaaSlot, mNearestClampSampler));
+            const uint32_t boundAoSlot = aoRendered ? mTargets.Ao().Slot : PicaResources::kFallbackColorImage;
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(boundAoSlot, mNearestClampSampler));
+        }
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
 
         mDevice.NoteRenderTargetWrite();

@@ -402,6 +402,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutColorResolveFragment = nullptr;
     const DkShader* mScanoutAoMsaaFragment = nullptr;   // direct half-res MSAA depth AO
     const DkShader* mScanoutPostMsaaFragment = nullptr; // fused 2x MSAA resolve + post
+    const DkShader* mScanoutResolveGradeMsaaFragment = nullptr; // fast 9-GPR 2x MSAA resolve + grade
     const DkShader* mScanoutSmaaEdgeFragment = nullptr;   // clean-room SMAA 1x pass 1 (edges)
     const DkShader* mScanoutSmaaWeightFragment = nullptr; // clean-room SMAA 1x pass 2 (weights)
     const DkShader* mScanoutSmaaBlendFragment = nullptr;  // clean-room SMAA 1x pass 3 (blend)

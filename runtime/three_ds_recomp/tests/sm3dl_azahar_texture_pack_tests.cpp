@@ -4406,6 +4406,20 @@ TEST_F(Sm3dlAzaharTexturePackTest, PersistentTextureCacheEncodesWorldTexturesAnd
         const auto status = rt.Snapshot();
         EXPECT_EQ(status.TexCacheHits, 2U);
 
+        // Wave 11B: ResolveByHashOrQueue(allowTexCache=false) after a BC7 .sbt
+        // hit on the same hash must evict the BC7 entry and return uncompressed
+        // RGBA8 so sub-tile pack compositing is never silently dropped.
+        const auto subTilePending =
+            rt.ResolveByHashOrQueue(hashOpaque, 64U, 64U, 0U, false, /*allowTexCache=*/false);
+        EXPECT_EQ(subTilePending.State, AzaharTextureResolveState::Pending);
+        rt.WaitForPendingLoads();
+        const auto subTileReady =
+            rt.ResolveByHashOrQueue(hashOpaque, 64U, 64U, 0U, false, /*allowTexCache=*/false);
+        EXPECT_EQ(subTileReady.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(subTileReady.Replacement, nullptr);
+        EXPECT_FALSE(subTileReady.Replacement->IsBlockCompressed());
+        EXPECT_EQ(subTileReady.Replacement->Format, AzaharTexturePixelFormat::Rgba8);
+
         // Live toggle off bypasses cached .sbt and returns RGBA8.
         rt.SetTextureCacheEnabled(false);
         EXPECT_FALSE(rt.TextureCacheEnabled());
@@ -4974,4 +4988,40 @@ TEST_F(Sm3dlAzaharTexturePackTest, ColorRgba8UiTextureGeneratesAlphaWeightedMip0
     EXPECT_EQ(rGiant->Format, AzaharTexturePixelFormat::Rgba8);
     EXPECT_EQ(rGiant->MipLevelCount(), 1U);
     EXPECT_EQ(rGiant->ExtraMipsRgba8, nullptr);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, SameDirectoryDuplicateHashPrefersHigherResolutionPng) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_dup_res";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    std::vector<uint8_t> nativeBytes(32U * 32U * 4U, 0x5AU);
+    const uint64_t hash = AzaharCityHash64(nativeBytes);
+    const std::string baseName = MakeAzaharTextureFilename(32U, 32U, hash, 0U, 0U);
+    const std::string stem = baseName.substr(0U, baseName.size() - 4U);
+
+    // 1x file sorts lexicographically BEFORE 4x file ("-1x_clean.png" < "_4x_hd.png").
+    std::vector<uint8_t> lowRes(32U * 32U * 4U, 0x40U);
+    std::vector<uint8_t> highRes(128U * 128U * 4U, 0xE0U);
+    WriteAzaharTexturePng(packDir / (stem + "-1x_clean.png"), 32U, 32U, lowRes);
+    WriteAzaharTexturePng(packDir / (stem + "_4x_hd.png"), 128U, 128U, highRes);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = false,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto res = rt.ResolveAndMaybeDump({
+        .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeBytes, .UiTexture = false,
+    });
+    ASSERT_NE(res, nullptr);
+    EXPECT_EQ(res->Width, 128U);
+    EXPECT_EQ(res->Height, 128U);
 }

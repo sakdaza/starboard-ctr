@@ -4766,9 +4766,9 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     const PicaSamplerKey mipOutKey = MakeScaleForceOutputSamplerKey(tex, 4096U, 4096U, 3U);
     Require(mipOutKey.MinLinear && mipOutKey.MagLinear && mipOutKey.Mip == PicaMipFilter::Linear &&
                 mipOutKey.MinLevel == 0U && mipOutKey.MaxLevel == 2U && mipOutKey.LodBiasRaw == 0 &&
-                mipOutKey.DrsLodBiasQuarters == 0 && mipOutKey.WrapS == PicaWrap::Repeat &&
-                mipOutKey.WrapT == PicaWrap::MirroredRepeat,
-            "mipmapped ScaleForce output sampler enables linear Mip0..2 filtering with clamped LOD bias");
+                mipOutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
+                mipOutKey.WrapS == PicaWrap::Repeat && mipOutKey.WrapT == PicaWrap::MirroredRepeat,
+            "mipmapped ScaleForce output sampler enables linear Mip0..2 filtering with crisp -0.75 LOD bias");
 
     const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, 4096U, 2048U, true);
     Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
@@ -7163,6 +7163,46 @@ int main() {
         Require(!CanUseFusedMsaa2xPostPass(2U, true, true, true, false, true, false, false, true,
                                            false, true, true, 1U, false, false, false, false, true),
                 "CanUseFusedMsaa2xPostPass rejects 1x depth when wantDepthCas");
+
+        // Wave 11B: Deep 2x MSAA fast path (identity-grade bypass, 9-GPR resolve+grade shader, active scissor)
+        const PicaPostTuning neutralIdentity = ParsePicaPostTuning("look=neutral vib=0.0 cas=0.0");
+        Require(!IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/true),
+                "IsPicaPostGradeNonIdentity returns false for neutral identity grade with bloom lift=1.0");
+        Require(IsPicaPostGradeNonIdentity(neutralIdentity, /*bloomMode=*/false),
+                "IsPicaPostGradeNonIdentity returns true when bloom=false implies 1.15 mid-tone lift");
+        const PicaPostTuning neutralVib = ParsePicaPostTuning("look=neutral vib=0.15 cas=0.0");
+        Require(IsPicaPostGradeNonIdentity(neutralVib, /*bloomMode=*/true),
+                "IsPicaPostGradeNonIdentity detects non-zero vibrance");
+        const PicaPostTuning neutralLr = ParsePicaPostTuning("look=neutral vib=0.0 lr=0.5");
+        Require(IsPicaPostGradeNonIdentity(neutralLr, /*bloomMode=*/true),
+                "IsPicaPostGradeNonIdentity detects active Lightroom strength when bloom=true");
+
+        Require(CanUseFastMsaa2xResolveGradePass(true, true, false, false, false, false, false, false, true),
+                "CanUseFastMsaa2xResolveGradePass selects lean 9-GPR shader for 2x MSAA grade-only");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, true, false, false, false, false, false, true),
+                "CanUseFastMsaa2xResolveGradePass rejects CAS sharpen");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, true, false, false, false, false, true),
+                "CanUseFastMsaa2xResolveGradePass rejects Bloom/GI");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, false, true, false, false, false, true),
+                "CanUseFastMsaa2xResolveGradePass rejects AO");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, false, false, true, false, false, true),
+                "CanUseFastMsaa2xResolveGradePass rejects EdgeAA");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, false, false, false, false, true, true),
+                "CanUseFastMsaa2xResolveGradePass rejects Lightroom");
+        Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, false, false, false, false, false, false),
+                "CanUseFastMsaa2xResolveGradePass rejects missing fast shader");
+
+        const PicaRect paddedVis{0, 48, 720, 1280};
+        const PicaRect trimmed = PlanPicaPostPassScissor(768U, 1331U, true, paddedVis);
+        Require(trimmed == paddedVis,
+                "PlanPicaPostPassScissor trims padded 256x416 post pass to PrimaryTransferRect");
+        const PicaRect fallback = PlanPicaPostPassScissor(768U, 1331U, false, paddedVis);
+        Require(fallback == PicaRect{0, 0, 768, 1331},
+                "PlanPicaPostPassScissor falls back to full content extent when PrimaryTransferRect is unset");
+        const PicaRect oobRect{0, 100, 768, 1300};
+        const PicaRect oobFallback = PlanPicaPostPassScissor(768U, 1331U, true, oobRect);
+        Require(oobFallback == PicaRect{0, 0, 768, 1331},
+                "PlanPicaPostPassScissor rejects out-of-bounds PrimaryTransferRect");
 
         PicaAoPassParams aoParams{};
         ConfigurePicaAoPassParamsForMsaa(aoParams, 1080U, 1920U, 6.0F, 6.5F);

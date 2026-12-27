@@ -2118,7 +2118,37 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                              }
                              return a.Depth < b.Depth;
                          });
-        std::unordered_set<uint64_t> seenHashes;
+        // When two PNGs at the same mip level & directory depth share a hash,
+        // read only the 24-byte PNG IHDR to keep the higher-resolution image
+        // (so 1x artifact-cleaned dumps never shadow 4x HD sheets).
+        const auto readPngHeaderPixels = [](const std::filesystem::path& pngPath) noexcept -> uint64_t {
+            std::ifstream f(pngPath, std::ios::binary);
+            if (!f.is_open()) {
+                return 0ULL;
+            }
+            uint8_t hdr[24]{};
+            f.read(reinterpret_cast<char*>(hdr), static_cast<std::streamsize>(sizeof(hdr)));
+            if (f.gcount() != static_cast<std::streamsize>(sizeof(hdr))) {
+                return 0ULL;
+            }
+            constexpr uint8_t kSig[8] = {0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+            if (std::memcmp(hdr, kSig, sizeof(kSig)) != 0 ||
+                hdr[12] != 'I' || hdr[13] != 'H' || hdr[14] != 'D' || hdr[15] != 'R') {
+                return 0ULL;
+            }
+            const uint32_t w = (static_cast<uint32_t>(hdr[16]) << 24U) | (static_cast<uint32_t>(hdr[17]) << 16U) |
+                               (static_cast<uint32_t>(hdr[18]) << 8U) | static_cast<uint32_t>(hdr[19]);
+            const uint32_t h = (static_cast<uint32_t>(hdr[20]) << 24U) | (static_cast<uint32_t>(hdr[21]) << 16U) |
+                               (static_cast<uint32_t>(hdr[22]) << 8U) | static_cast<uint32_t>(hdr[23]);
+            return static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        };
+        struct SeenHashSlot {
+            size_t UniqueIndex = 0U;
+            uint32_t MipLevel = 0U;
+            size_t Depth = 0U;
+            uint64_t CachedPixels = 0ULL;
+        };
+        std::unordered_map<uint64_t, SeenHashSlot> seenHashes;
         seenHashes.reserve(orderedFiles.size());
         for (const auto& entry : orderedFiles) {
             const std::filesystem::path& path = *entry.Path;
@@ -2157,12 +2187,24 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                 continue;
             }
             for (const uint64_t hash : hashes) {
-                if (seenHashes.insert(hash).second) {
-                    const bool fromFilename = parsedInfo.has_value() && hash == parsedInfo->Hash;
-                    const uint16_t entryW = fromFilename ? parsedInfo->Width : 0U;
-                    const uint16_t entryH = fromFilename ? parsedInfo->Height : 0U;
-                    const uint8_t entryFmt = fromFilename ? parsedInfo->Format : 0xFFU;
+                const bool fromFilename = parsedInfo.has_value() && hash == parsedInfo->Hash;
+                const uint16_t entryW = fromFilename ? parsedInfo->Width : 0U;
+                const uint16_t entryH = fromFilename ? parsedInfo->Height : 0U;
+                const uint8_t entryFmt = fromFilename ? parsedInfo->Format : 0xFFU;
+                const auto [it, inserted] = seenHashes.try_emplace(
+                    hash, SeenHashSlot{candidate.UniqueTextures.size(), entry.MipLevel, entry.Depth, 0ULL});
+                if (inserted) {
                     candidate.UniqueTextures.push_back({hash, path, entryW, entryH, entryFmt});
+                } else if (it->second.MipLevel == entry.MipLevel && it->second.Depth == entry.Depth) {
+                    if (it->second.CachedPixels == 0ULL) {
+                        it->second.CachedPixels =
+                            readPngHeaderPixels(candidate.UniqueTextures[it->second.UniqueIndex].Path);
+                    }
+                    const uint64_t newPixels = readPngHeaderPixels(path);
+                    if (newPixels > it->second.CachedPixels) {
+                        candidate.UniqueTextures[it->second.UniqueIndex] = {hash, path, entryW, entryH, entryFmt};
+                        it->second.CachedPixels = newPixels;
+                    }
                 }
             }
         }
@@ -4679,11 +4721,17 @@ class AzaharTexturePackRuntime::Impl {
             mConfiguration.CompactFormats, mConfiguration.DownscaleShift, mScanEpoch, /*uiTexture=*/false,
             mConfiguration.MaxWorldDimension);
         const auto cached = mReplacementCache.find(lookupHash);
+        const bool cachedNeedsUncompressed =
+            cached != mReplacementCache.end() && !allowTexCache && cached->second->IsBlockCompressed();
         const bool cachedStale =
-            cached == mReplacementCache.end() || cached->second->Generation != mGeneration ||
+            cached == mReplacementCache.end() || cachedNeedsUncompressed ||
+            cached->second->Generation != mGeneration ||
             cached->second->UseNewHash != chosenUseNewHash ||
             cached->second->SourcePath != chosenTexture.Path ||
             IsReplacementColorTransformStale(*cached->second);
+        if (cachedNeedsUncompressed) {
+            mReplacementCache.erase(cached);
+        }
         if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
             mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
