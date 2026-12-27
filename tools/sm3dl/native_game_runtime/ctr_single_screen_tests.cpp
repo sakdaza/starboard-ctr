@@ -12071,6 +12071,141 @@ int main() {
                             wf.Stats().DroppedRightEyeDraws == 0U,
                         "4C: shared-depth offscreen 3D RTT transitively sampled by Eye A must NEVER arm");
             }
+
+            // 4D: Interleaved stereo with cross-borrowed full-overwrite (blend=1, dst=ZERO)
+            // bloom scratch passes (Mercury Engine / MSR pattern) + distinct-depth right-eye
+            // memory-fill suppression.
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                wf.ObserveTopScreenFramebufferCommit(true, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdR0Off);
+
+                constexpr uint32_t kDepthROff = 0x006A0000U;
+                constexpr uint32_t kCopyRPostOff = 0x00700000U;
+                constexpr uint32_t kCopyLPostOff = 0x00760000U;
+                auto makeFullOverwriteBlend = [&](uint32_t colorOff, uint32_t depthOff, uint32_t tex0Off) {
+                    auto pkt = makeSizedDraw(colorOff, depthOff, 240U, 400U, false, true, tex0Off);
+                    // Blend enabled (0x100 bit 8), src=ONE(1), dst=ZERO(0) => DrawFullyOverwritesColor == true.
+                    pkt.Registers[0x101U] = 0x01010000U;
+                    return pkt;
+                };
+
+                const auto left3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto right3d = makeSizedDraw(kEyeBOff, kDepthROff, 240U, 400U, true, false, UINT32_MAX);
+                const auto rightBloomToLeft = makeFullOverwriteBlend(kEyeAOff, kDepthDOff, kCopyBOff);
+                const auto leftBloomToRight = makeFullOverwriteBlend(kEyeBOff, kDepthROff, kCopyAOff);
+                const auto leftRestore = makeFullOverwriteBlend(kEyeAOff, kDepthDOff, kCopyLPostOff);
+                const auto rightRestore = makeFullOverwriteBlend(kEyeBOff, kDepthROff, kCopyRPostOff);
+                const auto leftHud = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, false, true, kStaticTexOff);
+                const auto rightHud = makeSizedDraw(kEyeBOff, kDepthROff, 240U, 400U, false, true, kStaticTexOff);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                for (int frame = 1; frame <= 4; ++frame) {
+                    const uint64_t droppedBefore = wf.Stats().DroppedRightEyeDraws;
+                    // Memory fills: Eye A color+depth (must stay), Eye B color+depth (must suppress once armed).
+                    Require(wf.SubmitMemoryFill(makeMemFill(kEyeAOff, 240U * 400U * 4U), nullptr, &err), "4D: fill L color");
+                    Require(wf.SubmitMemoryFill(makeMemFill(kDepthDOff, 240U * 400U * 4U), nullptr, &err), "4D: fill L depth");
+                    Require(wf.SubmitMemoryFill(makeMemFill(kEyeBOff, 240U * 400U * 4U), nullptr, &err), "4D: fill R color");
+                    Require(wf.SubmitMemoryFill(makeMemFill(kDepthROff, 240U * 400U * 4U), nullptr, &err), "4D: fill R depth");
+
+                    // Interleaved 3D draws into Eye A (left) and Eye B (right).
+                    for (int d = 0; d < 4; ++d) {
+                        bool dropL = false, dropR = false;
+                        Require(submitDrawViaFrontend(wf, left3d, &dropL) && !dropL, "4D: left 3D kept");
+                        Require(submitDrawViaFrontend(wf, right3d, &dropR), "4D: right 3D");
+                        Require(frame <= 2 ? !dropR : dropR, "4D: right 3D dropped once armed");
+                    }
+                    // Save Eye A -> CopyA and Eye B -> CopyB.
+                    bool supA = false, supB = false;
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeAOff, kCopyAOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &supA) && !supA,
+                            "4D: left raw copy kept");
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeBOff, kCopyBOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &supB),
+                            "4D: right raw copy");
+                    Require(frame <= 2 ? !supB : supB, "4D: right raw copy suppressed once armed");
+
+                    // Right-eye bloom temporarily borrows Eye A via full-overwrite blend=1, dst=ZERO -> copy to CopyRPost.
+                    Require(submitDrawViaFrontend(wf, rightBloomToLeft), "4D: right bloom into borrowed Eye A");
+                    bool supRPost = false;
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeAOff, kCopyRPostOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &supRPost),
+                            "4D: copy borrowed Eye A -> CopyRPost");
+                    Require(frame <= 2 ? !supRPost : supRPost, "4D: CopyRPost suppressed once armed");
+
+                    // Left-eye bloom temporarily borrows Eye B via full-overwrite blend=1, dst=ZERO -> copy to CopyLPost.
+                    bool dropLeftBloom = false;
+                    Require(submitDrawViaFrontend(wf, leftBloomToRight, &dropLeftBloom) && !dropLeftBloom,
+                            "4D: left bloom into clean-overwritten Eye B must NEVER drop");
+                    bool supLPost = false;
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeBOff, kCopyLPostOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &supLPost) && !supLPost,
+                            "4D: left bloom CopyLPost must NEVER suppress");
+
+                    // Restore clean Left into Eye A, Right into Eye B, then HUD + LCD transfers.
+                    Require(submitDrawViaFrontend(wf, leftRestore), "4D: left restore into Eye A");
+                    Require(submitDrawViaFrontend(wf, rightRestore), "4D: right restore into Eye B");
+                    Require(submitDrawViaFrontend(wf, leftHud), "4D: left HUD");
+                    Require(submitDrawViaFrontend(wf, rightHud), "4D: right HUD");
+
+                    bool supL = false, supR = false;
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, &supL) && !supL,
+                            "4D: left LCD kept");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeBOff, kLcdR0Off), nullptr, &err, &supR),
+                            "4D: right LCD");
+                    Require(submitDrawViaFrontend(wf, lowerDraw), "4D: lower draw");
+                    Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr),
+                            "4D: lower LCD");
+
+                    const auto batch = q.TakePendingBatch();
+                    if (frame >= 3) {
+                        Require(wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe() &&
+                                    wf.InterleavedRightEyeDepthPhys() == kPhysBase + kDepthROff,
+                                "4D: armed with distinct right-eye depth buffer");
+                        Require(supR, "4D: right LCD transfer suppressed");
+                        // Kept draws: 4 left3d + leftBloomToRight + leftRestore + leftHud + lowerDraw = 8.
+                        // Dropped draws: 4 right3d + rightBloomToLeft + rightRestore + rightHud = 7.
+                        Require(batch.Draws.size() == 8U, "4D: keeps all 7 Eye-A draws plus lower draw");
+                        Require(wf.Stats().DroppedRightEyeDraws == droppedBefore + 7U,
+                                "4D: drops all 7 Eye-B draws including borrowed-Eye-A bloom");
+                        // Kept memory fills: only Eye-A color + depth (2), Eye-B color + depth suppressed!
+                        Require(batch.MemoryFills.size() == 2U,
+                                "4D: suppresses right-eye color and distinct depth MemoryFills");
+                        // Kept transfers: CopyA + CopyLPost + left LCD + lower LCD = 4.
+                        Require(batch.DisplayTransfers.size() == 4U,
+                                "4D: keeps only Eye-A raw copies, left LCD, and lower LCD transfers");
+                    }
+                }
+            }
+
+            // 4E: Safety tripwire -- if a full-overwrite draw sampling a candidate target
+            // writes to Eye A and is NOT overwritten cleanly before Eye A LCD presentation,
+            // observation MUST catch it at LCD presentation and mark unsafe!
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                const auto eyeA3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto rtt3d = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                auto fullOvwFromRtt = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, false, true, kEyeBOff);
+                fullOvwFromRtt.Registers[0x101U] = 0x01010000U; // src=ONE, dst=ZERO
+
+                for (int frame = 0; frame < 4; ++frame) {
+                    Require(submitDrawViaFrontend(wf, eyeA3d), "4E: eyeA");
+                    for (int d = 0; d < 8; ++d) {
+                        Require(submitDrawViaFrontend(wf, rtt3d), "4E: rtt3d");
+                    }
+                    Require(submitDrawViaFrontend(wf, fullOvwFromRtt), "4E: full overwrite Eye A from RTT");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr),
+                            "4E: eyeA LCD");
+                    (void)q.TakePendingBatch();
+                }
+                Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeSkipUnsafe() &&
+                            wf.Stats().DroppedRightEyeDraws == 0U,
+                        "4E: un-cleared full-overwrite composite from RTT to Eye A must trip at LCD and mark unsafe");
+            }
         }
     }
     std::cout << "ctr_single_screen_tests: ok\n";

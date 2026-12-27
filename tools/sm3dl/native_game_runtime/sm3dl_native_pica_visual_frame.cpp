@@ -471,20 +471,47 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
         const uint32_t src2 = (w0 >> 7U) & 0x1FU;
         uint32_t src1s[4]{};
         uint32_t minSrc1 = 0xFFU;
-        for (uint32_t i = 0U; i < count; ++i) {
-            const uint32_t wi = words[at + i];
-            if ((wi >> 26U) != 0x02U || ((wi >> 19U) & 3U) != 0U ||
-                ((wi >> 21U) & 0x1FU) != dest || ((wi >> 7U) & 0x1FU) != src2) {
+        uint32_t matched = 0U;
+        uint32_t gap = 0U;
+        constexpr uint32_t kMaxGap = 4U;
+        for (size_t pos = at; pos < words.size() && matched < count; ++pos) {
+            const uint32_t wi = words[pos];
+            const uint32_t op = wi >> 26U;
+            if (op == 0x02U && ((wi >> 19U) & 3U) == 0U &&
+                ((wi >> 21U) & 0x1FU) == dest && ((wi >> 7U) & 0x1FU) == src2) {
+                const uint32_t s1 = (wi >> 12U) & 0x7FU;
+                if (s1 < 0x20U) {
+                    return false;
+                }
+                src1s[matched++] = s1;
+                if (s1 < minSrc1) {
+                    minSrc1 = s1;
+                }
+                gap = 0U;
+                continue;
+            }
+            if (matched == 0U || ++gap > kMaxGap) {
                 return false;
             }
-            const uint32_t s1 = (wi >> 12U) & 0x7FU;
-            if (s1 < 0x20U) {
+            // Reject control flow (except NOP 0x21) or any write clobbering src2 or dest.
+            if (op >= 0x20U && op <= 0x2FU) {
+                if (op == 0x21U) {
+                    continue;
+                }
                 return false;
             }
-            src1s[i] = s1;
-            if (s1 < minSrc1) {
-                minSrc1 = s1;
+            uint32_t iDest = 0xFFU;
+            if (op >= 0x30U) {
+                iDest = (wi >> 24U) & 0x1FU;
+            } else if (op != 0x12U && op != 0x0EU && op != 0x0FU) {
+                iDest = (wi >> 21U) & 0x1FU;
             }
+            if (iDest == src2 || iDest == dest) {
+                return false;
+            }
+        }
+        if (matched != count) {
+            return false;
         }
         if (minSrc1 - 0x20U + count > 96U) {
             return false;
@@ -514,6 +541,16 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
     Dp4Run tempCandidate{};
     bool hasTempCandidate = false;
     Dp4Run projRun{};
+    const auto movesTempToPos = [&](uint32_t reg, size_t startAt) noexcept -> bool {
+        for (size_t k = startAt; k < words.size(); ++k) {
+            const uint32_t w = words[k];
+            if ((w >> 26U) == 0x13U && ((w >> 21U) & 0x1FU) == posReg &&
+                ((w >> 12U) & 0x7FU) == reg) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (size_t at = 0U; at + 4U <= words.size(); ++at) {
         uint32_t dest = 0U;
         uint32_t src2 = 0U;
@@ -527,21 +564,15 @@ Dp4CameraUniformRows FindDp4CameraUniformRows(const Sm3dlPicaTemporalVertexProgr
             result.HasProjection = true;
             break;
         }
-        if (dest >= 0x10U && !hasTempCandidate) {
+        if (dest >= 0x10U && !hasTempCandidate && movesTempToPos(dest, at + 4U)) {
             tempCandidate = {dest, src2, firstRow, at};
             hasTempCandidate = true;
         }
     }
     if (!result.HasProjection && hasTempCandidate) {
-        for (const uint32_t w : words) {
-            if ((w >> 26U) == 0x13U && ((w >> 21U) & 0x1FU) == posReg &&
-                ((w >> 12U) & 0x7FU) == tempCandidate.Dest) {
-                projRun = tempCandidate;
-                result.ProjectionFirstRow = tempCandidate.FirstRow;
-                result.HasProjection = true;
-                break;
-            }
-        }
+        projRun = tempCandidate;
+        result.ProjectionFirstRow = tempCandidate.FirstRow;
+        result.HasProjection = true;
     }
     if (!result.HasProjection || projRun.Src2 < 0x10U) {
         return result;
@@ -14372,7 +14403,43 @@ bool ReadsCameraRows(const Sm3dlPicaVulkanDrawPlan& draw) {
     return (read[1] & kCameraRowMaskHigh) == kCameraRowMaskHigh;
 }
 
-// The layout an UNPAIRED draw is carried with: its own, or the camera rows (see above).
+// Detects a non-NW4C 3D camera transform layout (4-row DP4 perspective
+// projection + 3-row DP4 view matrix, e.g. Mercury Engine c0..c3 / c4..c6)
+// for camera-motion measurement and unpaired draw carry when Hooks.Transform
+// is unavailable.
+std::optional<Fast::Renderer3ds::PicaVertexTransformLayout> NonNw4cDp4CameraLayout(
+    const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    if (gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ||
+        !CarryCameraRowsEnabled() || NonNw4cFlatOrthoDraw(draw) ||
+        !draw.VertexShader.TemporalProgram) {
+        return std::nullopt;
+    }
+    const Dp4CameraUniformRows dp4 = FindDp4CameraUniformRows(*draw.VertexShader.TemporalProgram);
+    if (!dp4.HasProjection || !dp4.HasView ||
+        dp4.ProjectionFirstRow + 4U > 96U || dp4.ViewFirstRow + 3U > 96U) {
+        return std::nullopt;
+    }
+    if (!HasPerspectiveProjectionAt(draw.VertexShader.Uniforms.Floats, dp4.ProjectionFirstRow)) {
+        return std::nullopt;
+    }
+    Fast::Renderer3ds::PicaVertexTransformLayout rows{};
+    rows.Operation = Fast::Renderer3ds::PicaVertexTransformOperation::ModelViewProjection3x4;
+    rows.ProjectionFirstUniform = static_cast<uint8_t>(dp4.ProjectionFirstRow);
+    rows.ProjectionRowCount = 4U;
+    rows.ViewFirstUniform = static_cast<uint8_t>(dp4.ViewFirstRow);
+    rows.ViewRowCount = 3U;
+    return rows;
+}
+
+// The layout an UNPAIRED draw is carried with: its own, NW4C camera rows, or
+// detected non-NW4C DP4 projection+view camera rows.
+std::optional<Fast::Renderer3ds::PicaVertexTransformLayout> ResolveCarryLayoutUnpaired(
+    const Sm3dlPicaVulkanDrawPlan& draw) {
+    if (const auto* layout = CarryLayout(draw)) return *layout;
+    if (CarryCameraRowsEnabled() && ReadsCameraRows(draw)) return CarryCameraRowsLayout();
+    return NonNw4cDp4CameraLayout(draw);
+}
+
 const Fast::Renderer3ds::PicaVertexTransformLayout* CarryLayoutUnpaired(const Sm3dlPicaVulkanDrawPlan& draw) {
     if (const auto* layout = CarryLayout(draw)) return layout;
     if (CarryCameraRowsEnabled() && ReadsCameraRows(draw)) return &CarryCameraRowsLayout();
@@ -14713,12 +14780,14 @@ VisualProjectionRows ReadProjection(const Fast::Renderer3ds::PicaVertexTransform
     return rows;
 }
 
-// True unless the draw is carried with the camera rows and those rows do not hold the scene camera's projection.
+// True unless the draw is carried with camera rows and those rows do not hold the scene camera's projection.
 bool CarryRowsProjectionAccepts(const Sm3dlPicaVulkanDrawPlan& draw, const VisualProjectionRows& scene) {
     const int overrideMode = gCarryRowsProjectionOverride.load(std::memory_order_relaxed);
     const bool enabled = overrideMode >= 0 ? overrideMode != 0 : CarryRowsProjectionConfigured();
     if (!enabled || CarryLayout(draw) != nullptr) return true;
-    const auto proj = ReadProjection(CarryCameraRowsLayout(), draw.VertexShader.Uniforms.Floats);
+    const auto resolved = ResolveCarryLayoutUnpaired(draw);
+    const auto& layout = resolved ? *resolved : CarryCameraRowsLayout();
+    const auto proj = ReadProjection(layout, draw.VertexShader.Uniforms.Floats);
     for (size_t r = 0; r < 4U; ++r) {
         for (size_t c = 0; c < 4U; ++c) {
             const float e = scene[r][c];
@@ -15002,12 +15071,32 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
     } carryMemo;
     struct CameraRowsMemo {
         bool Valid = false;
+        uint8_t ViewFirst = 0xFFU;
         std::array<std::array<float, 4>, 3> PrevView{}, CurView{};
         bool HasDelta = false;
         VisualAffine Delta{};
     } cameraRowsMemo;
     const bool cameraFromRows = gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
                                 (CarryCameraRowsEnabled() || CarryParticlesEnabled());
+    const bool cameraFromNonNw4cDp4 = !nw4cCarry && CarryCameraRowsEnabled();
+    struct NonNw4cDp4MemoEntry {
+        uint64_t ProgramKey = 0U;
+        Dp4CameraUniformRows Rows{};
+    };
+    std::array<NonNw4cDp4MemoEntry, 16U> nonNw4cDp4Memo{};
+    size_t nonNw4cDp4MemoCount = 0U;
+    const auto lookupNonNw4cDp4 = [&](const Sm3dlPicaVulkanDrawPlan& draw) noexcept -> Dp4CameraUniformRows {
+        if (!draw.VertexShader.TemporalProgram) return {};
+        const uint64_t key = draw.VertexShader.StateKey;
+        for (size_t i = 0U; i < nonNw4cDp4MemoCount; ++i) {
+            if (nonNw4cDp4Memo[i].ProgramKey == key) return nonNw4cDp4Memo[i].Rows;
+        }
+        const Dp4CameraUniformRows rows = FindDp4CameraUniformRows(*draw.VertexShader.TemporalProgram);
+        if (nonNw4cDp4MemoCount < nonNw4cDp4Memo.size()) {
+            nonNw4cDp4Memo[nonNw4cDp4MemoCount++] = {key, rows};
+        }
+        return rows;
+    };
     for (size_t c = 0; c < current.Draws.size(); ++c) {
         const auto& match = matching.PreviousByCurrent[c];
         if (!match) continue;
@@ -15027,7 +15116,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             cur.State.Framebuffer.ColorPhysicalAddress == topInput) {
             const auto& prevFloats = prev.VertexShader.Uniforms.Floats;
             const auto& curFloats = cur.VertexShader.Uniforms.Floats;
-            if (cameraRowsMemo.Valid &&
+            if (cameraRowsMemo.Valid && cameraRowsMemo.ViewFirst == 0x5AU &&
                 Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.PrevView.data(), &prevFloats[0x5AU]) &&
                 Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.CurView.data(), &curFloats[0x5AU])) {
                 if (cameraRowsMemo.HasDelta) {
@@ -15043,6 +15132,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 hasDelta = FiniteAffine(delta);
             }
             cameraRowsMemo.Valid = true;
+            cameraRowsMemo.ViewFirst = 0x5AU;
             std::memcpy(cameraRowsMemo.PrevView.data(), &prevFloats[0x5AU], 3U * 16U);
             std::memcpy(cameraRowsMemo.CurView.data(), &curFloats[0x5AU], 3U * 16U);
             cameraRowsMemo.HasDelta = hasDelta;
@@ -15051,6 +15141,52 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 carry.Candidates.push_back({delta, static_cast<uint32_t>(c)});
             }
             continue;
+        }
+        if (layout == nullptr && previousLayout == nullptr && cameraFromNonNw4cDp4 &&
+            cur.State.Framebuffer.ColorPhysicalAddress == topInput &&
+            (cur.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+             (CarryUnknownWorldLayer(cur) && !NonNw4cFlatOrthoDraw(cur))) &&
+            (prev.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
+             (CarryUnknownWorldLayer(prev) && !NonNw4cFlatOrthoDraw(prev))) &&
+            !CarrySkinned(cur) && !CarrySkinned(prev)) {
+            const Dp4CameraUniformRows curDp4 = lookupNonNw4cDp4(cur);
+            const Dp4CameraUniformRows prevDp4 = lookupNonNw4cDp4(prev);
+            if (curDp4.HasProjection && curDp4.HasView &&
+                prevDp4.HasProjection && prevDp4.HasView &&
+                curDp4.ViewFirstRow == prevDp4.ViewFirstRow &&
+                curDp4.ProjectionFirstRow + 4U <= 96U && curDp4.ViewFirstRow + 3U <= 96U) {
+                const auto& prevFloats = prev.VertexShader.Uniforms.Floats;
+                const auto& curFloats = cur.VertexShader.Uniforms.Floats;
+                if (HasPerspectiveProjectionAt(curFloats, curDp4.ProjectionFirstRow) &&
+                    HasPerspectiveProjectionAt(prevFloats, prevDp4.ProjectionFirstRow)) {
+                    const size_t vr = curDp4.ViewFirstRow;
+                    if (cameraRowsMemo.Valid && cameraRowsMemo.ViewFirst == static_cast<uint8_t>(vr) &&
+                        Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.PrevView.data(), &prevFloats[vr]) &&
+                        Sm3dlPicaBytesEqualFixed16<48U>(cameraRowsMemo.CurView.data(), &curFloats[vr])) {
+                        if (cameraRowsMemo.HasDelta) {
+                            carry.Candidates.push_back({cameraRowsMemo.Delta, static_cast<uint32_t>(c)});
+                        }
+                        continue;
+                    }
+                    bool hasDelta = false;
+                    VisualAffine delta{};
+                    const auto viewNow = InvertAffine(ReadAffine(curFloats, vr));
+                    if (viewNow) {
+                        delta = MultiplyAffine(ReadAffine(prevFloats, vr), *viewNow);
+                        hasDelta = FiniteAffine(delta);
+                    }
+                    cameraRowsMemo.Valid = true;
+                    cameraRowsMemo.ViewFirst = static_cast<uint8_t>(vr);
+                    std::memcpy(cameraRowsMemo.PrevView.data(), &prevFloats[vr], 3U * 16U);
+                    std::memcpy(cameraRowsMemo.CurView.data(), &curFloats[vr], 3U * 16U);
+                    cameraRowsMemo.HasDelta = hasDelta;
+                    cameraRowsMemo.Delta = delta;
+                    if (hasDelta) {
+                        carry.Candidates.push_back({delta, static_cast<uint32_t>(c)});
+                    }
+                    continue;
+                }
+            }
         }
         const bool curWorldLayer =
             cur.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld ||
@@ -15147,8 +15283,8 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             const auto& donor = current.Draws[carry.Candidates[best].Current];
             const auto& donorPrevious =
                 previous.Draws[matching.PreviousByCurrent[carry.Candidates[best].Current]->PreviousIndex];
-            const auto* donorLayout = CarryLayout(donor);
-            const auto& layout = donorLayout != nullptr ? *donorLayout : CarryCameraRowsLayout();
+            const auto resolvedDonor = ResolveCarryLayoutUnpaired(donor);
+            const auto& layout = resolvedDonor ? *resolvedDonor : CarryCameraRowsLayout();
             carry.ProjectionCurrent = ReadProjection(layout, donor.VertexShader.Uniforms.Floats);
             carry.ProjectionPrevious = ReadProjection(layout, donorPrevious.VertexShader.Uniforms.Floats);
         }
@@ -15257,7 +15393,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 continue;
             }
         }
-        if (CarryLayoutUnpaired(draw) != nullptr) {
+        if (ResolveCarryLayoutUnpaired(draw).has_value()) {
             if (!carry.Camera) {
                 ++carry.Stats.WithoutCamera;
                 continue;
@@ -15463,7 +15599,7 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         uint64_t particleBases = 0ULL;
         std::array<uint8_t, 4> particleProjPerm{0U, 1U, 2U, 3U};
-        if (CarryLayoutUnpaired(draw) == nullptr) {
+        if (!ResolveCarryLayoutUnpaired(draw).has_value()) {
             if (!carryParticles) continue;
             if (!carry.Camera) {
                 if (knownWorld && CollectParticleMatrixBases(draw) != 0ULL) ++carry.Stats.WithoutCamera;
@@ -15662,7 +15798,9 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 }
             }
         } else {
-            const auto& layout = *CarryLayoutUnpaired(draw);
+            const auto layoutOpt = ResolveCarryLayoutUnpaired(draw);
+            if (!layoutOpt.has_value()) continue;
+            const auto& layout = *layoutOpt;
             std::FILE* const dump = CarryDumpFile();
             const VisualAffine before =
                 dump != nullptr ? ReadAffine(view.VertexUniforms->Floats, layout.ViewFirstUniform) : VisualAffine{};
@@ -15699,8 +15837,11 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                                       carry.ProjectionPrevious, carry.ProjectionCurrent, alpha,
                                       view.VertexUniforms->Floats);
             } else {
-                CarryVisualUniforms(*CarryLayoutUnpaired(draw), carry.Backward, false, carry.ProjectionPrevious,
-                                    carry.ProjectionCurrent, alpha, view.VertexUniforms->Floats);
+                const auto layoutOpt = ResolveCarryLayoutUnpaired(draw);
+                if (layoutOpt.has_value()) {
+                    CarryVisualUniforms(*layoutOpt, carry.Backward, false, carry.ProjectionPrevious,
+                                        carry.ProjectionCurrent, alpha, view.VertexUniforms->Floats);
+                }
             }
             ++output.InterpolatedDraws;
         }

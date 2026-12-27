@@ -1521,6 +1521,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mFrameUnpresentedEyeAmbiguous = false;
     bool mFrameUnpresentedEyePresented = false;
     uint32_t mLastFrameUnpresentedEyeColorPhys = 0U;
+    uint32_t mLastObservedSecondEyeColorPhys = 0U;
+    uint32_t mLastObservedSecondEyeDepthPhys = 0U;
     std::array<TaintedRightEyeRange, kMaxTaintedRightEyeRanges> mObsCandidateTaintedRanges{};
     uint8_t mObsCandidateTaintedRangeCount = 0U;
 
@@ -1718,11 +1720,11 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (texEnable == 0U) {
             return false;
         }
-        // Blend (0x100 bit 8): if the target currently holds dirty right-eye
-        // contents, only an unblended overwrite transitions it cleanly back to
-        // Eye-1 scratch state. Once clean, subsequent depthless draws may blend.
-        const bool blendEnabled = (registers[0x100U] & 0x0100U) != 0U;
-        if (targetDirty && blendEnabled) {
+        // If the target currently holds dirty right-eye contents, only a full
+        // colour overwrite (blending off, or dst blend factor ZERO for both RGB
+        // and alpha) transitions it cleanly back to Eye-1 scratch state. Once
+        // clean, subsequent depthless draws may blend.
+        if (targetDirty && !DrawFullyOverwritesColor(registers)) {
             return false;
         }
         // Reject any draw sampling targetColorPhys itself or a tainted range.
@@ -1772,10 +1774,19 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool ShouldDropTaintedRightEyeScratchDraw(
         const std::array<uint32_t, 0x300>& registers,
         uint32_t colorPhys, uint32_t fbW, uint32_t fbH, bool isLowerDraw) noexcept {
+        // A depthless full-overwrite post-process pass (e.g. right-eye bloom
+        // composite) may temporarily borrow the primary upper colour target as
+        // a scratch buffer before the left eye overwrites it cleanly; tainting
+        // colorPhys preserves full safety because presentation or any clean
+        // draw reading it before a full clean overwrite immediately disarms.
+        const bool fullOverwriteUpperScratch =
+            !isLowerDraw && colorPhys != 0U &&
+            (registers[0x107U] & 0x1001U) == 0U &&
+            DrawFullyOverwritesColor(registers);
         if (!mFilterSkipsRightEye.load(std::memory_order_relaxed) ||
             mInterleavedRightEyeColorPhys == 0U ||
             colorPhys == mInterleavedRightEyeColorPhys ||
-            IsVisibleSinkColorTarget(colorPhys, isLowerDraw) ||
+            (IsVisibleSinkColorTarget(colorPhys, isLowerDraw) && !fullOverwriteUpperScratch) ||
             (!mInterleavedRightEyeColorDirty && mTaintedRightEyeRangeCount == 0U)) {
             return false;
         }

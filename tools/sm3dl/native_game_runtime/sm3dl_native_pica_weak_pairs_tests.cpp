@@ -5940,6 +5940,116 @@ int main() {
               "synthetic giant skinned draw without vertex bytes still detects 900u teleport");
     }
 
+    // Non-NW4C gapped DP4 projection/view/model detection (Mercury Engine
+    // c0,c1,c3,[intervening ops],c2 shader) + non-NW4C camera-motion measurement
+    // and unpaired draw camera carry.
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+        auto makeDp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2) noexcept -> uint32_t {
+            return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | (((0x20U + cRow) & 0x7FU) << 12U) |
+                   ((src2 & 0x1FU) << 7U);
+        };
+        auto makeMov = [](uint32_t dest, uint32_t src1) noexcept -> uint32_t {
+            return (0x13U << 26U) | ((dest & 0x1FU) << 21U) | ((src1 & 0x7FU) << 12U);
+        };
+        auto makeAdd = [](uint32_t dest, uint32_t src1, uint32_t src2) noexcept -> uint32_t {
+            return (0x00U << 26U) | ((dest & 0x1FU) << 21U) | ((src1 & 0x7FU) << 12U) |
+                   ((src2 & 0x1FU) << 7U);
+        };
+        auto prog = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        prog->UsesWorldProjectionRows = false;
+        prog->UsesAddressRegister = true;
+        prog->OutputSemantics[0] = {0U, 0U};
+        prog->OutputSemantics[1] = {0U, 1U};
+        prog->OutputSemantics[2] = {0U, 2U};
+        prog->OutputSemantics[3] = {0U, 3U};
+        auto words = std::make_shared<std::vector<uint32_t>>();
+        // Model (c8..c10) -> r8 (24)
+        words->push_back(makeDp4(24U, 8U, 26U));
+        words->push_back(makeDp4(24U, 9U, 26U));
+        words->push_back(makeDp4(24U, 10U, 26U));
+        // View (c4..c6) -> r12 (28) from r8 (24)
+        words->push_back(makeDp4(28U, 4U, 24U));
+        words->push_back(makeDp4(28U, 5U, 24U));
+        words->push_back(makeDp4(28U, 6U, 24U));
+        // Gapped Projection (c0, c1, c3, [2 unrelated ADDs to r3], c2) -> r10 (26) from r12 (28), then mov o0, r10
+        words->push_back(makeDp4(26U, 0U, 28U));
+        words->push_back(makeDp4(26U, 1U, 28U));
+        words->push_back(makeDp4(26U, 3U, 28U));
+        words->push_back(makeAdd(19U, 16U, 17U));
+        words->push_back(makeAdd(20U, 16U, 18U));
+        words->push_back(makeDp4(26U, 2U, 28U));
+        words->push_back(makeMov(0U, 26U));
+        prog->ProgramWords = words;
+
+        auto makeMsrDraw = [&](uint64_t sub, uint32_t verts, float camY, float objX) {
+            Sm3dlPicaVulkanDrawPlan d{};
+            d.SubmissionId = sub;
+            d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            d.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+            d.VertexShader.StateKey = 0xa7dbfba7efba7da0ULL;
+            d.FragmentShader.StateKey = 0x542e882eead00463ULL;
+            d.VertexShader.TemporalProgram = prog;
+            d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            d.State.Framebuffer.Width = 240U;
+            d.State.Framebuffer.Height = 400U;
+            d.State.Viewport.HalfWidth = 120.0F;
+            d.State.Viewport.HalfHeight = 200.0F;
+            d.State.Viewport.DepthRange = 1.0F;
+            d.State.OutputMerger.Depth.TestEnabled = true;
+            d.State.OutputMerger.Depth.WriteEnabled = true;
+            d.State.VertexInput.AttributeCount = 8U;
+            d.VertexCount = verts;
+            auto& f = d.VertexShader.Uniforms.Floats;
+            // Rotated 3DS perspective projection in c0..c3.
+            f[0] = {0.0F, 4.02F, 0.0F, 0.0F};
+            f[1] = {-2.41F, 0.0F, 0.0F, 0.0F};
+            f[2] = {0.0F, 0.0F, 1.0006F, 10.006F};
+            f[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+            // View matrix in c4..c6.
+            f[4] = {1.0F, 0.0F, 0.0F, -800.0F};
+            f[5] = {0.0F, 1.0F, 0.0F, camY};
+            f[6] = {0.0F, 0.0F, 1.0F, -500.0F};
+            // Model matrix in c8..c10.
+            f[8] = {1.0F, 0.0F, 0.0F, objX};
+            f[9] = {0.0F, 1.0F, 0.0F, 100.0F};
+            f[10] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return d;
+        };
+
+        Sm3dlPicaVisualFrame prevF, curF;
+        prevF.Sequence = 18000U;
+        curF.Sequence = 18001U;
+        prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+        curF.TopTransfer.InputPhysicalAddress = kTopColor;
+        // Two matched world draws + one newly-appeared unmatched world draw in curF.
+        prevF.Draws.push_back(makeMsrDraw(1U, 60U, -2500.0F, 10.0F));
+        prevF.Draws.push_back(makeMsrDraw(2U, 72U, -2500.0F, 20.0F));
+        curF.Draws.push_back(makeMsrDraw(101U, 60U, -2520.0F, 10.0F));
+        curF.Draws.push_back(makeMsrDraw(102U, 72U, -2520.0F, 20.0F));
+        curF.Draws.push_back(makeMsrDraw(103U, 84U, -2520.0F, 30.0F));
+
+        Sm3dlPicaPreparedVisualTransition msrTrans;
+        Sm3dlPicaVisualTransitionOptions msrOpts;
+        msrOpts.CarryUnmatched = true;
+        msrTrans.SetOptions(msrOpts);
+        Sm3dlPicaVisualFrameViewSample msrSample;
+        Check(msrTrans.Prepare(prevF, curF) &&
+                  msrTrans.UnmatchedStats().CameraMeasured &&
+                  msrTrans.UnmatchedStats().CarriedCurrent == 1U &&
+                  msrTrans.Sample(prevF, curF, 0.5F, msrSample) &&
+                  msrSample.Draws.size() == 3U &&
+                  msrSample.Draws[2].VertexUniforms.has_value(),
+              "non-NW4C gapped DP4 shader measures camera motion and carries unpaired draw");
+        if (msrSample.Draws.size() == 3U && msrSample.Draws[2].VertexUniforms.has_value()) {
+            // Unmatched draw 2 must carry c5.w halfway from -2500 to -2520 => -2510!
+            Check(Near(msrSample.Draws[2].VertexUniforms->Floats[5][3], -2510.0F, 0.1F),
+                  "non-NW4C unpaired draw view c5.w carried smoothly to -2510.0 at alpha=0.5");
+        }
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }
