@@ -209,6 +209,8 @@ void main() {
         vec3 casDelta = vec3(0.0);
         if (pica_post0.y > 0.0) {
             casDelta = CasRgbSum(color, cSum, rgbMin, rgbMax);
+            float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, lumaMax - lumaMin);
+            casDelta *= casEdgeDamp;
         }
         if (edge) {
             int unitU = int(step(0.0, pica_post10.x));
@@ -268,27 +270,34 @@ void main() {
             int spanSum = 0;
             int minDst = 99;
             float nearEnd = 0.0;
+            bool foundEnd = false;
             int maxDst = unitU * 5;
             for (int side = -1; side <= unitU; side += 2) {
                 int dst = 1;
                 float endVal = 0.0;
+                bool sideDone = false;
                 for (; dst <= maxDst; dst += (dst < 3) ? 1 : 2) {
                     ivec2 q = p + normalStep.yx * (side * dst);
                     float p0 = Resolve2Proj(clamp(q, ivec2(0), maxCoord), edgeWeights);
                     float p1 = Resolve2Proj(clamp(q + normalStep, ivec2(0), maxCoord), edgeWeights);
                     endVal = 0.5 * (p0 + p1) - kLocalAvg;
-                    if (abs(endVal) >= gradScaled || dst >= 5) {
+                    if (abs(endVal) >= gradScaled) {
+                        sideDone = true;
+                        break;
+                    }
+                    if (dst >= 5) {
                         break;
                     }
                 }
-                if (dst <= minDst) {
+                if (sideDone && (!foundEnd || dst < minDst)) {
+                    foundEnd = true;
                     minDst = dst;
                     nearEnd = endVal;
                 }
                 spanSum += dst;
             }
             float spanLen = float(spanSum);
-            bool goodSpan = centerLess != (nearEnd < 0.0);
+            bool goodSpan = foundEnd && (centerLess != (nearEnd < 0.0));
             bool hasSpan = goodSpan && spanLen >= 2.0;
             float pixelOffset = hasSpan ? max(0.0, 0.5 - float(minDst) / spanLen) : 0.0;
             float finalOffset = max(pixelOffset, subpixOffset);

@@ -35,6 +35,16 @@ void main() {
     vec4 outColor;
     if (maxW < 1.0e-4) {
         outColor = texture(pica_color, baseUv);
+    } else if (maxH > 1.0e-4 && maxV > 1.0e-4) {
+        // Curved/diagonal silhouette corner: blend both horizontal and vertical
+        // trapezoid coverages proportionally instead of dropping the minor axis.
+        vec4 cR = texture(pica_color, clamp(baseUv + vec2(rcp.x * wRight, 0.0), uvMin, uvMax));
+        vec4 cL = texture(pica_color, clamp(baseUv - vec2(rcp.x * wLeft, 0.0), uvMin, uvMax));
+        vec4 cH = (wRight * cR + wLeft * cL) / max(wRight + wLeft, 1.0e-5);
+        vec4 cB = texture(pica_color, clamp(baseUv + vec2(0.0, rcp.y * wBot), uvMin, uvMax));
+        vec4 cT = texture(pica_color, clamp(baseUv - vec2(0.0, rcp.y * wTop), uvMin, uvMax));
+        vec4 cV = (wBot * cB + wTop * cT) / max(wBot + wTop, 1.0e-5);
+        outColor = (maxH * cH + maxV * cV) / max(maxH + maxV, 1.0e-5);
     } else {
         bool horiz = maxH > maxV;
         float wNeg = horiz ? wLeft : wTop;

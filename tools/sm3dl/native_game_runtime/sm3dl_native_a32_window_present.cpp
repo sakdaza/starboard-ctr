@@ -2324,8 +2324,20 @@ std::vector<Fast::Renderer3ds::PicaTextureCopyReference> NativeA32WindowSession:
                         resource.CopyReferences.end());
     }
   }
+  for (const auto& transfer : submissionQueue.PendingDisplayTransfers()) {
+    if (!transfer.InputCopyReferences.empty()) {
+      references.insert(references.end(), transfer.InputCopyReferences.begin(),
+                        transfer.InputCopyReferences.end());
+    }
+  }
   for (const auto& plan : picaPresentationScheduler.PendingDraws()) {
     Sm3dlNativeGame::CollectSm3dlPicaPlanCopyReferences(plan, references);
+  }
+  for (const auto& transfer : picaPresentationScheduler.PendingDisplayTransfers()) {
+    if (!transfer.InputCopyReferences.empty()) {
+      references.insert(references.end(), transfer.InputCopyReferences.begin(),
+                        transfer.InputCopyReferences.end());
+    }
   }
   return references;
 }
@@ -2348,6 +2360,13 @@ void NativeA32WindowSession::PinGpuCopyResources(const Sm3dlNativeGame::Sm3dlPic
     if (draw.BasePlan != nullptr) {
       Sm3dlNativeGame::CollectSm3dlPicaPlanCopyReferences(
           *draw.BasePlan, pinnedCopyReferences);
+    }
+  }
+  for (const auto& transfer : sample.DisplayTransfers) {
+    if (!transfer.InputCopyReferences.empty()) {
+      pinnedCopyReferences.insert(pinnedCopyReferences.end(),
+                                  transfer.InputCopyReferences.begin(),
+                                  transfer.InputCopyReferences.end());
     }
   }
   if (!api.SetPinnedPicaTextureCopies(pinnedCopyReferences, &renderError)) {

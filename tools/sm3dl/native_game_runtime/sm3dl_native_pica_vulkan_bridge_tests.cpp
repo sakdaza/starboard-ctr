@@ -3426,6 +3426,114 @@ int main() {
         }
     }
 
+    // Chained 240x400 raw TextureCopy -> Block-to-Linear CopyDisplayTransfer ->
+    // Linear-to-Block CopyDisplayTransfer must NEVER be misclassified as an
+    // unpresented upper/lower LCD transfer, must survive PlanDeadUpperSkip and
+    // presentation transfer pruning, must be detected by HasUncapturedRawCopy,
+    // and must be collected by CollectSm3dlPicaFrameCopyReferences.
+    {
+        RecordingBackend chainBackend;
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler chainScheduler;
+        chainScheduler.SetBottomDisplayTransferNeeded(false);
+
+        auto dUpper = plan;
+        dUpper.SubmissionId = 1U;
+        dUpper.State.Framebuffer.ColorPhysicalAddress = 0x18000000U;
+        dUpper.State.Framebuffer.Width = 240U;
+        dUpper.State.Framebuffer.Height = 400U;
+        dUpper.State.Framebuffer.ColorWriteEnabled = true;
+
+        // C1: Raw TextureCopy 240x400 (0x18000000 -> 0x18400000).
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission rawC1{};
+        rawC1.CompletionId = 50U;
+        rawC1.AfterDrawSubmissionId = 1U;
+        rawC1.InputPhysicalAddress = 0x18000000U;
+        rawC1.OutputPhysicalAddress = 0x18400000U;
+        rawC1.Transfer.Flags = 0x00000008U;
+        rawC1.Transfer.TextureCopyBytes = 240U * 400U * 4U;
+        rawC1.SignalInterrupt = true;
+
+        // C2: Block-to-Linear CopyDisplayTransfer 240x400 (0x18400000 -> 0x18480000)
+        // referencing C1; has dontSwizzle=0 and 240x400 output just like upper LCD.
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission b2lC2{};
+        b2lC2.CompletionId = 51U;
+        b2lC2.AfterDrawSubmissionId = 1U;
+        b2lC2.InputPhysicalAddress = 0x18400000U;
+        b2lC2.OutputPhysicalAddress = 0x18480000U;
+        b2lC2.Transfer.InputSize = (400U << 16U) | 240U;
+        b2lC2.Transfer.OutputSize = (400U << 16U) | 240U;
+        b2lC2.Transfer.Flags = 0x00000000U;
+        b2lC2.SignalInterrupt = true;
+        b2lC2.InputCopyReferences = {{50U, 1U, 0x18400000U, 240U * 400U * 4U}};
+
+        // C3: Linear-to-Block CopyDisplayTransfer 240x400 (0x18480000 -> 0x18500000)
+        // referencing C2.
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission l2bC3{};
+        l2bC3.CompletionId = 52U;
+        l2bC3.AfterDrawSubmissionId = 1U;
+        l2bC3.InputPhysicalAddress = 0x18480000U;
+        l2bC3.OutputPhysicalAddress = 0x18500000U;
+        l2bC3.Transfer.InputSize = (400U << 16U) | 240U;
+        l2bC3.Transfer.OutputSize = (400U << 16U) | 240U;
+        l2bC3.Transfer.Flags = 0x00000002U;
+        l2bC3.SignalInterrupt = true;
+        l2bC3.InputCopyReferences = {{51U, 1U, 0x18480000U, 240U * 400U * 4U}};
+
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission topLcd{};
+        topLcd.CompletionId = 53U;
+        topLcd.AfterDrawSubmissionId = 1U;
+        topLcd.InputPhysicalAddress = 0x18000000U;
+        topLcd.OutputPhysicalAddress = 0x18300000U;
+        topLcd.Transfer.InputSize = (400U << 16U) | 240U;
+        topLcd.Transfer.OutputSize = (400U << 16U) | 240U;
+        topLcd.Transfer.Flags = 0x00002000U;
+        topLcd.SignalInterrupt = true;
+
+        chainScheduler.Capture(dUpper);
+        chainScheduler.Capture(rawC1);
+        chainScheduler.Capture(b2lC2);
+        chainScheduler.Capture(l2bC3);
+        chainScheduler.Capture(topLcd);
+        Require(chainScheduler.PendingDisplayTransfers().size() == 4U,
+                "PendingDisplayTransfers must expose queued copy display transfers for pinning");
+        const auto chainFrame = chainScheduler.FinishFrame(topLcd);
+        Require(chainFrame.has_value(), "chained B2L/L2B copy frame finished");
+
+        // CollectSm3dlPicaFrameCopyReferences must include transfer.InputCopyReferences.
+        std::vector<Fast::Renderer3ds::PicaTextureCopyReference> frameRefs;
+        Sm3dlNativeGame::CollectSm3dlPicaFrameCopyReferences(*chainFrame, frameRefs);
+        bool sawC1 = false, sawC2 = false;
+        for (const auto& ref : frameRefs) {
+            if (ref.CompletionId == 50U) sawC1 = true;
+            if (ref.CompletionId == 51U) sawC2 = true;
+        }
+        Require(sawC1 && sawC2,
+                "CollectSm3dlPicaFrameCopyReferences must collect DisplayTransfer InputCopyReferences");
+
+        // HasUncapturedRawCopy must see uncaptured B2L/L2B copy display transfers too.
+        Require(chainScheduler.HasUncapturedRawCopy(chainFrame->DisplayTransfers, 2U),
+                "HasUncapturedRawCopy must return true before B2L/L2B chain executes");
+        const std::array<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, 1> onlyB2l{b2lC2};
+        Require(chainScheduler.HasUncapturedRawCopy(onlyB2l, 2U),
+                "HasUncapturedRawCopy must detect uncaptured CopyDisplayTransfer even when TextureCopyBytes==0");
+
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample chainSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*chainFrame, chainSample),
+                "chained B2L/L2B sample");
+        chainScheduler.BeginPresentation(1U);
+        Require(chainScheduler.Execute(
+                    chainBackend, chainSample, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(chainScheduler.HasSnapshot(rawC1, 2U) &&
+                    chainScheduler.HasSnapshot(b2lC2, 2U) &&
+                    chainScheduler.HasSnapshot(l2bC3, 2U),
+                "Execute must submit C1 raw copy + C2 240x400 B2L + C3 240x400 L2B without dropping C2 as upper LCD");
+        Require(!chainScheduler.HasUncapturedRawCopy(chainFrame->DisplayTransfers, 2U),
+                "HasUncapturedRawCopy must clear once C1, C2, and C3 have all executed");
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

@@ -390,6 +390,10 @@ struct CtrTitleProfile {
         float TopSrcBottom = 100.0F;
         float TopAnchorY = 8.0F;
         float TopTargetY = 10.0F;
+        // Optional minimum top-dialogue / stage-banner dimensions so compact
+        // top area banners match from Frame 1 of their scale-in animation.
+        float TopDialogMinWidth = 220.0F;
+        float TopDialogMinHeight = 42.0F;
         // Optional narrow right-side choice-pill band above SrcTop (e.g. 4-choice
         // dialogue option 1) so centred item-get effects above SrcTop stay untouched.
         float ChoiceSrcLeft = 0.0F;

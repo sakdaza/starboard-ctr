@@ -1855,6 +1855,19 @@ void Sm3dlNativePicaSubmissionQueue::CollectLiveCopyReferences(
     }
 }
 
+bool Sm3dlNativePicaSubmissionQueue::IsNonRenderTargetRawCopyInput(
+    uint32_t physicalAddress) const noexcept {
+    if (physicalAddress == 0U ||
+        !mHasRawCopyProducers.load(std::memory_order_acquire)) {
+        return false;
+    }
+    BatchAwareQueueLock guard(this, mQueueMutex);
+    if (mKnownColorRenderTargets.contains(physicalAddress)) {
+        return false;
+    }
+    return OverlapsAnyRawCopyProducer(physicalAddress, 16U);
+}
+
 bool Sm3dlNativePicaSubmissionQueue::ObservePhysicalWriteSpan(
     uint32_t address, size_t byteCount) {
     return mGuestWriteRegistrar &&

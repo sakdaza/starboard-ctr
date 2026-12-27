@@ -960,6 +960,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // must keep alive; a superseded or CPU-overwritten producer is absent.
     void CollectLiveCopyReferences(
         std::vector<Fast::Renderer3ds::PicaTextureCopyReference>& out) const;
+    // True when physicalAddress overlaps an active GPU raw-copy producer and is
+    // not a known colour render target (so a DisplayTransfer reading from it is
+    // an offscreen copy-display-transfer rather than an LCD scanout transfer).
+    [[nodiscard]] bool IsNonRenderTargetRawCopyInput(
+        uint32_t physicalAddress) const noexcept;
 
     bool SubmitHardwareRegisterWrite(
         const Sm3dlPicaHardwareRegisterWrite& write,

@@ -254,6 +254,10 @@ public:
       const noexcept {
     return mAccumulator.PendingDraws();
   }
+  [[nodiscard]] std::span<const Sm3dlPicaDisplayTransferSubmission>
+  PendingDisplayTransfers() const noexcept {
+    return mAccumulator.PendingDisplayTransfers();
+  }
   // Deferred plan placeholders among the pending draws, up to a submission,
   // are replaced by their built plans in place (views stay valid).
   bool ResolveDeferredDraws(

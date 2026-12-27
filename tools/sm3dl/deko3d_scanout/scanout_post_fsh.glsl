@@ -255,6 +255,12 @@ void main() {
         vec3 casDelta = vec3(0.0);
         if (!doFxaa && pica_post0.y > 0.0) {
             casDelta = CasRgb(color, cN, cS, cW, cE, rgbMin, rgbMax);
+            // Attenuate CAS smoothly on high-contrast silhouette edges so
+            // post-SMAA / 1x sharpening never re-sharpens anti-aliased
+            // silhouettes back into binary 1px stair-step halos.
+            float casLumaRange = Luma(rgbMax) - Luma(rgbMin);
+            float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, casLumaRange);
+            casDelta *= casEdgeDamp;
         }
         if (doFxaa || doEdgeAa) {
             float kM = dot(color, edgeWeights);
@@ -308,12 +314,12 @@ void main() {
             float endP = 0.0;
             bool doneN = false;
             bool doneP = false;
-            // Uniform-bounded 5-step span walk folds the initial +/-1 step
-            // into the loop (avoiding uam unrolling 10 TEX blocks) and breaks
-            // early as soon as both span ends are found.
-            int maxEdgeSteps = int(step(0.0, pica_post0.x + pica_post10.x)) * 5;
+            // Uniform-bounded 6-step span walk (up to 9.5 px each side = 19 px
+            // span) folds the initial +/-1 step into the loop and breaks early
+            // as soon as both span ends are found.
+            int maxEdgeSteps = int(step(0.0, pica_post0.x + pica_post10.x)) * 6;
             for (int stepIdx = 0; stepIdx < maxEdgeSteps; ++stepIdx) {
-                float inc = (stepIdx < 3) ? 1.0 : ((stepIdx == 3) ? 1.5 : 2.0);
+                float inc = (stepIdx < 3) ? 1.0 : ((stepIdx == 3) ? 1.5 : ((stepIdx == 4) ? 2.0 : 3.0));
                 if (!doneN) {
                     dstN += inc;
                     endN = dot(SampleClamped(edgeMidUv - tangentStep * dstN).rgb, edgeWeights) - kLocalAvg;
@@ -328,12 +334,15 @@ void main() {
                     break;
                 }
             }
+            bool foundEnd = doneN || doneP;
             float spanLen = dstN + dstP;
-            float nearEnd = (dstN < dstP) ? endN : endP;
-            bool goodSpan = ((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0);
+            bool useN = doneN && (!doneP || dstN < dstP);
+            float nearEnd = useN ? endN : endP;
+            float nearDst = useN ? dstN : dstP;
+            bool goodSpan = foundEnd && (((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0));
             float minSpan = 2.0;
             float pixelOffset = (goodSpan && spanLen >= minSpan)
-                                    ? max(0.0, 0.5 - min(dstN, dstP) / spanLen)
+                                    ? max(0.0, 0.5 - nearDst / spanLen)
                                     : 0.0;
             float finalOffset = max(pixelOffset, subpixOffset);
             float aaStrength = doFxaa ? 1.0 : pica_post10.x;

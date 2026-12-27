@@ -421,6 +421,10 @@ class Sm3dlPicaVisualFrameAccumulator final {
         const noexcept {
         return mPendingDraws;
     }
+    [[nodiscard]] std::span<const Sm3dlPicaDisplayTransferSubmission>
+    PendingDisplayTransfers() const noexcept {
+        return mPendingDisplayTransfers;
+    }
     // A deferred raw TextureCopy owns one guest PPF completion. The obligation
     // is part of the ordered replay state, so it must survive save and restore
     // and be discharged by the dependency boundary, never by host-local state.

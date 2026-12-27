@@ -11640,6 +11640,50 @@ int main() {
                             "Pause dim scrim with modal must still latch UpperPauseDimActive");
                     Require(bannerWf.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
                     (void)q.TakePendingBatch();
+
+                    // Wave 11: configurable TopDialogMinWidth/TopDialogMinHeight scales a
+                    // compact 182x41 scale-in top stage banner on Frame 1 while defaults
+                    // (220x42) leave it untouched.
+                    {
+                        auto makeCompactTopBanner = [&]() {
+                            auto pkt = makeUpperSubRect(109.0F, 10.0F, 291.0F, 51.0F, false);
+                            pkt.Registers[0x080U] = 0x01U;
+                            return pkt;
+                        };
+                        CtrTitleProfile::UpperDialogTransform topDef{};
+                        topDef.Enabled = true;
+                        topDef.SrcLeft = -96.0F; topDef.SrcTop = 56.0F;
+                        topDef.SrcRight = 496.0F; topDef.SrcBottom = 312.0F;
+                        topDef.AnchorX = 200.0F; topDef.AnchorY = 236.0F;
+                        topDef.TargetX = 200.0F; topDef.TargetY = 228.0F;
+                        topDef.Scale = 0.66F;
+                        topDef.ApplyToTopDialog = true;
+                        topDef.TopSrcTop = -64.0F; topDef.TopSrcBottom = 136.0F;
+                        topDef.TopAnchorY = 6.0F; topDef.TopTargetY = 10.0F;
+
+                        CtrWidescreenFilter wfDef(q, view, 4.0F / 3.0F);
+                        wfDef.SetUpperDialogTransform(topDef);
+                        Require(wfDef.SubmitDrawPacket(upperDraw, &err), err);
+                        Require(wfDef.SubmitDrawPacket(makeCompactTopBanner(), &err), err);
+                        Require(wfDef.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(wfDef.Stats().TransformedUpperDialogDraws == 0U,
+                                "default 220x42 TopDialogMin threshold must leave 182x41 banner untouched");
+                        Require(wfDef.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                        (void)q.TakePendingBatch();
+
+                        CtrTitleProfile::UpperDialogTransform topCompact = topDef;
+                        topCompact.TopDialogMinWidth = 128.0F;
+                        topCompact.TopDialogMinHeight = 36.0F;
+                        CtrWidescreenFilter wfCompact(q, view, 4.0F / 3.0F);
+                        wfCompact.SetUpperDialogTransform(topCompact);
+                        Require(wfCompact.SubmitDrawPacket(upperDraw, &err), err);
+                        Require(wfCompact.SubmitDrawPacket(makeCompactTopBanner(), &err), err);
+                        Require(wfCompact.SubmitDisplayTransfer(upperXfer, nullptr, &err, nullptr), err);
+                        Require(wfCompact.Stats().TransformedUpperDialogDraws == 1U,
+                                "custom 128x36 TopDialogMin threshold must scale 182x41 top stage banner on Frame 1");
+                        Require(wfCompact.SubmitDisplayTransfer(lowerXfer, nullptr, &err, nullptr), err);
+                        (void)q.TakePendingBatch();
+                    }
                 }
             }
         }
@@ -12258,6 +12302,119 @@ int main() {
                 Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeSkipUnsafe() &&
                             wf.Stats().DroppedRightEyeDraws == 0U,
                         "4E: un-cleared full-overwrite composite from RTT to Eye A must trip at LCD and mark unsafe");
+            }
+
+            // 4F: Double-buffered stereo with GSP framebuffer commits + 0-lower-transfer
+            // loading transition + paired gameplay stereo must NEVER poison observed
+            // left-only addresses with right-eye LCD targets or enter a 4-frame
+            // right-eye-disarm / HUD-flicker loop; also verifies unpresented->paired
+            // promotion and non-RT B2L/L2B copy transfers bypassing LCD classification.
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                q.SetGpuRawTextureCopies(true);
+                q.SetGpuRawCopyDisplayTransfers(true);
+                q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                wf.ObserveTopScreenFramebufferCommit(true, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdR0Off);
+                wf.ObserveTopScreenFramebufferCommit(true, 1U, kGuestBase + kLcdL1Off, kGuestBase + kLcdR1Off);
+
+                const auto left3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto right3d = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                // Phase 1: 4 frames of 0-lower-transfer loading where Eye B is rendered
+                // unpresented (only Eye A transfers to L0/L1), arming fromUnpresented=true.
+                for (int frame = 0; frame < 4; ++frame) {
+                    const uint32_t outL = (frame & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    Require(submitDrawViaFrontend(wf, left3d), "4F: load left3d");
+                    for (int d = 0; d < 8; ++d) {
+                        Require(submitDrawViaFrontend(wf, right3d), "4F: load right3d");
+                    }
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outL), nullptr, &err, nullptr),
+                            "4F: load left LCD");
+                    (void)q.TakePendingBatch();
+                }
+                Require(wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe(),
+                        "4F: unpresented second eye arms during loading");
+
+                // Phase 2: 0-lower-transfer stereo transition (L0/R0, L1/R1) must promote
+                // cleanly to paired stereo without disarming or poisoning L-only slots.
+                for (int frame = 0; frame < 4; ++frame) {
+                    const uint32_t outL = (frame & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    const uint32_t outR = (frame & 1) == 0 ? kLcdR0Off : kLcdR1Off;
+                    Require(submitDrawViaFrontend(wf, left3d), "4F: trans left3d");
+                    bool dropR = false;
+                    Require(submitDrawViaFrontend(wf, right3d, &dropR) && dropR,
+                            "4F: trans right3d must stay dropped without disarming");
+                    bool supL = false, supR = false;
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outL), nullptr, &err, &supL) && !supL,
+                            "4F: trans left LCD kept");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeBOff, outR), nullptr, &err, &supR) && supR,
+                            "4F: trans right LCD suppressed");
+                    (void)q.TakePendingBatch();
+                    Require(wf.InterleavedRightEyeSkipArmed(),
+                            "4F: paired stereo transition must stay 100% armed on every frame");
+                }
+
+                // Phase 3: 12 consecutive gameplay stereo frames (L0/R0, L1/R1 + lower) must
+                // keep right-eye skip armed and suppress 100% of right-eye draws & transfers.
+                for (int frame = 0; frame < 12; ++frame) {
+                    const uint32_t outL = (frame & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    const uint32_t outR = (frame & 1) == 0 ? kLcdR0Off : kLcdR1Off;
+                    Require(submitDrawViaFrontend(wf, left3d), "4F: play left3d");
+                    bool dropR = false;
+                    Require(submitDrawViaFrontend(wf, right3d, &dropR) && dropR,
+                            "4F: play right3d dropped on 100% of frames");
+                    bool supL = false, supR = false;
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outL), nullptr, &err, &supL) && !supL,
+                            "4F: play left LCD kept");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeBOff, outR), nullptr, &err, &supR) && supR,
+                            "4F: play right LCD suppressed on 100% of frames");
+                    Require(submitDrawViaFrontend(wf, lowerDraw), "4F: play lower");
+                    Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr),
+                            "4F: play lower LCD");
+                    const auto batch = q.TakePendingBatch();
+                    Require(wf.InterleavedRightEyeSkipArmed() && batch.DisplayTransfers.size() == 2U,
+                            "4F: zero 4-frame disarm loop during double-buffered stereo gameplay");
+                }
+
+                // Phase 4: 240x400 B2L + L2B GPU copy display transfers reading a raw copy
+                // buffer must NOT be misclassified as upper LCD transfers or suppressed.
+                constexpr uint32_t kWarpB2lOff = 0x006A0000U;
+                constexpr uint32_t kWarpL2bOff = 0x00720000U;
+                Require(submitDrawViaFrontend(wf, left3d), "4F: warp left3d");
+                bool supRaw = false;
+                Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeAOff, kCopyAOff, 240U * 400U * 4U),
+                                                 nullptr, &err, &supRaw) && !supRaw,
+                        "4F: warp raw copy C1 kept");
+                Sm3dlPicaDisplayTransfer b2lXfer{};
+                b2lXfer.InputAddress = kGuestBase + kCopyAOff;
+                b2lXfer.OutputAddress = kGuestBase + kWarpB2lOff;
+                b2lXfer.InputSize = (400U << 16U) | 240U;
+                b2lXfer.OutputSize = (400U << 16U) | 240U;
+                b2lXfer.Flags = 0x00000000U; // block-to-linear RGBA8
+                bool b2lDeferred = false;
+                Require(wf.SubmitDisplayTransfer(b2lXfer, &b2lDeferred, &err, nullptr) && b2lDeferred,
+                        "4F: 240x400 B2L copy transfer submitted to GPU queue (not swallowed as LCD)");
+                Sm3dlPicaDisplayTransfer l2bXfer{};
+                l2bXfer.InputAddress = kGuestBase + kWarpB2lOff;
+                l2bXfer.OutputAddress = kGuestBase + kWarpL2bOff;
+                l2bXfer.InputSize = (400U << 16U) | 240U;
+                l2bXfer.OutputSize = (400U << 16U) | 240U;
+                l2bXfer.Flags = 0x00000002U; // linear-to-block RGBA8
+                bool l2bDeferred = false;
+                Require(wf.SubmitDisplayTransfer(l2bXfer, &l2bDeferred, &err, nullptr) && l2bDeferred,
+                        "4F: 240x400 L2B copy transfer submitted to GPU queue (not swallowed as LCD)");
+                bool supWarpL = false;
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, &supWarpL) &&
+                            !supWarpL,
+                        "4F: real upper LCD transfer after B2L/L2B chain still submits cleanly");
+                const auto warpBatch = q.TakePendingBatch();
+                Require(warpBatch.DisplayTransfers.size() == 4U &&
+                            !warpBatch.DisplayTransfers[1].InputCopyReferences.empty() &&
+                            !warpBatch.DisplayTransfers[2].InputCopyReferences.empty(),
+                        "4F: all 4 transfers (raw C1 + B2L C2 + L2B C3 + upper LCD) preserved with CopyReferences");
             }
         }
     }

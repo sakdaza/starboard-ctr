@@ -208,6 +208,29 @@ static bool TransferOutputRead(const Sm3dlPicaVisualFrameViewSample &sample,
       if (texture.Overlaps(out))
         return true;
   }
+  for (const auto &other : sample.DisplayTransfers) {
+    if (&other == &transfer)
+      continue;
+    if (transfer.CompletionId != 0U) {
+      for (const auto &ref : other.InputCopyReferences) {
+        if (ref.CompletionId == transfer.CompletionId)
+          return true;
+      }
+    }
+    if (other.InputPhysicalAddress != 0U &&
+        other.AfterDrawSubmissionId >= transfer.AfterDrawSubmissionId) {
+      const uint64_t otherBytes =
+          other.Transfer.TextureCopyBytes != 0U
+              ? other.Transfer.TextureCopyBytes
+              : static_cast<uint64_t>(other.Transfer.InputSize & 0xFFFFU) *
+                    (other.Transfer.InputSize >> 16U) * 4U;
+      const BottomSkipRange otherIn{
+          other.InputPhysicalAddress,
+          BottomSkipEnd(other.InputPhysicalAddress, otherBytes == 0U ? 1U : otherBytes)};
+      if (otherIn.Overlaps(out))
+        return true;
+    }
+  }
   return false;
 }
 
@@ -272,7 +295,9 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
                 transfer.Transfer.TextureCopyBytes),
          extent(transfer.OutputPhysicalAddress, transfer.Transfer.OutputSize,
                 transfer.Transfer.TextureCopyBytes),
-         SameTransfer(transfer, sample.TopTransfer)});
+         SameTransfer(transfer, sample.TopTransfer) ||
+             transfer.Transfer.TextureCopyBytes != 0U ||
+             !transfer.InputCopyReferences.empty()});
   }
   // Submitted apart when not among them (Execute): it must see it too.
   if (!topAmongTransfers) {
@@ -343,11 +368,13 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const uint32_t outW = (transfer.Transfer.OutputSize & 0xFFFFU) >> hShift;
     const uint32_t outH = (transfer.Transfer.OutputSize >> 16U) >> vShift;
     const bool isRaw = transfer.Transfer.TextureCopyBytes != 0U;
+    const bool isCopyTransfer = !transfer.InputCopyReferences.empty();
+    const bool inputLinear = (transfer.Transfer.Flags & 2U) != 0U;
     const bool isUpperLcd =
-        !isRaw && !dontSwizzle && scaling <= 2U &&
+        !isRaw && !isCopyTransfer && !inputLinear && !dontSwizzle && scaling <= 2U &&
         (outW == 240U || outW == 256U) && (outH == 400U || outH == 416U);
     const bool isLowerLcd =
-        !isRaw && !dontSwizzle && scaling <= 1U &&
+        !isRaw && !isCopyTransfer && !inputLinear && !dontSwizzle && scaling <= 1U &&
         (outW == 240U || outW == 256U) && outH > 0U && outH <= 320U;
     if (isUpperLcd) {
       hasAnyUpperLcdInTransfers = true;
@@ -1394,11 +1421,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   };
   const auto isUpperLcdTransferOf =
       [](const Sm3dlPicaDisplayTransferSubmission &transfer) noexcept -> bool {
-    if (transfer.Transfer.TextureCopyBytes != 0U) {
+    if (transfer.Transfer.TextureCopyBytes != 0U ||
+        !transfer.InputCopyReferences.empty()) {
       return false;
     }
+    const bool inputLinear = (transfer.Transfer.Flags & 2U) != 0U;
     const bool dontSwizzle = (transfer.Transfer.Flags & 0x20U) != 0U;
-    if (dontSwizzle) {
+    if (inputLinear || dontSwizzle) {
       return false;
     }
     const uint32_t scaling = (transfer.Transfer.Flags >> 24U) & 3U;
@@ -1665,6 +1694,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // frames never flash if the lower screen opens on a later frame.
     // The same transfers while the lower display is held
     // (SetBottomDisplayHeld): left out, and the snapshot stays.
+    const bool transferInputLinear = (transfer.Transfer.Flags & 2U) != 0U;
     const bool transferDontSwizzle = (transfer.Transfer.Flags & 0x20U) != 0U;
     const uint32_t transferScaling = (transfer.Transfer.Flags >> 24U) & 3U;
     const uint32_t transferHorizShift = transferScaling != 0U ? 1U : 0U;
@@ -1675,7 +1705,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
         (transfer.Transfer.OutputSize >> 16U) >> transferVertShift;
     const bool isLowerLcdTransfer =
         transfer.Transfer.TextureCopyBytes == 0U &&
-        !transferDontSwizzle && transferScaling <= 1U &&
+        transfer.InputCopyReferences.empty() &&
+        !transferInputLinear && !transferDontSwizzle && transferScaling <= 1U &&
         (transferOutWidth == 240U || transferOutWidth == 256U) &&
         transferOutHeight > 0U && transferOutHeight <= 320U;
     const bool isUpperLcdTransfer = isUpperLcdTransferOf(transfer);
@@ -2222,21 +2253,32 @@ bool Sm3dlPicaPresentationScheduler::HasSnapshot(
 bool Sm3dlPicaPresentationScheduler::HasUncapturedRawCopy(
     std::span<const Sm3dlPicaDisplayTransferSubmission> transfers,
     uint64_t renderTargetNamespace) const {
+  const auto isCopyProducer = [](const Sm3dlPicaDisplayTransferSubmission &t) noexcept {
+    return t.Transfer.TextureCopyBytes != 0U || !t.InputCopyReferences.empty();
+  };
   for (size_t i = 0U; i < transfers.size(); ++i) {
     const auto &transfer = transfers[i];
-    if (transfer.Transfer.TextureCopyBytes == 0U) {
+    if (!isCopyProducer(transfer)) {
       continue;
     }
+    bool referencedLater = false;
     bool overwrittenLater = false;
     for (size_t j = i + 1U; j < transfers.size(); ++j) {
-      if (transfers[j].Transfer.TextureCopyBytes != 0U &&
+      if (transfer.CompletionId != 0U) {
+        for (const auto &ref : transfers[j].InputCopyReferences) {
+          if (ref.CompletionId == transfer.CompletionId) {
+            referencedLater = true;
+            break;
+          }
+        }
+      }
+      if (isCopyProducer(transfers[j]) &&
           transfers[j].OutputPhysicalAddress ==
               transfer.OutputPhysicalAddress) {
         overwrittenLater = true;
-        break;
       }
     }
-    if (overwrittenLater) {
+    if (overwrittenLater && !referencedLater) {
       continue;
     }
     if (!HasSnapshot(transfer, renderTargetNamespace)) {

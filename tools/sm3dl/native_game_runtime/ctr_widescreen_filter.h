@@ -1478,8 +1478,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mUpperScreenMonoMode = false;
     bool mStereoObservedDistinctOutputs = false;
     uint32_t mFirstUpperOutputAddrThisFrame = 0U;
-    std::array<uint32_t, 2> mObservedLeftOutputAddrs{};
-    std::array<uint32_t, 2> mObservedRightOutputAddrs{};
+    std::array<uint32_t, 4> mObservedLeftOutputAddrs{};
+    std::array<uint32_t, 4> mObservedRightOutputAddrs{};
     uint8_t mConsecutiveInterleavedRightEyeTransfers = 0U;
     // Interleaved stereo right-eye detection: engines that draw both upper
     // eyes into separate colour targets before emitting either LCD transfer.
@@ -1526,18 +1526,61 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     std::array<TaintedRightEyeRange, kMaxTaintedRightEyeRanges> mObsCandidateTaintedRanges{};
     uint8_t mObsCandidateTaintedRangeCount = 0U;
 
-    static void RecordDistinctOutputAddr(std::array<uint32_t, 2>& slots, uint32_t addr) noexcept {
-        if (addr == 0U || slots[0] == addr || slots[1] == addr) {
+    static bool ContainsOutputAddr(const std::array<uint32_t, 4>& slots, uint32_t addr) noexcept {
+        if (addr == 0U) {
+            return false;
+        }
+        for (const uint32_t slot : slots) {
+            if (slot == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void RecordDistinctOutputAddr(std::array<uint32_t, 4>& slots, uint32_t addr) noexcept {
+        if (addr == 0U || ContainsOutputAddr(slots, addr)) {
             return;
         }
-        if (slots[0] == 0U) {
-            slots[0] = addr;
-        } else if (slots[1] == 0U) {
-            slots[1] = addr;
-        } else {
-            slots[0] = slots[1];
-            slots[1] = addr;
+        for (uint32_t& slot : slots) {
+            if (slot == 0U) {
+                slot = addr;
+                return;
+            }
         }
+        for (size_t i = 0U; i + 1U < slots.size(); ++i) {
+            slots[i] = slots[i + 1U];
+        }
+        slots.back() = addr;
+    }
+
+    void ResetObservedStereoOutputs() noexcept {
+        mStereoObservedDistinctOutputs = false;
+        mFirstUpperOutputAddrThisFrame = 0U;
+        mObservedLeftOutputAddrs = {};
+        mObservedRightOutputAddrs = {};
+    }
+
+    void RecordObservedStereoOutputPair(uint32_t leftOut, uint32_t rightOut) noexcept {
+        if (leftOut == 0U || rightOut == 0U || leftOut == rightOut || mUpperScreenMonoMode) {
+            return;
+        }
+        const uint32_t gl0 = mTopLeftFbAddr0.load(std::memory_order_relaxed);
+        const uint32_t gl1 = mTopLeftFbAddr1.load(std::memory_order_relaxed);
+        const uint32_t gr0 = mTopRightFbAddr0.load(std::memory_order_relaxed);
+        const uint32_t gr1 = mTopRightFbAddr1.load(std::memory_order_relaxed);
+        const bool leftIsGspRightOnly =
+            (gr0 != 0U || gr1 != 0U) && (leftOut == gr0 || leftOut == gr1) &&
+            leftOut != gl0 && leftOut != gl1;
+        const bool rightIsGspLeftOnly =
+            (gl0 != 0U || gl1 != 0U) && (rightOut == gl0 || rightOut == gl1) &&
+            rightOut != gr0 && rightOut != gr1;
+        if (leftIsGspRightOnly || rightIsGspLeftOnly) {
+            return;
+        }
+        mStereoObservedDistinctOutputs = true;
+        RecordDistinctOutputAddr(mObservedLeftOutputAddrs, leftOut);
+        RecordDistinctOutputAddr(mObservedRightOutputAddrs, rightOut);
     }
 
     [[nodiscard]] bool IsKnownTopLeftOnlyOutputAddr(uint32_t outAddr) const noexcept {
@@ -1548,14 +1591,26 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         const uint32_t gl1 = mTopLeftFbAddr1.load(std::memory_order_relaxed);
         const uint32_t gr0 = mTopRightFbAddr0.load(std::memory_order_relaxed);
         const uint32_t gr1 = mTopRightFbAddr1.load(std::memory_order_relaxed);
-        if ((gl0 != 0U || gl1 != 0U) &&
-            (outAddr == gl0 || outAddr == gl1) &&
-            outAddr != gr0 && outAddr != gr1) {
+        const bool hasGspLeft = (gl0 != 0U || gl1 != 0U);
+        const bool hasGspRight = (gr0 != 0U || gr1 != 0U);
+        const bool isGspLeft = (outAddr == gl0 || outAddr == gl1);
+        const bool isGspRight = (outAddr == gr0 || outAddr == gr1);
+        // Authoritative GSP right-eye buffers must never be overridden by
+        // heuristic transfer-order observations (prevents loading-screen phase
+        // shifts from poisoning a double/triple-buffered right-eye output into
+        // mObservedLeftOutputAddrs and causing a 4-frame disarm/HUD flicker loop).
+        if (hasGspRight && isGspRight && !isGspLeft) {
+            return false;
+        }
+        if (hasGspLeft && isGspLeft && !isGspRight) {
             return true;
         }
+        if (gl0 != 0U && gl1 != 0U) {
+            return false;
+        }
         if (mStereoObservedDistinctOutputs &&
-            (outAddr == mObservedLeftOutputAddrs[0] || outAddr == mObservedLeftOutputAddrs[1]) &&
-            outAddr != mObservedRightOutputAddrs[0] && outAddr != mObservedRightOutputAddrs[1]) {
+            ContainsOutputAddr(mObservedLeftOutputAddrs, outAddr) &&
+            !ContainsOutputAddr(mObservedRightOutputAddrs, outAddr)) {
             return true;
         }
         return false;
@@ -1576,6 +1631,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mUpperTransfersPerFrame = 1U;
             mUpperTransfersThisFrame = 0U;
             mConsecutiveInterleavedRightEyeTransfers = 0U;
+            ResetObservedStereoOutputs();
             if (mHeldFillActive && !mWithheldUpperTransfer.has_value()) {
                 mQueue.RestoreHeldColorFill();
                 mHeldFillActive = false;

@@ -155,7 +155,7 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
 }
 
 [[nodiscard]] constexpr uint8_t EffectiveDeko3dAnisotropy(uint8_t configuredAniso, bool docked) noexcept {
-    return docked ? configuredAniso : std::min<uint8_t>(configuredAniso, 4U);
+    return docked ? configuredAniso : std::min<uint8_t>(configuredAniso, 8U);
 }
 
 [[nodiscard]] constexpr float PicaSamplerMaxAnisotropy(const PicaSamplerKey& key, float level) noexcept {

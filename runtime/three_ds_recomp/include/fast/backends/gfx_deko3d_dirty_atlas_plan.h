@@ -392,10 +392,10 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
 // strip per frame until all N bands complete cleanly in 4..8 frames (66..133 ms).
 
 inline constexpr uint64_t kProgressiveAtlasBandThresholdPixels = 2048ULL * 2048ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 4ULL * 1024ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 512ULL * 1024ULL;
 inline constexpr uint32_t kProgressiveAtlasMinBands = 2U;
-inline constexpr uint32_t kProgressiveAtlasMaxBands = 16U;
+inline constexpr uint32_t kProgressiveAtlasMaxBands = 32U;
 
 [[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
                                                                   uint32_t scaleFactor,

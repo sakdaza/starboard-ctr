@@ -145,6 +145,12 @@ void CollectSm3dlPicaFrameCopyReferences(
     for (const auto& plan : frame.Draws) {
         CollectSm3dlPicaPlanCopyReferences(plan, out);
     }
+    for (const auto& transfer : frame.DisplayTransfers) {
+        if (!transfer.InputCopyReferences.empty()) {
+            out.insert(out.end(), transfer.InputCopyReferences.begin(),
+                       transfer.InputCopyReferences.end());
+        }
+    }
 }
 
 namespace {

@@ -4376,7 +4376,7 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
             "ShouldHoldBootForTexturePackPrewarm bounds indexed wait to 250 ms and cold-index wait to 600 ms");
   }
 
-  // 4c. Handheld anisotropy cap: docked preserves configured aniso, handheld caps <= 4x.
+  // 4c. Handheld anisotropy cap: docked preserves configured aniso, handheld caps <= 8x.
   Require(Fast::Deko3d::EffectiveDeko3dAnisotropy(0U, true) == 0U &&
               Fast::Deko3d::EffectiveDeko3dAnisotropy(0U, false) == 0U &&
               Fast::Deko3d::EffectiveDeko3dAnisotropy(1U, false) == 1U &&
@@ -4385,10 +4385,10 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
               Fast::Deko3d::EffectiveDeko3dAnisotropy(4U, true) == 4U &&
               Fast::Deko3d::EffectiveDeko3dAnisotropy(4U, false) == 4U &&
               Fast::Deko3d::EffectiveDeko3dAnisotropy(8U, true) == 8U &&
-              Fast::Deko3d::EffectiveDeko3dAnisotropy(8U, false) == 4U &&
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(8U, false) == 8U &&
               Fast::Deko3d::EffectiveDeko3dAnisotropy(16U, true) == 16U &&
-              Fast::Deko3d::EffectiveDeko3dAnisotropy(16U, false) == 4U,
-          "EffectiveDeko3dAnisotropy caps anisotropy to <= 4x in handheld while preserving docked config");
+              Fast::Deko3d::EffectiveDeko3dAnisotropy(16U, false) == 8U,
+          "EffectiveDeko3dAnisotropy caps anisotropy to <= 8x in handheld while preserving docked config");
 
   // 5. 64x16 Maxwell CBC-aligned partial DRS clear rect when HwCompression is
   //    active (falling back to full Alloc if Extent is unset), extent rect otherwise.
@@ -5347,12 +5347,12 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
   // 2. Progressive band-sliced full-atlas refresh: exact coverage, zero gaps,
   //    zero out-of-bounds, sub-tile alignment per band, and return to NoOp.
   {
-    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 4U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 8U &&
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 8U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 32U &&
                 ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 2U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 2U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 8U &&
                 ComputeProgressiveAtlasBandCount(256U, 256U, 4U, /*docked=*/false) == 1U,
-            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 4 docked / 8 handheld bands and skips <2048x2048");
+            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 8 docked / 32 handheld bands and skips <2048x2048");
 
     for (const bool docked : {true, false}) {
       constexpr uint32_t kSrcW = 1024U;
@@ -5360,7 +5360,7 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       constexpr uint32_t kScale = 4U;
       constexpr uint32_t kDstW = kSrcW * kScale;
       constexpr uint32_t kDstH = kSrcH * kScale;
-      const uint32_t expectedBands = docked ? 4U : 8U;
+      const uint32_t expectedBands = docked ? 8U : 32U;
 
       // Place one sub-tile cell in every band to verify per-band sub-tile matching.
       constexpr uint8_t kFmt = 13U;
