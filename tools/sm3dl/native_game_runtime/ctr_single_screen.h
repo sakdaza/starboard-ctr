@@ -303,6 +303,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool SuppressFileSelectCursor() const noexcept {
         return mSuppressFileSelectCursor.load(std::memory_order_relaxed);
     }
+    // SM3DL's real native FileSelect highlighted slot (0..2, or -1 outside
+    // FileSelect / when no cursor brackets were seen), recorded BEFORE hiding
+    // the native bracket so CtrDockedTouchNav stays closed-loop synced.
+    [[nodiscard]] int FileSelectHighlightedSlot() const noexcept {
+        return mPublishedFileSelectHighlightedSlot.load(std::memory_order_acquire);
+    }
     // Resets transient scene, fade, placed-element, pause-scrim,
     // result-transition, map-tab, and held-fill state for savestate restores
     // while preserving configuration settings.
@@ -1139,6 +1145,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     bool mPassDimOverlay = false;
     bool mPassWindowPiece = false;
     bool mPassFrameCapture = false;
+    std::array<uint8_t, 3> mPassFileSelectRightBrackets{};
+    std::array<uint8_t, 3> mPassFileSelectLeftBrackets{};
     void ClearLowerElements() noexcept;
     [[nodiscard]] float LowerFadeFor(const CtrLowerScreenElement& element, bool frameCapture) const noexcept;
     std::vector<PlacedElement> mPlaced;
@@ -1155,6 +1163,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     // shortcut of the input layer: the 40-pixel coloured base under the
     // selected world's name. Read from the input thread.
     std::atomic<int> mSelectedWorldTab{-1};
+    std::atomic<int> mPublishedFileSelectHighlightedSlot{-1};
     std::atomic<uint8_t> mUnlockedWorldTabMask{0U};
     std::atomic<int> mMapTabPreview{-1};
     std::atomic<bool> mCharacterButtonShown{false};

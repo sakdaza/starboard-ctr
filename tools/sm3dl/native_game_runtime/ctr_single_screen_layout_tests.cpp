@@ -2598,8 +2598,13 @@ void TestHardwarePolishLayout() {
         // Shared FileSelect cursor bracket predicate matches Layer >= 2 slot-edge brackets only.
         Require(IsCtrFileSelectCursorBracket(Element(36.0F, 13.0F, 52.0F, 29.0F, 2U)) &&
                     IsCtrFileSelectCursorBracket(Element(297.0F, 51.0F, 313.0F, 67.0F, 2U)) &&
-                    IsCtrFileSelectCursorBracket(Element(297.0F, 115.0F, 313.0F, 131.0F, 2U)),
-                "Layer >= 2 FileSelect cursor brackets must match IsCtrFileSelectCursorBracket");
+                    IsCtrFileSelectCursorBracket(Element(297.0F, 115.0F, 313.0F, 131.0F, 2U)) &&
+                    CtrFileSelectCursorBracketSlot(Element(36.0F, 13.0F, 52.0F, 29.0F, 2U)) == 0 &&
+                    CtrFileSelectCursorBracketSlot(Element(297.0F, 51.0F, 313.0F, 67.0F, 2U)) == 0 &&
+                    CtrFileSelectCursorBracketSlot(Element(297.0F, 115.0F, 313.0F, 131.0F, 2U)) == 1 &&
+                    CtrFileSelectCursorBracketSlot(Element(297.0F, 180.0F, 313.0F, 196.0F, 2U)) == 2 &&
+                    CtrFileSelectCursorBracketSlot(Element(150.0F, 13.0F, 166.0F, 29.0F, 2U)) == -1,
+                "Layer >= 2 FileSelect cursor brackets must match IsCtrFileSelectCursorBracket and slot index");
         Require(!IsCtrFileSelectCursorBracket(Element(297.0F, 51.0F, 313.0F, 67.0F, 1U)) &&
                     !IsCtrFileSelectCursorBracket(Element(7.4F, 22.2F, 40.6F, 55.5F, 2U)) &&
                     !IsCtrFileSelectCursorBracket(Element(-3.0F, 189.0F, 53.0F, 245.0F, 2U)) &&

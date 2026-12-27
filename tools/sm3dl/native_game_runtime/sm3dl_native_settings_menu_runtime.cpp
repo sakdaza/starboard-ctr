@@ -914,19 +914,19 @@ std::vector<Row> MakeRows() {
             rows.push_back(std::move(msaaRow));
         }
 
-        // 3D-only remaster post pass: contrast-adaptive sharpening and a filmic
-        // grade under the HUD (on by default: no file = on, 0 = off; matches
-        // Deko3D mGrade = true so OTA upgraders stay in sync).
+        // Independent 3D post effects under the HUD:
+        // - Color grading (config/post_grade, default On): filmic tone/color grade only.
+        // - Sharpening (config/post_sharpen, default On): CAS sharpening only.
+        // - Bloom (config/post_bloom, title default via !hooks.DefaultPostBloomOff).
+        // - Ambient occlusion (config/post_ao, title default via !hooks.DefaultPostAoOff).
         const auto postGradeText = ReadSetting("post_grade", "SM3DL_POST_GRADE");
         const bool postGradeOn = !postGradeText.has_value() || postGradeText->empty() || (*postGradeText)[0] != '0';
-        rows.push_back(OnOff("post_grade", "Remaster grading", Applies::Now, postGradeOn, Ab::kGrade, std::string("0")));
+        rows.push_back(OnOff("post_grade", "Color grading", Applies::Now, postGradeOn, Ab::kGrade, std::string("0")));
 
-        // The remaster pass's soft bloom and depth crease AO, live on the next
-        // frame (Ab::kBloom / Ab::kAo turn the renderer's boot value). On with
-        // the look by default (no file = on, 0 = off, as the renderer reads
-        // them); a title's default_config may ship either off and
-        // TitleHooks::DefaultPostAoOff / DefaultPostBloomOff make Reset
-        // restore that. Neither runs while Remaster grading is off.
+        const auto postSharpenText = ReadSetting("post_sharpen", "SM3DL_POST_SHARPEN");
+        const bool postSharpenOn = !postSharpenText.has_value() || postSharpenText->empty() || (*postSharpenText)[0] != '0';
+        rows.push_back(OnOff("post_sharpen", "Sharpening", Applies::Now, postSharpenOn, Ab::kSharpen, std::string("0")));
+
         const auto& hooks = StarboardCtr::GetTitleHooks();
         Row bloomRow = MakeRemasterPartRow("post_bloom", "Bloom",
                                            ReadSetting("post_bloom", "SM3DL_POST_BLOOM"),
@@ -3233,7 +3233,8 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao" ||
+    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_sharpen" || row.Key == "post_bloom" ||
+        row.Key == "post_ao" ||
         row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
     }

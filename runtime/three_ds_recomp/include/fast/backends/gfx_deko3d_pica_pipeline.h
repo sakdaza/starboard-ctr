@@ -754,14 +754,55 @@ inline uint64_t UpsertPendingPicaFill(std::vector<PendingPicaFill>& pending, uin
 // old scale until the game writes that address again.
 inline constexpr uint64_t kPicaCarriedRttMaxTexels = 256ULL * 256ULL;
 inline constexpr uint64_t kPicaCarriedRttMaxBytes = 24ULL << 20U;
-// Stale carried RTTs that have not been sampled for 30s (at 60 Hz) age out so
-// dock flips do not retain unused VRAM indefinitely (Fable P2 review).
+// Small carried RTTs (<= 128x128 native or <= 256 KiB, e.g. 64x64 File Select /
+// StreetPass / Mystery Box Mii faces) are protected from unconditional 30-second
+// idle eviction while total carried bytes <= 24 MiB and count <= 64 (matching
+// RenderTargetPolicy()). Larger carried RTTs still age out after 1800 idle frames.
+inline constexpr uint32_t kPicaCarriedRttProtectedMaxDim = 128U;
+inline constexpr uint64_t kPicaCarriedRttProtectedMaxBytes = 256ULL << 10U;
+inline constexpr size_t kPicaCarriedRttMaxCount = 64U;
 inline constexpr uint64_t kPicaCarriedRttMaxIdleFrames = 1800ULL;
+
+[[nodiscard]] constexpr bool PicaCarriedRttIsSmallProtected(uint32_t width, uint32_t height,
+                                                            uint64_t targetBytes) noexcept {
+    if (width == 0U || height == 0U) {
+        return false;
+    }
+    return (width <= kPicaCarriedRttProtectedMaxDim && height <= kPicaCarriedRttProtectedMaxDim) ||
+           targetBytes <= kPicaCarriedRttProtectedMaxBytes;
+}
 
 [[nodiscard]] constexpr bool PicaCarriedRttShouldAgeOut(
     uint64_t currentFrame, uint64_t lastUsedFrame,
     uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames) noexcept {
     return currentFrame > lastUsedFrame && (currentFrame - lastUsedFrame) >= maxIdleFrames;
+}
+
+[[nodiscard]] constexpr bool PicaCarriedRttShouldAgeOutForTarget(
+    uint32_t width, uint32_t height, uint64_t targetBytes, uint64_t currentFrame, uint64_t lastUsedFrame,
+    uint64_t totalCarriedBytes, size_t totalCarriedCount, uint64_t maxBytes = kPicaCarriedRttMaxBytes,
+    size_t maxCount = kPicaCarriedRttMaxCount, uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames) noexcept {
+    if (!PicaCarriedRttShouldAgeOut(currentFrame, lastUsedFrame, maxIdleFrames)) {
+        return false;
+    }
+    if (PicaCarriedRttIsSmallProtected(width, height, targetBytes) &&
+        totalCarriedBytes <= maxBytes && totalCarriedCount <= maxCount) {
+        return false;
+    }
+    return true;
+}
+
+// Dock/undock Reset(/*preserveDisplays=*/true) retention policy:
+// - Keep copy surfaces/producers/pins across dock scale changes (only clearing
+//   screen-scale derived copies), freeing everything on shutdown (false).
+// - Keep direct RTT snapshots whose PicaColorTargetKey survived into carried RTTs.
+[[nodiscard]] constexpr bool PicaResetShouldPreserveCopySurfaces(bool preserveDisplays) noexcept {
+    return preserveDisplays;
+}
+
+[[nodiscard]] constexpr bool PicaResetShouldPreserveDirectRttSnapshot(
+    bool preserveDisplays, bool keySurvivedInCarriedRtts) noexcept {
+    return preserveDisplays && keySurvivedInCarriedRtts;
 }
 
 [[nodiscard]] constexpr bool PicaKeepRttAcrossScaleChange(uint32_t width, uint32_t height,
@@ -788,14 +829,15 @@ struct PicaCarriedRttCandidate {
 };
 
 // Selects which written <=256x256 targets survive a dock/undock scale change
-// within `maxBytes`, sorting by `Bytes` ascending first so small 64x64 Mii
-// portraits always win over large 5.3 MiB 256x256 RTTs under the 24 MiB cap,
-// breaking ties by most-recent `LastUsedFrame` then `WriteSerial`, and skipping
-// targets that already aged out by `LastUsedFrame` (Fable P2 review).
+// within `maxBytes` and `maxCount`: small protected RTTs (<= 128x128 or
+// <= 256 KiB, such as 64x64 Mii faces) survive regardless of idle age under
+// budget/count and sort ahead of larger 256x256 RTTs; larger RTTs still age out
+// past `maxIdleFrames`.
 [[nodiscard]] inline std::vector<size_t> SelectPicaCarriedRttCandidates(
     const std::vector<PicaCarriedRttCandidate>& candidates, uint64_t currentFrame,
     uint64_t maxBytes = kPicaCarriedRttMaxBytes,
-    uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames) {
+    uint64_t maxIdleFrames = kPicaCarriedRttMaxIdleFrames,
+    size_t maxCount = kPicaCarriedRttMaxCount) {
     std::vector<PicaCarriedRttCandidate> eligible;
     eligible.reserve(candidates.size());
     for (const PicaCarriedRttCandidate& c : candidates) {
@@ -805,22 +847,29 @@ struct PicaCarriedRttCandidate {
         if (static_cast<uint64_t>(c.Width) * c.Height > kPicaCarriedRttMaxTexels) {
             continue;
         }
-        if (PicaCarriedRttShouldAgeOut(currentFrame, c.LastUsedFrame, maxIdleFrames)) {
+        const bool smallProtected = PicaCarriedRttIsSmallProtected(c.Width, c.Height, c.Bytes);
+        if (!smallProtected && PicaCarriedRttShouldAgeOut(currentFrame, c.LastUsedFrame, maxIdleFrames)) {
             continue;
         }
         eligible.push_back(c);
     }
     std::sort(eligible.begin(), eligible.end(),
               [](const PicaCarriedRttCandidate& a, const PicaCarriedRttCandidate& b) noexcept {
+                  const bool aSmall = PicaCarriedRttIsSmallProtected(a.Width, a.Height, a.Bytes);
+                  const bool bSmall = PicaCarriedRttIsSmallProtected(b.Width, b.Height, b.Bytes);
+                  if (aSmall != bSmall) return aSmall;
                   if (a.Bytes != b.Bytes) return a.Bytes < b.Bytes;
                   if (a.LastUsedFrame != b.LastUsedFrame) return a.LastUsedFrame > b.LastUsedFrame;
                   if (a.WriteSerial != b.WriteSerial) return a.WriteSerial > b.WriteSerial;
                   return a.Index < b.Index;
               });
     std::vector<size_t> selected;
-    selected.reserve(eligible.size());
+    selected.reserve(std::min(eligible.size(), maxCount));
     uint64_t carriedBytes = 0U;
     for (const PicaCarriedRttCandidate& c : eligible) {
+        if (selected.size() >= maxCount) {
+            break;
+        }
         if (carriedBytes <= maxBytes && c.Bytes <= maxBytes - carriedBytes) {
             carriedBytes += c.Bytes;
             selected.push_back(c.Index);
@@ -2002,39 +2051,34 @@ struct PicaLightroomBands {
     return tuning.BloomMix > 0.0F || tuning.GiStrength > 0.0F || tuning.GiContrast > 0.0F;
 }
 
-// The remaster look. Grade = filmic tone-map stage (Exposure 0.11 EV,
-// Gamma 1.271, Saturation -0.12); sharpening = CAS with sharp_strength 0.75 /
-// max_sharp_diff 0.1. A small vibrance term stands in for the colour added
-// back by Fake GI and bloom, and the mid-tone lift (k 1.15) stands in for
-// their brightening when running grade-only without bloom.
-// bloom: the PD80-style bloom image is bound at binding 1 (it brings the
-// 7-band Lightroom palette and drops the stand-in lift).
-[[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(const PicaScanoutUvParams& uv, bool fxaa,
-                                                                      bool grade, bool bloom = false,
-                                                                      const PicaPostTuning& tuning = {}) noexcept {
+// Independent 3D post pass parameters:
+// - grade (config/post_grade): filmic tone-map stage + Lightroom palette.
+//   When false, passes identity grade uniforms (Grade=0, Exposure=1, Gamma=1,
+//   Saturation=0, Vibrance=0, Lift=1, Lightroom=0) so Grade() is skipped cleanly.
+// - sharpen (config/post_sharpen; defaults to grade when omitted for legacy
+//   3..5-arg callers): contrast-adaptive sharpening (CAS) independent of grade.
+// - bloom (config/post_bloom): PD80 bloom + Fake GI independent of grade.
+[[nodiscard]] inline PicaScanoutPostParams BuildPicaScanoutPostParams(
+    const PicaScanoutUvParams& uv, bool fxaa, bool grade, bool bloom = false,
+    const PicaPostTuning& tuning = {}, std::optional<bool> sharpenOpt = std::nullopt) noexcept {
     PicaScanoutPostParams params;
     params.Uv = uv;
     params.Fxaa = fxaa ? 1.0F : 0.0F;
     params.Grade = grade ? 1.0F : 0.0F;
     params.FxaaSubpix = std::clamp(tuning.FxaaSubpix, 0.0F, 1.0F);
-    if (grade) {
+    const bool sharpen = sharpenOpt.value_or(grade);
+    if (sharpen && tuning.SharpenStrength > 0.0F) {
         params.SharpenStrength = tuning.SharpenStrength;
         params.SharpenLimit = tuning.SharpenLimit;
         params.CasPeak = -1.0F / (8.0F - 3.0F * std::clamp(tuning.SharpenStrength, 0.0F, 1.0F));
+    }
+    if (grade) {
         params.Exposure = tuning.Exposure;
         params.Gamma = tuning.Gamma;
         params.Saturation = tuning.Saturation;
         params.Vibrance = tuning.Vibrance;
-        params.Lift = 1.15F;
+        params.Lift = bloom ? tuning.Lift : 1.15F;
         if (bloom) {
-            params.Lift = tuning.Lift;
-            params.BloomMix = tuning.BloomMix;
-            params.GiStrength = tuning.GiStrength;
-            params.GiSaturation = std::clamp(tuning.GiSaturation, 0.0F, 1.0F);
-            params.GiBlackFade = tuning.GiBlackFade;
-            params.GiInvBlackFade = 1.0F / std::max(tuning.GiBlackFade, 1.0F / 256.0F);
-            params.GiContrast = tuning.GiContrast;
-            params.AoDebug = static_cast<float>(tuning.Debug);
             params.Lightroom = tuning.LightroomStrength > 0.0F ? 1.0F : 0.0F;
             const PicaLightroomBands bands = BuildPicaLightroomBands(tuning.LightroomStrength);
             for (int i = 0; i < 8; ++i) {
@@ -2043,19 +2087,29 @@ struct PicaLightroomBands {
             }
         }
     }
+    if (bloom) {
+        params.BloomMix = tuning.BloomMix;
+        params.GiStrength = tuning.GiStrength;
+        params.GiSaturation = std::clamp(tuning.GiSaturation, 0.0F, 1.0F);
+        params.GiBlackFade = tuning.GiBlackFade;
+        params.GiInvBlackFade = 1.0F / std::max(tuning.GiBlackFade, 1.0F / 256.0F);
+        params.GiContrast = tuning.GiContrast;
+        params.AoDebug = static_cast<float>(tuning.Debug);
+    }
     return params;
 }
 
 // Turns the depth crease AO on in params built by BuildPicaScanoutPostParams
 // for a 3D target whose depth is bound at binding 2. stepU / stepV: the tap
 // radius in uv (tuning.AoRadius native pixels times the target's host pixels
-// per native pixel, over the allocated size). Off unless the grade is on.
+// per native pixel, over the allocated size). Runs independently of Color grading.
 inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPostTuning& tuning, float stepU,
                                     float stepV) noexcept {
-    if (params.Grade == 0.0F || (!(tuning.Ao > 0.0F) && !(tuning.AoShine > 0.0F)) ||
+    if ((!(tuning.Ao > 0.0F) && !(tuning.AoShine > 0.0F)) ||
         !(stepU > 0.0F) || !(stepV > 0.0F)) {
         return;
     }
+    params.AoDebug = static_cast<float>(tuning.Debug);
     params.AoStrength = tuning.Ao;
     params.AoShine = tuning.AoShine;
     params.AoGain = tuning.AoGain * kPicaAoGainScale;
@@ -2081,7 +2135,7 @@ inline void EnablePicaScanoutPostAo(PicaScanoutPostParams& params, const PicaPos
 // Enables depth-attenuated CAS (casfar) when a real scene depth target is bound
 // at binding 2 (never called at scanout where no depth buffer is bound).
 inline void EnablePicaScanoutPostDepthCas(PicaScanoutPostParams& params, const PicaPostTuning& tuning) noexcept {
-    if (params.Grade == 0.0F || !(tuning.CasFarFade > 0.0F) || !(params.SharpenStrength > 0.0F) ||
+    if (!(tuning.CasFarFade > 0.0F) || !(params.SharpenStrength > 0.0F) ||
         tuning.AoDepthMode > 1U) {
         return;
     }
@@ -2385,7 +2439,8 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
 // pass 5: single-tap upscale read of Wide[1] -> [2] (blended via ConstAlpha).
 [[nodiscard]] inline PicaBloomPassParams BuildPicaBloomPassParams(const PicaScanoutUvParams& source, bool flip,
                                                                   const PicaBloomPlan& plan, int pass,
-                                                                  const PicaPostTuning& tuning = {}) noexcept {
+                                                                  const PicaPostTuning& tuning = {},
+                                                                  bool applyGrade = true) noexcept {
     PicaBloomPassParams params;
     params.Threshold = plan.Threshold;
     params.Gain = plan.Gain;
@@ -2393,15 +2448,25 @@ static_assert(sizeof(PicaBloomPassParams) == 208 && sizeof(PicaBloomPassParams) 
         params.Uv = source;
         params.Uv.Flip = flip ? 1.0F : 0.0F;
         params.Uv.Reserved = 1.0F;
-        const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true, tuning);
-        params.Grade = 1.0F;
-        params.Exposure = grade.Exposure;
-        params.Gamma = grade.Gamma;
-        params.Saturation = grade.Saturation;
-        params.Vibrance = grade.Vibrance;
-        params.Lift = grade.Lift;
+        if (applyGrade) {
+            const PicaScanoutPostParams grade = BuildPicaScanoutPostParams(source, false, true, true, tuning, false);
+            params.Grade = 1.0F;
+            params.Exposure = grade.Exposure;
+            params.Gamma = grade.Gamma;
+            params.Saturation = grade.Saturation;
+            params.Vibrance = grade.Vibrance;
+            params.Lift = grade.Lift;
+            params.LiftMinusOne = grade.Lift - 1.0F;
+        } else {
+            params.Grade = 0.0F;
+            params.Exposure = 1.0F;
+            params.Gamma = 1.0F;
+            params.Saturation = 0.0F;
+            params.Vibrance = 0.0F;
+            params.Lift = 1.0F;
+            params.LiftMinusOne = 0.0F;
+        }
         params.PassLoopCount = 8.0F;
-        params.LiftMinusOne = grade.Lift - 1.0F;
         params.DownGainScale = plan.Gain * (1.0F / 16.0F);
         params.BloomAdapt = std::clamp(tuning.BloomAdapt, 0.0F, 1.0F);
         return params;
@@ -2696,7 +2761,7 @@ inline constexpr float kPicaDrsCasMinFactor = 0.35F;
 }
 
 inline void ApplyPicaDrsCasAttenuation(PicaScanoutPostParams& params, float currentNominalScale) noexcept {
-    if (params.Grade == 0.0F || !(params.SharpenStrength > 0.0F)) {
+    if (!(params.SharpenStrength > 0.0F)) {
         return;
     }
     const float factor = PicaDrsCasScaleFactor(currentNominalScale);

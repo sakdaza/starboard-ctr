@@ -349,13 +349,12 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
           scene, placedElements,
           singleScreenComposerStorage->WidescreenFactor(), inputFrame,
           1.0F / static_cast<float>(kGuestDisplayRefreshRate),
-          !guestRefreshInterrupted);
+          !guestRefreshInterrupted,
+          singleScreenComposerStorage->FileSelectHighlightedSlot());
     } else {
-      ThreeDsRecomp::Input::InputFrame idleInput{};
-      (void)dockedTouchNav.Update(
-          scene, placedElements,
-          singleScreenComposerStorage->WidescreenFactor(), idleInput,
-          0.0F, true);
+      // Never feed zeroed idleInput with guestRefreshWillConsume=true while
+      // Settings/GUI holds input; preserve openGuard, SFX, and focus state.
+      dockedTouchNav.HoldForHostOverlay(scene);
     }
     singleScreenComposerStorage->SetSuppressFileSelectCursor(
         dockedTouchNav.ShouldSuppressFileSelectCursor());
@@ -483,7 +482,8 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     }
     const bool dockedNavOwnsInput =
         singleScreenComposerStorage.has_value() &&
-        (dockedTouchNav.Active() || dockedTouchNav.ShouldSuppressFileSelectCursor());
+        (dockedTouchNav.OwnsSceneInput() || dockedTouchNav.Active() ||
+         dockedTouchNav.ShouldSuppressFileSelectCursor());
     if (dockedNavOwnsInput) {
       // CtrDockedTouchNav owns FileSelect/FileInfo/PhotoAlbum directions and
       // action buttons (plus its rising-edge FileSelect SFX pulses): prevent

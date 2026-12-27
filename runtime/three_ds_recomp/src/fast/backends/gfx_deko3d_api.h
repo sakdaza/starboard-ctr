@@ -262,15 +262,15 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                         bool noColorShader = false, bool repaintsPassedScene = false);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
-    // The remaster pass bloom (config/post_grade + config/post_bloom): threshold
-    // + 1/8 downsample of the source content rect, then a separable Gaussian,
-    // into mTargets.Bloom() image 0. Records three small passes; false (no
-    // bloom this frame) when a shader or the images are missing.
+    // 3D bloom pass (config/post_bloom, independent of config/post_grade):
+    // threshold + 1/8 downsample of the source content rect, then a separable
+    // Gaussian into mTargets.Bloom(). Returns false if shaders/images missing.
     bool RenderPicaBloom(uint32_t sourceSlot, const Deko3d::PicaScanoutUvParams& sourceUv,
-                         Deko3d::PicaBloomPlan* planOut = nullptr, bool sourceHwCompressed = false);
-    // Half-resolution depth crease AO pass (config/post_grade + config/post_ao):
-    // evaluates crease AO at 1/4 pixel count into mTargets.Ao() (uncompressed
-    // RG16F), then scanout_post_fsh.glsl bilaterally upsamples it against full-res depth.
+                         Deko3d::PicaBloomPlan* planOut = nullptr, bool sourceHwCompressed = false,
+                         bool applyGrade = true);
+    // Half-resolution depth crease AO pass (config/post_ao, independent of
+    // config/post_grade): evaluates crease AO at 1/4 pixel count into
+    // mTargets.Ao() (RG16F), bilaterally upsampled in scanout_post_fsh.glsl.
     bool RenderPicaHalfResAo(uint32_t depthSlot, const Deko3d::PicaTargetExtent& extent,
                              const Deko3d::PicaTargetExtent& alloc, Deko3d::PicaAoPlan* planOut = nullptr);
     // Hardware 2DMS -> 2D depth resolve pass: copies sample 0 of DepthMsaa into
@@ -280,18 +280,24 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // sub-tile HD pack compositing) for freshly uploaded or mutated eligible
     // world textures queued during PicaResources::Prepare().
     void ExecutePendingScaleForcePasses();
-    // FXAA, MSAA edge-only AA, and/or the remaster grade run in the 3D-only post pass this frame.
+    [[nodiscard]] bool FrameAnyPostEffectActive() const noexcept {
+        return mFrameGradeActive ||
+               (mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F) ||
+               mFrameBloomActive ||
+               (mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F));
+    }
+    // Any of FXAA, MSAA edge-only AA, Color grading, Sharpening, Bloom, or AO
+    // runs in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
                ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
-                (mFrameGradeActive && mScanoutPostFragment != nullptr) ||
+                (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
                 (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr));
     }
     [[nodiscard]] bool FrameDepthSamplingNeeded() const noexcept {
-        return mFrameGradeActive &&
-               ((mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
-                (mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
-                 mPostTuning.AoDepthMode <= 1U));
+        return (mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
+               (mFrameSharpenActive && mPostTuning.CasFarFade > 0.0F &&
+                mPostTuning.SharpenStrength > 0.0F && mPostTuning.AoDepthMode <= 1U);
     }
     void DrawTargetBottomScrim(Deko3d::PicaTarget& target, float alpha, float heightFrac);
     void DrawPicaScanout(const GfxNativePicaDisplayTransferView& transfer, const Deko3d::PicaDisplay& display,
@@ -398,14 +404,16 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // (PicaOutputMergerPlan::AlphaZeroKeepsDestination). Off by default.
     bool mAlphaZeroDrop = false;
     bool mFxaa = true;           // config/fxaa ("0": disable FXAA edge smoothing in scanout; matches Settings menu default)
-    bool mGrade = true;          // config/post_grade ("0": disable 3D sharpen + filmic remaster grade; matches Settings menu default)
+    bool mGrade = true;          // config/post_grade ("0": disable filmic 3D color grading; matches Settings menu default)
+    bool mSharpen = true;        // config/post_sharpen ("0": disable 3D CAS sharpening; matches Settings menu default)
     // Per-frame snapshots of atomic / A/B toggle states so the per-draw hot
     // path avoids repeated atomic loads on every draw call.
     bool mFrameGrassEnabled = false;
     bool mFrameFxaaActive = false;
     bool mFrameGradeActive = false;
-    bool mBloom = true;              // config/post_bloom ("0": the grade-only 47731ef8 look)
-    bool mAo = true;                 // config/post_ao ("0": no depth crease AO in the remaster pass)
+    bool mFrameSharpenActive = false;
+    bool mBloom = true;              // config/post_bloom ("0": disable bloom / fake GI, independent of post_grade)
+    bool mAo = true;                 // config/post_ao ("0": disable depth crease AO, independent of post_grade)
     bool mPostNoHud = true;          // config/post_nohud ("0": HUD-less frames keep the depthless scanout grade)
     bool mPostRepaint = false;       // config/post_repaint ("1": a full-viewport copy repaint re-arms the pass, MSR)
     uint32_t mPostRepaintLogs = 0;
@@ -413,7 +421,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // A/B sweeps without a rebuild; the defaults are the shipping constants.
     Deko3d::PicaPostTuning mPostTuning;
     bool mFrameBloomActive = false;
-    bool mFrameAoActive = false;  // mAo turned by PicaAbCycle::kAo, only with the grade
+    bool mFrameAoActive = false;  // mAo turned by PicaAbCycle::kAo (independent of grade)
     bool mFrameAlphaZeroDropActive = false;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;

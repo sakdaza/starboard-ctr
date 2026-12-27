@@ -2071,22 +2071,29 @@ int main() {
                     menu.MenuBits() == (Ab::kBloom | Ab::kAo),
                 "remaster: Depth AO on over a '0' file persists 1 and turns the AO bit");
 
-        // The renderer's per-frame view (gfx_deko3d.cpp EnsureFrame): boot
-        // values grade on, bloom on, AO off (SM3DL), turned by the menu bits.
-        auto sw = Ab::ResolveRemasterSwitches(true, true, false, menu.MenuBits());
-        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: live bits give bloom off, AO on with the grade");
-        sw = Ab::ResolveRemasterSwitches(true, true, false, 0U);
-        Require(sw.Grade && sw.Bloom && !sw.Ao, "remaster: boot values without menu changes");
-        sw = Ab::ResolveRemasterSwitches(true, true, true, Ab::kGrade | Ab::kAo);
-        Require(!sw.Grade && !sw.Bloom && !sw.Ao, "remaster: bloom and AO never run without the grade");
-        sw = Ab::ResolveRemasterSwitches(false, true, true, Ab::kGrade);
-        Require(sw.Grade && sw.Bloom && sw.Ao, "remaster: Remaster look turned on live brings its parts");
+        // The renderer's per-frame view (gfx_deko3d.cpp EnsureFrame): all four
+        // switches (Color grading, Sharpening, Bloom, AO) resolve independently.
+        auto sw = Ab::ResolveRemasterSwitches(true, true, true, false, menu.MenuBits());
+        Require(sw.Grade && sw.Sharpen && !sw.Bloom && sw.Ao,
+                "remaster: live bits give grade on, sharpen on, bloom off, AO on");
+        sw = Ab::ResolveRemasterSwitches(true, true, true, false, 0U);
+        Require(sw.Grade && sw.Sharpen && sw.Bloom && !sw.Ao, "remaster: boot values without menu changes");
+        sw = Ab::ResolveRemasterSwitches(true, true, true, true, Ab::kGrade | Ab::kAo);
+        Require(!sw.Grade && sw.Sharpen && sw.Bloom && !sw.Ao,
+                "remaster: turning Color grading off leaves Sharpening and Bloom independently active");
+        sw = Ab::ResolveRemasterSwitches(false, true, true, true, Ab::kSharpen);
+        Require(!sw.Grade && !sw.Sharpen && sw.Bloom && sw.Ao,
+                "remaster: turning Sharpening off leaves Bloom and AO independently active");
+        sw = Ab::ResolveRemasterSwitches(false, false, true, true, Ab::kGrade);
+        Require(sw.Grade && !sw.Sharpen && sw.Bloom && sw.Ao,
+                "remaster: Color grading toggled live stays independent of Sharpening");
 
         // Through the global state the renderer reads.
         Ab::gState.MenuBits.store(menu.MenuBits());
         Ab::gState.MenuTouched.store(menu.TouchedBits());
-        sw = Ab::CurrentRemasterSwitches(true, true, false);
-        Require(sw.Grade && !sw.Bloom && sw.Ao, "remaster: CurrentRemasterSwitches reads the menu's live bits");
+        sw = Ab::CurrentRemasterSwitches(true, true, true, false);
+        Require(sw.Grade && sw.Sharpen && !sw.Bloom && sw.Ao,
+                "remaster: CurrentRemasterSwitches reads the menu's live bits");
         Ab::gState.MenuBits.store(0U);
         Ab::gState.MenuTouched.store(0U);
 
@@ -2097,8 +2104,9 @@ int main() {
                 "remaster: Reset all restores bloom on and SM3DL's AO off");
         Require(std::string_view(Ab::kKnownVariants[26].Name) == "bloom" &&
                     std::string_view(Ab::kKnownVariants[27].Name) == "ao" &&
-                    Ab::ParseConfig("4 bloom ao").Variants.size() == 2U,
-                "remaster: comparison-cycle variants bloom and ao");
+                    std::string_view(Ab::kKnownVariants[28].Name) == "sharpen" &&
+                    Ab::ParseConfig("4 sharpen bloom ao").Variants.size() == 3U,
+                "remaster: comparison-cycle variants bloom, ao, and sharpen");
     }
 
     {
@@ -2596,7 +2604,8 @@ int main() {
             rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
             rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
             rows.push_back(makeBoolRow("fxaa", "Anti-aliasing (FXAA)", false, Ab::kFxaa));
-            rows.push_back(makeBoolRow("post_grade", "Remaster grading", postGradeOn, Ab::kGrade));
+            rows.push_back(makeBoolRow("post_grade", "Color grading", postGradeOn, Ab::kGrade, std::string("0")));
+            rows.push_back(makeBoolRow("post_sharpen", "Sharpening", true, Ab::kSharpen, std::string("0")));
             rows.push_back(MakeRemasterPartRow("post_bloom", "Bloom", std::nullopt, Ab::kBloom, true));
             rows.push_back(MakeRemasterPartRow("post_ao", "Ambient occlusion",
                                                defaultPostAoOff ? std::optional<std::string>("0") : std::nullopt,
@@ -2851,7 +2860,8 @@ int main() {
             Require(menu.Find("visual_style") == nullptr, "visual_style is completely removed");
             Require(menu.Find("fps60_lead") == nullptr, "Input latency (fps60_lead) is completely removed from Settings");
             Require(countInCategory(menu, "Display") == 6U, "single-screen: Display has 6 top-level rows (5 built-in + 1 title)");
-            Require(countInSubPage(menu, "Display", "graphics") == 6U, "single-screen: Display > Graphics has 6 individually customisable rows");
+            Require(countInSubPage(menu, "Display", "graphics") == 7U,
+                    "single-screen: Display > Graphics has 7 individually customisable rows");
             Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
             Require(countInCategory(menu, "Controls") == 6U,
                     "single-screen: Controls has 6 top-level rows (Button mapping, Rumble, Co-op, Button hints, Menu shortcut, Sticks)");
@@ -2905,33 +2915,50 @@ int main() {
                         menu.ActiveSubPageLabel() == "Graphics" && !ch.has_value() &&
                         menu.Rows()[menu.Selected()].Key == "fxaa",
                     "subpage nav: A enters Display > Graphics focused on FXAA");
-            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
-                    "graphics summary: default shows 'Grade, Bloom'");
-            // Toggle FXAA on live inside Graphics sub-page -> MenuBits() & summary update live!
+            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                    "graphics summary: default shows 'Grade, Sharpen, Bloom'");
+            // Turning Color grading off leaves Sharpen & Bloom active independently!
+            Require(menu.SetRowValue("post_grade", 0).has_value() &&
+                        FormatGraphicsSubPageSummary(menu) == "Sharpen, Bloom",
+                    "graphics summary: Sharpening and Bloom remain active with Color grading Off");
+            // Turn Color grading back on, then toggle FXAA on live -> collapses cleanly to 'FXAA, Grade, +2'.
+            (void)menu.SetRowValue("post_grade", 1);
             Step(menu, a, &ch); Step(menu, none);
             Require(ch.has_value() && menu.Find("fxaa")->Current == 1 &&
                         (menu.MenuBits() & Ab::kFxaa) != 0U &&
-                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, Bloom",
-                    "graphics subpage: toggling FXAA updates MenuBits and summary to 'FXAA, Grade, Bloom'");
-            // Turn AO on too -> 4 active items collapse cleanly to 'FXAA, Grade, +2'.
+                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
+                    "graphics subpage: toggling FXAA updates MenuBits and summary to 'FXAA, Grade, +2'");
+            // Turn AO on too and turn Sharpening off -> still 4 active items ('FXAA, Grade, +2').
             Require(menu.SetRowValue("post_ao", 1).has_value() &&
+                        menu.SetRowValue("post_sharpen", 0).has_value() &&
                         FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
                     "graphics summary: 4 active items format concisely as 'FXAA, Grade, +2'");
-            // Reset Graphics sub-page restores FXAA, Remaster grading, & AO to defaults (leaving 2D upscale On).
+            // Reset Graphics sub-page restores FXAA (Off), Sharpening (On), & AO (Off) to defaults.
             const auto gfxReset = menu.ResetSubPage(menu.ActiveCategory(), "graphics");
             Require(gfxReset.size() == 3U && menu.Find("fxaa")->Current == 0 &&
-                        menu.Find("post_grade")->Current == 0 &&
+                        menu.Find("post_grade")->Current == 1 &&
+                        menu.Find("post_sharpen")->Current == 1 &&
+                        menu.Find("post_bloom")->Current == 1 &&
                         menu.Find("post_ao")->Current == 0 &&
                         menu.Find("ui_upscale")->Current == 1 &&
-                        FormatGraphicsSubPageSummary(menu) == "2D upscale",
-                    "graphics subpage: ResetSubPage resets Graphics rows cleanly");
-            // Turning off ui_upscale too leaves all effects off -> 'Off'.
+                        FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                    "graphics subpage: ResetSubPage restores all Graphics defaults cleanly");
+            // Turning off all 3D post effects leaves 2D upscale -> '2D upscale'; turning that off -> 'Off'.
+            (void)menu.SetRowValue("post_grade", 0);
+            (void)menu.SetRowValue("post_sharpen", 0);
+            (void)menu.SetRowValue("post_bloom", 0);
+            Require(FormatGraphicsSubPageSummary(menu) == "2D upscale",
+                    "graphics summary: 2D upscale alone reports '2D upscale'");
             (void)menu.SetRowValue("ui_upscale", 0);
             Require(FormatGraphicsSubPageSummary(menu) == "Off",
                     "graphics summary: all effects off shows 'Off'");
+            // AO alone with Color grading Off reports 'AO'.
+            (void)menu.SetRowValue("post_ao", 1);
+            Require(FormatGraphicsSubPageSummary(menu) == "AO",
+                    "graphics summary: AO alone with Color grading Off reports 'AO'");
             (void)menu.ResetSubPage(menu.ActiveCategory(), "graphics");
-            Require(FormatGraphicsSubPageSummary(menu) == "2D upscale",
-                    "graphics subpage: ResetSubPage restores 2D upscale default");
+            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                    "graphics subpage: ResetSubPage restores default Graphics summary");
             // B backs out to EXACT parent row (`subpage_graphics`) in Settings pane!
             Step(menu, b); Step(menu, none);
             Require(!menu.InSubPage() && !menu.SidebarFocused() && menu.Selected() == graphicsParentIdx,
@@ -3108,7 +3135,7 @@ int main() {
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
 
             Require(countInCategory(menu, "Display") == 5U, "native-60: Display has 5 top-level rows");
-            Require(countInSubPage(menu, "Display", "graphics") == 5U,
+            Require(countInSubPage(menu, "Display", "graphics") == 6U,
                     "native-60: Display > Graphics omits Distance fog when ShowDistanceFogSetting=false");
             Require(countInSubPage(menu, "Display", "hud") == 4U,
                     "native-60: Display > HUD has 4 rows (Show HUD, HUD size, HUD relocation, Map display)");
@@ -3236,7 +3263,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 34> kNewKeys{
+            constexpr std::array<const char*, 41> kNewKeys{
                 "Frame rate",
                 "30 FPS",
                 "60 FPS",
@@ -3251,7 +3278,9 @@ int main() {
                 "Button mapping, rumble, menu shortcut, and sticks",
                 "Updates",
                 "Anti-aliasing (FXAA)",
-                "Remaster grading",
+                "Color grading",
+                "Sharpening",
+                "Sharpen",
                 "Bloom",
                 "Ambient occlusion",
                 "2D artwork upscale",
@@ -3271,6 +3300,11 @@ int main() {
                 "Turn on Show HUD to adjust this setting",
                 "Frame rate, graphics, HD textures, HUD, and overlays",
                 "Manage texture packs, quality, and priority",
+                "Anti-aliasing, color, sharpen, bloom, and AO",
+                "Filmic 3D color and contrast",
+                "Sharpen 3D textures and edges",
+                "Soft glow on bright 3D lights",
+                "Contact shadows in 3D corners",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kNewKeys) {
@@ -4476,7 +4510,8 @@ int main() {
                 msaa.DefaultValue = 0;
                 rows.push_back(std::move(msaa));
             }
-            rows.push_back(mkBool("post_grade", "Remaster grading"));
+            rows.push_back(mkBool("post_grade", "Color grading"));
+            rows.push_back(mkBool("post_sharpen", "Sharpening"));
             rows.push_back(mkBool("post_bloom", "Bloom"));
             rows.push_back(mkBool("post_ao", "Ambient occlusion"));
             rows.push_back(mkBool("ui_upscale", "2D artwork upscale"));
@@ -4515,8 +4550,8 @@ int main() {
             (void)menu.SetRowValue("deko3d_msaa", 3); // 4x
             Require(FormatGraphicsSubPageSummary(menu) == "MSAA",
                     "explicit deko3d_msaa (2x..Ultra) reports MSAA in Graphics summary");
-            const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 7U);
-            Require(!layout720.Scrollable, "Display > Graphics with 7 rows fits with zero scrollbar at 720p");
+            const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 8U);
+            Require(!layout720.Scrollable, "Display > Graphics with 8 rows fits with zero scrollbar at 720p");
         }
         // With code patch installed: System exposes code_patch_enabled cleanly with Off/On persistence.
         {

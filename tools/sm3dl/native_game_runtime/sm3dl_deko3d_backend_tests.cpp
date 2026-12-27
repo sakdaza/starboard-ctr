@@ -1141,9 +1141,31 @@ void TestTransferAndScanout() {
                 bloomed.Lightroom == 1.0F && bloomed.Lift == Fast::Deko3d::kPicaBloomGradeLift &&
                 bloomed.Gamma == on.Gamma && bloomed.Exposure == on.Exposure && bloomed.SharpenLimit == 0.10F,
             "post params: bloom adds the PD80 mix 0.377 and Lightroom, keeps the Tonemap grade and CAS cap");
-    const auto bloomOff = BuildPicaScanoutPostParams(drsUv, true, false, true);
-    Require(bloomOff.BloomMix == 0.0F && bloomOff.Lightroom == 0.0F && bloomOff.Grade == 0.0F,
-            "post params: bloom never runs without the Remaster look");
+    // Independent Bloom with Color grading Off: Bloom & Fake GI stay active
+    // while Grade, Lightroom, and Lift stay neutral (1.0 / 0.0).
+    const auto bloomOnly = BuildPicaScanoutPostParams(drsUv, true, false, true);
+    Require(bloomOnly.BloomMix == Fast::Deko3d::kPicaBloomMix && bloomOnly.Lightroom == 0.0F &&
+                bloomOnly.Grade == 0.0F && bloomOnly.Exposure == 1.0F && bloomOnly.Gamma == 1.0F &&
+                bloomOnly.Saturation == 0.0F && bloomOnly.Vibrance == 0.0F && bloomOnly.Lift == 1.0F &&
+                bloomOnly.SharpenStrength == 0.0F && bloomOnly.GiStrength == Fast::Deko3d::kPicaFakeGiStrength,
+            "post params: bloom runs cleanly with Color grading Off using neutral grade uniforms");
+    // Independent Sharpening with Color grading Off, and Color grading On with Sharpening Off.
+    const auto sharpenOnly = BuildPicaScanoutPostParams(drsUv, false, false, false, {}, true);
+    const auto gradeOnlyNoSharpen = BuildPicaScanoutPostParams(drsUv, false, true, false, {}, false);
+    Require(sharpenOnly.Grade == 0.0F && sharpenOnly.Exposure == 1.0F && sharpenOnly.Gamma == 1.0F &&
+                sharpenOnly.SharpenStrength == Fast::Deko3d::kPicaSharpenStrength &&
+                sharpenOnly.SharpenLimit == Fast::Deko3d::kPicaSharpenLimit && sharpenOnly.CasPeak < 0.0F &&
+                gradeOnlyNoSharpen.Grade == 1.0F && gradeOnlyNoSharpen.Gamma == Fast::Deko3d::kPicaGradeGamma &&
+                gradeOnlyNoSharpen.SharpenStrength == 0.0F && gradeOnlyNoSharpen.SharpenLimit == 0.0F &&
+                gradeOnlyNoSharpen.CasPeak == 0.0F,
+            "post params: Sharpening and Color grading toggle 100% independently");
+    // Independent Bloom downsample pass with Color grading Off skips Grade().
+    const auto ungradedDown = Fast::Deko3d::BuildPicaBloomPassParams(
+        drsUv, false, Fast::Deko3d::PlanPicaBloom(640U, 384U), 0, {}, /*applyGrade=*/false);
+    Require(ungradedDown.Grade == 0.0F && ungradedDown.Exposure == 1.0F && ungradedDown.Gamma == 1.0F &&
+                ungradedDown.Saturation == 0.0F && ungradedDown.Vibrance == 0.0F && ungradedDown.Lift == 1.0F &&
+                ungradedDown.LiftMinusOne == 0.0F,
+            "bloom down pass: applyGrade=false keeps neutral ungraded source");
     Require(offsetof(PicaScanoutPostParams, BloomMix) == 84 && offsetof(PicaScanoutPostParams, Lightroom) == 88 &&
                 offsetof(PicaScanoutPostParams, LightroomHue) == 96 &&
                 offsetof(PicaScanoutPostParams, LightroomSat) == 128 &&
@@ -1169,13 +1191,13 @@ void TestTransferAndScanout() {
                 offsetof(PicaScanoutPostParams, FxaaSubpix) == 276 &&
                 sizeof(PicaScanoutPostParams) == 288 && sizeof(PicaScanoutPostParams) <= 512U,
             "post params: bloom/Lightroom/fake GI/precomputed/Super-Wave 3/edgeaa/subpix fields match scanout_post_fsh.glsl std140 layout");
-    // Fake GI shadow fill rides on the bloom image's alpha: only with bloom.
+    // Fake GI shadow fill rides on the bloom image's alpha: only with bloom (independent of Color grading).
     Require(bloomed.GiStrength == Fast::Deko3d::kPicaFakeGiStrength && bloomed.GiStrength > 0.0F &&
                 bloomed.GiSaturation == Fast::Deko3d::kPicaFakeGiSaturation &&
                 bloomed.GiBlackFade == Fast::Deko3d::kPicaFakeGiBlackFade && bloomed.GiBlackFade > 0.0F &&
                 bloomed.GiBlackFade < 0.5F && on.GiStrength == 0.0F && off.GiStrength == 0.0F &&
-                bloomOff.GiStrength == 0.0F,
-            "post params: fake GI fill only with bloom (it reads the bloom image's local luma)");
+                bloomOnly.GiStrength == Fast::Deko3d::kPicaFakeGiStrength,
+            "post params: fake GI fill runs whenever bloom is active (independent of Color grading)");
     // Wave 18 sweep winner (lift 0.9, GI 0.5; 8x AF, 16x looked the same).
     Require(Fast::Deko3d::kPicaBloomGradeLift == 0.9F && Fast::Deko3d::kPicaFakeGiStrength == 0.5F &&
                 bloomed.Lift == 0.9F && bloomed.GiStrength == 0.5F,
@@ -1328,14 +1350,15 @@ void TestTransferAndScanout() {
     Fast::Deko3d::EnablePicaScanoutPostAo(wbuf, Fast::Deko3d::ParsePicaPostTuning("ao=0.7 aodepth=2"), 0.01F, 0.01F);
     Require(zw.AoPivot == 1.0F && zw.AoSign == 1.0F && wbuf.AoPivot == 0.0F && wbuf.AoSign == 1.0F,
             "AO params: z/w (far at 1) and w-buffer conventions");
-    auto ungraded = BuildPicaScanoutPostParams(uv, true, false, false);
+    auto ungraded = BuildPicaScanoutPostParams(uv, true, false, false, {}, false);
     Fast::Deko3d::EnablePicaScanoutPostAo(ungraded, aoTuned, 0.01F, 0.01F);
     auto noRadius = BuildPicaScanoutPostParams(uv, true, true, true);
     Fast::Deko3d::EnablePicaScanoutPostAo(noRadius, aoTuned, 0.0F, 0.01F);
     auto noStrength = BuildPicaScanoutPostParams(uv, true, true, true);
     Fast::Deko3d::EnablePicaScanoutPostAo(noStrength, Fast::Deko3d::ParsePicaPostTuning("ao=0"), 0.01F, 0.01F);
-    Require(ungraded.AoStrength == 0.0F && noRadius.AoStrength == 0.0F && noStrength.AoStrength == 0.0F,
-            "AO params: never without the Remaster grade, a radius, or a strength");
+    Require(ungraded.Grade == 0.0F && ungraded.AoStrength == aoTuned.Ao && ungraded.AoStepU == 0.01F &&
+                noRadius.AoStrength == 0.0F && noStrength.AoStrength == 0.0F,
+            "AO params: runs independently of Color grading, requires positive radius and strength");
     // The pair occlusion (mirrors scanout_post_fsh.glsl AoPair) in z/w depth.
     const float gain = 100.0F;
     const float maxRel = 0.1F;
@@ -2010,12 +2033,32 @@ void TestTransferAndScanout() {
     Require(PicaCarriedRttShouldAgeOut(1000U + kPicaCarriedRttMaxIdleFrames, 1000U),
             "carried RTT at idle threshold ages out");
     Require(!PicaCarriedRttShouldAgeOut(50U, 100U), "frame wrap/monotonic guard never ages out");
+    // GBAtemp #14: small carried RTTs (<= 128x128 or <= 256 KiB, e.g. 64x64 File Select /
+    // StreetPass / Mystery Box Mii faces) survive >3600 idle frames across dock/undock while
+    // total carried bytes <= 24 MiB and count <= 64, whereas large 256x256 RTTs still age out
+    // past 1800 idle frames.
     {
-        const uint64_t now = 5000U;
+        const uint64_t now = 8000U;
         const uint64_t big256 = 5308416U; // ~5.06 MiB (256x256 @ 4.5x)
         const uint64_t mii64 = 331776U;   // ~324 KiB (64x64 @ 4.5x)
-        // Put five 5.3 MiB RTTs FIRST (exceeding 24 MiB) and three 64x64 Mii RTTs AFTER them,
-        // plus one aged-out 64x64 target and one oversized screen target.
+        Require(PicaCarriedRttIsSmallProtected(64U, 64U, mii64) &&
+                    PicaCarriedRttIsSmallProtected(128U, 128U, 1ULL << 20) &&
+                    PicaCarriedRttIsSmallProtected(256U, 128U, 256ULL << 10) &&
+                    !PicaCarriedRttIsSmallProtected(256U, 256U, big256),
+                "small carried RTT protection matches <= 128x128 or <= 256 KiB");
+        Require(!PicaCarriedRttShouldAgeOutForTarget(64U, 64U, mii64, now, now - 3601U,
+                                                     3U * mii64, 3U),
+                "64x64 Mii RTT survives >3600 idle frames under 24 MiB and 64-count caps");
+        Require(PicaCarriedRttShouldAgeOutForTarget(64U, 64U, mii64, now, now - 3601U,
+                                                    kPicaCarriedRttMaxBytes + 1U, 3U) &&
+                    PicaCarriedRttShouldAgeOutForTarget(64U, 64U, mii64, now, now - 3601U,
+                                                        3U * mii64, kPicaCarriedRttMaxCount + 1U),
+                "small carried RTT still evicts when over total byte or 64-count budget");
+        Require(PicaCarriedRttShouldAgeOutForTarget(256U, 256U, big256, now, now - kPicaCarriedRttMaxIdleFrames,
+                                                    big256, 1U),
+                "large 256x256 carried RTT still ages out at 1800 idle frames");
+        // Put five 5.3 MiB RTTs FIRST (exceeding 24 MiB) and four 64x64 Mii RTTs AFTER them
+        // (including one idle >3600 frames!), plus one aged-out 256x256 target and one screen target.
         const std::vector<PicaCarriedRttCandidate> cands = {
             {0U, 256U, 256U, 10U, true, big256, now - 5U},
             {1U, 256U, 256U, 11U, true, big256, now - 4U},
@@ -2025,21 +2068,30 @@ void TestTransferAndScanout() {
             {5U, 64U, 64U, 1U, true, mii64, now - 100U},
             {6U, 64U, 64U, 2U, true, mii64, now - 20U},
             {7U, 64U, 64U, 3U, true, mii64, now - 10U},
-            {8U, 64U, 64U, 4U, true, mii64, now - kPicaCarriedRttMaxIdleFrames}, // aged out
-            {9U, 240U, 400U, 99U, true, 7776000U, now},                          // screen target
+            {8U, 64U, 64U, 4U, true, mii64, now - 4000U},                         // >3600 frames idle Mii face
+            {9U, 256U, 256U, 5U, true, big256, now - kPicaCarriedRttMaxIdleFrames}, // aged-out 256x256
+            {10U, 240U, 400U, 99U, true, 7776000U, now},                          // screen target
         };
         const auto picked = SelectPicaCarriedRttCandidates(cands, now);
         const auto has = [&](size_t idx) {
             return std::find(picked.begin(), picked.end(), idx) != picked.end();
         };
-        Require(has(5U) && has(6U) && has(7U),
-                "all three live 64x64 Mii RTTs beat five 5.3 MiB 256x256 RTTs under 24 MiB cap");
-        Require(!has(8U), "aged-out 64x64 carried RTT is dropped");
-        Require(!has(9U), "oversized screen target is dropped");
-        // Four of the five 5.3 MiB targets fit after the three Mii portraits (~22.2 MiB <= 24 MiB);
+        Require(has(5U) && has(6U) && has(7U) && has(8U),
+                "all four 64x64 Mii RTTs (including >3600 idle frames) survive dock/undock under 24 MiB cap");
+        Require(!has(9U), "aged-out large 256x256 carried RTT is dropped");
+        Require(!has(10U), "oversized screen target is dropped");
+        // Four of the five 5.3 MiB targets fit after the four Mii portraits (~21.5 MiB <= 24 MiB);
         // the oldest one (idx 0) is the one dropped by LastUsedFrame tie-break.
         Require(has(4U) && has(3U) && has(2U) && has(1U) && !has(0U),
                 "remaining budget keeps the most recently used 256x256 RTTs and drops the oldest");
+
+        // Reset(/*preserveDisplays=*/true) retention policy for mCopySurfaces & mDirectRttSnapshots.
+        Require(PicaResetShouldPreserveCopySurfaces(true) && !PicaResetShouldPreserveCopySurfaces(false),
+                "Reset(true) preserves mCopySurfaces across dock/undock while Reset(false) frees them");
+        Require(PicaResetShouldPreserveDirectRttSnapshot(true, true) &&
+                    !PicaResetShouldPreserveDirectRttSnapshot(true, false) &&
+                    !PicaResetShouldPreserveDirectRttSnapshot(false, true),
+                "Reset(true) preserves mDirectRttSnapshots only when key survived into mCarriedRttTargets");
     }
   }
 }
@@ -6453,6 +6505,104 @@ int main() {
           "shared target <=320 viewport after top present (fills=0) is lower pass");
   Require(!Fast::Deko3d::IsPicaSharedTargetLowerScreenDraw(416U, 400.0F, false, true, true),
           "primary >320 viewport after top present is never lower pass");
+  // Wave 2A: Black-Curtain HD Readiness Hold + independent post-FX DRS/depth-CAS.
+  {
+    using namespace Fast::Deko3d;
+    // (a) Normal non-transition live gameplay NEVER blocks even with pending loads/uploads.
+    CurtainHdReadinessTracker tracker;
+    const auto liveDecision = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = false,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = true,
+    });
+    Require(!liveDecision.Active && !liveDecision.ResetBudget &&
+                EffectiveCurtainHdSyncWaitMs(liveDecision.Active, kCurtainHdDrainCapUs) == 0U,
+            "curtain HD readiness: normal live gameplay never blocks on async decodes");
+
+    // (b) Blackout/fade curtain resets 200 ms cap and drains cleanly across blackout + 2 exit frames.
+    const auto enterBlack = tracker.Observe({
+        .OpaqueBlackout = true,
+        .UpperFadeActive = true,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = false,
+    });
+    Require(enterBlack.Active && enterBlack.ResetBudget && enterBlack.RemainingBudgetMs == 200.0 &&
+                !enterBlack.ExitGraceFrame,
+            "curtain HD readiness: fresh blackout arms active hold and resets 200 ms cap");
+    tracker.ConsumeMs(40.0);
+    const auto stillBlack = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = true,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = true,
+    });
+    Require(stillBlack.Active && !stillBlack.ResetBudget && stillBlack.RemainingBudgetMs == 160.0,
+            "curtain HD readiness: continuing fade keeps remaining budget without resetting");
+    const auto exit1 = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = false,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = false,
+    });
+    Require(exit1.Active && exit1.ExitGraceFrame && exit1.RemainingBudgetMs == 160.0,
+            "curtain HD readiness: exit frame 1 stays active while pending loads exist");
+    const auto exit2 = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = false,
+        .PackActive = true,
+        .HasPendingLoads = false,
+        .HasPendingGpuUploads = true,
+    });
+    Require(exit2.Active && exit2.ExitGraceFrame,
+            "curtain HD readiness: exit frame 2 stays active while pending GPU uploads exist");
+    const auto exit3 = tracker.Observe({
+        .OpaqueBlackout = false,
+        .UpperFadeActive = false,
+        .PackActive = true,
+        .HasPendingLoads = true,
+        .HasPendingGpuUploads = true,
+    });
+    Require(!exit3.Active,
+            "curtain HD readiness: frame 3 after blackout resumes non-blocking live gameplay");
+
+    // (c) Bounded 200 ms safety cap prevents any hang across game + render threads.
+    const auto enter2 = tracker.Observe({.OpaqueBlackout = true, .PackActive = true, .HasPendingLoads = true});
+    Require(enter2.Active && enter2.ResetBudget, "curtain HD readiness: next transition resets 200 ms budget");
+    tracker.ConsumeMs(250.0);
+    const auto capped = tracker.Observe({.OpaqueBlackout = true, .PackActive = true, .HasPendingLoads = true});
+    Require(!capped.Active && capped.RemainingBudgetMs == 0.0,
+            "curtain HD readiness: exhausting 200 ms cap stops blocking immediately");
+
+    // Shared atomic budget helpers clamp cleanly without underflow.
+    ResetCurtainHdDrainBudget(kCurtainHdDrainCapUs);
+    SetCurtainHdDrainActive(true);
+    Require(CurtainHdDrainActive() && CurtainHdDrainRemainingUs() == kCurtainHdDrainCapUs &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 200U,
+            "curtain HD readiness: shared atomic budget initializes to 200 ms");
+    Require(ConsumeCurtainHdDrainUs(50'000ULL) == 150'000ULL &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 150U &&
+                ConsumeCurtainHdDrainUs(500'000ULL) == 0ULL &&
+                EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs()) == 0U,
+            "curtain HD readiness: ConsumeCurtainHdDrainUs deducts and clamps cleanly at 0");
+    SetCurtainHdDrainActive(false);
+
+    // Depth-CAS and DRS CAS attenuation work when Sharpening is On even with Color grading Off.
+    const auto depthTune = ParsePicaPostTuning("cas=0.6 casfar=0.5 aodepth=0");
+    auto sharpenNoGrade = BuildPicaScanoutPostParams(PicaScanoutUvParams{}, false, false, false, depthTune, true);
+    EnablePicaScanoutPostDepthCas(sharpenNoGrade, depthTune);
+    Require(sharpenNoGrade.Grade == 0.0F && sharpenNoGrade.CasFarFade == 0.5F,
+            "EnablePicaScanoutPostDepthCas activates with Sharpening On and Color grading Off");
+    ApplyPicaDrsCasAttenuation(sharpenNoGrade, 2.0F);
+    Require(sharpenNoGrade.SharpenStrength < 0.6F && sharpenNoGrade.SharpenStrength > 0.0F,
+            "ApplyPicaDrsCasAttenuation scales Sharpening even with Color grading Off");
+    Require(sizeof(Fast::Deko3d::kScanoutPostFragmentDksh) <= 12288U,
+            "kScanoutPostFragmentDksh stays strictly within 12,288 B Maxwell L1 I-cache limit");
+  }
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

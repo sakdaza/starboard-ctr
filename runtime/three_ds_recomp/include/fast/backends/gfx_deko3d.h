@@ -122,6 +122,14 @@ inline std::atomic<bool>& OpaqueBlackoutActiveFlag() noexcept {
     static std::atomic<bool> active{false};
     return active;
 }
+inline std::atomic<bool>& CurtainHdDrainActiveFlag() noexcept {
+    static std::atomic<bool> active{false};
+    return active;
+}
+inline std::atomic<uint64_t>& CurtainHdDrainRemainingUsValue() noexcept {
+    static std::atomic<uint64_t> remainingUs{0U};
+    return remainingUs;
+}
 using DirectRttPortraitOverrideFn = bool (*)(uint32_t colorAddress,
                                              uint32_t sortedSlotIndex,
                                              uint64_t writeSerial,
@@ -226,6 +234,42 @@ inline void SetPendingReplacementUploads(bool pending) noexcept {
 
 [[nodiscard]] inline bool HasPendingReplacementUploads() noexcept {
     return detail::PendingReplacementUploadsFlag().load(std::memory_order_acquire);
+}
+
+// Starboard-wide Black-Curtain HD Readiness Hold: during blackout/fade
+// transitions (and the first 2 frames exiting blackout while HD pack work is
+// pending), allows bounded synchronous decode draining and uncapped GPU
+// replacement uploads up to kCurtainHdDrainCapMs per transition so frame 1 out
+// of the curtain renders 100% HD textures. Active live gameplay keeps this off.
+inline constexpr double kCurtainHdDrainCapMs = 200.0;
+inline constexpr uint64_t kCurtainHdDrainCapUs = 200'000ULL;
+
+inline void SetCurtainHdDrainActive(bool active) noexcept {
+    detail::CurtainHdDrainActiveFlag().store(active, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool CurtainHdDrainActive() noexcept {
+    return detail::CurtainHdDrainActiveFlag().load(std::memory_order_acquire);
+}
+
+inline void ResetCurtainHdDrainBudget(uint64_t capUs = kCurtainHdDrainCapUs) noexcept {
+    detail::CurtainHdDrainRemainingUsValue().store(capUs, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint64_t CurtainHdDrainRemainingUs() noexcept {
+    return detail::CurtainHdDrainRemainingUsValue().load(std::memory_order_acquire);
+}
+
+inline uint64_t ConsumeCurtainHdDrainUs(uint64_t elapsedUs) noexcept {
+    auto& atom = detail::CurtainHdDrainRemainingUsValue();
+    uint64_t cur = atom.load(std::memory_order_acquire);
+    while (cur > 0U) {
+        const uint64_t next = (elapsedUs >= cur) ? 0U : (cur - elapsedUs);
+        if (atom.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return next;
+        }
+    }
+    return 0U;
 }
 
 // HD texture pack downscale shift (0 = Full, 1 = Half, 2 = Quarter).

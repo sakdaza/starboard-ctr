@@ -854,6 +854,7 @@ private:
   // transitions instead of flashing low-res assets or missing models.
   Fast::Deko3d::SceneTransitionSyncTracker sceneTransitionSyncTracker{};
   Fast::Deko3d::TransitionCurtainDrainState transitionCurtainDrain{};
+  Fast::Deko3d::CurtainHdReadinessTracker curtainHdReadiness{};
   float lastFrameTransitionCurtainAlpha = 0.0F;
   uint64_t sceneTransitionPrevFsBytes = 0U;
   uint64_t sceneTransitionPrevFsCalls = 0U;

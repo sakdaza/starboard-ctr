@@ -1208,6 +1208,43 @@ bool NativeA32WindowSession::RunFrame() {
       widescreenFilterStorage->SetLowerSubtitleComposeEnabled(
           !ovPre.ModalOpen && !titleOverlayLastResult.SuppressSubtitleStrip);
     }
+  } else {
+    // Single-screen titles (e.g. SM3DL): keep blackout/fade flags and UI sync
+    // pack hints current so the starboard-wide Black-Curtain HD Readiness Hold
+    // and input-delay suppression see every room/stage transition curtain.
+    const bool upperFadeActive =
+        (singleScreenComposerStorage.has_value() &&
+         (singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F ||
+          singleScreenComposerStorage->UpperCurtainActive())) ||
+        (widescreenFilterStorage.has_value() &&
+         widescreenFilterStorage->UpperOpaqueFullscreenFadeActive()) ||
+        (hostServicesStorage.has_value() &&
+         hostServicesStorage->LcdForceBlack());
+    const bool solidBlackoutActive =
+        (singleScreenComposerStorage.has_value() &&
+         singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+        (widescreenFilterStorage.has_value() &&
+         widescreenFilterStorage->UpperSolidBlackoutActive()) ||
+        (hostServicesStorage.has_value() &&
+         hostServicesStorage->LcdForceBlack());
+    Fast::SetDeko3dOpaqueBlackoutActive(
+        solidBlackoutActive || titleOverlayLastResult.OpaqueFullscreen);
+    lastFrameOpaqueBlackout = solidBlackoutActive;
+    lastFrameUpperFadeActive = upperFadeActive;
+    upperFadeActiveForRender.store(lastFrameUpperFadeActive,
+                                   std::memory_order_release);
+    if (singleScreenComposerStorage.has_value()) {
+      const auto uiScene = singleScreenComposerStorage->Scene();
+      const bool preferSyncUiPackDecode =
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Unknown ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Title ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::TitleMenu ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
+          uiScene == Sm3dlNativeGame::CtrSingleScreenScene::Menu;
+      ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance()
+          .SetPreferSyncUiPackDecode(preferSyncUiPackDecode);
+    }
   }
   const bool hostGuiVisiblePre =
       gui->GetMenuOrMenubarVisible() || gui->GetAnyGuiWindowVisible();
@@ -2019,16 +2056,23 @@ bool NativeA32WindowSession::RunFrame() {
       !hostGuiVisible && !Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput()) {
     const auto touchScene = singleScreenComposerStorage->Scene();
     if (touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
-        touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo) {
-      const auto touchPlaced = singleScreenComposerStorage->LastPlacedElements();
-      (void)dockedTouchNav.SyncPhysicalTouch(
-          touchScene, touchPlaced,
-          singleScreenComposerStorage->WidescreenFactor(),
-          physicalInputFrame.Hid.TouchPressed,
-          physicalInputFrame.Hid.TouchX,
-          physicalInputFrame.Hid.TouchY);
-      singleScreenComposerStorage->SetSuppressFileSelectCursor(
-          dockedTouchNav.ShouldSuppressFileSelectCursor());
+        touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo ||
+        touchScene == Sm3dlNativeGame::CtrSingleScreenScene::PhotoAlbumMenu) {
+      if (touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileSelect ||
+          touchScene == Sm3dlNativeGame::CtrSingleScreenScene::FileInfo) {
+        const auto touchPlaced = singleScreenComposerStorage->LastPlacedElements();
+        (void)dockedTouchNav.SyncPhysicalTouch(
+            touchScene, touchPlaced,
+            singleScreenComposerStorage->WidescreenFactor(),
+            physicalInputFrame.Hid.TouchPressed,
+            physicalInputFrame.Hid.TouchX,
+            physicalInputFrame.Hid.TouchY);
+        singleScreenComposerStorage->SetSuppressFileSelectCursor(
+            dockedTouchNav.ShouldSuppressFileSelectCursor());
+      }
+      dockedTouchNav.ObserveInterpolatedInput(
+          touchScene, physicalInputFrame,
+          static_cast<float>(presentationElapsedSeconds));
     }
   }
   if (auto miiResult = Sm3dlNativeGame::SettingsMenuRuntime::ConsumeMiiPickerResult();
@@ -2785,6 +2829,8 @@ bool NativeA32WindowSession::RunFrame() {
                                    std::chrono::steady_clock::now())) {
     preparationScreenHeldLastFrame = true;
     transitionCurtainDrain.Reset();
+    curtainHdReadiness.Reset();
+    Fast::Deko3d::SetCurtainHdDrainActive(false);
     lastFrameTransitionCurtainAlpha = 0.0F;
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTransitionCurtainDrainActive(false);
     // The guest waits for the initial preparation: its clock does not run
@@ -2940,6 +2986,7 @@ bool NativeA32WindowSession::RunFrame() {
     if (lastRefreshCompletedStep) {
       ++stepsCompletedThisPass;
       Sm3dlA32Window::CommitCoopExtraPortSteps();
+      dockedTouchNav.CommitGuestStep();
       if (edgeLatchActiveThisPass) {
         auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
         // Commit the interrupted refresh's delivered buttons right now and
@@ -3048,6 +3095,7 @@ bool NativeA32WindowSession::RunFrame() {
       if (lastRefreshCompletedStep) {
         ++stepsCompletedThisPass;
         Sm3dlA32Window::CommitCoopExtraPortSteps();
+        dockedTouchNav.CommitGuestStep();
         if (edgeLatchActiveThisPass) {
           auto &edgeRuntime = Sm3dlNativeGame::SharedHidEdgeCaptureRuntime();
           const uint32_t commitDelivered =
@@ -3067,6 +3115,7 @@ bool NativeA32WindowSession::RunFrame() {
         // we commit so latched taps do not stick across long blackouts.
         if (edgeRuntime.ConsecutiveNonStepRefreshes >= 4U) {
           Sm3dlA32Window::CommitCoopExtraPortSteps();
+          dockedTouchNav.CommitGuestStep();
           const uint32_t commitDelivered =
               edgeRuntime.LastDeliveredButtons |
               edgeRuntime.LastSubStepRePressMask;
@@ -3131,6 +3180,77 @@ bool NativeA32WindowSession::RunFrame() {
         activateGuiFrameLateIfNeeded(lateChromeNeeded);
       }
 #endif
+      // Starboard-wide Black-Curtain HD Readiness Hold (all titles): while
+      // behind a blackout/fade curtain OR on the first 2 frames exiting
+      // blackout while replacement loads/uploads are pending, drain decodes
+      // and GPU uploads synchronously up to 200 ms per transition so frame 1
+      // out of blackout displays crisp HD textures; live gameplay never blocks.
+      {
+        auto &packRuntime =
+            ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const bool packActiveForReadiness =
+            preparationScreen.Done() && !settingsMenuOpen &&
+            !holdPreservedTopAfterSavestateLoad &&
+            packRuntime.IsIndexReady() && packRuntime.HasIndexedTextures() &&
+            (!Fast::Deko3dRendererSelected() ||
+             Fast::Deko3d::TexturePackActiveNow());
+        if (packActiveForReadiness) {
+          curtainHdReadiness.SyncRemainingMs(
+              static_cast<double>(Fast::Deko3d::CurtainHdDrainRemainingUs()) /
+              1000.0);
+          const bool lcdForceBlack =
+              hostServicesStorage.has_value() &&
+              hostServicesStorage->LcdForceBlack();
+          const bool opaqueBlackoutNow =
+              lcdForceBlack || lastFrameOpaqueBlackout ||
+              transitionCurtainDrain.Holding() ||
+              (singleScreenComposerStorage.has_value() &&
+               singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+              (widescreenFilterStorage.has_value() &&
+               widescreenFilterStorage->UpperSolidBlackoutActive());
+          const bool upperFadeNow =
+              opaqueBlackoutNow || lastFrameUpperFadeActive ||
+              (singleScreenComposerStorage.has_value() &&
+               (singleScreenComposerStorage->UpperFadeAlpha() >= 0.85F ||
+                singleScreenComposerStorage->UpperCurtainActive())) ||
+              (widescreenFilterStorage.has_value() &&
+               widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
+          const bool hasPendingLoads = packRuntime.HasPendingLoads();
+          const bool hasPendingUploads =
+              Fast::Deko3d::HasPendingReplacementUploads();
+          const auto readiness = curtainHdReadiness.Observe({
+              .OpaqueBlackout = opaqueBlackoutNow,
+              .UpperFadeActive = upperFadeNow,
+              .PackActive = true,
+              .HasPendingLoads = hasPendingLoads,
+              .HasPendingGpuUploads = hasPendingUploads,
+          });
+          if (readiness.ResetBudget) {
+            Fast::Deko3d::ResetCurtainHdDrainBudget(
+                Fast::Deko3d::kCurtainHdDrainCapUs);
+          }
+          Fast::Deko3d::SetCurtainHdDrainActive(readiness.Active);
+          if (readiness.Active && hasPendingLoads) {
+            const uint64_t remainingUs =
+                Fast::Deko3d::CurtainHdDrainRemainingUs();
+            if (remainingUs > 0U) {
+              const auto waitStart = std::chrono::steady_clock::now();
+              (void)packRuntime.WaitForPendingLoads(
+                  static_cast<double>(remainingUs) / 1000.0);
+              const uint64_t elapsedUs = static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - waitStart)
+                      .count());
+              (void)Fast::Deko3d::ConsumeCurtainHdDrainUs(elapsedUs);
+              curtainHdReadiness.ConsumeMs(static_cast<double>(elapsedUs) /
+                                           1000.0);
+            }
+          }
+        } else {
+          curtainHdReadiness.Reset();
+          Fast::Deko3d::SetCurtainHdDrainActive(false);
+        }
+      }
       Sm3dlNativeGame::HangWatch::Mark(Sm3dlNativeGame::HangWatch::Stage::PresentVisual);
       PresentVisualFrame(presentationElapsedSeconds, visualInterpolationAlpha);
     }

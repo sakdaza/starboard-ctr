@@ -443,6 +443,14 @@ struct CtrSingleScreenSceneLayout {
     const bool onRightEdge = b.Left >= 290.0F && b.Left <= 326.0F;
     return onLeftEdge || onRightEdge;
 }
+// Returns the FileSelect save row index (0..2) highlighted by a Layer >= 2
+// native cursor bracket, or -1 if the element is not one. Used to record
+// SM3DL's true HighlightedSlot BEFORE hiding the bracket for docked nav.
+[[nodiscard]] constexpr int CtrFileSelectCursorBracketSlot(const CtrLowerScreenElement& element) noexcept {
+    if (!IsCtrFileSelectCursorBracket(element)) return -1;
+    const float cy = element.Bounds.CenterY();
+    return cy < 72.0F ? 0 : (cy < 136.0F ? 1 : 2);
+}
 // The placement of the scene's item box (the rule named reserve_item), if the
 // scene has one: the stored item's 3D model is placed with it.
 [[nodiscard]] const CtrSingleScreenPlacement* CtrSingleScreenReserveItemPlacement(CtrSingleScreenScene scene) noexcept;

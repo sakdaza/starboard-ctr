@@ -575,6 +575,7 @@ void CtrSingleScreenComposer::Reset() {
     mLastPiecesPlaced.store(false, std::memory_order_relaxed);
 
     mSelectedWorldTab.store(-1, std::memory_order_relaxed);
+    mPublishedFileSelectHighlightedSlot.store(-1, std::memory_order_relaxed);
     mUnlockedWorldTabMask.store(0U, std::memory_order_relaxed);
     mMapTabPreview.store(-1, std::memory_order_relaxed);
     mCharacterButtonShown.store(false, std::memory_order_relaxed);
@@ -1431,6 +1432,8 @@ void CtrSingleScreenComposer::ClearLowerElements() noexcept {
     mPassDimOverlay = false;
     mPassWindowPiece = false;
     mPassFrameCapture = false;
+    mPassFileSelectRightBrackets = {};
+    mPassFileSelectLeftBrackets = {};
     mStarMedalPolledThisPass = false;
 }
 
@@ -2741,6 +2744,18 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
     if (HideHud() && (mScene == CtrSingleScreenScene::Course || mScene == CtrSingleScreenScene::Map)) {
         placement.Hidden = true;
     }
+    // Record SM3DL's real native FileSelect highlighted slot BEFORE hiding the
+    // animated cursor bracket so CtrDockedTouchNav keeps closed-loop slot sync.
+    if (mScene == CtrSingleScreenScene::FileSelect) {
+        const int bracketSlot = CtrFileSelectCursorBracketSlot(element);
+        if (bracketSlot >= 0) {
+            if (element.Bounds.Left >= 290.0F) {
+                ++mPassFileSelectRightBrackets[static_cast<size_t>(bracketSlot)];
+            } else {
+                ++mPassFileSelectLeftBrackets[static_cast<size_t>(bracketSlot)];
+            }
+        }
+    }
     if (((mScene == CtrSingleScreenScene::FileSelect &&
           mSuppressFileSelectCursor.load(std::memory_order_relaxed)) ||
          mScene == CtrSingleScreenScene::FileInfo) &&
@@ -3935,8 +3950,27 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     } else if (!mMapFadeHints.load(std::memory_order_relaxed)) {
         // (Kept during the map's fade at a world change: its hints stay.)
         mSelectedWorldTab.store(-1, std::memory_order_relaxed);
+    mPublishedFileSelectHighlightedSlot.store(-1, std::memory_order_relaxed);
         mUnlockedWorldTabMask.store(0U, std::memory_order_relaxed);
         mCharacterButtonShown.store(false, std::memory_order_relaxed);
+    }
+    int observedFileSelectHighlightedSlot = -1;
+    if (mScene == CtrSingleScreenScene::FileSelect) {
+        uint8_t bestCount = 0U;
+        for (int s = 0; s < 3; ++s) {
+            if (mPassFileSelectRightBrackets[static_cast<size_t>(s)] > bestCount) {
+                bestCount = mPassFileSelectRightBrackets[static_cast<size_t>(s)];
+                observedFileSelectHighlightedSlot = s;
+            }
+        }
+        if (observedFileSelectHighlightedSlot < 0) {
+            for (int s = 0; s < 3; ++s) {
+                if (mPassFileSelectLeftBrackets[static_cast<size_t>(s)] > bestCount) {
+                    bestCount = mPassFileSelectLeftBrackets[static_cast<size_t>(s)];
+                    observedFileSelectHighlightedSlot = s;
+                }
+            }
+        }
     }
     mMapBottomNoticeThisFrame = false;
     ClearLowerElements();
@@ -3955,6 +3989,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mLastPlacedHudScale = HudScale();
         mPublishedUpperCurtain = publishedUpperCurtain;
         mPublishedUpperCurtainActive.store(publishedUpperCurtain.Active, std::memory_order_relaxed);
+        mPublishedFileSelectHighlightedSlot.store(observedFileSelectHighlightedSlot, std::memory_order_release);
         mPublishedScene.store(mScene, std::memory_order_release);
     }
     mPlaced.clear();

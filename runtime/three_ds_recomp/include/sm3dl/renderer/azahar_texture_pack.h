@@ -687,6 +687,9 @@ class AzaharTexturePackRuntime final {
     // Intended for deterministic tests and orderly shutdown, not frame code.
     void WaitForPendingDumps();
     void WaitForPendingLoads();
+    // Bounded wait for queued index builds and replacement decodes to finish.
+    // Returns true when drained (zero pending loads), false if maxWaitMs elapsed.
+    [[nodiscard]] bool WaitForPendingLoads(double maxWaitMs);
     void Shutdown();
 
   private:

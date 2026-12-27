@@ -88,12 +88,14 @@ enum Bit : uint32_t {
     kHdTextures = 1U << 23,
     // Live toggle to disable PICA distance fog without shader recompilation (config/distance_fog).
     kDisableFog = 1U << 24,
-    // 3D-only remaster post pass: CAS sharpening + filmic grade (config/post_grade).
+    // 3D-only remaster post pass: filmic color grading (config/post_grade).
     kGrade = 1U << 25,
-    // Soft bloom of the remaster pass (config/post_bloom; only with kGrade's look on).
+    // Soft bloom / fake GI of the 3D post pass (config/post_bloom, independent of kGrade).
     kBloom = 1U << 26,
-    // Depth crease AO of the remaster pass (config/post_ao; only with kGrade's look on).
+    // Depth crease AO of the 3D post pass (config/post_ao, independent of kGrade).
     kAo = 1U << 27,
+    // Contrast-adaptive sharpening of the 3D post pass (config/post_sharpen, independent of kGrade).
+    kSharpen = 1U << 28,
 };
 
 struct Variant {
@@ -101,7 +103,7 @@ struct Variant {
     uint32_t Bits;
 };
 
-inline constexpr std::array<Variant, 28> kKnownVariants{{
+inline constexpr std::array<Variant, 29> kKnownVariants{{
     {"shader", kShader},
     {"clip", kClip},
     {"alpha0", kAlphaZero},
@@ -130,6 +132,7 @@ inline constexpr std::array<Variant, 28> kKnownVariants{{
     {"grade", kGrade},
     {"bloom", kBloom},
     {"ao", kAo},
+    {"sharpen", kSharpen},
 }};
 
 struct Config {
@@ -209,23 +212,31 @@ inline State gState;
     return ((cycle ^ gState.MenuBits.load(std::memory_order_relaxed)) & bit) != 0U;
 }
 
-// The remaster pass's three switches as one frame sees them: each configured
-// value (config/post_grade, config/post_bloom, config/post_ao, read at boot)
-// turned by its bit in `toggled` (the settings menu's live choice or a
-// comparison-cycle variant). Bloom and AO never run without the grade.
+// The 3D post pass's four independent switches as one frame sees them: each
+// configured value (config/post_grade, config/post_sharpen, config/post_bloom,
+// config/post_ao, read at boot) turned by its bit in `toggled` (the settings
+// menu's live choice or a comparison-cycle variant). Each runs independently.
 struct RemasterSwitches {
     bool Grade = false;
+    bool Sharpen = false;
     bool Bloom = false;
     bool Ao = false;
 };
 
-[[nodiscard]] constexpr RemasterSwitches ResolveRemasterSwitches(bool gradeConfigured, bool bloomConfigured,
-                                                                 bool aoConfigured, uint32_t toggled) noexcept {
+[[nodiscard]] constexpr RemasterSwitches ResolveRemasterSwitches(bool gradeConfigured, bool sharpenConfigured,
+                                                                 bool bloomConfigured, bool aoConfigured,
+                                                                 uint32_t toggled) noexcept {
     RemasterSwitches out;
     out.Grade = gradeConfigured != ((toggled & kGrade) != 0U);
-    out.Bloom = out.Grade && (bloomConfigured != ((toggled & kBloom) != 0U));
-    out.Ao = out.Grade && (aoConfigured != ((toggled & kAo) != 0U));
+    out.Sharpen = sharpenConfigured != ((toggled & kSharpen) != 0U);
+    out.Bloom = bloomConfigured != ((toggled & kBloom) != 0U);
+    out.Ao = aoConfigured != ((toggled & kAo) != 0U);
     return out;
+}
+
+[[nodiscard]] constexpr RemasterSwitches ResolveRemasterSwitches(bool gradeConfigured, bool bloomConfigured,
+                                                                 bool aoConfigured, uint32_t toggled) noexcept {
+    return ResolveRemasterSwitches(gradeConfigured, true, bloomConfigured, aoConfigured, toggled);
 }
 
 // The bits of `mask` turned now (cycle variant or settings menu), as Toggled().
@@ -235,10 +246,15 @@ struct RemasterSwitches {
     return (cycle ^ gState.MenuBits.load(std::memory_order_relaxed)) & mask;
 }
 
+[[nodiscard]] inline RemasterSwitches CurrentRemasterSwitches(bool gradeConfigured, bool sharpenConfigured,
+                                                              bool bloomConfigured, bool aoConfigured) noexcept {
+    return ResolveRemasterSwitches(gradeConfigured, sharpenConfigured, bloomConfigured, aoConfigured,
+                                   ToggledBits(kGrade | kSharpen | kBloom | kAo));
+}
+
 [[nodiscard]] inline RemasterSwitches CurrentRemasterSwitches(bool gradeConfigured, bool bloomConfigured,
                                                               bool aoConfigured) noexcept {
-    return ResolveRemasterSwitches(gradeConfigured, bloomConfigured, aoConfigured,
-                                   ToggledBits(kGrade | kBloom | kAo));
+    return CurrentRemasterSwitches(gradeConfigured, true, bloomConfigured, aoConfigured);
 }
 
 // True when the widened/multi-slot render, plan, and submission caches are

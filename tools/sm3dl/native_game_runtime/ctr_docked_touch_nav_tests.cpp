@@ -209,6 +209,7 @@ void TestFileSelectNavigation() {
                 "Left from FileRow2 must move horizontally to FileSlot2 (Col 0)");
         Require(left.Hid.CirclePadX == 0 && nav.PulseSeconds() > 0.0F,
                 "Left move should consume stick and advance pulse");
+        nav.CommitGuestStep();
     }
 
     // 3. GOLDEN RULE (1 input = 1 single-axis movement):
@@ -218,6 +219,7 @@ void TestFileSelectNavigation() {
     {
         InputFrame relLeft;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, relLeft);
+        nav.CommitGuestStep();
 
         InputFrame upFromBottomEdit;
         upFromBottomEdit.Hid.Buttons = Mask(Button::DpadUp);
@@ -226,9 +228,11 @@ void TestFileSelectNavigation() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0 &&
                     nav.DesiredNativeFileSlot() == 0,
                 "Up from bottom-left [i] C across empty Save B must land straight up on [i] A");
+        nav.CommitGuestStep(); // 1 guest step HIGH committed -> transitions to 1 guest step LOW
 
         InputFrame relUp;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, relUp);
+        nav.CommitGuestStep(); // 1 guest step LOW committed -> idle
 
         // Clamped Up at top-left [i] A stays put and emits zero SFX pulses.
         InputFrame clampedUp;
@@ -1288,7 +1292,7 @@ void TestFileSelectRowAlignmentAndTouchSync() {
 }
 
 void TestFileSelectSfxLatchAndBackFromSlot() {
-    gSection = "FileSelect SFX latch & B-from-slot tick";
+    gSection = "FileSelect step-committed SFX & B-from-slot tick";
     CtrDockedTouchNav nav;
     const auto placed = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/0);
     // Enter FileSelect at Row 0.
@@ -1298,7 +1302,7 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "starts on FileRow0");
     }
     // Press Left onto [i] during an interrupted refresh (guestRefreshWillConsume=false):
-    // SFX pulse stays latched and is delivered on the next consumed refresh.
+    // SFX pulse stays latched across non-step refreshes until CommitGuestStep().
     {
         InputFrame pressLeft;
         pressLeft.Hid.Buttons = Mask(Button::DpadLeft);
@@ -1306,27 +1310,26 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0, "moves to FileSlot0");
         Require((pressLeft.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
                 "SFX pulse set on unconsumed frame");
-        InputFrame nextConsumed;
-        nextConsumed.Hid.Buttons = Mask(Button::DpadLeft); // still held
-        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, nextConsumed, 1.0F / 60.0F, true);
-        Require((nextConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
-                "SFX pulse retained until guest refresh consumes it (hold 1/3)");
-        // Hold for kDirStepHoldRefreshes (3 refreshes total) so 30 Hz SM3DL never misses it.
-        for (uint8_t h = 1U; h < CtrDockedTouchNav::kDirStepHoldRefreshes; ++h) {
-            InputFrame hold;
-            hold.Hid.Buttons = Mask(Button::DpadLeft);
-            (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, hold, 1.0F / 60.0F, true);
-            Require((hold.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
-                    "SFX pulse holds across kDirStepHoldRefreshes for 30 Hz capture");
-        }
-        // Drain gap refreshes (2) after the hold finishes.
-        for (int g = 0; g < 2; ++g) {
-            InputFrame afterConsumed;
-            afterConsumed.Hid.Buttons = Mask(Button::DpadLeft);
-            (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, afterConsumed, 1.0F / 60.0F, true);
-            Require((afterConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) == 0U,
-                    "SFX pulse clears once hold finishes (no duplicate SFX)");
-        }
+        // CommitGuestStep before a consumed refresh must NOT advance the unconsumed pulse.
+        nav.CommitGuestStep();
+        InputFrame nonStepConsumed;
+        nonStepConsumed.Hid.Buttons = Mask(Button::DpadLeft); // still held
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, nonStepConsumed, 1.0F / 60.0F, true);
+        Require((nonStepConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
+                "SFX pulse delivered on non-step refresh 0");
+        // Non-step refresh did not complete a guest step -> stays HIGH for refresh 1 (actual 30 Hz step)!
+        InputFrame stepConsumed;
+        stepConsumed.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stepConsumed, 1.0F / 60.0F, true);
+        Require((stepConsumed.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) != 0U,
+                "SFX pulse stays HIGH across paired refreshes until guest step commits");
+        nav.CommitGuestStep(); // 1 guest step HIGH committed -> transitions to 1 guest step LOW
+        InputFrame lowRefresh0;
+        lowRefresh0.Hid.Buttons = Mask(Button::DpadLeft);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, lowRefresh0, 1.0F / 60.0F, true);
+        Require((lowRefresh0.Hid.Buttons & (Mask(Button::DpadDown) | Mask(Button::DpadUp))) == 0U,
+                "SFX pulse drops LOW after 1 committed guest step (no duplicate SFX)");
+        nav.CommitGuestStep(); // 1 guest step LOW committed -> idle
     }
     // Press B on FileSlot0: steps back to FileRow0, swallows B, and emits one native Up/Down SFX tick.
     {
@@ -1337,11 +1340,12 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         Require((pressB.Hid.Buttons & Mask(Button::B)) == 0U, "B from [i] is swallowed");
         Require((pressB.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) != 0U,
                 "B from [i] emits a native cursor tick SFX and resyncs native slot");
-        // Drain remaining hold + gap refreshes before next subtest.
-        for (int r = 0; r < 5; ++r) {
-            InputFrame drain;
-            (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, drain, 1.0F / 60.0F, true);
-        }
+        nav.CommitGuestStep(); // HIGH step committed
+        InputFrame lowB;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, lowB, 1.0F / 60.0F, true);
+        Require((lowB.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) == 0U,
+                "B SFX pulse drops LOW after 1 guest step");
+        nav.CommitGuestStep(); // LOW step committed
     }
     // Analog stick Schmitt-trigger hysteresis: dithering around threshold (48 -> 43 -> 50)
     // must NOT fire a duplicate step or duplicate cursor SFX while staying inside [40..48].
@@ -1350,21 +1354,20 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         leftToSlot.Hid.Buttons = Mask(Button::DpadLeft);
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, leftToSlot, 1.0F / 60.0F, true);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot0, "focused on FileSlot0");
-        for (int r = 0; r < 5; ++r) {
-            InputFrame relLeft;
-            (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, relLeft, 1.0F / 60.0F, true);
-        }
+        nav.CommitGuestStep();
+        InputFrame relLeft;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, relLeft, 1.0F / 60.0F, true);
+        nav.CommitGuestStep();
 
         InputFrame stickDown1;
         stickDown1.Hid.CirclePadY = -50;
         (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stickDown1, 1.0F / 60.0F, true);
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1, "stick -50 moves FileSlot0 -> FileSlot1");
-        // Drain the 3-refresh hold + 2-refresh gap while stick stays held at -50.
-        for (int r = 0; r < 5; ++r) {
-            InputFrame held;
-            held.Hid.CirclePadY = -50;
-            (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, held, 1.0F / 60.0F, true);
-        }
+        nav.CommitGuestStep(); // HIGH committed
+        InputFrame heldLow;
+        heldLow.Hid.CirclePadY = -50;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, heldLow, 1.0F / 60.0F, true);
+        nav.CommitGuestStep(); // LOW committed
 
         // Stick dithers slightly to -43 (still above release deadzone 40) then back to -50:
         // must stay latched as held and NOT trigger a second step or second SFX!
@@ -1394,10 +1397,8 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot2,
                 "release below deadzone then -50 steps cleanly to FileSlot2");
     }
-    // Consecutive same-direction SFX pulses (e.g. Down Row0->Row1, immediately
-    // followed by Left onto [i] where native cursor also steps Down 1->2):
-    // pulse 1 holds 3 refreshes, drops low for 2 gap refreshes, then pulse 2
-    // holds 3 refreshes so 30 Hz SM3DL observes BOTH distinct rising edges!
+    // Consecutive same-direction SFX pulses step strictly 1 guest step HIGH,
+    // 1 guest step LOW, 1 guest step HIGH, 1 guest step LOW via CommitGuestStep().
     {
         CtrDockedTouchNav nav2;
         InputFrame enter;
@@ -1409,40 +1410,39 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
         (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stepDown, 1.0F / 60.0F, true);
         Require(nav2.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1 &&
                     (stepDown.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
-                "Row0->Row1 emits DpadDown pulse 1 refresh 1/3");
+                "Row0->Row1 emits DpadDown pulse 1 HIGH");
 
-        // Immediately press Left on refresh 2 (queues second DpadDown while pulse 1 finishes hold 2/3 & 3/3).
+        // Immediately press Left before guest step 1 commits: queues pulse 2 while pulse 1 stays HIGH.
         InputFrame stepLeft;
         stepLeft.Hid.Buttons = Mask(Button::DpadLeft);
         (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stepLeft, 1.0F / 60.0F, true);
         Require(nav2.FocusedTarget() == CtrDockedTouchNav::Target::FileSlot1 &&
                     (stepLeft.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
-                "immediate Left moves to FileSlot1 while pulse 1 holds refresh 2/3");
+                "immediate Left moves to FileSlot1 while pulse 1 stays HIGH until step commit");
+        nav2.CommitGuestStep(); // Step 1 HIGH committed -> 1 step LOW
 
-        InputFrame hold3;
-        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, hold3, 1.0F / 60.0F, true);
-        Require((hold3.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
-                "pulse 1 holds refresh 3/3");
+        // 1 full guest step LOW (survives non-step refresh 0 and step refresh 1).
+        InputFrame gapNonStep;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, gapNonStep, 1.0F / 60.0F, true);
+        Require((gapNonStep.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
+                "low gap holds 0 across non-step refresh");
+        InputFrame gapStep;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, gapStep, 1.0F / 60.0F, true);
+        Require((gapStep.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
+                "low gap holds 0 through step refresh");
+        nav2.CommitGuestStep(); // Step 2 LOW committed -> pop pulse 2 HIGH
 
-        // 2-refresh low gap so 30 Hz SM3DL sees a true 1 -> 0 -> 1 rising edge.
-        for (int g = 0; g < 2; ++g) {
-            InputFrame gap;
-            (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, gap, 1.0F / 60.0F, true);
-            Require((gap.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
-                    "2-refresh low gap between back-to-back SFX pulses");
-        }
-
-        // Pulse 2 holds cleanly for 3 refreshes then clears.
-        for (int h = 0; h < 3; ++h) {
-            InputFrame p2;
-            (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, p2, 1.0F / 60.0F, true);
-            Require((p2.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
-                    "queued pulse 2 holds across 3 refreshes");
-        }
+        // Pulse 2 holds strictly 1 guest step HIGH then drops LOW on CommitGuestStep.
+        InputFrame p2;
+        (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, p2, 1.0F / 60.0F, true);
+        Require((p2.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "queued pulse 2 rises cleanly after 1 committed LOW guest step");
+        nav2.CommitGuestStep();
         InputFrame done;
         (void)nav2.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, done, 1.0F / 60.0F, true);
         Require((done.Hid.Buttons & Mask(Button::DpadDown)) == 0U,
-                "pulse 2 clears after 3-refresh hold");
+                "pulse 2 clears immediately after 1 committed HIGH guest step");
+        nav2.CommitGuestStep();
 
         // Pressing A while an SFX pulse is queued/active immediately clears D-pad SFX
         // so the confirm touch tap never collides with a held direction bit.
@@ -1458,6 +1458,186 @@ void TestFileSelectSfxLatchAndBackFromSlot() {
     }
 }
 
+void TestFileSelectSnapBackInterpLatchSettingsHoldAndClosedLoopSlot() {
+    gSection = "FileSelect snap-back, interp latch, Settings hold, & closed-loop slot";
+    const auto placed = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/0);
+    const auto placedNoBrackets = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/-1);
+    const auto placedEmpty = MakeFileSelectPlaced({false, false, false}, /*highlightedSlot=*/0);
+
+    // 1. 85 ms Switch Left Stick mechanical snap-back rejection:
+    //    Flick stick down (-150 -> Row0 -> Row1), release to 0, spring rebounds to +90
+    //    within 85 ms -> MUST NOT step back up to Row0 or play duplicate SFX!
+    //    After 85 ms expires, intentional push +120 moves cleanly back to Row0.
+    {
+        CtrDockedTouchNav nav;
+        InputFrame enter;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, enter, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "snapback: starts on Row0");
+
+        InputFrame flickDown;
+        flickDown.Hid.CirclePadY = -150;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, flickDown, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1, "snapback: flick -150 moves to Row1");
+        nav.CommitGuestStep();
+
+        InputFrame release;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, release, 1.0F / 60.0F, true);
+        nav.CommitGuestStep();
+
+        // Rebound +90 at +33 ms (< 85 ms window): must be suppressed completely!
+        InputFrame rebound;
+        rebound.Hid.CirclePadY = 90;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, rebound, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1 &&
+                    (rebound.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) == 0U,
+                "snapback: opposite rebound +90 within 85 ms is rejected with zero movement or SFX");
+
+        // Advance past 85 ms (4 more 16.67 ms frames = ~100 ms total since flick), then push +120.
+        // Simulate SM3DL's real bracket having moved to slot 1 after the Down step.
+        const auto placedAtRow1 = MakeFileSelectPlaced({true, true, true}, /*highlightedSlot=*/1);
+        for (int i = 0; i < 4; ++i) {
+            InputFrame idle;
+            (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAtRow1, 1.0F, idle, 1.0F / 60.0F, true);
+        }
+        InputFrame intentionalUp;
+        intentionalUp.Hid.CirclePadY = 120;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedAtRow1, 1.0F, intentionalUp, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0 &&
+                    (intentionalUp.Hid.Buttons & Mask(Button::DpadUp)) != 0U,
+                "snapback: intentional +120 after 85 ms window moves cleanly back to Row0");
+    }
+
+    // 2. Interpolated-frame (guestRefreshesDue == 0) cardinal L-stick edge latching:
+    //    Fast flick down on an interpolated frame that releases before the next guest
+    //    refresh must NOT be dropped, and a held flick must NOT double-fire!
+    {
+        CtrDockedTouchNav nav;
+        InputFrame enter;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, enter, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0, "interp: starts on Row0");
+
+        // Fast stick flick occurs during interpolated frame, then stick returns to 0 + rebounds +80 on guest refresh!
+        InputFrame interpFlick;
+        interpFlick.Hid.CirclePadY = -140;
+        nav.ObserveInterpolatedInput(CtrSingleScreenScene::FileSelect, interpFlick, 1.0F / 60.0F);
+        InputFrame nextRefreshRebound;
+        nextRefreshRebound.Hid.CirclePadY = 80; // spring rebound within 85 ms!
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, nextRefreshRebound, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1 &&
+                    (nextRefreshRebound.Hid.Buttons & Mask(Button::DpadDown)) != 0U,
+                "interp: fast L-stick flick on interpolated frame is latched without drop and suppresses rebound");
+        nav.CommitGuestStep();
+        InputFrame lowStep;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, lowStep, 1.0F / 60.0F, true);
+        nav.CommitGuestStep();
+
+        // Held stick across interpolated frame + guest refresh must fire ONCE (not double-step).
+        InputFrame interpHeld;
+        interpHeld.Hid.CirclePadY = -100;
+        nav.ObserveInterpolatedInput(CtrSingleScreenScene::FileSelect, interpHeld, 1.0F / 60.0F);
+        InputFrame refreshStillHeld;
+        refreshStillHeld.Hid.CirclePadY = -100;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, refreshStillHeld, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow2,
+                "interp: stick held across interpolated + guest refresh steps once to Row2");
+        nav.CommitGuestStep();
+        InputFrame stillHeldNext;
+        stillHeldNext.Hid.CirclePadY = -100;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, stillHeldNext, 1.0F / 60.0F, true);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow2 &&
+                    (stillHeldNext.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) == 0U,
+                "interp: continuing hold never double-fires");
+    }
+
+    // 3. OwnsSceneInput() & HoldForHostOverlay():
+    //    - Populated FileSelect owns input during normal focus, openGuardActive, AND mDismissedByTouch!
+    //    - FileInfo and PhotoAlbumMenu always own input; empty 0-save FileSelect yields once openGuard ends.
+    //    - HoldForHostOverlay() preserves OpenGuardRemaining, pending SFX, and focus while Settings is open!
+    {
+        CtrDockedTouchNav nav;
+        InputFrame enter;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, enter, 1.0F / 60.0F, true);
+        Require(nav.OwnsSceneInput(), "owns: populated FileSelect owns HID input");
+
+        // Touch outside targets sets mDismissedByTouch (Active() == false), yet OwnsSceneInput() stays true!
+        InputFrame touchBg;
+        touchBg.Hid.TouchPressed = true;
+        touchBg.Hid.TouchX = 160U;
+        touchBg.Hid.TouchY = 100U;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, touchBg, 1.0F / 60.0F, true);
+        Require(!nav.Active() && nav.OwnsSceneInput(),
+                "owns: populated FileSelect still owns HID input during mDismissedByTouch to block late-HID leak");
+
+        // Re-engage focus on Row0, trigger a move (SFX active), then hold for Settings menu 10 frames:
+        // HoldForHostOverlay must preserve focus & pending SFX without consuming a single tick!
+        InputFrame reEngage;
+        reEngage.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, reEngage, 1.0F / 60.0F, true);
+        const auto savedTarget = nav.FocusedTarget();
+        for (int i = 0; i < 10; ++i) {
+            nav.HoldForHostOverlay(CtrSingleScreenScene::FileSelect);
+        }
+        Require(nav.FocusedTarget() == savedTarget && nav.OwnsSceneInput(),
+                "settings hold: HoldForHostOverlay preserves focus and ownership");
+        // Verify pending SFX pulse is still intact upon resuming from Settings!
+        InputFrame afterSettings;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placed, 1.0F, afterSettings, 1.0F / 60.0F, true);
+        Require((afterSettings.Hid.Buttons & (Mask(Button::DpadUp) | Mask(Button::DpadDown))) != 0U,
+                "settings hold: pending SFX pulse survives Settings overlay intact");
+        nav.CommitGuestStep();
+
+        // Enter FileInfo via [i] -> sets OpenGuard; HoldForHostOverlay must NOT drain OpenGuardRemaining!
+        InputFrame enterEmpty;
+        CtrDockedTouchNav emptyNav;
+        (void)emptyNav.Update(CtrSingleScreenScene::FileSelect, placedEmpty, 1.0F, enterEmpty, 1.0F / 60.0F, true);
+        Require(!emptyNav.OwnsSceneInput(), "owns: empty 0-save FileSelect yields to SM3DL");
+        (void)emptyNav.Update(CtrSingleScreenScene::FileInfo, {}, 1.0F, enterEmpty, 1.0F / 60.0F, true);
+        Require(emptyNav.OwnsSceneInput(), "owns: FileInfo always owns HID input");
+        (void)emptyNav.Update(CtrSingleScreenScene::PhotoAlbumMenu, {}, 1.0F, enterEmpty, 1.0F / 60.0F, true);
+        Require(emptyNav.OwnsSceneInput(), "owns: PhotoAlbumMenu always owns HID input");
+    }
+
+    // 4. Closed-loop HighlightedSlot sync when native brackets are hidden from `placed`:
+    //    Even with `placedNoBrackets` (brackets suppressed in composer), passing SM3DL's
+    //    observed HighlightedSlot keeps NativeFileSelectSlot() locked closed-loop to SM3DL!
+    {
+        CtrDockedTouchNav nav;
+        InputFrame enter;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedNoBrackets, 1.0F, enter, 1.0F / 60.0F, true,
+                         /*observedNativeHighlightedSlot=*/0);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0 &&
+                    nav.NativeFileSelectSlot() == 0,
+                "closed-loop: initializes FileRow0 and NativeFileSelectSlot=0 from observed HighlightedSlot");
+
+        // Move Down once to FileRow1 and commit HIGH + LOW steps so mFileSelectHasMoved is true.
+        InputFrame stepDown;
+        stepDown.Hid.Buttons = Mask(Button::DpadDown);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedNoBrackets, 1.0F, stepDown, 1.0F / 60.0F, true, 0);
+        nav.CommitGuestStep();
+        InputFrame lowStep;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedNoBrackets, 1.0F, lowStep, 1.0F / 60.0F, true, 1);
+        nav.CommitGuestStep();
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1, "closed-loop: on FileRow1");
+
+        // Suppose SM3DL's real slot is observed at 2 once idle: closed-loop sync corrects
+        // NativeFileSelectSlot=2 without moving visual focus off FileRow1.
+        InputFrame idleSync;
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedNoBrackets, 1.0F, idleSync, 1.0F / 60.0F, true,
+                         /*observedNativeHighlightedSlot=*/2);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow1 &&
+                    nav.NativeFileSelectSlot() == 2,
+                "closed-loop: locks NativeFileSelectSlot to SM3DL's real HighlightedSlot while brackets are hidden");
+        InputFrame moveUp;
+        moveUp.Hid.Buttons = Mask(Button::DpadUp);
+        (void)nav.Update(CtrSingleScreenScene::FileSelect, placedNoBrackets, 1.0F, moveUp, 1.0F / 60.0F, true,
+                         /*observedNativeHighlightedSlot=*/2);
+        Require(nav.FocusedTarget() == CtrDockedTouchNav::Target::FileRow0 &&
+                    (moveUp.Hid.Buttons & Mask(Button::DpadUp)) != 0U &&
+                    nav.NativeFileSelectSlot() == 1,
+                "closed-loop: Up move uses synced native slot and emits clean DpadUp SFX");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1469,6 +1649,7 @@ int main() {
     TestFileInfoPolishAndGuards();
     TestFileSelectRowAlignmentAndTouchSync();
     TestFileSelectSfxLatchAndBackFromSlot();
+    TestFileSelectSnapBackInterpLatchSettingsHoldAndClosedLoopSlot();
     TestPhotoAlbumNavigation();
     TestRealTouchDismissal();
     std::cout << "ctr_docked_touch_nav_tests: ok\n";

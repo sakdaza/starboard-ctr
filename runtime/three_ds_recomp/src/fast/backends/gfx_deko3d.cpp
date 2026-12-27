@@ -245,12 +245,11 @@ void GfxRenderingAPIDeko3d::OnResize() {
         mTargets.ReconfigureScale(newScale, widescreen, /*preserveDisplays=*/true);
         mTargets.SetDocked(docked);
         {
-            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo);
+            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mSharpen, mBloom, mAo);
             const bool depthSampling =
-                remaster.Grade &&
-                ((remaster.Ao && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
-                 (mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
-                  mPostTuning.AoDepthMode <= 1U));
+                (remaster.Ao && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
+                (remaster.Sharpen && mPostTuning.CasFarFade > 0.0F && mPostTuning.SharpenStrength > 0.0F &&
+                 mPostTuning.AoDepthMode <= 1U);
             const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
                 mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
                 Deko3d::LiveDeko3dMsaaModeOverride());
@@ -311,10 +310,11 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
         mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
         {
-            // Remaster look, soft bloom and depth AO: the boot values turned by
-            // the settings menu's live rows (or a comparison-cycle variant).
-            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mBloom, mAo);
+            // Color grading, sharpening, bloom, and depth AO: boot values
+            // turned independently by the Settings menu's live rows or A/B cycle.
+            const auto remaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mSharpen, mBloom, mAo);
             mFrameGradeActive = remaster.Grade;
+            mFrameSharpenActive = remaster.Sharpen;
             mFrameBloomActive = remaster.Bloom;
             mFrameAoActive = remaster.Ao;
         }
@@ -334,10 +334,10 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost =
                 (mFrameFxaaActive && mTargets.MsaaSamples() <= 1U) ||
-                (mFrameGradeActive && mScanoutPostFragment != nullptr) ||
+                (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
                 (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr);
-            const bool wantBloom = mFrameGradeActive && mFrameBloomActive && mScanoutPostFragment != nullptr;
-            const bool wantAo = mFrameGradeActive && mFrameAoActive && mPostTuning.Ao > 0.0F &&
+            const bool wantBloom = mFrameBloomActive && mScanoutPostFragment != nullptr;
+            const bool wantAo = mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F) &&
                                 mScanoutPostFragment != nullptr && mScanoutAoFragment != nullptr;
             mTargets.PrewarmOnePostImage(wantPost, wantBloom, wantAo);
         }

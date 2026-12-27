@@ -863,16 +863,18 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
         mDisplays.clear();
     }
-    for (auto& [identity, surface] : mCopySurfaces) {
-        if (mResources != nullptr) {
-            mResources->FreeImageBlock(surface.Allocation);
-            mResources->FreeImageSlot(surface.ImageSlot);
+    if (!PicaResetShouldPreserveCopySurfaces(preserveDisplays)) {
+        for (auto& [identity, surface] : mCopySurfaces) {
+            if (mResources != nullptr) {
+                mResources->FreeImageBlock(surface.Allocation);
+                mResources->FreeImageSlot(surface.ImageSlot);
+            }
         }
+        mCopySurfaces.clear();
+        mCopyProducers.clear();
+        mHandledRawCopies.clear();
+        mCopyPins.Clear();
     }
-    mCopySurfaces.clear();
-    mCopyProducers.clear();
-    mHandledRawCopies.clear();
-    mCopyPins.Clear();
     for (auto& [identity, derived] : mDerivedCopies) {
         if (mResources != nullptr) {
             mResources->FreeImageBlock(derived.Allocation);
@@ -880,13 +882,19 @@ void PicaTargets::Reset(bool preserveDisplays) noexcept {
         }
     }
     mDerivedCopies.clear();
-    for (auto& [key, snapshot] : mDirectRttSnapshots) {
-        if (mResources != nullptr) {
-            mResources->FreeImageBlock(snapshot.Allocation);
-            mResources->FreeImageSlot(snapshot.ImageSlot);
+    for (auto it = mDirectRttSnapshots.begin(); it != mDirectRttSnapshots.end();) {
+        const bool keySurvived = mCarriedRttTargets.find(it->first) != mCarriedRttTargets.end();
+        if (PicaResetShouldPreserveDirectRttSnapshot(preserveDisplays, keySurvived)) {
+            it->second.LastUsedFrame = mFrame;
+            ++it;
+        } else {
+            if (mResources != nullptr) {
+                mResources->FreeImageBlock(it->second.Allocation);
+                mResources->FreeImageSlot(it->second.ImageSlot);
+            }
+            it = mDirectRttSnapshots.erase(it);
         }
     }
-    mDirectRttSnapshots.clear();
     RebuildColorAddressFilter();
     for (const Retired& retired : mRetired) {
         if (mResources != nullptr) {
@@ -962,6 +970,10 @@ void PicaTargets::ReclaimRetiredCopies() {
 void PicaTargets::BeginFrame(uint64_t frame) {
     mFrame = frame;
     for (auto snap = mDirectRttSnapshots.begin(); snap != mDirectRttSnapshots.end();) {
+        if (mCarriedRttTargets.find(snap->first) != mCarriedRttTargets.end()) {
+            ++snap;
+            continue;
+        }
         if (snap->second.LastUsedFrame + kFramesInFlight + 4U < frame) {
             mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, snap->second.LastUsedFrame});
             snap = mDirectRttSnapshots.erase(snap);
@@ -969,11 +981,28 @@ void PicaTargets::BeginFrame(uint64_t frame) {
             ++snap;
         }
     }
-    // Age out stale carried RTTs that have not been sampled for kPicaCarriedRttMaxIdleFrames.
+    // Age out stale carried RTTs past kPicaCarriedRttMaxIdleFrames, keeping
+    // small protected RTTs (<= 128x128 or <= 256 KiB, e.g. 64x64 Mii faces)
+    // alive indefinitely while total carried bytes <= 24 MiB and count <= 64.
     if (!mCarriedRttTargets.empty()) {
+        uint64_t totalCarriedBytes = 0U;
+        for (const auto& [key, target] : mCarriedRttTargets) {
+            totalCarriedBytes += target.Bytes + target.FxaaAltBytes + target.MsaaBytes;
+        }
+        size_t totalCarriedCount = mCarriedRttTargets.size();
         bool agedOutAny = false;
         for (auto it = mCarriedRttTargets.begin(); it != mCarriedRttTargets.end();) {
-            if (PicaCarriedRttShouldAgeOut(frame, it->second.LastUsedFrame)) {
+            const uint64_t entryBytes = it->second.Bytes + it->second.FxaaAltBytes + it->second.MsaaBytes;
+            if (PicaCarriedRttShouldAgeOutForTarget(it->first.Width, it->first.Height, entryBytes, frame,
+                                                    it->second.LastUsedFrame, totalCarriedBytes, totalCarriedCount)) {
+                totalCarriedBytes -= std::min(totalCarriedBytes, entryBytes);
+                if (totalCarriedCount > 0U) {
+                    --totalCarriedCount;
+                }
+                if (const auto snap = mDirectRttSnapshots.find(it->first); snap != mDirectRttSnapshots.end()) {
+                    mRetired.push_back({snap->second.Allocation, snap->second.ImageSlot, snap->second.LastUsedFrame});
+                    mDirectRttSnapshots.erase(snap);
+                }
                 (void)RetireTarget(it->second);
                 it = mCarriedRttTargets.erase(it);
                 agedOutAny = true;

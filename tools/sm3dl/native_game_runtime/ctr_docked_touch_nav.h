@@ -59,6 +59,12 @@ class CtrDockedTouchNav {
     static constexpr uint8_t kDirStepGapRefreshes = 3U;
     static constexpr int16_t kStickThreshold = 48;
     static constexpr int16_t kStickReleaseDeadzone = 40;
+    // Shared 85 ms Switch Left Stick mechanical snap-back suppression matching
+    // sm3dl_native_a32_ctr_host_internal.h (arm at > 75% deflection = 117/156).
+    static constexpr int16_t kStickSnapBackArmThreshold = 117;
+    static constexpr double kStickSnapBackSuppressSeconds = 0.085;
+    static constexpr int32_t kStickDiagonalAssertPercent = 70;
+    static constexpr int32_t kStickDiagonalReleasePercent = 55;
 
     // Hardware-calibrated lower-screen focus indicator offsets/clips:
     // - FileSelect [i] buttons are centered (0, 0 px).
@@ -77,6 +83,7 @@ class CtrDockedTouchNav {
         mFileInfoLastTop = Target::FileInfoCopy;
         mFileInfoHadTopButtons = false;
         mFileSelectActive = false;
+        mFileSelectHasPopulatedSlots = false;
         mDismissedByTouch = false;
         mSwallowBUntilRelease = false;
         mSwallowDirUntilRelease = false;
@@ -98,6 +105,12 @@ class CtrDockedTouchNav {
         mPrevB = false;
         mPrevL = false;
         mPrevR = false;
+        mLatchedLeftEdge = false;
+        mLatchedRightEdge = false;
+        mLatchedUpEdge = false;
+        mLatchedDownEdge = false;
+        mStickFilter = {};
+        mStickClockSeconds = 0.0;
         mTapRemaining = 0U;
         mTapX = 0U;
         mTapY = 0U;
@@ -267,14 +280,79 @@ class CtrDockedTouchNav {
         return false;
     }
 
+    // Preserves navigation, open-guard, tap, and SFX state while Settings or a
+    // host GUI holds input (never feeds synthetic idle refreshes into Update).
+    void HoldForHostOverlay(CtrSingleScreenScene scene) noexcept {
+        HandleSceneTransition(scene);
+        mLatchedLeftEdge = false;
+        mLatchedRightEdge = false;
+        mLatchedUpEdge = false;
+        mLatchedDownEdge = false;
+    }
+
+    // Samples cardinal D-pad and filtered Left Stick edges on interpolated
+    // (guestRefreshesDue == 0) frames so fast flicks neither drop nor rebound-
+    // double when the next guest refresh runs.
+    void ObserveInterpolatedInput(CtrSingleScreenScene scene,
+                                  const ThreeDsRecomp::Input::InputFrame& input,
+                                  float dtSeconds) noexcept {
+        const bool supportedScene =
+            scene == CtrSingleScreenScene::FileSelect ||
+            scene == CtrSingleScreenScene::FileInfo ||
+            scene == CtrSingleScreenScene::PhotoAlbumMenu;
+        if (!supportedScene || input.Hid.TouchPressed) {
+            return;
+        }
+        using Button = ThreeDsRecomp::Input::Button;
+        constexpr uint32_t kMaskUp = ThreeDsRecomp::Input::ButtonMask(Button::DpadUp);
+        constexpr uint32_t kMaskDown = ThreeDsRecomp::Input::ButtonMask(Button::DpadDown);
+        constexpr uint32_t kMaskLeft = ThreeDsRecomp::Input::ButtonMask(Button::DpadLeft);
+        constexpr uint32_t kMaskRight = ThreeDsRecomp::Input::ButtonMask(Button::DpadRight);
+        const StickDirections stick = EvaluateStickDirections(input.Hid.CirclePadX, input.Hid.CirclePadY, dtSeconds);
+        const uint32_t buttons = input.Hid.Buttons;
+        const bool leftHeld = ((buttons & kMaskLeft) != 0U) || (stick.SignX < 0);
+        const bool rightHeld = ((buttons & kMaskRight) != 0U) || (stick.SignX > 0);
+        const bool upHeld = ((buttons & kMaskUp) != 0U) || (stick.SignY > 0);
+        const bool downHeld = ((buttons & kMaskDown) != 0U) || (stick.SignY < 0);
+        if (leftHeld && !mPrevLeft) mLatchedLeftEdge = true;
+        if (rightHeld && !mPrevRight) mLatchedRightEdge = true;
+        if (upHeld && !mPrevUp) mLatchedUpEdge = true;
+        if (downHeld && !mPrevDown) mLatchedDownEdge = true;
+        mPrevLeft = leftHeld;
+        mPrevRight = rightHeld;
+        mPrevUp = upHeld;
+        mPrevDown = downHeld;
+    }
+
+    // Advances the File Select native cursor SFX pulse machine strictly on
+    // actual guest step commits (lastRefreshCompletedStep): 1 guest step HIGH,
+    // 1 guest step LOW -- zero un-synced frame counts.
+    void CommitGuestStep() noexcept {
+        if (!mSfxCurrentStepDelivered) {
+            return;
+        }
+        mSfxCurrentStepDelivered = false;
+        if (mActiveSfxMask != 0U) {
+            mActiveSfxMask = 0U;
+            mSfxGapPendingStep = true;
+            return;
+        }
+        if (mSfxGapPendingStep) {
+            mSfxGapPendingStep = false;
+        }
+    }
+
     // Updates docked touch-UI navigation for one input sample.
+    // `observedNativeHighlightedSlot` carries SM3DL's real HighlightedSlot
+    // (0..2, or -1 if unavailable) captured BEFORE hiding native brackets.
     // Returns true when a synthetic touch is injected into `input`.
     bool Update(CtrSingleScreenScene scene,
                 std::span<const CtrSingleScreenPlacedElement> placed,
                 float wideFactor,
                 ThreeDsRecomp::Input::InputFrame& input,
                 float dtSeconds = 1.0F / 60.0F,
-                bool guestRefreshWillConsume = true) noexcept {
+                bool guestRefreshWillConsume = true,
+                int observedNativeHighlightedSlot = -1) noexcept {
         using Button = ThreeDsRecomp::Input::Button;
         constexpr uint32_t kMaskA = ThreeDsRecomp::Input::ButtonMask(Button::A);
         constexpr uint32_t kMaskB = ThreeDsRecomp::Input::ButtonMask(Button::B);
@@ -287,30 +365,27 @@ class CtrDockedTouchNav {
         constexpr uint32_t kMaskDirections = kMaskUp | kMaskDown | kMaskLeft | kMaskRight;
 
         const uint32_t buttons = input.Hid.Buttons;
-        // Schmitt-trigger stick hysteresis (48 engage / 40 release) prevents
-        // 1-LSB Joy-Con / Pro Controller analog jitter from firing duplicate
-        // File Select / File Info focus steps and doubled cursor SFX.
-        const int16_t leftThresh = mPrevLeft ? kStickReleaseDeadzone : kStickThreshold;
-        const int16_t rightThresh = mPrevRight ? kStickReleaseDeadzone : kStickThreshold;
-        const int16_t upThresh = mPrevUp ? kStickReleaseDeadzone : kStickThreshold;
-        const int16_t downThresh = mPrevDown ? kStickReleaseDeadzone : kStickThreshold;
-        const bool leftHeld =
-            ((buttons & kMaskLeft) != 0U) || (input.Hid.CirclePadX < -leftThresh);
-        const bool rightHeld =
-            ((buttons & kMaskRight) != 0U) || (input.Hid.CirclePadX > rightThresh);
-        const bool upHeld =
-            ((buttons & kMaskUp) != 0U) || (input.Hid.CirclePadY > upThresh);
-        const bool downHeld =
-            ((buttons & kMaskDown) != 0U) || (input.Hid.CirclePadY < -downThresh);
+        // Apply 85 ms Switch Left Stick mechanical snap-back suppression and
+        // Schmitt-trigger hysteresis BEFORE edge detection so Joy-Con / Pro
+        // Controller spring rebounds and 1-LSB jitter never double-step or SFX.
+        const StickDirections stick = EvaluateStickDirections(input.Hid.CirclePadX, input.Hid.CirclePadY, dtSeconds);
+        const bool leftHeld = ((buttons & kMaskLeft) != 0U) || (stick.SignX < 0);
+        const bool rightHeld = ((buttons & kMaskRight) != 0U) || (stick.SignX > 0);
+        const bool upHeld = ((buttons & kMaskUp) != 0U) || (stick.SignY > 0);
+        const bool downHeld = ((buttons & kMaskDown) != 0U) || (stick.SignY < 0);
         const bool aHeld = (buttons & kMaskA) != 0U;
         const bool bHeld = (buttons & kMaskB) != 0U;
         const bool lHeld = (buttons & kMaskL) != 0U;
         const bool rHeld = (buttons & kMaskR) != 0U;
 
-        const bool leftEdge = leftHeld && !mPrevLeft;
-        const bool rightEdge = rightHeld && !mPrevRight;
-        const bool upEdge = upHeld && !mPrevUp;
-        const bool downEdge = downHeld && !mPrevDown;
+        const bool leftEdge = (leftHeld && !mPrevLeft) || mLatchedLeftEdge;
+        const bool rightEdge = (rightHeld && !mPrevRight) || mLatchedRightEdge;
+        const bool upEdge = (upHeld && !mPrevUp) || mLatchedUpEdge;
+        const bool downEdge = (downHeld && !mPrevDown) || mLatchedDownEdge;
+        mLatchedLeftEdge = false;
+        mLatchedRightEdge = false;
+        mLatchedUpEdge = false;
+        mLatchedDownEdge = false;
         const bool aEdge = aHeld && !mPrevA;
         const bool bEdge = bHeld && !mPrevB;
         const bool lEdge = lHeld && !mPrevL;
@@ -350,15 +425,16 @@ class CtrDockedTouchNav {
         if (!supportedScene) {
             mTarget = Target::None;
             mFileSelectActive = false;
+            mFileSelectHasPopulatedSlots = false;
             mOpenGuardRefreshes = 0U;
             mTapRemaining = 0U;
             mFocusRect.reset();
             mPulseSeconds = 0.0F;
-        if (!input.Hid.TouchPressed) {
-            mPrevTouchPressed = false;
-            mTouchOriginTarget = Target::None;
-        }
-        return false;
+            if (!input.Hid.TouchPressed) {
+                mPrevTouchPressed = false;
+                mTouchOriginTarget = Target::None;
+            }
+            return false;
         }
 
         // Real physical touchscreen input always wins over synthetic taps and
@@ -379,6 +455,7 @@ class CtrDockedTouchNav {
 
         if (scene == CtrSingleScreenScene::FileSelect) {
             return UpdateFileSelect(placed, wideFactor, input, dtSeconds, guestRefreshWillConsume,
+                                    observedNativeHighlightedSlot,
                                     leftEdge, rightEdge, upEdge, downEdge, aEdge, bEdge, bHeld,
                                     kMaskB, kMaskUp, kMaskDown, kMaskDirections, openGuardActive,
                                     consumeNav);
@@ -421,6 +498,22 @@ class CtrDockedTouchNav {
     [[nodiscard]] float PulseSeconds() const noexcept { return mPulseSeconds; }
     [[nodiscard]] bool Active() const noexcept { return mFocusRect.has_value(); }
 
+    // True whenever CtrDockedTouchNav owns directional/action HID input for
+    // the active scene -- including populated FileSelect during openGuardActive
+    // and mDismissedByTouch, plus FileInfo and PhotoAlbumMenu -- so late-HID
+    // refresh never leaks raw D-pad/stick input directly to SM3DL.
+    [[nodiscard]] bool OwnsSceneInput() const noexcept {
+        if (mScene == CtrSingleScreenScene::FileInfo ||
+            mScene == CtrSingleScreenScene::PhotoAlbumMenu) {
+            return true;
+        }
+        if (mScene == CtrSingleScreenScene::FileSelect) {
+            return mFileSelectActive || mFileSelectHasPopulatedSlots ||
+                   mOpenGuardRefreshes > 0U || mReturningFromFileInfo;
+        }
+        return false;
+    }
+
     // True whenever SM3DL's native FileSelect cursor brackets should stay hidden:
     // while focused on a save edit [i] icon, AND while FileInfo is open or
     // closing back into a save edit [i] icon (so pressing B out of Copy/Delete
@@ -432,6 +525,8 @@ class CtrDockedTouchNav {
     }
     [[nodiscard]] Target FocusedTarget() const noexcept { return mTarget; }
     [[nodiscard]] int DesiredNativeFileSlot() const noexcept { return mDesiredNativeSlot; }
+    [[nodiscard]] int NativeFileSelectSlot() const noexcept { return mFileSelectNativeSlot; }
+    [[nodiscard]] uint8_t OpenGuardRemaining() const noexcept { return mOpenGuardRefreshes; }
 
   private:
     struct FileSelectSlotInfo {
@@ -496,6 +591,7 @@ class CtrDockedTouchNav {
         mFileInfoLastTop = Target::FileInfoCopy;
         mFileInfoHadTopButtons = false;
         mFileSelectActive = false;
+        mFileSelectHasPopulatedSlots = false;
         mDismissedByTouch = false;
         mSwallowBUntilRelease = false;
         mSwallowDirUntilRelease = false;
@@ -758,8 +854,76 @@ class CtrDockedTouchNav {
     void ClearFileSelectSfxQueue() noexcept {
         mSfxQueueCount = 0U;
         mActiveSfxMask = 0U;
-        mActiveSfxHoldRemaining = 0U;
-        mSfxGapRemaining = 0U;
+        mSfxGapPendingStep = false;
+        mSfxCurrentStepDelivered = false;
+    }
+
+    struct StickAxisFilter {
+        int8_t ActiveSign = 0;
+        bool SuppressPosActive = false;
+        bool SuppressNegActive = false;
+        double SuppressPosUntil = 0.0;
+        double SuppressNegUntil = 0.0;
+    };
+    struct StickFilterState {
+        StickAxisFilter X{};
+        StickAxisFilter Y{};
+    };
+    struct StickDirections {
+        int8_t SignX = 0;
+        int8_t SignY = 0;
+    };
+
+    StickDirections EvaluateStickDirections(int16_t rawX, int16_t rawY, float dtSeconds) noexcept {
+        if (dtSeconds > 0.0F) {
+            mStickClockSeconds += static_cast<double>(std::clamp(dtSeconds, 0.0F, 0.25F));
+        }
+        const double now = mStickClockSeconds;
+        const auto updateSnapBack = [&](StickAxisFilter& axis, int32_t value) noexcept {
+            if (axis.SuppressPosActive && now >= axis.SuppressPosUntil) {
+                axis.SuppressPosActive = false;
+            }
+            if (axis.SuppressNegActive && now >= axis.SuppressNegUntil) {
+                axis.SuppressNegActive = false;
+            }
+            if (value <= -kStickSnapBackArmThreshold && !axis.SuppressNegActive) {
+                axis.SuppressPosActive = true;
+                axis.SuppressPosUntil = now + kStickSnapBackSuppressSeconds;
+            } else if (value >= kStickSnapBackArmThreshold && !axis.SuppressPosActive) {
+                axis.SuppressNegActive = true;
+                axis.SuppressNegUntil = now + kStickSnapBackSuppressSeconds;
+            }
+        };
+        const int32_t x32 = rawX;
+        const int32_t y32 = rawY;
+        const int32_t absX = std::abs(x32);
+        const int32_t absY = std::abs(y32);
+        updateSnapBack(mStickFilter.X, x32);
+        updateSnapBack(mStickFilter.Y, y32);
+
+        const auto evalAxis = [](StickAxisFilter& axis, int32_t value, int32_t absVal,
+                                 int32_t absOther) noexcept -> int8_t {
+            const int8_t sign = value > 0 ? int8_t{1} : (value < 0 ? int8_t{-1} : int8_t{0});
+            const bool suppressed =
+                (sign > 0 && axis.SuppressPosActive) || (sign < 0 && axis.SuppressNegActive);
+            const bool isMinor = absOther > absVal;
+            if (axis.ActiveSign != 0 && sign == axis.ActiveSign) {
+                const bool withinReleaseMag = absVal > kStickReleaseDeadzone;
+                const bool withinReleaseDiag =
+                    !isMinor || (absVal * 100 >= kStickDiagonalReleasePercent * absOther);
+                return (withinReleaseMag && withinReleaseDiag) ? axis.ActiveSign : int8_t{0};
+            }
+            if (sign == 0 || suppressed || absVal <= kStickThreshold) {
+                return 0;
+            }
+            if (isMinor && absVal * 100 < kStickDiagonalAssertPercent * absOther) {
+                return 0;
+            }
+            return sign;
+        };
+        mStickFilter.X.ActiveSign = evalAxis(mStickFilter.X, x32, absX, absY);
+        mStickFilter.Y.ActiveSign = evalAxis(mStickFilter.Y, y32, absY, absX);
+        return {mStickFilter.X.ActiveSign, mStickFilter.Y.ActiveSign};
     }
 
     void EnqueueFileSelectSfxMask(uint32_t mask) noexcept {
@@ -809,6 +973,7 @@ class CtrDockedTouchNav {
                           ThreeDsRecomp::Input::InputFrame& input,
                           float dtSeconds,
                           bool guestRefreshWillConsume,
+                          int observedNativeHighlightedSlot,
                           bool leftEdge, bool rightEdge, bool upEdge, bool downEdge,
                           bool aEdge, bool bEdge, bool bHeld,
                           uint32_t maskB,
@@ -822,7 +987,11 @@ class CtrDockedTouchNav {
         const auto& slots = layout.Slots;
         const auto& rows = layout.Rows;
         const int firstPopulated = layout.FirstPopulated;
-        const int highlightedSlot = layout.HighlightedSlot;
+        const int highlightedSlot =
+            (observedNativeHighlightedSlot >= 0 && observedNativeHighlightedSlot <= 2)
+                ? observedNativeHighlightedSlot
+                : layout.HighlightedSlot;
+        mFileSelectHasPopulatedSlots = (firstPopulated >= 0);
 
         if (firstPopulated < 0) {
             // Brand-new 0-save File Select or Copy-destination mode (no [i] icons):
@@ -969,6 +1138,13 @@ class CtrDockedTouchNav {
             currentCol = 1;
             mTarget = FileRowTarget(currentRow);
         }
+        // Closed-loop native cursor sync: whenever SM3DL's real HighlightedSlot
+        // is observed and no SFX step transition is currently in flight, lock
+        // mFileSelectNativeSlot to SM3DL's actual row so it can never drift.
+        if (highlightedSlot >= 0 && mActiveSfxMask == 0U && !mSfxGapPendingStep &&
+            mSfxQueueCount == 0U) {
+            mFileSelectNativeSlot = highlightedSlot;
+        }
         if (mFileSelectNativeSlot < 0) {
             mFileSelectNativeSlot = (highlightedSlot >= 0) ? highlightedSlot : currentRow;
         }
@@ -980,10 +1156,9 @@ class CtrDockedTouchNav {
             return EmitPendingTap(input, guestRefreshWillConsume);
         }
 
-        // Step SM3DL's hidden native row cursor by one Up/Down pulse held for
-        // kDirStepHoldRefreshes (3 refreshes = 50 ms) with a 2-refresh low gap
-        // between pulses so 30 Hz SM3DL catches 100% of moves and never drops
-        // SFX or desyncs mFileSelectNativeSlot.
+        // Step SM3DL's hidden native row cursor strictly on real guest step
+        // commits (CommitGuestStep): 1 guest step HIGH, 1 guest step LOW, so
+        // 30 Hz / 60 Hz paired / half-step cadences never drop or double SFX.
         const auto queueNativeSfxStep = [&](int targetRow) noexcept {
             uint32_t mask = 0U;
             if (mFileSelectNativeSlot < targetRow && mFileSelectNativeSlot < 2) {
@@ -1004,20 +1179,16 @@ class CtrDockedTouchNav {
             }
         };
         const auto emitPendingSfx = [&]() noexcept {
-            if (mActiveSfxHoldRemaining > 0U && mActiveSfxMask != 0U) {
+            if (mActiveSfxMask != 0U) {
                 input.Hid.Buttons |= mActiveSfxMask;
                 if (guestRefreshWillConsume) {
-                    --mActiveSfxHoldRemaining;
-                    if (mActiveSfxHoldRemaining == 0U) {
-                        mActiveSfxMask = 0U;
-                        mSfxGapRemaining = 2U;
-                    }
+                    mSfxCurrentStepDelivered = true;
                 }
                 return;
             }
-            if (mSfxGapRemaining > 0U) {
+            if (mSfxGapPendingStep) {
                 if (guestRefreshWillConsume) {
-                    --mSfxGapRemaining;
+                    mSfxCurrentStepDelivered = true;
                 }
                 return;
             }
@@ -1027,14 +1198,9 @@ class CtrDockedTouchNav {
                     mSfxQueue[i - 1U] = mSfxQueue[i];
                 }
                 --mSfxQueueCount;
-                mActiveSfxHoldRemaining = kDirStepHoldRefreshes;
                 input.Hid.Buttons |= mActiveSfxMask;
                 if (guestRefreshWillConsume) {
-                    --mActiveSfxHoldRemaining;
-                    if (mActiveSfxHoldRemaining == 0U) {
-                        mActiveSfxMask = 0U;
-                        mSfxGapRemaining = 2U;
-                    }
+                    mSfxCurrentStepDelivered = true;
                 }
             }
         };
@@ -1473,6 +1639,7 @@ class CtrDockedTouchNav {
     Target mFileInfoLastTop = Target::FileInfoCopy;
     bool mFileInfoHadTopButtons = false;
     bool mFileSelectActive = false;
+    bool mFileSelectHasPopulatedSlots = false;
     bool mDismissedByTouch = false;
     bool mSwallowBUntilRelease = false;
     bool mSwallowDirUntilRelease = false;
@@ -1484,8 +1651,8 @@ class CtrDockedTouchNav {
     std::array<uint32_t, 4> mSfxQueue{};
     uint8_t mSfxQueueCount = 0U;
     uint32_t mActiveSfxMask = 0U;
-    uint8_t mActiveSfxHoldRemaining = 0U;
-    uint8_t mSfxGapRemaining = 0U;
+    bool mSfxGapPendingStep = false;
+    bool mSfxCurrentStepDelivered = false;
     int mReturnFileSelectSlot = -1;
     bool mReturningFromFileInfo = false;
     Target mTouchOriginTarget = Target::None;
@@ -1498,6 +1665,12 @@ class CtrDockedTouchNav {
     bool mPrevB = false;
     bool mPrevL = false;
     bool mPrevR = false;
+    bool mLatchedLeftEdge = false;
+    bool mLatchedRightEdge = false;
+    bool mLatchedUpEdge = false;
+    bool mLatchedDownEdge = false;
+    StickFilterState mStickFilter{};
+    double mStickClockSeconds = 0.0;
     uint8_t mTapRemaining = 0U;
     uint16_t mTapX = 0U;
     uint16_t mTapY = 0U;

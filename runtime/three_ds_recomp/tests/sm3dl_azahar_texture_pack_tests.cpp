@@ -4014,3 +4014,53 @@ TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyBootPrewarmReplacementsReturnsPre
     rt.CollectReadyBootPrewarmReplacements(gen + 99U, ready, 64U);
     EXPECT_TRUE(ready.empty());
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, BoundedWaitForPendingLoadsDrainsCleanlyAndNeverHangs) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "load_bounded_wait";
+    std::filesystem::create_directories(loadDir);
+    WriteTextFile(loadDir / "pack.json", R"({"name":"BoundedWaitTest","use_new_hash":true})");
+
+    const std::vector<uint8_t> nativeA(16U * 16U * 4U, 0x33U);
+    const std::vector<uint8_t> nativeB(16U * 16U * 4U, 0x44U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    const std::vector<uint8_t> rgbaA(32U * 32U * 4U, 0x77U);
+    const std::vector<uint8_t> rgbaB(32U * 32U * 4U, 0x88U);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashA, 0U, 0U), 32U, 32U, rgbaA);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashB, 0U, 0U), 32U, 32U, rgbaB);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    // Bounded wait drains index build cleanly.
+    EXPECT_TRUE(rt.WaitForPendingLoads(2000.0));
+    EXPECT_FALSE(rt.HasPendingLoads());
+
+    // Zero-ms wait when already idle returns immediately with true.
+    EXPECT_TRUE(rt.WaitForPendingLoads(0.0));
+
+    // Queue two async decodes (normal non-blocking ResolveOrQueue with SyncWaitMs == 0)
+    // and verify bounded WaitForPendingLoads drains both within the 200 ms safety cap.
+    const AzaharTextureRequest reqA{
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U, .NativeBytes = nativeA, .SyncWaitMs = 0U};
+    const AzaharTextureRequest reqB{
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U, .NativeBytes = nativeB, .SyncWaitMs = 0U};
+    const auto qA = rt.ResolveOrQueue(reqA);
+    const auto qB = rt.ResolveOrQueue(reqB);
+    EXPECT_EQ(qA.State, AzaharTextureResolveState::Pending);
+    EXPECT_EQ(qB.State, AzaharTextureResolveState::Pending);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool drained = rt.WaitForPendingLoads(200.0);
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(drained);
+    EXPECT_LT(elapsedMs, 200.0);
+    EXPECT_FALSE(rt.HasPendingLoads());
+    EXPECT_EQ(rt.PollQueued(hashA).State, AzaharTextureResolveState::Ready);
+    EXPECT_EQ(rt.PollQueued(hashB).State, AzaharTextureResolveState::Ready);
+}

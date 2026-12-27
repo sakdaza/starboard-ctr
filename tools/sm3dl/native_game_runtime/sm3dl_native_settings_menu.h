@@ -1984,12 +1984,14 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     const Row* msaaRow = menu.Find("deko3d_msaa");
     const bool msaa = msaaRow != nullptr && !msaaRow->Hidden && msaaRow->Current >= 2;
     const bool grade = isOn("post_grade");
-    const bool bloom = grade && isOn("post_bloom");
-    const bool ao = grade && isOn("post_ao");
+    const bool sharpen = isOn("post_sharpen");
+    const bool bloom = isOn("post_bloom");
+    const bool ao = isOn("post_ao");
     const bool uiUp = isOn("ui_upscale");
     if (fxaa) tokens.emplace_back("FXAA");
     if (msaa) tokens.emplace_back("MSAA");
     if (grade) tokens.emplace_back("Grade");
+    if (sharpen) tokens.emplace_back("Sharpen");
     if (bloom) tokens.emplace_back("Bloom");
     if (ao) tokens.emplace_back("AO");
     if (tokens.empty() && uiUp) {
@@ -2193,7 +2195,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
         placements.push_back({"fps60", "Display", "Choose between 60 FPS and original 30 FPS (next start)"});
     }
     placements.push_back({"subpage_graphics", "Display",
-                          "Anti-aliasing, remaster grading, bloom, AO, 2D upscale, and fog"});
+                          "Anti-aliasing, color, sharpen, bloom, and AO"});
     placements.push_back({"hd_textures", "Display", ""});
     placements.push_back({"subpage_hud", "Display",
                           "HUD visibility, size, relocation, and bottom-screen layout"});
@@ -2204,12 +2206,13 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     pushTitleRowsForCategory("Display");
     placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
-    // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
+    // --- Display > Graphics sub-page (7-8 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", "Smooth jagged 3D edges with fast anti-aliasing", "graphics"});
     placements.push_back({"deko3d_msaa", "Display", Deko3dMsaaFooterNote(0), "graphics"});
-    placements.push_back({"post_grade", "Display", "Sharper, richer filmic 3D image", "graphics"});
-    placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D light (with Remaster grading)", "graphics"});
-    placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners (with Remaster grading)", "graphics"});
+    placements.push_back({"post_grade", "Display", "Filmic 3D color and contrast", "graphics"});
+    placements.push_back({"post_sharpen", "Display", "Sharpen 3D textures and edges", "graphics"});
+    placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D lights", "graphics"});
+    placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners", "graphics"});
     placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus, text, and HUD artwork", "graphics"});
     if (p.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Adjust in-game 3D distance fog intensity", "graphics"});

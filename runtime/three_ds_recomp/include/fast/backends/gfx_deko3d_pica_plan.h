@@ -2859,6 +2859,103 @@ class TransitionCurtainDrainState {
     uint32_t mDrainingProgressFrames = 0U;
 };
 
+// Starboard-wide Black-Curtain HD Readiness Hold tracker: active during opaque
+// blackout or fade-curtain frames AND for up to kExitGraceFrames (2) frames
+// exiting blackout while pending HD pack loads or GPU uploads exist, bounded by
+// kDefaultCapMs (200 ms) per transition so live gameplay never blocks and no
+// transition can ever hang.
+struct CurtainHdReadinessSignals {
+    bool OpaqueBlackout = false;
+    bool UpperFadeActive = false;
+    bool PackActive = false;
+    bool HasPendingLoads = false;
+    bool HasPendingGpuUploads = false;
+};
+
+struct CurtainHdReadinessDecision {
+    bool Active = false;
+    bool ResetBudget = false;
+    bool ExitGraceFrame = false;
+    double RemainingBudgetMs = 0.0;
+};
+
+class CurtainHdReadinessTracker {
+  public:
+    static constexpr double kDefaultCapMs = 200.0;
+    static constexpr uint32_t kExitGraceFrames = 2U;
+
+    [[nodiscard]] constexpr CurtainHdReadinessDecision Observe(
+        const CurtainHdReadinessSignals& sig) noexcept {
+        if (!sig.PackActive) {
+            Reset();
+            return {};
+        }
+        const bool inCurtain = sig.OpaqueBlackout || sig.UpperFadeActive;
+        if (inCurtain) {
+            bool resetBudget = false;
+            if (!mWasInCurtain && mExitFramesRemaining == 0U) {
+                mRemainingBudgetMs = kDefaultCapMs;
+                resetBudget = true;
+            }
+            mWasInCurtain = true;
+            mExitFramesRemaining = kExitGraceFrames;
+            const bool active = mRemainingBudgetMs > 0.0;
+            return {active, resetBudget, false, mRemainingBudgetMs};
+        }
+        if (mWasInCurtain) {
+            mWasInCurtain = false;
+        }
+        if (mExitFramesRemaining > 0U) {
+            --mExitFramesRemaining;
+            const bool pendingWork = sig.HasPendingLoads || sig.HasPendingGpuUploads;
+            if (!pendingWork) {
+                mExitFramesRemaining = 0U;
+                return {false, false, false, 0.0};
+            }
+            const bool active = mRemainingBudgetMs > 0.0;
+            return {active, false, active, mRemainingBudgetMs};
+        }
+        mRemainingBudgetMs = 0.0;
+        return {false, false, false, 0.0};
+    }
+
+    constexpr void ConsumeMs(double elapsedMs) noexcept {
+        if (!(elapsedMs > 0.0)) {
+            return;
+        }
+        mRemainingBudgetMs = (elapsedMs >= mRemainingBudgetMs) ? 0.0 : (mRemainingBudgetMs - elapsedMs);
+    }
+
+    constexpr void SyncRemainingMs(double remainingMs) noexcept {
+        if (remainingMs < mRemainingBudgetMs) {
+            mRemainingBudgetMs = remainingMs > 0.0 ? remainingMs : 0.0;
+        }
+    }
+
+    constexpr void Reset() noexcept {
+        mWasInCurtain = false;
+        mExitFramesRemaining = 0U;
+        mRemainingBudgetMs = 0.0;
+    }
+
+    [[nodiscard]] constexpr double RemainingBudgetMs() const noexcept { return mRemainingBudgetMs; }
+    [[nodiscard]] constexpr uint32_t ExitFramesRemaining() const noexcept { return mExitFramesRemaining; }
+
+  private:
+    bool mWasInCurtain = false;
+    uint32_t mExitFramesRemaining = 0U;
+    double mRemainingBudgetMs = 0.0;
+};
+
+[[nodiscard]] constexpr uint32_t EffectiveCurtainHdSyncWaitMs(bool curtainHdDrainActive,
+                                                              uint64_t remainingUs) noexcept {
+    if (!curtainHdDrainActive || remainingUs == 0U) {
+        return 0U;
+    }
+    const uint64_t roundedMs = (remainingUs + 999ULL) / 1000ULL;
+    return roundedMs > 200ULL ? 200U : static_cast<uint32_t>(roundedMs);
+}
+
 [[nodiscard]] inline uint32_t EffectivePackResolvesPerFrame(bool boosted = TexturePackLivePreviewBoost()) noexcept {
     return boosted ? kBoostedPackResolvesPerFrame : kNormalPackResolvesPerFrame;
 }

@@ -3429,8 +3429,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             return 0U;
         }
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+        const bool curtainHdDrain = CurtainHdDrainActive();
         const bool curtainDrain = packRuntime.TransitionCurtainDrainActive();
-        const bool transitionSync = packRuntime.SceneTransitionSync() || curtainDrain;
+        const bool transitionSync = packRuntime.SceneTransitionSync() || curtainDrain || curtainHdDrain;
         const bool transitionBlockingWait = !curtainDrain && packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
         const bool syncWaitBootPrewarmOnly = false;
@@ -3456,15 +3457,17 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             const bool modernOnlyPack =
                 packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures;
             const uint32_t maxPackResolvesPerFrame =
-                curtainDrain
-                    ? kTransitionCurtainDrainPackResolvesPerFrame
-                    : (transitionSync
-                           ? kTransitionSyncPackResolvesPerFrame
-                           : (preferSyncPack
-                                  ? kUiMenuPackResolvesPerFrame
-                                  : (modernOnlyPack ? std::max(EffectivePackResolvesPerFrame(),
-                                                               kNormalModernPackResolvesPerFrame)
-                                                    : EffectivePackResolvesPerFrame())));
+                curtainHdDrain
+                    ? UINT32_MAX
+                    : (curtainDrain
+                           ? kTransitionCurtainDrainPackResolvesPerFrame
+                           : (transitionSync
+                                  ? kTransitionSyncPackResolvesPerFrame
+                                  : (preferSyncPack
+                                         ? kUiMenuPackResolvesPerFrame
+                                         : (modernOnlyPack ? std::max(EffectivePackResolvesPerFrame(),
+                                                                      kNormalModernPackResolvesPerFrame)
+                                                           : EffectivePackResolvesPerFrame()))));
             if (mPackResolvesThisFrame >= maxPackResolvesPerFrame) {
                 NotePackPendingThisFrame();
                 return 0U;
@@ -3476,8 +3479,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 entry.PackPending = false;
                 return 0U;
             }
-            const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+            const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                 transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
+            const uint32_t curtainWaitMs =
+                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+            const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ::Sm3dl::Renderer::AzaharTextureResolveResult resolved;
@@ -3520,10 +3526,34 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 }
             }
             if (syncWaitMs != 0U) {
-                mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
+                const uint64_t waitNs = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - waitStart)
                         .count());
+                mSyncPackWaitUsedNsThisFrame += waitNs;
+                if (curtainHdDrain) {
+                    (void)ConsumeCurtainHdDrainUs((waitNs + 999ULL) / 1000ULL);
+                }
+            }
+            if (curtainHdDrain &&
+                resolved.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
+                resolved.NativeHashAvailable) {
+                const uint32_t remWaitMs =
+                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                if (remWaitMs != 0U) {
+                    const auto remStart = std::chrono::steady_clock::now();
+                    auto polled = packRuntime.PollQueued(resolved.NativeHash, remWaitMs);
+                    const uint64_t remNs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - remStart)
+                            .count());
+                    mSyncPackWaitUsedNsThisFrame += remNs;
+                    (void)ConsumeCurtainHdDrainUs((remNs + 999ULL) / 1000ULL);
+                    if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                        polled.Replacement != nullptr) {
+                        resolved = std::move(polled);
+                    }
+                }
             }
             entry.PackNeedsResolve = false;
             entry.PackHash = resolved.NativeHash;
@@ -3557,19 +3587,28 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         // any 2D UI texture, or true opaque transitions so native low-res art
         // never flashes before the installed HD pack finishes decoding.
         const bool alreadyHasReplacement = (entry.PackSourceId != 0U && entry.ReplacementWidth != 0U);
-        const uint32_t pollWaitMs =
+        const uint32_t basePollWaitMs =
             alreadyHasReplacement
                 ? kLiveFrameSyncPackWaitBudgetMs
                 : EffectiveSyncPackWaitBudgetMs(transitionBlockingWait, preferSyncPack, is2dUi,
                                                 mSyncPackWaitUsedNsThisFrame);
+        const uint32_t curtainPollWaitMs =
+            (!alreadyHasReplacement && curtainHdDrain)
+                ? EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs())
+                : 0U;
+        const uint32_t pollWaitMs = std::max(basePollWaitMs, curtainPollWaitMs);
         const auto pollWaitStart =
             pollWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto polled = packRuntime.PollQueued(entry.PackHash, pollWaitMs);
         if (pollWaitMs != 0U) {
-            mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
+            const uint64_t pollNs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - pollWaitStart)
                     .count());
+            mSyncPackWaitUsedNsThisFrame += pollNs;
+            if (curtainHdDrain) {
+                (void)ConsumeCurtainHdDrainUs((pollNs + 999ULL) / 1000ULL);
+            }
         }
         if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready && polled.Replacement != nullptr) {
             if (alreadyHasReplacement &&
@@ -3834,7 +3873,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     ::Sm3dl::Renderer::AzaharTextureRequest deferredPackRequest{};
     if (packActive && ClassifyPicaTexture(view) == PicaTextureUse::Color) {
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-        const bool transitionSync = packRuntime.SceneTransitionSync();
+        const bool curtainHdDrain = CurtainHdDrainActive();
+        const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
         const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
         const bool syncWaitBootPrewarmOnly = false;
@@ -3853,8 +3893,11 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         } else if (packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures) {
             const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
             if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
-                const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+                const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                     transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
+                const uint32_t curtainWaitMs =
+                    EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+                const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
                 const auto waitStart =
                     syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
@@ -3879,10 +3922,34 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     deferredPackRequest = packRequest;
                 }
                 if (syncWaitMs != 0U) {
-                    mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
+                    const uint64_t waitNs = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - waitStart)
                             .count());
+                    mSyncPackWaitUsedNsThisFrame += waitNs;
+                    if (curtainHdDrain) {
+                        (void)ConsumeCurtainHdDrainUs((waitNs + 999ULL) / 1000ULL);
+                    }
+                }
+                if (curtainHdDrain &&
+                    pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
+                    pack.NativeHashAvailable) {
+                    const uint32_t remWaitMs =
+                        EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                    if (remWaitMs != 0U) {
+                        const auto remStart = std::chrono::steady_clock::now();
+                        auto polled = packRuntime.PollQueued(pack.NativeHash, remWaitMs);
+                        const uint64_t remNs = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - remStart)
+                                .count());
+                        mSyncPackWaitUsedNsThisFrame += remNs;
+                        (void)ConsumeCurtainHdDrainUs((remNs + 999ULL) / 1000ULL);
+                        if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                            polled.Replacement != nullptr) {
+                            pack = std::move(polled);
+                        }
+                    }
                 }
                 packChecked = true;
                 if (!packLegacyDeferred) {
@@ -3992,12 +4059,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const size_t baseBytes = PicaBaseLevelBytes(view.NativeFormat, view.Width, view.Height);
         if (baseBytes != 0U && baseBytes <= view.NativeBytes.size()) {
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-            const bool transitionSync = packRuntime.SceneTransitionSync();
+            const bool curtainHdDrain = CurtainHdDrainActive();
+            const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
             const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
             const bool syncWaitBootPrewarmOnly = false;
-            const uint32_t syncWaitMs = EffectiveSyncPackWaitBudgetMs(
+            const uint32_t baseSyncWaitMs = EffectiveSyncPackWaitBudgetMs(
                 transitionBlockingWait, preferSyncPack, is2dUi, mSyncPackWaitUsedNsThisFrame);
+            const uint32_t curtainWaitMs =
+                EffectiveCurtainHdSyncWaitMs(curtainHdDrain, CurtainHdDrainRemainingUs());
+            const uint32_t syncWaitMs = std::max(baseSyncWaitMs, curtainWaitMs);
             const auto waitStart =
                 syncWaitMs != 0U ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const ::Sm3dl::Renderer::AzaharTextureRequest packRequest{
@@ -4015,10 +4086,34 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             pack = packRuntime.ResolveOrQueue(packRequest);
             pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi, packRequest.NativeRgba8, pack);
             if (syncWaitMs != 0U) {
-                mSyncPackWaitUsedNsThisFrame += static_cast<uint64_t>(
+                const uint64_t waitNs = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - waitStart)
                         .count());
+                mSyncPackWaitUsedNsThisFrame += waitNs;
+                if (curtainHdDrain) {
+                    (void)ConsumeCurtainHdDrainUs((waitNs + 999ULL) / 1000ULL);
+                }
+            }
+            if (curtainHdDrain &&
+                pack.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Pending &&
+                pack.NativeHashAvailable) {
+                const uint32_t remWaitMs =
+                    EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+                if (remWaitMs != 0U) {
+                    const auto remStart = std::chrono::steady_clock::now();
+                    auto polled = packRuntime.PollQueued(pack.NativeHash, remWaitMs);
+                    const uint64_t remNs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - remStart)
+                            .count());
+                    mSyncPackWaitUsedNsThisFrame += remNs;
+                    (void)ConsumeCurtainHdDrainUs((remNs + 999ULL) / 1000ULL);
+                    if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                        polled.Replacement != nullptr) {
+                        pack = std::move(polled);
+                    }
+                }
             }
             recordPackOutcome(pack);
             TraceTexturePackResolve(view, is2dUi, pack);
@@ -4472,6 +4567,27 @@ DkResHandle PicaResources::UploadReplacement(
     if (replacementPtr == nullptr) {
         return 0U;
     }
+    const bool livePreviewBoosted = TexturePackLivePreviewBoost();
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool curtainHdDrain = !livePreviewBoosted && CurtainHdDrainActive();
+    if (curtainHdDrain && (replacementPtr->PendingAlphaGlyphPatch || upgradePending)) {
+        const uint32_t waitMs = EffectiveCurtainHdSyncWaitMs(true, CurtainHdDrainRemainingUs());
+        if (waitMs != 0U) {
+            const auto waitStart = std::chrono::steady_clock::now();
+            auto polled = packRuntime.PollQueued(replacementPtr->NativeHash, waitMs);
+            const uint64_t waitNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - waitStart)
+                    .count());
+            mSyncPackWaitUsedNsThisFrame += waitNs;
+            (void)ConsumeCurtainHdDrainUs((waitNs + 999ULL) / 1000ULL);
+            if (polled.State == ::Sm3dl::Renderer::AzaharTextureResolveState::Ready &&
+                polled.Replacement != nullptr) {
+                replacementPtr = std::move(polled.Replacement);
+                upgradePending = polled.UpgradePending;
+            }
+        }
+    }
     const auto& replacement = *replacementPtr;
     const std::span<const uint8_t> basePixels = replacement.BasePixelSpan();
     const uint32_t srcBpp = replacement.BytesPerPixel();
@@ -4552,10 +4668,9 @@ DkResHandle PicaResources::UploadReplacement(
             }
         }
     }
-    const bool livePreviewBoosted = TexturePackLivePreviewBoost();
-    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool curtainDrain = !livePreviewBoosted && packRuntime.TransitionCurtainDrainActive();
-    const bool transitionUploadBoost = !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainDrain);
+    const bool transitionUploadBoost =
+        !livePreviewBoosted && (packRuntime.SceneTransitionUploadBoost() || curtainDrain || curtainHdDrain);
     const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
     const bool preferSyncUi = preferSyncPack && is2dUi;
     // Account for mandatory native texture creation and sync-pack wait time on
@@ -4570,6 +4685,7 @@ DkResHandle PicaResources::UploadReplacement(
                          : (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame +
                             mSyncPackWaitUsedNsThisFrame);
     const bool bypassUploadCapBase =
+        curtainHdDrain ||
         ShouldBypassReplacementUploadCap(livePreviewBoosted, preferSyncPack, curtainDrain, is2dUi, srcBaseBytes,
                                          usedUploadNsThisFrame);
     const bool boostedBase = bypassUploadCapBase || transitionUploadBoost;

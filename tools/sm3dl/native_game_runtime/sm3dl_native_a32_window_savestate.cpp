@@ -848,6 +848,8 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     autoSaveThumbHeight = 0U;
     consecutiveZeroDrawRefreshes = 0U;
     lastFrameOpaqueBlackout = false;
+    curtainHdReadiness.Reset();
+    Fast::Deko3d::SetCurtainHdDrainActive(false);
     pcmContinuityDiagnostics = {};
     realtimePacer.ResetDeadline();
     lastPresentationTime = std::chrono::steady_clock::now();

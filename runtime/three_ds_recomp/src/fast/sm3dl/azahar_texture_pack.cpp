@@ -4669,6 +4669,33 @@ class AzaharTexturePackRuntime::Impl {
         std::unique_lock lock(mMutex);
         mIdle.wait(lock, [&] { return mStopping || (!mBuilding && !mRebuildRequested && mPendingLoads == 0U); });
     }
+    bool WaitForPendingLoads(double maxWaitMs) {
+        auto isDrained = [&] {
+            return mStopping || (!mBuilding && !mRebuildRequested && mPendingLoads == 0U);
+        };
+        if (!(maxWaitMs > 0.0)) {
+            std::scoped_lock lock(mMutex);
+            return isDrained();
+        }
+        const auto waitUs = static_cast<int64_t>(std::ceil(maxWaitMs * 1000.0));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds(std::max<int64_t>(1, waitUs));
+        std::unique_lock lock(mMutex);
+        if (isDrained()) {
+            return true;
+        }
+        struct ScopedSyncWaiter {
+            std::atomic<uint32_t>& Counter;
+            explicit ScopedSyncWaiter(std::atomic<uint32_t>& c) noexcept : Counter(c) {
+                Counter.fetch_add(1U, std::memory_order_acq_rel);
+            }
+            ~ScopedSyncWaiter() noexcept {
+                Counter.fetch_sub(1U, std::memory_order_acq_rel);
+            }
+        } syncWaiter(mSyncWaiters);
+        mWorkAvailable.notify_all();
+        return mIdle.wait_until(lock, deadline, isDrained);
+    }
 
   private:
     struct PendingLoadInfo {
@@ -6163,6 +6190,10 @@ void AzaharTexturePackRuntime::WaitForPendingDumps() {
 
 void AzaharTexturePackRuntime::WaitForPendingLoads() {
     mImpl->WaitForPendingLoads();
+}
+
+bool AzaharTexturePackRuntime::WaitForPendingLoads(double maxWaitMs) {
+    return mImpl->WaitForPendingLoads(maxWaitMs);
 }
 
 void AzaharTexturePackRuntime::Shutdown() {
