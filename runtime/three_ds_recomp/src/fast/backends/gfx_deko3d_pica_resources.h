@@ -749,8 +749,8 @@ class PicaResources {
     void RetireDynamicSourceImage(ScaleForceDynamicSource& source, uint64_t retiredFrame);
     void ClearSubTilePackImages(bool retireForGpu);
     void RefreshSubTileRuleIndex();
-    bool AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement& rule, uint32_t& outPackW, uint32_t& outPackH,
-                                 bool& outPending);
+    bool AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement& rule, uint32_t targetScale, uint32_t& outPackW,
+                                 uint32_t& outPackH, bool& outPending);
     void CollectSubTileBlits(uint32_t atlasW, uint32_t atlasH, uint8_t atlasFormat, uint32_t targetScale,
                              uint32_t dstW, uint32_t dstH, std::span<const uint8_t> rawSpan,
                              std::span<const DirtyAtlasRect> touchedSourceRects,

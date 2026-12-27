@@ -5234,6 +5234,19 @@ void TestDirtyTileAtlasPlannerAndSubTileRules() {
   SubTileBlitPlan badBlit{};
   Require(!ComputeSubTileBlitPlan(*matches[0], 128U, 2048U, 4U, 1024U, 1024U, badBlit),
           "ComputeSubTileBlitPlan rejects destination rect exceeding target bounds");
+  Require(!IsSubTilePackResolutionEligible(32U, 512U, 32U, 512U, 4U) &&
+              !IsSubTilePackResolutionEligible(32U, 512U, 32U, 512U, 2U) &&
+              IsSubTilePackResolutionEligible(32U, 512U, 32U, 512U, 1U) &&
+              IsSubTilePackResolutionEligible(64U, 1024U, 32U, 512U, 4U),
+          "IsSubTilePackResolutionEligible skips <= 1x pack sheets on upscaled atlases");
+  Require(!ComputeSubTileBlitPlan(*matches[0], 32U, 512U, 4U, 4096U, 4096U, badBlit) &&
+              !ComputeSubTileBlitPlan(*matches[0], 32U, 512U, 2U, 2048U, 2048U, badBlit),
+          "ComputeSubTileBlitPlan rejects 1x de-artifacted pack sheets so they never blur 2x/4x xBRZ tiles");
+  SubTileBlitPlan blitNative{};
+  Require(ComputeSubTileBlitPlan(*matches[0], 32U, 512U, 1U, 1024U, 1024U, blitNative) &&
+              blitNative.SrcRect == (DirtyAtlasRect{0U, 72U, 24U, 24U}) &&
+              blitNative.DstRect == (DirtyAtlasRect{360U, 0U, 24U, 24U}) && !blitNative.UseLinearFilter,
+          "1x pack -> 1x target sub-tile blit remains allowed with Nearest filtering");
 }
 
 void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {

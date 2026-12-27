@@ -630,6 +630,22 @@ struct SubTileBlitPlan {
     constexpr bool operator==(const SubTileBlitPlan&) const noexcept = default;
 };
 
+// Returns true when a decoded sub-tile pack PNG carries strictly more detail
+// than native resolution (or targetScale == 1). Rejecting <= 1x de-artifacted
+// pack sheets when targetScale > 1 prevents bilinear-stretched 1x blits from
+// overwriting crisp 2x/4x xBRZ Freescale tiles in the dynamic atlas.
+[[nodiscard]] constexpr bool IsSubTilePackResolutionEligible(uint32_t packActualW, uint32_t packActualH,
+                                                             uint32_t packSourceW, uint32_t packSourceH,
+                                                             uint32_t targetScale) noexcept {
+    if (packActualW == 0U || packActualH == 0U || packSourceW == 0U || packSourceH == 0U || targetScale == 0U) {
+        return false;
+    }
+    if (targetScale > 1U && packActualW <= packSourceW && packActualH <= packSourceH) {
+        return false;
+    }
+    return true;
+}
+
 // Maps a matched DynamicAtlasSubTileReplacement rule from native pack coords
 // into actual decoded HD pack PNG pixels and upscaled target atlas pixels.
 [[nodiscard]] constexpr bool ComputeSubTileBlitPlan(const DynamicAtlasSubTileReplacement& rule, uint32_t packActualW,
@@ -637,8 +653,9 @@ struct SubTileBlitPlan {
                                                     uint32_t targetDstH, SubTileBlitPlan& out) noexcept {
     out = {};
     if (rule.AtlasWidth == 0U || rule.AtlasHeight == 0U || rule.CellW == 0U || rule.CellH == 0U ||
-        rule.PackSourceWidth == 0U || rule.PackSourceHeight == 0U || rule.PackSrcW == 0U || rule.PackSrcH == 0U ||
-        packActualW == 0U || packActualH == 0U || targetScale == 0U) {
+        rule.PackSrcW == 0U || rule.PackSrcH == 0U ||
+        !IsSubTilePackResolutionEligible(packActualW, packActualH, rule.PackSourceWidth, rule.PackSourceHeight,
+                                         targetScale)) {
         return false;
     }
     if (static_cast<uint32_t>(rule.CellX) + rule.CellW > rule.AtlasWidth ||

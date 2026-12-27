@@ -2240,19 +2240,23 @@ void PicaResources::RefreshSubTileRuleIndex() {
     mSubTileRuleRevision = rev;
 }
 
-bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement& rule, uint32_t& outPackW,
-                                            uint32_t& outPackH, bool& outPending) {
+bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement& rule, uint32_t targetScale,
+                                            uint32_t& outPackW, uint32_t& outPackH, bool& outPending) {
     outPackW = 0U;
     outPackH = 0U;
     outPending = false;
     if (mDevice == nullptr || !mFrameTexturePackActive || rule.PackSourceHash == 0U ||
-        rule.PackSourceWidth == 0U || rule.PackSourceHeight == 0U) {
+        rule.PackSourceWidth == 0U || rule.PackSourceHeight == 0U || targetScale == 0U) {
         return false;
     }
     const PendingSubTilePackKey packKey{
         rule.PackSourceHash, rule.PackSourceWidth, rule.PackSourceHeight, rule.PackSourceFormat,
     };
     if (const auto found = mSubTilePackImages.find(packKey); found != mSubTilePackImages.end()) {
+        if (!IsSubTilePackResolutionEligible(found->second.Width, found->second.Height, rule.PackSourceWidth,
+                                             rule.PackSourceHeight, targetScale)) {
+            return false;
+        }
         found->second.LastUsedFrame = mFrame;
         outPackW = found->second.Width;
         outPackH = found->second.Height;
@@ -2275,7 +2279,9 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
         return false;
     }
     const auto& replacement = *resolved.Replacement;
-    if (replacement.IsBlockCompressed()) {
+    if (replacement.IsBlockCompressed() ||
+        !IsSubTilePackResolutionEligible(replacement.Width, replacement.Height, rule.PackSourceWidth,
+                                         rule.PackSourceHeight, targetScale)) {
         return false;
     }
     const std::span<const uint8_t> srcPixels = replacement.BasePixelSpan();
@@ -2424,7 +2430,7 @@ void PicaResources::CollectSubTileBlits(uint32_t atlasW, uint32_t atlasH, uint8_
         uint32_t packW = 0U;
         uint32_t packH = 0U;
         bool pending = false;
-        if (!AcquireSubTilePackImage(*rule, packW, packH, pending)) {
+        if (!AcquireSubTilePackImage(*rule, targetScale, packW, packH, pending)) {
             if (pending) {
                 outAnyPending = true;
             }
