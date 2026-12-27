@@ -3922,7 +3922,11 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
     }
     // A hold request covers this command only, whatever path it takes.
     const std::optional<uint32_t> holdFillGuestStart = mHoldFillGuestStart;
+    const bool holdPairedFill = mHoldPairedFill;
+    const std::optional<uint32_t> holdAuxFillGuestStart = mHoldAuxFillGuestStart;
     mHoldFillGuestStart.reset();
+    mHoldPairedFill = false;
+    mHoldAuxFillGuestStart.reset();
     if (!mDeferGpuBackedDisplayTransfers) {
         return true;
     }
@@ -3957,6 +3961,10 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
 
     const bool hasBothBuffers = command.Fills[0].StartAddress != 0U &&
                                 command.Fills[1].StartAddress != 0U;
+    const bool colorHoldMatchedCommand =
+        holdFillGuestStart.has_value() && mNextSubmissionId > 1U &&
+        ((command.Fills[0].StartAddress == *holdFillGuestStart && (command.Fills[0].Control & 1U) != 0U) ||
+         (command.Fills[1].StartAddress == *holdFillGuestStart && (command.Fills[1].Control & 1U) != 0U));
     {
         std::lock_guard pendingGuard(mPendingMutex);
         MoveStagedDrawsToPendingLocked();
@@ -3989,6 +3997,25 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
                     std::nullopt, batchOrderCompletionId};
                 continue;
             }
+            const bool holdAsPairedDepth =
+                ((holdPairedFill && colorHoldMatchedCommand && fill.StartAddress != *holdFillGuestStart) ||
+                 (holdAuxFillGuestStart.has_value() && fill.StartAddress == *holdAuxFillGuestStart)) &&
+                mNextSubmissionId > 1U;
+            if (holdAsPairedDepth) {
+                if (mHeldPairedFill.has_value()) {
+                    mPendingMemoryFills.push_back(*mHeldPairedFill);
+                    mHasPending.store(true, std::memory_order_release);
+                }
+                if (interrupt.has_value()) {
+                    mPendingCompletions.push_back(
+                        {mNextCompletionId++, mNextSubmissionId - 1U, *interrupt});
+                    mHasPending.store(true, std::memory_order_release);
+                }
+                mHeldPairedFill = Sm3dlPicaMemoryFillSubmission{
+                    0U, mNextSubmissionId, item.Start, item.End, fill.Value, fill.Control,
+                    std::nullopt, batchOrderCompletionId};
+                continue;
+            }
             const uint64_t completionId =
                 interrupt.has_value() ? mNextCompletionId++ : 0U;
             mPendingMemoryFills.push_back(
@@ -4011,36 +4038,57 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitMemoryFill(
 
 bool Sm3dlNativePicaSubmissionQueue::HasHeldColorFill() const {
     BatchAwareQueueLock guard(this, mQueueMutex);
-    return mHeldColorFill.has_value();
+    return mHeldColorFill.has_value() || mHeldPairedFill.has_value();
 }
 
 void Sm3dlNativePicaSubmissionQueue::DiscardHeldColorFill() {
     BatchAwareQueueLock guard(this, mQueueMutex);
     mHeldColorFill.reset();
+    mHeldPairedFill.reset();
 }
 
 void Sm3dlNativePicaSubmissionQueue::RestoreHeldColorFill() {
     BatchAwareQueueLock guard(this, mQueueMutex);
-    if (!mHeldColorFill.has_value()) {
+    if (!mHeldColorFill.has_value() && !mHeldPairedFill.has_value()) {
         return;
     }
     // No draw may have been submitted since the hold (the caller's contract),
     // so this is the position the clear had in the guest's order.
-    mHeldColorFill->BeforeDrawSubmissionId = mNextSubmissionId;
     {
         std::lock_guard pendingGuard(mPendingMutex);
-        mHeldColorFill->OrderCompletionId = mNextCompletionId;
         MoveStagedDrawsToPendingLocked();
-        mPendingMemoryFills.push_back(*mHeldColorFill);
-        mHasPending.store(true, std::memory_order_release);
+        if (mHeldColorFill.has_value()) {
+            mHeldColorFill->BeforeDrawSubmissionId = mNextSubmissionId;
+            mHeldColorFill->OrderCompletionId = mNextCompletionId;
+            mPendingMemoryFills.push_back(*mHeldColorFill);
+            mHasPending.store(true, std::memory_order_release);
+        }
+        if (mHeldPairedFill.has_value()) {
+            mHeldPairedFill->BeforeDrawSubmissionId = mNextSubmissionId;
+            mHeldPairedFill->OrderCompletionId = mNextCompletionId;
+            mPendingMemoryFills.push_back(*mHeldPairedFill);
+            mHasPending.store(true, std::memory_order_release);
+        }
     }
     mHeldColorFill.reset();
+    mHeldPairedFill.reset();
 }
 
 void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
     uint32_t newStartPhysicalAddress) {
     BatchAwareQueueLock guard(this, mQueueMutex);
+    const std::optional<Sm3dlPicaMemoryFillSubmission> paired = mHeldPairedFill;
+    mHeldPairedFill.reset();
     if (!mHeldColorFill.has_value()) {
+        if (paired.has_value()) {
+            auto depthFill = *paired;
+            depthFill.BeforeDrawSubmissionId = mNextSubmissionId;
+            std::lock_guard pendingGuard(mPendingMutex);
+            depthFill.OrderCompletionId = mNextCompletionId;
+            MoveStagedDrawsToPendingLocked();
+            mPendingMemoryFills.push_back(depthFill);
+            mHasPending.store(true, std::memory_order_release);
+        }
         return;
     }
     auto fill = *mHeldColorFill;
@@ -4057,6 +4105,12 @@ void Sm3dlNativePicaSubmissionQueue::RedirectHeldColorFill(
         fill.OrderCompletionId = mNextCompletionId;
         MoveStagedDrawsToPendingLocked();
         mPendingMemoryFills.push_back(fill);
+        if (paired.has_value()) {
+            auto depthFill = *paired;
+            depthFill.BeforeDrawSubmissionId = mNextSubmissionId;
+            depthFill.OrderCompletionId = mNextCompletionId;
+            mPendingMemoryFills.push_back(depthFill);
+        }
         mHasPending.store(true, std::memory_order_release);
     }
 }

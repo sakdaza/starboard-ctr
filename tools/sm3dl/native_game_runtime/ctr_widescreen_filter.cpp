@@ -61,6 +61,7 @@ void CtrWidescreenFilter::Reset() noexcept {
     mSubtitleScrimFade = 0.0F;
     mSkippingRightEye = false;
     mRightEyeSkipInputAddr = 0U;
+    mLastUpperDepthPhys = 0U;
     DisarmInterleavedRightEyeSkip(false);
     mInterleavedRightEyeUnsafe = false;
     mUpperWideOverlaySeenThisPass = false;
@@ -355,6 +356,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             if (mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
                 mSkippingRightEye = false;
                 mRightEyeSkipInputAddr = 0U;
+    mLastUpperDepthPhys = 0U;
             }
             return finishSuppressedTransfer();
         }
@@ -380,6 +382,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mComposedLowerScratchDrawn = false;
         mSkippingRightEye = false;
         mRightEyeSkipInputAddr = 0U;
+    mLastUpperDepthPhys = 0U;
         ++mUpperTransfersThisFrame;
         const bool isFirstUpperPass = (mUpperTransfersThisFrame == 1U);
         if (isFirstUpperPass) {
@@ -548,6 +551,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         }
         mSkippingRightEye = false;
         mRightEyeSkipInputAddr = 0U;
+    mLastUpperDepthPhys = 0U;
         mUpperWideOverlaySeenThisPass = false;
         mUpperBottomDialogSeenThisPass = false;
         mUpperTopDialogSeenThisPass = false;
@@ -755,7 +759,20 @@ bool CtrWidescreenFilter::SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& com
         if (mWithheldUpperTransfer.has_value()) {
             mQueue.HoldNextColorFill(mWithheldUpperTransfer->InputAddress);
         } else if (holdForRightEyeSkip) {
-            mQueue.HoldNextColorFill(mRightEyeSkipInputAddr);
+            mQueue.HoldNextColorFill(mRightEyeSkipInputAddr, /*holdPairedFill=*/true);
+        }
+    }
+    if (holdForRightEyeSkip && mLastUpperDepthPhys != 0U) {
+        for (const auto& fill : command.Fills) {
+            if (fill.StartAddress == 0U || (fill.Control & 1U) == 0U ||
+                fill.StartAddress == mRightEyeSkipInputAddr) {
+                continue;
+            }
+            const auto phys = mMemory.TranslateGuest(fill.StartAddress, 1U);
+            if (phys.has_value() && *phys == mLastUpperDepthPhys) {
+                mQueue.HoldNextAuxFill(fill.StartAddress);
+                break;
+            }
         }
     }
     bool deferred = false;
@@ -1021,10 +1038,14 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     const int32_t vpCornerX = static_cast<int32_t>(registers[0x068U] & 0x3FFU);
     const int32_t vpCornerY = static_cast<int32_t>((registers[0x068U] >> 16U) & 0x3FFU);
     const uint32_t colorPhys = (registers[0x11DU] & 0x0FFFFFFFU) * 8U;
+    const uint32_t depthPhys = (registers[0x11CU] & 0x0FFFFFFFU) * 8U;
 
     // Track lower-screen draws whether into a dedicated 240x320 / 256x320
     // target or a shared 240x400 / 256x416 / 512x400 target (viewport height <= 322).
     const bool isLowerDraw = IsLowerFramebufferDims(fbW, fbH, vpHeight, vpHalfW);
+    if (!isLowerDraw && mUpperTransfersThisFrame == 0U && depthPhys != 0U) {
+        mLastUpperDepthPhys = depthPhys;
+    }
     if (mInterleavedRightEyeColorPhys != 0U) {
         if (!isLowerDraw && colorPhys == mInterleavedRightEyeColorPhys) {
             ++mStats.DroppedRightEyeDraws;

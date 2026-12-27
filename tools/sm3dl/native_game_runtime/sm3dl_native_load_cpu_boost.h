@@ -56,6 +56,17 @@ class NativeLoadCpuBoost {
     }
     [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
     [[nodiscard]] bool Wanted() const noexcept { return mWanted; }
+    [[nodiscard]] bool IsSpinnerActive() const noexcept { return mSpinnerActive; }
+    // Returns true when an incoming PICA draw batch must immediately drop an
+    // active FastLoad lease before rendering. Zero-draw FastLoad drops on any
+    // draw (> 0), while an active low-draw spinner FastLoad stays held across
+    // <= kSpinnerMaxHoldDraws (24) 2D spinner quads and drops as soon as a
+    // heavier (> 24 draw) 3D scene begins rendering.
+    [[nodiscard]] bool ShouldReleaseForTrackedDraws(size_t trackedDraws) const noexcept {
+        if (trackedDraws == 0U) return false;
+        if (mSpinnerActive && trackedDraws <= kSpinnerMaxHoldDraws) return false;
+        return true;
+    }
 
     // Once at the end of every refresh. loadingRefresh: the load boost ran
     // the loader threads in it. Returns whether fast load is wanted now.
@@ -86,7 +97,8 @@ class NativeLoadCpuBoost {
                         double loadBoostBudgetSeconds,
                         bool gpuDrawsInFlight = false,
                         bool foregroundBlackoutYielded = false,
-                        uint32_t drawCount = kUnknownDrawCount) noexcept {
+                        uint32_t drawCount = kUnknownDrawCount,
+                        bool foregroundSpinYielded = false) noexcept {
         if (!mEnabled) {
             mRun = 0U;
             mSpinnerRun = 0U;
@@ -103,7 +115,7 @@ class NativeLoadCpuBoost {
                 : (hadDraws ? (kSpinnerMaxHoldDraws + 1U) : 0U);
         const bool spinnerHoldEligible =
             effectiveDraws <= kSpinnerMaxHoldDraws &&
-            refreshElapsedSeconds >= kSpinnerMinHoldGuestSeconds;
+            (refreshElapsedSeconds >= kSpinnerMinHoldGuestSeconds || foregroundSpinYielded);
         if (!spinnerHoldEligible) {
             mSpinnerLockedOut = false;
         }
@@ -124,7 +136,7 @@ class NativeLoadCpuBoost {
             mWanted = false;
         } else if (!mSpinnerLockedOut &&
                    effectiveDraws <= kSpinnerMaxEnterDraws &&
-                   refreshElapsedSeconds >= kSpinnerMinEnterGuestSeconds) {
+                   (refreshElapsedSeconds >= kSpinnerMinEnterGuestSeconds || foregroundSpinYielded)) {
             ++mSpinnerRun;
             if (mSpinnerRun >= kSpinnerOnAfterRefreshes) {
                 mSpinnerActive = true;

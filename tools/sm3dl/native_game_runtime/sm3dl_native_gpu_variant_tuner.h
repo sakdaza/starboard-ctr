@@ -70,11 +70,25 @@ class GpuVariantTuner {
         //   plain A (Idle) instead of holding a hurting prepass for 600+ frames.
         double TrialAbortRegressFraction = 0.0;
         double HoldBSpikeMs = 0.0;
+        // Start in Hold(B) from frame 0 (e.g. fillrate-heavy docked scenes) so
+        // cold-boot frames never suffer a burst of plain-A GPU overruns before
+        // the first trial. After the initial hold (MinimumHoldPictures), the
+        // tuner either returns to Idle (< ExitMs) or runs a real A vs B Trial.
+        bool StartWithB = false;
     };
     enum class State : uint8_t { Idle, Trial, Hold, Check };
 
     GpuVariantTuner() = default;
-    explicit GpuVariantTuner(const Config& config) : mConfig(config) {}
+    explicit GpuVariantTuner(const Config& config) : mConfig(config) {
+        if (mConfig.StartWithB) {
+            mState = State::Hold;
+            mChosenB = true;
+            mChoiceClear = false;
+            mHoldTarget = std::min(mConfig.HoldPictures,
+                                   std::max<uint32_t>(mConfig.MinimumHoldPictures, 1U));
+            mHoldMeanMs = 0.0;
+        }
+    }
 
     // The way to draw the next picture (true = B). Called once per picture.
     [[nodiscard]] bool NextPicture() noexcept {
@@ -187,6 +201,9 @@ class GpuVariantTuner {
         case State::Hold:
             if (usedB != mChosenB) break; // a late result of the trial
             ++mHeld;
+            if (mChosenB && mHoldMeanMs <= 0.0 && mHeld == 12U && mHaveMean) {
+                mHoldMeanMs = mMeanMs;
+            }
             if (!mChosenB && mHeld >= 24U && gpuMs >= 12.5 &&
                 (mLastMeanA <= 0.0 || gpuMs >= mLastMeanA * 1.15 || gpuMs >= 15.0)) {
                 if (++mOverBudgetStreak >= 2U) {

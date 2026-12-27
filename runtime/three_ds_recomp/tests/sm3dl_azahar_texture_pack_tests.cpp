@@ -3970,3 +3970,47 @@ TEST_F(Sm3dlAzaharTexturePackTest, WorkerPreAppliesColorTransformBeforeMipsAndIn
     ASSERT_NE(ready2.Replacement->ExtraMipsRgba8, nullptr);
     EXPECT_EQ((*ready2.Replacement->ExtraMipsRgba8)[0][0], 220U);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, CollectReadyBootPrewarmReplacementsReturnsPredecodedSeeds) {
+    using namespace Sm3dl::Renderer;
+    const auto loadDir = Root / "load_boot_preupload";
+    std::filesystem::create_directories(loadDir);
+    WriteTextFile(loadDir / "pack.json", R"({"name":"PreuploadTest","use_new_hash":true})");
+
+    const std::vector<uint8_t> nativeA(16U * 16U * 4U, 0x11U);
+    const std::vector<uint8_t> nativeB(16U * 16U * 4U, 0x22U);
+    const uint64_t hashA = AzaharCityHash64(nativeA);
+    const uint64_t hashB = AzaharCityHash64(nativeB);
+    std::vector<uint8_t> rgbaA(32U * 32U * 4U, 0xAAU);
+    std::vector<uint8_t> rgbaB(32U * 32U * 4U, 0xBBU);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashA, 0U, 0U), 32U, 32U, rgbaA);
+    WriteAzaharTexturePng(loadDir / MakeAzaharTextureFilename(16U, 16U, hashB, 0U, 0U), 32U, 32U, rgbaB);
+
+    AzaharTexturePackRuntime rt;
+    const std::array<AzaharBootPrewarmSeed, 2> seeds{{
+        {.Hash = hashA, .UseNewHash = true, .Width = 16U, .Height = 16U, .NativeFormat = 0U, .UiTexture = false, .Blocking = true},
+        {.Hash = hashB, .UseNewHash = true, .Width = 16U, .Height = 16U, .NativeFormat = 0U, .UiTexture = true, .Blocking = false},
+    }};
+    rt.SetBootPrewarmSeeds(seeds);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .UserDirectory = Root,
+        .LoadDirectory = loadDir,
+    });
+    rt.WaitForPendingLoads();
+
+    std::vector<std::shared_ptr<const AzaharTextureReplacement>> ready;
+    const uint64_t gen = rt.PackGeneration();
+    ASSERT_GT(gen, 0U);
+    rt.CollectReadyBootPrewarmReplacements(gen, ready, 64U);
+    ASSERT_EQ(ready.size(), 2U);
+    EXPECT_EQ(ready[0]->NativeHash, hashA);
+    EXPECT_EQ(ready[1]->NativeHash, hashB);
+    EXPECT_NE(ready[0]->SourceId, 0U);
+    EXPECT_NE(ready[1]->SourceId, 0U);
+
+    // Wrong generation returns empty cleanly without blocking.
+    rt.CollectReadyBootPrewarmReplacements(gen + 99U, ready, 64U);
+    EXPECT_TRUE(ready.empty());
+}

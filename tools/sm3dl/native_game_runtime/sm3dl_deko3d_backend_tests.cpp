@@ -3894,12 +3894,30 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   Require(!PicaPostFxaaActiveAtScale(false, true, 0.63F, 4.5F, 4.5F) &&
               PicaPostFxaaActiveAtScale(true, true, 0.63F, 4.5F, 4.5F) &&
               PicaPostFxaaActiveAtScale(true, true, 0.63F, 3.75F, 4.5F) &&
-              !PicaPostFxaaActiveAtScale(true, true, 0.63F, 3.50F, 4.5F) &&
-              !PicaPostFxaaActiveAtScale(true, true, 0.63F, 2.50F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.63F, 3.50F, 4.5F) &&
+              PicaPostFxaaActiveAtScale(true, true, 0.63F, 2.75F, 4.5F) &&
               PicaPostFxaaActiveAtScale(true, true, 0.63F, 2.50F, 3.0F) &&
               PicaPostFxaaActiveAtScale(true, false, 0.63F, 2.50F, 4.5F) &&
               PicaPostFxaaActiveAtScale(true, true, 0.0F, 2.50F, 4.5F),
-          "sub-native DRS bypasses FXAA only when post grade + CAS sharpening are active below 78% scale");
+          "FXAA stays active at all DRS scales whenever configured on 1x targets");
+  {
+    const PicaScanoutUvParams uv{};
+    PicaPostTuning casTune;
+    casTune.SharpenStrength = 0.50F;
+    casTune.SharpenLimit = 0.10F;
+    PicaScanoutPostParams nativeCas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
+    ApplyPicaDrsCasAttenuation(nativeCas, 4.50F);
+    PicaScanoutPostParams drs30Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
+    ApplyPicaDrsCasAttenuation(drs30Cas, 3.00F);
+    PicaScanoutPostParams drs20Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
+    ApplyPicaDrsCasAttenuation(drs20Cas, 2.00F);
+    Require(std::fabs(nativeCas.SharpenStrength - 0.50F) < 1e-6F &&
+                drs30Cas.SharpenStrength < nativeCas.SharpenStrength &&
+                drs20Cas.SharpenStrength < drs30Cas.SharpenStrength &&
+                std::fabs(drs20Cas.SharpenStrength - 0.50F * kPicaDrsCasMinFactor) < 1e-5F &&
+                std::fabs(drs20Cas.SharpenLimit - 0.10F * kPicaDrsCasMinFactor) < 1e-5F,
+            "ApplyPicaDrsCasAttenuation smoothly scales down CAS strength and limit under sub-3.75x DRS");
+  }
 
   using namespace Sm3dl::Renderer;
   Require(ParseAzaharTextureMaxDimension("") == 0U &&
@@ -6425,6 +6443,16 @@ int main() {
               Fast::Deko3dAsyncThumbStagingBytes(4096U) == 131072U &&
               Fast::Deko3dAsyncThumbStagingBytes(256U) == 129792U,
           "async rewind thumbnail target dimensions and staging alignment");
+  // Fix 8.3: shared top+bottom target lower-screen pass after top present (fills=0)
+  // must stay classified as a lower pass so World Map bottom-screen draws never re-arm MSAA.
+  Require(Fast::Deko3d::IsPicaSharedTargetLowerScreenDraw(416U, 320.0F, false, false, false),
+          "shared target <=320 viewport before top 3D draw is lower pass");
+  Require(!Fast::Deko3d::IsPicaSharedTargetLowerScreenDraw(416U, 320.0F, false, true, false),
+          "shared target <=320 viewport mid-top-3D pass before present is not lower pass");
+  Require(Fast::Deko3d::IsPicaSharedTargetLowerScreenDraw(416U, 320.0F, false, true, true),
+          "shared target <=320 viewport after top present (fills=0) is lower pass");
+  Require(!Fast::Deko3d::IsPicaSharedTargetLowerScreenDraw(416U, 400.0F, false, true, true),
+          "primary >320 viewport after top present is never lower pass");
   std::puts("sm3dl_deko3d_backend_tests: ok");
   return 0;
 }

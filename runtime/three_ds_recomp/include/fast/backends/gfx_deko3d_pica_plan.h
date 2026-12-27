@@ -4086,13 +4086,15 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
 }
 
 // True when a draw into a shared top+bottom target belongs to a <=320-height
-// lower-screen pass before any top-screen 3D/MSAA pass has started on it.
+// lower-screen pass before any top-screen 3D/MSAA pass has started on it (or
+// after the top-screen pass already presented on a fills=0 shared target).
 [[nodiscard]] constexpr bool IsPicaSharedTargetLowerScreenDraw(uint32_t framebufferHeight,
                                                                float viewportHeight,
                                                                bool msaaActive,
-                                                               bool saw3dDrawSinceClear) noexcept {
+                                                               bool saw3dDrawSinceClear,
+                                                               bool presentedSinceLastRearm = false) noexcept {
     return framebufferHeight > 320U && viewportHeight > 0.0F && viewportHeight <= 320.5F &&
-           !msaaActive && !saw3dDrawSinceClear;
+           !msaaActive && (!saw3dDrawSinceClear || presentedSinceLastRearm);
 }
 
 // True when a 1x colour draw on an MSAA-capable target belongs to the top

@@ -636,6 +636,68 @@ void TestDeko3dNative60HzHealthyClimbBackAndOverload() {
   }
 }
 
+// InitialScale (TitleHooks::InitialDockedDrsScale): starts below MaxScale on
+// docked 1080p boot so fillrate-heavy titles avoid initial 4.50x overrun
+// bursts, clamps to [MinScale, MaxScale], respects PinMinScale, and climbs
+// smoothly back up to MaxScale whenever GPU headroom allows.
+void TestInitialScaleBootStartAndClimb() {
+  {
+    DynamicResolutionConfig cfg;
+    cfg.MaxScale = 4.5F;
+    cfg.MinScale = 2.5F;
+    cfg.InitialScale = 3.75F;
+    cfg.HiddenGpuMs = 0.5;
+    cfg.UpAfter = 20U;
+    DynamicResolutionController c;
+    c.Configure(cfg, kPair);
+    CHECK(Near(c.Scale(), 3.75));
+    CHECK(c.Level() == 3U);
+    // Plenty of GPU headroom -> smoothly climbs 3.75 -> 4.0 -> 4.25 -> 4.50.
+    for (int i = 0; i < 300; ++i) {
+      (void)c.ObservePair(14.0);
+    }
+    CHECK(Near(c.Scale(), 4.5));
+    CHECK(c.Stats().Ups == 3U);
+  }
+  {
+    DynamicResolutionConfig cfg;
+    cfg.MaxScale = 4.5F;
+    cfg.MinScale = 2.5F;
+    cfg.InitialScale = 3.0F;
+    DynamicResolutionController c;
+    c.Configure(cfg, kPair);
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Level() == 6U);
+  }
+  {
+    // Out-of-range InitialScale clamps safely to [MinScale, MaxScale]; 0 keeps MaxScale.
+    DynamicResolutionConfig lowCfg;
+    lowCfg.MaxScale = 4.5F;
+    lowCfg.MinScale = 2.5F;
+    lowCfg.InitialScale = 1.5F;
+    DynamicResolutionController low;
+    low.Configure(lowCfg, kPair);
+    CHECK(Near(low.Scale(), 2.5));
+
+    DynamicResolutionConfig zeroCfg;
+    zeroCfg.MaxScale = 4.5F;
+    zeroCfg.MinScale = 2.5F;
+    zeroCfg.InitialScale = 0.0F;
+    DynamicResolutionController zero;
+    zero.Configure(zeroCfg, kPair);
+    CHECK(Near(zero.Scale(), 4.5));
+
+    DynamicResolutionConfig pinnedCfg;
+    pinnedCfg.MaxScale = 4.5F;
+    pinnedCfg.MinScale = 2.5F;
+    pinnedCfg.InitialScale = 3.75F;
+    pinnedCfg.PinMinScale = true;
+    DynamicResolutionController pinned;
+    pinned.Configure(pinnedCfg, kPair);
+    CHECK(Near(pinned.Scale(), 2.5));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -647,6 +709,7 @@ int main() {
   TestFastAttackEmergencyAndSevereDrops();
   TestSampleSuppressionGuards();
   TestDeko3dNative60HzHealthyClimbBackAndOverload();
+  TestInitialScaleBootStartAndClimb();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

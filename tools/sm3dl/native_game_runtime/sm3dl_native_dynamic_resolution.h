@@ -98,6 +98,10 @@ struct DynamicResolutionConfig {
   // Pin at MinScale inside the MaxScale allocation ("fixed=3" in config), for
   // deterministic sub-rectangle / direct-scanout verification on fast GPUs.
   bool PinMinScale = false;
+  // Optional initial scale (0 = start at MaxScale). Clamped to [MinScale, MaxScale]
+  // when not pinned; DRS climbs smoothly back up to MaxScale whenever GPU headroom
+  // permits so heavy docked boot scenes avoid initial MaxScale overrun bursts.
+  float InitialScale = 0.0F;
   // Fast-attack peak protection (0 / false disables, preserving legacy EMA):
   // - EmergencyDownFraction: raw pairMs (with HiddenGpuMs) at or above this
   //   fraction of budget steps down 1 level immediately when GPU-bound.
@@ -231,7 +235,17 @@ public:
         (mConfig.MaxScale - mConfig.MinScale) / mConfig.StepScale + 1.0e-3));
     mLevels = std::min<uint32_t>(mLevels, kMaxLevels - 1U);
     mBudgetMs = pairBudgetMs > 0.0 ? pairBudgetMs : 1000.0 / 30.0;
-    mLevel = mConfig.PinMinScale ? mLevels : 0U;
+    if (mConfig.PinMinScale) {
+      mLevel = mLevels;
+    } else if (mConfig.InitialScale > 0.0F && mConfig.InitialScale < mConfig.MaxScale) {
+      const float clamped =
+          std::clamp(mConfig.InitialScale, mConfig.MinScale, mConfig.MaxScale);
+      const uint32_t level = static_cast<uint32_t>(
+          std::floor((mConfig.MaxScale - clamped) / mConfig.StepScale + 0.5));
+      mLevel = std::min(level, mLevels);
+    } else {
+      mLevel = 0U;
+    }
     mAverageMs = 0.0;
     mSettle = 0U;
     mOver = 0U;

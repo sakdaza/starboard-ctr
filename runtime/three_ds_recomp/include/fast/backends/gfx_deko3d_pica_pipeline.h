@@ -2678,26 +2678,40 @@ struct PicaBloomAdaptiveResult {
     return out;
 }
 
-// Below 78% of allocated scale (e.g. 2.50x..3.25x on a 4.50x docked target),
-// scanout_post_fsh.glsl skips AMD CAS whenever the FXAA edge branch fires,
-// blurring sub-native macro-pixels before scanout upscaling while spending
-// 8 extra RGBA8 texture fetches per edge pixel. Bypass FXAA when post-grade
-// CAS sharpening is active below this ratio; keep FXAA on at near-native
-// scale or whenever CAS is disabled.
-inline constexpr float kPicaDrsFxaaBypassScaleRatio = 0.78F;
+// FXAA always stays active on 1x targets whenever configured, regardless of
+// dynamic resolution scale, so sub-native DRS scenes (e.g. 2.75x..3.50x on a
+// 4.50x docked target) never lose edge anti-aliasing or expose raw staircases
+// to AMD CAS sharpening.
+inline constexpr float kPicaDrsCasAttenuationStartScale = 3.75F;
+inline constexpr float kPicaDrsCasAttenuationFloorScale = 2.00F;
+inline constexpr float kPicaDrsCasMinFactor = 0.35F;
+
+[[nodiscard]] constexpr float PicaDrsCasScaleFactor(float currentNominalScale) noexcept {
+    if (!(currentNominalScale > 0.0F) || currentNominalScale >= kPicaDrsCasAttenuationStartScale) {
+        return 1.0F;
+    }
+    const float span = kPicaDrsCasAttenuationStartScale - kPicaDrsCasAttenuationFloorScale;
+    const float t = std::clamp((currentNominalScale - kPicaDrsCasAttenuationFloorScale) / span, 0.0F, 1.0F);
+    return kPicaDrsCasMinFactor + (1.0F - kPicaDrsCasMinFactor) * t;
+}
+
+inline void ApplyPicaDrsCasAttenuation(PicaScanoutPostParams& params, float currentNominalScale) noexcept {
+    if (params.Grade == 0.0F || !(params.SharpenStrength > 0.0F)) {
+        return;
+    }
+    const float factor = PicaDrsCasScaleFactor(currentNominalScale);
+    if (factor >= 0.9999F) {
+        return;
+    }
+    params.SharpenStrength = std::clamp(params.SharpenStrength * factor, 0.0F, 1.0F);
+    params.SharpenLimit *= factor;
+    params.CasPeak = -1.0F / (8.0F - 3.0F * params.SharpenStrength);
+}
 
 [[nodiscard]] constexpr bool PicaPostFxaaActiveAtScale(
-    bool fxaaConfigured, bool gradeActive, float sharpenStrength,
-    float currentNominalScale, float allocNominalScale) noexcept {
-    if (!fxaaConfigured) {
-        return false;
-    }
-    if (gradeActive && sharpenStrength > 0.0F && allocNominalScale > 1.0F &&
-        currentNominalScale > 0.0F &&
-        currentNominalScale < allocNominalScale * kPicaDrsFxaaBypassScaleRatio) {
-        return false;
-    }
-    return true;
+    bool fxaaConfigured, bool /*gradeActive*/, float /*sharpenStrength*/,
+    float /*currentNominalScale*/, float /*allocNominalScale*/) noexcept {
+    return fxaaConfigured;
 }
 
 // Disables FXAA when hardware MSAA antialiased the 3D scene (msaaSamples > 1)

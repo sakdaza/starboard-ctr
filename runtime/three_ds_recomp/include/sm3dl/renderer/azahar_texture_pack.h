@@ -606,6 +606,14 @@ class AzaharTexturePackRuntime final {
     // reporting progress via outDone / outTotal. Non-UI 3D prewarm entries
     // continue decoding asynchronously in the background without blocking boot.
     [[nodiscard]] bool BootPrewarmProgress(uint32_t& outDone, uint32_t& outTotal) const noexcept;
+    // Collects up to `maxCount` already-decoded boot-prewarm replacements in
+    // `expectedGeneration` (excluding entries awaiting native alpha-glyph
+    // patching) so GPU backends can pre-upload them across idle early boot
+    // frames without blocking or touching disk.
+    void CollectReadyBootPrewarmReplacements(
+        uint64_t expectedGeneration,
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
+        size_t maxCount = 64U) const;
 
     [[nodiscard]] std::shared_ptr<const AzaharTextureReplacement>
     ResolveAndMaybeDump(const AzaharTextureRequest& request);

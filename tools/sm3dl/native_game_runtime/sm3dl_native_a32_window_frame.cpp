@@ -1646,9 +1646,12 @@ bool NativeA32WindowSession::RunFrame() {
   }();
   static Sm3dlNativeGame::InputFrameDelay inputFrameDelay;
   static std::string lastDelayStageName;
+  static Sm3dlNativeGame::CtrSingleScreenScene lastDelayComposerScene =
+      Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
   if (runFrameCount == 0U || resumeDiscontinuity) {
     inputFrameDelay.Reset();
     lastDelayStageName.clear();
+    lastDelayComposerScene = Sm3dlNativeGame::CtrSingleScreenScene::Unknown;
   }
   if (const auto stageFn = StarboardCtr::GetTitleHooks().Cheats.CurrentStageName;
       stageFn != nullptr) {
@@ -1661,18 +1664,38 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
     }
   }
+  if (singleScreenComposerStorage.has_value()) {
+    const auto sceneNow = singleScreenComposerStorage->Scene();
+    if (sceneNow != lastDelayComposerScene) {
+      lastDelayComposerScene = sceneNow;
+      inputFrameDelay.CoolForSceneTransition();
+    }
+  }
   const bool nonGameplayUiScene =
       singleScreenComposerStorage.has_value() &&
       Sm3dlNativeGame::CtrSceneSuppressesInputFrameDelay(
           singleScreenComposerStorage->Scene());
+  const bool cutsceneOrWipeActive =
+      (singleScreenComposerStorage.has_value() &&
+       (singleScreenComposerStorage->CutsceneBarsShown() ||
+        singleScreenComposerStorage->UpperCurtainActive() ||
+        singleScreenComposerStorage->LowerScreenFadedOut() ||
+        singleScreenComposerStorage->UpperFadeAlpha() > 0.05F)) ||
+      (widescreenFilterStorage.has_value() &&
+       widescreenFilterStorage->UpperFadeAlpha() > 0.06F);
   const bool suppressDelayForVisualState =
       Sm3dlNativeGame::InputFrameDelay::ShouldSuppressForVisualState(
           lastFrameUpperFadeActive, lastFrameOpaqueBlackout,
-          lastFrameSceneTransitionActive, nonGameplayUiScene);
+          lastFrameSceneTransitionActive, nonGameplayUiScene,
+          cutsceneOrWipeActive);
   if (suppressDelayForVisualState) {
     inputFrameDelay.CoolForSceneTransition();
   }
   inputFrameDelay.SetUnifiedAdaptiveEnabled(inputFrameDelayAdaptiveConfigured);
+  inputFrameDelay.SetExtraSafetyMarginMs(
+      guestInterpolationEnabled
+          ? Sm3dlNativeGame::InputFrameDelay::kDefaultInterpolatedSafetyMarginMs
+          : 0.0);
   inputFrameDelay.SetCrossBoundaryEnabled(
       inputFrameDelayCrossConfigured && !earlyFrameSlot &&
       renderStream.CurrentMode() ==
@@ -2760,6 +2783,7 @@ bool NativeA32WindowSession::RunFrame() {
   }
   if (preparationScreen.HoldsGuest(preparationStatus,
                                    std::chrono::steady_clock::now())) {
+    preparationScreenHeldLastFrame = true;
     transitionCurtainDrain.Reset();
     lastFrameTransitionCurtainAlpha = 0.0F;
     ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTransitionCurtainDrainActive(false);
@@ -2795,6 +2819,26 @@ bool NativeA32WindowSession::RunFrame() {
     lastPresentationTime = std::chrono::steady_clock::now();
     lastCompletedFrameTime = lastPresentationTime;
     return true;
+  }
+  if (preparationScreenHeldLastFrame) {
+    preparationScreenHeldLastFrame = false;
+#if defined(__SWITCH__)
+    static const bool kBootPrepDrainEnabled = [] {
+      const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(
+          "vsync_lock_drain");
+      std::ifstream f(path);
+      if (!f.good()) return true;
+      std::string word;
+      f >> word;
+      return word != "0" && word != "off" && word != "false";
+    }();
+    if (kBootPrepDrainEnabled && Fast::Deko3dRendererSelected()) {
+      // Drain the 2-deep NVFlinger FIFO accumulated during unpaced preparation
+      // frames immediately on the black boot transition without arming the
+      // 300-frame visible-gameplay cooldown.
+      renderStream.Submit([&] { realtimePacer.RequestSwapchainBacklogDrain(); });
+    }
+#endif
   }
   phaseTiming.RendererFrameStartSeconds += FastSecondsSince(rendererFrameStart);
   cpuRendererStart.Stop();
@@ -2832,6 +2876,18 @@ bool NativeA32WindowSession::RunFrame() {
   }
   const auto *const hostFrameGuestDeadlinePtr =
       hostFrameGuestDeadline.has_value() ? &*hostFrameGuestDeadline : nullptr;
+  struct ScopedActiveHostFrameGuestDeadline {
+    const std::chrono::steady_clock::time_point *&Slot;
+    const std::chrono::steady_clock::time_point *Previous;
+    ScopedActiveHostFrameGuestDeadline(
+        const std::chrono::steady_clock::time_point *&slot,
+        const std::chrono::steady_clock::time_point *value) noexcept
+        : Slot(slot), Previous(slot) {
+      Slot = value;
+    }
+    ~ScopedActiveHostFrameGuestDeadline() noexcept { Slot = Previous; }
+  } activeGuestDeadlineScope(activeHostFrameGuestDeadlinePtr,
+                             hostFrameGuestDeadlinePtr);
   const bool continuedGuestRefresh = guestRefreshInterrupted;
   uint32_t guestRefreshesRunThisPass = 0U;
   uint32_t stepsCompletedThisPass = 0U;
@@ -3790,12 +3846,18 @@ bool NativeA32WindowSession::RunFrame() {
         const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
         realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
         const auto vsyncSnap = vsyncClock.Read();
+        const bool hiddenOrEarlyBoot =
+            Fast::Deko3dOpaqueBlackoutActive() ||
+            upperFadeActiveForRender.load(std::memory_order_relaxed) ||
+            (presentationSerial < 16U &&
+             !Sm3dlNativeGame::Sm3dlPicaLastPictureHad3dDraws());
         if (!thirtyStep &&
             ThreadSwapchainBacklogDrainTracker().Observe(
                 vsyncSnap.Valid, vsyncClock.Source(), swapImages,
                 Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs,
                 Fast::Deko3dLastGpuAcquireWaitMs(),
-                Fast::Deko3dLastTailFinishedBeforeSwap())) {
+                Fast::Deko3dLastTailFinishedBeforeSwap(),
+                hiddenOrEarlyBoot)) {
           realtimePacer.RequestSwapchainBacklogDrain();
         }
       } else {

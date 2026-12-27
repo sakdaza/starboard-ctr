@@ -378,6 +378,17 @@ struct TitleHooks {
     // created a config/depth_prepass override file (for low-overdraw titles
     // where doubling opaque draws for a depth prepass always costs CPU time).
     bool DefaultDepthPrepassOff = false;
+    // When config/depth_prepass resolves to Auto, start in Hold(ON) from frame 0
+    // so fillrate-heavy titles avoid cold-boot GPU overruns before the first
+    // auto-prepass trial completes. Explicit config/depth_prepass="0" still
+    // forces Off, and the tuner still measures and turns prepass Off whenever
+    // plain rendering is faster or GPU load falls below ExitMs.
+    bool StartDepthPrepassEnabled = false;
+    // Optional initial docked (> 3.0x) dynamic-resolution scale when
+    // config/dynamic_resolution is active and not pinned (e.g. 3.75F or 3.0F).
+    // 0.0F keeps legacy MaxScale startup; DRS climbs smoothly up to MaxScale
+    // whenever GPU headroom exists.
+    float InitialDockedDrsScale = 0.0F;
     // Reset defaults of Settings > Display "Soft bloom" (config/post_bloom) and
     // "Depth AO" (config/post_ao) for titles whose default_config ships them
     // off (SM3DL: post_ao 0). Without a file the renderer keeps both on.

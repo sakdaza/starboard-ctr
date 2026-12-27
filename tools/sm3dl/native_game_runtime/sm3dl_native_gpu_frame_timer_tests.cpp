@@ -252,6 +252,45 @@ void TestDepthPrepassDefaultTunerThresholds() {
     CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && !tuner.ChosenB() &&
           tuner.Trials() == 1U);
   }
+
+  // StartWithB opt-in (TitleHooks::StartDepthPrepassEnabled): begins in Hold(B)
+  // on frame 0 so fillrate-heavy boot scenes avoid plain-A GPU overruns, keeps
+  // B active across steady heavy scenes and scene transitions without falsely
+  // tripping HoldBSpikeMs, drops to Idle on light scenes (< ExitMs) after the
+  // initial hold, and switches cleanly to A after Trial if plain A is faster.
+  {
+    GpuVariantTuner::Config cfg;
+    cfg.StartWithB = true;
+    cfg.HoldBSpikeMs = 14.5;
+    cfg.MinimumHoldPictures = 40U;
+    cfg.HoldPictures = 100U;
+    cfg.TrialPictures = 12U;
+    GpuVariantTuner tuner(cfg);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          tuner.ChosenB() && tuner.HeldVariant());
+    CHECK(tuner.NextPicture());
+    tuner.NotifySceneTransition();
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    // Steady heavy scene (15.0 ms with B vs 20.7 ms with A): seeds mHoldMeanMs
+    // at 12 frames so HoldBSpikeMs does not falsely drop B, then Trial confirms B.
+    runWithLag(tuner, 20.7, 15.0, 35);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB());
+    runWithLag(tuner, 20.7, 15.0, 80);
+    CHECK(tuner.CurrentState() == GpuVariantTuner::State::Hold && tuner.ChosenB() &&
+          tuner.Trials() >= 1U);
+
+    // Light scene (< ExitMs) returns to Idle after the initial hold.
+    GpuVariantTuner lightTuner(cfg);
+    runWithLag(lightTuner, 5.0, 5.0, 60);
+    CHECK(lightTuner.CurrentState() == GpuVariantTuner::State::Idle &&
+          !lightTuner.ChosenB());
+
+    // Scene where plain A is genuinely faster switches to Hold(A) after Trial.
+    GpuVariantTuner fasterATuner(cfg);
+    runWithLag(fasterATuner, 10.5, 13.0, 120);
+    CHECK(fasterATuner.CurrentState() == GpuVariantTuner::State::Hold &&
+          !fasterATuner.ChosenB() && fasterATuner.Trials() >= 1U);
+  }
 }
 
 } // namespace

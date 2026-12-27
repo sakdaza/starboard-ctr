@@ -156,6 +156,14 @@ public:
 
   bool HasSnapshot(const Sm3dlPicaDisplayTransferSubmission &transfer,
                    uint64_t renderTargetNamespace) const;
+  // Returns true when any raw TextureCopy in `transfers` has not been captured
+  // in `renderTargetNamespace`. When multiple raw copies write the same
+  // OutputPhysicalAddress within one frame (e.g. C1 < C2), only the final copy
+  // per unique output address is checked because mSnapshotCompletions stores
+  // the last completion for each address.
+  [[nodiscard]] bool HasUncapturedRawCopy(
+      std::span<const Sm3dlPicaDisplayTransferSubmission> transfers,
+      uint64_t renderTargetNamespace) const;
   // Completion id of the last snapshot executed into this transfer's output,
   // whichever transfer it was (the lower-screen picture-in-picture shows the
   // one the delayed visual sample executed).

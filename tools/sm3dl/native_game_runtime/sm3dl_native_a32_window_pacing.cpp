@@ -149,6 +149,10 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     }
     drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
         options.DynamicResolutionText);
+    if (drsConfig.MaxScale > 3.0F && !drsConfig.PinMinScale) {
+      drsConfig.InitialScale =
+          StarboardCtr::GetTitleHooks().InitialDockedDrsScale;
+    }
     const bool deko3dTiming = Fast::Deko3dRendererSelected();
     if (!visualInterpolationEnabled) {
       drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 1.5;
@@ -193,14 +197,21 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
                                    : (1000.0 / static_cast<double>(rateHz));
     dynamicResolutionBudgetMs = drsBudgetMs;
     dynamicResolution.Configure(drsConfig, drsBudgetMs);
-    backendScale.Requested = 0.0F;
+    backendScale.Requested =
+        (dynamicResolutionActive && dynamicResolution.Level() > 0U)
+            ? dynamicResolution.Scale()
+            : 0.0F;
+    if (backendScale.Requested > 0.0F) {
+      ++backendScale.FrameSerial;
+    }
     if (options.DynamicResolution)
       std::fprintf(stderr,
                    "SM3DL_DYNAMIC_RESOLUTION active=%d supported=%d "
-                   "max=%.2f min=%.2f\n",
+                   "max=%.2f min=%.2f init=%.2f\n",
                    dynamicResolutionActive ? 1 : 0,
                    backendScale.Supported ? 1 : 0, drsConfig.MaxScale,
-                   dynamicResolution.Config().MinScale);
+                   dynamicResolution.Config().MinScale,
+                   dynamicResolution.Scale());
     std::lock_guard lock(interpolationPerfMutex);
     interpolationPerf.DrsActive = dynamicResolutionActive;
     interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;

@@ -526,11 +526,17 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
       const uint32_t swapImages = Fast::Deko3dSwapchainImageCount();
       realtimePacer.ConfigureVsyncLockDrain(vsyncClock.Source(), swapImages);
       const auto vsyncSnap = vsyncClock.Read();
+      const bool hiddenOrEarlyBoot =
+          Fast::Deko3dOpaqueBlackoutActive() ||
+          upperFadeActiveForRender.load(std::memory_order_relaxed) ||
+          (presentationSerial < 16U &&
+           !Sm3dlNativeGame::Sm3dlPicaLastPictureHad3dDraws());
       if (gSwapchainBacklogDrainTracker.Observe(
               vsyncSnap.Valid, vsyncClock.Source(), swapImages,
               Fast::Deko3dLastCpuAcquireWaitMs(), spikeGpuMs,
               Fast::Deko3dLastGpuAcquireWaitMs(),
-              Fast::Deko3dLastTailFinishedBeforeSwap())) {
+              Fast::Deko3dLastTailFinishedBeforeSwap(),
+              hiddenOrEarlyBoot)) {
         realtimePacer.RequestSwapchainBacklogDrain();
       }
     } else {
@@ -1006,14 +1012,8 @@ void NativeA32WindowSession::PresentVisualFrame(
         {
           const auto frameHasUncapturedRawCopy =
               [&](const Sm3dlNativeGame::Sm3dlPicaVisualFrame &frame) {
-                for (const auto &transfer : frame.DisplayTransfers) {
-                  if (transfer.Transfer.TextureCopyBytes != 0U &&
-                      !picaPresentationScheduler.HasSnapshot(
-                          transfer, presentationRenderTargetNamespace)) {
-                    return true;
-                  }
-                }
-                return false;
+                return picaPresentationScheduler.HasUncapturedRawCopy(
+                    frame.DisplayTransfers, presentationRenderTargetNamespace);
               };
           if (completedFrame != nullptr && supersededFrames != nullptr) {
             bool executedSupersededInPresentation = false;
@@ -1757,19 +1757,11 @@ void NativeA32WindowSession::PresentVisualFrame(
                   if (drainedSupersededFrames != nullptr) {
                     bool executedDrainedSupersededInPresentation = false;
                     for (auto &superseded : *drainedSupersededFrames) {
-                      bool needsRawCopyInPresentation = false;
-                      if (skipNativeReplay) {
-                        for (const auto &transfer : superseded.DisplayTransfers) {
-                          if (transfer.Transfer.TextureCopyBytes != 0U &&
-                              !picaPresentationScheduler.HasSnapshot(
-                                  transfer, presentationRenderTargetNamespace)) {
-                            needsRawCopyInPresentation = true;
-                            break;
-                          }
-                        }
-                        if (!needsRawCopyInPresentation) {
-                          continue;
-                        }
+                      if (skipNativeReplay &&
+                          !picaPresentationScheduler.HasUncapturedRawCopy(
+                              superseded.DisplayTransfers,
+                              presentationRenderTargetNamespace)) {
+                        continue;
                       }
                       if (!Sm3dlNativeGame::ResolveSm3dlPicaDeferredVisualFrame(
                               superseded, &renderError)) {

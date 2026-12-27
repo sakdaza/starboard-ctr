@@ -1163,6 +1163,13 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 }
             }
         }
+        if (r.AlignXWhenUpperProbeMask != 0U) {
+            const uint8_t upperMask =
+                static_cast<uint8_t>(mCurrentUpperProbeMask | mLastUpperProbeMask);
+            if ((upperMask & r.AlignXWhenUpperProbeMask) == 0U) {
+                return r.AbsentTargetX;
+            }
+        }
         if (r.AlignXWhenRegionMask == 0U) {
             return r.TargetX;
         }
@@ -1398,6 +1405,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     float mSubtitleScrimFade = 0.0F;
     bool mSkippingRightEye = false;
     uint32_t mRightEyeSkipInputAddr = 0U;
+    uint32_t mLastUpperDepthPhys = 0U;
     // Interleaved stereo right-eye detection: engines that draw both upper
     // eyes into separate colour targets before emitting either LCD transfer.
     struct TaintedRightEyeRange {

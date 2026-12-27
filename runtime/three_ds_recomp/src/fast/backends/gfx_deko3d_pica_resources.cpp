@@ -638,6 +638,8 @@ void PicaResources::Shutdown() noexcept {
         Destroy(texture);
     }
     mTextures.clear();
+    ClearPreUploadedReplacements(/*retireForGpu=*/false);
+    mPreUploadedReplacementScratch.clear();
     mPendingScaleForceJobs.clear();
     for (ScaleForceTarget& slot : mScaleForceDynamicSlots) {
         DestroyScaleForceTarget(slot);
@@ -1548,6 +1550,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
                     ++it;
                 }
             }
+            ClearPreUploadedReplacements(/*retireForGpu=*/true);
             for (auto it = mScaleForceStatic.begin(); it != mScaleForceStatic.end();) {
                 if (it->first.PackSourceId != 0U) {
                     mScaleForceStaticBytes -= std::min(mScaleForceStaticBytes, it->second.Bytes);
@@ -1593,6 +1596,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
             mLastTexturePackGeneration = packRuntime.PackGeneration();
         }
         InvalidateTextureL1();
+        ClearPreUploadedReplacements(/*retireForGpu=*/true);
         ClearSubTilePackImages(/*retireForGpu=*/true);
         for (auto& [key, tex] : mTextures) {
             if (tex.ImageSlot != kFallbackColorImage) {
@@ -1608,6 +1612,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
         if (mLastTexturePackGeneration != 0U && packGen != mLastTexturePackGeneration) {
             mPackMissQuarantine.Reset();
             InvalidateTextureL1();
+            ClearPreUploadedReplacements(/*retireForGpu=*/true);
             ClearSubTilePackImages(/*retireForGpu=*/true);
             // Keep existing replacement GPU images bound while the newly selected
             // pack resolves/decodes asynchronously so switching from Pack A to
@@ -1630,6 +1635,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
         if (rev != mLastColorTransformRevision) {
             mLastColorTransformRevision = rev;
             InvalidateTextureL1();
+            ClearPreUploadedReplacements(/*retireForGpu=*/true);
             size_t evicted = 0U;
             for (auto it = mTextures.begin(); it != mTextures.end();) {
                 if (it->second.ColorTransformMatched) {
@@ -1671,6 +1677,19 @@ void PicaResources::BeginFrame(uint64_t frame) {
             if (evicted != 0U) {
                 Log("resources: colour transform revision %llu evicted %zu textures at frame %llu",
                     static_cast<unsigned long long>(rev), evicted, static_cast<unsigned long long>(frame));
+            }
+        }
+    }
+    if (!mPreUploadedReplacements.empty()) {
+        constexpr uint64_t kPreUploadExpireFrames = 600U;
+        for (auto it = mPreUploadedReplacements.begin(); it != mPreUploadedReplacements.end();) {
+            if (mFrame > it->second.Tex.LastUsedFrame + kPreUploadExpireFrames) {
+                mTextureBytes -= std::min(mTextureBytes, it->second.Tex.Bytes);
+                RetireImage(it->second.Tex, std::min(it->second.Tex.LastUsedFrame, mFrame));
+                it = mPreUploadedReplacements.erase(it);
+                mStats.TextureBytes = mTextureBytes;
+            } else {
+                ++it;
             }
         }
     }
@@ -4218,6 +4237,231 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     return dkMakeTextureHandle(insertedTex->ImageSlot, samplerSlot);
 }
 
+void PicaResources::ClearPreUploadedReplacements(bool retireForGpu) noexcept {
+    for (auto& [sourceId, entry] : mPreUploadedReplacements) {
+        mTextureBytes -= std::min(mTextureBytes, entry.Tex.Bytes);
+        if (retireForGpu) {
+            RetireImage(entry.Tex, std::min(entry.Tex.LastUsedFrame, mFrame));
+        } else {
+            Destroy(entry.Tex);
+        }
+    }
+    mPreUploadedReplacements.clear();
+    mPreUploadAttemptedSourceIds.clear();
+    mPreUploadGeneration = 0U;
+    mStats.TextureBytes = mTextureBytes;
+}
+
+void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budgetBytes) {
+    if (!mFrameTexturePackActive || mDevice == nullptr || !mDevice->FrameOpen() || budgetNs == 0U ||
+        budgetBytes == 0U) {
+        return;
+    }
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    if (!packRuntime.IsIndexReady() || !packRuntime.HasIndexedTextures()) {
+        return;
+    }
+    const uint64_t packGen = packRuntime.PackGeneration();
+    if (packGen == 0U) {
+        return;
+    }
+    if (mPreUploadGeneration != 0U && mPreUploadGeneration != packGen) {
+        ClearPreUploadedReplacements(/*retireForGpu=*/true);
+    }
+    mPreUploadGeneration = packGen;
+    constexpr size_t kMaxPreUploadedTextures = 64U;
+    constexpr uint64_t kMaxSinglePreUploadBytes = 8ULL << 20;
+    if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
+        mTextureBytes + (8ULL << 20) >= mBudgetBytes ||
+        (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame) >= budgetNs) {
+        return;
+    }
+    packRuntime.CollectReadyBootPrewarmReplacements(packGen, mPreUploadedReplacementScratch, kMaxPreUploadedTextures);
+    if (mPreUploadedReplacementScratch.empty()) {
+        return;
+    }
+    const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+    const bool ctActiveTransform = ct.Active() && ct.ShouldTransform();
+    const auto startTime = std::chrono::steady_clock::now();
+    uint64_t uploadedBytes = 0U;
+    uint32_t uploadedCount = 0U;
+    for (const auto& replacementPtr : mPreUploadedReplacementScratch) {
+        if (replacementPtr == nullptr || mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
+            mTextureBytes + (8ULL << 20) >= mBudgetBytes) {
+            break;
+        }
+        const auto& replacement = *replacementPtr;
+        if (replacement.SourceId == 0U || replacement.Generation != packGen || replacement.PendingAlphaGlyphPatch) {
+            continue;
+        }
+        if (mPreUploadAttemptedSourceIds.contains(replacement.SourceId)) {
+            continue;
+        }
+        if (ctActiveTransform && !replacement.ColorTransformApplied) {
+            continue;
+        }
+        const std::span<const uint8_t> basePixels = replacement.BasePixelSpan();
+        const uint32_t srcBpp = replacement.BytesPerPixel();
+        const uint64_t pixelCount = static_cast<uint64_t>(replacement.Width) * replacement.Height;
+        const uint64_t srcBaseBytes = pixelCount * srcBpp;
+        if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes == 0U || srcBaseBytes > UINT32_MAX) {
+            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            continue;
+        }
+        DkImageFormat dkFormat = DkImageFormat_RGBA8_Unorm;
+        switch (replacement.Format) {
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Alpha:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8WhiteAlpha:
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Luminance: dkFormat = DkImageFormat_R8_Unorm; break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
+                dkFormat = DkImageFormat_RG8_Unorm;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
+        }
+        const uint32_t availableLevels = std::min<uint32_t>(replacement.MipLevelCount(), kMaxPicaMipLevels);
+        uint32_t levels = availableLevels;
+        if (replacement.UiTexture) {
+            levels = srcBaseBytes <= (8ULL << 20) ? std::min<uint32_t>(availableLevels, 3U) : 1U;
+        }
+        std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
+        uint32_t stagingBytes =
+            PlanPicaPackedMips(replacement.Width, replacement.Height, levels, srcBpp, kStagingAlignment, mips);
+        if (stagingBytes == 0U) {
+            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            continue;
+        }
+        const auto* extraMips = replacement.ExtraMipsPtr();
+        if (levels > 1U) {
+            if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(levels - 1U)) {
+                levels = 1U;
+                stagingBytes =
+                    PlanPicaPackedMips(replacement.Width, replacement.Height, 1U, srcBpp, kStagingAlignment, mips);
+            } else {
+                for (uint32_t level = 1U; level < levels; ++level) {
+                    const uint64_t expectedSrcMip =
+                        static_cast<uint64_t>(mips[level].Width) * mips[level].Height * srcBpp;
+                    if ((*extraMips)[level - 1U].size() < expectedSrcMip) {
+                        levels = level;
+                        stagingBytes = PlanPicaPackedMips(replacement.Width, replacement.Height, levels, srcBpp,
+                                                          kStagingAlignment, mips);
+                        break;
+                    }
+                }
+            }
+        }
+        if (stagingBytes == 0U || stagingBytes > kMaxSinglePreUploadBytes) {
+            mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+            continue;
+        }
+        const uint64_t elapsedNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
+        if (uploadedCount > 0U && (elapsedNs >= budgetNs || uploadedBytes + stagingBytes > budgetBytes)) {
+            break;
+        }
+        mPreUploadAttemptedSourceIds.insert(replacement.SourceId);
+        Texture texture;
+        if (!CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels)) {
+            break;
+        }
+        void* stagingCpu = nullptr;
+        DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
+        DkMemBlock stagingBlock = nullptr;
+        uint32_t stagingFlushOffset = 0U;
+        if (stagingBytes > kTempStagingThresholdBytes) {
+            if (!AcquireLargeStaging(stagingBytes, "preupload staging", stagingCpu, stagingGpu, stagingBlock,
+                                     &stagingFlushOffset)) {
+                Destroy(texture);
+                ++mStats.StreamFailures;
+                break;
+            }
+        } else {
+            const StreamSpan staging = mDevice->Stream(stagingBytes, kStagingAlignment);
+            if (staging.Cpu == nullptr) {
+                Destroy(texture);
+                ++mStats.StreamFailures;
+                break;
+            }
+            stagingCpu = staging.Cpu;
+            stagingGpu = staging.Gpu;
+        }
+        auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
+        std::memcpy(stagingBytesPtr + mips[0].Offset, basePixels.data(), mips[0].Bytes);
+        for (uint32_t level = 1U; level < levels; ++level) {
+            const auto& mipData = (*extraMips)[level - 1U];
+            std::memcpy(stagingBytesPtr + mips[level].Offset, mipData.data(), mips[level].Bytes);
+        }
+        if (stagingBlock != nullptr) {
+            const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+            const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingBytes, 64U), maxFlush);
+            if (flushBytes != 0U) {
+                dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+            }
+        }
+        for (uint32_t level = 0U; level < levels; ++level) {
+            UploadLevel(texture, level, mips[level].Width, mips[level].Height, stagingGpu + mips[level].Offset);
+        }
+        DkImageView imageView;
+        dkImageViewDefaults(&imageView, &texture.Image);
+        imageView.mipLevelOffset = 0U;
+        imageView.mipLevelCount = static_cast<uint8_t>(levels);
+        switch (replacement.Format) {
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Alpha:
+                imageView.swizzle[0] = DkImageSwizzle_Zero;
+                imageView.swizzle[1] = DkImageSwizzle_Zero;
+                imageView.swizzle[2] = DkImageSwizzle_Zero;
+                imageView.swizzle[3] = DkImageSwizzle_Red;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8WhiteAlpha:
+                imageView.swizzle[0] = DkImageSwizzle_One;
+                imageView.swizzle[1] = DkImageSwizzle_One;
+                imageView.swizzle[2] = DkImageSwizzle_One;
+                imageView.swizzle[3] = DkImageSwizzle_Red;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::R8Luminance:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_One;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rg8LuminanceAlpha:
+                imageView.swizzle[0] = DkImageSwizzle_Red;
+                imageView.swizzle[1] = DkImageSwizzle_Red;
+                imageView.swizzle[2] = DkImageSwizzle_Red;
+                imageView.swizzle[3] = DkImageSwizzle_Green;
+                break;
+            case ::Sm3dl::Renderer::AzaharTexturePixelFormat::Rgba8: break;
+        }
+        DkImageDescriptor descriptor;
+        dkImageDescriptorInitialize(&descriptor, &imageView, false, false);
+        std::memcpy(&mImageDescriptors[texture.ImageSlot], &descriptor, sizeof(descriptor));
+        mDescriptorWritten = true;
+        texture.ReplacementWidth = replacement.Width;
+        texture.ReplacementHeight = replacement.Height;
+        texture.ReplacementLevels = static_cast<uint8_t>(levels);
+        texture.PackSourceId = replacement.SourceId;
+        texture.PackHash = replacement.NativeHash;
+        texture.ColorTransformMatched = replacement.ColorTransformApplied;
+        texture.LastUsedFrame = mFrame;
+        mTextureBytes += texture.Bytes;
+        mStats.TextureBytes = mTextureBytes;
+        mStats.TextureUploadBytes += stagingBytes;
+        mStats.TextureReplacementBytes += stagingBytes;
+        mPreUploadedReplacements.emplace(
+            replacement.SourceId,
+            PreUploadedReplacement{texture, packGen, static_cast<uint8_t>(replacement.Format),
+                                   replacement.ColorTransformApplied});
+        uploadedBytes += stagingBytes;
+        ++uploadedCount;
+        const uint64_t afterNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - startTime).count());
+        if (afterNs >= budgetNs || uploadedBytes >= budgetBytes) {
+            break;
+        }
+    }
+    mPreUploadedReplacementScratch.clear();
+}
+
 DkResHandle PicaResources::UploadReplacement(
     const Renderer3ds::PicaTextureView& view, const PicaImageKey& key,
     std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>& replacementPtr, bool is2dUi,
@@ -4235,6 +4479,78 @@ DkResHandle PicaResources::UploadReplacement(
     const uint64_t srcBaseBytes = pixelCount * srcBpp;
     if (basePixels.empty() || basePixels.size() < srcBaseBytes || srcBaseBytes > UINT32_MAX) {
         return 0U;
+    }
+    // Fast-path adoption of idle-boot pre-uploaded HD textures (0 bytes staged,
+    // ~0.005 ms bind, bypassing per-frame upload caps cleanly).
+    if (!mPreUploadedReplacements.empty() && replacement.SourceId != 0U) {
+        if (const auto preIt = mPreUploadedReplacements.find(replacement.SourceId);
+            preIt != mPreUploadedReplacements.end() && preIt->second.Generation == replacement.Generation) {
+            const auto& ct = ::Sm3dl::Renderer::GetTextureColorTransformHooks();
+            const bool ctNeedsRenderThread = ct.Active() && ct.ShouldTransform() &&
+                                             !(replacement.ColorTransformApplied &&
+                                               replacement.ColorTransformRevision == ct.Revision());
+            const PicaWrap wrapS = MapPicaWrap(view.NativeWrapS);
+            const PicaWrap wrapT = MapPicaWrap(view.NativeWrapT);
+            const bool nonZeroBorder =
+                (wrapS == PicaWrap::ClampToBorder || wrapT == PicaWrap::ClampToBorder) && view.BorderColor != 0U;
+            const uint32_t availLevels = std::min<uint32_t>(replacement.MipLevelCount(), kMaxPicaMipLevels);
+            uint32_t expectedLevels = availLevels;
+            if (is2dUi) {
+                expectedLevels = srcBaseBytes <= (8ULL << 20) ? std::min<uint32_t>(availLevels, 3U) : 1U;
+            }
+            if (expectedLevels > 1U) {
+                const auto* extraMips = replacement.ExtraMipsPtr();
+                if (extraMips == nullptr || extraMips->size() < static_cast<size_t>(expectedLevels - 1U)) {
+                    expectedLevels = 1U;
+                }
+            }
+            if (!ctNeedsRenderThread && !nonZeroBorder &&
+                preIt->second.Format == static_cast<uint8_t>(replacement.Format) &&
+                preIt->second.Tex.ReplacementWidth == replacement.Width &&
+                preIt->second.Tex.ReplacementHeight == replacement.Height &&
+                preIt->second.Tex.ReplacementLevels == expectedLevels) {
+                Texture texture = preIt->second.Tex;
+                mPreUploadedReplacements.erase(preIt);
+                const PicaSamplerKey replSamplerKey = MakePicaReplacementSamplerKey(
+                    view, replacement.Width, replacement.Height, expectedLevels, is2dUi ? 0 : mDrsLodBiasQuarters);
+                const uint32_t samplerSlot = SamplerSlot(replSamplerKey);
+                texture.SamplerSlot = samplerSlot;
+                texture.LastSamplerKey = replSamplerKey;
+                texture.LastSamplerSlot = samplerSlot;
+                texture.LastSamplerValid = true;
+                texture.LastUsedFrame = mFrame;
+                const uint64_t retiredHash = replacement.NativeHash;
+                const bool keepPending = replacement.PendingAlphaGlyphPatch || upgradePending;
+                texture.PackHash = retiredHash;
+                texture.PackNeedsResolve = false;
+                texture.PackPending = keepPending;
+                ++mStats.TextureReplacements;
+                uint32_t finalImageSlot = texture.ImageSlot;
+                Texture* storedPtr = nullptr;
+                if (const auto existing = mTextures.find(key); existing != mTextures.end()) {
+                    mTextureBytes -= std::min(mTextureBytes, existing->second.Bytes);
+                    RetireImage(existing->second, std::min(existing->second.LastUsedFrame, mFrame));
+                    existing->second = texture;
+                    storedPtr = &existing->second;
+                    finalImageSlot = existing->second.ImageSlot;
+                    AccountTextureRetirement(mStats, PicaTextureRetirementReason::InPlaceReplacementUpgrade);
+                    mStats.TextureBytes = mTextureBytes;
+                } else {
+                    const auto inserted = mTextures.emplace(key, texture).first;
+                    storedPtr = &inserted->second;
+                    finalImageSlot = inserted->second.ImageSlot;
+                }
+                if (storedOut != nullptr) {
+                    *storedOut = storedPtr;
+                }
+                InvalidateTextureL1();
+                if (!keepPending) {
+                    ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().RetireReplacement(
+                        retiredHash, std::move(replacementPtr));
+                }
+                return dkMakeTextureHandle(finalImageSlot, samplerSlot);
+            }
+        }
     }
     const bool livePreviewBoosted = TexturePackLivePreviewBoost();
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();

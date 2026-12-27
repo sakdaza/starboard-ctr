@@ -2152,18 +2152,24 @@ struct StandardPlacementProfile {
     bool GatewayCheatMismatch = false;
 };
 
-[[nodiscard]] // Plain-English footer description for the Hardware MSAA setting across its
+// Concise footer descriptions for the Hardware MSAA setting across its
 // 7 menu options (0=Default, 1=Off, 2=2x, 3=4x, 4=8x, 5=Auto, 6=Ultra).
 [[nodiscard]] constexpr const char* Deko3dMsaaFooterNote(int menuIndex) noexcept {
     switch (menuIndex) {
     case 1:
-        return "Hardware MSAA off (saves GPU power for steady FPS and resolution; Default uses each game's tuned setting)";
+        return "Off (best performance)";
+    case 2:
+        return "2x MSAA (moderate GPU cost)";
+    case 3:
+        return "4x MSAA (higher GPU cost)";
+    case 4:
+        return "8x MSAA (heavy GPU cost)";
     case 5:
-        return "Hardware MSAA: 4x docked, 2x handheld (smooths 3D edges natively; uses extra GPU power, may lower FPS or resolution on heavier games)";
+        return "4x docked, 2x handheld";
     case 6:
-        return "Hardware MSAA: 8x docked, 4x handheld (highest native 3D smoothing; heavy GPU cost, may lower FPS or resolution on heavier games)";
+        return "8x docked, 4x handheld";
     default:
-        return "Smooths 3D edges natively; uses extra GPU power (may lower FPS or resolution on heavier games). Default uses each game's tuned setting";
+        return "Smooths 3D edges (game default)";
     }
 }
 

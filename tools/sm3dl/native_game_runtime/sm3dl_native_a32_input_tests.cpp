@@ -652,22 +652,74 @@ void TestSingleScreenInput() {
                             !InputFrameDelay::ShouldSuppressForVisualState(false, false, false, false),
                         "ShouldSuppressForVisualState gates fade, blackout, transition, and menu scenes");
                 {
-                    // Simulate 165 dark intro fade frames (high slack) where visual-state
-                    // suppression cools InputFrameDelay each frame: first gameplay frame (+165)
-                    // must start at 0.0 ms delay instead of firing a 9-11 ms stall.
+                    // Simulate 165 dark intro fade / cutscene frames (high slack) where
+                    // visual-state suppression cools InputFrameDelay each frame: first
+                    // gameplay frame AND the 16-pass post-fade hold must stay at 0.0 ms
+                    // delay before ramping smoothly back up.
+                    Require(InputFrameDelay::ShouldSuppressForVisualState(
+                                false, false, false, false, true),
+                            "cutsceneOrWipeActive suppresses InputFrameDelay");
                     InputFrameDelay fadeSim;
                     fadeSim.SetUnifiedAdaptiveEnabled(true);
                     fadeSim.SetCrossBoundaryEnabled(true);
                     for (int f = 0; f < 165; ++f) {
                         const bool suppressed = InputFrameDelay::ShouldSuppressForVisualState(
-                            /*upperFadeActive=*/true, false, false, false);
+                            /*upperFadeActive=*/false, false, false, false,
+                            /*cutsceneOrWipeActive=*/true);
                         if (suppressed) {
                             fadeSim.CoolForSceneTransition();
+                        } else {
+                            fadeSim.Observe(Bucket::SingleStep, 14.0, 0.0);
                         }
-                        fadeSim.Observe(Bucket::SingleStep, 14.0, 0.0);
                     }
                     Require(fadeSim.DelayMs(Bucket::SingleStep) == 0.0,
-                            "first gameplay frame after dark fade must have 0.0 ms input delay");
+                            "first gameplay frame after dark fade/cutscene must have 0.0 ms input delay");
+                    for (uint32_t post = 0U; post + 1U < InputFrameDelay::kSceneTransitionCooldownPasses; ++post) {
+                        fadeSim.Observe(Bucket::SingleStep, 14.0, 0.0);
+                        Require(fadeSim.DelayMs(Bucket::SingleStep) == 0.0,
+                                "post-fade/cutscene cooldown holds 0.0 ms across all 16 passes");
+                    }
+                    fadeSim.Observe(Bucket::SingleStep, 14.0, 0.0);
+                    Require(fadeSim.DelayMs(Bucket::SingleStep) > 0.0,
+                            "delay resumes smoothly once the 16-pass post-fade cooldown finishes");
+                }
+                {
+                    // Interpolated 30->60 Hz safety margin cushion (+2.75 ms): lowers
+                    // Stage 1 single cap (14.0 -> 11.25 ms) and widens end-to-end margin
+                    // (2.75 -> 5.50 ms) so heavy 5-Castle steps absorb +2.5 ms variance
+                    // without blowing past 16.67 ms or grazing 17.0 ms hairline ticks.
+                    InputFrameDelay cushioned;
+                    cushioned.SetUnifiedAdaptiveEnabled(true);
+                    cushioned.SetCrossBoundaryEnabled(true);
+                    cushioned.SetExtraSafetyMarginMs(
+                        InputFrameDelay::kDefaultInterpolatedSafetyMarginMs);
+                    Require(std::fabs(cushioned.ActiveCapMsForBucket(Bucket::SingleStep) - 11.25) < 1e-9,
+                            "interpolated safety cushion caps single-frame Stage 1 at 11.25 ms");
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        cushioned.Observe(Bucket::SingleStep, 14.1, 0.0);
+                        cushioned.ObserveRenderHeadroom(
+                            Bucket::SingleStep, {0.0, 11.0, 10.5, true, false});
+                    }
+                    // Light room (H_r = 10.5 ms > 5.5 ms): Stage 1 = 9.35 ms, Stage 2 = 5.0 ms -> 14.35 ms.
+                    Require(std::fabs(cushioned.Stage1DelayMs(Bucket::SingleStep) - 9.35) < 1e-9 &&
+                                std::fabs(cushioned.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9 &&
+                                std::fabs(cushioned.DelayMs(Bucket::SingleStep) - 14.35) < 1e-9,
+                            "interpolated safety margin keeps full 5.5 ms render margin on light rooms");
+                    // Heavy 5-Castle render headroom (H_r = 4.5 ms <= 5.5 ms) zeroes Stage 2
+                    // completely while keeping Stage 1 safely at 9.35 ms (< 11.25 ms cap).
+                    InputFrameDelay tightRender;
+                    tightRender.SetUnifiedAdaptiveEnabled(true);
+                    tightRender.SetCrossBoundaryEnabled(true);
+                    tightRender.SetExtraSafetyMarginMs(
+                        InputFrameDelay::kDefaultInterpolatedSafetyMarginMs);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        tightRender.Observe(Bucket::SingleStep, 14.1, 0.0);
+                        tightRender.ObserveRenderHeadroom(
+                            Bucket::SingleStep, {0.0, 5.5, 4.5, true, false});
+                    }
+                    Require(tightRender.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                                std::fabs(tightRender.Stage1DelayMs(Bucket::SingleStep) - 9.35) < 1e-9,
+                            "heavy 5-Castle render headroom disables Stage 2 cleanly under safety margin");
                 }
             }
 

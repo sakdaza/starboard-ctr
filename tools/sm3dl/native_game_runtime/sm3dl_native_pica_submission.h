@@ -900,7 +900,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     // RestoreHeldColorFill() queues the clear after all (ahead of the next
     // draw, without a second interrupt). Nothing is held when no draw was
     // submitted yet or when the command does not fill that address.
-    void HoldNextColorFill(uint32_t guestStartAddress) { mHoldFillGuestStart = guestStartAddress; }
+    void HoldNextColorFill(uint32_t guestStartAddress, bool holdPairedFill = false) {
+        mHoldFillGuestStart = guestStartAddress;
+        mHoldPairedFill = holdPairedFill;
+    }
+    void HoldNextAuxFill(uint32_t guestStartAddress) { mHoldAuxFillGuestStart = guestStartAddress; }
     [[nodiscard]] bool HasHeldColorFill() const;
     void DiscardHeldColorFill();
     void RestoreHeldColorFill();
@@ -1412,7 +1416,10 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     bool mNextDisplayTransferSilent = false;
     uint32_t mNextDisplayTransferInputPhysical = 0U;
     std::optional<uint32_t> mHoldFillGuestStart;
+    bool mHoldPairedFill = false;
+    std::optional<uint32_t> mHoldAuxFillGuestStart;
     std::optional<Sm3dlPicaMemoryFillSubmission> mHeldColorFill;
+    std::optional<Sm3dlPicaMemoryFillSubmission> mHeldPairedFill;
     bool mRuntimeProfilingEnabled = false;
     bool mLeanCapture = false;
     CaptureCounters mCounters;

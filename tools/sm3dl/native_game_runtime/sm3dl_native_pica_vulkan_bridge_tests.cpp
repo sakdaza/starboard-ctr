@@ -3115,6 +3115,159 @@ int main() {
                 "lower transfer must not copy an un-cleared upper-only shared target into the lower display");
     }
 
+    // Fix 6: HasUncapturedRawCopy deduplicates multiple raw TextureCopy transfers
+    // writing to the same OutputPhysicalAddress within one frame (writing
+    // 0x18148200 twice with C1 < C2), checking only the last copy per address so
+    // level=dropped never double-renders the previous frame at 2x GPU cost.
+    {
+        RecordingBackend rawDedupBackend;
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler rawDedupScheduler;
+        auto draw = plan;
+        draw.SubmissionId = 1U;
+        draw.State.Framebuffer.ColorPhysicalAddress = 0x1808CA00U;
+        draw.State.Framebuffer.Width = 240U;
+        draw.State.Framebuffer.Height = 400U;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission copy1{};
+        copy1.CompletionId = 11U;
+        copy1.AfterDrawSubmissionId = 1U;
+        copy1.InputPhysicalAddress = 0x180EA600U;
+        copy1.OutputPhysicalAddress = 0x18148200U;
+        copy1.Transfer.InputSize = (128U << 16U) | 128U;
+        copy1.Transfer.OutputSize = (128U << 16U) | 128U;
+        copy1.Transfer.TextureCopyBytes = 128U * 128U * 2U;
+
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission copy2 = copy1;
+        copy2.CompletionId = 12U;
+
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission topXfer{};
+        topXfer.CompletionId = 13U;
+        topXfer.AfterDrawSubmissionId = 1U;
+        topXfer.InputPhysicalAddress = 0x1808CA00U;
+        topXfer.OutputPhysicalAddress = 0x18400000U;
+        topXfer.Transfer.InputSize = (400U << 16U) | 240U;
+        topXfer.Transfer.OutputSize = (400U << 16U) | 240U;
+        topXfer.SignalInterrupt = true;
+
+        rawDedupScheduler.Capture(draw);
+        rawDedupScheduler.Capture(copy1);
+        rawDedupScheduler.Capture(copy2);
+        rawDedupScheduler.Capture(topXfer);
+        const auto dedupFrame = rawDedupScheduler.FinishFrame(topXfer);
+        Require(dedupFrame.has_value(), "raw copy dedup frame finished");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample dedupSample;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*dedupFrame, dedupSample),
+                "raw copy dedup sample");
+        rawDedupScheduler.BeginPresentation(1000U);
+        Require(rawDedupScheduler.Execute(
+                    rawDedupBackend, dedupSample, 2U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(!rawDedupScheduler.HasSnapshot(copy1, 2U) &&
+                    rawDedupScheduler.HasSnapshot(copy2, 2U),
+                "mSnapshotCompletions stores final raw copy C2 overwriting C1 at 0x18148200");
+        Require(!rawDedupScheduler.HasUncapturedRawCopy(dedupFrame->DisplayTransfers, 2U),
+                "HasUncapturedRawCopy must treat frame with C1<C2 to same output address as captured");
+
+        // Adding a distinct uncaptured output address must report uncaptured == true.
+        auto withMissing = dedupFrame->DisplayTransfers;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission copy3 = copy2;
+        copy3.CompletionId = 14U;
+        copy3.OutputPhysicalAddress = 0x18538A00U;
+        withMissing.push_back(copy3);
+        Require(rawDedupScheduler.HasUncapturedRawCopy(withMissing, 2U),
+                "HasUncapturedRawCopy must return true when another output address is uncaptured");
+
+        // Appending a newer uncaptured C4 overwriting 0x18148200 must also report true.
+        auto withNewer = dedupFrame->DisplayTransfers;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission copy4 = copy2;
+        copy4.CompletionId = 15U;
+        withNewer.push_back(copy4);
+        Require(rawDedupScheduler.HasUncapturedRawCopy(withNewer, 2U),
+                "HasUncapturedRawCopy must return true when a newer copy to the same address is uncaptured");
+    }
+
+    // Fix 8: On a triple-buffered shared-target scene (!topInTransfers), an
+    // unpresented, unread right-eye upper LCD transfer overwritten later by a
+    // lower-screen draw must be skipped while the primary left-eye ring slot
+    // still executes in order.
+    {
+        RecordingBackend reSkipBackend;
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler reSkipScheduler;
+        reSkipScheduler.SetBottomDisplayTransferNeeded(true);
+        auto makeDraw = [&plan](uint64_t subId, uint32_t colorAddr) {
+            auto d = plan;
+            d.SubmissionId = subId;
+            d.State.Framebuffer.ColorPhysicalAddress = colorAddr;
+            d.State.Framebuffer.Width = 240U;
+            d.State.Framebuffer.Height = 400U;
+            d.State.Framebuffer.ColorWriteEnabled = true;
+            return d;
+        };
+        auto makeUpper = [](uint64_t compId, uint64_t afterSub, uint32_t inAddr, uint32_t outAddr) {
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission t{};
+            t.CompletionId = compId;
+            t.AfterDrawSubmissionId = afterSub;
+            t.InputPhysicalAddress = inAddr;
+            t.OutputPhysicalAddress = outAddr;
+            t.Transfer.InputSize = (400U << 16U) | 240U;
+            t.Transfer.OutputSize = (400U << 16U) | 240U;
+            t.Transfer.Flags = 0x00002000U;
+            t.SignalInterrupt = true;
+            return t;
+        };
+        // Seed ring slot A (0x18300000) on frame 0 so frame 1 presents A while
+        // producing left-eye slot B (0x18346500) + right-eye (0x18400000) before lower draw.
+        const auto d0 = makeDraw(1U, 0x180B8000U);
+        const auto topA = makeUpper(10U, 1U, 0x180B8000U, 0x18300000U);
+        reSkipScheduler.Capture(d0);
+        reSkipScheduler.Capture(topA);
+        const auto f0 = reSkipScheduler.FinishFrame(topA);
+        Require(f0.has_value(), "right-eye skip seed frame 0");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s0;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f0, s0), "right-eye skip sample 0");
+        reSkipScheduler.BeginPresentation(1U);
+        Require(reSkipScheduler.Execute(
+                    reSkipBackend, s0, 21U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+
+        const auto dLeft = makeDraw(2U, 0x180B8000U);
+        const auto leftB = makeUpper(11U, 2U, 0x180B8000U, 0x18346500U);
+        const auto rightEye = makeUpper(12U, 2U, 0x180B8000U, 0x18400000U);
+        auto dLower = makeDraw(3U, 0x180B8000U);
+        dLower.State.Framebuffer.Height = 320U;
+        Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission lowerXfer{};
+        lowerXfer.CompletionId = 13U;
+        lowerXfer.AfterDrawSubmissionId = 3U;
+        lowerXfer.InputPhysicalAddress = 0x180B8000U;
+        lowerXfer.OutputPhysicalAddress = 0x18500000U;
+        lowerXfer.Transfer.InputSize = (320U << 16U) | 240U;
+        lowerXfer.Transfer.OutputSize = (320U << 16U) | 240U;
+        lowerXfer.SignalInterrupt = true;
+
+        reSkipScheduler.Capture(dLeft);
+        reSkipScheduler.Capture(leftB);
+        reSkipScheduler.Capture(rightEye);
+        reSkipScheduler.Capture(dLower);
+        reSkipScheduler.Capture(lowerXfer);
+        const auto f1 = reSkipScheduler.FinishFrame(topA);
+        Require(f1.has_value(), "right-eye skip frame 1");
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample s1;
+        Require(Sm3dlNativeGame::ViewSm3dlPicaVisualFrame(*f1, s1), "right-eye skip sample 1");
+        reSkipScheduler.BeginPresentation(2U);
+        Require(reSkipScheduler.Execute(
+                    reSkipBackend, s1, 21U,
+                    Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                    true, &error),
+                error);
+        Require(reSkipScheduler.HasSnapshot(leftB, 21U) &&
+                    !reSkipScheduler.HasSnapshot(rightEye, 21U) &&
+                    reSkipScheduler.HasSnapshot(lowerXfer, 21U),
+                "unpresented right-eye upper LCD transfer overwritten by lower draw must be skipped while deferred left-eye ring slot executes");
+    }
+
     // Bridge packing and zero-copy fast path for canonicalize_normquat (offset 8).
     {
         struct RestoreTitleIdentity {

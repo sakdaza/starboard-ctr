@@ -297,8 +297,47 @@ int main() {
         // Sustained spinner load (draws = 8, guest_ms = 35 ms): frame 1 arms, frame 2 engages!
         Require(!spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 8U),
                 "spinner FastLoad engaged on single refresh before 2-frame threshold");
+        Require(!spinnerBoost.IsSpinnerActive(),
+                "spinner active flag must stay false before threshold");
         Require(spinnerBoost.ObserveRefresh(true, false, false, 0.035, 0.011, true, false, 8U),
                 "spinner FastLoad did not engage on 2nd consecutive qualifying refresh");
+        Require(spinnerBoost.IsSpinnerActive(),
+                "spinner active flag must be true while spinner FastLoad is active");
+        // While spinner FastLoad is active, incoming <= 24 spinner quads must NOT release
+        // FastLoad early, while > 24 draws (3D scene) must immediately release!
+        Require(!spinnerBoost.ShouldReleaseForTrackedDraws(0U) &&
+                    !spinnerBoost.ShouldReleaseForTrackedDraws(8U) &&
+                    !spinnerBoost.ShouldReleaseForTrackedDraws(24U) &&
+                    spinnerBoost.ShouldReleaseForTrackedDraws(25U),
+                "active spinner FastLoad must stay held for <= 24 draws and release on > 24 draws");
+        // Pure zero-draw FastLoad (non-spinner) still releases immediately on even 1 draw.
+        {
+            Sm3dlNativeGame::NativeLoadCpuBoost zeroDrawBoost;
+            zeroDrawBoost.SetEnabled(true);
+            for (uint32_t i = 0U; i < Sm3dlNativeGame::NativeLoadCpuBoost::kOnAfterRefreshes; ++i) {
+                (void)zeroDrawBoost.Observe(true);
+            }
+            Require(zeroDrawBoost.Wanted() && !zeroDrawBoost.IsSpinnerActive() &&
+                        zeroDrawBoost.ShouldReleaseForTrackedDraws(1U),
+                    "zero-draw FastLoad must release immediately on any draw > 0");
+        }
+        // Foreground spin-yielded spinner (13 ms host-frame wall cap): even when
+        // elapsed guest time is capped at 13 ms (< 22 ms), 2 consecutive foregroundSpinYielded
+        // refreshes with <= 16 draws engage spinner FastLoad and hold while yielded!
+        {
+            Sm3dlNativeGame::NativeLoadCpuBoost capSpinnerBoost;
+            capSpinnerBoost.SetEnabled(true);
+            Require(!capSpinnerBoost.ObserveRefresh(true, false, false, 0.013, 0.011, true, false, 8U, true),
+                    "foreground-yielded spinner arms on frame 1");
+            Require(capSpinnerBoost.ObserveRefresh(true, false, false, 0.013, 0.011, true, false, 8U, true) &&
+                        capSpinnerBoost.IsSpinnerActive(),
+                    "foreground-yielded spinner engages FastLoad on frame 2 even under 13 ms wall cap");
+            Require(capSpinnerBoost.ObserveRefresh(true, false, false, 0.013, 0.011, true, false, 16U, true),
+                    "foreground-yielded spinner holds FastLoad across capped spinner refreshes");
+            Require(!capSpinnerBoost.ObserveRefresh(true, false, false, 0.010, 0.011, true, false, 8U, false) &&
+                        !capSpinnerBoost.IsSpinnerActive(),
+                    "spinner exits cleanly once foreground spin yield clears and guest_ms < 14 ms");
+        }
         // Holds seamlessly across alternating 0..24 draws and guest_ms >= 14 ms.
         Require(spinnerBoost.ObserveRefresh(false, false, false, 0.015, 0.011, true, false, 0U),
                 "spinner FastLoad dropped prematurely on 0-draw 15 ms refresh");

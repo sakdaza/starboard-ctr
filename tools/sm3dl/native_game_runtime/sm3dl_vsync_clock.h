@@ -396,13 +396,16 @@ public:
   static constexpr uint32_t kDisplayEventCpuConsecutiveFrames = 30U;
   static constexpr uint32_t kDisplayEventGpuConsecutiveFrames = 12U;
   static constexpr uint32_t kDisplayEventCooldownFrames = 300U;
+  static constexpr uint32_t kHiddenBootConsecutiveFrames = 2U;
+  static constexpr uint32_t kHiddenBootCooldownFrames = 3U;
 
   [[nodiscard]] bool Observe(bool anchored, VsyncClockSource source,
                              uint32_t swapchainImages,
                              double cpuAcquireWaitMs,
                              double gpuBusyMs,
                              double gpuAcquireWaitMs = 0.0,
-                             bool tailFinishedBeforeSwap = true) noexcept {
+                             bool tailFinishedBeforeSwap = true,
+                             bool screenHiddenOrBoot = false) noexcept {
     if (!anchored || source == VsyncClockSource::None ||
         swapchainImages < 3U) {
       mStreak = 0U;
@@ -424,9 +427,13 @@ public:
           gpuBusyMs < kMaxGpuBusyMs;
       if (validCpuAcquire && gpuWithinBudget) {
         ++mStreak;
-        if (mStreak >= kConsecutiveFrames) {
+        const uint32_t threshold = screenHiddenOrBoot
+                                       ? kHiddenBootConsecutiveFrames
+                                       : kConsecutiveFrames;
+        if (mStreak >= threshold) {
           mStreak = 0U;
-          mCooldown = kCooldownFrames;
+          mCooldown = screenHiddenOrBoot ? kHiddenBootCooldownFrames
+                                         : kCooldownFrames;
           return true;
         }
         return false;
@@ -450,12 +457,15 @@ public:
           (gpuBusyMs + gpuAcquireWaitMs) >= kDisplayEventMinTotalSpanMs;
       if (cpuBlockedFifo2 || lightGpuLockedFifo2) {
         ++mStreak;
-        const uint32_t threshold = cpuBlockedFifo2
-                                       ? kDisplayEventCpuConsecutiveFrames
-                                       : kDisplayEventGpuConsecutiveFrames;
+        const uint32_t threshold =
+            screenHiddenOrBoot
+                ? kHiddenBootConsecutiveFrames
+                : (cpuBlockedFifo2 ? kDisplayEventCpuConsecutiveFrames
+                                   : kDisplayEventGpuConsecutiveFrames);
         if (mStreak >= threshold) {
           mStreak = 0U;
-          mCooldown = kDisplayEventCooldownFrames;
+          mCooldown = screenHiddenOrBoot ? kHiddenBootCooldownFrames
+                                         : kDisplayEventCooldownFrames;
           return true;
         }
         return false;
@@ -539,14 +549,14 @@ private:
   void *mImpl = nullptr;
 };
 
-// config/pacer_vsync: on by default on Switch (absent = on with -2.75 ms
-// pre-vsync offset so completed frames queue just before scanout instead of
-// right after, leaving >1.2 ms headroom above p99 dk_present_ms ~1.5 ms so
-// easy frames never cross VSync into 17.0-17.9 ms micro-hitches).
+// config/pacer_vsync: on by default on Switch (absent = on with -3.00 ms
+// pre-vsync offset so completed frames queue cleanly before scanout instead of
+// grazing the vblank edge on minor swap jitter, eliminating 17.0-17.2 ms
+// hairline ticks).
 // "0", "off", or "false" disables for A/B comparison. A finite number in
-// [-8.0, 16.0] (e.g. "-2.75", "0.0", "1.0") enables with that offset in
+// [-8.0, 16.0] (e.g. "-3.0", "0.0", "1.0") enables with that offset in
 // milliseconds.
-inline constexpr double kDefaultPacerVsyncOffsetMs = -2.75;
+inline constexpr double kDefaultPacerVsyncOffsetMs = -3.0;
 inline constexpr double kMinPacerVsyncOffsetMs = -8.0;
 inline constexpr double kMaxPacerVsyncOffsetMs = 16.0;
 

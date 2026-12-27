@@ -3710,6 +3710,55 @@ class AzaharTexturePackRuntime::Impl {
         return false;
     }
 
+    void CollectReadyBootPrewarmReplacements(
+        uint64_t expectedGeneration,
+        std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
+        size_t maxCount) const {
+        out.clear();
+        if (maxCount == 0U || expectedGeneration == 0U ||
+            !mConfiguredAtomic.load(std::memory_order_acquire) ||
+            !mLoadCustomAtomic.load(std::memory_order_acquire) ||
+            !mIndexReadyAtomic.load(std::memory_order_acquire) ||
+            !mHasBootPrewarmHashesAtomic.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::scoped_lock lock(mMutex);
+        if (!mIndexReady || mGeneration != expectedGeneration || mReplacementCache.empty()) {
+            return;
+        }
+        std::unordered_set<uint64_t> seenSources;
+        seenSources.reserve(std::min<size_t>(maxCount, mBootPrewarmSeeds.size() + mSavedBootPrewarm.size()));
+        auto tryCollect = [&](uint64_t hash) {
+            if (hash == 0U || out.size() >= maxCount) {
+                return;
+            }
+            const auto it = mReplacementCache.find(hash);
+            if (it == mReplacementCache.end() || it->second == nullptr) {
+                return;
+            }
+            const auto& repl = *it->second;
+            if (repl.SourceId == 0U || repl.Generation != expectedGeneration ||
+                repl.PendingAlphaGlyphPatch || repl.BasePixelSpan().empty()) {
+                return;
+            }
+            if (seenSources.insert(repl.SourceId).second) {
+                out.push_back(it->second);
+            }
+        };
+        for (const BootPrewarmEntry& e : mBootPrewarmSeeds) {
+            tryCollect(e.Hash);
+            if (out.size() >= maxCount) {
+                return;
+            }
+        }
+        for (const BootPrewarmEntry& e : mSavedBootPrewarm) {
+            tryCollect(e.Hash);
+            if (out.size() >= maxCount) {
+                return;
+            }
+        }
+    }
+
     void SetHashAliases(std::span<const AzaharTextureHashAlias> aliases) {
         std::vector<AzaharTextureHashAlias> sorted(aliases.begin(), aliases.end());
         std::stable_sort(sorted.begin(), sorted.end(),
@@ -5948,6 +5997,13 @@ bool AzaharTexturePackRuntime::IsBootPrewarmHash(uint64_t hash) const noexcept {
 
 bool AzaharTexturePackRuntime::BootPrewarmProgress(uint32_t& outDone, uint32_t& outTotal) const noexcept {
     return mImpl->BootPrewarmProgress(outDone, outTotal);
+}
+
+void AzaharTexturePackRuntime::CollectReadyBootPrewarmReplacements(
+    uint64_t expectedGeneration,
+    std::vector<std::shared_ptr<const AzaharTextureReplacement>>& out,
+    size_t maxCount) const {
+    mImpl->CollectReadyBootPrewarmReplacements(expectedGeneration, out, maxCount);
 }
 
 uint64_t AzaharTexturePackRuntime::ResolveHashAlias(uint64_t hash) const noexcept {

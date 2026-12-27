@@ -253,6 +253,12 @@ class PicaResources {
     // After Device::BeginFrame: binds the descriptor arrays for the frame's
     // commands and releases what the policy no longer keeps.
     void BeginFrame(uint64_t frame);
+    // Uploads a small time/byte-bounded slice of already-predecoded boot-seed
+    // HD texture pack replacements during idle early frames (e.g. logo screen)
+    // so the first heavy title/stage reveal adopts them in microseconds instead
+    // of stalling on a 17+ MiB first-frame upload burst.
+    void PreUploadBootReplacements(uint64_t budgetNs = 1'500'000ULL,
+                                   uint64_t budgetBytes = 2ULL << 20);
     // Publishes whether any pack resolve or GPU replacement upload remained
     // pending during this frame's PICA draws so the transition curtain sees
     // the exact state of the frame just recorded before swap/present.
@@ -909,6 +915,17 @@ class PicaResources {
     bool mAnyPackPendingThisFrame = false;
     bool mReplacementUploadDeferredThisFrame = false;
     uint32_t mPackResolvesThisFrame = 0;       // deferred texture-pack hashes are paced across frames
+    struct PreUploadedReplacement {
+        Texture Tex{};
+        uint64_t Generation = 0U;
+        uint8_t Format = 0U;
+        bool ColorTransformApplied = false;
+    };
+    void ClearPreUploadedReplacements(bool retireForGpu) noexcept;
+    std::unordered_map<uint64_t, PreUploadedReplacement> mPreUploadedReplacements;
+    std::unordered_set<uint64_t> mPreUploadAttemptedSourceIds;
+    uint64_t mPreUploadGeneration = 0U;
+    std::vector<std::shared_ptr<const ::Sm3dl::Renderer::AzaharTextureReplacement>> mPreUploadedReplacementScratch;
     std::unordered_map<PicaImageKey, Texture, PicaImageKeyHash> mTextures;
     std::array<ScaleForceTarget, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSlots{};
     std::array<ScaleForceDynamicSource, kPicaScaleForceDynamicMaxSlots> mScaleForceDynamicSources{};

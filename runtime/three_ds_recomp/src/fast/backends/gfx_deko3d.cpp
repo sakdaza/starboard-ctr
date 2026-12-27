@@ -412,6 +412,10 @@ void GfxRenderingAPIDeko3d::EndFrame() {
                     ResolvePicaTargetMsaaIfDirty(target, false);
                 }
             });
+            if (mResourcesFrame == mDevice.Frame() && mResourcesFrame < 180U &&
+                (mPartFrame != mDevice.Frame() || mDrawsThisFrame <= 16U)) {
+                mResources.PreUploadBootReplacements(1'500'000ULL, 2ULL << 20);
+            }
         }
     }
     // Called before the window backend's pacing (Interpreter::EndFrame).

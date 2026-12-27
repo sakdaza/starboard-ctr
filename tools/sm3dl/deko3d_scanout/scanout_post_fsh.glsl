@@ -225,8 +225,7 @@ void main() {
         vec3 rgbMin = min(color, min(min(cN, cS), min(cW, cE)));
         vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
         bool edge = false;
-        float kMin = 0.0;
-        float kMax = 0.0;
+        float edgeRange = 0.0;
         vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
         if (pica_post0.x != 0.0 || wantEdgeAa) {
             float lumaM = Luma(color);
@@ -239,134 +238,109 @@ void main() {
             float lumaRange = lumaMax - lumaMin;
             vec3 rgbSpan = rgbMax - rgbMin;
             float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
-            float edgeRange = max(lumaRange, chromaRange * 0.65);
+            edgeRange = max(lumaRange, chromaRange * 0.65);
             edge = edgeRange >= max(0.0625, lumaMax * 0.125);
             if (chromaRange > lumaRange * 1.5) {
                 edgeWeights = (rgbSpan.r >= chromaRange)
                                   ? vec3(1.0, 0.0, 0.0)
                                   : ((rgbSpan.g >= rgbSpan.b) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
-                kMin = dot(rgbMin, edgeWeights);
-                kMax = dot(rgbMax, edgeWeights);
-            } else {
-                kMin = lumaMin;
-                kMax = lumaMax;
             }
         }
         bool doFxaa = edge && pica_post0.x != 0.0;
         bool doEdgeAa = edge && wantEdgeAa;
-        // Compute CAS delta first and then extract scalar projections for edgeaa
-        // before the diagonal fetches so the 4 cardinal RGB vectors (12 GPRs) die
-        // early without overlapping CasRgb temporaries, lowering peak GPRs on
-        // Tegra X1 from 44 (62.5% occ) to 39 (75.0% occ) and fitting the binary
-        // strictly inside Maxwell's 12 KB L1 I-cache.
+        // Compute CAS delta first and then extract scalar projections for edge
+        // smoothing before the diagonal fetches so the 4 cardinal RGB vectors
+        // (12 GPRs) die early without overlapping CasRgb temporaries, keeping
+        // peak GPRs low and fitting strictly inside Maxwell's 12 KB L1 I-cache.
         vec3 casDelta = vec3(0.0);
         if (!doFxaa && pica_post0.y > 0.0) {
             casDelta = CasRgb(color, cN, cS, cW, cE, rgbMin, rgbMax);
         }
-        float kM = 0.0;
-        float kN = 0.0;
-        float kS = 0.0;
-        float kW = 0.0;
-        float kE = 0.0;
-        if (doEdgeAa) {
-            kM = dot(color, edgeWeights);
-            kN = dot(cN, edgeWeights);
-            kS = dot(cS, edgeWeights);
-            kW = dot(cW, edgeWeights);
-            kE = dot(cE, edgeWeights);
-        }
         if (doFxaa || doEdgeAa) {
+            float kM = dot(color, edgeWeights);
+            float kN = dot(cN, edgeWeights);
+            float kS = dot(cS, edgeWeights);
+            float kW = dot(cW, edgeWeights);
+            float kE = dot(cE, edgeWeights);
             vec2 uvNW = max(baseUv - pica_clamp.zw, pica_offset.zw);
             vec2 uvSE = min(baseUv + pica_clamp.zw, pica_clamp.xy);
             float kNW = dot(texture(pica_scanout, uvNW).rgb, edgeWeights);
             float kNE = dot(texture(pica_scanout, vec2(uvSE.x, uvNW.y)).rgb, edgeWeights);
             float kSW = dot(texture(pica_scanout, vec2(uvNW.x, uvSE.y)).rgb, edgeWeights);
             float kSE = dot(texture(pica_scanout, uvSE).rgb, edgeWeights);
-            if (doFxaa) {
-                float kTop = kNW + kNE;
-                float kBot = kSW + kSE;
-                vec2 dir = vec2(kBot - kTop, (kNW + kSW) - (kNE + kSE));
-                vec2 absDir = abs(dir);
-                float dirGrad = max(absDir.x, absDir.y);
-                float dirReduce = max((kTop + kBot) * (0.25 * 0.125), 1.0 / 128.0);
-                float rcpDirMin = 1.0 / (min(absDir.x, absDir.y) + dirReduce);
-                dir = clamp(dir * rcpDirMin, vec2(-6.0), vec2(6.0)) * pica_clamp.zw;
-                vec2 dir6 = dir * (1.0 / 6.0);
-                vec2 dir2 = dir * 0.5;
-                vec3 rgbA = 0.5 * (
-                    SampleClamped(baseUv - dir6).rgb +
-                    SampleClamped(baseUv + dir6).rgb
-                );
-                vec3 rgbB = rgbA * 0.5 + 0.25 * (
-                    SampleClamped(baseUv - dir2).rgb +
-                    SampleClamped(baseUv + dir2).rgb
-                );
-                float kB = dot(rgbB, edgeWeights);
-                float rangeMin = min(kMin, min(min(kNW, kNE), min(kSW, kSE)));
-                float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
-                bool inRange = (kB >= rangeMin && kB <= rangeMax);
-                // rangeMax - rangeMin >= edgeRange >= 0.0625 on every edge pixel.
-                float blendW = clamp(inRange ? (dirGrad / (rangeMax - rangeMin)) : 0.0, pica_post10.y, 1.0);
-                color = mix(color, inRange ? rgbB : rgbA, blendW);
-            } else {
-                // Pure Edge-Only Silhouette Post-AA (subpix = 0.0):
-                // Walks the coherent tangent span along 4x/8x MSAA silhouette edges
-                // without applying any 3x3 lowpass subpixel blur, leaving isolated
-                // 1-pixel interior texture details 100% untouched.
-                float edgeVert = abs(kNW - 2.0 * kN + kNE) +
-                                 2.0 * abs(kW - 2.0 * kM + kE) +
-                                 abs(kSW - 2.0 * kS + kSE);
-                float edgeHorz = abs(kNW - 2.0 * kW + kSW) +
-                                 2.0 * abs(kN - 2.0 * kM + kS) +
-                                 abs(kNE - 2.0 * kE + kSE);
-                bool isHorz = edgeHorz >= edgeVert;
-                float kNeg = isHorz ? kN : kW;
-                float kPos = isHorz ? kS : kE;
-                float gradNeg = abs(kNeg - kM);
-                float gradPos = abs(kPos - kM);
-                bool steepNeg = gradNeg >= gradPos;
-                float gradScaled = 0.25 * max(gradNeg, gradPos);
-                float kLocalAvg = 0.5 * ((steepNeg ? kNeg : kPos) + kM);
-                vec2 normalStep = isHorz ? vec2(0.0, steepNeg ? -pica_clamp.w : pica_clamp.w)
-                                         : vec2(steepNeg ? -pica_clamp.z : pica_clamp.z, 0.0);
-                vec2 tangentStep = isHorz ? vec2(pica_clamp.z, 0.0) : vec2(0.0, pica_clamp.w);
-                vec2 edgeMidUv = baseUv + normalStep * 0.5;
-                float dstN = 0.0;
-                float dstP = 0.0;
-                float endN = 0.0;
-                float endP = 0.0;
-                bool doneN = false;
-                bool doneP = false;
-                // Uniform-bounded 5-step span walk folds the initial +/-1 step
-                // into the loop (avoiding uam unrolling 10 TEX blocks) and breaks
-                // early as soon as both span ends are found.
-                int maxEdgeSteps = int(step(0.0, pica_post10.x)) * 5;
-                for (int stepIdx = 0; stepIdx < maxEdgeSteps; ++stepIdx) {
-                    float inc = (stepIdx < 3) ? 1.0 : ((stepIdx == 3) ? 1.5 : 2.0);
-                    if (!doneN) {
-                        dstN += inc;
-                        endN = dot(SampleClamped(edgeMidUv - tangentStep * dstN).rgb, edgeWeights) - kLocalAvg;
-                        doneN = abs(endN) >= gradScaled;
-                    }
-                    if (!doneP) {
-                        dstP += inc;
-                        endP = dot(SampleClamped(edgeMidUv + tangentStep * dstP).rgb, edgeWeights) - kLocalAvg;
-                        doneP = abs(endP) >= gradScaled;
-                    }
-                    if (doneN && doneP) {
-                        break;
-                    }
+            // Unified FXAA 3.11 Quality perpendicular edge-span smoothing:
+            // - On 1x targets (doFxaa): full strength (1.0) perpendicular span
+            //   search plus optional subpixel smoothing capped by pica_post10.y.
+            // - On MSAA targets (doEdgeAa): pure silhouette-only edge smoothing
+            //   (subpix = 0.0) scaled by pica_post10.x so interior texture
+            //   details stay untouched.
+            // Precompute subpixOffset before the span walk so all 8 neighbor
+            // scalars and edgeRange die before the loop (saving ~8 GPRs -> 75% occ).
+            float subpixOffset = 0.0;
+            if (doFxaa && pica_post10.y > 0.0) {
+                float kAvg = (2.0 * (kN + kS + kW + kE) + (kNW + kNE + kSW + kSE)) * (1.0 / 12.0);
+                float subpix = clamp(abs(kAvg - kM) / max(edgeRange, 0.0625), 0.0, 1.0);
+                float subpixSmooth = (-2.0 * subpix + 3.0) * subpix * subpix;
+                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.5;
+            }
+            float edgeVert = abs(kNW - 2.0 * kN + kNE) +
+                             2.0 * abs(kW - 2.0 * kM + kE) +
+                             abs(kSW - 2.0 * kS + kSE);
+            float edgeHorz = abs(kNW - 2.0 * kW + kSW) +
+                             2.0 * abs(kN - 2.0 * kM + kS) +
+                             abs(kNE - 2.0 * kE + kSE);
+            bool isHorz = edgeHorz >= edgeVert;
+            float kNeg = isHorz ? kN : kW;
+            float kPos = isHorz ? kS : kE;
+            float gradNeg = abs(kNeg - kM);
+            float gradPos = abs(kPos - kM);
+            bool steepNeg = gradNeg >= gradPos;
+            float gradScaled = 0.25 * max(gradNeg, gradPos);
+            float kLocalAvg = 0.5 * ((steepNeg ? kNeg : kPos) + kM);
+            vec2 normalStep = isHorz ? vec2(0.0, steepNeg ? -pica_clamp.w : pica_clamp.w)
+                                     : vec2(steepNeg ? -pica_clamp.z : pica_clamp.z, 0.0);
+            vec2 tangentStep = isHorz ? vec2(pica_clamp.z, 0.0) : vec2(0.0, pica_clamp.w);
+            vec2 edgeMidUv = baseUv + normalStep * 0.5;
+            float dstN = 0.0;
+            float dstP = 0.0;
+            float endN = 0.0;
+            float endP = 0.0;
+            bool doneN = false;
+            bool doneP = false;
+            // Uniform-bounded 5-step span walk folds the initial +/-1 step
+            // into the loop (avoiding uam unrolling 10 TEX blocks) and breaks
+            // early as soon as both span ends are found.
+            int maxEdgeSteps = int(step(0.0, pica_post0.x + pica_post10.x)) * 5;
+            for (int stepIdx = 0; stepIdx < maxEdgeSteps; ++stepIdx) {
+                float inc = (stepIdx < 3) ? 1.0 : ((stepIdx == 3) ? 1.5 : 2.0);
+                if (!doneN) {
+                    dstN += inc;
+                    endN = dot(SampleClamped(edgeMidUv - tangentStep * dstN).rgb, edgeWeights) - kLocalAvg;
+                    doneN = abs(endN) >= gradScaled;
                 }
-                float spanLen = dstN + dstP;
-                float nearEnd = (dstN < dstP) ? endN : endP;
-                bool goodSpan = ((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0);
-                if (goodSpan && spanLen >= 3.0) {
-                    float pixelOffset = 0.5 - min(dstN, dstP) / spanLen;
-                    if (pixelOffset > 0.0) {
-                        color = SampleClamped(baseUv + normalStep * (pixelOffset * pica_post10.x)).rgb;
-                    }
-                    casDelta *= (1.0 - pica_post10.x);
+                if (!doneP) {
+                    dstP += inc;
+                    endP = dot(SampleClamped(edgeMidUv + tangentStep * dstP).rgb, edgeWeights) - kLocalAvg;
+                    doneP = abs(endP) >= gradScaled;
                 }
+                if (doneN && doneP) {
+                    break;
+                }
+            }
+            float spanLen = dstN + dstP;
+            float nearEnd = (dstN < dstP) ? endN : endP;
+            bool goodSpan = ((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0);
+            float minSpan = doFxaa ? 2.0 : 3.0;
+            float pixelOffset = (goodSpan && spanLen >= minSpan)
+                                    ? max(0.0, 0.5 - min(dstN, dstP) / spanLen)
+                                    : 0.0;
+            float finalOffset = max(pixelOffset, subpixOffset);
+            float aaStrength = doFxaa ? 1.0 : pica_post10.x;
+            if (finalOffset > 0.0) {
+                color = SampleClamped(baseUv + normalStep * (finalOffset * aaStrength)).rgb;
+            }
+            if (!doFxaa && goodSpan && spanLen >= 3.0) {
+                casDelta *= (1.0 - pica_post10.x);
             }
         }
         if (!doFxaa && pica_post0.y > 0.0) {

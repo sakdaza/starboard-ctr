@@ -48,9 +48,9 @@ namespace Sm3dlNativeGame {
 // draws/refresh) keeps floor shadows of actors just off screen drawn.
 //
 // Fed once per 60 Hz guest refresh with the running total of captured draws.
-// It looks at the mean over a short window and switches with a wide gap
-// between the two thresholds (220 vs 160 = 37.5%, far wider than the ~14%
-// draws the margin adds) and a minimum hold time, so it cannot flutter.
+// It looks at the mean over a short window and switches with a 2:1 ratio
+// between the two thresholds (220 vs 110) and a minimum hold time so vistas
+// whose 6.5x far-clip doubles draws (~128 -> ~259) never even probe sm=1.
 class CtrShadowMarginGate {
 public:
     static constexpr uint32_t kWindowRefreshes = 8U;
@@ -59,7 +59,7 @@ public:
     static constexpr uint32_t kFlapWindowRefreshes = 180U;
     static constexpr uint32_t kMaxDisableHoldRefreshes = 360U;
     static constexpr float kDisableAboveDrawsPerRefresh = 220.0F;
-    static constexpr float kEnableBelowDrawsPerRefresh = 160.0F;
+    static constexpr float kEnableBelowDrawsPerRefresh = 110.0F;
     static constexpr float kCourseGameplayMinDrawsPerRefresh = 60.0F;
     static constexpr float kFlapLatchFactor = 0.75F;
     // Reduced far-clip expansion cap when a heavy opening vista exceeds the

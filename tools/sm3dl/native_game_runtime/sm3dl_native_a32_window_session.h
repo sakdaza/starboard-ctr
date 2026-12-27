@@ -469,6 +469,9 @@ private:
   Sm3dlNativeGame::NativeLoadCpuBoost loadCpuBoost;
   bool loadCpuBoostApplied = false;
   uint64_t loadCpuBoostSwitches = 0;
+  const std::chrono::steady_clock::time_point *activeHostFrameGuestDeadlinePtr = nullptr;
+  double refreshAuxGuestSeconds = 0.0;
+  bool refreshAuxForegroundSpinYielded = false;
   // Half-step presents (sm3dl_native_half_step.h): two presented pictures per
   // game step while a step does not fit into two display periods.
   Sm3dlNativeGame::NativeHalfStepPresents halfStepPresents;
@@ -506,6 +509,7 @@ private:
   Fast::Renderer3ds::PicaProgramPreparationBackend *programPreparation{};
   bool alwaysAvailablePrograms{};
   std::optional<Sm3dlNativeGame::NativePreparationScreen> preparationScreenStorage;
+  bool preparationScreenHeldLastFrame = false;
   Fast::Sm3dl::TitleRenderBackend *titleRenderBackend{};
   std::shared_ptr<Ship::Gui> gui{};
   Sm3dlNativeGame::NativeA32InputTimeline inputTimeline{};

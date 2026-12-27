@@ -759,6 +759,21 @@ DepthPrepassMode ConfiguredDepthPrepassMode() {
   return mode;
 }
 
+// The tuner belongs to the render thread; the perf line and hitch telemetry
+// read the published atomic snapshot from the game/present threads.
+struct DepthPrepassTunerSnapshot {
+  std::atomic<bool> Initialized{false};
+  std::atomic<uint32_t> State{0};
+  std::atomic<bool> ChosenB{false};
+  std::atomic<uint64_t> Trials{0};
+  std::atomic<uint64_t> ChoicesB{0};
+  std::atomic<uint64_t> Checks{0};
+  std::atomic<uint64_t> ChecksConfirmed{0};
+  std::atomic<double> LastMeanA{0.0};
+  std::atomic<double> LastMeanB{0.0};
+};
+static DepthPrepassTunerSnapshot gDepthPrepassTunerSnapshot;
+
 GpuVariantTuner &DepthPrepassTuner() {
   static GpuVariantTuner tuner([] {
     GpuVariantTuner::Config cfg;
@@ -770,7 +785,14 @@ GpuVariantTuner &DepthPrepassTuner() {
     cfg.TrialPictures = 12U;
     cfg.TrialAbortRegressFraction = 0.12;
     cfg.HoldBSpikeMs = 14.5;
-    return cfg;
+    cfg.StartWithB = StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
+    GpuVariantTuner initial(cfg);
+    gDepthPrepassTunerSnapshot.State.store(
+        static_cast<uint32_t>(initial.CurrentState()), std::memory_order_relaxed);
+    gDepthPrepassTunerSnapshot.ChosenB.store(
+        initial.ChosenB(), std::memory_order_relaxed);
+    gDepthPrepassTunerSnapshot.Initialized.store(true, std::memory_order_release);
+    return initial;
   }());
   return tuner;
 }
@@ -1334,6 +1356,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   }
   size_t primaryInputUpperLcdTransferCount = 0U;
   size_t deferredPrimaryTransferIndex = transfers.size();
+  size_t firstPrimaryInputUpperTransferIndex = transfers.size();
+  bool anyPrimaryInputUpperKnownRingTarget = false;
   if (presentation && !topInTransfers && sample.TopTransfer.InputPhysicalAddress != 0U) {
     for (size_t i = 0U; i < transfers.size(); ++i) {
       if ((mBottomSkip.Active && mBottomSkip.SkipTransfer[i] != 0U) ||
@@ -1345,6 +1369,12 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           !SameTransfer(t, sample.TopTransfer) &&
           t.InputPhysicalAddress == sample.TopTransfer.InputPhysicalAddress &&
           !TransferOutputRead(sample, t)) {
+        if (firstPrimaryInputUpperTransferIndex == transfers.size()) {
+          firstPrimaryInputUpperTransferIndex = i;
+        }
+        if (isUpperSnapshotTarget(MakeSnapshotTarget(t, renderTargetNamespace))) {
+          anyPrimaryInputUpperKnownRingTarget = true;
+        }
         ++primaryInputUpperLcdTransferCount;
         deferredPrimaryTransferIndex = i;
       }
@@ -1594,20 +1624,33 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     // transfers (InputPhysicalAddress != sample.TopTransfer.InputPhysicalAddress),
     // and unpresented secondary right-eye/capture transfers when another upper
     // transfer shares the same color buffer.
+    const bool isFirstUnseenPrimaryRingSlot =
+        !anyPrimaryInputUpperKnownRingTarget &&
+        &transfer >= transfers.data() &&
+        &transfer < transfers.data() + transfers.size() &&
+        static_cast<size_t>(&transfer - transfers.data()) ==
+            firstPrimaryInputUpperTransferIndex;
     const bool isDeferredPrimaryRingUpperTransfer =
         !effectiveTopInTransfers &&
         transfer.InputPhysicalAddress != 0U &&
         transfer.InputPhysicalAddress == effectiveTop.InputPhysicalAddress &&
         (isUpperSnapshotTarget(candidateTarget) ||
-         primaryInputUpperLcdTransferCount == 1U);
+         primaryInputUpperLcdTransferCount == 1U ||
+         isFirstUnseenPrimaryRingSlot);
+    const bool keepOverwrittenSameInputTripleBuffer =
+        effectiveTopInTransfers &&
+        transfer.InputPhysicalAddress != 0U &&
+        transfer.InputPhysicalAddress == effectiveTop.InputPhysicalAddress &&
+        transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx);
     if (presentation && isUpperLcdTransfer &&
         !SameTransfer(transfer, effectiveTop) &&
         !TransferOutputRead(sample, transfer) &&
-        !transferColorOverwrittenLater(transfer, nextDrawPos, nextFillIdx) &&
-        !isDeferredPrimaryRingUpperTransfer) {
-      // Skip non-primary upper LCD transfers (e.g. auxiliary/other-buffer
+        !isDeferredPrimaryRingUpperTransfer &&
+        !keepOverwrittenSameInputTripleBuffer) {
+      // Skip non-primary upper LCD transfers (e.g. auxiliary/right-eye
       // 240x400 transfers that are not presented, not read by any draw, and
-      // not part of a deferred primary upper-LCD ring) so they never allocate
+      // not part of a deferred primary upper-LCD ring) even when later lower
+      // passes overwrite the shared color buffer, so they never allocate
       // unused full-screen DisplayImages or shadow direct 60 FPS scanout.
       return true;
     }
@@ -2110,6 +2153,33 @@ bool Sm3dlPicaPresentationScheduler::HasSnapshot(
          found->second == transfer.CompletionId;
 }
 
+bool Sm3dlPicaPresentationScheduler::HasUncapturedRawCopy(
+    std::span<const Sm3dlPicaDisplayTransferSubmission> transfers,
+    uint64_t renderTargetNamespace) const {
+  for (size_t i = 0U; i < transfers.size(); ++i) {
+    const auto &transfer = transfers[i];
+    if (transfer.Transfer.TextureCopyBytes == 0U) {
+      continue;
+    }
+    bool overwrittenLater = false;
+    for (size_t j = i + 1U; j < transfers.size(); ++j) {
+      if (transfers[j].Transfer.TextureCopyBytes != 0U &&
+          transfers[j].OutputPhysicalAddress ==
+              transfer.OutputPhysicalAddress) {
+        overwrittenLater = true;
+        break;
+      }
+    }
+    if (overwrittenLater) {
+      continue;
+    }
+    if (!HasSnapshot(transfer, renderTargetNamespace)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<uint64_t> Sm3dlPicaPresentationScheduler::LatestSnapshotCompletion(
     const Sm3dlPicaDisplayTransferSubmission &transfer,
     uint64_t renderTargetNamespace) const {
@@ -2202,20 +2272,6 @@ bool Sm3dlPicaLastPictureHad3dDraws() noexcept {
   return gLastPictureHad3dDraws.load(std::memory_order_relaxed);
 }
 
-// The tuner belongs to the render thread; the perf line is written by the
-// game thread. What the line shows is published here after each observation.
-struct DepthPrepassTunerSnapshot {
-  std::atomic<uint32_t> State{0};
-  std::atomic<bool> ChosenB{false};
-  std::atomic<uint64_t> Trials{0};
-  std::atomic<uint64_t> ChoicesB{0};
-  std::atomic<uint64_t> Checks{0};
-  std::atomic<uint64_t> ChecksConfirmed{0};
-  std::atomic<double> LastMeanA{0.0};
-  std::atomic<double> LastMeanB{0.0};
-};
-static DepthPrepassTunerSnapshot gDepthPrepassTunerSnapshot;
-
 bool Sm3dlPicaDepthPrepassDecisionActive() noexcept {
   const int menu = gDepthPrepassMenuMode.load(std::memory_order_relaxed);
   const DepthPrepassMode mode =
@@ -2225,6 +2281,9 @@ bool Sm3dlPicaDepthPrepassDecisionActive() noexcept {
   }
   if (mode == DepthPrepassMode::On) return true;
   if (mode == DepthPrepassMode::Off) return false;
+  if (!gDepthPrepassTunerSnapshot.Initialized.load(std::memory_order_acquire)) {
+    return StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
+  }
   return gDepthPrepassTunerSnapshot.ChosenB.load(std::memory_order_relaxed);
 }
 

@@ -1710,24 +1710,24 @@ int main() {
             gate.Observe(total);
         }
         Require(!gate.Enabled() && gate.Switches() == 1U, "heavy 595-draw/step vista drops the margin");
-        // Without the margin the same view draws ~14% less (~255/refresh): still above 160/refresh.
+        // Without the margin the same view draws ~14% less (~255/refresh): still above 110/refresh.
         run(600U, 255U);
         Require(!gate.Enabled() && gate.Switches() == 1U, "no flutter: the lighter picture does not re-enable it");
         run(16U, 100U);
-        Require(gate.Enabled() && gate.Switches() == 2U, "a light picture re-enables the margin");
+        Require(gate.Enabled() && gate.Switches() == 2U, "a light picture (<110) re-enables the margin");
         // An immediate >220 blow-up aborts in the first full 8-refresh window (well below 60) and tightens the flap latch.
         run(16U, 300U);
         Require(!gate.Enabled() && gate.Switches() == 3U && gate.FlapLatchThreshold() <= 75.5F,
                 "immediate >220 blow-up aborts in 1 window and tightens the flap latch");
-        // While latched at 75.0, 140 stays disabled even past the 180-refresh hold.
-        run(240U, 140U);
+        // While latched at 75.0, 100 stays disabled even past the 180-refresh hold.
+        run(240U, 100U);
         Require(!gate.Enabled() && gate.Switches() == 3U, "latched vista does not re-enable above tightened threshold");
-        // Dropping below 75 re-enables once hold has cleared, and 180 stable refreshes clear the latch back to 160.0.
+        // Dropping below 75 re-enables once hold has cleared, and 180 stable refreshes clear the latch back to 110.0.
         run(16U, 70U);
         Require(gate.Enabled(), "light room below latch re-enables smoothly");
         run(180U, 70U);
         Require(gate.Enabled() && std::fabs(gate.FlapLatchThreshold() - CtrShadowMarginGate::kEnableBelowDrawsPerRefresh) < 1e-4F,
-                "180 stable refreshes clear latch back to default 160.0");
+                "180 stable refreshes clear latch back to default 110.0");
         const uint64_t switchesBefore = gate.Switches();
         // With the margin the same view draws ~14% more (~160->182/refresh): still under 220/refresh.
         run(600U, 182U);
@@ -1749,7 +1749,7 @@ int main() {
         run(16U, 100U);
         Require(!gate.Enabled(), "course entry stays lean during the brief opening hold");
         run(24U, 100U);
-        Require(gate.Enabled(), "light course smoothly re-enables shadow margin after opening hold");
+        Require(gate.Enabled(), "light course (<110) smoothly re-enables shadow margin after opening hold");
         gate.NotifyCourseEntry();
         run(48U, 280U);
         Require(!gate.Enabled(), "heavy opening vista stays lean past the course-entry hold");
@@ -1766,43 +1766,53 @@ int main() {
         run(660U, 45U);
         Require(!gate.Enabled() && gate.Switches() == 0U,
                 "11s low-draw intro (<60 draws/refresh) must not burn course-entry hold or enable sm=1");
-        // Gameplay frame 1 jumps to 128 draws/refresh (or 259 if sm=1 were active): stays sm=0!
-        for (uint32_t i = 0U; i < 16U; ++i) {
-            total += gate.Enabled() ? 259U : 128U;
-            gate.Observe(total);
-            Require(!gate.Enabled(), "gameplay opening frames stay sm=0 after long low-draw intro");
-        }
-
-        // (b) Stationary 5-Castle vista (128 off <-> 259 on): latches cleanly at 128*0.75=96.0
-        // after at most 1 short 8-refresh probe and NEVER oscillates again over 30s (1800 refreshes).
-        uint32_t enabledRefreshes = 0U;
+        // Gameplay frame 1 jumps to 128 draws/refresh (5-Castle): with kEnableBelow=110.0F
+        // (exact 2:1 ratio with 220), 5-Castle NEVER even probes sm=1 (0 switches, 0 enabled refreshes)!
+        uint32_t castleEnabledRefreshes = 0U;
         for (uint32_t i = 0U; i < 1800U; ++i) {
             total += gate.Enabled() ? 259U : 128U;
+            gate.Observe(total);
+            if (gate.Enabled()) {
+                ++castleEnabledRefreshes;
+            }
+        }
+        Require(!gate.Enabled() && gate.Switches() == 0U && castleEnabledRefreshes == 0U,
+                "5-Castle 128<->259 vista stays sm=0 with zero initial probe and zero oscillation");
+
+        // (b) Borderline vista below 110 (100 off <-> 240 on): latches cleanly at 100*0.75=75.0
+        // after at most 1 short 8-refresh probe and NEVER oscillates again over 30s (1800 refreshes).
+        gate.Reset();
+        total = 0U;
+        gate.Observe(total);
+        gate.NotifyCourseEntry();
+        uint32_t enabledRefreshes = 0U;
+        for (uint32_t i = 0U; i < 1800U; ++i) {
+            total += gate.Enabled() ? 240U : 100U;
             gate.Observe(total);
             if (gate.Enabled()) {
                 ++enabledRefreshes;
             }
         }
         Require(!gate.Enabled() && gate.Switches() == 2U && enabledRefreshes <= 8U &&
-                    std::fabs(gate.FlapLatchThreshold() - 96.0F) < 0.5F,
-                "5-Castle 128<->259 vista latches at ~96 draws/refresh after 1 short 8-refresh probe with zero oscillation");
+                    std::fabs(gate.FlapLatchThreshold() - 75.0F) < 0.5F,
+                "borderline 100<->240 vista latches at ~75 draws/refresh after 1 short 8-refresh probe with zero oscillation");
 
-        // (c) Walking from the latched vista to a light room (< 96, e.g. 80 draws/refresh)
-        // re-enables smoothly and clears the latch back to 160 after 180 stable refreshes.
-        run(200U, 80U);
-        Require(gate.Enabled(), "walking into <96 light room re-enables shadow margin");
-        run(180U, 92U);
+        // (c) Walking from the latched vista to a light room (< 75, e.g. 65 draws/refresh)
+        // re-enables smoothly and clears the latch back to 110 after 180 stable refreshes.
+        run(200U, 65U);
+        Require(gate.Enabled(), "walking into <75 light room re-enables shadow margin");
+        run(180U, 80U);
         Require(gate.Enabled() &&
                     std::fabs(gate.FlapLatchThreshold() - CtrShadowMarginGate::kEnableBelowDrawsPerRefresh) < 1e-4F,
-                "180 stable refreshes clear the flap latch back to default 160.0");
+                "180 stable refreshes clear the flap latch back to default 110.0");
 
-        // Flap backoff + latch: 140 off <-> 260 on must never oscillate at 1 Hz.
+        // Flap backoff + latch: 104 off <-> 250 on must never oscillate at 1 Hz.
         gate.Reset();
         total = 0U;
         uint32_t maxConsecutiveDisabled = 0U;
         uint32_t curDisabled = 0U;
         for (uint32_t i = 0U; i < 900U; ++i) {
-            total += gate.Enabled() ? 260U : 140U;
+            total += gate.Enabled() ? 250U : 104U;
             gate.Observe(total);
             if (!gate.Enabled()) {
                 ++curDisabled;
@@ -1813,7 +1823,7 @@ int main() {
         }
         Require(gate.Switches() <= 3U &&
                     maxConsecutiveDisabled >= CtrShadowMarginGate::kMaxDisableHoldRefreshes,
-                "flapping vista (140 off <-> 260 on) latches after one 8-refresh probe and never flaps");
+                "flapping vista (104 off <-> 250 on) latches after one 8-refresh probe and never flaps");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

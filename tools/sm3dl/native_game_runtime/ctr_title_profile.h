@@ -573,6 +573,11 @@ struct CtrTitleProfile {
         // semi-transparent glyphs (e.g. a dimmed counter row) cast a full
         // strength outline over bright backgrounds.
         float OutlineGain = 1.0F;
+        // Optional alternate TargetX trigger: when non-zero and none of the
+        // UpperDrawProbes in this bitmask matched on the current or previous
+        // upper pass, EffectiveLowerTargetX returns AbsentTargetX (e.g. flush
+        // top-right score when a top-screen timer/counter is absent).
+        uint8_t AlignXWhenUpperProbeMask = 0U;
         [[nodiscard]] constexpr bool HasClipRect() const noexcept {
             return ClipRight > ClipLeft && ClipBottom > ClipTop;
         }

@@ -1841,7 +1841,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         !draw.DepthWriteEnabled && !draw.Stencil.Enabled &&
         (!draw.DepthTestEnabled || draw.DepthCompare == Renderer3ds::PicaCompareFunction::Always);
     const bool isLowerPass = Deko3d::IsPicaSharedTargetLowerScreenDraw(
-        draw.FramebufferHeight, draw.ViewportHeight, target.MsaaActive, target.Saw3dDrawSinceClear);
+        draw.FramebufferHeight, draw.ViewportHeight, target.MsaaActive,
+        target.Saw3dDrawSinceClear, target.PresentedSinceLastRearm);
     const bool primaryTopViewport =
         draw.FramebufferHeight > 320U && draw.ViewportHeight > 320.5F;
     if (!isLowerPass && primaryTopViewport &&
@@ -1864,7 +1865,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     if (needFxaaClass && merger.ColorMask != 0U && !isLowerPass) {
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
-            if (Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+            if (primaryTopViewport &&
+                Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
                     target.MsaaSamples, target.MsaaMemory != nullptr,
                     target.MsaaActive || target.MsaaPendingActivation,
                     target.SecondaryLowerScreen, target.RawCopy1xPending,
@@ -3824,12 +3826,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
     if (usePostShader) {
+        const float currentScale = PicaTargetNominalScale(target.Extent);
         const bool fxaaActive = PicaPostFxaaActiveForTarget(
             mFrameFxaaActive, grade, mPostTuning.SharpenStrength,
-            PicaTargetNominalScale(target.Extent), PicaTargetNominalScale(target.Alloc),
+            currentScale, PicaTargetNominalScale(target.Alloc),
             target.MsaaSamples);
         PicaScanoutPostParams post =
             BuildPicaScanoutPostParams(uvParams, fxaaActive, grade, bloomPost, mPostTuning);
+        ApplyPicaDrsCasAttenuation(post, currentScale);
         EnablePicaScanoutPostEdgeAa(post, mPostTuning, target.MsaaSamples);
         if (bloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, bloomPlan);
@@ -4187,6 +4191,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
             fxaaOn, gradeEnabled, mPostTuning.SharpenStrength, currentScale, allocScale);
         PicaScanoutPostParams post =
             BuildPicaScanoutPostParams(uvParams, scanoutFxaaActive, gradeEnabled, scanoutBloomPost, mPostTuning);
+        ApplyPicaDrsCasAttenuation(post, currentScale);
         EnablePicaScanoutPostEdgeAa(post, mPostTuning, display.MsaaResolved ? 2U : 1U);
         if (gradeEnabled && scanoutBloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, scanoutBloomPlan);

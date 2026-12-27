@@ -423,7 +423,13 @@ RunUntilGuestWait(
   }
   const std::chrono::steady_clock::time_point *const runWallDeadline =
       processWallDeadline.has_value() ? &*processWallDeadline : nullptr;
-  const bool yieldOnBackgroundOnly = (deadline == nullptr);
+  // On 30 Hz interpolated titles, yield foreground Run() as soon as only
+  // background loader threads remain ready so pre-stage archive bursts obey
+  // boostLowPriorityThreads()'s 4.5 ms cap. On Native60Hz titles, secondary
+  // and background preloaders are already bounded by secondaryDeadline and
+  // must keep running smoothly ahead of overworld seams.
+  const bool yieldOnBackgroundOnly =
+      (deadline == nullptr) && !StarboardCtr::GetTitleHooks().Native60Hz;
   auto result = process.Run(wholeAotBlockBudget, 1024U, runWallDeadline,
                             yieldOnBackgroundOnly);
   slowGuest();

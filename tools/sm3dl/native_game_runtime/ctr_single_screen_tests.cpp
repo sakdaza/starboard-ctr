@@ -7370,6 +7370,61 @@ void TestCtrWidescreenFilter() {
         const int16_t yCornerWhenXPresent = batchXY.Draws[3].State.Viewport.CornerY;
         Require(xCorner == yCornerWhenXAbsent && yCornerWhenXPresent > xCorner + 20,
                 "Y slot must sit flush at 384 when X is absent and shift cleanly left of X (356) once X unlocks");
+
+        // Fix 9: AlignXWhenUpperProbeMask shifts a lower HUD region to AbsentTargetX
+        // whenever none of its upper probes matched on the current or previous pass
+        // (e.g. flush top-right score when an upper-screen timer is absent).
+        {
+            CtrWidescreenFilter probeAlignFilter(queue, mem, kWide);
+            CtrTitleProfile::UpperDrawProbe timerProbe{};
+            timerProbe.SrcLeft = 320.0F; timerProbe.SrcTop = 0.0F;
+            timerProbe.SrcRight = 400.0F; timerProbe.SrcBottom = 36.0F;
+            timerProbe.MaxDrawWidth = 80.0F; timerProbe.MaxDrawHeight = 36.0F;
+            timerProbe.DepthlessOnly = true;
+            probeAlignFilter.SetUpperDrawProbes(&timerProbe, 1U);
+
+            CtrTitleProfile::LowerHudRegion scoreReg{};
+            scoreReg.SrcLeft = 220.0F; scoreReg.SrcTop = 0.0F;
+            scoreReg.SrcRight = 320.0F; scoreReg.SrcBottom = 36.0F;
+            scoreReg.MaxDrawWidth = 100.0F; scoreReg.MaxDrawHeight = 36.0F;
+            scoreReg.AnchorX = 316.0F; scoreReg.AnchorY = 4.0F;
+            scoreReg.TargetX = 330.0F; scoreReg.TargetY = 8.0F;
+            scoreReg.AbsentTargetX = 388.0F;
+            scoreReg.Scale = 0.75F; scoreReg.WideSide = 1.0F;
+            scoreReg.AlignXWhenUpperProbeMask = 1U;
+            probeAlignFilter.SetLowerHudRegions(&scoreReg, 1U, 1U);
+            probeAlignFilter.SetLowerHudComposeEnabled(true);
+
+            // Frame 1: learn shared lower pass, probe absent.
+            Require(probeAlignFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "palign f1 3d");
+            Require(probeAlignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "palign f1 upper");
+            Require(probeAlignFilter.SubmitDrawPacket(makeLowerRect(240.0F, 6.0F, 312.0F, 26.0F)), "palign f1 score");
+            Require(probeAlignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "palign f1 lower");
+            (void)queue.TakePendingBatch();
+
+            // Frame 2: timer probe absent -> score sits flush at AbsentTargetX=388.
+            Require(probeAlignFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "palign f2 3d");
+            Require(probeAlignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "palign f2 upper");
+            Require(probeAlignFilter.SubmitMemoryFill(colorClear, &deferred), "palign f2 clear");
+            Require(probeAlignFilter.SubmitDrawPacket(makeLowerRect(240.0F, 6.0F, 312.0F, 26.0F)), "palign f2 score");
+            Require(probeAlignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "palign f2 lower");
+            const auto absentBatch = queue.TakePendingBatch();
+            Require(absentBatch.Draws.size() == 2U, "palign f2 draws");
+            const int16_t scoreCornerAbsent = absentBatch.Draws[1].State.Viewport.CornerY;
+
+            // Frame 3: upper timer probe matches -> score shifts left to TargetX=330.
+            Require(probeAlignFilter.SubmitDrawPacket(makeScene3d(80.0F, 80.0F, 320.0F, 180.0F, 0x1F01U)), "palign f3 3d");
+            Require(probeAlignFilter.SubmitDrawPacket(makeUpperOrthoRect(332.0F, 4.0F, 392.0F, 28.0F)), "palign f3 timer");
+            Require(probeAlignFilter.SubmitDisplayTransfer(upperXfer, &deferred), "palign f3 upper");
+            Require(probeAlignFilter.SubmitMemoryFill(colorClear, &deferred), "palign f3 clear");
+            Require(probeAlignFilter.SubmitDrawPacket(makeLowerRect(240.0F, 6.0F, 312.0F, 26.0F)), "palign f3 score");
+            Require(probeAlignFilter.SubmitDisplayTransfer(lowerXfer, &deferred), "palign f3 lower");
+            const auto presentBatch = queue.TakePendingBatch();
+            Require(presentBatch.Draws.size() == 3U, "palign f3 draws");
+            const int16_t scoreCornerPresent = presentBatch.Draws[2].State.Viewport.CornerY;
+            Require(scoreCornerPresent > scoreCornerAbsent + 40,
+                    "AlignXWhenUpperProbeMask must place score flush right (388) when timer absent and shift left (330) when timer present");
+        }
     }
 
     // 15. Title-gated depth-tested ortho widening (WidenDepthTestedOrthoDraws)

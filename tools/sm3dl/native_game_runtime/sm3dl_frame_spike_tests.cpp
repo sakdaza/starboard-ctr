@@ -764,6 +764,32 @@ void TestShouldDrainFullSwapchainOnLock() {
     }
     Require(tracker.Streak() == 0U && tracker.Cooldown() == 0U,
             "non-FIFO-2 DisplayEvent traffic keeps drain tracker completely idle");
+
+    // 4) Cold-boot / hidden-screen drain: when screenHiddenOrBoot == true,
+    //    FIFO-2 drains in kHiddenBootConsecutiveFrames (2) and sets only a
+    //    short kHiddenBootCooldownFrames (3) cooldown instead of trapping the
+    //    tracker for 300 frames into visible gameplay.
+    tracker.Reset();
+    for (uint32_t i = 0U; i < 10U; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 2.0, 0.2, true, true),
+              "healthy FIFO-1 during black boot screen must never trigger drain");
+    }
+    Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 3.0, 2.0, 14.0, false, true),
+            "hidden boot drain waits for 2 consecutive FIFO-2 frames");
+    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 3.0, 2.0, 14.0, false, true) &&
+                tracker.Cooldown() == SwapchainBacklogDrainTracker::kHiddenBootCooldownFrames,
+            "hidden boot FIFO-2 drains on frame 2 with short 3-frame cooldown (no 300-frame trap)");
+    for (uint32_t i = 0U; i < SwapchainBacklogDrainTracker::kHiddenBootCooldownFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.7, 4.9, false, false),
+              "short hidden-boot cooldown suppresses double-drain");
+    }
+    for (uint32_t i = 0U; i + 1U < SwapchainBacklogDrainTracker::kDisplayEventGpuConsecutiveFrames; ++i) {
+      Require(!tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.7, 4.9, false, false),
+              "visible FIFO-2 detection immediately resumes after 3-frame hidden cooldown");
+    }
+    Require(tracker.Observe(true, VsyncClockSource::DisplayEvent, 3U, 0.20, 10.7, 4.9, false, false) &&
+                tracker.Cooldown() == SwapchainBacklogDrainTracker::kDisplayEventCooldownFrames,
+            "visible drain arms full 300-frame cooldown cleanly after an earlier hidden boot drain");
   }
 }
 
@@ -788,10 +814,10 @@ void TestDeko3dPresentFieldsAtTheEnd() {
 
 void TestParsePacerVsyncConfig() {
   double offset = 99.0;
-  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-2.75)) < 1e-9,
-          "absent pacer_vsync defaults on with -2.75 ms pre-vsync offset");
-  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-2.75)) < 1e-9,
-          "empty pacer_vsync defaults on with -2.75 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(false, "", &offset) && std::abs(offset - (-3.0)) < 1e-9,
+          "absent pacer_vsync defaults on with -3.00 ms pre-vsync offset");
+  Require(ParsePacerVsyncConfig(true, " \n", &offset) && std::abs(offset - (-3.0)) < 1e-9,
+          "empty pacer_vsync defaults on with -3.00 ms pre-vsync offset");
   Require(!ParsePacerVsyncConfig(true, "0\n", &offset), "pacer_vsync=0 disables");
   Require(!ParsePacerVsyncConfig(true, " OFF \r\n", &offset), "pacer_vsync=off disables");
   Require(!ParsePacerVsyncConfig(true, "false", &offset), "pacer_vsync=false disables");
@@ -803,10 +829,10 @@ void TestParsePacerVsyncConfig() {
           "pacer_vsync=-8.0 enables at negative lower bound");
   Require(ParsePacerVsyncConfig(true, " 2.5 ", &offset) && std::abs(offset - 2.5) < 1e-9,
           "pacer_vsync=2.5 enables with 2.5 ms positive offset for A/B");
-  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-2.75)) < 1e-9,
-          "below-range negative offset falls back to -2.75 ms");
-  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-2.75)) < 1e-9,
-          "out-of-range positive offset falls back to -2.75 ms");
+  Require(ParsePacerVsyncConfig(true, "-9.0", &offset) && std::abs(offset - (-3.0)) < 1e-9,
+          "below-range negative offset falls back to -3.00 ms");
+  Require(ParsePacerVsyncConfig(true, "99", &offset) && std::abs(offset - (-3.0)) < 1e-9,
+          "out-of-range positive offset falls back to -3.00 ms");
 }
 
 int main(int argc, char **argv) {

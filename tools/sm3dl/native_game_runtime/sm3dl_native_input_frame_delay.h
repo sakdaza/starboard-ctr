@@ -106,6 +106,8 @@ class InputFrameDelay {
     static constexpr double kSoftNearMissMs = 1.50;
     static constexpr double kNearMissMs = kHardNearMissMs;
     static constexpr uint32_t kCooldownPasses = 6U;
+    static constexpr uint32_t kSceneTransitionCooldownPasses = 16U;
+    static constexpr double kDefaultInterpolatedSafetyMarginMs = 2.75;
 
     static constexpr double kRenderMarginMs = 2.5;
     static constexpr double kRenderMinSafeSlackMs = 1.0;
@@ -140,14 +142,27 @@ class InputFrameDelay {
     }
 
     [[nodiscard]] double ActiveCapMsForBucket(CadenceBucket bucket) const noexcept {
-        if (!mUnifiedAdaptiveEnabled) return CapMsForBucket(bucket);
-        return bucket == CadenceBucket::Pair ? kAdaptivePairCapMs : kAdaptiveCapMs;
+        const double base = !mUnifiedAdaptiveEnabled
+                                ? CapMsForBucket(bucket)
+                                : (bucket == CadenceBucket::Pair ? kAdaptivePairCapMs : kAdaptiveCapMs);
+        return std::max(0.0, base - mExtraSafetyMarginMs);
     }
 
     [[nodiscard]] double ActiveTotalCapMsForBucket(CadenceBucket bucket) const noexcept {
-        if (!mUnifiedAdaptiveEnabled) return TotalCapMsForBucket(bucket);
-        return bucket == CadenceBucket::Pair ? kAdaptivePairTotalDelayCapMs
-                                             : kAdaptiveTotalDelayCapMs;
+        const double base = !mUnifiedAdaptiveEnabled
+                                ? TotalCapMsForBucket(bucket)
+                                : (bucket == CadenceBucket::Pair ? kAdaptivePairTotalDelayCapMs
+                                                                 : kAdaptiveTotalDelayCapMs);
+        return std::max(0.0, base - mExtraSafetyMarginMs);
+    }
+
+    void SetExtraSafetyMarginMs(double marginMs) noexcept {
+        mExtraSafetyMarginMs =
+            (std::isfinite(marginMs) && marginMs > 0.0) ? std::min(marginMs, 8.0) : 0.0;
+    }
+
+    [[nodiscard]] double ExtraSafetyMarginMs() const noexcept {
+        return mExtraSafetyMarginMs;
     }
 
     void SetCrossBoundaryEnabled(bool enabled) noexcept {
@@ -367,7 +382,8 @@ class InputFrameDelay {
             extraMargin = kWarmupExtraMarginMs * (remaining / span);
         }
         const double raw = std::clamp(
-            smallest - kMarginMs - extraMargin, 0.0, ActiveCapMsForBucket(bucket));
+            smallest - kMarginMs - extraMargin - mExtraSafetyMarginMs, 0.0,
+            ActiveCapMsForBucket(bucket));
         return std::max(0.0, raw - state.Stage1RenderPenaltyMs);
     }
 
@@ -382,7 +398,8 @@ class InputFrameDelay {
         if (state.RenderCooldown > 0U || state.RenderCount < kWindow) return 0.0;
         const double smallestRender = MinRenderHeadroom(state);
         if (!mUnifiedAdaptiveEnabled) {
-            return std::clamp(smallestRender - kRenderMarginMs, 0.0, kMaxCrossBoundaryMs);
+            return std::clamp(smallestRender - kRenderMarginMs - mExtraSafetyMarginMs,
+                              0.0, kMaxCrossBoundaryMs);
         }
         const double smallestSlack = MinSlack(state);
         const double stage1 = Stage1DelayMs(bucket);
@@ -400,8 +417,18 @@ class InputFrameDelay {
                     std::max(0.0, MinSlack(nonStep) - kAdaptiveBackoffSlackGuardMs));
             }
         }
+        const double endToEndMargin = kAdaptiveEndToEndMarginMs + mExtraSafetyMarginMs;
+        if (mExtraSafetyMarginMs > 0.0) {
+            if (smallestRender <= endToEndMargin) {
+                return 0.0;
+            }
+            const double extraStage2 = std::min(smallestRender - endToEndMargin, maxSafeCross);
+            const double cappedTotal =
+                std::min(stage1 + extraStage2, ActiveTotalCapMsForBucket(bucket));
+            return std::max(0.0, cappedTotal - stage1);
+        }
         const double endToEndBudget =
-            smallestSlack + smallestRender - kAdaptiveEndToEndMarginMs;
+            smallestSlack + smallestRender - endToEndMargin;
         const double unifiedTotal = std::min(
             std::min(endToEndBudget, smallestSlack + maxSafeCross),
             ActiveTotalCapMsForBucket(bucket));
@@ -427,20 +454,21 @@ class InputFrameDelay {
         for (auto& state : mBuckets) {
             state.Count = 0U;
             state.RenderCount = 0U;
-            state.Cooldown = std::max(state.Cooldown, kCooldownPasses);
-            state.RenderCooldown = std::max(state.RenderCooldown, kRenderCooldownPasses);
+            state.Cooldown = std::max(state.Cooldown, kSceneTransitionCooldownPasses);
+            state.RenderCooldown = std::max(state.RenderCooldown, kSceneTransitionCooldownPasses);
             state.Stage1RenderPenaltyMs = 0.0;
             state.Stage1RenderCleanStreak = 0U;
         }
     }
 
     // Returns true when InputFrameDelay must stay cooled and suppressed due to
-    // an active fade/blackout/scene transition or an explicit non-gameplay UI
-    // scene (Title, FileSelect, Menu, Dialog, etc.).
+    // an active fade/blackout/scene transition, cutscene/wipe, or an explicit
+    // non-gameplay UI scene (Title, FileSelect, Menu, Dialog, etc.).
     [[nodiscard]] static constexpr bool ShouldSuppressForVisualState(
         bool upperFadeActive, bool opaqueBlackout, bool sceneTransitionActive,
-        bool nonGameplayUiScene) noexcept {
-        return upperFadeActive || opaqueBlackout || sceneTransitionActive || nonGameplayUiScene;
+        bool nonGameplayUiScene, bool cutsceneOrWipeActive = false) noexcept {
+        return upperFadeActive || opaqueBlackout || sceneTransitionActive ||
+               nonGameplayUiScene || cutsceneOrWipeActive;
     }
 
     // Clears all cadence buckets (e.g. on focus resume or presentation mode switch).
@@ -494,6 +522,7 @@ class InputFrameDelay {
     std::array<BucketState, kBucketCount> mBuckets{};
     bool mCrossBoundaryEnabled = true;
     bool mUnifiedAdaptiveEnabled = false;
+    double mExtraSafetyMarginMs = 0.0;
 };
 
 } // namespace Sm3dlNativeGame
