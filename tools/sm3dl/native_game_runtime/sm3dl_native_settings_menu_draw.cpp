@@ -4233,8 +4233,9 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     float stack = (overlayTopLeft ? 0.0F : bottomHudLift) +
                   (clearOfLeftCorner ? 0.0F : shortcutStackOffset);
     if (!clearOfLeftCorner) {
-        if (state.FpsCounterPosition == 1) stack += hud.PillHeight + hud.Gap;
-        if (state.ClockOverlay && state.FpsCounterPosition != 2) stack += hud.PillHeight + hud.Gap;
+        if (state.FpsCounterPosition == 1 || (state.ClockOverlay && state.FpsCounterPosition != 2)) {
+            stack += hud.PillHeight + hud.Gap;
+        }
         if (state.GpuTime) stack += hud.PillHeight + hud.Gap;
     }
     const float pMinY = overlayTopLeft
@@ -4331,8 +4332,9 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
             shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
             pMinX < shortcutBottomLeftRightX + hud.Gap;
         if (!shiftRightOfBottomLeft || collidesWithShortcut) {
-            if (state.FpsCounterPosition == 1) cornerPillStack += hud.PillHeight + hud.Gap;
-            if (state.ClockOverlay && state.FpsCounterPosition != 2) cornerPillStack += hud.PillHeight + hud.Gap;
+            if (state.FpsCounterPosition == 1 || (state.ClockOverlay && state.FpsCounterPosition != 2)) {
+                cornerPillStack += hud.PillHeight + hud.Gap;
+            }
             if (!state.TheMenu.Open() && state.GpuTime) cornerPillStack += hud.PillHeight + hud.Gap;
         }
         const float stack = SettingsMenu::ComputeStatusToastBottomStack(

@@ -5235,11 +5235,10 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
         const ImVec2 textSz = font != nullptr
                                   ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, text)
                                   : ImVec2(hud.FontSize * 6.0F, hud.FontSize);
+        const bool hasBottomLeftPillRow =
+            (state.FpsCounterPosition == 1) || (state.ClockOverlay && state.FpsCounterPosition != 2);
         const float stackY = (overlayTopLeft ? 0.0F : bottomHudLift) +
-                             (state.FpsCounterPosition == 1 ? (hud.PillHeight + hud.Gap) : 0.0F) +
-                             ((state.ClockOverlay && state.FpsCounterPosition != 2)
-                                  ? (hud.PillHeight + hud.Gap)
-                                  : 0.0F);
+                             (hasBottomLeftPillRow ? (hud.PillHeight + hud.Gap) : 0.0F);
         const float pMinY = overlayTopLeft
             ? std::round(hud.MarginY + stackY)
             : std::round(h - hud.MarginY - stackY - hud.PillHeight);
