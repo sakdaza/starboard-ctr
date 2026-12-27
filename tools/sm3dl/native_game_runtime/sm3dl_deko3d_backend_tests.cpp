@@ -6924,6 +6924,8 @@ int main() {
       using Fast::Renderer3ds::PicaCompositionLayer;
       Require(PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, true, false, false,
                                           PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
+                  PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, false,
+                                              PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
                   PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, true, false,
                                               PicaCompositionDomain::Unknown, PicaCompositionLayer::Unknown, 0U) &&
                   !PicaDrawBlocksMsaaExitSplit(true, false, 0xFU, false, false, true,

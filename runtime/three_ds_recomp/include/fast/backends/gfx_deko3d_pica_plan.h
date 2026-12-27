@@ -4594,10 +4594,10 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
     return (depthOnly || colorMask == 0U) && !depthStencilInert;
 }
 
-// A non-UI draw that writes depth or uses stencil on a bound 3D depth target
-// belongs to the active 3D MSAA depth/stencil pass and must never trigger a
-// mid-frame 3D->2D MSAA exit split (which would leave it and later 3D draws
-// testing against an unresolved 1x DepthView lacking DepthMsaaView contents).
+// A non-UI draw that reads/writes depth or uses stencil on a bound 3D depth
+// target belongs to the active 3D MSAA depth/stencil pass and must never
+// trigger a mid-frame 3D->2D MSAA exit split (which would leave it and later
+// 3D draws testing against an unresolved 1x DepthView lacking DepthMsaaView).
 [[nodiscard]] constexpr bool PicaDrawBlocksMsaaExitSplit(
     bool hasDepthTarget, bool depthOnly, uint8_t colorMask,
     bool depthWriteEnabled, bool stencilEnabled, bool depthStencilInert,
@@ -4609,6 +4609,9 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
         compositionLayer == Renderer3ds::PicaCompositionLayer::Ui ||
         widescreenPlacement == 2U) {
         return false;
+    }
+    if (hasDepthTarget && !depthStencilInert) {
+        return true;
     }
     return PicaDrawRequiresMsaaForDepthOrStencil(
         hasDepthTarget, depthOnly, colorMask, depthWriteEnabled,

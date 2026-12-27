@@ -6719,6 +6719,22 @@ void TestCtrWidescreenFilter() {
                 (void)queue.TakePendingBatch();
                 Require(titleLogoFilter.UpperBottomDialogActive(),
                         "tall bottom-anchored dialog box must still latch UpperBottomDialogActive");
+
+                // Perspective 3D character silhouette pass (DepthTest=1, Compare=Always,
+                // DepthWrite=0) using the active 3D scene camera projection must be tagged
+                // OpaqueWorld so Deko3D never classifies it as 2D UI or exits MSAA mid-scene.
+                CtrWidescreenFilter silFilter(queue, mem, kWide);
+                auto worldMesh = makePacket(-0.5F, -0.5F, 0.5F, 0.5F, true, 400U, true);
+                worldMesh.Registers[0x107U] = 0x1F41U; // DepthTest=1, Compare=LessEqual(4), DepthWrite=1
+                Require(silFilter.SubmitDrawPacket(worldMesh), "silhouette test 3d room");
+                auto silhouettePass = worldMesh;
+                silhouettePass.Registers[0x107U] = 0x0F11U; // DepthTest=1, Compare=Always(1), DepthWrite=0
+                silhouettePass.Registers[0x100U] = 0x0000U; // opaque
+                Require(silFilter.SubmitDrawPacket(silhouettePass), "silhouette always-depth pass");
+                const auto silBatch = queue.TakePendingBatch();
+                Require(silBatch.Draws.size() == 2U &&
+                            silBatch.Draws[1].Packet.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld,
+                        "perspective 3D silhouette pass with DepthCompare=Always must be tagged OpaqueWorld");
             }
         }
     }

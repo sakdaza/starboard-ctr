@@ -2394,9 +2394,18 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     const bool isDepthlessColorOverlay =
         ((depthColorMask & 0x0001U) == 0U) && ((depthColorMask & 0x0F00U) != 0U);
     if (isPerspective) {
-        if (!isDepthlessColorOverlay) {
+        const uint32_t depthCmp = (depthColorMask >> 4U) & 7U;
+        const bool hasEffective3dDepth =
+            ((depthColorMask & 0x0001U) != 0U) &&
+            (depthCmp != 1U || (depthColorMask & 0x1000U) != 0U);
+        bool classifiedAsUi = false;
+        bool matched3dSceneProj = false;
+        if (hasEffective3dDepth) {
             RecordUpper3dSceneProjection(rows.FirstRow, floatUniforms);
-        } else if (!IsUpper3dSceneProjection(rows.FirstRow, floatUniforms)) {
+        } else {
+            matched3dSceneProj = IsUpper3dSceneProjection(rows.FirstRow, floatUniforms);
+        }
+        if (isDepthlessColorOverlay && !matched3dSceneProj) {
             float left = 0.0F, right = 400.0F, top = 0.0F, bottom = 240.0F;
             bool constantW = false;
             if (MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
@@ -2404,6 +2413,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                                          left, right, top, bottom, &constantW,
                                          /*requireConstantW=*/true) &&
                 constantW) {
+                classifiedAsUi = true;
                 if ((!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) &&
                     left <= 6.0F && right >= 394.0F && top <= 6.0F && bottom >= 234.0F) {
                     const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
@@ -2663,6 +2673,31 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             mQueue.SetNextDrawWidescreen(1U, 0.0F);
             mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
                                                  1.0F / mWideFactor);
+        }
+        if (!hasEffective3dDepth && !classifiedAsUi) {
+            // Non-depth-testing 3D world perspective meshes (such as Always-depth
+            // behind-wall character silhouettes, skyboxes, or varying-W decals)
+            // belong to the 3D scene pass, not 2D UI. Tag them as World so the
+            // backend never triggers a mid-scene MSAA exit or 3D->2D post split
+            // before subsequent depth-tested 3D actors render.
+            bool is3dWorldMesh = matched3dSceneProj || isDepthlessColorOverlay;
+            if (!is3dWorldMesh) {
+                float probeL = 0.0F, probeR = 400.0F, probeT = 0.0F, probeB = 240.0F;
+                bool constantW = false;
+                const bool flatConstantW =
+                    MeasureOrthoScreenBounds(registers, shader, floatUniforms, defaultAttrs,
+                                             indexed, pagedRegisters, posInfo,
+                                             probeL, probeR, probeT, probeB, &constantW,
+                                             /*requireConstantW=*/true) &&
+                    constantW;
+                is3dWorldMesh = !flatConstantW;
+            }
+            if (is3dWorldMesh) {
+                const bool blendOn = (registers[0x100U] & 0x0100U) != 0U;
+                mQueue.SetNextDrawCompositionLayer(
+                    blendOn ? Sm3dlPicaCompositionLayer::TransparentWorld
+                            : Sm3dlPicaCompositionLayer::OpaqueWorld);
+            }
         }
         if (!isDepthlessColorOverlay) {
             mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
