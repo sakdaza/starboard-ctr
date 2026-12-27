@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -370,6 +371,15 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     [[nodiscard]] bool InterleavedRightEyeSkipArmed() const noexcept {
         return mInterleavedRightEyeColorPhys != 0U && !mInterleavedRightEyeUnsafe;
     }
+    [[nodiscard]] bool InterleavedRightEyeSkipArmedAtomic() const noexcept {
+        return mInterleavedRightEyeArmedAtomic.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t DroppedRightEyeDrawsAtomic() const noexcept {
+        return mDroppedRightEyeDrawsAtomic.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t InterleavedRightEyeColorPhys() const noexcept {
+        return mInterleavedRightEyeColorPhys;
+    }
     [[nodiscard]] bool InterleavedRightEyeSkipUnsafe() const noexcept {
         return mInterleavedRightEyeUnsafe;
     }
@@ -558,7 +568,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mQueue.DiscardHeldColorFill();
             mHeldFillActive = false;
         }
-        ++mStats.DroppedRightEyeDraws;
+        NoteDroppedRightEyeDraw();
         return true;
     }
 
@@ -1431,18 +1441,130 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     uint32_t mInterleavedRightEyeCandidatePhys = 0U;
     uint8_t mInterleavedRightEyeConfirmStreak = 0U;
     bool mInterleavedRightEyeUnsafe = false;
+    bool mInterleavedRightEyeFromUnpresented = false;
+    bool mLoggedUnpresentedEyeArm = false;
     // True while mInterleavedRightEyeColorPhys holds skipped right-eye state
     // (as opposed to clean Eye-1 depthless scratch/post contents).
     bool mInterleavedRightEyeColorDirty = false;
+    std::atomic<bool> mInterleavedRightEyeArmedAtomic{false};
+    std::atomic<uint64_t> mDroppedRightEyeDrawsAtomic{0U};
     std::array<TaintedRightEyeRange, 8> mTaintedRightEyeRanges{};
     uint8_t mTaintedRightEyeRangeCount = 0U;
-    [[nodiscard]] bool IsCleanInterleavedRightEyeScratchDraw(
-        const std::array<uint32_t, 0x300>& registers) const noexcept {
-        // After Eye 1's LCD transfer has already been submitted, we are strictly
-        // in the sequential right-eye pass and never in an Eye-1 scratch pass.
-        if (mSkippingRightEye) {
-            return false;
+    // Observation state for mono-2D unpresented second upper 3D eye detection
+    // (engines that keep dual-eye rendering active with 3D slider == 0 and
+    // submit only the primary upper LCD transfer).
+    uint32_t mPrimaryUpper3dColorPhys = 0U;
+    uint32_t mPrimaryUpper3dDepthPhys = 0U;
+    uint16_t mPrimaryUpper3dFbW = 0U;
+    uint16_t mPrimaryUpper3dFbH = 0U;
+    uint32_t mLastObservedLowerColorPhys = 0U;
+    uint32_t mLastPresentedLowerColorPhys = 0U;
+    uint32_t mUnpresentedEyeCandidatePhys = 0U;
+    uint8_t mUnpresentedEyeConfirmStreak = 0U;
+    uint32_t mFrameUnpresentedEyeColorPhys = 0U;
+    uint32_t mFrameUnpresentedEyeDepthPhys = 0U;
+    uint32_t mFrameUnpresentedEyeDepthDraws = 0U;
+    bool mFrameUnpresentedEyeDirty = false;
+    bool mFrameUnpresentedEyeSampled = false;
+    bool mFrameUnpresentedEyeAmbiguous = false;
+    bool mFrameUnpresentedEyePresented = false;
+    uint32_t mLastFrameUnpresentedEyeColorPhys = 0U;
+    std::array<TaintedRightEyeRange, 8> mObsCandidateTaintedRanges{};
+    uint8_t mObsCandidateTaintedRangeCount = 0U;
+
+    [[nodiscard]] static uint32_t FramebufferColorBytes(
+        const std::array<uint32_t, 0x300>& registers, uint32_t fbW, uint32_t fbH) noexcept {
+        // GPUREG_COLORBUFFER_FORMAT (0x117 bits 16..18): 0=RGBA8 (4B), 1=RGB8 (3B), else 16-bit (2B).
+        const uint32_t fmt = (registers[0x117U] >> 16U) & 7U;
+        const uint32_t bpp = (fmt == 0U) ? 4U : ((fmt == 1U) ? 3U : 2U);
+        const uint64_t bytes = uint64_t{fbW} * uint64_t{fbH} * bpp;
+        return bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(bytes);
+    }
+    void NoteDroppedRightEyeDraw() noexcept {
+        ++mStats.DroppedRightEyeDraws;
+        mDroppedRightEyeDrawsAtomic.store(mStats.DroppedRightEyeDraws, std::memory_order_relaxed);
+    }
+    static void AddRangeToArray(std::array<TaintedRightEyeRange, 8>& ranges, uint8_t& count,
+                                uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < count; ++i) {
+            if (ranges[i].Begin == begin && ranges[i].End == end) {
+                return;
+            }
         }
+        if (count < ranges.size()) {
+            ranges[count++] = {begin, end};
+        }
+    }
+    static void ClearOverlappingFromArray(std::array<TaintedRightEyeRange, 8>& ranges, uint8_t& count,
+                                          uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U || count == 0U) return;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        uint8_t kept = 0U;
+        for (uint8_t i = 0U; i < count; ++i) {
+            const auto& r = ranges[i];
+            if (!(begin < r.End && r.Begin < end)) {
+                ranges[kept++] = r;
+            }
+        }
+        count = kept;
+    }
+    [[nodiscard]] static bool OverlapsRangeArray(const std::array<TaintedRightEyeRange, 8>& ranges,
+                                                 uint8_t count, uint32_t begin, uint32_t size) noexcept {
+        if (begin == 0U || size == 0U || count == 0U) return false;
+        const uint64_t end64 = uint64_t{begin} + size;
+        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
+        for (uint8_t i = 0U; i < count; ++i) {
+            const auto& r = ranges[i];
+            if (begin < r.End && r.Begin < end) return true;
+        }
+        return false;
+    }
+    void AddObsCandidateTaintedRange(uint32_t begin, uint32_t size) noexcept {
+        AddRangeToArray(mObsCandidateTaintedRanges, mObsCandidateTaintedRangeCount, begin, size);
+    }
+    void ClearObsCandidateTaintedOverlapping(uint32_t begin, uint32_t size) noexcept {
+        ClearOverlappingFromArray(mObsCandidateTaintedRanges, mObsCandidateTaintedRangeCount, begin, size);
+    }
+    [[nodiscard]] bool OverlapsObsCandidateTainted(uint32_t begin, uint32_t size) const noexcept {
+        return OverlapsRangeArray(mObsCandidateTaintedRanges, mObsCandidateTaintedRangeCount, begin, size);
+    }
+    void ResetFrameUnpresentedEyeObservation(bool clearObsTaint) noexcept {
+        mFrameUnpresentedEyeColorPhys = 0U;
+        mFrameUnpresentedEyeDepthPhys = 0U;
+        mFrameUnpresentedEyeDepthDraws = 0U;
+        mFrameUnpresentedEyeDirty = false;
+        mFrameUnpresentedEyeSampled = false;
+        mFrameUnpresentedEyeAmbiguous = false;
+        mFrameUnpresentedEyePresented = false;
+        if (clearObsTaint) {
+            mLastFrameUnpresentedEyeColorPhys = 0U;
+            mObsCandidateTaintedRangeCount = 0U;
+        }
+    }
+    void ArmInterleavedRightEyeSkip(uint32_t colorPhys, bool fromUnpresented,
+                                    uint32_t depthPhys = 0U) noexcept {
+        mInterleavedRightEyeColorPhys = colorPhys;
+        mInterleavedRightEyeColorDirty = false;
+        mInterleavedRightEyeFromUnpresented = fromUnpresented;
+        mInterleavedRightEyeArmedAtomic.store(colorPhys != 0U && !mInterleavedRightEyeUnsafe,
+                                              std::memory_order_relaxed);
+        mUnpresentedEyeCandidatePhys = 0U;
+        mUnpresentedEyeConfirmStreak = 0U;
+        ResetFrameUnpresentedEyeObservation(/*clearObsTaint=*/true);
+        if (fromUnpresented && !mLoggedUnpresentedEyeArm) {
+            mLoggedUnpresentedEyeArm = true;
+            std::fprintf(stderr,
+                         "SM3DL_WIDESCREEN_FILTER armed unpresented right-eye skip color=0x%08x depth=0x%08x\n",
+                         colorPhys, depthPhys);
+        }
+    }
+    [[nodiscard]] bool IsCleanDepthlessScratchDrawFor(
+        const std::array<uint32_t, 0x300>& registers, uint32_t targetColorPhys, bool targetDirty,
+        const std::array<TaintedRightEyeRange, 8>& taintedRanges, uint8_t taintedCount) const noexcept {
         // Depth test (0x107 bit 0) and depth write (0x107 bit 12) must both be off.
         if ((registers[0x107U] & 0x1001U) != 0U) {
             return false;
@@ -1452,27 +1574,37 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
         if (texEnable == 0U) {
             return false;
         }
-        // Blend (0x100 bit 8): if mInterleavedRightEyeColorPhys currently holds
-        // skipped right-eye contents, only an unblended overwrite transitions it
-        // cleanly back to Eye-1 scratch state. Subsequent depthless draws in the
-        // same clean scratch pass may blend once dirty is false.
+        // Blend (0x100 bit 8): if the target currently holds dirty right-eye
+        // contents, only an unblended overwrite transitions it cleanly back to
+        // Eye-1 scratch state. Once clean, subsequent depthless draws may blend.
         const bool blendEnabled = (registers[0x100U] & 0x0100U) != 0U;
-        if (mInterleavedRightEyeColorDirty && blendEnabled) {
+        if (targetDirty && blendEnabled) {
             return false;
         }
-        // Reject any draw sampling mInterleavedRightEyeColorPhys or a tainted range.
+        // Reject any draw sampling targetColorPhys itself or a tainted range.
         constexpr std::array<uint16_t, 3> kTexAddrRegs{0x085U, 0x095U, 0x09DU};
         for (size_t u = 0U; u < kTexAddrRegs.size(); ++u) {
             if ((texEnable & (1U << u)) == 0U) {
                 continue;
             }
             const uint32_t texPhys = (registers[kTexAddrRegs[u]] & 0x0FFFFFFFU) * 8U;
-            if (texPhys == mInterleavedRightEyeColorPhys ||
-                OverlapsTaintedRightEye(texPhys, 16U)) {
+            if (texPhys == targetColorPhys ||
+                OverlapsRangeArray(taintedRanges, taintedCount, texPhys, 16U)) {
                 return false;
             }
         }
         return true;
+    }
+    [[nodiscard]] bool IsCleanInterleavedRightEyeScratchDraw(
+        const std::array<uint32_t, 0x300>& registers) const noexcept {
+        // After Eye 1's LCD transfer has already been submitted, we are strictly
+        // in the sequential right-eye pass and never in an Eye-1 scratch pass.
+        if (mSkippingRightEye) {
+            return false;
+        }
+        return IsCleanDepthlessScratchDrawFor(registers, mInterleavedRightEyeColorPhys,
+                                              mInterleavedRightEyeColorDirty,
+                                              mTaintedRightEyeRanges, mTaintedRightEyeRangeCount);
     }
     // Shared between ShouldDropDrawEarly and PrepareDraw so both paths always
     // agree on draw disposition and mInterleavedRightEyeColorDirty. Idempotent
@@ -1490,50 +1622,28 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             return false;
         }
         mInterleavedRightEyeColorDirty = true;
-        ++mStats.DroppedRightEyeDraws;
+        NoteDroppedRightEyeDraw();
         return true;
     }
     void AddTaintedRightEyeRange(uint32_t begin, uint32_t size) noexcept {
-        if (begin == 0U || size == 0U) return;
-        const uint64_t end64 = uint64_t{begin} + size;
-        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
-        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
-            if (mTaintedRightEyeRanges[i].Begin == begin && mTaintedRightEyeRanges[i].End == end) {
-                return;
-            }
-        }
-        if (mTaintedRightEyeRangeCount < mTaintedRightEyeRanges.size()) {
-            mTaintedRightEyeRanges[mTaintedRightEyeRangeCount++] = {begin, end};
-        }
+        AddRangeToArray(mTaintedRightEyeRanges, mTaintedRightEyeRangeCount, begin, size);
     }
     void ClearTaintedRightEyeOverlapping(uint32_t begin, uint32_t size) noexcept {
-        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return;
-        const uint64_t end64 = uint64_t{begin} + size;
-        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
-        uint8_t kept = 0U;
-        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
-            const auto& r = mTaintedRightEyeRanges[i];
-            if (!(begin < r.End && r.Begin < end)) {
-                mTaintedRightEyeRanges[kept++] = r;
-            }
-        }
-        mTaintedRightEyeRangeCount = kept;
+        ClearOverlappingFromArray(mTaintedRightEyeRanges, mTaintedRightEyeRangeCount, begin, size);
     }
     [[nodiscard]] bool OverlapsTaintedRightEye(uint32_t begin, uint32_t size) const noexcept {
-        if (begin == 0U || size == 0U || mTaintedRightEyeRangeCount == 0U) return false;
-        const uint64_t end64 = uint64_t{begin} + size;
-        const uint32_t end = end64 > 0xFFFFFFFFULL ? 0xFFFFFFFFU : static_cast<uint32_t>(end64);
-        for (uint8_t i = 0U; i < mTaintedRightEyeRangeCount; ++i) {
-            const auto& r = mTaintedRightEyeRanges[i];
-            if (begin < r.End && r.Begin < end) return true;
-        }
-        return false;
+        return OverlapsRangeArray(mTaintedRightEyeRanges, mTaintedRightEyeRangeCount, begin, size);
     }
     void DisarmInterleavedRightEyeSkip(bool markUnsafe) noexcept {
         mInterleavedRightEyeColorPhys = 0U;
         mInterleavedRightEyeCandidatePhys = 0U;
         mInterleavedRightEyeConfirmStreak = 0U;
         mInterleavedRightEyeColorDirty = false;
+        mInterleavedRightEyeFromUnpresented = false;
+        mInterleavedRightEyeArmedAtomic.store(false, std::memory_order_relaxed);
+        mUnpresentedEyeCandidatePhys = 0U;
+        mUnpresentedEyeConfirmStreak = 0U;
+        ResetFrameUnpresentedEyeObservation(/*clearObsTaint=*/true);
         if (!markUnsafe) {
             mTaintedRightEyeRangeCount = 0U;
         } else {

@@ -456,6 +456,320 @@ void TestInterleavedRightEyeFilterSkip() {
                     wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeColorDirty(),
                 "case(c): standard interleaved stereo keeps only Eye 1 + Lower and stays ARMED");
     }
+
+    // Wave 6A Test A: Mono-2D unpresented second upper 3D eye + clean Eye-1
+    // scratch reuse (ONLY 1 upper LCD transfer per frame, C1 -> LCD_L).
+    // Frames 1..3 observe safely -> Frame 3's primary Upper transfer arms C2 ->
+    // Frames 4..5 keep Eye-1 scratch (C2 -> S1 -> C1) 100% intact while
+    // dropping 100% of Eye-2's 3D draws (C2, D2), raw copy (C2 -> T2), bloom
+    // downsample (T2 -> T3), and Eye-2 post pass.
+    {
+        constexpr uint32_t kDepth2Off = 0x002C0000U;
+        constexpr uint32_t kEye1ScratchCopyOff = 0x00340000U;
+        constexpr uint32_t kEye2CopyOff = 0x00300000U;
+        constexpr uint32_t kEye2BloomOff = 0x00380000U;
+
+        const auto makeDrawWithDepth = [&](uint32_t colorOff, uint32_t depthOff, bool isLower,
+                                           bool depthOn, bool blendOn, uint32_t tex0Off) {
+            auto pkt = makeDraw(colorOff, isLower, depthOn, blendOn, tex0Off);
+            pkt.Registers[0x11CU] = (kPhysicalBase + depthOff) / 8U;
+            return pkt;
+        };
+
+        Sm3dlNativePicaSubmissionQueue q(view, true);
+        q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+        CtrWidescreenFilter wf(q, view, 4.0F / 3.0F);
+        wf.SetFilterSkipsRightEye(true);
+
+        const auto eye13d = makeDrawWithDepth(kEye1Off, kDepthOff, false, true, false, UINT32_MAX);
+        const auto eye1ScratchOpaque = makeDrawWithDepth(kEye2Off, kDepthOff, false, false, false, kStaticTexOff);
+        const auto eye1ScratchBlended = makeDrawWithDepth(kEye2Off, kDepthOff, false, false, true, kStaticTexOff);
+        const auto eye1PostFromScratch = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kEye1ScratchCopyOff);
+        const auto lowerOnSharedC1 = makeDrawWithDepth(kEye1Off, kDepthOff, true, false, true, kStaticTexOff);
+        const auto eye23d = makeDrawWithDepth(kEye2Off, kDepth2Off, false, true, false, UINT32_MAX);
+        const auto eye2PostFromBloom = makeDrawWithDepth(kEye2Off, kDepth2Off, false, false, false, kEye2BloomOff);
+        Sm3dlPicaDisplayTransfer lowerSharedXfer = makeLowerXfer();
+        lowerSharedXfer.InputAddress = kGuestBase + kEye1Off;
+
+        for (int frame = 1; frame <= 5; ++frame) {
+            const uint64_t droppedBefore = wf.Stats().DroppedRightEyeDraws;
+            bool earlyDropped = false;
+            bool suppressed = false;
+
+            // 1. Eye 1 3D pass into (C1, D1).
+            Require(submitViaFrontend(wf, eye13d, &earlyDropped) && !earlyDropped,
+                    "wave6a(A): Eye 1 3D draw must pass");
+
+            // 2. Eye 1 depthless bloom scratch into C2 -> raw copy C2 -> S1 -> sampled back into C1.
+            Require(submitViaFrontend(wf, eye1ScratchOpaque, &earlyDropped) && !earlyDropped,
+                    "wave6a(A): Eye 1 unblended scratch draw into C2 must pass");
+            Require(submitViaFrontend(wf, eye1ScratchBlended, &earlyDropped) && !earlyDropped,
+                    "wave6a(A): Eye 1 blended scratch draw into C2 must pass");
+            suppressed = false;
+            Require(wf.SubmitDisplayTransfer(
+                        makeRawCopy(kEye2Off, kEye1ScratchCopyOff, 240U * 400U * 4U, 480U | (32U << 16U)),
+                        nullptr, &err, &suppressed) &&
+                        !suppressed,
+                    "wave6a(A): Eye 1 clean scratch raw copy C2->S1 must not be suppressed");
+            Require(submitViaFrontend(wf, eye1PostFromScratch, &earlyDropped) && !earlyDropped,
+                    "wave6a(A): Eye 1 sampling clean S1 must pass");
+
+            // 3. Lower pass (240x320 sharing C1) + Lower LCD transfer.
+            Require(submitViaFrontend(wf, lowerOnSharedC1, &earlyDropped) && !earlyDropped,
+                    "wave6a(A): Lower draw must pass");
+            suppressed = false;
+            Require(wf.SubmitDisplayTransfer(lowerSharedXfer, nullptr, &err, &suppressed) && !suppressed,
+                    "wave6a(A): Lower LCD transfer must pass");
+
+            // 4. Unpresented Eye 2 3D pass: 8 depth-tested draws into (C2, D2 != D1)
+            //    + raw copy C2->T2 + bloom downsample T2->T3 + Eye 2 post sampling T3.
+            for (int d = 0; d < 8; ++d) {
+                Require(submitViaFrontend(wf, eye23d, &earlyDropped), "wave6a(A): Eye 2 3D draw");
+                if (frame <= 3) {
+                    Require(!earlyDropped, "wave6a(A): observation frames 1..3 must not drop Eye 2 yet");
+                } else {
+                    Require(earlyDropped, "wave6a(A): armed frames 4..5 must drop all Eye 2 3D draws early");
+                }
+            }
+            suppressed = false;
+            Require(wf.SubmitDisplayTransfer(
+                        makeRawCopy(kEye2Off, kEye2CopyOff, 240U * 400U * 4U, 480U | (32U << 16U)),
+                        nullptr, &err, &suppressed),
+                    "wave6a(A): Eye 2 raw copy C2->T2");
+            Require(frame <= 3 ? !suppressed : suppressed,
+                    "wave6a(A): Eye 2 raw copy C2->T2 must suppress once armed");
+
+            suppressed = false;
+            Require(wf.SubmitDisplayTransfer(makeBloomDownsample(kEye2CopyOff, kEye2BloomOff),
+                                             nullptr, &err, &suppressed),
+                    "wave6a(A): Eye 2 bloom downsample T2->T3");
+            Require(frame <= 3 ? !suppressed : suppressed,
+                    "wave6a(A): Eye 2 bloom downsample T2->T3 must suppress once armed");
+
+            Require(submitViaFrontend(wf, eye2PostFromBloom, &earlyDropped), "wave6a(A): Eye 2 post draw");
+            Require(frame <= 3 ? !earlyDropped : earlyDropped,
+                    "wave6a(A): Eye 2 post sampling tainted T3 must drop once armed");
+
+            // 5. ONLY ONE upper LCD transfer (C1 -> LCD_L, NO C2 -> LCD_R!).
+            suppressed = false;
+            Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, &suppressed) &&
+                        !suppressed,
+                    "wave6a(A): primary upper LCD transfer C1->LCD_L must pass");
+
+            const auto batch = q.TakePendingBatch();
+            if (frame < 3) {
+                Require(!wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe() &&
+                            wf.InterleavedRightEyeColorPhys() == 0U,
+                        "wave6a(A): frames 1..2 stay observing without arming or false-disarming");
+            } else if (frame == 3) {
+                Require(wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeSkipArmedAtomic() &&
+                            !wf.InterleavedRightEyeSkipUnsafe() &&
+                            wf.InterleavedRightEyeColorPhys() == kPhysicalBase + kEye2Off &&
+                            !wf.InterleavedRightEyeColorDirty(),
+                        "wave6a(A): frame 3 primary upper transfer must arm C2 cleanly");
+            } else {
+                // Armed frames 4..5: exactly 5 live draws (Eye 1 3D, 2x Eye 1 scratch,
+                // Eye 1 post, Lower) and 3 live transfers (C2->S1, Lower LCD, Eye 1 LCD).
+                // All 9 Eye-2 draws (8x 3D + 1x post) and both Eye-2 transfers dropped!
+                Require(batch.Draws.size() == 5U,
+                        "wave6a(A): armed mono-2D frame must keep only the 5 Eye-1/scratch/Lower draws");
+                Require(batch.DisplayTransfers.size() == 3U,
+                        "wave6a(A): armed mono-2D frame must keep only C2->S1, Lower LCD, and Eye 1 LCD");
+                Require(wf.Stats().DroppedRightEyeDraws == droppedBefore + 9U &&
+                            wf.DroppedRightEyeDrawsAtomic() == wf.Stats().DroppedRightEyeDraws,
+                        "wave6a(A): all 9 Eye-2 draws must be accounted in DroppedRightEyeDraws and atomic counter");
+                Require(wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe() &&
+                            !wf.InterleavedRightEyeColorDirty(),
+                        "wave6a(A): armed mono-2D frame must stay ARMED and reset dirty on Eye 1 upper transfer");
+            }
+        }
+
+        // Sub-case A2: Eye 1 and Eye 2 share the SAME temp copy address (S1 == T2)
+        // AND Eye 1 also overwrites T3 via a clean unblended PICA draw before sampling it.
+        // Verifies prior-frame Eye-2 taint clears cleanly in both observation and armed modes.
+        {
+            Sm3dlNativePicaSubmissionQueue q2(view, true);
+            q2.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+            CtrWidescreenFilter wf2(q2, view, 4.0F / 3.0F);
+            wf2.SetFilterSkipsRightEye(true);
+
+            const auto eye1PostFromSharedT2 = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kEye2CopyOff);
+            const auto eye1CleanDrawIntoT3 = makeDrawWithDepth(kEye2BloomOff, kDepthOff, false, false, false, kStaticTexOff);
+            const auto eye1PostFromT3 = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kEye2BloomOff);
+            for (int frame = 1; frame <= 5; ++frame) {
+                bool earlyDropped = false;
+                bool suppressed = false;
+                Require(submitViaFrontend(wf2, eye13d, &earlyDropped) && !earlyDropped, "wave6a(A2): eye1 3D");
+                Require(submitViaFrontend(wf2, eye1ScratchOpaque, &earlyDropped) && !earlyDropped, "wave6a(A2): scratch");
+                Require(wf2.SubmitDisplayTransfer(
+                            makeRawCopy(kEye2Off, kEye2CopyOff, 240U * 400U * 4U, 480U | (32U << 16U)),
+                            nullptr, &err, &suppressed) && !suppressed,
+                        "wave6a(A2): Eye 1 clean raw copy into shared T2 must pass");
+                Require(submitViaFrontend(wf2, eye1PostFromSharedT2, &earlyDropped) && !earlyDropped,
+                        "wave6a(A2): Eye 1 sampling clean shared T2 must pass");
+                Require(submitViaFrontend(wf2, eye1CleanDrawIntoT3, &earlyDropped) && !earlyDropped,
+                        "wave6a(A2): Eye 1 clean unblended draw into shared T3 must clear prior taint");
+                Require(submitViaFrontend(wf2, eye1PostFromT3, &earlyDropped) && !earlyDropped,
+                        "wave6a(A2): Eye 1 sampling freshly-overwritten T3 must pass");
+                for (int d = 0; d < 8; ++d) {
+                    Require(submitViaFrontend(wf2, eye23d, &earlyDropped), "wave6a(A2): eye2 3D");
+                    Require(frame <= 3 ? !earlyDropped : earlyDropped, "wave6a(A2): eye2 3D drop state");
+                }
+                Require(wf2.SubmitDisplayTransfer(
+                            makeRawCopy(kEye2Off, kEye2CopyOff, 240U * 400U * 4U, 480U | (32U << 16U)),
+                            nullptr, &err, &suppressed),
+                        "wave6a(A2): eye2 copy");
+                Require(frame <= 3 ? !suppressed : suppressed, "wave6a(A2): eye2 copy suppression");
+                Require(wf2.SubmitDisplayTransfer(makeBloomDownsample(kEye2CopyOff, kEye2BloomOff),
+                                                  nullptr, &err, &suppressed),
+                        "wave6a(A2): eye2 bloom");
+                Require(frame <= 3 ? !suppressed : suppressed, "wave6a(A2): eye2 bloom suppression");
+                Require(wf2.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, &suppressed) &&
+                            !suppressed,
+                        "wave6a(A2): upper LCD");
+                (void)q2.TakePendingBatch();
+            }
+            Require(wf2.InterleavedRightEyeSkipArmed() && !wf2.InterleavedRightEyeSkipUnsafe() &&
+                        wf2.Stats().DroppedRightEyeDraws == 16U,
+                    "wave6a(A2): shared temp buffer reuse across Eye 1 and Eye 2 must arm and stay armed");
+        }
+    }
+
+    // Wave 6A Test B: Real sampled offscreen 240x400 3D RTT safety negative
+    // tests + non-qualifying candidate guards.
+    {
+        constexpr uint32_t kDepth2Off = 0x002C0000U;
+        constexpr uint32_t kDepth3Off = 0x002E0000U;
+        constexpr uint32_t kAltRttOff = 0x00180000U;
+        constexpr uint32_t kRttCopyOff = 0x00300000U;
+        constexpr uint32_t kRttBloomOff = 0x00380000U;
+
+        const auto makeDrawWithDepth = [&](uint32_t colorOff, uint32_t depthOff, bool isLower,
+                                           bool depthOn, bool blendOn, uint32_t tex0Off) {
+            auto pkt = makeDraw(colorOff, isLower, depthOn, blendOn, tex0Off);
+            pkt.Registers[0x11CU] = (kPhysicalBase + depthOff) / 8U;
+            return pkt;
+        };
+
+        // B1: Eye 1 directly samples C2 after C2's depth-tested pass -> NEVER arms, marks unsafe!
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+            CtrWidescreenFilter wf(q, view, 4.0F / 3.0F);
+            wf.SetFilterSkipsRightEye(true);
+
+            const auto eye13d = makeDrawWithDepth(kEye1Off, kDepthOff, false, true, false, UINT32_MAX);
+            const auto rtt3d = makeDrawWithDepth(kEye2Off, kDepth2Off, false, true, false, UINT32_MAX);
+            const auto eye1SamplesC2 = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kEye2Off);
+            for (int f = 0; f < 4; ++f) {
+                Require(wf.SubmitDrawPacket(eye13d, &err), "wave6a(B1): eye1");
+                for (int d = 0; d < 8; ++d) {
+                    Require(wf.SubmitDrawPacket(rtt3d, &err), "wave6a(B1): rtt3d");
+                }
+                Require(wf.SubmitDrawPacket(eye1SamplesC2, &err), "wave6a(B1): eye1 samples C2");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, nullptr),
+                        "wave6a(B1): upper xfer");
+                (void)q.TakePendingBatch();
+            }
+            Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeColorPhys() == 0U &&
+                        wf.InterleavedRightEyeSkipUnsafe() && wf.Stats().DroppedRightEyeDraws == 0U,
+                    "wave6a(B1): real sampled 240x400 3D RTT (direct sample) must NEVER arm and must mark unsafe");
+        }
+
+        // B2: Eye 1 samples raw copy + downsampled chain from C2 -> NEVER arms, marks unsafe!
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+            CtrWidescreenFilter wf(q, view, 4.0F / 3.0F);
+            wf.SetFilterSkipsRightEye(true);
+
+            const auto eye13d = makeDrawWithDepth(kEye1Off, kDepthOff, false, true, false, UINT32_MAX);
+            const auto rtt3d = makeDrawWithDepth(kEye2Off, kDepth2Off, false, true, false, UINT32_MAX);
+            const auto eye1SamplesT3 = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kRttBloomOff);
+            for (int f = 0; f < 4; ++f) {
+                Require(wf.SubmitDrawPacket(eye13d, &err), "wave6a(B2): eye1");
+                for (int d = 0; d < 8; ++d) {
+                    Require(wf.SubmitDrawPacket(rtt3d, &err), "wave6a(B2): rtt3d");
+                }
+                Require(wf.SubmitDisplayTransfer(makeRawCopy(kEye2Off, kRttCopyOff, 240U * 400U * 4U),
+                                                 nullptr, &err, nullptr),
+                        "wave6a(B2): C2->T2");
+                Require(wf.SubmitDisplayTransfer(makeBloomDownsample(kRttCopyOff, kRttBloomOff),
+                                                 nullptr, &err, nullptr),
+                        "wave6a(B2): T2->T3");
+                Require(wf.SubmitDrawPacket(eye1SamplesT3, &err), "wave6a(B2): eye1 samples T3");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, nullptr),
+                        "wave6a(B2): upper xfer");
+                (void)q.TakePendingBatch();
+            }
+            Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeColorPhys() == 0U &&
+                        wf.InterleavedRightEyeSkipUnsafe() && wf.Stats().DroppedRightEyeDraws == 0U,
+                    "wave6a(B2): real sampled 240x400 3D RTT (via copy/downsample) must NEVER arm and must mark unsafe");
+        }
+
+        // B3: 1-frame delayed RTT sample (Frame 1 renders C2->T2, Frame 2 samples T2 before overwrite) -> NEVER arms!
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+            CtrWidescreenFilter wf(q, view, 4.0F / 3.0F);
+            wf.SetFilterSkipsRightEye(true);
+
+            const auto eye13d = makeDrawWithDepth(kEye1Off, kDepthOff, false, true, false, UINT32_MAX);
+            const auto rtt3d = makeDrawWithDepth(kEye2Off, kDepth2Off, false, true, false, UINT32_MAX);
+            const auto eye1SamplesT2 = makeDrawWithDepth(kEye1Off, kDepthOff, false, false, true, kRttCopyOff);
+            for (int f = 0; f < 4; ++f) {
+                if (f > 0) {
+                    Require(wf.SubmitDrawPacket(eye1SamplesT2, &err), "wave6a(B3): delayed sample of T2");
+                }
+                Require(wf.SubmitDrawPacket(eye13d, &err), "wave6a(B3): eye1");
+                for (int d = 0; d < 8; ++d) {
+                    Require(wf.SubmitDrawPacket(rtt3d, &err), "wave6a(B3): rtt3d");
+                }
+                Require(wf.SubmitDisplayTransfer(makeRawCopy(kEye2Off, kRttCopyOff, 240U * 400U * 4U),
+                                                 nullptr, &err, nullptr),
+                        "wave6a(B3): C2->T2");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, nullptr),
+                        "wave6a(B3): upper xfer");
+                (void)q.TakePendingBatch();
+            }
+            Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeColorPhys() == 0U &&
+                        wf.InterleavedRightEyeSkipUnsafe() && wf.Stats().DroppedRightEyeDraws == 0U,
+                    "wave6a(B3): 1-frame-delayed RTT sample must NEVER arm and must mark unsafe");
+        }
+
+        // B4: Ambiguous (two distinct unpresented 240x400 3D targets in same frame) or < 8 depth draws -> NEVER arms!
+        {
+            Sm3dlNativePicaSubmissionQueue q(view, true);
+            q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+            CtrWidescreenFilter wf(q, view, 4.0F / 3.0F);
+            wf.SetFilterSkipsRightEye(true);
+
+            const auto eye13d = makeDrawWithDepth(kEye1Off, kDepthOff, false, true, false, UINT32_MAX);
+            const auto candA = makeDrawWithDepth(kEye2Off, kDepth2Off, false, true, false, UINT32_MAX);
+            const auto candB = makeDrawWithDepth(kAltRttOff, kDepth3Off, false, true, false, UINT32_MAX);
+            for (int f = 0; f < 4; ++f) {
+                Require(wf.SubmitDrawPacket(eye13d, &err), "wave6a(B4): eye1");
+                for (int d = 0; d < 8; ++d) Require(wf.SubmitDrawPacket(candA, &err), "wave6a(B4): candA");
+                for (int d = 0; d < 8; ++d) Require(wf.SubmitDrawPacket(candB, &err), "wave6a(B4): candB");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, nullptr),
+                        "wave6a(B4): upper xfer");
+                (void)q.TakePendingBatch();
+            }
+            Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeColorPhys() == 0U,
+                    "wave6a(B4): ambiguous dual unpresented candidates must NEVER arm");
+
+            // Too few depth draws (< 8): must not arm.
+            for (int f = 0; f < 4; ++f) {
+                Require(wf.SubmitDrawPacket(eye13d, &err), "wave6a(B4-few): eye1");
+                for (int d = 0; d < 7; ++d) Require(wf.SubmitDrawPacket(candA, &err), "wave6a(B4-few): candA");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEye1Off, kLcdOut1Off), nullptr, &err, nullptr),
+                        "wave6a(B4-few): upper xfer");
+                (void)q.TakePendingBatch();
+            }
+            Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeColorPhys() == 0U,
+                    "wave6a(B4-few): fewer than 8 depth-tested draws must NEVER arm");
+        }
+    }
 }
 } // namespace
 

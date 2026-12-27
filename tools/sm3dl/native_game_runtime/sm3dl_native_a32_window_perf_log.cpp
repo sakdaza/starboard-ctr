@@ -110,10 +110,25 @@ void NativeA32WindowSession::FlushPeriodicPerfLog(Fast::GfxRenderingAPI &api) {
                << " gx_hold_refreshes=" << (gx.HoldRefreshes - windowGx.HoldRefreshes)
                << " gx_hold_early=" << (gx.EarlyReleases - windowGx.EarlyReleases);
           {
+            static uint64_t windowFilterRightEyeDropped = 0U;
             const auto &eye = rightEyeSkip.GetStats();
             const auto &wf = widescreenFrustum.GetStats();
-            perf << " right_eye_skip=" << (eye.Skipping ? 1 : 0) << " right_eye_writes=" << eye.Writes
+            const bool filterEyeArmed =
+                widescreenFilterStorage.has_value() &&
+                widescreenFilterStorage->InterleavedRightEyeSkipArmedAtomic();
+            const uint64_t filterEyeDropped =
+                widescreenFilterStorage.has_value()
+                    ? widescreenFilterStorage->DroppedRightEyeDrawsAtomic()
+                    : 0ULL;
+            const uint64_t filterEyeDroppedDelta =
+                filterEyeDropped >= windowFilterRightEyeDropped
+                    ? (filterEyeDropped - windowFilterRightEyeDropped)
+                    : filterEyeDropped;
+            windowFilterRightEyeDropped = filterEyeDropped;
+            perf << " right_eye_skip=" << ((eye.Skipping || filterEyeArmed) ? 1 : 0)
+                 << " right_eye_writes=" << eye.Writes
                  << " right_eye_scans=" << eye.Scans
+                 << " filter_right_eye_dropped=" << filterEyeDroppedDelta
                  << " shadow_margin=" << (shadowMarginGate.Enabled() ? 1 : 0)
                  << " shadow_margin_draws=" << shadowMarginGate.LastMeanDraws()
                  << " shadow_margin_switches=" << shadowMarginGate.Switches()
