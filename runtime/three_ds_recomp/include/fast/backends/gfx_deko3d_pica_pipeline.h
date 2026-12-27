@@ -2917,4 +2917,81 @@ inline void ApplyPicaDrsCasAttenuation(PicaScanoutPostParams& params, float curr
                                      currentNominalScale, allocNominalScale);
 }
 
+// ---- Clean-room analytical SMAA 1x (3-pass morphological AA) ----------------
+
+inline constexpr uint32_t kPicaSmaaDefaultMaxSearchSteps = 12U;
+inline constexpr float kPicaSmaaDefaultEdgeThreshold = 0.08F;
+
+// Shared UBO layout for scanout_smaa_{edge,weight,blend}_fsh.glsl (std140, 64 B).
+struct PicaSmaaPassParams {
+    PicaScanoutUvParams Uv;
+    float MaxCoordX = 0.0F;      // contentW - 1
+    float MaxCoordY = 0.0F;      // contentH - 1
+    float MaxSearchSteps = 12.0F;
+    float EdgeThreshold = 0.08F;
+};
+static_assert(sizeof(PicaSmaaPassParams) == 64U && sizeof(PicaSmaaPassParams) <= 256U);
+
+[[nodiscard]] constexpr PicaSmaaPassParams BuildPicaSmaaPassParams(
+    const PicaScanoutUvParams& uvParams, uint32_t contentW, uint32_t contentH,
+    uint32_t maxSearchSteps = kPicaSmaaDefaultMaxSearchSteps,
+    float edgeThreshold = kPicaSmaaDefaultEdgeThreshold) noexcept {
+    PicaSmaaPassParams out{};
+    out.Uv = uvParams;
+    out.MaxCoordX = contentW > 0U ? static_cast<float>(contentW - 1U) : 0.0F;
+    out.MaxCoordY = contentH > 0U ? static_cast<float>(contentH - 1U) : 0.0F;
+    out.MaxSearchSteps = static_cast<float>(std::clamp<uint32_t>(maxSearchSteps, 1U, 32U));
+    out.EdgeThreshold = std::clamp(edgeThreshold, 0.01F, 0.5F);
+    return out;
+}
+
+// Activation predicate for clean-room analytical SMAA 1x: runs strictly on 1x
+// targets when SMAA mode is selected, shaders are loaded, and the frame is not
+// a solid blackout wipe. Returns false for Off, FXAA, 2x MSAA, and 4x MSAA so
+// SMAA targets are never allocated (0 B VRAM) and passes never execute (0 ms).
+[[nodiscard]] constexpr bool ShouldUsePicaSmaa(bool smaaFrameActive, uint8_t targetMsaaSamples,
+                                               bool skipBlackoutPostFx, bool smaaShadersReady) noexcept {
+    return smaaFrameActive && targetMsaaSamples <= 1U && !skipBlackoutPostFx && smaaShadersReady;
+}
+
+[[nodiscard]] constexpr bool ShouldAllocatePicaSmaaTargets(bool smaaFrameActive, uint8_t targetMsaaSamples,
+                                                           bool skipBlackoutPostFx,
+                                                           bool smaaShadersReady) noexcept {
+    return ShouldUsePicaSmaa(smaaFrameActive, targetMsaaSamples, skipBlackoutPostFx, smaaShadersReady);
+}
+
+// CPU reference mirror of EvalTrapezoid() in scanout_smaa_weight_fsh.glsl for
+// host-side mathematical verification across Flat, L-shape, Z-step, and U-shape spans.
+struct PicaSmaaTrapezoidWeights {
+    float PosSide = 0.0F;
+    float NegSide = 0.0F;
+};
+
+[[nodiscard]] constexpr PicaSmaaTrapezoidWeights EvaluatePicaSmaaTrapezoidWeights(
+    float dL, float dR, int sL, int sR) noexcept {
+    const float len = dL + dR + 1.0F;
+    const float mid = 0.5F * len;
+    const float invMid = 1.0F / (mid > 0.5F ? mid : 0.5F);
+    const float u0 = dL;
+    const float u1 = dL + 1.0F;
+
+    const float uL1 = u1 < mid ? u1 : mid;
+    const float lenL = (uL1 - u0) > 0.0F ? (uL1 - u0) : 0.0F;
+    const float yL0 = std::clamp(1.0F - u0 * invMid, 0.0F, 1.0F);
+    const float yL1 = std::clamp(1.0F - uL1 * invMid, 0.0F, 1.0F);
+    const float wL = 0.25F * (yL0 + yL1) * lenL;
+
+    const float uR0 = u0 > mid ? u0 : mid;
+    const float lenR = (u1 - uR0) > 0.0F ? (u1 - uR0) : 0.0F;
+    const float yR0 = std::clamp((uR0 - mid) * invMid, 0.0F, 1.0F);
+    const float yR1 = std::clamp((u1 - mid) * invMid, 0.0F, 1.0F);
+    const float wR = 0.25F * (yR0 + yR1) * lenR;
+
+    const float fSL = static_cast<float>(sL);
+    const float fSR = static_cast<float>(sR);
+    const float wPos = (fSL > 0.0F ? fSL : 0.0F) * wL + (fSR > 0.0F ? fSR : 0.0F) * wR;
+    const float wNeg = (-fSL > 0.0F ? -fSL : 0.0F) * wL + (-fSR > 0.0F ? -fSR : 0.0F) * wR;
+    return {std::clamp(wPos, 0.0F, 0.5F), std::clamp(wNeg, 0.0F, 0.5F)};
+}
+
 } // namespace Fast::Deko3d

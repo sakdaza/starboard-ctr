@@ -4530,38 +4530,56 @@ int main() {
                     "Deko3dMsaaFooterNote must match exact concise per-mode copy");
         }
 
-        // 2. Unified Anti-aliasing row (Off / FXAA / 2x MSAA / 4x MSAA) + Performance sub-page + Code Patch.
+        // 2. Unified Anti-aliasing row (Off / FXAA / SMAA / 2x MSAA / 4x MSAA) + Performance sub-page + Code Patch.
         namespace Ab = Fast::PicaAbCycle;
+        Require(ParsePostAaConfigMode(std::nullopt) == 1U &&
+                    ParsePostAaConfigMode(std::string_view("0")) == 0U &&
+                    ParsePostAaConfigMode(std::string_view("off")) == 0U &&
+                    ParsePostAaConfigMode(std::string_view("1")) == 1U &&
+                    ParsePostAaConfigMode(std::string_view("fxaa")) == 1U &&
+                    ParsePostAaConfigMode(std::string_view("2")) == 2U &&
+                    ParsePostAaConfigMode(std::string_view("smaa")) == 2U &&
+                    ParsePostAaConfigMode(std::string_view("SMAA1x")) == 2U,
+                "ParsePostAaConfigMode parses absent/0/1/2/fxaa/smaa cleanly");
         Require(ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 0U, true) == 1 &&
                     ParseAntiAliasingMenuIndex(std::string_view("0"), std::nullopt, 0U, true) == 0 &&
                     ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("0"), 0U, true) == 1 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("2"), 0U, true) == 2 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("4"), 0U, true) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("2"), 0U, false) == 2 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("4"), 0U, false) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 4U, true) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 2U, true) == 2 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, true) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, false) == 2,
-                "ParseAntiAliasingMenuIndex preserves 100% backwards compatibility with config/fxaa, config/deko3d_msaa, and title defaults");
-        for (int aaIdx = 0; aaIdx <= 3; ++aaIdx) {
+                    ParseAntiAliasingMenuIndex(std::string_view("2"), std::string_view("0"), 0U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("smaa"), std::nullopt, 0U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("2"), 0U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("4"), 0U, true) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("2"), 0U, false) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("4"), 0U, false) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 4U, true) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 2U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, true) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, false) == 3,
+                "ParseAntiAliasingMenuIndex preserves 100% backwards compatibility with config/fxaa (0/1/2), config/deko3d_msaa, and title defaults");
+        for (int aaIdx = 0; aaIdx <= 4; ++aaIdx) {
             const auto files = AntiAliasingConfigFilesForIndex(aaIdx);
             const int rt = ParseAntiAliasingMenuIndex(
                 files.FxaaFileText.has_value() ? std::optional<std::string_view>(*files.FxaaFileText) : std::nullopt,
                 files.Deko3dMsaaFileText.has_value() ? std::optional<std::string_view>(*files.Deko3dMsaaFileText) : std::nullopt,
                 0U, true);
-            Require(rt == aaIdx, "unified Anti-aliasing menu index round-trips cleanly through config/fxaa + config/deko3d_msaa");
+            Require(rt == aaIdx, "unified 5-option Anti-aliasing menu index round-trips cleanly through config/fxaa + config/deko3d_msaa");
         }
+        Require(AntiAliasingDeko3dPostAaOverrideForIndex(0) == 0 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(1) == 1 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(2) == 2 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(3) == 0 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(4) == 0,
+                "AntiAliasingDeko3dPostAaOverrideForIndex maps Off/FXAA/SMAA/2x/4x cleanly");
         Require(AntiAliasingDeko3dMsaaOverrideForIndex(0) == 0 &&
                     AntiAliasingDeko3dMsaaOverrideForIndex(1) == 0 &&
-                    AntiAliasingDeko3dMsaaOverrideForIndex(2) == 2 &&
-                    AntiAliasingDeko3dMsaaOverrideForIndex(3) == 4,
-                "AntiAliasingDeko3dMsaaOverrideForIndex maps Off/FXAA/2x/4x cleanly");
+                    AntiAliasingDeko3dMsaaOverrideForIndex(2) == 0 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(3) == 2 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(4) == 4,
+                "AntiAliasingDeko3dMsaaOverrideForIndex maps Off/FXAA/SMAA/2x/4x cleanly");
         {
-            // Verify exact FXAA CycleState XOR across all 4 boot states x 4 target states!
+            // Verify exact FXAA CycleState XOR across all 5 boot states x 5 target states!
             for (const bool bootFxaaOn : {false, true}) {
-                for (int bootIdx = 0; bootIdx <= 3; ++bootIdx) {
-                    if (bootIdx == 0 && bootFxaaOn) continue;
+                for (int bootIdx = 0; bootIdx <= 4; ++bootIdx) {
+                    if ((bootIdx == 0 || bootIdx == 2) && bootFxaaOn) continue;
                     if (bootIdx == 1 && !bootFxaaOn) continue;
                     const uint32_t msaaBit = bootFxaaOn ? Ab::kFxaa : 0U;
                     Row r;
@@ -4569,6 +4587,7 @@ int main() {
                     r.Label = "Anti-aliasing";
                     r.Values = {{"Off", std::string("0"), 0U},
                                 {"FXAA", std::string("1"), Ab::kFxaa},
+                                {"SMAA", std::string("2"), 0U},
                                 {"2x MSAA", std::string("2"), msaaBit},
                                 {"4x MSAA", std::string("4"), msaaBit}};
                     r.Configured = r.Current = bootIdx;
@@ -4580,6 +4599,9 @@ int main() {
                     (void)m.SetRowValue("fxaa", 1);
                     Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == true,
                             "unified AA -> FXAA always resolves FXAA to true regardless of boot state");
+                    (void)m.SetRowValue("fxaa", 2);
+                    Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == false,
+                            "unified AA -> SMAA always resolves FXAA to false regardless of boot state");
                 }
             }
         }
@@ -4605,6 +4627,7 @@ int main() {
                 aa.Values = {
                     {"Off", std::string("0"), 0U},
                     {"FXAA", std::string("1"), Ab::kFxaa},
+                    {"SMAA", std::string("2"), 0U},
                     {"2x MSAA", std::string("2"), 0U},
                     {"4x MSAA", std::string("4"), 0U},
                 };
@@ -4690,11 +4713,23 @@ int main() {
             Require(FormatGraphicsSubPageSummary(menu) == "FXAA",
                     "unified AA FXAA reports FXAA in Graphics summary");
             (void)menu.SetRowValue("fxaa", 2);
+            Require(FormatGraphicsSubPageSummary(menu) == "SMAA",
+                    "unified AA SMAA reports SMAA in Graphics summary");
+            (void)menu.SetRowValue("fxaa", 3);
             Require(FormatGraphicsSubPageSummary(menu) == "2x MSAA",
                     "unified AA 2x MSAA reports 2x MSAA in Graphics summary");
-            (void)menu.SetRowValue("fxaa", 3);
+            (void)menu.SetRowValue("fxaa", 4);
             Require(FormatGraphicsSubPageSummary(menu) == "4x MSAA",
                     "unified AA 4x MSAA reports 4x MSAA in Graphics summary");
+            // Verify Display > Graphics still fits with zero scrollbar (7 rows <= 7 viewport cap).
+            size_t graphicsRows = 0U;
+            for (const Row& r : menu.Rows()) {
+                if (!r.Hidden && r.Category == "Display" && r.SubPage == "graphics") {
+                    ++graphicsRows;
+                }
+            }
+            Require(graphicsRows == 7U,
+                    "Display > Graphics keeps exact 7 rows with 5-option unified AA (zero scrollbar)");
 
             // Performance sub-page placement and live summary tokens.
             Require(menu.Find("subpage_performance") != nullptr &&
@@ -4866,11 +4901,13 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 17> kWave2c1Keys{
+            constexpr std::array<const char*, 19> kWave2c1Keys{
                 "Anti-aliasing",
+                "SMAA",
                 "2x MSAA",
                 "4x MSAA",
                 "FXAA: fast smooth edges. MSAA: crisp 3D edges, higher GPU load.",
+                "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.",
                 "Performance",
                 "Handheld GPU and RAM clock profiles",
                 "Handheld GPU",
@@ -4893,6 +4930,10 @@ int main() {
                     Require(std::string_view(tr).find('&') == std::string_view::npos,
                             (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
                 }
+                Require(std::string_view(TranslateUiText(
+                            "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.", lang)) !=
+                            "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.",
+                        (std::string("smaa aa footer untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText("Texture compression cache", lang)) !=
                             "Texture compression cache",
                         (std::string("texcache label untranslated for ") + lang).c_str());

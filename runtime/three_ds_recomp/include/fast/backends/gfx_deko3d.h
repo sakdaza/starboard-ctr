@@ -83,6 +83,10 @@ inline std::atomic<int8_t>& LiveDeko3dMsaaModeOverrideValue() noexcept {
     static std::atomic<int8_t> mode{-1};
     return mode;
 }
+inline std::atomic<int8_t>& LiveDeko3dPostAaModeOverrideValue() noexcept {
+    static std::atomic<int8_t> mode{-1};
+    return mode;
+}
 struct DynamicAtlasSubTileState {
     std::mutex Mutex;
     std::atomic<uint64_t> Revision{0U};
@@ -343,6 +347,16 @@ inline void SetLiveDeko3dMsaaModeOverride(int8_t mode) noexcept {
 
 [[nodiscard]] inline int8_t LiveDeko3dMsaaModeOverride() noexcept {
     return detail::LiveDeko3dMsaaModeOverrideValue().load(std::memory_order_acquire);
+}
+
+// Live runtime override set by the in-game Settings menu for 1x Post AA
+// (-1 = untouched since boot, 0 = Off, 1 = FXAA, 2 = SMAA).
+inline void SetLiveDeko3dPostAaModeOverride(int8_t mode) noexcept {
+    detail::LiveDeko3dPostAaModeOverrideValue().store(mode, std::memory_order_release);
+}
+
+[[nodiscard]] inline int8_t LiveDeko3dPostAaModeOverride() noexcept {
+    return detail::LiveDeko3dPostAaModeOverrideValue().load(std::memory_order_acquire);
 }
 
 // Registers (or replaces) title-agnostic sub-tile HD pack compositing rules

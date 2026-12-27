@@ -883,11 +883,10 @@ std::vector<Row> MakeRows() {
         const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
 
-        // Unified Anti-aliasing row (Off / FXAA / 2x MSAA / 4x MSAA), backed by
+        // Unified Anti-aliasing row (Off / FXAA / SMAA / 2x MSAA / 4x MSAA), backed by
         // config/fxaa + config/deko3d_msaa for 100% backwards compatibility.
-        // Assign bootFxaaOn's CycleState to the MSAA options so MenuBits() stays
-        // 0 at boot and toggling between any AA mode and Off/FXAA flips Ab::kFxaa
-        // cleanly relative to Deko3D's boot-time mFxaa.
+        // Live mode switches propagate directly via SetLiveDeko3dPostAaModeOverride
+        // and SetLiveDeko3dMsaaModeOverride, while CycleState keeps Ab::kFxaa in sync.
         {
             const auto& titleHooks = StarboardCtr::GetTitleHooks();
             const auto fxaaText = ReadSetting("fxaa", "SM3DL_FXAA");
@@ -911,6 +910,7 @@ std::vector<Row> MakeRows() {
             aaRow.Values = {
                 {"Off", std::string("0"), 0U},
                 {"FXAA", std::string("1"), Ab::kFxaa},
+                {"SMAA", std::string("2"), 0U},
                 {"2x MSAA", std::string("2"), msaaCycleBit},
                 {"4x MSAA", std::string("4"), msaaCycleBit},
             };
@@ -3298,6 +3298,7 @@ void Apply(State& state, const Change& change) {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "fxaa") {
+        Fast::Deko3d::SetLiveDeko3dPostAaModeOverride(AntiAliasingDeko3dPostAaOverrideForIndex(row.Current));
         Fast::Deko3d::SetLiveDeko3dMsaaModeOverride(AntiAliasingDeko3dMsaaOverrideForIndex(row.Current));
         if (!state.ConfigDirectory.empty()) {
             const auto files = AntiAliasingConfigFilesForIndex(row.Current);

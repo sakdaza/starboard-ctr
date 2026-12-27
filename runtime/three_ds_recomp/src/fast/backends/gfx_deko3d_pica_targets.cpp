@@ -800,6 +800,7 @@ void PicaTargets::RetireCopySurface(uint64_t identity) {
 void PicaTargets::Reset(bool preserveDisplays) noexcept {
     DestroyBloom(false);
     DestroyAo(false);
+    DestroySmaa(false);
     uint64_t carriedBytes = 0U;
     if (!preserveDisplays) {
         for (auto& [key, target] : mCarriedRttTargets) {
@@ -1511,6 +1512,125 @@ bool PicaTargets::EnsureAo(uint32_t width, uint32_t height) {
     CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mAo.Bytes, bytes);
     Log("targets: half-res AO image %ux%u RGBA16F (%llu KiB)", width, height,
         static_cast<unsigned long long>(mAo.Bytes >> 10));
+    return true;
+}
+
+void PicaTargets::DestroySmaa(bool retire) noexcept {
+    if (retire) {
+        if (mSmaa.EdgesMemory != nullptr || mSmaa.EdgesSlot < PicaResources::kMaxImages) {
+            mRetired.push_back({{mSmaa.EdgesMemory, {}}, mSmaa.EdgesSlot, mFrame});
+        }
+        if (mSmaa.WeightsMemory != nullptr || mSmaa.WeightsSlot < PicaResources::kMaxImages) {
+            mRetired.push_back({{mSmaa.WeightsMemory, {}}, mSmaa.WeightsSlot, mFrame});
+        }
+    } else {
+        if (mSmaa.EdgesMemory != nullptr) {
+            dkMemBlockDestroy(mSmaa.EdgesMemory);
+        }
+        if (mSmaa.WeightsMemory != nullptr) {
+            dkMemBlockDestroy(mSmaa.WeightsMemory);
+        }
+        if (mResources != nullptr) {
+            mResources->FreeImageSlot(mSmaa.EdgesSlot);
+            mResources->FreeImageSlot(mSmaa.WeightsSlot);
+        }
+    }
+    mSmaa.EdgesMemory = nullptr;
+    mSmaa.EdgesSlot = PicaResources::kMaxImages;
+    mSmaa.WeightsMemory = nullptr;
+    mSmaa.WeightsSlot = PicaResources::kMaxImages;
+    ReleasePicaGroupBytes(mStats.LiveTargetBytes, mSmaa.Bytes);
+    mSmaa.Width = 0U;
+    mSmaa.Height = 0U;
+}
+
+void PicaTargets::ReleaseSmaaIfAllocated() noexcept {
+    if (mSmaa.Allocated()) {
+        DestroySmaa(true);
+    }
+}
+
+bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
+    if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
+        return false;
+    }
+    if (mSmaa.Ready(width, height)) {
+        return true;
+    }
+    DestroySmaa(true);
+    // Keep both SMAA working surfaces strictly uncompressed (kDefaultRenderFlags)
+    // and cleared on creation for Tegra X1 Maxwell cross-pass ROP -> TEX safety.
+    ImagePlacement edgesPlacement{
+        MakeLayout(mDevice->Handle(), DkImageFormat_RG8_Unorm, kDefaultRenderFlags, width, height)};
+    ImagePlacement weightsPlacement{
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, width, height)};
+    uint64_t edgesBytes = 0U;
+    uint64_t weightsBytes = 0U;
+    if (!Place({&edgesPlacement}, edgesBytes) || !Place({&weightsPlacement}, weightsBytes)) {
+        ++mStats.Failures;
+        return false;
+    }
+    const uint32_t edgesSlot = mResources->AllocateImageSlot();
+    const uint32_t weightsSlot = mResources->AllocateImageSlot();
+    DkMemBlock edgesMem =
+        (edgesSlot < PicaResources::kMaxImages && weightsSlot < PicaResources::kMaxImages)
+            ? mDevice->MakeBlock(static_cast<uint32_t>(edgesBytes),
+                                 DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "smaa edges")
+            : nullptr;
+    DkMemBlock weightsMem =
+        (edgesMem != nullptr)
+            ? mDevice->MakeBlock(static_cast<uint32_t>(weightsBytes),
+                                 DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "smaa weights")
+            : nullptr;
+    if (edgesMem == nullptr || weightsMem == nullptr) {
+        if (edgesMem != nullptr) {
+            dkMemBlockDestroy(edgesMem);
+        }
+        if (weightsMem != nullptr) {
+            dkMemBlockDestroy(weightsMem);
+        }
+        mResources->FreeImageSlot(edgesSlot);
+        mResources->FreeImageSlot(weightsSlot);
+        if (mStats.Failures++ < 10U) {
+            Log("targets: no memory or slot for %ux%u SMAA working images", width, height);
+        }
+        return false;
+    }
+    mSmaa.EdgesMemory = edgesMem;
+    mSmaa.EdgesSlot = edgesSlot;
+    dkImageInitialize(&mSmaa.EdgesImage, &edgesPlacement.Layout, edgesMem, edgesPlacement.Offset);
+    dkImageViewDefaults(&mSmaa.EdgesView, &mSmaa.EdgesImage);
+    mResources->WriteImageDescriptor(edgesSlot, mSmaa.EdgesImage);
+
+    mSmaa.WeightsMemory = weightsMem;
+    mSmaa.WeightsSlot = weightsSlot;
+    dkImageInitialize(&mSmaa.WeightsImage, &weightsPlacement.Layout, weightsMem, weightsPlacement.Offset);
+    dkImageViewDefaults(&mSmaa.WeightsView, &mSmaa.WeightsImage);
+    mResources->WriteImageDescriptor(weightsSlot, mSmaa.WeightsImage);
+
+    mSmaa.Width = width;
+    mSmaa.Height = height;
+    if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
+        BindTargetMsaaState(cmd, 1U);
+        const DkScissor scissor = {0, 0, width, height};
+        dkCmdBufSetScissors(cmd, 0, &scissor, 1);
+        const DkImageView* edgesRt[] = {&mSmaa.EdgesView};
+        dkCmdBufBindRenderTargets(cmd, edgesRt, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        const DkImageView* weightsRt[] = {&mSmaa.WeightsView};
+        dkCmdBufBindRenderTargets(cmd, weightsRt, 1, nullptr);
+        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+        mDevice->ClearRenderTargetDirty();
+        mDevice->ClearCompressedTargetDirty();
+    }
+    const uint64_t totalBytes = edgesBytes + weightsBytes;
+    CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mSmaa.Bytes, totalBytes);
+    Log("targets: smaa %ux%u RG8+RGBA8 (%llu KiB)", width, height,
+        static_cast<unsigned long long>(mSmaa.Bytes >> 10));
     return true;
 }
 

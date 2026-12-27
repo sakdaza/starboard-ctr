@@ -1975,19 +1975,20 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
 // Pure helpers for the unified Anti-aliasing row in Display > Graphics:
 //   0 = Off     (config/fxaa="0", config/deko3d_msaa="0")
 //   1 = FXAA    (config/fxaa="1", config/deko3d_msaa="0")
-//   2 = 2x MSAA (config/fxaa="0", config/deko3d_msaa="2")
-//   3 = 4x MSAA (config/fxaa="0", config/deko3d_msaa="4")
+//   2 = SMAA    (config/fxaa="2", config/deko3d_msaa="0")
+//   3 = 2x MSAA (config/fxaa="0", config/deko3d_msaa="2")
+//   4 = 4x MSAA (config/fxaa="0", config/deko3d_msaa="4")
 struct AntiAliasingConfigFiles {
     std::optional<std::string> FxaaFileText;
     std::optional<std::string> Deko3dMsaaFileText;
 };
 
 inline constexpr const char* kAntiAliasingFooterNote =
-    "FXAA: fast smooth edges. MSAA: crisp 3D edges, higher GPU load.";
+    "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.";
 
-[[nodiscard]] inline bool ParseFxaaConfigEnabled(std::optional<std::string_view> fxaaText) noexcept {
+[[nodiscard]] inline uint8_t ParsePostAaConfigMode(std::optional<std::string_view> fxaaText) noexcept {
     if (!fxaaText.has_value()) {
-        return true; // Default on when config/fxaa is absent.
+        return 1U; // Default FXAA when config/fxaa is absent.
     }
     std::string_view sv = *fxaaText;
     const size_t nl = sv.find_first_of("\r\n");
@@ -2001,21 +2002,32 @@ inline constexpr const char* kAntiAliasingFooterNote =
         sv.remove_suffix(1U);
     }
     if (sv.empty()) {
-        return true;
+        return 1U;
     }
-    const char c0 = sv.front();
-    if (c0 == '0') {
-        return false;
-    }
-    if (sv.size() == 3U) {
-        const char a = static_cast<char>(c0 >= 'A' && c0 <= 'Z' ? c0 - 'A' + 'a' : c0);
-        const char b = static_cast<char>(sv[1] >= 'A' && sv[1] <= 'Z' ? sv[1] - 'A' + 'a' : sv[1]);
-        const char c = static_cast<char>(sv[2] >= 'A' && sv[2] <= 'Z' ? sv[2] - 'A' + 'a' : sv[2]);
-        if (a == 'o' && b == 'f' && c == 'f') {
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (sv.size() != token.size()) {
             return false;
         }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = sv[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("0") || is("off") || is("false") || is("none")) {
+        return 0U;
     }
-    return true;
+    if (is("2") || is("smaa") || is("smaa1x")) {
+        return 2U;
+    }
+    return 1U;
+}
+
+[[nodiscard]] inline bool ParseFxaaConfigEnabled(std::optional<std::string_view> fxaaText) noexcept {
+    return ParsePostAaConfigMode(fxaaText) == 1U;
 }
 
 [[nodiscard]] inline int ParseAntiAliasingMenuIndex(
@@ -2033,30 +2045,44 @@ inline constexpr const char* kAntiAliasingFooterNote =
     }
     if (resolvedMsaaMode == 4U || resolvedMsaaMode == 8U || resolvedMsaaMode == 9U ||
         (resolvedMsaaMode == 1U && docked)) {
-        return 3; // 4x MSAA
+        return 4; // 4x MSAA
     }
     if (resolvedMsaaMode == 2U || (resolvedMsaaMode == 1U && !docked)) {
-        return 2; // 2x MSAA
+        return 3; // 2x MSAA
     }
-    return ParseFxaaConfigEnabled(fxaaText) ? 1 : 0; // FXAA or Off
+    return static_cast<int>(ParsePostAaConfigMode(fxaaText)); // 0=Off, 1=FXAA, 2=SMAA
+}
+
+[[nodiscard]] constexpr int8_t AntiAliasingDeko3dPostAaOverrideForIndex(int index) noexcept {
+    switch (index) {
+    case 1: return 1; // FXAA
+    case 2: return 2; // SMAA
+    case 0:
+    case 3:
+    case 4:
+    default:
+        return 0; // Off / 2x MSAA / 4x MSAA -> post AA off
+    }
 }
 
 [[nodiscard]] constexpr int8_t AntiAliasingDeko3dMsaaOverrideForIndex(int index) noexcept {
     switch (index) {
-    case 2: return 2; // 2x MSAA
-    case 3: return 4; // 4x MSAA
+    case 3: return 2; // 2x MSAA
+    case 4: return 4; // 4x MSAA
     case 0:
     case 1:
+    case 2:
     default:
-        return 0; // Off / FXAA -> MSAA off
+        return 0; // Off / FXAA / SMAA -> MSAA off
     }
 }
 
 [[nodiscard]] inline AntiAliasingConfigFiles AntiAliasingConfigFilesForIndex(int index) {
     switch (index) {
     case 1: return {std::string("1"), std::string("0")}; // FXAA
-    case 2: return {std::string("0"), std::string("2")}; // 2x MSAA
-    case 3: return {std::string("0"), std::string("4")}; // 4x MSAA
+    case 2: return {std::string("2"), std::string("0")}; // SMAA
+    case 3: return {std::string("0"), std::string("2")}; // 2x MSAA
+    case 4: return {std::string("0"), std::string("4")}; // 4x MSAA
     case 0:
     default:
         return {std::string("0"), std::string("0")}; // Off
@@ -2064,7 +2090,7 @@ inline constexpr const char* kAntiAliasingFooterNote =
 }
 
 // Collects short English tokens for the Graphics sub-page live parent summary
-// (e.g. {"FXAA", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
+// (e.g. {"SMAA", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
     const auto isOn = [&](std::string_view key) noexcept -> bool {
         const Row* r = menu.Find(key);
@@ -2075,8 +2101,10 @@ inline constexpr const char* kAntiAliasingFooterNote =
         if (aaRow->Current == 1) {
             tokens.emplace_back("FXAA");
         } else if (aaRow->Current == 2) {
-            tokens.emplace_back("2x MSAA");
+            tokens.emplace_back("SMAA");
         } else if (aaRow->Current == 3) {
+            tokens.emplace_back("2x MSAA");
+        } else if (aaRow->Current == 4) {
             tokens.emplace_back("4x MSAA");
         }
     }

@@ -308,7 +308,13 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mTransitionShaderWaitSpentNs = 0;
         mFirstSceneFrame = Deko3d::IsPostGapFirstSceneFrame(mResourcesFrame, mPartFrame);
         mFrameGrassEnabled = Deko3d::gGrassEnabled.load(std::memory_order_relaxed);
-        mFrameFxaaActive = mFxaa != PicaAbCycle::Toggled(PicaAbCycle::kFxaa);
+        {
+            const uint8_t activePostAaMode = Deko3d::EffectiveDeko3dPostAaMode(
+                mPostAaMode, Deko3d::LiveDeko3dPostAaModeOverride(),
+                PicaAbCycle::Toggled(PicaAbCycle::kFxaa));
+            mFrameFxaaActive = (activePostAaMode == Deko3d::kDeko3dPostAaModeFxaa);
+            mFrameSmaaActive = (activePostAaMode == Deko3d::kDeko3dPostAaModeSmaa);
+        }
         {
             // Color grading, sharpening, bloom, and depth AO: boot values
             // turned independently by the Settings menu's live rows or A/B cycle.
@@ -330,10 +336,13 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         (void)mTargets.SetDepthSamplingEnabled(depthSampling);
         (void)mTargets.SetMsaaSamples(
             Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, depthSampling));
+        if (!mFrameSmaaActive || mTargets.MsaaSamples() > 1U) {
+            mTargets.ReleaseSmaaIfAllocated();
+        }
         mShaders.NotifyHostFrame(mResourcesFrame);
         if (!mResources.ToppedUpWarmSlabThisFrame()) {
             const bool wantPost =
-                (mFrameFxaaActive && mTargets.MsaaSamples() <= 1U) ||
+                ((mFrameFxaaActive || mFrameSmaaActive) && mTargets.MsaaSamples() <= 1U) ||
                 (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
                 (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr);
             const bool wantBloom = mFrameBloomActive && mScanoutPostFragment != nullptr;
@@ -1161,7 +1170,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCalls.CompletionsTaken));
     Deko3d::Log("pica (%s): draws issued=%llu skipped=%llu shadow_producers=%llu no_effect=%llu; transfers=%llu "
                 "repeated=%llu direct=%llu rejected=%llu raw_copies=%llu derived=%llu scanouts=%llu msaa_resolves=%llu "
-                "fused_msaa_post=%llu direct_msaa_ao=%llu "
+                "fused_msaa_post=%llu direct_msaa_ao=%llu smaa=%llu "
                 "fills=%llu depth_fills_repeated=%llu alpha_zero_drop_draws=%llu depth_only_draws=%llu clears=%llu; "
                 "targets=%llu (%llu MiB) live=%zu (%llu MiB, peak %llu MiB) displays=%llu failures=%llu; "
                 "slabs image=%zu(s=%zu,l=%zu) geometry=%zu (%llu MiB) live_copies=%zu derived=%zu ret=%zu",
@@ -1179,6 +1188,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(targets.MsaaResolves),
                 static_cast<unsigned long long>(mCounters.PicaFusedMsaaPostPasses),
                 static_cast<unsigned long long>(mCounters.PicaDirectMsaaAoPasses),
+                static_cast<unsigned long long>(mCounters.PicaSmaaPasses),
                 static_cast<unsigned long long>(mCounters.PicaFills),
                 static_cast<unsigned long long>(mCounters.PicaDepthFillsRepeated),
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),

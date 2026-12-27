@@ -323,6 +323,34 @@ struct PicaAoImage {
     uint64_t Bytes = 0;
 };
 
+// Lazily allocated full-resolution morphological AA working surfaces (never
+// allocated when SMAA is off, FXAA, or hardware MSAA):
+//   Edges:   RG8_Unorm   (.r = horizontal edge on top border, .g = vertical edge on left border)
+//   Weights: RGBA8_Unorm (.r = wTop, .g = wBot, .b = wLeft, .a = wRight)
+struct PicaSmaaTargets {
+    DkMemBlock EdgesMemory = nullptr;
+    DkImage EdgesImage{};
+    DkImageView EdgesView{};
+    uint32_t EdgesSlot = PicaResources::kMaxImages;
+    DkMemBlock WeightsMemory = nullptr;
+    DkImage WeightsImage{};
+    DkImageView WeightsView{};
+    uint32_t WeightsSlot = PicaResources::kMaxImages;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint64_t Bytes = 0;
+
+    [[nodiscard]] bool Ready(uint32_t width, uint32_t height) const noexcept {
+        return Width == width && Height == height &&
+               EdgesMemory != nullptr && WeightsMemory != nullptr &&
+               EdgesSlot < PicaResources::kMaxImages && WeightsSlot < PicaResources::kMaxImages;
+    }
+    [[nodiscard]] bool Allocated() const noexcept {
+        return EdgesMemory != nullptr || WeightsMemory != nullptr ||
+               EdgesSlot < PicaResources::kMaxImages || WeightsSlot < PicaResources::kMaxImages;
+    }
+};
+
 class PicaTargets {
   public:
     // scale: config/resolution_scale(_docked); widescreenFactor: > 1 widens
@@ -351,6 +379,8 @@ class PicaTargets {
     bool EnsureBloom(uint32_t width, uint32_t height);
     bool EnsureBloomWide(uint32_t width, uint32_t height);
     bool EnsureAo(uint32_t width, uint32_t height);
+    bool EnsureSmaa(uint32_t width, uint32_t height);
+    void ReleaseSmaaIfAllocated() noexcept;
     // Pre-allocates at most one post-process GPU image (FXAA alt, bloom, or
     // half-res AO) per frame on lightweight splash frames before the first 3D
     // frame so the first 3D scanout never stalls on synchronous dkMemBlockCreate.
@@ -359,6 +389,7 @@ class PicaTargets {
         return mBloom[mDevice != nullptr ? (mDevice->Slot() % kFramesInFlight) : 0U];
     }
     [[nodiscard]] PicaAoImage& Ao() noexcept { return mAo; }
+    [[nodiscard]] PicaSmaaTargets& Smaa() noexcept { return mSmaa; }
     PicaDepthTarget* GetDepth(const PicaDepthTargetKey& key, bool* created);
     PicaDepthTarget* FindDepth(const PicaDepthTargetKey& key);
     void BumpTargetWrite(PicaTarget& target) noexcept {
@@ -631,6 +662,8 @@ class PicaTargets {
     void DestroyBloom(bool retire) noexcept;
     PicaAoImage mAo{};
     void DestroyAo(bool retire) noexcept;
+    PicaSmaaTargets mSmaa{};
+    void DestroySmaa(bool retire) noexcept;
 };
 
 } // namespace Fast::Deko3d

@@ -4116,6 +4116,72 @@ inline constexpr int8_t kDeko3dLiveMsaaOverrideUseTitleDefault = -2;
     return SanitizeDeko3dMsaaMode(bootConfigMode);
 }
 
+// Post-processing anti-aliasing mode for 1x targets (config/fxaa):
+//   0 = Off
+//   1 = FXAA (default when config/fxaa is absent)
+//   2 = SMAA (clean-room analytical 3-pass morphological anti-aliasing)
+inline constexpr uint8_t kDeko3dPostAaModeOff = 0U;
+inline constexpr uint8_t kDeko3dPostAaModeFxaa = 1U;
+inline constexpr uint8_t kDeko3dPostAaModeSmaa = 2U;
+inline constexpr int8_t kDeko3dLivePostAaOverrideUnset = -1;
+
+[[nodiscard]] constexpr uint8_t SanitizeDeko3dPostAaMode(uint8_t mode) noexcept {
+    return mode <= kDeko3dPostAaModeSmaa ? mode : kDeko3dPostAaModeFxaa;
+}
+
+[[nodiscard]] constexpr uint8_t ParseDeko3dPostAaConfig(bool configPresent,
+                                                        std::string_view content) noexcept {
+    if (!configPresent) {
+        return kDeko3dPostAaModeFxaa;
+    }
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && (content.front() == ' ' || content.front() == '\t')) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() && (content.back() == ' ' || content.back() == '\t')) {
+        content.remove_suffix(1U);
+    }
+    if (content.empty()) {
+        return kDeko3dPostAaModeFxaa;
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (content.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = content[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (is("0") || is("off") || is("false") || is("none")) {
+        return kDeko3dPostAaModeOff;
+    }
+    if (is("2") || is("smaa") || is("smaa1x")) {
+        return kDeko3dPostAaModeSmaa;
+    }
+    return kDeko3dPostAaModeFxaa;
+}
+
+[[nodiscard]] constexpr uint8_t EffectiveDeko3dPostAaMode(uint8_t bootConfigMode,
+                                                          int8_t liveOverride,
+                                                          bool abCycleFxaaToggled = false) noexcept {
+    if (liveOverride >= 0) {
+        return SanitizeDeko3dPostAaMode(static_cast<uint8_t>(liveOverride));
+    }
+    const uint8_t base = SanitizeDeko3dPostAaMode(bootConfigMode);
+    if (!abCycleFxaaToggled) {
+        return base;
+    }
+    return base == kDeko3dPostAaModeOff ? kDeko3dPostAaModeFxaa : kDeko3dPostAaModeOff;
+}
+
 // Resolves the active hardware MSAA sample count (0 = off / 1x, 2 = DkMsMode_2x,
 // 4 = DkMsMode_4x, 8 = DkMsMode_8x) for primary top-screen 3D render targets.
 // Hardware 2DMS -> 2D depth resolve allows MSAA to stay active simultaneously

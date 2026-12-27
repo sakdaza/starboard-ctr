@@ -5635,6 +5635,18 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutXbrzFreescaleFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutDepthResolveFragmentDksh, sizeof(kScanoutDepthResolveFragmentDksh), 1U,
             "kScanoutDepthResolveFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutColorResolveFragmentDksh, sizeof(kScanoutColorResolveFragmentDksh), 1U,
+            "kScanoutColorResolveFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutAoMsaaFragmentDksh, sizeof(kScanoutAoMsaaFragmentDksh), 1U,
+            "kScanoutAoMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutPostMsaaFragmentDksh, sizeof(kScanoutPostMsaaFragmentDksh), 1U,
+            "kScanoutPostMsaaFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutSmaaEdgeFragmentDksh, sizeof(kScanoutSmaaEdgeFragmentDksh), 1U,
+            "kScanoutSmaaEdgeFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutSmaaWeightFragmentDksh, sizeof(kScanoutSmaaWeightFragmentDksh), 1U,
+            "kScanoutSmaaWeightFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  auditDksh(kScanoutSmaaBlendFragmentDksh, sizeof(kScanoutSmaaBlendFragmentDksh), 1U,
+            "kScanoutSmaaBlendFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
 
   // 2. New post_tune keys default to 0.0F, parse cleanly, reject invalid ranges,
   //    and round-trip through FormatPicaPostTuning -> ParsePicaPostTuning.
@@ -6747,6 +6759,12 @@ int main() {
                 12288U, 48U, "kScanoutPostMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutColorResolveFragmentDksh, sizeof(Fast::Deko3d::kScanoutColorResolveFragmentDksh),
                 4096U, 32U, "kScanoutColorResolveFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaEdgeFragmentDksh),
+                12288U, 48U, "kScanoutSmaaEdgeFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutSmaaWeightFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaWeightFragmentDksh),
+                12288U, 48U, "kScanoutSmaaWeightFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutSmaaBlendFragmentDksh, sizeof(Fast::Deko3d::kScanoutSmaaBlendFragmentDksh),
+                12288U, 48U, "kScanoutSmaaBlendFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh, sizeof(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh),
                 65536U, 96U, "kScanoutXbrzFreescaleFragmentDksh limits");
 
@@ -6840,6 +6858,136 @@ int main() {
         SetPicaScanoutPostMsaaMaxCoord(postParams, 1080U, 1920U);
         Require(postParams.ReservedPost10Z == 1079.0F && postParams.ReservedPost10W == 1919.0F,
                 "SetPicaScanoutPostMsaaMaxCoord packs maxCoord into ReservedPost10Z/W");
+      }
+
+      // Wave 3B: Clean-room analytical SMAA 1x config, activation, zero-allocation, and trapezoid math.
+      {
+        // 1. config/fxaa parsing (100% backwards-compatible 0/1 + new 2/smaa).
+        Require(ParseDeko3dPostAaConfig(false, "") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, "") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, "1\n") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, " fxaa \r\n") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, "0") == kDeko3dPostAaModeOff &&
+                    ParseDeko3dPostAaConfig(true, "OFF") == kDeko3dPostAaModeOff &&
+                    ParseDeko3dPostAaConfig(true, "2") == kDeko3dPostAaModeSmaa &&
+                    ParseDeko3dPostAaConfig(true, " smaa \n") == kDeko3dPostAaModeSmaa &&
+                    ParseDeko3dPostAaConfig(true, "SMAA1x") == kDeko3dPostAaModeSmaa,
+                "ParseDeko3dPostAaConfig parses absent/0/1/2/fxaa/smaa cleanly");
+
+        // 2. EffectiveDeko3dPostAaMode live override precedence & atomic state.
+        Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dLivePostAaOverrideUnset, false) ==
+                    kDeko3dPostAaModeSmaa,
+                "untouched live post-AA override preserves boot SMAA mode");
+        Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dLivePostAaOverrideUnset, true) ==
+                    kDeko3dPostAaModeOff &&
+                    EffectiveDeko3dPostAaMode(kDeko3dPostAaModeOff, kDeko3dLivePostAaOverrideUnset, true) ==
+                        kDeko3dPostAaModeFxaa,
+                "A/B kFxaa toggle flips boot mode cleanly when live override is unset");
+        Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeFxaa, kDeko3dPostAaModeSmaa, true) ==
+                    kDeko3dPostAaModeSmaa &&
+                    EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dPostAaModeOff, false) ==
+                        kDeko3dPostAaModeOff &&
+                    EffectiveDeko3dPostAaMode(kDeko3dPostAaModeOff, kDeko3dPostAaModeFxaa, false) ==
+                        kDeko3dPostAaModeFxaa,
+                "explicit live post-AA override supersedes boot config and A/B cycle immediately");
+        Require(LiveDeko3dPostAaModeOverride() == kDeko3dLivePostAaOverrideUnset,
+                "LiveDeko3dPostAaModeOverride defaults to unset");
+        SetLiveDeko3dPostAaModeOverride(kDeko3dPostAaModeSmaa);
+        Require(LiveDeko3dPostAaModeOverride() == kDeko3dPostAaModeSmaa,
+                "SetLiveDeko3dPostAaModeOverride stores live SMAA mode");
+        SetLiveDeko3dPostAaModeOverride(kDeko3dLivePostAaOverrideUnset);
+
+        // 3. SMAA activation and zero-allocation predicates (0 B VRAM when Off / FXAA / 2x MSAA / 4x MSAA).
+        Require(ShouldUsePicaSmaa(true, 1U, false, true) &&
+                    ShouldAllocatePicaSmaaTargets(true, 1U, false, true),
+                "SMAA activates and allocates strictly for 1x non-blackout targets when SMAA is active");
+        Require(!ShouldUsePicaSmaa(false, 1U, false, true) &&
+                    !ShouldAllocatePicaSmaaTargets(false, 1U, false, true),
+                "SMAA stays inactive with zero target allocation when Off or FXAA");
+        Require(!ShouldUsePicaSmaa(true, 2U, false, true) &&
+                    !ShouldUsePicaSmaa(true, 4U, false, true) &&
+                    !ShouldAllocatePicaSmaaTargets(true, 2U, false, true) &&
+                    !ShouldAllocatePicaSmaaTargets(true, 4U, false, true),
+                "SMAA stays inactive with zero target allocation under 2x/4x hardware MSAA");
+        Require(!ShouldUsePicaSmaa(true, 1U, true, true) &&
+                    !ShouldUsePicaSmaa(true, 1U, false, false),
+                "SMAA skips blackout frames and missing shaders cleanly");
+
+        // 4. UBO packing for DRS sub-rect clamping.
+        const PicaScanoutUvParams drsUv = PlanPicaScanoutUv(true, 720U, 1280U, 1080U, 1920U);
+        const PicaSmaaPassParams smaaUbo = BuildPicaSmaaPassParams(drsUv, 720U, 1280U);
+        Require(smaaUbo.MaxCoordX == 719.0F && smaaUbo.MaxCoordY == 1279.0F &&
+                    smaaUbo.MaxSearchSteps == 12.0F &&
+                    std::fabs(smaaUbo.EdgeThreshold - 0.08F) < 1e-6F &&
+                    std::fabs(smaaUbo.Uv.MaxU - drsUv.MaxU) < 1e-6F &&
+                    std::fabs(smaaUbo.Uv.MaxV - drsUv.MaxV) < 1e-6F,
+                "BuildPicaSmaaPassParams packs exact DRS maxCoord, search radius, and UV clamp");
+
+        // 5. Analytical subpixel trapezoid weight invariants (Flat, L-shape, Z-step, U-shape, symmetries).
+        // Flat (0 crossings): zero blur everywhere.
+        for (int i = 0; i < 6; ++i) {
+          const auto flat = EvaluatePicaSmaaTrapezoidWeights(static_cast<float>(i), static_cast<float>(5 - i), 0, 0);
+          Require(flat.PosSide == 0.0F && flat.NegSide == 0.0F,
+                  "SMAA analytical trapezoid produces exact zero weight on flat edges");
+        }
+        // L-shape (left crossing only, L=4): linear ramp on near half, exact 0 on far half.
+        {
+          const auto l0 = EvaluatePicaSmaaTrapezoidWeights(0.0F, 3.0F, 1, 0);
+          const auto l1 = EvaluatePicaSmaaTrapezoidWeights(1.0F, 2.0F, 1, 0);
+          const auto l2 = EvaluatePicaSmaaTrapezoidWeights(2.0F, 1.0F, 1, 0);
+          const auto l3 = EvaluatePicaSmaaTrapezoidWeights(3.0F, 0.0F, 1, 0);
+          Require(std::fabs(l0.PosSide - 0.375F) < 1e-6F && l0.NegSide == 0.0F &&
+                      std::fabs(l1.PosSide - 0.125F) < 1e-6F && l1.NegSide == 0.0F &&
+                      l2.PosSide == 0.0F && l2.NegSide == 0.0F &&
+                      l3.PosSide == 0.0F && l3.NegSide == 0.0F,
+                  "SMAA L-shape ramps linearly from crossing corner to midpoint and stays 0 on far half");
+        }
+        // Z-step (opposite crossings, even L=4 and odd L=3): exact antisymmetry across center.
+        {
+          const auto z0 = EvaluatePicaSmaaTrapezoidWeights(0.0F, 3.0F, 1, -1);
+          const auto z1 = EvaluatePicaSmaaTrapezoidWeights(1.0F, 2.0F, 1, -1);
+          const auto z2 = EvaluatePicaSmaaTrapezoidWeights(2.0F, 1.0F, 1, -1);
+          const auto z3 = EvaluatePicaSmaaTrapezoidWeights(3.0F, 0.0F, 1, -1);
+          Require(std::fabs(z0.PosSide - 0.375F) < 1e-6F && z0.NegSide == 0.0F &&
+                      std::fabs(z1.PosSide - 0.125F) < 1e-6F && z1.NegSide == 0.0F &&
+                      z2.PosSide == 0.0F && std::fabs(z2.NegSide - 0.125F) < 1e-6F &&
+                      z3.PosSide == 0.0F && std::fabs(z3.NegSide - 0.375F) < 1e-6F,
+                  "SMAA Z-step (L=4) produces exact antisymmetric subpixel trapezoid coverage");
+          const auto zMid3 = EvaluatePicaSmaaTrapezoidWeights(1.0F, 1.0F, 1, -1);
+          Require(std::fabs(zMid3.PosSide - (1.0F / 24.0F)) < 1e-6F &&
+                      std::fabs(zMid3.NegSide - (1.0F / 24.0F)) < 1e-6F,
+                  "SMAA Z-step (odd L=3) center pixel splits exact 1/24 triangles symmetrically");
+        }
+        // U-shape (same-side crossings, L=4 & L=1): symmetric positive coverage, 0 opposite side.
+        {
+          const auto u0 = EvaluatePicaSmaaTrapezoidWeights(0.0F, 3.0F, 1, 1);
+          const auto u3 = EvaluatePicaSmaaTrapezoidWeights(3.0F, 0.0F, 1, 1);
+          const auto u1 = EvaluatePicaSmaaTrapezoidWeights(0.0F, 0.0F, 1, 1);
+          Require(std::fabs(u0.PosSide - 0.375F) < 1e-6F && std::fabs(u3.PosSide - 0.375F) < 1e-6F &&
+                      u0.NegSide == 0.0F && u3.NegSide == 0.0F &&
+                      std::fabs(u1.PosSide - 0.25F) < 1e-6F && u1.NegSide == 0.0F,
+                  "SMAA U-shape produces symmetric coverage on crossing side only");
+        }
+        // Exhaustive bounds + mirror/sign symmetry across all span lengths 1..25 and crossing patterns.
+        for (int len = 1; len <= 25; ++len) {
+          for (int dL = 0; dL < len; ++dL) {
+            const int dR = len - 1 - dL;
+            for (const int sL : {-1, 0, 1}) {
+              for (const int sR : {-1, 0, 1}) {
+                const auto w = EvaluatePicaSmaaTrapezoidWeights(static_cast<float>(dL), static_cast<float>(dR), sL, sR);
+                const auto wRev = EvaluatePicaSmaaTrapezoidWeights(static_cast<float>(dR), static_cast<float>(dL), sR, sL);
+                const auto wFlip = EvaluatePicaSmaaTrapezoidWeights(static_cast<float>(dL), static_cast<float>(dR), -sL, -sR);
+                Require(w.PosSide >= 0.0F && w.PosSide <= 0.5F &&
+                            w.NegSide >= 0.0F && w.NegSide <= 0.5F &&
+                            std::fabs(w.PosSide - wRev.PosSide) < 1e-5F &&
+                            std::fabs(w.NegSide - wRev.NegSide) < 1e-5F &&
+                            std::fabs(w.PosSide - wFlip.NegSide) < 1e-5F &&
+                            std::fabs(w.NegSide - wFlip.PosSide) < 1e-5F,
+                        "SMAA trapezoid weights stay bounded in [0, 0.5] and satisfy mirror + sign symmetries");
+              }
+            }
+          }
+        }
       }
     }
   }
