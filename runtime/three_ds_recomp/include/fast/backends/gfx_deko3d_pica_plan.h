@@ -4127,6 +4127,7 @@ inline constexpr uint8_t kDeko3dPostAaModeOff = 0U;
 inline constexpr uint8_t kDeko3dPostAaModeFxaa = 1U;
 inline constexpr uint8_t kDeko3dPostAaModeSmaa = 2U;
 inline constexpr int8_t kDeko3dLivePostAaOverrideUnset = -1;
+inline constexpr int8_t kDeko3dLivePostAaOverrideUseTitleDefault = -2;
 
 [[nodiscard]] constexpr uint8_t SanitizeDeko3dPostAaMode(uint8_t mode) noexcept {
     return mode <= kDeko3dPostAaModeSmaa ? mode : kDeko3dPostAaModeFxaa;
@@ -4172,11 +4173,16 @@ inline constexpr int8_t kDeko3dLivePostAaOverrideUnset = -1;
     return kDeko3dPostAaModeFxaa;
 }
 
-[[nodiscard]] constexpr uint8_t EffectiveDeko3dPostAaMode(uint8_t bootConfigMode,
-                                                          int8_t liveOverride,
-                                                          bool abCycleFxaaToggled = false) noexcept {
+[[nodiscard]] constexpr uint8_t EffectiveDeko3dPostAaMode(
+    uint8_t bootConfigMode,
+    int8_t liveOverride,
+    bool abCycleFxaaToggled = false,
+    uint8_t titleDefaultMode = kDeko3dPostAaModeFxaa) noexcept {
     if (liveOverride >= 0) {
         return SanitizeDeko3dPostAaMode(static_cast<uint8_t>(liveOverride));
+    }
+    if (liveOverride == kDeko3dLivePostAaOverrideUseTitleDefault) {
+        return SanitizeDeko3dPostAaMode(titleDefaultMode);
     }
     const uint8_t base = SanitizeDeko3dPostAaMode(bootConfigMode);
     if (!abCycleFxaaToggled) {

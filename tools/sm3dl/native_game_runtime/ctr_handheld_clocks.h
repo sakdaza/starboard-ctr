@@ -191,14 +191,15 @@ class HandheldClockController {
   public:
     static constexpr uint32_t kWarmupFrames = 120U;
     static constexpr uint32_t kGpuStepUpFrames = 2U;
-    static constexpr uint32_t kGpuStepDownFrames = 180U;
+    static constexpr uint32_t kGpuStepDownFrames = 120U;
     static constexpr uint32_t kRamStepUpFrames = 6U;
     static constexpr uint32_t kRamStepDownFrames = 900U;
 
-    static constexpr double kGpuStepUpFraction = 0.78;
-    static constexpr double kGpuStepUpImmediateFraction = 0.90;
-    static constexpr double kGpuStepDownFrom460Fraction = 0.52;
-    static constexpr double kGpuStepDownFrom384Fraction = 0.48;
+    static constexpr double kGpuStepUpFraction = 0.84;
+    static constexpr double kGpuStepUpImmediateFraction = 0.93;
+    static constexpr double kGpuStepDownFrom460Fraction = 0.64;
+    static constexpr double kGpuStepDownFrom384Fraction = 0.62;
+    static constexpr double kGpuUtilEmaAlpha = 1.0 / 16.0;
     static constexpr double kRamStepUpFraction = 0.86;
     static constexpr double kRamStepDownFraction = 0.68;
     static constexpr double kRamStepDownBlackoutFraction = 0.72;
@@ -211,10 +212,8 @@ class HandheldClockController {
                                   HandheldGpuMode gpuMode,
                                   HandheldRamMode ramMode) noexcept {
         if (docked) {
-            mGpuHighFrames = 0U;
-            mGpuLowFrames = 0U;
-            mRamHighFrames = 0U;
-            mRamLowFrames = 0U;
+            ResetCounters();
+            ResetSmoothedUtil();
             return 0U;
         }
 
@@ -227,6 +226,7 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = true;
             ResetCounters();
+            ResetSmoothedUtil();
             return kApmHandheldGpu460Ram1600;
         }
 
@@ -235,12 +235,14 @@ class HandheldClockController {
             mGpuTier = 0U;
             mRam1600 = false;
             ResetCounters();
+            ResetSmoothedUtil();
             return kApmHandheldGpu307Ram1331;
         }
         if (gpuMode == HandheldGpuMode::Mhz384) {
             mGpuTier = 1U;
             mRam1600 = false;
             ResetCounters();
+            ResetSmoothedUtil();
             return kApmHandheldGpu384Ram1331;
         }
 
@@ -249,12 +251,16 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = false;
             ResetCounters();
+            ResetSmoothedUtil();
             return kApmHandheldGpu460Ram1331;
         }
 
         // Manual 460 MHz + Auto RAM: pin GPU at 460 and run RAM hysteresis only.
         if (gpuMode == HandheldGpuMode::Mhz460) {
-            mGpuTier = 2U;
+            if (mGpuTier != 2U) {
+                mGpuTier = 2U;
+                ResetSmoothedUtil();
+            }
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
@@ -263,7 +269,10 @@ class HandheldClockController {
 
         // Auto GPU mode (with Auto or pinned 1331 MHz RAM).
         if (ramMode == HandheldRamMode::Mhz1331) {
-            mRam1600 = false;
+            if (mRam1600) {
+                mRam1600 = false;
+                ResetSmoothedUtil();
+            }
             mRamHighFrames = 0U;
             mRamLowFrames = 0U;
         }
@@ -274,6 +283,7 @@ class HandheldClockController {
             mGpuTier = 2U;
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
+            ResetSmoothedUtil();
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
             }
@@ -294,25 +304,27 @@ class HandheldClockController {
             return CurrentConfig();
         }
 
-        // GPU step-UP (307 -> 384 -> 460): instant on 1 frame > 90% or DRS drop,
-        // or 2 consecutive frames > 78%.
+        // Update EMA-smoothed utilization ONLY when a valid GPU timestamp is present.
+        if (hasGpuSample) {
+            ObserveSmoothedUtil(util);
+        }
+
+        // GPU step-UP (307 -> 384 -> 460): instant raw-frame response on 1 frame > 93%
+        // or DRS drop, or 2 consecutive raw frames > 84%.
         if (mGpuTier < 2U) {
-            if (drsDropped || util > kGpuStepUpImmediateFraction) {
+            if (drsDropped || (hasGpuSample && util > kGpuStepUpImmediateFraction)) {
                 ++mGpuTier;
-                mGpuHighFrames = 0U;
-                mGpuLowFrames = 0U;
-                mRamHighFrames = 0U;
-                mRamLowFrames = 0U;
+                ResetCounters();
+                ResetSmoothedUtil();
                 return CurrentConfig();
             }
-            if (util > kGpuStepUpFraction) {
+            if (hasGpuSample && util > kGpuStepUpFraction) {
                 ++mGpuHighFrames;
                 mGpuLowFrames = 0U;
                 if (mGpuHighFrames >= kGpuStepUpFrames) {
                     ++mGpuTier;
-                    mGpuHighFrames = 0U;
-                    mRamHighFrames = 0U;
-                    mRamLowFrames = 0U;
+                    ResetCounters();
+                    ResetSmoothedUtil();
                 }
                 return CurrentConfig();
             }
@@ -330,18 +342,18 @@ class HandheldClockController {
             }
         }
 
-        // Conservative GPU step-DOWN (460 -> 384 under < 52%, 384 -> 307 under < 48%)
-        // after >= 180 consecutive calm frames with a valid GPU timestamp.
+        // EMA-smoothed GPU step-DOWN (460 -> 384 under < 64%, 384 -> 307 under < 62%)
+        // after >= 120 calm frames with a valid GPU timestamp so a single transient
+        // frame blip never wipes out an otherwise calm countdown.
         if (mGpuTier > 0U) {
             const double downThreshold =
                 (mGpuTier == 2U) ? kGpuStepDownFrom460Fraction : kGpuStepDownFrom384Fraction;
-            if (hasGpuSample && !drsDropped && util < downThreshold) {
+            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && mSmoothedUtil < downThreshold) {
                 ++mGpuLowFrames;
                 if (mGpuLowFrames >= kGpuStepDownFrames) {
                     --mGpuTier;
-                    mGpuLowFrames = 0U;
-                    mRamHighFrames = 0U;
-                    mRamLowFrames = 0U;
+                    ResetCounters();
+                    ResetSmoothedUtil();
                 }
             } else {
                 mGpuLowFrames = 0U;
@@ -371,6 +383,7 @@ class HandheldClockController {
         mRam1600 = false;
         mWarmupRemaining = kWarmupFrames;
         ResetCounters();
+        ResetSmoothedUtil();
     }
 
   private:
@@ -381,6 +394,20 @@ class HandheldClockController {
         mRamLowFrames = 0U;
     }
 
+    void ResetSmoothedUtil() noexcept {
+        mHasSmoothedUtil = false;
+        mSmoothedUtil = 0.0;
+    }
+
+    void ObserveSmoothedUtil(double util) noexcept {
+        if (!mHasSmoothedUtil) {
+            mSmoothedUtil = util;
+            mHasSmoothedUtil = true;
+        } else {
+            mSmoothedUtil += kGpuUtilEmaAlpha * (util - mSmoothedUtil);
+        }
+    }
+
     void StepAutoRam(bool hasGpuSample, double util, bool drsDropped,
                      bool opaqueBlackout) noexcept {
         if (!mRam1600) {
@@ -388,6 +415,7 @@ class HandheldClockController {
             if (drsDropped) {
                 mRam1600 = true;
                 mRamHighFrames = 0U;
+                ResetSmoothedUtil();
                 return;
             }
             if (hasGpuSample && util > kRamStepUpFraction) {
@@ -395,6 +423,7 @@ class HandheldClockController {
                 if (mRamHighFrames >= kRamStepUpFrames) {
                     mRam1600 = true;
                     mRamHighFrames = 0U;
+                    ResetSmoothedUtil();
                 }
             } else {
                 mRamHighFrames = 0U;
@@ -411,6 +440,7 @@ class HandheldClockController {
             mRam1600 = false;
             mRamLowFrames = 0U;
             mGpuLowFrames = 0U;
+            ResetSmoothedUtil();
             return;
         }
         if (hasGpuSample && !drsDropped && util < kRamStepDownFraction) {
@@ -419,6 +449,7 @@ class HandheldClockController {
                 mRam1600 = false;
                 mRamLowFrames = 0U;
                 mGpuLowFrames = 0U;
+                ResetSmoothedUtil();
             }
         } else {
             mRamLowFrames = 0U;
@@ -432,6 +463,8 @@ class HandheldClockController {
     uint32_t mGpuLowFrames = 0U;
     uint32_t mRamHighFrames = 0U;
     uint32_t mRamLowFrames = 0U;
+    bool mHasSmoothedUtil = false;
+    double mSmoothedUtil = 0.0;
 };
 
 struct SwitchClockDisplayInfo {

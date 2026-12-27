@@ -350,7 +350,8 @@ inline void SetLiveDeko3dMsaaModeOverride(int8_t mode) noexcept {
 }
 
 // Live runtime override set by the in-game Settings menu for 1x Post AA
-// (-1 = untouched since boot, 0 = Off, 1 = FXAA, 2 = SMAA).
+// (-1 = untouched since boot, -2 = Default [use title shipping default],
+//  0 = Off, 1 = FXAA, 2 = SMAA).
 inline void SetLiveDeko3dPostAaModeOverride(int8_t mode) noexcept {
     detail::LiveDeko3dPostAaModeOverrideValue().store(mode, std::memory_order_release);
 }

@@ -6914,9 +6914,11 @@ int main() {
 
       // Wave 3B: Clean-room analytical SMAA 1x config, activation, zero-allocation, and trapezoid math.
       {
-        // 1. config/fxaa parsing (100% backwards-compatible 0/1 + new 2/smaa).
+        // 1. config/fxaa parsing (100% backwards-compatible 0/1 + default/auto + 2/smaa).
         Require(ParseDeko3dPostAaConfig(false, "") == kDeko3dPostAaModeFxaa &&
                     ParseDeko3dPostAaConfig(true, "") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, "default\n") == kDeko3dPostAaModeFxaa &&
+                    ParseDeko3dPostAaConfig(true, " AUTO ") == kDeko3dPostAaModeFxaa &&
                     ParseDeko3dPostAaConfig(true, "1\n") == kDeko3dPostAaModeFxaa &&
                     ParseDeko3dPostAaConfig(true, " fxaa \r\n") == kDeko3dPostAaModeFxaa &&
                     ParseDeko3dPostAaConfig(true, "0") == kDeko3dPostAaModeOff &&
@@ -6924,12 +6926,17 @@ int main() {
                     ParseDeko3dPostAaConfig(true, "2") == kDeko3dPostAaModeSmaa &&
                     ParseDeko3dPostAaConfig(true, " smaa \n") == kDeko3dPostAaModeSmaa &&
                     ParseDeko3dPostAaConfig(true, "SMAA1x") == kDeko3dPostAaModeSmaa,
-                "ParseDeko3dPostAaConfig parses absent/0/1/2/fxaa/smaa cleanly");
+                "ParseDeko3dPostAaConfig parses absent/default/0/1/2/fxaa/smaa cleanly");
 
         // 2. EffectiveDeko3dPostAaMode live override precedence & atomic state.
         Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dLivePostAaOverrideUnset, false) ==
                     kDeko3dPostAaModeSmaa,
                 "untouched live post-AA override preserves boot SMAA mode");
+        Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeOff, kDeko3dLivePostAaOverrideUseTitleDefault, false) ==
+                    kDeko3dPostAaModeFxaa &&
+                    EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dLivePostAaOverrideUseTitleDefault, true,
+                                              kDeko3dPostAaModeSmaa) == kDeko3dPostAaModeSmaa,
+                "kDeko3dLivePostAaOverrideUseTitleDefault restores title shipping post-AA default immediately");
         Require(EffectiveDeko3dPostAaMode(kDeko3dPostAaModeSmaa, kDeko3dLivePostAaOverrideUnset, true) ==
                     kDeko3dPostAaModeOff &&
                     EffectiveDeko3dPostAaMode(kDeko3dPostAaModeOff, kDeko3dLivePostAaOverrideUnset, true) ==

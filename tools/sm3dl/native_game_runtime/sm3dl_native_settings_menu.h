@@ -1973,11 +1973,12 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
 }
 
 // Pure helpers for the unified Anti-aliasing row in Display > Graphics:
-//   0 = Off     (config/fxaa="0", config/deko3d_msaa="0")
-//   1 = FXAA    (config/fxaa="1", config/deko3d_msaa="0")
-//   2 = SMAA    (config/fxaa="2", config/deko3d_msaa="0")
-//   3 = 2x MSAA (config/fxaa="0", config/deko3d_msaa="2")
-//   4 = 4x MSAA (config/fxaa="0", config/deko3d_msaa="4")
+//   0 = Default (config/fxaa="default", config/deko3d_msaa deleted -> title shipping default)
+//   1 = Off     (config/fxaa="0", config/deko3d_msaa="0")
+//   2 = FXAA    (config/fxaa="1", config/deko3d_msaa="0")
+//   3 = SMAA 1x (config/fxaa="2", config/deko3d_msaa="0")
+//   4 = 2x MSAA (config/fxaa="0", config/deko3d_msaa="2")
+//   5 = 4x MSAA (config/fxaa="0", config/deko3d_msaa="4")
 struct AntiAliasingConfigFiles {
     std::optional<std::string> FxaaFileText;
     std::optional<std::string> Deko3dMsaaFileText;
@@ -1985,6 +1986,37 @@ struct AntiAliasingConfigFiles {
 
 inline constexpr const char* kAntiAliasingFooterNote =
     "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.";
+
+[[nodiscard]] inline bool IsPostAaDefaultToken(std::optional<std::string_view> fxaaText) noexcept {
+    if (!fxaaText.has_value()) {
+        return true;
+    }
+    std::string_view sv = *fxaaText;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1U);
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (sv.size() != token.size()) {
+            return false;
+        }
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = sv[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return is("default") || is("auto");
+}
 
 [[nodiscard]] inline uint8_t ParsePostAaConfigMode(std::optional<std::string_view> fxaaText) noexcept {
     if (!fxaaText.has_value()) {
@@ -2036,6 +2068,9 @@ inline constexpr const char* kAntiAliasingFooterNote =
     uint8_t titleDefaultMsaaMode = 0U,
     bool docked = true) noexcept {
     const int msaaIdx = ParseDeko3dMsaaMenuIndex(deko3dMsaaText);
+    if (msaaIdx == 0 && IsPostAaDefaultToken(fxaaText)) {
+        return 0; // Default (per-game automatic shipping default)
+    }
     uint8_t resolvedMsaaMode = 0U;
     if (msaaIdx == 0) {
         resolvedMsaaMode = titleDefaultMsaaMode;
@@ -2045,21 +2080,22 @@ inline constexpr const char* kAntiAliasingFooterNote =
     }
     if (resolvedMsaaMode == 4U || resolvedMsaaMode == 8U || resolvedMsaaMode == 9U ||
         (resolvedMsaaMode == 1U && docked)) {
-        return 4; // 4x MSAA
+        return 5; // 4x MSAA
     }
     if (resolvedMsaaMode == 2U || (resolvedMsaaMode == 1U && !docked)) {
-        return 3; // 2x MSAA
+        return 4; // 2x MSAA
     }
-    return static_cast<int>(ParsePostAaConfigMode(fxaaText)); // 0=Off, 1=FXAA, 2=SMAA
+    return 1 + static_cast<int>(ParsePostAaConfigMode(fxaaText)); // 1=Off, 2=FXAA, 3=SMAA 1x
 }
 
 [[nodiscard]] constexpr int8_t AntiAliasingDeko3dPostAaOverrideForIndex(int index) noexcept {
     switch (index) {
-    case 1: return 1; // FXAA
-    case 2: return 2; // SMAA
-    case 0:
-    case 3:
+    case 0: return -2; // Default (use title shipping post-AA default)
+    case 2: return 1;  // FXAA
+    case 3: return 2;  // SMAA 1x
+    case 1:
     case 4:
+    case 5:
     default:
         return 0; // Off / 2x MSAA / 4x MSAA -> post AA off
     }
@@ -2067,30 +2103,32 @@ inline constexpr const char* kAntiAliasingFooterNote =
 
 [[nodiscard]] constexpr int8_t AntiAliasingDeko3dMsaaOverrideForIndex(int index) noexcept {
     switch (index) {
-    case 3: return 2; // 2x MSAA
-    case 4: return 4; // 4x MSAA
-    case 0:
+    case 0: return -2; // Default (use title DefaultDeko3dMsaaMode)
+    case 4: return 2;  // 2x MSAA
+    case 5: return 4;  // 4x MSAA
     case 1:
     case 2:
+    case 3:
     default:
-        return 0; // Off / FXAA / SMAA -> MSAA off
+        return 0; // Off / FXAA / SMAA 1x -> MSAA off
     }
 }
 
 [[nodiscard]] inline AntiAliasingConfigFiles AntiAliasingConfigFilesForIndex(int index) {
     switch (index) {
-    case 1: return {std::string("1"), std::string("0")}; // FXAA
-    case 2: return {std::string("2"), std::string("0")}; // SMAA
-    case 3: return {std::string("0"), std::string("2")}; // 2x MSAA
-    case 4: return {std::string("0"), std::string("4")}; // 4x MSAA
-    case 0:
+    case 0: return {std::string("default"), std::nullopt}; // Default (per-game automatic)
+    case 1: return {std::string("0"), std::string("0")};   // Off
+    case 2: return {std::string("1"), std::string("0")};   // FXAA
+    case 3: return {std::string("2"), std::string("0")};   // SMAA 1x
+    case 4: return {std::string("0"), std::string("2")};   // 2x MSAA
+    case 5: return {std::string("0"), std::string("4")};   // 4x MSAA
     default:
-        return {std::string("0"), std::string("0")}; // Off
+        return {std::string("default"), std::nullopt};
     }
 }
 
 // Collects short English tokens for the Graphics sub-page live parent summary
-// (e.g. {"SMAA", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
+// (e.g. {"SMAA 1x", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
     const auto isOn = [&](std::string_view key) noexcept -> bool {
         const Row* r = menu.Find(key);
@@ -2098,13 +2136,13 @@ inline constexpr const char* kAntiAliasingFooterNote =
     };
     std::vector<std::string> tokens;
     if (const Row* aaRow = menu.Find("fxaa"); aaRow != nullptr && !aaRow->Hidden) {
-        if (aaRow->Current == 1) {
+        if (aaRow->Current == 2) {
             tokens.emplace_back("FXAA");
-        } else if (aaRow->Current == 2) {
-            tokens.emplace_back("SMAA");
         } else if (aaRow->Current == 3) {
-            tokens.emplace_back("2x MSAA");
+            tokens.emplace_back("SMAA 1x");
         } else if (aaRow->Current == 4) {
+            tokens.emplace_back("2x MSAA");
+        } else if (aaRow->Current == 5) {
             tokens.emplace_back("4x MSAA");
         }
     }

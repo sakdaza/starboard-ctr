@@ -883,8 +883,8 @@ std::vector<Row> MakeRows() {
         const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
 
-        // Unified Anti-aliasing row (Off / FXAA / SMAA / 2x MSAA / 4x MSAA), backed by
-        // config/fxaa + config/deko3d_msaa for 100% backwards compatibility.
+        // Unified Anti-aliasing row (Default / Off / FXAA / SMAA 1x / 2x MSAA / 4x MSAA),
+        // backed by config/fxaa + config/deko3d_msaa for 100% backwards compatibility.
         // Live mode switches propagate directly via SetLiveDeko3dPostAaModeOverride
         // and SetLiveDeko3dMsaaModeOverride, while CycleState keeps Ab::kFxaa in sync.
         {
@@ -899,8 +899,6 @@ std::vector<Row> MakeRows() {
                 fxaaText.has_value() ? std::optional<std::string_view>(*fxaaText) : std::nullopt,
                 msaaText.has_value() ? std::optional<std::string_view>(*msaaText) : std::nullopt,
                 titleHooks.DefaultDeko3dMsaa, dockedNow);
-            const int aaDefault = ParseAntiAliasingMenuIndex(
-                std::nullopt, std::nullopt, titleHooks.DefaultDeko3dMsaa, dockedNow);
 
             Row aaRow;
             aaRow.Key = "fxaa";
@@ -908,14 +906,15 @@ std::vector<Row> MakeRows() {
             aaRow.Label = "Anti-aliasing";
             aaRow.When = Applies::Now;
             aaRow.Values = {
+                {"Default", std::string("default"), Ab::kFxaa},
                 {"Off", std::string("0"), 0U},
                 {"FXAA", std::string("1"), Ab::kFxaa},
-                {"SMAA", std::string("2"), 0U},
+                {"SMAA 1x", std::string("2"), 0U},
                 {"2x MSAA", std::string("2"), msaaCycleBit},
                 {"4x MSAA", std::string("4"), msaaCycleBit},
             };
             aaRow.Configured = aaRow.Current = aaIdx;
-            aaRow.DefaultValue = aaDefault;
+            aaRow.DefaultValue = 0;
             rows.push_back(std::move(aaRow));
         }
 

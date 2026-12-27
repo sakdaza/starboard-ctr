@@ -2653,8 +2653,10 @@ int main() {
                 aa.Key = "fxaa";
                 aa.Label = "Anti-aliasing";
                 aa.When = Applies::Now;
-                aa.Values = {{"Off", std::string("0"), 0U},
+                aa.Values = {{"Default", std::string("default"), Ab::kFxaa},
+                             {"Off", std::string("0"), 0U},
                              {"FXAA", std::string("1"), Ab::kFxaa},
+                             {"SMAA 1x", std::string("2"), 0U},
                              {"2x MSAA", std::string("2"), 0U},
                              {"4x MSAA", std::string("4"), 0U}};
                 aa.Configured = aa.Current = 0;
@@ -2985,19 +2987,24 @@ int main() {
             Require(menu.SetRowValue("post_grade", 0).has_value() &&
                         FormatGraphicsSubPageSummary(menu) == "Sharpen, Bloom",
                     "graphics summary: Sharpening and Bloom remain active with Color grading Off");
-            // Turn Color grading back on, then toggle FXAA on live -> collapses cleanly to 'FXAA, Grade, +2'.
+            // Turn Color grading back on, then cycle Anti-aliasing Default -> Off -> FXAA -> collapses to 'FXAA, Grade, +2'.
             (void)menu.SetRowValue("post_grade", 1);
-            Step(menu, a, &ch); Step(menu, none);
+            Step(menu, a, &ch); Step(menu, none); // Default (0) -> Off (1)
             Require(ch.has_value() && menu.Find("fxaa")->Current == 1 &&
                         (menu.MenuBits() & Ab::kFxaa) != 0U &&
+                        FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                    "graphics subpage: switching AA Default -> Off flips FXAA bit off cleanly");
+            Step(menu, a, &ch); Step(menu, none); // Off (1) -> FXAA (2)
+            Require(ch.has_value() && menu.Find("fxaa")->Current == 2 &&
+                        (menu.MenuBits() & Ab::kFxaa) == 0U &&
                         FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
-                    "graphics subpage: toggling FXAA updates MenuBits and summary to 'FXAA, Grade, +2'");
+                    "graphics subpage: switching AA -> FXAA updates summary to 'FXAA, Grade, +2'");
             // Turn AO on too and turn Sharpening off -> still 4 active items ('FXAA, Grade, +2').
             Require(menu.SetRowValue("post_ao", 1).has_value() &&
                         menu.SetRowValue("post_sharpen", 0).has_value() &&
                         FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
                     "graphics summary: 4 active items format concisely as 'FXAA, Grade, +2'");
-            // Reset Graphics sub-page restores FXAA (Off), Sharpening (On), & AO (Off) to defaults.
+            // Reset Graphics sub-page restores Anti-aliasing (Default=0), Sharpening (On), & AO (Off) to defaults.
             const auto gfxReset = menu.ResetSubPage(menu.ActiveCategory(), "graphics");
             Require(gfxReset.size() == 3U && menu.Find("fxaa")->Current == 0 &&
                         menu.Find("post_grade")->Current == 1 &&
@@ -4553,9 +4560,20 @@ int main() {
                     "Deko3dMsaaFooterNote must match exact concise per-mode copy");
         }
 
-        // 2. Unified Anti-aliasing row (Off / FXAA / SMAA / 2x MSAA / 4x MSAA) + Performance sub-page + Code Patch.
+        // 2. Unified Anti-aliasing row (Default / Off / FXAA / SMAA 1x / 2x MSAA / 4x MSAA) + Performance + Code Patch.
         namespace Ab = Fast::PicaAbCycle;
+        Require(IsPostAaDefaultToken(std::nullopt) &&
+                    IsPostAaDefaultToken(std::string_view("default")) &&
+                    IsPostAaDefaultToken(std::string_view(" DEFAULT \r\n")) &&
+                    IsPostAaDefaultToken(std::string_view("auto")) &&
+                    !IsPostAaDefaultToken(std::string_view("0")) &&
+                    !IsPostAaDefaultToken(std::string_view("1")) &&
+                    !IsPostAaDefaultToken(std::string_view("2")) &&
+                    !IsPostAaDefaultToken(std::string_view("smaa")),
+                "IsPostAaDefaultToken identifies absent/default/auto cleanly without matching explicit modes");
         Require(ParsePostAaConfigMode(std::nullopt) == 1U &&
+                    ParsePostAaConfigMode(std::string_view("default")) == 1U &&
+                    ParsePostAaConfigMode(std::string_view("auto")) == 1U &&
                     ParsePostAaConfigMode(std::string_view("0")) == 0U &&
                     ParsePostAaConfigMode(std::string_view("off")) == 0U &&
                     ParsePostAaConfigMode(std::string_view("1")) == 1U &&
@@ -4563,68 +4581,90 @@ int main() {
                     ParsePostAaConfigMode(std::string_view("2")) == 2U &&
                     ParsePostAaConfigMode(std::string_view("smaa")) == 2U &&
                     ParsePostAaConfigMode(std::string_view("SMAA1x")) == 2U,
-                "ParsePostAaConfigMode parses absent/0/1/2/fxaa/smaa cleanly");
-        Require(ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 0U, true) == 1 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::nullopt, 0U, true) == 0 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("0"), 0U, true) == 1 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("2"), std::string_view("0"), 0U, true) == 2 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("smaa"), std::nullopt, 0U, true) == 2 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("2"), 0U, true) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("4"), 0U, true) == 4 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("2"), 0U, false) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("4"), 0U, false) == 4 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 4U, true) == 4 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 2U, true) == 3 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, true) == 4 &&
-                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, false) == 3,
-                "ParseAntiAliasingMenuIndex preserves 100% backwards compatibility with config/fxaa (0/1/2), config/deko3d_msaa, and title defaults");
-        for (int aaIdx = 0; aaIdx <= 4; ++aaIdx) {
-            const auto files = AntiAliasingConfigFilesForIndex(aaIdx);
-            const int rt = ParseAntiAliasingMenuIndex(
-                files.FxaaFileText.has_value() ? std::optional<std::string_view>(*files.FxaaFileText) : std::nullopt,
-                files.Deko3dMsaaFileText.has_value() ? std::optional<std::string_view>(*files.Deko3dMsaaFileText) : std::nullopt,
-                0U, true);
-            Require(rt == aaIdx, "unified 5-option Anti-aliasing menu index round-trips cleanly through config/fxaa + config/deko3d_msaa");
+                "ParsePostAaConfigMode parses absent/default/0/1/2/fxaa/smaa cleanly");
+        Require(ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 0U, true) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 4U, true) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 2U, false) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, true) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("default"), std::nullopt, 0U, true) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("auto"), std::nullopt, 2U, false) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::nullopt, 0U, true) == 1 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("0"), 4U, true) == 1 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("0"), 0U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::nullopt, 0U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("2"), std::string_view("0"), 0U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("smaa"), std::nullopt, 0U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("2"), 0U, true) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("4"), 0U, true) == 5 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("2"), 0U, false) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("4"), 0U, false) == 5 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::nullopt, 2U, true) == 4 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::nullopt, 1U, true) == 5 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::nullopt, 1U, false) == 4,
+                "ParseAntiAliasingMenuIndex selects Default on fresh/default configs and preserves 100% backwards compatibility with explicit config/fxaa + config/deko3d_msaa");
+        for (const uint8_t titleMsaa : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{4U}}) {
+            for (int aaIdx = 0; aaIdx <= 5; ++aaIdx) {
+                const auto files = AntiAliasingConfigFilesForIndex(aaIdx);
+                const int rt = ParseAntiAliasingMenuIndex(
+                    files.FxaaFileText.has_value() ? std::optional<std::string_view>(*files.FxaaFileText) : std::nullopt,
+                    files.Deko3dMsaaFileText.has_value() ? std::optional<std::string_view>(*files.Deko3dMsaaFileText) : std::nullopt,
+                    titleMsaa, true);
+                Require(rt == aaIdx,
+                        "unified 6-option Anti-aliasing menu index round-trips cleanly across all title MSAA defaults");
+            }
         }
-        Require(AntiAliasingDeko3dPostAaOverrideForIndex(0) == 0 &&
-                    AntiAliasingDeko3dPostAaOverrideForIndex(1) == 1 &&
-                    AntiAliasingDeko3dPostAaOverrideForIndex(2) == 2 &&
-                    AntiAliasingDeko3dPostAaOverrideForIndex(3) == 0 &&
-                    AntiAliasingDeko3dPostAaOverrideForIndex(4) == 0,
-                "AntiAliasingDeko3dPostAaOverrideForIndex maps Off/FXAA/SMAA/2x/4x cleanly");
-        Require(AntiAliasingDeko3dMsaaOverrideForIndex(0) == 0 &&
+        {
+            const auto defFiles = AntiAliasingConfigFilesForIndex(0);
+            Require(defFiles.FxaaFileText == std::optional<std::string>("default") &&
+                        !defFiles.Deko3dMsaaFileText.has_value(),
+                    "Default persists config/fxaa='default' and clears config/deko3d_msaa override");
+        }
+        Require(AntiAliasingDeko3dPostAaOverrideForIndex(0) == -2 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(1) == 0 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(2) == 1 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(3) == 2 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(4) == 0 &&
+                    AntiAliasingDeko3dPostAaOverrideForIndex(5) == 0,
+                "AntiAliasingDeko3dPostAaOverrideForIndex maps Default/Off/FXAA/SMAA 1x/2x/4x cleanly");
+        Require(AntiAliasingDeko3dMsaaOverrideForIndex(0) == -2 &&
                     AntiAliasingDeko3dMsaaOverrideForIndex(1) == 0 &&
                     AntiAliasingDeko3dMsaaOverrideForIndex(2) == 0 &&
-                    AntiAliasingDeko3dMsaaOverrideForIndex(3) == 2 &&
-                    AntiAliasingDeko3dMsaaOverrideForIndex(4) == 4,
-                "AntiAliasingDeko3dMsaaOverrideForIndex maps Off/FXAA/SMAA/2x/4x cleanly");
+                    AntiAliasingDeko3dMsaaOverrideForIndex(3) == 0 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(4) == 2 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(5) == 4,
+                "AntiAliasingDeko3dMsaaOverrideForIndex maps Default/Off/FXAA/SMAA 1x/2x/4x cleanly");
         {
-            // Verify exact FXAA CycleState XOR across all 5 boot states x 5 target states!
+            // Verify exact FXAA CycleState XOR across all 6 boot states x target states!
             for (const bool bootFxaaOn : {false, true}) {
-                for (int bootIdx = 0; bootIdx <= 4; ++bootIdx) {
-                    if ((bootIdx == 0 || bootIdx == 2) && bootFxaaOn) continue;
-                    if (bootIdx == 1 && !bootFxaaOn) continue;
+                for (int bootIdx = 0; bootIdx <= 5; ++bootIdx) {
+                    if ((bootIdx == 1 || bootIdx == 3) && bootFxaaOn) continue;
+                    if ((bootIdx == 0 || bootIdx == 2) && !bootFxaaOn) continue;
                     const uint32_t msaaBit = bootFxaaOn ? Ab::kFxaa : 0U;
                     Row r;
                     r.Key = "fxaa";
                     r.Label = "Anti-aliasing";
-                    r.Values = {{"Off", std::string("0"), 0U},
+                    r.Values = {{"Default", std::string("default"), Ab::kFxaa},
+                                {"Off", std::string("0"), 0U},
                                 {"FXAA", std::string("1"), Ab::kFxaa},
-                                {"SMAA", std::string("2"), 0U},
+                                {"SMAA 1x", std::string("2"), 0U},
                                 {"2x MSAA", std::string("2"), msaaBit},
                                 {"4x MSAA", std::string("4"), msaaBit}};
                     r.Configured = r.Current = bootIdx;
+                    r.DefaultValue = 0;
                     Menu m({r});
                     Require(m.MenuBits() == 0U, "unified AA starts with zero MenuBits at boot");
                     (void)m.SetRowValue("fxaa", 0);
+                    Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == true,
+                            "unified AA -> Default resolves post-AA FXAA bit cleanly regardless of boot state");
+                    (void)m.SetRowValue("fxaa", 1);
                     Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == false,
                             "unified AA -> Off always resolves FXAA to false regardless of boot state");
-                    (void)m.SetRowValue("fxaa", 1);
+                    (void)m.SetRowValue("fxaa", 2);
                     Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == true,
                             "unified AA -> FXAA always resolves FXAA to true regardless of boot state");
-                    (void)m.SetRowValue("fxaa", 2);
+                    (void)m.SetRowValue("fxaa", 3);
                     Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == false,
-                            "unified AA -> SMAA always resolves FXAA to false regardless of boot state");
+                            "unified AA -> SMAA 1x always resolves FXAA to false regardless of boot state");
                 }
             }
         }
@@ -4647,14 +4687,15 @@ int main() {
                 aa.Label = "Anti-aliasing";
                 aa.When = Applies::Now;
                 aa.Values = {
+                    {"Default", std::string("default"), Ab::kFxaa},
                     {"Off", std::string("0"), 0U},
                     {"FXAA", std::string("1"), Ab::kFxaa},
-                    {"SMAA", std::string("2"), 0U},
+                    {"SMAA 1x", std::string("2"), 0U},
                     {"2x MSAA", std::string("2"), 0U},
                     {"4x MSAA", std::string("4"), 0U},
                 };
                 aa.Configured = aa.Current = 0;
-                aa.DefaultValue = 1;
+                aa.DefaultValue = 0;
                 rows.push_back(std::move(aa));
             }
             {
@@ -4751,19 +4792,29 @@ int main() {
             Require(menu.Find("code_patch_enabled") == nullptr,
                     "code_patch_enabled omitted when HasCodePatch is false");
             Require(FormatGraphicsSubPageSummary(menu) == "Off",
-                    "unified AA Off shows Off when other effects are off");
+                    "unified AA Default shows Off when all post effects are off");
             (void)menu.SetRowValue("fxaa", 1);
+            Require(FormatGraphicsSubPageSummary(menu) == "Off",
+                    "unified AA Off shows Off when other effects are off");
+            (void)menu.SetRowValue("fxaa", 2);
             Require(FormatGraphicsSubPageSummary(menu) == "FXAA",
                     "unified AA FXAA reports FXAA in Graphics summary");
-            (void)menu.SetRowValue("fxaa", 2);
-            Require(FormatGraphicsSubPageSummary(menu) == "SMAA",
-                    "unified AA SMAA reports SMAA in Graphics summary");
             (void)menu.SetRowValue("fxaa", 3);
+            Require(FormatGraphicsSubPageSummary(menu) == "SMAA 1x",
+                    "unified AA SMAA 1x reports SMAA 1x in Graphics summary");
+            (void)menu.SetRowValue("fxaa", 4);
             Require(FormatGraphicsSubPageSummary(menu) == "2x MSAA",
                     "unified AA 2x MSAA reports 2x MSAA in Graphics summary");
-            (void)menu.SetRowValue("fxaa", 4);
+            (void)menu.SetRowValue("fxaa", 5);
             Require(FormatGraphicsSubPageSummary(menu) == "4x MSAA",
                     "unified AA 4x MSAA reports 4x MSAA in Graphics summary");
+            {
+                const Row* aaRow = menu.Find("fxaa");
+                const size_t aaRowIdx = static_cast<size_t>(aaRow - menu.Rows().data());
+                const auto aaReset = menu.ResetRow(aaRowIdx);
+                Require(aaReset.has_value() && menu.Find("fxaa")->Current == 0,
+                        "unified AA ResetRow restores Default (index 0)");
+            }
             // Verify Display > Graphics still fits with zero scrollbar (7 rows <= 7 viewport cap).
             size_t graphicsRows = 0U;
             for (const Row& r : menu.Rows()) {
@@ -4772,7 +4823,7 @@ int main() {
                 }
             }
             Require(graphicsRows == 7U,
-                    "Display > Graphics keeps exact 7 rows with 5-option unified AA (zero scrollbar)");
+                    "Display > Graphics keeps exact 7 rows with 6-option unified AA (zero scrollbar)");
 
             // Performance top-level tab placement directly after Display with exact 5 rows.
             Require(menu.Find("subpage_performance") == nullptr,
@@ -4900,41 +4951,93 @@ int main() {
                             kApmHandheldGpu460Ram1331,
                         "Auto GPU stays at 460/1331 throughout 120-frame boot warmup");
             }
-            // Conservative step-DOWN: 460 -> 384 requires >= 180 consecutive calm frames < 52%.
-            for (uint32_t i = 0U; i < 179U; ++i) {
-                Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                            kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz for first 179 calm frames");
-            }
-            Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                        kApmHandheldGpu384Ram1331,
-                    "Auto GPU steps down 460 -> 384 on 180th consecutive calm frame < 52%");
-            // 384 -> 307 does NOT drop at 50% (needs < 48%), drops after 180 frames at 40%.
+            // Missing/zero GPU timestamps NEVER step Auto GPU down.
             for (uint32_t i = 0U; i < 200U; ++i) {
-                Require(ctrl.Update(false, 8.33, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                            kApmHandheldGpu384Ram1331,
-                        "Auto GPU stays at 384 MHz when utilization is 50% (>= 48% floor)");
+                Require(ctrl.Update(false, 0.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460 MHz when GPU timestamps are missing (0.0 ms)");
             }
-            for (uint32_t i = 0U; i < 179U; ++i) {
-                Require(ctrl.Update(false, 6.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                            kApmHandheldGpu384Ram1331,
-                        "Auto GPU stays at 384 MHz for first 179 frames under 48%");
+            // Above 460->384 down-threshold (66% >= 64%): stays at 460 MHz.
+            for (uint32_t i = 0U; i < 150U; ++i) {
+                Require(ctrl.Update(false, 11.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460 MHz when utilization is 66% (>= 64% floor)");
             }
-            Require(ctrl.Update(false, 6.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                        kApmHandheldGpu307Ram1331,
-                    "Auto GPU steps down 384 -> 307 on 180th consecutive calm frame < 48%");
-
-            // Instant step-UP: 2 consecutive frames > 78% -> 307 -> 384.
+            // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 64% for 120 frames)
+            // with a 1-frame transient blip (81%) mid-countdown that does NOT wipe the streak!
+            ctrl.Reset();
+            for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                (void)ctrl.Update(false, 4.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+            }
+            for (uint32_t i = 0U; i < 60U; ++i) {
+                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460 MHz for first 60 calm frames (54% < 64%)");
+            }
+            // Single transient blip to 81% (13.5 ms): EMA nudges 0.54 -> 0.557 < 0.64, streak survives!
             Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                        kApmHandheldGpu307Ram1331,
-                    "1st frame at 81% (>78%, <=90%) arms GPU step-up");
-            Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
-                        kApmHandheldGpu384Ram1331,
-                    "2nd consecutive frame at 81% steps GPU 307 -> 384");
-            // 1 frame > 90% -> instant step-UP 384 -> 460 (RAM stays 1331 until ALREADY at 460!).
-            Require(ctrl.Update(false, 15.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
-                    "1 frame > 90% immediately steps GPU 384 -> 460 without jumping RAM on same tick");
+                    "single 81% transient blip does not prematurely drop or break EMA calm streak");
+            for (uint32_t i = 0U; i < 58U; ++i) {
+                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460 MHz through frame 119 of calm countdown");
+            }
+            Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "Auto GPU steps down 460 -> 384 on 120th calm EMA frame despite mid-streak 1-frame blip");
+
+            // Zero ping-pong after 460 -> 384: 10.6 ms at 460 scales 1.20x -> 12.72 ms (76.3% < 84% up, >= 62% down).
+            for (uint32_t i = 0U; i < 150U; ++i) {
+                Require(ctrl.Update(false, 12.72, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU holds 384 MHz at 76.3% with zero ping-pong (well below 84% step-up and above 62% floor)");
+            }
+            // 384 -> 307 does NOT drop at 64% (10.67 ms >= 62% floor); steps down cleanly on fresh calm 54% streak.
+            for (uint32_t i = 0U; i < 150U; ++i) {
+                Require(ctrl.Update(false, 10.67, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU stays at 384 MHz when utilization is 64% (>= 62% floor)");
+            }
+            // Pin 384 -> return to Auto (resets EMA cleanly), then 120 calm frames at 54% (with 1 blip at 75%) -> 307 MHz!
+            Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "manual 384 pin resets EMA cleanly");
+            for (uint32_t i = 0U; i < 60U; ++i) {
+                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU stays at 384 MHz for first 60 calm frames < 62%");
+            }
+            Require(ctrl.Update(false, 12.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "single 75% transient blip at 384 MHz keeps EMA under 62%");
+            for (uint32_t i = 0U; i < 58U; ++i) {
+                Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU stays at 384 MHz through frame 119");
+            }
+            Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu307Ram1331,
+                    "Auto GPU steps down 384 -> 307 on 120th calm EMA frame < 62%");
+
+            // Zero ping-pong after 384 -> 307: 10.2 ms at 384 scales 1.25x -> 12.75 ms (76.5% < 84% up).
+            for (uint32_t i = 0U; i < 150U; ++i) {
+                Require(ctrl.Update(false, 12.75, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu307Ram1331,
+                        "Auto GPU holds 307 MHz at 76.5% with zero ping-pong below 84% step-up");
+            }
+
+            // Instant raw-frame step-UP: 2 consecutive frames > 84% (14.2 ms = 85.2%) -> 307 -> 384.
+            Require(ctrl.Update(false, 14.2, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu307Ram1331,
+                    "1st raw frame at 85.2% (>84%, <=93%) arms GPU step-up");
+            Require(ctrl.Update(false, 14.2, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "2nd consecutive raw frame at 85.2% steps GPU 307 -> 384 immediately");
+            // 1 raw frame > 93% (15.6 ms = 93.6%) -> instant step-UP 384 -> 460 (RAM stays 1331 until ALREADY at 460!).
+            Require(ctrl.Update(false, 15.6, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "1 raw frame > 93% immediately steps GPU 384 -> 460 without jumping RAM on same tick");
 
             // Auto RAM step-UP: ALREADY at 460 MHz + 6 consecutive frames > 86% -> 460/1600.
             for (uint32_t i = 0U; i < 5U; ++i) {
@@ -5117,9 +5220,11 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 21> kWave2c1Keys{
+            constexpr std::array<const char*, 23> kWave2c1Keys{
+                "Default",
                 "Anti-aliasing",
                 "SMAA",
+                "SMAA 1x",
                 "2x MSAA",
                 "4x MSAA",
                 "FXAA: fast smooth edges. MSAA: crisp 3D edges, higher GPU load.",
@@ -5148,6 +5253,8 @@ int main() {
                     Require(std::string_view(tr).find('&') == std::string_view::npos,
                             (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
                 }
+                Require(std::string_view(TranslateUiText("Default", lang)) != "Default",
+                        (std::string("Default label untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText(
                             "Official Switch handheld profiles (no overclocking). Docked unchanged.", lang)) !=
                             "Official Switch handheld profiles (no overclocking). Docked unchanged.",
