@@ -155,4 +155,30 @@ ImGuiVertexToUi(float px, float py, float u, float v, uint32_t rgba, float displ
     return key;
 }
 
+// Alpha-weighted mip level count for custom ImGui / Title Overlay RGBA8
+// textures (4x HD HUD icons, badges, and 16px-aligned icon atlases) so 4x
+// artwork minifies cleanly at 720p handheld without rough stair-stepped edges.
+// Requires 16px alignment on both axes so unpadded non-16px grids (such as
+// 240x135 rewind thumbnail strips) remain single-level with zero cell bleed.
+[[nodiscard]] constexpr uint8_t UiCustomTextureMipLevels(uint32_t width, uint32_t height) noexcept {
+    if (width < 32U || height < 32U || (width & 15U) != 0U || (height & 15U) != 0U) {
+        return 1U;
+    }
+    return (width >= 64U && height >= 64U) ? 3U : 2U;
+}
+
+[[nodiscard]] constexpr PicaSamplerKey UiCustomTextureSamplerKey(uint8_t mipLevels) noexcept {
+    PicaSamplerKey key;
+    key.MinLinear = true;
+    key.MagLinear = true;
+    key.WrapS = PicaWrap::ClampToEdge;
+    key.WrapT = PicaWrap::ClampToEdge;
+    if (mipLevels > 1U) {
+        key.Mip = PicaMipFilter::Linear;
+        key.MinLevel = 0U;
+        key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
+    }
+    return key;
+}
+
 } // namespace Fast::Deko3d

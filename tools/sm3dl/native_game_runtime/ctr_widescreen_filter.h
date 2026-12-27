@@ -1563,7 +1563,8 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
 
     void SyncTopScreenStereoModeOnFilterThread() noexcept {
         const uint8_t mode = mTopScreenStereoModeAtomic.load(std::memory_order_acquire);
-        if (mode == mLastSyncedTopScreenStereoMode) {
+        const uint8_t prevMode = mLastSyncedTopScreenStereoMode;
+        if (mode == prevMode) {
             return;
         }
         mLastSyncedTopScreenStereoMode = mode;
@@ -1580,8 +1581,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                 mHeldFillActive = false;
             }
             // Disarm stereo-transfer interleaved right-eye skip immediately;
-            // keep mono-mode unpresented-eye skip intact unless presented.
-            if (mInterleavedRightEyeColorPhys != 0U && !mInterleavedRightEyeFromUnpresented) {
+            // also disarm any unpresented-eye skip strictly when transitioning
+            // from confirmed stereo (2 -> 1, e.g. end-of-game mono screens) so
+            // Frame 0 renders intact while preserving boot-in-mono (0 -> 1)
+            // unpresented right-eye pruning.
+            if (mInterleavedRightEyeColorPhys != 0U &&
+                (!mInterleavedRightEyeFromUnpresented || prevMode == 2U)) {
                 DisarmInterleavedRightEyeSkip(/*markUnsafe=*/false);
             }
         } else if (mode == 2U) {

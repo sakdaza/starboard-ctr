@@ -327,6 +327,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint32_t ImageSlot = Deko3d::PicaResources::kMaxImages;
         uint32_t Width = 0;
         uint32_t Height = 0;
+        uint8_t MipLevels = 1;
         Deko3d::PicaSamplerKey Sampler{};
     };
     struct UiRetired {
@@ -341,7 +342,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     void CollectUiRetired();
     void RetireUi(const Deko3d::PicaResources::ImageSlabBlock& allocation, uint32_t imageSlot);
     UiTexture* SelectedUiTexture();
-    bool UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height);
+    bool UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width, uint32_t height,
+                         uint8_t mipLevels = 1U);
     // Records one triangle list on the window (vertices in the UI layout).
     bool RecordUiDraw(const float* vertices, size_t floats, size_t vertexCount, Deko3d::UiVertexLayout layout,
                       const UiTexture* texture, const Deko3d::UiRect& viewport, const Deko3d::UiRect& scissor,

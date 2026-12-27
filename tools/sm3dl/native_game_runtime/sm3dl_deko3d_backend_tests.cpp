@@ -2190,6 +2190,30 @@ void TestUiPlan() {
   Require(!legacy.MinLinear && legacy.WrapS == PicaWrap::ClampToEdge && legacy.WrapT == PicaWrap::MirroredRepeat,
           "N64 cms/cmt: 2 clamp, 1 mirror");
   Require(UiLegacySamplerKey(true, 0U, 0U).WrapS == PicaWrap::Repeat, "0 = repeat");
+  // Custom Title Overlay / ImGui RGBA8 mipmap policy: 3 levels for 16px-aligned
+  // >=64x64 HD icons/atlases, 2 levels for >=32x32, 1 level for unaligned grids
+  // (such as 240x135 rewind thumbnail strips) or tiny textures.
+  Require(UiCustomTextureMipLevels(128U, 128U) == 3U &&
+              UiCustomTextureMipLevels(2048U, 1024U) == 3U &&
+              UiCustomTextureMipLevels(640U, 64U) == 3U &&
+              UiCustomTextureMipLevels(64U, 32U) == 2U &&
+              UiCustomTextureMipLevels(32U, 32U) == 2U &&
+              UiCustomTextureMipLevels(16U, 16U) == 1U &&
+              UiCustomTextureMipLevels(1200U, 135U) == 1U &&
+              UiCustomTextureMipLevels(1200U, 270U) == 1U,
+          "UiCustomTextureMipLevels enables 2-3 mips only on 16px-aligned >=32px textures");
+  const PicaSamplerKey customMip3 = UiCustomTextureSamplerKey(3U);
+  const PicaSamplerKey customMip1 = UiCustomTextureSamplerKey(1U);
+  Require(customMip3.MinLinear && customMip3.MagLinear &&
+              customMip3.Mip == PicaMipFilter::Linear &&
+              customMip3.MinLevel == 0U && customMip3.MaxLevel == 2U &&
+              customMip3.WrapS == PicaWrap::ClampToEdge &&
+              customMip3.WrapT == PicaWrap::ClampToEdge,
+          "UiCustomTextureSamplerKey(3) enables linear trilinear clamp over Mip0..2");
+  Require(customMip1.MinLinear && customMip1.MagLinear &&
+              customMip1.Mip == PicaMipFilter::None &&
+              customMip1.MinLevel == 0U && customMip1.MaxLevel == 0U,
+          "UiCustomTextureSamplerKey(1) stays single-level bilinear clamp");
   // p6 on the console: NDC -1 landed on the last row (UI upside down, scene rotated 180 deg).
   // p6b (negative height) gave a black screen: the flip is the NegativeY swizzle.
   Require(ClipYSwizzleNegates(true) && !ClipYSwizzleNegates(false), "NegativeY swizzle only with deko3d_flip_y");

@@ -13,10 +13,13 @@
 
 #include "gfx_deko3d_api.h"
 #include "gfx_deko3d_ui_dksh.h"
+#include "sm3dl/renderer/azahar_texture_pack.h"
 
 #include <imgui.h>
 #include <switch.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -181,9 +184,9 @@ void GfxRenderingAPIDeko3d::SyncCustomImGuiTextures() {
             uiTexId = NewTexture();
         }
         UiTexture& tex = mUiTextures[uiTexId];
-        tex.Sampler.MinLinear = true;
-        tex.Sampler.MagLinear = true;
-        if (UploadUiTexture(tex, pending.Rgba8.data(), pending.Width, pending.Height)) {
+        const uint8_t mipLevels = UiCustomTextureMipLevels(pending.Width, pending.Height);
+        tex.Sampler = UiCustomTextureSamplerKey(mipLevels);
+        if (UploadUiTexture(tex, pending.Rgba8.data(), pending.Width, pending.Height, mipLevels)) {
             mCustomImGuiHandles[pending.Key] =
                 dkMakeTextureHandle(tex.ImageSlot, mResources.SamplerSlot(tex.Sampler));
         } else {
@@ -291,14 +294,16 @@ GfxRenderingAPIDeko3d::UiTexture* GfxRenderingAPIDeko3d::SelectedUiTexture() {
 }
 
 bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* rgba8, uint32_t width,
-                                            uint32_t height) {
+                                            uint32_t height, uint8_t requestedMipLevels) {
     if (!mDeviceReady || rgba8 == nullptr || width == 0U || height == 0U) {
         ++mCounters.UiTextureFailures;
         return false;
     }
+    const uint8_t mipLevels = std::clamp<uint8_t>(requestedMipLevels, 1U, 3U);
     EnsureFrame();
-    if (!texture.Allocation.Valid() || texture.Width != width || texture.Height != height) {
-        // A new size: the old image may still be read by frames in flight.
+    if (!texture.Allocation.Valid() || texture.Width != width || texture.Height != height ||
+        texture.MipLevels != mipLevels) {
+        // A new size or mip count: the old image may still be read by frames in flight.
         RetireUi(texture.Allocation, texture.ImageSlot);
         texture.Allocation = {};
         texture.ImageSlot = PicaResources::kMaxImages;
@@ -307,6 +312,7 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         maker.format = DkImageFormat_RGBA8_Unorm;
         maker.dimensions[0] = width;
         maker.dimensions[1] = height;
+        maker.mipLevels = mipLevels;
         // Heights 6 to 8: the block deko3d sizes the image with (PicaDekoTileHeightShift).
         if (PicaDekoTileHeightShift(height) != PicaDekoDefaultTileHeightShift(height)) {
             maker.flags |= DkImageFlags_CustomTileSize;
@@ -333,54 +339,83 @@ bool GfxRenderingAPIDeko3d::UploadUiTexture(UiTexture& texture, const uint8_t* r
         }
         texture.Width = width;
         texture.Height = height;
+        texture.MipLevels = mipLevels;
         ++mCounters.UiTexturesCreated;
+    }
+    // Plan 256-byte-aligned staging spans for Mip0..Mip(mipLevels-1) and
+    // generate optional alpha-weighted downscaled mips in CPU-cached memory so
+    // uncached write-combining staging blocks are strictly write-only.
+    std::array<uint32_t, 3> levelW{width, 0U, 0U};
+    std::array<uint32_t, 3> levelH{height, 0U, 0U};
+    std::array<uint32_t, 3> levelBytes{width * height * 4U, 0U, 0U};
+    std::array<uint32_t, 3> levelOffsets{0U, 0U, 0U};
+    uint32_t totalBytes = levelBytes[0];
+    std::array<std::vector<uint8_t>, 2> generatedMips;
+    for (uint8_t lvl = 1U; lvl < mipLevels; ++lvl) {
+        levelW[lvl] = std::max(1U, levelW[lvl - 1U] >> 1U);
+        levelH[lvl] = std::max(1U, levelH[lvl - 1U] >> 1U);
+        levelBytes[lvl] = levelW[lvl] * levelH[lvl] * 4U;
+        levelOffsets[lvl] = AlignUp(totalBytes, 256U);
+        totalBytes = levelOffsets[lvl] + levelBytes[lvl];
+        generatedMips[lvl - 1U].resize(levelBytes[lvl]);
+        const uint8_t* prevPixels = (lvl == 1U) ? rgba8 : generatedMips[lvl - 2U].data();
+        ::Sm3dl::Renderer::DownscaleRgba8HalfAlphaWeighted(
+            prevPixels, levelW[lvl - 1U], levelH[lvl - 1U], generatedMips[lvl - 1U].data());
     }
     // Small UI textures (<= 512 KiB, icons/chrome/font atlas) stream directly
     // through the per-frame ring buffer with zero dkMemBlockCreate syscalls.
     // Large textures (> 512 KiB, e.g. 2048x1024 icon atlas) reuse PicaResources'
     // CPU-cached large staging pool for full Cortex-A57 memcpy bandwidth.
-    const uint32_t bytes = width * height * 4U;
     constexpr uint32_t kMaxStreamUiUploadBytes = 512U << 10;
     DkGpuAddr srcGpu = DK_GPU_ADDR_INVALID;
+    void* dstStagingCpu = nullptr;
+    DkMemBlock stagingBlock = nullptr;
+    uint32_t stagingFlushOffset = 0U;
     DkMemBlock dedicatedStaging = nullptr;
-    if (bytes <= kMaxStreamUiUploadBytes) {
-        const StreamSpan stream = mDevice.Stream(bytes, 256U);
+    if (totalBytes <= kMaxStreamUiUploadBytes) {
+        const StreamSpan stream = mDevice.Stream(totalBytes, 256U);
         if (stream.Cpu != nullptr) {
-            std::memcpy(stream.Cpu, rgba8, bytes);
+            dstStagingCpu = stream.Cpu;
             srcGpu = stream.Gpu;
         }
     }
     if (srcGpu == DK_GPU_ADDR_INVALID) {
-        void* stagingCpu = nullptr;
-        DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
-        DkMemBlock stagingBlock = nullptr;
-        uint32_t stagingFlushOffset = 0U;
-        if (mResources.AcquireLargeStaging(bytes, "ui texture staging", stagingCpu, stagingGpu, stagingBlock,
+        if (mResources.AcquireLargeStaging(totalBytes, "ui texture staging", dstStagingCpu, srcGpu, stagingBlock,
                                            &stagingFlushOffset)) {
-            std::memcpy(stagingCpu, rgba8, bytes);
-            const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
-            const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
-            const uint32_t flushBytes = std::min<uint32_t>(AlignUp(bytes, 64U), maxFlush);
-            if (flushBytes != 0U) {
-                dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
-            }
-            srcGpu = stagingGpu;
+            // CPU-cached pooled staging block; flushed below after memcpy.
         } else {
-            dedicatedStaging =
-                mDevice.MakeBlock(bytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "ui texture staging");
+            dedicatedStaging = mDevice.MakeBlock(totalBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached,
+                                                 "ui texture staging");
             if (dedicatedStaging == nullptr) {
                 ++mCounters.UiTextureFailures;
                 return false;
             }
-            std::memcpy(dkMemBlockGetCpuAddr(dedicatedStaging), rgba8, bytes);
+            dstStagingCpu = dkMemBlockGetCpuAddr(dedicatedStaging);
             srcGpu = dkMemBlockGetGpuAddr(dedicatedStaging);
         }
     }
-    DkImageView view;
-    dkImageViewDefaults(&view, &texture.Image);
-    const DkCopyBuf copy = {srcGpu, 0U, 0U};
-    const DkImageRect rect = {0U, 0U, 0U, width, height, 1U};
-    dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
+    auto* dstBase = static_cast<uint8_t*>(dstStagingCpu);
+    std::memcpy(dstBase, rgba8, levelBytes[0]);
+    for (uint8_t lvl = 1U; lvl < mipLevels; ++lvl) {
+        std::memcpy(dstBase + levelOffsets[lvl], generatedMips[lvl - 1U].data(), levelBytes[lvl]);
+    }
+    if (stagingBlock != nullptr) {
+        const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+        const uint32_t maxFlush = blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+        const uint32_t flushBytes = std::min<uint32_t>(AlignUp(totalBytes, 64U), maxFlush);
+        if (flushBytes != 0U) {
+            dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+        }
+    }
+    for (uint8_t lvl = 0U; lvl < mipLevels; ++lvl) {
+        DkImageView view;
+        dkImageViewDefaults(&view, &texture.Image);
+        view.mipLevelOffset = lvl;
+        view.mipLevelCount = 1U;
+        const DkCopyBuf copy = {srcGpu + levelOffsets[lvl], 0U, 0U};
+        const DkImageRect rect = {0U, 0U, 0U, levelW[lvl], levelH[lvl], 1U};
+        dkCmdBufCopyBufferToImage(mDevice.Cmd(), &copy, &view, &rect, 0U);
+    }
     // Ask for a full image+L2+descriptor barrier before the next draw samples it.
     mResources.NoteImageUploaded();
     mResources.WriteImageDescriptor(texture.ImageSlot, texture.Image);
