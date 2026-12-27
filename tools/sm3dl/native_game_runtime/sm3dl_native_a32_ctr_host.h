@@ -883,7 +883,8 @@ class NativeA32CtrHostServices final : public NativeA32HostServices {
                                 const std::vector<uint8_t>* interrupts,
                                 std::string* picaError,
                                 bool cpuFillDone = false,
-                                std::span<const uint8_t> inlineInterrupts = {});
+                                std::span<const uint8_t> inlineInterrupts = {},
+                                bool allowRawCopyDrain = true);
     bool TakePicaPendingInterrupts(std::vector<uint8_t>* interrupts,
                                    std::string* error);
     NativeA32HostResult HandleResourceLimitValues(

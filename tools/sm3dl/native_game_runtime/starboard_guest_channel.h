@@ -74,7 +74,7 @@ class DoubleBufferedSnapshotChannel {
         std::atomic_thread_fence(std::memory_order_release);
 
         std::array<uint64_t, kWordCount> words{};
-        std::memcpy(words.data(), &snapshot, sizeof(SnapshotT));
+        std::memcpy(words.data(), static_cast<const void*>(&snapshot), sizeof(SnapshotT));
         for (size_t i = 0U; i < kWordCount; ++i) {
             slot.Words[i].store(words[i], std::memory_order_relaxed);
         }
@@ -123,7 +123,7 @@ class DoubleBufferedSnapshotChannel {
                 continue;
             }
 
-            std::memcpy(&out, words.data(), sizeof(SnapshotT));
+            std::memcpy(static_cast<void*>(&out), words.data(), sizeof(SnapshotT));
             if (outGeneration != nullptr) {
                 *outGeneration = gen;
             }
@@ -170,7 +170,7 @@ class DoubleBufferedSnapshotChannel {
             }
 
             SnapshotT out{};
-            std::memcpy(&out, words.data(), sizeof(SnapshotT));
+            std::memcpy(static_cast<void*>(&out), words.data(), sizeof(SnapshotT));
             if (outGeneration != nullptr) {
                 *outGeneration = gen;
             }

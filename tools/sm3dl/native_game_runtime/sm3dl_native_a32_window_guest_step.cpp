@@ -1118,22 +1118,47 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
         }
       }
     }
-    picaPresentationScheduler.Capture(transfer);
-    if (transfer.Transfer.TextureCopyBytes == 0U &&
-        !transfer.InputCopyReferences.empty() && skipNativeReplay &&
-        apiPointer != nullptr && !apiPointer->PicaNativeNamespaceObservable() &&
-        apiPointer->SupportsPicaRawCopyReadback()) {
-      ArmLazyRawCopyReadback(transfer);
-    }
-    if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
-      if (!hostServices.SignalPicaInterrupt(
-              process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
-        return failDrain("native PICA display transfer completion could not "
-                         "enter the GSP relay queue");
+    const bool directLazyRawCopy =
+        skipNativeReplay && apiPointer != nullptr &&
+        !apiPointer->PicaNativeNamespaceObservable() &&
+        (transfer.Transfer.TextureCopyBytes != 0U ||
+         !transfer.InputCopyReferences.empty());
+    if (directLazyRawCopy) {
+      if (apiPointer->SupportsPicaRawCopyReadback()) {
+        ArmLazyRawCopyReadback(transfer);
       }
-      ++picaStats.CompletedPpfCount;
-      ++picaStats.RecordedCompletionCount;
-      signaledPicaCompletion = true;
+      // Capture with SignalInterrupt cleared so FlushNativeDependencies never
+      // re-signals PPF; signal PPF right here in strict CompletionId FIFO order.
+      auto captured = transfer;
+      captured.SignalInterrupt = false;
+      picaPresentationScheduler.Capture(captured);
+      if (transfer.SignalInterrupt) {
+        if (!hostServices.SignalPicaInterrupt(
+                process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
+          return failDrain("native PICA raw copy completion could not "
+                           "enter the GSP relay queue");
+        }
+        ++picaStats.CompletedPpfCount;
+        ++picaStats.RecordedCompletionCount;
+        signaledPicaCompletion = true;
+      }
+    } else {
+      auto captured = transfer;
+      if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U &&
+          !transfer.InputCopyReferences.empty()) {
+        captured.SignalInterrupt = false;
+      }
+      picaPresentationScheduler.Capture(captured);
+      if (transfer.SignalInterrupt && transfer.Transfer.TextureCopyBytes == 0U) {
+        if (!hostServices.SignalPicaInterrupt(
+                process.Memory(), Sm3dlNativeGame::Sm3dlPicaInterruptId::Ppf)) {
+          return failDrain("native PICA display transfer completion could not "
+                           "enter the GSP relay queue");
+        }
+        ++picaStats.CompletedPpfCount;
+        ++picaStats.RecordedCompletionCount;
+        signaledPicaCompletion = true;
+      }
     }
     displayTransfersByOutput[transfer.Transfer.OutputAddress] = transfer;
     ++picaStats.DisplayTransferCount;

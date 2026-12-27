@@ -800,16 +800,16 @@ int main() {
                     "a copy-owned display transfer ran on the GPU while disabled");
             continue;
         }
-        Require(gpuTransfer != bloomTransfers.end() && cpuSuppressed,
-                "a copy-owned 2x1 display transfer kept the CPU readback path");
+        Require(gpuTransfer != bloomTransfers.end() && bloomDeferred && cpuSuppressed,
+                "a copy-owned 2x1 display transfer must stay GPU-deferred with CPU copy suppressed");
         uint64_t covered = 0U;
         for (const auto& reference : gpuTransfer->InputCopyReferences) {
             covered += reference.ByteCount;
         }
         Require(gpuTransfer->InputPhysicalAddress == 0x20000C00U &&
-                    gpuTransfer->OutputPhysicalAddress == 0x20001400U && !gpuTransfer->SignalInterrupt &&
+                    gpuTransfer->OutputPhysicalAddress == 0x20001400U && gpuTransfer->SignalInterrupt &&
                     covered == 512U && gpuTransfer->InputCopyReferences.front().CompletionId == 1U,
-                "GPU copy transfer lost its source producers or signalled twice");
+                "GPU copy transfer lost its source producers or FIFO PPF completion flag");
     }
     // --- raw copy provenance: explicit producers through snapshot and restore ---
     const auto textureReferences =

@@ -3736,8 +3736,12 @@ bool Sm3dlNativePicaSubmissionQueue::SubmitDisplayTransfer(
             return false;
         }
         if (handled) {
-            // The guest sees an ordinary completed transfer (PPF from the GSP
-            // path at once); the bytes stay owned by the GPU producer.
+            // Keep PPF merged strictly in ascending CompletionId FIFO order inside
+            // DrainSubmittedPicaWork (matching TextureCopy and suppressed LCD
+            // transfers); the bytes stay owned by the GPU producer.
+            if (deferredToGpu != nullptr) {
+                *deferredToGpu = true;
+            }
             if (cpuCopySuppressed != nullptr) {
                 *cpuCopySuppressed = true;
             }
@@ -3921,8 +3925,9 @@ bool Sm3dlNativePicaSubmissionQueue::TrySubmitRawCopyDisplayTransfer(
         submission.InputPhysicalAddress = inputPhysical;
         submission.OutputPhysicalAddress = *outputPhysical;
         submission.Transfer = transfer;
-        // The GSP path signals PPF now; the replay never completes twice.
-        submission.SignalInterrupt = false;
+        // DrainSubmittedPicaWork signals PPF in strict CompletionId FIFO order
+        // so async GX bursts never deliver PPF ahead of earlier P3D work.
+        submission.SignalInterrupt = true;
         submission.InputCopyReferences = std::move(references);
         mPendingDisplayTransfers.push_back(std::move(submission));
         mHasPending.store(true, std::memory_order_release);

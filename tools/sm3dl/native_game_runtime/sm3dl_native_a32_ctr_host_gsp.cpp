@@ -37,7 +37,8 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
     NativeA32Memory& memory, const Sm3dlGspCommandPacket& packet,
     const NativeA32CtrPicaSubmissionResult& submissionResult,
     const std::vector<uint8_t>* interrupts, std::string* picaErrorOut,
-    bool cpuFillDone, std::span<const uint8_t> inlineInterrupts) {
+    bool cpuFillDone, std::span<const uint8_t> inlineInterrupts,
+    bool allowRawCopyDrain) {
     std::string localError;
     std::string& picaError = picaErrorOut != nullptr ? *picaErrorOut : localError;
     bool submitted = true;
@@ -160,18 +161,15 @@ bool NativeA32CtrHostServices::FinishGspCommandPacket(
                 memory, static_cast<uint8_t>(
                             Sm3dlPicaInterruptId::Ppf));
         }
-        if (submitted &&
-            (packet.Control & 0xFFU) ==
-                static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
-            submissionResult.DisplayTransferCpuCopySuppressed &&
-            mConfig.OnDeferredRawTextureCopy) {
-            submitted = mConfig.OnDeferredRawTextureCopy(&picaError);
-        }
-    } else if (submitted &&
-               (packet.Control & 0xFFU) ==
-                   static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
-               submissionResult.DisplayTransferDeferredToGpu &&
-               !submissionResult.DisplayTransferCpuCopySuppressed &&
+    } else if (submitted && allowRawCopyDrain &&
+               (((packet.Control & 0xFFU) ==
+                     static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
+                 submissionResult.DisplayTransferDeferredToGpu &&
+                 !submissionResult.DisplayTransferCpuCopySuppressed) ||
+                ((packet.Control & 0xFFU) ==
+                     static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
+                 submissionResult.DisplayTransferDeferredToGpu &&
+                 submissionResult.DisplayTransferCpuCopySuppressed)) &&
                mConfig.OnDeferredRawTextureCopy) {
         submitted = mConfig.OnDeferredRawTextureCopy(&picaError);
     }
@@ -238,14 +236,32 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
     finishedJobs.clear();
     mConfig.PicaAsync->TakeFinished(finishedJobs);
     size_t delivered = 0U;
+    bool sawDeferredRawCopy = false;
     for (const auto& finished : finishedJobs) {
+        const uint32_t cmdId = finished.Packet.Control & 0xFFU;
+        const bool needsCpuRead =
+            cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::RequestDma) ||
+            ((cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) ||
+              cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy)) &&
+             !finished.Result.DisplayTransferDeferredToGpu &&
+             !finished.Result.DisplayTransferCpuCopySuppressed);
+        if (sawDeferredRawCopy && needsCpuRead && mConfig.OnDeferredRawTextureCopy) {
+            std::string drainError;
+            if (!mConfig.OnDeferredRawTextureCopy(&drainError)) {
+                finishedJobs.clear();
+                throw std::runtime_error(
+                    "GX deferred raw copy drain failed before CPU read: " + drainError);
+            }
+            sawDeferredRawCopy = false;
+        }
         std::string picaError;
         if (!finished.Submitted ||
             !FinishGspCommandPacket(
                 memory, finished.Packet, finished.Result,
                 &finished.Interrupts, &picaError, finished.CpuFillDone,
                 std::span<const uint8_t>(finished.InlineInterrupts.data(),
-                                         finished.InlineInterruptCount))) {
+                                         finished.InlineInterruptCount),
+                /*allowRawCopyDrain=*/false)) {
             const std::string message =
                 !finished.Submitted && !finished.Error.empty()
                     ? finished.Error
@@ -256,7 +272,25 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
                 "GX request " + std::to_string(failedId) +
                 " run by the GX worker failed: " + message);
         }
+        const bool isDeferredRawCopy =
+            (cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::TextureCopy) &&
+             finished.Result.DisplayTransferDeferredToGpu &&
+             !finished.Result.DisplayTransferCpuCopySuppressed) ||
+            (cmdId == static_cast<uint32_t>(Sm3dlGspCommandId::DisplayTransfer) &&
+             finished.Result.DisplayTransferDeferredToGpu &&
+             finished.Result.DisplayTransferCpuCopySuppressed);
+        if (isDeferredRawCopy) {
+            sawDeferredRawCopy = true;
+        }
         ++delivered;
+    }
+    if (sawDeferredRawCopy && mConfig.OnDeferredRawTextureCopy) {
+        std::string drainError;
+        if (!mConfig.OnDeferredRawTextureCopy(&drainError)) {
+            finishedJobs.clear();
+            throw std::runtime_error(
+                "GX deferred raw copy drain failed after batch delivery: " + drainError);
+        }
     }
     finishedJobs.clear();
     return delivered;
