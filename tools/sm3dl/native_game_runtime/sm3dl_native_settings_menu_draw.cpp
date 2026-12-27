@@ -379,6 +379,19 @@ void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, f
                       ImVec2(std::round(c.x + s * 0.46F), std::round(c.y + s * 0.74F)), colour, stroke);
         return;
     }
+    if (category == "Performance") {
+        // Crisp speedometer gauge arc with hub dot and high-speed needle.
+        const ImVec2 center(c.x, c.y + s * 0.16F);
+        const float r = s * 0.90F;
+        list->PathClear();
+        list->PathArcTo(center, r, 2.62F, 6.80F, 22);
+        list->PathStroke(colour, 0, stroke);
+        list->AddLine(center,
+                      ImVec2(std::round(center.x + r * 0.56F), std::round(center.y - r * 0.52F)),
+                      colour, stroke);
+        list->AddCircleFilled(center, std::max(1.8F, s * 0.18F), colour, 12);
+        return;
+    }
     if (category == "Appearance") {
         // Crisp artist palette contour with thumb notch and three colour-well dots.
         const float r = s * 0.88F;
@@ -564,17 +577,6 @@ std::string LocalizeSubPageSummary(const State& state, std::string_view key,
     }
     if (key == "subpage_controls_tuning") {
         return TranslateUiDynamic(FormatControlsTuningSubPageSummary(state.TheMenu), uiLang);
-    }
-    if (key == "subpage_performance") {
-        const std::string summary = FormatPerformanceSubPageSummary(state.TheMenu);
-        if (summary == "Auto") {
-            return std::string(TranslateUiView("Auto", uiLang));
-        }
-        constexpr std::string_view kAutoPrefix = "Auto / ";
-        if (summary.rfind(kAutoPrefix, 0U) == 0U) {
-            return std::string(TranslateUiView("Auto", uiLang)) + summary.substr(4U);
-        }
-        return summary;
     }
     if (key == "subpage_updates") {
         if (outBadgeDot != nullptr) *outBadgeDot = (updateAvailable || restartReady);
@@ -2539,6 +2541,8 @@ void DrawMenuImpl(State& state, float width, float height) {
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
             catNote = "Frame rate, graphics, HD textures, HUD, and overlays";
+        } else if (cat == "Performance") {
+            catNote = "Handheld GPU and RAM clock profiles";
         } else if (cat == "Appearance") {
             catNote = "Customise character and visual colour presets";
         } else if (cat == "Controls") {

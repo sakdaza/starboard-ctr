@@ -943,17 +943,17 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(aoRow));
 
         // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
-        // Controls > Sticks, System > Performance).
+        // Controls > Sticks).
         rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
         rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
         Row sticksLink = MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning");
         sticksLink.Hidden = (Get().ControlConfig == nullptr);
         rows.push_back(std::move(sticksLink));
-        rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
 
-        // System > Performance: official Horizon OS handheld GPU & RAM clock
+        // Performance tab: official Horizon OS handheld GPU & RAM clock
         // profiles (config/handheld_gpu + config/handheld_ram, with automatic
-        // legacy config/apm_perf=0 -> 307/1331 migration).
+        // legacy config/apm_perf=0 -> 307/1331 migration), texture compression
+        // cache, and live clock overlay.
         {
             const auto gpuText = ReadSetting("handheld_gpu", "SM3DL_HANDHELD_GPU");
             const auto ramText = ReadSetting("handheld_ram", "SM3DL_HANDHELD_RAM");

@@ -2603,7 +2603,6 @@ int main() {
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
             rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
             rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning"));
-            rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
             rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
             {
                 Row hGpu;
@@ -2917,7 +2916,14 @@ int main() {
 
             Require(menu.Find("visual_style") == nullptr, "visual_style is completely removed");
             Require(menu.Find("fps60_lead") == nullptr, "Input latency (fps60_lead) is completely removed from Settings");
-            Require(countInCategory(menu, "Display") == 6U, "single-screen: Display has 6 top-level rows (5 built-in + 1 title)");
+            Require(menu.Find("subpage_performance") == nullptr, "subpage_performance link is removed (Performance is a top-level tab)");
+            Require(menu.Categories().size() >= 2U &&
+                        menu.Categories()[0] == "Display" &&
+                        menu.Categories()[1] == "Performance",
+                    "single-screen: Performance sits directly after Display in top-level category tabs");
+            Require(countInCategory(menu, "Display") == 5U, "single-screen: Display has 5 top-level rows (4 built-in + 1 title, no fps_counter)");
+            Require(countInCategory(menu, "Performance") == 5U,
+                    "single-screen: Performance has 5 top-level rows (Handheld GPU, Handheld RAM, Texture compression cache, FPS counter, Show clock speeds)");
             Require(countInSubPage(menu, "Display", "graphics") == 7U,
                     "single-screen: Display > Graphics has 7 individually customisable rows");
             Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
@@ -2941,9 +2947,7 @@ int main() {
             Require(countInCategory(menu, "Camera") == 6U, "single-screen: Camera has 6 rows with motion ON");
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
-            Require(countInCategory(menu, "System") == 4U, "single-screen: System has 4 top-level rows (Language, Performance >, Updates >, Reset all)");
-            Require(countInSubPage(menu, "System", "performance") == 4U,
-                    "single-screen: System > Performance has 4 rows (Handheld GPU, Handheld RAM, Texture compression cache, Show clock speeds)");
+            Require(countInCategory(menu, "System") == 3U, "single-screen: System has 3 top-level rows (Language, Updates >, Reset all)");
             Require(countInSubPage(menu, "System", "updates") == 3U, "single-screen: System > Updates has 3 rows (dev locked)");
             Require(countInCategory(menu, "Advanced") == 0U, "single-screen: Advanced hidden by default");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-manual");
@@ -3065,7 +3069,7 @@ int main() {
                         FormatHudSubPageSummary(menu) == "Normal",
                     "hud subpage: ResetSubPage restores Show HUD On and re-enables child rows");
             // Switching tabs while inside a sub-page cleanly exits the sub-page!
-            menu.SelectCategory(1U); // Controls
+            menu.SelectCategory(2U); // Controls (after Display, Performance)
             Require(!menu.InSubPage() && menu.Categories()[menu.ActiveCategory()] == "Controls",
                     "subpage nav: tab switch cleanly exits active sub-page");
 
@@ -3194,7 +3198,13 @@ int main() {
             SyncHudSubrowState(menu);
             ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
 
-            Require(countInCategory(menu, "Display") == 5U, "native-60: Display has 5 top-level rows");
+            Require(menu.Categories().size() >= 3U &&
+                        menu.Categories()[0] == "Display" &&
+                        menu.Categories()[1] == "Performance" &&
+                        menu.Categories()[2] == "Appearance",
+                    "native-60: tab order is Display, Performance, Appearance, ...");
+            Require(countInCategory(menu, "Display") == 4U, "native-60: Display has 4 top-level rows");
+            Require(countInCategory(menu, "Performance") == 5U, "native-60: Performance has 5 top-level rows");
             Require(countInSubPage(menu, "Display", "graphics") == 6U,
                     "native-60: Display > Graphics omits Distance fog when ShowDistanceFogSetting=false");
             Require(countInSubPage(menu, "Display", "hud") == 4U,
@@ -3208,8 +3218,7 @@ int main() {
             Require(countInCategory(menu, "Camera") == 0U, "native-60: Camera omitted when unused");
             Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
-            Require(countInCategory(menu, "System") == 4U, "native-60: System has 4 top-level rows (incl. Performance >)");
-            Require(countInSubPage(menu, "System", "performance") == 4U, "native-60: System > Performance has 4 rows");
+            Require(countInCategory(menu, "System") == 3U, "native-60: System has 3 top-level rows (Language, Updates >, Reset all)");
             requireZeroScrollAllTabsAndSubPages(menu, "native-60");
         }
 
@@ -3258,9 +3267,11 @@ int main() {
                         menu.Find("hud_mode")->Category == "Display" &&
                         menu.Find("hud_mode")->SubPage == "hud",
                     "hud_mode: title hud_mode merges cleanly inside Display > HUD");
-            Require(countInCategory(menu, "Display") == 5U &&
+            Require(countInCategory(menu, "Display") == 4U &&
                         countInSubPage(menu, "Display", "hud") == 4U,
-                    "dual-screen hud_mode: Display has 5 top-level rows and 4 HUD sub-page rows");
+                    "dual-screen hud_mode: Display has 4 top-level rows and 4 HUD sub-page rows");
+            Require(countInCategory(menu, "Performance") == 5U,
+                    "dual-screen hud_mode: Performance has 5 top-level rows");
             Require(FormatHudSubPageSummary(menu) == "Normal",
                     "hud_mode summary: Standard mode shows HUD size 'Normal'");
             (void)menu.SetRowValue("hud_mode", 1);
@@ -3270,8 +3281,7 @@ int main() {
             Require(FormatHudSubPageSummary(menu) == "Master",
                     "hud_mode summary: Master mode shows 'Master'");
             Require(countInCategory(menu, "Camera") == 4U, "dual-screen: Camera has 4 rows with motion ON");
-            Require(countInCategory(menu, "System") == 6U, "dual-screen Mii+Performance+Updates: System has 6 top-level rows");
-            Require(countInSubPage(menu, "System", "performance") == 4U, "dual-screen: System > Performance has 4 rows");
+            Require(countInCategory(menu, "System") == 5U, "dual-screen Mii+Updates: System has 5 top-level rows");
             Require(countInSubPage(menu, "System", "updates") == 4U, "dual-screen Dev: System > Updates has 4 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "dual-screen-mii-dev");
         }
@@ -3305,8 +3315,9 @@ int main() {
             const size_t advRows = countInCategory(menu, "Advanced");
             const size_t cheatRows = countInCategory(menu, "Cheats");
             const size_t dispRows = countInCategory(menu, "Display");
-            Require(advRows >= 10U && cheatRows == 12U && dispRows == 5U,
-                    "listAll: Advanced exposes remaining developer rows while Display stays 5 rows");
+            const size_t perfRows = countInCategory(menu, "Performance");
+            Require(advRows >= 10U && cheatRows == 12U && dispRows == 4U && perfRows == 5U,
+                    "listAll: Advanced exposes remaining developer rows while Display stays 4 rows and Performance stays 5 rows");
 
             const size_t maxRows = menu.MaxCategoryRowCount();
             const auto disp720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, dispRows);
@@ -4621,7 +4632,6 @@ int main() {
         auto makeRowSet = [](bool includeCodePatch) {
             std::vector<Row> rows;
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
-            rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
             auto mkBool = [](std::string key, std::string label) {
                 Row r;
                 r.Key = r.File = std::move(key);
@@ -4679,6 +4689,17 @@ int main() {
                 texCache.Configured = texCache.Current = 1;
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
+
+                Row fpsCtr;
+                fpsCtr.Key = fpsCtr.File = "fps_counter";
+                fpsCtr.Label = "FPS counter";
+                fpsCtr.When = Applies::Now;
+                fpsCtr.Values = {{"Off", std::nullopt, 0U},
+                                 {"Bottom left", std::string("1"), 0U},
+                                 {"Bottom right", std::string("2"), 0U}};
+                fpsCtr.Configured = fpsCtr.Current = 0;
+                fpsCtr.DefaultValue = 0;
+                rows.push_back(std::move(fpsCtr));
 
                 Row clockOverlay;
                 clockOverlay.Key = clockOverlay.File = "clock_overlay";
@@ -4753,24 +4774,38 @@ int main() {
             Require(graphicsRows == 7U,
                     "Display > Graphics keeps exact 7 rows with 5-option unified AA (zero scrollbar)");
 
-            // Performance sub-page placement and live summary tokens.
-            Require(menu.Find("subpage_performance") != nullptr &&
-                        menu.Find("subpage_performance")->Category == "System" &&
-                        menu.Find("subpage_performance")->OpensSubPage == "performance" &&
-                        menu.Find("handheld_gpu") != nullptr &&
-                        menu.Find("handheld_gpu")->SubPage == "performance" &&
+            // Performance top-level tab placement directly after Display with exact 5 rows.
+            Require(menu.Find("subpage_performance") == nullptr,
+                    "System no longer contains subpage_performance link");
+            Require(menu.Categories().size() >= 2U &&
+                        menu.Categories()[0] == "Display" &&
+                        menu.Categories()[1] == "Performance",
+                    "Performance is a top-level tab directly after Display");
+            Require(menu.Find("handheld_gpu") != nullptr &&
+                        menu.Find("handheld_gpu")->Category == "Performance" &&
+                        menu.Find("handheld_gpu")->SubPage.empty() &&
+                        menu.Find("handheld_gpu")->Description ==
+                            "Official Switch handheld profiles (no overclocking). Docked unchanged." &&
                         menu.Find("handheld_ram") != nullptr &&
-                        menu.Find("handheld_ram")->SubPage == "performance" &&
+                        menu.Find("handheld_ram")->Category == "Performance" &&
+                        menu.Find("handheld_ram")->SubPage.empty() &&
+                        menu.Find("handheld_ram")->Description ==
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU." &&
                         menu.Find("texcache") != nullptr &&
-                        menu.Find("texcache")->Category == "System" &&
-                        menu.Find("texcache")->SubPage == "performance" &&
+                        menu.Find("texcache")->Category == "Performance" &&
+                        menu.Find("texcache")->SubPage.empty() &&
                         menu.Find("texcache")->Label == "Texture compression cache" &&
                         menu.Find("texcache")->DefaultValue == 1 &&
                         menu.Find("texcache")->Description ==
                             "Cache compressed world HD textures for faster loads and higher FPS" &&
+                        menu.Find("fps_counter") != nullptr &&
+                        menu.Find("fps_counter")->Category == "Performance" &&
+                        menu.Find("fps_counter")->SubPage.empty() &&
+                        menu.Find("fps_counter")->Description ==
+                            "Show the FPS counter in a bottom corner" &&
                         menu.Find("clock_overlay") != nullptr &&
-                        menu.Find("clock_overlay")->Category == "System" &&
-                        menu.Find("clock_overlay")->SubPage == "performance" &&
+                        menu.Find("clock_overlay")->Category == "Performance" &&
+                        menu.Find("clock_overlay")->SubPage.empty() &&
                         menu.Find("clock_overlay")->Label == "Show clock speeds" &&
                         menu.Find("clock_overlay")->When == Applies::Now &&
                         menu.Find("clock_overlay")->DefaultValue == 0 &&
@@ -4782,20 +4817,26 @@ int main() {
                         menu.Find("clock_overlay")->Values[1].FileText == std::optional<std::string>("1") &&
                         menu.Find("clock_overlay")->Description ==
                             "Show live CPU, GPU, and RAM clock speeds on screen",
-                    "System > Performance sub-page exposes Handheld GPU, Handheld RAM, Texture compression cache, and Show clock speeds");
+                    "Performance top-level tab exposes Handheld GPU, Handheld RAM, Texture compression cache, FPS counter, and Show clock speeds");
             {
                 std::vector<std::string> perfKeys;
+                bool displayHasFps = false;
                 for (const Row& r : menu.Rows()) {
-                    if (!r.Hidden && r.Category == "System" && r.SubPage == "performance") {
+                    if (!r.Hidden && r.Category == "Performance" && r.SubPage.empty()) {
                         perfKeys.push_back(r.Key);
                     }
+                    if (!r.Hidden && r.Category == "Display" && r.Key == "fps_counter") {
+                        displayHasFps = true;
+                    }
                 }
-                Require(perfKeys.size() == 4U &&
+                Require(!displayHasFps, "Display no longer contains fps_counter");
+                Require(perfKeys.size() == 5U &&
                             perfKeys[0] == "handheld_gpu" &&
                             perfKeys[1] == "handheld_ram" &&
                             perfKeys[2] == "texcache" &&
-                            perfKeys[3] == "clock_overlay",
-                        "System > Performance lists exactly 4 rows with clock_overlay directly after texcache");
+                            perfKeys[3] == "fps_counter" &&
+                            perfKeys[4] == "clock_overlay",
+                        "Performance top-level tab lists exact 5 rows in order");
                 const Row* clkRow = menu.Find("clock_overlay");
                 const size_t clkIdx = static_cast<size_t>(clkRow - menu.Rows().data());
                 Require(!menu.FileText(clkIdx).has_value(),
@@ -4809,22 +4850,11 @@ int main() {
                             !menu.FileText(clkIdx).has_value(),
                         "clock_overlay resets cleanly back to Off");
             }
-            Require(FormatPerformanceSubPageSummary(menu) == "Auto",
-                    "Performance summary defaults to Auto");
-            (void)menu.SetRowValue("handheld_gpu", 1);
-            Require(FormatPerformanceSubPageSummary(menu) == "307 MHz",
-                    "Performance summary reflects pinned 307 MHz GPU");
-            (void)menu.SetRowValue("handheld_ram", 1);
-            Require(FormatPerformanceSubPageSummary(menu) == "307 / 1331 MHz",
-                    "Performance summary reflects pinned 307 / 1331 MHz");
-            (void)menu.SetRowValue("handheld_gpu", 0);
-            Require(FormatPerformanceSubPageSummary(menu) == "Auto / 1331 MHz",
-                    "Performance summary reflects Auto GPU + 1331 MHz RAM");
-            (void)menu.SetRowValue("handheld_ram", 2);
-            Require(FormatPerformanceSubPageSummary(menu) == "460 / 1600 MHz",
-                    "Performance summary reflects 1600 MHz RAM pairing with 460 MHz GPU");
             const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 7U);
-            Require(!layout720.Scrollable, "Display > Graphics (7 rows) and System (<=7 rows) fit with zero scrollbar at 720p");
+            const auto perf720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 5U);
+            const auto perf1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, menu.MaxCategoryRowCount(), 5U);
+            Require(!layout720.Scrollable && !perf720.Scrollable && !perf1080.Scrollable,
+                    "Display > Graphics (7 rows), Performance (5 rows), and System fit with zero scrollbar at 720p and 1080p");
         }
 
         // 3. Official Horizon OS Dynamic Handheld GPU & RAM Clock Controller (ctr_handheld_clocks.h).
@@ -5103,8 +5133,8 @@ int main() {
                 "460 MHz",
                 "1331 MHz",
                 "1600 MHz",
-                "Official Switch handheld profiles (not overclocking). Docked unchanged.",
-                "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
+                "Official Switch handheld profiles (no overclocking). Docked unchanged.",
+                "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.",
                 "Texture compression cache",
                 "Cache compressed world HD textures for faster loads and higher FPS",
                 "Show clock speeds",
@@ -5118,6 +5148,14 @@ int main() {
                     Require(std::string_view(tr).find('&') == std::string_view::npos,
                             (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
                 }
+                Require(std::string_view(TranslateUiText(
+                            "Official Switch handheld profiles (no overclocking). Docked unchanged.", lang)) !=
+                            "Official Switch handheld profiles (no overclocking). Docked unchanged.",
+                        (std::string("handheld_gpu footer untranslated for ") + lang).c_str());
+                Require(std::string_view(TranslateUiText(
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.", lang)) !=
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.",
+                        (std::string("handheld_ram footer untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText(
                             "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.", lang)) !=
                             "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.",

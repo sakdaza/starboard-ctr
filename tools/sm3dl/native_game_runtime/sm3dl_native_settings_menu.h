@@ -469,7 +469,7 @@ struct Row {
     // Not listed (a setting with no downside at its default; its file still
     // works): the menu skips it.
     bool Hidden = false;
-    // Optional category tab name ("Display", "Appearance", "Controls", "Audio", "System").
+    // Optional category tab name ("Display", "Performance", "Appearance", "Controls", "Audio", "System").
     // Empty keeps flat uncategorised menu behaviour.
     std::string Category;
     // Optional drill-down sub-page ID inside `Category` (empty = top-level row).
@@ -2126,29 +2126,6 @@ inline constexpr const char* kAntiAliasingFooterNote =
     return tokens;
 }
 
-// Formats a concise English summary for `System -> Performance >`
-// (e.g. "Auto", "307 MHz", "460 MHz", "460 / 1600 MHz").
-[[nodiscard]] inline std::string FormatPerformanceSubPageSummary(const Menu& menu) {
-    const Row* gpu = menu.Find("handheld_gpu");
-    const Row* ram = menu.Find("handheld_ram");
-    const int gpuIdx = (gpu != nullptr && !gpu->Hidden) ? std::clamp(gpu->Current, 0, 3) : 0;
-    const int ramIdx = (ram != nullptr && !ram->Hidden) ? std::clamp(ram->Current, 0, 2) : 0;
-    if (ramIdx == 2) {
-        return "460 / 1600 MHz";
-    }
-    if (gpuIdx == 0 && ramIdx == 0) {
-        return "Auto";
-    }
-    static constexpr std::array<const char*, 4> kGpuMhz{"Auto", "307", "384", "460"};
-    if (ramIdx == 0) {
-        return std::string(kGpuMhz[static_cast<size_t>(gpuIdx)]) + " MHz";
-    }
-    if (gpuIdx == 0) {
-        return "Auto / 1331 MHz";
-    }
-    return std::string(kGpuMhz[static_cast<size_t>(gpuIdx)]) + " / 1331 MHz";
-}
-
 // Formats a concise English summary for `Display -> Graphics >`.
 [[nodiscard]] inline std::string FormatGraphicsSubPageSummary(const Menu& menu) {
     const auto tokens = CollectGraphicsSummaryTokens(menu);
@@ -2336,7 +2313,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     }
     const bool titleProvidesHudMode = (titleHudMode != nullptr);
 
-    // --- Display (5-6 top-level rows + Graphics & HUD sub-pages, zero scrollbar) ---
+    // --- Display (4-5 top-level rows + Graphics & HUD sub-pages, zero scrollbar) ---
     if (!p.Native60Hz) {
         placements.push_back({"fps60", "Display", "Choose between 60 FPS and original 30 FPS (next start)"});
     }
@@ -2350,7 +2327,6 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
         titleHudMode->Placed = true;
     }
     pushTitleRowsForCategory("Display");
-    placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
     // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", kAntiAliasingFooterNote, "graphics"});
@@ -2386,6 +2362,19 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
                                             : "Choose how the lower screen is shown",
                               "hud"});
     }
+
+    // --- Performance (5 top-level rows, zero scrollbar) ---
+    placements.push_back({"handheld_gpu", "Performance",
+                          "Official Switch handheld profiles (no overclocking). Docked unchanged."});
+    placements.push_back({"handheld_ram", "Performance",
+                          "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU."});
+    placements.push_back({"texcache", "Performance",
+                          "Cache compressed world HD textures for faster loads and higher FPS"});
+    placements.push_back({"fps_counter", "Performance",
+                          "Show the FPS counter in a bottom corner"});
+    placements.push_back({"clock_overlay", "Performance",
+                          "Show live CPU, GPU, and RAM clock speeds on screen"});
+    pushTitleRowsForCategory("Performance");
 
     // --- Appearance (opt-in per title; hidden automatically when empty) ---
     pushTitleRowsForCategory("Appearance");
@@ -2450,7 +2439,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"autosave_toast", "Save states",
                           "Show a brief notice when auto-saving"});
 
-    // --- System (3-7 top-level rows + Performance & Updates sub-pages, zero scrollbar) ---
+    // --- System (2-6 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
     }
@@ -2464,19 +2453,6 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
             placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
         }
     }
-    placements.push_back({"subpage_performance", "System", "Handheld GPU and RAM clock profiles"});
-    placements.push_back({"handheld_gpu", "System",
-                          "Official Switch handheld profiles (not overclocking). Docked unchanged.",
-                          "performance"});
-    placements.push_back({"handheld_ram", "System",
-                          "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
-                          "performance"});
-    placements.push_back({"texcache", "System",
-                          "Cache compressed world HD textures for faster loads and higher FPS",
-                          "performance"});
-    placements.push_back({"clock_overlay", "System",
-                          "Show live CPU, GPU, and RAM clock speeds on screen",
-                          "performance"});
     if (p.HasSwitchUpdater) {
         placements.push_back({"subpage_updates", "System",
                               "Check for updates, auto-check on launch, and update channel"});
