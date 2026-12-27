@@ -2474,6 +2474,9 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"texcache", "System",
                           "Cache compressed world HD textures for faster loads and higher FPS",
                           "performance"});
+    placements.push_back({"clock_overlay", "System",
+                          "Show live CPU, GPU, and RAM clock speeds on screen",
+                          "performance"});
     if (p.HasSwitchUpdater) {
         placements.push_back({"subpage_updates", "System",
                               "Check for updates, auto-check on launch, and update channel"});

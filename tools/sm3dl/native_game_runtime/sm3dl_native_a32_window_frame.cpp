@@ -863,6 +863,8 @@ bool NativeA32WindowSession::RunFrame() {
       Sm3dlNativeGame::SettingsMenuRuntime::MiiPickerOpen();
   const bool gpuTimeOn =
       Sm3dlNativeGame::SettingsMenuRuntime::GpuTimeOn();
+  const bool clockOverlayOn =
+      Sm3dlNativeGame::SettingsMenuRuntime::ClockOverlayOn();
 #if defined(__SWITCH__)
   const bool switchDockedNow =
       (appletGetOperationMode() == AppletOperationMode_Console);
@@ -1349,7 +1351,7 @@ bool NativeA32WindowSession::RunFrame() {
       !preparationScreen.Done() ||
       width != lastGuiWidth || height != lastGuiHeight ||
       fpsCounterOn || abCycleVisible || settingsMenuOpen || miiPickerOpen ||
-      gpuTimeOn ||
+      gpuTimeOn || clockOverlayOn ||
       ovGuiPre.ModalOpen ||
       (centeredOverlayWasAutoModal && centeredOverlayOpenProgress > 0.01F) ||
       cornerBezelGuiNeeded ||
@@ -1499,19 +1501,88 @@ bool NativeA32WindowSession::RunFrame() {
                       IM_COL32(0, 0, 0, 200), fpsCounter.Text());
     drawList->AddText(font, hud.FontSize, textPos, IM_COL32(255, 244, 110, 255), fpsCounter.Text());
   }
+  // config/clock_overlay: live CPU, GPU, and RAM clock speeds corner pill
+  // (sys-clk measured values when present, otherwise docked stock or active
+  // official Horizon OS nn::apm handheld profile).
+  static bool hasClockPollStamp = false;
+  static FastClockStamp lastClockPoll{};
+  if (!clockOverlayOn) {
+    hasClockPollStamp = false;
+  }
+  if (guiFrameActive && clockOverlayOn) {
+    bool requestRefresh = false;
+    if (!hasClockPollStamp || FastSecondsSince(lastClockPoll) >= 1.0) {
+      hasClockPollStamp = true;
+      lastClockPoll = FastClockNow();
+      requestRefresh = true;
+    }
+    const auto liveReading =
+        Sm3dlNativeGame::ReadSwitchClockLiveReading(requestRefresh);
+#if defined(__SWITCH__)
+    const bool clockDocked = switchDockedNow;
+#else
+    const bool clockDocked = (width >= 1920U);
+#endif
+    const auto clockInfo = Sm3dlNativeGame::ResolveSwitchClockDisplayInfo(
+        clockDocked,
+        Sm3dlNativeGame::LastAppliedSwitchApmConfig(),
+        Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
+        Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
+        liveReading.CpuMhz,
+        liveReading.GpuMhz,
+        liveReading.RamMhz);
+    char clockText[64];
+    Sm3dlNativeGame::FormatSwitchClockOverlayText(clockInfo, clockText, sizeof(clockText));
+    const auto hud =
+        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
+    ImFont *font = ImGui::GetFont();
+    const ImVec2 textSz = font != nullptr
+                              ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, clockText)
+                              : ImVec2(hud.FontSize * 14.0F, hud.FontSize);
+    const float pillW = textSz.x + hud.PadX * 2.0F;
+    const float pillH = hud.PillHeight;
+    const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
+    const bool clockRight = (fpsPos == 2);
+    const bool clockTopLeft = (!clockRight && titleProfile.FpsCounterTopLeft);
+    const float avoidLeftPx =
+        (!clockRight && !titleProfile.FpsCounterTopLeft &&
+         titleOverlayLastResult.BottomLeftFpsAvoidWidth > 0.0F)
+            ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
+                         (static_cast<float>(height) / 720.0F))
+            : 0.0F;
+    const float stackY = fpsCounterOn ? (hud.PillHeight + hud.Gap) : 0.0F;
+    const float clockMinX = clockRight
+                                ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
+                                : std::max(hud.MarginX, avoidLeftPx);
+    const float clockMinY = clockTopLeft
+                                ? std::round(hud.MarginY + stackY)
+                                : std::round(static_cast<float>(height) - hud.MarginY -
+                                             bottomHudLift - stackY - pillH);
+    const ImVec2 pMin(clockMinX, clockMinY);
+    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+    const float radius = pillH * 0.35F;
+    auto *drawList = ImGui::GetForegroundDrawList();
+    drawList->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
+    drawList->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 58), radius, 0, 1.0F);
+    const ImVec2 textPos(std::round(pMin.x + hud.PadX), std::round(pMin.y + hud.PadY));
+    drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+                      IM_COL32(0, 0, 0, 200), clockText);
+    drawList->AddText(font, hud.FontSize, textPos, IM_COL32(140, 232, 255, 255), clockText);
+  }
   // Comparison cycle: the active variant in the corner while it runs.
   if (guiFrameActive && abCycleVisible) {
     const uint32_t abIndex = Fast::PicaAbCycle::gState.Index.load(std::memory_order_relaxed);
     char abLabel[48];
     std::snprintf(abLabel, sizeof(abLabel), "test %u %s", abIndex,
                   Fast::PicaAbCycle::NameOfIndex(Fast::PicaAbCycle::GetConfig(), abIndex));
-    // Corner label: stack alongside the FPS pill if it is visible.
+    // Corner label: stack alongside the FPS / clock pills if visible.
     const auto hud =
         Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
     const float abFont = std::max(16.0F, static_cast<float>(height) / 20.0F);
-    const float fpsStack = (Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition() == 1)
-                               ? (hud.PillHeight + hud.Gap)
-                               : 0.0F;
+    const int abFpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
+    float fpsStack = 0.0F;
+    if (abFpsPos == 1) fpsStack += hud.PillHeight + hud.Gap;
+    if (clockOverlayOn && abFpsPos != 2) fpsStack += hud.PillHeight + hud.Gap;
     const float abY = titleProfile.FpsCounterTopLeft
                           ? (hud.MarginY + fpsStack)
                           : (static_cast<float>(height) - abFont * 1.5F - hud.MarginY - bottomHudLift - fpsStack);

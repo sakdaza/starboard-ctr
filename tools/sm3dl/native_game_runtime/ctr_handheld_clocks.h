@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -428,5 +430,61 @@ class HandheldClockController {
     uint32_t mRamHighFrames = 0U;
     uint32_t mRamLowFrames = 0U;
 };
+
+struct SwitchClockDisplayInfo {
+    int CpuMhz = 1020;
+    int GpuMhz = 307;
+    int RamMhz = 1331;
+    bool Measured = false;
+};
+
+// Resolves the live Switch CPU / GPU / RAM clocks for the corner overlay:
+// uses measured sys-clk frequencies whenever available, otherwise falls back
+// deterministically to docked stock clocks (1020 / 768 / 1600 MHz) or the
+// active official Horizon OS nn::apm handheld performance profile.
+[[nodiscard]] constexpr SwitchClockDisplayInfo ResolveSwitchClockDisplayInfo(
+    bool docked,
+    uint32_t lastAppliedHandheldApmConfig,
+    HandheldGpuMode gpuMode,
+    HandheldRamMode ramMode,
+    int measuredCpuMhz = -1,
+    int measuredGpuMhz = -1,
+    int measuredRamMhz = -1) noexcept {
+    if (measuredGpuMhz > 0 && measuredRamMhz > 0) {
+        return {
+            measuredCpuMhz > 0 ? measuredCpuMhz : 1020,
+            measuredGpuMhz,
+            measuredRamMhz,
+            true,
+        };
+    }
+    if (docked) {
+        return {1020, 768, 1600, false};
+    }
+    const uint32_t cfg = (lastAppliedHandheldApmConfig != 0U)
+                             ? lastAppliedHandheldApmConfig
+                             : ResolveStartupHandheldApmConfig(gpuMode, ramMode);
+    switch (cfg) {
+    case kApmHandheldGpu307Ram1331:
+        return {1020, 307, 1331, false};
+    case kApmHandheldGpu384Ram1331:
+        return {1020, 384, 1331, false};
+    case kApmHandheldGpu460Ram1331:
+        return {1020, 460, 1331, false};
+    case kApmHandheldGpu460Ram1600:
+        return {1020, 460, 1600, false};
+    default:
+        return {1020, 307, 1331, false};
+    }
+}
+
+inline void FormatSwitchClockOverlayText(
+    const SwitchClockDisplayInfo& info, char* outBuf, size_t outBufSize) noexcept {
+    if (outBuf == nullptr || outBufSize == 0U) {
+        return;
+    }
+    std::snprintf(outBuf, outBufSize, "CPU %d  GPU %d  RAM %d MHz",
+                  info.CpuMhz, info.GpuMhz, info.RamMhz);
+}
 
 } // namespace Sm3dlNativeGame

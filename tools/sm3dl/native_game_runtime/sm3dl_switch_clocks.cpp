@@ -132,10 +132,16 @@ int Mhz(uint32_t hz) {
     return hz == 0U ? -1 : static_cast<int>((hz + 500000U) / 1000000U);
 }
 
-std::string ReadClocks() {
+struct ClockSample {
+    std::string Summary;
+    SwitchClockLiveReading Reading;
+};
+
+ClockSample ReadClocks() {
     int cpu = -1;
     int gpu = -1;
     int mem = -1;
+    SwitchClockLiveReading reading{};
     const char* source = "none";
     const char* profile = "-1";
     int enabled = -1;
@@ -156,6 +162,10 @@ std::string ReadClocks() {
             cpu = Mhz(freqs[0]);
             gpu = Mhz(freqs[1]);
             mem = Mhz(freqs[2]);
+            reading.CpuMhz = cpu;
+            reading.GpuMhz = gpu;
+            reading.RamMhz = mem;
+            reading.Real = real;
             source = real ? "sysclk_real" : "sysclk";
             profile = ProfileName(context.Profile);
             enabled = context.Enabled != 0 ? 1 : 0;
@@ -184,7 +194,7 @@ std::string ReadClocks() {
          << " sysclk_profile=" << profile << " sysclk_enabled=" << enabled
          << " sysclk_api=" << (gSysClk.Open ? static_cast<int>(gSysClk.ApiVersion) : -1)
          << " clk_ipc_us=" << ipcMicroseconds;
-    return text.str();
+    return {text.str(), reading};
 }
 
 // The sys-clk IPC on a dedicated thread: p6w (26/10) was stopped for 3.4 s in
@@ -194,6 +204,7 @@ struct ClockReader {
     std::mutex Mutex;
     std::condition_variable Wake;
     std::string Last = "clocks: clk_src=none";
+    SwitchClockLiveReading LastReading{};
     bool Requested = false;
     bool Busy = false;
     bool Stop = false;
@@ -209,9 +220,10 @@ struct ClockReader {
             Requested = false;
             Busy = true;
             lock.unlock();
-            std::string text = ReadClocks();
+            ClockSample sample = ReadClocks();
             lock.lock();
-            Last = std::move(text);
+            Last = std::move(sample.Summary);
+            LastReading = sample.Reading;
             Busy = false;
         }
         lock.unlock();
@@ -250,6 +262,43 @@ std::string SwitchClockPerfSummary() {
     reader->Wake.notify_one();
     // clk_busy=1: the previous reading has not come back yet (sys-clk is slow).
     return text + (busy ? " clk_busy=1" : " clk_busy=0");
+}
+
+SwitchClockLiveReading ReadSwitchClockLiveReading(bool requestRefresh) noexcept {
+    ClockReader* reader = nullptr;
+    {
+        const std::lock_guard<std::mutex> lifecycleLock(gClockReaderLifecycleMutex);
+        if (gClockReaderShutDown) {
+            return {};
+        }
+        if (gClockReader == nullptr) {
+            if (!requestRefresh) {
+                return {};
+            }
+            try {
+                auto* created = new ClockReader();
+                created->Thread = std::thread([created] { created->Loop(); });
+                gClockReader = created;
+            } catch (...) {
+                return {};
+            }
+        }
+        reader = gClockReader;
+    }
+    SwitchClockLiveReading reading{};
+    bool shouldNotify = false;
+    {
+        const std::lock_guard<std::mutex> lock(reader->Mutex);
+        reading = reader->LastReading;
+        if (requestRefresh && !reader->Busy && !reader->Requested) {
+            reader->Requested = true;
+            shouldNotify = true;
+        }
+    }
+    if (shouldNotify) {
+        reader->Wake.notify_one();
+    }
+    return reading;
 }
 
 void WarmSwitchClockReader() {

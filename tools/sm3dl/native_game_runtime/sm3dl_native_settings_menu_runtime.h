@@ -126,11 +126,12 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 // row "Button hints" covers it.
 void NoteButtonHintButtons(uint32_t heldKinds);
 
-// Overlay switches (rows "Show FPS", "Show GPU time").
+// Overlay switches (rows "Show FPS", "Show GPU time", "Show clock speeds").
 // FpsCounterPosition: 0 = off, 1 = bottom left, 2 = bottom right.
 [[nodiscard]] int FpsCounterPosition();
 [[nodiscard]] bool FpsCounterOn();
 [[nodiscard]] bool GpuTimeOn();
+[[nodiscard]] bool ClockOverlayOn();
 [[nodiscard]] bool ButtonHintsOn();
 // Live motion-sensor switch (row "Motion controls", config/motion_controls, on by default).
 [[nodiscard]] bool MotionControlsOn();

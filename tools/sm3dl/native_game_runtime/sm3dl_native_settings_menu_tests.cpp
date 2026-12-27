@@ -4,6 +4,7 @@
 #include "ctr_handheld_clocks.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
+#include "sm3dl_switch_clocks.h"
 #include "starboard_async_file_writer.h"
 #include "starboard_cjk_font_policy.h"
 #include "starboard_title_hooks.h"
@@ -2636,6 +2637,16 @@ int main() {
                 texCache.Configured = texCache.Current = 1;
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
+
+                Row clockOverlay;
+                clockOverlay.Key = clockOverlay.File = "clock_overlay";
+                clockOverlay.Label = "Show clock speeds";
+                clockOverlay.When = Applies::Now;
+                clockOverlay.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+                clockOverlay.Configured = clockOverlay.Current = 0;
+                clockOverlay.DefaultValue = 0;
+                clockOverlay.Resettable = true;
+                rows.push_back(std::move(clockOverlay));
             }
             rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
             {
@@ -2931,7 +2942,8 @@ int main() {
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
             Require(countInCategory(menu, "System") == 4U, "single-screen: System has 4 top-level rows (Language, Performance >, Updates >, Reset all)");
-            Require(countInSubPage(menu, "System", "performance") == 3U, "single-screen: System > Performance has 3 rows (Handheld GPU, Handheld RAM, Texture compression cache)");
+            Require(countInSubPage(menu, "System", "performance") == 4U,
+                    "single-screen: System > Performance has 4 rows (Handheld GPU, Handheld RAM, Texture compression cache, Show clock speeds)");
             Require(countInSubPage(menu, "System", "updates") == 3U, "single-screen: System > Updates has 3 rows (dev locked)");
             Require(countInCategory(menu, "Advanced") == 0U, "single-screen: Advanced hidden by default");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-manual");
@@ -3197,7 +3209,7 @@ int main() {
             Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
             Require(countInCategory(menu, "System") == 4U, "native-60: System has 4 top-level rows (incl. Performance >)");
-            Require(countInSubPage(menu, "System", "performance") == 3U, "native-60: System > Performance has 3 rows");
+            Require(countInSubPage(menu, "System", "performance") == 4U, "native-60: System > Performance has 4 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "native-60");
         }
 
@@ -3259,7 +3271,7 @@ int main() {
                     "hud_mode summary: Master mode shows 'Master'");
             Require(countInCategory(menu, "Camera") == 4U, "dual-screen: Camera has 4 rows with motion ON");
             Require(countInCategory(menu, "System") == 6U, "dual-screen Mii+Performance+Updates: System has 6 top-level rows");
-            Require(countInSubPage(menu, "System", "performance") == 3U, "dual-screen: System > Performance has 3 rows");
+            Require(countInSubPage(menu, "System", "performance") == 4U, "dual-screen: System > Performance has 4 rows");
             Require(countInSubPage(menu, "System", "updates") == 4U, "dual-screen Dev: System > Updates has 4 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "dual-screen-mii-dev");
         }
@@ -4667,6 +4679,16 @@ int main() {
                 texCache.Configured = texCache.Current = 1;
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
+
+                Row clockOverlay;
+                clockOverlay.Key = clockOverlay.File = "clock_overlay";
+                clockOverlay.Label = "Show clock speeds";
+                clockOverlay.When = Applies::Now;
+                clockOverlay.Values = {{"off", std::nullopt, 0U}, {"on", std::string("1"), 0U}};
+                clockOverlay.Configured = clockOverlay.Current = 0;
+                clockOverlay.DefaultValue = 0;
+                clockOverlay.Resettable = true;
+                rows.push_back(std::move(clockOverlay));
             }
             rows.push_back(mkBool("post_grade", "Color grading"));
             rows.push_back(mkBool("post_sharpen", "Sharpening"));
@@ -4745,8 +4767,48 @@ int main() {
                         menu.Find("texcache")->Label == "Texture compression cache" &&
                         menu.Find("texcache")->DefaultValue == 1 &&
                         menu.Find("texcache")->Description ==
-                            "Cache compressed world HD textures for faster loads and higher FPS",
-                    "System > Performance sub-page exposes Handheld GPU, Handheld RAM, and Texture compression cache");
+                            "Cache compressed world HD textures for faster loads and higher FPS" &&
+                        menu.Find("clock_overlay") != nullptr &&
+                        menu.Find("clock_overlay")->Category == "System" &&
+                        menu.Find("clock_overlay")->SubPage == "performance" &&
+                        menu.Find("clock_overlay")->Label == "Show clock speeds" &&
+                        menu.Find("clock_overlay")->When == Applies::Now &&
+                        menu.Find("clock_overlay")->DefaultValue == 0 &&
+                        menu.Find("clock_overlay")->Current == 0 &&
+                        menu.Find("clock_overlay")->Values.size() == 2U &&
+                        menu.Find("clock_overlay")->Values[0].Name == "off" &&
+                        !menu.Find("clock_overlay")->Values[0].FileText.has_value() &&
+                        menu.Find("clock_overlay")->Values[1].Name == "on" &&
+                        menu.Find("clock_overlay")->Values[1].FileText == std::optional<std::string>("1") &&
+                        menu.Find("clock_overlay")->Description ==
+                            "Show live CPU, GPU, and RAM clock speeds on screen",
+                    "System > Performance sub-page exposes Handheld GPU, Handheld RAM, Texture compression cache, and Show clock speeds");
+            {
+                std::vector<std::string> perfKeys;
+                for (const Row& r : menu.Rows()) {
+                    if (!r.Hidden && r.Category == "System" && r.SubPage == "performance") {
+                        perfKeys.push_back(r.Key);
+                    }
+                }
+                Require(perfKeys.size() == 4U &&
+                            perfKeys[0] == "handheld_gpu" &&
+                            perfKeys[1] == "handheld_ram" &&
+                            perfKeys[2] == "texcache" &&
+                            perfKeys[3] == "clock_overlay",
+                        "System > Performance lists exactly 4 rows with clock_overlay directly after texcache");
+                const Row* clkRow = menu.Find("clock_overlay");
+                const size_t clkIdx = static_cast<size_t>(clkRow - menu.Rows().data());
+                Require(!menu.FileText(clkIdx).has_value(),
+                        "clock_overlay Off removes config/clock_overlay");
+                (void)menu.SetRowValue("clock_overlay", 1);
+                Require(menu.Find("clock_overlay")->Current == 1 &&
+                            menu.FileText(clkIdx) == std::optional<std::string>("1"),
+                        "clock_overlay On writes '1' to config/clock_overlay");
+                const auto resetCh = menu.ResetRow(clkIdx);
+                Require(resetCh.has_value() && menu.Find("clock_overlay")->Current == 0 &&
+                            !menu.FileText(clkIdx).has_value(),
+                        "clock_overlay resets cleanly back to Off");
+            }
             Require(FormatPerformanceSubPageSummary(menu) == "Auto",
                     "Performance summary defaults to Auto");
             (void)menu.SetRowValue("handheld_gpu", 1);
@@ -4893,6 +4955,109 @@ int main() {
             Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
                     "460 + Auto boosts to 460/1600 under DRS drop");
+
+            // ResolveSwitchClockDisplayInfo & FormatSwitchClockOverlayText coverage.
+            {
+                char buf[64]{};
+
+                // sys-clk measured override (both full reading and missing CPU fallback).
+                const auto measured = ResolveSwitchClockDisplayInfo(
+                    false, kApmHandheldGpu307Ram1331, HandheldGpuMode::Mhz307, HandheldRamMode::Mhz1331,
+                    1785, 768, 1600);
+                FormatSwitchClockOverlayText(measured, buf, sizeof(buf));
+                Require(measured.Measured && measured.CpuMhz == 1785 &&
+                            measured.GpuMhz == 768 && measured.RamMhz == 1600 &&
+                            std::string_view(buf) == "CPU 1785  GPU 768  RAM 1600 MHz",
+                        "sys-clk measured clocks override handheld/docked fallback");
+
+                const auto measuredNoCpu = ResolveSwitchClockDisplayInfo(
+                    true, 0U, HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                    -1, 460, 1600);
+                FormatSwitchClockOverlayText(measuredNoCpu, buf, sizeof(buf));
+                Require(measuredNoCpu.Measured && measuredNoCpu.CpuMhz == 1020 &&
+                            measuredNoCpu.GpuMhz == 460 && measuredNoCpu.RamMhz == 1600 &&
+                            std::string_view(buf) == "CPU 1020  GPU 460  RAM 1600 MHz",
+                        "sys-clk measured GPU+RAM falls back to 1020 MHz CPU when CPU unavailable");
+
+                // Docked fallback when sys-clk absent or incomplete.
+                const auto docked = ResolveSwitchClockDisplayInfo(
+                    true, kApmHandheldGpu307Ram1331, HandheldGpuMode::Mhz307, HandheldRamMode::Mhz1331,
+                    -1, -1, -1);
+                FormatSwitchClockOverlayText(docked, buf, sizeof(buf));
+                Require(!docked.Measured && docked.CpuMhz == 1020 &&
+                            docked.GpuMhz == 768 && docked.RamMhz == 1600 &&
+                            std::string_view(buf) == "CPU 1020  GPU 768  RAM 1600 MHz",
+                        "docked fallback resolves to 1020 / 768 / 1600 MHz");
+
+                const auto partialSysClk = ResolveSwitchClockDisplayInfo(
+                    true, 0U, HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                    1785, 768, -1);
+                Require(!partialSysClk.Measured && partialSysClk.CpuMhz == 1020 &&
+                            partialSysClk.GpuMhz == 768 && partialSysClk.RamMhz == 1600,
+                        "partial sys-clk reading without RAM falls back cleanly");
+
+                // All 4 official handheld nn::apm profiles.
+                const auto hh307 = ResolveSwitchClockDisplayInfo(
+                    false, kApmHandheldGpu307Ram1331, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                FormatSwitchClockOverlayText(hh307, buf, sizeof(buf));
+                Require(!hh307.Measured && hh307.CpuMhz == 1020 &&
+                            hh307.GpuMhz == 307 && hh307.RamMhz == 1331 &&
+                            std::string_view(buf) == "CPU 1020  GPU 307  RAM 1331 MHz",
+                        "handheld 0x00020003 decodes to 1020 / 307 / 1331 MHz");
+
+                const auto hh384 = ResolveSwitchClockDisplayInfo(
+                    false, kApmHandheldGpu384Ram1331, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                FormatSwitchClockOverlayText(hh384, buf, sizeof(buf));
+                Require(!hh384.Measured && hh384.CpuMhz == 1020 &&
+                            hh384.GpuMhz == 384 && hh384.RamMhz == 1331 &&
+                            std::string_view(buf) == "CPU 1020  GPU 384  RAM 1331 MHz",
+                        "handheld 0x00020004 decodes to 1020 / 384 / 1331 MHz");
+
+                const auto hh460 = ResolveSwitchClockDisplayInfo(
+                    false, kApmHandheldGpu460Ram1331, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                FormatSwitchClockOverlayText(hh460, buf, sizeof(buf));
+                Require(!hh460.Measured && hh460.CpuMhz == 1020 &&
+                            hh460.GpuMhz == 460 && hh460.RamMhz == 1331 &&
+                            std::string_view(buf) == "CPU 1020  GPU 460  RAM 1331 MHz",
+                        "handheld 0x92220008 decodes to 1020 / 460 / 1331 MHz");
+
+                const auto hh460Ram1600 = ResolveSwitchClockDisplayInfo(
+                    false, kApmHandheldGpu460Ram1600, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                FormatSwitchClockOverlayText(hh460Ram1600, buf, sizeof(buf));
+                Require(!hh460Ram1600.Measured && hh460Ram1600.CpuMhz == 1020 &&
+                            hh460Ram1600.GpuMhz == 460 && hh460Ram1600.RamMhz == 1600 &&
+                            std::string_view(buf) == "CPU 1020  GPU 460  RAM 1600 MHz",
+                        "handheld 0x92220007 decodes to 1020 / 460 / 1600 MHz");
+
+                // Unknown APM config falls back to stock 307/1331.
+                const auto hhUnknown = ResolveSwitchClockDisplayInfo(
+                    false, 0xDEADBEEFU, HandheldGpuMode::Mhz460, HandheldRamMode::Mhz1600);
+                Require(!hhUnknown.Measured && hhUnknown.CpuMhz == 1020 &&
+                            hhUnknown.GpuMhz == 307 && hhUnknown.RamMhz == 1331,
+                        "unknown handheld APM config falls back to 1020 / 307 / 1331 MHz");
+
+                // Startup config fallback when lastApplied == 0U.
+                const auto startAuto = ResolveSwitchClockDisplayInfo(
+                    false, 0U, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                const auto start307 = ResolveSwitchClockDisplayInfo(
+                    false, 0U, HandheldGpuMode::Mhz307, HandheldRamMode::Auto);
+                const auto start384 = ResolveSwitchClockDisplayInfo(
+                    false, 0U, HandheldGpuMode::Mhz384, HandheldRamMode::Mhz1331);
+                const auto start1600 = ResolveSwitchClockDisplayInfo(
+                    false, 0U, HandheldGpuMode::Mhz307, HandheldRamMode::Mhz1600);
+                Require(startAuto.GpuMhz == 460 && startAuto.RamMhz == 1331 &&
+                            start307.GpuMhz == 307 && start307.RamMhz == 1331 &&
+                            start384.GpuMhz == 384 && start384.RamMhz == 1331 &&
+                            start1600.GpuMhz == 460 && start1600.RamMhz == 1600,
+                        "lastApplied == 0U falls back cleanly to ResolveStartupHandheldApmConfig");
+
+                // Non-Switch host stub and safe formatter edge cases.
+                const auto hostLive = ReadSwitchClockLiveReading(true);
+                Require(hostLive.CpuMhz == -1 && hostLive.GpuMhz == -1 &&
+                            hostLive.RamMhz == -1 && !hostLive.Real,
+                        "non-Switch ReadSwitchClockLiveReading returns empty reading");
+                FormatSwitchClockOverlayText(docked, nullptr, 0U);
+            }
         }
 
         // 4. Complete 12-language i18n coverage + GB2312 / Big5 L1 CJK validation for AA & Performance strings.
@@ -4901,7 +5066,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 19> kWave2c1Keys{
+            constexpr std::array<const char*, 21> kWave2c1Keys{
                 "Anti-aliasing",
                 "SMAA",
                 "2x MSAA",
@@ -4921,6 +5086,8 @@ int main() {
                 "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
                 "Texture compression cache",
                 "Cache compressed world HD textures for faster loads and higher FPS",
+                "Show clock speeds",
+                "Show live CPU, GPU, and RAM clock speeds on screen",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kWave2c1Keys) {
@@ -4941,6 +5108,13 @@ int main() {
                             "Cache compressed world HD textures for faster loads and higher FPS", lang)) !=
                             "Cache compressed world HD textures for faster loads and higher FPS",
                         (std::string("texcache footer untranslated for ") + lang).c_str());
+                Require(std::string_view(TranslateUiText("Show clock speeds", lang)) !=
+                            "Show clock speeds",
+                        (std::string("clock_overlay label untranslated for ") + lang).c_str());
+                Require(std::string_view(TranslateUiText(
+                            "Show live CPU, GPU, and RAM clock speeds on screen", lang)) !=
+                            "Show live CPU, GPU, and RAM clock speeds on screen",
+                        (std::string("clock_overlay footer untranslated for ") + lang).c_str());
             }
         }
         // With code patch installed: System exposes code_patch_enabled cleanly with Off/On persistence.

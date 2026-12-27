@@ -1000,6 +1000,12 @@ std::vector<Row> MakeRows() {
                 OnOff("texcache", "Texture compression cache", Applies::Now, texCacheOn, 0U, std::string("0"));
             texCacheRow.Values[1].FileText = std::nullopt;
             rows.push_back(std::move(texCacheRow));
+
+            const auto clockOverlayText = ReadSetting("clock_overlay", "SM3DL_CLOCK_OVERLAY");
+            const bool clockOverlayOn =
+                clockOverlayText.has_value() &&
+                (clockOverlayText->empty() || (*clockOverlayText)[0] != '0');
+            rows.push_back(OnOff("clock_overlay", "Show clock speeds", Applies::Now, clockOverlayOn, 0U));
         }
     }
     {
@@ -3278,6 +3284,7 @@ void Apply(State& state, const Change& change) {
     Ab::gState.MenuTouched.store(state.TheMenu.TouchedBits(), std::memory_order_relaxed);
     if (row.Key == "fps_counter") state.FpsCounterPosition = std::clamp(row.Current, 0, 2);
     if (row.Key == "gpu_time_overlay") state.GpuTime = row.Current == 1;
+    if (row.Key == "clock_overlay") state.ClockOverlay = row.Current == 1;
     if (row.Key == "button_hints") state.ButtonHints = row.Current == 1;
     if (row.Key == "hide_hud") {
         state.HideHud = (row.Current == 0);
@@ -3741,6 +3748,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
     }
     if (const Row* row = state.TheMenu.Find("gpu_time_overlay")) state.GpuTime = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("clock_overlay")) state.ClockOverlay = row->Current == 1;
     const auto& titleHooks = StarboardCtr::GetTitleHooks();
     if (titleHooks.ShowMotionSettings) {
         if (const Row* row = state.TheMenu.Find("motion_controls")) state.MotionControls = row->Current == 1;
@@ -5228,7 +5236,10 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
                                   ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, text)
                                   : ImVec2(hud.FontSize * 6.0F, hud.FontSize);
         const float stackY = (overlayTopLeft ? 0.0F : bottomHudLift) +
-                             (state.FpsCounterPosition == 1 ? (hud.PillHeight + hud.Gap) : 0.0F);
+                             (state.FpsCounterPosition == 1 ? (hud.PillHeight + hud.Gap) : 0.0F) +
+                             ((state.ClockOverlay && state.FpsCounterPosition != 2)
+                                  ? (hud.PillHeight + hud.Gap)
+                                  : 0.0F);
         const float pMinY = overlayTopLeft
             ? std::round(hud.MarginY + stackY)
             : std::round(h - hud.MarginY - stackY - hud.PillHeight);
@@ -5276,6 +5287,7 @@ void Draw(uint32_t width, uint32_t height, float bottomHudLift,
 int FpsCounterPosition() { return Get().FpsCounterPosition; }
 bool FpsCounterOn() { return Get().FpsCounterPosition != 0; }
 bool GpuTimeOn() { return Get().GpuTime; }
+bool ClockOverlayOn() { return Get().ClockOverlay; }
 bool MotionControlsOn() { return Get().MotionControls; }
 float CameraZoomFactor() { return Get().CameraZoom; }
 bool CameraPitchOn() { return Get().CameraPitch; }
@@ -5667,6 +5679,7 @@ OverlayRuntimeSnapshot SnapshotForOverlay() noexcept {
     snap.MiiPickerOpen = state.MiiPickerOpen;
     snap.FpsCounterPosition = state.FpsCounterPosition;
     snap.GpuTime = state.GpuTime;
+    snap.ClockOverlay = state.ClockOverlay;
     snap.ActiveShortcutCombo = state.TheMenu.ActiveShortcutCombo();
     snap.Fonts = {state.Fonts.Title, state.Fonts.Text, state.Fonts.Body, state.Fonts.BodySmall};
     return snap;

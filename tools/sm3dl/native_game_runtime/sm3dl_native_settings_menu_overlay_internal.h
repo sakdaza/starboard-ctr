@@ -22,6 +22,7 @@ struct OverlayRuntimeSnapshot {
     bool MiiPickerOpen = false;
     int FpsCounterPosition = 0;
     bool GpuTime = false;
+    bool ClockOverlay = false;
     SettingsMenu::ShortcutCombo ActiveShortcutCombo = SettingsMenu::ShortcutCombo::L3R3;
     OverlayFonts Fonts{};
 };

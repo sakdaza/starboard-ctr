@@ -14,6 +14,13 @@
 
 namespace Sm3dlNativeGame {
 
+struct SwitchClockLiveReading {
+    int CpuMhz = -1;
+    int GpuMhz = -1;
+    int RamMhz = -1;
+    bool Real = false;
+};
+
 #if defined(__SWITCH__)
 // " clocks: cpu_mhz=1785 gpu_mhz=768 mem_mhz=1600 clk_src=sysclk_real
 // op_mode=handheld perf_mode=normal sysclk_profile=handheld sysclk_enabled=1
@@ -23,6 +30,10 @@ namespace Sm3dlNativeGame {
 // sys-clk is opened the first time and kept. A field that could not be read
 // is -1 (clk_src=none when sys-clk is not running).
 std::string SwitchClockPerfSummary();
+// Returns the latest cached live reading from the background sys-clk reader
+// thread without blocking the game thread. When requestRefresh is true, wakes
+// the background thread if it is not already busy servicing an IPC request.
+[[nodiscard]] SwitchClockLiveReading ReadSwitchClockLiveReading(bool requestRefresh = false) noexcept;
 // Spawns the background sys-clk reader thread and kicks off its first async
 // reading during startup setup so the first perf.txt window on live frames
 // never hits an 8 ms thread-creation spike.
@@ -32,6 +43,9 @@ void WarmSwitchClockReader();
 void ShutdownSwitchClockReader() noexcept;
 #else
 inline std::string SwitchClockPerfSummary() { return {}; }
+[[nodiscard]] inline SwitchClockLiveReading ReadSwitchClockLiveReading(bool = false) noexcept {
+    return {};
+}
 inline void WarmSwitchClockReader() {}
 inline void ShutdownSwitchClockReader() noexcept {}
 #endif

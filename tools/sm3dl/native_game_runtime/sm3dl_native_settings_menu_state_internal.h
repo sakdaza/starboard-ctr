@@ -286,6 +286,7 @@ struct State {
     uint64_t HostFrame = 0;
     int FpsCounterPosition = 0; // 0 = off, 1 = bottom left, 2 = bottom right
     bool GpuTime = false;
+    bool ClockOverlay = false;
     bool ButtonHints = true;
     bool MotionControls = true;
     float CameraZoom = 1.0F;
