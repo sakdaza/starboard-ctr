@@ -2769,7 +2769,9 @@ void TestIs2dUiOrArtworkDrawPlan() {
     return draw;
   };
 
-  // WidescreenPlacement == 2 is always 2D UI/HUD regardless of depth state.
+  // WidescreenPlacement == 2 is 2D UI/HUD regardless of depth state, unless
+  // stencil testing is active (a sub-fullscreen 3D shadow-volume darken quad
+  // must stay in the 3D MSAA pass so DepthMsaaView stencil bits stay bound).
   {
     auto d = makeDraw();
     d.WidescreenPlacement = 2U;
@@ -2777,6 +2779,11 @@ void TestIs2dUiOrArtworkDrawPlan() {
     d.DepthWriteEnabled = true;
     d.DepthCompare = Compare::LessOrEqual;
     Require(IsPica2dUiOrArtworkDrawPlan(d), "placement 2 with depth enabled is 2D UI");
+    d.DepthTestEnabled = false;
+    d.DepthWriteEnabled = false;
+    d.Stencil.Enabled = true;
+    Require(!IsPica2dUiOrArtworkDrawPlan(d),
+            "placement 2 with stencil enabled stays 3D shadow pass, not 2D UI");
   }
 
   // WidescreenPlacement == 1: 3D world draws have an effective depth compare

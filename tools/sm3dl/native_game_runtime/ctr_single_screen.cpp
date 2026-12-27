@@ -2354,6 +2354,15 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             // Also what could not be measured: stretched 6.7% is less wrong
             // than a full-screen layer that stops at the native picture.
             placed.Placement.Stretch = true;
+        } else if (state.OutputMerger.Stencil.Enabled) {
+            // Stencil-tested upper-screen quads (such as SM3DL's shadow-volume
+            // darken pass) belong to the 3D scene: near-fullscreen quads
+            // stretch edge-to-edge across 16:9, while sub-fullscreen bounding
+            // quads stay centered in 5:3 registration (Shift = 0, never edge-
+            // anchored to HUD corners).
+            placed.Placement.Stretch =
+                placed.Left <= 6.0F && placed.Right >= kCtrUpperScreenWidth - 6.0F;
+            placed.Placement.Shift = 0.0F;
         } else {
             placed.Placement = PlaceCtrWidescreenElement(placed.Known, placed.Left, placed.Right);
             // Sides only in a level, where the upper screen's own 2D pieces
@@ -2414,7 +2423,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
     const bool hideUpperHud = HideHud() && !coveredByWindow;
     const bool checkStretchedMapStrip = hideUpperHud && mUpperScene == CtrSingleScreenScene::Map;
     bool modalOrthoMoved = false;
-    if (movesUpper && placed.Known && !placedPerspective && mUpperModalWindowActive) {
+    if (!state.OutputMerger.Stencil.Enabled && movesUpper && placed.Known && !placedPerspective &&
+        mUpperModalWindowActive) {
         const CtrLowerScreenRect upper{placed.Left, placed.Top, placed.Right, placed.Bottom};
         const auto modalPlacement = PlaceCtrUpperScreenModalElement(
             upper, mUpperModalWindowBounds, state.Textures[0].Width, state.Textures[0].Height,
@@ -2427,7 +2437,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             modalOrthoMoved = true;
         }
     }
-    if (!modalOrthoMoved && movesUpper && placed.Known && (!placed.Placement.Stretch || checkStretchedMapStrip)) {
+    if (!state.OutputMerger.Stencil.Enabled && !modalOrthoMoved && movesUpper && placed.Known &&
+        (!placed.Placement.Stretch || checkStretchedMapStrip)) {
         const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
         const bool effectiveScopeActive =
             scopeActive && !(mUpperScene == CtrSingleScreenScene::Course && !coveredByWindow &&

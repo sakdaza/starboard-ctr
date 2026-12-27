@@ -3244,15 +3244,21 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
     if (draw.FramebufferWidth < 240U || draw.FramebufferHeight < 320U) {
         return false;
     }
+    // Stencil-tested passes without an explicit UI domain/layer (such as
+    // SM3DL's orthographic shadow-volume darken quad, which can carry
+    // WidescreenPlacement == 2 when measured as a sub-fullscreen quad) belong
+    // to the 3D scene pass and must never trigger premature MSAA resolve /
+    // 3D-to-2D post split (which would bind empty 1x stencil instead of
+    // DepthMsaaView and erase all stencil shadows).
+    if (draw.Stencil.Enabled) {
+        return false;
+    }
     const bool effectiveDepthTest =
         draw.DepthTestEnabled && draw.DepthCompare != Renderer3ds::PicaCompareFunction::Always;
     if (draw.WidescreenPlacement == 2U) {
         return true;
     }
     if (draw.WidescreenPlacement == 1U) {
-        if (draw.Stencil.Enabled) {
-            return false;
-        }
         return !effectiveDepthTest;
     }
     const auto hasOrthoAt = [&](size_t rowOffset) noexcept -> bool {
@@ -3275,9 +3281,6 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
         std::memcpy(rows.data(), matPtr, sizeof(rows));
         return Sm3dl::DecodeGlProjection(rows).Shape == Sm3dl::GlProjectionShape::Orthographic;
     };
-    if (draw.Stencil.Enabled) {
-        return false;
-    }
     if (hasOrthoAt(0U) || hasOrthoAt(4U)) {
         return true;
     }

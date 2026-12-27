@@ -2139,7 +2139,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     EmitUiDrawDump(registers, "upper", "keep", -1, left, top, right, bottom,
                                    true, left, top, right, bottom, 0.0F, false);
                 }
-                if (!IsAdditiveBlendQuad(registers)) {
+                if (!IsAdditiveBlendQuad(registers) && !HasStencilTestEnabled(registers)) {
                     mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                     NoteUpperUiBounds(left, right, top, bottom, 0.0F);
                 }
@@ -2443,7 +2443,9 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
                 return true;
             }
-            const bool allowEdgeAnchor = !mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay;
+            const bool stencilTested = HasStencilTestEnabled(registers);
+            const bool allowEdgeAnchor =
+                (!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) && !stencilTested;
             const bool inUpperDimModal = isDepthlessColorOverlay && IsUpperDimModalActive();
             const bool inDialogueBand =
                 isDepthlessColorOverlay && mUpperTargetWidth >= 480U &&
@@ -2474,7 +2476,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 EmitUiDrawDump(registers, "upper", "keep", -1, left, top, right, bottom,
                                true, left, top, right, bottom, upperWideSide, false);
             }
-            if (isDepthlessColorOverlay && !IsAdditiveBlendQuad(registers)) {
+            if (isDepthlessColorOverlay && !IsAdditiveBlendQuad(registers) && !stencilTested) {
                 mQueue.SetNextDrawCompositionDomain(Sm3dlPicaCompositionDomain::Ui);
                 NoteUpperUiBounds(left, right, top, bottom, upperWideSide);
             }
