@@ -11603,6 +11603,475 @@ int main() {
                         CtrOverlayEmptyFadeThreshold(UiOverlayAnchor::DockRight) == 2U,
                     "split overlays must use 20-frame empty-fade hold while floating AutoModals use 2 frames");
         }
+
+        // Wave 7D Bug 3 & Bug 4 regression tests:
+        // (1) Stereo -> Mono transition with 0 lower transfers (with & without GSP notification,
+        //     single-buffered, double-buffered, and reusing an armed interleaved right-eye color buffer).
+        // (2) Shared-depth stereo unpresented second upper 3D eye + dead offscreen bloom chain,
+        //     ping-pong double-buffered mono negative test, and sampled shared-depth RTT negative test.
+        {
+            namespace Asm = PicaVertexProgramTestAssembler;
+            constexpr float kWide = 4.0F / 3.0F;
+            constexpr uint32_t kGuestBase = 0x14000000U;
+            constexpr uint32_t kPhysBase = 0x18000000U;
+            constexpr uint32_t kMemSize = 0x00800000U;
+            constexpr uint32_t kEyeAOff = 0x00080000U;
+            constexpr uint32_t kEyeBOff = 0x00100000U;
+            constexpr uint32_t kDepthDOff = 0x00180000U;
+            constexpr uint32_t kLowerOff = 0x00200000U;
+            constexpr uint32_t kCopyAOff = 0x00280000U;
+            constexpr uint32_t kCopyBOff = 0x00300000U;
+            constexpr uint32_t kBloom1Off = 0x00380000U;
+            constexpr uint32_t kBloom2Off = 0x003A0000U;
+            constexpr uint32_t kStaticTexOff = 0x003C0000U;
+            constexpr uint32_t kLcdL0Off = 0x00400000U;
+            constexpr uint32_t kLcdR0Off = 0x00480000U;
+            constexpr uint32_t kLcdL1Off = 0x00500000U;
+            constexpr uint32_t kLcdR1Off = 0x00580000U;
+            constexpr uint32_t kLcdLowerOff = 0x00600000U;
+            constexpr uint32_t kVboOff = 0x00680000U;
+
+            std::string err;
+            NativeA32Memory rawMem;
+            Require(rawMem.MapRegion({"vram", kGuestBase, kMemSize, true, false, {}}, &err),
+                    "wave7d: failed to map synthetic VRAM");
+            const float triVerts[12] = {
+                -1.0F, -1.0F, 0.0F, 1.0F,
+                 1.0F, -1.0F, 0.0F, 1.0F,
+                 0.0F,  1.0F, 0.0F, 1.0F,
+            };
+            Require(rawMem.WriteBytes(
+                        kGuestBase + kVboOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(triVerts), sizeof(triVerts))),
+                    "wave7d: failed to write synthetic vertex buffer");
+            const Sm3dlPicaPhysicalMemoryView testMem(
+                rawMem, std::vector<Sm3dlPicaPhysicalMemoryRegion>{{kPhysBase, kGuestBase, kMemSize}});
+
+            Sm3dlPicaShaderState sh;
+            sh.Swizzles[0] = Asm::Descriptor("x");
+            sh.Swizzles[1] = Asm::Descriptor("y");
+            sh.Swizzles[2] = Asm::Descriptor("z");
+            sh.Swizzles[3] = Asm::Descriptor("w");
+            sh.SwizzleWordCount = 4U;
+            sh.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(86U), Asm::V(0), 0);
+            sh.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(87U), Asm::V(0), 1);
+            sh.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(88U), Asm::V(0), 2);
+            sh.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(89U), Asm::V(0), 3);
+            sh.Program[4] = Asm::F2(Asm::END, 0, 0);
+            sh.ProgramWordCount = 5U;
+
+            auto makeSizedDraw = [&](uint32_t colorOff, uint32_t depthOff, uint32_t fbW, uint32_t fbH,
+                                     bool depthOn, bool blendOn, uint32_t tex0Off) {
+                Sm3dlPicaDrawPacket pkt{};
+                pkt.VertexShader = sh;
+                pkt.VertexShader.FloatUniforms[86] = {1.0F, 0.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[87] = {0.0F, 1.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[88] = {0.0F, 0.0F, 1.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[89] =
+                    depthOn ? std::array<float, 4>{0.0F, 0.0F, -1.0F, 0.0F}
+                            : std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F};
+                pkt.Registers[0x11DU] = (kPhysBase + colorOff) / 8U;
+                pkt.Registers[0x11CU] = (kPhysBase + depthOff) / 8U;
+                pkt.Registers[0x11EU] = (fbW & 0x7FFU) | (((fbH - 1U) & 0x3FFU) << 12U) | (1U << 24U);
+                pkt.Registers[0x117U] = 0U; // RGBA8
+                auto encodeF24 = [](float v) noexcept -> uint32_t {
+                    if (v == 0.0F) return 0U;
+                    const uint32_t bits = std::bit_cast<uint32_t>(v);
+                    const uint32_t sign = (bits >> 8U) & 0x800000U;
+                    const uint32_t body = ((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U;
+                    return sign | (body & 0x7FFFFFU);
+                };
+                pkt.Registers[0x041U] = encodeF24(static_cast<float>(fbW) * 0.5F);
+                pkt.Registers[0x043U] = encodeF24(static_cast<float>(fbH) * 0.5F);
+                pkt.Registers[0x2BDU] = 1U;
+                pkt.Registers[0x050U] = 0x03020100U;
+                pkt.Registers[0x107U] = depthOn ? 0x1F01U : 0x0F00U;
+                pkt.Registers[0x100U] = blendOn ? 0x0100U : 0x0000U;
+                pkt.Registers[0x101U] = blendOn ? 0x76760000U : 0U;
+                if (tex0Off != UINT32_MAX) {
+                    pkt.Registers[0x080U] = 0x0001U;
+                    pkt.Registers[0x085U] = (kPhysBase + tex0Off) / 8U;
+                    pkt.Registers[0x082U] = (128U << 16U) | 128U;
+                }
+                pkt.Registers[0x200U] = (kPhysBase / 16U) << 1U;
+                pkt.Registers[0x201U] = 0x0000000FU;
+                pkt.Registers[0x203U] = kVboOff;
+                pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+                pkt.Registers[0x228U] = 3U;
+                return pkt;
+            };
+            auto makeUpperXfer = [&](uint32_t inOff, uint32_t outOff) {
+                Sm3dlPicaDisplayTransfer xfer{};
+                xfer.InputAddress = kGuestBase + inOff;
+                xfer.OutputAddress = kGuestBase + outOff;
+                xfer.InputSize = 240U | (400U << 16U);
+                xfer.OutputSize = 240U | (400U << 16U);
+                xfer.Flags = 0U;
+                return xfer;
+            };
+            auto makeLowerXfer = [&]() {
+                Sm3dlPicaDisplayTransfer xfer{};
+                xfer.InputAddress = kGuestBase + kLowerOff;
+                xfer.OutputAddress = kGuestBase + kLcdLowerOff;
+                xfer.InputSize = 240U | (320U << 16U);
+                xfer.OutputSize = 240U | (320U << 16U);
+                xfer.Flags = 0U;
+                return xfer;
+            };
+            auto makeRawCopy = [&](uint32_t inOff, uint32_t outOff, uint32_t bytes) {
+                Sm3dlPicaDisplayTransfer xfer{};
+                xfer.InputAddress = kGuestBase + inOff;
+                xfer.OutputAddress = kGuestBase + outOff;
+                xfer.TextureCopyBytes = bytes;
+                xfer.InputSize = 0U;
+                xfer.OutputSize = 0U;
+                xfer.Flags = 0x00000008U;
+                return xfer;
+            };
+            auto makeMemFill = [&](uint32_t off, uint32_t bytes) {
+                Sm3dlPicaMemoryFillCommand cmd{};
+                cmd.Fills[0].StartAddress = kGuestBase + off;
+                cmd.Fills[0].EndAddress = kGuestBase + off + bytes;
+                cmd.Fills[0].Value = 0U;
+                cmd.Fills[0].Control = 1U;
+                return cmd;
+            };
+            auto submitDrawViaFrontend = [&](CtrWidescreenFilter& wf, const Sm3dlPicaDrawPacket& pkt,
+                                             bool* earlyDroppedOut = nullptr) -> bool {
+                std::array<uint32_t, 0x300> regs{};
+                pkt.Registers.CopyTo(regs);
+                const bool dropped = wf.ShouldDropDrawEarly(regs);
+                if (earlyDroppedOut != nullptr) {
+                    *earlyDroppedOut = dropped;
+                }
+                if (dropped) {
+                    return true;
+                }
+                std::string innerErr;
+                return wf.SubmitDrawPacket(pkt, &innerErr);
+            };
+
+            // 3A: Stereo (2 upper + 1 lower, distinct LCD outputs) -> Mono (1 upper + 0 lower)
+            // WITH GSP stereo->mono notification: ZERO dropped draws or transfers on every mono frame!
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                const auto drawA = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                // Calibrate stereo (2 frames of 2 upper + 1 lower).
+                wf.ObserveTopScreenFramebufferCommit(true, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdR0Off);
+                wf.ObserveTopScreenFramebufferCommit(true, 1U, kGuestBase + kLcdL1Off, kGuestBase + kLcdR1Off);
+                for (int f = 0; f < 2; ++f) {
+                    const uint32_t outL = (f & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    const uint32_t outR = (f & 1) == 0 ? kLcdR0Off : kLcdR1Off;
+                    Require(submitDrawViaFrontend(wf, drawA), "3A: stereo left draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outL), nullptr, &err, nullptr),
+                            "3A: stereo left xfer");
+                    Require(submitDrawViaFrontend(wf, drawA), "3A: stereo right draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outR), nullptr, &err, nullptr),
+                            "3A: stereo right xfer");
+                    Require(submitDrawViaFrontend(wf, lowerDraw), "3A: stereo lower draw");
+                    Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr),
+                            "3A: stereo lower xfer");
+                    (void)q.TakePendingBatch();
+                }
+
+                // Switch GSP top screen to MONO (addressRight == addressLeft), 0 lower transfers!
+                wf.ObserveTopScreenFramebufferCommit(false, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdL0Off);
+                wf.ObserveTopScreenFramebufferCommit(false, 1U, kGuestBase + kLcdL1Off, kGuestBase + kLcdL1Off);
+                const uint64_t droppedBeforeMono = wf.Stats().DroppedRightEyeDraws;
+                for (int f = 0; f < 4; ++f) {
+                    const uint32_t outMono = (f & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    bool earlyDropped = false;
+                    bool suppressed = false;
+                    Require(submitDrawViaFrontend(wf, drawA, &earlyDropped) && !earlyDropped,
+                            "3A: mono frame draw must never be dropped after GSP stereo->mono switch");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outMono), nullptr, &err, &suppressed) &&
+                                !suppressed,
+                            "3A: mono frame transfer must never be suppressed after GSP stereo->mono switch");
+                    const auto batch = q.TakePendingBatch();
+                    Require(batch.Draws.size() == 1U && batch.DisplayTransfers.size() == 1U,
+                            "3A: every mono frame (0 lower transfers) must emit its draw and upper transfer");
+                }
+                Require(wf.Stats().DroppedRightEyeDraws == droppedBeforeMono,
+                        "3A: zero draws may be dropped across GSP stereo->mono transition");
+            }
+
+            // 3B: Interleaved stereo (armed on EyeB) -> Mono reusing EyeB (0 lower transfers),
+            // BOTH without GSP hint (self-healing) and with GSP hint: must disarm EyeB and present!
+            for (const bool withGspMonoHint : {false, true}) {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                const auto drawA = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto drawB = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                for (int f = 0; f < 2; ++f) {
+                    Require(submitDrawViaFrontend(wf, drawA), "3B: arm eyeA");
+                    Require(submitDrawViaFrontend(wf, drawB), "3B: arm eyeB");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr),
+                            "3B: arm eyeA xfer");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeBOff, kLcdR0Off), nullptr, &err, nullptr),
+                            "3B: arm eyeB xfer");
+                    Require(submitDrawViaFrontend(wf, lowerDraw), "3B: arm lower");
+                    Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr), "3B: arm lower xfer");
+                    (void)q.TakePendingBatch();
+                }
+                Require(wf.InterleavedRightEyeSkipArmed() &&
+                            wf.InterleavedRightEyeColorPhys() == kPhysBase + kEyeBOff,
+                        "3B: interleaved stereo must arm EyeB before mono switch");
+
+                if (withGspMonoHint) {
+                    wf.ObserveTopScreenFramebufferCommit(false, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdL0Off);
+                }
+                // Mono frames reuse EyeB as the sole upper buffer with 0 lower transfers.
+                for (int f = 0; f < 3; ++f) {
+                    bool earlyDropped = false;
+                    bool suppressed = false;
+                    Require(submitDrawViaFrontend(wf, drawB, &earlyDropped), "3B: mono EyeB draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeBOff, kLcdL0Off), nullptr, &err, &suppressed) &&
+                                !suppressed,
+                            "3B: mono transfer reusing former right-eye EyeB must never be suppressed");
+                    const auto batch = q.TakePendingBatch();
+                    Require(batch.DisplayTransfers.size() == 1U && !wf.InterleavedRightEyeSkipArmed(),
+                            "3B: mono transfer reusing EyeB must disarm interleaved skip and present");
+                    if (withGspMonoHint || f > 0) {
+                        Require(!earlyDropped && batch.Draws.size() == 1U,
+                                "3B: mono EyeB draws must pass through once disarmed");
+                    }
+                }
+            }
+
+            // 3C: Self-healing WITHOUT GSP callback: stereo (distinct OutL0/OutR0 & OutL1/OutR1 + lower)
+            // -> mono with 0 lower transfers (both single-buffered OutL0 and double-buffered OutL0/OutL1).
+            for (const bool doubleBuffered : {false, true}) {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                const auto drawA = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                for (int f = 0; f < 3; ++f) {
+                    const uint32_t outL = (f & 1) == 0 ? kLcdL0Off : kLcdL1Off;
+                    const uint32_t outR = (f & 1) == 0 ? kLcdR0Off : kLcdR1Off;
+                    Require(submitDrawViaFrontend(wf, drawA), "3C: stereo left draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outL), nullptr, &err, nullptr),
+                            "3C: stereo left xfer");
+                    Require(submitDrawViaFrontend(wf, drawA), "3C: stereo right draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outR), nullptr, &err, nullptr),
+                            "3C: stereo right xfer");
+                    Require(submitDrawViaFrontend(wf, lowerDraw), "3C: stereo lower draw");
+                    Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr),
+                            "3C: stereo lower xfer");
+                    (void)q.TakePendingBatch();
+                }
+
+                // Switch to mono with 0 lower transfers and NO GSP hint.
+                for (int f = 0; f < 4; ++f) {
+                    const uint32_t outMono = (doubleBuffered && (f & 1) != 0) ? kLcdL1Off : kLcdL0Off;
+                    bool earlyDropped = false;
+                    bool suppressed = false;
+                    Require(submitDrawViaFrontend(wf, drawA, &earlyDropped), "3C: mono draw");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, outMono), nullptr, &err, &suppressed) &&
+                                !suppressed,
+                            "3C: self-healing mono transfer must pass without suppression");
+                    const auto batch = q.TakePendingBatch();
+                    Require(batch.DisplayTransfers.size() == 1U,
+                            "3C: every mono transfer must reach queue");
+                    if (f >= 2) {
+                        Require(!earlyDropped && batch.Draws.size() == 1U,
+                                "3C: after self-healing, subsequent mono frames must drop 0 draws");
+                    }
+                }
+            }
+
+            // 3D: Normal stereo (2 upper OutL/OutR + 1 lower, plus stereo with 0 lower) still skips right eye!
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                wf.ObserveTopScreenFramebufferCommit(true, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdR0Off);
+                const auto drawA = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto lowerDraw = makeSizedDraw(kLowerOff, kDepthDOff, 240U, 320U, false, true, kStaticTexOff);
+
+                // Calibrate stereo.
+                Require(submitDrawViaFrontend(wf, drawA), "3D: cal left");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr),
+                        "3D: cal left xfer");
+                Require(submitDrawViaFrontend(wf, drawA), "3D: cal right");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdR0Off), nullptr, &err, nullptr),
+                        "3D: cal right xfer");
+                Require(submitDrawViaFrontend(wf, lowerDraw), "3D: cal lower");
+                Require(wf.SubmitDisplayTransfer(makeLowerXfer(), nullptr, &err, nullptr), "3D: cal lower xfer");
+                (void)q.TakePendingBatch();
+
+                // Stereo frame with 0 lower transfers: right eye draw + transfer must STILL skip!
+                bool leftDrop = false, rightDrop = false;
+                bool leftSup = false, rightSup = false;
+                Require(submitDrawViaFrontend(wf, drawA, &leftDrop) && !leftDrop, "3D: stereo left passes");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, &leftSup) &&
+                            !leftSup,
+                        "3D: stereo left xfer passes");
+                Require(submitDrawViaFrontend(wf, drawA, &rightDrop) && rightDrop, "3D: stereo right draw skips");
+                Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdR0Off), nullptr, &err, &rightSup) &&
+                            rightSup,
+                        "3D: stereo right xfer skips");
+                const auto batch = q.TakePendingBatch();
+                Require(batch.Draws.size() == 1U && batch.DisplayTransfers.size() == 1U,
+                        "3D: normal stereo must keep skipping right eye cleanly");
+            }
+
+            // 4A: Shared-depth stereo unpresented second upper 3D eye + dead offscreen bloom chain
+            // sharing scratch buffers (B1, B2) with Eye 1.
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                q.BindGuestWriteObservation([](uint32_t, size_t) { return true; });
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                // Mono GSP mode (1 upper LCD transfer per frame, addressRight == addressLeft).
+                wf.ObserveTopScreenFramebufferCommit(false, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdL0Off);
+
+                const auto eyeA3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto eyeABloom1 = makeSizedDraw(kBloom1Off, kDepthDOff, 128U, 256U, false, false, kCopyAOff);
+                const auto eyeABloom2 = makeSizedDraw(kBloom2Off, kDepthDOff, 64U, 128U, false, false, kBloom1Off);
+                const auto eyeAComp = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, false, true, kBloom2Off);
+
+                const auto eyeB3d = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto eyeBBloom1 = makeSizedDraw(kBloom1Off, kDepthDOff, 128U, 256U, false, false, kCopyBOff);
+                const auto eyeBBloom2 = makeSizedDraw(kBloom2Off, kDepthDOff, 64U, 128U, false, false, kBloom1Off);
+                const auto eyeBComp = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, false, true, kBloom2Off);
+
+                for (int frame = 1; frame <= 5; ++frame) {
+                    const uint64_t droppedBefore = wf.Stats().DroppedRightEyeDraws;
+                    bool earlyDropped = false;
+                    bool suppressed = false;
+
+                    // Shared depth clear before Eye A (must NEVER be suppressed!).
+                    Require(wf.SubmitMemoryFill(makeMemFill(kDepthDOff, 240U * 400U * 4U), nullptr, &err),
+                            "4A: shared depth fill");
+                    // Eye A 3D + raw copy + bloom B1/B2 + composite + LCD.
+                    Require(submitDrawViaFrontend(wf, eyeA3d, &earlyDropped) && !earlyDropped, "4A: Eye A 3D");
+                    suppressed = false;
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeAOff, kCopyAOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &suppressed) && !suppressed,
+                            "4A: Eye A raw copy");
+                    Require(submitDrawViaFrontend(wf, eyeABloom1, &earlyDropped) && !earlyDropped,
+                            "4A: Eye A bloom B1 clears prior Eye-B taint");
+                    Require(submitDrawViaFrontend(wf, eyeABloom2, &earlyDropped) && !earlyDropped,
+                            "4A: Eye A bloom B2 clears prior Eye-B taint");
+                    Require(submitDrawViaFrontend(wf, eyeAComp, &earlyDropped) && !earlyDropped,
+                            "4A: Eye A composite sampling clean B2");
+
+                    // Eye B (unpresented, sharing depthD!) 8x 3D + raw copy + dead bloom B1/B2 + composite.
+                    for (int d = 0; d < 8; ++d) {
+                        Require(submitDrawViaFrontend(wf, eyeB3d, &earlyDropped), "4A: Eye B 3D");
+                        Require(frame <= 3 ? !earlyDropped : earlyDropped,
+                                "4A: Eye B 3D draws must drop once armed on frame 4+");
+                    }
+                    suppressed = false;
+                    Require(wf.SubmitDisplayTransfer(makeRawCopy(kEyeBOff, kCopyBOff, 240U * 400U * 4U),
+                                                     nullptr, &err, &suppressed),
+                            "4A: Eye B raw copy");
+                    Require(frame <= 3 ? !suppressed : suppressed,
+                            "4A: Eye B raw copy must suppress once armed");
+                    Require(submitDrawViaFrontend(wf, eyeBBloom1, &earlyDropped), "4A: Eye B bloom B1");
+                    Require(frame <= 3 ? !earlyDropped : earlyDropped,
+                            "4A: Eye B dead offscreen bloom B1 must drop once armed");
+                    Require(submitDrawViaFrontend(wf, eyeBBloom2, &earlyDropped), "4A: Eye B bloom B2");
+                    Require(frame <= 3 ? !earlyDropped : earlyDropped,
+                            "4A: Eye B dead offscreen bloom B2 must drop once armed");
+                    Require(submitDrawViaFrontend(wf, eyeBComp, &earlyDropped), "4A: Eye B composite");
+                    Require(frame <= 3 ? !earlyDropped : earlyDropped,
+                            "4A: Eye B composite must drop once armed");
+
+                    // Present ONLY Eye A to LCD.
+                    suppressed = false;
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, &suppressed) &&
+                                !suppressed,
+                            "4A: Eye A LCD transfer");
+
+                    const auto batch = q.TakePendingBatch();
+                    if (frame < 3) {
+                        Require(!wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe(),
+                                "4A: frames 1..2 observe without arming or false-tripping on dead bloom");
+                    } else if (frame == 3) {
+                        Require(wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe() &&
+                                    wf.InterleavedRightEyeColorPhys() == kPhysBase + kEyeBOff &&
+                                    wf.InterleavedRightEyeDepthPhys() == 0U,
+                                "4A: frame 3 must arm shared-depth Eye B with depthPhys == 0");
+                    } else {
+                        // Armed frames 4..5: keep 4 Eye-A draws, 2 Eye-A transfers (raw copy + LCD),
+                        // and the shared depth MemoryFill; drop all 11 Eye-B draws (8x 3D + B1 + B2 + comp).
+                        Require(batch.MemoryFills.size() == 1U,
+                                "4A: shared depth MemoryFill must remain preserved");
+                        Require(batch.Draws.size() == 4U && batch.DisplayTransfers.size() == 2U,
+                                "4A: armed shared-depth stereo keeps only Eye A pipeline");
+                        Require(wf.Stats().DroppedRightEyeDraws == droppedBefore + 11U,
+                                "4A: all 11 Eye-B draws (3D + dead bloom + composite) must be dropped");
+                        Require(wf.InterleavedRightEyeSkipArmed() && !wf.InterleavedRightEyeSkipUnsafe(),
+                                "4A: must stay armed cleanly across frames");
+                    }
+                }
+            }
+
+            // 4B: Ping-pong double-buffered mono sharing depthD (both single-output without GSP
+            // and dual-output LcdL0/LcdL1 with GSP mono) -> NEVER arms!
+            for (const bool dualOutputWithGspMono : {false, true}) {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                if (dualOutputWithGspMono) {
+                    wf.ObserveTopScreenFramebufferCommit(false, 0U, kGuestBase + kLcdL0Off, kGuestBase + kLcdL0Off);
+                    wf.ObserveTopScreenFramebufferCommit(false, 1U, kGuestBase + kLcdL1Off, kGuestBase + kLcdL1Off);
+                }
+                const auto drawA = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto drawB = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+
+                for (int frame = 0; frame < 6; ++frame) {
+                    const bool useB = (frame & 1) != 0;
+                    const uint32_t outOff = (dualOutputWithGspMono && useB) ? kLcdL1Off : kLcdL0Off;
+                    for (int d = 0; d < 10; ++d) {
+                        Require(submitDrawViaFrontend(wf, useB ? drawB : drawA), "4B: ping-pong draw");
+                    }
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(useB ? kEyeBOff : kEyeAOff, outOff),
+                                                     nullptr, &err, nullptr),
+                            "4B: ping-pong LCD");
+                    (void)q.TakePendingBatch();
+                }
+                Require(!wf.InterleavedRightEyeSkipArmed() && wf.Stats().DroppedRightEyeDraws == 0U,
+                        "4B: ping-pong double-buffered mono sharing depth must NEVER arm");
+            }
+
+            // 4C: Sampled offscreen 3D RTT sharing depthD through intermediate blur -> NEVER arms, marks unsafe!
+            {
+                Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                CtrWidescreenFilter wf(q, testMem, kWide);
+                wf.SetFilterSkipsRightEye(true);
+                const auto eyeA3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto rtt3d = makeSizedDraw(kEyeBOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                const auto rttBlur = makeSizedDraw(kBloom1Off, kDepthDOff, 128U, 256U, false, false, kEyeBOff);
+                const auto eyeASamplesBlur = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, false, true, kBloom1Off);
+
+                for (int frame = 0; frame < 4; ++frame) {
+                    Require(submitDrawViaFrontend(wf, eyeA3d), "4C: eyeA");
+                    for (int d = 0; d < 8; ++d) {
+                        Require(submitDrawViaFrontend(wf, rtt3d), "4C: rtt3d");
+                    }
+                    Require(submitDrawViaFrontend(wf, rttBlur), "4C: rtt blur into scratch B1");
+                    Require(submitDrawViaFrontend(wf, eyeASamplesBlur), "4C: eyeA samples tainted B1");
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr),
+                            "4C: eyeA LCD");
+                    (void)q.TakePendingBatch();
+                }
+                Require(!wf.InterleavedRightEyeSkipArmed() && wf.InterleavedRightEyeSkipUnsafe() &&
+                            wf.Stats().DroppedRightEyeDraws == 0U,
+                        "4C: shared-depth offscreen 3D RTT transitively sampled by Eye A must NEVER arm");
+            }
+        }
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

@@ -19,6 +19,7 @@ struct SwitchClockLiveReading {
     int GpuMhz = -1;
     int RamMhz = -1;
     bool Real = false;
+    bool SysClkEnabled = false;
 };
 
 #if defined(__SWITCH__)

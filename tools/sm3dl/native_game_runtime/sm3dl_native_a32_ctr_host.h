@@ -391,6 +391,12 @@ struct NativeA32CtrHostConfig {
     // Commit RAM-buffered save transactions on a serialized background service
     // thread while keeping mRamCache authoritative (zero live-frame SD stalls).
     bool AsyncSaveCommits = false;
+    // Optional lock-free notification invoked whenever GSP commits a top-screen
+    // (screenId == 0) framebuffer swap entry (used by CtrWidescreenFilter to
+    // detect stereo <-> mono transitions immediately without dropping frames).
+    std::function<void(uint32_t activeBuffer, uint32_t addressLeft,
+                       uint32_t addressRight, uint32_t format)>
+        OnTopScreenFramebufferCommit;
 };
 
 // SVC trace rules from text: one rule per line or comma, blanks and '#'

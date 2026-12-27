@@ -1038,6 +1038,13 @@ void PicaTargets::ReclaimRetiredCopies() {
     mRetired.erase(keep, mRetired.end());
 }
 
+bool PicaTargets::WillBeginFrameRecreateTopTargets() const noexcept {
+    const bool wantCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
+    return wantCompression != mCompressionActive;
+}
+
 void PicaTargets::BeginFrame(uint64_t frame) {
     mFrame = frame;
     for (auto snap = mDirectRttSnapshots.begin(); snap != mDirectRttSnapshots.end();) {

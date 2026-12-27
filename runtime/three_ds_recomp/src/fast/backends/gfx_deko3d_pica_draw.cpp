@@ -1053,7 +1053,7 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshotsAtAddress(uint64_t target
     });
 }
 
-void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
+void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset(bool submitAndWait) {
     if (!mDeviceReady) {
         return;
     }
@@ -1112,7 +1112,7 @@ void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
     };
     snapshotDirect(mLastDirectPrimaryScanout);
     snapshotDirect(mLastDirectOverlayScanout);
-    if (recordedAny || mDevice.FrameOpen()) {
+    if (submitAndWait && (recordedAny || mDevice.FrameOpen())) {
         mDevice.Submit();
         mDevice.WaitIdle();
     }
@@ -2804,6 +2804,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaCopyDisplayTransfer(const GfxNativePicaDis
     bool targetRebound = false;
     std::string why;
     if (!mTargets.CaptureCopyDisplayTransfer(transfer, &targetRebound, &why)) {
+        if (mAllowMissingSourceAfterReset) {
+            if (mCounters.PicaTransfersRejected++ < 10U) {
+                Deko3d::Log("copy transfer skipped after target reset: %s (ns %llu, %08x %ux%u -> %08x, flags %08x, refs %zu)",
+                            why.c_str(), static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                            transfer.InputPhysicalAddress, transfer.InputWidth, transfer.InputHeight,
+                            transfer.OutputPhysicalAddress, transfer.Flags, transfer.InputCopyReferences.size());
+            }
+            return true;
+        }
         if (mCounters.PicaTransfersRejected++ < 10U) {
             Deko3d::Log("copy transfer rejected: %s (ns %llu, %08x %ux%u -> %08x, flags %08x, refs %zu)", why.c_str(),
                         static_cast<unsigned long long>(transfer.RenderTargetNamespace), transfer.InputPhysicalAddress,
@@ -2916,6 +2925,17 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
             BindWindowTarget(); // the window still shows the clear
         }
         if (mAllowMissingSourceAfterReset) {
+            return true;
+        }
+        if (!Deko3d::ShouldTreatMissingTransferSourceAsFatal(mAllowMissingSourceAfterReset, false)) {
+            if (mCounters.PicaTransfersRejected++ < 10U) {
+                Deko3d::Log("transfer skipped: PICA display transfer source is missing "
+                            "(ns %llu, %08x %ux%u+%u -> %08x %ux%u, flags %08x)",
+                            static_cast<unsigned long long>(transfer.RenderTargetNamespace),
+                            transfer.InputPhysicalAddress, transfer.InputWidth, transfer.InputHeight,
+                            transfer.InputLineOffset, transfer.OutputPhysicalAddress,
+                            transfer.OutputWidth, transfer.OutputHeight, transfer.Flags);
+            }
             return true;
         }
         return reject("PICA display transfer source is missing");

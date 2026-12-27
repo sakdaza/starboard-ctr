@@ -126,6 +126,91 @@ int main() {
                 !boost.Wanted(),
             "first 3D draw refresh after blackout decompression must immediately drop FastLoad");
 
+    // Live non-blackout frames must NEVER engage FastLoad (which crushes Tegra X1 GPU to 76.8 MHz),
+    // even when guest CPU exceeds 22 ms, foreground spin yields trigger, background FS/loader threads
+    // are ready, or alternating 30fps refreshes have 0 or <= 16 draws.
+    {
+        NativeLoadCpuBoost liveGuard;
+        liveGuard.SetEnabled(true);
+        for (int i = 0; i < 20; ++i) {
+            Require(!liveGuard.ObserveRefresh(/*hadDraws=*/false, /*refreshBoosted=*/true,
+                                              /*lowPriorityReady=*/true,
+                                              /*refreshElapsedSeconds=*/0.045,
+                                              /*loadBoostBudgetSeconds=*/0.011,
+                                              /*gpuDrawsInFlight=*/false,
+                                              /*foregroundBlackoutYielded=*/false,
+                                              /*drawCount=*/0U,
+                                              /*foregroundSpinYielded=*/true,
+                                              /*opaqueBlackoutActive=*/false,
+                                              /*sysClkActive=*/false),
+                    "non-blackout 0-draw refresh must never engage FastLoad");
+            Require(!liveGuard.ObserveRefresh(/*hadDraws=*/true, /*refreshBoosted=*/true,
+                                              /*lowPriorityReady=*/true,
+                                              /*refreshElapsedSeconds=*/0.035,
+                                              /*loadBoostBudgetSeconds=*/0.011,
+                                              /*gpuDrawsInFlight=*/true,
+                                              /*foregroundBlackoutYielded=*/false,
+                                              /*drawCount=*/8U,
+                                              /*foregroundSpinYielded=*/true,
+                                              /*opaqueBlackoutActive=*/false,
+                                              /*sysClkActive=*/false),
+                    "non-blackout low-draw refresh must never engage spinner FastLoad");
+        }
+        // Exiting blackout must immediately drop an active blackout spinner lease.
+        Require(!liveGuard.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U, false,
+                                          /*opaqueBlackoutActive=*/true, /*sysClkActive=*/false),
+                "blackout spinner arms on refresh 1");
+        Require(liveGuard.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U, false,
+                                         /*opaqueBlackoutActive=*/true, /*sysClkActive=*/false) &&
+                    liveGuard.Wanted() && liveGuard.IsSpinnerActive(),
+                "blackout spinner engages on refresh 2 inside genuine opaque blackout");
+        Require(liveGuard.ShouldReleaseForTrackedDraws(4U, /*opaqueBlackoutActive=*/false),
+                "ShouldReleaseForTrackedDraws must drop FastLoad on any draw once blackout ends");
+        Require(!liveGuard.ObserveRefresh(true, false, false, 0.030, 0.011, true, false, 8U, false,
+                                          /*opaqueBlackoutActive=*/false, /*sysClkActive=*/false) &&
+                    !liveGuard.Wanted() && !liveGuard.IsSpinnerActive(),
+                "leaving opaque blackout must immediately drop active spinner FastLoad");
+    }
+
+    // Zero-draw refreshes while GPU draws are still in flight must NEVER bypass
+    // gpuDrawsInFlight / kGpuDrainGraceRefreshes via the spinner path.
+    {
+        NativeLoadCpuBoost zeroDrawInFlight;
+        zeroDrawInFlight.SetEnabled(true);
+        for (int i = 0; i < 10; ++i) {
+            Require(!zeroDrawInFlight.ObserveRefresh(/*hadDraws=*/false, /*refreshBoosted=*/false,
+                                                     /*lowPriorityReady=*/false,
+                                                     /*refreshElapsedSeconds=*/0.030,
+                                                     /*loadBoostBudgetSeconds=*/0.011,
+                                                     /*gpuDrawsInFlight=*/true,
+                                                     /*foregroundBlackoutYielded=*/false,
+                                                     /*drawCount=*/0U,
+                                                     /*foregroundSpinYielded=*/true,
+                                                     /*opaqueBlackoutActive=*/true,
+                                                     /*sysClkActive=*/false),
+                    "0-draw refresh with GPU draws in flight must not engage spinner FastLoad");
+        }
+    }
+
+    // When sys-clk is active, gameplay FastLoad must never engage (even inside opaque blackout)
+    // and must immediately drop if already active.
+    {
+        NativeLoadCpuBoost sysClkGuard;
+        sysClkGuard.SetEnabled(true);
+        Require(sysClkGuard.ObserveRefresh(false, false, false, 0.040, 0.011, false, true, 0U, true,
+                                           /*opaqueBlackoutActive=*/true, /*sysClkActive=*/false),
+                "blackout slow stall engages without sys-clk");
+        Require(!sysClkGuard.ObserveRefresh(false, false, false, 0.040, 0.011, false, true, 0U, true,
+                                            /*opaqueBlackoutActive=*/true, /*sysClkActive=*/true) &&
+                    !sysClkGuard.Wanted(),
+                "sys-clk active must immediately drop gameplay FastLoad");
+        for (int i = 0; i < 10; ++i) {
+            Require(!sysClkGuard.ObserveRefresh(true, false, false, 0.035, 0.011, false, true, 8U, true,
+                                                /*opaqueBlackoutActive=*/true, /*sysClkActive=*/true),
+                    "sys-clk active must never engage spinner FastLoad");
+        }
+    }
+
     std::puts("sm3dl_native_load_cpu_boost_tests: ok");
     return 0;
 }

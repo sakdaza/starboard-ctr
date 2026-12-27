@@ -327,14 +327,37 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);
-        mTargets.BeginFrame(mResourcesFrame);
         const uint8_t activeMsaaMode = Deko3d::EffectiveDeko3dMsaaMode(
             mMsaaConfigMode, Deko3d::DefaultDeko3dMsaaMode(),
             Deko3d::LiveDeko3dMsaaModeOverride());
         const bool depthSampling = FrameDepthSamplingNeeded();
-        (void)mTargets.SetDepthSamplingEnabled(depthSampling);
-        (void)mTargets.SetMsaaSamples(
-            Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, depthSampling));
+        const uint8_t desiredMsaa =
+            Deko3d::ResolveDeko3dMsaaSamples(activeMsaaMode, mLastDocked, depthSampling);
+        const bool willRecreateTopTargets =
+            mTargets.WillBeginFrameRecreateTopTargets() ||
+            mTargets.WillSetMsaaSamplesChange(desiredMsaa);
+        if (willRecreateTopTargets) {
+            // Preserve the last presented direct scanout into mDisplays before
+            // retiring top-screen targets so live AA/MSAA or compression
+            // toggles during loading/pause screens keep presenting cleanly
+            // (retired target blocks stay alive for kFramesInFlight).
+            SnapshotDirectTargetsForReset(/*submitAndWait=*/false);
+        }
+        mTargets.BeginFrame(mResourcesFrame);
+        const bool depthTargetsRecreated = mTargets.SetDepthSamplingEnabled(depthSampling);
+        const bool msaaTargetsRecreated = mTargets.SetMsaaSamples(desiredMsaa);
+        if (willRecreateTopTargets || depthTargetsRecreated || msaaTargetsRecreated) {
+            mBoundTarget = nullptr;
+            mBoundDepth = nullptr;
+            mBoundTargetIsMsaa = false;
+            mBoundDepthIsMsaa = false;
+            mDrawState.Reset();
+            if (willRecreateTopTargets || msaaTargetsRecreated) {
+                mAllowMissingSourceAfterReset = true;
+                mLastDirectPrimaryScanout = {};
+                mLastDirectOverlayScanout = {};
+            }
+        }
         if (!mFrameSmaaActive || mTargets.MsaaSamples() > 1U) {
             mTargets.ReleaseSmaaIfAllocated();
         }

@@ -672,6 +672,16 @@ void NativeA32WindowSession::Setup() {
     return submissionQueueStorage.has_value() &&
            submissionQueueStorage->HasRawCopyProducers();
   };
+  hostConfig.OnTopScreenFramebufferCommit =
+      [this](uint32_t activeBuffer, uint32_t addressLeft,
+             uint32_t addressRight, uint32_t format) {
+        if (widescreenFilterStorage.has_value()) {
+          const bool stereoActive =
+              addressRight != 0U && addressRight != addressLeft;
+          widescreenFilterStorage->ObserveTopScreenFramebufferCommit(
+              stereoActive, activeBuffer, addressLeft, addressRight, format);
+        }
+      };
   auto &hostServices = hostServicesStorage.emplace(std::move(hostConfig));
   // Overlap layered RomFS discovery / virtual-file build / boot warm planning
   // with process mount, Deko3D renderer init, shader loading, UI init, audio

@@ -4772,4 +4772,15 @@ struct PicaCopyImagePoolMeta {
            entry.RetiredFrame + kPicaCopyImagePoolIdleFrames < currentFrame;
 }
 
+// A missing PICA color source during a display transfer can occur transiently
+// after live target recreation (MSAA/compression/dock changes) or mid-loading
+// transitions before the guest redraws that physical color address. Skip it
+// gracefully instead of returning a fatal error that exits the runtime loop.
+[[nodiscard]] constexpr bool ShouldTreatMissingTransferSourceAsFatal(bool allowMissingSourceAfterReset,
+                                                                     bool hasPreservedDisplay) noexcept {
+    (void)allowMissingSourceAfterReset;
+    (void)hasPreservedDisplay;
+    return false;
+}
+
 } // namespace Fast::Deko3d

@@ -451,6 +451,15 @@ class PicaTargets {
     // = 0 disables everywhere).
     void SetDocked(bool docked);
     [[nodiscard]] bool CompressionActive() const noexcept { return mCompressionActive; }
+    // True when BeginFrame() will retire and recreate top-screen targets due to
+    // a framebuffer compression policy change.
+    [[nodiscard]] bool WillBeginFrameRecreateTopTargets() const noexcept;
+    // True when SetMsaaSamples(samples) will change mMsaaSamples and retire
+    // eligible top-screen targets.
+    [[nodiscard]] bool WillSetMsaaSamplesChange(uint8_t samples) const noexcept {
+        const uint8_t normalized = (samples == 8U || samples == 4U || samples == 2U) ? samples : 1U;
+        return normalized != mMsaaSamples;
+    }
     // Hardware MSAA sample count for eligible primary top-screen targets (1 = off, 2 = 2x, 4 = 4x, 8 = 8x).
     // Returns true if the active sample count changed and top-screen targets were retired.
     bool SetMsaaSamples(uint8_t samples);

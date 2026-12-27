@@ -7310,6 +7310,17 @@ int main() {
                     ComputeDeko3dOutOfMemoryEvents(3U, stats.OomFailures) == 5U,
                 "OutOfMemoryEvents sums stream failures and genuine target OomFailures only");
       }
+      // Missing display-transfer source recovery (e.g. live MSAA/AA toggle during
+      // loading retiring top-screen targets before the guest redraws them):
+      // must never be treated as a fatal runtime error.
+      {
+        using Fast::Deko3d::ShouldTreatMissingTransferSourceAsFatal;
+        Require(!ShouldTreatMissingTransferSourceAsFatal(false, false) &&
+                    !ShouldTreatMissingTransferSourceAsFatal(true, false) &&
+                    !ShouldTreatMissingTransferSourceAsFatal(false, true) &&
+                    !ShouldTreatMissingTransferSourceAsFatal(true, true),
+                "missing PICA display transfer source must recover non-fatally across live target resets");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

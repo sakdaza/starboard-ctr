@@ -3327,8 +3327,17 @@ bool NativeA32WindowSession::RunFrame() {
              singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
             (widescreenFilterStorage.has_value() &&
              widescreenFilterStorage->UpperSolidBlackoutActive());
-        Fast::SetDeko3dOpaqueBlackoutActive(
-            opaqueBlackoutNow || titleOverlayLastResult.OpaqueFullscreen);
+        const bool opaqueBlackoutWithOverlay =
+            opaqueBlackoutNow || titleOverlayLastResult.OpaqueFullscreen;
+        Fast::SetDeko3dOpaqueBlackoutActive(opaqueBlackoutWithOverlay);
+#if defined(__SWITCH__)
+        if (loadCpuBoostApplied && !opaqueBlackoutWithOverlay) {
+          (void)loadCpuBoost.Observe(false);
+          Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+          loadCpuBoostApplied = false;
+          ++loadCpuBoostSwitches;
+        }
+#endif
         const bool packActiveForReadiness =
             preparationScreen.Done() && !settingsMenuOpen &&
             !holdPreservedTopAfterSavestateLoad &&

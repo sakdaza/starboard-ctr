@@ -868,6 +868,10 @@ bool NativeA32CtrHostServices::SetGspFramebuffer(
     screen.Slots[activeBuffer] = {addressLeft, addressRight, stride, format,
                                   true};
     screen.ShownBuffer = shownBuffer;
+    if (screenId == 0U && mConfig.OnTopScreenFramebufferCommit) {
+        mConfig.OnTopScreenFramebufferCommit(activeBuffer, addressLeft,
+                                             addressRight, format);
+    }
     return true;
 }
 

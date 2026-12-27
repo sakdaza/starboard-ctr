@@ -61,7 +61,20 @@ void CtrWidescreenFilter::Reset() noexcept {
     mSubtitleScrimFade = 0.0F;
     mSkippingRightEye = false;
     mRightEyeSkipInputAddr = 0U;
+    mRightEyeSkipOutputAddr = 0U;
     mLastUpperDepthPhys = 0U;
+    mTopScreenStereoModeAtomic.store(0U, std::memory_order_relaxed);
+    mTopLeftFbAddr0.store(0U, std::memory_order_relaxed);
+    mTopLeftFbAddr1.store(0U, std::memory_order_relaxed);
+    mTopRightFbAddr0.store(0U, std::memory_order_relaxed);
+    mTopRightFbAddr1.store(0U, std::memory_order_relaxed);
+    mLastSyncedTopScreenStereoMode = 0U;
+    mUpperScreenMonoMode = false;
+    mStereoObservedDistinctOutputs = false;
+    mFirstUpperOutputAddrThisFrame = 0U;
+    mObservedLeftOutputAddrs = {};
+    mObservedRightOutputAddrs = {};
+    mConsecutiveInterleavedRightEyeTransfers = 0U;
     DisarmInterleavedRightEyeSkip(false);
     mInterleavedRightEyeUnsafe = false;
     mLoggedUnpresentedEyeArm = false;
@@ -227,6 +240,7 @@ void CtrWidescreenFilter::ResetForStateLoad() noexcept {
 bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& transfer, bool* deferredToGpu,
                                std::string* error,
                                bool* cpuCopySuppressed) {
+    SyncTopScreenStereoModeOnFilterThread();
     const auto finishSuppressedTransfer = [&]() noexcept {
         if (cpuCopySuppressed != nullptr) *cpuCopySuppressed = true;
         // Queue PPF behind preceding P3D/PSC0 work in the submission queue so
@@ -274,12 +288,16 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                          OverlapsTaintedRightEye(*inPhys, srcExtent));
                     if (readsDirtyRightEye) {
                         if (outPhys.has_value()) {
-                            AddTaintedRightEyeRange(*outPhys, dstExtent);
-                            mQueue.InvalidateRawCopyRange(*outPhys, dstExtent);
+                            if (!AddTaintedRightEyeRange(*outPhys, dstExtent)) {
+                                DisarmInterleavedRightEyeSkip(true);
+                            } else {
+                                mQueue.InvalidateRawCopyRange(*outPhys, dstExtent);
+                                return finishSuppressedTransfer();
+                            }
+                        } else {
+                            return finishSuppressedTransfer();
                         }
-                        return finishSuppressedTransfer();
-                    }
-                    if (outPhys.has_value()) {
+                    } else if (outPhys.has_value()) {
                         ClearTaintedRightEyeOverlapping(*outPhys, dstExtent);
                     }
                 }
@@ -292,7 +310,9 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                           *inPhys == mLastFrameUnpresentedEyeColorPhys) ||
                          OverlapsObsCandidateTainted(*inPhys, srcExtent));
                     if (readsDirtyCandidate) {
-                        AddObsCandidateTaintedRange(*outPhys, dstExtent);
+                        if (!AddObsCandidateTaintedRange(*outPhys, dstExtent)) {
+                            mFrameUnpresentedEyeSampled = true;
+                        }
                     } else {
                         ClearObsCandidateTaintedOverlapping(*outPhys, dstExtent);
                     }
@@ -319,7 +339,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
     const bool isLowerTransfer =
         isLcdScanoutTransfer &&
         outHeight > 0U && outHeight <= static_cast<uint32_t>(kCtrLowerScreenWidth);
-    if (dontSwizzle && scaling > 0U &&
+    if (!isLcdScanoutTransfer &&
         mFilterSkipsRightEye.load(std::memory_order_relaxed)) {
         const bool armedOrTainted =
             mInterleavedRightEyeColorPhys != 0U || mTaintedRightEyeRangeCount > 0U;
@@ -342,12 +362,16 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                      (mInterleavedRightEyeColorDirty && mInterleavedRightEyeColorPhys != 0U &&
                       *inPhys == mInterleavedRightEyeColorPhys))) {
                     if (outPhys.has_value() && outBytes > 0U) {
-                        AddTaintedRightEyeRange(*outPhys, outBytes);
-                        mQueue.InvalidateRawCopyRange(*outPhys, outBytes);
+                        if (!AddTaintedRightEyeRange(*outPhys, outBytes)) {
+                            DisarmInterleavedRightEyeSkip(true);
+                        } else {
+                            mQueue.InvalidateRawCopyRange(*outPhys, outBytes);
+                            return finishSuppressedTransfer();
+                        }
+                    } else {
+                        return finishSuppressedTransfer();
                     }
-                    return finishSuppressedTransfer();
-                }
-                if (outPhys.has_value() && outBytes > 0U) {
+                } else if (outPhys.has_value() && outBytes > 0U) {
                     ClearTaintedRightEyeOverlapping(*outPhys, outBytes);
                 }
             }
@@ -360,7 +384,9 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                      (mLastFrameUnpresentedEyeColorPhys != 0U &&
                       *inPhys == mLastFrameUnpresentedEyeColorPhys));
                 if (readsDirtyCandidate) {
-                    AddObsCandidateTaintedRange(*outPhys, outBytes);
+                    if (!AddObsCandidateTaintedRange(*outPhys, outBytes)) {
+                        mFrameUnpresentedEyeSampled = true;
+                    }
                 } else {
                     ClearObsCandidateTaintedOverlapping(*outPhys, outBytes);
                 }
@@ -394,25 +420,62 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             !mInterleavedRightEyeUnsafe && upperInPhys.has_value()) {
             if (mInterleavedRightEyeColorPhys != 0U &&
                 *upperInPhys == mInterleavedRightEyeColorPhys) {
-                mInterleavedRightEyeColorDirty = false;
-                mInterleavedRightEyeFromUnpresented = false;
-                ++mUpperTransfersThisFrame;
-                return finishSuppressedTransfer();
+                // Self-healing stereo -> mono guard: if an armed right-eye
+                // buffer is presented as the sole upper buffer (mono mode,
+                // unpresented eye suddenly presented, known left-only LCD
+                // target, no preceding left-eye transfer this frame, or two
+                // consecutive transfers without an intervening left-eye
+                // transfer), disarm immediately and submit it rather than
+                // blacking out the screen.
+                const bool soleMonoPresentation =
+                    mUpperScreenMonoMode ||
+                    mInterleavedRightEyeFromUnpresented ||
+                    IsKnownTopLeftOnlyOutputAddr(transfer.OutputAddress) ||
+                    mUpperTransfersThisFrame == 0U ||
+                    (mConsecutiveInterleavedRightEyeTransfers + 1U >= 2U);
+                if (soleMonoPresentation) {
+                    DisarmInterleavedRightEyeSkip(/*markUnsafe=*/false);
+                    mSkippingRightEye = false;
+                    mRightEyeSkipInputAddr = 0U;
+                    mRightEyeSkipOutputAddr = 0U;
+                    mUpperTransfersPerFrame = 1U;
+                    mUpperTransfersThisFrame = 0U;
+                    mConsecutiveInterleavedRightEyeTransfers = 0U;
+                } else {
+                    ++mConsecutiveInterleavedRightEyeTransfers;
+                    if (mFirstUpperOutputAddrThisFrame != 0U &&
+                        transfer.OutputAddress != mFirstUpperOutputAddrThisFrame) {
+                        mStereoObservedDistinctOutputs = true;
+                        RecordDistinctOutputAddr(mObservedLeftOutputAddrs, mFirstUpperOutputAddrThisFrame);
+                        RecordDistinctOutputAddr(mObservedRightOutputAddrs, transfer.OutputAddress);
+                    }
+                    mInterleavedRightEyeColorDirty = false;
+                    mInterleavedRightEyeFromUnpresented = false;
+                    ++mUpperTransfersThisFrame;
+                    return finishSuppressedTransfer();
+                }
+            } else {
+                mConsecutiveInterleavedRightEyeTransfers = 0U;
             }
             if (mInterleavedRightEyeColorPhys != 0U &&
                 *upperInPhys != mInterleavedRightEyeColorPhys) {
-                // In mono-2D mode (only 1 upper LCD transfer per frame), no
-                // right-eye LCD transfer follows, so Eye 1's primary upper
-                // transfer marks the frame boundary and resets dirty state for
-                // the next frame's Eye-1 depthless scratch/post passes.
-                if (mUpperTransfersPerFrame <= 1U || mInterleavedRightEyeFromUnpresented ||
-                    (mLastUpperColorPhys.has_value() && *upperInPhys == *mLastUpperColorPhys &&
-                     mUpperTransfersThisFrame >= 1U)) {
+                if (OverlapsTaintedRightEye(*upperInPhys, 16U)) {
+                    DisarmInterleavedRightEyeSkip(true);
+                } else if (mUpperTransfersPerFrame <= 1U || mInterleavedRightEyeFromUnpresented ||
+                           (mLastUpperColorPhys.has_value() && *upperInPhys == *mLastUpperColorPhys &&
+                            mUpperTransfersThisFrame >= 1U)) {
+                    // In mono-2D mode (only 1 upper LCD transfer per frame), no
+                    // right-eye LCD transfer follows, so Eye 1's primary upper
+                    // transfer marks the frame boundary and resets dirty state for
+                    // the next frame's Eye-1 depthless scratch/post passes.
                     mInterleavedRightEyeColorDirty = false;
                 }
             }
-            if (mUpperTransfersThisFrame >= 1U && mLastUpperColorPhys.has_value() &&
+            if (!mUpperScreenMonoMode &&
+                mUpperTransfersThisFrame == 1U && mLastUpperColorPhys.has_value() &&
                 *upperInPhys != *mLastUpperColorPhys &&
+                mFirstUpperOutputAddrThisFrame != 0U &&
+                transfer.OutputAddress != mFirstUpperOutputAddrThisFrame &&
                 (!mLowerPassColorPhys.has_value() || *upperInPhys != *mLowerPassColorPhys)) {
                 // This second upper target IS presented as an LCD transfer; do
                 // not evaluate it as an unpresented eye.
@@ -471,7 +534,13 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                             !mFrameUnpresentedEyePresented;
                         if (validUnpresentedEye) {
                             const uint32_t candidateColor = mFrameUnpresentedEyeColorPhys;
-                            const uint32_t candidateDepth = mFrameUnpresentedEyeDepthPhys;
+                            // Shared-depth stereo safety: when the unpresented right
+                            // eye shares mPrimaryUpper3dDepthPhys with Eye 1, pass
+                            // depthPhys = 0 so shared depth fills are never pruned.
+                            const uint32_t candidateDepth =
+                                (mFrameUnpresentedEyeDepthPhys != mPrimaryUpper3dDepthPhys)
+                                    ? mFrameUnpresentedEyeDepthPhys
+                                    : 0U;
                             if (mUnpresentedEyeCandidatePhys == candidateColor) {
                                 if (++mUnpresentedEyeConfirmStreak >= 3U) {
                                     ArmInterleavedRightEyeSkip(candidateColor, /*fromUnpresented=*/true,
@@ -498,12 +567,39 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
                 }
             }
         }
-        const bool skipRightEyeTransfer =
+        bool skipRightEyeTransfer =
             mSkippingRightEye &&
             (mWithheldUpperTransfer.has_value() ||
              (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+              !mUpperScreenMonoMode &&
               mUpperTransfersThisFrame == 1U && mUpperTransfersPerFrame >= 2U));
         if (skipRightEyeTransfer) {
+            // Self-healing stereo -> mono guard (0 lower transfers): if this
+            // transfer targets the exact same LCD output buffer as the first
+            // upper pass after distinct-output stereo was observed, or targets
+            // a known Left-only LCD output buffer, the title has switched to
+            // mono -- decay mUpperTransfersPerFrame to 1 and submit normally.
+            const bool sameOutputAfterDistinctStereo =
+                mStereoObservedDistinctOutputs &&
+                mRightEyeSkipOutputAddr != 0U &&
+                transfer.OutputAddress == mRightEyeSkipOutputAddr;
+            if (mUpperScreenMonoMode || sameOutputAfterDistinctStereo ||
+                IsKnownTopLeftOnlyOutputAddr(transfer.OutputAddress)) {
+                mUpperTransfersPerFrame = 1U;
+                mUpperTransfersThisFrame = 0U;
+                mSkippingRightEye = false;
+                mRightEyeSkipInputAddr = 0U;
+                mRightEyeSkipOutputAddr = 0U;
+                skipRightEyeTransfer = false;
+            }
+        }
+        if (skipRightEyeTransfer) {
+            if (mFirstUpperOutputAddrThisFrame != 0U &&
+                transfer.OutputAddress != mFirstUpperOutputAddrThisFrame) {
+                mStereoObservedDistinctOutputs = true;
+                RecordDistinctOutputAddr(mObservedLeftOutputAddrs, mFirstUpperOutputAddrThisFrame);
+                RecordDistinctOutputAddr(mObservedRightOutputAddrs, transfer.OutputAddress);
+            }
             // Suppress redundant right-eye transfer while keeping any
             // withheld left-eye buffer intact for lower HUD composition.
             if (mHeldFillActive) {
@@ -515,7 +611,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             if (mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
                 mSkippingRightEye = false;
                 mRightEyeSkipInputAddr = 0U;
-    mLastUpperDepthPhys = 0U;
+                mRightEyeSkipOutputAddr = 0U;
+                mLastUpperDepthPhys = 0U;
             }
             return finishSuppressedTransfer();
         }
@@ -536,16 +633,27 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             // intervening lower transfer (e.g. boot/title/menu passes with no
             // withheld upper transfer), without blocking 1 -> 2 stereo learning.
             mUpperTransfersThisFrame = 0U;
+        } else if (mUpperScreenMonoMode && mUpperTransfersThisFrame >= 1U) {
+            // Confirmed mono pass with no intervening lower transfer: start a
+            // fresh frame boundary so per-frame state stays synchronized.
+            mUpperTransfersThisFrame = 0U;
         }
         mComposingLowerPass = false;
         mComposedLowerScratchDrawn = false;
         mSkippingRightEye = false;
         mRightEyeSkipInputAddr = 0U;
-    mLastUpperDepthPhys = 0U;
+        mRightEyeSkipOutputAddr = 0U;
+        mLastUpperDepthPhys = 0U;
         ++mUpperTransfersThisFrame;
         const bool isFirstUpperPass = (mUpperTransfersThisFrame == 1U);
         if (isFirstUpperPass) {
+            mFirstUpperOutputAddrThisFrame = transfer.OutputAddress;
             mLastUpperColorPhys = mMemory.TranslateGuest(transfer.InputAddress, 1U);
+        } else if (mFirstUpperOutputAddrThisFrame != 0U &&
+                   transfer.OutputAddress != mFirstUpperOutputAddrThisFrame) {
+            mStereoObservedDistinctOutputs = true;
+            RecordDistinctOutputAddr(mObservedLeftOutputAddrs, mFirstUpperOutputAddrThisFrame);
+            RecordDistinctOutputAddr(mObservedRightOutputAddrs, transfer.OutputAddress);
         }
         if (isFirstUpperPass) {
             ++mMemoFrameCounter;
@@ -732,16 +840,18 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             PublishWithheldUpperTransfer(mWithheldUpperTransfer);
             mComposedColorPhys = *mLastUpperColorPhys;
             mEmittedSubtitleScrimThisPass = false;
-            mSkippingRightEye = (mUpperTransfersPerFrame >= 2U);
+            mSkippingRightEye = (!mUpperScreenMonoMode && mUpperTransfersPerFrame >= 2U);
+            mRightEyeSkipOutputAddr = mSkippingRightEye ? transfer.OutputAddress : 0U;
             return finishSuppressedTransfer();
         }
         if (!mQueue.SubmitDisplayTransfer(transfer, deferredToGpu, error, cpuCopySuppressed)) {
             return false;
         }
         if (isFirstUpperPass && mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
-            mUpperTransfersPerFrame >= 2U) {
+            !mUpperScreenMonoMode && mUpperTransfersPerFrame >= 2U) {
             mSkippingRightEye = true;
             mRightEyeSkipInputAddr = transfer.InputAddress;
+            mRightEyeSkipOutputAddr = transfer.OutputAddress;
         }
         return true;
     }
@@ -751,12 +861,14 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             // A 3DS upper screen submits at most two eye passes per frame
             // (left, optional right). Clamping prevents an orphaned frame
             // without a lower transfer from poisoning mUpperTransfersPerFrame.
-            mUpperTransfersPerFrame = std::min<uint32_t>(mUpperTransfersThisFrame, 2U);
+            mUpperTransfersPerFrame =
+                mUpperScreenMonoMode ? 1U : std::min<uint32_t>(mUpperTransfersThisFrame, 2U);
             mUpperTransfersThisFrame = 0U;
         }
         mSkippingRightEye = false;
         mRightEyeSkipInputAddr = 0U;
-    mLastUpperDepthPhys = 0U;
+        mRightEyeSkipOutputAddr = 0U;
+        mLastUpperDepthPhys = 0U;
         mUpperWideOverlaySeenThisPass = false;
         mUpperBottomDialogSeenThisPass = false;
         mUpperTopDialogSeenThisPass = false;
@@ -899,6 +1011,9 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             if (mFrameUnpresentedEyeColorPhys != 0U && *lowerInPhys == mFrameUnpresentedEyeColorPhys) {
                 mFrameUnpresentedEyePresented = true;
             }
+            if (mInterleavedRightEyeColorPhys != 0U && OverlapsTaintedRightEye(*lowerInPhys, 16U)) {
+                DisarmInterleavedRightEyeSkip(true);
+            }
             if (mInterleavedRightEyeColorPhys == 0U && !mInterleavedRightEyeUnsafe &&
                 !mFrameUnpresentedEyeSampled && OverlapsObsCandidateTainted(*lowerInPhys, 16U)) {
                 mFrameUnpresentedEyeSampled = true;
@@ -968,6 +1083,7 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
 
 bool CtrWidescreenFilter::SubmitMemoryFill(const Sm3dlPicaMemoryFillCommand& command, bool* deferredToGpu,
                           std::string* error) {
+    SyncTopScreenStereoModeOnFilterThread();
     if (mFilterSkipsRightEye.load(std::memory_order_relaxed)) {
         const bool trackArmed = mInterleavedRightEyeColorPhys != 0U || mTaintedRightEyeRangeCount > 0U;
         const bool trackObs = mInterleavedRightEyeColorPhys == 0U && !mInterleavedRightEyeUnsafe &&
@@ -1280,6 +1396,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                      bool indexed,
                      const Sm3dlPicaRegisterFile* pagedRegisters,
                      std::string* error) {
+    SyncTopScreenStereoModeOnFilterThread();
     const uint32_t fbDims = registers[0x11EU];
     const uint32_t fbW = fbDims & 0x7FFU;
     const uint32_t fbH = ((fbDims >> 12U) & 0x3FFU) + 1U;
@@ -1299,12 +1416,14 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     }
     if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
         mInterleavedRightEyeColorPhys != 0U) {
-        if (ShouldDropInterleavedRightEyeDraw(registers, colorPhys, isLowerDraw)) {
+        if (ShouldDropInterleavedRightEyeDraw(registers, colorPhys, isLowerDraw) ||
+            ShouldDropTaintedRightEyeScratchDraw(registers, colorPhys, fbW, fbH, isLowerDraw)) {
             return false;
         }
-        // Safety tripwire: if any live draw samples the skipped eye target
-        // while it holds skipped right-eye contents, or samples a tainted
-        // raw copy from it, disarm immediately.
+        // Safety tripwire: if any surviving live draw (visible sink target or
+        // taint-table overflow) samples the skipped eye target while it holds
+        // skipped right-eye contents, or samples a tainted copy/scratch range
+        // from it, disarm immediately.
         const uint32_t texEnable = registers[0x080U];
         constexpr std::array<uint16_t, 3> kTexAddrRegs{0x085U, 0x095U, 0x09DU};
         for (size_t u = 0U; u < kTexAddrRegs.size(); ++u) {
@@ -1318,7 +1437,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         }
         if (!mInterleavedRightEyeUnsafe && mTaintedRightEyeRangeCount > 0U &&
             colorPhys != 0U && colorPhys != mInterleavedRightEyeColorPhys &&
-            (registers[0x100U] & 0x0100U) == 0U) {
+            DrawFullyOverwritesColor(registers)) {
             ClearTaintedRightEyeOverlapping(colorPhys, FramebufferColorBytes(registers, fbW, fbH));
         }
     } else if (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
@@ -1340,9 +1459,12 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 mPrimaryUpper3dDepthPhys = depthPhys;
                 mPrimaryUpper3dFbW = static_cast<uint16_t>(fbW);
                 mPrimaryUpper3dFbH = static_cast<uint16_t>(fbH);
-            } else if (mPrimaryUpper3dDepthPhys != 0U && depthPhys != mPrimaryUpper3dDepthPhys &&
+            } else if (mPrimaryUpper3dDepthPhys != 0U &&
                        (mPrimaryUpper3dFbW == 0U ||
                         (fbW == mPrimaryUpper3dFbW && fbH == mPrimaryUpper3dFbH))) {
+                // Allow both distinct-depth and shared-depth second upper 3D
+                // targets; ping-pong swapchains and sampled RTTs are rejected
+                // by the 3-frame unpresented + taint-graph checks.
                 if (mFrameUnpresentedEyeColorPhys == 0U) {
                     mFrameUnpresentedEyeColorPhys = colorPhys;
                     mFrameUnpresentedEyeDepthPhys = depthPhys;
@@ -1375,9 +1497,11 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 mLastFrameUnpresentedEyeColorPhys = 0U;
             }
         }
-        // Observation safety check: if any draw to a different target samples
-        // the dirty unpresented candidate or any candidate-tainted copy range,
-        // mark it sampled so a real offscreen 3D RTT can never arm.
+        // Observation safety check: propagate taint through offscreen scratch
+        // passes (e.g. dead right-eye bloom chains), and mark sampled as soon
+        // as any visible sink (primary upper target, lower screen, or LCD
+        // transfer) reads the candidate or any transitively tainted range.
+        bool obsDrawSampledTaint = false;
         const bool checkSampled =
             !mFrameUnpresentedEyeSampled &&
             ((mFrameUnpresentedEyeDirty && mFrameUnpresentedEyeColorPhys != 0U &&
@@ -1402,14 +1526,23 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                     texPhys == mLastFrameUnpresentedEyeColorPhys;
                 if (hitsDirtyFrameCandidate || hitsPrevFrameCandidate ||
                     OverlapsObsCandidateTainted(texPhys, 16U)) {
-                    mFrameUnpresentedEyeSampled = true;
+                    obsDrawSampledTaint = true;
                     break;
                 }
             }
+            if (obsDrawSampledTaint) {
+                if (IsVisibleSinkColorTarget(colorPhys, isLowerDraw)) {
+                    mFrameUnpresentedEyeSampled = true;
+                } else if (!AddObsCandidateTaintedRange(
+                               colorPhys, FramebufferColorBytes(registers, fbW, fbH))) {
+                    mFrameUnpresentedEyeSampled = true;
+                }
+            }
         }
-        if (!mFrameUnpresentedEyeSampled && mObsCandidateTaintedRangeCount > 0U &&
+        if (!mFrameUnpresentedEyeSampled && !obsDrawSampledTaint &&
+            mObsCandidateTaintedRangeCount > 0U &&
             colorPhys != 0U && colorPhys != mFrameUnpresentedEyeColorPhys &&
-            (registers[0x100U] & 0x0100U) == 0U) {
+            DrawFullyOverwritesColor(registers)) {
             ClearObsCandidateTaintedOverlapping(colorPhys, FramebufferColorBytes(registers, fbW, fbH));
         }
     }
@@ -2085,6 +2218,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
         mSkippingRightEye &&
         (mWithheldUpperTransfer.has_value() ||
          (mFilterSkipsRightEye.load(std::memory_order_relaxed) &&
+          !mUpperScreenMonoMode &&
           mUpperTransfersThisFrame == 1U && mUpperTransfersPerFrame >= 2U));
     if (skipRightEyeDraw) {
         if (mHeldFillActive) {

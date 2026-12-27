@@ -58,13 +58,17 @@ class NativeLoadCpuBoost {
     [[nodiscard]] bool Wanted() const noexcept { return mWanted; }
     [[nodiscard]] bool IsSpinnerActive() const noexcept { return mSpinnerActive; }
     // Returns true when an incoming PICA draw batch must immediately drop an
-    // active FastLoad lease before rendering. Zero-draw FastLoad drops on any
-    // draw (> 0), while an active low-draw spinner FastLoad stays held across
-    // <= kSpinnerMaxHoldDraws (24) 2D spinner quads and drops as soon as a
-    // heavier (> 24 draw) 3D scene begins rendering.
-    [[nodiscard]] bool ShouldReleaseForTrackedDraws(size_t trackedDraws) const noexcept {
+    // active FastLoad lease before rendering. Outside an opaque blackout
+    // loading curtain, any draw drops FastLoad immediately so Horizon OS never
+    // leaves the GPU at 76.8 MHz during live rendering. Inside a blackout
+    // spinner screen, <= kSpinnerMaxHoldDraws (24) 2D spinner quads may keep
+    // FastLoad held while heavier (> 24 draw) scenes release immediately.
+    [[nodiscard]] bool ShouldReleaseForTrackedDraws(
+        size_t trackedDraws, bool opaqueBlackoutActive = true) const noexcept {
         if (trackedDraws == 0U) return false;
-        if (mSpinnerActive && trackedDraws <= kSpinnerMaxHoldDraws) return false;
+        if (opaqueBlackoutActive && mSpinnerActive && trackedDraws <= kSpinnerMaxHoldDraws) {
+            return false;
+        }
         return true;
     }
 
@@ -84,11 +88,15 @@ class NativeLoadCpuBoost {
     }
 
     // Hardware-safe refresh observation: Horizon OS throttles the GPU to
-    // 76.8 MHz in FastLoad mode, so normal 3D/gameplay refreshes immediately
-    // cancel/forbid FastLoad. Engages FastLoad on:
-    //  1) Sustained low-draw, high-guest-CPU loading spinner screens
-    //     (draws <= 16 and guest_ms >= 22 ms for >= 2 consecutive refreshes;
-    //      exits immediately once draws > 24 or guest_ms < 14 ms), OR
+    // 76.8 MHz in FastLoad mode, so FastLoad is strictly forbidden whenever:
+    //  - sys-clk is actively managing clocks (sysClkActive == true), OR
+    //  - the screen is not covered by a genuine opaque blackout loading
+    //    curtain (opaqueBlackoutActive == false).
+    // Strictly inside an opaque blackout loading period without sys-clk,
+    // engages FastLoad on:
+    //  1) Sustained low-draw (1..16 quads), high-guest-CPU loading spinner
+    //     screens (guest_ms >= 22 ms or foreground spin yield for >= 2
+    //     consecutive refreshes; exits immediately on > 24 draws or < 14 ms), OR
     //  2) Pure zero-draw loading refreshes after kOnAfterRefreshes (or an
     //     immediate slow >= 35 ms zero-draw stall) once GPU draws have drained.
     bool ObserveRefresh(bool hadDraws, bool refreshBoosted,
@@ -98,8 +106,10 @@ class NativeLoadCpuBoost {
                         bool gpuDrawsInFlight = false,
                         bool foregroundBlackoutYielded = false,
                         uint32_t drawCount = kUnknownDrawCount,
-                        bool foregroundSpinYielded = false) noexcept {
-        if (!mEnabled) {
+                        bool foregroundSpinYielded = false,
+                        bool opaqueBlackoutActive = true,
+                        bool sysClkActive = false) noexcept {
+        if (!mEnabled || sysClkActive) {
             mRun = 0U;
             mSpinnerRun = 0U;
             mSpinnerTotalRun = 0U;
@@ -108,6 +118,16 @@ class NativeLoadCpuBoost {
             mGpuDrainGrace = 0U;
             mWanted = false;
             return false;
+        }
+        if (!opaqueBlackoutActive) {
+            mSpinnerRun = 0U;
+            mSpinnerTotalRun = 0U;
+            mSpinnerActive = false;
+            mSpinnerLockedOut = false;
+            if (gpuDrawsInFlight || hadDraws) {
+                mGpuDrainGrace = kGpuDrainGraceRefreshes;
+            }
+            return Observe(false);
         }
         const uint32_t effectiveDraws =
             (drawCount != kUnknownDrawCount)
@@ -135,6 +155,7 @@ class NativeLoadCpuBoost {
             mSpinnerTotalRun = 0U;
             mWanted = false;
         } else if (!mSpinnerLockedOut &&
+                   effectiveDraws >= 1U &&
                    effectiveDraws <= kSpinnerMaxEnterDraws &&
                    (refreshElapsedSeconds >= kSpinnerMinEnterGuestSeconds || foregroundSpinYielded)) {
             ++mSpinnerRun;

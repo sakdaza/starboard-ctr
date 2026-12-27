@@ -9,6 +9,7 @@
 #include "sm3dl_native_pica_cpu_framebuffer.h"
 #include "sm3dl_native_pica_framebuffer_transfer.h"
 #include "sm3dl_native_settings_menu_runtime.h"
+#include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_cpu_boost.h"
 #include "sm3dl_whole_aot_gcov.h"
 #include "starboard_coop_input.h"
@@ -1000,18 +1001,22 @@ bool NativeA32WindowSession::DrainSubmittedPicaWork(
 #if defined(__SWITCH__)
   // Restore normal GPU clocks before submitting any native draws after cold boot
   // or a dark loading screen (76.8 MHz GPU can push even 1-8 draw transitions
-  // past 17-20 ms on Switch).
+  // past 17-20 ms on Switch). Outside a genuine opaque blackout curtain, always
+  // release gameplay FastLoad immediately.
   const size_t trackedDraws =
       activeGuestRefreshDrainTracking ? activeRefreshTraceDraws : draws.size();
+  const bool genuineOpaqueBlackout =
+      Fast::Deko3dOpaqueBlackoutActive() || hostServices.LcdForceBlack();
   if (trackedDraws > 0U) {
     Sm3dlNativeGame::EndSwitchBootFastLoad();
-    if (loadCpuBoostApplied &&
-        loadCpuBoost.ShouldReleaseForTrackedDraws(trackedDraws)) {
-      (void)loadCpuBoost.Observe(false);
-      Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
-      loadCpuBoostApplied = false;
-      ++loadCpuBoostSwitches;
-    }
+  }
+  if (loadCpuBoostApplied &&
+      (!genuineOpaqueBlackout ||
+       loadCpuBoost.ShouldReleaseForTrackedDraws(trackedDraws, genuineOpaqueBlackout))) {
+    (void)loadCpuBoost.Observe(false);
+    Sm3dlNativeGame::ReleaseSwitchFastLoadBoost();
+    loadCpuBoostApplied = false;
+    ++loadCpuBoostSwitches;
   }
 #endif
   constexpr bool suppressTopScreenFrontendBackdrop = false;
@@ -2001,18 +2006,17 @@ void NativeA32WindowSession::RunGuestRefresh(
   loadBoost.FinishRefresh(refreshBoosted, lowPriorityStillReady);
 #if defined(__SWITCH__)
   // config/cpu_boost_load: official FastLoad lowers the Switch GPU clock to
-  // 76.8 MHz (10x slower when docked), so activate it only during zero-draw
-  // loading refreshes or sustained low-draw (<= 16 quads), high-CPU (>= 22 ms)
-  // loading spinner screens, never during normal 3D gameplay scenes.
+  // 76.8 MHz (6-10x slower), so strictly gate gameplay FastLoad to genuine
+  // opaque solid-black loading curtains when sys-clk is not active, and never
+  // engage during live 3D rendering or non-blackout refreshes.
+  const bool genuineOpaqueBlackout =
+      Fast::Deko3dOpaqueBlackoutActive() || hostServices.LcdForceBlack();
+  const bool sysClkActive =
+      Sm3dlNativeGame::ReadSwitchClockLiveReading(false).SysClkEnabled;
   const uint32_t refreshDrawCount = static_cast<uint32_t>(
       std::min<size_t>(activeRefreshTraceDraws,
                        Sm3dlNativeGame::NativeLoadCpuBoost::kUnknownDrawCount - 1U));
-  const bool lowDrawSpinnerCandidate =
-      refreshDrawCount <= Sm3dlNativeGame::NativeLoadCpuBoost::kSpinnerMaxHoldDraws &&
-      submissionQueue.PendingDraws().size() <=
-          Sm3dlNativeGame::NativeLoadCpuBoost::kSpinnerMaxHoldDraws;
   bool gpuDrawsInFlight =
-      !lowDrawSpinnerCandidate ||
       activeRefreshTraceDraws > 0U || !submissionQueue.PendingDraws().empty() ||
       (gxWorker != nullptr && (gxWorker->Busy() || gxWorker->FinishedPending()));
   if (!gpuDrawsInFlight) {
@@ -2023,14 +2027,13 @@ void NativeA32WindowSession::RunGuestRefresh(
     }
   }
   const bool foregroundBlackoutYielded =
-      anyForegroundSpinYielded && activeRefreshTraceDraws == 0U &&
-      (blackoutLoadingActive || consecutiveZeroDrawRefreshes >= 1U);
+      genuineOpaqueBlackout && anyForegroundSpinYielded && activeRefreshTraceDraws == 0U;
   if (const bool wanted = loadCpuBoost.ObserveRefresh(
           activeRefreshTraceDraws > 0U, refreshBoosted, lowPriorityStillReady,
           boostRefreshGuestSeconds,
           loadBoost.Enabled() ? loadBoost.BudgetSeconds() : 0.0,
           gpuDrawsInFlight, foregroundBlackoutYielded, refreshDrawCount,
-          anyForegroundSpinYielded);
+          anyForegroundSpinYielded, genuineOpaqueBlackout, sysClkActive);
       wanted != loadCpuBoostApplied) {
     if (wanted) {
       Sm3dlNativeGame::AcquireSwitchFastLoadBoost();

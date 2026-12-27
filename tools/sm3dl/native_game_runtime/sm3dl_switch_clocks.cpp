@@ -169,6 +169,7 @@ ClockSample ReadClocks() {
             source = real ? "sysclk_real" : "sysclk";
             profile = ProfileName(context.Profile);
             enabled = context.Enabled != 0 ? 1 : 0;
+            reading.SysClkEnabled = (enabled == 1);
         } else {
             gSysClk.Close(); // sys-clk exited: reopens later
         }
