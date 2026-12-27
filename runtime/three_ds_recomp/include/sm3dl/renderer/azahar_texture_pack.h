@@ -27,7 +27,7 @@ enum class AzaharTexturePixelFormat : uint8_t {
 
 struct AzaharSwitchTextureLimits {
     uint32_t MaxDimension = 2048U;
-    uint64_t MaxBytes = 8ULL << 20;
+    uint64_t MaxBytes = 16ULL << 20;
     uint64_t UiKeepMaxBytes = 16ULL << 20;
     uint32_t UiKeepScale = 4U;
 
@@ -70,7 +70,7 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
 
 // Switch 1080p HD texture pack budget policy:
 // - 2D UI / fonts / icons and large native panoramas/maps (>= 512px) keep the
-//   full 2048px / 8 MiB (16 MiB UI) budget so 1080p artwork never blurs.
+//   full 2048px / 16 MiB budget so 2048x2048 HD artwork never halves to 1024px.
 // - 3D world textures (< 512px native, typically 32..256px) default to 1024px /
 //   4 MiB level-0 so 4K 2048px sheets downscale cleanly by 1 step during decode
 //   for 4x lower VRAM and Tegra X1 LPDDR4 bandwidth without losing 1080p detail.

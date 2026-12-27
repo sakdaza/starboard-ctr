@@ -1006,6 +1006,7 @@ void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
     display->Saw3dDraws = target.Saw3dDrawSinceClear;
     display->FxaaApplied = target.FxaaAppliedSinceClear;
     display->MsaaResolved = target.MsaaSamples > 1U;
+    display->MsaaSamples = target.MsaaSamples;
     ++mCounters.PicaTransfers;
     mDevice.Checkpoint("transfer.cow", snap.Plan.SourceWidth, snap.Plan.SourceHeight);
 }
@@ -1077,6 +1078,7 @@ void GfxRenderingAPIDeko3d::SnapshotDirectTargetsForReset() {
         display->Saw3dDraws = source->Saw3dDrawSinceClear;
         display->FxaaApplied = source->FxaaAppliedSinceClear;
         display->MsaaResolved = source->MsaaSamples > 1U;
+        display->MsaaSamples = source->MsaaSamples;
     };
     snapshotDirect(mLastDirectPrimaryScanout);
     snapshotDirect(mLastDirectOverlayScanout);
@@ -3139,6 +3141,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         view.Saw3dDraws = source->Saw3dDrawSinceClear;
         view.FxaaApplied = source->FxaaAppliedSinceClear;
         view.MsaaResolved = source->MsaaSamples > 1U;
+        view.MsaaSamples = source->MsaaSamples;
         view.HwCompressed = source->HwCompressed;
         DrawPicaScanout(transfer, view, plan, sourceNominalAllocScale);
         if (transfer.PresentationMode == GfxNativePicaPresentationMode::Replace) {
@@ -3284,6 +3287,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
         display->Saw3dDraws = source->Saw3dDrawSinceClear;
         display->FxaaApplied = source->FxaaAppliedSinceClear;
         display->MsaaResolved = source->MsaaSamples > 1U;
+        display->MsaaSamples = source->MsaaSamples;
         mDevice.Checkpoint("transfer", plan.SourceWidth, plan.SourceHeight);
         ++mCounters.PicaTransfers;
     }
@@ -4336,7 +4340,8 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
             BuildPicaScanoutPostParams(uvParams, scanoutFxaaActive, gradeEnabled, scanoutBloomPost,
                                        mPostTuning, sharpenEnabled);
         ApplyPicaDrsCasAttenuation(post, currentScale);
-        EnablePicaScanoutPostEdgeAa(post, mPostTuning, display.MsaaResolved ? 2U : 1U);
+        EnablePicaScanoutPostEdgeAa(post, mPostTuning,
+                                    display.MsaaResolved ? std::max<uint8_t>(2U, display.MsaaSamples) : 1U);
         if (bloomEnabled && scanoutBloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, scanoutBloomPlan);
         }

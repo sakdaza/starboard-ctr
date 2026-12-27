@@ -27,6 +27,7 @@
 #include "android_host.h"
 #endif
 #include "ctr_code_patch_loader.h"
+#include "ctr_handheld_clocks.h"
 #include "sm3dl_native_game_bootstrap.h"
 #include "sm3dl_native_game_launch_profile.h"
 #include "sm3dl_product_info.h"
@@ -529,32 +530,49 @@ int main(int argc, char** argv) {
                          selfTest.MainOk ? 1 : 0, selfTest.MainDtors,
                          selfTest.ThreadOk ? 1 : 0, selfTest.ThreadDtors);
         }
-        // Handheld performance profile: the system's default for handheld is
-        // GPU 307.2 MHz and memory 1331.2 MHz; 0x92220007 is its own profile
-        // with GPU 460.8 MHz and memory 1600 MHz at the same CPU clock (set
-        // through apm, as games do; no clock is touched directly). Docked
-        // mode keeps its default. config/apm_perf containing 0 leaves the
-        // default (less battery use and heat).
+        // Official Horizon OS handheld performance profile (nn::apm):
+        // Uses strictly official ApmPerformanceMode_Normal profiles (never
+        // touches docked mode, never touches clkrst/pcv). Resolves
+        // config/handheld_gpu + config/handheld_ram with automatic legacy
+        // config/apm_perf=0 migration -> 307 MHz / 1331 MHz.
         {
-            bool raise = true;
-            if (Sm3dlNativeGame::SwitchBootConfigFilePresent("apm_perf")) {
-                if (std::ifstream file(titleId.SwitchConfigPath("apm_perf")); file) {
-                    std::string text;
-                    std::getline(file, text);
-                    raise = text.empty() || text[0] != '0';
+            const auto readBootCfgLine = [&](const char* name) -> std::optional<std::string> {
+                if (!Sm3dlNativeGame::SwitchBootConfigFilePresent(name)) {
+                    return std::nullopt;
                 }
-            }
-            if (raise) {
-                Result result = apmInitialize();
+                std::ifstream file(titleId.SwitchConfigPath(name));
+                if (!file) {
+                    return std::nullopt;
+                }
+                std::string text;
+                std::getline(file, text);
+                return text;
+            };
+            const auto gpuCfg = readBootCfgLine("handheld_gpu");
+            const auto ramCfg = readBootCfgLine("handheld_ram");
+            const auto legacyApm = readBootCfgLine("apm_perf");
+            const auto gpuMode = Sm3dlNativeGame::ParseHandheldGpuMode(
+                gpuCfg.has_value() ? std::optional<std::string_view>(*gpuCfg) : std::nullopt,
+                legacyApm.has_value() ? std::optional<std::string_view>(*legacyApm) : std::nullopt);
+            const auto ramMode = Sm3dlNativeGame::ParseHandheldRamMode(
+                ramCfg.has_value() ? std::optional<std::string_view>(*ramCfg) : std::nullopt,
+                legacyApm.has_value() ? std::optional<std::string_view>(*legacyApm) : std::nullopt,
+                gpuCfg.has_value());
+            const uint32_t startupCfg = Sm3dlNativeGame::ResolveStartupHandheldApmConfig(gpuMode, ramMode);
+            Result result = apmInitialize();
+            if (R_SUCCEEDED(result)) {
+                apmGuard.Active = true;
+                Sm3dlNativeGame::SetSwitchApmInitialized(true);
+                result = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, startupCfg);
                 if (R_SUCCEEDED(result)) {
-                    apmGuard.Active = true;
-                    result = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x92220007U);
+                    Sm3dlNativeGame::SetLastAppliedSwitchApmConfig(startupCfg);
                 }
-                std::fprintf(stderr, "SM3DL_APM_PERF handheld profile 0x92220007 result=0x%x\n",
-                             static_cast<unsigned>(result));
-            } else {
-                std::fprintf(stderr, "SM3DL_APM_PERF off (config/apm_perf)\n");
             }
+            std::fprintf(stderr,
+                         "SM3DL_APM_PERF handheld startup gpu=%s ram=%s profile=0x%08x result=0x%x\n",
+                         Sm3dlNativeGame::HandheldGpuModeFileText(gpuMode),
+                         Sm3dlNativeGame::HandheldRamModeFileText(ramMode),
+                         static_cast<unsigned>(startupCfg), static_cast<unsigned>(result));
         }
         // The system's own gameplay recording (hold the Capture button: the
         // last 30 seconds go to the Album as a video). It works only when

@@ -1972,24 +1972,119 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     }
 }
 
+// Pure helpers for the unified Anti-aliasing row in Display > Graphics:
+//   0 = Off     (config/fxaa="0", config/deko3d_msaa="0")
+//   1 = FXAA    (config/fxaa="1", config/deko3d_msaa="0")
+//   2 = 2x MSAA (config/fxaa="0", config/deko3d_msaa="2")
+//   3 = 4x MSAA (config/fxaa="0", config/deko3d_msaa="4")
+struct AntiAliasingConfigFiles {
+    std::optional<std::string> FxaaFileText;
+    std::optional<std::string> Deko3dMsaaFileText;
+};
+
+inline constexpr const char* kAntiAliasingFooterNote =
+    "FXAA: fast smooth edges. MSAA: crisp 3D edges, higher GPU load.";
+
+[[nodiscard]] inline bool ParseFxaaConfigEnabled(std::optional<std::string_view> fxaaText) noexcept {
+    if (!fxaaText.has_value()) {
+        return true; // Default on when config/fxaa is absent.
+    }
+    std::string_view sv = *fxaaText;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) {
+        return true;
+    }
+    const char c0 = sv.front();
+    if (c0 == '0') {
+        return false;
+    }
+    if (sv.size() == 3U) {
+        const char a = static_cast<char>(c0 >= 'A' && c0 <= 'Z' ? c0 - 'A' + 'a' : c0);
+        const char b = static_cast<char>(sv[1] >= 'A' && sv[1] <= 'Z' ? sv[1] - 'A' + 'a' : sv[1]);
+        const char c = static_cast<char>(sv[2] >= 'A' && sv[2] <= 'Z' ? sv[2] - 'A' + 'a' : sv[2]);
+        if (a == 'o' && b == 'f' && c == 'f') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline int ParseAntiAliasingMenuIndex(
+    std::optional<std::string_view> fxaaText,
+    std::optional<std::string_view> deko3dMsaaText,
+    uint8_t titleDefaultMsaaMode = 0U,
+    bool docked = true) noexcept {
+    const int msaaIdx = ParseDeko3dMsaaMenuIndex(deko3dMsaaText);
+    uint8_t resolvedMsaaMode = 0U;
+    if (msaaIdx == 0) {
+        resolvedMsaaMode = titleDefaultMsaaMode;
+    } else {
+        const int8_t ov = Deko3dMsaaOverrideForMenuIndex(msaaIdx);
+        resolvedMsaaMode = (ov > 0) ? static_cast<uint8_t>(ov) : 0U;
+    }
+    if (resolvedMsaaMode == 4U || resolvedMsaaMode == 8U || resolvedMsaaMode == 9U ||
+        (resolvedMsaaMode == 1U && docked)) {
+        return 3; // 4x MSAA
+    }
+    if (resolvedMsaaMode == 2U || (resolvedMsaaMode == 1U && !docked)) {
+        return 2; // 2x MSAA
+    }
+    return ParseFxaaConfigEnabled(fxaaText) ? 1 : 0; // FXAA or Off
+}
+
+[[nodiscard]] constexpr int8_t AntiAliasingDeko3dMsaaOverrideForIndex(int index) noexcept {
+    switch (index) {
+    case 2: return 2; // 2x MSAA
+    case 3: return 4; // 4x MSAA
+    case 0:
+    case 1:
+    default:
+        return 0; // Off / FXAA -> MSAA off
+    }
+}
+
+[[nodiscard]] inline AntiAliasingConfigFiles AntiAliasingConfigFilesForIndex(int index) {
+    switch (index) {
+    case 1: return {std::string("1"), std::string("0")}; // FXAA
+    case 2: return {std::string("0"), std::string("2")}; // 2x MSAA
+    case 3: return {std::string("0"), std::string("4")}; // 4x MSAA
+    case 0:
+    default:
+        return {std::string("0"), std::string("0")}; // Off
+    }
+}
+
 // Collects short English tokens for the Graphics sub-page live parent summary
-// (e.g. {"FXAA", "Grade", "Bloom"} or {"2D upscale"} or {"Off"}).
+// (e.g. {"FXAA", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
     const auto isOn = [&](std::string_view key) noexcept -> bool {
         const Row* r = menu.Find(key);
         return r != nullptr && !r->Hidden && r->Current == 1;
     };
     std::vector<std::string> tokens;
-    const bool fxaa = isOn("fxaa");
-    const Row* msaaRow = menu.Find("deko3d_msaa");
-    const bool msaa = msaaRow != nullptr && !msaaRow->Hidden && msaaRow->Current >= 2;
+    if (const Row* aaRow = menu.Find("fxaa"); aaRow != nullptr && !aaRow->Hidden) {
+        if (aaRow->Current == 1) {
+            tokens.emplace_back("FXAA");
+        } else if (aaRow->Current == 2) {
+            tokens.emplace_back("2x MSAA");
+        } else if (aaRow->Current == 3) {
+            tokens.emplace_back("4x MSAA");
+        }
+    }
     const bool grade = isOn("post_grade");
     const bool sharpen = isOn("post_sharpen");
     const bool bloom = isOn("post_bloom");
     const bool ao = isOn("post_ao");
     const bool uiUp = isOn("ui_upscale");
-    if (fxaa) tokens.emplace_back("FXAA");
-    if (msaa) tokens.emplace_back("MSAA");
     if (grade) tokens.emplace_back("Grade");
     if (sharpen) tokens.emplace_back("Sharpen");
     if (bloom) tokens.emplace_back("Bloom");
@@ -2001,6 +2096,29 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
         tokens.emplace_back("Off");
     }
     return tokens;
+}
+
+// Formats a concise English summary for `System -> Performance >`
+// (e.g. "Auto", "307 MHz", "460 MHz", "460 / 1600 MHz").
+[[nodiscard]] inline std::string FormatPerformanceSubPageSummary(const Menu& menu) {
+    const Row* gpu = menu.Find("handheld_gpu");
+    const Row* ram = menu.Find("handheld_ram");
+    const int gpuIdx = (gpu != nullptr && !gpu->Hidden) ? std::clamp(gpu->Current, 0, 3) : 0;
+    const int ramIdx = (ram != nullptr && !ram->Hidden) ? std::clamp(ram->Current, 0, 2) : 0;
+    if (ramIdx == 2) {
+        return "460 / 1600 MHz";
+    }
+    if (gpuIdx == 0 && ramIdx == 0) {
+        return "Auto";
+    }
+    static constexpr std::array<const char*, 4> kGpuMhz{"Auto", "307", "384", "460"};
+    if (ramIdx == 0) {
+        return std::string(kGpuMhz[static_cast<size_t>(gpuIdx)]) + " MHz";
+    }
+    if (gpuIdx == 0) {
+        return "Auto / 1331 MHz";
+    }
+    return std::string(kGpuMhz[static_cast<size_t>(gpuIdx)]) + " / 1331 MHz";
 }
 
 // Formats a concise English summary for `Display -> Graphics >`.
@@ -2206,9 +2324,8 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     pushTitleRowsForCategory("Display");
     placements.push_back({"fps_counter", "Display", "Show the FPS counter in a bottom corner"});
 
-    // --- Display > Graphics sub-page (7-8 rows, 100% individually customisable, zero scrollbar) ---
-    placements.push_back({"fxaa", "Display", "Smooth jagged 3D edges with fast anti-aliasing", "graphics"});
-    placements.push_back({"deko3d_msaa", "Display", Deko3dMsaaFooterNote(0), "graphics"});
+    // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
+    placements.push_back({"fxaa", "Display", kAntiAliasingFooterNote, "graphics"});
     placements.push_back({"post_grade", "Display", "Filmic 3D color and contrast", "graphics"});
     placements.push_back({"post_sharpen", "Display", "Sharpen 3D textures and edges", "graphics"});
     placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D lights", "graphics"});
@@ -2305,7 +2422,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"autosave_toast", "Save states",
                           "Show a brief notice when auto-saving"});
 
-    // --- System (2-5 top-level rows + Updates sub-page, zero scrollbar) ---
+    // --- System (3-7 top-level rows + Performance & Updates sub-pages, zero scrollbar) ---
     if (p.HasMultiLanguage) {
         placements.push_back({"language", "System", "Game language (applies on next launch)"});
     }
@@ -2319,6 +2436,13 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
             placements.push_back({"edit_miis", "System", "Create or edit Miis in the Switch Mii Editor"});
         }
     }
+    placements.push_back({"subpage_performance", "System", "Handheld GPU and RAM clock profiles"});
+    placements.push_back({"handheld_gpu", "System",
+                          "Official Switch handheld profiles (not overclocking). Docked unchanged.",
+                          "performance"});
+    placements.push_back({"handheld_ram", "System",
+                          "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
+                          "performance"});
     if (p.HasSwitchUpdater) {
         placements.push_back({"subpage_updates", "System",
                               "Check for updates, auto-check on launch, and update channel"});

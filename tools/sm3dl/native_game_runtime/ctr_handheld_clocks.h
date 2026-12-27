@@ -1,0 +1,432 @@
+#pragma once
+
+// Official Horizon OS (nn::apm) dynamic handheld GPU & RAM clock profile
+// controller for Nintendo Switch.
+//
+// Strictly uses Nintendo's official ApmPerformanceMode_Normal profiles only
+// (zero clkrst/pcv calls, zero overclocking, and docked mode is never touched):
+//   - 0x00020003U: 307.2 MHz GPU / 1331.2 MHz RAM (stock handheld default)
+//   - 0x00020004U: 384.0 MHz GPU / 1331.2 MHz RAM (official handheld boost)
+//   - 0x92220008U: 460.8 MHz GPU / 1331.2 MHz RAM (official handheld high GPU)
+//   - 0x92220007U: 460.8 MHz GPU / 1600.0 MHz RAM (official handheld max)
+//
+// Pure header with zero libnx dependencies so host unit tests verify every
+// state-machine transition, hysteresis threshold, blackout drop, manual pin,
+// docked no-op guarantee, and legacy config/apm_perf migration deterministically.
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace Sm3dlNativeGame {
+
+// Official Horizon OS ApmPerformanceMode_Normal handheld profiles.
+inline constexpr uint32_t kApmHandheldGpu307Ram1331 = 0x00020003U;
+inline constexpr uint32_t kApmHandheldGpu384Ram1331 = 0x00020004U;
+inline constexpr uint32_t kApmHandheldGpu460Ram1331 = 0x92220008U;
+inline constexpr uint32_t kApmHandheldGpu460Ram1600 = 0x92220007U;
+
+enum class HandheldGpuMode : uint8_t {
+    Auto = 0,
+    Mhz307 = 1,
+    Mhz384 = 2,
+    Mhz460 = 3,
+};
+
+enum class HandheldRamMode : uint8_t {
+    Auto = 0,
+    Mhz1331 = 1,
+    Mhz1600 = 2,
+};
+
+namespace detail {
+
+[[nodiscard]] inline std::string TrimLowerAscii(std::string_view sv) {
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1U);
+    }
+    std::string out;
+    out.reserve(sv.size());
+    for (const char ch : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+[[nodiscard]] inline bool IsLegacyApmPerfDisabled(std::optional<std::string_view> legacyApmPerfText) {
+    if (!legacyApmPerfText.has_value()) {
+        return false;
+    }
+    const std::string token = TrimLowerAscii(*legacyApmPerfText);
+    return !token.empty() && (token[0] == '0' || token == "off" || token == "false");
+}
+
+inline std::atomic<bool>& SwitchApmInitializedFlag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+inline std::atomic<uint32_t>& SwitchLastAppliedApmConfigValue() noexcept {
+    static std::atomic<uint32_t> cfg{0U};
+    return cfg;
+}
+
+} // namespace detail
+
+inline void SetSwitchApmInitialized(bool initialized) noexcept {
+    detail::SwitchApmInitializedFlag().store(initialized, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool SwitchApmInitialized() noexcept {
+    return detail::SwitchApmInitializedFlag().load(std::memory_order_acquire);
+}
+
+inline void SetLastAppliedSwitchApmConfig(uint32_t cfg) noexcept {
+    detail::SwitchLastAppliedApmConfigValue().store(cfg, std::memory_order_release);
+}
+
+[[nodiscard]] inline uint32_t LastAppliedSwitchApmConfig() noexcept {
+    return detail::SwitchLastAppliedApmConfigValue().load(std::memory_order_acquire);
+}
+
+// Parses config/handheld_gpu ("auto", "307", "384", "460") with automatic
+// legacy migration: when config/handheld_gpu is absent and legacy
+// config/apm_perf contains "0", migrates to 307 MHz; otherwise defaults to Auto.
+[[nodiscard]] inline HandheldGpuMode ParseHandheldGpuMode(
+    std::optional<std::string_view> gpuText,
+    std::optional<std::string_view> legacyApmPerfText = std::nullopt) {
+    if (!gpuText.has_value()) {
+        return detail::IsLegacyApmPerfDisabled(legacyApmPerfText)
+                   ? HandheldGpuMode::Mhz307
+                   : HandheldGpuMode::Auto;
+    }
+    const std::string token = detail::TrimLowerAscii(*gpuText);
+    if (token == "307" || token == "307mhz" || token == "low" || token == "stock") {
+        return HandheldGpuMode::Mhz307;
+    }
+    if (token == "384" || token == "384mhz" || token == "med" || token == "medium") {
+        return HandheldGpuMode::Mhz384;
+    }
+    if (token == "460" || token == "460mhz" || token == "high" || token == "max") {
+        return HandheldGpuMode::Mhz460;
+    }
+    return HandheldGpuMode::Auto;
+}
+
+// Parses config/handheld_ram ("auto", "1331", "1600") with automatic legacy
+// migration: when both config/handheld_ram and config/handheld_gpu are absent
+// and legacy config/apm_perf contains "0", migrates to 1331 MHz; otherwise Auto.
+[[nodiscard]] inline HandheldRamMode ParseHandheldRamMode(
+    std::optional<std::string_view> ramText,
+    std::optional<std::string_view> legacyApmPerfText = std::nullopt,
+    bool gpuConfigPresent = false) {
+    if (!ramText.has_value()) {
+        return (!gpuConfigPresent && detail::IsLegacyApmPerfDisabled(legacyApmPerfText))
+                   ? HandheldRamMode::Mhz1331
+                   : HandheldRamMode::Auto;
+    }
+    const std::string token = detail::TrimLowerAscii(*ramText);
+    if (token == "1331" || token == "1331mhz" || token == "low" || token == "stock") {
+        return HandheldRamMode::Mhz1331;
+    }
+    if (token == "1600" || token == "1600mhz" || token == "high" || token == "max") {
+        return HandheldRamMode::Mhz1600;
+    }
+    return HandheldRamMode::Auto;
+}
+
+[[nodiscard]] constexpr const char* HandheldGpuModeFileText(HandheldGpuMode mode) noexcept {
+    switch (mode) {
+    case HandheldGpuMode::Mhz307: return "307";
+    case HandheldGpuMode::Mhz384: return "384";
+    case HandheldGpuMode::Mhz460: return "460";
+    case HandheldGpuMode::Auto:
+    default:
+        return "auto";
+    }
+}
+
+[[nodiscard]] constexpr const char* HandheldRamModeFileText(HandheldRamMode mode) noexcept {
+    switch (mode) {
+    case HandheldRamMode::Mhz1331: return "1331";
+    case HandheldRamMode::Mhz1600: return "1600";
+    case HandheldRamMode::Auto:
+    default:
+        return "auto";
+    }
+}
+
+// Resolves the startup ApmPerformanceMode_Normal handheld configuration before
+// the frame loop starts (Auto GPU warms up at 460/1331 for hitch-free launch;
+// pinned 1600 MHz RAM uses Horizon's official 460/1600 profile).
+[[nodiscard]] constexpr uint32_t ResolveStartupHandheldApmConfig(
+    HandheldGpuMode gpuMode, HandheldRamMode ramMode) noexcept {
+    if (ramMode == HandheldRamMode::Mhz1600) {
+        return kApmHandheldGpu460Ram1600;
+    }
+    switch (gpuMode) {
+    case HandheldGpuMode::Mhz307: return kApmHandheldGpu307Ram1331;
+    case HandheldGpuMode::Mhz384: return kApmHandheldGpu384Ram1331;
+    case HandheldGpuMode::Mhz460: return kApmHandheldGpu460Ram1331;
+    case HandheldGpuMode::Auto:
+    default:
+        return kApmHandheldGpu460Ram1331;
+    }
+}
+
+class HandheldClockController {
+  public:
+    static constexpr uint32_t kWarmupFrames = 120U;
+    static constexpr uint32_t kGpuStepUpFrames = 2U;
+    static constexpr uint32_t kGpuStepDownFrames = 180U;
+    static constexpr uint32_t kRamStepUpFrames = 6U;
+    static constexpr uint32_t kRamStepDownFrames = 900U;
+
+    static constexpr double kGpuStepUpFraction = 0.78;
+    static constexpr double kGpuStepUpImmediateFraction = 0.90;
+    static constexpr double kGpuStepDownFrom460Fraction = 0.52;
+    static constexpr double kGpuStepDownFrom384Fraction = 0.48;
+    static constexpr double kRamStepUpFraction = 0.86;
+    static constexpr double kRamStepDownFraction = 0.68;
+    static constexpr double kRamStepDownBlackoutFraction = 0.72;
+
+    // Evaluates one rendered frame and returns the target official Horizon OS
+    // ApmPerformanceMode_Normal configuration, or 0U when docked (docked mode
+    // never touches nn::apm).
+    [[nodiscard]] uint32_t Update(bool docked, double gpuMs, double frameBudgetMs,
+                                  bool drsDropped, bool opaqueBlackout,
+                                  HandheldGpuMode gpuMode,
+                                  HandheldRamMode ramMode) noexcept {
+        if (docked) {
+            mGpuHighFrames = 0U;
+            mGpuLowFrames = 0U;
+            mRamHighFrames = 0U;
+            mRamLowFrames = 0U;
+            return 0U;
+        }
+
+        const double budget = (frameBudgetMs > 0.0) ? frameBudgetMs : (1000.0 / 60.0);
+        const double util = (gpuMs > 0.0) ? (gpuMs / budget) : 0.0;
+
+        // Manual 1600 MHz RAM requires Horizon's official 460/1600 profile.
+        if (ramMode == HandheldRamMode::Mhz1600) {
+            mGpuTier = 2U;
+            mRam1600 = true;
+            ResetCounters();
+            return kApmHandheldGpu460Ram1600;
+        }
+
+        // Manual 307 MHz / 384 MHz GPU pins stay at 1331 MHz RAM.
+        if (gpuMode == HandheldGpuMode::Mhz307) {
+            mGpuTier = 0U;
+            mRam1600 = false;
+            ResetCounters();
+            return kApmHandheldGpu307Ram1331;
+        }
+        if (gpuMode == HandheldGpuMode::Mhz384) {
+            mGpuTier = 1U;
+            mRam1600 = false;
+            ResetCounters();
+            return kApmHandheldGpu384Ram1331;
+        }
+
+        // Manual 460 MHz + 1331 MHz pin.
+        if (gpuMode == HandheldGpuMode::Mhz460 && ramMode == HandheldRamMode::Mhz1331) {
+            mGpuTier = 2U;
+            mRam1600 = false;
+            ResetCounters();
+            return kApmHandheldGpu460Ram1331;
+        }
+
+        // Manual 460 MHz + Auto RAM: pin GPU at 460 and run RAM hysteresis only.
+        if (gpuMode == HandheldGpuMode::Mhz460) {
+            mGpuTier = 2U;
+            mGpuHighFrames = 0U;
+            mGpuLowFrames = 0U;
+            StepAutoRam(util, drsDropped, opaqueBlackout);
+            return CurrentConfig();
+        }
+
+        // Auto GPU mode (with Auto or pinned 1331 MHz RAM).
+        if (ramMode == HandheldRamMode::Mhz1331) {
+            mRam1600 = false;
+            mRamHighFrames = 0U;
+            mRamLowFrames = 0U;
+        }
+
+        const bool inWarmup = (mWarmupRemaining > 0U);
+        if (inWarmup) {
+            --mWarmupRemaining;
+            mGpuTier = 2U;
+            mGpuHighFrames = 0U;
+            mGpuLowFrames = 0U;
+            if (ramMode == HandheldRamMode::Auto) {
+                StepAutoRam(util, drsDropped, opaqueBlackout);
+            }
+            return CurrentConfig();
+        }
+
+        const bool wasAt460 = (mGpuTier == 2U);
+
+        if (mRam1600) {
+            // While 1600 MHz RAM is active, GPU stays at 460 MHz until RAM
+            // cleanly steps back down to 1331 MHz.
+            mGpuTier = 2U;
+            mGpuHighFrames = 0U;
+            mGpuLowFrames = 0U;
+            if (ramMode == HandheldRamMode::Auto) {
+                StepAutoRam(util, drsDropped, opaqueBlackout);
+            }
+            return CurrentConfig();
+        }
+
+        // GPU step-UP (307 -> 384 -> 460): instant on 1 frame > 90% or DRS drop,
+        // or 2 consecutive frames > 78%.
+        if (mGpuTier < 2U) {
+            if (drsDropped || util > kGpuStepUpImmediateFraction) {
+                ++mGpuTier;
+                mGpuHighFrames = 0U;
+                mGpuLowFrames = 0U;
+                mRamHighFrames = 0U;
+                mRamLowFrames = 0U;
+                return CurrentConfig();
+            }
+            if (util > kGpuStepUpFraction) {
+                ++mGpuHighFrames;
+                mGpuLowFrames = 0U;
+                if (mGpuHighFrames >= kGpuStepUpFrames) {
+                    ++mGpuTier;
+                    mGpuHighFrames = 0U;
+                    mRamHighFrames = 0U;
+                    mRamLowFrames = 0U;
+                }
+                return CurrentConfig();
+            }
+            mGpuHighFrames = 0U;
+        } else {
+            mGpuHighFrames = 0U;
+        }
+
+        // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
+        if (wasAt460 && ramMode == HandheldRamMode::Auto) {
+            StepAutoRam(util, drsDropped, opaqueBlackout);
+            if (mRam1600) {
+                mGpuLowFrames = 0U;
+                return CurrentConfig();
+            }
+        }
+
+        // Conservative GPU step-DOWN (460 -> 384 under < 52%, 384 -> 307 under < 48%)
+        // after >= 180 consecutive calm frames.
+        if (mGpuTier > 0U) {
+            const double downThreshold =
+                (mGpuTier == 2U) ? kGpuStepDownFrom460Fraction : kGpuStepDownFrom384Fraction;
+            if (!drsDropped && util < downThreshold) {
+                ++mGpuLowFrames;
+                if (mGpuLowFrames >= kGpuStepDownFrames) {
+                    --mGpuTier;
+                    mGpuLowFrames = 0U;
+                    mRamHighFrames = 0U;
+                    mRamLowFrames = 0U;
+                }
+            } else {
+                mGpuLowFrames = 0U;
+            }
+        } else {
+            mGpuLowFrames = 0U;
+        }
+
+        return CurrentConfig();
+    }
+
+    [[nodiscard]] uint32_t CurrentConfig() const noexcept {
+        if (mRam1600) {
+            return kApmHandheldGpu460Ram1600;
+        }
+        if (mGpuTier == 0U) {
+            return kApmHandheldGpu307Ram1331;
+        }
+        if (mGpuTier == 1U) {
+            return kApmHandheldGpu384Ram1331;
+        }
+        return kApmHandheldGpu460Ram1331;
+    }
+
+    void Reset() noexcept {
+        mGpuTier = 2U;
+        mRam1600 = false;
+        mWarmupRemaining = kWarmupFrames;
+        ResetCounters();
+    }
+
+  private:
+    void ResetCounters() noexcept {
+        mGpuHighFrames = 0U;
+        mGpuLowFrames = 0U;
+        mRamHighFrames = 0U;
+        mRamLowFrames = 0U;
+    }
+
+    void StepAutoRam(double util, bool drsDropped, bool opaqueBlackout) noexcept {
+        if (!mRam1600) {
+            mRamLowFrames = 0U;
+            if (drsDropped) {
+                mRam1600 = true;
+                mRamHighFrames = 0U;
+                return;
+            }
+            if (util > kRamStepUpFraction) {
+                ++mRamHighFrames;
+                if (mRamHighFrames >= kRamStepUpFrames) {
+                    mRam1600 = true;
+                    mRamHighFrames = 0U;
+                }
+            } else {
+                mRamHighFrames = 0U;
+            }
+            return;
+        }
+
+        // Currently at 1600 MHz RAM: step back down to 1331 MHz only after
+        // >= 900 consecutive frames under < 68% budget OR during an invisible
+        // opaqueBlackout curtain under < 72% budget.
+        mRamHighFrames = 0U;
+        if (opaqueBlackout && !drsDropped && util < kRamStepDownBlackoutFraction) {
+            mRam1600 = false;
+            mRamLowFrames = 0U;
+            mGpuLowFrames = 0U;
+            return;
+        }
+        if (!drsDropped && util < kRamStepDownFraction) {
+            ++mRamLowFrames;
+            if (mRamLowFrames >= kRamStepDownFrames) {
+                mRam1600 = false;
+                mRamLowFrames = 0U;
+                mGpuLowFrames = 0U;
+            }
+        } else {
+            mRamLowFrames = 0U;
+        }
+    }
+
+    uint8_t mGpuTier = 2U; // 0 = 307 MHz, 1 = 384 MHz, 2 = 460 MHz
+    bool mRam1600 = false;
+    uint32_t mWarmupRemaining = kWarmupFrames;
+    uint32_t mGpuHighFrames = 0U;
+    uint32_t mGpuLowFrames = 0U;
+    uint32_t mRamHighFrames = 0U;
+    uint32_t mRamLowFrames = 0U;
+};
+
+} // namespace Sm3dlNativeGame

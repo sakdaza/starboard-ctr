@@ -28,6 +28,7 @@
 #include "sm3dl_native_a32_ctr_host.h"
 #include "sm3dl_native_a32_guest_state_dump.h"
 #include "ctr_frame_boundary.h"
+#include "ctr_handheld_clocks.h"
 #include "ctr_right_eye_skip.h"
 #include "ctr_widescreen_frustum.h"
 #include "ctr_title_profile.h"
@@ -471,6 +472,7 @@ private:
   Sm3dlNativeGame::NativeLoadCpuBoost loadCpuBoost;
   bool loadCpuBoostApplied = false;
   uint64_t loadCpuBoostSwitches = 0;
+  Sm3dlNativeGame::HandheldClockController handheldClockController;
   const std::chrono::steady_clock::time_point *activeHostFrameGuestDeadlinePtr = nullptr;
   double refreshAuxGuestSeconds = 0.0;
   bool refreshAuxForegroundSpinYielded = false;

@@ -825,6 +825,79 @@ int main() {
               "worker MirroredRepeat + WorldArtwork output matches direct call bit-for-bit");
     }
 
+    // 19. 2-zone bordered A4 font detection, dual-zone contour upscaling, 1-zone
+    //     invariance, and 12 MiB Mip1 allowance for 4x 512x1024 R8 fonts.
+    {
+        constexpr uint32_t kW = 32U;
+        constexpr uint32_t kH = 32U;
+        auto twoZoneRgba = MakeRgba(kW, kH, 0U, 0U, 0U, 0U);
+        std::vector<uint8_t> twoZonePlane(kW * kH, 0U);
+        for (uint32_t y = 4U; y < 28U; ++y) {
+            for (uint32_t x = 4U; x < 28U; ++x) {
+                const bool inBorder = (x >= 6U && x < 26U && y >= 6U && y < 26U);
+                const bool inCore = (x >= 10U && x < 22U && y >= 10U && y < 22U);
+                const uint8_t a = inCore ? 255U : (inBorder ? 136U : 0U);
+                twoZoneRgba[(static_cast<size_t>(y) * kW + x) * 4U + 3U] = a;
+                twoZonePlane[static_cast<size_t>(y) * kW + x] = a;
+            }
+        }
+        Check(DetectPicaUiTwoZoneBorderPeak(twoZonePlane) == 136U,
+              "2-zone bordered A4 font detects exact mid-range border peak P=136");
+
+        PicaUiUpscaleResult twoZoneOut;
+        Check(UpscalePicaUiForFormat(twoZoneRgba, 11U, kW, kH, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::Clamp,
+                                     twoZoneOut, PicaUiUpscaleMode::Ui),
+              "2-zone bordered A4 4x upscale succeeds");
+        Check(twoZoneOut.Format == PicaUiUpscaleFormat::R8Alpha && twoZoneOut.Width == 128U &&
+                  twoZoneOut.Height == 128U && twoZoneOut.Mip1Width == 64U && twoZoneOut.Mip1Height == 64U,
+              "2-zone bordered A4 4x produces R8Alpha with Mip1");
+        const auto sampleOut = [&](uint32_t x, uint32_t y) -> uint8_t {
+            return twoZoneOut.CompactPixels[static_cast<size_t>(y) * twoZoneOut.Width + x];
+        };
+        Check(sampleOut(4U, 4U) == 0U && sampleOut(32U, 64U) == 136U && sampleOut(64U, 64U) == 255U,
+              "2-zone bordered A4 preserves exact 0 background, 136 border plateau, and 255 core");
+        // Verify BOTH transitions (0 -> 136 outer border and 136 -> 255 inner core) are crisp (<= 3 intermediate px).
+        uint32_t outerAaPx = 0U;
+        uint32_t innerAaPx = 0U;
+        for (uint32_t x = 0U; x < 64U; ++x) {
+            const uint8_t a = sampleOut(x, 64U);
+            if (a > 14U && a < 122U) {
+                ++outerAaPx;
+            }
+            if (a > 150U && a < 241U) {
+                ++innerAaPx;
+            }
+        }
+        Check(outerAaPx <= 3U && innerAaPx <= 3U,
+              "2-zone bordered A4 sharpens both outer border (0->136) and inner core (136->255) transitions");
+
+        // 1-zone antialiased font (0, smooth AA ramp, 255) must NOT false-trigger 2-zone detection.
+        std::vector<uint8_t> oneZonePlane(kW * kH, 0U);
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const float dx = static_cast<float>(x) + 0.5F - 16.0F;
+                const float dy = static_cast<float>(y) + 0.5F - 16.0F;
+                const float r = std::sqrt(dx * dx + dy * dy);
+                const float t = std::clamp(11.0F - r, 0.0F, 1.0F);
+                oneZonePlane[static_cast<size_t>(y) * kW + x] = Quantize4Bit(t);
+            }
+        }
+        Check(DetectPicaUiTwoZoneBorderPeak(oneZonePlane) == 0U,
+              "standard 1-zone antialiased A4 font does not trigger 2-zone border detection");
+
+        // 512x1024 A4 at 4x -> 2048x4096 (8 MiB) + Mip1 1024x2048 (2 MiB) = 10 MiB <= 12 MiB.
+        auto largeFontRgba = MakeRgba(512U, 1024U, 0U, 0U, 0U, 0U);
+        largeFontRgba[(50U * 512U + 50U) * 4U + 3U] = 255U;
+        PicaUiUpscaleResult largeFontOut;
+        Check(UpscalePicaUiForFormat(largeFontRgba, 11U, 512U, 1024U, 4U, PicaUiWrapMode::Clamp, PicaUiWrapMode::Clamp,
+                                     largeFontOut, PicaUiUpscaleMode::Ui),
+              "512x1024 A4 4x upscale succeeds");
+        Check(largeFontOut.Width == 2048U && largeFontOut.Height == 4096U &&
+                  largeFontOut.Mip1Width == 1024U && largeFontOut.Mip1Height == 2048U &&
+                  largeFontOut.Mip1Pixels.size() == 1024U * 2048U,
+              "4x 512x1024 R8Alpha font retains Mip1 under the 12 MiB single-channel mip budget");
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_pica_ui_upscale_tests: %d failure(s)\n", gFailures);
         return 1;

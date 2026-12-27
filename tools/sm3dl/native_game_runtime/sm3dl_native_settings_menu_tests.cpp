@@ -1,6 +1,7 @@
 // Tests of the in-game settings menu's state machine
 // (sm3dl_native_settings_menu.h): opening with the held combination, moving,
 // changing a value, the comparison-cycle bits and the file action, closing.
+#include "ctr_handheld_clocks.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_native_settings_menu.h"
 #include "starboard_async_file_writer.h"
@@ -2601,9 +2602,46 @@ int main() {
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
             rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
             rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning"));
+            rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
             rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
+            {
+                Row hGpu;
+                hGpu.Key = hGpu.File = "handheld_gpu";
+                hGpu.Label = "Handheld GPU";
+                hGpu.When = Applies::Now;
+                hGpu.Values = {{"Auto", std::string("auto"), 0U},
+                               {"307 MHz", std::string("307"), 0U},
+                               {"384 MHz", std::string("384"), 0U},
+                               {"460 MHz", std::string("460"), 0U}};
+                hGpu.Configured = hGpu.Current = 0;
+                hGpu.DefaultValue = 0;
+                rows.push_back(std::move(hGpu));
+
+                Row hRam;
+                hRam.Key = hRam.File = "handheld_ram";
+                hRam.Label = "Handheld RAM";
+                hRam.When = Applies::Now;
+                hRam.Values = {{"Auto", std::string("auto"), 0U},
+                               {"1331 MHz", std::string("1331"), 0U},
+                               {"1600 MHz", std::string("1600"), 0U}};
+                hRam.Configured = hRam.Current = 0;
+                hRam.DefaultValue = 0;
+                rows.push_back(std::move(hRam));
+            }
             rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
-            rows.push_back(makeBoolRow("fxaa", "Anti-aliasing (FXAA)", false, Ab::kFxaa));
+            {
+                Row aa;
+                aa.Key = "fxaa";
+                aa.Label = "Anti-aliasing";
+                aa.When = Applies::Now;
+                aa.Values = {{"Off", std::string("0"), 0U},
+                             {"FXAA", std::string("1"), Ab::kFxaa},
+                             {"2x MSAA", std::string("2"), 0U},
+                             {"4x MSAA", std::string("4"), 0U}};
+                aa.Configured = aa.Current = 0;
+                aa.DefaultValue = 0;
+                rows.push_back(std::move(aa));
+            }
             rows.push_back(makeBoolRow("post_grade", "Color grading", postGradeOn, Ab::kGrade, std::string("0")));
             rows.push_back(makeBoolRow("post_sharpen", "Sharpening", true, Ab::kSharpen, std::string("0")));
             rows.push_back(MakeRemasterPartRow("post_bloom", "Bloom", std::nullopt, Ab::kBloom, true));
@@ -2883,7 +2921,8 @@ int main() {
             Require(countInCategory(menu, "Camera") == 6U, "single-screen: Camera has 6 rows with motion ON");
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
-            Require(countInCategory(menu, "System") == 3U, "single-screen: System has 3 top-level rows (Language, Updates >, Reset all)");
+            Require(countInCategory(menu, "System") == 4U, "single-screen: System has 4 top-level rows (Language, Performance >, Updates >, Reset all)");
+            Require(countInSubPage(menu, "System", "performance") == 2U, "single-screen: System > Performance has 2 rows (Handheld GPU, Handheld RAM)");
             Require(countInSubPage(menu, "System", "updates") == 3U, "single-screen: System > Updates has 3 rows (dev locked)");
             Require(countInCategory(menu, "Advanced") == 0U, "single-screen: Advanced hidden by default");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-manual");
@@ -3148,7 +3187,8 @@ int main() {
             Require(countInCategory(menu, "Camera") == 0U, "native-60: Camera omitted when unused");
             Require(countInCategory(menu, "Audio") == 3U, "native-60: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "native-60: Save states Manual has 6 rows");
-            Require(countInCategory(menu, "System") == 3U, "native-60: System has 3 top-level rows");
+            Require(countInCategory(menu, "System") == 4U, "native-60: System has 4 top-level rows (incl. Performance >)");
+            Require(countInSubPage(menu, "System", "performance") == 2U, "native-60: System > Performance has 2 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "native-60");
         }
 
@@ -3209,7 +3249,8 @@ int main() {
             Require(FormatHudSubPageSummary(menu) == "Master",
                     "hud_mode summary: Master mode shows 'Master'");
             Require(countInCategory(menu, "Camera") == 4U, "dual-screen: Camera has 4 rows with motion ON");
-            Require(countInCategory(menu, "System") == 5U, "dual-screen Mii+Updates: System has 5 top-level rows");
+            Require(countInCategory(menu, "System") == 6U, "dual-screen Mii+Performance+Updates: System has 6 top-level rows");
+            Require(countInSubPage(menu, "System", "performance") == 2U, "dual-screen: System > Performance has 2 rows");
             Require(countInSubPage(menu, "System", "updates") == 4U, "dual-screen Dev: System > Updates has 4 rows");
             requireZeroScrollAllTabsAndSubPages(menu, "dual-screen-mii-dev");
         }
@@ -4480,11 +4521,64 @@ int main() {
                     "Deko3dMsaaFooterNote must match exact concise per-mode copy");
         }
 
-        // 2. Placement & zero-overflow verification with BOTH Hardware MSAA in Display > Graphics
-        //    and optional Code Patch in System (hidden when HasCodePatch=false, shown when true).
+        // 2. Unified Anti-aliasing row (Off / FXAA / 2x MSAA / 4x MSAA) + Performance sub-page + Code Patch.
+        namespace Ab = Fast::PicaAbCycle;
+        Require(ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 0U, true) == 1 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::nullopt, 0U, true) == 0 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("0"), 0U, true) == 1 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("2"), 0U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("1"), std::string_view("4"), 0U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("2"), 0U, false) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::string_view("0"), std::string_view("4"), 0U, false) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 4U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 2U, true) == 2 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, true) == 3 &&
+                    ParseAntiAliasingMenuIndex(std::nullopt, std::nullopt, 1U, false) == 2,
+                "ParseAntiAliasingMenuIndex preserves 100% backwards compatibility with config/fxaa, config/deko3d_msaa, and title defaults");
+        for (int aaIdx = 0; aaIdx <= 3; ++aaIdx) {
+            const auto files = AntiAliasingConfigFilesForIndex(aaIdx);
+            const int rt = ParseAntiAliasingMenuIndex(
+                files.FxaaFileText.has_value() ? std::optional<std::string_view>(*files.FxaaFileText) : std::nullopt,
+                files.Deko3dMsaaFileText.has_value() ? std::optional<std::string_view>(*files.Deko3dMsaaFileText) : std::nullopt,
+                0U, true);
+            Require(rt == aaIdx, "unified Anti-aliasing menu index round-trips cleanly through config/fxaa + config/deko3d_msaa");
+        }
+        Require(AntiAliasingDeko3dMsaaOverrideForIndex(0) == 0 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(1) == 0 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(2) == 2 &&
+                    AntiAliasingDeko3dMsaaOverrideForIndex(3) == 4,
+                "AntiAliasingDeko3dMsaaOverrideForIndex maps Off/FXAA/2x/4x cleanly");
+        {
+            // Verify exact FXAA CycleState XOR across all 4 boot states x 4 target states!
+            for (const bool bootFxaaOn : {false, true}) {
+                for (int bootIdx = 0; bootIdx <= 3; ++bootIdx) {
+                    if (bootIdx == 0 && bootFxaaOn) continue;
+                    if (bootIdx == 1 && !bootFxaaOn) continue;
+                    const uint32_t msaaBit = bootFxaaOn ? Ab::kFxaa : 0U;
+                    Row r;
+                    r.Key = "fxaa";
+                    r.Label = "Anti-aliasing";
+                    r.Values = {{"Off", std::string("0"), 0U},
+                                {"FXAA", std::string("1"), Ab::kFxaa},
+                                {"2x MSAA", std::string("2"), msaaBit},
+                                {"4x MSAA", std::string("4"), msaaBit}};
+                    r.Configured = r.Current = bootIdx;
+                    Menu m({r});
+                    Require(m.MenuBits() == 0U, "unified AA starts with zero MenuBits at boot");
+                    (void)m.SetRowValue("fxaa", 0);
+                    Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == false,
+                            "unified AA -> Off always resolves FXAA to false regardless of boot state");
+                    (void)m.SetRowValue("fxaa", 1);
+                    Require((bootFxaaOn != ((m.MenuBits() & Ab::kFxaa) != 0U)) == true,
+                            "unified AA -> FXAA always resolves FXAA to true regardless of boot state");
+                }
+            }
+        }
+
         auto makeRowSet = [](bool includeCodePatch) {
             std::vector<Row> rows;
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
+            rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
             auto mkBool = [](std::string key, std::string label) {
                 Row r;
                 r.Key = r.File = std::move(key);
@@ -4494,21 +4588,44 @@ int main() {
                 r.DefaultValue = 0;
                 return r;
             };
-            rows.push_back(mkBool("fxaa", "Anti-aliasing (FXAA)"));
             {
-                Row msaa;
-                msaa.Key = msaa.File = "deko3d_msaa";
-                msaa.Label = "Hardware MSAA";
-                msaa.When = Applies::Now;
-                msaa.Values = {
-                    {"Default", std::nullopt, 0U}, {"Off", std::string("0"), 0U},
-                    {"2x", std::string("2"), 0U},  {"4x", std::string("4"), 0U},
-                    {"8x", std::string("8"), 0U},  {"Auto", std::string("1"), 0U},
-                    {"Ultra", std::string("9"), 0U},
+                Row aa;
+                aa.Key = "fxaa";
+                aa.Label = "Anti-aliasing";
+                aa.When = Applies::Now;
+                aa.Values = {
+                    {"Off", std::string("0"), 0U},
+                    {"FXAA", std::string("1"), Ab::kFxaa},
+                    {"2x MSAA", std::string("2"), 0U},
+                    {"4x MSAA", std::string("4"), 0U},
                 };
-                msaa.Configured = msaa.Current = 0;
-                msaa.DefaultValue = 0;
-                rows.push_back(std::move(msaa));
+                aa.Configured = aa.Current = 0;
+                aa.DefaultValue = 1;
+                rows.push_back(std::move(aa));
+            }
+            {
+                Row gpu;
+                gpu.Key = gpu.File = "handheld_gpu";
+                gpu.Label = "Handheld GPU";
+                gpu.When = Applies::Now;
+                gpu.Values = {{"Auto", std::string("auto"), 0U},
+                              {"307 MHz", std::string("307"), 0U},
+                              {"384 MHz", std::string("384"), 0U},
+                              {"460 MHz", std::string("460"), 0U}};
+                gpu.Configured = gpu.Current = 0;
+                gpu.DefaultValue = 0;
+                rows.push_back(std::move(gpu));
+
+                Row ram;
+                ram.Key = ram.File = "handheld_ram";
+                ram.Label = "Handheld RAM";
+                ram.When = Applies::Now;
+                ram.Values = {{"Auto", std::string("auto"), 0U},
+                              {"1331 MHz", std::string("1331"), 0U},
+                              {"1600 MHz", std::string("1600"), 0U}};
+                ram.Configured = ram.Current = 0;
+                ram.DefaultValue = 0;
+                rows.push_back(std::move(ram));
             }
             rows.push_back(mkBool("post_grade", "Color grading"));
             rows.push_back(mkBool("post_sharpen", "Sharpening"));
@@ -4531,7 +4648,8 @@ int main() {
             return rows;
         };
 
-        // Without code patch: Graphics has 7 rows (fits 8-slot card), System has NO code_patch_enabled.
+        // Without code patch: Display > Graphics has unified AA row (no separate deko3d_msaa row),
+        // System > Performance has Handheld GPU & Handheld RAM, and zero scrollbars at 720p.
         {
             StandardPlacementProfile prof{};
             prof.ShowDistanceFogSetting = true;
@@ -4539,19 +4657,216 @@ int main() {
             prof.HasCodePatch = false;
             std::vector<TitleRowPlacement> titleRows;
             Menu menu(ApplyRowPlacements(makeRowSet(false), BuildStandardRowPlacements(prof, titleRows), false));
-            Require(menu.Find("deko3d_msaa") != nullptr &&
-                        menu.Find("deko3d_msaa")->Category == "Display" &&
-                        menu.Find("deko3d_msaa")->SubPage == "graphics",
-                    "deko3d_msaa placed cleanly inside Display > Graphics");
+            Require(menu.Find("deko3d_msaa") == nullptr,
+                    "separate deko3d_msaa row is removed after merging into unified Anti-aliasing");
+            Require(menu.Find("fxaa") != nullptr &&
+                        menu.Find("fxaa")->Category == "Display" &&
+                        menu.Find("fxaa")->SubPage == "graphics" &&
+                        menu.Find("fxaa")->Description == kAntiAliasingFooterNote,
+                    "unified Anti-aliasing row sits in Display > Graphics with concise pure-ASCII footer");
             Require(menu.Find("code_patch_enabled") == nullptr,
                     "code_patch_enabled omitted when HasCodePatch is false");
             Require(FormatGraphicsSubPageSummary(menu) == "Off",
-                    "deko3d_msaa Default does not clutter Graphics summary when other effects off");
-            (void)menu.SetRowValue("deko3d_msaa", 3); // 4x
-            Require(FormatGraphicsSubPageSummary(menu) == "MSAA",
-                    "explicit deko3d_msaa (2x..Ultra) reports MSAA in Graphics summary");
-            const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 8U);
-            Require(!layout720.Scrollable, "Display > Graphics with 8 rows fits with zero scrollbar at 720p");
+                    "unified AA Off shows Off when other effects are off");
+            (void)menu.SetRowValue("fxaa", 1);
+            Require(FormatGraphicsSubPageSummary(menu) == "FXAA",
+                    "unified AA FXAA reports FXAA in Graphics summary");
+            (void)menu.SetRowValue("fxaa", 2);
+            Require(FormatGraphicsSubPageSummary(menu) == "2x MSAA",
+                    "unified AA 2x MSAA reports 2x MSAA in Graphics summary");
+            (void)menu.SetRowValue("fxaa", 3);
+            Require(FormatGraphicsSubPageSummary(menu) == "4x MSAA",
+                    "unified AA 4x MSAA reports 4x MSAA in Graphics summary");
+
+            // Performance sub-page placement and live summary tokens.
+            Require(menu.Find("subpage_performance") != nullptr &&
+                        menu.Find("subpage_performance")->Category == "System" &&
+                        menu.Find("subpage_performance")->OpensSubPage == "performance" &&
+                        menu.Find("handheld_gpu") != nullptr &&
+                        menu.Find("handheld_gpu")->SubPage == "performance" &&
+                        menu.Find("handheld_ram") != nullptr &&
+                        menu.Find("handheld_ram")->SubPage == "performance",
+                    "System > Performance sub-page exposes Handheld GPU and Handheld RAM");
+            Require(FormatPerformanceSubPageSummary(menu) == "Auto",
+                    "Performance summary defaults to Auto");
+            (void)menu.SetRowValue("handheld_gpu", 1);
+            Require(FormatPerformanceSubPageSummary(menu) == "307 MHz",
+                    "Performance summary reflects pinned 307 MHz GPU");
+            (void)menu.SetRowValue("handheld_ram", 1);
+            Require(FormatPerformanceSubPageSummary(menu) == "307 / 1331 MHz",
+                    "Performance summary reflects pinned 307 / 1331 MHz");
+            (void)menu.SetRowValue("handheld_gpu", 0);
+            Require(FormatPerformanceSubPageSummary(menu) == "Auto / 1331 MHz",
+                    "Performance summary reflects Auto GPU + 1331 MHz RAM");
+            (void)menu.SetRowValue("handheld_ram", 2);
+            Require(FormatPerformanceSubPageSummary(menu) == "460 / 1600 MHz",
+                    "Performance summary reflects 1600 MHz RAM pairing with 460 MHz GPU");
+            const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 7U);
+            Require(!layout720.Scrollable, "Display > Graphics (7 rows) and System (<=7 rows) fit with zero scrollbar at 720p");
+        }
+
+        // 3. Official Horizon OS Dynamic Handheld GPU & RAM Clock Controller (ctr_handheld_clocks.h).
+        {
+            using namespace Sm3dlNativeGame;
+            static_assert(kApmHandheldGpu307Ram1331 == 0x00020003U);
+            static_assert(kApmHandheldGpu384Ram1331 == 0x00020004U);
+            static_assert(kApmHandheldGpu460Ram1331 == 0x92220008U);
+            static_assert(kApmHandheldGpu460Ram1600 == 0x92220007U);
+
+            // Automatic legacy config/apm_perf migration & parsing.
+            Require(ParseHandheldGpuMode(std::nullopt, std::nullopt) == HandheldGpuMode::Auto &&
+                        ParseHandheldRamMode(std::nullopt, std::nullopt, false) == HandheldRamMode::Auto &&
+                        ResolveStartupHandheldApmConfig(HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                    "default handheld clock config resolves to Auto/Auto with 460/1331 warmup startup");
+            Require(ParseHandheldGpuMode(std::nullopt, std::string_view("0")) == HandheldGpuMode::Mhz307 &&
+                        ParseHandheldRamMode(std::nullopt, std::string_view("0"), false) == HandheldRamMode::Mhz1331 &&
+                        ResolveStartupHandheldApmConfig(HandheldGpuMode::Mhz307, HandheldRamMode::Mhz1331) ==
+                            kApmHandheldGpu307Ram1331,
+                    "legacy config/apm_perf=0 migrates cleanly to 307 MHz / 1331 MHz (0x00020003)");
+            Require(ParseHandheldGpuMode(std::string_view("auto"), std::string_view("0")) == HandheldGpuMode::Auto &&
+                        ParseHandheldRamMode(std::nullopt, std::string_view("0"), true) == HandheldRamMode::Auto,
+                    "explicit config/handheld_gpu=auto overrides legacy config/apm_perf=0");
+            Require(ParseHandheldGpuMode(std::string_view("307")) == HandheldGpuMode::Mhz307 &&
+                        ParseHandheldGpuMode(std::string_view("384")) == HandheldGpuMode::Mhz384 &&
+                        ParseHandheldGpuMode(std::string_view("460")) == HandheldGpuMode::Mhz460 &&
+                        ParseHandheldRamMode(std::string_view("1331")) == HandheldRamMode::Mhz1331 &&
+                        ParseHandheldRamMode(std::string_view("1600")) == HandheldRamMode::Mhz1600,
+                    "ParseHandheldGpuMode / ParseHandheldRamMode parse all official frequencies");
+
+            HandheldClockController ctrl;
+            constexpr double kBudget = 16.6667;
+
+            // Docked mode NEVER touches nn::apm (always returns 0U).
+            Require(ctrl.Update(true, 16.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) == 0U &&
+                        ctrl.Update(true, 16.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Mhz1600) == 0U,
+                    "HandheldClockController returns 0U in docked mode (nn::apm untouched)");
+
+            // Boot warmup: 120 handheld frames stay at 460/1331 even at low GPU load.
+            for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                Require(ctrl.Update(false, 4.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460/1331 throughout 120-frame boot warmup");
+            }
+            // Conservative step-DOWN: 460 -> 384 requires >= 180 consecutive calm frames < 52%.
+            for (uint32_t i = 0U; i < 179U; ++i) {
+                Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto GPU stays at 460 MHz for first 179 calm frames");
+            }
+            Require(ctrl.Update(false, 7.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "Auto GPU steps down 460 -> 384 on 180th consecutive calm frame < 52%");
+            // 384 -> 307 does NOT drop at 50% (needs < 48%), drops after 180 frames at 40%.
+            for (uint32_t i = 0U; i < 200U; ++i) {
+                Require(ctrl.Update(false, 8.33, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU stays at 384 MHz when utilization is 50% (>= 48% floor)");
+            }
+            for (uint32_t i = 0U; i < 179U; ++i) {
+                Require(ctrl.Update(false, 6.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331,
+                        "Auto GPU stays at 384 MHz for first 179 frames under 48%");
+            }
+            Require(ctrl.Update(false, 6.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu307Ram1331,
+                    "Auto GPU steps down 384 -> 307 on 180th consecutive calm frame < 48%");
+
+            // Instant step-UP: 2 consecutive frames > 78% -> 307 -> 384.
+            Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu307Ram1331,
+                    "1st frame at 81% (>78%, <=90%) arms GPU step-up");
+            Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu384Ram1331,
+                    "2nd consecutive frame at 81% steps GPU 307 -> 384");
+            // 1 frame > 90% -> instant step-UP 384 -> 460 (RAM stays 1331 until ALREADY at 460!).
+            Require(ctrl.Update(false, 15.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "1 frame > 90% immediately steps GPU 384 -> 460 without jumping RAM on same tick");
+
+            // Auto RAM step-UP: ALREADY at 460 MHz + 6 consecutive frames > 86% -> 460/1600.
+            for (uint32_t i = 0U; i < 5U; ++i) {
+                Require(ctrl.Update(false, 14.8, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "Auto RAM stays at 1331 MHz for first 5 frames > 86%");
+            }
+            Require(ctrl.Update(false, 14.8, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1600,
+                    "Auto RAM steps 1331 -> 1600 on 6th consecutive frame > 86% while at 460 MHz");
+
+            // Auto RAM step-DOWN: needs >= 900 consecutive frames < 68%, OR opaqueBlackout < 72%.
+            for (uint32_t i = 0U; i < 899U; ++i) {
+                Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1600,
+                        "Auto RAM holds 1600 MHz for first 899 calm frames (zero mid-level EMC ping-pong)");
+            }
+            Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "Auto RAM steps 1600 -> 1331 on 900th calm frame < 68%");
+
+            // DRS drop while at 460 MHz steps RAM up immediately; opaqueBlackout < 72% drops RAM cleanly.
+            Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1600,
+                    "drsDropped while at 460 MHz immediately boosts RAM to 1600 MHz");
+            Require(ctrl.Update(false, 12.5, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1600,
+                    "opaqueBlackout at 75% (>= 72%) keeps 1600 MHz RAM");
+            Require(ctrl.Update(false, 11.0, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "opaqueBlackout under 72% cleanly releases 1600 -> 1331 MHz RAM");
+
+            // Manual pins: 307, 384, 460+1331, 460+1600, 460+Auto.
+            Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz307, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu307Ram1331 &&
+                        ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu384Ram1331 &&
+                        ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Mhz1331) ==
+                            kApmHandheldGpu460Ram1331 &&
+                        ctrl.Update(false, 4.0, kBudget, false, true, HandheldGpuMode::Mhz460, HandheldRamMode::Mhz1600) ==
+                            kApmHandheldGpu460Ram1600,
+                    "manual GPU/RAM pins map to exact official Horizon OS APM profiles");
+            // 460 + Auto steps 0x92220008 <-> 0x92220007 cleanly.
+            (void)ctrl.Update(false, 4.0, kBudget, false, true, HandheldGpuMode::Mhz460, HandheldRamMode::Auto);
+            Require(ctrl.Update(false, 4.0, kBudget, false, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1331,
+                    "460 + Auto drops to 460/1331 on calm blackout");
+            Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) ==
+                        kApmHandheldGpu460Ram1600,
+                    "460 + Auto boosts to 460/1600 under DRS drop");
+        }
+
+        // 4. Complete 12-language i18n coverage + GB2312 / Big5 L1 CJK validation for AA & Performance strings.
+        {
+            using namespace Sm3dlNativeGame;
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            constexpr std::array<const char*, 15> kWave2c1Keys{
+                "Anti-aliasing",
+                "2x MSAA",
+                "4x MSAA",
+                "FXAA: fast smooth edges. MSAA: crisp 3D edges, higher GPU load.",
+                "Performance",
+                "Handheld GPU and RAM clock profiles",
+                "Handheld GPU",
+                "Handheld RAM",
+                "307 MHz",
+                "384 MHz",
+                "460 MHz",
+                "1331 MHz",
+                "1600 MHz",
+                "Official Switch handheld profiles (not overclocking). Docked unchanged.",
+                "Official Switch handheld profile (not overclocking). 1600 MHz uses 460 MHz GPU.",
+            };
+            for (const char* lang : kNonEnLangs) {
+                for (const char* key : kWave2c1Keys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    Require(tr != nullptr && tr[0] != '\0',
+                            (std::string("wave2c1 i18n missing key '") + key + "' for " + lang).c_str());
+                    Require(std::string_view(tr).find('&') == std::string_view::npos,
+                            (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
+                }
+            }
         }
         // With code patch installed: System exposes code_patch_enabled cleanly with Off/On persistence.
         {

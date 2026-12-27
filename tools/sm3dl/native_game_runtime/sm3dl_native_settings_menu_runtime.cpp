@@ -883,35 +883,40 @@ std::vector<Row> MakeRows() {
         const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
         rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
 
-        // Lightweight scanout FXAA edge smoothing (on by default: no file = on, 0 = off;
-        // matches Deko3D mFxaa = true so OTA upgraders stay in sync).
-        const auto fxaaText = ReadSetting("fxaa", "SM3DL_FXAA");
-        const bool fxaaOn = !fxaaText.has_value() || fxaaText->empty() || (*fxaaText)[0] != '0';
-        rows.push_back(OnOff("fxaa", "Anti-aliasing (FXAA)", Applies::Now, fxaaOn, Ab::kFxaa, std::string("0")));
-
-        // Hardware MSAA on Deko3D (Default / Off / 2x / 4x / 8x / Auto / Ultra).
-        // Default deletes config/deko3d_msaa so the title's DefaultDeko3dMsaa applies;
-        // explicit choices apply live on the next frame via SetLiveDeko3dMsaaModeOverride.
+        // Unified Anti-aliasing row (Off / FXAA / 2x MSAA / 4x MSAA), backed by
+        // config/fxaa + config/deko3d_msaa for 100% backwards compatibility.
+        // Assign bootFxaaOn's CycleState to the MSAA options so MenuBits() stays
+        // 0 at boot and toggling between any AA mode and Off/FXAA flips Ab::kFxaa
+        // cleanly relative to Deko3D's boot-time mFxaa.
         {
-            Row msaaRow;
-            msaaRow.Key = msaaRow.File = "deko3d_msaa";
-            msaaRow.Label = "Hardware MSAA";
-            msaaRow.When = Applies::Now;
-            msaaRow.Values = {
-                {"Default", Deko3dMsaaFileTextForMenuIndex(0), 0U},
-                {"Off", Deko3dMsaaFileTextForMenuIndex(1), 0U},
-                {"2x", Deko3dMsaaFileTextForMenuIndex(2), 0U},
-                {"4x", Deko3dMsaaFileTextForMenuIndex(3), 0U},
-                {"8x", Deko3dMsaaFileTextForMenuIndex(4), 0U},
-                {"Auto", Deko3dMsaaFileTextForMenuIndex(5), 0U},
-                {"Ultra", Deko3dMsaaFileTextForMenuIndex(6), 0U},
-            };
+            const auto& titleHooks = StarboardCtr::GetTitleHooks();
+            const auto fxaaText = ReadSetting("fxaa", "SM3DL_FXAA");
             const auto msaaText = ReadSetting("deko3d_msaa", "SM3DL_DEKO3D_MSAA");
-            const int msaaIdx = ParseDeko3dMsaaMenuIndex(
-                msaaText.has_value() ? std::optional<std::string_view>(*msaaText) : std::nullopt);
-            msaaRow.Configured = msaaRow.Current = msaaIdx;
-            msaaRow.DefaultValue = 0;
-            rows.push_back(std::move(msaaRow));
+            const bool bootFxaaOn = ParseFxaaConfigEnabled(
+                fxaaText.has_value() ? std::optional<std::string_view>(*fxaaText) : std::nullopt);
+            const uint32_t msaaCycleBit = bootFxaaOn ? Ab::kFxaa : 0U;
+            const bool dockedNow = Get().DockedMode;
+            const int aaIdx = ParseAntiAliasingMenuIndex(
+                fxaaText.has_value() ? std::optional<std::string_view>(*fxaaText) : std::nullopt,
+                msaaText.has_value() ? std::optional<std::string_view>(*msaaText) : std::nullopt,
+                titleHooks.DefaultDeko3dMsaa, dockedNow);
+            const int aaDefault = ParseAntiAliasingMenuIndex(
+                std::nullopt, std::nullopt, titleHooks.DefaultDeko3dMsaa, dockedNow);
+
+            Row aaRow;
+            aaRow.Key = "fxaa";
+            aaRow.File.clear(); // Persisted manually to config/fxaa + config/deko3d_msaa in Apply().
+            aaRow.Label = "Anti-aliasing";
+            aaRow.When = Applies::Now;
+            aaRow.Values = {
+                {"Off", std::string("0"), 0U},
+                {"FXAA", std::string("1"), Ab::kFxaa},
+                {"2x MSAA", std::string("2"), msaaCycleBit},
+                {"4x MSAA", std::string("4"), msaaCycleBit},
+            };
+            aaRow.Configured = aaRow.Current = aaIdx;
+            aaRow.DefaultValue = aaDefault;
+            rows.push_back(std::move(aaRow));
         }
 
         // Independent 3D post effects under the HUD:
@@ -938,12 +943,56 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(aoRow));
 
         // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
-        // Controls > Sticks).
+        // Controls > Sticks, System > Performance).
         rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
         rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
         Row sticksLink = MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning");
         sticksLink.Hidden = (Get().ControlConfig == nullptr);
         rows.push_back(std::move(sticksLink));
+        rows.push_back(MakeSubPageLinkRow("subpage_performance", "Performance", "performance"));
+
+        // System > Performance: official Horizon OS handheld GPU & RAM clock
+        // profiles (config/handheld_gpu + config/handheld_ram, with automatic
+        // legacy config/apm_perf=0 -> 307/1331 migration).
+        {
+            const auto gpuText = ReadSetting("handheld_gpu", "SM3DL_HANDHELD_GPU");
+            const auto ramText = ReadSetting("handheld_ram", "SM3DL_HANDHELD_RAM");
+            const auto legacyApm = ReadSetting("apm_perf", "SM3DL_APM_PERF");
+            const auto gpuMode = Sm3dlNativeGame::ParseHandheldGpuMode(
+                gpuText.has_value() ? std::optional<std::string_view>(*gpuText) : std::nullopt,
+                legacyApm.has_value() ? std::optional<std::string_view>(*legacyApm) : std::nullopt);
+            const auto ramMode = Sm3dlNativeGame::ParseHandheldRamMode(
+                ramText.has_value() ? std::optional<std::string_view>(*ramText) : std::nullopt,
+                legacyApm.has_value() ? std::optional<std::string_view>(*legacyApm) : std::nullopt,
+                gpuText.has_value());
+
+            Row gpuRow;
+            gpuRow.Key = gpuRow.File = "handheld_gpu";
+            gpuRow.Label = "Handheld GPU";
+            gpuRow.When = Applies::Now;
+            gpuRow.Values = {
+                {"Auto", std::string("auto"), 0U},
+                {"307 MHz", std::string("307"), 0U},
+                {"384 MHz", std::string("384"), 0U},
+                {"460 MHz", std::string("460"), 0U},
+            };
+            gpuRow.Configured = gpuRow.Current = static_cast<int>(gpuMode);
+            gpuRow.DefaultValue = 0;
+            rows.push_back(std::move(gpuRow));
+
+            Row ramRow;
+            ramRow.Key = ramRow.File = "handheld_ram";
+            ramRow.Label = "Handheld RAM";
+            ramRow.When = Applies::Now;
+            ramRow.Values = {
+                {"Auto", std::string("auto"), 0U},
+                {"1331 MHz", std::string("1331"), 0U},
+                {"1600 MHz", std::string("1600"), 0U},
+            };
+            ramRow.Configured = ramRow.Current = static_cast<int>(ramMode);
+            ramRow.DefaultValue = 0;
+            rows.push_back(std::move(ramRow));
+        }
     }
     {
         // Unified HD texture packs selector (Off / Half / Full; default Full).
@@ -3233,14 +3282,26 @@ void Apply(State& state, const Change& change) {
         Sm3dlNativeGame::SetPicaDistanceFogStrengthPercent(pct);
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "fxaa" || row.Key == "post_grade" || row.Key == "post_sharpen" || row.Key == "post_bloom" ||
-        row.Key == "post_ao" ||
-        row.Key == "ui_upscale") {
+    if (row.Key == "fxaa") {
+        Fast::Deko3d::SetLiveDeko3dMsaaModeOverride(AntiAliasingDeko3dMsaaOverrideForIndex(row.Current));
+        if (!state.ConfigDirectory.empty()) {
+            const auto files = AntiAliasingConfigFilesForIndex(row.Current);
+            WriteSettingFile(state.ConfigDirectory + "fxaa", files.FxaaFileText);
+            WriteSettingFile(state.ConfigDirectory + "deko3d_msaa", files.Deko3dMsaaFileText);
+        }
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "deko3d_msaa") {
-        Fast::Deko3d::SetLiveDeko3dMsaaModeOverride(Deko3dMsaaOverrideForMenuIndex(row.Current));
+    if (row.Key == "post_grade" || row.Key == "post_sharpen" || row.Key == "post_bloom" ||
+        row.Key == "post_ao" || row.Key == "ui_upscale") {
         BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "handheld_gpu") {
+        state.HandheldGpuMode.store(static_cast<uint8_t>(std::clamp(row.Current, 0, 3)),
+                                    std::memory_order_release);
+    }
+    if (row.Key == "handheld_ram") {
+        state.HandheldRamMode.store(static_cast<uint8_t>(std::clamp(row.Current, 0, 2)),
+                                    std::memory_order_release);
     }
     if (row.Key == "hd_textures") {
         const uint8_t shift = (row.Current == 1) ? 1U : 0U;
@@ -3728,6 +3789,14 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.HdTextureScaleShift = shift;
         Fast::Deko3d::SetTexturePackDownscaleShift(shift);
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetDownscaleShift(shift);
+    }
+    if (const Row* row = state.TheMenu.Find("handheld_gpu")) {
+        state.HandheldGpuMode.store(static_cast<uint8_t>(std::clamp(row->Current, 0, 3)),
+                                    std::memory_order_release);
+    }
+    if (const Row* row = state.TheMenu.Find("handheld_ram")) {
+        state.HandheldRamMode.store(static_cast<uint8_t>(std::clamp(row->Current, 0, 2)),
+                                    std::memory_order_release);
     }
     if (const auto packPrefsText = ReadMultilineSetting("texture_packs", "SM3DL_TEXTURE_PACKS");
         packPrefsText.has_value()) {
@@ -5221,6 +5290,14 @@ bool SetTitleSetting(std::string_view key, int valueIndex) {
 bool DistanceFogOn() { return Get().DistanceFogPercent > 0U; }
 uint32_t DistanceFogPercent() { return Get().DistanceFogPercent; }
 uint8_t HdTextureScaleShift() { return Get().HdTextureScaleShift; }
+Sm3dlNativeGame::HandheldGpuMode HandheldGpuModeSetting() noexcept {
+    return static_cast<Sm3dlNativeGame::HandheldGpuMode>(
+        std::clamp<uint8_t>(Get().HandheldGpuMode.load(std::memory_order_acquire), 0U, 3U));
+}
+Sm3dlNativeGame::HandheldRamMode HandheldRamModeSetting() noexcept {
+    return static_cast<Sm3dlNativeGame::HandheldRamMode>(
+        std::clamp<uint8_t>(Get().HandheldRamMode.load(std::memory_order_acquire), 0U, 2U));
+}
 void SetControlConfigRuntime(std::shared_ptr<NativeControlConfigRuntime> runtime) {
     State& state = Get();
     if (state.ButtonMapCapturing && state.ControlConfig != nullptr && state.ControlConfig != runtime) {

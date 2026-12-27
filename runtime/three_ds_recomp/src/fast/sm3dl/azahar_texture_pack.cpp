@@ -129,10 +129,84 @@ bool DecodeNativeAlphaAtlas(uint8_t nativeFormat, uint16_t width, uint16_t heigh
     return true;
 }
 
+// Detects a native 2-zone bordered alpha atlas plateau P in [96..176] via the
+// same histogram test used by the built-in UI upscaler (hist[P] >= 0.35 *
+// sum(hist[238..255]) AND hist[P] >= 3.0 * avg(hist[P-17], hist[P+17])).
+uint32_t DetectNativeTwoZoneAlphaPlateau(std::span<const uint8_t> nativeAlpha) noexcept {
+    if (nativeAlpha.empty()) {
+        return 0U;
+    }
+    std::array<uint32_t, 256> hist{};
+    for (const uint8_t a : nativeAlpha) {
+        ++hist[a];
+    }
+    uint64_t brightSum = 0ULL;
+    for (uint32_t v = 238U; v <= 255U; ++v) {
+        brightSum += hist[v];
+    }
+    if (brightSum == 0ULL) {
+        return 0U;
+    }
+    uint32_t bestP = 0U;
+    uint32_t bestCount = 0U;
+    for (uint32_t p = 96U; p <= 176U; ++p) {
+        const uint32_t c = hist[p];
+        if (c == 0U || c <= bestCount) {
+            continue;
+        }
+        const uint64_t flankSum = static_cast<uint64_t>(hist[p - 17U]) + static_cast<uint64_t>(hist[p + 17U]);
+        if (static_cast<uint64_t>(c) * 20ULL >= brightSum * 7ULL &&
+            static_cast<uint64_t>(c) * 2ULL >= flankSum * 3ULL) {
+            bestCount = c;
+            bestP = p;
+        }
+    }
+    return bestP;
+}
+
+// Detects the HD pack's border plateau peak P_hd in [96..210] (strictly below
+// foreground core a >= 235) using a narrow +/-2 bin band to tolerate mild PNG
+// quantization while requiring a true border plateau peak above its +/-17 flanks.
+uint32_t DetectHdTwoZoneAlphaPlateau(const std::array<uint64_t, 256>& hdHist) noexcept {
+    uint64_t brightSum = 0ULL;
+    for (uint32_t v = 235U; v <= 255U; ++v) {
+        brightSum += hdHist[v];
+    }
+    if (brightSum == 0ULL) {
+        return 0U;
+    }
+    const auto band5 = [&](uint32_t center) noexcept -> uint64_t {
+        return hdHist[center - 2U] + hdHist[center - 1U] + hdHist[center] + hdHist[center + 1U] + hdHist[center + 2U];
+    };
+    uint32_t bestP = 0U;
+    uint64_t bestBand = 0ULL;
+    uint64_t bestBin = 0ULL;
+    for (uint32_t p = 96U; p <= 210U; ++p) {
+        const uint64_t binC = hdHist[p];
+        if (binC == 0ULL) {
+            continue;
+        }
+        const uint64_t b = band5(p);
+        if (b < bestBand || (b == bestBand && binC <= bestBin)) {
+            continue;
+        }
+        const uint64_t flankSum = band5(p - 17U) + band5(p + 17U);
+        if (b * 5ULL >= brightSum && b * 2ULL >= flankSum * 3ULL) {
+            bestBand = b;
+            bestBin = binC;
+            bestP = p;
+        }
+    }
+    return bestP;
+}
+
 // Restores any individual glyphs or symbols that exist in the native 3DS
-// alpha/LA atlas but were left blank in a custom HD texture pack. Operates
-// strictly in memory on the decoded RGBA8 replacement; never alters pack files.
-// Returns true when at least one missing glyph was restored.
+// alpha/LA atlas but were left blank in a custom HD texture pack, and
+// normalizes mismatched 2-zone bordered font plateaus (e.g. 179 -> 136) so
+// HD packs render without muddy halos. Operates strictly in memory on the
+// decoded RGBA8 replacement; never alters pack files.
+// Returns true when either plateau normalization or missing-glyph restoration
+// modified pixels.
 bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                                   uint8_t nativeFormat, uint16_t nativeW, uint16_t nativeH,
                                   std::span<const uint8_t> nativeBytes, bool flipPngFiles) {
@@ -149,13 +223,16 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
     const uint32_t sx = hdW / nativeW;
     const uint32_t sy = hdH / nativeH;
     const size_t nativePixels = static_cast<size_t>(nativeW) * nativeH;
+    const uint32_t nativePlateau = DetectNativeTwoZoneAlphaPlateau(nativeAlpha);
 
     // Detect the HD pack's opaque RGB convention (all-black A4/A8 vs all-white
-    // font PNGs) so patched glyphs preserve compact R8Alpha / R8WhiteAlpha storage.
+    // font PNGs) so patched glyphs preserve compact R8Alpha / R8WhiteAlpha storage,
+    // and collect the HD alpha histogram in the same pass for 2-zone plateau check.
     bool sawOpaqueHd = false;
     bool allOpaqueZero = true;
     bool allOpaqueMax = true;
     uint8_t fallbackRgb = 0U;
+    std::array<uint64_t, 256> hdAlphaHist{};
     std::vector<uint8_t> hdHasAlpha(nativePixels, 0U);
     for (uint32_t ny = 0U; ny < nativeH; ++ny) {
         const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
@@ -167,6 +244,7 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                 const uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
                 for (uint32_t dx = 0U; dx < sx; ++dx) {
                     const uint8_t a = rowPtr[dx * 4U + 3U];
+                    ++hdAlphaHist[a];
                     if (a > maxA) {
                         maxA = a;
                     }
@@ -190,6 +268,40 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
             if (maxA > 8U) {
                 hdHasAlpha[nRow + nx] = 1U;
             }
+        }
+    }
+
+    // Normalize mismatched 2-zone border plateau before missing-glyph restoration
+    // so restored native glyphs are not double-remapped.
+    bool plateauNormalized = false;
+    if (nativePlateau != 0U) {
+        const uint32_t hdPlateau = DetectHdTwoZoneAlphaPlateau(hdAlphaHist);
+        const uint32_t diff = hdPlateau >= nativePlateau ? (hdPlateau - nativePlateau) : (nativePlateau - hdPlateau);
+        if (hdPlateau != 0U && diff >= 12U) {
+            std::array<uint8_t, 256> alphaLut{};
+            const uint32_t hdTopSpan = 255U - hdPlateau;
+            const uint32_t nativeTopSpan = 255U - nativePlateau;
+            for (uint32_t a = 0U; a < 256U; ++a) {
+                if (a == 0U) {
+                    alphaLut[a] = 0U;
+                } else if (a <= hdPlateau) {
+                    alphaLut[a] = static_cast<uint8_t>(
+                        std::min<uint32_t>(255U, (a * nativePlateau + (hdPlateau >> 1U)) / hdPlateau));
+                } else {
+                    const uint32_t delta = a - hdPlateau;
+                    const uint32_t mapped =
+                        nativePlateau + (delta * nativeTopSpan + (hdTopSpan >> 1U)) / hdTopSpan;
+                    alphaLut[a] = static_cast<uint8_t>(std::min<uint32_t>(255U, mapped));
+                }
+            }
+            const size_t hdPixels = static_cast<size_t>(hdW) * hdH;
+            for (size_t i = 0U; i < hdPixels; ++i) {
+                uint8_t& a = hdRgba[i * 4U + 3U];
+                if (a != 0U) {
+                    a = alphaLut[a];
+                }
+            }
+            plateauNormalized = true;
         }
     }
 
@@ -263,8 +375,40 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
         }
     }
     if (!anyMissing) {
-        return false;
+        return plateauNormalized;
     }
+
+    std::vector<uint8_t> nativeZone0;
+    std::vector<uint8_t> nativeZone1;
+    if (nativePlateau != 0U) {
+        nativeZone0.resize(nativePixels);
+        nativeZone1.resize(nativePixels);
+        std::array<uint8_t, 256> z0Lut{};
+        std::array<uint8_t, 256> z1Lut{};
+        const uint32_t topSpan = 255U - nativePlateau;
+        for (uint32_t v = 0U; v < 256U; ++v) {
+            if (v >= nativePlateau) {
+                z0Lut[v] = 255U;
+                z1Lut[v] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255U, ((v - nativePlateau) * 255U + (topSpan >> 1U)) / topSpan));
+            } else {
+                z0Lut[v] = static_cast<uint8_t>(
+                    std::min<uint32_t>(255U, (v * 255U + (nativePlateau >> 1U)) / nativePlateau));
+                z1Lut[v] = 0U;
+            }
+        }
+        for (size_t i = 0U; i < nativePixels; ++i) {
+            const uint8_t a = nativeAlpha[i];
+            nativeZone0[i] = z0Lut[a];
+            nativeZone1[i] = z1Lut[a];
+        }
+    }
+    const float nativePlateauNorm = static_cast<float>(nativePlateau) * (1.0F / 255.0F);
+    const auto shapeUnitAlpha = [](float lin) noexcept -> float {
+        const float s = std::clamp((lin - 0.18F) / 0.64F, 0.0F, 1.0F);
+        const float smooth = s * s * (3.0F - 2.0F * s);
+        return std::clamp(lin * 0.30F + smooth * 0.70F, 0.0F, 1.0F);
+    };
 
     const bool alphaOnlyFormat = (nativeFormat == 8U || nativeFormat == 11U);
     const uint8_t alphaOnlyRgb =
@@ -309,10 +453,15 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                     }
                     const uint32_t hx = hdBlockX + dx;
                     const float fx = (static_cast<float>(hx) + 0.5F) * invSx - 0.5F;
-                    const float linA = sampleBilinear(nativeAlpha, fx, fy) * (1.0F / 255.0F);
-                    const float s = std::clamp((linA - 0.18F) / 0.64F, 0.0F, 1.0F);
-                    const float smooth = s * s * (3.0F - 2.0F * s);
-                    const float shapedA = std::clamp(linA * 0.30F + smooth * 0.70F, 0.0F, 1.0F);
+                    float shapedA = 0.0F;
+                    if (nativePlateau != 0U) {
+                        const float sh0 = shapeUnitAlpha(sampleBilinear(nativeZone0, fx, fy) * (1.0F / 255.0F));
+                        const float sh1 = shapeUnitAlpha(sampleBilinear(nativeZone1, fx, fy) * (1.0F / 255.0F));
+                        shapedA = std::clamp(sh0 * nativePlateauNorm + sh1 * (1.0F - nativePlateauNorm), 0.0F, 1.0F);
+                    } else {
+                        const float linA = sampleBilinear(nativeAlpha, fx, fy) * (1.0F / 255.0F);
+                        shapedA = shapeUnitAlpha(linA);
+                    }
                     const uint8_t outA =
                         static_cast<uint8_t>(std::clamp(static_cast<int>(shapedA * 255.0F + 0.5F), 0, 255));
                     if (outA == 0U) {
@@ -403,15 +552,18 @@ std::shared_ptr<AzaharTextureReplacement> ApplyDeferredAlphaAtlasPatch(
     const uint32_t bpp = pixelFormat == AzaharTexturePixelFormat::Rgba8
                              ? 4U
                              : (pixelFormat == AzaharTexturePixelFormat::Rg8LuminanceAlpha ? 2U : 1U);
+    const uint64_t updatedBaseBytes = static_cast<uint64_t>(base.Width) * base.Height * bpp;
+    const bool allowCompactUiMips =
+        base.UiTexture && pixelFormat != AzaharTexturePixelFormat::Rgba8 && updatedBaseBytes <= (8ULL << 20);
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    if (base.GenerateMipmaps && !base.UiTexture && (base.Width > 1U || base.Height > 1U)) {
-        constexpr uint32_t kMaxReplacementMipLevels = 12U;
+    if (base.GenerateMipmaps && (!base.UiTexture || allowCompactUiMips) && (base.Width > 1U || base.Height > 1U)) {
+        const uint32_t maxReplacementMipLevels = allowCompactUiMips ? 3U : 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData = pixelFormat == AzaharTexturePixelFormat::Rgba8 ? rgbaOut->data() : compactOut->data();
         uint32_t prevW = base.Width;
         uint32_t prevH = base.Height;
-        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < kMaxReplacementMipLevels) {
+        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < maxReplacementMipLevels) {
             const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
             std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);
@@ -2739,19 +2891,23 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         colorTransformRevision = ctAppliedRevision;
     }
 
+    const uint64_t curBaseBytes = static_cast<uint64_t>(curW) * curH * bpp;
+    const bool allowCompactUiMips =
+        uiTexture && pixelFormat != AzaharTexturePixelFormat::Rgba8 && curBaseBytes <= (8ULL << 20);
     std::shared_ptr<std::vector<std::vector<uint8_t>>> extraMips;
     std::shared_ptr<std::vector<std::vector<uint8_t>>> compactExtraMips;
-    // 2D UI textures are sampled near 1:1 with level-0 transparent-edge bleed;
-    // skip multi-level CPU mipmap chains so large UI atlases decode without
-    // stalling the background worker core.
-    if (generateMipmaps && !uiTexture && (curW > 1U || curH > 1U)) {
-        constexpr uint32_t kMaxReplacementMipLevels = 12U;
+    // Full-color 2D UI textures are sampled near 1:1 with level-0 transparent-edge
+    // bleed; skip deep RGBA8 mip chains on UI while allowing up to 3 compact levels
+    // (Mip0..2, <= 8 MiB base) on R8/RG8 font & mask sheets so minified dialogue
+    // text filters cleanly without aliasing.
+    if (generateMipmaps && (!uiTexture || allowCompactUiMips) && (curW > 1U || curH > 1U)) {
+        const uint32_t maxReplacementMipLevels = allowCompactUiMips ? 3U : 12U;
         auto mipsOut = std::make_shared<std::vector<std::vector<uint8_t>>>();
         const uint8_t* prevData =
             pixelFormat == AzaharTexturePixelFormat::Rgba8 ? pixels->data() : compactPixels->data();
         uint32_t prevW = curW;
         uint32_t prevH = curH;
-        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < kMaxReplacementMipLevels) {
+        while ((prevW > 1U || prevH > 1U) && (1U + mipsOut->size()) < maxReplacementMipLevels) {
             const uint32_t nextW = std::max<uint32_t>(1U, prevW >> 1U);
             const uint32_t nextH = std::max<uint32_t>(1U, prevH >> 1U);
             std::vector<uint8_t> mip(static_cast<size_t>(nextW) * nextH * bpp);

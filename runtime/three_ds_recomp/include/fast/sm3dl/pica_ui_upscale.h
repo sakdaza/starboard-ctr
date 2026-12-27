@@ -1513,7 +1513,48 @@ inline void UpscaleColorRgba8(std::span<const uint8_t> srcRgba8, uint32_t width,
                       repeatT ? PicaUiWrapMode::Repeat : PicaUiWrapMode::Clamp, out, mode);
 }
 
+// Detects a 2-zone bordered font/mask plane (background 0, outer border
+// plateau P in [96..176], foreground core ~255) via a 256-bin histogram.
+// Returns the peak level P in [96..176] when detected, or 0 otherwise.
+[[nodiscard]] inline uint32_t DetectTwoZoneBorderPeak(const uint8_t* plane, size_t count) noexcept {
+    if (plane == nullptr || count == 0U) {
+        return 0U;
+    }
+    std::array<uint32_t, 256> hist{};
+    for (size_t i = 0U; i < count; ++i) {
+        ++hist[plane[i]];
+    }
+    uint64_t brightSum = 0ULL;
+    for (uint32_t v = 238U; v <= 255U; ++v) {
+        brightSum += hist[v];
+    }
+    if (brightSum == 0ULL) {
+        return 0U;
+    }
+    uint32_t bestP = 0U;
+    uint32_t bestCount = 0U;
+    for (uint32_t p = 96U; p <= 176U; ++p) {
+        const uint32_t c = hist[p];
+        if (c == 0U || c <= bestCount) {
+            continue;
+        }
+        const uint64_t flankSum = static_cast<uint64_t>(hist[p - 17U]) + static_cast<uint64_t>(hist[p + 17U]);
+        // Require hist[P] >= 0.35 * sum(hist[238..255]) AND hist[P] >= 3.0 * avg(hist[P-17], hist[P+17]).
+        if (static_cast<uint64_t>(c) * 20ULL >= brightSum * 7ULL &&
+            static_cast<uint64_t>(c) * 2ULL >= flankSum * 3ULL) {
+            bestCount = c;
+            bestP = p;
+        }
+    }
+    return bestP;
+}
+
 } // namespace Detail
+
+// Public wrapper exposing 2-zone bordered font plateau detection for tests.
+[[nodiscard]] inline uint32_t DetectPicaUiTwoZoneBorderPeak(std::span<const uint8_t> plane) noexcept {
+    return Detail::DetectTwoZoneBorderPeak(plane.data(), plane.size());
+}
 
 // Upscale a decoded RGBA8 2D UI, font, or artwork texture using the
 // format-specialized pipeline for `nativeFormat` by `scale` (2 or 4).
@@ -1546,9 +1587,10 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
     out.Rgba8.clear();
 
     if (outFormat == PicaUiUpscaleFormat::R8Alpha || outFormat == PicaUiUpscaleFormat::R8Luminance) {
+        constexpr uint64_t kPicaUiMaxSingleChannelMipBytes = 12ULL << 20;
         const uint64_t baseBytes = static_cast<uint64_t>(outPixels);
         const uint64_t mip1Bytes = static_cast<uint64_t>(mip1W) * mip1H;
-        const bool genMip1 = outW >= 2U && outH >= 2U && (baseBytes + mip1Bytes) <= kPicaUiMaxOutputBytes;
+        const bool genMip1 = outW >= 2U && outH >= 2U && (baseBytes + mip1Bytes) <= kPicaUiMaxSingleChannelMipBytes;
         out.CompactPixels.resize(static_cast<size_t>(baseBytes));
         if (genMip1) {
             out.Mip1Width = mip1W;
@@ -1563,6 +1605,54 @@ inline bool UpscalePicaUiForFormat(std::span<const uint8_t> srcRgba8, uint8_t na
         const size_t chOffset = (outFormat == PicaUiUpscaleFormat::R8Alpha) ? 3U : 0U;
         for (size_t i = 0U; i < nativePixels; ++i) {
             plane[i] = srcRgba8[i * 4U + chOffset];
+        }
+        const uint32_t borderPeak =
+            (mode == PicaUiUpscaleMode::Ui) ? Detail::DetectTwoZoneBorderPeak(plane.data(), nativePixels) : 0U;
+        if (borderPeak != 0U) {
+            // Decompose 2-zone bordered font (0..P outer border, P..255 foreground
+            // core) into two independent full-range [0..255] planes so SDF contour
+            // reconstruction sharpens both outer border and inner stroke edges.
+            std::array<uint8_t, 256> zone0Lut{};
+            std::array<uint8_t, 256> zone1Lut{};
+            const uint32_t topSpan = 255U - borderPeak;
+            for (uint32_t v = 0U; v < 256U; ++v) {
+                if (v >= borderPeak) {
+                    zone0Lut[v] = 255U;
+                    zone1Lut[v] = static_cast<uint8_t>(
+                        std::min<uint32_t>(255U, ((v - borderPeak) * 255U + (topSpan >> 1U)) / topSpan));
+                } else {
+                    zone0Lut[v] = static_cast<uint8_t>(
+                        std::min<uint32_t>(255U, (v * 255U + (borderPeak >> 1U)) / borderPeak));
+                    zone1Lut[v] = 0U;
+                }
+            }
+            std::vector<uint8_t> zone0(nativePixels);
+            std::vector<uint8_t> zone1(nativePixels);
+            for (size_t i = 0U; i < nativePixels; ++i) {
+                const uint8_t s = plane[i];
+                zone0[i] = zone0Lut[s];
+                zone1[i] = zone1Lut[s];
+            }
+            std::vector<uint8_t> out0(outPixels);
+            std::vector<uint8_t> out1(outPixels);
+            Detail::UpscaleScalarContour(zone0.data(), width, height, scale, wrapS, wrapT, out0.data(), nullptr, mode);
+            Detail::UpscaleScalarContour(zone1.data(), width, height, scale, wrapS, wrapT, out1.data(), nullptr, mode);
+            const float w0 = static_cast<float>(borderPeak) * (1.0F / 255.0F);
+            const float w1 = static_cast<float>(topSpan) * (1.0F / 255.0F);
+            uint8_t* dstBase = out.CompactPixels.data();
+            for (size_t i = 0U; i < outPixels; ++i) {
+                const float combined = static_cast<float>(out0[i]) * w0 + static_cast<float>(out1[i]) * w1;
+                dstBase[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(combined)), 0, 255));
+            }
+            if (genMip1) {
+                for (uint32_t my = 0U; my < mip1H; ++my) {
+                    const uint8_t* r0 = dstBase + static_cast<size_t>(my * 2U) * outW;
+                    const uint8_t* r1 = r0 + outW;
+                    Detail::DownscaleMip1RowR8(r0, r1, mip1W,
+                                               out.Mip1Pixels.data() + static_cast<size_t>(my) * mip1W);
+                }
+            }
+            return true;
         }
         Detail::UpscaleScalarContour(plane.data(), width, height, scale, wrapS, wrapT, out.CompactPixels.data(),
                                      genMip1 ? out.Mip1Pixels.data() : nullptr, mode);

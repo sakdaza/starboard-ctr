@@ -157,19 +157,19 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
     if (!visualInterpolationEnabled) {
       drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 1.5;
       // Native 60 Hz titles: Deko3D already times the full scene + scanout tail
-      // (no 3 ms hidden GL swap overhead). Keep ~3.0 ms headroom on step-down
-      // (DownFraction=0.85 -> 13.67 ms raw GPU) while letting healthy ~10-12 ms
-      // 60 FPS frames climb cleanly back to 4.50x (1080p) / 3.00x (720p) instead
-      // of getting trapped at 2.50x by pipelined early_tail_late signals.
+      // (no 3 ms hidden GL swap overhead). Keep healthy 11.5-13.8 ms 1080p60
+      // frames locked at 4.50x (DownFraction=0.90 -> 14.50 ms raw GPU,
+      // TailLateGpuFloorFraction=0.88 -> 14.17 ms) instead of panic-shedding
+      // DRS down to 2.50x (600p).
       drsConfig.GpuBoundFraction = deko3dTiming ? 0.65 : 0.52;
-      drsConfig.DownFraction = deko3dTiming ? 0.85 : 0.80;
+      drsConfig.DownFraction = deko3dTiming ? 0.90 : 0.80;
       drsConfig.UpFraction = deko3dTiming ? 0.80 : 0.72;
       drsConfig.DownAfter = 2U;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.94;
       drsConfig.SevereDownFraction = 1.05;
       drsConfig.TailLateImmediateAboveDown = true;
-      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.78 : 0.0;
+      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.88 : 0.0;
     } else {
       // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
       // scanout tail (no 3 ms hidden GL swap overhead). Keep normal stages at

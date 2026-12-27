@@ -254,6 +254,7 @@ struct PicaDisplay {
     bool Saw3dDraws = false;
     bool FxaaApplied = false;
     bool MsaaResolved = false;
+    uint8_t MsaaSamples = 1U;
     // Always false for shared-slab mDisplays; mirrors source->HwCompressed on
     // the transient direct-scanout view so RenderPicaBloom upgrades its barrier.
     bool HwCompressed = false;

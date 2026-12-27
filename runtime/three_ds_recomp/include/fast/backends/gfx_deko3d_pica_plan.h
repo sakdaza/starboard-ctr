@@ -212,10 +212,11 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     return key;
 }
 
-// Clamps negative guest fragment_uniforms.texture_lod_bias[slot] lanes to 0.0F
-// for texture slots (bits 0..2) bound to multi-level HD pack replacements.
-// Native 3DS textures (bit == 0) remain untouched. Returns true iff any lane
-// changed and writes the 4 resulting float lanes to patchedOut.
+// Clamps non-zero guest fragment_uniforms.texture_lod_bias[slot] lanes (both
+// negative sharpen and positive blur authored for low-res native 3DS textures)
+// to 0.0F for texture slots (bits 0..2) bound to multi-level HD pack
+// replacements. Native 3DS textures (bit == 0) remain untouched. Returns true
+// iff any lane changed and writes the 4 resulting float lanes to patchedOut.
 [[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
     std::span<const uint8_t> fragmentUniformBytes, uint8_t multiLevelReplacementMask,
     std::array<float, 4>& patchedOut) noexcept {
@@ -229,7 +230,7 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     std::memcpy(patchedOut.data(), fragmentUniformBytes.data() + kOffset, sizeof(patchedOut));
     bool changed = false;
     for (size_t slot = 0U; slot < 3U; ++slot) {
-        if ((multiLevelReplacementMask & (1U << slot)) != 0U && patchedOut[slot] < 0.0F) {
+        if ((multiLevelReplacementMask & (1U << slot)) != 0U && patchedOut[slot] != 0.0F) {
             patchedOut[slot] = 0.0F;
             changed = true;
         }
@@ -800,11 +801,13 @@ enum class DirtyTilePackGateDecision : uint8_t {
     if (ctx.HasActiveDirtySlot) {
         return DirtyTilePackGateDecision::EnterDirtyTileDirect;
     }
-    if (!ctx.PackActive || ctx.HasSubTileRules) {
+    if (!ctx.PackActive) {
         return DirtyTilePackGateDecision::EnterDirtyTileDirect;
     }
     if (!ctx.PackIndexReady) {
-        return DirtyTilePackGateDecision::FallbackStandardPackPath;
+        return ctx.HasSubTileRules
+                   ? DirtyTilePackGateDecision::EnterDirtyTileDirect
+                   : DirtyTilePackGateDecision::FallbackStandardPackPath;
     }
     if (!ctx.PackHasIndexedTextures || !ctx.PackMayHaveAnyTexture || ctx.QuarantineSkipsLookup) {
         return DirtyTilePackGateDecision::EnterDirtyTileDirect;
@@ -812,7 +815,7 @@ enum class DirtyTilePackGateDecision : uint8_t {
     if (ctx.PackModernOnly) {
         return DirtyTilePackGateDecision::ProbeModernThenDirtyTile;
     }
-    if (ctx.IsLargeUnmipmappedAtlas || ctx.AddrSeenMutating) {
+    if (ctx.IsLargeUnmipmappedAtlas || ctx.AddrSeenMutating || ctx.HasSubTileRules) {
         return DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe;
     }
     return DirtyTilePackGateDecision::FallbackStandardPackPath;
@@ -3263,11 +3266,9 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
 
 // Target upscale factor for GPU single-pass xBRZ Freescale:
 // - Textures <= 512x512 always upscale 4x (max 2048x2048 = 16 MiB).
-// - Dirty-tile-eligible dynamic atlases (e.g. 1024x1024 unmipmapped atlases
-//   using incremental dirty-tile updates + progressive band-sliced full
-//   refresh) use full 4x (4096x4096 = 64 MiB) in BOTH docked AND handheld
-//   because incremental dirty-tile updates shade ~0.3% of pixels (~0.4 ms
-//   even on 307 MHz handheld) and progressive bands eliminate area-entry spikes.
+// - Dirty-tile-eligible dynamic atlases >= 1024px cap at 2x (max 2048x2048 =
+//   16 MiB instead of 4096x4096 = 64 MiB) for 4x lower Tegra X1 L2/DRAM
+//   bandwidth while preserving crisp xBRZ vector edges at 1080p.
 // - Non-dirty-tile > 512 textures remain 4x docked / 2x handheld.
 [[nodiscard]] constexpr uint32_t ResolveGpuScaleForceFactor(uint32_t width, uint32_t height, bool docked,
                                                             uint32_t configOverride = 0U,
@@ -3279,7 +3280,7 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
         return 4U;
     }
     if (dirtyTileEligible) {
-        return 4U;
+        return (width >= 1024U || height >= 1024U) ? 2U : 4U;
     }
     return docked ? 4U : 2U;
 }

@@ -311,7 +311,7 @@ void main() {
                                     max(abs(E.a - G.a), abs(E.a - I.a))))
                           : 0.0;
     float contrast = max(maxD, maxAlphaD * 2.0);
-    float edgeWeight = max(smoothstep(0.08, 0.25, contrast),
+    float edgeWeight = max(smoothstep(0.03, 0.11, contrast),
                            maxBlendRatio * smoothstep(0.04, 0.14, contrast));
     resPm = mix(bilinPm, resPm, edgeWeight);
 

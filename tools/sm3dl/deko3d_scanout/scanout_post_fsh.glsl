@@ -271,13 +271,14 @@ void main() {
             // Unified FXAA 3.11 Quality perpendicular edge-span smoothing:
             // - On 1x targets (doFxaa): full strength (1.0) perpendicular span
             //   search plus optional subpixel smoothing capped by pica_post10.y.
-            // - On MSAA targets (doEdgeAa): pure silhouette-only edge smoothing
-            //   (subpix = 0.0) scaled by pica_post10.x so interior texture
+            // - On MSAA targets (doEdgeAa): silhouette edge smoothing scaled by
+            //   pica_post10.x, with mild subpixel smoothing (pica_post10.y = 0.15)
+            //   only on 2x MSAA (0.0 on 4x/8x MSAA) so 4x interior texture
             //   details stay untouched.
             // Precompute subpixOffset before the span walk so all 8 neighbor
             // scalars and edgeRange die before the loop (saving ~8 GPRs -> 75% occ).
             float subpixOffset = 0.0;
-            if (doFxaa && pica_post10.y > 0.0) {
+            if (pica_post10.y > 0.0) {
                 float kAvg = (2.0 * (kN + kS + kW + kE) + (kNW + kNE + kSW + kSE)) * (1.0 / 12.0);
                 float subpix = clamp(abs(kAvg - kM) / max(edgeRange, 0.0625), 0.0, 1.0);
                 float subpixSmooth = (-2.0 * subpix + 3.0) * subpix * subpix;
@@ -330,7 +331,7 @@ void main() {
             float spanLen = dstN + dstP;
             float nearEnd = (dstN < dstP) ? endN : endP;
             bool goodSpan = ((kM - kLocalAvg) < 0.0) != (nearEnd < 0.0);
-            float minSpan = doFxaa ? 2.0 : 3.0;
+            float minSpan = 2.0;
             float pixelOffset = (goodSpan && spanLen >= minSpan)
                                     ? max(0.0, 0.5 - min(dstN, dstP) / spanLen)
                                     : 0.0;
@@ -339,7 +340,7 @@ void main() {
             if (finalOffset > 0.0) {
                 color = SampleClamped(baseUv + normalStep * (finalOffset * aaStrength)).rgb;
             }
-            if (!doFxaa && goodSpan && spanLen >= 3.0) {
+            if (!doFxaa && goodSpan && spanLen >= 2.0) {
                 casDelta *= (1.0 - pica_post10.x);
             }
         }

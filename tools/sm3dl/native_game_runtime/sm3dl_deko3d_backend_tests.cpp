@@ -496,18 +496,24 @@ void TestSamplerAndTextureKeys() {
     // Native-only draw (mask 0): untouched.
     Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x0U, patched),
             "native texture draw must not modify fragment_uniforms.texture_lod_bias");
-    // Only slot 1 is a multi-level HD replacement (positive bias +0.75): untouched.
-    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x2U, patched),
-            "positive guest bias on multi-level replacement does not trigger negative clamp");
+    // Slot 1 is a multi-level HD replacement with positive guest blur bias (+0.75):
+    // clamped to 0.0 so positive guest blur cannot push 4K HD mip chains down a blurry mip.
+    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x2U, patched) &&
+                patched[0] == -1.5F && patched[1] == 0.0F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "positive guest bias on multi-level replacement must clamp to 0.0 while native slots stay intact");
     // Slot 0 is multi-level HD replacement (negative -1.5), slot 2 is native (-0.5):
     // clamps slot 0 to 0.0 while leaving slot 1 (+0.75) and native slot 2 (-0.5) intact.
     Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x1U, patched) &&
                 patched[0] == 0.0F && patched[1] == 0.75F && patched[2] == -0.5F && patched[3] == 0.0F,
             "ClampPicaReplacementFragmentLodBias must zero negative bias strictly on multi-level HD replacement slots");
-    // Both slots 0 and 2 are multi-level HD replacements: clamps both to 0.0.
-    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x5U, patched) &&
-                patched[0] == 0.0F && patched[1] == 0.75F && patched[2] == 0.0F && patched[3] == 0.0F,
-            "ClampPicaReplacementFragmentLodBias must zero all masked negative slots");
+    // All 3 slots are multi-level HD replacements: clamps negative and positive biases to 0.0.
+    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x7U, patched) &&
+                patched[0] == 0.0F && patched[1] == 0.0F && patched[2] == 0.0F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias must zero all masked non-zero slots");
+    // Already-zero replacement slot returns false (no redundant UBO patch).
+    std::vector<uint8_t> zeroBiasUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(zeroBiasUbo, 0x7U, patched),
+            "ClampPicaReplacementFragmentLodBias returns false when masked slots are already 0.0");
   }
   // Anisotropic filtering: filtered mipmapped samplers only.
   Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, Fast::Deko3d::kPicaDefaultMaxAnisotropy) == 8.0F &&
@@ -3986,14 +3992,14 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
   const auto worldLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 0U);
   const auto world4kLim = ResolveSwitchTexturePackLimits(false, 256U, 256U, 2048U);
   const auto world512Lim = ResolveSwitchTexturePackLimits(false, 128U, 128U, 512U);
-  Require(uiLim.MaxDimension == 2048U && uiLim.MaxBytes == (8ULL << 20) &&
+  Require(uiLim.MaxDimension == 2048U && uiLim.MaxBytes == (16ULL << 20) &&
               uiLim.UiKeepMaxBytes == (16ULL << 20) && uiLim.UiKeepScale == 4U &&
-              panoLim.MaxDimension == 2048U && panoLim.MaxBytes == (8ULL << 20) &&
-              unknownLim.MaxDimension == 2048U && unknownLim.MaxBytes == (8ULL << 20) &&
+              panoLim.MaxDimension == 2048U && panoLim.MaxBytes == (16ULL << 20) &&
+              unknownLim.MaxDimension == 2048U && unknownLim.MaxBytes == (16ULL << 20) &&
               worldLim.MaxDimension == 1024U && worldLim.MaxBytes == (4ULL << 20) &&
               world4kLim.MaxDimension == 2048U && world4kLim.MaxBytes == (16ULL << 20) &&
               world512Lim.MaxDimension == 512U && world512Lim.MaxBytes == (1ULL << 20),
-          "ResolveSwitchTexturePackLimits preserves 1080p UI/panoramas, 16 MiB for explicit 2048px world override, and 1024px default");
+          "ResolveSwitchTexturePackLimits preserves 2048px/16 MiB for UI/panoramas/explicit 2048px world and 1024px default");
 }
 
 void TestHalfResAoAndNonLcdTransferSkip() {
@@ -4607,11 +4613,13 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               ResolveGpuScaleForceFactor(1024U, 1024U, false) == 2U &&
               ResolveGpuScaleForceFactor(512U, 1024U, false) == 2U,
           "non-dirty-tile >512 textures resolve to 4x docked and 2x handheld");
-  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true, 0U, /*dirtyTileEligible=*/true) == 4U &&
-              ResolveGpuScaleForceFactor(1024U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
-              ResolveGpuScaleForceFactor(1024U, 512U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
-              ResolveGpuScaleForceFactor(1024U, 1024U, false, 2U, /*dirtyTileEligible=*/true) == 2U,
-          "dirty-tile-eligible dynamic atlases resolve to full 4x (4096x4096) in both docked and handheld unless overridden");
+  Require(ResolveGpuScaleForceFactor(1024U, 1024U, true, 0U, /*dirtyTileEligible=*/true) == 2U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 2U &&
+              ResolveGpuScaleForceFactor(1024U, 512U, true, 0U, /*dirtyTileEligible=*/true) == 2U &&
+              ResolveGpuScaleForceFactor(512U, 1024U, false, 0U, /*dirtyTileEligible=*/true) == 2U &&
+              ResolveGpuScaleForceFactor(512U, 512U, false, 0U, /*dirtyTileEligible=*/true) == 4U &&
+              ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U, /*dirtyTileEligible=*/true) == 4U,
+          "dirty-tile dynamic atlases >= 1024px cap at 2x (2048x2048, 16 MiB) unless explicitly overridden");
   Require(ResolveGpuScaleForceFactor(1024U, 1024U, false, 4U) == 4U &&
               ResolveGpuScaleForceFactor(128U, 128U, true, 2U) == 2U,
           "explicit config/gpu_scaleforce_scale overrides automatic docked/handheld scale");
@@ -5134,13 +5142,13 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
 
         const DirtyTilePackGateDecision decision = PlanDirtyTileAtlasPackGate(ctx);
         if (f == 0U) {
-          Require(decision == (hasSubTileRules ? DirtyTilePackGateDecision::EnterDirtyTileDirect
-                                               : DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe),
-                  "Frame 0 of a large unmipmapped atlas enters dirty-tile immediately without 6-frame burn");
-          if (decision == DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe) {
-            ++coldProbesExecuted;
-            quarantine.QuarantineImmediate(qKey, contentHash, f);
-          }
+          // Even when sub-tile rules exist, if the pack has full-atlas candidates
+          // (PackMayHaveAnyTexture=true) Frame 0 runs a single cold probe so a
+          // matching full-atlas HD replacement is never blocked.
+          Require(decision == DirtyTilePackGateDecision::EnterDirtyTileWithColdProbe,
+                  "Frame 0 of a large unmipmapped atlas enters dirty-tile with 1 cold probe when pack may match");
+          ++coldProbesExecuted;
+          quarantine.QuarantineImmediate(qKey, contentHash, f);
           const auto slotDec = pool.Acquire(dynKey, contentHash, 0U, wrapClamp, f, 4096U, 4096U, kAtlasBytes);
           Require(slotDec.Action == PicaScaleForceSlotAction::AllocateNew && slotDec.SlotIndex == 0U,
                   "Frame 0 allocates dynamic 4096x4096 slot cleanly");
@@ -5162,9 +5170,29 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
                   "mutating frames 1..1000 reuse slot in place with intact LastRawValid");
         }
       }
-      Require(coldProbesExecuted == (hasSubTileRules ? 0U : 1U) && fallbackFullPathCount == 0U &&
+      Require(coldProbesExecuted == 1U && fallbackFullPathCount == 0U &&
                   fullAtlasRefreshesAfterFrame0 == 0U && lastRawWipesAfterFrame0 == 0U,
               "1000-frame dynamic atlas run performs at most 1 cold probe on Frame 0, zero fallbacks, zero wipes, and zero periodic full passes");
+    }
+
+    // Sub-tile-ruled atlas with NO full-atlas pack candidates skips probe completely;
+    // with modern-only full-atlas candidates, runs ProbeModernThenDirtyTile.
+    {
+      DirtyTilePackGateContext subOnly{};
+      subOnly.PackActive = true;
+      subOnly.PackIndexReady = true;
+      subOnly.PackHasIndexedTextures = true;
+      subOnly.PackMayHaveAnyTexture = false;
+      subOnly.HasSubTileRules = true;
+      subOnly.IsLargeUnmipmappedAtlas = true;
+      Require(PlanDirtyTileAtlasPackGate(subOnly) == DirtyTilePackGateDecision::EnterDirtyTileDirect,
+              "sub-tile-ruled atlas with no full-atlas pack match enters dirty-tile directly");
+
+      DirtyTilePackGateContext subWithFullModern = subOnly;
+      subWithFullModern.PackMayHaveAnyTexture = true;
+      subWithFullModern.PackModernOnly = true;
+      Require(PlanDirtyTileAtlasPackGate(subWithFullModern) == DirtyTilePackGateDecision::ProbeModernThenDirtyTile,
+              "sub-tile-ruled atlas with matching modern full-atlas candidate probes modern pack first");
     }
   }
 
@@ -5938,8 +5966,21 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
         PlanPicaScanoutUv(false, 1080U, 1920U, 1080U, 1920U, 0U, 0U, 0U, 0U, 0U, 0U);
     PicaScanoutPostParams msaaPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
     EnablePicaScanoutPostEdgeAa(msaaPost, parsedEdge, 4U);
-    Require(msaaPost.Fxaa == 0.0F && std::fabs(msaaPost.EdgeAa - 0.85F) < 1e-6F,
-            "EnablePicaScanoutPostEdgeAa activates edgeaa on MSAA targets when full FXAA is disabled");
+    Require(msaaPost.Fxaa == 0.0F && std::fabs(msaaPost.EdgeAa - 0.85F) < 1e-6F &&
+                std::fabs(msaaPost.FxaaSubpix) < 1e-6F,
+            "EnablePicaScanoutPostEdgeAa activates edgeaa with subpix=0 on 4x MSAA targets");
+
+    PicaScanoutPostParams msaa2xPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(msaa2xPost, parsedEdge, 2U);
+    Require(msaa2xPost.Fxaa == 0.0F && std::fabs(msaa2xPost.EdgeAa - 0.85F) < 1e-6F &&
+                std::fabs(msaa2xPost.FxaaSubpix - 0.15F) < 1e-6F,
+            "EnablePicaScanoutPostEdgeAa activates mild subpix=0.15 on 2x MSAA targets");
+
+    PicaScanoutPostParams msaa8xPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(msaa8xPost, parsedEdge, 8U);
+    Require(msaa8xPost.Fxaa == 0.0F && std::fabs(msaa8xPost.EdgeAa - 0.85F) < 1e-6F &&
+                std::fabs(msaa8xPost.FxaaSubpix) < 1e-6F,
+            "EnablePicaScanoutPostEdgeAa keeps subpix=0 on 8x MSAA targets");
 
     PicaScanoutPostParams oneXPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
     EnablePicaScanoutPostEdgeAa(oneXPost, parsedEdge, 1U);

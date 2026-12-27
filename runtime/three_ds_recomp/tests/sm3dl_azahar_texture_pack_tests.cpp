@@ -17,6 +17,11 @@
 
 namespace {
 
+void WriteTextFile(const std::filesystem::path& path, std::string_view contents) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+}
+
 class Sm3dlAzaharTexturePackTest : public testing::Test {
   protected:
     void SetUp() override {
@@ -3248,18 +3253,20 @@ TEST_F(Sm3dlAzaharTexturePackTest, Switch1080pTextureLimitsAndConfigParsing) {
     EXPECT_EQ(ParseAzaharTextureMaxDimension("8192"), 4096U);
     EXPECT_EQ(ParseAzaharTextureMaxDimension("invalid"), 0U);
 
-    // 2D UI artwork keeps full 2048px / 8 MiB (16 MiB UI keep) budget even if world cap is lowered.
+    // 2D UI artwork keeps full 2048px / 16 MiB budget even if world cap is lowered.
     const auto uiDefault = ResolveSwitchTexturePackLimits(true, 128U, 128U, 0U);
     EXPECT_EQ(uiDefault.MaxDimension, 2048U);
-    EXPECT_EQ(uiDefault.MaxBytes, 8ULL << 20);
+    EXPECT_EQ(uiDefault.MaxBytes, 16ULL << 20);
     EXPECT_EQ(uiDefault.UiKeepMaxBytes, 16ULL << 20);
     EXPECT_EQ(uiDefault.UiKeepScale, 4U);
     EXPECT_EQ(ResolveSwitchTexturePackLimits(true, 128U, 128U, 512U).MaxDimension, 2048U);
 
-    // Large native panoramas/maps (>= 512px) keep full 2048px / 8 MiB budget.
+    // Large native panoramas/maps (>= 512px) keep full 2048px / 16 MiB budget so
+    // square 2048x2048 RGBA8 HD replacements (16 MiB) are not halved to 1024px.
     const auto largeNative = ResolveSwitchTexturePackLimits(false, 512U, 256U, 0U);
     EXPECT_EQ(largeNative.MaxDimension, 2048U);
-    EXPECT_EQ(largeNative.MaxBytes, 8ULL << 20);
+    EXPECT_EQ(largeNative.MaxBytes, 16ULL << 20);
+    EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 4U, false, 512U, 512U, largeNative));
     EXPECT_EQ(ResolveSwitchTexturePackLimits(false, 256U, 512U, 0U).MaxDimension, 2048U);
 
     // Unknown native dimensions stay conservative (2048px) unless explicitly capped.
@@ -4063,4 +4070,169 @@ TEST_F(Sm3dlAzaharTexturePackTest, BoundedWaitForPendingLoadsDrainsCleanlyAndNev
     EXPECT_FALSE(rt.HasPendingLoads());
     EXPECT_EQ(rt.PollQueued(hashA).State, AzaharTextureResolveState::Ready);
     EXPECT_EQ(rt.PollQueued(hashB).State, AzaharTextureResolveState::Ready);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, NormalizesTwoZoneBorderedFontPlateauAndGeneratesCompactUiMips) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "two_zone_font_plateau";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"name":"TwoZoneFont","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    constexpr uint16_t kW = 32U;
+    constexpr uint16_t kH = 32U;
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) | ((y & 2U) << 2U) | ((x & 4U) << 2U) |
+               ((y & 4U) << 3U);
+    };
+    const auto encodeA4 = [&](const std::vector<uint8_t>& plane) {
+        std::vector<uint8_t> out((kW * kH) / 2U, 0U);
+        const uint32_t tilesX = kW / 8U;
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const uint32_t px = ((y / 8U) * tilesX + (x / 8U)) * 64U + morton8(x & 7U, y & 7U);
+                const uint8_t nib = static_cast<uint8_t>((plane[static_cast<size_t>(y) * kW + x] + 8U) / 17U) & 0x0FU;
+                uint8_t& byte = out[px >> 1U];
+                if ((px & 1U) != 0U) {
+                    byte = static_cast<uint8_t>((byte & 0x0FU) | (nib << 4U));
+                } else {
+                    byte = static_cast<uint8_t>((byte & 0xF0U) | nib);
+                }
+            }
+        }
+        return out;
+    };
+
+    // 1. Native 2-zone A4 font (P_native = 136, core = 255) with two bordered glyphs:
+    //    Glyph A [2..13, 2..13] present in HD pack at mismatched P_hd = 179
+    //    Glyph B [18..29, 18..29] omitted in HD pack (restored with 2-zone shaping around P_native=136)
+    std::vector<uint8_t> nativePlane(kW * kH, 0U);
+    for (uint32_t y = 2U; y < 14U; ++y) {
+        for (uint32_t x = 2U; x < 14U; ++x) {
+            const bool core = (x >= 5U && x < 11U && y >= 5U && y < 11U);
+            nativePlane[static_cast<size_t>(y) * kW + x] = core ? 255U : 136U;
+        }
+    }
+    for (uint32_t y = 18U; y < 30U; ++y) {
+        for (uint32_t x = 18U; x < 30U; ++x) {
+            const bool core = (x >= 21U && x < 27U && y >= 21U && y < 27U);
+            nativePlane[static_cast<size_t>(y) * kW + x] = core ? 255U : 136U;
+        }
+    }
+    const std::vector<uint8_t> nativeA4 = encodeA4(nativePlane);
+    const uint64_t hashTwoZone = AzaharCityHash64(nativeA4);
+
+    constexpr uint32_t kHdW = 64U;
+    constexpr uint32_t kHdH = 64U;
+    std::vector<uint8_t> hdRgba(kHdW * kHdH * 4U, 0U);
+    for (uint32_t y = 4U; y < 28U; ++y) {
+        for (uint32_t x = 4U; x < 28U; ++x) {
+            const bool core = (x >= 10U && x < 22U && y >= 10U && y < 22U);
+            hdRgba[(static_cast<size_t>(y) * kHdW + x) * 4U + 3U] = core ? 255U : 179U;
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hashTwoZone, 11U, 0U), kHdW, kHdH, hdRgba);
+
+    // 2. Second atlas where ALL glyphs are present in HD pack at P_hd=179 (tests
+    //    deferred boot-prewarm plateau normalization when zero glyphs are missing).
+    std::vector<uint8_t> nativeAllPresentPlane(kW * kH, 0U);
+    for (uint32_t y = 4U; y < 24U; ++y) {
+        for (uint32_t x = 4U; x < 24U; ++x) {
+            const bool core = (x >= 9U && x < 19U && y >= 9U && y < 19U);
+            nativeAllPresentPlane[static_cast<size_t>(y) * kW + x] = core ? 255U : 136U;
+        }
+    }
+    const std::vector<uint8_t> nativeAllPresentA4 = encodeA4(nativeAllPresentPlane);
+    const uint64_t hashDeferred = AzaharCityHash64(nativeAllPresentA4);
+    std::vector<uint8_t> hdDeferredRgba(kHdW * kHdH * 4U, 0U);
+    for (uint32_t y = 8U; y < 48U; ++y) {
+        for (uint32_t x = 8U; x < 48U; ++x) {
+            const bool core = (x >= 18U && x < 38U && y >= 18U && y < 38U);
+            hdDeferredRgba[(static_cast<size_t>(y) * kHdW + x) * 4U + 3U] = core ? 255U : 179U;
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hashDeferred, 11U, 0U),
+                          kHdW, kHdH, hdDeferredRgba);
+
+    // 3. Standard 1-zone A4 font (no border plateau) must stay 100% invariant.
+    std::vector<uint8_t> nativeOneZonePlane(kW * kH, 0U);
+    for (uint32_t y = 4U; y < 24U; ++y) {
+        for (uint32_t x = 4U; x < 24U; ++x) {
+            nativeOneZonePlane[static_cast<size_t>(y) * kW + x] = 255U;
+        }
+    }
+    const std::vector<uint8_t> nativeOneZoneA4 = encodeA4(nativeOneZonePlane);
+    const uint64_t hashOneZone = AzaharCityHash64(nativeOneZoneA4);
+    std::vector<uint8_t> hdOneZoneRgba(kHdW * kHdH * 4U, 0U);
+    for (uint32_t y = 8U; y < 48U; ++y) {
+        for (uint32_t x = 8U; x < 48U; ++x) {
+            const bool core = (x >= 18U && x < 38U && y >= 18U && y < 38U);
+            hdOneZoneRgba[(static_cast<size_t>(y) * kHdW + x) * 4U + 3U] = core ? 255U : 179U;
+        }
+    }
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hashOneZone, 11U, 0U),
+                          kHdW, kHdH, hdOneZoneRgba);
+
+    AzaharTexturePackRuntime rt;
+    const std::array<AzaharBootPrewarmSeed, 1> seeds{{
+        {.Hash = hashDeferred, .UseNewHash = true, .Width = kW, .Height = kH, .NativeFormat = 11U, .UiTexture = true, .Blocking = true},
+    }};
+    rt.SetBootPrewarmSeeds(seeds);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    // Direct UI decode of 2-zone font: normalizes 179 -> 136, restores missing 2-zone glyph,
+    // and generates compact UI mip chain (Mip0..2 -> MipLevelCount == 3).
+    const auto repl = rt.ResolveAndMaybeDump({
+        .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+        .NativeBytes = nativeA4, .UiTexture = true,
+    });
+    ASSERT_NE(repl, nullptr);
+    EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(repl->MipLevelCount(), 3U);
+    const auto base = repl->BasePixelSpan();
+    EXPECT_EQ(base[static_cast<size_t>(6U) * kHdW + 6U], 136U);   // Glyph A border remapped 179 -> 136
+    EXPECT_EQ(base[static_cast<size_t>(16U) * kHdW + 16U], 255U); // Glyph A core stays 255
+    EXPECT_EQ(base[static_cast<size_t>(38U) * kHdW + 38U], 136U); // Restored Glyph B border stays exact 136
+    EXPECT_EQ(base[static_cast<size_t>(48U) * kHdW + 48U], 255U); // Restored Glyph B core stays 255
+    EXPECT_EQ(base[0U], 0U);
+
+    // Deferred boot-prewarm atlas (zero missing glyphs) queues async patch job
+    // on first ResolveOrQueue with nativeBytes; once drained, plateau
+    // normalization (179 -> 136) and compact UI mips (Mip0..2) are applied!
+    const auto deferredFirst = rt.ResolveOrQueue({
+        .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+        .NativeBytes = nativeAllPresentA4, .UiTexture = true, .SyncWaitMs = 1000U,
+    });
+    ASSERT_EQ(deferredFirst.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(deferredFirst.Replacement, nullptr);
+    EXPECT_TRUE(deferredFirst.Replacement->PendingAlphaGlyphPatch);
+    rt.WaitForPendingLoads();
+    const auto deferredRepl = rt.PollQueued(hashDeferred);
+    ASSERT_EQ(deferredRepl.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(deferredRepl.Replacement, nullptr);
+    EXPECT_FALSE(deferredRepl.Replacement->PendingAlphaGlyphPatch);
+    EXPECT_NE(deferredRepl.Replacement->SourceId, deferredFirst.Replacement->SourceId);
+    EXPECT_EQ(deferredRepl.Replacement->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(deferredRepl.Replacement->MipLevelCount(), 3U);
+    const auto defBase = deferredRepl.Replacement->BasePixelSpan();
+    EXPECT_EQ(defBase[static_cast<size_t>(10U) * kHdW + 10U], 136U);
+    EXPECT_EQ(defBase[static_cast<size_t>(28U) * kHdW + 28U], 255U);
+
+    // Standard 1-zone native font: HD mid-gray (179) must remain 100% untouched.
+    const auto oneZoneRepl = rt.ResolveAndMaybeDump({
+        .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+        .NativeBytes = nativeOneZoneA4, .UiTexture = true,
+    });
+    ASSERT_NE(oneZoneRepl, nullptr);
+    EXPECT_EQ(oneZoneRepl->Format, AzaharTexturePixelFormat::R8Alpha);
+    EXPECT_EQ(oneZoneRepl->MipLevelCount(), 3U);
+    const auto oneBase = oneZoneRepl->BasePixelSpan();
+    EXPECT_EQ(oneBase[static_cast<size_t>(10U) * kHdW + 10U], 179U);
+    EXPECT_EQ(oneBase[static_cast<size_t>(28U) * kHdW + 28U], 255U);
 }

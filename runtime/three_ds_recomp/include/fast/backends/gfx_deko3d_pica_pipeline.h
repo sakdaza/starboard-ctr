@@ -2222,14 +2222,16 @@ inline void EnablePicaScanoutPostDepthCas(PicaScanoutPostParams& params, const P
     params.CasFarRef = tuning.AoFar > 0.0F ? tuning.AoFar : kPicaAoFarFade;
 }
 
-// Enables pure edge-only silhouette post-AA (subpix=0) and silhouette CAS
-// attenuation on hardware MSAA targets (msaaSamples > 1) when tuning.EdgeAa > 0.
+// Enables silhouette post-AA and silhouette CAS attenuation on hardware MSAA
+// targets (msaaSamples > 1) when tuning.EdgeAa > 0. Applies mild subpixel
+// smoothing (0.15) on 2x MSAA only; 4x/8x MSAA keeps subpix=0.0.
 inline void EnablePicaScanoutPostEdgeAa(PicaScanoutPostParams& params, const PicaPostTuning& tuning,
                                         uint8_t msaaSamples) noexcept {
     if (msaaSamples <= 1U || params.Fxaa != 0.0F || !(tuning.EdgeAa > 0.0F)) {
         return;
     }
     params.EdgeAa = std::clamp(tuning.EdgeAa, 0.0F, 1.0F);
+    params.FxaaSubpix = (msaaSamples == 2U) ? 0.15F : 0.0F;
 }
 
 // CPU reference of the AO's distance fade in scanout_post_fsh.glsl (CreaseAo):

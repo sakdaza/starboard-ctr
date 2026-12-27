@@ -565,6 +565,17 @@ std::string LocalizeSubPageSummary(const State& state, std::string_view key,
     if (key == "subpage_controls_tuning") {
         return TranslateUiDynamic(FormatControlsTuningSubPageSummary(state.TheMenu), uiLang);
     }
+    if (key == "subpage_performance") {
+        const std::string summary = FormatPerformanceSubPageSummary(state.TheMenu);
+        if (summary == "Auto") {
+            return std::string(TranslateUiView("Auto", uiLang));
+        }
+        constexpr std::string_view kAutoPrefix = "Auto / ";
+        if (summary.rfind(kAutoPrefix, 0U) == 0U) {
+            return std::string(TranslateUiView("Auto", uiLang)) + summary.substr(4U);
+        }
+        return summary;
+    }
     if (key == "subpage_updates") {
         if (outBadgeDot != nullptr) *outBadgeDot = (updateAvailable || restartReady);
         return std::string(TranslateUiView(
@@ -2626,9 +2637,6 @@ void DrawMenuImpl(State& state, float width, float height) {
             note = state.DockedMode
                        ? "Adjust on-screen HUD size (docked mode)"
                        : "Adjust on-screen HUD size (handheld mode)";
-        }
-        if (rows[selected].Key == "deko3d_msaa") {
-            note = Deko3dMsaaFooterNote(rows[selected].Current);
         }
         if (rows[selected].Key == "code_patch_enabled") {
             if (rows[selected].Current != rows[selected].Configured) {

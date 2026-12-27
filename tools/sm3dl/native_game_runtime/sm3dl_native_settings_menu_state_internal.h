@@ -306,6 +306,8 @@ struct State {
     bool HideHud = false;
     uint32_t DistanceFogPercent = 100U;
     uint8_t HdTextureScaleShift = 0U;
+    std::atomic<uint8_t> HandheldGpuMode{static_cast<uint8_t>(Sm3dlNativeGame::HandheldGpuMode::Auto)};
+    std::atomic<uint8_t> HandheldRamMode{static_cast<uint8_t>(Sm3dlNativeGame::HandheldRamMode::Auto)};
     bool DockedMode = true;
     int HudScaleHandheldIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
     int HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);

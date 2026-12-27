@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ctr_gateway_cheats.h"
+#include "ctr_handheld_clocks.h"
 #include "ctr_single_screen_layout.h"
 #include "sm3dl_game_language.h"
 #include "starboard_cutscene_skip.h"
@@ -173,6 +174,9 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] uint32_t DistanceFogPercent();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
 [[nodiscard]] uint8_t HdTextureScaleShift();
+// Live Switch official Horizon OS handheld clock profile modes (lock-free, safe from render thread).
+[[nodiscard]] Sm3dlNativeGame::HandheldGpuMode HandheldGpuModeSetting() noexcept;
+[[nodiscard]] Sm3dlNativeGame::HandheldRamMode HandheldRamModeSetting() noexcept;
 // Quick savestate controller shortcuts (L3 + L save / L3 + R load). Off by default.
 [[nodiscard]] bool SavestateShortcutsOn();
 // Rolling background auto-savestate interval in seconds (0 = Off, or 5..3600).
