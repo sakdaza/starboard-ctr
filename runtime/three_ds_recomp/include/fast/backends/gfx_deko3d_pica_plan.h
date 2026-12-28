@@ -1896,11 +1896,11 @@ inline constexpr uint32_t kShaderPreloadInterFileYieldMs = 2U;
 // misclassified as GPU-late (which would spam hitches.txt and penalise DRS).
 constexpr uint64_t kEarlyTailDisplayReleaseWaitNs = 1'500'000ULL;
 constexpr uint64_t kEarlyTailNormalTailCeilingNs = 8'000'000ULL;
-// Any frame whose total GPU busy work finishes under 14.0 ms with a normal scanout
+// Any frame whose total GPU busy work finishes under 15.4 ms with a normal scanout
 // tail fits comfortably inside a 16.67 ms refresh and must not be misclassified as
-// GPU-late (which caused single 13 ms transition frames to panic-drop handheld 720p
-// to blurry 660p for several seconds despite 0 dropped frames).
-constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 14'000'000ULL;
+// GPU-late (which caused healthy 14.1-15.4 ms frames to trigger false DRS bounces
+// despite 0 dropped frames).
+constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 15'400'000ULL;
 
 [[nodiscard]] constexpr bool Deko3dIsEarlyTailLate(bool tailFinishedBeforeSwap,
                                                    uint64_t gpuAcquireWaitNs,
@@ -3338,13 +3338,13 @@ constexpr uint64_t kLargeStagingNeverUsedFrame = ~0ULL;
 
 // ---- GPU Single-Pass 2x/4x xBRZ Freescale world texture upscaling policy ---
 
-inline constexpr uint32_t kPicaScaleForceMinDim = 16U;
+inline constexpr uint32_t kPicaScaleForceMinDim = 8U;
 inline constexpr uint32_t kPicaScaleForceMaxDim = 1024U;
 inline constexpr uint32_t kPicaScaleForceDynamicDimThreshold = 512U;
 inline constexpr size_t kPicaScaleForceDynamicMaxSlots = 8U;
-inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 128ULL << 20;
-inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 96ULL << 20;
-inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 512U;
+inline constexpr uint64_t kPicaScaleForceDynamicBudgetBytes = 256ULL << 20;
+inline constexpr uint64_t kPicaScaleForceStaticBudgetBytes = 160ULL << 20;
+inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 768U;
 
 // Runtime toggle resolution for GPU ScaleForce: config/gpu_scaleforce ("0"
 // disables, "1" or empty enables) overrides the TitleHooks default.
@@ -3438,19 +3438,30 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 //   color artwork in [128..512] on both axes (0.00 ms per-frame after one-shot
 //   static upscale).
 // - For 3D world/prop/atlas draws: requires enabled (default false), accepts
-//   native textures in [16..1024] on both axes and 1.0x same-resolution pack
+//   native textures in [8..1024] on both axes and 1.0x same-resolution pack
 //   replacements, while >= 2x HD pack replacements bypass ScaleForce untouched.
+// - When world ScaleForce is enabled, mipmapped (>1 level) or panoramic (>512
+//   non-dynamic) non-font color textures that fall into fallback 2D-UI
+//   classification (e.g. depthless background layers that the CPU UI upscaler
+//   skips) remain eligible for ScaleForce rather than falling back to blurry 1x.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
                                                         bool hasReplacement = false, uint32_t replacementWidth = 0U,
                                                         uint32_t replacementHeight = 0U,
                                                         bool allowLargeUnreplaced2d = false,
                                                         uint8_t nativeFormat = 0U,
-                                                        bool isDynamic = false) noexcept {
+                                                        bool isDynamic = false,
+                                                        uint32_t nativeMipLevels = 1U) noexcept {
     if (isRenderTarget) {
         return false;
     }
-    if (is2dUi) {
+    const bool worldBackdropOnFallback2d =
+        enabled && is2dUi && !IsPicaScaleForceFontOrMaskFormat(nativeFormat) &&
+        (nativeMipLevels > 1U ||
+         (!isDynamic && (nativeWidth > kPicaScaleForceDynamicDimThreshold ||
+                         nativeHeight > kPicaScaleForceDynamicDimThreshold)));
+    const bool effectiveIs2dUi = is2dUi && !worldBackdropOnFallback2d;
+    if (effectiveIs2dUi) {
         if (!allowLargeUnreplaced2d || hasReplacement || isDynamic ||
             IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
             return false;
@@ -3806,16 +3817,21 @@ class PicaScaleForceDynamicSlotPool {
 
 // Per-frame GPU ScaleForce xBRZ pass and output-pixel budget plus horizontal
 // band-slicing for large (> budget) static/dynamic textures so texture bursts
-// and 2048x2048+ upscales stay within ~1.5-2.0 ms GPU cost per live frame
-// instead of spiking 30-50 ms during area/stage loads.
+// and 2048x2048+ upscales stay within ~2.5-3.5 ms GPU headroom per live frame
+// (both 1080p 2x MSAA docked and 720p 2x MSAA handheld) instead of spiking
+// 30-312 ms during area/stage transitions.
 inline constexpr uint32_t kPicaScaleForceMaxPassesHandheld = 4U;
 inline constexpr uint32_t kPicaScaleForceMaxPassesDocked = 6U;
-inline constexpr uint32_t kPicaScaleForceMaxPassesBlackout = 16U;
-inline constexpr uint64_t kPicaScaleForceMaxPixelsHandheld = 512ULL * 1024ULL;
-inline constexpr uint64_t kPicaScaleForceMaxPixelsDocked = 1024ULL * 1024ULL;
-inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutHandheld = 2ULL * 1024ULL * 1024ULL;
-inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 4ULL * 1024ULL * 1024ULL;
-inline constexpr uint32_t kPicaScaleForceMaxBands = 16U;
+inline constexpr uint32_t kPicaScaleForceMaxPassesBlackout = 8U;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsHandheld = 256ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsDocked = 384ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutHandheld = 256ULL * 1024ULL;
+inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 512ULL * 1024ULL;
+inline constexpr uint32_t kPicaScaleForceMaxBands = 64U;
+// Small per-frame animated tile mutations (e.g. a few spinning coins <= 64 Kpx)
+// may piggyback one progressive atlas band on an otherwise untouched frame so
+// active animated atlases never starve progressive completion on handheld.
+inline constexpr uint64_t kPicaScaleForceProgressiveDirtyPiggybackMaxPixels = 64ULL * 1024ULL;
 
 struct PicaScaleForceBandRect {
     uint32_t X = 0U;
@@ -3937,6 +3953,28 @@ class PicaScaleForceFrameBudget {
     uint32_t mUsedPasses = 0U;
     uint64_t mUsedPixels = 0U;
 };
+
+// Pure gate deciding whether a progressive dynamic-atlas band (bandPixels) may
+// run on the current frame alongside `dirtyPixels` (0 for no-op frames, >0 for
+// incremental dirty-tile frames) without stacking multiple atlases/bursts or
+// starving animated atlases that mutate a few tiles every frame.
+[[nodiscard]] constexpr bool CanAdvanceProgressiveScaleForceBand(
+    const PicaScaleForceFrameBudget& budget, uint64_t dirtyPixels, uint64_t bandPixels) noexcept {
+    if (bandPixels == 0U) {
+        return false;
+    }
+    if (dirtyPixels == 0U) {
+        return budget.CanConsume(bandPixels);
+    }
+    if (budget.UsedPasses() >= budget.MaxPasses()) {
+        return false;
+    }
+    if (dirtyPixels + bandPixels <= budget.RemainingPixels()) {
+        return true;
+    }
+    return budget.UsedPasses() == 0U && budget.UsedPixels() == 0U &&
+           dirtyPixels <= kPicaScaleForceProgressiveDirtyPiggybackMaxPixels;
+}
 
 // Pure 3D-world draw detector for 3D-only FXAA triggering. Never marks 2D UI
 // draws, framebuffer-copy wipe quads (anyCopyReference), or DepthCompare::Always

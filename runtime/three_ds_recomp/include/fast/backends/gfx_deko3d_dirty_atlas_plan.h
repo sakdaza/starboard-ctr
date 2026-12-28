@@ -385,23 +385,27 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
 // ---- Progressive band-sliced full-atlas refresh planner --------------------
 //
 // Full-atlas 4x xBRZ shading on a 1024x1024 -> 4096x4096 dynamic atlas shades
-// 16.78M pixels, which would exceed a 16.67 ms frame on 307 MHz handheld if run
-// in one shot on area/stage entry. Instead, Frame 0 seeds the full target via a
-// ~0.2 ms 2D linear blit (zero garbage/stale pixels anywhere) and shades Band 0
-// (~2.1M px handheld / ~4.2M px docked); Frames 1..N-1 advance one horizontal
-// strip per frame until all N bands complete cleanly in 4..8 frames (66..133 ms).
+// 16.78M pixels, which exceeds a 16.67 ms frame on both docked (768 MHz) and
+// handheld (307 MHz) Switch if run in one shot or in 2M-px bands. Instead,
+// Frame 0 seeds the full target via a ~0.2 ms 2D linear blit (zero garbage/
+// stale pixels anywhere) and shades Band 0 (256 Kpx live; 512 Kpx docked /
+// 256 Kpx handheld during opaque blackout transitions); subsequent frames
+// advance one horizontal strip per frame within the per-frame ScaleForce
+// pixel budget until all bands complete cleanly at ~2.5-3.0 ms GPU/band.
 
 inline constexpr uint64_t kProgressiveAtlasBandThresholdPixels = 2048ULL * 2048ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 2ULL * 1024ULL * 1024ULL;
-inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 512ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsDocked = 256ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsHandheld = 256ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutDocked = 512ULL * 1024ULL;
+inline constexpr uint64_t kProgressiveAtlasBandTargetPixelsBlackoutHandheld = 256ULL * 1024ULL;
 inline constexpr uint32_t kProgressiveAtlasMinBands = 2U;
-inline constexpr uint32_t kProgressiveAtlasMaxBands = 32U;
+inline constexpr uint32_t kProgressiveAtlasMaxBands = 64U;
 
 [[nodiscard]] constexpr uint32_t ComputeProgressiveAtlasBandCount(uint32_t srcW, uint32_t srcH,
                                                                   uint32_t scaleFactor,
                                                                   bool docked,
                                                                   bool opaqueBlackout = false) noexcept {
-    if (opaqueBlackout || srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
+    if (srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
         return 1U;
     }
     const uint64_t dstPixels =
@@ -410,7 +414,11 @@ inline constexpr uint32_t kProgressiveAtlasMaxBands = 32U;
         return 1U;
     }
     const uint64_t targetBandPixels =
-        docked ? kProgressiveAtlasBandTargetPixelsDocked : kProgressiveAtlasBandTargetPixelsHandheld;
+        opaqueBlackout
+            ? (docked ? kProgressiveAtlasBandTargetPixelsBlackoutDocked
+                      : kProgressiveAtlasBandTargetPixelsBlackoutHandheld)
+            : (docked ? kProgressiveAtlasBandTargetPixelsDocked
+                      : kProgressiveAtlasBandTargetPixelsHandheld);
     const uint64_t rawBands = (dstPixels + targetBandPixels - 1ULL) / targetBandPixels;
     const uint32_t clamped = static_cast<uint32_t>(
         std::clamp<uint64_t>(rawBands, kProgressiveAtlasMinBands, kProgressiveAtlasMaxBands));
@@ -453,9 +461,19 @@ struct ProgressiveAtlasRefreshState {
         return Active() && LastBandFrame != frame;
     }
 
+    [[nodiscard]] constexpr uint64_t NextBandDstPixels() const noexcept {
+        if (!Active()) {
+            return 0ULL;
+        }
+        const uint32_t k = NextBand;
+        const uint32_t srcY0 = (SrcHeight * k) / BandCount;
+        const uint32_t srcY1 = (SrcHeight * (k + 1U)) / BandCount;
+        return static_cast<uint64_t>(SrcWidth) * ScaleFactor *
+               static_cast<uint64_t>(srcY1 - srcY0) * ScaleFactor;
+    }
+
     // Starts a full refresh and returns Band 0 (or the full atlas as a single
-    // 1-of-1 band with NeedsSeedBlit=false when below the threshold or during
-    // an opaque blackout transition).
+    // 1-of-1 band with NeedsSeedBlit=false when below the threshold).
     [[nodiscard]] constexpr ProgressiveAtlasBand Begin(uint32_t srcW, uint32_t srcH, uint32_t scaleFactor,
                                                        bool docked, uint64_t frame,
                                                        bool opaqueBlackout = false) noexcept {
@@ -473,6 +491,23 @@ struct ProgressiveAtlasRefreshState {
         ProgressiveAtlasBand out{};
         (void)AdvanceBand(frame, out);
         return out;
+    }
+
+    // Starts a multi-band refresh with ONLY the fast 2D seed blit on `frame`
+    // (leaving Band 0 queued for the next frame) when another ScaleForce pass
+    // already spent the current frame's pixel budget.
+    constexpr void BeginDeferredAfterSeed(uint32_t srcW, uint32_t srcH, uint32_t scaleFactor,
+                                          uint32_t bands, uint64_t frame) noexcept {
+        Reset();
+        if (bands <= 1U) {
+            return;
+        }
+        SrcWidth = srcW;
+        SrcHeight = srcH;
+        ScaleFactor = scaleFactor;
+        BandCount = bands;
+        NextBand = 0U;
+        LastBandFrame = frame;
     }
 
     // Advances to the next horizontal strip (at most once per host frame).

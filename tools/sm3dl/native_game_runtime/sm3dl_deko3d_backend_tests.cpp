@@ -2744,11 +2744,15 @@ void TestDeko3dLatencyDefaults() {
   Require(Deko3dIsEarlyTailLate(false, 2'000'000ULL, 9'000'000ULL),
           "abnormally slow scanout tail (>= 8 ms) after display-release wait must still report late");
   Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 13'000'000ULL),
-          "light frame (< 14.0 ms total GPU busy) with normal tail must not false-trigger gpu_late");
+          "light frame (< 15.4 ms total GPU busy) with normal tail must not false-trigger gpu_late");
   Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 10'670'000ULL),
-          "NSMB2 World Map 10.67 ms actual GPU busy frame must not trigger gpu_late");
-  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 14'500'000ULL),
-          "heavy frame (>= 14.0 ms total GPU busy) without display-release wait must report late");
+          "10.67 ms actual GPU busy frame must not trigger gpu_late");
+  Require(!Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 14'500'000ULL) &&
+              !Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 15'300'000ULL),
+          "healthy 14.5-15.3 ms frames (< 15.4 ms ceiling) with normal tail must not false-trigger DRS bounce");
+  Require(Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 15'400'000ULL) &&
+              Deko3dIsEarlyTailLate(false, 0ULL, 1'200'000ULL, 15'800'000ULL),
+          "heavy frame (>= 15.4 ms total GPU busy) without display-release wait must report late");
   // Pipelined GPU timestamps: when Frame N's t[0] lands before Frame N-1's
   // end (overlap = 5 ms) and Frame N has 10.67 ms of actual GPU busy work,
   // raw (t[1]-t[0]) + tail would exceed 15 ms, whereas SplitGpuScene(start, t[1])
@@ -4651,34 +4655,49 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
           "disabled GPU ScaleForce leaves all world, dynamic atlas, and 1x pack textures untouched");
 
   // Enabled ON accepts 1024x1024 dynamic atlas, 128x128 unreplaced actor, min/max
-  // bounds (16..1024), and 1.0x same-resolution pack replacements.
+  // bounds (8..1024, covering narrow 8xN/Nx8 trim/spike strips), and 1.0x
+  // same-resolution pack replacements.
   Require(ShouldGpuScaleForceTexture(true, false, false, 1024U, 1024U, false, 0U, 0U),
           "accepts unreplaced 1024x1024 dynamic tileset atlas");
   Require(ShouldGpuScaleForceTexture(true, false, false, 128U, 128U, false, 0U, 0U),
           "accepts unreplaced 128x128 3D actor texture");
-  Require(ShouldGpuScaleForceTexture(true, false, false, 16U, 16U, false, 0U, 0U) &&
+  Require(ShouldGpuScaleForceTexture(true, false, false, 8U, 8U, false, 0U, 0U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 8U, 64U, false, 0U, 0U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 64U, 8U, false, 0U, 0U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 16U, 16U, false, 0U, 0U) &&
               ShouldGpuScaleForceTexture(true, false, false, 1024U, 512U, false, 0U, 0U),
-          "accepts boundary native dimensions 16..1024");
-  Require(ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 128U, 32U) &&
+          "accepts boundary native dimensions 8..1024");
+  Require(ShouldGpuScaleForceTexture(true, false, false, 8U, 32U, true, 8U, 32U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 128U, 32U) &&
               ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, true, 256U, 256U),
           "accepts 1.0x same-resolution denoised texture-pack replacements");
 
-  // Enabled ON rejects >= 2x HD pack replacements, UI textures, RTTs, and out-of-range dimensions.
+  // Enabled ON rejects >= 2x HD pack replacements, 1-mip <=512 2D UI textures,
+  // RTTs, and out-of-range dimensions (< 8 px 1D ramps or > 1024 px).
   Require(!ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 512U, 128U) &&
               !ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 256U, 64U) &&
               !ShouldGpuScaleForceTexture(true, false, false, 128U, 32U, true, 64U, 16U),
           "rejects 4x/2x HD pack textures and mismatched-resolution replacements");
   Require(!ShouldGpuScaleForceTexture(true, true, false, 128U, 128U, false, 0U, 0U) &&
               !ShouldGpuScaleForceTexture(true, true, false, 128U, 32U, true, 128U, 32U),
-          "rejects 2D UI textures");
+          "rejects 1-mip <=512 2D UI textures");
+  Require(ShouldGpuScaleForceTexture(true, true, false, 128U, 128U, false, 0U, 0U, false, 12U, false, 4U) &&
+              ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, false, 13U, false, 5U) &&
+              ShouldGpuScaleForceTexture(true, true, false, 1024U, 512U, false, 0U, 0U, false, 12U, false, 1U) &&
+              ShouldGpuScaleForceTexture(true, true, false, 1024U, 512U, true, 1024U, 512U, false, 12U, false, 1U) &&
+              !ShouldGpuScaleForceTexture(true, true, false, 128U, 128U, false, 0U, 0U, false, 11U, false, 4U) &&
+              !ShouldGpuScaleForceTexture(true, true, false, 1024U, 512U, false, 0U, 0U, false, 9U, false, 1U) &&
+              !ShouldGpuScaleForceTexture(true, true, false, 1024U, 512U, false, 0U, 0U, false, 12U, true, 1U) &&
+              !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 1024U, 1024U, false, 12U, false, 4U),
+          "world ScaleForce accepts mipmapped (>1) and static panoramic (>512) non-font color backdrops under fallback 2D classification while rejecting fonts, dynamic sheets, and 4x packs");
   Require(!ShouldGpuScaleForceTexture(true, false, true, 256U, 256U, false, 0U, 0U) &&
               !ShouldGpuScaleForceTexture(true, false, true, 1024U, 1024U, false, 0U, 0U),
           "rejects render-target / framebuffer textures");
-  Require(!ShouldGpuScaleForceTexture(true, false, false, 8U, 64U, false, 0U, 0U) &&
-              !ShouldGpuScaleForceTexture(true, false, false, 64U, 15U, false, 0U, 0U) &&
+  Require(!ShouldGpuScaleForceTexture(true, false, false, 4U, 64U, false, 0U, 0U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 64U, 7U, false, 0U, 0U) &&
               !ShouldGpuScaleForceTexture(true, false, false, 2048U, 1024U, false, 0U, 0U) &&
               !ShouldGpuScaleForceTexture(true, false, false, 1024U, 2048U, false, 0U, 0U),
-          "rejects textures below 16 px or above 1024 px");
+          "rejects textures below 8 px or above 1024 px");
 
   // 2a. Optional static GPU ScaleForce on large unreplaced non-font 2D color art (128..512 px).
   Require(!ResolveGpuScaleForceLargeUnreplaced2d(false, false, "") &&
@@ -4847,9 +4866,25 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     constexpr uint64_t kAtlas4xMipBytes = 84ULL << 20;
     constexpr uint64_t kAtlas2xBytes = 16ULL << 20;
     constexpr uint64_t kLargeAltBytes = 64ULL << 20;
-    Require(kPicaScaleForceDynamicBudgetBytes >= (128ULL << 20),
-            "dynamic ScaleForce pool budget >= 128 MiB holds 84 MiB 4096x4096 Mip0..2 atlas plus spare slots");
-    PicaScaleForceDynamicSlotPool pool(kPicaScaleForceDynamicBudgetBytes);
+    Require(kPicaScaleForceDynamicBudgetBytes >= (256ULL << 20),
+            "dynamic ScaleForce pool budget >= 256 MiB holds multiple concurrent 4x atlases and panoramic backdrops");
+    // Verify default 256 MiB pool holds concurrent 84 MiB 4096x4096 Mip0..2 + 64 MiB 4096x4096 backdrop.
+    {
+      PicaScaleForceDynamicSlotPool fullPool(kPicaScaleForceDynamicBudgetBytes);
+      const PicaScaleForceDynamicKey k0{0x18100000U, 1024U, 1024U, 13U};
+      const PicaScaleForceDynamicKey k1{0x18200000U, 1024U, 1024U, 12U};
+      const uint8_t wc = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
+      const auto a0 = fullPool.Acquire(k0, 0x1111ULL, 0U, wc, 10U, 4096U, 4096U, kAtlas4xMipBytes, 3U);
+      Require(a0.Action == PicaScaleForceSlotAction::AllocateNew && a0.SlotIndex == 0U,
+              "default dynamic pool allocates 84 MiB primary atlas");
+      fullPool.CommitAllocation(a0.SlotIndex, k0, 0x1111ULL, 0U, wc, 10U, 4096U, 4096U, kAtlas4xMipBytes, 3U);
+      const auto a1 = fullPool.Acquire(k1, 0x2222ULL, 0U, wc, 10U, 4096U, 4096U, kLargeAltBytes, 1U);
+      Require(a1.Action == PicaScaleForceSlotAction::AllocateNew && a1.SlotIndex == 1U &&
+                  !a1.ReplacesExistingAllocation,
+              "default 256 MiB dynamic pool fits second concurrent 64 MiB 4x backdrop alongside 84 MiB atlas");
+    }
+    // Exercise tight 128 MiB budget eviction hysteresis and in-flight slot protection.
+    PicaScaleForceDynamicSlotPool pool(128ULL << 20);
     const PicaScaleForceDynamicKey atlasKey{0x18100000U, 1024U, 1024U, 13U};
     const uint8_t wrapClamp = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
 
@@ -5347,12 +5382,16 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
   // 2. Progressive band-sliced full-atlas refresh: exact coverage, zero gaps,
   //    zero out-of-bounds, sub-tile alignment per band, and return to NoOp.
   {
-    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 8U &&
-                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 32U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 2U &&
-                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 8U &&
+    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true) == 64U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false) == 64U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 32U &&
+                ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 64U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true) == 16U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false) == 16U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/true, /*opaqueBlackout=*/true) == 8U &&
+                ComputeProgressiveAtlasBandCount(512U, 512U, 4U, /*docked=*/false, /*opaqueBlackout=*/true) == 16U &&
                 ComputeProgressiveAtlasBandCount(256U, 256U, 4U, /*docked=*/false) == 1U,
-            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 8 docked / 32 handheld bands and skips <2048x2048");
+            "ComputeProgressiveAtlasBandCount slices 4096x4096 into 64 live / 32 docked-blackout / 64 handheld-blackout bands (never 1U on >=2048x2048) and skips <2048x2048");
 
     for (const bool docked : {true, false}) {
       constexpr uint32_t kSrcW = 1024U;
@@ -5360,7 +5399,7 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       constexpr uint32_t kScale = 4U;
       constexpr uint32_t kDstW = kSrcW * kScale;
       constexpr uint32_t kDstH = kSrcH * kScale;
-      const uint32_t expectedBands = docked ? 8U : 32U;
+      const uint32_t expectedBands = 64U;
 
       // Place one sub-tile cell in every band to verify per-band sub-tile matching.
       constexpr uint8_t kFmt = 13U;
@@ -5369,7 +5408,7 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       std::vector<DynamicAtlasSubTileReplacement> rules;
       const uint32_t bandSrcH = kSrcH / expectedBands;
       for (uint32_t b = 0U; b < expectedBands; ++b) {
-        const uint16_t cy = static_cast<uint16_t>(b * bandSrcH + 8U);
+        const uint16_t cy = static_cast<uint16_t>(b * bandSrcH);
         const uint64_t h = HashSubTileRawBlocks(rawAtlas, kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U);
         rules.push_back({kSrcW, kSrcH, kFmt, 16U, cy, 16U, 16U, h, 32U, 32U, kFmt, 0x5500ULL + b, 0U, 0U, 16U, 16U});
       }
@@ -5381,8 +5420,10 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       const ProgressiveAtlasBand b0 = prog.Begin(kSrcW, kSrcH, kScale, docked, /*frame=*/100U);
       Require(b0.BandIndex == 0U && b0.BandCount == expectedBands && b0.NeedsSeedBlit &&
                   b0.SrcRect.X == 0U && b0.SrcRect.Y == 0U && b0.SrcRect.W == kSrcW &&
-                  b0.DstRect.X == 0U && b0.DstRect.Y == 0U && b0.DstRect.W == kDstW && prog.Active(),
-              "Band 0 requests 2D seed blit and keeps progressive state active");
+                  b0.DstRect.X == 0U && b0.DstRect.Y == 0U && b0.DstRect.W == kDstW &&
+                  b0.DstRect.Area() == 256ULL * 1024ULL && prog.Active() &&
+                  prog.NextBandDstPixels() == 256ULL * 1024ULL,
+              "Band 0 requests 2D seed blit, sizes to 256 Kpx, and keeps progressive state active");
 
       // Multiple draws on the SAME frame (100) must NOT advance a second band!
       ProgressiveAtlasBand dupBand{};
@@ -5394,7 +5435,7 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
       uint32_t totalMatchedCells = 0U;
       const std::array<DirtyAtlasRect, 1U> b0Span{b0.SrcRect};
       subIdx.MatchTouchedCells(kSrcW, kSrcH, kFmt, rawAtlas, b0Span, matched);
-      Require(matched.size() == 1U && matched[0]->CellY == 8U, "Band 0 matches exactly its own sub-tile cell");
+      Require(matched.size() == 1U && matched[0]->CellY == 0U, "Band 0 matches exactly its own sub-tile cell");
       totalMatchedCells += static_cast<uint32_t>(matched.size());
 
       for (uint32_t k = 1U; k < expectedBands; ++k) {
@@ -5403,17 +5444,19 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
         Require(bk.BandIndex == k && bk.BandCount == expectedBands && !bk.NeedsSeedBlit &&
                     bk.SrcRect.X == 0U && bk.SrcRect.W == kSrcW && bk.SrcRect.Y == coveredSrcY &&
                     bk.DstRect.X == 0U && bk.DstRect.W == kDstW && bk.DstRect.Y == coveredDstY &&
-                    bk.SrcRect.Y + bk.SrcRect.H <= kSrcH && bk.DstRect.Y + bk.DstRect.H <= kDstH,
-                "each progressive band is contiguous with zero gaps, zero overlap, and zero out-of-bounds");
+                    bk.SrcRect.Y + bk.SrcRect.H <= kSrcH && bk.DstRect.Y + bk.DstRect.H <= kDstH &&
+                    bk.DstRect.Area() == 256ULL * 1024ULL,
+                "each progressive band is contiguous, 256 Kpx, with zero gaps/overlap/OOB");
         coveredSrcY += bk.SrcRect.H;
         coveredDstY += bk.DstRect.H;
         const std::array<DirtyAtlasRect, 1U> bkSpan{bk.SrcRect};
         subIdx.MatchTouchedCells(kSrcW, kSrcH, kFmt, rawAtlas, bkSpan, matched);
-        Require(matched.size() == 1U && matched[0]->CellY == static_cast<uint16_t>(k * bandSrcH + 8U),
+        Require(matched.size() == 1U && matched[0]->CellY == static_cast<uint16_t>(k * bandSrcH),
                 "each progressive band composites only overlapping sub-tile cells");
         totalMatchedCells += static_cast<uint32_t>(matched.size());
       }
-      Require(!prog.Active() && coveredSrcY == kSrcH && coveredDstY == kDstH &&
+      Require(!prog.Active() && prog.NextBandDstPixels() == 0ULL &&
+                  coveredSrcY == kSrcH && coveredDstY == kDstH &&
                   totalMatchedCells == expectedBands,
               "progressive refresh finishes after N frames with 100% exact coverage and all sub-tiles composited");
 
@@ -5433,15 +5476,38 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
                 single.DstRect == (DirtyAtlasRect{0U, 0U, 1024U, 1024U}),
             "atlases below 2048x2048 execute single-shot without band slicing");
 
-    // Opaque blackout refresh completes a 4096x4096 atlas in a single full pass
-    // (instant during black transitions like iris wipes, zero seed-blit frames).
-    ProgressiveAtlasRefreshState blackoutProg{};
-    const ProgressiveAtlasBand blackoutBand =
-        blackoutProg.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/50U, /*opaqueBlackout=*/true);
-    Require(ComputeProgressiveAtlasBandCount(1024U, 1024U, 4U, false, true) == 1U &&
-                !blackoutProg.Active() && blackoutBand.BandCount == 1U && !blackoutBand.NeedsSeedBlit &&
-                blackoutBand.DstRect == (DirtyAtlasRect{0U, 0U, 4096U, 4096U}),
-            "opaque blackout executes full 4096x4096 dynamic atlas refresh in 1 instant pass");
+    // Opaque blackout MUST keep progressive banding active on >= 2048x2048
+    // atlases (32 bands / 512 Kpx docked, 64 bands / 256 Kpx handheld) so
+    // blackout fades never execute a single-frame 16.78M-px stall (146-312 ms).
+    ProgressiveAtlasRefreshState blackoutDockedProg{};
+    const ProgressiveAtlasBand blackoutDockedBand =
+        blackoutDockedProg.Begin(1024U, 1024U, 4U, /*docked=*/true, /*frame=*/50U, /*opaqueBlackout=*/true);
+    Require(blackoutDockedProg.Active() && blackoutDockedBand.BandCount == 32U &&
+                blackoutDockedBand.NeedsSeedBlit &&
+                blackoutDockedBand.DstRect.Area() == 512ULL * 1024ULL,
+            "docked opaque blackout slices 4096x4096 into 32 bands (512 Kpx/band)");
+
+    ProgressiveAtlasRefreshState blackoutHhProg{};
+    const ProgressiveAtlasBand blackoutHhBand =
+        blackoutHhProg.Begin(1024U, 1024U, 4U, /*docked=*/false, /*frame=*/50U, /*opaqueBlackout=*/true);
+    Require(blackoutHhProg.Active() && blackoutHhBand.BandCount == 64U &&
+                blackoutHhBand.NeedsSeedBlit &&
+                blackoutHhBand.DstRect.Area() == 256ULL * 1024ULL,
+            "handheld opaque blackout slices 4096x4096 into 64 bands (256 Kpx/band)");
+
+    // BeginDeferredAfterSeed queues Band 0 for the next frame when another pass
+    // already spent the current frame's ScaleForce pixel budget.
+    ProgressiveAtlasRefreshState deferredProg{};
+    deferredProg.BeginDeferredAfterSeed(1024U, 1024U, 4U, 64U, /*frame=*/70U);
+    ProgressiveAtlasBand deferredBand{};
+    Require(deferredProg.Active() && !deferredProg.CanAdvanceOnFrame(70U) &&
+                !deferredProg.AdvanceBand(70U, deferredBand) &&
+                deferredProg.CanAdvanceOnFrame(71U) &&
+                deferredProg.NextBandDstPixels() == 256ULL * 1024ULL &&
+                deferredProg.AdvanceBand(71U, deferredBand) &&
+                deferredBand.BandIndex == 0U && deferredBand.BandCount == 64U &&
+                deferredBand.DstRect.Area() == 256ULL * 1024ULL,
+            "BeginDeferredAfterSeed holds Band 0 until the next frame without skipping Band 0");
 
     // Dirty-rect Mip0..2 hardware 2D downsample alignment, halo expansion, and clamping.
     {
@@ -6979,67 +7045,84 @@ int main() {
 
       // Per-frame GPU ScaleForce xBRZ pixel/pass budget & horizontal band slicer.
       {
+        using Fast::Deko3d::CanAdvanceProgressiveScaleForceBand;
         using Fast::Deko3d::ComputePicaScaleForceBandCount;
         using Fast::Deko3d::ComputePicaScaleForceBandRect;
         using Fast::Deko3d::PicaScaleForceFrameBudget;
         using Fast::Deko3d::kPicaScaleForceMaxPassesHandheld;
         using Fast::Deko3d::kPicaScaleForceMaxPixelsHandheld;
         using Fast::Deko3d::kPicaScaleForceMaxPixelsDocked;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsBlackoutHandheld;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsBlackoutDocked;
 
-        // 1) Burst of 128x128 -> 512x512 (262K px each) textures paces cleanly
-        //    at 2 textures/frame handheld (524K px) and 4 textures/frame docked (1.05M px).
+        // 1) Burst of 128x128 -> 512x512 (256 Kpx each) textures paces cleanly
+        //    at 1 texture/frame handheld (256 Kpx) and 1 texture + smaller textures
+        //    within 384 Kpx docked.
         PicaScaleForceFrameBudget hhBudget{};
         hhBudget.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
         const uint64_t tex512Px = 512ULL * 512ULL;
-        Require(hhBudget.TryConsume(tex512Px) && hhBudget.TryConsume(tex512Px) &&
-                    !hhBudget.TryConsume(tex512Px) &&
-                    hhBudget.UsedPasses() == 2U && hhBudget.UsedPixels() == kPicaScaleForceMaxPixelsHandheld,
-                "handheld ScaleForce frame budget caps 512x512 bursts at 2 passes (524K px) per live frame");
+        const uint64_t tex256Px = 256ULL * 256ULL;
+        Require(hhBudget.TryConsume(tex512Px) && !hhBudget.TryConsume(tex512Px) &&
+                    !hhBudget.TryConsume(tex256Px) &&
+                    hhBudget.UsedPasses() == 1U && hhBudget.UsedPixels() == kPicaScaleForceMaxPixelsHandheld,
+                "handheld ScaleForce frame budget caps 512x512 bursts at 1 pass (256 Kpx) per live frame");
         PicaScaleForceFrameBudget dockedBudget{};
         dockedBudget.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
-        for (uint32_t i = 0U; i < 4U; ++i) {
-          Require(dockedBudget.TryConsume(tex512Px), "docked ScaleForce budget allows four 512x512 passes");
-        }
-        Require(!dockedBudget.TryConsume(tex512Px) &&
+        Require(dockedBudget.TryConsume(tex512Px) && dockedBudget.TryConsume(tex256Px) &&
+                    dockedBudget.TryConsume(tex256Px) && !dockedBudget.TryConsume(tex256Px) &&
                     dockedBudget.UsedPixels() == kPicaScaleForceMaxPixelsDocked,
-                "docked ScaleForce budget stops cleanly at 1.05M px per live frame");
+                "docked ScaleForce budget stops cleanly at 384 Kpx per live frame");
 
-        // 2) Small texture bursts (256x256 = 65K px) cap cleanly at MaxPasses (4 handheld).
+        // 2) Small texture bursts (256x256 = 64 Kpx) cap cleanly at MaxPasses (4 handheld).
         hhBudget.BeginFrame(false, false);
-        const uint64_t tex256Px = 256ULL * 256ULL;
         for (uint32_t i = 0U; i < kPicaScaleForceMaxPassesHandheld; ++i) {
           Require(hhBudget.TryConsume(tex256Px), "small ScaleForce passes fit within pass limit");
         }
         Require(!hhBudget.TryConsume(tex256Px) && hhBudget.UsedPasses() == kPicaScaleForceMaxPassesHandheld,
                 "ScaleForce frame budget caps small-texture bursts by pass count");
 
-        // 3) Dynamic atlas RecordPixels throttles additional static ScaleForce passes in the same frame.
+        // 3) Dynamic atlas RecordPixels throttles additional static ScaleForce passes
+        //    AND prevents a second progressive dynamic atlas from stacking in the same frame.
         hhBudget.BeginFrame(false, false);
+        Require(CanAdvanceProgressiveScaleForceBand(hhBudget, 0U, tex512Px) &&
+                    CanAdvanceProgressiveScaleForceBand(hhBudget, 16ULL * 1024ULL, tex512Px) &&
+                    !CanAdvanceProgressiveScaleForceBand(hhBudget, 128ULL * 1024ULL, tex512Px),
+                "progressive band advances on fresh frame (including <=64 Kpx animated tiles) but skips heavy dirty frames");
         hhBudget.RecordPixels(kPicaScaleForceMaxPixelsHandheld);
-        Require(!hhBudget.CanConsume(tex256Px) && !hhBudget.TryConsume(tex256Px),
-                "dynamic atlas ScaleForce pixels count against the frame budget");
+        Require(!hhBudget.CanConsume(tex256Px) && !hhBudget.TryConsume(tex256Px) &&
+                    !CanAdvanceProgressiveScaleForceBand(hhBudget, 0U, tex512Px) &&
+                    !CanAdvanceProgressiveScaleForceBand(hhBudget, 4ULL * 1024ULL, tex512Px),
+                "dynamic atlas ScaleForce pixels block stacking of static passes and secondary progressive bands");
 
-        // 4) Opaque blackout expands budget while staying bounded.
-        PicaScaleForceFrameBudget blackoutBudget{};
-        blackoutBudget.BeginFrame(false, true);
-        Require(blackoutBudget.MaxPixels() > kPicaScaleForceMaxPixelsHandheld &&
-                    blackoutBudget.MaxPasses() > kPicaScaleForceMaxPassesHandheld,
-                "opaque blackout expands ScaleForce frame budget cleanly");
+        // 4) Opaque blackout keeps safe bounded caps (512 Kpx docked, 256 Kpx handheld).
+        PicaScaleForceFrameBudget blackoutHh{};
+        blackoutHh.BeginFrame(false, true);
+        Require(blackoutHh.MaxPixels() == kPicaScaleForceMaxPixelsBlackoutHandheld &&
+                    blackoutHh.MaxPixels() == 256ULL * 1024ULL &&
+                    blackoutHh.MaxPasses() > kPicaScaleForceMaxPassesHandheld,
+                "handheld opaque blackout caps pixels at 256 Kpx while expanding pass limit");
+        PicaScaleForceFrameBudget blackoutDocked{};
+        blackoutDocked.BeginFrame(true, true);
+        Require(blackoutDocked.MaxPixels() == kPicaScaleForceMaxPixelsBlackoutDocked &&
+                    blackoutDocked.MaxPixels() == 512ULL * 1024ULL &&
+                    blackoutDocked.MaxPixels() > kPicaScaleForceMaxPixelsDocked,
+                "docked opaque blackout caps pixels at 512 Kpx (above 384 Kpx live cap)");
 
-        // 5) Large single textures (512x512 -> 2048x2048 = 4.19M px) slice into
+        // 5) Large single textures (2048x2048 and 4096x4096) slice into
         //    scale-aligned horizontal bands covering exact [0, dstH) within budget.
         const uint32_t hhBands = ComputePicaScaleForceBandCount(2048U, 2048U, 4U, kPicaScaleForceMaxPixelsHandheld);
         const uint32_t dockBands = ComputePicaScaleForceBandCount(2048U, 2048U, 4U, kPicaScaleForceMaxPixelsDocked);
+        const uint32_t hh4kBands = ComputePicaScaleForceBandCount(4096U, 4096U, 4U, kPicaScaleForceMaxPixelsHandheld);
         const uint32_t smallBands = ComputePicaScaleForceBandCount(512U, 512U, 4U, kPicaScaleForceMaxPixelsHandheld);
-        Require(hhBands == 8U && dockBands == 4U && smallBands == 1U,
-                "ComputePicaScaleForceBandCount slices 2048x2048 into 8 handheld / 4 docked bands and keeps <=512x512 single-pass");
+        Require(hhBands == 16U && dockBands == 11U && hh4kBands == 64U && smallBands == 1U,
+                "ComputePicaScaleForceBandCount slices 2048x2048 into 16/11 bands, 4096x4096 into 64 bands, and keeps <=512x512 single-pass");
         uint32_t coveredY = 0U;
         for (uint32_t b = 0U; b < hhBands; ++b) {
           const auto rect = ComputePicaScaleForceBandRect(2048U, 2048U, 4U, b, hhBands);
           Require(rect.X == 0U && rect.W == 2048U && rect.Y == coveredY && rect.H > 0U &&
                       (rect.Y % 4U) == 0U && (rect.H % 4U) == 0U &&
                       rect.Pixels() <= kPicaScaleForceMaxPixelsHandheld,
-                  "each handheld ScaleForce band is contiguous, scale-aligned, and within frame pixel budget");
+                  "each handheld ScaleForce band is contiguous, scale-aligned, and within 256 Kpx budget");
           coveredY += rect.H;
         }
         Require(coveredY == 2048U, "ScaleForce bands cover exact full target height");

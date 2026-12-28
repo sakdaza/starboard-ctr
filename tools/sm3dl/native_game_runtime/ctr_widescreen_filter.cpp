@@ -2740,6 +2740,10 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             mQueue.ScaleNextDrawVertexUniformRow(static_cast<uint8_t>(rows.FirstRow + 1U),
                                                  1.0F / mWideFactor);
         }
+        const bool blendOn = (registers[0x100U] & 0x0100U) != 0U;
+        mQueue.SetNextDrawCompositionLayer(
+            blendOn ? Sm3dlPicaCompositionLayer::TransparentWorld
+                    : Sm3dlPicaCompositionLayer::OpaqueWorld);
         mSawUpper3dSceneDraw.store(true, std::memory_order_relaxed);
         mCurrentUpper3dSceneSeen = true;
         mUpper3dSceneSeenThisPass = true;

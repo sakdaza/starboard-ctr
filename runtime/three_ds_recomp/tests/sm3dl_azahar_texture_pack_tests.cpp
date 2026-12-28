@@ -5025,3 +5025,151 @@ TEST_F(Sm3dlAzaharTexturePackTest, SameDirectoryDuplicateHashPrefersHigherResolu
     EXPECT_EQ(res->Width, 128U);
     EXPECT_EQ(res->Height, 128U);
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, CrossDepthDuplicateHashPrefersHigherResolutionWhileSameResKeepsShallower) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_cross_depth_dup";
+    std::filesystem::create_directories(packDir / "levels" / "stage_sub");
+    std::filesystem::create_directories(packDir / "UI" / "PAL" / "GER");
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    // Case 1: Shallower 1x dump vs deeper 4x HD sheet sharing the same hash -> 4x MUST win.
+    std::vector<uint8_t> nativeStage(32U * 32U * 4U, 0x3BU);
+    const uint64_t hashStage = AzaharCityHash64(nativeStage);
+    const std::string stageFile = MakeAzaharTextureFilename(32U, 32U, hashStage, 0U, 0U);
+    std::vector<uint8_t> stage1x(32U * 32U * 4U, 0x44U);
+    std::vector<uint8_t> stage4x(128U * 128U * 4U, 0xEEU);
+    WriteAzaharTexturePng(packDir / "levels" / stageFile, 32U, 32U, stage1x);
+    WriteAzaharTexturePng(packDir / "levels" / "stage_sub" / stageFile, 128U, 128U, stage4x);
+
+    // Case 2: Equal-resolution 4x default UI/ sheet vs deeper localized UI/PAL/GER/ sheet -> shallower MUST win.
+    std::vector<uint8_t> nativeUi(16U * 16U * 4U, 0x7CU);
+    const uint64_t hashUi = AzaharCityHash64(nativeUi);
+    const std::string uiFile = MakeAzaharTextureFilename(16U, 16U, hashUi, 0U, 0U);
+    std::vector<uint8_t> uiDefault(64U * 64U * 4U, 0U);
+    std::vector<uint8_t> uiRegional(64U * 64U * 4U, 0U);
+    for (size_t i = 0U; i < 64U * 64U; ++i) {
+        uiDefault[i * 4U + 0U] = 220U;
+        uiDefault[i * 4U + 3U] = 255U;
+        uiRegional[i * 4U + 2U] = 220U;
+        uiRegional[i * 4U + 3U] = 255U;
+    }
+    WriteAzaharTexturePng(packDir / "UI" / uiFile, 64U, 64U, uiDefault);
+    WriteAzaharTexturePng(packDir / "UI" / "PAL" / "GER" / uiFile, 64U, 64U, uiRegional);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = false,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto stageRes = rt.ResolveAndMaybeDump({
+        .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeStage, .UiTexture = false,
+    });
+    ASSERT_NE(stageRes, nullptr);
+    EXPECT_EQ(stageRes->Width, 128U);
+    EXPECT_EQ(stageRes->Height, 128U);
+
+    const auto uiRes = rt.ResolveAndMaybeDump({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = nativeUi, .UiTexture = true,
+    });
+    ASSERT_NE(uiRes, nullptr);
+    ASSERT_NE(uiRes->Rgba8, nullptr);
+    EXPECT_EQ(uiRes->Width, 64U);
+    EXPECT_EQ((*uiRes->Rgba8)[0], 220U);
+    EXPECT_EQ((*uiRes->Rgba8)[2], 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TexCacheSkips1xWorldReplacementsAndCaches2x) {
+    using namespace Sm3dl::Renderer;
+    const auto packDir = Root / "pack_texcache_1x";
+    const auto cacheDir = Root / "texcache_1x_out";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", R"({"use_new_hash":true,"flip_png_files":true})");
+
+    const auto makePattern = [](uint32_t w, uint32_t h, uint8_t seed) {
+        std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4U);
+        for (uint32_t y = 0U; y < h; ++y) {
+            for (uint32_t x = 0U; x < w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * w + x) * 4U;
+                rgba[off + 0U] = static_cast<uint8_t>((x + seed) & 0xFFU);
+                rgba[off + 1U] = static_cast<uint8_t>((y + seed * 3U) & 0xFFU);
+                rgba[off + 2U] = static_cast<uint8_t>((x ^ y) & 0xFFU);
+                rgba[off + 3U] = 255U;
+            }
+        }
+        return rgba;
+    };
+
+    const auto native1x = makePattern(256U, 256U, 11U);
+    const auto native2x = makePattern(128U, 128U, 22U);
+    const uint64_t hash1x = AzaharCityHash64(native1x);
+    const uint64_t hash2x = AzaharCityHash64(native2x);
+
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(256U, 256U, hash1x, 0U, 0U),
+                          256U, 256U, makePattern(256U, 256U, 77U));
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(128U, 128U, hash2x, 0U, 0U),
+                          256U, 256U, makePattern(256U, 256U, 88U));
+
+    // Pass 1: 1x world PNG stays lossless RGBA8 (not BC7-cached), while 2x world PNG encodes to TexCache.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto r1x = rt.ResolveAndMaybeDump({256U, 256U, 0U, 0U, native1x, {}});
+        ASSERT_NE(r1x, nullptr);
+        EXPECT_EQ(r1x->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_EQ(r1x->Width, 256U);
+
+        const auto r2x = rt.ResolveAndMaybeDump({128U, 128U, 0U, 0U, native2x, {}});
+        ASSERT_NE(r2x, nullptr);
+        EXPECT_EQ(r2x->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_EQ(r2x->Width, 256U);
+
+        rt.WaitForPendingTexCacheEncodes();
+        const auto snap = rt.Snapshot();
+        EXPECT_EQ(snap.TexCacheEncoded, 1U);
+    }
+
+    // Pass 2: fresh runtime reloads 1x as lossless RGBA8 (ready for 4x GPU ScaleForce) and hits BC7 for 2x.
+    {
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .TextureCacheEnabled = true,
+            .TextureCacheDirectory = cacheDir,
+            .TextureCacheMaxBytes = 64ULL << 20,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto r1x = rt.ResolveAndMaybeDump({256U, 256U, 0U, 0U, native1x, {}});
+        ASSERT_NE(r1x, nullptr);
+        EXPECT_EQ(r1x->Format, AzaharTexturePixelFormat::Rgba8);
+
+        const auto r2x = rt.ResolveAndMaybeDump({128U, 128U, 0U, 0U, native2x, {}});
+        ASSERT_NE(r2x, nullptr);
+        EXPECT_TRUE(r2x->IsBlockCompressed());
+
+        EXPECT_EQ(rt.Snapshot().TexCacheHits, 1U);
+    }
+}

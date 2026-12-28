@@ -2709,39 +2709,43 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 
     auto finishNoOp = [&](bool countDirtyNoOp) -> DkResHandle {
         if (src.ProgressiveRefresh.Active()) {
-            ProgressiveAtlasBand band{};
-            if (src.ProgressiveRefresh.AdvanceBand(mFrame, band)) {
-                std::vector<PendingSubTileBlit> blits;
-                bool anyPending = false;
-                bool anyMatched = false;
-                const std::array<DirtyAtlasRect, 1U> bandSpan{band.SrcRect};
-                CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH, rawSpan, bandSpan,
-                                    blits, anyPending, anyMatched);
-                src.PendingSubTilePackRetry = src.PendingSubTilePackRetry || anyPending;
-                if (anyMatched) {
-                    src.LastSubTileHadMatches = true;
+            const uint64_t nextBandPx = src.ProgressiveRefresh.NextBandDstPixels();
+            if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
+                CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, /*dirtyPixels=*/0U, nextBandPx)) {
+                ProgressiveAtlasBand band{};
+                if (src.ProgressiveRefresh.AdvanceBand(mFrame, band)) {
+                    std::vector<PendingSubTileBlit> blits;
+                    bool anyPending = false;
+                    bool anyMatched = false;
+                    const std::array<DirtyAtlasRect, 1U> bandSpan{band.SrcRect};
+                    CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH, rawSpan,
+                                        bandSpan, blits, anyPending, anyMatched);
+                    src.PendingSubTilePackRetry = src.PendingSubTilePackRetry || anyPending;
+                    if (anyMatched) {
+                        src.LastSubTileHadMatches = true;
+                    }
+                    InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
+                    PendingScaleForceJob job{};
+                    job.SrcImageSlot = src.ImageSlot;
+                    job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                    job.SrcWidth = view.Width;
+                    job.SrcHeight = view.Height;
+                    job.DstWidth = dstW;
+                    job.DstHeight = dstH;
+                    job.MipLevels = slot.MipLevels;
+                    job.IsDynamicSlot = true;
+                    job.DynamicSlotIndex = slotIdx;
+                    job.ScissorRects.push_back(band.DstRect);
+                    job.SubTileBlits = std::move(blits);
+                    mScaleForceBudget.RecordPixels(band.DstRect.Area());
+                    mPendingScaleForceJobs.push_back(std::move(job));
+                    ++mStats.ScaleForcePassesQueued;
+                    ++mStats.ScaleForceIncrementalPasses;
+                    if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
+                        InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
+                    }
+                    return outHandle;
                 }
-                InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
-                PendingScaleForceJob job{};
-                job.SrcImageSlot = src.ImageSlot;
-                job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
-                job.SrcWidth = view.Width;
-                job.SrcHeight = view.Height;
-                job.DstWidth = dstW;
-                job.DstHeight = dstH;
-                job.MipLevels = slot.MipLevels;
-                job.IsDynamicSlot = true;
-                job.DynamicSlotIndex = slotIdx;
-                job.ScissorRects.push_back(band.DstRect);
-                job.SubTileBlits = std::move(blits);
-                mScaleForceBudget.RecordPixels(band.DstRect.Area());
-                mPendingScaleForceJobs.push_back(std::move(job));
-                ++mStats.ScaleForcePassesQueued;
-                ++mStats.ScaleForceIncrementalPasses;
-                if (!src.PendingSubTilePackRetry && !src.ProgressiveRefresh.Active()) {
-                    InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel);
-                }
-                return outHandle;
             }
             ++mStats.ScaleForceCacheHits;
             return outHandle;
@@ -2876,10 +2880,19 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 
                         std::vector<DirtyAtlasRect> scissorRects = mDirtyAtlasPlanScratch.UpscaleScissorRects;
                         std::vector<DirtyAtlasRect> subTileRects = mDirtyAtlasPlanScratch.HaloSourceRects;
-                        ProgressiveAtlasBand extraBand{};
-                        if (src.ProgressiveRefresh.AdvanceBand(mFrame, extraBand)) {
-                            scissorRects.push_back(extraBand.DstRect);
-                            subTileRects.push_back(extraBand.SrcRect);
+                        uint64_t dirtyPixels = 0U;
+                        for (const DirtyAtlasRect& r : scissorRects) {
+                            dirtyPixels += r.Area();
+                        }
+                        if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
+                            CanAdvanceProgressiveScaleForceBand(mScaleForceBudget, dirtyPixels,
+                                                                src.ProgressiveRefresh.NextBandDstPixels())) {
+                            ProgressiveAtlasBand extraBand{};
+                            if (src.ProgressiveRefresh.AdvanceBand(mFrame, extraBand)) {
+                                scissorRects.push_back(extraBand.DstRect);
+                                subTileRects.push_back(extraBand.SrcRect);
+                                dirtyPixels += extraBand.DstRect.Area();
+                            }
                         }
 
                         std::vector<PendingSubTileBlit> blits;
@@ -2910,10 +2923,6 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         job.MipLevels = slot.MipLevels;
                         job.IsDynamicSlot = true;
                         job.DynamicSlotIndex = slotIdx;
-                        uint64_t dirtyPixels = 0U;
-                        for (const DirtyAtlasRect& r : scissorRects) {
-                            dirtyPixels += r.Area();
-                        }
                         mScaleForceBudget.RecordPixels(dirtyPixels);
                         job.ScissorRects = std::move(scissorRects);
                         job.SubTileBlits = std::move(blits);
@@ -3034,17 +3043,16 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     src.Format = view.NativeFormat;
     src.LastRawValid = true;
 
-    const ProgressiveAtlasBand band0 =
-        src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame, Deko3dOpaqueBlackoutActive());
-
-    std::vector<PendingSubTileBlit> blits;
-    bool anyPending = false;
-    bool anyMatched = false;
-    const std::array<DirtyAtlasRect, 1U> bandSpan{band0.SrcRect};
-    CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH, rawSpan, bandSpan, blits,
-                        anyPending, anyMatched);
-    src.PendingSubTilePackRetry = anyPending;
-    src.LastSubTileHadMatches = anyMatched;
+    const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
+    const uint32_t plannedBands =
+        ComputeProgressiveAtlasBandCount(view.Width, view.Height, scale, mDocked, opaqueBlackout);
+    const uint64_t band0EstPixels =
+        plannedBands > 1U
+            ? (static_cast<uint64_t>(dstW) *
+               static_cast<uint64_t>((view.Height / plannedBands) * scale))
+            : (static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH));
+    const bool deferBand0Upscale =
+        plannedBands > 1U && !mScaleForceBudget.CanConsume(band0EstPixels);
 
     InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
     PendingScaleForceJob job{};
@@ -3056,20 +3064,39 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     job.DstHeight = dstH;
     job.MipLevels = slot.MipLevels;
     job.IsDynamicSlot = true;
-    job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
     job.DynamicSlotIndex = slotIdx;
-    if (band0.BandCount > 1U) {
-        job.ScissorRects.push_back(band0.DstRect);
-        mScaleForceBudget.RecordPixels(band0.DstRect.Area());
+    if (deferBand0Upscale) {
+        // Another ScaleForce pass already spent this frame's pixel budget:
+        // run ONLY the ~0.2 ms 2D linear seed blit so the atlas displays with
+        // zero uninitialized VRAM and begin Band 0 xBRZ on the next frame.
+        src.ProgressiveRefresh.BeginDeferredAfterSeed(view.Width, view.Height, scale, plannedBands, mFrame);
+        src.PendingSubTilePackRetry = false;
+        src.LastSubTileHadMatches = false;
+        job.SeedBlitFromDynamicSource = true;
+        job.SkipUpscale = true;
     } else {
-        mScaleForceBudget.RecordPixels(static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH));
+        const ProgressiveAtlasBand band0 =
+            src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame, opaqueBlackout);
+        std::vector<PendingSubTileBlit> blits;
+        bool anyPending = false;
+        bool anyMatched = false;
+        const std::array<DirtyAtlasRect, 1U> bandSpan{band0.SrcRect};
+        CollectSubTileBlits(view.Width, view.Height, view.NativeFormat, scale, dstW, dstH, rawSpan, bandSpan, blits,
+                            anyPending, anyMatched);
+        src.PendingSubTilePackRetry = anyPending;
+        src.LastSubTileHadMatches = anyMatched;
+        job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
+        if (band0.BandCount > 1U) {
+            job.ScissorRects.push_back(band0.DstRect);
+            mScaleForceBudget.RecordPixels(band0.DstRect.Area());
+            ++mStats.ScaleForceIncrementalPasses;
+        } else {
+            mScaleForceBudget.RecordPixels(static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH));
+        }
+        job.SubTileBlits = std::move(blits);
+        ++mStats.ScaleForcePassesQueued;
     }
-    job.SubTileBlits = std::move(blits);
     mPendingScaleForceJobs.push_back(std::move(job));
-    ++mStats.ScaleForcePassesQueued;
-    if (band0.BandCount > 1U) {
-        ++mStats.ScaleForceIncrementalPasses;
-    }
     if (decision.Action == PicaScaleForceSlotAction::ReuseInPlace) {
         ++mStats.ScaleForceDynamicReuses;
     }
@@ -3233,6 +3260,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         }
         if (decision.Action == PicaScaleForceSlotAction::Unavailable ||
             decision.SlotIndex >= kPicaScaleForceDynamicMaxSlots) {
+            if (outDeferred != nullptr) {
+                *outDeferred = true;
+            }
             return 0U;
         }
         ScaleForceTarget& slot = mScaleForceDynamicSlots[decision.SlotIndex];
@@ -3342,6 +3372,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         EvictScaleForceStatic();
         if (mScaleForceStaticBytes + estBytes > kPicaScaleForceStaticBudgetBytes ||
             mScaleForceStatic.size() >= kPicaScaleForceStaticMaxEntries) {
+            if (outDeferred != nullptr) {
+                *outDeferred = true;
+            }
             return 0U;
         }
     }
@@ -3386,7 +3419,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         mFrameGpuScaleForceLarge2dActive && levels == 1U && view.MinMipLevel == 0U && !unsupportedWrap;
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false);
+        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels);
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
     if (mFrameUiUpscaleActive && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
@@ -3454,7 +3487,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
                                        replTex.ReplacementWidth, replTex.ReplacementHeight,
-                                       allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false)) {
+                                       allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels)) {
             uint64_t* sfLastUsed = nullptr;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,

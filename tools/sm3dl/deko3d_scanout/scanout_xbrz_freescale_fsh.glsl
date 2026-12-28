@@ -315,8 +315,8 @@ void main() {
                                     max(abs(E.a - G.a), abs(E.a - I.a))))
                           : 0.0;
     float contrast = max(maxD, maxAlphaD * 2.0);
-    float edgeWeight = max(smoothstep(0.03, 0.11, contrast),
-                           maxBlendRatio * smoothstep(0.04, 0.14, contrast));
+    float edgeWeight = max(smoothstep(0.02, 0.08, contrast),
+                           maxBlendRatio * smoothstep(0.025, 0.09, contrast));
     resPm = mix(bilinPm, resPm, edgeWeight);
 
     vec4 res;
@@ -333,6 +333,35 @@ void main() {
                         G.rgb * G.a + H.rgb * H.a + I.rgb * I.a;
         float bleedW = A.a + B.a + C.a + D.a + E.a + F.a + G.a + H.a + I.a;
         res = vec4(bleedSum / max(bleedW, 1e-6), 0.0);
+    }
+
+    // Adaptive CAS micro-contrast finish baked once into the cached 2x/4x
+    // ScaleForce target (0 extra fetches, 0 extra per-frame GPU cost): lifts
+    // painterly mid-contrast 3DS textures (stone walls, metallic spikes,
+    // reliefs, cliffs, hills) toward 4x HD pack crispness while keeping
+    // smooth gradients band-free and alpha cutouts halo-free.
+    if (alphaFloor > 0.5 || resPm.a >= 0.002) {
+        vec3 baseRgb = res.rgb;
+        vec3 cB = (alphaFloor > 0.5 || B.a > 0.5) ? B.rgb : baseRgb;
+        vec3 cD = (alphaFloor > 0.5 || D.a > 0.5) ? D.rgb : baseRgb;
+        vec3 cF = (alphaFloor > 0.5 || F.a > 0.5) ? F.rgb : baseRgb;
+        vec3 cH = (alphaFloor > 0.5 || H.a > 0.5) ? H.rgb : baseRgb;
+        vec3 nbMin = min(baseRgb, min(min(cB, cD), min(cF, cH)));
+        vec3 nbMax = max(baseRgb, max(max(cB, cD), max(cF, cH)));
+        vec3 range = nbMax - nbMin;
+        float maxRange = max(range.r, max(range.g, range.b));
+        float minL = min(nbMin.r, min(nbMin.g, nbMin.b));
+        float maxL = max(nbMax.r, max(nbMax.g, nbMax.b));
+        float casAmp = sqrt(clamp(min(minL, 1.0 - maxL) / max(maxL, 1e-4), 0.0, 1.0));
+        float sharpGain = mix(0.28, 0.62, casAmp) * smoothstep(0.018, 0.065, maxRange);
+        if (alphaFloor < 0.5) {
+            sharpGain *= (1.0 - smoothstep(0.55, 0.85, maxAlphaD));
+        }
+        vec3 bilinRgb = (alphaFloor > 0.5) ? bilinPm.rgb : (bilinPm.rgb / max(bilinPm.a, 1e-4));
+        vec3 crossAvg = 0.25 * (cB + cD + cF + cH);
+        vec3 localBlur = 0.5 * (bilinRgb + crossAvg);
+        vec3 pad = 0.12 * range;
+        res.rgb = clamp(baseRgb + (baseRgb - localBlur) * sharpGain, nbMin - pad, nbMax + pad);
     }
 
     pica_color = clamp(res, vec4(0.0), vec4(1.0));

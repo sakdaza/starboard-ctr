@@ -1475,7 +1475,7 @@ struct PackScan {
 };
 
 constexpr uint32_t kPackIndexCacheMagic = 0x58504253U; // "SBPX"
-constexpr uint32_t kPackIndexCacheVersion = 1U;
+constexpr uint32_t kPackIndexCacheVersion = 2U;
 
 uint64_t PackCacheFnv1a64Update(uint64_t hash, const void* data, size_t size) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data);
@@ -2118,9 +2118,11 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                              }
                              return a.Depth < b.Depth;
                          });
-        // When two PNGs at the same mip level & directory depth share a hash,
-        // read only the 24-byte PNG IHDR to keep the higher-resolution image
-        // (so 1x artifact-cleaned dumps never shadow 4x HD sheets).
+        // When two PNGs at the same mip level share a hash (even across
+        // different subfolder depths), read only the 24-byte PNG IHDR so a
+        // strictly higher-resolution HD sheet always beats a 1x dump while
+        // equal-resolution duplicates keep shallower-folder precedence (e.g.
+        // default UI/ over localized UI/PAL/GER/).
         const auto readPngHeaderPixels = [](const std::filesystem::path& pngPath) noexcept -> uint64_t {
             std::ifstream f(pngPath, std::ios::binary);
             if (!f.is_open()) {
@@ -2195,7 +2197,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                     hash, SeenHashSlot{candidate.UniqueTextures.size(), entry.MipLevel, entry.Depth, 0ULL});
                 if (inserted) {
                     candidate.UniqueTextures.push_back({hash, path, entryW, entryH, entryFmt});
-                } else if (it->second.MipLevel == entry.MipLevel && it->second.Depth == entry.Depth) {
+                } else if (it->second.MipLevel == entry.MipLevel) {
                     if (it->second.CachedPixels == 0ULL) {
                         it->second.CachedPixels =
                             readPngHeaderPixels(candidate.UniqueTextures[it->second.UniqueIndex].Path);
@@ -2203,6 +2205,7 @@ PackScan ScanPackCandidates(const std::filesystem::path& loadDirectory, std::str
                     const uint64_t newPixels = readPngHeaderPixels(path);
                     if (newPixels > it->second.CachedPixels) {
                         candidate.UniqueTextures[it->second.UniqueIndex] = {hash, path, entryW, entryH, entryFmt};
+                        it->second.Depth = entry.Depth;
                         it->second.CachedPixels = newPixels;
                     }
                 }
@@ -2832,7 +2835,10 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
             if (TryLoadSbtFile(texCache->CacheDirectory, texCachePathHash, texCacheSrcSize, texCacheSrcMtime,
                                texCacheEncodeFlags, generateMipmaps, cached) &&
                 std::max(cached.Width, cached.Height) >= 256U && (cached.Width % 4U) == 0U &&
-                (cached.Height % 4U) == 0U && cached.BasePixels != nullptr) {
+                (cached.Height % 4U) == 0U &&
+                (nativeWidth == 0U || nativeHeight == 0U ||
+                 cached.Width > nativeWidth || cached.Height > nativeHeight) &&
+                cached.BasePixels != nullptr) {
                 AzaharTexturePixelFormat bcFmt = AzaharTexturePixelFormat::Rgba8;
                 if (cached.Format == kSbtFormatBc1Rgb) {
                     bcFmt = AzaharTexturePixelFormat::Bc1Rgb;
@@ -3135,7 +3141,9 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     if (texCacheEligiblePre && texCacheStatOk && outTexCacheEncodeJob != nullptr &&
         pixelFormat == AzaharTexturePixelFormat::Rgba8 && !wantColorTransform && !uiTexture &&
         !IsAlphaAtlasNativeFormat(nativeFormat) && std::max(curW, curH) >= 256U && (curW % 4U) == 0U &&
-        (curH % 4U) == 0U && replacement->Rgba8 != nullptr) {
+        (curH % 4U) == 0U &&
+        (nativeWidth == 0U || nativeHeight == 0U || curW > nativeWidth || curH > nativeHeight) &&
+        replacement->Rgba8 != nullptr) {
         outTexCacheEncodeJob->Generation = generation;
         outTexCacheEncodeJob->SrcPathHash = texCachePathHash;
         outTexCacheEncodeJob->SrcFileSize = texCacheSrcSize;
