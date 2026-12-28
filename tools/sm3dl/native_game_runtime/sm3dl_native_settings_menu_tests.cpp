@@ -5839,6 +5839,164 @@ int main() {
                         ShouldRefreshSavestateSlotsNow(true, true, true),
                     "ShouldRefreshSavestateSlotsNow defers microSD scans off menu open on non-Save-states tabs and clean revisits");
         }
+
+        // Mathematical glyph ink-box centering (StarboardCtr::TitleOverlayInkBounds,
+        // AccumulateTitleOverlayGlyphInk, ComputeCenteredInkOrigin, and
+        // TitleOverlayCanvas::TextCentered): exact ink centering for asymmetric
+        // glyphs, faux-bold second pass, frame-0 determinism, smooth sub-pixel
+        // translation, and backwards compatibility with legacy mock canvases.
+        {
+            using namespace StarboardCtr;
+            const auto approxEq = [](float a, float b, float eps = 1.0e-4F) {
+                return std::fabs(a - b) <= eps;
+            };
+
+            // 1. Asymmetric glyph: left side-bearing X0 > 0, top ascent leading
+            // Y0 > 0, capital height Y1 < LineH, and AdvanceX > X1.
+            TitleOverlayInkBounds asym{};
+            asym.LineH = 30.0F;
+            AccumulateTitleOverlayGlyphInk(asym, /*x0=*/2.0F, /*y0=*/3.0F, /*x1=*/12.0F, /*y1=*/15.0F,
+                                           /*advanceX=*/16.0F, /*visible=*/true, /*scale=*/1.5F,
+                                           /*fauxBoldShiftX=*/0.0F);
+            Require(asym.Valid && approxEq(asym.MinX, 3.0F) && approxEq(asym.MaxX, 18.0F) &&
+                        approxEq(asym.MinY, 4.5F) && approxEq(asym.MaxY, 22.5F) &&
+                        approxEq(asym.AdvanceW, 24.0F) && approxEq(asym.LineH, 30.0F),
+                    "AccumulateTitleOverlayGlyphInk scales glyph ink rect and advance cleanly");
+            const float cx = 200.0F;
+            const float cy = 120.0F;
+            const TitleOverlayPoint originAsym = ComputeCenteredInkOrigin(asym, cx, cy);
+            const float renderedMidX = ((originAsym.X + asym.MinX) + (originAsym.X + asym.MaxX)) * 0.5F;
+            const float renderedMidY = ((originAsym.Y + asym.MinY) + (originAsym.Y + asym.MaxY)) * 0.5F;
+            Require(approxEq(renderedMidX, cx) && approxEq(renderedMidY, cy),
+                    "ComputeCenteredInkOrigin places asymmetric glyph ink center exactly at (cx, cy)");
+            Require(std::fabs(originAsym.X - (cx - asym.AdvanceW * 0.5F)) > 1.0F &&
+                        std::fabs(originAsym.Y - (cy - asym.LineH * 0.5F)) > 1.0F,
+                    "ComputeCenteredInkOrigin eliminates side-bearing and ascent/descent centering bias");
+
+            // 2. Faux-bold shift (e.g. Title font second pass shifted right by HeadingShift):
+            // union of pass 1 [MinX..X1] and pass 2 [MinX+shift..X1+shift] is centered at cx.
+            TitleOverlayInkBounds bold{};
+            bold.LineH = 30.0F;
+            const float shiftX = 1.5F;
+            AccumulateTitleOverlayGlyphInk(bold, 2.0F, 3.0F, 12.0F, 15.0F, 16.0F, true, 1.5F, shiftX);
+            Require(bold.Valid && approxEq(bold.MinX, 3.0F) && approxEq(bold.MaxX, 19.5F),
+                    "AccumulateTitleOverlayGlyphInk includes fauxBoldShiftX in MaxX");
+            const TitleOverlayPoint originBold = ComputeCenteredInkOrigin(bold, cx, cy);
+            const float boldInkMinX = originBold.X + 3.0F;
+            const float boldInkMaxX = originBold.X + 18.0F + shiftX;
+            Require(approxEq((boldInkMinX + boldInkMaxX) * 0.5F, cx) &&
+                        approxEq(originBold.X, originAsym.X - shiftX * 0.5F),
+                    "ComputeCenteredInkOrigin compensates faux-bold rightward bias exactly");
+
+            // 3. Multi-glyph run with non-visible space + asymmetric second glyph.
+            TitleOverlayInkBounds multi{};
+            multi.LineH = 24.0F;
+            AccumulateTitleOverlayGlyphInk(multi, 0.0F, 0.0F, 0.0F, 0.0F, 4.0F, false, 1.0F, 0.0F);
+            AccumulateTitleOverlayGlyphInk(multi, 1.0F, 4.0F, 9.0F, 16.0F, 11.0F, true, 1.0F, 1.0F);
+            AccumulateTitleOverlayGlyphInk(multi, 2.0F, 2.0F, 10.0F, 18.0F, 12.0F, true, 1.0F, 1.0F);
+            Require(multi.Valid && approxEq(multi.MinX, 5.0F) && approxEq(multi.MaxX, 26.0F) &&
+                        approxEq(multi.MinY, 2.0F) && approxEq(multi.MaxY, 18.0F) &&
+                        approxEq(multi.AdvanceW, 27.0F),
+                    "AccumulateTitleOverlayGlyphInk ignores invisible spaces and tracks multi-glyph ink union");
+            const TitleOverlayPoint originMulti = ComputeCenteredInkOrigin(multi, 320.0F, 180.0F);
+            Require(approxEq(((originMulti.X + multi.MinX) + (originMulti.X + multi.MaxX)) * 0.5F, 320.0F) &&
+                        approxEq(((originMulti.Y + multi.MinY) + (originMulti.Y + multi.MaxY)) * 0.5F, 180.0F),
+                    "ComputeCenteredInkOrigin centers multi-glyph ink union exactly at (cx, cy)");
+
+            // 4. Invalid / whitespace fallback uses AdvanceW and LineH.
+            TitleOverlayInkBounds spaceOnly{};
+            spaceOnly.LineH = 20.0F;
+            AccumulateTitleOverlayGlyphInk(spaceOnly, 0.0F, 0.0F, 0.0F, 0.0F, 12.0F, false, 1.0F, 0.0F);
+            const TitleOverlayPoint originSpace = ComputeCenteredInkOrigin(spaceOnly, 50.0F, 40.0F);
+            Require(!spaceOnly.Valid && approxEq(originSpace.X, 44.0F) && approxEq(originSpace.Y, 30.0F),
+                    "ComputeCenteredInkOrigin falls back to AdvanceW/LineH when no visible ink exists");
+
+            // 5. TitleOverlayCanvas::TextCentered: exact centering, frame-0 vs frame-N
+            // determinism, and smooth +0.3F sub-pixel translation with zero rounding snap.
+            struct MockInkCanvas final : public TitleOverlayCanvas {
+                TitleOverlayInkBounds CannedInk{};
+                float LastX = 0.0F;
+                float LastY = 0.0F;
+                int DrawCount = 0;
+
+                float Width() const noexcept override { return 1280.0F; }
+                float Height() const noexcept override { return 720.0F; }
+                void FillRect(const TitleOverlayRect&, uint32_t, float) override {}
+                void StrokeRect(const TitleOverlayRect&, uint32_t, float, float) override {}
+                void FillCircle(float, float, float, uint32_t) override {}
+                void StrokeCircle(float, float, float, uint32_t, float) override {}
+                void FillTriangle(float, float, float, float, float, float, uint32_t) override {}
+                TitleOverlaySize MeasureText(TitleOverlayFont, float size, std::string_view) override {
+                    return {CannedInk.AdvanceW, size};
+                }
+                TitleOverlayInkBounds MeasureTextInkBounds(TitleOverlayFont, float,
+                                                           std::string_view) const override {
+                    return CannedInk;
+                }
+                void Text(TitleOverlayFont, float, float x, float y, uint32_t, std::string_view,
+                          float) override {
+                    LastX = x;
+                    LastY = y;
+                    ++DrawCount;
+                }
+                void Image(uint32_t, const TitleOverlayRect&, float, float, float, float, uint32_t) override {}
+                void ButtonGlyph(uint32_t, float, float, float, float) override {}
+                void ScreenRegion(const TitleOverlayScreenRegion&) override {}
+            };
+
+            MockInkCanvas inkCanvas;
+            inkCanvas.CannedInk = bold;
+            inkCanvas.TextCentered(TitleOverlayFont::Title, 30.0F, cx, cy, 0xFFFFFFFFU, "L");
+            const float frame0X = inkCanvas.LastX;
+            const float frame0Y = inkCanvas.LastY;
+            inkCanvas.TextCentered(TitleOverlayFont::Title, 30.0F, cx, cy, 0xFFFFFFFFU, "L");
+            Require(inkCanvas.DrawCount == 2 && frame0X == inkCanvas.LastX && frame0Y == inkCanvas.LastY &&
+                        approxEq(((frame0X + bold.MinX) + (frame0X + bold.MaxX)) * 0.5F, cx) &&
+                        approxEq(((frame0Y + bold.MinY) + (frame0Y + bold.MaxY)) * 0.5F, cy),
+                    "TitleOverlayCanvas::TextCentered is bit-identical on frame 0 and subsequent frames");
+
+            bool smoothShiftOk = true;
+            for (int step = 1; step <= 10; ++step) {
+                const float delta = 0.3F * static_cast<float>(step);
+                inkCanvas.TextCentered(TitleOverlayFont::Title, 30.0F, cx + delta, cy + delta,
+                                       0xFFFFFFFFU, "L");
+                if (!approxEq(inkCanvas.LastX - frame0X, delta) ||
+                    !approxEq(inkCanvas.LastY - frame0Y, delta)) {
+                    smoothShiftOk = false;
+                }
+            }
+            Require(smoothShiftOk,
+                    "TitleOverlayCanvas::TextCentered preserves exact +0.3F sub-pixel translation with zero snap/jitter");
+
+            // 6. Legacy mock canvas without MeasureTextInkBounds override still
+            // compiles and falls back cleanly to MeasureText inside TextCentered.
+            struct LegacyMockCanvas final : public TitleOverlayCanvas {
+                float LastX = 0.0F;
+                float LastY = 0.0F;
+                float Width() const noexcept override { return 1280.0F; }
+                float Height() const noexcept override { return 720.0F; }
+                void FillRect(const TitleOverlayRect&, uint32_t, float) override {}
+                void StrokeRect(const TitleOverlayRect&, uint32_t, float, float) override {}
+                void FillCircle(float, float, float, uint32_t) override {}
+                void StrokeCircle(float, float, float, uint32_t, float) override {}
+                void FillTriangle(float, float, float, float, float, float, uint32_t) override {}
+                TitleOverlaySize MeasureText(TitleOverlayFont, float size, std::string_view) override {
+                    return {26.0F, size};
+                }
+                void Text(TitleOverlayFont, float, float x, float y, uint32_t, std::string_view,
+                          float) override {
+                    LastX = x;
+                    LastY = y;
+                }
+                void Image(uint32_t, const TitleOverlayRect&, float, float, float, float, uint32_t) override {}
+                void ButtonGlyph(uint32_t, float, float, float, float) override {}
+                void ScreenRegion(const TitleOverlayScreenRegion&) override {}
+            };
+            LegacyMockCanvas legacyCanvas;
+            legacyCanvas.TextCentered(TitleOverlayFont::Text, 20.0F, 100.0F, 80.0F, 0xFFFFFFFFU, "OK");
+            Require(approxEq(legacyCanvas.LastX, 87.0F) && approxEq(legacyCanvas.LastY, 70.0F),
+                    "Legacy TitleOverlayCanvas subclasses without MeasureTextInkBounds compile and fall back cleanly");
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

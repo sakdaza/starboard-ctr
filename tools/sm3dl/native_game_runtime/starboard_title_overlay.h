@@ -336,6 +336,62 @@ struct TitleOverlaySize {
     float H = 0.0F;
 };
 
+#define STARBOARD_CTR_HAS_TITLE_OVERLAY_INK_BOUNDS 1
+
+struct TitleOverlayPoint {
+    float X = 0.0F;
+    float Y = 0.0F;
+};
+
+struct TitleOverlayInkBounds {
+    float MinX = 0.0F;
+    float MaxX = 0.0F;
+    float MinY = 0.0F;
+    float MaxY = 0.0F;
+    float AdvanceW = 0.0F;
+    float LineH = 0.0F;
+    bool Valid = false;
+};
+
+// Accumulates one glyph's ink rectangle (unscaled font units, multiplied by
+// `scale`) into `bounds` and advances `bounds.AdvanceW` by `advanceX * scale`.
+// When `fauxBoldShiftX` is non-zero, the horizontal union of pass 1 (shift 0)
+// and pass 2 (shift `fauxBoldShiftX`) is included in [MinX, MaxX].
+constexpr void AccumulateTitleOverlayGlyphInk(TitleOverlayInkBounds& bounds,
+                                              float x0, float y0, float x1, float y1,
+                                              float advanceX, bool visible,
+                                              float scale, float fauxBoldShiftX = 0.0F) noexcept {
+    if (visible && x1 > x0 && y1 > y0) {
+        const float shiftMin = fauxBoldShiftX < 0.0F ? fauxBoldShiftX : 0.0F;
+        const float shiftMax = fauxBoldShiftX > 0.0F ? fauxBoldShiftX : 0.0F;
+        const float gx0 = bounds.AdvanceW + x0 * scale + shiftMin;
+        const float gx1 = bounds.AdvanceW + x1 * scale + shiftMax;
+        const float gy0 = y0 * scale;
+        const float gy1 = y1 * scale;
+        if (!bounds.Valid) {
+            bounds.MinX = gx0;
+            bounds.MaxX = gx1;
+            bounds.MinY = gy0;
+            bounds.MaxY = gy1;
+            bounds.Valid = true;
+        } else {
+            bounds.MinX = gx0 < bounds.MinX ? gx0 : bounds.MinX;
+            bounds.MaxX = gx1 > bounds.MaxX ? gx1 : bounds.MaxX;
+            bounds.MinY = gy0 < bounds.MinY ? gy0 : bounds.MinY;
+            bounds.MaxY = gy1 > bounds.MaxY ? gy1 : bounds.MaxY;
+        }
+    }
+    bounds.AdvanceW += advanceX * scale;
+}
+
+[[nodiscard]] constexpr TitleOverlayPoint ComputeCenteredInkOrigin(
+    const TitleOverlayInkBounds& ink, float cx, float cy) noexcept {
+    if (ink.Valid) {
+        return {cx - (ink.MinX + ink.MaxX) * 0.5F, cy - (ink.MinY + ink.MaxY) * 0.5F};
+    }
+    return {cx - ink.AdvanceW * 0.5F, cy - ink.LineH * 0.5F};
+}
+
 // A sub-rectangle of the guest's lower screen picture (320x240 logical
 // pixels, origin top-left) shown at `Target` (host pixels). `Round` shows it
 // through a circle inscribed in `Target`.
@@ -384,9 +440,29 @@ class TitleOverlayCanvas {
 
     [[nodiscard]] virtual TitleOverlaySize MeasureText(TitleOverlayFont font, float size,
                                                       std::string_view text) = 0;
+    [[nodiscard]] virtual TitleOverlayInkBounds MeasureTextInkBounds(TitleOverlayFont font, float size,
+                                                                     std::string_view text) const {
+        (void)font;
+        (void)text;
+        return TitleOverlayInkBounds{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, size, false};
+    }
     // `wrapWidth` > 0 wraps at that width.
     virtual void Text(TitleOverlayFont font, float size, float x, float y, uint32_t colour,
                       std::string_view text, float wrapWidth = 0.0F) = 0;
+    // Draws `text` with its visual glyph ink box mathematically centred at
+    // (cx, cy). Uses exact float origin (no independent rounding) so smoothly
+    // moving or bobbing badges translate consistently with zero 1-frame jump.
+    void TextCentered(TitleOverlayFont font, float size, float cx, float cy, uint32_t colour,
+                      std::string_view text) {
+        TitleOverlayInkBounds ink = MeasureTextInkBounds(font, size, text);
+        if (!ink.Valid && ink.AdvanceW <= 0.0F && !text.empty()) {
+            const TitleOverlaySize fallback = MeasureText(font, size, text);
+            ink.AdvanceW = fallback.W;
+            ink.LineH = fallback.H > 0.0F ? fallback.H : size;
+        }
+        const TitleOverlayPoint origin = ComputeCenteredInkOrigin(ink, cx, cy);
+        Text(font, size, origin.X, origin.Y, colour, text);
+    }
 
     // A texture registered with RegisterTitleOverlayTexture; uv in [0..1].
     virtual void Image(uint32_t texture, const TitleOverlayRect& rect, float u0, float v0, float u1, float v1,

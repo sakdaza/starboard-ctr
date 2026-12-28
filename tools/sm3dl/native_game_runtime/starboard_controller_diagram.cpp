@@ -1,4 +1,5 @@
 #include "starboard_controller_diagram.h"
+#include "sm3dl_native_settings_menu_overlay_internal.h"
 
 #if defined(__SWITCH__)
 #include <switch.h>
@@ -17,17 +18,6 @@ float TextWidth(ImFont* font, float size, const char* text) {
     return used->CalcTextSizeA(size, 1.0e9F, 0.0F, text).x;
 }
 
-void DrawText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32 colour, const char* text) {
-    const ImVec2 snapped(std::round(position.x), std::round(position.y));
-    list->AddText(font != nullptr ? font : ImGui::GetFont(), size, snapped, colour, text);
-}
-
-void DrawBoldText(ImDrawList* list, ImFont* font, float size, ImVec2 position, ImU32 colour, const char* text) {
-    const float shift = std::max(1.0F, std::round(size * 0.05F));
-    DrawText(list, font, size, position, colour, text);
-    DrawText(list, font, size, ImVec2(position.x + shift, position.y), colour, text);
-}
-
 ImFont* BodyFont(const ControllerDiagramFonts& fonts, float size) {
     if (fonts.BodySmall != nullptr && size <= fonts.BodySmallCutoffPixels) {
         return fonts.BodySmall;
@@ -35,14 +25,19 @@ ImFont* BodyFont(const ControllerDiagramFonts& fonts, float size) {
     return fonts.Body != nullptr ? fonts.Body : fonts.Text;
 }
 
-void DrawBodyText(ImDrawList* list, const ControllerDiagramFonts& fonts, float size, ImVec2 position, ImU32 colour,
-                  const char* text) {
-    if (fonts.Body != nullptr) {
-        DrawText(list, BodyFont(fonts, size), size, position, colour, text);
-    } else if (fonts.BoldGameBodyFont) {
-        DrawBoldText(list, fonts.Text, size, position, colour, text);
-    } else {
-        DrawText(list, fonts.Text, size, position, colour, text);
+void DrawBodyTextCentered(ImDrawList* list, const ControllerDiagramFonts& fonts, float size, ImVec2 centre,
+                          ImU32 colour, const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    ImFont* used = fonts.Body != nullptr ? BodyFont(fonts, size) : fonts.Text;
+    if (used == nullptr) used = ImGui::GetFont();
+    const float fauxBoldShift = (fonts.Body == nullptr && fonts.BoldGameBodyFont)
+                                    ? std::max(1.0F, std::round(size * 0.05F))
+                                    : 0.0F;
+    const auto inkBounds = Detail::MeasureImFontInkBounds(used, size, text, fauxBoldShift);
+    const auto origin = StarboardCtr::ComputeCenteredInkOrigin(inkBounds, centre.x, centre.y);
+    Detail::DrawImFontTextExact(list, used, size, ImVec2(origin.X, origin.Y), colour, text);
+    if (fauxBoldShift > 0.0F) {
+        Detail::DrawImFontTextExact(list, used, size, ImVec2(origin.X + fauxBoldShift, origin.Y), colour, text);
     }
 }
 
@@ -212,11 +207,9 @@ void DrawControllerDiagram(ImDrawList* list,
             if (rawW > maxW && rawW > 0.0F) {
                 lblSz = std::max(8.0F, lblSz * (maxW / rawW));
             }
-            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
-            DrawBodyText(list, fonts, lblSz,
-                         ImVec2(std::round((bMin.x + bMax.x - tw) * 0.5F),
-                                std::round(c.y - lblSz * 0.50F)),
-                         ink, label);
+            DrawBodyTextCentered(list, fonts, lblSz,
+                                 ImVec2((bMin.x + bMax.x) * 0.5F, (bMin.y + bMax.y) * 0.5F),
+                                 ink, label);
         }
     };
 
@@ -268,10 +261,7 @@ void DrawControllerDiagram(ImDrawList* list,
         list->AddCircleFilled(c, capR, fill, 24);
         list->AddCircle(c, capR, rim, 24, glow ? 1.8F : 1.1F);
         const float lblSz = std::max(8.5F, std::round(capR * 0.84F));
-        const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
-        DrawBodyText(list, fonts, lblSz,
-                     ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
-                     ink, label);
+        DrawBodyTextCentered(list, fonts, lblSz, c, ink, label);
     };
 
     auto drawFaceDiamond = [&](float nx, float ny, float distFrac, float btnRFrac, bool is3ds) {
@@ -308,10 +298,7 @@ void DrawControllerDiagram(ImDrawList* list,
             list->AddCircleFilled(c, btnR, fill, 24);
             list->AddCircle(c, btnR, rim, 24, glow ? 1.8F : 1.1F);
             const float lblSz = std::max(9.0F, std::round(btnR * 1.18F));
-            const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, f.Label);
-            DrawBodyText(list, fonts, lblSz,
-                         ImVec2(std::round(c.x - tw * 0.5F), std::round(c.y - lblSz * 0.50F)),
-                         ink, f.Label);
+            DrawBodyTextCentered(list, fonts, lblSz, c, ink, f.Label);
         }
     };
 
@@ -674,11 +661,8 @@ void DrawControllerDiagram(ImDrawList* list,
         }
         fillQuadStrip(outerArc, innerArc, fill, rim, glow, glowCol);
         const float lblSz = std::max(9.0F, std::round(ctrlW * 0.042F));
-        const float tw = TextWidth(BodyFont(fonts, lblSz), lblSz, label);
         const ImVec2 lc = isTrigger ? pt(side * 0.285F, -0.418F) : pt(side * 0.300F, -0.332F);
-        DrawBodyText(list, fonts, lblSz,
-                     ImVec2(std::round(lc.x - tw * 0.5F), std::round(lc.y - lblSz * 0.50F)),
-                     ink, label);
+        DrawBodyTextCentered(list, fonts, lblSz, lc, ink, label);
     };
     drawCurvedShoulder(-1.0F, true, NativeGamepadButton::LeftTrigger, "ZL");
     drawCurvedShoulder(1.0F, true, NativeGamepadButton::RightTrigger, "ZR");

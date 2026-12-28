@@ -155,8 +155,9 @@ void DrawButtonHints(uint32_t width, uint32_t height, float presentedWidth, std:
             list->AddRect(a, b, edge, halfH, 0, line);
             const char* letter = hint.Kind == CtrButtonHintKind::L ? "L" : "R";
             const float fontSize = size * 0.78F;
-            const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0F, letter);
-            list->AddText(font, fontSize, ImVec2(cx - extent.x * 0.5F, cy - extent.y * 0.5F), ink, letter);
+            const auto inkBounds = Detail::MeasureImFontInkBounds(font, fontSize, letter);
+            const auto origin = StarboardCtr::ComputeCenteredInkOrigin(inkBounds, cx, cy);
+            Detail::DrawImFontTextExact(list, font, fontSize, ImVec2(origin.X, origin.Y), ink, letter);
             break;
         }
         case CtrButtonHintKind::Minus: {
@@ -446,9 +447,10 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     const ImU32 labelCol = IM_COL32(240, 246, 255, scaledAlpha(250));
 
     auto drawPlusSep = [&](float px) {
-        const float py = std::round(midY - plusSz * 0.50F);
-        list->AddText(font, plusSz, ImVec2(px + 1.0F, py + 1.0F), shadowCol, "+");
-        list->AddText(font, plusSz, ImVec2(px, py), plusCol, "+");
+        const auto inkBounds = Detail::MeasureImFontInkBounds(font, plusSz, "+");
+        const auto origin = StarboardCtr::ComputeCenteredInkOrigin(inkBounds, px + plusTxtSz.x * 0.5F, midY);
+        Detail::DrawImFontTextExact(list, font, plusSz, ImVec2(origin.X + 1.0F, origin.Y + 1.0F), shadowCol, "+");
+        Detail::DrawImFontTextExact(list, font, plusSz, ImVec2(origin.X, origin.Y), plusCol, "+");
     };
 
     auto drawStickClickIcon = [&](float leftX, const char* label) {
@@ -499,11 +501,13 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         const float maxLblW = capR * 1.66F;
         if (lSz.x > maxLblW && lSz.x > 0.0F) {
             lblSz = std::max(8.5F, lblSz * (maxLblW / lSz.x));
-            lSz = font->CalcTextSizeA(lblSz, FLT_MAX, 0.0F, label);
         }
-        const ImVec2 lPos(std::round(cx - lSz.x * 0.5F), std::round(cy - lblSz * 0.50F));
-        list->AddText(font, lblSz, ImVec2(lPos.x + 0.8F, lPos.y + 0.8F), IM_COL32(0, 0, 0, scaledAlpha(200)), label);
-        list->AddText(font, lblSz, lPos, IM_COL32(255, 255, 255, scaledAlpha(255)), label);
+        const auto inkBounds = Detail::MeasureImFontInkBounds(font, lblSz, label);
+        const auto origin = StarboardCtr::ComputeCenteredInkOrigin(inkBounds, cx, cy);
+        Detail::DrawImFontTextExact(list, font, lblSz, ImVec2(origin.X + 0.8F, origin.Y + 0.8F),
+                                    IM_COL32(0, 0, 0, scaledAlpha(200)), label);
+        Detail::DrawImFontTextExact(list, font, lblSz, ImVec2(origin.X, origin.Y),
+                                    IM_COL32(255, 255, 255, scaledAlpha(255)), label);
     };
 
     auto drawComboCap = [&](float leftX, const ComboCapSpec& spec) -> float {
@@ -536,10 +540,12 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
                                 IM_COL32(0, 0, 0, scaledAlpha(110)), bRad);
             list->AddRectFilled(bMin, bMax, fillCol, bRad);
             list->AddRect(bMin, bMax, rimCol, bRad, 0, stroke);
-            const ImVec2 tSz = font->CalcTextSizeA(capFontSz, FLT_MAX, 0.0F, spec.Label);
-            const ImVec2 tPos(std::round(cx - tSz.x * 0.5F), std::round(cy - capFontSz * 0.50F));
-            list->AddText(font, capFontSz, ImVec2(tPos.x + 0.8F, tPos.y + 0.8F), shadowCol, spec.Label);
-            list->AddText(font, capFontSz, tPos, inkCol, spec.Label);
+            const auto inkBounds = Detail::MeasureImFontInkBounds(font, capFontSz, spec.Label);
+            const auto origin = StarboardCtr::ComputeCenteredInkOrigin(
+                inkBounds, (bMin.x + bMax.x) * 0.5F, (bMin.y + bMax.y) * 0.5F);
+            Detail::DrawImFontTextExact(list, font, capFontSz, ImVec2(origin.X + 0.8F, origin.Y + 0.8F), shadowCol,
+                                        spec.Label);
+            Detail::DrawImFontTextExact(list, font, capFontSz, ImVec2(origin.X, origin.Y), inkCol, spec.Label);
         }
         return cw;
     };
@@ -637,16 +643,35 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
         const ImVec2 measured = used->CalcTextSizeA(size, 1.0e9F, 0.0F, text.data(), text.data() + text.size());
         return {measured.x + (HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F), measured.y};
     }
+    [[nodiscard]] StarboardCtr::TitleOverlayInkBounds MeasureTextInkBounds(
+        StarboardCtr::TitleOverlayFont font, float size, std::string_view text) const override {
+        ImFont* used = Font(font, size, text);
+        if (used == nullptr || text.empty()) {
+            return StarboardCtr::TitleOverlayInkBounds{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, size, false};
+        }
+        const float fauxBoldShiftX = HeadingInBodyFont(font, text) ? HeadingShift(size) : 0.0F;
+        return Detail::MeasureImFontInkBounds(used, size, text, fauxBoldShiftX);
+    }
     void Text(StarboardCtr::TitleOverlayFont font, float size, float x, float y, uint32_t colour,
               std::string_view text, float wrapWidth) override {
         ImFont* used = Font(font, size, text);
         if (used == nullptr || text.empty()) return;
-        mList->AddText(used, size, ImVec2(std::round(x), std::round(y)), colour, text.data(),
-                       text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
-        if (HeadingInBodyFont(font, text)) {
+        const bool fauxBold = HeadingInBodyFont(font, text);
+        const float shiftX = fauxBold ? HeadingShift(size) : 0.0F;
+        if (wrapWidth > 0.0F) {
+            const ImVec2 snapped(std::round(x), std::round(y));
+            mList->AddText(used, size, snapped, colour, text.data(), text.data() + text.size(), wrapWidth);
+            if (fauxBold) {
+                // The body face has one weight: a second pass makes the heading.
+                mList->AddText(used, size, ImVec2(snapped.x + shiftX, snapped.y), colour,
+                               text.data(), text.data() + text.size(), wrapWidth);
+            }
+            return;
+        }
+        Detail::DrawImFontTextExact(mList, used, size, ImVec2(x, y), colour, text);
+        if (fauxBold) {
             // The body face has one weight: a second pass makes the heading.
-            mList->AddText(used, size, ImVec2(std::round(x) + HeadingShift(size), std::round(y)), colour,
-                           text.data(), text.data() + text.size(), wrapWidth > 0.0F ? wrapWidth : 0.0F);
+            Detail::DrawImFontTextExact(mList, used, size, ImVec2(x + shiftX, y), colour, text);
         }
     }
 
@@ -661,7 +686,7 @@ class ImGuiTitleOverlayCanvas final : public StarboardCtr::TitleOverlayCanvas {
         namespace B = StarboardCtr::TitleOverlayButton;
         const ImU32 bg = Detail::ScaleOverlayAlpha(IM_COL32(255, 255, 255, 255), alpha);
         const ImU32 ink = Detail::ScaleOverlayAlpha(IM_COL32(36, 30, 24, 255), alpha);
-        const ImVec2 centre(std::round(cx), std::round(cy));
+        const ImVec2 centre(cx, cy);
         const char* round = button == B::A ? "A" : button == B::B ? "B" : button == B::X ? "X"
                             : button == B::Y ? "Y" : button == B::Plus ? "+" : button == B::Minus ? "-" : nullptr;
         if (round != nullptr) {
@@ -936,13 +961,14 @@ void DrawCutsceneSkipOverlay(uint32_t width, uint32_t height,
     ImVec2 drawTextSz = baseTextSz;
     if (drawTextSz.x > layout.TextMaxW && drawTextSz.x > 0.0F) {
         drawFontSz = std::max(11.5F * s, layout.FontSize * (layout.TextMaxW / drawTextSz.x));
-        drawTextSz = font->CalcTextSizeA(drawFontSz, FLT_MAX, 0.0F, labelText);
     }
-    const ImVec2 textPos(std::round(layout.TextX),
-                         std::round(layout.BadgeCenterY - drawTextSz.y * 0.52F));
-    list->AddText(font, drawFontSz, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
-                  IM_COL32(0, 0, 0, scaledAlpha(190)), labelText);
-    list->AddText(font, drawFontSz, textPos, IM_COL32(246, 250, 255, scaledAlpha(252)), labelText);
+    const auto labelInk = Detail::MeasureImFontInkBounds(font, drawFontSz, labelText);
+    const float textY = StarboardCtr::ComputeCenteredInkOrigin(labelInk, 0.0F, layout.BadgeCenterY).Y;
+    const ImVec2 textPos(layout.TextX, textY);
+    Detail::DrawImFontTextExact(list, font, drawFontSz, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+                                IM_COL32(0, 0, 0, scaledAlpha(190)), labelText);
+    Detail::DrawImFontTextExact(list, font, drawFontSz, textPos,
+                                IM_COL32(246, 250, 255, scaledAlpha(252)), labelText);
 }
 
 StarboardCtr::CutsceneSkipPillLayout LastCutsceneSkipPillLayout() noexcept {
@@ -956,6 +982,12 @@ ImFont* ResolveMenuBodyFont(float size) {
 void DrawMenuBodyText(ImDrawList* list, float size, float x, float y,
                       uint32_t colour, const char* text) {
     Detail::DrawOverlayBodyText(list, Detail::SnapshotForOverlay().Fonts, size, ImVec2(x, y), static_cast<ImU32>(colour), text);
+}
+
+void DrawMenuBodyTextCentered(ImDrawList* list, float size, float cx, float cy,
+                              uint32_t colour, const char* text) {
+    Detail::DrawOverlayBodyTextCentered(list, Detail::SnapshotForOverlay().Fonts, size, ImVec2(cx, cy),
+                                        static_cast<ImU32>(colour), text);
 }
 
 bool ButtonHintsOn() {

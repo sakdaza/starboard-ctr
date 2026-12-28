@@ -294,8 +294,8 @@ void DrawBottomScreenModalChrome(const BottomScreenModalChromeSpec& spec) {
         const ImVec2 cMax(std::round(xLeft + capW), std::round(midY + capH * 0.5F));
         list->AddRectFilled(cMin, cMax, bgCol, rad);
         list->AddRect(cMin, cMax, borderCol, rad, 0, std::max(1.2F, capH * 0.07F));
-        DrawMenuBodyText(list, fontSz, std::round((cMin.x + cMax.x - tw) * 0.5F),
-                         std::round(midY - fontSz * 0.52F), textCol, keyText);
+        DrawMenuBodyTextCentered(list, fontSz, (cMin.x + cMax.x) * 0.5F, (cMin.y + cMax.y) * 0.5F,
+                                 textCol, keyText);
         return capW;
     };
 
@@ -577,9 +577,8 @@ void DrawQuickTapPromptPill(const char* keyLabel, const char* actionLabel,
         list->AddRectFilled(cMin, cMax, ScaleAlpha(theme.BadgeBg, ease), capRad);
         list->AddRect(cMin, cMax, ScaleAlpha(theme.BadgeBorder, ease), capRad, 0,
                       std::max(1.2F, capH * 0.07F));
-        DrawMenuBodyText(list, capSz, std::round((cMin.x + cMax.x - keyW) * 0.5F),
-                         std::round(midY - capSz * 0.52F),
-                         ScaleAlpha(ContrastTextOn(theme.BadgeBg), ease), keyLabel);
+        DrawMenuBodyTextCentered(list, capSz, (cMin.x + cMax.x) * 0.5F, (cMin.y + cMax.y) * 0.5F,
+                                 ScaleAlpha(ContrastTextOn(theme.BadgeBg), ease), keyLabel);
         x += capW + (hasAction ? capGap : 0.0F);
     }
     if (hasAction) {

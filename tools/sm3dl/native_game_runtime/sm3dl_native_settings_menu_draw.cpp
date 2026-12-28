@@ -221,6 +221,27 @@ void DrawBodyText(ImDrawList* list, const GameFonts& fonts, float size, ImVec2 p
     }
 }
 
+[[nodiscard]] float BodyTextFauxBoldShift(const GameFonts& fonts, float size) noexcept {
+    if (fonts.Body == nullptr && StarboardCtr::GetTitleHooks().MenuTheme.BoldGameBodyFont) {
+        return std::max(1.0F, std::round(size * 0.05F));
+    }
+    return 0.0F;
+}
+
+void DrawBodyTextCentered(ImDrawList* list, const GameFonts& fonts, float size, ImVec2 centre, ImU32 colour,
+                          const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    ImFont* used = fonts.Body != nullptr ? BodyFont(fonts, size) : fonts.Text;
+    if (used == nullptr) used = ImGui::GetFont();
+    const float fauxBoldShift = BodyTextFauxBoldShift(fonts, size);
+    const auto inkBounds = MeasureImFontInkBounds(used, size, text, fauxBoldShift);
+    const auto origin = StarboardCtr::ComputeCenteredInkOrigin(inkBounds, centre.x, centre.y);
+    DrawImFontTextExact(list, used, size, ImVec2(origin.X, origin.Y), colour, text);
+    if (fauxBoldShift > 0.0F) {
+        DrawImFontTextExact(list, used, size, ImVec2(origin.X + fauxBoldShift, origin.Y), colour, text);
+    }
+}
+
 ImU32 WithAlpha(ImU32 col, uint8_t alpha) {
     return (col & 0x00FFFFFFU) | (static_cast<ImU32>(alpha) << 24U);
 }
@@ -269,10 +290,7 @@ void DrawButtonBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, fl
         return;
     }
     const float glyphSize = iconSize * 0.58F;
-    const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
-    DrawBodyText(list, fonts, glyphSize,
-                 ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.51F)), ink,
-                 label);
+    DrawBodyTextCentered(list, fonts, glyphSize, centre, ink, label);
 }
 
 void DrawSliderStepBadge(ImDrawList* list, ImVec2 centre, float iconSize,
@@ -334,17 +352,14 @@ void DrawWideCapBadge(ImDrawList* list, const GameFonts& fonts, ImVec2 centre, f
     const float halfH = iconSize * 0.46F;
     const float halfW = WideCapBadgeWidth(fonts, iconSize, label) * 0.5F;
     const float stroke = std::max(1.5F, iconSize * 0.075F);
-    const ImVec2 bMin(std::round(centre.x - halfW), std::round(centre.y - halfH));
-    const ImVec2 bMax(std::round(centre.x + halfW), std::round(centre.y + halfH));
+    const ImVec2 bMin(centre.x - halfW, centre.y - halfH);
+    const ImVec2 bMax(centre.x + halfW, centre.y + halfH);
     const float dropY = std::max(1.0F, iconSize * 0.06F);
     list->AddRectFilled(ImVec2(bMin.x, bMin.y + dropY), ImVec2(bMax.x, bMax.y + dropY), IM_COL32(0, 0, 0, 56), halfH);
     list->AddRectFilled(bMin, bMax, bg, halfH);
     list->AddRect(bMin, bMax, ink, halfH, 0, stroke);
     const float glyphSize = iconSize * 0.54F;
-    const float glyphWidth = TextWidth(BodyFont(fonts, glyphSize), glyphSize, label);
-    DrawBodyText(list, fonts, glyphSize,
-                 ImVec2(std::round(centre.x - glyphWidth * 0.5F), std::round(centre.y - glyphSize * 0.51F)), ink,
-                 label);
+    DrawBodyTextCentered(list, fonts, glyphSize, centre, ink, label);
 }
 
 // Geometric vector category icons drawn crisply via ImDrawList (zero textures).
@@ -755,11 +770,9 @@ void DrawTexturePacksScreen(State& state, float width, float height) {
             const ImVec2 sMax(std::round(xLeft + shCapW), std::round(barMidY + shCapH * 0.5F));
             list->AddRectFilled(sMin, sMax, ScaleAlpha(kBadgeBg, barAlpha), shCapH * 0.45F);
             list->AddRect(sMin, sMax, ScaleAlpha(kBadgeBorder, barAlpha), shCapH * 0.45F, 0, 1.2F);
-            const float tw = TextWidth(BodyFont(fonts, shFontSz), shFontSz, txt);
-            DrawBodyText(list, fonts, shFontSz,
-                         ImVec2(std::round((sMin.x + sMax.x - tw) * 0.5F),
-                                std::round(barMidY - shFontSz * 0.50F)),
-                         ScaleAlpha(ContrastTextOn(kBadgeBg), barAlpha), txt);
+            DrawBodyTextCentered(list, fonts, shFontSz,
+                                 ImVec2((sMin.x + sMax.x) * 0.5F, (sMin.y + sMax.y) * 0.5F),
+                                 ScaleAlpha(ContrastTextOn(kBadgeBg), barAlpha), txt);
         };
         const float leftL = mMin.x + contentPadX;
         const float rightR = mMax.x - contentPadX - shCapW;
@@ -1505,11 +1518,9 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float alpha = emphasized ? 1.0F : 0.72F;
                 list->AddRectFilled(cMin, cMax, ScaleAlpha(kBadgeBg, alpha), cRad);
                 list->AddRect(cMin, cMax, ScaleAlpha(kBadgeBorder, alpha), cRad, 0, 1.15F);
-                const float tw = TextWidth(BodyFont(fonts, capFontSz), capFontSz, label);
-                DrawBodyText(list, fonts, capFontSz,
-                             ImVec2(std::round((cMin.x + cMax.x - tw) * 0.5F),
-                                    std::round(hdrMidY - capFontSz * 0.50F)),
-                             ScaleAlpha(ContrastTextOn(kBadgeBg), alpha), label);
+                DrawBodyTextCentered(list, fonts, capFontSz,
+                                     ImVec2((cMin.x + cMax.x) * 0.5F, (cMin.y + cMax.y) * 0.5F),
+                                     ScaleAlpha(ContrastTextOn(kBadgeBg), alpha), label);
             };
             const bool manualActive = (state.ActiveSavestateSubView == SavestateSubView::Manual);
             drawTriggerCap(ctrlLeft, zlW, "ZL", !manualActive);
@@ -3367,11 +3378,9 @@ void DrawMenuImpl(State& state, float width, float height) {
                 const float maxPillTxtW = std::max(24.0F, pillW - pillH * 0.85F);
                 const float drawPillSz =
                     pillTxtW > maxPillTxtW ? std::max(10.0F, pillTextSz * (maxPillTxtW / pillTxtW)) : pillTextSz;
-                const float drawnPillW = TextWidth(BodyFont(fonts, drawPillSz), drawPillSz, pillLabel);
-                DrawBodyText(list, fonts, drawPillSz,
-                             ImVec2(std::round((pMin.x + pMax.x - drawnPillW) * 0.5F),
-                                    std::round(iMidY - drawPillSz * 0.50F)),
-                             pInk, pillLabel);
+                DrawBodyTextCentered(list, fonts, drawPillSz,
+                                     ImVec2((pMin.x + pMax.x) * 0.5F, (pMin.y + pMax.y) * 0.5F),
+                                     pInk, pillLabel);
 
                 // Left-side 3DS action label + subtle modified indicator dot.
                 const char* actionLabel = TranslateButtonMapActionLabel(
@@ -4103,11 +4112,7 @@ void DrawMiiPickerImpl(State& state, float width, float height) {
                     if (ch >= 0x20U && ch <= 0x7EU) initial[0] = static_cast<char>(ch);
                 }
                 const float initSz = std::round(badgeR * 1.10F);
-                const float initW = TextWidth(BodyFont(fonts, initSz), initSz, initial);
-                DrawBodyText(list, fonts, initSz,
-                             ImVec2(std::round(center.x - initW * 0.5F),
-                                    std::round(center.y - initSz * 0.52F)),
-                             ContrastTextOn(favCol), initial);
+                DrawBodyTextCentered(list, fonts, initSz, center, ContrastTextOn(favCol), initial);
             }
             list->PopClipRect();
 
@@ -4441,6 +4446,12 @@ void DrawOverlayBodyText(ImDrawList* list, const OverlayFonts& fonts, float size
                          ImVec2 position, ImU32 colour, const char* text) {
     const GameFonts gf{fonts.Title, fonts.Text, fonts.Body, fonts.BodySmall};
     DrawBodyText(list, gf, size, position, colour, text);
+}
+
+void DrawOverlayBodyTextCentered(ImDrawList* list, const OverlayFonts& fonts, float size,
+                                 ImVec2 centre, ImU32 colour, const char* text) {
+    const GameFonts gf{fonts.Title, fonts.Text, fonts.Body, fonts.BodySmall};
+    DrawBodyTextCentered(list, gf, size, centre, colour, text);
 }
 
 void DrawOverlayButtonBadge(ImDrawList* list, const OverlayFonts& fonts, ImVec2 centre,

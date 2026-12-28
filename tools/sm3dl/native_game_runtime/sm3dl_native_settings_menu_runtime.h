@@ -358,6 +358,8 @@ void CloseMiiPicker();
 [[nodiscard]] ImFont* ResolveMenuBodyFont(float size);
 void DrawMenuBodyText(ImDrawList* list, float size, float x, float y,
                       uint32_t colour, const char* text);
+void DrawMenuBodyTextCentered(ImDrawList* list, float size, float cx, float cy,
+                              uint32_t colour, const char* text);
 
 // Joins any active background updater worker thread cleanly before exit.
 void Shutdown();
