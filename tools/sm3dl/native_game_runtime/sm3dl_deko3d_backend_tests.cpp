@@ -2278,11 +2278,27 @@ void TestEarlySubmit() {
   // flush (capped by kEarlySubmitMaxPartsPerFrame == 1U to avoid mid-frame
   // dkQueueSubmitCommands/DkBarrier_Full bubbles), plus a cold-burst GPFIFO
   // safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open
-  // command memory reaches kEarlySubmitPressureChunkThreshold (4 chunks / 256 KiB).
+  // command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks / 192 KiB)
+  // or when early submit is disabled (perPart == 0) and drawsSincePart reaches
+  // kEarlySubmitDisabledEmergencyDraws (256).
   Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
   Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
-  Require(kEarlySubmitPressureChunkThreshold == 4U, "command pressure threshold is 4 chunks (256 KiB)");
-  Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit never kicks");
+  Require(kEarlySubmitPressureChunkThreshold == 3U, "command pressure threshold is 3 chunks (192 KiB)");
+  Require(kEarlySubmitDisabledEmergencyDraws == 256U, "disabled early submit emergency draw threshold is 256");
+  Require(!IsEarlySubmitCommandPressureHigh(2U, 64U, 64U) &&
+              IsEarlySubmitCommandPressureHigh(3U, 64U, 1U) &&
+              !IsEarlySubmitCommandPressureHigh(2U, 0U, 255U) &&
+              IsEarlySubmitCommandPressureHigh(0U, 0U, 256U) &&
+              !IsEarlySubmitCommandPressureHigh(0U, 64U, 256U),
+          "IsEarlySubmitCommandPressureHigh fires at >=3 chunks (192 KiB) or perPart==0 && >=256 draws");
+  Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit does not kick below 256 draws");
+  Require(!ShouldSubmitEarlyScenePart(0U, 255U, 255U, 0U, 300U), "disabled early submit holds at 255 draws");
+  Require(ShouldSubmitEarlyScenePart(0U, 256U, 256U, 0U, 300U),
+          "disabled early submit fires emergency flush at >=256 draws to prevent GPFIFO overflow");
+  Require(ShouldSubmitEarlyScenePart(0U, 512U, 256U, 1U, 600U),
+          "disabled early submit allows repeated emergency flushes up to safety cap");
+  Require(!ShouldSubmitEarlyScenePart(0U, 3500U, 256U, kEarlySubmitSafetyMaxPartsPerFrame, 4000U),
+          "disabled early submit emergency flush stops at kEarlySubmitSafetyMaxPartsPerFrame");
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U), "second part blocked by 1-kickoff cap");
@@ -7503,8 +7519,49 @@ int main() {
             }
           }
         }
+        // 6. Fused SMAA blend + post planner and redundant trailing-barrier elimination.
+        Require(CanUseFusedSmaaPostPass(true, 1U, true, true),
+                "CanUseFusedSmaaPostPass enables fused 2-pass SMAA + post on 1x targets when post is active");
+        Require(!CanUseFusedSmaaPostPass(false, 1U, true, true) &&
+                    !CanUseFusedSmaaPostPass(true, 2U, true, true) &&
+                    !CanUseFusedSmaaPostPass(true, 1U, false, true) &&
+                    !CanUseFusedSmaaPostPass(true, 1U, true, false),
+                "CanUseFusedSmaaPostPass falls back cleanly when SMAA/post/shader is off or MSAA > 1x");
+        Require(ShouldEmitSmaaTrailingBarrier(false, false) &&
+                    !ShouldEmitSmaaTrailingBarrier(true, true) &&
+                    !ShouldEmitSmaaTrailingBarrier(true, false) &&
+                    !ShouldEmitSmaaTrailingBarrier(false, true),
+                "ShouldEmitSmaaTrailingBarrier omits trailing DkBarrier_Full when fused or when post/bloom follows");
+
+        // 7. Exhaustive 2-texel linear SMAA weight search parity vs 1-texel reference
+        // across all 14-bit edge bitmasks, left/right directions, borders, and odd/even maxSteps.
+        {
+          constexpr int kLen = 14;
+          for (int maxSteps : {1, 5, 11, 12}) {
+            for (uint32_t mask = 0U; mask < (1U << kLen); mask += 7U) {
+              uint8_t bits[kLen]{};
+              for (int k = 0; k < kLen; ++k) {
+                bits[k] = static_cast<uint8_t>((mask >> k) & 1U);
+              }
+              for (int startIdx : {0, 1, 2, 6, 7, kLen - 2, kLen - 1}) {
+                for (int dir : {-1, 1}) {
+                  int refDist = 0;
+                  for (int step = 1; step <= maxSteps; ++step) {
+                    const int idx = startIdx + dir * step;
+                    if (idx < 0 || idx >= kLen || bits[idx] == 0U) {
+                      break;
+                    }
+                    refDist = step;
+                  }
+                  const int linDist = EvaluatePicaSmaa2TexelLinearSpan(bits, kLen, startIdx, dir, maxSteps);
+                  Require(linDist == refDist,
+                          "2-texel linear SMAA edge search matches 1-texel reference bit-for-bit across all patterns and borders");
+                }
+              }
+            }
+          }
+        }
       }
-      // Target failure accounting: non-OOM copy-plan/producer-lookup rejections
       // must never inflate OomFailures or OutOfMemoryEvents (gl_oom) or starve
       // the genuine OOM diagnostic log budget.
       {

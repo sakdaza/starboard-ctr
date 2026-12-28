@@ -1435,9 +1435,12 @@ void DrawMenuImpl(State& state, float width, float height) {
         const bool showSubBrand = (titleSig != "Starboard");
         const float titleY = showSubBrand ? std::round(railBotMid1 - sigSz * 0.50F)
                                           : std::round(bottomBandTop + (bottomBandH - sigSz) * 0.50F);
+        const ImU32 railContrastInk = ContrastTextOn(kSidebar);
+        const ImU32 railTitleCol = WithAlpha(LerpColour(kSidebarText, railContrastInk, 0.28F), 246);
+        const ImU32 railBrandCol = WithAlpha(LerpColour(kSidebarText, railContrastInk, 0.16F), 218);
         DrawBodyText(list, fonts, sigSz,
                      ImVec2(std::round(panelMin.x + (sidebarW - sigW) * 0.5F), titleY),
-                     ScaleAlpha(kSidebarText, 0.86F), titleSig.c_str());
+                     railTitleCol, titleSig.c_str());
 
         if (showSubBrand) {
             const char* brandLabel = "Starboard";
@@ -1446,7 +1449,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             DrawBodyText(list, fonts, brandSz,
                          ImVec2(std::round(panelMin.x + (sidebarW - brandW) * 0.5F),
                                 std::round(railBotMid2 - brandSz * 0.50F)),
-                         ScaleAlpha(kSidebarText, 0.56F), brandLabel);
+                         railBrandCol, brandLabel);
         }
     }
 
@@ -2559,7 +2562,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         const std::string& cat = categories[activeCat];
         const char* catNote = "Press A or Right to adjust settings in this category";
         if (cat == "Display") {
-            catNote = "Frame rate, graphics, HD textures, HUD, and overlays";
+            catNote = ResolveDisplayCategoryNote(state.TheMenu);
         } else if (cat == "Performance") {
             catNote = "Handheld GPU and RAM clock profiles";
         } else if (cat == "Appearance") {

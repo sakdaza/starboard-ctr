@@ -1,21 +1,26 @@
 #version 460
 // Clean-room analytical SMAA 1x - Pass 2: analytical subpixel trapezoid blend
 // weight evaluation for deko3d (zero external LUT textures).
-// Input:  pica_edges (RG8_Unorm: .r = horizontal edge on top border,
-//                                .g = vertical edge on left border)
+// Input:  pica_edges (RG8_Unorm bound with hardware linear clamp sampler:
+//                     .r = horizontal edge on top border,
+//                     .g = vertical edge on left border)
 // Output: RGBA8_Unorm (.r = wTop, .g = wBot, .b = wLeft, .a = wRight)
 //   - wTop   at (x, y) is read by pixel (x, y)   to blend upward    (-y)
 //   - wBot   at (x, y) is read by pixel (x, y-1) to blend downward  (+y)
 //   - wLeft  at (x, y) is read by pixel (x, y)   to blend leftward  (-x)
 //   - wRight at (x, y) is read by pixel (x-1, y) to blend rightward (+x)
+// 2-texel linear edge search samples +/-0.25 texels from each near texel center
+// toward the far texel (0.75 * eNear + 0.25 * eFar in {0.0, 0.25, 0.75, 1.0}),
+// cutting span-search texture fetches in half with bit-exact span lengths on
+// the binary 0/1 RG8 edge map while clamping strictly to [uvMin, uvMax].
 // uam safety invariants: zero early return statements inside main(),
 // uniform-bounded span search loops (no unroll bloat), 0 B scratch.
 layout(binding = 0) uniform sampler2D pica_edges;
 layout(std140, binding = 0) uniform SmaaParams {
     vec4 pica_params;
-    vec4 pica_offset;
-    vec4 pica_clamp;
-    vec4 pica_smaa; // xy: maxCoord (contentW-1, contentH-1), z: maxSearchSteps (12.0), w: threshold
+    vec4 pica_offset; // xy: uv offset, zw: min uv clamp
+    vec4 pica_clamp;  // xy: max uv clamp, zw: (1/allocW, 1/allocH)
+    vec4 pica_smaa;   // xy: maxCoord (contentW-1, contentH-1), z: maxSearchSteps (12.0), w: threshold
 };
 layout(location = 0) out vec4 pica_weights_out;
 
@@ -51,6 +56,11 @@ void main() {
     ivec2 maxCoord = ivec2(pica_smaa.xy);
     ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
     int maxSteps = int(pica_smaa.z);
+    int maxPairs = (maxSteps + 1) >> 1;
+    vec2 rcp = pica_clamp.zw;
+    vec2 uvMin = pica_offset.zw;
+    vec2 uvMax = pica_clamp.xy;
+    vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * rcp, uvMin, uvMax);
 
     vec2 e = texelFetch(pica_edges, p, 0).rg;
     float wTop = 0.0;
@@ -59,27 +69,41 @@ void main() {
     float wRight = 0.0;
 
     if (e.r > 0.5) {
+        int limitL = min(p.x, maxSteps);
         int dL = 0;
-        for (int i = 1; i <= maxSteps; ++i) {
-            int nx = p.x - i;
-            if (nx < 0) {
+        for (int s = 0; s < maxPairs; ++s) {
+            int i = s * 2;
+            if (i >= limitL) {
                 break;
             }
-            if (texelFetch(pica_edges, ivec2(nx, p.y), 0).r < 0.5) {
+            float u = max((float(p.x - i) - 0.75) * rcp.x, uvMin.x);
+            float v = textureLod(pica_edges, vec2(u, baseUv.y), 0.0).r;
+            if (v > 0.875) {
+                dL = min(i + 2, limitL);
+            } else {
+                if (v > 0.5) {
+                    dL = i + 1;
+                }
                 break;
             }
-            dL = i;
         }
+        int limitR = min(maxCoord.x - p.x, maxSteps);
         int dR = 0;
-        for (int i = 1; i <= maxSteps; ++i) {
-            int nx = p.x + i;
-            if (nx > maxCoord.x) {
+        for (int s = 0; s < maxPairs; ++s) {
+            int i = s * 2;
+            if (i >= limitR) {
                 break;
             }
-            if (texelFetch(pica_edges, ivec2(nx, p.y), 0).r < 0.5) {
+            float u = min((float(p.x + i) + 1.75) * rcp.x, uvMax.x);
+            float v = textureLod(pica_edges, vec2(u, baseUv.y), 0.0).r;
+            if (v > 0.875) {
+                dR = min(i + 2, limitR);
+            } else {
+                if (v > 0.5) {
+                    dR = i + 1;
+                }
                 break;
             }
-            dR = i;
         }
 
         int xL = p.x - dL;
@@ -105,27 +129,41 @@ void main() {
     }
 
     if (e.g > 0.5) {
+        int limitT = min(p.y, maxSteps);
         int dT = 0;
-        for (int i = 1; i <= maxSteps; ++i) {
-            int ny = p.y - i;
-            if (ny < 0) {
+        for (int s = 0; s < maxPairs; ++s) {
+            int i = s * 2;
+            if (i >= limitT) {
                 break;
             }
-            if (texelFetch(pica_edges, ivec2(p.x, ny), 0).g < 0.5) {
+            float vc = max((float(p.y - i) - 0.75) * rcp.y, uvMin.y);
+            float v = textureLod(pica_edges, vec2(baseUv.x, vc), 0.0).g;
+            if (v > 0.875) {
+                dT = min(i + 2, limitT);
+            } else {
+                if (v > 0.5) {
+                    dT = i + 1;
+                }
                 break;
             }
-            dT = i;
         }
+        int limitB = min(maxCoord.y - p.y, maxSteps);
         int dB = 0;
-        for (int i = 1; i <= maxSteps; ++i) {
-            int ny = p.y + i;
-            if (ny > maxCoord.y) {
+        for (int s = 0; s < maxPairs; ++s) {
+            int i = s * 2;
+            if (i >= limitB) {
                 break;
             }
-            if (texelFetch(pica_edges, ivec2(p.x, ny), 0).g < 0.5) {
+            float vc = min((float(p.y + i) + 1.75) * rcp.y, uvMax.y);
+            float v = textureLod(pica_edges, vec2(baseUv.x, vc), 0.0).g;
+            if (v > 0.875) {
+                dB = min(i + 2, limitB);
+            } else {
+                if (v > 0.5) {
+                    dB = i + 1;
+                }
                 break;
             }
-            dB = i;
         }
 
         int yT = p.y - dT;

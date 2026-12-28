@@ -4083,34 +4083,7 @@ bool NativeA32WindowSession::RunFrame() {
     capturedTemporalSample.reset();
     const uint8_t presentedKind = renderFrameKind;
     FinishRenderFrameCost();
-#if defined(__SWITCH__)
-    if (Sm3dlNativeGame::SwitchApmInitialized()) {
-      const uint32_t targetRateHz =
-          realtimePacer.TargetRateHz() != 0U ? realtimePacer.TargetRateHz() : 60U;
-      const double frameBudgetMs = 1000.0 / static_cast<double>(targetRateHz);
-      const bool drsDroppedNow =
-          dynamicResolutionActive && dynamicResolution.Level() > 0U;
-      const bool blackoutNow = Fast::Deko3dOpaqueBlackoutActive();
-      const uint32_t desiredCfg = handheldClockController.Update(
-          switchDockedNow, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
-          Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
-          Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting());
-      if (desiredCfg != 0U &&
-          desiredCfg != Sm3dlNativeGame::LastAppliedSwitchApmConfig()) {
-        const Result apmRes = apmSetPerformanceConfiguration(
-            ApmPerformanceMode_Normal, desiredCfg);
-        if (R_SUCCEEDED(apmRes)) {
-          Sm3dlNativeGame::SetLastAppliedSwitchApmConfig(desiredCfg);
-        }
-        std::fprintf(stderr,
-                     "SM3DL_APM_PERF handheld profile=0x%08x gpu_ms=%.2f "
-                     "budget_ms=%.2f drs=%d blackout=%d result=0x%x\n",
-                     static_cast<unsigned>(desiredCfg), spikeGpuMs,
-                     frameBudgetMs, drsDroppedNow ? 1 : 0,
-                     blackoutNow ? 1 : 0, static_cast<unsigned>(apmRes));
-      }
-    }
-#endif
+    UpdateSwitchHandheldClocks(switchDockedNow);
     const bool thirtyStep =
         cadenceThirtyPair &&
         presentedKind ==
@@ -4635,5 +4608,61 @@ bool NativeA32WindowSession::RunFrame() {
   return true;
 }
 
+void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) noexcept {
+  handheldClockLastDocked = switchDockedNow;
+#if defined(__SWITCH__)
+  if (!Sm3dlNativeGame::SwitchApmInitialized()) {
+    return;
+  }
+  const uint32_t targetRateHz =
+      (realtimePacerStorage.has_value() && realtimePacerStorage->TargetRateHz() != 0U)
+          ? realtimePacerStorage->TargetRateHz()
+          : 60U;
+  const double frameBudgetMs = 1000.0 / static_cast<double>(targetRateHz);
+  const bool drsDroppedNow =
+      dynamicResolutionActive && dynamicResolution.Level() > 0U;
+  const bool blackoutNow = Fast::Deko3dOpaqueBlackoutActive();
+  const bool isInterpGpuSample =
+      visualInterpolationEnabled &&
+      (spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
+       spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced) ||
+       spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
+  const uint32_t desiredCfg = handheldClockController.Update(
+      switchDockedNow, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
+      Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
+      Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
+      isInterpGpuSample);
+  if (desiredCfg == 0U) {
+    return;
+  }
+  if (handheldClockLastDispatchedCfg == 0U) {
+    handheldClockLastDispatchedCfg = Sm3dlNativeGame::LastAppliedSwitchApmConfig();
+  }
+  if (desiredCfg == handheldClockLastDispatchedCfg) {
+    return;
+  }
+  handheldClockLastDispatchedCfg = desiredCfg;
+  const Sm3dlNativeGame::ApmPerfDispatchRequest req{
+      desiredCfg, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
+  };
+  Sm3dlNativeGame::SwitchApmAsyncDispatcher().Enqueue(
+      req,
+      [](const Sm3dlNativeGame::ApmPerfDispatchRequest& r, void*) {
+        const Result apmRes =
+            apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, r.Config);
+        if (R_SUCCEEDED(apmRes)) {
+          Sm3dlNativeGame::SetLastAppliedSwitchApmConfig(r.Config);
+        }
+        std::fprintf(stderr,
+                     "SM3DL_APM_PERF handheld profile=0x%08x gpu_ms=%.2f "
+                     "budget_ms=%.2f drs=%d blackout=%d result=0x%x\n",
+                     static_cast<unsigned>(r.Config), r.GpuMs,
+                     r.BudgetMs, r.DrsDropped ? 1 : 0,
+                     r.Blackout ? 1 : 0, static_cast<unsigned>(apmRes));
+      });
+#else
+  (void)switchDockedNow;
+#endif
+}
 
 } // namespace Sm3dlA32Window

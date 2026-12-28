@@ -3983,6 +3983,7 @@ class AzaharTexturePackRuntime::Impl {
             mConfigured = true;
             mConfiguredAtomic.store(true, std::memory_order_release);
             mLoadCustomAtomic.store(mConfiguration.LoadCustomTextures, std::memory_order_release);
+            mLoadPackFontsAtomic.store(mConfiguration.LoadPackFonts, std::memory_order_release);
             if (mConfiguration.LoadCustomTextures) {
                 mBootPrewarmPendingIndex.store(true, std::memory_order_release);
                 mBootPrewarmTotal.store(0U, std::memory_order_release);
@@ -4117,6 +4118,35 @@ class AzaharTexturePackRuntime::Impl {
     bool TextureCacheEnabled() const {
         std::scoped_lock lock(mMutex);
         return mConfiguration.TextureCacheEnabled;
+    }
+
+    void SetLoadPackFonts(bool enabled) {
+        {
+            std::scoped_lock lock(mMutex);
+            if (mConfiguration.LoadPackFonts == enabled) {
+                return;
+            }
+            mConfiguration.LoadPackFonts = enabled;
+            mLoadPackFontsAtomic.store(enabled, std::memory_order_release);
+            BumpGenerationLocked();
+            ++mMaterialRevision;
+            mReplacementCache.clear();
+            mProactivePrewarmJobs.clear();
+            mProactiveResidentSizes.clear();
+            mProactiveResidentBytes = 0U;
+            SyncLoadedTexturesLocked();
+            mMaterialCache.clear();
+            mPendingLoadGenerations.clear();
+            mPendingAlphaPatchHashes.clear();
+            mPendingMaterialGenerations.clear();
+            mFailedLoadHashes.clear();
+            mFailedMaterialHashes.clear();
+        }
+        ClearTexCacheQueue();
+    }
+
+    bool LoadPackFonts() const {
+        return mLoadPackFontsAtomic.load(std::memory_order_acquire);
     }
 
     void SetPackPreferences(std::vector<AzaharTexturePackPreference> preferences) {
@@ -4321,6 +4351,9 @@ class AzaharTexturePackRuntime::Impl {
             if (!mConfigured || !mIndexReady || !mConfiguration.LoadCustomTextures) {
                 return nullptr;
             }
+            if (!mConfiguration.LoadPackFonts && IsAlphaAtlasNativeFormat(request.NativeFormat)) {
+                return nullptr;
+            }
             hasModern = !mModernIndex.empty();
             hasLegacy = !mLegacyIndex.empty();
             hasAutoHash = mHasAutoHashTextures;
@@ -4431,6 +4464,7 @@ class AzaharTexturePackRuntime::Impl {
     AzaharTextureResolveResult ResolveOrQueue(const AzaharTextureRequest& request) {
         bool dumpEnabled = false;
         bool loadEnabled = false;
+        bool loadPackFonts = true;
         bool dumpUsesNewHash = true;
         bool defaultUseNewHash = true;
         bool hasModern = false;
@@ -4450,6 +4484,7 @@ class AzaharTexturePackRuntime::Impl {
             if (!mIndexReady) return {AzaharTextureResolveState::Pending, 0U, nullptr};
             dumpEnabled = mConfiguration.DumpTextures;
             loadEnabled = mConfiguration.LoadCustomTextures;
+            loadPackFonts = mConfiguration.LoadPackFonts;
             dumpUsesNewHash = mDumpUsesNewHash;
             defaultUseNewHash = mUseNewHash;
             hasModern = !mModernIndex.empty();
@@ -4496,6 +4531,9 @@ class AzaharTexturePackRuntime::Impl {
                 return {AzaharTextureResolveState::Failed, 0U, nullptr};
             }
             return {AzaharTextureResolveState::Disabled, *hash, nullptr, true, defaultUseNewHash};
+        }
+        if (!loadPackFonts && IsAlphaAtlasNativeFormat(request.NativeFormat)) {
+            return {AzaharTextureResolveState::Missing, 0U, nullptr, false, defaultUseNewHash};
         }
 
         // O(1) shape filter: when no active pack (modern or legacy) contains
@@ -4777,6 +4815,9 @@ class AzaharTexturePackRuntime::Impl {
         if (!mIndexReady) {
             return {AzaharTextureResolveState::Pending, packHash, nullptr};
         }
+        if (!mConfiguration.LoadPackFonts && IsAlphaAtlasNativeFormat(nativeFormat)) {
+            return {AzaharTextureResolveState::Missing, packHash, nullptr, true, mUseNewHash};
+        }
         struct LookupMatch {
             uint64_t LookupHash = 0U;
             const IndexedTexture* Indexed = nullptr;
@@ -5056,6 +5097,9 @@ class AzaharTexturePackRuntime::Impl {
             nativeFormat > 13U) {
             return false;
         }
+        if (!mLoadPackFontsAtomic.load(std::memory_order_acquire) && IsAlphaAtlasNativeFormat(nativeFormat)) {
+            return false;
+        }
         std::scoped_lock lock(mMutex);
         if (mModernHasUnclassifiedShape || !mHashAliases.empty()) {
             return true;
@@ -5064,6 +5108,9 @@ class AzaharTexturePackRuntime::Impl {
     }
     bool MayHaveAnyTexture(uint16_t width, uint16_t height, uint8_t nativeFormat) const noexcept {
         if (width == 0U || height == 0U || nativeFormat > 13U) {
+            return false;
+        }
+        if (!mLoadPackFontsAtomic.load(std::memory_order_acquire) && IsAlphaAtlasNativeFormat(nativeFormat)) {
             return false;
         }
         if (!mIndexReadyAtomic.load(std::memory_order_acquire)) {
@@ -5613,6 +5660,11 @@ class AzaharTexturePackRuntime::Impl {
                                 const BootPrewarmEntry& e = item.Entry;
                                 const IndexedTexture* foundTex = item.FoundTex;
                                 if (foundTex == nullptr) {
+                                    continue;
+                                }
+                                const uint8_t effectiveFmt =
+                                    e.NativeFormat != 0xFFU ? e.NativeFormat : foundTex->NativeFormat;
+                                if (!mConfiguration.LoadPackFonts && IsAlphaAtlasNativeFormat(effectiveFmt)) {
                                     continue;
                                 }
                                 if (mReplacementCache.contains(e.Hash) || mPendingLoadGenerations.contains(e.Hash) ||
@@ -6251,6 +6303,9 @@ class AzaharTexturePackRuntime::Impl {
         };
         const auto addCandidate = [&](uint64_t hash, const IndexedTexture& tex, bool useNewHash, bool uiTexture,
                                       uint16_t w, uint16_t h, uint8_t fmt, uint8_t tier) {
+            if (!mConfiguration.LoadPackFonts && IsAlphaAtlasNativeFormat(fmt)) {
+                return;
+            }
             if (alreadyHandled(hash) || !seen.insert(hash).second) {
                 return;
             }
@@ -6372,6 +6427,11 @@ class AzaharTexturePackRuntime::Impl {
             }
             const IndexedTexture* foundTex = FindIndexedBootPrewarmTextureLocked(e);
             if (foundTex == nullptr || !seenHashes.insert(e.Hash).second) {
+                return;
+            }
+            const uint8_t effectiveFmt =
+                e.NativeFormat != 0xFFU ? e.NativeFormat : foundTex->NativeFormat;
+            if (!mConfiguration.LoadPackFonts && IsAlphaAtlasNativeFormat(effectiveFmt)) {
                 return;
             }
             if (allowBlocking && blockingItems.size() < remainingBlockingSlots) {
@@ -6957,6 +7017,7 @@ class AzaharTexturePackRuntime::Impl {
     bool mRebuildRequested = false, mBuilding = false;
     std::atomic<bool> mConfiguredAtomic{false};
     std::atomic<bool> mLoadCustomAtomic{false};
+    std::atomic<bool> mLoadPackFontsAtomic{true};
     std::atomic<bool> mBootPrewarmPendingIndex{false};
     std::atomic<uint32_t> mBootPrewarmTotal{0U};
     std::atomic<uint32_t> mBootPrewarmDone{0U};
@@ -7067,6 +7128,14 @@ void AzaharTexturePackRuntime::SetTextureCacheEnabled(bool enabled) {
 
 bool AzaharTexturePackRuntime::TextureCacheEnabled() const {
     return mImpl->TextureCacheEnabled();
+}
+
+void AzaharTexturePackRuntime::SetLoadPackFonts(bool enabled) {
+    mImpl->SetLoadPackFonts(enabled);
+}
+
+bool AzaharTexturePackRuntime::LoadPackFonts() const {
+    return mImpl->LoadPackFonts();
 }
 
 void AzaharTexturePackRuntime::SetPreferSyncUiPackDecode(bool enabled) noexcept {

@@ -600,6 +600,7 @@ void NativeA32WindowSession::Run() {
 
 NativeA32WindowSession::~NativeA32WindowSession() {
 #if defined(__SWITCH__)
+  Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
   Sm3dlNativeGame::ShutdownBackgroundShaderPackUpgrade();
 #endif
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
@@ -629,6 +630,9 @@ void NativeA32WindowSession::StopRendering() noexcept {
   // joined. The GL context stays where it was, as before: teardown after
   // this point issues no rendering.
   const size_t discarded = renderStream.Shutdown();
+#if defined(__SWITCH__)
+  Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
+#endif
   if (discarded != 0U) {
     std::fprintf(stderr, "SM3DL_RENDER_SHUTDOWN discarded_commands=%zu\n",
                  discarded);
@@ -648,6 +652,7 @@ void NativeA32WindowSession::StopRendering() noexcept {
 
 void NativeA32WindowSession::Finish() {
 #if defined(__SWITCH__)
+  Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
   Sm3dlNativeGame::ShutdownBackgroundShaderPackUpgrade();
 #endif
   (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();

@@ -17,12 +17,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace Sm3dlNativeGame {
 
@@ -192,14 +195,28 @@ class HandheldClockController {
     static constexpr uint32_t kWarmupFrames = 120U;
     static constexpr uint32_t kGpuStepUpFrames = 2U;
     static constexpr uint32_t kGpuStepDownFrames = 120U;
+    static constexpr uint32_t kGpuStepDownMaxHoldFrames = 960U;
+    static constexpr uint32_t kBounceWindowFrames = 300U;
+    static constexpr uint32_t kBounceDecayStableFrames = 1800U;
+    static constexpr uint32_t kRatioMeasureSkipFrames = 4U;
+    static constexpr uint32_t kRatioMeasureSampleFrames = 20U;
     static constexpr uint32_t kRamStepUpFrames = 6U;
     static constexpr uint32_t kRamDrsStepUpFrames = 10U;
     static constexpr uint32_t kRamStepDownFrames = 300U;
 
     static constexpr double kGpuStepUpFraction = 0.84;
     static constexpr double kGpuStepUpImmediateFraction = 0.93;
-    static constexpr double kGpuStepDownFrom460Fraction = 0.64;
-    static constexpr double kGpuStepDownFrom384Fraction = 0.62;
+    static constexpr double kGpuStepDownTargetPostUtil = 0.80;
+    static constexpr double kGpuStepDownThresholdMax = 0.74;
+    static constexpr double kGpuStepDownFrom460Fraction = 0.68;
+    static constexpr double kGpuStepDownFrom384Fraction = 0.64;
+    static constexpr double kGpuMeasuredRatioMin = 1.05;
+    static constexpr double kGpuMeasuredRatioMax = 1.25;
+    static constexpr double kGpuDefaultMeasuredRatio460 =
+        kGpuStepDownTargetPostUtil / kGpuStepDownFrom460Fraction;
+    static constexpr double kGpuDefaultMeasuredRatio384 =
+        kGpuStepDownTargetPostUtil / kGpuStepDownFrom384Fraction;
+    static constexpr double kRatioMeasureMinPreUtil = 0.25;
     static constexpr double kGpuUtilEmaAlpha = 1.0 / 16.0;
     static constexpr double kRamStepUpFraction = 0.86;
     static constexpr double kRamStepDownFraction = 0.72;
@@ -208,13 +225,21 @@ class HandheldClockController {
     // Evaluates one rendered frame and returns the target official Horizon OS
     // ApmPerformanceMode_Normal configuration, or 0U when docked (docked mode
     // never touches nn::apm).
+    // When 30->60 frame interpolation is active (`isInterpFrame` alternating
+    // false/true), evaluates EMA on the 2-frame pair mean (step + interp) * 0.5
+    // while spike / consecutive-high / step-down safety checks guard against
+    // pair max max(step, interp), preventing step/interp oscillation and letting
+    // two consecutive heavy step frames trigger step-up cleanly.
     [[nodiscard]] uint32_t Update(bool docked, double gpuMs, double frameBudgetMs,
                                   bool drsDropped, bool opaqueBlackout,
                                   HandheldGpuMode gpuMode,
-                                  HandheldRamMode ramMode) noexcept {
+                                  HandheldRamMode ramMode,
+                                  bool isInterpFrame = false) noexcept {
         if (docked) {
             ResetCounters();
             ResetSmoothedUtil();
+            ResetPairWindow();
+            CancelPendingRatioMeasurement();
             return 0U;
         }
 
@@ -228,6 +253,8 @@ class HandheldClockController {
             mRam1600 = true;
             ResetCounters();
             ResetSmoothedUtil();
+            ResetPairWindow();
+            CancelPendingRatioMeasurement();
             return kApmHandheldGpu460Ram1600;
         }
 
@@ -237,6 +264,8 @@ class HandheldClockController {
             mRam1600 = false;
             ResetCounters();
             ResetSmoothedUtil();
+            ResetPairWindow();
+            CancelPendingRatioMeasurement();
             return kApmHandheldGpu307Ram1331;
         }
         if (gpuMode == HandheldGpuMode::Mhz384) {
@@ -244,6 +273,8 @@ class HandheldClockController {
             mRam1600 = false;
             ResetCounters();
             ResetSmoothedUtil();
+            ResetPairWindow();
+            CancelPendingRatioMeasurement();
             return kApmHandheldGpu384Ram1331;
         }
 
@@ -253,7 +284,36 @@ class HandheldClockController {
             mRam1600 = false;
             ResetCounters();
             ResetSmoothedUtil();
+            ResetPairWindow();
+            CancelPendingRatioMeasurement();
             return kApmHandheldGpu460Ram1331;
+        }
+
+        // Update 2-frame step/interp pair window when a valid GPU sample arrives.
+        double emaSample = util;
+        double peakSample = util;
+        bool pairActive = false;
+        if (hasGpuSample) {
+            if (isInterpFrame) {
+                mLastInterpUtil = util;
+                mHasLastInterpUtil = true;
+                mInterpPairCooldown = 4U;
+            } else {
+                mLastStepUtil = util;
+                mHasLastStepUtil = true;
+                if (mInterpPairCooldown > 0U) {
+                    --mInterpPairCooldown;
+                    if (mInterpPairCooldown == 0U) {
+                        mHasLastInterpUtil = false;
+                    }
+                }
+            }
+            pairActive = mHasLastStepUtil && mHasLastInterpUtil &&
+                         (isInterpFrame || mInterpPairCooldown > 0U);
+            if (pairActive) {
+                emaSample = 0.5 * (mLastStepUtil + mLastInterpUtil);
+                peakSample = std::max(mLastStepUtil, mLastInterpUtil);
+            }
         }
 
         // Manual 460 MHz + Auto RAM: pin GPU at 460 and run RAM hysteresis only.
@@ -261,13 +321,16 @@ class HandheldClockController {
             if (mGpuTier != 2U) {
                 mGpuTier = 2U;
                 ResetSmoothedUtil();
+                ResetPairWindow();
             }
+            CancelPendingRatioMeasurement();
             if (hasGpuSample) {
-                ObserveSmoothedUtil(util);
+                ObserveSmoothedUtil(emaSample, peakSample);
             }
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
-            StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
+            StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
+                        drsDropped, opaqueBlackout);
             return CurrentConfig();
         }
 
@@ -276,6 +339,7 @@ class HandheldClockController {
             if (mRam1600) {
                 mRam1600 = false;
                 ResetSmoothedUtil();
+                ResetPairWindow();
             }
             mRamHighFrames = 0U;
             mRamDrsHighFrames = 0U;
@@ -290,13 +354,14 @@ class HandheldClockController {
             mGpuLowFrames = 0U;
             if (mRam1600) {
                 if (hasGpuSample) {
-                    ObserveSmoothedUtil(util);
+                    ObserveSmoothedUtil(emaSample, peakSample);
                 }
             } else {
                 ResetSmoothedUtil();
             }
             if (ramMode == HandheldRamMode::Auto) {
-                StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
+                StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
+                            drsDropped, opaqueBlackout);
             }
             return CurrentConfig();
         }
@@ -309,27 +374,47 @@ class HandheldClockController {
             mGpuTier = 2U;
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
+            CancelPendingRatioMeasurement();
             if (hasGpuSample) {
-                ObserveSmoothedUtil(util);
+                ObserveSmoothedUtil(emaSample, peakSample);
             }
             if (ramMode == HandheldRamMode::Auto) {
-                StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
+                StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
+                            drsDropped, opaqueBlackout);
             }
             return CurrentConfig();
         }
 
-        // Update EMA-smoothed utilization ONLY when a valid GPU timestamp is present.
-        if (hasGpuSample) {
-            ObserveSmoothedUtil(util);
+        // Advance bounce-back window & 30s stability decay counters.
+        if (mFramesSinceStepDown <= kBounceWindowFrames) {
+            ++mFramesSinceStepDown;
+        }
+        if (mGpuStepDownHoldFrames > kGpuStepDownFrames) {
+            ++mStableFramesSinceBounce;
+            if (mStableFramesSinceBounce >= kBounceDecayStableFrames) {
+                mGpuStepDownHoldFrames = std::max(kGpuStepDownFrames, mGpuStepDownHoldFrames / 2U);
+                mStableFramesSinceBounce = 0U;
+            }
         }
 
-        // GPU step-UP (307 -> 384 -> 460): instant raw-frame response on 1 frame > 93%
-        // or DRS drop, or 2 consecutive raw frames > 84%.
+        // Update EMA-smoothed utilization ONLY when a valid GPU timestamp is present.
+        if (hasGpuSample) {
+            ObserveSmoothedUtil(emaSample, peakSample);
+            ObservePendingRatioMeasurement(emaSample);
+        }
+
+        // GPU step-UP (307 -> 384 -> 460): instant response on 1 frame > 93%
+        // or DRS drop, or 2 consecutive heavy frames > 84% (holding across the
+        // companion cheap interp half of a 30->60 pair so two consecutive heavy
+        // step frames trigger step-up reliably).
         if (mGpuTier < 2U) {
             if (drsDropped || (hasGpuSample && util > kGpuStepUpImmediateFraction)) {
+                const bool gpuLoadCause = hasGpuSample && util > kGpuStepUpImmediateFraction;
                 ++mGpuTier;
+                OnGpuStepUp(gpuLoadCause);
                 ResetCounters();
                 ResetSmoothedUtil();
+                ResetPairWindow();
                 return CurrentConfig();
             }
             if (hasGpuSample && util > kGpuStepUpFraction) {
@@ -337,9 +422,17 @@ class HandheldClockController {
                 mGpuLowFrames = 0U;
                 if (mGpuHighFrames >= kGpuStepUpFrames) {
                     ++mGpuTier;
+                    OnGpuStepUp(/*causedByGpuLoad=*/true);
                     ResetCounters();
                     ResetSmoothedUtil();
+                    ResetPairWindow();
                 }
+                return CurrentConfig();
+            }
+            if (pairActive && isInterpFrame && peakSample > kGpuStepUpFraction) {
+                // Cheap interp companion frame right after a heavy step frame:
+                // hold mGpuHighFrames so the next heavy step completes the pair.
+                mGpuLowFrames = 0U;
                 return CurrentConfig();
             }
             mGpuHighFrames = 0U;
@@ -349,25 +442,34 @@ class HandheldClockController {
 
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
         if (wasAt460 && ramMode == HandheldRamMode::Auto) {
-            StepAutoRam(hasGpuSample, util, drsDropped, opaqueBlackout);
+            StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
+                        drsDropped, opaqueBlackout);
             if (mRam1600) {
                 mGpuLowFrames = 0U;
+                CancelPendingRatioMeasurement();
                 return CurrentConfig();
             }
         }
 
-        // EMA-smoothed GPU step-DOWN (460 -> 384 under < 64%, 384 -> 307 under < 62%)
-        // after >= 120 calm frames with a valid GPU timestamp so a single transient
-        // frame blip never wipes out an otherwise calm countdown.
+        // Adaptive EMA-smoothed GPU step-DOWN with measured clock scaling ratio,
+        // pair-peak safety guard, and exponential bounce-back hold window.
         if (mGpuTier > 0U) {
-            const double downThreshold =
-                (mGpuTier == 2U) ? kGpuStepDownFrom460Fraction : kGpuStepDownFrom384Fraction;
-            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && mSmoothedUtil < downThreshold) {
+            const double expectedRatio = ExpectedRatioForTier(mGpuTier);
+            const double downThreshold = DownThresholdForTier(mGpuTier);
+            const bool peakSafeAtLowerClock =
+                !pairActive || (mSmoothedPeakUtil * expectedRatio < kGpuStepUpFraction);
+            if (hasGpuSample && mHasSmoothedUtil && !drsDropped &&
+                mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
                 ++mGpuLowFrames;
-                if (mGpuLowFrames >= kGpuStepDownFrames) {
+                if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
+                    const uint8_t prevTier = mGpuTier;
+                    const double preUtil = mSmoothedUtil;
                     --mGpuTier;
+                    BeginRatioMeasurement(prevTier, preUtil);
+                    mFramesSinceStepDown = 0U;
                     ResetCounters();
                     ResetSmoothedUtil();
+                    ResetPairWindow();
                 }
             } else {
                 mGpuLowFrames = 0U;
@@ -392,15 +494,49 @@ class HandheldClockController {
         return kApmHandheldGpu460Ram1331;
     }
 
+    [[nodiscard]] uint32_t CurrentGpuStepDownHoldFrames() const noexcept {
+        return mGpuStepDownHoldFrames;
+    }
+
+    [[nodiscard]] double CurrentGpuStepDownThreshold() const noexcept {
+        return mGpuTier > 0U ? DownThresholdForTier(mGpuTier) : 0.0;
+    }
+
+    [[nodiscard]] double MeasuredRatioFrom460() const noexcept {
+        return mMeasuredRatioFrom460;
+    }
+
+    [[nodiscard]] double MeasuredRatioFrom384() const noexcept {
+        return mMeasuredRatioFrom384;
+    }
+
     void Reset() noexcept {
         mGpuTier = 2U;
         mRam1600 = false;
         mWarmupRemaining = kWarmupFrames;
+        mGpuStepDownHoldFrames = kGpuStepDownFrames;
+        mFramesSinceStepDown = kBounceWindowFrames + 1U;
+        mStableFramesSinceBounce = 0U;
+        mMeasuredRatioFrom460 = kGpuDefaultMeasuredRatio460;
+        mMeasuredRatioFrom384 = kGpuDefaultMeasuredRatio384;
+        mHasMeasuredRatioFrom460 = false;
+        mHasMeasuredRatioFrom384 = false;
         ResetCounters();
         ResetSmoothedUtil();
+        ResetPairWindow();
+        CancelPendingRatioMeasurement();
     }
 
   private:
+    [[nodiscard]] double ExpectedRatioForTier(uint8_t tier) const noexcept {
+        return (tier == 2U) ? mMeasuredRatioFrom460 : mMeasuredRatioFrom384;
+    }
+
+    [[nodiscard]] double DownThresholdForTier(uint8_t tier) const noexcept {
+        return std::min(kGpuStepDownThresholdMax,
+                        kGpuStepDownTargetPostUtil / ExpectedRatioForTier(tier));
+    }
+
     void ResetCounters() noexcept {
         mGpuHighFrames = 0U;
         mGpuLowFrames = 0U;
@@ -412,19 +548,99 @@ class HandheldClockController {
     void ResetSmoothedUtil() noexcept {
         mHasSmoothedUtil = false;
         mSmoothedUtil = 0.0;
+        mSmoothedPeakUtil = 0.0;
     }
 
-    void ObserveSmoothedUtil(double util) noexcept {
+    void ResetPairWindow() noexcept {
+        mHasLastStepUtil = false;
+        mHasLastInterpUtil = false;
+        mLastStepUtil = 0.0;
+        mLastInterpUtil = 0.0;
+        mInterpPairCooldown = 0U;
+    }
+
+    void CancelPendingRatioMeasurement() noexcept {
+        mPendingRatioMeasurement = false;
+        mPendingRatioFromTier = 0U;
+        mPendingPreUtil = 0.0;
+        mPendingPostSum = 0.0;
+        mPendingPostFrames = 0U;
+        mPendingPostSamples = 0U;
+    }
+
+    void BeginRatioMeasurement(uint8_t fromTier, double preUtil) noexcept {
+        CancelPendingRatioMeasurement();
+        if (fromTier == 0U || preUtil < kRatioMeasureMinPreUtil) {
+            return;
+        }
+        mPendingRatioMeasurement = true;
+        mPendingRatioFromTier = fromTier;
+        mPendingPreUtil = preUtil;
+    }
+
+    void ObservePendingRatioMeasurement(double sampleUtil) noexcept {
+        if (!mPendingRatioMeasurement) {
+            return;
+        }
+        ++mPendingPostFrames;
+        if (mPendingPostFrames <= kRatioMeasureSkipFrames) {
+            return;
+        }
+        mPendingPostSum += sampleUtil;
+        ++mPendingPostSamples;
+        if (mPendingPostSamples < kRatioMeasureSampleFrames) {
+            return;
+        }
+        const double postUtil = mPendingPostSum / static_cast<double>(mPendingPostSamples);
+        const double rawRatio = (mPendingPreUtil > 1.0e-6) ? (postUtil / mPendingPreUtil) : 0.0;
+        if (rawRatio >= 0.95 && rawRatio <= 1.50) {
+            const double clamped = std::clamp(rawRatio, kGpuMeasuredRatioMin, kGpuMeasuredRatioMax);
+            if (mPendingRatioFromTier == 2U) {
+                mMeasuredRatioFrom460 =
+                    mHasMeasuredRatioFrom460 ? (0.5 * mMeasuredRatioFrom460 + 0.5 * clamped) : clamped;
+                mHasMeasuredRatioFrom460 = true;
+            } else if (mPendingRatioFromTier == 1U) {
+                mMeasuredRatioFrom384 =
+                    mHasMeasuredRatioFrom384 ? (0.5 * mMeasuredRatioFrom384 + 0.5 * clamped) : clamped;
+                mHasMeasuredRatioFrom384 = true;
+            }
+        }
+        CancelPendingRatioMeasurement();
+    }
+
+    void OnGpuStepUp(bool causedByGpuLoad) noexcept {
+        if (mFramesSinceStepDown <= kBounceWindowFrames) {
+            mGpuStepDownHoldFrames =
+                std::min(kGpuStepDownMaxHoldFrames, mGpuStepDownHoldFrames * 2U);
+            mStableFramesSinceBounce = 0U;
+            if (mPendingRatioMeasurement && causedByGpuLoad) {
+                if (mPendingRatioFromTier == 2U) {
+                    mMeasuredRatioFrom460 = kGpuMeasuredRatioMax;
+                    mHasMeasuredRatioFrom460 = true;
+                } else if (mPendingRatioFromTier == 1U) {
+                    mMeasuredRatioFrom384 = kGpuMeasuredRatioMax;
+                    mHasMeasuredRatioFrom384 = true;
+                }
+            }
+        }
+        mFramesSinceStepDown = kBounceWindowFrames + 1U;
+        CancelPendingRatioMeasurement();
+    }
+
+    void ObserveSmoothedUtil(double emaSample, double peakSample) noexcept {
         if (!mHasSmoothedUtil) {
-            mSmoothedUtil = util;
+            mSmoothedUtil = emaSample;
+            mSmoothedPeakUtil = peakSample;
             mHasSmoothedUtil = true;
         } else {
-            mSmoothedUtil += kGpuUtilEmaAlpha * (util - mSmoothedUtil);
+            mSmoothedUtil += kGpuUtilEmaAlpha * (emaSample - mSmoothedUtil);
+            mSmoothedPeakUtil += kGpuUtilEmaAlpha * (peakSample - mSmoothedPeakUtil);
         }
     }
 
-    void StepAutoRam(bool hasGpuSample, double util, bool drsDropped,
-                     bool opaqueBlackout) noexcept {
+    void StepAutoRam(bool hasGpuSample, double util, double peakSample,
+                     bool pairActive, bool isInterpFrame,
+                     bool drsDropped, bool opaqueBlackout) noexcept {
         if (!mRam1600) {
             mRamLowFrames = 0U;
             if (drsDropped) {
@@ -434,6 +650,7 @@ class HandheldClockController {
                     mRamHighFrames = 0U;
                     mRamDrsHighFrames = 0U;
                     ResetSmoothedUtil();
+                    ResetPairWindow();
                     return;
                 }
             } else {
@@ -446,8 +663,9 @@ class HandheldClockController {
                     mRamHighFrames = 0U;
                     mRamDrsHighFrames = 0U;
                     ResetSmoothedUtil();
+                    ResetPairWindow();
                 }
-            } else {
+            } else if (!(pairActive && isInterpFrame && peakSample > kRamStepUpFraction)) {
                 mRamHighFrames = 0U;
             }
             return;
@@ -459,21 +677,24 @@ class HandheldClockController {
         mRamHighFrames = 0U;
         mRamDrsHighFrames = 0U;
         if (hasGpuSample && opaqueBlackout && !drsDropped &&
-            util < kRamStepDownBlackoutFraction) {
+            peakSample < kRamStepDownBlackoutFraction) {
             mRam1600 = false;
             mRamLowFrames = 0U;
             mGpuLowFrames = 0U;
             ResetSmoothedUtil();
+            ResetPairWindow();
             return;
         }
         const double downUtil = mHasSmoothedUtil ? mSmoothedUtil : util;
-        if (hasGpuSample && !drsDropped && downUtil < kRamStepDownFraction) {
+        const bool peakSafe = !pairActive || (mSmoothedPeakUtil < kRamStepUpFraction);
+        if (hasGpuSample && !drsDropped && downUtil < kRamStepDownFraction && peakSafe) {
             ++mRamLowFrames;
             if (mRamLowFrames >= kRamStepDownFrames) {
                 mRam1600 = false;
                 mRamLowFrames = 0U;
                 mGpuLowFrames = 0U;
                 ResetSmoothedUtil();
+                ResetPairWindow();
             }
         } else {
             mRamLowFrames = 0U;
@@ -490,7 +711,135 @@ class HandheldClockController {
     uint32_t mRamLowFrames = 0U;
     bool mHasSmoothedUtil = false;
     double mSmoothedUtil = 0.0;
+    double mSmoothedPeakUtil = 0.0;
+    // 30->60 step/interp pair window.
+    bool mHasLastStepUtil = false;
+    bool mHasLastInterpUtil = false;
+    double mLastStepUtil = 0.0;
+    double mLastInterpUtil = 0.0;
+    uint8_t mInterpPairCooldown = 0U;
+    // Adaptive measured clock-scaling ratio & exponential bounce-back hysteresis.
+    double mMeasuredRatioFrom460 = kGpuDefaultMeasuredRatio460;
+    double mMeasuredRatioFrom384 = kGpuDefaultMeasuredRatio384;
+    bool mHasMeasuredRatioFrom460 = false;
+    bool mHasMeasuredRatioFrom384 = false;
+    bool mPendingRatioMeasurement = false;
+    uint8_t mPendingRatioFromTier = 0U;
+    double mPendingPreUtil = 0.0;
+    double mPendingPostSum = 0.0;
+    uint32_t mPendingPostFrames = 0U;
+    uint32_t mPendingPostSamples = 0U;
+    uint32_t mGpuStepDownHoldFrames = kGpuStepDownFrames;
+    uint32_t mFramesSinceStepDown = kBounceWindowFrames + 1U;
+    uint32_t mStableFramesSinceBounce = 0U;
 };
+
+struct ApmPerfDispatchRequest {
+    uint32_t Config = 0U;
+    double GpuMs = 0.0;
+    double BudgetMs = 0.0;
+    bool DrsDropped = false;
+    bool Blackout = false;
+};
+
+// Single-worker asynchronous coalescing dispatcher for Horizon OS nn::apm
+// performance profile transitions + stderr logging. Keeps kernel IPC and SD
+// log writes strictly off the render-stream critical path; coalesces rapid
+// transitions to the latest requested target config and joins cleanly on shutdown.
+class AsyncApmConfigDispatcher {
+  public:
+    using ApplyFn = void (*)(const ApmPerfDispatchRequest&, void*);
+
+    AsyncApmConfigDispatcher() = default;
+    ~AsyncApmConfigDispatcher() { Shutdown(); }
+
+    AsyncApmConfigDispatcher(const AsyncApmConfigDispatcher&) = delete;
+    AsyncApmConfigDispatcher& operator=(const AsyncApmConfigDispatcher&) = delete;
+
+    void Enqueue(const ApmPerfDispatchRequest& request, ApplyFn applyFn, void* user = nullptr) {
+        if (request.Config == 0U || applyFn == nullptr) {
+            return;
+        }
+        {
+            std::lock_guard lock(mMutex);
+            if (mStopping) {
+                return;
+            }
+            mPending = request;
+            mHasPending = true;
+            mApplyFn = applyFn;
+            mApplyUser = user;
+            if (!mStarted) {
+                mStarted = true;
+                mWorker = std::thread([this]() { WorkerLoop(); });
+            }
+        }
+        mWake.notify_one();
+    }
+
+    void Shutdown() noexcept {
+        std::thread workerToJoin;
+        {
+            std::lock_guard lock(mMutex);
+            mStopping = true;
+            mHasPending = false;
+            if (mWorker.joinable()) {
+                workerToJoin = std::move(mWorker);
+            }
+            mStarted = false;
+        }
+        mWake.notify_all();
+        if (workerToJoin.joinable()) {
+            workerToJoin.join();
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mStopping = false;
+        }
+    }
+
+  private:
+    void WorkerLoop() {
+        for (;;) {
+            ApmPerfDispatchRequest req{};
+            ApplyFn fn = nullptr;
+            void* user = nullptr;
+            {
+                std::unique_lock lock(mMutex);
+                mWake.wait(lock, [&]() { return mStopping || mHasPending; });
+                if (mStopping) {
+                    return;
+                }
+                req = mPending;
+                fn = mApplyFn;
+                user = mApplyUser;
+                mHasPending = false;
+            }
+            if (fn != nullptr) {
+                fn(req, user);
+            }
+        }
+    }
+
+    std::mutex mMutex;
+    std::condition_variable mWake;
+    std::thread mWorker;
+    ApmPerfDispatchRequest mPending{};
+    ApplyFn mApplyFn = nullptr;
+    void* mApplyUser = nullptr;
+    bool mHasPending = false;
+    bool mStarted = false;
+    bool mStopping = false;
+};
+
+inline AsyncApmConfigDispatcher& SwitchApmAsyncDispatcher() noexcept {
+    static AsyncApmConfigDispatcher dispatcher;
+    return dispatcher;
+}
+
+inline void ShutdownSwitchApmAsyncDispatcher() noexcept {
+    SwitchApmAsyncDispatcher().Shutdown();
+}
 
 struct SwitchClockDisplayInfo {
     int CpuMhz = 1020;

@@ -136,6 +136,32 @@ inline constexpr uint32_t kAzaharSwitchUiStreamHardMaxDim = 4096U;
     return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
 }
 
+// Parses config/hd_pack_fonts ("0"/"off"/"false" skips Azahar pack replacement
+// for .bcfnt alpha-atlas font formats so Starboard's gutter-clamped native
+// contour upscaler handles all fonts while keeping 100% of world/UI pack art;
+// absent/empty/"1"/"on"/"true" enables pack fonts, default true).
+[[nodiscard]] constexpr bool ParseAzaharPackFontsEnabled(std::string_view text) noexcept {
+    size_t start = 0U;
+    while (start < text.size() &&
+           (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) {
+        ++start;
+    }
+    size_t end = text.size();
+    while (end > start &&
+           (text[end - 1U] == ' ' || text[end - 1U] == '\t' || text[end - 1U] == '\r' || text[end - 1U] == '\n')) {
+        --end;
+    }
+    const std::string_view trimmed = text.substr(start, end - start);
+    if (trimmed.empty()) {
+        return true;
+    }
+    if (trimmed[0] == '0' || trimmed == "off" || trimmed == "OFF" || trimmed == "Off" ||
+        trimmed == "false" || trimmed == "FALSE" || trimmed == "False") {
+        return false;
+    }
+    return true;
+}
+
 // Computes the streaming decode dimension ceiling for libpng and post-decode
 // dimension capping. For 2D UI / fonts, preserves up to native * UiKeepScale
 // (capped at 4096px) BEFORE format compaction so 1024x1024 A4 fonts stay
@@ -189,6 +215,7 @@ inline constexpr uint32_t kAzaharSwitchUiStreamHardMaxDim = 4096U;
 struct AzaharTexturePackConfiguration {
     bool DumpTextures = false;
     bool LoadCustomTextures = false;
+    bool LoadPackFonts = true;
     bool GenerateMipmaps = false;
     bool CompactFormats = false;
     uint8_t DownscaleShift = 0U; // 0 = Full, 1 = Half, 2 = Quarter
@@ -637,6 +664,11 @@ class AzaharTexturePackRuntime final {
     // Live toggle for the persistent hardware-compressed texture cache (texcache/).
     void SetTextureCacheEnabled(bool enabled);
     [[nodiscard]] bool TextureCacheEnabled() const;
+    // Live toggle for config/hd_pack_fonts (true = use HD pack alpha-atlas font
+    // replacements; false = skip pack lookup for IsAlphaAtlasNativeFormat so
+    // Starboard's native contour upscaler handles fonts while world/UI packs stay active).
+    void SetLoadPackFonts(bool enabled);
+    [[nodiscard]] bool LoadPackFonts() const;
     // Hints that non-gameplay title/menu screens are active so 2D UI pack
     // textures may wait briefly for first-frame HD readiness.
     void SetPreferSyncUiPackDecode(bool enabled) noexcept;

@@ -77,6 +77,7 @@ constexpr uint64_t kScanoutSmaaWeightFragmentKey = 0xDE0C3D5CA0000012ULL;
 constexpr uint64_t kScanoutSmaaBlendFragmentKey = 0xDE0C3D5CA0000013ULL;
 constexpr uint64_t kScanoutBloomDownMsaaFragmentKey = 0xDE0C3D5CA0000014ULL;
 constexpr uint64_t kScanoutResolveGradeMsaaFragmentKey = 0xDE0C3D5CA0000015ULL;
+constexpr uint64_t kScanoutPostSmaaFragmentKey = 0xDE0C3D5CA0000016ULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -389,17 +390,20 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutSmaaWeightFragmentKey, std::span<const uint8_t>(kScanoutSmaaWeightFragmentDksh));
     mScanoutSmaaBlendFragment = mShaders.Embedded(
         kScanoutSmaaBlendFragmentKey, std::span<const uint8_t>(kScanoutSmaaBlendFragmentDksh));
+    mScanoutPostSmaaFragment = mShaders.Embedded(
+        kScanoutPostSmaaFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFragmentDksh));
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
     Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu xbrz %s",
                 (mScanoutBloomDownFragment != nullptr && mScanoutBloomBlurFragment != nullptr) ? "ready" : "MISSING",
                 mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
                 scaleForceReady ? "ready" : "MISSING");
-    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING",
                 SmaaShadersReady() ? "ready" : "MISSING",
+                FusedSmaaPostShadersReady() ? "ready" : "MISSING",
                 mPostAaMode == Deko3d::kDeko3dPostAaModeSmaa
                     ? "smaa"
                     : (mPostAaMode == Deko3d::kDeko3dPostAaModeFxaa ? "fxaa" : "off"),
@@ -1006,12 +1010,12 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         return; // the sync check submits after every operation itself
     }
     const uint32_t perPart = Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mDrawsPreviousFrame);
-    const bool commandPressureHigh =
-        mDevice.CommandChunksSinceSubmit() >= Deko3d::kEarlySubmitPressureChunkThreshold;
-    if (perPart == 0U && !commandPressureHigh) {
-        return; // off, and command list is below the cold-burst safety threshold
-    }
     ++mDrawsSincePart;
+    const bool commandPressureHigh = Deko3d::IsEarlySubmitCommandPressureHigh(
+        mDevice.CommandChunksSinceSubmit(), perPart, mDrawsSincePart);
+    if (perPart == 0U && !commandPressureHigh) {
+        return; // off, and below both command-chunk and emergency draw safety thresholds
+    }
     if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
                                             mDrawsPreviousFrame, commandPressureHigh)) {
         return;
@@ -4083,8 +4087,10 @@ bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& dep
     return true;
 }
 
-bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanoutUvParams& uvParams) {
-    if (!SmaaShadersReady() || target.MsaaSamples > 1U || target.Memory == nullptr) {
+bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanoutUvParams& uvParams,
+                                           bool fuseWithPost, bool postPassFollows) {
+    const bool shadersReady = fuseWithPost ? FusedSmaaPostShadersReady() : SmaaShadersReady();
+    if (!shadersReady || target.MsaaSamples > 1U || target.Memory == nullptr) {
         return false;
     }
     const uint32_t contentW = PicaPostPassContentWidth(target.Extent);
@@ -4094,7 +4100,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     if (contentW == 0U || contentH == 0U || allocW == 0U || allocH == 0U) {
         return false;
     }
-    if (!mTargets.EnsureFxaaAlt(target) || !mTargets.EnsureSmaa(allocW, allocH)) {
+    if ((!fuseWithPost && !mTargets.EnsureFxaaAlt(target)) || !mTargets.EnsureSmaa(allocW, allocH)) {
         return false;
     }
     const StreamSpan params = mDevice.Stream(DK_UNIFORM_BUF_ALIGNMENT, DK_UNIFORM_BUF_ALIGNMENT);
@@ -4153,44 +4159,54 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
     mDevice.ClearRenderTargetDirty();
 
-    // Pass 2: analytical subpixel trapezoid blend weights (smaa.Edges -> smaa.Weights).
+    // Pass 2: analytical subpixel trapezoid blend weights with 2-texel linear
+    // edge search (smaa.Edges [linear] -> smaa.Weights).
     const DkImageView* weightsRt[] = {&smaa.WeightsView};
     dkCmdBufBindRenderTargets(cmd, weightsRt, 1, nullptr);
     const DkShader* weightShaders[] = {mScanoutVertex, mScanoutSmaaWeightFragment};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, weightShaders, 2);
-    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(smaa.EdgesSlot, mNearestClampSampler));
+    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(smaa.EdgesSlot, mLinearClampSampler));
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     mDevice.NoteRenderTargetWrite();
 
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice.ClearRenderTargetDirty();
+    if (!fuseWithPost) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        mDevice.ClearRenderTargetDirty();
 
-    // Pass 3: directional neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
-    const DkImageView* altRt[] = {&target.FxaaAltView};
-    dkCmdBufBindRenderTargets(cmd, altRt, 1, nullptr);
-    const DkShader* blendShaders[] = {mScanoutVertex, mScanoutSmaaBlendFragment};
-    dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, blendShaders, 2);
-    dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
-    dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(smaa.WeightsSlot, mNearestClampSampler));
-    dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
-    mDevice.NoteRenderTargetWrite();
-    if (target.HwCompressed) {
-        mDevice.NoteCompressedTargetWrite();
+        // Pass 3 (standalone fallback when post pass is off): directional
+        // neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
+        const DkImageView* altRt[] = {&target.FxaaAltView};
+        dkCmdBufBindRenderTargets(cmd, altRt, 1, nullptr);
+        const DkShader* blendShaders[] = {mScanoutVertex, mScanoutSmaaBlendFragment};
+        dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, blendShaders, 2);
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
+        dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(smaa.WeightsSlot, mNearestClampSampler));
+        dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+        mDevice.NoteRenderTargetWrite();
+        if (target.HwCompressed) {
+            mDevice.NoteCompressedTargetWrite();
+        }
+
+        if (Deko3d::ShouldEmitSmaaTrailingBarrier(false, postPassFollows)) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice.ClearRenderTargetDirty();
+            mDevice.ClearCompressedTargetDirty();
+        }
+
+        std::swap(target.Memory, target.FxaaAltMemory);
+        std::swap(target.Color, target.FxaaAltColor);
+        std::swap(target.ColorSlot, target.FxaaAltSlot);
+        std::swap(target.Bytes, target.FxaaAltBytes);
+        dkImageViewDefaults(&target.ColorView, &target.Color);
+        dkImageViewDefaults(&target.FxaaAltView, &target.FxaaAltColor);
+        mTargets.BumpTargetWrite(target);
+        mDevice.Checkpoint("smaa", contentW, contentH);
+    } else {
+        // Fused path: Pass 3 is performed inside scanout_post_smaa_fsh.glsl, and
+        // the following Bloom / AO / Post pass opens with its own DkBarrier_Full.
+        mDevice.Checkpoint("smaa.weights", contentW, contentH);
     }
-
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
-
-    std::swap(target.Memory, target.FxaaAltMemory);
-    std::swap(target.Color, target.FxaaAltColor);
-    std::swap(target.ColorSlot, target.FxaaAltSlot);
-    std::swap(target.Bytes, target.FxaaAltBytes);
-    dkImageViewDefaults(&target.ColorView, &target.Color);
-    dkImageViewDefaults(&target.FxaaAltView, &target.FxaaAltColor);
-    mTargets.BumpTargetWrite(target);
     ++mCounters.PicaSmaaPasses;
-    mDevice.Checkpoint("smaa", contentW, contentH);
 
     const bool swizzleSet = mDrawState.ViewportSwizzleSet;
     mBoundTarget = nullptr;
@@ -4235,9 +4251,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     const bool wantEdgeAa =
         Deko3d::ShouldEnablePicaMsaaEdgeAa(target.MsaaSamples, mPostTuning) &&
         mScanoutPostFragment != nullptr;
-    const bool wantSmaa = Deko3d::ShouldUsePicaSmaa(
-        mFrameSmaaActive, target.MsaaSamples, skipBlackoutPostFx, SmaaShadersReady());
     const bool usePostShader = grade || sharpen || bloomMode || wantAo || wantEdgeAa;
+    const bool wantSmaa = Deko3d::ShouldUsePicaSmaa(
+        mFrameSmaaActive, target.MsaaSamples, skipBlackoutPostFx,
+        usePostShader ? (FusedSmaaPostShadersReady() || SmaaShadersReady()) : SmaaShadersReady());
     if (!usePostShader && target.MsaaSamples > 1U) {
         // Hardware MSAA already antialiased 3D geometry silhouettes; resolve
         // MSAA cleanly and skip the standalone FXAA-only fullscreen pass.
@@ -4459,11 +4476,23 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     if (mDrawRunStencil) {
         MarkDrawRun();
     }
-    // Clean-room analytical SMAA 1x runs BEFORE Bloom/CAS/Grade/AO so CAS never
-    // sharpens raw jaggies and interior textures stay bit-exact sharp.
+    // Clean-room analytical SMAA 1x:
+    // - When post (Grade/CAS/Bloom/AO) also runs on a 1x target, run ONLY Pass 1
+    //   (Edge) + Pass 2 (2-texel linear Weight) and fuse Pass 3 (Blend) directly
+    //   into scanout_post_smaa_fsh.glsl (eliminates 1 full-screen pass & swap).
+    // - When post is off, fall back to the standalone 3-pass RenderPicaSmaa.
+    bool useFusedSmaaPost = Deko3d::CanUseFusedSmaaPostPass(
+        wantSmaa, target.MsaaSamples, usePostShader, FusedSmaaPostShadersReady());
     bool smaaRendered = false;
     if (wantSmaa) {
-        smaaRendered = RenderPicaSmaa(target, uvParams);
+        if (useFusedSmaaPost) {
+            smaaRendered = RenderPicaSmaa(target, uvParams, /*fuseWithPost=*/true, /*postPassFollows=*/true);
+            if (!smaaRendered) {
+                useFusedSmaaPost = false;
+            }
+        } else {
+            smaaRendered = RenderPicaSmaa(target, uvParams, /*fuseWithPost=*/false, /*postPassFollows=*/usePostShader);
+        }
     }
     if (!usePostShader && (smaaRendered || !mFrameFxaaActive || mScanoutFxaaFragment == nullptr)) {
         target.FxaaAppliedSinceClear = true;
@@ -4567,12 +4596,17 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         if (wantDepthCas && depthSampleSlot != PicaResources::kMaxImages) {
             EnablePicaScanoutPostDepthCas(post, mPostTuning);
         }
+        if (useFusedSmaaPost) {
+            SetPicaScanoutPostMsaaMaxCoord(post, contentW, contentH);
+        }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     }
 
-    const DkShader* shaders[] = {mScanoutVertex, usePostShader ? mScanoutPostFragment : mScanoutFxaaFragment};
+    const DkShader* postFragShader =
+        usePostShader ? (useFusedSmaaPost ? mScanoutPostSmaaFragment : mScanoutPostFragment) : mScanoutFxaaFragment;
+    const DkShader* shaders[] = {mScanoutVertex, postFragShader};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, postUboBytes);
     dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(target.ColorSlot, mLinearClampSampler));
@@ -4585,11 +4619,19 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
         const uint32_t halfAoSlot = aoRendered ? mTargets.Ao().Slot : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(halfAoSlot, mNearestClampSampler));
+        if (useFusedSmaaPost) {
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 4,
+                                dkMakeTextureHandle(mTargets.Smaa().WeightsSlot, mNearestClampSampler));
+        }
     }
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
     mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed) {
         mDevice.NoteCompressedTargetWrite();
+    }
+    if (useFusedSmaaPost) {
+        ++mCounters.PicaFusedSmaaPostPasses;
+        mDevice.Checkpoint("smaa.fused.post", contentW, contentH);
     }
 
     std::swap(target.Memory, target.FxaaAltMemory);

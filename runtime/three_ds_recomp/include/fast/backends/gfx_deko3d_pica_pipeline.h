@@ -3240,6 +3240,63 @@ static_assert(sizeof(PicaSmaaPassParams) == 64U && sizeof(PicaSmaaPassParams) <=
     return ShouldUsePicaSmaa(smaaFrameActive, targetMsaaSamples, skipBlackoutPostFx, smaaShadersReady);
 }
 
+// Pure eligibility predicate for fusing SMAA Pass 3 (neighborhood blend) into
+// scanout_post_smaa_fsh.glsl whenever SMAA 1x and 3D remaster post run together
+// on a 1x target. Skips standalone Pass 3 write/read, trailing barrier, and swap.
+[[nodiscard]] constexpr bool CanUseFusedSmaaPostPass(bool wantSmaa, uint8_t targetMsaaSamples,
+                                                     bool usePostShader,
+                                                     bool hasPostSmaaShader) noexcept {
+    return wantSmaa && targetMsaaSamples <= 1U && usePostShader && hasPostSmaaShader;
+}
+
+// Trailing DkBarrier_Full after RenderPicaSmaa is redundant whenever SMAA Pass 3
+// is fused into post OR another bloom/AO/post pass immediately follows (each
+// opens with its own DkBarrier_Full + DkInvalidateFlags_Image).
+[[nodiscard]] constexpr bool ShouldEmitSmaaTrailingBarrier(bool fuseWithPost,
+                                                           bool postPassFollows) noexcept {
+    return !fuseWithPost && !postPassFollows;
+}
+
+// CPU reference mirror of scanout_smaa_weight_fsh.glsl's 2-texel linear edge
+// search: simulates hardware linear filtering at +/-0.25 texels from each near
+// texel center toward the far texel (0.75 * eNear + 0.25 * eFar), clamped to
+// [0, length - 1], so host tests verify bit-exact parity with 1-texel search.
+[[nodiscard]] constexpr int EvaluatePicaSmaa2TexelLinearSpan(const uint8_t* edgeBits, int length,
+                                                             int startIdx, int dir,
+                                                             int maxSteps) noexcept {
+    if (edgeBits == nullptr || length <= 0 || startIdx < 0 || startIdx >= length || maxSteps <= 0 ||
+        (dir != -1 && dir != 1)) {
+        return 0;
+    }
+    const int avail = (dir < 0) ? startIdx : (length - 1 - startIdx);
+    const int limit = avail < maxSteps ? avail : maxSteps;
+    const int maxPairs = (maxSteps + 1) >> 1;
+    int dist = 0;
+    for (int s = 0; s < maxPairs; ++s) {
+        const int i = s * 2;
+        if (i >= limit) {
+            break;
+        }
+        const int idxNear = startIdx + dir * (i + 1);
+        const int idxFar = startIdx + dir * (i + 2);
+        const float eNear = edgeBits[idxNear] != 0U ? 1.0F : 0.0F;
+        // Clamped linear tap at boundary (idxFar out of [0, length - 1]) lands on
+        // the exact center of idxNear -> 1.0 * eNear.
+        const bool farValid = idxFar >= 0 && idxFar < length;
+        const float eFar = farValid ? (edgeBits[idxFar] != 0U ? 1.0F : 0.0F) : eNear;
+        const float val = 0.75F * eNear + 0.25F * eFar;
+        if (val > 0.875F) {
+            dist = (i + 2) < limit ? (i + 2) : limit;
+        } else {
+            if (val > 0.5F) {
+                dist = i + 1;
+            }
+            break;
+        }
+    }
+    return dist;
+}
+
 // CPU reference mirror of EvalTrapezoid() in scanout_smaa_weight_fsh.glsl for
 // host-side mathematical verification across Flat, L-shape, Z-step, and U-shape spans.
 struct PicaSmaaTrapezoidWeights {

@@ -1062,6 +1062,15 @@ std::vector<Row> MakeRows() {
             texCacheRow.Hidden = !Get().DevModeUnlocked;
             rows.push_back(std::move(texCacheRow));
 
+            const auto packFontsText = ReadSetting("hd_pack_fonts", "SM3DL_HD_PACK_FONTS");
+            const bool packFontsOn =
+                !packFontsText.has_value() || Sm3dl::Renderer::ParseAzaharPackFontsEnabled(*packFontsText);
+            Row packFontsRow =
+                OnOff("hd_pack_fonts", "HD pack fonts", Applies::Now, packFontsOn, 0U, std::string("0"));
+            packFontsRow.Values[1].FileText = std::nullopt;
+            packFontsRow.Hidden = !Get().DevModeUnlocked;
+            rows.push_back(std::move(packFontsRow));
+
             const auto clockOverlayText = ReadSetting("clock_overlay", "SM3DL_CLOCK_OVERLAY");
             const bool clockOverlayOn =
                 clockOverlayText.has_value() &&
@@ -3060,6 +3069,7 @@ void Apply(State& state, const Change& change) {
                     {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
                 state.TheMenu.SetRowHidden("update_version", false);
                 state.TheMenu.SetRowHidden("texcache", false);
+                state.TheMenu.SetRowHidden("hd_pack_fonts", false);
                 if (state.Updater != nullptr) {
                     state.Updater->SetAllowDowngrade(false);
                 }
@@ -3399,6 +3409,10 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "texcache") {
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row.Current == 1);
+    }
+    if (row.Key == "hd_pack_fonts") {
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetLoadPackFonts(row.Current == 1);
+        BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
         const uint8_t shift = (row.Current == 1) ? 1U : 0U;
@@ -3898,6 +3912,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const Row* row = state.TheMenu.Find("texcache")) {
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row->Current == 1);
+    }
+    if (const Row* row = state.TheMenu.Find("hd_pack_fonts")) {
+        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetLoadPackFonts(row->Current == 1);
     }
     if (const Row* row = state.TheMenu.Find("display_brightness")) {
         const int8_t pct = DisplayBrightnessPercentForIndex(row->Current);

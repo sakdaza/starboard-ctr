@@ -2272,10 +2272,12 @@ inline constexpr size_t kDisplayColorProfileCount = 4U;
 }
 
 // Pure helpers for universal Display Screen Size (`config/screen_scale`):
-//   100% (default), 98%, 96%, 94%, 92% TV overscan safe-area adjustment.
+//   92%, 94%, 96%, 98%, 100% (default, rightmost tick 5 of 5) so Left shrinks
+//   and Right grows TV overscan safe-area adjustment.
 inline constexpr std::array<uint8_t, 5> kDisplayScreenScaleSteps{
-    100U, 98U, 96U, 94U, 92U,
+    92U, 94U, 96U, 98U, 100U,
 };
+inline constexpr int kDisplayScreenScaleDefaultIndex = 4;
 
 [[nodiscard]] constexpr uint8_t DisplayScreenScalePercentForIndex(int index) noexcept {
     const int clamped = index < 0 ? 0 : (index >= static_cast<int>(kDisplayScreenScaleSteps.size())
@@ -2287,12 +2289,12 @@ inline constexpr std::array<uint8_t, 5> kDisplayScreenScaleSteps{
 [[nodiscard]] constexpr int DisplayScreenScaleIndexForPercent(uint8_t percent) noexcept {
     const int clamped = percent < 92U ? 92 : (percent > 100U ? 100 : static_cast<int>(percent));
     const int snapped = ((clamped + 1) / 2) * 2;
-    return (100 - snapped) / 2;
+    return (snapped - 92) / 2;
 }
 
 [[nodiscard]] inline int ParseDisplayScreenScaleMenuIndex(std::optional<std::string_view> content) noexcept {
     if (!content.has_value()) {
-        return 0;
+        return kDisplayScreenScaleDefaultIndex;
     }
     std::string_view sv = *content;
     const size_t nl = sv.find_first_of("\r\n");
@@ -2306,12 +2308,12 @@ inline constexpr std::array<uint8_t, 5> kDisplayScreenScaleSteps{
         sv.remove_suffix(1U);
     }
     if (sv.empty()) {
-        return 0;
+        return kDisplayScreenScaleDefaultIndex;
     }
     int value = 0;
     for (char ch : sv) {
         if (ch < '0' || ch > '9') {
-            return 0;
+            return kDisplayScreenScaleDefaultIndex;
         }
         value = value * 10 + (ch - '0');
         if (value > 1000) value = 1000;
@@ -2325,16 +2327,27 @@ inline constexpr std::array<uint8_t, 5> kDisplayScreenScaleSteps{
     row.Label = "Screen size";
     row.When = Applies::Now;
     row.Values = {
-        {"100%", std::nullopt, 0U},
-        {"98%", std::string("98"), 0U},
-        {"96%", std::string("96"), 0U},
-        {"94%", std::string("94"), 0U},
         {"92%", std::string("92"), 0U},
+        {"94%", std::string("94"), 0U},
+        {"96%", std::string("96"), 0U},
+        {"98%", std::string("98"), 0U},
+        {"100%", std::nullopt, 0U},
     };
     row.Configured = row.Current = ParseDisplayScreenScaleMenuIndex(savedText);
-    row.DefaultValue = 0;
+    row.DefaultValue = kDisplayScreenScaleDefaultIndex;
     row.Resettable = true;
     return row;
+}
+
+// Resolves the Display tab footer description: omits "Frame rate" on native
+// 60fps titles that do not expose a Frame rate row on the Display tab.
+[[nodiscard]] inline const char* ResolveDisplayCategoryNote(const Menu& menu) noexcept {
+    const Row* fpsRow = menu.Find("fps60");
+    const bool hasFrameRate =
+        fpsRow != nullptr && !fpsRow->Hidden && fpsRow->Category == "Display";
+    return hasFrameRate
+               ? "Frame rate, graphics, HD textures, HUD, and overlays"
+               : "Graphics, HD textures, HUD, and display";
 }
 
 // Collects short English tokens for the Graphics sub-page live parent summary
@@ -2720,9 +2733,11 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"reset_all_settings", "System",
                           "Reset every setting across all tabs to defaults"});
 
-    // --- Developer (hidden until Developer Options are unlocked; texcache stays ON by default) ---
+    // --- Developer (hidden until Developer Options are unlocked; texcache & hd_pack_fonts stay ON by default) ---
     placements.push_back({"texcache", "Developer",
                           "Cache compressed world HD textures for faster loads and higher FPS"});
+    placements.push_back({"hd_pack_fonts", "Developer",
+                          "Use HD pack font replacements instead of native contour upscaling"});
     pushTitleRowsForCategory("Developer");
 
     // Preserve any additional custom non-empty categories registered by a title

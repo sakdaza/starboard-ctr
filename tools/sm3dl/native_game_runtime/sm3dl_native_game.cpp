@@ -108,6 +108,7 @@ struct ScopedStderrFlushThread {
 struct ScopedSwitchApm {
     bool Active = false;
     ~ScopedSwitchApm() {
+        Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
         if (Active) {
             apmExit();
             Active = false;

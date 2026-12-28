@@ -518,6 +518,7 @@ void NativeA32WindowSession::PresentPairedInBetweenPicture(
   capturedTemporalSample.reset();
   const uint8_t presentedKind = renderFrameKind;
   FinishRenderFrameCost();
+  UpdateSwitchHandheldClocks(handheldClockLastDocked);
 #if defined(__SWITCH__)
   static const bool kSwitchVsyncLockDrainEnabled = [] {
     const auto path = StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath(

@@ -3359,7 +3359,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 41> kNewKeys{
+            constexpr std::array<const char*, 44> kNewKeys{
                 "Frame rate",
                 "30 FPS",
                 "60 FPS",
@@ -3395,6 +3395,9 @@ int main() {
                 "Deadzones",
                 "Turn on Show HUD to adjust this setting",
                 "Frame rate, graphics, HD textures, HUD, and overlays",
+                "Graphics, HD textures, HUD, and display",
+                "HD pack fonts",
+                "Use HD pack font replacements instead of native contour upscaling",
                 "Manage texture packs, quality, and priority",
                 "Anti-aliasing, color, sharpen, bloom, and AO",
                 "Filmic 3D color and contrast",
@@ -4748,6 +4751,16 @@ int main() {
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
 
+                Row packFonts;
+                packFonts.Key = packFonts.File = "hd_pack_fonts";
+                packFonts.Label = "HD pack fonts";
+                packFonts.When = Applies::Now;
+                packFonts.Hidden = true;
+                packFonts.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
+                packFonts.Configured = packFonts.Current = 1;
+                packFonts.DefaultValue = 1;
+                rows.push_back(std::move(packFonts));
+
                 rows.push_back(BuildDisplayBrightnessRow(std::nullopt));
                 rows.push_back(BuildDisplayColorProfileRow(std::nullopt));
                 rows.push_back(BuildDisplayScreenScaleRow(std::nullopt));
@@ -4873,6 +4886,15 @@ int main() {
                         menu.Find("texcache")->Current == 1 &&
                         menu.Find("texcache")->Description ==
                             "Cache compressed world HD textures for faster loads and higher FPS" &&
+                        menu.Find("hd_pack_fonts") != nullptr &&
+                        menu.Find("hd_pack_fonts")->Category == "Developer" &&
+                        menu.Find("hd_pack_fonts")->SubPage.empty() &&
+                        menu.Find("hd_pack_fonts")->Hidden &&
+                        menu.Find("hd_pack_fonts")->Label == "HD pack fonts" &&
+                        menu.Find("hd_pack_fonts")->DefaultValue == 1 &&
+                        menu.Find("hd_pack_fonts")->Current == 1 &&
+                        menu.Find("hd_pack_fonts")->Description ==
+                            "Use HD pack font replacements instead of native contour upscaling" &&
                         menu.Find("fps_counter") != nullptr &&
                         menu.Find("fps_counter")->Category == "Performance" &&
                         menu.Find("fps_counter")->SubPage.empty() &&
@@ -4922,8 +4944,8 @@ int main() {
                             menu.Find("color_profile")->Current == 0 &&
                             menu.Find("screen_scale") != nullptr &&
                             menu.Find("screen_scale")->Category == "Display" &&
-                            menu.Find("screen_scale")->Current == 0,
-                        "Display exposes Brightness (slider, 0%), Color profile (Default), and Screen size (100%)");
+                            menu.Find("screen_scale")->Current == 4,
+                        "Display exposes Brightness (slider, 0%), Color profile (Default), and Screen size (100% at index 4)");
                 const Row* clkRow = menu.Find("clock_overlay");
                 const size_t clkIdx = static_cast<size_t>(clkRow - menu.Rows().data());
                 Require(!menu.FileText(clkIdx).has_value(),
@@ -4993,13 +5015,13 @@ int main() {
                             kApmHandheldGpu460Ram1331,
                         "Auto GPU stays at 460 MHz when GPU timestamps are missing (0.0 ms)");
             }
-            // Above 460->384 down-threshold (66% >= 64%): stays at 460 MHz.
+            // Above initial 460->384 down-threshold (69% >= 68%): stays at 460 MHz.
             for (uint32_t i = 0U; i < 150U; ++i) {
-                Require(ctrl.Update(false, 11.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                Require(ctrl.Update(false, 11.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz when utilization is 66% (>= 64% floor)");
+                        "Auto GPU stays at 460 MHz when utilization is 69% (>= 68% initial floor)");
             }
-            // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 64% for 120 frames)
+            // Reset warmup cleanly and test EMA step-DOWN 460 -> 384 (< 68% for 120 frames)
             // with a 1-frame transient blip (81%) mid-countdown that does NOT wipe the streak!
             ctrl.Reset();
             for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
@@ -5008,9 +5030,9 @@ int main() {
             for (uint32_t i = 0U; i < 60U; ++i) {
                 Require(ctrl.Update(false, 9.0, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
-                        "Auto GPU stays at 460 MHz for first 60 calm frames (54% < 64%)");
+                        "Auto GPU stays at 460 MHz for first 60 calm frames (54% < 68%)");
             }
-            // Single transient blip to 81% (13.5 ms): EMA nudges 0.54 -> 0.557 < 0.64, streak survives!
+            // Single transient blip to 81% (13.5 ms): EMA nudges 0.54 -> 0.557 < 68%, streak survives!
             Require(ctrl.Update(false, 13.5, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
                     "single 81% transient blip does not prematurely drop or break EMA calm streak");
@@ -5023,17 +5045,17 @@ int main() {
                         kApmHandheldGpu384Ram1331,
                     "Auto GPU steps down 460 -> 384 on 120th calm EMA frame despite mid-streak 1-frame blip");
 
-            // Zero ping-pong after 460 -> 384: 10.6 ms at 460 scales 1.20x -> 12.72 ms (76.3% < 84% up, >= 62% down).
+            // Zero ping-pong after 460 -> 384: 9.0 ms at 460 scales 1.20x -> 10.8 ms (64.8% < 84% up, >= 64% down).
             for (uint32_t i = 0U; i < 150U; ++i) {
                 Require(ctrl.Update(false, 12.72, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
-                        "Auto GPU holds 384 MHz at 76.3% with zero ping-pong (well below 84% step-up and above 62% floor)");
+                        "Auto GPU holds 384 MHz at 76.3% with zero ping-pong (well below 84% step-up and above 64% floor)");
             }
-            // 384 -> 307 does NOT drop at 64% (10.67 ms >= 62% floor); steps down cleanly on fresh calm 54% streak.
+            // 384 -> 307 does NOT drop at 64.02% (10.67 ms >= 64% floor); steps down cleanly on fresh calm 54% streak.
             for (uint32_t i = 0U; i < 150U; ++i) {
                 Require(ctrl.Update(false, 10.67, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu384Ram1331,
-                        "Auto GPU stays at 384 MHz when utilization is 64% (>= 62% floor)");
+                        "Auto GPU stays at 384 MHz when utilization is 64.02% (>= 64% floor)");
             }
             // Pin 384 -> return to Auto (resets EMA cleanly), then 120 calm frames at 54% (with 1 blip at 75%) -> 307 MHz!
             Require(ctrl.Update(false, 10.0, kBudget, false, false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto) ==
@@ -5173,6 +5195,226 @@ int main() {
                                 kApmHandheldGpu460Ram1600,
                             "Auto RAM never releases 1600 MHz on missing/zero GPU timestamps");
                 }
+            }
+
+            // Wave 14A-2A: 30->60 step/interp pair stability & consecutive heavy step detection.
+            {
+                HandheldClockController pairCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)pairCtrl.Update(false, 8.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto, (i & 1U) != 0U);
+                }
+                // Alternating heavy step (13.0 ms = 78%) + cheap interp (6.0 ms = 36%):
+                // pair mean is 57% (< 68%), BUT step * 1.176 = 91.7% >= 84% -> MUST hold 460 MHz with zero oscillation!
+                for (uint32_t i = 0U; i < 300U; ++i) {
+                    const bool interp = (i & 1U) != 0U;
+                    const double ms = interp ? 6.0 : 13.0;
+                    Require(pairCtrl.Update(false, ms, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto, interp) ==
+                                kApmHandheldGpu460Ram1331,
+                            "30->60 heavy step (78%) + cheap interp (36%) never drops clock and oscillates");
+                }
+                // Alternating moderate step (10.5 ms = 63%) + cheap interp (6.0 ms = 36%):
+                // pair mean 49.5% < 68% AND step * 1.176 = 74.1% < 84% -> steps down cleanly 460 -> 384!
+                uint32_t lastCfg = kApmHandheldGpu460Ram1331;
+                for (uint32_t i = 0U; i < 160U; ++i) {
+                    const bool interp = (i & 1U) != 0U;
+                    const double ms = interp ? 6.0 : 10.5;
+                    lastCfg = pairCtrl.Update(false, ms, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto, interp);
+                }
+                Require(lastCfg == kApmHandheldGpu384Ram1331,
+                        "30->60 calm step (63%) + cheap interp (36%) steps down cleanly 460 -> 384");
+
+                // Pin 307 -> return to Auto to test consecutive-heavy-step rule across alternating cheap interp frames.
+                (void)pairCtrl.Update(false, 8.0, kBudget, false, false,
+                                      HandheldGpuMode::Mhz307, HandheldRamMode::Auto, false);
+                // Seed a calm pair first.
+                (void)pairCtrl.Update(false, 9.0, kBudget, false, false,
+                                      HandheldGpuMode::Auto, HandheldRamMode::Auto, false);
+                (void)pairCtrl.Update(false, 7.0, kBudget, false, false,
+                                      HandheldGpuMode::Auto, HandheldRamMode::Auto, true);
+                // Single heavy step (14.3 ms = 85.8%) + cheap interp (8.0 ms) + calm step (9.0 ms): MUST NOT step up!
+                Require(pairCtrl.Update(false, 14.3, kBudget, false, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto, false) ==
+                            kApmHandheldGpu307Ram1331,
+                        "1st heavy step (>84%) in 30->60 pair arms step-up without firing immediately");
+                Require(pairCtrl.Update(false, 8.0, kBudget, false, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto, true) ==
+                            kApmHandheldGpu307Ram1331,
+                        "companion cheap interp frame holds armed state without false firing");
+                Require(pairCtrl.Update(false, 9.0, kBudget, false, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto, false) ==
+                            kApmHandheldGpu307Ram1331,
+                        "calm 2nd step clears armed state cleanly");
+                // Now TWO consecutive heavy step frames (14.3 ms = 85.8%) separated by cheap interp (8.0 ms) -> STEP UP!
+                Require(pairCtrl.Update(false, 14.3, kBudget, false, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto, false) ==
+                            kApmHandheldGpu307Ram1331 &&
+                            pairCtrl.Update(false, 8.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto, true) ==
+                                kApmHandheldGpu307Ram1331 &&
+                            pairCtrl.Update(false, 14.3, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto, false) ==
+                                kApmHandheldGpu384Ram1331,
+                        "two consecutive heavy 30->60 step frames (>84%) separated by cheap interp trigger 307 -> 384 step-up");
+            }
+
+            // Wave 14A-2B: Adaptive measured-ratio step-down threshold (bandwidth-bound vs compute-bound)
+            // + exponential bounce-back hold doubling (120 -> 240 -> 480 -> 960) & 30s decay + RAM-1600 GPU lock.
+            {
+                HandheldClockController adaptCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(std::fabs(adaptCtrl.CurrentGpuStepDownThreshold() - 0.68) < 1e-4,
+                        "initial 460->384 down-threshold starts conservatively at 0.68 (11.33 ms)");
+                // Step down 460 -> 384 from 10.0 ms (60%).
+                for (uint32_t i = 0U; i < 120U; ++i) {
+                    (void)adaptCtrl.Update(false, 10.0, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(adaptCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                        "adaptive test steps down 460 -> 384 at 10.0 ms");
+                // Simulate bandwidth-bound scaling: 10.0 ms -> 11.1 ms (ratio = 1.11) for > 24 post frames,
+                // then stay past the 300-frame bounce window before stepping back up.
+                for (uint32_t i = 0U; i < 310U; ++i) {
+                    (void)adaptCtrl.Update(false, 11.1, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(std::fabs(adaptCtrl.MeasuredRatioFrom460() - 1.11) < 0.02,
+                        "measured 460->384 ratio adapts to observed ~1.11 on bandwidth-bound workload");
+                // Spike back to 460 MHz (outside 300-frame bounce window -> hold stays 120).
+                Require(adaptCtrl.Update(false, 15.8, kBudget, false, false,
+                                         HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331 &&
+                            adaptCtrl.CurrentGpuStepDownHoldFrames() == 120U &&
+                            adaptCtrl.CurrentGpuStepDownThreshold() > 0.715 &&
+                            adaptCtrl.CurrentGpuStepDownThreshold() < 0.725,
+                        "bandwidth-bound 1.11 ratio adapts 460->384 threshold up to ~0.72 (12.0 ms) with 120-frame hold");
+                // Now an 11.8 ms (70.8% < 72%) scene steps down cleanly from 460 -> 384!
+                for (uint32_t i = 0U; i < 120U; ++i) {
+                    (void)adaptCtrl.Update(false, 11.8, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(adaptCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                        "11.8 ms bandwidth-bound scene steps down 460 -> 384 under adapted ~72% threshold");
+
+                // Compute-bound ratio check on fresh controller: 10.0 ms -> 12.5 ms (ratio = 1.25 -> threshold 0.64).
+                HandheldClockController compCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames + 120U; ++i) {
+                    (void)compCtrl.Update(false, 10.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                for (uint32_t i = 0U; i < 310U; ++i) {
+                    (void)compCtrl.Update(false, 12.5, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                (void)compCtrl.Update(false, 15.8, kBudget, false, false,
+                                      HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                Require(std::fabs(compCtrl.MeasuredRatioFrom460() - 1.25) < 0.01 &&
+                            std::fabs(compCtrl.CurrentGpuStepDownThreshold() - 0.64) < 1e-4,
+                        "compute-bound 1.25 ratio tightens 460->384 threshold back down to 0.64 (10.67 ms)");
+
+                // Bounce-back hold doubling: 120 -> 240 -> 480 -> 960 (cap), then 30s (1800 frames) decay!
+                HandheldClockController bounceCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)bounceCtrl.Update(false, 8.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                const uint32_t expectedHolds[4] = {240U, 480U, 960U, 960U};
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t holdNeeded = bounceCtrl.CurrentGpuStepDownHoldFrames();
+                    for (uint32_t i = 0U; i < holdNeeded; ++i) {
+                        (void)bounceCtrl.Update(false, 8.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(bounceCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                            "bounce test steps down after current hold window");
+                    // Step back up within 300 frames (5s) -> triggers bounce backoff!
+                    Require(bounceCtrl.Update(false, 15.8, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331 &&
+                                bounceCtrl.CurrentGpuStepDownHoldFrames() == expectedHolds[b],
+                            "bounce-back within 300 frames doubles step-down hold (120 -> 240 -> 480 -> 960 cap)");
+                }
+                // 30 seconds (1800 frames) stable at 460 MHz decays 960 -> 480!
+                for (uint32_t i = 0U; i < HandheldClockController::kBounceDecayStableFrames; ++i) {
+                    (void)bounceCtrl.Update(false, 12.5, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(bounceCtrl.CurrentGpuStepDownHoldFrames() == 480U,
+                        "30s (1800 frames) stable decays bounce hold window back by half (960 -> 480)");
+
+                // RAM-1600 lock behavior: while Auto RAM is at 1600 MHz, GPU stays locked at 460 MHz
+                // for all 299 calm frames and cannot drop below 460 until RAM releases to 1331 MHz.
+                HandheldClockController ramLockCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)ramLockCtrl.Update(false, 12.0, kBudget, false, false,
+                                             HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                    (void)ramLockCtrl.Update(false, 14.8, kBudget, false, false,
+                                             HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                }
+                Require(ramLockCtrl.CurrentConfig() == kApmHandheldGpu460Ram1600,
+                        "RAM-1600 lock test enters 460/1600");
+                for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames - 1U; ++i) {
+                    Require(ramLockCtrl.Update(false, 6.0, kBudget, false, false,
+                                               HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1600,
+                            "GPU stays locked at 460 MHz while RAM 1600 is active");
+                }
+                Require(ramLockCtrl.Update(false, 6.0, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                            kApmHandheldGpu460Ram1331,
+                        "300th calm frame releases RAM 1600 -> 1331 while keeping GPU at 460 until calm GPU hold");
+            }
+
+            // Wave 14A-2C: AsyncApmConfigDispatcher coalescing + clean shutdown.
+            {
+                struct DispatchProbe {
+                    std::mutex Mu;
+                    std::condition_variable Cv;
+                    bool FirstEntered = false;
+                    bool AllowFirstFinish = false;
+                    std::vector<uint32_t> Applied;
+                } probe;
+                AsyncApmConfigDispatcher disp;
+                auto applyFn = [](const ApmPerfDispatchRequest& req, void* user) {
+                    auto* p = static_cast<DispatchProbe*>(user);
+                    std::unique_lock lock(p->Mu);
+                    if (!p->FirstEntered) {
+                        p->FirstEntered = true;
+                        p->Cv.notify_all();
+                        p->Cv.wait(lock, [&]() { return p->AllowFirstFinish; });
+                    }
+                    p->Applied.push_back(req.Config);
+                    p->Cv.notify_all();
+                };
+                disp.Enqueue({kApmHandheldGpu384Ram1331, 9.0, kBudget, false, false}, applyFn, &probe);
+                {
+                    std::unique_lock lock(probe.Mu);
+                    probe.Cv.wait(lock, [&]() { return probe.FirstEntered; });
+                }
+                // Enqueue two rapid updates while worker is busy -> must coalesce to latest!
+                disp.Enqueue({kApmHandheldGpu307Ram1331, 6.0, kBudget, false, false}, applyFn, &probe);
+                disp.Enqueue({kApmHandheldGpu460Ram1331, 15.5, kBudget, false, false}, applyFn, &probe);
+                {
+                    std::lock_guard lock(probe.Mu);
+                    probe.AllowFirstFinish = true;
+                }
+                probe.Cv.notify_all();
+                {
+                    std::unique_lock lock(probe.Mu);
+                    probe.Cv.wait(lock, [&]() { return probe.Applied.size() >= 2U; });
+                }
+                disp.Shutdown();
+                Require(probe.Applied.size() == 2U &&
+                            probe.Applied[0] == kApmHandheldGpu384Ram1331 &&
+                            probe.Applied[1] == kApmHandheldGpu460Ram1331,
+                        "AsyncApmConfigDispatcher coalesces rapid requests to latest target and joins cleanly");
             }
 
             // ResolveSwitchClockDisplayInfo & FormatSwitchClockOverlayText coverage.
@@ -5453,23 +5695,63 @@ int main() {
                         cRow.Values[3].Name == "Original 3DS",
                     "BuildDisplayColorProfileRow builds exact 4-option profile selector");
 
-            Require(ParseDisplayScreenScaleMenuIndex(std::nullopt) == 0 &&
-                        ParseDisplayScreenScaleMenuIndex("100%") == 0 &&
-                        ParseDisplayScreenScaleMenuIndex("98") == 1 &&
+            Require(ParseDisplayScreenScaleMenuIndex(std::nullopt) == 4 &&
+                        ParseDisplayScreenScaleMenuIndex("92") == 0 &&
+                        ParseDisplayScreenScaleMenuIndex("94%") == 1 &&
                         ParseDisplayScreenScaleMenuIndex("96\n") == 2 &&
-                        ParseDisplayScreenScaleMenuIndex("94%") == 3 &&
-                        ParseDisplayScreenScaleMenuIndex("92") == 4 &&
-                        ParseDisplayScreenScaleMenuIndex("80") == 4 &&
-                        ParseDisplayScreenScaleMenuIndex("120") == 0 &&
-                        ParseDisplayScreenScaleMenuIndex("bad") == 0,
-                    "ParseDisplayScreenScaleMenuIndex parses and clamps 100%..92% overscan values");
+                        ParseDisplayScreenScaleMenuIndex("98") == 3 &&
+                        ParseDisplayScreenScaleMenuIndex("100%") == 4 &&
+                        ParseDisplayScreenScaleMenuIndex("80") == 0 &&
+                        ParseDisplayScreenScaleMenuIndex("120") == 4 &&
+                        ParseDisplayScreenScaleMenuIndex("bad") == 4,
+                    "ParseDisplayScreenScaleMenuIndex parses and clamps ascending 92%..100% overscan values (default 4 = 100%)");
             const Row sRow = BuildDisplayScreenScaleRow("94");
             Require(sRow.Key == "screen_scale" && sRow.File == "screen_scale" &&
                         sRow.Label == "Screen size" && sRow.When == Applies::Now &&
-                        sRow.Values.size() == 5U && sRow.DefaultValue == 0 && sRow.Current == 3 &&
-                        !sRow.Values[0].FileText.has_value() &&
+                        sRow.Values.size() == 5U && sRow.DefaultValue == 4 && sRow.Current == 1 &&
+                        sRow.Values[0].Name == "92%" && sRow.Values[4].Name == "100%" &&
+                        !sRow.Values[4].FileText.has_value() &&
                         DisplayScreenScalePercentForIndex(sRow.Current) == 94U,
-                    "BuildDisplayScreenScaleRow builds exact 5-step 100%..92% selector");
+                    "BuildDisplayScreenScaleRow builds ascending 92%..100% selector with 100% default at rightmost tick 5 of 5");
+            // Verify Left shrinks and Right grows Screen size cleanly, and Display footer
+            // omits "Frame rate" for native-60fps titles without a visible fps60 row.
+            {
+                Row fpsRow;
+                fpsRow.Key = fpsRow.File = "fps60";
+                fpsRow.Label = "Frame rate";
+                fpsRow.Category = "Display";
+                fpsRow.Values = {{"30 FPS", std::string("0"), 0U}, {"60 FPS", std::nullopt, 0U}};
+                fpsRow.Current = 1;
+                Row scaleRow = BuildDisplayScreenScaleRow(std::nullopt);
+                scaleRow.Category = "Display";
+                Menu m60({fpsRow, scaleRow});
+                Require(std::string_view(ResolveDisplayCategoryNote(m60)) ==
+                            "Frame rate, graphics, HD textures, HUD, and overlays",
+                        "ResolveDisplayCategoryNote mentions Frame rate when fps60 is visible on Display");
+                (void)m60.SetRowHidden("fps60", true);
+                Require(std::string_view(ResolveDisplayCategoryNote(m60)) ==
+                            "Graphics, HD textures, HUD, and display",
+                        "ResolveDisplayCategoryNote omits Frame rate for native-60fps titles with hidden fps60");
+                Menu mNative60({scaleRow});
+                Require(std::string_view(ResolveDisplayCategoryNote(mNative60)) ==
+                            "Graphics, HD textures, HUD, and display",
+                        "ResolveDisplayCategoryNote omits Frame rate when fps60 row is absent");
+                // Open menu on Screen size (starts at 100%, index 4): Left shrinks to 98%, Right grows back to 100%.
+                Buttons openBtn{}; openBtn.Key = true;
+                Buttons leftBtn{}; leftBtn.Left = true;
+                Buttons rightBtn{}; rightBtn.Right = true;
+                Buttons noneBtn{};
+                std::optional<Change> ch;
+                Step(mNative60, openBtn); Step(mNative60, noneBtn);
+                Step(mNative60, leftBtn, &ch); Step(mNative60, noneBtn);
+                Require(ch.has_value() && mNative60.Find("screen_scale")->Current == 3 &&
+                            DisplayScreenScalePercentForIndex(mNative60.Find("screen_scale")->Current) == 98U,
+                        "Screen size: Left shrinks 100% -> 98%");
+                Step(mNative60, rightBtn, &ch); Step(mNative60, noneBtn);
+                Require(ch.has_value() && mNative60.Find("screen_scale")->Current == 4 &&
+                            DisplayScreenScalePercentForIndex(mNative60.Find("screen_scale")->Current) == 100U,
+                        "Screen size: Right grows 98% -> 100%");
+            }
         }
         // Lazy Save states slot refresh policy: never touch microSD when Settings
         // is closed, when opening onto Video/Display/Performance/System, or when

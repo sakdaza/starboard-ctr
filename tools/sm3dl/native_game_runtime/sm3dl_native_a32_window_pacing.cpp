@@ -463,6 +463,7 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
                                bool tailLate, bool suppressDrsSample) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
+    spikeGpuKind = result.Kind;
     gpuMs[result.Kind] += result.Milliseconds;
     ++gpuFrames[result.Kind];
     // Dynamic resolution learns the GPU side only (a smaller image saves

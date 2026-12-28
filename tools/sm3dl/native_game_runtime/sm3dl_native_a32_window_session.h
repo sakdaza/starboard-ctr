@@ -473,6 +473,9 @@ private:
   bool loadCpuBoostApplied = false;
   uint64_t loadCpuBoostSwitches = 0;
   Sm3dlNativeGame::HandheldClockController handheldClockController;
+  uint32_t handheldClockLastDispatchedCfg = 0U;
+  bool handheldClockLastDocked = false;
+  void UpdateSwitchHandheldClocks(bool switchDockedNow) noexcept;
   const std::chrono::steady_clock::time_point *activeHostFrameGuestDeadlinePtr = nullptr;
   double refreshAuxGuestSeconds = 0.0;
   bool refreshAuxForegroundSpinYielded = false;
@@ -828,6 +831,7 @@ private:
   double spikeRenderBusyMs = 0.0;
   double spikeRenderWaitMs = 0.0;
   double spikeGpuMs = 0.0;
+  uint8_t spikeGpuKind = 0U;
   bool spikeHasPrevious = false;
   uint64_t spikePrevTextures = 0U, spikePrevPrograms = 0U, spikePrevEvicted = 0U,
            spikePrevOom = 0U, spikePrevShaders = 0U, spikePrevDrsChanges = 0U;

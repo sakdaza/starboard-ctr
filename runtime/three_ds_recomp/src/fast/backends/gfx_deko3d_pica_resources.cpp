@@ -871,6 +871,21 @@ bool ReadTextureCacheEnabledConfig() {
     return true;
 }
 
+bool ReadTexturePackFontsEnabledConfig() {
+    if (ConfigFilePresent("hd_pack_fonts")) {
+        if (std::ifstream cfg(SwitchPath("config/hd_pack_fonts")); cfg) {
+            std::string line;
+            if (std::getline(cfg, line)) {
+                return ::Sm3dl::Renderer::ParseAzaharPackFontsEnabled(line);
+            }
+        }
+    }
+    if (const char* env = std::getenv("SM3DL_HD_PACK_FONTS"); env != nullptr && *env != '\0') {
+        return ::Sm3dl::Renderer::ParseAzaharPackFontsEnabled(env);
+    }
+    return true;
+}
+
 uint64_t ReadTextureCacheMaxBytesConfig() {
     if (ConfigFilePresent("texcache_max_mb")) {
         if (std::ifstream cfg(SwitchPath("config/texcache_max_mb")); cfg) {
@@ -899,6 +914,7 @@ void PicaResources::EnsureTexturePackConfigured() {
     }
     ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
     configuration.LoadCustomTextures = true;
+    configuration.LoadPackFonts = ReadTexturePackFontsEnabledConfig();
     configuration.GenerateMipmaps = true;
     configuration.CompactFormats = true;
     configuration.DownscaleShift = TexturePackDownscaleShift();
@@ -6337,6 +6353,7 @@ void Deko3dBeginEarlyTexturePackInit() noexcept {
         }
         ::Sm3dl::Renderer::AzaharTexturePackConfiguration configuration;
         configuration.LoadCustomTextures = true;
+        configuration.LoadPackFonts = Deko3d::ReadTexturePackFontsEnabledConfig();
         configuration.GenerateMipmaps = true;
         configuration.CompactFormats = true;
         configuration.DownscaleShift = Deko3d::TexturePackDownscaleShift();

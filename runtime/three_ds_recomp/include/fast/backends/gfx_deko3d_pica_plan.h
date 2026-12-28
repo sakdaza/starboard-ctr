@@ -2295,13 +2295,22 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 // EndFrame/SubmitTail. This avoids up to 12 mid-frame dkQueueSubmitCommands +
 // dkQueueFlush + DkBarrier_Full round-trips on draw-heavy 3D scenes.
 // During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
-// 70+ textures and growing a single open command list past >= 256 KiB), a
+// 70+ textures and growing a single open command list past >= 192 KiB), a
 // command-memory pressure safety valve allows up to
 // kEarlySubmitSafetyMaxPartsPerFrame (12) emergency flushes so GPFIFO /
-// nvGpuChannelKickoff never overflows.
+// nvGpuChannelKickoff never overflows. Even when deko3d_early_submit=0 disables
+// steady-state early submit, an emergency flush still fires every
+// kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold room loads.
 constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
-constexpr uint32_t kEarlySubmitPressureChunkThreshold = 4U; // >= 256 KiB open cmd list
+constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
+constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
+
+[[nodiscard]] constexpr bool IsEarlySubmitCommandPressureHigh(
+    uint32_t commandChunksSinceSubmit, uint32_t perPart, uint32_t drawsSincePart) noexcept {
+    return commandChunksSinceSubmit >= kEarlySubmitPressureChunkThreshold ||
+           (perPart == 0U && drawsSincePart >= kEarlySubmitDisabledEmergencyDraws);
+}
 
 // Draws before the single early kickoff: returns the configured draw count
 // (default 64) when enabled so the GPU wakes up early regardless of total
@@ -2317,7 +2326,9 @@ constexpr uint32_t kEarlySubmitPressureChunkThreshold = 4U; // >= 256 KiB open c
 // similarly sized previous frame ended within `perPart / 2` draws so short
 // frames go in a single final flush. When `commandPressureHigh` is true
 // (>= kEarlySubmitPressureChunkThreshold chunks accumulated in one open command
-// list), allows emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
+// list) or when early submit is disabled (`perPart == 0U`) and `drawsSincePart`
+// reaches `kEarlySubmitDisabledEmergencyDraws` (256), allows emergency safety
+// flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
@@ -2326,7 +2337,11 @@ constexpr uint32_t kEarlySubmitPressureChunkThreshold = 4U; // >= 256 KiB open c
     if (commandPressureHigh) {
         return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
     }
-    if (perPart == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
+    if (perPart == 0U) {
+        return drawsSincePart >= kEarlySubmitDisabledEmergencyDraws &&
+               partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame;
+    }
+    if (partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
         return false;
     }
     if (drawsSincePart < perPart) {

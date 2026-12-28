@@ -81,7 +81,8 @@ struct Deko3dBackendCounters {
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
     uint64_t PicaFusedMsaaPostPasses = 0; // fused 2x MSAA resolve + post passes into 1x Color
     uint64_t PicaDirectMsaaAoPasses = 0;  // direct half-res AO passes sampling 2DMS depth
-    uint64_t PicaSmaaPasses = 0;          // clean-room analytical 3-pass SMAA 1x chains
+    uint64_t PicaSmaaPasses = 0;          // clean-room analytical SMAA 1x chains
+    uint64_t PicaFusedSmaaPostPasses = 0; // fused SMAA Pass 3 blend + 3D remaster post passes
     uint64_t PicaScaleForcePasses = 0; // GPU single-pass xBRZ Freescale texture upscale passes
     uint64_t PicaNoHudPostPasses = 0; // remaster passes run at a HUD-less frame's display transfer
     uint64_t PicaPostCompositeArms = 0; // post passes armed by a fullscreen scene composite (MSR)
@@ -269,9 +270,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         bool noColorShader = false, bool repaintsPassedScene = false,
                         uint64_t targetNamespace = 0U);
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
-    // Clean-room analytical 3-pass SMAA 1x into target.FxaaAlt + Color swap
-    // (runs on 1x targets strictly when SMAA mode is active).
-    bool RenderPicaSmaa(Deko3d::PicaTarget& target, const Deko3d::PicaScanoutUvParams& uvParams);
+    // Clean-room analytical SMAA 1x: runs Pass 1 (edge) + Pass 2 (2-texel linear
+    // weights), plus Pass 3 (blend into FxaaAlt + swap) only when !fuseWithPost.
+    // When fuseWithPost is true, Pass 3 is folded into scanout_post_smaa_fsh.glsl.
+    bool RenderPicaSmaa(Deko3d::PicaTarget& target, const Deko3d::PicaScanoutUvParams& uvParams,
+                        bool fuseWithPost = false, bool postPassFollows = false);
     // 3D bloom pass (config/post_bloom, independent of config/post_grade):
     // threshold + 1/8 downsample of the source content rect, then a separable
     // Gaussian into mTargets.Bloom(). Returns false if shaders/images missing.
@@ -302,12 +305,16 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         return mScanoutVertex != nullptr && mScanoutSmaaEdgeFragment != nullptr &&
                mScanoutSmaaWeightFragment != nullptr && mScanoutSmaaBlendFragment != nullptr;
     }
+    [[nodiscard]] bool FusedSmaaPostShadersReady() const noexcept {
+        return mScanoutVertex != nullptr && mScanoutSmaaEdgeFragment != nullptr &&
+               mScanoutSmaaWeightFragment != nullptr && mScanoutPostSmaaFragment != nullptr;
+    }
     // Any of FXAA, SMAA, MSAA edge-only AA, Color grading, Sharpening, Bloom, or AO
     // runs in the 3D-only post pass this frame.
     [[nodiscard]] bool FramePostPassActive() const noexcept {
         return mScanoutVertex != nullptr &&
                ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
-                (mFrameSmaaActive && SmaaShadersReady()) ||
+                (mFrameSmaaActive && (SmaaShadersReady() || FusedSmaaPostShadersReady())) ||
                 (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
                 (Deko3d::ShouldEnablePicaMsaaEdgeAa(mTargets.MsaaSamples(), mPostTuning) &&
                  mScanoutPostFragment != nullptr));
@@ -409,6 +416,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutSmaaEdgeFragment = nullptr;   // clean-room SMAA 1x pass 1 (edges)
     const DkShader* mScanoutSmaaWeightFragment = nullptr; // clean-room SMAA 1x pass 2 (weights)
     const DkShader* mScanoutSmaaBlendFragment = nullptr;  // clean-room SMAA 1x pass 3 (blend)
+    const DkShader* mScanoutPostSmaaFragment = nullptr;   // fused SMAA 1x blend + 3D remaster post
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

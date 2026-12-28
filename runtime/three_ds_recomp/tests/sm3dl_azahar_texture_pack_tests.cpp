@@ -5322,3 +5322,126 @@ TEST_F(Sm3dlAzaharTexturePackTest, AlphaAtlasFontRetains4096StreamCapAndClampsTw
         EXPECT_EQ(getHd(8U, 0U, 6U * 4U + 2U), 0U);     // Isolated AI speck zeroed
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, LoadPackFontsFalseSkipsAlphaAtlasFontsWhileKeepingWorldAndUiPacks) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Parser contract for config/hd_pack_fonts.
+    EXPECT_TRUE(ParseAzaharPackFontsEnabled(""));
+    EXPECT_TRUE(ParseAzaharPackFontsEnabled("1"));
+    EXPECT_TRUE(ParseAzaharPackFontsEnabled("on\n"));
+    EXPECT_TRUE(ParseAzaharPackFontsEnabled("true"));
+    EXPECT_FALSE(ParseAzaharPackFontsEnabled("0"));
+    EXPECT_FALSE(ParseAzaharPackFontsEnabled(" 0 \n"));
+    EXPECT_FALSE(ParseAzaharPackFontsEnabled("off"));
+    EXPECT_FALSE(ParseAzaharPackFontsEnabled("false"));
+
+    // 2. Pack containing all 4 alpha-atlas font formats (11=A4, 8=A8, 9=LA4, 5=LA8)
+    //    plus world/UI RGBA8 (0) and ETC1 (12) replacements.
+    const auto packDir = Root / "pack_fonts_toggle";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json", "{\"use_new_hash\": true, \"flip_png_files\": true}\n");
+
+    constexpr uint16_t kW = 16U;
+    constexpr uint16_t kH = 16U;
+    std::vector<uint8_t> pngRgba(32U * 32U * 4U, 255U);
+
+    struct Entry {
+        uint8_t Format;
+        std::vector<uint8_t> NativeBytes;
+        uint64_t Hash;
+        bool IsFontAlpha;
+    };
+    const std::array<uint8_t, 6> kFormats = {11U, 8U, 9U, 5U, 0U, 12U};
+    std::vector<Entry> entries;
+    for (size_t i = 0U; i < kFormats.size(); ++i) {
+        const uint8_t fmt = kFormats[i];
+        const size_t byteLen = (fmt == 11U || fmt == 12U) ? (kW * kH / 2U)
+                               : (fmt == 8U || fmt == 9U) ? (kW * kH)
+                               : (fmt == 5U)              ? (kW * kH * 2U)
+                                                          : (kW * kH * 4U);
+        std::vector<uint8_t> nativeBytes(byteLen, static_cast<uint8_t>(0x30U + i * 17U));
+        const uint64_t h = AzaharCityHash64(nativeBytes);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, h, fmt, 0U), 32U, 32U, pngRgba);
+        entries.push_back({fmt, std::move(nativeBytes), h, IsAlphaAtlasNativeFormat(fmt)});
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .LoadPackFonts = false,
+        .GenerateMipmaps = false,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+    EXPECT_FALSE(rt.LoadPackFonts());
+
+    for (const auto& e : entries) {
+        const AzaharTextureRequest req{
+            .Width = kW,
+            .Height = kH,
+            .NativeFormat = e.Format,
+            .MipLevel = 0U,
+            .NativeBytes = e.NativeBytes,
+            .UiTexture = e.IsFontAlpha,
+        };
+        if (e.IsFontAlpha) {
+            EXPECT_FALSE(rt.MayHaveAnyTexture(kW, kH, e.Format));
+            EXPECT_FALSE(rt.MayHaveModernTexture(kW, kH, e.Format));
+            const auto res = rt.ResolveOrQueue(req);
+            EXPECT_EQ(res.State, AzaharTextureResolveState::Missing);
+            EXPECT_EQ(res.Replacement, nullptr);
+            EXPECT_EQ(rt.ResolveOverlayRgba8(req), nullptr);
+        } else {
+            EXPECT_TRUE(rt.MayHaveAnyTexture(kW, kH, e.Format));
+            const auto repl = rt.ResolveAndMaybeDump(req);
+            ASSERT_NE(repl, nullptr);
+            EXPECT_EQ(repl->Width, 32U);
+            EXPECT_EQ(repl->Height, 32U);
+        }
+    }
+
+    // 3. Live toggle SetLoadPackFonts(true) bumps generation and immediately enables all 4 font formats.
+    const uint64_t genBeforeEnable = rt.Generation();
+    rt.SetLoadPackFonts(true);
+    EXPECT_TRUE(rt.LoadPackFonts());
+    EXPECT_GT(rt.Generation(), genBeforeEnable);
+    for (const auto& e : entries) {
+        const AzaharTextureRequest req{
+            .Width = kW,
+            .Height = kH,
+            .NativeFormat = e.Format,
+            .MipLevel = 0U,
+            .NativeBytes = e.NativeBytes,
+            .UiTexture = e.IsFontAlpha,
+        };
+        EXPECT_TRUE(rt.MayHaveAnyTexture(kW, kH, e.Format));
+        const auto repl = rt.ResolveAndMaybeDump(req);
+        ASSERT_NE(repl, nullptr);
+        EXPECT_EQ(repl->Width, 32U);
+        EXPECT_EQ(repl->Height, 32U);
+    }
+
+    // 4. Live toggle SetLoadPackFonts(false) bumps generation and skips font sheets again while keeping RGBA/ETC1.
+    const uint64_t genBeforeDisable = rt.Generation();
+    rt.SetLoadPackFonts(false);
+    EXPECT_FALSE(rt.LoadPackFonts());
+    EXPECT_GT(rt.Generation(), genBeforeDisable);
+    for (const auto& e : entries) {
+        const AzaharTextureRequest req{
+            .Width = kW,
+            .Height = kH,
+            .NativeFormat = e.Format,
+            .MipLevel = 0U,
+            .NativeBytes = e.NativeBytes,
+            .UiTexture = e.IsFontAlpha,
+        };
+        if (e.IsFontAlpha) {
+            EXPECT_EQ(rt.ResolveOrQueue(req).State, AzaharTextureResolveState::Missing);
+        } else {
+            EXPECT_NE(rt.ResolveAndMaybeDump(req), nullptr);
+        }
+    }
+}
