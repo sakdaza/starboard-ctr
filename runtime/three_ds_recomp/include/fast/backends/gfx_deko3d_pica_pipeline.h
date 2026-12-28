@@ -2762,6 +2762,30 @@ inline void SetPicaScanoutPostMsaaMaxCoord(PicaScanoutPostParams& params, uint32
            !sharpen && !bloomPost && !aoRendered && !wantEdgeAa && !wantDepthCas && !lightroomActive;
 }
 
+// Pure selector for the lean 100%-SM-occupancy (<= 28 GPRs, < 6 KB code)
+// 2x MSAA resolve + CAS + Grade + Bloom/Fake GI fragment shader
+// (scanout_post_msaa_lean_fsh.glsl). Selected right after the 9-GPR Grade-only
+// fast path (CanUseFastMsaa2xResolveGradePass) whenever AO / convex shine,
+// EdgeAA, Lightroom, depth-attenuated CAS (casfar), and debug views are all off.
+[[nodiscard]] constexpr bool CanUseLeanMsaa2xPostPass(
+    const PicaScanoutPostParams& params, uint32_t msaaSamples, bool hasLeanShader) noexcept {
+    if (msaaSamples != 2U || !hasLeanShader) {
+        return false;
+    }
+    if (params.AoStrength > 0.0F || params.AoShine > 0.0F ||
+        params.EdgeAa > 0.0F || params.Lightroom != 0.0F ||
+        params.CasFarFade > 0.0F || params.AoDebug != 0.0F) {
+        return false;
+    }
+    const bool grade = params.Grade != 0.0F;
+    const bool sharpen = params.SharpenStrength > 0.0F;
+    const bool bloomOrGi = params.BloomMix > 0.0F || params.GiStrength > 0.0F || params.GiContrast > 0.0F;
+    return !CanUseFastMsaa2xResolveGradePass(
+        /*useFusedMsaa2x=*/true, grade, sharpen, bloomOrGi, /*aoRendered=*/false,
+        /*wantEdgeAa=*/false, /*wantDepthCas=*/false, /*lightroomActive=*/false,
+        /*hasFastShader=*/true);
+}
+
 // CPU reference of BilateralAo in scanout_post_fsh.glsl.
 // occs / signedEs follow GLSL textureGather order:
 //   [0]=(i0, j0+1), [1]=(i0+1, j0+1), [2]=(i0+1, j0), [3]=(i0, j0).

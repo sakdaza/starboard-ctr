@@ -80,6 +80,8 @@ struct Deko3dBackendCounters {
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
     uint64_t PicaAoPasses = 0;    // remaster passes with the depth crease AO on
     uint64_t PicaFusedMsaaPostPasses = 0; // fused 2x MSAA resolve + post passes into 1x Color
+    uint64_t PicaLeanMsaaPostPasses = 0;  // lean 100%-SM-occupancy 2x MSAA Bloom+CAS+Grade post passes
+    uint64_t PicaResolveGradeMsaaPasses = 0; // fast 9-GPR 2x MSAA resolve + grade passes
     uint64_t PicaDirectMsaaAoPasses = 0;  // direct half-res AO passes sampling 2DMS depth
     uint64_t PicaSmaaPasses = 0;          // clean-room analytical SMAA 1x chains
     uint64_t PicaFusedSmaaPostPasses = 0; // fused SMAA Pass 3 blend + 3D remaster post passes
@@ -412,6 +414,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutColorResolveFragment = nullptr;
     const DkShader* mScanoutAoMsaaFragment = nullptr;   // direct half-res MSAA depth AO
     const DkShader* mScanoutPostMsaaFragment = nullptr; // fused 2x MSAA resolve + post
+    const DkShader* mScanoutPostMsaaLeanFragment = nullptr; // lean 24-GPR 2x MSAA Bloom+CAS+Grade post
     const DkShader* mScanoutResolveGradeMsaaFragment = nullptr; // fast 9-GPR 2x MSAA resolve + grade
     const DkShader* mScanoutSmaaEdgeFragment = nullptr;   // clean-room SMAA 1x pass 1 (edges)
     const DkShader* mScanoutSmaaWeightFragment = nullptr; // clean-room SMAA 1x pass 2 (weights)

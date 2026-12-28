@@ -5957,6 +5957,20 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
     Require(postMsaaCodeSz <= 12288U,
             "kScanoutPostMsaaFragmentDksh code section must fit strictly inside Maxwell 12 KB L1 I-cache");
   }
+  auditDksh(kScanoutPostMsaaLeanFragmentDksh, sizeof(kScanoutPostMsaaLeanFragmentDksh), 1U,
+            "kScanoutPostMsaaLeanFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t leanCodeSz = 0U;
+    uint32_t leanProgOff = 0U;
+    uint32_t leanGprs = 0U;
+    std::memcpy(&leanCodeSz, kScanoutPostMsaaLeanFragmentDksh + 12U, sizeof(leanCodeSz));
+    std::memcpy(&leanProgOff, kScanoutPostMsaaLeanFragmentDksh + 16U, sizeof(leanProgOff));
+    std::memcpy(&leanGprs, kScanoutPostMsaaLeanFragmentDksh + leanProgOff + 8U, sizeof(leanGprs));
+    Require(leanCodeSz < 6144U,
+            "kScanoutPostMsaaLeanFragmentDksh code section must be strictly under 6 KB");
+    Require(leanGprs > 0U && leanGprs <= 28U,
+            "kScanoutPostMsaaLeanFragmentDksh must stay <= 28 GPRs for 100% Maxwell SM occupancy");
+  }
   auditDksh(kScanoutSmaaEdgeFragmentDksh, sizeof(kScanoutSmaaEdgeFragmentDksh), 1U,
             "kScanoutSmaaEdgeFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutSmaaWeightFragmentDksh, sizeof(kScanoutSmaaWeightFragmentDksh), 1U,
@@ -7219,6 +7233,8 @@ int main() {
                 12288U, 48U, "kScanoutAoMsaaFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutPostMsaaFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostMsaaFragmentDksh),
                 12288U, 48U, "kScanoutPostMsaaFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutPostMsaaLeanFragmentDksh, sizeof(Fast::Deko3d::kScanoutPostMsaaLeanFragmentDksh),
+                6144U, 28U, "kScanoutPostMsaaLeanFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh,
                 sizeof(Fast::Deko3d::kScanoutBloomDownMsaaFragmentDksh),
                 8192U, 32U, "kScanoutBloomDownMsaaFragmentDksh limits");
@@ -7346,6 +7362,74 @@ int main() {
                 "CanUseFastMsaa2xResolveGradePass rejects Lightroom");
         Require(!CanUseFastMsaa2xResolveGradePass(true, true, false, false, false, false, false, false, false),
                 "CanUseFastMsaa2xResolveGradePass rejects missing fast shader");
+
+        // Wave 15A: Lean 100%-SM-occupancy 2x MSAA Bloom+CAS+Grade post shader selector.
+        {
+          const PicaScanoutUvParams uv{};
+          const PicaPostTuning sm3dlLike = ParsePicaPostTuning("look=neutral vib=0.18 cas=0.35 bloom=0.25 gi=0.20 lr=0.0");
+          const PicaScanoutPostParams sm3dlParams =
+              BuildPicaScanoutPostParams(uv, /*fxaa=*/false, /*grade=*/true, /*bloom=*/true, sm3dlLike, /*sharpen=*/true);
+          Require(CanUseLeanMsaa2xPostPass(sm3dlParams, 2U, true),
+                  "CanUseLeanMsaa2xPostPass selects lean shader for 2x MSAA Bloom+CAS+Grade config");
+
+          const PicaScanoutPostParams casOnly =
+              BuildPicaScanoutPostParams(uv, false, false, false, sm3dlLike, true);
+          Require(CanUseLeanMsaa2xPostPass(casOnly, 2U, true),
+                  "CanUseLeanMsaa2xPostPass selects lean shader for 2x MSAA CAS-only config");
+
+          const PicaScanoutPostParams bloomOnly =
+              BuildPicaScanoutPostParams(uv, false, false, true, sm3dlLike, false);
+          Require(CanUseLeanMsaa2xPostPass(bloomOnly, 2U, true),
+                  "CanUseLeanMsaa2xPostPass selects lean shader for 2x MSAA Bloom+GI-only config");
+
+          PicaScanoutPostParams giContrastOnly{};
+          giContrastOnly.GiContrast = 0.25F;
+          Require(CanUseLeanMsaa2xPostPass(giContrastOnly, 2U, true),
+                  "CanUseLeanMsaa2xPostPass selects lean shader for 2x MSAA Glamayre GI contrast config");
+
+          const PicaScanoutPostParams gradeOnly =
+              BuildPicaScanoutPostParams(uv, false, true, false, sm3dlLike, false);
+          Require(!CanUseLeanMsaa2xPostPass(gradeOnly, 2U, true),
+                  "CanUseLeanMsaa2xPostPass defers Grade-only 2x MSAA to 9-GPR CanUseFastMsaa2xResolveGradePass");
+
+          PicaScanoutPostParams withAo = sm3dlParams;
+          withAo.AoStrength = 0.40F;
+          Require(!CanUseLeanMsaa2xPostPass(withAo, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active AO strength");
+
+          PicaScanoutPostParams withAoShine = sm3dlParams;
+          withAoShine.AoShine = 0.25F;
+          Require(!CanUseLeanMsaa2xPostPass(withAoShine, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active AO convex shine");
+
+          PicaScanoutPostParams withEdgeAa = sm3dlParams;
+          withEdgeAa.EdgeAa = 0.75F;
+          Require(!CanUseLeanMsaa2xPostPass(withEdgeAa, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active EdgeAA");
+
+          PicaScanoutPostParams withLightroom = sm3dlParams;
+          withLightroom.Lightroom = 1.0F;
+          Require(!CanUseLeanMsaa2xPostPass(withLightroom, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active Lightroom");
+
+          PicaScanoutPostParams withCasFar = sm3dlParams;
+          withCasFar.CasFarFade = 0.50F;
+          Require(!CanUseLeanMsaa2xPostPass(withCasFar, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active casFar depth attenuation");
+
+          PicaScanoutPostParams withDebug = sm3dlParams;
+          withDebug.AoDebug = 1.0F;
+          Require(!CanUseLeanMsaa2xPostPass(withDebug, 2U, true),
+                  "CanUseLeanMsaa2xPostPass rejects active debug view");
+
+          Require(!CanUseLeanMsaa2xPostPass(sm3dlParams, 1U, true) &&
+                      !CanUseLeanMsaa2xPostPass(sm3dlParams, 4U, true) &&
+                      !CanUseLeanMsaa2xPostPass(sm3dlParams, 8U, true),
+                  "CanUseLeanMsaa2xPostPass rejects non-2x MSAA sample counts");
+
+          Require(!CanUseLeanMsaa2xPostPass(sm3dlParams, 2U, false),
+                  "CanUseLeanMsaa2xPostPass rejects missing lean shader");
+        }
 
         const PicaRect paddedVis{0, 48, 720, 1280};
         const PicaRect trimmed = PlanPicaPostPassScissor(768U, 1331U, true, paddedVis);

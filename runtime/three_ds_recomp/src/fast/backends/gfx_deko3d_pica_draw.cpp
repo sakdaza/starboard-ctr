@@ -78,6 +78,7 @@ constexpr uint64_t kScanoutSmaaBlendFragmentKey = 0xDE0C3D5CA0000013ULL;
 constexpr uint64_t kScanoutBloomDownMsaaFragmentKey = 0xDE0C3D5CA0000014ULL;
 constexpr uint64_t kScanoutResolveGradeMsaaFragmentKey = 0xDE0C3D5CA0000015ULL;
 constexpr uint64_t kScanoutPostSmaaFragmentKey = 0xDE0C3D5CA0000016ULL;
+constexpr uint64_t kScanoutPostMsaaLeanFragmentKey = 0xDE0C3D5CA0000017ULL;
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -382,6 +383,8 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutAoMsaaFragmentKey, std::span<const uint8_t>(kScanoutAoMsaaFragmentDksh));
     mScanoutPostMsaaFragment = mShaders.Embedded(
         kScanoutPostMsaaFragmentKey, std::span<const uint8_t>(kScanoutPostMsaaFragmentDksh));
+    mScanoutPostMsaaLeanFragment = mShaders.Embedded(
+        kScanoutPostMsaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostMsaaLeanFragmentDksh));
     mScanoutResolveGradeMsaaFragment = mShaders.Embedded(
         kScanoutResolveGradeMsaaFragmentKey, std::span<const uint8_t>(kScanoutResolveGradeMsaaFragmentDksh));
     mScanoutSmaaEdgeFragment = mShaders.Embedded(
@@ -398,12 +401,14 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 (mScanoutBloomDownFragment != nullptr && mScanoutBloomBlurFragment != nullptr) ? "ready" : "MISSING",
                 mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
                 scaleForceReady ? "ready" : "MISSING");
-    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING",
                 SmaaShadersReady() ? "ready" : "MISSING",
                 FusedSmaaPostShadersReady() ? "ready" : "MISSING",
+                mScanoutPostMsaaLeanFragment != nullptr ? "ready" : "MISSING",
+                mScanoutResolveGradeMsaaFragment != nullptr ? "ready" : "MISSING",
                 mPostAaMode == Deko3d::kDeko3dPostAaModeSmaa
                     ? "smaa"
                     : (mPostAaMode == Deko3d::kDeko3dPostAaModeFxaa ? "fxaa" : "off"),
@@ -4411,12 +4416,21 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         }
         std::memcpy(params.Cpu, &post, sizeof(post));
 
+        const bool postHasBloomOrGi =
+            bloomPost && (post.BloomMix > 0.0F || post.GiStrength > 0.0F || post.GiContrast > 0.0F);
         const bool useFastResolveGrade = Deko3d::CanUseFastMsaa2xResolveGradePass(
-            /*useFusedMsaa2x=*/true, grade, sharpen, bloomPost, aoRendered, wantEdgeAa, wantDepthCas,
-            post.Lightroom != 0.0F, mScanoutResolveGradeMsaaFragment != nullptr);
+            /*useFusedMsaa2x=*/true, post.Grade != 0.0F, post.SharpenStrength > 0.0F, postHasBloomOrGi,
+            aoRendered, wantEdgeAa, wantDepthCas, post.Lightroom != 0.0F,
+            mScanoutResolveGradeMsaaFragment != nullptr);
+        const bool useLeanMsaaPost =
+            !useFastResolveGrade &&
+            Deko3d::CanUseLeanMsaa2xPostPass(post, target.MsaaSamples, mScanoutPostMsaaLeanFragment != nullptr);
+        const DkShader* postMsaaFrag =
+            useFastResolveGrade ? mScanoutResolveGradeMsaaFragment
+                                : (useLeanMsaaPost ? mScanoutPostMsaaLeanFragment : mScanoutPostMsaaFragment);
         const DkShader* shaders[] = {
             mScanoutVertex,
-            useFastResolveGrade ? mScanoutResolveGradeMsaaFragment : mScanoutPostMsaaFragment,
+            postMsaaFrag,
         };
         dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
         dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, kPostUboBytes);
@@ -4427,11 +4441,15 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
                 bloomRendered ? mTargets.Bloom().ResultSlot() : PicaResources::kFallbackColorImage;
             dkCmdBufBindTexture(cmd, DkStage_Fragment, 1,
                                 dkMakeTextureHandle(boundBloomSlot, mLinearClampSampler));
-            const uint32_t boundDepthMsaaSlot = (aoRendered || wantDepthCas) ? fusedDepthMsaaSlot : fusedColorMsaaSlot;
-            dkCmdBufBindTexture(cmd, DkStage_Fragment, 2,
-                                dkMakeTextureHandle(boundDepthMsaaSlot, mNearestClampSampler));
-            const uint32_t boundAoSlot = aoRendered ? mTargets.Ao().Slot : PicaResources::kFallbackColorImage;
-            dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(boundAoSlot, mNearestClampSampler));
+            if (!useLeanMsaaPost) {
+                const uint32_t boundDepthMsaaSlot =
+                    (aoRendered || wantDepthCas) ? fusedDepthMsaaSlot : fusedColorMsaaSlot;
+                dkCmdBufBindTexture(cmd, DkStage_Fragment, 2,
+                                    dkMakeTextureHandle(boundDepthMsaaSlot, mNearestClampSampler));
+                const uint32_t boundAoSlot = aoRendered ? mTargets.Ao().Slot : PicaResources::kFallbackColorImage;
+                dkCmdBufBindTexture(cmd, DkStage_Fragment, 3,
+                                    dkMakeTextureHandle(boundAoSlot, mNearestClampSampler));
+            }
         }
         dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
 
@@ -4451,7 +4469,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         mTargets.BumpTargetWrite(target);
         target.FxaaAppliedSinceClear = true;
         ++mCounters.PicaFusedMsaaPostPasses;
-        mDevice.Checkpoint("msaa.fused.post", contentW, contentH);
+        if (useFastResolveGrade) {
+            ++mCounters.PicaResolveGradeMsaaPasses;
+        } else if (useLeanMsaaPost) {
+            ++mCounters.PicaLeanMsaaPostPasses;
+        }
+        mDevice.Checkpoint(useFastResolveGrade ? "msaa.resolve.grade"
+                                               : (useLeanMsaaPost ? "msaa.lean.post" : "msaa.fused.post"),
+                           contentW, contentH);
 
         const bool swizzleSet = mDrawState.ViewportSwizzleSet;
         mBoundTarget = nullptr;

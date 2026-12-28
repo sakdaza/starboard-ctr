@@ -1749,12 +1749,14 @@ void DrawMenuImpl(State& state, float width, float height) {
             state.MenuAnim.TogglePos[i] = isOn ? 1.0F : 0.0F;
         }
     } else {
+        bool snapToggles = false;
         if (state.MenuAnim.LastCategory != activeCat) {
             state.MenuAnim.LastCategory = activeCat;
             state.MenuAnim.LastSubPage = activeSubPage;
             state.MenuAnim.FocusY = targetFocusY;
             state.MenuAnim.PageSlideX = 0.0F;
             state.MenuAnim.PageFade = 1.0F;
+            snapToggles = true;
         } else if (state.MenuAnim.LastSubPage != activeSubPage) {
             const bool entering = state.MenuAnim.LastSubPage.empty() && !activeSubPage.empty();
             state.MenuAnim.LastSubPage = activeSubPage;
@@ -1762,6 +1764,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             const float slideSpan = std::round(contentW * 0.055F);
             state.MenuAnim.PageSlideX = entering ? slideSpan : -slideSpan;
             state.MenuAnim.PageFade = 0.18F;
+            snapToggles = true;
         } else {
             state.MenuAnim.FocusY += (targetFocusY - state.MenuAnim.FocusY) * smooth;
             if (std::fabs(targetFocusY - state.MenuAnim.FocusY) < 0.5F) state.MenuAnim.FocusY = targetFocusY;
@@ -1774,8 +1777,12 @@ void DrawMenuImpl(State& state, float width, float height) {
             const bool isOn = rows[i].Current >= 0 && static_cast<size_t>(rows[i].Current) < rows[i].Values.size() &&
                               rows[i].Values[static_cast<size_t>(rows[i].Current)].Name == "on";
             const float target = isOn ? 1.0F : 0.0F;
-            state.MenuAnim.TogglePos[i] += (target - state.MenuAnim.TogglePos[i]) * smooth;
-            if (std::fabs(target - state.MenuAnim.TogglePos[i]) < 0.01F) state.MenuAnim.TogglePos[i] = target;
+            if (snapToggles) {
+                state.MenuAnim.TogglePos[i] = target;
+            } else {
+                state.MenuAnim.TogglePos[i] += (target - state.MenuAnim.TogglePos[i]) * smooth;
+                if (std::fabs(target - state.MenuAnim.TogglePos[i]) < 0.01F) state.MenuAnim.TogglePos[i] = target;
+            }
         }
     }
 
@@ -2494,7 +2501,7 @@ void DrawMenuImpl(State& state, float width, float height) {
         const ImU32 activeChev = ScaleAlpha(selected && !disabled ? kSelectRim : ScaleAlpha(kControlText, 0.48F),
                                             rowAlpha);
         const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F * rowAlpha);
-        const float textCenterY = hasPips ? (midY - stepH * 0.14F) : midY;
+        const float textCenterY = hasPips ? (midY - stepH * 0.16F) : midY;
         const float lx = sMin.x + chevPad + chevW * 0.5F;
         DrawChevron(list, ImVec2(lx, textCenterY), chevSz, false, canStep ? activeChev : mutedChev, chevStroke);
         const float rx = sMax.x - chevPad - chevW * 0.5F;
@@ -2539,7 +2546,7 @@ void DrawMenuImpl(State& state, float width, float height) {
             const float pipW = std::max(6.0F, (pipSpanW - pipGap * static_cast<float>(n - 1U)) / static_cast<float>(n));
             const float totalPipW = pipW * static_cast<float>(n) + pipGap * static_cast<float>(n - 1U);
             float px = std::round((sMin.x + sMax.x - totalPipW) * 0.5F);
-            const float py = std::round(sMax.y - pipH - std::max(2.5F, stepH * 0.070F));
+            const float py = std::round(sMax.y - pipH - std::max(4.5F, stepH * 0.12F));
             for (size_t p = 0U; p < n; ++p) {
                 const bool cur = static_cast<int>(p) == row.Current;
                 const ImU32 pipCol = ScaleAlpha(
