@@ -82,7 +82,7 @@ constexpr float kPauseLevelLabelScale = 0.60F;
 // y -21.4..46.4). AnchorX = 3.0 aligns the Coin icon centre (17.5 - 3.0 = 14.5)
 // directly underneath Mario's head icon centre (+14.5 px in Lives) at the same
 // 0.58x optical scale across all HUD scale presets.
-constexpr CtrLowerScreenRect kCourseCoinsUpperRegion{-24.0F, -28.0F, 122.0F, 54.0F};
+constexpr CtrLowerScreenRect kCourseCoinsShineUpperRegion{-24.0F, -28.0F, 72.0F, 54.0F};
 constexpr CtrScreenPoint kCourseCoinsAnchor{3.0F, 16.5F};
 constexpr CtrLowerScreenRect kCourseTimerUpperRegion{264.0F, -32.0F, 416.0F, 64.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
@@ -91,10 +91,12 @@ constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};
 // at the top during the yellow zigzag wipe (cy <= 20 covers both main glyphs
 // and their +2 px drop shadows), then smoothstep cleanly to native 1.0x scale
 // as they glide inward to the yellow result tally (stopping well before
-// respawn's Mario xN counter at cy ~ 120).
+// respawn's Mario xN counter at cy ~ 120). Both counters converge to exact
+// 1.0x identity by cy = 88.0F where Coins rightmost glyph (cx <= ~165) and
+// Timer leftmost icon (cx >= ~192) remain strictly separated around x = 178.5.
 constexpr float kCourseResultStartY = 20.0F;
-constexpr float kCourseResultCoinsEndY = 96.0F;
-constexpr float kCourseResultTimerEndY = 84.0F;
+constexpr float kCourseResultCoinsEndY = 88.0F;
+constexpr float kCourseResultTimerEndY = 88.0F;
 // GuideGyro (3DS clamshell tilt prompt shown during Telescope/Cannon Scope):
 // PicDS (64x64, 56x56 at (12..68, 12..68)) and four PicArrow (8x16) around it.
 // Slides in from ty = +158 (upper y = -66) during GuideGyro_Appear.
@@ -1527,12 +1529,13 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
     } else if ((scene == CtrSingleScreenScene::Course || scene == CtrSingleScreenScene::Pause) &&
                !scopeActive &&
                (((!textureKnown || hudFontTexture) &&
-                 upperBounds.Left >= 2.0F && upperBounds.Right <= 116.0F &&
-                 upperBounds.Top >= -6.0F && upperBounds.Top <= 11.0F &&
-                 upperBounds.Bottom >= 24.0F && upperBounds.Bottom <= 41.0F &&
-                 upperBounds.Height() >= 22.0F && upperBounds.Height() <= 39.0F) ||
+                 upperBounds.Left >= 2.0F && upperBounds.Left <= 64.0F &&
+                 upperBounds.Right <= 90.0F &&
+                 upperBounds.Top >= 0.0F && upperBounds.Top <= 9.0F &&
+                 upperBounds.Bottom >= 27.5F && upperBounds.Bottom <= 38.0F &&
+                 upperBounds.Height() >= 25.5F && upperBounds.Height() <= 33.0F) ||
                 (textureKnown && !hudFontTexture && coinEffectTexture &&
-                 kCourseCoinsUpperRegion.Contains(upperBounds, 0.0F)))) {
+                 kCourseCoinsShineUpperRegion.Contains(upperBounds, 0.0F)))) {
         if (hideUpperHud && scene == CtrSingleScreenScene::Course) {
             placement.Hidden = true;
         } else {
@@ -1562,17 +1565,19 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                (!textureKnown || hudFontTexture) && upperBounds.Top >= -24.0F &&
                upperBounds.Height() <= 48.0F && upperBounds.Width() <= 140.0F) {
         const float cy = upperBounds.CenterY();
-        // Coins glide on the left (x <= ~155) while Timer glides from the right
-        // toward center-left with the stopwatch icon crossing x = 200 down to ~175.
-        // Split at x = 160 so the stopwatch never flips into the Coins branch.
-        constexpr float kCourseResultCoinsMaxCenterX = 160.0F;
+        // Coins glide from top-left toward (164..249, 136.5) while Timer glides
+        // from top-right toward (151..235, 104.5). Both finish easing to exact
+        // native 1.0x identity by cy = 88.0F, where Coins' rightmost digit sits
+        // at cx <= ~165 and Timer's leftmost stopwatch icon sits at cx >= ~192,
+        // keeping every glyph cleanly separated across x = 178.5 with zero jump.
+        constexpr float kCourseResultCoinsMaxCenterX = 178.5F;
         if (upperBounds.CenterX() < kCourseResultCoinsMaxCenterX && cy < kCourseResultCoinsEndY) {
             const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultCoinsEndY - kCourseResultStartY),
                                        0.0F, 1.0F);
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseCoinsScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (introCounterScale - startScale) * ease;
+            placement.Scale = startScale + (1.0F - startScale) * ease;
             placement.AnchorX = kCourseCoinsAnchor.X;
             placement.AnchorY = kCourseCoinsAnchor.Y;
             placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * ease;
@@ -1584,7 +1589,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             const float ease = t * t * (3.0F - 2.0F * t);
             const float startScale = kCourseTimerScale * hud;
             placement.Moves = true;
-            placement.Scale = startScale + (introCounterScale - startScale) * ease;
+            placement.Scale = startScale + (1.0F - startScale) * ease;
             placement.AnchorX = kCourseTimerAnchor.X;
             placement.AnchorY = kCourseTimerAnchor.Y;
             placement.TargetX = (kCtrUpperScreenWidth - kHudMarginX) +

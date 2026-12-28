@@ -6646,6 +6646,124 @@ int main() {
         SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
     }
 
+    // Wave 20 regression A: PictureFont20 in-place uniform scale pop-in
+    // (GameCountUp +10 timer pickup: 0.4 -> 1.2 scale, zero UV change,
+    // stationary in place) interpolates smoothly at alpha=0.5, while a
+    // cross-screen PictureFont20 jump with large scale change stays rejected.
+    {
+        auto makePopFont = [&](uint64_t sub, float scale, float tx) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 10201U, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexCount = 6U;
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = 32U;
+            tex.State.Height = 256U;
+            tex.State.PhysicalAddress = 0x18800000U;
+            plan.Textures.push_back(tex);
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {scale, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, scale, 0.0F, 100.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 19100U;
+        f1.Sequence = 19101U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makePopFont(1U, 0.4F, 200.0F));
+        f1.Draws.push_back(makePopFont(2U, 1.2F, 200.0F));
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                  sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value() &&
+                  Near(sample.Draws[0].VertexUniforms->Floats[4][0], 0.8F, 1e-3F),
+              "Wave 20: PictureFont20 in-place scale pop-in (+10 popup) interpolates at alpha=0.5");
+
+        Sm3dlPicaVisualFrame j0, j1;
+        j0.Sequence = 19102U;
+        j1.Sequence = 19103U;
+        j0.TopTransfer.InputPhysicalAddress = kTopColor;
+        j1.TopTransfer.InputPhysicalAddress = kTopColor;
+        j0.Draws.push_back(makePopFont(1U, 0.4F, 100.0F));
+        j1.Draws.push_back(makePopFont(2U, 1.2F, 260.0F));
+        Sm3dlPicaVisualTransitionStats jStats;
+        Sm3dlPicaVisualFrameViewSample jSample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(j0, j1, 0.5F, jStats, jSample) &&
+                  jSample.Draws.size() == 1U && !jSample.Draws[0].VertexUniforms.has_value(),
+              "Wave 20: PictureFont20 large scale + cross-screen jump stays rejected");
+    }
+
+    // Wave 20 regression B: tight cluster of 4 bursting coins popping out of a
+    // ground-pounded enemy (35-45 units/step with pop-in scaling alongside 6
+    // stationary level coins) pairs all 4 bursting coins via Pass 2b instead of
+    // dropping to 30 FPS under kOutlierClearRatio.
+    {
+        auto makeCoin = [&](uint64_t sub, float x, float y, float z, float scale) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 10202U, model, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.Uniforms.Floats[3] = {scale, 0.0F, 0.0F, x};
+            plan.VertexShader.Uniforms.Floats[4] = {0.0F, scale, 0.0F, y};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, 0.0F, scale, z};
+            plan.VertexShader.Uniforms.Floats[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 19110U;
+        f1.Sequence = 19111U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        // 6 stationary coins clamp Pass 1 threshold to kPlaceMinThreshold (24).
+        for (int i = 0; i < 6; ++i) {
+            const float sx = 500.0F + static_cast<float>(i) * 100.0F;
+            f0.Draws.push_back(makeCoin(static_cast<uint64_t>(i + 1), sx, 0.0F, 0.0F, 1.0F));
+            f1.Draws.push_back(makeCoin(static_cast<uint64_t>(i + 20), sx, 0.0F, 0.0F, 1.0F));
+        }
+        // 4 tightly clustered coins launching upward/outward ~40 units/step from origin with pop-in scale.
+        const float p0[4][3] = {{-12.0F, 10.0F, 0.0F}, {12.0F, 10.0F, 0.0F}, {0.0F, 10.0F, -12.0F}, {0.0F, 10.0F, 12.0F}};
+        const float p1[4][3] = {{-34.0F, 44.0F, 0.0F}, {34.0F, 44.0F, 0.0F}, {0.0F, 44.0F, -34.0F}, {0.0F, 44.0F, 34.0F}};
+        for (int i = 0; i < 4; ++i) {
+            f0.Draws.push_back(makeCoin(static_cast<uint64_t>(10 + i), p0[i][0], p0[i][1], p0[i][2], 0.45F));
+            f1.Draws.push_back(makeCoin(static_cast<uint64_t>(30 + i), p1[i][0], p1[i][1], p1[i][2], 0.90F));
+        }
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample sample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                  stats.UnmatchedCurrentDraws == 0U && stats.UnmatchedPreviousDraws == 0U &&
+                  sample.Draws.size() == 10U &&
+                  sample.Draws[6].VertexUniforms.has_value() &&
+                  Near(sample.Draws[6].VertexUniforms->Floats[4][3], 27.0F, 1.0F),
+              "Wave 20: tightly clustered bursting ground-pound coins pair and interpolate at 60 FPS");
+    }
+
+    // Wave 20 regression C: after a hit-stop freeze fills continuity history with
+    // zeros, character invincibility blinking drops draw coverage below 0.85 while
+    // movement resumes, yet the 3D camera stays continuous -> must NOT cut.
+    {
+        Sm3dlPicaVisualContinuityTracker blinkTracker;
+        Sm3dlPicaVisualTransitionStats frozen{};
+        frozen.TopTargetMatchedDraws = 40;
+        frozen.MatchedDrawCoverage = 1.0;
+        frozen.MedianNormalizedContinuousDelta = 0.0;
+        frozen.CameraMatchedDraws = 20;
+        frozen.CameraDiscontinuousDraws = 0;
+        bool allFrozenOk = true;
+        for (int i = 0; i < 20; ++i) {
+            allFrozenOk = allFrozenOk && blinkTracker.Accept(frozen);
+        }
+        Sm3dlPicaVisualTransitionStats blinkResume = frozen;
+        blinkResume.MatchedDrawCoverage = 0.72;
+        blinkResume.MedianNormalizedContinuousDelta = 1.5;
+        Sm3dlPicaVisualTransitionStats trueSwap = frozen;
+        trueSwap.MatchedDrawCoverage = 0.30;
+        trueSwap.MedianNormalizedContinuousDelta = 2.0;
+        Check(allFrozenOk && blinkTracker.Accept(blinkResume) && !blinkTracker.Accept(trueSwap),
+              "Wave 20: post-hit invincibility blink with continuous 3D camera stays 60 FPS without false cut");
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

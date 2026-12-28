@@ -2269,6 +2269,31 @@ int main() {
         isolatedObject.CameraMatchedDraws = 12;
         isolatedObject.CameraDiscontinuousDraws = 1;
         Require(cameraTracker.Accept(isolatedObject), "one rigid actor reset the whole camera history");
+        // Wave 20: after a hit-stop freeze fills continuity history with zero
+        // deltas, character invincibility blinking drops draw coverage below
+        // 0.85 while movement resumes, yet the 3D camera stays continuous.
+        {
+            Sm3dlNativeGame::Sm3dlPicaVisualContinuityTracker blinkTracker;
+            Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats frozen{};
+            frozen.TopTargetMatchedDraws = 40;
+            frozen.MatchedDrawCoverage = 1.0;
+            frozen.MedianNormalizedContinuousDelta = 0.0;
+            frozen.CameraMatchedDraws = 20;
+            frozen.CameraDiscontinuousDraws = 0;
+            for (int i = 0; i < 20; ++i) {
+                Require(blinkTracker.Accept(frozen), "frozen hit-stop frame rejected");
+            }
+            Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats blinkResume = frozen;
+            blinkResume.MatchedDrawCoverage = 0.72;
+            blinkResume.MedianNormalizedContinuousDelta = 1.5;
+            Require(blinkTracker.Accept(blinkResume),
+                    "invincibility blink with continuous 3D camera must not trigger scene-cut discontinuity");
+            Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats trueSwap = frozen;
+            trueSwap.MatchedDrawCoverage = 0.30;
+            trueSwap.MedianNormalizedContinuousDelta = 2.0;
+            Require(!blinkTracker.Accept(trueSwap),
+                    "severe full-scene swap (<50% coverage) must still reject");
+        }
         next = floats;
         next[16][3] = 1;
         floats[16][3] = -1;

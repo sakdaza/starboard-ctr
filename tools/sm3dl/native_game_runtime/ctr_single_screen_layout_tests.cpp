@@ -2330,6 +2330,38 @@ void TestHideHudLayout() {
                 std::fabs(placedStopwatch.TargetX - placedTimerDigits.TargetX) < 1.0F &&
                 placedStopwatch.WideSide == placedTimerDigits.WideSide,
             "Course Clear stopwatch crossing x=200 keeps Timer offset instead of flipping to Coins");
+    // Wave 20: Course Clear rightmost coin digit ("2" crossing x=160 up to ~165)
+    // stays unified on the Coins branch instead of flipping to Timer or popping out
+    // early, and both counters converge smoothly to 1.0x identity at cy=88.
+    const CtrLowerScreenRect coinsLeftMid{130.0F, 65.0F, 154.0F, 94.0F};
+    const CtrLowerScreenRect coinsRightMid{152.0F, 65.0F, 176.0F, 94.0F};
+    const auto placedCoinsL = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, coinsLeftMid, 32U, 256U, false, false, true, 1.0F, false);
+    const auto placedCoinsR = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, coinsRightMid, 32U, 256U, false, false, true, 1.0F, false);
+    Require(placedCoinsL.Moves && placedCoinsR.Moves &&
+                std::fabs(placedCoinsL.AnchorX - placedCoinsR.AnchorX) < 0.01F &&
+                std::fabs(placedCoinsL.TargetY - placedCoinsR.TargetY) < 0.01F &&
+                std::fabs(placedCoinsL.Scale - placedCoinsR.Scale) < 0.001F &&
+                placedCoinsL.WideSide == placedCoinsR.WideSide,
+            "Course Clear rightmost Coin digit crossing x=160 must stay unified with Coins");
+    const CtrLowerScreenRect coinsNearEnd{152.0F, 73.0F, 176.0F, 102.0F}; // cy = 87.5
+    const auto placedCoinsNearEnd = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, coinsNearEnd, 32U, 256U, false, false, true, 1.0F, false);
+    Require(placedCoinsNearEnd.Moves && placedCoinsNearEnd.Scale > 0.99F &&
+                std::fabs(placedCoinsNearEnd.WideSide) < 0.02F,
+            "Course Clear Coins must smoothly converge to 1.0x identity at end Y with zero scale pop");
+    // Wave 20: floating +10 timer pickup icon (GameCountUp height ~24px) and 3D
+    // world 32x32 aura effects outside the coin icon (x > 72) must never be hijacked
+    // by the top-left Course Coins HUD rule.
+    const auto floatingClockIcon = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{72.0F, 4.0F, 96.0F, 28.0F}, 32U, 256U);
+    const auto worldRingAura = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{74.0F, 4.0F, 114.0F, 44.0F}, 32U, 32U);
+    Require(!floatingClockIcon.Moves && !floatingClockIcon.Hidden,
+            "GameCountUp floating +10 stopwatch icon must not be stolen by Course Coins HUD");
+    Require(!worldRingAura.Moves && !worldRingAura.Hidden,
+            "32x32 world aura outside coin icon bounds must not be stolen by Course Coins HUD");
 
     // Window/Dialog over Course (coveredByWindow=true) does not hide HUD either.
     const auto coveredCoins =

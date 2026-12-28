@@ -1330,6 +1330,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     float wzyxMaxStepYSq = 0.0F;
     bool otherRowsChanged = false;
     bool pictureFontBasisChanged = false;
+    bool pictureFontLargeBasisChanged = false;
     for (size_t row = 0; row < 96U && row < to.size(); ++row) {
         const uint64_t bit = uint64_t{1} << (row % 64U);
         const size_t word = row / 64U;
@@ -1407,7 +1408,18 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             const float basis = std::sqrt(std::max(basisSqFrom, basisSqTo));
             if (isPictureFont20 && basis > 1.0e-5F) {
                 if (basisDeltaSq > (0.12F * basis) * (0.12F * basis)) {
-                    return reject();
+                    // Allow pure collinear in-place scale pop-ins (e.g. +10 timer
+                    // popup scaling 0 -> 1.2 -> 1.0 with zero rotation and <= 1 px
+                    // translation), while still snapping rotated or translating
+                    // PictureFont20 basis jumps.
+                    const bool collinearScale =
+                        basisSqFrom <= 1.0e-10F || basisSqTo <= 1.0e-10F ||
+                        (basisDot > 0.0F &&
+                         basisDot * basisDot >= 0.998F * basisSqFrom * basisSqTo);
+                    if (!equalCardinality || allowPositionPerVertex || !collinearScale) {
+                        return reject();
+                    }
+                    pictureFontLargeBasisChanged = true;
                 }
                 if (basisDeltaSq > (0.02F * basis) * (0.02F * basis)) {
                     pictureFontBasisChanged = true;
@@ -1461,6 +1473,10 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     }
     if (isPictureFont20 && otherRowsChanged &&
         (transJumpSq > 4.0F * 4.0F || pictureFontBasisChanged)) {
+        return reject();
+    }
+    if (pictureFontLargeBasisChanged &&
+        (otherRowsChanged || transJumpSq > 1.0F * 1.0F)) {
         return reject();
     }
     // Non-unique PictureFont20 quads (e.g. Star Medal slots + their drop shadows
@@ -5681,6 +5697,127 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
         if (!candidates.empty()) {
             std::sort(candidates.begin(), candidates.end(), candidateOrder);
             pairSortedCandidates();
+        }
+
+        // Pass 2b (tight bursting-cluster pairing): when a small burst of
+        // fast-launching models (e.g. 2-5 coins popping out of a ground-pounded
+        // enemy at 30-55 units/step with pop-in scale 0.2 -> 1.0 from the same
+        // origin) sits tightly clustered, kOutlierClearRatio (0.65) rejects them
+        // as mutually ambiguous even though stationary copies sit 75-85+ units
+        // away. Pair small remaining non-stencil clusters either by preserving
+        // exact guest draw order when cardinality matches or by mutual-nearest
+        // within a tight 48-unit radius so bursting coins stay 60 FPS from step 1.
+        if (!isStencil) {
+            std::array<uint32_t, 8> freeCur{};
+            std::array<uint32_t, 8> freePrev{};
+            size_t freeCurCount = 0U;
+            size_t freePrevCount = 0U;
+            bool overflow = false;
+            for (size_t c = 0; c < currentCount; ++c) {
+                if (!scratch.CurrentTaken[c]) {
+                    if (freeCurCount >= freeCur.size()) {
+                        overflow = true;
+                        break;
+                    }
+                    freeCur[freeCurCount++] = static_cast<uint32_t>(c);
+                }
+            }
+            if (!overflow && freeCurCount > 0U) {
+                for (size_t p = 0; p < previousCount; ++p) {
+                    if (!scratch.PreviousTaken[p]) {
+                        if (freePrevCount >= freePrev.size()) {
+                            overflow = true;
+                            break;
+                        }
+                        freePrev[freePrevCount++] = static_cast<uint32_t>(p);
+                    }
+                }
+            }
+            if (!overflow && freeCurCount > 0U && freePrevCount > 0U) {
+                constexpr float kBurstMaxScaleCost = 65.0F;
+                constexpr float kBurstMaxRotCost = 16.0F;
+                constexpr float kBurstMutualMaxDist = 48.0F;
+                bool pairedByOrder = false;
+                if (freeCurCount == freePrevCount) {
+                    bool allOrderOk = true;
+                    for (size_t k = 0; k < freeCurCount; ++k) {
+                        const uint32_t c = freeCur[k];
+                        const uint32_t p = freePrev[k];
+                        if (!HaveMatchingStructuralLayout(previousDraws[previousIndices[p].second],
+                                                          currentDraws[currentIndices[c].second])) {
+                            allOrderOk = false;
+                            break;
+                        }
+                        float diagDist = 0.0F, scaleCost = 0.0F, rotCost = 0.0F;
+                        (void)PlaceCostParts(currentPlaces[c], previousPlaces[p],
+                                             &diagDist, &scaleCost, &rotCost);
+                        if (diagDist > outlierMaxDist || scaleCost > kBurstMaxScaleCost ||
+                            rotCost > kBurstMaxRotCost) {
+                            allOrderOk = false;
+                            break;
+                        }
+                        float bestFreeDist = diagDist;
+                        for (size_t k2 = 0; k2 < freePrevCount; ++k2) {
+                            float d2 = 0.0F;
+                            (void)PlaceCostParts(currentPlaces[c], previousPlaces[freePrev[k2]], &d2);
+                            if (d2 < bestFreeDist) bestFreeDist = d2;
+                        }
+                        if (diagDist > bestFreeDist * 1.35F + 8.0F) {
+                            allOrderOk = false;
+                            break;
+                        }
+                    }
+                    if (allOrderOk) {
+                        candidates.clear();
+                        for (size_t k = 0; k < freeCurCount; ++k) {
+                            const uint32_t c = freeCur[k];
+                            const uint32_t p = freePrev[k];
+                            candidates.push_back({cost[static_cast<size_t>(c) * previousCount + p], c, p});
+                        }
+                        pairSortedCandidates();
+                        pairedByOrder = true;
+                    }
+                }
+                if (!pairedByOrder) {
+                    candidates.clear();
+                    for (size_t i = 0; i < freeCurCount; ++i) {
+                        const uint32_t c = freeCur[i];
+                        float bestDist = std::numeric_limits<float>::max();
+                        uint32_t bestP = static_cast<uint32_t>(previousCount);
+                        bool bestOk = false;
+                        for (size_t j = 0; j < freePrevCount; ++j) {
+                            const uint32_t p = freePrev[j];
+                            float d = 0.0F, sc = 0.0F, rc = 0.0F;
+                            (void)PlaceCostParts(currentPlaces[c], previousPlaces[p], &d, &sc, &rc);
+                            if (d < bestDist) {
+                                bestDist = d;
+                                bestP = p;
+                                bestOk = (d <= kBurstMutualMaxDist && sc <= kBurstMaxScaleCost &&
+                                          rc <= kBurstMaxRotCost);
+                            }
+                        }
+                        if (!bestOk || bestP >= previousCount) continue;
+                        float revBestDist = std::numeric_limits<float>::max();
+                        uint32_t revBestC = static_cast<uint32_t>(currentCount);
+                        for (size_t i2 = 0; i2 < freeCurCount; ++i2) {
+                            const uint32_t c2 = freeCur[i2];
+                            float d = 0.0F;
+                            (void)PlaceCostParts(currentPlaces[c2], previousPlaces[bestP], &d);
+                            if (d < revBestDist) {
+                                revBestDist = d;
+                                revBestC = c2;
+                            }
+                        }
+                        if (revBestC == c) {
+                            candidates.push_back({bestDist, c, bestP});
+                        }
+                    }
+                    if (!candidates.empty()) {
+                        std::sort(candidates.begin(), candidates.end(), candidateOrder);
+                        pairSortedCandidates();
+                    }
+                }
+            }
         }
 
         // Cold-start frustum pop-in bootstrap (1-frame confirmation):

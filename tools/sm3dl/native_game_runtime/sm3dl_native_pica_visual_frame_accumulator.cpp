@@ -749,8 +749,14 @@ bool Sm3dlPicaVisualContinuityTracker::Accept(
     const Sm3dlPicaVisualTransitionStats& transition) {
     constexpr size_t kMaximumAcceptedDeltaHistory = 31U;
     constexpr double kMinimumMatchedDrawCoverage = 0.85;
+    constexpr double kCameraContinuousMinCoverage = 0.50;
+    const bool cameraContinuous =
+        transition.CameraMatchedDraws >= 4U &&
+        transition.CameraDiscontinuousDraws == 0U;
     const bool structuralDiscontinuity =
-        transition.MatchedDrawCoverage < kMinimumMatchedDrawCoverage;
+        transition.MatchedDrawCoverage <
+        (cameraContinuous ? kCameraContinuousMinCoverage
+                          : kMinimumMatchedDrawCoverage);
     const bool motionOutlier =
         transition.MedianNormalizedContinuousDelta > CurrentThreshold();
     if (transition.TopTargetMatchedDraws == 0U ||

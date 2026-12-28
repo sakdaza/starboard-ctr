@@ -2113,8 +2113,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                 std::fabs(draw.FloatUniforms[86][1] - 2.4142135F) < 0.02F &&
                 EnsureScratchDecoded(draw)) {
                 const auto& st = mScratchDecodedState;
-                if (st.VertexInput.AttributeCount == 2U && st.Textures[0].Enabled &&
-                    st.Textures[0].Width == 32U && st.Textures[0].Height == 32U) {
+                if (!st.OutputMerger.Depth.TestEnabled && st.VertexInput.AttributeCount == 2U &&
+                    st.Textures[0].Enabled && st.Textures[0].Width == 32U && st.Textures[0].Height == 32U) {
                     coinShinePiece = MoveUpperLayoutDraw(draw, wide, /*isLayoutRow=*/false);
                 }
             }
@@ -2437,7 +2437,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             modalOrthoMoved = true;
         }
     }
-    if (!state.OutputMerger.Stencil.Enabled && !modalOrthoMoved && movesUpper && placed.Known &&
+    if (!state.OutputMerger.Stencil.Enabled && !placedPerspective && !modalOrthoMoved && movesUpper && placed.Known &&
         (!placed.Placement.Stretch || checkStretchedMapStrip)) {
         const bool scopeActive = mScopeOverlayThisFrame || mLastScopeOverlay.load(std::memory_order_relaxed);
         const bool effectiveScopeActive =
