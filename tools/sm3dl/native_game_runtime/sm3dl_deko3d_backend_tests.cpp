@@ -2276,8 +2276,12 @@ void TestEarlySubmit() {
 
   // Adaptive early-submit cadence: 1 early kickoff at perPart (64) + 1 final
   // flush (capped by kEarlySubmitMaxPartsPerFrame == 1U to avoid mid-frame
-  // dkQueueSubmitCommands/DkBarrier_Full bubbles).
-  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps mid-frame kickoffs to 1");
+  // dkQueueSubmitCommands/DkBarrier_Full bubbles), plus a cold-burst GPFIFO
+  // safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open
+  // command memory reaches kEarlySubmitPressureChunkThreshold (4 chunks / 256 KiB).
+  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
+  Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
+  Require(kEarlySubmitPressureChunkThreshold == 4U, "command pressure threshold is 4 chunks (256 KiB)");
   Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit never kicks");
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
@@ -2288,10 +2292,27 @@ void TestEarlySubmit() {
           "second mid-frame kick is suppressed even on large frames (1 early + 1 final)");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
+  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
+          "2D->3D transition exceeding short previousFrameDraws still fires first kickoff");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 0U),
           "first frame with unknown previous count still kicks at perPart");
   Require(!ShouldSubmitEarlyScenePart(64U, 1000U, 128U, kEarlySubmitMaxPartsPerFrame, 2000U),
           "respects max parts per frame cap");
+  // Cold-burst GPFIFO safety valve (commandPressureHigh == true).
+  Require(ShouldSubmitEarlyScenePart(64U, 20U, 20U, 0U, 34U, /*commandPressureHigh=*/true),
+          "command pressure flushes even before perPart draws");
+  Require(ShouldSubmitEarlyScenePart(64U, 128U, 1U, 1U, 204U, /*commandPressureHigh=*/true),
+          "command pressure bypasses steady-state 1-kickoff cap");
+  Require(ShouldSubmitEarlyScenePart(0U, 10U, 10U, 0U, 100U, /*commandPressureHigh=*/true),
+          "command pressure flushes even when early submit is disabled (perPart == 0)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 0U, 1U, 204U, /*commandPressureHigh=*/true),
+          "command pressure requires at least 1 draw since last part");
+  Require(ShouldSubmitEarlyScenePart(64U, 500U, 1U, kEarlySubmitSafetyMaxPartsPerFrame - 1U, 1000U,
+                                     /*commandPressureHigh=*/true),
+          "command pressure allows up to kEarlySubmitSafetyMaxPartsPerFrame - 1");
+  Require(!ShouldSubmitEarlyScenePart(64U, 500U, 1U, kEarlySubmitSafetyMaxPartsPerFrame, 1000U,
+                                      /*commandPressureHigh=*/true),
+          "command pressure stops at kEarlySubmitSafetyMaxPartsPerFrame");
 
   // No marks: everything is draws.
   {
@@ -2351,12 +2372,19 @@ void TestEarlySubmit() {
           "configured kickoff threshold is preserved across small and large frames");
   Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
               !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
-          "at most kEarlySubmitMaxPartsPerFrame (1) early part per frame");
+          "at most kEarlySubmitMaxPartsPerFrame (1) steady-state early part per frame");
+  Require(EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true, /*commandPressureHigh=*/true) &&
+              EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame - 1U, 0U, 64U, true,
+                                     /*commandPressureHigh=*/true) &&
+              !EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame, 0U, 64U, true,
+                                      /*commandPressureHigh=*/true),
+          "command pressure allows up to kEarlySubmitSafetyMaxPartsPerFrame (12) parts per frame");
   Require(!EarlySubmitPartAllowed(0U, 63U, 64U, true) && EarlySubmitPartAllowed(0U, 63U, 64U, false),
           "the marks only count when the GPU timer is there");
   // 12 lists of 48 bytes on top of a frame's 250 bytes stay inside one
   // 992-byte chunk of control memory.
-  Require(kEarlySubmitMaxPartsPerFrame * 48U + 250U <= 992U, "the parts' control memory fits one chunk");
+  Require(kEarlySubmitSafetyMaxPartsPerFrame * 48U + 250U <= 992U,
+          "all safety-valve parts' control memory still fits one 992-byte chunk");
   // The comparison cycle knows the variant.
   const auto cycle = Fast::PicaAbCycle::ParseConfig("8 prepass submit");
   Require(cycle.Variants.size() == 2U && cycle.Variants[1].Bits == Fast::PicaAbCycle::kEarlySubmit,

@@ -2474,7 +2474,7 @@ void DrawMenuImpl(State& state, float width, float height) {
 
         // 5. Multi-Option Stepper (uniform controlPillH + crisp vector chevrons + discrete step bar).
         const bool hasPips = row.Values.size() >= 3U && row.Values.size() <= 8U;
-        const float stepH = controlPillH;
+        const float stepH = hasPips ? std::round(rowH * 0.68F) : controlPillH;
         const ImVec2 sMin(controlRight - controlW, std::round(midY - stepH * 0.5F));
         const ImVec2 sMax(controlRight, std::round(midY + stepH * 0.5F));
         const float sRad = std::round(stepH * 0.28F);
@@ -2491,13 +2491,13 @@ void DrawMenuImpl(State& state, float width, float height) {
         const ImU32 activeChev = ScaleAlpha(selected && !disabled ? kSelectRim : ScaleAlpha(kControlText, 0.48F),
                                             rowAlpha);
         const ImU32 mutedChev = ScaleAlpha(kControlText, 0.16F * rowAlpha);
-        const float textCenterY = hasPips ? (midY - stepH * 0.095F) : midY;
+        const float textCenterY = hasPips ? (midY - stepH * 0.14F) : midY;
         const float lx = sMin.x + chevPad + chevW * 0.5F;
         DrawChevron(list, ImVec2(lx, textCenterY), chevSz, false, canStep ? activeChev : mutedChev, chevStroke);
         const float rx = sMax.x - chevPad - chevW * 0.5F;
         DrawChevron(list, ImVec2(rx, textCenterY), chevSz, true, canStep ? activeChev : mutedChev, chevStroke);
 
-        const float baseStepValSz = hasPips ? std::round(valueSize * 0.92F) : valueSize;
+        const float baseStepValSz = hasPips ? std::round(valueSize * 0.86F) : valueSize;
         const bool hasSwatch = (value.SwatchRgba32 != 0U);
         const float swatchR = hasSwatch ? std::max(4.0F, std::round(baseStepValSz * 0.34F)) : 0.0F;
         const float swatchGap = hasSwatch ? std::max(5.0F, std::round(baseStepValSz * 0.34F)) : 0.0F;
@@ -2530,13 +2530,13 @@ void DrawMenuImpl(State& state, float width, float height) {
 
         if (hasPips) {
             const size_t n = row.Values.size();
-            const float pipH = std::max(2.5F, std::round(stepH * 0.068F));
+            const float pipH = std::max(2.0F, std::round(stepH * 0.060F));
             const float pipGap = std::max(3.5F, std::round(stepH * 0.105F));
             const float pipSpanW = std::min(controlW * 0.58F, static_cast<float>(n) * stepH * 0.50F);
             const float pipW = std::max(6.0F, (pipSpanW - pipGap * static_cast<float>(n - 1U)) / static_cast<float>(n));
             const float totalPipW = pipW * static_cast<float>(n) + pipGap * static_cast<float>(n - 1U);
             float px = std::round((sMin.x + sMax.x - totalPipW) * 0.5F);
-            const float py = std::round(sMax.y - pipH - std::max(2.5F, stepH * 0.075F));
+            const float py = std::round(sMax.y - pipH - std::max(2.5F, stepH * 0.070F));
             for (size_t p = 0U; p < n; ++p) {
                 const bool cur = static_cast<int>(p) == row.Current;
                 const ImU32 pipCol = ScaleAlpha(

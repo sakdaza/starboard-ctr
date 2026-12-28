@@ -275,9 +275,15 @@ class Device {
     // is the kind of work recorded last. Two marks go with it: the end of
     // that work, and, first thing in the next part, the end of the GPU's wait
     // for it. Does nothing (false) outside a frame's scene, after
-    // kEarlySubmitMaxPartsPerFrame parts of the frame, or when the marks
+    // kEarlySubmitMaxPartsPerFrame (or kEarlySubmitSafetyMaxPartsPerFrame when
+    // commandPressureHigh is true) parts of the frame, or when the marks
     // would not fit.
-    bool SubmitScenePart(GpuMark ended);
+    bool SubmitScenePart(GpuMark ended, bool commandPressureHigh = false);
+
+    // Command memory chunks fed into the open command list since BeginFrame or
+    // the last Submit (each chunk is at least 64 KiB). Used by the cold-burst
+    // GPFIFO safety valve.
+    [[nodiscard]] uint32_t CommandChunksSinceSubmit() const noexcept { return mCommandChunksSinceSubmit; }
 
     // config/deko3d_early_tail: hands what was drawn to the window image (the
     // scanout and the overlay) to the GPU before the pacer's wait instead of
@@ -402,6 +408,7 @@ class Device {
     bool mCompressedTargetDirty = false; // compressed RT written since last DkBarrier_Full
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off
     bool mZcullEnabled = false; // main graphics queue HW ZCULL (config/deko3d_zcull "0": off)
+    uint32_t mCommandChunksSinceSubmit = 0U; // chunks fed to open command list since BeginFrame/Submit
     bool mLastTailFinishedBeforeSwap = false;
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync
     std::thread mPresentThread;

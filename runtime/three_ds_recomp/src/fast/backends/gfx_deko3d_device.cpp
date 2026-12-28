@@ -1350,6 +1350,7 @@ void Device::Destroy() noexcept {
         mQueue = nullptr;
     }
     mZcullEnabled = false;
+    mCommandChunksSinceSubmit = 0U;
     if (gHandoffLogBatchActive) {
         gHandoffLogBatchActive = false;
         EndLogBatch();
@@ -1444,6 +1445,7 @@ void Device::FeedCommandMemory(size_t minimumSize) {
     if (slot.CommandUsed + want + kCommandGuardBytes <= kCommandSliceBytes) {
         dkCmdBufAddMemory(mCmd, mCommandMemory, mSlot * kCommandSliceBytes + slot.CommandUsed, want);
         slot.CommandUsed += want + kCommandGuardBytes;
+        ++mCommandChunksSinceSubmit;
         mStats.CommandBytes += want;
         return;
     }
@@ -1454,6 +1456,7 @@ void Device::FeedCommandMemory(size_t minimumSize) {
         auto [block, size] = slot.CommandOverflow[slot.CommandOverflowUsed++];
         if (size >= want + kCommandGuardBytes) {
             dkCmdBufAddMemory(mCmd, block, 0, size - kCommandGuardBytes);
+            ++mCommandChunksSinceSubmit;
             mStats.CommandBytes += size;
             return;
         }
@@ -1467,6 +1470,7 @@ void Device::FeedCommandMemory(size_t minimumSize) {
     slot.CommandOverflow.emplace_back(block, size);
     slot.CommandOverflowUsed = slot.CommandOverflow.size();
     dkCmdBufAddMemory(mCmd, block, 0, size - kCommandGuardBytes);
+    ++mCommandChunksSinceSubmit;
     mStats.CommandBytes += size;
 }
 
@@ -1522,6 +1526,7 @@ void Device::BeginFrame() {
     dkCmdBufClear(mCmd);
     dkCmdBufAddMemory(mCmd, mCommandMemory, mSlot * kCommandSliceBytes, kCommandChunkBytes);
     slot.CommandUsed = kCommandChunkBytes + kCommandGuardBytes;
+    mCommandChunksSinceSubmit = 1U;
     mStats.CommandBytes += kCommandChunkBytes;
     if (mTimestamps != nullptr) {
         dkCmdBufReportCounter(mCmd, DkCounter_TimestampPipelineTop,
@@ -1568,6 +1573,7 @@ void Device::Submit() {
         if (mCmd != nullptr) {
             (void)dkCmdBufFinishList(mCmd);
         }
+        mCommandChunksSinceSubmit = 0U;
         mRenderTargetDirty = false;
         mCompressedTargetDirty = false;
         mThumbPendingSubmit = false;
@@ -1582,6 +1588,7 @@ void Device::Submit() {
         mCompressedTargetDirty = false;
     }
     const DkCmdList list = dkCmdBufFinishList(mCmd);
+    mCommandChunksSinceSubmit = 0U;
     if (CheckQueueError("submit.cmd")) {
         mThumbPendingSubmit = false;
         return;
@@ -1601,15 +1608,17 @@ void Device::Submit() {
     }
 }
 
-bool Device::SubmitScenePart(GpuMark ended) {
+bool Device::SubmitScenePart(GpuMark ended, bool commandPressureHigh) {
     if (mDevice == nullptr || !mFrameOpen || mWindowSlot >= 0) {
         return false; // after the acquire the rest goes with EndFrame
     }
     FrameSlot& slot = mSlots[mSlot];
-    // Not past the parts a frame may have (the command buffer's control
-    // memory, kEarlySubmitMaxPartsPerFrame), and not when the two marks would
-    // not fit (the GPU's wait would be booked as GPU work).
-    if (!EarlySubmitPartAllowed(slot.PartSubmits, slot.MarkCount, kMaxGpuMarks, mTimestamps != nullptr)) {
+    // Not past the parts a frame may have (kEarlySubmitMaxPartsPerFrame in
+    // steady state, or kEarlySubmitSafetyMaxPartsPerFrame under cold-burst
+    // command pressure), and not when the two marks would not fit (the GPU's
+    // wait would be booked as GPU work).
+    if (!EarlySubmitPartAllowed(slot.PartSubmits, slot.MarkCount, kMaxGpuMarks, mTimestamps != nullptr,
+                                commandPressureHigh)) {
         return false;
     }
     ++slot.PartSubmits;

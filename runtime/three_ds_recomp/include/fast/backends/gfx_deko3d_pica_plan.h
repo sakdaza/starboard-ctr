@@ -2289,12 +2289,19 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited: cap mid-frame submits to 1 early kickoff (at
-// ~64 draws) so the GPU starts work immediately while the render thread records
-// the rest of the frame, followed by 1 final flush at EndFrame/SubmitTail.
-// This avoids up to 12 mid-frame dkQueueSubmitCommands + dkQueueFlush +
-// DkBarrier_Full round-trips on draw-heavy 3D scenes.
+// Parts per frame are limited: cap steady-state mid-frame submits to 1 early
+// kickoff (at ~64 draws) so the GPU starts work immediately while the render
+// thread records the rest of the frame, followed by 1 final flush at
+// EndFrame/SubmitTail. This avoids up to 12 mid-frame dkQueueSubmitCommands +
+// dkQueueFlush + DkBarrier_Full round-trips on draw-heavy 3D scenes.
+// During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
+// 70+ textures and growing a single open command list past >= 256 KiB), a
+// command-memory pressure safety valve allows up to
+// kEarlySubmitSafetyMaxPartsPerFrame (12) emergency flushes so GPFIFO /
+// nvGpuChannelKickoff never overflows.
 constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
+constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
+constexpr uint32_t kEarlySubmitPressureChunkThreshold = 4U; // >= 256 KiB open cmd list
 
 // Draws before the single early kickoff: returns the configured draw count
 // (default 64) when enabled so the GPU wakes up early regardless of total
@@ -2304,21 +2311,32 @@ constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
     return configured;
 }
 
-// Decides whether to submit the current partial scene to the GPU. Fires at most
-// once per frame (kEarlySubmitMaxPartsPerFrame = 1) at `perPart` (~64) draws so
-// the GPU begins work early, skipping the kickoff when the previous frame ended
-// within `perPart / 2` draws so short frames go in a single final flush.
+// Decides whether to submit the current partial scene to the GPU. Steady-state
+// fires at most once per frame (kEarlySubmitMaxPartsPerFrame = 1) at `perPart`
+// (~64) draws so the GPU begins work early, skipping the kickoff when a
+// similarly sized previous frame ended within `perPart / 2` draws so short
+// frames go in a single final flush. When `commandPressureHigh` is true
+// (>= kEarlySubmitPressureChunkThreshold chunks accumulated in one open command
+// list), allows emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
-                                                        uint32_t previousFrameDraws) noexcept {
+                                                        uint32_t previousFrameDraws,
+                                                        bool commandPressureHigh = false) noexcept {
+    if (commandPressureHigh) {
+        return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
+    }
     if (perPart == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
         return false;
     }
     if (drawsSincePart < perPart) {
         return false;
     }
-    if (previousFrameDraws > 0U && drawsThisFrame + (perPart / 2U) >= previousFrameDraws) {
+    // Only skip the first kickoff near the end of a similarly sized frame; if
+    // draw count jumped above a short previous frame (e.g. 2D dialog -> 3D),
+    // previousFrameDraws is stale and must not starve the first kickoff.
+    if (previousFrameDraws > 0U && drawsThisFrame <= previousFrameDraws &&
+        drawsThisFrame + (perPart / 2U) >= previousFrameDraws) {
         return false;
     }
     return true;
@@ -2379,8 +2397,11 @@ struct GpuSceneSplit {
     return marksUsed + 2U <= marksMax;
 }
 [[nodiscard]] constexpr bool EarlySubmitPartAllowed(uint32_t partsThisFrame, uint32_t marksUsed,
-                                                    uint32_t marksMax, bool timestamps) noexcept {
-    return partsThisFrame < kEarlySubmitMaxPartsPerFrame &&
+                                                    uint32_t marksMax, bool timestamps,
+                                                    bool commandPressureHigh = false) noexcept {
+    const uint32_t maxParts =
+        commandPressureHigh ? kEarlySubmitSafetyMaxPartsPerFrame : kEarlySubmitMaxPartsPerFrame;
+    return partsThisFrame < maxParts &&
            (!timestamps || EarlySubmitMarksFit(marksUsed, marksMax));
 }
 

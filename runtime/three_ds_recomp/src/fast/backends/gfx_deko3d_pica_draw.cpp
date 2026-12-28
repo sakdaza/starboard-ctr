@@ -1002,19 +1002,26 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         mPartsSubmittedThisFrame = 0U;
     }
     ++mDrawsThisFrame;
+    if (mDevice.SyncCheck()) {
+        return; // the sync check submits after every operation itself
+    }
     const uint32_t perPart = Deko3d::EarlySubmitPartDraws(mFrameEffectiveEarlySubmitDraws, mDrawsPreviousFrame);
-    if (perPart == 0U || mDevice.SyncCheck()) {
-        return; // off, or the sync check submits after every operation itself
+    const bool commandPressureHigh =
+        mDevice.CommandChunksSinceSubmit() >= Deko3d::kEarlySubmitPressureChunkThreshold;
+    if (perPart == 0U && !commandPressureHigh) {
+        return; // off, and command list is below the cold-burst safety threshold
     }
     ++mDrawsSincePart;
     if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
-                                            mDrawsPreviousFrame)) {
+                                            mDrawsPreviousFrame, commandPressureHigh)) {
         return;
     }
-    mDrawsSincePart = 0U;
-    ++mPartsSubmittedThisFrame;
     // The run of draws goes on after the part: its kind is kept.
-    mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws);
+    if (mDevice.SubmitScenePart(mDrawRunStencil ? Deko3d::Device::GpuMark::Stencil : Deko3d::Device::GpuMark::Draws,
+                                commandPressureHigh)) {
+        mDrawsSincePart = 0U;
+        ++mPartsSubmittedThisFrame;
+    }
 }
 
 void GfxRenderingAPIDeko3d::PreservePicaDirectSnapshot(PicaTarget& target) {
