@@ -192,6 +192,24 @@ uint32_t DetectHdTwoZoneAlphaPlateau(const std::array<uint64_t, 256>& hdHist) no
             bestP = p;
         }
     }
+    if (bestP != 0U) {
+        // Refine the 5-bin band center to the exact histogram peak inside
+        // [bestP - 2, bestP + 2] so an asymmetric upper-edge cliff (e.g.
+        // rising 175..179 then dropping sharply at 180) resolves to the true
+        // plateau value 179 rather than lagging 1-2 levels below and bleeding
+        // border texels into the foreground zone.
+        uint32_t peakP = bestP;
+        uint64_t peakCount = hdHist[bestP];
+        const uint32_t lo = bestP >= 98U ? (bestP - 2U) : 96U;
+        const uint32_t hi = std::min<uint32_t>(210U, bestP + 2U);
+        for (uint32_t q = lo; q <= hi; ++q) {
+            if (hdHist[q] > peakCount || (hdHist[q] == peakCount && q > peakP)) {
+                peakCount = hdHist[q];
+                peakP = q;
+            }
+        }
+        bestP = peakP;
+    }
     return bestP;
 }
 
@@ -267,11 +285,11 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
     // Normalize mismatched 2-zone border plateau before missing-glyph restoration
     // so restored native glyphs are not double-remapped.
     bool plateauNormalized = false;
+    std::array<uint8_t, 256> alphaLut{};
     if (nativePlateau != 0U) {
         const uint32_t hdPlateau = DetectHdTwoZoneAlphaPlateau(hdAlphaHist);
         const uint32_t diff = hdPlateau >= nativePlateau ? (hdPlateau - nativePlateau) : (nativePlateau - hdPlateau);
         if (hdPlateau != 0U && diff >= 12U) {
-            std::array<uint8_t, 256> alphaLut{};
             const uint32_t hdTopSpan = 255U - hdPlateau;
             const uint32_t nativeTopSpan = 255U - nativePlateau;
             for (uint32_t a = 0U; a < 256U; ++a) {
@@ -298,101 +316,123 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
         }
     }
 
-    // Conservative native-support mask clamp for 2-zone bordered A4/A8 font
-    // sheets: eliminates asymmetric 1-2px AI-upscaler serif spurs sticking out
-    // into texels where the native glyph is completely empty (alpha == 0),
-    // while keeping a smooth <= 0.5 native-texel AA margin around every
-    // genuine native stroke/curve so curved contours are never clipped.
+    // Conservative native-support mask clamp for ALL A4/A8 alpha-atlas font
+    // sheets (both single-zone smooth fonts AND 2-zone bordered outline fonts):
+    // - Pass 1 (Zone 0, all A4/A8 sheets): eliminates AI-upscaler hooked tails
+    //   and serif spurs sticking out into texels where the native glyph is
+    //   completely empty (nativeAlpha == 0), while keeping a smooth <= 0.25
+    //   native-texel AA curve margin (tapering smoothly to 0 at 0.50 native px)
+    //   so curved contours and decorative filigree are never clipped.
+    // - Pass 2 (Zone 1 foreground, 2-zone bordered A4/A8 sheets): applies the
+    //   same <= 0.25..0.50 native-texel support clamp to foreground strokes
+    //   (a > nativePlateau) protruding into native border-only/empty texels
+    //   (nativeAlpha <= nativePlateau), clamping foreground overshoot cleanly
+    //   back to nativePlateau without clipping smooth letter curves.
     bool spursClamped = false;
-    if (nativePlateau != 0U && (nativeFormat == 11U || nativeFormat == 8U)) {
+    if (nativeFormat == 11U || nativeFormat == 8U) {
         constexpr float kKeepRadiusSq = 0.25F * 0.25F;
         constexpr float kZeroRadiusSq = 0.50F * 0.50F;
         const float invSx = 1.0F / static_cast<float>(sx);
         const float invSy = 1.0F / static_cast<float>(sy);
-        for (uint32_t ny = 0U; ny < nativeH; ++ny) {
-            const size_t nRow = static_cast<size_t>(ny) * nativeW;
-            const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
-            for (uint32_t nx = 0U; nx < nativeW; ++nx) {
-                if (nativeAlpha[nRow + nx] != 0U || hdMaxAlpha[nRow + nx] == 0U) {
-                    continue;
-                }
-                uint8_t nbrMask = 0U;
-                uint8_t bit = 0U;
-                for (int oy = -1; oy <= 1; ++oy) {
-                    const int nny = static_cast<int>(ny) + oy;
-                    for (int ox = -1; ox <= 1; ++ox) {
-                        if (ox == 0 && oy == 0) {
-                            continue;
-                        }
-                        const int nnx = static_cast<int>(nx) + ox;
-                        if (nny >= 0 && nny < static_cast<int>(nativeH) &&
-                            nnx >= 0 && nnx < static_cast<int>(nativeW) &&
-                            nativeAlpha[static_cast<size_t>(nny) * nativeW + static_cast<uint32_t>(nnx)] != 0U) {
-                            nbrMask |= static_cast<uint8_t>(1U << bit);
-                        }
-                        ++bit;
+        const auto runSupportClamp = [&](uint8_t floorAlpha) {
+            for (uint32_t ny = 0U; ny < nativeH; ++ny) {
+                const size_t nRow = static_cast<size_t>(ny) * nativeW;
+                const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
+                for (uint32_t nx = 0U; nx < nativeW; ++nx) {
+                    if (nativeAlpha[nRow + nx] > floorAlpha) {
+                        continue;
                     }
-                }
-                const uint32_t hdBlockX = nx * sx;
-                if (nbrMask == 0U) {
+                    const uint8_t postMaxA =
+                        plateauNormalized ? alphaLut[hdMaxAlpha[nRow + nx]] : hdMaxAlpha[nRow + nx];
+                    if (postMaxA <= floorAlpha) {
+                        continue;
+                    }
+                    uint8_t nbrMask = 0U;
+                    uint8_t bit = 0U;
+                    for (int oy = -1; oy <= 1; ++oy) {
+                        const int nny = static_cast<int>(ny) + oy;
+                        for (int ox = -1; ox <= 1; ++ox) {
+                            if (ox == 0 && oy == 0) {
+                                continue;
+                            }
+                            const int nnx = static_cast<int>(nx) + ox;
+                            if (nny >= 0 && nny < static_cast<int>(nativeH) &&
+                                nnx >= 0 && nnx < static_cast<int>(nativeW) &&
+                                nativeAlpha[static_cast<size_t>(nny) * nativeW + static_cast<uint32_t>(nnx)] >
+                                    floorAlpha) {
+                                nbrMask |= static_cast<uint8_t>(1U << bit);
+                            }
+                            ++bit;
+                        }
+                    }
+                    const uint32_t hdBlockX = nx * sx;
+                    if (nbrMask == 0U) {
+                        for (uint32_t dy = 0U; dy < sy; ++dy) {
+                            uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
+                            for (uint32_t dx = 0U; dx < sx; ++dx) {
+                                uint8_t& a = rowPtr[dx * 4U + 3U];
+                                if (a > floorAlpha) {
+                                    a = floorAlpha;
+                                    spursClamped = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     for (uint32_t dy = 0U; dy < sy; ++dy) {
+                        const float vRaw = (static_cast<float>(dy) + 0.5F) * invSy;
+                        const float v = flipPngFiles ? vRaw : (1.0F - vRaw);
                         uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
                         for (uint32_t dx = 0U; dx < sx; ++dx) {
-                            if (rowPtr[dx * 4U + 3U] != 0U) {
-                                rowPtr[dx * 4U + 3U] = 0U;
-                                spursClamped = true;
+                            uint8_t& a = rowPtr[dx * 4U + 3U];
+                            if (a <= floorAlpha) {
+                                continue;
                             }
-                        }
-                    }
-                    continue;
-                }
-                for (uint32_t dy = 0U; dy < sy; ++dy) {
-                    const float vRaw = (static_cast<float>(dy) + 0.5F) * invSy;
-                    const float v = flipPngFiles ? vRaw : (1.0F - vRaw);
-                    uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
-                    for (uint32_t dx = 0U; dx < sx; ++dx) {
-                        uint8_t& a = rowPtr[dx * 4U + 3U];
-                        if (a == 0U) {
-                            continue;
-                        }
-                        const float u = (static_cast<float>(dx) + 0.5F) * invSx;
-                        float minDistSq = 16.0F;
-                        uint8_t nBit = 0U;
-                        for (int oy = -1; oy <= 1; ++oy) {
-                            const float dyN = (oy < 0) ? v : ((oy > 0) ? (1.0F - v) : 0.0F);
-                            for (int ox = -1; ox <= 1; ++ox) {
-                                if (ox == 0 && oy == 0) {
-                                    continue;
-                                }
-                                if ((nbrMask & static_cast<uint8_t>(1U << nBit)) != 0U) {
-                                    const float dxN = (ox < 0) ? u : ((ox > 0) ? (1.0F - u) : 0.0F);
-                                    const float dSq = dxN * dxN + dyN * dyN;
-                                    if (dSq < minDistSq) {
-                                        minDistSq = dSq;
+                            const float u = (static_cast<float>(dx) + 0.5F) * invSx;
+                            float minDistSq = 16.0F;
+                            uint8_t nBit = 0U;
+                            for (int oy = -1; oy <= 1; ++oy) {
+                                const float dyN = (oy < 0) ? v : ((oy > 0) ? (1.0F - v) : 0.0F);
+                                for (int ox = -1; ox <= 1; ++ox) {
+                                    if (ox == 0 && oy == 0) {
+                                        continue;
                                     }
+                                    if ((nbrMask & static_cast<uint8_t>(1U << nBit)) != 0U) {
+                                        const float dxN = (ox < 0) ? u : ((ox > 0) ? (1.0F - u) : 0.0F);
+                                        const float dSq = dxN * dxN + dyN * dyN;
+                                        if (dSq < minDistSq) {
+                                            minDistSq = dSq;
+                                        }
+                                    }
+                                    ++nBit;
                                 }
-                                ++nBit;
                             }
-                        }
-                        if (minDistSq <= kKeepRadiusSq) {
-                            continue;
-                        }
-                        if (minDistSq >= kZeroRadiusSq) {
-                            a = 0U;
-                            spursClamped = true;
-                        } else {
-                            const float t = (0.50F - std::sqrt(minDistSq)) * 4.0F;
-                            const float keep = t * t * (3.0F - 2.0F * t);
-                            const uint8_t nextA = static_cast<uint8_t>(
-                                std::clamp<int>(static_cast<int>(std::lround(static_cast<float>(a) * keep)), 0, 255));
-                            if (nextA != a) {
-                                a = nextA;
+                            if (minDistSq <= kKeepRadiusSq) {
+                                continue;
+                            }
+                            if (minDistSq >= kZeroRadiusSq) {
+                                a = floorAlpha;
                                 spursClamped = true;
+                            } else {
+                                const float t = (0.50F - std::sqrt(minDistSq)) * 4.0F;
+                                const float keep = t * t * (3.0F - 2.0F * t);
+                                const float excess = static_cast<float>(a - floorAlpha) * keep;
+                                const uint8_t nextA = static_cast<uint8_t>(std::clamp<int>(
+                                    static_cast<int>(floorAlpha) + static_cast<int>(std::lround(excess)),
+                                    static_cast<int>(floorAlpha), 255));
+                                if (nextA != a) {
+                                    a = nextA;
+                                    spursClamped = true;
+                                }
                             }
                         }
                     }
                 }
             }
+        };
+        runSupportClamp(0U);
+        if (nativePlateau != 0U && nativePlateau < 255U) {
+            runSupportClamp(static_cast<uint8_t>(nativePlateau));
         }
     }
 

@@ -1897,14 +1897,13 @@ template <typename ButtonT, size_t N>
     return row;
 }
 
-// Synchronises dependent HUD rows (HUD size and HUD relocation) so they appear
-// cleanly dimmed/inactive whenever Show HUD (`hide_hud`, Current == 0) is Off.
+// Synchronises dependent HUD rows (HUD size) so they appear cleanly
+// dimmed/inactive whenever Show HUD (`hide_hud`, Current == 0) is Off.
 inline void SyncHudSubrowState(Menu& menu) noexcept {
     const Row* showHud = menu.Find("hide_hud");
     const bool hudHidden =
         (showHud != nullptr && !showHud->Hidden && showHud->Current == 0);
     (void)menu.SetRowDisabled("hud_scale", hudHidden);
-    (void)menu.SetRowDisabled("hud_overlay", hudHidden);
 }
 
 // Pure helpers for the Hardware MSAA row (`config/deko3d_msaa`):
@@ -2350,8 +2349,88 @@ inline constexpr int kDisplayScreenScaleDefaultIndex = 4;
                : "Graphics, HD textures, HUD, and display";
 }
 
+// Pure helpers for Display > Graphics Texture upscaling stepper (`Off` / `2x` / `4x`),
+// backed by config/gpu_scaleforce, config/gpu_scaleforce_2d, and config/gpu_scaleforce_scale.
+[[nodiscard]] inline int ParseTextureUpscalingMenuIndex(
+    std::optional<std::string_view> gpuScaleForceText,
+    std::optional<std::string_view> gpuScaleForceScaleText,
+    bool defaultWorldScaleForce) noexcept {
+    const auto trimFirstLine = [](std::string_view sv) noexcept -> std::string_view {
+        const size_t nl = sv.find_first_of("\r\n");
+        if (nl != std::string_view::npos) {
+            sv = sv.substr(0U, nl);
+        }
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+            sv.remove_prefix(1U);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+            sv.remove_suffix(1U);
+        }
+        return sv;
+    };
+    bool enabled = defaultWorldScaleForce;
+    if (gpuScaleForceText.has_value()) {
+        const std::string_view trimmed = trimFirstLine(*gpuScaleForceText);
+        enabled = trimmed.empty() || trimmed.front() != '0';
+    }
+    if (!enabled) {
+        return 0; // Off
+    }
+    if (gpuScaleForceScaleText.has_value()) {
+        const std::string_view trimmed = trimFirstLine(*gpuScaleForceScaleText);
+        if (trimmed == "2") {
+            return 1; // 2x
+        }
+    }
+    return 2; // 4x
+}
+
+struct TextureUpscalingConfigFiles {
+    std::optional<std::string> ScaleForce;
+    std::optional<std::string> ScaleForce2d;
+    std::optional<std::string> ScaleForceScale;
+};
+
+[[nodiscard]] inline TextureUpscalingConfigFiles TextureUpscalingConfigFilesForIndex(
+    int index, bool isReset = false) {
+    TextureUpscalingConfigFiles out{};
+    if (isReset) {
+        return out; // All nullopt -> delete overrides so title hook defaults apply.
+    }
+    if (index <= 0) {
+        out.ScaleForce = std::string("0");
+        out.ScaleForce2d = std::string("0");
+        return out;
+    }
+    out.ScaleForce = std::string("1");
+    out.ScaleForce2d = std::string("1");
+    out.ScaleForceScale = (index == 1) ? std::string("2") : std::string("4");
+    return out;
+}
+
+[[nodiscard]] inline Row BuildTextureUpscalingRow(
+    std::optional<std::string_view> gpuScaleForceText,
+    std::optional<std::string_view> gpuScaleForceScaleText,
+    bool defaultWorldScaleForce) {
+    Row row;
+    row.Key = "texture_upscaling";
+    row.File.clear(); // Persisted manually to gpu_scaleforce / gpu_scaleforce_2d / gpu_scaleforce_scale in Apply().
+    row.Label = "Texture upscaling";
+    row.When = Applies::NextStart;
+    row.Values = {
+        {"Off", std::string("0"), 0U},
+        {"2x", std::string("2"), 0U},
+        {"4x", std::string("4"), 0U},
+    };
+    row.Configured = row.Current =
+        ParseTextureUpscalingMenuIndex(gpuScaleForceText, gpuScaleForceScaleText, defaultWorldScaleForce);
+    row.DefaultValue = defaultWorldScaleForce ? 2 : 0;
+    row.Resettable = true;
+    return row;
+}
+
 // Collects short English tokens for the Graphics sub-page live parent summary
-// (e.g. {"SMAA 1x", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
+// (e.g. {"SMAA 1x", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
     const auto isOn = [&](std::string_view key) noexcept -> bool {
         const Row* r = menu.Find(key);
@@ -2370,17 +2449,11 @@ inline constexpr int kDisplayScreenScaleDefaultIndex = 4;
         }
     }
     const bool grade = isOn("post_grade");
-    const bool sharpen = isOn("post_sharpen");
     const bool bloom = isOn("post_bloom");
     const bool ao = isOn("post_ao");
-    const bool uiUp = isOn("ui_upscale");
     if (grade) tokens.emplace_back("Grade");
-    if (sharpen) tokens.emplace_back("Sharpen");
     if (bloom) tokens.emplace_back("Bloom");
     if (ao) tokens.emplace_back("AO");
-    if (tokens.empty() && uiUp) {
-        tokens.emplace_back("2D upscale");
-    }
     if (tokens.empty()) {
         tokens.emplace_back("Off");
     }
@@ -2579,10 +2652,10 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
         placements.push_back({"fps60", "Display", "Choose between 60 FPS and original 30 FPS (next start)"});
     }
     placements.push_back({"subpage_graphics", "Display",
-                          "Anti-aliasing, color, sharpen, bloom, and AO"});
+                          "Anti-aliasing, color, bloom, AO, and texture upscaling"});
     placements.push_back({"hd_textures", "Display", ""});
     placements.push_back({"subpage_hud", "Display",
-                          "HUD visibility, size, relocation, and bottom-screen layout"});
+                          "HUD visibility, size, and bottom-screen layout"});
     placements.push_back({"display_brightness", "Display",
                           "Adjust overall screen brightness"});
     placements.push_back({"color_profile", "Display",
@@ -2595,18 +2668,18 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     }
     pushTitleRowsForCategory("Display");
 
-    // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
+    // --- Display > Graphics sub-page (5-6 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", kAntiAliasingFooterNote, "graphics"});
     placements.push_back({"post_grade", "Display", "Filmic 3D color and contrast", "graphics"});
-    placements.push_back({"post_sharpen", "Display", "Sharpen 3D textures and edges", "graphics"});
     placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D lights", "graphics"});
     placements.push_back({"post_ao", "Display", "Contact shadows in 3D corners", "graphics"});
-    placements.push_back({"ui_upscale", "Display", "Sharpen 2D menus, text, and HUD artwork", "graphics"});
+    placements.push_back({"texture_upscaling", "Display",
+                          "Upscale unreplaced textures with xBRZ (applies on next launch)", "graphics"});
     if (p.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Adjust in-game 3D distance fog intensity", "graphics"});
     }
 
-    // --- Display > HUD sub-page (1-4 rows, zero scrollbar) ---
+    // --- Display > HUD sub-page (1-3 rows, zero scrollbar) ---
     if (titleProvidesHudMode) {
         placements.push_back({titleHudMode->Key, "Display", titleHudMode->Description, "hud"});
     } else {
@@ -2617,10 +2690,6 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     }
     if (p.SingleScreen || p.HasHudOverlay) {
         placements.push_back({"hud_scale", "Display", "Adjust on-screen HUD size", "hud"});
-    }
-    if (p.HasHudOverlay) {
-        placements.push_back({"hud_overlay", "Display", "Relocate lower-screen HUD elements onto the main screen",
-                              "hud"});
     }
     const bool nativeMapOnly = p.HasNativeOverlay && !p.HasCornerMinimapCrop;
     if (!nativeMapOnly && (p.Native60Hz || (!p.SingleScreen && p.BottomScreenCenteredOverlay))) {
@@ -2702,7 +2771,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"autosave_max_keep", "Save states",
                           "Number of rewind snapshots to keep"});
     placements.push_back({"autosave_toast", "Save states",
-                          "Show a brief notice when auto-saving"});
+                          "Show a brief toast when auto-saving"});
 
     // --- System (2-6 top-level rows + Updates sub-page, zero scrollbar) ---
     if (p.HasMultiLanguage) {
@@ -2733,11 +2802,9 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"reset_all_settings", "System",
                           "Reset every setting across all tabs to defaults"});
 
-    // --- Developer (hidden until Developer Options are unlocked; texcache & hd_pack_fonts stay ON by default) ---
+    // --- Developer (hidden until Developer Options are unlocked; texcache stays ON by default) ---
     placements.push_back({"texcache", "Developer",
                           "Cache compressed world HD textures for faster loads and higher FPS"});
-    placements.push_back({"hd_pack_fonts", "Developer",
-                          "Use HD pack font replacements instead of native contour upscaling"});
     pushTitleRowsForCategory("Developer");
 
     // Preserve any additional custom non-empty categories registered by a title

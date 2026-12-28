@@ -1099,7 +1099,10 @@ bool FlatColorOnlyVertexDiff(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3d
             if (!attrDiff) continue;
             // Only allow non-position 4-component color attributes (RGBA8 / float4).
             // Position (Location 0) and 2D UVs (ComponentCount <= 2) must stay byte-identical.
-            if (ra.Location == 0U || ra.ComponentCount != 4U) {
+            if (ra.Location == 0U || ra.ComponentCount != 4U ||
+                (current.VertexShader.TemporalProgram &&
+                 !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
+                     current.VertexShader.TemporalProgram->Hooks, ra.Location))) {
                 return false;
             }
             anyColorAttrDiff = true;
@@ -1290,17 +1293,21 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
         current.Textures.empty() || !isHudFontSheet || is128x128Wipe;
     // When per-vertex UVs are present and already verified byte-identical by
     // allowPositionPerVertex / FlatSameGeometryOrColorOnly (excluding
-    // PictureFont20 and large multi-glyph batches >54 verts), fast UI slides
-    // (File Select cards, 9-slice dialogue panels) cannot swap glyphs and can
-    // safely use wider step bounds without triggering cross-paired digit snaps.
+    // PictureFont20 and large multi-glyph batches >54 verts), unique UI slides
+    // (File Select cards, 9-slice dialogue panels) cannot cross-pair across
+    // sibling quads and can safely use wider step bounds. Multi-quad groups
+    // (!strictUnique) keep strict base/font bounds so sibling halves (e.g.
+    // two-part area-title ribbons sharing a unit-quad VBO) never cross-pair
+    // and blend mismatched alpha across halves on ordinal or uniform shifts.
     const bool unverifiedMultiGlyph = isHudFontSheet && current.VertexCount > 54U;
     const bool provenByteIdenticalUvs =
         !isPictureFont20 && !unverifiedMultiGlyph &&
         (HasPerVertexUvAttribute(current) ||
          (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
           current.Textures.empty() && !current.VertexBindings.empty()));
+    const bool uniqueProvenUvs = strictUnique && provenByteIdenticalUvs;
     const float strictBaseStep =
-        provenByteIdenticalUvs ? 96.0F : (isHudFontSheet ? 24.0F : 48.0F);
+        uniqueProvenUvs ? 96.0F : (isHudFontSheet ? 24.0F : 48.0F);
     // Full-screen MOVA-indexed layout slides (e.g. StageStartInfo Mario x N,
     // Star Medals, WORLD 1-1 banner, FileSelect, Pause) move up to ~110 native
     // px/step at peak ease velocity while keeping identical cardinality/UVs and
@@ -1315,7 +1322,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             ? 260.0F
             : (fullScreenLayoutSlide
                    ? 140.0F
-                   : ((provenByteIdenticalUvs && (equalCardinality || strictUnique))
+                   : (uniqueProvenUvs
                           ? 140.0F
                           : ((equalCardinality && !isPictureFont20) ? 72.0F : strictBaseStep)));
     float transJumpSq = 0.0F;
@@ -1448,7 +1455,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     if (transJumpSq > maxFlatStep * maxFlatStep) {
         return reject();
     }
-    if (!provenByteIdenticalUvs && otherRowsChanged && equalCardinality &&
+    if (!uniqueProvenUvs && otherRowsChanged && equalCardinality &&
         transJumpSq > strictBaseStep * strictBaseStep) {
         return reject();
     }
@@ -1474,7 +1481,7 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             return reject();
         }
     }
-    if (isHudFontSheet && !provenByteIdenticalUvs && otherRowsChanged &&
+    if (isHudFontSheet && !uniqueProvenUvs && otherRowsChanged &&
         transJumpSq > 6.0F * 6.0F) {
         return reject();
     }
@@ -1645,7 +1652,8 @@ const Sm3dlPicaVulkanVertexBinding* FindVertexBindingHint(
 bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
                                const Sm3dlPicaVulkanDrawPlan& current,
                                bool* outPerInstanceColorDiff = nullptr,
-                               bool* outPerVertexColorDiff = nullptr) {
+                               bool* outPerVertexColorDiff = nullptr,
+                               bool strictUnique = false) {
     if (outPerInstanceColorDiff != nullptr) *outPerInstanceColorDiff = false;
     if (outPerVertexColorDiff != nullptr) *outPerVertexColorDiff = false;
     if (!FlatBlendEnabled() || IsPictureFont20Texture(current) ||
@@ -1764,6 +1772,27 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
                     const float minSpanY = std::min(prevMaxY - prevMinY, curMaxY - curMinY);
                     if ((minSpanX > 1.0e-3F && (midMaxX - midMinX) < 0.1F * minSpanX) ||
                         (minSpanY > 1.0e-3F && (midMaxY - midMinY) < 0.1F * minSpanY)) {
+                        return false;
+                    }
+                    // Reject cross-quad teleports between adjacent multi-part UI
+                    // halves (e.g. left and right banner quads sharing the same
+                    // texture/shader/UVs) while preserving smooth slides and
+                    // unique fullscreen wipes/cards.
+                    const float maxAbsCoord = std::max({
+                        std::fabs(prevMinX), std::fabs(prevMaxX),
+                        std::fabs(curMinX), std::fabs(curMaxX),
+                        std::fabs(prevMinY), std::fabs(prevMaxY),
+                        std::fabs(curMinY), std::fabs(curMaxY)});
+                    const float unitScale =
+                        (attr.Format == Sm3dlPicaVertexFormat::Float && maxAbsCoord <= 2.5F)
+                            ? 200.0F
+                            : 1.0F;
+                    const float dCenterX =
+                        (0.5F * (curMinX + curMaxX) - 0.5F * (prevMinX + prevMaxX)) * unitScale;
+                    const float dCenterY =
+                        (0.5F * (curMinY + curMaxY) - 0.5F * (prevMinY + prevMaxY)) * unitScale;
+                    const float maxStep = strictUnique ? 260.0F : 72.0F;
+                    if (dCenterX * dCenterX + dCenterY * dCenterY > maxStep * maxStep) {
                         return false;
                     }
                 }
@@ -3002,7 +3031,7 @@ bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
     if (IsPictureFont20Texture(current)) return false;
     if (IsHudFontSheetTexture(current)) {
         if (!IsOnly128x128Texture(current) ||
-            (!FlatPerVertexPositionOnly(previous, current) &&
+            (!FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique) &&
              !IsCentered128x128UniformWipe(previous, current))) {
             return false;
         }
@@ -3034,7 +3063,7 @@ bool IsDynamicFlatUiPair(const Sm3dlPicaVulkanDrawPlan& previous,
         return false;
     }
     return FlatSameGeometryOrColorOnly(previous, current) ||
-           FlatPerVertexPositionOnly(previous, current);
+           FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique);
 }
 
 uint64_t ComputeDynamicFlatDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
@@ -7235,7 +7264,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 bool flatColorPerVert = false;
                 const bool flatPerVertex =
                     flatStrict && flatPerVertexAllowed &&
-                    FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
+                    FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert,
+                                              flatUnique);
                 const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
                 const bool flatColorOnly =
                     flatStrict && !flatPerVertex && !flatSameGeo &&
@@ -7255,7 +7285,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
                 const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
                 const bool keepPerVert =
-                    (flatPerVertex || (flatColorPerVert && delta.PerVertex)) && !flatPositionRejected;
+                    (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
                 delta = {};
                 delta.VertexUniforms = cameraRows || positionRows;
                 delta.VertexUniformsCameraOnly = cameraRows;
@@ -13954,7 +13984,7 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
             bool flatColorPerVert = false;
             const bool flatPerVertex =
                 (strictUnique || equalCardinality) &&
-                FlatPerVertexPositionOnly(previous, current, &flatColorPerInst, &flatColorPerVert);
+                FlatPerVertexPositionOnly(previous, current, &flatColorPerInst, &flatColorPerVert, strictUnique);
             const bool flatSameGeo = FlatSameGeometry(previous, current);
             const bool flatColorOnly =
                 !flatPerVertex && !flatSameGeo &&
@@ -14167,7 +14197,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     bool flatColorPerVert = false;
                     const bool flatPerVertex =
                         flatStrict && flatPerVertexAllowed &&
-                        FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
+                        FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert,
+                                                  flatUnique);
                     const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
                     const bool flatColorOnly =
                         flatStrict && !flatPerVertex && !flatSameGeo &&
@@ -14183,7 +14214,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
                     const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
                     const bool keepPerVert =
-                        (flatPerVertex || (flatColorPerVert && delta.PerVertex)) && !flatPositionRejected;
+                        (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
                     delta = {};
                     delta.VertexUniforms = cameraRows || positionRows;
                     delta.VertexUniformsCameraOnly = cameraRows;
@@ -14350,7 +14381,8 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     IsDynamicFlatWipePair(previousDraw, currentDraw, *match);
                 const bool flatPerVertexAllowed = flatUnique || match->EqualCardinality;
                 const bool flatPerVertexPos =
-                    delta.PerVertex && flatPerVertexAllowed && FlatPerVertexPositionOnly(previousDraw, currentDraw);
+                    delta.PerVertex && flatPerVertexAllowed &&
+                    FlatPerVertexPositionOnly(previousDraw, currentDraw, nullptr, nullptr, flatUnique);
                 const bool flatPosition =
                     delta.VertexUniformsPositionOnly &&
                     FlatPositionRows(previousDraw, currentDraw, flatRows, flatUnique, flatPerVertexPos,

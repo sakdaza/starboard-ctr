@@ -910,12 +910,6 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("button_hints", "Button hints", Applies::Now, on, 0U, std::string("0")));
     }
     {
-        // Built-in 2D UI & artwork upscaling (on by default: no file = on, 0 = off;
-        // skipped automatically per texture whenever a custom HD pack replaces it).
-        const auto text = ReadSetting("ui_upscale", "SM3DL_UI_UPSCALE");
-        const bool uiUpscaleOn = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("ui_upscale", "2D artwork upscale", Applies::Now, uiUpscaleOn, Ab::kUiUpscale, std::string("0")));
-
         // Unified Anti-aliasing row (Default / Off / FXAA / SMAA 1x / 2x MSAA / 4x MSAA),
         // backed by config/fxaa + config/deko3d_msaa for 100% backwards compatibility.
         // Live mode switches propagate directly via SetLiveDeko3dPostAaModeOverride
@@ -953,16 +947,14 @@ std::vector<Row> MakeRows() {
 
         // Independent 3D post effects under the HUD:
         // - Color grading (config/post_grade, default On): filmic tone/color grade only.
-        // - Sharpening (config/post_sharpen, default On): CAS sharpening only.
         // - Bloom (config/post_bloom, title default via !hooks.DefaultPostBloomOff).
         // - Ambient occlusion (config/post_ao, title default via !hooks.DefaultPostAoOff).
+        // - Texture upscaling (config/gpu_scaleforce + config/gpu_scaleforce_2d + config/gpu_scaleforce_scale).
+        // Note: config/ui_upscale and config/post_sharpen remain ON by default and
+        // continue to honor manual config files on disk if present.
         const auto postGradeText = ReadSetting("post_grade", "SM3DL_POST_GRADE");
         const bool postGradeOn = !postGradeText.has_value() || postGradeText->empty() || (*postGradeText)[0] != '0';
         rows.push_back(OnOff("post_grade", "Color grading", Applies::Now, postGradeOn, Ab::kGrade, std::string("0")));
-
-        const auto postSharpenText = ReadSetting("post_sharpen", "SM3DL_POST_SHARPEN");
-        const bool postSharpenOn = !postSharpenText.has_value() || postSharpenText->empty() || (*postSharpenText)[0] != '0';
-        rows.push_back(OnOff("post_sharpen", "Sharpening", Applies::Now, postSharpenOn, Ab::kSharpen, std::string("0")));
 
         const auto& hooks = StarboardCtr::GetTitleHooks();
         Row bloomRow = MakeRemasterPartRow("post_bloom", "Bloom",
@@ -973,6 +965,15 @@ std::vector<Row> MakeRows() {
                                         Ab::kAo, !hooks.DefaultPostAoOff);
         rows.push_back(std::move(bloomRow));
         rows.push_back(std::move(aoRow));
+
+        {
+            const auto sfText = ReadSetting("gpu_scaleforce", "SM3DL_GPU_SCALEFORCE");
+            const auto sfScaleText = ReadSetting("gpu_scaleforce_scale", "SM3DL_GPU_SCALEFORCE_SCALE");
+            rows.push_back(BuildTextureUpscalingRow(
+                sfText.has_value() ? std::optional<std::string_view>(*sfText) : std::nullopt,
+                sfScaleText.has_value() ? std::optional<std::string_view>(*sfScaleText) : std::nullopt,
+                hooks.GpuScaleForceWorldTextures));
+        }
 
         // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
         // Controls > Sticks) and universal zero-overhead console Display rows
@@ -1061,15 +1062,6 @@ std::vector<Row> MakeRows() {
             texCacheRow.Values[1].FileText = std::nullopt;
             texCacheRow.Hidden = !Get().DevModeUnlocked;
             rows.push_back(std::move(texCacheRow));
-
-            const auto packFontsText = ReadSetting("hd_pack_fonts", "SM3DL_HD_PACK_FONTS");
-            const bool packFontsOn =
-                !packFontsText.has_value() || Sm3dl::Renderer::ParseAzaharPackFontsEnabled(*packFontsText);
-            Row packFontsRow =
-                OnOff("hd_pack_fonts", "HD pack fonts", Applies::Now, packFontsOn, 0U, std::string("0"));
-            packFontsRow.Values[1].FileText = std::nullopt;
-            packFontsRow.Hidden = !Get().DevModeUnlocked;
-            rows.push_back(std::move(packFontsRow));
 
             const auto clockOverlayText = ReadSetting("clock_overlay", "SM3DL_CLOCK_OVERLAY");
             const bool clockOverlayOn =
@@ -1504,12 +1496,6 @@ std::vector<Row> MakeRows() {
         row.Configured = row.Current = static_cast<int>(strength);
         row.DefaultValue = static_cast<int>(StarboardCtr::RumbleStrength::Normal);
         rows.push_back(std::move(row));
-    }
-    {
-        // Floating HUD relocation/composition toggle (on by default: no file = on, 0 = off).
-        const auto text = ReadSetting("hud_overlay", "SM3DL_HUD_OVERLAY");
-        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
-        rows.push_back(OnOff("hud_overlay", "HUD relocation", Applies::Now, on, 0U, std::string("0")));
     }
     {
         // Corner-anchored HUD size multiplier, remembered separately for
@@ -3069,7 +3055,6 @@ void Apply(State& state, const Change& change) {
                     {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
                 state.TheMenu.SetRowHidden("update_version", false);
                 state.TheMenu.SetRowHidden("texcache", false);
-                state.TheMenu.SetRowHidden("hd_pack_fonts", false);
                 if (state.Updater != nullptr) {
                     state.Updater->SetAllowDowngrade(false);
                 }
@@ -3377,9 +3362,18 @@ void Apply(State& state, const Change& change) {
         }
         BumpLiveDisplayRevision(state);
     }
-    if (row.Key == "post_grade" || row.Key == "post_sharpen" || row.Key == "post_bloom" ||
-        row.Key == "post_ao" || row.Key == "ui_upscale") {
+    if (row.Key == "post_grade" || row.Key == "post_bloom" || row.Key == "post_ao") {
         BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "texture_upscaling") {
+        if (!state.ConfigDirectory.empty()) {
+            const auto files = TextureUpscalingConfigFilesForIndex(row.Current, false);
+            WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce", files.ScaleForce);
+            WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_2d", files.ScaleForce2d);
+            if (files.ScaleForceScale.has_value()) {
+                WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_scale", files.ScaleForceScale);
+            }
+        }
     }
     if (row.Key == "display_brightness") {
         const int8_t pct = DisplayBrightnessPercentForIndex(row.Current);
@@ -3409,10 +3403,6 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "texcache") {
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row.Current == 1);
-    }
-    if (row.Key == "hd_pack_fonts") {
-        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetLoadPackFonts(row.Current == 1);
-        BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hd_textures") {
         const uint8_t shift = (row.Current == 1) ? 1U : 0U;
@@ -3470,10 +3460,6 @@ void Apply(State& state, const Change& change) {
             StarboardCtr::HdRumble::TriggerPreset(
                 StarboardCtr::HdRumblePreset::SettingsConfirm, 1.0F, 1.0F, true);
         }
-    }
-    if (row.Key == "hud_overlay") {
-        state.HudOverlay = row.Current == 1;
-        BumpLiveDisplayRevision(state);
     }
     if (row.Key == "hud_scale") {
         const int clamped = std::clamp(row.Current, 0, static_cast<int>(kCtrHudScalePresetCount) - 1);
@@ -3884,7 +3870,12 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         StarboardCtr::HdRumble::SetStrength(static_cast<StarboardCtr::RumbleStrength>(
             std::clamp(row->Current, 0, 3)));
     }
-    if (const Row* row = state.TheMenu.Find("hud_overlay")) state.HudOverlay = row->Current == 1;
+    {
+        // HUD relocation stays ON by default while honoring manual config/hud_overlay=0 on disk.
+        const auto hudOverlayText = ReadSetting("hud_overlay", "SM3DL_HUD_OVERLAY");
+        state.HudOverlay =
+            !hudOverlayText.has_value() || hudOverlayText->empty() || (*hudOverlayText)[0] != '0';
+    }
     if (const Row* row = state.TheMenu.Find("hide_hud")) state.HideHud = (row->Current == 0);
     if (titleHooks.ShowDistanceFogSetting) {
         if (const Row* row = state.TheMenu.Find("distance_fog")) {
@@ -3912,9 +3903,6 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const Row* row = state.TheMenu.Find("texcache")) {
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row->Current == 1);
-    }
-    if (const Row* row = state.TheMenu.Find("hd_pack_fonts")) {
-        Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetLoadPackFonts(row->Current == 1);
     }
     if (const Row* row = state.TheMenu.Find("display_brightness")) {
         const int8_t pct = DisplayBrightnessPercentForIndex(row->Current);
@@ -4257,6 +4245,12 @@ bool Sample(Buttons buttons) {
                     if (state.TheMenu.Rows()[targetRow].Key == "hd_textures") {
                         ResetTexturePackPreferences(state, false);
                     }
+                    if (state.TheMenu.Rows()[targetRow].Key == "texture_upscaling" &&
+                        !state.ConfigDirectory.empty()) {
+                        WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_2d", std::nullopt);
+                        WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_scale", std::nullopt);
+                    }
                     StarboardCtr::HdRumble::TriggerPreset(
                         StarboardCtr::HdRumblePreset::SettingsConfirm, 0.85F, 0.85F, true);
                     SetStatusToast(state, "Reset to default", 2.4F);
@@ -4268,10 +4262,12 @@ bool Sample(Buttons buttons) {
                                                  ? state.TheMenu.ActiveSubPageLabel()
                                                  : targetSubPage;
                 bool resetsHudScale = false;
+                bool resetsTextureUpscaling = false;
                 const auto& menuRows = state.TheMenu.Rows();
                 for (size_t i = 0U; i < menuRows.size(); ++i) {
                     if (!state.TheMenu.ListedInSubPage(i, catIdx, targetSubPage)) continue;
                     if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
+                    if (menuRows[i].Key == "texture_upscaling") resetsTextureUpscaling = true;
                 }
                 const auto changes = state.TheMenu.ResetSubPage(catIdx, targetSubPage);
                 for (const auto& ch : changes) {
@@ -4280,6 +4276,11 @@ bool Sample(Buttons buttons) {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset subpage failed: %s\n", error.what());
                     }
+                }
+                if (resetsTextureUpscaling && !state.ConfigDirectory.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_2d", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_scale", std::nullopt);
                 }
                 if (targetSubPage == "hud") {
                     SyncHudSubrowState(state.TheMenu);
@@ -4304,11 +4305,13 @@ bool Sample(Buttons buttons) {
                 const std::string tabName = catIdx < cats.size() ? cats[catIdx] : std::string("Settings");
                 bool resetsHudScale = false;
                 bool resetsHdTextures = false;
+                bool resetsTextureUpscaling = false;
                 const auto& menuRows = state.TheMenu.Rows();
                 for (size_t i = 0U; i < menuRows.size(); ++i) {
                     if (!state.TheMenu.BelongsToCategory(i, catIdx)) continue;
                     if (menuRows[i].Key == "hud_scale") resetsHudScale = true;
                     if (menuRows[i].Key == "hd_textures") resetsHdTextures = true;
+                    if (menuRows[i].Key == "texture_upscaling") resetsTextureUpscaling = true;
                 }
                 const auto changes = state.TheMenu.ResetCategory(catIdx);
                 for (const auto& ch : changes) {
@@ -4317,6 +4320,11 @@ bool Sample(Buttons buttons) {
                     } catch (const std::exception& error) {
                         std::fprintf(stderr, "SM3DL_SETTINGS_MENU reset tab failed: %s\n", error.what());
                     }
+                }
+                if (resetsTextureUpscaling && !state.ConfigDirectory.empty()) {
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_2d", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_scale", std::nullopt);
                 }
                 if (tabName == "Display") {
                     SyncHudSubrowState(state.TheMenu);
@@ -4400,6 +4408,9 @@ bool Sample(Buttons buttons) {
                     WriteSettingFile(state.ConfigDirectory + "hud_scale_docked", std::nullopt);
                     WriteSettingFile(state.ConfigDirectory + "hud_scale_handheld", std::nullopt);
                     WriteSettingFile(state.ConfigDirectory + "hud_scale", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_2d", std::nullopt);
+                    WriteSettingFile(state.ConfigDirectory + "gpu_scaleforce_scale", std::nullopt);
                 }
                 ResetTexturePackPreferences(state, false);
                 // Restore default controller button mapping alongside deadzones.

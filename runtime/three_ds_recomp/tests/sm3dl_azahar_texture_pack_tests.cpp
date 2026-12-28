@@ -5445,3 +5445,236 @@ TEST_F(Sm3dlAzaharTexturePackTest, LoadPackFontsFalseSkipsAlphaAtlasFontsWhileKe
         }
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, SingleZoneAlphaAtlasFontClampsHookedTailAndGutterSpeckWhilePreservingCurves) {
+    using namespace Sm3dl::Renderer;
+
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) | ((y & 2U) << 2U) | ((x & 4U) << 2U) |
+               ((y & 4U) << 3U);
+    };
+    constexpr uint16_t kW = 32U;
+    constexpr uint16_t kH = 32U;
+    constexpr uint32_t kHdW = 128U; // 4x scale
+    constexpr uint32_t kHdH = 128U;
+    const auto encodeA4 = [&](const std::vector<uint8_t>& plane) {
+        std::vector<uint8_t> out((kW * kH) / 2U, 0U);
+        const uint32_t tilesX = kW / 8U;
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const uint32_t px = ((y / 8U) * tilesX + (x / 8U)) * 64U + morton8(x & 7U, y & 7U);
+                const uint8_t nib = static_cast<uint8_t>((plane[static_cast<size_t>(y) * kW + x] + 8U) / 17U) & 0x0FU;
+                uint8_t& byte = out[px >> 1U];
+                if ((px & 1U) != 0U) {
+                    byte = static_cast<uint8_t>((byte & 0x0FU) | (nib << 4U));
+                } else {
+                    byte = static_cast<uint8_t>((byte & 0xF0U) | nib);
+                }
+            }
+        }
+        return out;
+    };
+
+    // Single-zone smooth A4 'S'-like glyph (no mid-range border plateau; nativePlateau == 0):
+    // top bar [10..17] at y=8..9, middle curve [10..17] at y=14..15, bottom bar [10..17] at y=20..21.
+    // Native texels to the right of the top-right tip (x=18, y=8..10) are completely empty (alpha == 0).
+    std::vector<uint8_t> nativePlane(kW * kH, 0U);
+    for (uint32_t x = 10U; x <= 17U; ++x) {
+        nativePlane[8U * kW + x] = 255U;
+        nativePlane[9U * kW + x] = 204U;
+        nativePlane[14U * kW + x] = 255U;
+        nativePlane[15U * kW + x] = 255U;
+        nativePlane[20U * kW + x] = 204U;
+        nativePlane[21U * kW + x] = 255U;
+    }
+    for (uint32_t y = 10U; y <= 13U; ++y) {
+        nativePlane[y * kW + 10U] = 255U;
+        nativePlane[y * kW + 11U] = 255U;
+    }
+    for (uint32_t y = 16U; y <= 19U; ++y) {
+        nativePlane[y * kW + 16U] = 255U;
+        nativePlane[y * kW + 17U] = 255U;
+    }
+    const std::vector<uint8_t> nativeA4 = encodeA4(nativePlane);
+    const uint64_t hash = AzaharCityHash64(nativeA4);
+
+    for (const bool flipPng : {true, false}) {
+        const auto packDir = Root / (flipPng ? "single_zone_s_tail_flip_t" : "single_zone_s_tail_flip_f");
+        std::filesystem::create_directories(packDir);
+        WriteTextFile(packDir / "pack.json",
+                      std::string(R"({"name":"SingleZoneS","options":{"use_new_hash":true,"flip_png_files":)") +
+                          (flipPng ? "true" : "false") + "}}");
+
+        std::vector<uint8_t> hdRgba(kHdW * kHdH * 4U, 0U);
+        const auto setHd = [&](uint32_t ny, uint32_t dyFromTopOfNative, uint32_t hx, uint8_t alpha) {
+            const uint32_t blockY = (flipPng ? ny : (kH - 1U - ny)) * 4U;
+            const uint32_t dy = flipPng ? dyFromTopOfNative : (3U - dyFromTopOfNative);
+            hdRgba[(static_cast<size_t>(blockY + dy) * kHdW + hx) * 4U + 3U] = alpha;
+        };
+        for (uint32_t ny = 0U; ny < kH; ++ny) {
+            for (uint32_t nx = 0U; nx < kW; ++nx) {
+                const uint8_t a = nativePlane[static_cast<size_t>(ny) * kW + nx];
+                if (a == 0U) {
+                    continue;
+                }
+                for (uint32_t dy = 0U; dy < 4U; ++dy) {
+                    for (uint32_t dx = 0U; dx < 4U; ++dx) {
+                        setHd(ny, dy, nx * 4U + dx, a);
+                    }
+                }
+            }
+        }
+        // 1) Smooth curve AA feather right next to the top-right tip of 'S' at native (18, 8),
+        //    subpixel dx=0 (distance = 0.125 native px <= 0.25): MUST be preserved 100% intact!
+        setHd(8U, 1U, 18U * 4U + 0U, 175U);
+        // 2) Hallucinated hooked top-right tail on 'S' extending into empty native texel (18, 8)
+        //    at dx=2 (dist = 0.625 native px >= 0.50) and dx=3 (dist = 0.875 native px >= 0.50):
+        //    MUST be 100% zeroed!
+        setHd(8U, 2U, 18U * 4U + 2U, 240U);
+        setHd(8U, 2U, 18U * 4U + 3U, 255U);
+        setHd(9U, 2U, 18U * 4U + 3U, 230U);
+        // 3) Isolated gutter speck in empty cell margin (21, 8): MUST be 100% zeroed!
+        setHd(8U, 1U, 21U * 4U + 1U, 210U);
+
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hash, 11U, 0U), kHdW, kHdH, hdRgba);
+
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto repl = rt.ResolveAndMaybeDump({
+            .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+            .NativeBytes = nativeA4, .UiTexture = true,
+        });
+        ASSERT_NE(repl, nullptr);
+        EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::R8Alpha);
+        const auto base = repl->BasePixelSpan();
+        const auto getHd = [&](uint32_t ny, uint32_t dyFromTopOfNative, uint32_t hx) -> uint8_t {
+            return base[static_cast<size_t>(ny * 4U + dyFromTopOfNative) * kHdW + hx];
+        };
+        EXPECT_EQ(getHd(8U, 1U, 14U * 4U + 2U), 255U);  // 'S' stroke body preserved
+        EXPECT_EQ(getHd(8U, 1U, 18U * 4U + 0U), 175U);  // Smooth <= 0.25px curve AA preserved
+        EXPECT_EQ(getHd(8U, 2U, 18U * 4U + 2U), 0U);    // Hooked top-right tail zeroed
+        EXPECT_EQ(getHd(8U, 2U, 18U * 4U + 3U), 0U);    // Hooked top-right tail zeroed
+        EXPECT_EQ(getHd(9U, 2U, 18U * 4U + 3U), 0U);    // Hooked top-right tail zeroed
+        EXPECT_EQ(getHd(8U, 1U, 21U * 4U + 1U), 0U);    // Isolated gutter speck zeroed
+    }
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, TwoZoneAlphaAtlasFontRefinesAsymmetricPlateauModeAndClampsZone1ForegroundSpurs) {
+    using namespace Sm3dl::Renderer;
+
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) | ((y & 2U) << 2U) | ((x & 4U) << 2U) |
+               ((y & 4U) << 3U);
+    };
+    constexpr uint16_t kW = 32U;
+    constexpr uint16_t kH = 32U;
+    constexpr uint32_t kHdW = 128U; // 4x scale
+    constexpr uint32_t kHdH = 128U;
+    const auto encodeA4 = [&](const std::vector<uint8_t>& plane) {
+        std::vector<uint8_t> out((kW * kH) / 2U, 0U);
+        const uint32_t tilesX = kW / 8U;
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const uint32_t px = ((y / 8U) * tilesX + (x / 8U)) * 64U + morton8(x & 7U, y & 7U);
+                const uint8_t nib = static_cast<uint8_t>((plane[static_cast<size_t>(y) * kW + x] + 8U) / 17U) & 0x0FU;
+                uint8_t& byte = out[px >> 1U];
+                if ((px & 1U) != 0U) {
+                    byte = static_cast<uint8_t>((byte & 0x0FU) | (nib << 4U));
+                } else {
+                    byte = static_cast<uint8_t>((byte & 0xF0U) | nib);
+                }
+            }
+        }
+        return out;
+    };
+
+    // 2-zone bordered A4 glyph occupying native [6..25] x [6..25]:
+    // outer border ring = 136 (width 4 native texels), inner foreground core [10..21] x [10..21] = 255.
+    std::vector<uint8_t> nativePlane(kW * kH, 0U);
+    for (uint32_t y = 6U; y < 26U; ++y) {
+        for (uint32_t x = 6U; x < 26U; ++x) {
+            const bool core = (x >= 10U && x < 22U && y >= 10U && y < 22U);
+            nativePlane[static_cast<size_t>(y) * kW + x] = core ? 255U : 136U;
+        }
+    }
+    const std::vector<uint8_t> nativeA4 = encodeA4(nativePlane);
+    const uint64_t hash = AzaharCityHash64(nativeA4);
+
+    const auto packDir = Root / "two_zone_asym_plateau_and_fg_spur";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"TwoZoneAsym","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    std::vector<uint8_t> hdRgba(kHdW * kHdH * 4U, 0U);
+    const auto setHd = [&](uint32_t ny, uint32_t dy, uint32_t nx, uint32_t dx, uint8_t alpha) {
+        hdRgba[(static_cast<size_t>(ny * 4U + dy) * kHdW + (nx * 4U + dx)) * 4U + 3U] = alpha;
+    };
+    // Fill HD border ring with an asymmetric histogram ramp rising through 175..179 and peaking at 179
+    // with a sharp cliff at 180 (mimicking downscaled 2-zone vector/HD border packs).
+    // Fill foreground core with 255.
+    for (uint32_t ny = 6U; ny < 26U; ++ny) {
+        for (uint32_t nx = 6U; nx < 26U; ++nx) {
+            const bool core = (nx >= 10U && nx < 22U && ny >= 10U && ny < 22U);
+            for (uint32_t dy = 0U; dy < 4U; ++dy) {
+                for (uint32_t dx = 0U; dx < 4U; ++dx) {
+                    if (core) {
+                        setHd(ny, dy, nx, dx, 255U);
+                    } else {
+                        // Weighted toward 179, with tail on 175..178 and zero at 180+ so band5 centers on 177
+                        // while the true mode inside [175..179] is 179!
+                        const uint32_t idx = (ny * 16U + nx * 4U + dy * 2U + dx) % 10U;
+                        const uint8_t borderA = (idx < 4U) ? 179U : (idx < 6U) ? 178U : (idx < 8U) ? 177U : (idx == 8U ? 176U : 175U);
+                        setHd(ny, dy, nx, dx, borderA);
+                    }
+                }
+            }
+        }
+    }
+    // 1) Pure border texel at (7, 14) with HD value 179: after refined mode 179 -> 136 remapping,
+    //    MUST land cleanly at <= 136 (NOT 138..139 foreground bleed!).
+    setHd(14U, 1U, 7U, 1U, 179U);
+    // 2) Valid foreground curve AA feather in border-only native texel (9, 14) at dx=3
+    //    (distance = 0.125 native px <= 0.25 from native core x=10): MUST stay > 136!
+    setHd(14U, 2U, 9U, 3U, 235U);
+    // 3) Foreground overshoot spur (alpha=255) sticking into native border-only texel (9, 10) at dx=0
+    //    (distance = 0.875 native px >= 0.50 from core x=10) AND isolated in border-only texel (7, 10):
+    //    MUST be clamped cleanly back down to native border plateau 136!
+    setHd(10U, 2U, 9U, 0U, 255U);
+    setHd(10U, 2U, 7U, 2U, 255U);
+
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hash, 11U, 0U), kHdW, kHdH, hdRgba);
+
+    AzaharTexturePackRuntime rt;
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = true,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto repl = rt.ResolveAndMaybeDump({
+        .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+        .NativeBytes = nativeA4, .UiTexture = true,
+    });
+    ASSERT_NE(repl, nullptr);
+    EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::R8Alpha);
+    const auto base = repl->BasePixelSpan();
+    const auto getHd = [&](uint32_t ny, uint32_t dy, uint32_t nx, uint32_t dx) -> uint8_t {
+        return base[static_cast<size_t>(ny * 4U + dy) * kHdW + (nx * 4U + dx)];
+    };
+    EXPECT_EQ(getHd(14U, 2U, 14U, 2U), 255U); // Foreground core preserved
+    EXPECT_EQ(getHd(14U, 1U, 7U, 1U), 136U);  // Asymmetric mode 179 maps cleanly to 136 (no >136 bleed)
+    EXPECT_GT(getHd(14U, 2U, 9U, 3U), 180U);  // <= 0.25px foreground curve AA preserved
+    EXPECT_EQ(getHd(10U, 2U, 9U, 0U), 136U);  // >= 0.50px Zone-1 foreground spur clamped to border plateau 136
+    EXPECT_EQ(getHd(10U, 2U, 7U, 2U), 136U);  // Isolated Zone-1 foreground spur clamped to border plateau 136
+}

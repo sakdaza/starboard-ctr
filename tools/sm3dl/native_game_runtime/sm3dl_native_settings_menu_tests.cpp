@@ -2651,7 +2651,6 @@ int main() {
                 clockOverlay.Resettable = true;
                 rows.push_back(std::move(clockOverlay));
             }
-            rows.push_back(makeBoolRow("ui_upscale", "2D artwork upscale", true, Ab::kUiUpscale, std::string("0")));
             {
                 Row aa;
                 aa.Key = "fxaa";
@@ -2668,14 +2667,13 @@ int main() {
                 rows.push_back(std::move(aa));
             }
             rows.push_back(makeBoolRow("post_grade", "Color grading", postGradeOn, Ab::kGrade, std::string("0")));
-            rows.push_back(makeBoolRow("post_sharpen", "Sharpening", true, Ab::kSharpen, std::string("0")));
             rows.push_back(MakeRemasterPartRow("post_bloom", "Bloom", std::nullopt, Ab::kBloom, true));
             rows.push_back(MakeRemasterPartRow("post_ao", "Ambient occlusion",
                                                defaultPostAoOff ? std::optional<std::string>("0") : std::nullopt,
                                                Ab::kAo, !defaultPostAoOff));
+            rows.push_back(BuildTextureUpscalingRow(std::nullopt, std::nullopt, false));
             rows.push_back(makeBoolRow("distance_fog", "Distance fog", true, 0U, std::string("0")));
             rows.push_back(makeBoolRow("hd_textures", "HD textures", true, Ab::kHdTextures, std::string("0")));
-            rows.push_back(makeBoolRow("hud_overlay", "HUD relocation", true, 0U, std::string("0")));
             {
                 Row hs;
                 hs.Key = "hud_scale";
@@ -2922,6 +2920,11 @@ int main() {
 
             Require(menu.Find("visual_style") == nullptr, "visual_style is completely removed");
             Require(menu.Find("fps60_lead") == nullptr, "Input latency (fps60_lead) is completely removed from Settings");
+            Require(menu.Find("hd_pack_fonts") == nullptr &&
+                        menu.Find("ui_upscale") == nullptr &&
+                        menu.Find("hud_overlay") == nullptr &&
+                        menu.Find("post_sharpen") == nullptr,
+                    "removed clutter toggles (hd_pack_fonts, ui_upscale, hud_overlay, post_sharpen) are absent from Settings UI");
             Require(menu.Find("subpage_performance") == nullptr, "subpage_performance link is removed (Performance is a top-level tab)");
             Require(menu.Categories().size() >= 2U &&
                         menu.Categories()[0] == "Display" &&
@@ -2937,9 +2940,9 @@ int main() {
                         menu.Find("texcache")->Hidden &&
                         menu.Find("texcache")->Current == 1,
                     "single-screen: Developer tab is hidden while locked and texcache stays ON by default");
-            Require(countInSubPage(menu, "Display", "graphics") == 7U,
-                    "single-screen: Display > Graphics has 7 individually customisable rows");
-            Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
+            Require(countInSubPage(menu, "Display", "graphics") == 6U,
+                    "single-screen: Display > Graphics has 6 individually customisable rows");
+            Require(countInSubPage(menu, "Display", "hud") == 2U, "single-screen: Display > HUD has 2 rows (Show HUD, HUD size)");
             Require(countInCategory(menu, "Controls") == 6U,
                     "single-screen: Controls has 6 top-level rows (Button mapping, Rumble, Co-op, Button hints, Menu shortcut, Sticks)");
             Require(menu.Find("menu_combo") != nullptr && menu.Find("menu_combo")->Category == "Controls" &&
@@ -2992,46 +2995,39 @@ int main() {
                         menu.ActiveSubPageLabel() == "Graphics" && !ch.has_value() &&
                         menu.Rows()[menu.Selected()].Key == "fxaa",
                     "subpage nav: A enters Display > Graphics focused on FXAA");
-            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
-                    "graphics summary: default shows 'Grade, Sharpen, Bloom'");
-            // Turning Color grading off leaves Sharpen & Bloom active independently!
+            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
+                    "graphics summary: default shows 'Grade, Bloom'");
+            // Turning Color grading off leaves Bloom active independently!
             Require(menu.SetRowValue("post_grade", 0).has_value() &&
-                        FormatGraphicsSubPageSummary(menu) == "Sharpen, Bloom",
-                    "graphics summary: Sharpening and Bloom remain active with Color grading Off");
-            // Turn Color grading back on, then cycle Anti-aliasing Default -> Off -> FXAA -> collapses to 'FXAA, Grade, +2'.
+                        FormatGraphicsSubPageSummary(menu) == "Bloom",
+                    "graphics summary: Bloom remains active with Color grading Off");
+            // Turn Color grading back on, then cycle Anti-aliasing Default -> Off -> FXAA -> 'FXAA, Grade, Bloom'.
             (void)menu.SetRowValue("post_grade", 1);
             Step(menu, a, &ch); Step(menu, none); // Default (0) -> Off (1)
             Require(ch.has_value() && menu.Find("fxaa")->Current == 1 &&
                         (menu.MenuBits() & Ab::kFxaa) != 0U &&
-                        FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                        FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
                     "graphics subpage: switching AA Default -> Off flips FXAA bit off cleanly");
             Step(menu, a, &ch); Step(menu, none); // Off (1) -> FXAA (2)
             Require(ch.has_value() && menu.Find("fxaa")->Current == 2 &&
                         (menu.MenuBits() & Ab::kFxaa) == 0U &&
-                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
-                    "graphics subpage: switching AA -> FXAA updates summary to 'FXAA, Grade, +2'");
-            // Turn AO on too and turn Sharpening off -> still 4 active items ('FXAA, Grade, +2').
+                        FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, Bloom",
+                    "graphics subpage: switching AA -> FXAA updates summary to 'FXAA, Grade, Bloom'");
+            // Turn AO on too -> 4 active items ('FXAA, Grade, +2').
             Require(menu.SetRowValue("post_ao", 1).has_value() &&
-                        menu.SetRowValue("post_sharpen", 0).has_value() &&
                         FormatGraphicsSubPageSummary(menu) == "FXAA, Grade, +2",
                     "graphics summary: 4 active items format concisely as 'FXAA, Grade, +2'");
-            // Reset Graphics sub-page restores Anti-aliasing (Default=0), Sharpening (On), & AO (Off) to defaults.
+            // Reset Graphics sub-page restores Anti-aliasing (Default=0) & AO (Off) to defaults.
             const auto gfxReset = menu.ResetSubPage(menu.ActiveCategory(), "graphics");
-            Require(gfxReset.size() == 3U && menu.Find("fxaa")->Current == 0 &&
+            Require(gfxReset.size() == 2U && menu.Find("fxaa")->Current == 0 &&
                         menu.Find("post_grade")->Current == 1 &&
-                        menu.Find("post_sharpen")->Current == 1 &&
                         menu.Find("post_bloom")->Current == 1 &&
                         menu.Find("post_ao")->Current == 0 &&
-                        menu.Find("ui_upscale")->Current == 1 &&
-                        FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+                        FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
                     "graphics subpage: ResetSubPage restores all Graphics defaults cleanly");
-            // Turning off all 3D post effects leaves 2D upscale -> '2D upscale'; turning that off -> 'Off'.
+            // Turning off all 3D post effects shows 'Off'.
             (void)menu.SetRowValue("post_grade", 0);
-            (void)menu.SetRowValue("post_sharpen", 0);
             (void)menu.SetRowValue("post_bloom", 0);
-            Require(FormatGraphicsSubPageSummary(menu) == "2D upscale",
-                    "graphics summary: 2D upscale alone reports '2D upscale'");
-            (void)menu.SetRowValue("ui_upscale", 0);
             Require(FormatGraphicsSubPageSummary(menu) == "Off",
                     "graphics summary: all effects off shows 'Off'");
             // AO alone with Color grading Off reports 'AO'.
@@ -3039,14 +3035,14 @@ int main() {
             Require(FormatGraphicsSubPageSummary(menu) == "AO",
                     "graphics summary: AO alone with Color grading Off reports 'AO'");
             (void)menu.ResetSubPage(menu.ActiveCategory(), "graphics");
-            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Sharpen, Bloom",
+            Require(FormatGraphicsSubPageSummary(menu) == "Grade, Bloom",
                     "graphics subpage: ResetSubPage restores default Graphics summary");
             // B backs out to EXACT parent row (`subpage_graphics`) in Settings pane!
             Step(menu, b); Step(menu, none);
             Require(!menu.InSubPage() && !menu.SidebarFocused() && menu.Selected() == graphicsParentIdx,
                     "subpage nav: B returns cleanly to exact Graphics > parent row");
 
-            // Enter Display > HUD sub-page and verify Show HUD persistence + disabled HUD size/relocation!
+            // Enter Display > HUD sub-page and verify Show HUD persistence + disabled HUD size!
             Step(menu, down); Step(menu, none); // hd_textures
             Step(menu, down); Step(menu, none); // subpage_hud
             const size_t hudParentIdx = menu.Selected();
@@ -3059,18 +3055,17 @@ int main() {
                     "hud subpage: A enters Display > HUD on Show HUD");
             const size_t showHudIdx = menu.Selected();
             Require(menu.Rows()[showHudIdx].Current == 1 && !menu.FileText(showHudIdx).has_value() &&
-                        !menu.Find("hud_scale")->Disabled && !menu.Find("hud_overlay")->Disabled,
+                        !menu.Find("hud_scale")->Disabled,
                     "Show HUD: defaults On with config/hide_hud deleted and child rows enabled");
-            // Toggle Show HUD -> Off (writes "1" to config/hide_hud, disables HUD size & HUD relocation!).
+            // Toggle Show HUD -> Off (writes "1" to config/hide_hud, disables HUD size!).
             Step(menu, a, &ch); Step(menu, none);
             Require(ch.has_value() && menu.Rows()[showHudIdx].Current == 0 &&
                         menu.FileText(showHudIdx) == std::optional<std::string>("1"),
                     "Show HUD: Off writes backwards-compatible '1' to config/hide_hud");
             SyncHudSubrowState(menu);
             Require(menu.Find("hud_scale")->Disabled && !menu.Find("hud_scale")->CanReset() &&
-                        menu.Find("hud_overlay")->Disabled && !menu.Find("hud_overlay")->CanReset() &&
                         FormatHudSubPageSummary(menu) == "Hidden",
-                    "Show HUD Off: dims/disables HUD size & HUD relocation and shows 'Hidden' summary");
+                    "Show HUD Off: dims/disables HUD size and shows 'Hidden' summary");
             // Disabled HUD size must reject Left/Right/A edits!
             Step(menu, down); Step(menu, none);
             Require(menu.Rows()[menu.Selected()].Key == "hud_scale" && menu.Rows()[menu.Selected()].Disabled,
@@ -3083,7 +3078,7 @@ int main() {
             const auto hudReset = menu.ResetSubPage(menu.ActiveCategory(), "hud");
             SyncHudSubrowState(menu);
             Require(!hudReset.empty() && menu.Find("hide_hud")->Current == 1 &&
-                        !menu.Find("hud_scale")->Disabled && !menu.Find("hud_overlay")->Disabled &&
+                        !menu.Find("hud_scale")->Disabled &&
                         FormatHudSubPageSummary(menu) == "Normal",
                     "hud subpage: ResetSubPage restores Show HUD On and re-enables child rows");
             // Switching tabs while inside a sub-page cleanly exits the sub-page!
@@ -3227,10 +3222,10 @@ int main() {
             Require(countInCategory(menu, "Display") == 7U, "native-60: Display has 7 top-level rows");
             Require(countInCategory(menu, "Performance") == 4U, "native-60: Performance has 4 top-level rows");
             Require(countInCategory(menu, "Developer") == 0U, "native-60: Developer tab hidden when dev locked");
-            Require(countInSubPage(menu, "Display", "graphics") == 6U,
+            Require(countInSubPage(menu, "Display", "graphics") == 5U,
                     "native-60: Display > Graphics omits Distance fog when ShowDistanceFogSetting=false");
-            Require(countInSubPage(menu, "Display", "hud") == 4U,
-                    "native-60: Display > HUD has 4 rows (Show HUD, HUD size, HUD relocation, Map display)");
+            Require(countInSubPage(menu, "Display", "hud") == 3U,
+                    "native-60: Display > HUD has 3 rows (Show HUD, HUD size, Map display)");
             Require(countInCategory(menu, "Appearance") == 1U, "native-60: Appearance has 1 row");
             Require(countInCategory(menu, "Controls") == 4U,
                     "native-60: Controls has 4 rows (Button mapping, Rumble, Menu shortcut, Sticks)");
@@ -3290,8 +3285,8 @@ int main() {
                         menu.Find("hud_mode")->SubPage == "hud",
                     "hud_mode: title hud_mode merges cleanly inside Display > HUD");
             Require(countInCategory(menu, "Display") == 7U &&
-                        countInSubPage(menu, "Display", "hud") == 4U,
-                    "dual-screen hud_mode: Display has 7 top-level rows and 4 HUD sub-page rows");
+                        countInSubPage(menu, "Display", "hud") == 3U,
+                    "dual-screen hud_mode: Display has 7 top-level rows and 3 HUD sub-page rows");
             Require(countInCategory(menu, "Performance") == 4U &&
                         countInCategory(menu, "Developer") == 1U,
                     "dual-screen hud_mode: Performance has 4 top-level rows and Developer has texcache when unlocked");
@@ -3359,7 +3354,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 44> kNewKeys{
+            constexpr std::array<const char*, 39> kNewKeys{
                 "Frame rate",
                 "30 FPS",
                 "60 FPS",
@@ -3375,18 +3370,15 @@ int main() {
                 "Updates",
                 "Anti-aliasing (FXAA)",
                 "Color grading",
-                "Sharpening",
-                "Sharpen",
                 "Bloom",
                 "Ambient occlusion",
-                "2D artwork upscale",
+                "Texture upscaling",
+                "Upscale unreplaced textures with xBRZ (applies on next launch)",
                 "Show HUD",
-                "HUD relocation",
                 "Check for updates",
                 "Auto-check on launch",
                 "Version",
                 "Grade",
-                "2D upscale",
                 "Hidden",
                 "Shown",
                 "Update available",
@@ -3396,12 +3388,10 @@ int main() {
                 "Turn on Show HUD to adjust this setting",
                 "Frame rate, graphics, HD textures, HUD, and overlays",
                 "Graphics, HD textures, HUD, and display",
-                "HD pack fonts",
-                "Use HD pack font replacements instead of native contour upscaling",
                 "Manage texture packs, quality, and priority",
-                "Anti-aliasing, color, sharpen, bloom, and AO",
+                "Anti-aliasing, color, bloom, AO, and texture upscaling",
+                "HUD visibility, size, and bottom-screen layout",
                 "Filmic 3D color and contrast",
-                "Sharpen 3D textures and edges",
                 "Soft glow on bright 3D lights",
                 "Contact shadows in 3D corners",
             };
@@ -3424,13 +3414,17 @@ int main() {
                             rstHudBody != "Reset all HUD settings to defaults?",
                         (std::string("subpages dynamic i18n failed for ") + lang).c_str());
             }
-            // Verify dead visual_style, Input latency, '&' combo, and redundant scrub hint keys are removed.
+            // Verify dead visual_style, Input latency, removed clutter toggles, '&' combo, and redundant scrub hint keys are removed.
             Require(TranslateUiText("Visual style", "de") == nullptr &&
                         TranslateUiText("Sticks & latency", "de") == nullptr &&
                         TranslateUiText("Input latency", "de") == nullptr &&
+                        TranslateUiText("HD pack fonts", "de") == nullptr &&
+                        TranslateUiText("Sharpening", "de") == nullptr &&
+                        TranslateUiText("2D artwork upscale", "de") == nullptr &&
+                        TranslateUiText("HUD relocation", "de") == nullptr &&
                         TranslateUiText("Left/Right to scrub, A to rewind, R to copy to a slot, or Y to delete", "de") == nullptr &&
                         TranslateUiText("Left/Right for presets, or press A for custom minutes & seconds", "de") == nullptr,
-                    "dead visual_style, Input latency, '&', and scrub hint i18n keys removed cleanly");
+                    "dead visual_style, Input latency, removed clutter toggles, '&', and scrub hint i18n keys removed cleanly");
             // Verify EVERY zh-Hans and zh-Hant character in the full UI corpus sits inside GB2312 / Big5 L1!
             auto checkCjkRange = [](const std::string& utf8, const uint16_t* ranges, const char* tag) {
                 size_t i = 0U;
@@ -3736,7 +3730,7 @@ int main() {
                 "Auto-save toast",
                 "How often to capture rewind snapshots",
                 "Number of rewind snapshots to keep",
-                "Show a brief notice when auto-saving",
+                "Show a brief toast when auto-saving",
                 "Choose a snapshot to rewind to",
                 "Captured automatically during gameplay",
                 "Waiting for next auto-save",
@@ -4751,16 +4745,6 @@ int main() {
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
 
-                Row packFonts;
-                packFonts.Key = packFonts.File = "hd_pack_fonts";
-                packFonts.Label = "HD pack fonts";
-                packFonts.When = Applies::Now;
-                packFonts.Hidden = true;
-                packFonts.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
-                packFonts.Configured = packFonts.Current = 1;
-                packFonts.DefaultValue = 1;
-                rows.push_back(std::move(packFonts));
-
                 rows.push_back(BuildDisplayBrightnessRow(std::nullopt));
                 rows.push_back(BuildDisplayColorProfileRow(std::nullopt));
                 rows.push_back(BuildDisplayScreenScaleRow(std::nullopt));
@@ -4787,10 +4771,9 @@ int main() {
                 rows.push_back(std::move(clockOverlay));
             }
             rows.push_back(mkBool("post_grade", "Color grading"));
-            rows.push_back(mkBool("post_sharpen", "Sharpening"));
             rows.push_back(mkBool("post_bloom", "Bloom"));
             rows.push_back(mkBool("post_ao", "Ambient occlusion"));
-            rows.push_back(mkBool("ui_upscale", "2D artwork upscale"));
+            rows.push_back(BuildTextureUpscalingRow(std::nullopt, std::nullopt, false));
             rows.push_back(mkBool("distance_fog", "Distance fog"));
             rows.push_back(mkBool("language", "Language"));
             if (includeCodePatch) {
@@ -4849,15 +4832,27 @@ int main() {
                 Require(aaReset.has_value() && menu.Find("fxaa")->Current == 0,
                         "unified AA ResetRow restores Default (index 0)");
             }
-            // Verify Display > Graphics still fits with zero scrollbar (7 rows <= 7 viewport cap).
-            size_t graphicsRows = 0U;
+            // Verify Display > Graphics fits with zero scrollbar (6 rows) and places texture_upscaling right after post_ao.
+            std::vector<std::string> graphicsKeys;
             for (const Row& r : menu.Rows()) {
                 if (!r.Hidden && r.Category == "Display" && r.SubPage == "graphics") {
-                    ++graphicsRows;
+                    graphicsKeys.push_back(r.Key);
                 }
             }
-            Require(graphicsRows == 7U,
-                    "Display > Graphics keeps exact 7 rows with 6-option unified AA (zero scrollbar)");
+            Require(graphicsKeys.size() == 6U &&
+                        graphicsKeys[0] == "fxaa" &&
+                        graphicsKeys[1] == "post_grade" &&
+                        graphicsKeys[2] == "post_bloom" &&
+                        graphicsKeys[3] == "post_ao" &&
+                        graphicsKeys[4] == "texture_upscaling" &&
+                        graphicsKeys[5] == "distance_fog",
+                    "Display > Graphics has exact 6 rows with texture_upscaling right after post_ao");
+            Require(menu.Find("texture_upscaling") != nullptr &&
+                        menu.Find("texture_upscaling")->Label == "Texture upscaling" &&
+                        menu.Find("texture_upscaling")->When == Applies::NextStart &&
+                        menu.Find("texture_upscaling")->Description ==
+                            "Upscale unreplaced textures with xBRZ (applies on next launch)",
+                    "texture_upscaling row has NextStart badge and exact xBRZ description");
 
             // Performance top-level tab placement directly after Display with exact 4 rows,
             // and Developer-only texcache placement (hidden until unlocked, ON by default).
@@ -4886,15 +4881,10 @@ int main() {
                         menu.Find("texcache")->Current == 1 &&
                         menu.Find("texcache")->Description ==
                             "Cache compressed world HD textures for faster loads and higher FPS" &&
-                        menu.Find("hd_pack_fonts") != nullptr &&
-                        menu.Find("hd_pack_fonts")->Category == "Developer" &&
-                        menu.Find("hd_pack_fonts")->SubPage.empty() &&
-                        menu.Find("hd_pack_fonts")->Hidden &&
-                        menu.Find("hd_pack_fonts")->Label == "HD pack fonts" &&
-                        menu.Find("hd_pack_fonts")->DefaultValue == 1 &&
-                        menu.Find("hd_pack_fonts")->Current == 1 &&
-                        menu.Find("hd_pack_fonts")->Description ==
-                            "Use HD pack font replacements instead of native contour upscaling" &&
+                        menu.Find("hd_pack_fonts") == nullptr &&
+                        menu.Find("ui_upscale") == nullptr &&
+                        menu.Find("hud_overlay") == nullptr &&
+                        menu.Find("post_sharpen") == nullptr &&
                         menu.Find("fps_counter") != nullptr &&
                         menu.Find("fps_counter")->Category == "Performance" &&
                         menu.Find("fps_counter")->SubPage.empty() &&
@@ -4914,7 +4904,7 @@ int main() {
                         menu.Find("clock_overlay")->Values[1].FileText == std::optional<std::string>("1") &&
                         menu.Find("clock_overlay")->Description ==
                             "Show live CPU, GPU, and RAM clock speeds on screen",
-                    "Performance exposes 4 clean rows and Developer holds hidden default-ON texcache");
+                    "Performance exposes 4 clean rows and Developer holds hidden default-ON texcache only");
             {
                 std::vector<std::string> perfKeys;
                 std::vector<std::string> displayKeys;
@@ -5753,6 +5743,90 @@ int main() {
                         "Screen size: Right grows 98% -> 100%");
             }
         }
+        // Texture upscaling (Display > Graphics xBRZ stepper): Off / 2x / 4x defaults,
+        // config parsing, file persistence, Reset cleanup, and 12-language i18n coverage.
+        {
+            Require(ParseTextureUpscalingMenuIndex(std::nullopt, std::nullopt, false) == 0 &&
+                        ParseTextureUpscalingMenuIndex(std::nullopt, std::nullopt, true) == 2 &&
+                        ParseTextureUpscalingMenuIndex(std::nullopt, "2\n", true) == 1 &&
+                        ParseTextureUpscalingMenuIndex(std::nullopt, "4\n", true) == 2 &&
+                        ParseTextureUpscalingMenuIndex("0\n", "2\n", true) == 0 &&
+                        ParseTextureUpscalingMenuIndex(" 0 ", "4", true) == 0 &&
+                        ParseTextureUpscalingMenuIndex("1\n", std::nullopt, false) == 2 &&
+                        ParseTextureUpscalingMenuIndex("1\n", "2", false) == 1 &&
+                        ParseTextureUpscalingMenuIndex("1", "4", false) == 2,
+                    "ParseTextureUpscalingMenuIndex resolves title default, gpu_scaleforce=0/1, and scale 2/4 cleanly");
+
+            const Row defOff = BuildTextureUpscalingRow(std::nullopt, std::nullopt, false);
+            const Row defOn = BuildTextureUpscalingRow(std::nullopt, std::nullopt, true);
+            const Row saved2x = BuildTextureUpscalingRow("1\n", "2\n", false);
+            Require(defOff.Key == "texture_upscaling" && defOff.File.empty() &&
+                        defOff.Label == "Texture upscaling" && defOff.When == Applies::NextStart &&
+                        defOff.Values.size() == 3U &&
+                        defOff.Values[0].Name == "Off" &&
+                        defOff.Values[1].Name == "2x" &&
+                        defOff.Values[2].Name == "4x" &&
+                        defOff.Current == 0 && defOff.DefaultValue == 0 && defOff.Resettable,
+                    "BuildTextureUpscalingRow defaults to Off (0) when title hook disables world xBRZ");
+            Require(defOn.Current == 2 && defOn.DefaultValue == 2 &&
+                        saved2x.Current == 1 && saved2x.DefaultValue == 0,
+                    "BuildTextureUpscalingRow defaults to 4x (2) when title hook enables world xBRZ and reads saved 2x");
+
+            const auto filesOff = TextureUpscalingConfigFilesForIndex(0);
+            const auto files2x = TextureUpscalingConfigFilesForIndex(1);
+            const auto files4x = TextureUpscalingConfigFilesForIndex(2);
+            const auto filesReset = TextureUpscalingConfigFilesForIndex(0, /*isReset=*/true);
+            Require(filesOff.ScaleForce == std::optional<std::string>("0") &&
+                        filesOff.ScaleForce2d == std::optional<std::string>("0") &&
+                        !filesOff.ScaleForceScale.has_value(),
+                    "texture_upscaling Off writes gpu_scaleforce=0 and gpu_scaleforce_2d=0");
+            Require(files2x.ScaleForce == std::optional<std::string>("1") &&
+                        files2x.ScaleForce2d == std::optional<std::string>("1") &&
+                        files2x.ScaleForceScale == std::optional<std::string>("2"),
+                    "texture_upscaling 2x writes gpu_scaleforce=1, gpu_scaleforce_2d=1, and gpu_scaleforce_scale=2");
+            Require(files4x.ScaleForce == std::optional<std::string>("1") &&
+                        files4x.ScaleForce2d == std::optional<std::string>("1") &&
+                        files4x.ScaleForceScale == std::optional<std::string>("4"),
+                    "texture_upscaling 4x writes gpu_scaleforce=1, gpu_scaleforce_2d=1, and gpu_scaleforce_scale=4");
+            Require(!filesReset.ScaleForce.has_value() &&
+                        !filesReset.ScaleForce2d.has_value() &&
+                        !filesReset.ScaleForceScale.has_value(),
+                    "texture_upscaling Reset deletes all three gpu_scaleforce* files so title hook defaults take over");
+
+            // Stepping & ResetRow state machine check.
+            Menu texUpMenu({defOn});
+            Buttons openBtn{}; openBtn.Key = true;
+            Buttons rightBtn{}; rightBtn.Right = true;
+            Buttons leftBtn{}; leftBtn.Left = true;
+            Buttons noneBtn{};
+            std::optional<Change> ch;
+            Step(texUpMenu, openBtn); Step(texUpMenu, noneBtn);
+            Step(texUpMenu, leftBtn, &ch); Step(texUpMenu, noneBtn);
+            Require(ch.has_value() && texUpMenu.Find("texture_upscaling")->Current == 1,
+                    "texture_upscaling steps 4x -> 2x");
+            Step(texUpMenu, leftBtn, &ch); Step(texUpMenu, noneBtn);
+            Require(ch.has_value() && texUpMenu.Find("texture_upscaling")->Current == 0,
+                    "texture_upscaling steps 2x -> Off");
+            const auto rst = texUpMenu.ResetRow(0U);
+            Require(rst.has_value() && texUpMenu.Find("texture_upscaling")->Current == 2,
+                    "texture_upscaling ResetRow restores title hook default (4x)");
+
+            // Verify all 11 non-English locales translate both Texture upscaling label & description.
+            constexpr std::array<const char*, 11> kNonEnLangs{
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            for (const char* lang : kNonEnLangs) {
+                const char* trLbl = Sm3dlNativeGame::TranslateUiText("Texture upscaling", lang);
+                const char* trDesc = Sm3dlNativeGame::TranslateUiText(
+                    "Upscale unreplaced textures with xBRZ (applies on next launch)", lang);
+                Require(trLbl != nullptr && std::string_view(trLbl) != "Texture upscaling" &&
+                            trDesc != nullptr &&
+                            std::string_view(trDesc) !=
+                                "Upscale unreplaced textures with xBRZ (applies on next launch)",
+                        (std::string("texture_upscaling i18n translated for ") + lang).c_str());
+            }
+        }
+
         // Lazy Save states slot refresh policy: never touch microSD when Settings
         // is closed, when opening onto Video/Display/Performance/System, or when
         // Save states is already clean; refresh only when open on Save states + dirty.

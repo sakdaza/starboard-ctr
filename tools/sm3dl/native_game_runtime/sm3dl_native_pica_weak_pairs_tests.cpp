@@ -2538,9 +2538,9 @@ int main() {
                 Sm3dlPicaVisualFrameViewSample sample;
                 Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == cur.Draws.size() + 1U,
                       "B48 carry_rows on: inserts previous-only c86-c92 draw");
-                Rows3 midView{};
-                for (size_t r = 0; r < 3U; ++r)
-                    for (size_t c = 0; c < 4U; ++c) midView[r][c] = 0.5F * (viewPrev[r][c] + viewCur[r][c]);
+                // CarryVisualUniforms uses rigid SLERP for camera rotation (no chord shrinkage)
+                // and linear interpolation for translation: 0->12 deg yaw lands at exact 6 deg.
+                const Rows3 midView = makeYawView(6.0F, 2.0F, -2.0F, -4.5F);
                 bool sawCurrentCam = false;
                 bool sawInsertedPrev = false;
                 bool sawNonCamUntouched = false;
@@ -6548,6 +6548,97 @@ int main() {
                 if (sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value()) {
                     Check(Near(sample.Draws[0].VertexUniforms->Floats[0][3], 55.0F, 1e-3F),
                           "2C-3: 54-vertex 9-slice translation interpolates cleanly to 55.0 at alpha=0.5");
+                }
+            }
+
+            // 2C-4: Multi-quad two-half area-title banner (!strictUnique):
+            //   (a) Shared unit-quad VBO positioned via uniforms with changing tint/alpha uniform
+            //       must NOT cross-pair left half (x=0, faded) with right half (x=100, opaque).
+            //   (b) Per-vertex positioned two-half banner with identical UVs and RGBA8 color
+            //       must NOT cross-pair across 100px when left half disappears (no 1-frame right-half alpha drop).
+            {
+                // (a) Uniform-positioned shared VBO: prev has left (x=0, color=0.0) & right (x=100, color=1.0);
+                //     cur has only right (x=100, color=1.0) plus a different far quad (x=210, color=1.0),
+                //     or prev has left (x=0, color=0.0) & cur has right (x=100, color=1.0) in a 2->1 group.
+                auto sharedUnitVb = makeUiVb(0.0F, 0.0F, 255U, 255U, 255U, 255U, 6U);
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19016U;
+                curF.Sequence = 19017U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C40ULL, sharedUnitVb, 6U, 0.0F, 0.0F));
+                prevF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C40ULL, sharedUnitVb, 6U, -120.0F, 0.0F));
+                curF.Draws.push_back(makeFlatUiDraw(3U, 0x13B12C40ULL, sharedUnitVb, 6U, 100.0F, 1.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U,
+                      "2C-4a: non-unique two-half uniform banner prepares and samples");
+                if (sample.Draws.size() == 1U) {
+                    const auto& floats = sample.Draws[0].VertexUniforms
+                                             ? sample.Draws[0].VertexUniforms->Floats
+                                             : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+                    Check(Near(floats[0][3], 100.0F, 1e-3F) && Near(floats[10][0], 1.0F, 1e-3F),
+                          "2C-4a: non-unique shared-VBO banner half does not cross-pair 100px with faded sibling");
+                }
+            }
+            {
+                // (b) Per-vertex positioned two-half banner with identical UVs and RGBA8 vertex alpha:
+                //     prev has left half (x=0, A=0) and far sibling (x=-120, A=0); cur has right half (x=100, A=255).
+                //     Bounding-box step guard in FlatPerVertexPositionOnly must reject 100px cross-pair so
+                //     right half keeps A=255 (no 1-frame drop to A=128).
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19018U;
+                curF.Sequence = 19019U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C41ULL,
+                                                     makeUiVb(0.0F, 0.0F, 255U, 255U, 255U, 0U, 6U),
+                                                     6U, 0.0F, 1.0F));
+                prevF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C41ULL,
+                                                     makeUiVb(-120.0F, 0.0F, 255U, 255U, 255U, 0U, 6U),
+                                                     6U, 0.0F, 1.0F));
+                curF.Draws.push_back(makeFlatUiDraw(3U, 0x13B12C41ULL,
+                                                    makeUiVb(100.0F, 0.0F, 255U, 255U, 255U, 255U, 6U),
+                                                    6U, 0.0F, 1.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U && !sample.Draws[0].HasVertexBindingOverrides,
+                      "2C-4b: per-vertex two-half banner rejects 100px sibling cross-pair and preserves full right-half alpha");
+            }
+
+            // 2C-5: Stationary per-vertex RGBA8 color-fading non-NW4C flat-ortho banner (FlatColorOnlyVertexDiff)
+            //       blends cleanly in SampleVisualFrameViewWithMatching (parity with SampleVisualFrameWithMatching,
+            //       eliminating 30Hz/60Hz split between stationary and moving banner halves).
+            {
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19020U;
+                curF.Sequence = 19021U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C50ULL,
+                                                     makeUiVb(100.0F, 0.0F, 200U, 100U, 50U, 0U, 6U),
+                                                     6U, 0.0F, 1.0F));
+                curF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C50ULL,
+                                                    makeUiVb(100.0F, 0.0F, 200U, 100U, 50U, 255U, 6U),
+                                                    6U, 0.0F, 1.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U && sample.Draws[0].HasVertexBindingOverrides &&
+                          !sample.Draws[0].VertexBindings.empty(),
+                      "2C-5: stationary non-NW4C flat-ortho RGBA8 color fade blends via view sampler");
+                if (sample.Draws.size() == 1U && sample.Draws[0].HasVertexBindingOverrides &&
+                    !sample.Draws[0].VertexBindings.empty()) {
+                    const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                    if (bytes.size() >= sizeof(UiVert)) {
+                        UiVert mid{};
+                        std::memcpy(&mid, bytes.data(), sizeof(UiVert));
+                        Check(Near(mid.X, 100.0F, 1e-3F) &&
+                                  mid.R == 200U && mid.G == 100U && mid.B == 50U && mid.A == 128U,
+                              "2C-5: stationary flat-ortho RGBA8 color fade lands at exact midpoint A=128");
+                    }
                 }
             }
             SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
