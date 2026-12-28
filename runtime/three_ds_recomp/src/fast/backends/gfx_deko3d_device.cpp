@@ -882,16 +882,13 @@ bool Device::Create(uint32_t width, uint32_t height, std::string* error) {
         }
     }
 
-    // One queue; zcull off by default (it lost tiles of decals in Aurora's
-    // renderer; config/deko3d_zcull opts in on console).
-    bool enableZcull = false;
-    if (ConfigFilePresent("deko3d_zcull")) {
-        if (std::FILE* file = std::fopen(SwitchPath("config/deko3d_zcull").c_str(), "rb")) {
-            const int first = std::fgetc(file);
-            std::fclose(file);
-            enableZcull = first != '0';
-        }
-    }
+    // Main graphics queue: hardware ZCULL enabled by default with strict
+    // hazard invalidation in GfxRenderingAPIDeko3d (config/deko3d_zcull = "0"
+    // disables as a clean kill-switch). Early-boot queue (:560) stays OFF.
+    std::string zcullText;
+    const bool zcullPresent = ReadShortDeko3dConfig("config/deko3d_zcull", &zcullText);
+    const bool enableZcull = ResolveDeko3dZcull(zcullPresent, zcullText);
+    mZcullEnabled = enableZcull;
     DkQueueMaker queueMaker;
     dkQueueMakerDefaults(&queueMaker, mDevice);
     queueMaker.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio |
@@ -1352,6 +1349,7 @@ void Device::Destroy() noexcept {
         dkQueueDestroy(mQueue);
         mQueue = nullptr;
     }
+    mZcullEnabled = false;
     if (gHandoffLogBatchActive) {
         gHandoffLogBatchActive = false;
         EndLogBatch();

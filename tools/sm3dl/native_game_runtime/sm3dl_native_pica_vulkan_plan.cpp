@@ -1435,6 +1435,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             const Sm3dlPicaTevMode tevMode = shaderCache->TevMode;
             const bool fastMath = TevExpressions::FragmentFastMath();
             const bool fastMathV8 = TevExpressions::FragmentFastMathV8();
+            const bool fastMathV9 = TevExpressions::FragmentFastMathV9();
+            const bool deko3dHw = TevExpressions::FragmentDeko3dHwFeaturesEnabled();
+            const bool useFoldedDepth = fastMathV9 && deko3dHw;
             const bool hasValidLuts =
                 packet.LightingLuts != nullptr &&
                 packet.LightingLuts->ContentHashAvailable &&
@@ -1446,14 +1449,21 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             flags |= (static_cast<uint32_t>(state.Textures[0].Type) << 4U);
             flags |= (static_cast<uint32_t>(state.Textures[1].Type) << 8U);
             flags |= (static_cast<uint32_t>(state.Textures[2].Type) << 12U);
-            const bool specRasterDepth = Sm3dlPicaFragmentDepthIsRasterDepth(
-                state, Sm3dlPicaTevMode::Specialized);
+            const bool specRasterDepth =
+                useFoldedDepth
+                    ? Sm3dlPicaFragmentDepthCanFoldToViewport(
+                          packet, state, Sm3dlPicaTevMode::Specialized)
+                    : Sm3dlPicaFragmentDepthIsRasterDepth(
+                          state, Sm3dlPicaTevMode::Specialized);
             if (specRasterDepth) {
                 flags |= 1U << 16U;
             }
             if (tevMode == Sm3dlPicaTevMode::Specialized
                     ? specRasterDepth
-                    : Sm3dlPicaFragmentDepthIsRasterDepth(state, tevMode)) {
+                    : (useFoldedDepth
+                           ? Sm3dlPicaFragmentDepthCanFoldToViewport(
+                                 packet, state, tevMode)
+                           : Sm3dlPicaFragmentDepthIsRasterDepth(state, tevMode))) {
                 flags |= 1U << 17U;
             }
             flags |= (static_cast<uint32_t>(tevMode) & 3U) << 18U;
@@ -1461,6 +1471,16 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (shaderCache->UberFragments) flags |= 1U << 21U;
             if (hasValidLuts) flags |= 1U << 22U;
             if (fastMathV8) flags |= 1U << 23U;
+            if (fastMathV9 &&
+                Sm3dlPicaFragmentOutputAlphaDead(packet, state, tevMode)) {
+                flags |= 1U << 24U;
+            }
+            if (useFoldedDepth &&
+                Sm3dlPicaCanUseRopAlphaTest(packet, state, tevMode)) {
+                flags |= 1U << 25U;
+            }
+            if (fastMathV9) flags |= 1U << 26U;
+            if (deko3dHw) flags |= 1U << 27U;
 
             Sm3dlPicaVulkanShaderSourceCache::FragmentStructuralMap::value_type*
                 fNode = nullptr;
@@ -1614,10 +1634,14 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                                    : Sm3dlPicaTevMode::Specialized;
         const bool fragFastMath = TevExpressions::FragmentFastMath();
         const bool fragFastMathV8 = TevExpressions::FragmentFastMathV8();
+        const bool fragFastMathV9 = TevExpressions::FragmentFastMathV9();
         const uint16_t fragDialectFlags = static_cast<uint16_t>(
             (fragFastMath ? Fast::Deko3d::kShaderDialectFastMath : 0U) |
             ((fragFastMath && fragFastMathV8)
                  ? Fast::Deko3d::kShaderDialectFastMathV8
+                 : 0U) |
+            ((fragFastMath && fragFastMathV8 && fragFastMathV9)
+                 ? Fast::Deko3d::kShaderDialectFastMathV9
                  : 0U) |
             (activeTevMode == Sm3dlPicaTevMode::Parametric
                  ? Fast::Deko3d::kShaderDialectParametric
@@ -1630,7 +1654,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         const uint64_t fragmentCacheKey =
             fragmentShaderKey ^
             (fragFastMath ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
-            (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL);
+            (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL) ^
+            (fragFastMathV9 ? 0x94D049BB133111EBULL : 0ULL);
         const auto cachedFragment =
             shaderCache != nullptr
                 ? shaderCache->FragmentSources.find(fragmentCacheKey)

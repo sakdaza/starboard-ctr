@@ -560,23 +560,41 @@ struct RegBucket {
     RegMap Regs;
     uint32_t Weight = 0U;
     bool EmitExplicitDepth = true;
+    uint8_t Tex0Type = 0U;
+    uint8_t ColorWriteMask = 0x0FU;
+    uint8_t ColorFormat = 0U;
+    bool DepthWriteEnabled = true;
 };
 
 class UniqueRegCollector {
   public:
-    void Add(RegMap regs, uint32_t weight, bool emitExplicitDepth = true) {
+    void Add(RegMap regs, uint32_t weight, bool emitExplicitDepth = true,
+             uint8_t tex0Type = 0U, uint8_t colorWriteMask = 0x0FU,
+             uint8_t colorFormat = 0U, bool depthWriteEnabled = true) {
         SortRegs(regs);
-        const uint64_t h = HashRegMap(regs);
+        uint64_t h = HashRegMap(regs);
+        const uint32_t metaWord =
+            static_cast<uint32_t>(tex0Type) |
+            (static_cast<uint32_t>(colorWriteMask) << 8U) |
+            (static_cast<uint32_t>(colorFormat) << 16U) |
+            (depthWriteEnabled ? (1U << 24U) : 0U);
+        h ^= static_cast<uint64_t>(metaWord) * 0x9E3779B97F4A7C15ULL;
         auto& bucket = mBuckets[h];
         for (size_t idx : bucket) {
-            if (mItems[idx].Regs == regs) {
-                mItems[idx].Weight += weight;
-                mItems[idx].EmitExplicitDepth = mItems[idx].EmitExplicitDepth || emitExplicitDepth;
+            auto& existing = mItems[idx];
+            if (existing.Tex0Type == tex0Type &&
+                existing.ColorWriteMask == colorWriteMask &&
+                existing.ColorFormat == colorFormat &&
+                existing.DepthWriteEnabled == depthWriteEnabled &&
+                existing.Regs == regs) {
+                existing.Weight += weight;
+                existing.EmitExplicitDepth = existing.EmitExplicitDepth || emitExplicitDepth;
                 return;
             }
         }
         const size_t next = mItems.size();
-        mItems.push_back({std::move(regs), weight, emitExplicitDepth});
+        mItems.push_back({std::move(regs), weight, emitExplicitDepth,
+                          tex0Type, colorWriteMask, colorFormat, depthWriteEnabled});
         bucket.push_back(next);
     }
 
@@ -2331,7 +2349,9 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
             }
         }
         for (const auto& item : acc.FragRegs.Items()) {
-            fragRegs.Add(item.Regs, item.Weight, item.EmitExplicitDepth);
+            fragRegs.Add(item.Regs, item.Weight, item.EmitExplicitDepth,
+                         item.Tex0Type, item.ColorWriteMask, item.ColorFormat,
+                         item.DepthWriteEnabled);
         }
         for (auto& cmbMat : acc.DeferredCmbMaterials) {
             allCmbMaterials.push_back(std::move(cmbMat));
@@ -2347,7 +2367,298 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
     }
 }
 
+bool ParseHexU32(std::string_view text, uint32_t& out) noexcept {
+    if (text.size() >= 2U && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text.remove_prefix(2U);
+    }
+    if (text.empty() || text.size() > 8U) {
+        return false;
+    }
+    uint32_t value = 0U;
+    for (const char ch : text) {
+        uint32_t digit = 0U;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint32_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint32_t>(ch - 'a') + 10U;
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint32_t>(ch - 'A') + 10U;
+        } else {
+            return false;
+        }
+        value = (value << 4U) | digit;
+    }
+    out = value;
+    return true;
+}
+
+bool ParseDecOrHexU32(std::string_view text, uint32_t& out) noexcept {
+    if (text.size() >= 2U && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        return ParseHexU32(text, out);
+    }
+    if (text.empty() || text.size() > 10U) {
+        return false;
+    }
+    uint64_t value = 0U;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        value = value * 10ULL + static_cast<uint64_t>(ch - '0');
+        if (value > UINT32_MAX) {
+            return false;
+        }
+    }
+    out = static_cast<uint32_t>(value);
+    return true;
+}
+
+bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0U; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+bool IsFastMathV9ActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
+    switch (dialect) {
+    case Sm3dlPicaFastMathDialect::ForceFastV9:
+        return true;
+    case Sm3dlPicaFastMathDialect::ForceFastV7:
+    case Sm3dlPicaFastMathDialect::ForceFastV8:
+    case Sm3dlPicaFastMathDialect::ForceExact:
+        return false;
+    case Sm3dlPicaFastMathDialect::GlobalDefault:
+    default:
+        return TevExpressions::FragmentFastMathV9();
+    }
+}
+
+bool IsDeko3dHwActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
+    switch (dialect) {
+    case Sm3dlPicaFastMathDialect::ForceFastV9:
+        return true;
+    case Sm3dlPicaFastMathDialect::ForceFastV7:
+    case Sm3dlPicaFastMathDialect::ForceFastV8:
+    case Sm3dlPicaFastMathDialect::ForceExact:
+        return false;
+    case Sm3dlPicaFastMathDialect::GlobalDefault:
+    default:
+        return TevExpressions::FragmentFastMathV9() &&
+               TevExpressions::FragmentDeko3dHwFeaturesEnabled();
+    }
+}
+
 } // namespace
+
+bool ParseExtraFragmentStateLine(std::string_view line,
+                                 ExtraFragmentStateRecord& outRecord) {
+    outRecord = {};
+    const auto trimSpace = [](std::string_view sv) noexcept -> std::string_view {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                               sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1U);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                               sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1U);
+        }
+        return sv;
+    };
+    const size_t hashPos = line.find('#');
+    if (hashPos != std::string_view::npos) {
+        line = line.substr(0U, hashPos);
+    }
+    const size_t semiPos = line.find(';');
+    if (semiPos != std::string_view::npos) {
+        line = line.substr(0U, semiPos);
+    }
+    line = trimSpace(line);
+    if (line.empty()) {
+        return false;
+    }
+
+    RegMap regs = MakeBlankTev(0U);
+    bool explicitReg080 = false;
+    bool parsedAnyReg = false;
+    uint32_t inferredTexMask = 0U;
+
+    size_t pos = 0U;
+    bool firstToken = true;
+    while (pos < line.size()) {
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos >= line.size()) break;
+        const size_t start = pos;
+        while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+            ++pos;
+        }
+        const std::string_view tok = line.substr(start, pos - start);
+        const size_t eq = tok.find('=');
+        if (eq == std::string_view::npos) {
+            if (firstToken) {
+                firstToken = false;
+                continue;
+            }
+            return false;
+        }
+        firstToken = false;
+        const std::string_view key = tok.substr(0U, eq);
+        const std::string_view val = tok.substr(eq + 1U);
+        if (key.empty() || val.empty()) {
+            return false;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "weight")) {
+            uint32_t w = 0U;
+            if (!ParseDecOrHexU32(val, w)) return false;
+            outRecord.Weight = w;
+            continue;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "explicit_depth")) {
+            uint32_t v = 0U;
+            if (!ParseDecOrHexU32(val, v)) return false;
+            outRecord.EmitExplicitDepth = (v != 0U);
+            continue;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "tex0_type")) {
+            uint32_t v = 0U;
+            if (!ParseDecOrHexU32(val, v) || v > 7U) return false;
+            outRecord.Tex0Type = static_cast<uint8_t>(v);
+            continue;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "color_mask")) {
+            uint32_t v = 0U;
+            if (!ParseDecOrHexU32(val, v) || v > 0x0FU) return false;
+            outRecord.ColorWriteMask = static_cast<uint8_t>(v);
+            continue;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "color_format")) {
+            uint32_t v = 0U;
+            if (!ParseDecOrHexU32(val, v) || v > 7U) return false;
+            outRecord.ColorFormat = static_cast<uint8_t>(v);
+            continue;
+        }
+        if (EqualsAsciiCaseInsensitive(key, "depth_write")) {
+            uint32_t v = 0U;
+            if (!ParseDecOrHexU32(val, v)) return false;
+            outRecord.DepthWriteEnabled = (v != 0U);
+            continue;
+        }
+        uint32_t regAddr = 0U;
+        uint32_t regVal = 0U;
+        if (!ParseHexU32(key, regAddr) || !ParseHexU32(val, regVal) ||
+            regAddr >= Sm3dlPicaRegisterFile::PageCount * Sm3dlPicaRegisterFile::PageElements) {
+            return false;
+        }
+        if (regAddr == 0x080U) {
+            explicitReg080 = true;
+        }
+        for (const uint32_t base : kStageBases) {
+            if (regAddr == base) {
+                for (const unsigned shift : {0U, 4U, 8U, 16U, 20U, 24U}) {
+                    const uint32_t src = (regVal >> shift) & 0xFU;
+                    if (src == 3U) inferredTexMask |= 1U;
+                    else if (src == 4U) inferredTexMask |= 2U;
+                    else if (src == 5U) inferredTexMask |= 4U;
+                }
+                break;
+            }
+        }
+        SetReg(regs, regAddr, regVal);
+        parsedAnyReg = true;
+    }
+
+    if (!parsedAnyReg) {
+        return false;
+    }
+    if (!explicitReg080 && inferredTexMask != 0U) {
+        SetReg(regs, 0x080U, inferredTexMask);
+    }
+    SortRegs(regs);
+    outRecord.Regs = std::move(regs);
+    return true;
+}
+
+std::string FormatSm3dlPicaFragmentStateRegs(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state) {
+    std::ostringstream oss;
+    char buf[32];
+    auto emitReg = [&](uint32_t reg, uint32_t val) {
+        std::snprintf(buf, sizeof(buf), "%03x=%x", reg, val);
+        if (oss.tellp() > 0) oss << ' ';
+        oss << buf;
+    };
+    uint32_t reg080 = packet.Registers[0x080U] & ~0x2007U;
+    for (unsigned unit = 0U; unit < 3U; ++unit) {
+        if (state.Textures[unit].Enabled) {
+            reg080 |= (1U << unit);
+        }
+    }
+    if (state.Texture2UsesCoordinate1) {
+        reg080 |= (1U << 13U);
+    }
+    emitReg(0x080U, reg080);
+    const uint32_t reg08F = packet.Registers[0x08FU] & 1U;
+    if (reg08F != 0U) {
+        emitReg(0x08FU, reg08F);
+    }
+    const uint32_t reg0E0 = packet.Registers[0x0E0U] & 0x0001FF07U;
+    if (reg0E0 != 0U) {
+        emitReg(0x0E0U, reg0E0);
+    }
+    const uint32_t reg100 = packet.Registers[0x100U] & 3U;
+    if (reg100 != 0U) {
+        emitReg(0x100U, reg100);
+    }
+    const uint32_t reg104 = packet.Registers[0x104U] & 0x0000FF71U;
+    if ((reg104 & 1U) != 0U) {
+        emitReg(0x104U, reg104);
+    }
+    for (const uint32_t base : kStageBases) {
+        emitReg(base + 0U, packet.Registers[base + 0U]);
+        if (packet.Registers[base + 1U] != 0U) emitReg(base + 1U, packet.Registers[base + 1U]);
+        if (packet.Registers[base + 2U] != 0U) emitReg(base + 2U, packet.Registers[base + 2U]);
+        if (packet.Registers[base + 4U] != 0U) emitReg(base + 4U, packet.Registers[base + 4U]);
+    }
+    if (reg08F != 0U) {
+        for (const uint32_t reg : std::array<uint32_t, 8>{
+                 0x1C2U, 0x1C3U, 0x1C4U, 0x1C6U, 0x1D0U, 0x1D1U, 0x1D2U, 0x1D9U}) {
+            emitReg(reg, packet.Registers[reg]);
+        }
+        const uint32_t numLights = std::min<uint32_t>((packet.Registers[0x1C2U] & 7U) + 1U, 8U);
+        const uint32_t perm = packet.Registers[0x1D9U];
+        uint8_t seen = 0U;
+        for (uint32_t slot = 0U; slot < numLights; ++slot) {
+            const uint32_t idx = (perm >> (slot * 4U)) & 7U;
+            if ((seen & (1U << idx)) == 0U) {
+                seen |= static_cast<uint8_t>(1U << idx);
+                emitReg(0x149U + idx * 0x10U, packet.Registers[0x149U + idx * 0x10U]);
+            }
+        }
+    }
+    if (state.Textures[0].Type != 0U) {
+        oss << " tex0_type=" << static_cast<unsigned>(state.Textures[0].Type);
+    }
+    if (state.OutputMerger.ColorWriteMask != 0x0FU) {
+        std::snprintf(buf, sizeof(buf), " color_mask=0x%x",
+                      static_cast<unsigned>(state.OutputMerger.ColorWriteMask & 0x0FU));
+        oss << buf;
+    }
+    if (state.Framebuffer.ColorFormat != 0U) {
+        oss << " color_format=" << static_cast<unsigned>(state.Framebuffer.ColorFormat);
+    }
+    if (!state.OutputMerger.Depth.WriteEnabled) {
+        oss << " depth_write=0";
+    }
+    return oss.str();
+}
 
 bool ExtractStaticSm3dlShaders(const std::filesystem::path& romfsPath,
                                const std::filesystem::path& codeBinPath,
@@ -2542,6 +2853,26 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     if (sawCmb) {
         CollectCmbCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
     }
+    if (!options.ExtraFragmentStatesPath.empty()) {
+        std::ifstream extraIn(options.ExtraFragmentStatesPath);
+        if (!extraIn) {
+            if (error != nullptr) {
+                *error = "could not open extra fragment states file: " +
+                         options.ExtraFragmentStatesPath.string();
+            }
+            return false;
+        }
+        std::string line;
+        while (std::getline(extraIn, line)) {
+            ExtraFragmentStateRecord rec;
+            if (ParseExtraFragmentStateLine(line, rec)) {
+                fragRegs.Add(std::move(rec.Regs), rec.Weight, rec.EmitExplicitDepth,
+                             rec.Tex0Type, rec.ColorWriteMask, rec.ColorFormat,
+                             rec.DepthWriteEnabled);
+                ++stats.ExtraFragmentStatesSeeded;
+            }
+        }
+    }
     if (isCancelled()) {
         if (error != nullptr) *error = "cancelled";
         return false;
@@ -2553,20 +2884,24 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     // offset, decals, or 2D UI draws with ZBuffering disabled), which triggers
     // the explicit `gl_FragDepth` specialized shader form in addition to
     // fixed-function raster depth. Emit both depth variants when BCH/FLYT/CMB
-    // content is present while keeping pure CGFX/NW4C packs unchanged.
-    const bool emitExplicitDepth = sawBch || sawFlyt || sawCmb;
+    // content is present (or extra fragment states are seeded) while keeping
+    // pure CGFX/NW4C packs unchanged.
+    const bool emitExplicitDepth =
+        sawBch || sawFlyt || sawCmb || stats.ExtraFragmentStatesSeeded > 0U;
     const auto& items = fragRegs.Items();
-    struct TranslatedFrag {
-        bool Ok = false;
+    struct TranslatedVariant {
         uint64_t Key = 0U;
         uint32_t Weight = 0U;
         std::string Source;
-        bool ExplicitOk = false;
-        uint64_t ExplicitKey = 0U;
-        std::string ExplicitSource;
+    };
+    struct TranslatedFrag {
+        bool Ok = false;
+        std::vector<TranslatedVariant> Variants;
     };
     std::vector<TranslatedFrag> translatedFrags(items.size());
     const Sm3dlPicaFastMathDialect fastMathDialect = options.FastMathDialect;
+    const bool isV9FastMath = IsFastMathV9ActiveForDialect(fastMathDialect);
+    const bool isV9Deko3dHw = IsDeko3dHwActiveForDialect(fastMathDialect);
     const auto translateOne = [&](size_t idx) {
         const auto& bucket = items[idx];
         auto packet = BaseFragmentPacket();
@@ -2579,38 +2914,84 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         for (unsigned unit = 0U; unit < 3U; ++unit) {
             state.Textures[unit].Enabled = ((packet.Registers[0x080U] >> unit) & 1U) != 0U;
         }
+        state.Textures[0].Type = bucket.Tex0Type;
         state.Texture2UsesCoordinate1 = ((packet.Registers[0x080U] >> 13U) & 1U) != 0U;
+        state.OutputMerger.ColorWriteMask = bucket.ColorWriteMask;
+        state.Framebuffer.ColorFormat = bucket.ColorFormat;
+        state.OutputMerger.Depth.WriteEnabled = bucket.DepthWriteEnabled;
 
-        Sm3dlPicaGeneratedFragmentShader generated;
-        std::string genErr;
-        std::string translated;
-        if (!GenerateSm3dlPicaFragmentShader(packet, state, generated, &genErr,
-                                             Sm3dlPicaShaderBuildPurpose::OfflineSource,
-                                             Sm3dlPicaTevMode::Specialized,
-                                             fastMathDialect) ||
-            !Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &genErr)) {
+        auto& dst = translatedFrags[idx];
+        auto tryEmitVariant = [&](const Sm3dlPicaDecodedDrawState& variantState,
+                                  uint32_t weight) -> bool {
+            Sm3dlPicaGeneratedFragmentShader generated;
+            std::string genErr;
+            std::string translated;
+            if (!GenerateSm3dlPicaFragmentShader(packet, variantState, generated, &genErr,
+                                                 Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                                                 Sm3dlPicaTevMode::Specialized,
+                                                 fastMathDialect) ||
+                !Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(generated.Source, translated, &genErr)) {
+                return false;
+            }
+            const uint64_t key =
+                Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
+            for (const auto& existing : dst.Variants) {
+                if (existing.Key == key) {
+                    return true;
+                }
+            }
+            dst.Variants.push_back({key, weight, std::move(translated)});
+            return true;
+        };
+
+        if (!tryEmitVariant(state, bucket.Weight)) {
             return;
         }
-        auto& dst = translatedFrags[idx];
         dst.Ok = true;
-        dst.Key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
-        dst.Weight = bucket.Weight;
-        dst.Source = std::move(translated);
+
+        const uint32_t reg104 = packet.Registers[0x104U];
+        const bool hasAlphaTest = (reg104 & 1U) != 0U;
+        const uint8_t alphaFn = static_cast<uint8_t>((reg104 >> 4U) & 7U);
+
+        // Wave 13B-2 v9 variants:
+        // (a) Read-only-Z/S ROP alpha-test Early-Z vs depth-writing shader-discard
+        //     variant for alpha-tested draws (Less/LEqual/Greater/GEqual).
+        if (isV9Deko3dHw && hasAlphaTest && alphaFn >= 4U && alphaFn <= 7U) {
+            auto altDepthWriteState = state;
+            altDepthWriteState.OutputMerger.Depth.WriteEnabled =
+                !state.OutputMerger.Depth.WriteEnabled;
+            (void)tryEmitVariant(altDepthWriteState, bucket.Weight);
+        }
+        // (b) Dead opaque alpha variant (RGB-only ColorWriteMask=0x7 / RGB8) for
+        //     non-alpha-tested draws so titles rendering opaque passes to RGB8 or
+        //     with ColorWriteMask=0x7 hit precompiled dead-alpha shaders.
+        if (isV9FastMath && (!hasAlphaTest || alphaFn == 1U)) {
+            auto altAlphaMaskState = state;
+            const bool currentlyDead =
+                Sm3dlPicaFragmentOutputAlphaDead(packet, state, Sm3dlPicaTevMode::Specialized);
+            if (currentlyDead) {
+                altAlphaMaskState.OutputMerger.ColorWriteMask = 0x0FU;
+                altAlphaMaskState.Framebuffer.ColorFormat = 0U;
+            } else {
+                altAlphaMaskState.OutputMerger.ColorWriteMask = 0x07U;
+            }
+            (void)tryEmitVariant(altAlphaMaskState, bucket.Weight);
+        }
 
         if (emitExplicitDepth && bucket.EmitExplicitDepth) {
+            // NearPlane=1.0F with DepthRange=-1.0F yields farZ=2.0F (>1.0F),
+            // which intentionally selects the out-of-range explicit gl_FragDepth
+            // form even when v9 in-range viewport depth folding is active.
             auto explicitState = state;
             explicitState.Viewport.NearPlane = 1.0F;
-            Sm3dlPicaGeneratedFragmentShader explicitGen;
-            std::string explicitTranslated;
-            if (GenerateSm3dlPicaFragmentShader(packet, explicitState, explicitGen, &genErr,
-                                                Sm3dlPicaShaderBuildPurpose::OfflineSource,
-                                                Sm3dlPicaTevMode::Specialized,
-                                                fastMathDialect) &&
-                Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(explicitGen.Source, explicitTranslated, &genErr)) {
-                dst.ExplicitOk = true;
-                dst.ExplicitKey =
-                    Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, explicitTranslated);
-                dst.ExplicitSource = std::move(explicitTranslated);
+            const uint32_t explicitWeight =
+                bucket.Weight > 1U ? (bucket.Weight / 2U) : bucket.Weight;
+            (void)tryEmitVariant(explicitState, explicitWeight);
+            if (isV9FastMath && (!hasAlphaTest || alphaFn == 1U) &&
+                !Sm3dlPicaFragmentOutputAlphaDead(packet, explicitState, Sm3dlPicaTevMode::Specialized)) {
+                auto explicitDeadAlpha = explicitState;
+                explicitDeadAlpha.OutputMerger.ColorWriteMask = 0x07U;
+                (void)tryEmitVariant(explicitDeadAlpha, explicitWeight);
             }
         }
     };
@@ -2665,10 +3046,8 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             ++stats.GenerationFailures;
             continue;
         }
-        pushFragJob(item.Key, item.Weight, std::move(item.Source));
-        if (item.ExplicitOk) {
-            const uint32_t explicitWeight = item.Weight > 1U ? (item.Weight / 2U) : item.Weight;
-            pushFragJob(item.ExplicitKey, explicitWeight, std::move(item.ExplicitSource));
+        for (auto& variant : item.Variants) {
+            pushFragJob(variant.Key, variant.Weight, std::move(variant.Source));
         }
     }
 
@@ -3090,6 +3469,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const std::filesystem::path partStampPath = cacheDir / partStampFileName;
     const std::filesystem::path v8BgPartPath = cacheDir / v8BgPartFileName;
     const std::filesystem::path v8BgStampPath = cacheDir / v8BgStampFileName;
+    const std::filesystem::path extraStatesPath = cacheDir / "extra_fragment_states.txt";
     const std::filesystem::path compiledDir = cacheDir / "compiled";
 
     // Single readdir sweep of shadercache/ to check pack, stamp, and leftover
@@ -3100,6 +3480,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     bool sawPartStamp = false;
     bool sawV8BgPart = false;
     bool sawV8BgStamp = false;
+    bool sawExtraStates = false;
     if (DIR* dir = ::opendir(cacheDir.c_str())) {
         while (const dirent* ent = ::readdir(dir)) {
             const char* name = ent->d_name;
@@ -3110,6 +3491,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             else if (std::strcmp(name, partStampFileName) == 0) sawPartStamp = true;
             else if (std::strcmp(name, v8BgPartFileName) == 0) sawV8BgPart = true;
             else if (std::strcmp(name, v8BgStampFileName) == 0) sawV8BgStamp = true;
+            else if (std::strcmp(name, "extra_fragment_states.txt") == 0) sawExtraStates = true;
         }
         ::closedir(dir);
     }
@@ -3140,9 +3522,13 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const auto applyExistingPackDialect = [&]() {
         const bool useV8 = ResolveFastMathV8Mode(
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
+        const bool useV9 = ResolveFastMathV9Mode(
+            fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         TevExpressions::SetFragmentFastMathV8Enabled(useV8);
+        TevExpressions::SetFragmentFastMathV9Enabled(useV9);
         Fast::Deko3d::SetActiveFragmentFastMathV8(useV8);
-        return useV8;
+        Fast::Deko3d::SetActiveFragmentFastMathV9(useV9);
+        return std::pair<bool, bool>{useV8, useV9};
     };
 
     if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
@@ -3175,7 +3561,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (hasValidExistingPack && !existingStamp.empty()) {
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
-            const bool useV8 = applyExistingPackDialect();
+            const auto [useV8, useV9] = applyExistingPackDialect();
             // Clean any leftover boot partial logs only when actually present
             // in shadercache/ (avoids 4 unconditional FAT32 unlink IPCs per boot).
             std::error_code rmEc;
@@ -3191,18 +3577,22 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 bgConfig.CacheDir = cacheDir;
                 bgConfig.RomfsPath = romfsPath;
                 bgConfig.CodeBinPath = codeBinPath;
+                if (sawExtraStates) {
+                    bgConfig.ExtraFragmentStatesPath = extraStatesPath;
+                }
                 bgConfig.UamIdentity = uamIdentity;
                 bgConfig.RomfsSize = romfsSize;
                 bgConfig.CodeSize = codeSize;
                 bgConfig.ExistingRecipeVersion = existingStampRecipe;
                 ArmPendingBackgroundShaderPackUpgrade(std::move(bgConfig));
                 std::fprintf(stderr,
-                             "SM3DL_SHADER_PRECOMPILE armed silent background v%u->v8 upgrade "
-                             "(instant boot on legacy v7)\n",
-                             existingStampRecipe);
+                             "SM3DL_SHADER_PRECOMPILE armed silent background v%u->v%u upgrade "
+                             "(instant boot on legacy v%s)\n",
+                             existingStampRecipe, kSwitchShaderPrecompileRecipeVersion,
+                             useV8 ? "8" : "7");
             }
-            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d)\n",
-                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0);
+            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d fast_math_v9=%d)\n",
+                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0, useV9 ? 1 : 0);
             return true;
         }
         updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
@@ -3210,9 +3600,12 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
 
     const PrecompileBootBudget bootBudget = ComputePrecompileBootBudget(hasValidExistingPack);
     const bool compileV8 = fastMath && (v8Override != FastMathV8Override::ForceLegacyV7);
+    const bool compileV9 = compileV8;
     const uint32_t targetRecipe = (fastMath && !compileV8) ? 7U : kSwitchShaderPrecompileRecipeVersion;
     TevExpressions::SetFragmentFastMathV8Enabled(compileV8);
+    TevExpressions::SetFragmentFastMathV9Enabled(compileV9);
     Fast::Deko3d::SetActiveFragmentFastMathV8(compileV8);
+    Fast::Deko3d::SetActiveFragmentFastMathV9(compileV9);
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
 
@@ -3243,7 +3636,12 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats;
     std::string extractError;
-    if (!ExtractStaticSm3dlShaders(romfsPath, codeBinPath, jobs, &extractStats, &extractError)) {
+    StaticPrecompileExtractOptions extractOpts{};
+    if (sawExtraStates) {
+        extractOpts.ExtraFragmentStatesPath = extraStatesPath;
+    }
+    if (!ExtractStaticSm3dlShadersWithOptions(romfsPath, codeBinPath, jobs, extractOpts,
+                                              &extractStats, &extractError)) {
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE scan skipped: %s\n", extractError.c_str());
         if (hasValidExistingPack) {
             (void)applyExistingPackDialect();
@@ -3780,13 +4178,14 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
         mConfig.OnToast("Updating shaders");
     }
 
-    // Extract v8 shader set offline with explicit ForceFastV8 dialect so live
-    // gameplay threads stay 100% isolated on legacy v7 without touching globals.
+    // Extract v9 shader set offline with explicit ForceFastV9 dialect so live
+    // gameplay threads stay 100% isolated on legacy v7/v8 without touching globals.
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats{};
     std::string extractErr;
     StaticPrecompileExtractOptions extractOpts{};
-    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV8;
+    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV9;
+    extractOpts.ExtraFragmentStatesPath = mConfig.ExtraFragmentStatesPath;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;
     extractOpts.YieldCallback = [this]() { (void)WaitUntilPacingAllowsWork(); };

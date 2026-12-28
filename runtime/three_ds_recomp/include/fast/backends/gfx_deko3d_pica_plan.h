@@ -1717,6 +1717,7 @@ inline constexpr uint32_t kDekoBarrierFull = 4U;
 inline constexpr uint32_t kDekoInvalidateImage = 1U << 0;
 inline constexpr uint32_t kDekoInvalidateShader = 1U << 1;
 inline constexpr uint32_t kDekoInvalidateDescriptors = 1U << 2;
+inline constexpr uint32_t kDekoInvalidateZcull = 1U << 3;
 inline constexpr uint32_t kDekoInvalidateL2Cache = 1U << 4;
 
 // Default invalidation flags for mid-frame texture/LUT uploads and descriptor
@@ -1942,6 +1943,299 @@ constexpr uint64_t kEarlyTailLightFrameBusyCeilingNs = 15'400'000ULL;
     }
     const std::string_view trimmed = TrimAsciiWhitespace(text);
     return trimmed.empty() || trimmed.front() != '0';
+}
+
+// config/deko3d_zcull: on by default on the main graphics queue now that all
+// Maxwell GM20B ZCULL invalidation invariants are tracked per draw/clear;
+// "0" disables hardware ZCULL as a clean kill-switch.
+[[nodiscard]] constexpr bool ResolveDeko3dZcull(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    const std::string_view trimmed = TrimAsciiWhitespace(text);
+    return trimmed.empty() || trimmed.front() != '0';
+}
+
+// ---- hardware ZCULL state machine (Maxwell GM20B) --------------------------
+
+// Maps a DkCompareOp (1..8) to its ZCULL monotonic compare direction:
+//   -1 for Less(2) / Lequal(4)
+//   +1 for Greater(5) / Gequal(7)
+//    0 for Never(1) / Equal(3) / NotEqual(6) / Always(8)
+[[nodiscard]] constexpr int8_t PicaZcullCompareDirection(uint8_t dkCompareOp) noexcept {
+    if (dkCompareOp == 2U || dkCompareOp == 4U) {
+        return -1;
+    }
+    if (dkCompareOp == 5U || dkCompareOp == 7U) {
+        return 1;
+    }
+    return 0;
+}
+
+struct PicaZcullDrawInfo {
+    bool ZcullEnabled = false;
+    bool HasBoundDepth = false;
+    uint64_t DepthImageId = 0U;
+    bool DepthIsMsaa = false;
+    bool DepthTestEnabled = false;
+    bool DepthWriteEnabled = false;
+    uint8_t DkDepthCompareOp = 8U; // DkCompareOp_Always
+    bool ShaderWritesFragDepth = false;
+    bool StencilEnabled = false;
+    uint8_t StencilWriteMask = 0U;
+    bool StencilFailOrDepthFailModifies = false;
+};
+
+struct PicaZcullDrawActions {
+    bool InvalidateBefore = false;
+    bool InvalidateAfter = false;
+
+    bool operator==(const PicaZcullDrawActions&) const = default;
+};
+
+// Pure per-frame Maxwell GM20B ZCULL hazard tracker.
+// Enforces all safety invariants without ever invalidating on depth_bias
+// changes (preserving ZCULL coherence immediately after depth prepass):
+//   1. Binding a different depth image view (including 1x<->MSAA switches and
+//      recreated images after dock/scale change) that was not immediately
+//      full-cleared invalidates ZCULL before the draw.
+//   2. Any depth write with Always (!depthTest && depthWrite -> Always),
+//      NotEqual, or opposite compare direction invalidates ZCULL after the
+//      draw; any compare direction flip (<0 <-> >0) invalidates before.
+//   3. Draws whose fragment shader writes gl_FragDepth (including all uber
+//      programs) or whose stencil state has writeMask != 0 with
+//      Fail != Keep || DepthFail != Keep invalidate both before and after.
+//   4. Depth MSAA resolve, depth blit/upload, scissored/partial depth clear,
+//      or mid-range (non-0.0/1.0) depth clear invalidate cleanly; full-alloc
+//      extremal clears reset CompareDir to 0 without an extra barrier.
+struct PicaZcullTracker {
+    uint64_t LastDepthImageId = 0U;
+    bool LastDepthIsMsaa = false;
+    int8_t LastCompareDir = 0;
+    bool PendingInvalidate = false;
+    bool InvalidatedForCurrentDraw = false;
+
+    constexpr void ResetFrame() noexcept {
+        LastDepthImageId = 0U;
+        LastDepthIsMsaa = false;
+        LastCompareDir = 0;
+        PendingInvalidate = false;
+        InvalidatedForCurrentDraw = false;
+    }
+
+    // Called after a depth clear is recorded on (imageId, isMsaa). Returns
+    // true if the caller must emit DkBarrier_None + DkInvalidateFlags_Zcull
+    // immediately after the clear (scissored/partial clear or mid-range clear).
+    [[nodiscard]] constexpr bool OnDepthClear(bool zcullEnabled, uint64_t imageId, bool isMsaa,
+                                              bool isFullAlloc, float clearDepthValue) noexcept {
+        LastDepthImageId = imageId;
+        LastDepthIsMsaa = isMsaa;
+        LastCompareDir = 0;
+        InvalidatedForCurrentDraw = false;
+        if (!zcullEnabled) {
+            PendingInvalidate = false;
+            return false;
+        }
+        const bool extremal = (clearDepthValue == 0.0F || clearDepthValue == 1.0F);
+        if (isFullAlloc && extremal) {
+            PendingInvalidate = false;
+            return false;
+        }
+        PendingInvalidate = false;
+        return true;
+    }
+
+    // Called after a depth MSAA resolve, depth blit, or depth upload.
+    // If alreadyInvalidatedByBarrier is true, the caller already folded
+    // DkInvalidateFlags_Zcull into its post-pass barrier.
+    constexpr void OnDepthResolveOrExternalWrite(bool alreadyInvalidatedByBarrier) noexcept {
+        LastDepthImageId = 0U;
+        LastDepthIsMsaa = false;
+        LastCompareDir = 0;
+        PendingInvalidate = !alreadyInvalidatedByBarrier;
+        InvalidatedForCurrentDraw = false;
+    }
+
+    [[nodiscard]] constexpr PicaZcullDrawActions PrepareDraw(const PicaZcullDrawInfo& info) noexcept {
+        InvalidatedForCurrentDraw = false;
+        if (!info.ZcullEnabled || !info.HasBoundDepth || info.DepthImageId == 0U) {
+            return {};
+        }
+        if (!info.DepthTestEnabled && !info.DepthWriteEnabled && !info.StencilEnabled) {
+            return {};
+        }
+        bool invBefore = PendingInvalidate;
+        bool invAfter = false;
+
+        const bool depthImageChanged =
+            (LastDepthImageId != info.DepthImageId) || (LastDepthIsMsaa != info.DepthIsMsaa);
+        if (depthImageChanged) {
+            invBefore = true;
+            LastCompareDir = 0;
+        }
+
+        const uint8_t effCompareOp = info.DepthTestEnabled ? info.DkDepthCompareOp : 8U;
+        const int8_t dir = PicaZcullCompareDirection(effCompareOp);
+        const bool compareFlipped = (dir != 0 && LastCompareDir != 0 && dir != LastCompareDir);
+        if (compareFlipped) {
+            invBefore = true;
+        }
+
+        const bool stencilUnsafe =
+            info.StencilEnabled && info.StencilWriteMask != 0U && info.StencilFailOrDepthFailModifies;
+        if (info.ShaderWritesFragDepth || stencilUnsafe) {
+            invBefore = true;
+            invAfter = true;
+        }
+
+        if (info.DepthWriteEnabled) {
+            const bool writeBreaksZcull =
+                !info.DepthTestEnabled || effCompareOp == 8U /* Always */ ||
+                effCompareOp == 6U /* NotEqual */ || compareFlipped;
+            if (writeBreaksZcull) {
+                invAfter = true;
+            }
+        }
+
+        LastDepthImageId = info.DepthImageId;
+        LastDepthIsMsaa = info.DepthIsMsaa;
+        PendingInvalidate = false;
+        InvalidatedForCurrentDraw = invBefore;
+        if (invAfter) {
+            LastCompareDir = 0;
+        } else if (dir != 0) {
+            LastCompareDir = dir;
+        }
+        return {invBefore, invAfter};
+    }
+};
+
+// ---- safe in-range affine depth_scale / depth_offset viewport folding ------
+
+struct PicaViewportDepthPlan {
+    bool Folded = false;
+    float Near = 0.0F;
+    float Far = 1.0F;
+
+    bool operator==(const PicaViewportDepthPlan&) const = default;
+};
+
+// Folds PICA affine Z-buffer transform (pica_depth = -u * depthRange + nearPlane,
+// u = -z/w in [0, 1]) into DkViewport::near = nearPlane, far = nearPlane - depthRange
+// strictly when:
+//   1. zBuffering is true (never W-buffering) and fragmentOperationMode != 3
+//   2. Default (-1.0, 0.0) always folds to [0, 1] (bit-identical to gl_FragCoord.z)
+//   3. Non-default folds ONLY when allowNonDefaultFold is true, !fogEnabled,
+//      !usesBeforeDepthHook, and both near and far are finite and in [0.0, 1.0].
+[[nodiscard]] inline PicaViewportDepthPlan PlanPicaViewportDepth(
+    float depthRange, float nearPlane, bool zBuffering, uint8_t fragmentOperationMode,
+    bool fogEnabled, bool usesBeforeDepthHook, bool allowNonDefaultFold) noexcept {
+    if (fragmentOperationMode == 3U || !zBuffering) {
+        return {false, 0.0F, 1.0F};
+    }
+    if (depthRange == -1.0F && nearPlane == 0.0F) {
+        return {true, 0.0F, 1.0F};
+    }
+    if (!allowNonDefaultFold || fogEnabled || usesBeforeDepthHook) {
+        return {false, 0.0F, 1.0F};
+    }
+    if (!std::isfinite(depthRange) || !std::isfinite(nearPlane)) {
+        return {false, 0.0F, 1.0F};
+    }
+    const float nearZ = nearPlane;
+    const float farZ = nearPlane - depthRange;
+    if (!std::isfinite(farZ) || nearZ < 0.0F || nearZ > 1.0F || farZ < 0.0F || farZ > 1.0F) {
+        return {false, 0.0F, 1.0F};
+    }
+    return {true, nearZ, farZ};
+}
+
+// ---- exact 256-entry ROP alpha-test threshold table & planner --------------
+
+// Builds the exact IEEE-754 float32 threshold table where table[0] = 0.0F and
+// for every k in 1..255, table[k] is the smallest float32 t >= 0.0F such that
+// static_cast<int>(t * 255.0F) >= k. Avoids fl(fl(k / 255.0F) * 255.0F) < k
+// truncation errors that naive k / 255.0F suffers from.
+[[nodiscard]] inline const std::array<float, 256>& PicaRopAlphaThresholdTable() noexcept {
+    static const std::array<float, 256> kTable = []() noexcept {
+        std::array<float, 256> table{};
+        table[0] = 0.0F;
+        for (uint32_t k = 1U; k < 256U; ++k) {
+            float t = static_cast<float>(k) / 255.0F;
+            while (static_cast<int>(t * 255.0F) < static_cast<int>(k)) {
+                t = std::nextafterf(t, 2.0F);
+            }
+            while (t > 0.0F) {
+                const float prev = std::nextafterf(t, 0.0F);
+                if (static_cast<int>(prev * 255.0F) >= static_cast<int>(k)) {
+                    t = prev;
+                } else {
+                    break;
+                }
+            }
+            table[k] = t;
+        }
+        return table;
+    }();
+    return kTable;
+}
+
+struct PicaRopAlphaTestPlan {
+    bool HandledByRop = false;
+    uint8_t DkAlphaCompareOp = 8U; // DkCompareOp_Always
+    float AlphaRef = 0.0F;
+};
+
+// Plans Maxwell fixed-function ROP alpha testing for read-only-Z/S draws whose
+// fragment shader omitted `discard;` in favor of `early_fragment_tests`.
+// When shaderHasNoDiscard is false (e.g. depth/stencil-writing cutout, legacy
+// v7/v8 shader, or uber fallback), leaves ROP alpha test to alphaZeroDrop only.
+[[nodiscard]] inline PicaRopAlphaTestPlan PlanPicaRopAlphaTest(
+    bool shaderHasNoDiscard, bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare,
+    uint8_t alphaReference, bool depthWriteEnabled, bool stencilWrites, uint8_t fragmentOperationMode,
+    bool alphaZeroDropActive, bool postModifiesAlpha = false, bool glyphOutlineActive = false) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    const auto fallbackAlphaZero = [&]() noexcept -> PicaRopAlphaTestPlan {
+        if (alphaZeroDropActive) {
+            return {false, 5U /* DkCompareOp_Greater */, 0.0F};
+        }
+        return {false, 8U /* DkCompareOp_Always */, 0.0F};
+    };
+    if (!shaderHasNoDiscard || !alphaTestEnabled || depthWriteEnabled || stencilWrites ||
+        fragmentOperationMode != 0U || postModifiesAlpha || glyphOutlineActive) {
+        return fallbackAlphaZero();
+    }
+    const bool isLessOrLequal = alphaCompare == C::Less || alphaCompare == C::LessOrEqual;
+    const bool isSupportedOp =
+        isLessOrLequal || alphaCompare == C::Greater || alphaCompare == C::GreaterOrEqual;
+    if (!isSupportedOp || (alphaZeroDropActive && isLessOrLequal)) {
+        return fallbackAlphaZero();
+    }
+    const auto& table = PicaRopAlphaThresholdTable();
+    switch (alphaCompare) {
+        case C::Greater:
+            if (alphaReference == 255U) {
+                return {true, 1U /* DkCompareOp_Never */, 0.0F};
+            }
+            return {true, 7U /* DkCompareOp_Gequal */, table[static_cast<size_t>(alphaReference) + 1U]};
+        case C::GreaterOrEqual:
+            if (alphaReference == 0U) {
+                return {true, alphaZeroDropActive ? uint8_t{5U} : uint8_t{8U}, 0.0F};
+            }
+            return {true, 7U /* DkCompareOp_Gequal */, table[alphaReference]};
+        case C::Less:
+            if (alphaReference == 0U) {
+                return {true, 1U /* DkCompareOp_Never */, 0.0F};
+            }
+            return {true, 2U /* DkCompareOp_Less */, table[alphaReference]};
+        case C::LessOrEqual:
+            if (alphaReference == 255U) {
+                return {true, 8U /* DkCompareOp_Always */, 0.0F};
+            }
+            return {true, 2U /* DkCompareOp_Less */, table[static_cast<size_t>(alphaReference) + 1U]};
+        default:
+            return fallbackAlphaZero();
+    }
 }
 
 // ---- early submit and the scene's GPU marks -------------------------------

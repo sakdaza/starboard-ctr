@@ -501,21 +501,23 @@ void RunSyntheticTests() {
 
     // 7. Host extraction emits both v6 and canonicalized VS variants for normquat
     //    vertex shaders (deduped to 1 when no normquat semantics are output),
-    //    keeps kSwitchShaderPrecompileRecipeVersion at 8U for fresh/v8 Maxwell
-    //    fast-math packs, NEVER invalidates existing recipe 2..7 user packs
-    //    into a 300s blocking boot wait, aligns runtime v7/v8 fast-math dialect
+    //    keeps kSwitchShaderPrecompileRecipeVersion at 9U for fresh/v9 Maxwell
+    //    fast-math packs, NEVER invalidates existing recipe 2..8 user packs
+    //    into a 300s blocking boot wait, aligns runtime v7/v8/v9 fast-math dialect
     //    to the on-disk pack, and caps any update recompile at <= 15s.
     {
-        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 8U,
-                "kSwitchShaderPrecompileRecipeVersion must be 8U");
+        Require(Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion == 9U &&
+                    Sm3dlNativeGame::kSwitchShaderPrecompileFastV8RecipeVersion == 8U &&
+                    Sm3dlNativeGame::kSwitchShaderPrecompileFastV9RecipeVersion == 9U,
+                "kSwitchShaderPrecompileRecipeVersion must be 9U");
         Require(Sm3dlNativeGame::kSwitchShaderPrecompileFastCodegenMinVersion == 2U &&
                     Sm3dlNativeGame::kSwitchShaderPrecompileMinCompatibleRecipeVersion == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(6U, true) == 6U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 8U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 8U &&
-                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(9U, true, true) == 9U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, true, true) == 9U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, true, true) == 9U &&
+                    Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(10U, true, true) == 10U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(2U, false) == 2U &&
                     Sm3dlNativeGame::EffectiveMinCompatibleShaderRecipeVersion(0U, false) == 2U,
                 "EffectiveMinCompatibleShaderRecipeVersion must preserve recipe >= 2 compatibility by default");
@@ -567,13 +569,24 @@ void RunSyntheticTests() {
                     !Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 6U) &&
                     !Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 0U) &&
                     Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 8U) &&
+                    Sm3dlNativeGame::ResolveFastMathV8Mode(true, true, 9U) &&
                     Sm3dlNativeGame::ResolveFastMathV8Mode(true, false, 0U) &&
                     !Sm3dlNativeGame::ResolveFastMathV8Mode(false, false, 0U) &&
                     Sm3dlNativeGame::ResolveFastMathV8Mode(
                         true, true, 6U, Sm3dlNativeGame::FastMathV8Override::ForceV8) &&
                     !Sm3dlNativeGame::ResolveFastMathV8Mode(
                         true, true, 8U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
-                "ResolveFastMathV8Mode must match existing pre-v8 packs to legacy v7 dialect and fresh/v8 packs to v8");
+                "ResolveFastMathV8Mode must match existing pre-v8 packs to legacy v7 dialect and fresh/v8+ packs to v8+");
+        Require(!Sm3dlNativeGame::ResolveFastMathV9Mode(true, true, 6U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV9Mode(true, true, 8U) &&
+                    Sm3dlNativeGame::ResolveFastMathV9Mode(true, true, 9U) &&
+                    Sm3dlNativeGame::ResolveFastMathV9Mode(true, false, 0U) &&
+                    !Sm3dlNativeGame::ResolveFastMathV9Mode(false, false, 0U) &&
+                    Sm3dlNativeGame::ResolveFastMathV9Mode(
+                        true, true, 8U, Sm3dlNativeGame::FastMathV8Override::ForceV8) &&
+                    !Sm3dlNativeGame::ResolveFastMathV9Mode(
+                        true, true, 9U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
+                "ResolveFastMathV9Mode must keep existing recipe=8 packs on v8 dialect and fresh/v9 packs on v9");
 
         // Regression guard: ANY update precompile when an existing pack is present
         // MUST be hard-capped at <= 15s (well under the 20s user ceiling), while
@@ -833,13 +846,13 @@ void RunSyntheticTests() {
             using Sm3dlNativeGame::FastMathV8Override;
             using Sm3dlNativeGame::ShouldStartBackgroundV8Upgrade;
 
-            // (a) Trigger matrix: recipe 2..7 only, no-op on recipe 8 or disabled modes.
-            for (uint32_t r = 2U; r <= 7U; ++r) {
+            // (a) Trigger matrix: recipe 2..8 upgrade to recipe=9; no-op on recipe 9 or disabled modes.
+            for (uint32_t r = 2U; r <= 8U; ++r) {
                 Require(ShouldStartBackgroundV8Upgrade(true, true, true, true, true, r, FastMathV8Override::Auto),
-                        "background v8 upgrade must trigger for recipe 2..7 fast-math packs");
+                        "background upgrade must trigger for recipe 2..8 fast-math packs");
             }
-            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 8U, FastMathV8Override::Auto),
-                    "background v8 upgrade must be a no-op when already on recipe=8");
+            Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 9U, FastMathV8Override::Auto),
+                    "background upgrade must be a no-op when already on recipe=9");
             Require(!ShouldStartBackgroundV8Upgrade(true, true, true, true, true, 1U, FastMathV8Override::Auto),
                     "background v8 upgrade must not trigger below min compatible recipe");
             Require(!ShouldStartBackgroundV8Upgrade(false, true, true, true, true, 6U, FastMathV8Override::Auto),
@@ -1121,8 +1134,92 @@ void RunSyntheticTests() {
                 Require(idx.Parse(std::move(packBytes), &parseErr),
                         ("swapped v8 DKP1 pack failed validation: " + parseErr).c_str());
                 Require(idx.Count() == phase2Stats.TotalJobs && idx.Count() > 20U,
-                        "swapped v8 DKP1 pack must contain all compiled v8 shaders");
+                        "swapped v9 DKP1 pack must contain all compiled v9 shaders");
             }
+        }
+
+        // 8. Generic external captured fragment-state seeding (--extra-fragment-states)
+        //    and canonical register formatting round-trip.
+        {
+            Sm3dlNativeGame::ExtraFragmentStateRecord rec;
+            Require(!Sm3dlNativeGame::ParseExtraFragmentStateLine("   # comment only", rec) &&
+                        !Sm3dlNativeGame::ParseExtraFragmentStateLine("   ", rec) &&
+                        !Sm3dlNativeGame::ParseExtraFragmentStateLine("bad_token_without_eq second", rec),
+                    "ParseExtraFragmentStateLine must ignore comments/blank lines and reject malformed lines");
+
+            Require(Sm3dlNativeGame::ParseExtraFragmentStateLine(
+                        "42 080=1 0c0=0f3e0f3e 0c1=00000010 0c2=00040008 104=00008061 weight=25 color_mask=0x7 depth_write=0",
+                        rec),
+                    "ParseExtraFragmentStateLine must parse labeled register + metadata lines");
+            Require(rec.Weight == 25U && rec.ColorWriteMask == 0x07U && !rec.DepthWriteEnabled,
+                    "ParseExtraFragmentStateLine must decode weight, color_mask, and depth_write");
+
+            auto samplePkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            samplePkt->Registers[0x080U] = 0x3U;
+            samplePkt->Registers[0x0C0U] = 0x0F430F43U;
+            samplePkt->Registers[0x0C2U] = 0x00010008U;
+            samplePkt->Registers[0x104U] = 0x00004061U;
+            for (uint16_t base : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                  uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                samplePkt->Registers[base] = 0x0FFF0FFFU;
+            }
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState sampleSt{};
+            sampleSt.Textures[0].Enabled = true;
+            sampleSt.Textures[1].Enabled = true;
+            sampleSt.OutputMerger.ColorWriteMask = 0x07U;
+            sampleSt.Framebuffer.ColorFormat = 1U;
+            sampleSt.OutputMerger.Depth.WriteEnabled = false;
+            const std::string formatted =
+                Sm3dlNativeGame::FormatSm3dlPicaFragmentStateRegs(*samplePkt, sampleSt);
+            Sm3dlNativeGame::ExtraFragmentStateRecord roundTrip;
+            Require(Sm3dlNativeGame::ParseExtraFragmentStateLine(formatted, roundTrip) &&
+                        roundTrip.ColorWriteMask == 0x07U &&
+                        roundTrip.ColorFormat == 1U &&
+                        !roundTrip.DepthWriteEnabled,
+                    "FormatSm3dlPicaFragmentStateRegs must round-trip cleanly through ParseExtraFragmentStateLine");
+
+            const std::filesystem::path extraPath = tmpDir / "extra_fragment_states.txt";
+            {
+                std::ofstream ef(extraPath, std::ios::trunc);
+                ef << "# Generic captured fragment state seed\n"
+                   << "seed_0 " << formatted << " weight=33\n";
+            }
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> seededJobs;
+            Sm3dlNativeGame::StaticPrecompileExtractionStats seededStats;
+            Sm3dlNativeGame::StaticPrecompileExtractOptions seededOpts;
+            seededOpts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV9;
+            seededOpts.ExtraFragmentStatesPath = extraPath;
+            std::string seededErr;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        cmbDir, {}, seededJobs, seededOpts, &seededStats, &seededErr),
+                    ("ExtractStaticSm3dlShadersWithOptions with ExtraFragmentStatesPath failed: " + seededErr).c_str());
+            Require(seededStats.ExtraFragmentStatesSeeded == 1U,
+                    "ExtraFragmentStatesSeeded must report seeded state count");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader expectedFs;
+            sampleSt.Viewport.ZBuffering = true;
+            sampleSt.Viewport.DepthRange = -1.0F;
+            sampleSt.Viewport.NearPlane = 0.0F;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *samplePkt, sampleSt, expectedFs, &seededErr,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::OfflineSource,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV9),
+                    ("expected seeded shader gen failed: " + seededErr).c_str());
+            std::string expectedGl43;
+            Require(Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(expectedFs.Source, expectedGl43, &seededErr),
+                    "TranslatePicaShaderToOpenGl43 failed for expected seeded shader");
+            const uint64_t expectedKey =
+                Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, expectedGl43);
+            bool foundSeededKey = false;
+            for (const auto& j : seededJobs) {
+                if (j.Stage == Fast::Deko3d::ShaderStage::Fragment && j.Key == expectedKey) {
+                    foundSeededKey = true;
+                    break;
+                }
+            }
+            Require(foundSeededKey,
+                    "seeded extra fragment state key must be present in extracted v9 job list");
         }
     }
 

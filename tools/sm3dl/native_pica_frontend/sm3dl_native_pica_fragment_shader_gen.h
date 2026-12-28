@@ -27,6 +27,7 @@ enum class Sm3dlPicaFastMathDialect : uint8_t {
     ForceFastV7 = 1,
     ForceFastV8 = 2,
     ForceExact = 3,
+    ForceFastV9 = 4,
 };
 
 struct Sm3dlPicaFragmentUniformState {
@@ -122,10 +123,37 @@ struct Sm3dlPicaGeneratedFragmentShader {
 bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state,
                                          Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized);
 
-uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
+// True when a specialized program's affine PICA Z-buffer depth can be folded
+// into hardware viewport near/far (either default scale=-1, offset=0, or
+// non-default in-range [0, 1] without fog or BeforeDepth hook).
+bool Sm3dlPicaFragmentDepthCanFoldToViewport(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized,
+    bool usesBeforeDepthHook = false);
+
+// True when a specialized opaque draw's final output alpha cannot be observed
+// by alpha test, blending, alphaZeroDrop, glyph outline, or the color target,
+// allowing dead alpha TEV stages to be pruned cleanly.
+bool Sm3dlPicaFragmentOutputAlphaDead(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
     Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized);
+
+// True when a specialized read-only-Z/S alpha-tested draw can run fixed-function
+// ROP alpha testing with an exact 256-entry threshold table instead of shader
+// `discard;`, keeping hardware Early-Z active.
+bool Sm3dlPicaCanUseRopAlphaTest(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized,
+    bool postModifiesAlpha = false);
+
+uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode = Sm3dlPicaTevMode::Specialized,
+    Sm3dlPicaFastMathDialect dialect = Sm3dlPicaFastMathDialect::GlobalDefault);
 
 void PopulateSm3dlPicaFragmentUniformState(
     const Sm3dlPicaDrawPacket& packet,

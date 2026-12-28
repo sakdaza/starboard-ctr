@@ -53,6 +53,10 @@ inline std::atomic<bool>& ActiveFragmentFastMathV8Flag() noexcept {
     static std::atomic<bool> flag{true};
     return flag;
 }
+inline std::atomic<bool>& ActiveFragmentFastMathV9Flag() noexcept {
+    static std::atomic<bool> flag{true};
+    return flag;
+}
 } // namespace detail
 
 inline void SetActiveFragmentFastMathV8(bool enabled) noexcept {
@@ -61,6 +65,14 @@ inline void SetActiveFragmentFastMathV8(bool enabled) noexcept {
 
 [[nodiscard]] inline bool ActiveFragmentFastMathV8() noexcept {
     return detail::ActiveFragmentFastMathV8Flag().load(std::memory_order_acquire);
+}
+
+inline void SetActiveFragmentFastMathV9(bool enabled) noexcept {
+    detail::ActiveFragmentFastMathV9Flag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool ActiveFragmentFastMathV9() noexcept {
+    return detail::ActiveFragmentFastMathV9Flag().load(std::memory_order_acquire);
 }
 
 #if defined(__SWITCH__)
@@ -451,6 +463,7 @@ inline constexpr uint16_t kShaderDialectFastMath = 1U << 0U;
 inline constexpr uint16_t kShaderDialectFastMathV8 = 1U << 1U;
 inline constexpr uint16_t kShaderDialectParametric = 1U << 2U;
 inline constexpr uint16_t kShaderDialectCanonicalizeNormquat = 1U << 3U;
+inline constexpr uint16_t kShaderDialectFastMathV9 = 1U << 4U;
 
 inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
 inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;
@@ -477,8 +490,10 @@ inline constexpr uint8_t kShaderStageFlagPlainNoSideEffect =
     return flags;
 }
 
-[[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8) noexcept {
-    return (fastMath ? 1U : 0U) | ((fastMath && fastMathV8) ? 2U : 0U);
+[[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8,
+                                                                     bool fastMathV9 = false) noexcept {
+    return (fastMath ? 1U : 0U) | ((fastMath && fastMathV8) ? 2U : 0U) |
+           ((fastMath && fastMathV8 && fastMathV9) ? 4U : 0U);
 }
 
 [[nodiscard]] inline uint64_t HashShaderStateUamIdentity(std::string_view uamIdentity) noexcept {
@@ -592,7 +607,7 @@ class ShaderStateMapCache {
     }
 
     [[nodiscard]] std::vector<uint8_t> Serialize(std::string_view uamIdentity, bool fastMath, bool fastMathV8,
-                                                 uint32_t packCount) const {
+                                                 uint32_t packCount, bool fastMathV9 = false) const {
         std::vector<ShaderStateMapDiskEntry> rows;
         rows.reserve(mEntries.size());
         for (const auto& [k, v] : mEntries) {
@@ -612,7 +627,7 @@ class ShaderStateMapCache {
         ShaderStateMapHeader hdr{};
         hdr.Magic = kShaderStateMapMagic;
         hdr.Version = kShaderStateMapVersion;
-        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8);
+        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8, fastMathV9);
         hdr.PackCount = packCount;
         hdr.UamIdentityHash = HashShaderStateUamIdentity(uamIdentity);
         hdr.EntryCount = static_cast<uint32_t>(rows.size());
@@ -624,7 +639,7 @@ class ShaderStateMapCache {
     }
 
     bool Deserialize(std::span<const uint8_t> bytes, std::string_view expectedUamIdentity, bool expectedFastMath,
-                     bool expectedFastMathV8, uint32_t expectedPackCount) {
+                     bool expectedFastMathV8, uint32_t expectedPackCount, bool expectedFastMathV9 = false) {
         mEntries.clear();
         if (bytes.size() < sizeof(ShaderStateMapHeader)) {
             return false;
@@ -632,7 +647,8 @@ class ShaderStateMapCache {
         ShaderStateMapHeader hdr{};
         std::memcpy(&hdr, bytes.data(), sizeof(hdr));
         if (hdr.Magic != kShaderStateMapMagic || hdr.Version != kShaderStateMapVersion ||
-            hdr.DialectHeaderFlags != EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8) ||
+            hdr.DialectHeaderFlags !=
+                EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8, expectedFastMathV9) ||
             hdr.PackCount != expectedPackCount ||
             hdr.UamIdentityHash != HashShaderStateUamIdentity(expectedUamIdentity) ||
             hdr.EntryCount > kMaxEntries) {

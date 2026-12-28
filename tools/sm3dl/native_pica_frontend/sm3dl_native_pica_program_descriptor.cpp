@@ -3,6 +3,7 @@
 #include "sm3dl_native_pica_fragment_lighting_gen.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
 #include "sm3dl_native_pica_proctex.h"
+#include "sm3dl_native_pica_tev_expressions.h"
 #include "fast/sm3dl/pica_fragment_lighting.h"
 
 #include <atomic>
@@ -237,8 +238,20 @@ uint64_t BuildFragmentProgramId(const Sm3dlPicaDrawPacket& packet,
             hash.AppendWords(packet.ProcTexLuts.ColorDifference.Values());
         }
     }
+    const bool fastMathV9 = TevExpressions::FragmentFastMathV9();
+    const bool useFoldedHw =
+        fastMathV9 && TevExpressions::FragmentDeko3dHwFeaturesEnabled();
+    const bool ropAlphaTestHandled =
+        useFoldedHw && Sm3dlPicaCanUseRopAlphaTest(packet, state);
+    const bool rasterDepth =
+        useFoldedHw ? Sm3dlPicaFragmentDepthCanFoldToViewport(packet, state)
+                    : Sm3dlPicaFragmentDepthIsRasterDepth(state);
+    const bool deadOpaqueAlpha =
+        fastMathV9 && Sm3dlPicaFragmentOutputAlphaDead(packet, state);
+
     hash.AppendU32(packet.Registers[0x0E0U]);
-    hash.AppendU32(packet.Registers[0x104U] & 0x00000071U);
+    hash.AppendU32((packet.Registers[0x104U] & 0x00000071U) |
+                   (ropAlphaTestHandled ? (1U << 8U) : 0U));
     hash.AppendU32(packet.Registers[0x100U] & 3U);
 
     for (const uint16_t base : kTevStageBases) {
@@ -260,11 +273,12 @@ uint64_t BuildFragmentProgramId(const Sm3dlPicaDrawPacket& packet,
     for (uint16_t light = 0; light < 8U; ++light) {
         hash.AppendU32(packet.Registers[0x140U + light * 0x10U + 9U]);
     }
-    // Z-buffered depth with scale -1 and offset 0 is left to fixed function by
-    // the specialized program (another program than the explicit depth form),
-    // as its shader state key records. Only then, so other identities remain.
-    if (Sm3dlPicaFragmentDepthIsRasterDepth(state))
+    // Z-buffered depth folded to fixed function is another program than the
+    // explicit depth form, as its shader state key records.
+    if (rasterDepth)
         hash.AppendU32(0x5A524153U);
+    if (deadOpaqueAlpha)
+        hash.AppendU32(0x44454141U);
     return hash.Finish();
 }
 

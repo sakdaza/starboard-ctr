@@ -187,6 +187,11 @@ struct PicaDepthTarget {
     DkMemBlock Memory = nullptr;
     DkImage DepthStencil{};
     DkImageView DepthView{};
+    // Monotonic per-allocation image identifiers (1x and MSAA distinct) so
+    // hardware ZCULL tracking detects 1x<->MSAA switches and dock/scale
+    // recreations even when memory addresses are reused.
+    uint64_t ImageId = 0U;
+    uint64_t MsaaImageId = 0U;
     PicaTargetExtent Alloc;
     // Active DRS sub-rectangle synced from the paired color target (0 = full Alloc).
     uint32_t ActiveWidth = 0;

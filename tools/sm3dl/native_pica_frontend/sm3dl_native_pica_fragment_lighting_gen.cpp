@@ -409,7 +409,8 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              std::string *error,
                                              Sm3dlPicaShaderBuildPurpose purpose,
                                              bool parametric,
-                                             bool fastMath) {
+                                             bool fastMath,
+                                             Sm3dlPicaFragmentLightingLiveness liveness) {
   declarations.clear();
   mainBody.clear();
   if (!Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers)) {
@@ -506,15 +507,79 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   const bool greenEnabled = prog.Luts[5][3] != 0.0F;
   const bool redEnabled = prog.Luts[6][3] != 0.0F;
 
+  const bool pruneLiveness = fastMath && !liveness.All();
+  const bool needPrimaryRgb = !pruneLiveness || liveness.PrimaryRgb;
+  const bool needPrimaryAlpha = !pruneLiveness || liveness.PrimaryAlpha;
+  const bool needSecondaryRgb = !pruneLiveness || liveness.SecondaryRgb;
+  const bool needSecondaryAlpha = !pruneLiveness || liveness.SecondaryAlpha;
+
+  const bool fresnelWritesPrimaryAlpha = (fresnelSel & 1U) != 0U && needPrimaryAlpha;
+  const bool fresnelWritesSecondaryAlpha = (fresnelSel & 2U) != 0U && needSecondaryAlpha;
+  const bool fresnelActive =
+      fresnelEnabled && (fresnelWritesPrimaryAlpha || fresnelWritesSecondaryAlpha);
+  const bool shadowAlphaActive =
+      shadowAlpha && (fresnelWritesPrimaryAlpha || fresnelWritesSecondaryAlpha);
+
+  const bool activeD0 = d0Enabled && needSecondaryRgb;
+  const bool activeD1 = d1Enabled && needSecondaryRgb;
+  const bool activeBlue = blueEnabled && needSecondaryRgb;
+  const bool activeGreen = greenEnabled && needSecondaryRgb;
+  const bool activeRed = redEnabled && needSecondaryRgb;
+
+  const bool needLightLoop =
+      lightCount > 0U && (needPrimaryRgb || needSecondaryRgb || fresnelActive);
+  const uint32_t firstSlot =
+      (pruneLiveness && !needPrimaryRgb && !needSecondaryRgb && fresnelActive)
+          ? (lightCount - 1U)
+          : 0U;
+  const uint32_t endSlot = needLightLoop ? lightCount : 0U;
+
   bool anySpot = false;
   bool anyDist = false;
   bool anyShadowLight = false;
-  for (uint32_t slot = 0U; slot < lightCount; ++slot) {
+  bool anyNeedView = !pruneLiveness;
+  bool anyNeedNormal = !pruneLiveness;
+  uint32_t activeSlotInputUnion = 0U;
+  for (uint32_t slot = firstSlot; slot < endSlot; ++slot) {
     const uint32_t lf = prog.Lights[slot][1];
-    anySpot |= (lf & 32U) != 0U;
-    anyDist |= (lf & 64U) != 0U;
-    anyShadowLight |= (lf & 16U) != 0U;
+    const bool isLastSlot = (slot + 1U == lightCount);
+    const bool slotSpot = (needPrimaryRgb || needSecondaryRgb) && ((lf & 32U) != 0U);
+    const bool slotDist = (needPrimaryRgb || needSecondaryRgb) && ((lf & 64U) != 0U);
+    const bool slotGeo0 = needSecondaryRgb && ((lf & 4U) != 0U);
+    const bool slotGeo1 = needSecondaryRgb && ((lf & 8U) != 0U);
+    const bool slotShadow =
+        (lf & 16U) != 0U &&
+        ((needPrimaryRgb && shadowPrimary) || (needSecondaryRgb && shadowSecondary));
+    anySpot |= slotSpot;
+    anyDist |= slotDist;
+    anyShadowLight |= slotShadow;
+
+    uint32_t smask = 0U;
+    const auto addSm = [&](size_t s, bool en) {
+      if (!en) return;
+      const uint32_t inp = static_cast<uint32_t>(prog.Luts[s][0]);
+      if (inp < 8U) smask |= (1U << inp);
+    };
+    addSm(0U, activeD0);
+    addSm(1U, activeD1);
+    addSm(2U, slotSpot);
+    addSm(3U, isLastSlot && fresnelActive);
+    addSm(4U, activeBlue);
+    addSm(5U, activeGreen);
+    addSm(6U, activeRed);
+    activeSlotInputUnion |= smask;
+
+    const bool slotNeedHNorm = (smask & ((1U << 0U) | (1U << 1U) | (1U << 5U))) != 0U;
+    const bool slotNeedH = slotGeo0 || slotGeo1 || slotNeedHNorm;
+    const bool slotNeedRawNdotl =
+        needPrimaryRgb || (needSecondaryRgb && clampHighlights) || slotGeo0 || slotGeo1 ||
+        ((smask & (1U << 3U)) != 0U);
+    anyNeedView |= slotNeedH || ((smask & (1U << 1U)) != 0U);
+    anyNeedNormal |=
+        slotNeedRawNdotl || ((smask & ((1U << 0U) | (1U << 2U) | (1U << 5U))) != 0U);
   }
+  anyNeedView |= (activeSlotInputUnion & (1U << 2U)) != 0U;
+  anyNeedNormal |= (activeSlotInputUnion & (1U << 2U)) != 0U;
 
   bool anyUnsignedLut = anyDist;
   bool anySignedLut = false;
@@ -526,20 +591,25 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
     if (prog.Luts[s][1] != 0.0F) anyUnsignedLut = true;
     else anySignedLut = true;
   };
-  noteSampler(0U, d0Enabled && lightCount > 0U);
-  noteSampler(1U, d1Enabled && lightCount > 0U);
+  noteSampler(0U, activeD0 && needLightLoop);
+  noteSampler(1U, activeD1 && needLightLoop);
   noteSampler(2U, anySpot);
-  noteSampler(3U, fresnelEnabled);
-  noteSampler(4U, blueEnabled && lightCount > 0U);
-  noteSampler(5U, greenEnabled && lightCount > 0U);
-  noteSampler(6U, redEnabled && lightCount > 0U);
+  noteSampler(3U, fresnelActive);
+  noteSampler(4U, activeBlue && needLightLoop);
+  noteSampler(5U, activeGreen && needLightLoop);
+  noteSampler(6U, activeRed && needLightLoop);
 
   const bool needTangent = envConfig == 8U && (globalInputMask & (1U << 5U)) != 0U;
   const bool needShadowFactor = shadowFactorEnabled &&
-      (((shadowPrimary || shadowSecondary) && anyShadowLight) || shadowAlpha);
+      (anyShadowLight || shadowAlphaActive);
+  const bool needQuat = anyNeedNormal || needTangent;
+  const bool needBumpNormal = bumpMode == 1U && anyNeedNormal;
+  const bool needBumpTangent = bumpMode == 2U && (!pruneLiveness || needTangent);
 
   if (fastMath) {
-    declarations = LightingFastArithmeticDeclarations(bumpMode == 1U || needTangent);
+    if (!pruneLiveness || needQuat || anyNeedView || needLightLoop) {
+      declarations = LightingFastArithmeticDeclarations(needBumpNormal || needTangent);
+    }
     if (anyUnsignedLut || anySignedLut) {
       declarations += LightingLutLookupDeclarationFast();
       if (anyUnsignedLut) declarations += LightingLutUnsignedDeclarationFast();
@@ -565,13 +635,19 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
 
   PicaShaderSourceBuilder source(4096U);
   if (fastMath) {
-    source << "    vec4 pica_diffuse_sum = vec4(fragment_uniforms.lighting_global_ambient.rgb, 1.0);\n"
-              "    vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+    if (needPrimaryRgb) {
+      source << "    vec4 pica_diffuse_sum = vec4(fragment_uniforms.lighting_global_ambient.rgb, 1.0);\n";
+    } else if (needPrimaryAlpha) {
+      source << "    vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+    }
+    if (needSecondaryRgb || needSecondaryAlpha) {
+      source << "    vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
+    }
   } else {
     source << "    precise vec4 pica_diffuse_sum = vec4(0.0, 0.0, 0.0, 1.0);\n"
               "    precise vec4 pica_specular_sum = vec4(0.0, 0.0, 0.0, 1.0);\n";
   }
-  if (bumpMode == 1U) {
+  if (needBumpNormal) {
     source << "    vec4 pica_bump_sample = " << bumpTextureSample << ";\n"
            << "    " << prec << "vec3 pica_surface_normal = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
     if (recalcBumpZ) {
@@ -581,7 +657,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
   } else if (!fastMath) {
     source << "    vec3 pica_surface_normal = vec3(0.0, 0.0, 1.0);\n";
   }
-  if (bumpMode == 2U) {
+  if (needBumpTangent) {
     source << "    vec4 pica_bump_sample = " << bumpTextureSample << ";\n"
            << "    " << prec << "vec3 pica_surface_tangent = 2.0 * pica_bump_sample.rgb - vec3(1.0);\n";
   } else if (needTangent) {
@@ -595,41 +671,49 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       source << "    vec4 pica_shadow_factor = " << shadowTextureSample << ";\n";
     }
   }
-  source << "    " << prec << "vec4 pica_normal_quaternion = pica_lighting_normalize(pica_normquat);\n";
-  if (fastMath && bumpMode != 1U) {
-    // Direct rotation of (0, 0, 1) by unit quaternion avoids two 3D cross products.
-    source << "    vec3 pica_lighting_normal = vec3("
-              "2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.z + "
-              "pica_normal_quaternion.w * pica_normal_quaternion.y), "
-              "2.0 * (pica_normal_quaternion.y * pica_normal_quaternion.z - "
-              "pica_normal_quaternion.w * pica_normal_quaternion.x), "
-              "1.0 - 2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.x + "
-              "pica_normal_quaternion.y * pica_normal_quaternion.y));\n";
-  } else {
-    source << "    " << prec << "vec3 pica_lighting_normal = pica_quaternion_rotate("
-              "pica_normal_quaternion, pica_surface_normal);\n";
+  if (needQuat) {
+    source << "    " << prec << "vec4 pica_normal_quaternion = pica_lighting_normalize(pica_normquat);\n";
+  }
+  if (anyNeedNormal) {
+    if (fastMath && bumpMode != 1U) {
+      // Direct rotation of (0, 0, 1) by unit quaternion avoids two 3D cross products.
+      source << "    vec3 pica_lighting_normal = vec3("
+                "2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.z + "
+                "pica_normal_quaternion.w * pica_normal_quaternion.y), "
+                "2.0 * (pica_normal_quaternion.y * pica_normal_quaternion.z - "
+                "pica_normal_quaternion.w * pica_normal_quaternion.x), "
+                "1.0 - 2.0 * (pica_normal_quaternion.x * pica_normal_quaternion.x + "
+                "pica_normal_quaternion.y * pica_normal_quaternion.y));\n";
+    } else {
+      source << "    " << prec << "vec3 pica_lighting_normal = pica_quaternion_rotate("
+                "pica_normal_quaternion, pica_surface_normal);\n";
+    }
   }
   if (needTangent) {
     source << "    " << prec << "vec3 pica_lighting_tangent = pica_quaternion_rotate("
               "pica_normal_quaternion, pica_surface_tangent);\n";
   }
-  source << "    vec3 normal = pica_lighting_normal;\n"
-         << "    " << prec << "vec3 pica_normalized_view = pica_lighting_normalize(pica_view);\n";
+  if (anyNeedNormal) {
+    source << "    vec3 normal = pica_lighting_normal;\n";
+  }
+  if (anyNeedView) {
+    source << "    " << prec << "vec3 pica_normalized_view = pica_lighting_normalize(pica_view);\n";
+  }
   if ((globalInputMask & (1U << 2U)) != 0U) {
     source << "    " << prec << "float pica_lut_nv = " << dotFn
            << "(pica_lighting_normal, pica_normalized_view);\n";
   }
 
-  for (uint32_t slot = 0U; slot < lightCount; ++slot) {
+  for (uint32_t slot = firstSlot; slot < endSlot; ++slot) {
     const uint32_t i = prog.Lights[slot][0];
     const uint32_t flags = prog.Lights[slot][1];
     const bool directional = (flags & 1U) != 0U;
     const bool twoSided = (flags & 2U) != 0U;
-    const bool geo0 = (flags & 4U) != 0U;
-    const bool geo1 = (flags & 8U) != 0U;
+    const bool geo0 = needSecondaryRgb && ((flags & 4U) != 0U);
+    const bool geo1 = needSecondaryRgb && ((flags & 8U) != 0U);
     const bool shadowLight = (flags & 16U) != 0U;
-    const bool spotAtten = (flags & 32U) != 0U;
-    const bool distAtten = (flags & 64U) != 0U;
+    const bool spotAtten = (needPrimaryRgb || needSecondaryRgb) && ((flags & 32U) != 0U);
+    const bool distAtten = (needPrimaryRgb || needSecondaryRgb) && ((flags & 64U) != 0U);
     const bool isLastSlot = (slot + 1U == lightCount);
 
     uint32_t slotInputMask = 0U;
@@ -638,25 +722,34 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       const uint32_t inp = static_cast<uint32_t>(prog.Luts[s][0]);
       if (inp < 8U) slotInputMask |= (1U << inp);
     };
-    addSlotInput(0U, d0Enabled);
-    addSlotInput(1U, d1Enabled);
+    addSlotInput(0U, activeD0);
+    addSlotInput(1U, activeD1);
     addSlotInput(2U, spotAtten);
-    addSlotInput(3U, isLastSlot && fresnelEnabled);
-    addSlotInput(4U, blueEnabled);
-    addSlotInput(5U, greenEnabled);
-    addSlotInput(6U, redEnabled);
+    addSlotInput(3U, isLastSlot && fresnelActive);
+    addSlotInput(4U, activeBlue);
+    addSlotInput(5U, activeGreen);
+    addSlotInput(6U, activeRed);
 
     const bool needHNorm = (slotInputMask & ((1U << 0U) | (1U << 1U) | (1U << 5U))) != 0U;
     const bool needH = geo0 || geo1 || needHNorm;
     const bool needSpotVec = (slotInputMask & (1U << 4U)) != 0U;
+    const bool needRawNdotl =
+        !pruneLiveness || needPrimaryRgb || (needSecondaryRgb && clampHighlights) ||
+        geo0 || geo1 || ((slotInputMask & (1U << 3U)) != 0U);
+    const bool needNdotl =
+        !pruneLiveness || needPrimaryRgb || (needSecondaryRgb && clampHighlights) ||
+        geo0 || geo1;
+    const bool needL = !pruneLiveness || distAtten || needSpotVec || needH || needRawNdotl;
 
     source << "    {\n";
-    source << "        vec3 l = fragment_uniforms.lighting_position[" << i << "].xyz"
-           << (directional ? ";\n" : " + pica_view;\n");
-    if (distAtten) {
-      source << "        float distance_to_light = " << lenFn << "(l);\n";
+    if (needL) {
+      source << "        vec3 l = fragment_uniforms.lighting_position[" << i << "].xyz"
+             << (directional ? ";\n" : " + pica_view;\n");
+      if (distAtten) {
+        source << "        float distance_to_light = " << lenFn << "(l);\n";
+      }
+      source << "        l = pica_lighting_normalize(l);\n";
     }
-    source << "        l = pica_lighting_normalize(l);\n";
     if (needSpotVec) {
       source << "        vec3 spot = fragment_uniforms.lighting_spot_direction[" << i << "].xyz;\n";
     }
@@ -666,9 +759,13 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
     if (needHNorm) {
       source << "        vec3 h_norm = pica_lighting_normalize(h);\n";
     }
-    source << "        float raw_ndotl = " << dotFn << "(l, pica_lighting_normal);\n"
-              "        float ndotl = "
-           << (twoSided ? "abs(raw_ndotl)" : "max(raw_ndotl, 0.0)") << ";\n";
+    if (needRawNdotl) {
+      source << "        float raw_ndotl = " << dotFn << "(l, pica_lighting_normal);\n";
+    }
+    if (needNdotl) {
+      source << "        float ndotl = "
+             << (twoSided ? "abs(raw_ndotl)" : "max(raw_ndotl, 0.0)") << ";\n";
+    }
     if ((slotInputMask & (1U << 0U)) != 0U) {
       source << "        " << prec << "float lut_nh = " << dotFn
              << "(pica_lighting_normal, h_norm);\n";
@@ -734,93 +831,109 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       source << "        float attenuation = distance_attenuation;\n";
     }
 
-    if (d0Enabled) {
-      emitLut("d0", 0U, 0U);
-      source << "        vec3 s0 = fragment_uniforms.lighting_specular0[" << i << "].rgb * d0;\n";
-    } else {
-      source << "        vec3 s0 = fragment_uniforms.lighting_specular0[" << i << "].rgb;\n";
-    }
-    if (geo0) {
-      source << "        s0 *= geo;\n";
-    }
-
-    if (redEnabled) {
-      emitLut("red", 6U, 6U);
-    }
-    if (greenEnabled) {
-      emitLut("green", 5U, 5U);
-    }
-    if (blueEnabled) {
-      emitLut("blue", 4U, 4U);
-    }
-    const std::string rComp = redEnabled ? "red" : "1.0";
-    const std::string gComp = greenEnabled ? "green" : rComp;
-    const std::string bComp = blueEnabled ? "blue" : rComp;
-    const bool hasRefl = redEnabled || greenEnabled || blueEnabled;
-    if (d1Enabled) {
-      emitLut("d1", 1U, 1U);
-    }
-    source << "        vec3 s1 = fragment_uniforms.lighting_specular1[" << i << "].rgb";
-    if (hasRefl) {
-      source << " * vec3(" << rComp << ", " << gComp << ", " << bComp << ")";
-    }
-    if (d1Enabled) {
-      source << " * d1";
-    }
-    source << ";\n";
-    if (geo1) {
-      source << "        s1 *= geo;\n";
-    }
-
-    if (isLastSlot && fresnelEnabled) {
-      emitLut("f", 3U, 3U);
-      if ((fresnelSel & 1U) != 0U) source << "        pica_diffuse_sum.a = f;\n";
-      if ((fresnelSel & 2U) != 0U) source << "        pica_specular_sum.a = f;\n";
-    }
-
-    source << "        vec3 diffuse = fragment_uniforms.lighting_diffuse[" << i << "].rgb * ndotl;\n";
-    if (shadowFactorEnabled && shadowPrimary && shadowLight) {
-      source << "        diffuse *= pica_shadow_factor.rgb;\n";
-    }
-    if (hasAtten) {
-      if (fastMath) {
-        source << "        pica_diffuse_sum.rgb += (diffuse + "
-                  "fragment_uniforms.lighting_ambient[" << i << "].rgb) * attenuation;\n";
+    if (needSecondaryRgb) {
+      if (activeD0) {
+        emitLut("d0", 0U, 0U);
+        source << "        vec3 s0 = fragment_uniforms.lighting_specular0[" << i << "].rgb * d0;\n";
       } else {
-        source << "        pica_diffuse_sum.rgb += diffuse * attenuation + "
-                  "fragment_uniforms.lighting_ambient[" << i << "].rgb * attenuation;\n";
+        source << "        vec3 s0 = fragment_uniforms.lighting_specular0[" << i << "].rgb;\n";
       }
-    } else {
-      source << "        pica_diffuse_sum.rgb += diffuse + "
-                "fragment_uniforms.lighting_ambient[" << i << "].rgb;\n";
+      if (geo0) {
+        source << "        s0 *= geo;\n";
+      }
+
+      if (activeRed) {
+        emitLut("red", 6U, 6U);
+      }
+      if (activeGreen) {
+        emitLut("green", 5U, 5U);
+      }
+      if (activeBlue) {
+        emitLut("blue", 4U, 4U);
+      }
+      const std::string rComp = activeRed ? "red" : "1.0";
+      const std::string gComp = activeGreen ? "green" : rComp;
+      const std::string bComp = activeBlue ? "blue" : rComp;
+      const bool hasRefl = activeRed || activeGreen || activeBlue;
+      if (activeD1) {
+        emitLut("d1", 1U, 1U);
+      }
+      source << "        vec3 s1 = fragment_uniforms.lighting_specular1[" << i << "].rgb";
+      if (hasRefl) {
+        source << " * vec3(" << rComp << ", " << gComp << ", " << bComp << ")";
+      }
+      if (activeD1) {
+        source << " * d1";
+      }
+      source << ";\n";
+      if (geo1) {
+        source << "        s1 *= geo;\n";
+      }
     }
 
-    source << "        vec3 specular = (s0 + s1)";
-    if (clampHighlights) {
-      source << " * sign(ndotl)";
+    if (isLastSlot && fresnelActive) {
+      emitLut("f", 3U, 3U);
+      if (fresnelWritesPrimaryAlpha) source << "        pica_diffuse_sum.a = f;\n";
+      if (fresnelWritesSecondaryAlpha) source << "        pica_specular_sum.a = f;\n";
     }
-    if (hasAtten) {
-      source << " * attenuation";
+
+    if (needPrimaryRgb) {
+      source << "        vec3 diffuse = fragment_uniforms.lighting_diffuse[" << i << "].rgb * ndotl;\n";
+      if (shadowFactorEnabled && shadowPrimary && shadowLight) {
+        source << "        diffuse *= pica_shadow_factor.rgb;\n";
+      }
+      if (hasAtten) {
+        if (fastMath) {
+          source << "        pica_diffuse_sum.rgb += (diffuse + "
+                    "fragment_uniforms.lighting_ambient[" << i << "].rgb) * attenuation;\n";
+        } else {
+          source << "        pica_diffuse_sum.rgb += diffuse * attenuation + "
+                    "fragment_uniforms.lighting_ambient[" << i << "].rgb * attenuation;\n";
+        }
+      } else {
+        source << "        pica_diffuse_sum.rgb += diffuse + "
+                  "fragment_uniforms.lighting_ambient[" << i << "].rgb;\n";
+      }
     }
-    source << ";\n";
-    if (shadowFactorEnabled && shadowSecondary && shadowLight) {
-      source << "        specular *= pica_shadow_factor.rgb;\n";
+
+    if (needSecondaryRgb) {
+      source << "        vec3 specular = (s0 + s1)";
+      if (clampHighlights) {
+        source << " * sign(ndotl)";
+      }
+      if (hasAtten) {
+        source << " * attenuation";
+      }
+      source << ";\n";
+      if (shadowFactorEnabled && shadowSecondary && shadowLight) {
+        source << "        specular *= pica_shadow_factor.rgb;\n";
+      }
+      source << "        pica_specular_sum.rgb += specular;\n";
     }
-    source << "        pica_specular_sum.rgb += specular;\n"
-              "    }\n";
+    source << "    }\n";
   }
-  if (shadowFactorEnabled && shadowAlpha) {
-    if ((fresnelSel & 1U) != 0U) source << "    pica_diffuse_sum.a *= pica_shadow_factor.a;\n";
-    if ((fresnelSel & 2U) != 0U) source << "    pica_specular_sum.a *= pica_shadow_factor.a;\n";
+  if (shadowFactorEnabled && shadowAlphaActive) {
+    if (fresnelWritesPrimaryAlpha) source << "    pica_diffuse_sum.a *= pica_shadow_factor.a;\n";
+    if (fresnelWritesSecondaryAlpha) source << "    pica_specular_sum.a *= pica_shadow_factor.a;\n";
   }
   if (!fastMath) {
     source << "    pica_diffuse_sum.rgb += "
               "fragment_uniforms.lighting_global_ambient.rgb;\n";
   }
-  source << "    primary_fragment_color = clamp(pica_diffuse_sum, vec4(0.0), "
-            "vec4(1.0));\n"
-            "    secondary_fragment_color = clamp(pica_specular_sum, "
-            "vec4(0.0), vec4(1.0));\n";
+  if (needPrimaryRgb && needPrimaryAlpha) {
+    source << "    primary_fragment_color = clamp(pica_diffuse_sum, vec4(0.0), vec4(1.0));\n";
+  } else if (needPrimaryRgb) {
+    source << "    primary_fragment_color = vec4(clamp(pica_diffuse_sum.rgb, vec3(0.0), vec3(1.0)), 1.0);\n";
+  } else if (needPrimaryAlpha) {
+    source << "    primary_fragment_color = vec4(0.0, 0.0, 0.0, clamp(pica_diffuse_sum.a, 0.0, 1.0));\n";
+  }
+  if (needSecondaryRgb && needSecondaryAlpha) {
+    source << "    secondary_fragment_color = clamp(pica_specular_sum, vec4(0.0), vec4(1.0));\n";
+  } else if (needSecondaryRgb) {
+    source << "    secondary_fragment_color = vec4(clamp(pica_specular_sum.rgb, vec3(0.0), vec3(1.0)), 1.0);\n";
+  } else if (needSecondaryAlpha) {
+    source << "    secondary_fragment_color = vec4(0.0, 0.0, 0.0, clamp(pica_specular_sum.a, 0.0, 1.0));\n";
+  }
   mainBody = source.Take();
   return true;
 }

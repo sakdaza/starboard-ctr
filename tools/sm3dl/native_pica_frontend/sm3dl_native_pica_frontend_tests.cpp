@@ -3105,15 +3105,53 @@ int main(int argc, char** argv) {
                     fsAlways.Source.find("discard;") == std::string::npos,
                 "fast-math fragment shader must fold trivial alpha_test=ALWAYS and keep early_fragment_tests");
 
-        // Alpha test enabled with real compare GREATER (6): emits discard and omits early_fragment_tests.
+        // Alpha test enabled with real compare GREATER (6):
+        // - Depth-writing cutout MUST omit early_fragment_tests and emit discard.
+        // - Read-only-Z/S cutout in v9 Deko3D uses fixed-function ROP alpha test:
+        //   omits discard, keeps early_fragment_tests, keeps alpha TEV live, and
+        //   gets a distinct StateKey so depth-writing cutouts NEVER share it!
         pkt->Registers[0x104U] = 1U | (6U << 4U) | (0x80U << 8U);
-        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCut;
-        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsAlphaCut, &err), err);
-        Require(fsAlphaCut.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
-                    fsAlphaCut.Source.find("discard;") != std::string::npos,
-                "fast-math alpha-tested fragment shader must omit early_fragment_tests and keep discard");
+        auto depthWriteSt = st;
+        depthWriteSt.OutputMerger.Depth.WriteEnabled = true;
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCutDepthWrite;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, depthWriteSt, fsAlphaCutDepthWrite, &err), err);
+        Require(fsAlphaCutDepthWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                    fsAlphaCutDepthWrite.Source.find("discard;") != std::string::npos,
+                "depth-writing alpha-tested fragment shader must omit early_fragment_tests and keep discard");
 
-        // Explicit depth buffer write (non-zero depth offset): omits early_fragment_tests.
+        auto readOnlyZsSt = st;
+        readOnlyZsSt.OutputMerger.Depth.WriteEnabled = false;
+        readOnlyZsSt.OutputMerger.Stencil.Enabled = false;
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCutRop;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, readOnlyZsSt, fsAlphaCutRop, &err), err);
+        Require(fsAlphaCutRop.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                    fsAlphaCutRop.Source.find("discard;") == std::string::npos &&
+                    fsAlphaCutRop.Source.find("combiner_output.a") != std::string::npos &&
+                    fsAlphaCutRop.StateKey != fsAlphaCutDepthWrite.StateKey,
+                "v9 read-only-Z/S alpha-tested shader must use ROP early_fragment_tests without discard and distinct key");
+
+        auto stencilWriteSt = readOnlyZsSt;
+        stencilWriteSt.OutputMerger.Stencil.Enabled = true;
+        stencilWriteSt.OutputMerger.Stencil.WriteMask = 0xFFU;
+        stencilWriteSt.OutputMerger.Stencil.Pass = Sm3dlNativeGame::Sm3dlPicaStencilAction::Replace;
+        Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCutStencilWrite;
+        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, stencilWriteSt, fsAlphaCutStencilWrite, &err), err);
+        Require(fsAlphaCutStencilWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                    fsAlphaCutStencilWrite.Source.find("discard;") != std::string::npos &&
+                    fsAlphaCutStencilWrite.StateKey == fsAlphaCutDepthWrite.StateKey,
+                "stencil-writing alpha-tested shader must omit early_fragment_tests and keep discard");
+
+        // In v8 (FastMathV9=false), even read-only-Z/S cutouts still emit discard and omit early_fragment_tests.
+        {
+            Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV9Override pinV8(false);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsAlphaCutV8;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, readOnlyZsSt, fsAlphaCutV8, &err), err);
+            Require(fsAlphaCutV8.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsAlphaCutV8.Source.find("discard;") != std::string::npos,
+                    "v8 dialect must preserve shader discard for read-only-Z/S alpha-tested draws");
+        }
+
+        // Explicit depth buffer write (out-of-range non-zero depth offset): omits early_fragment_tests.
         pkt->Registers[0x104U] = 0U;
         auto explicitSt = st;
         explicitSt.Viewport.NearPlane = -3.0517578125e-05F;
@@ -3121,7 +3159,152 @@ int main(int argc, char** argv) {
         Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, explicitSt, fsDepthWrite, &err), err);
         Require(fsDepthWrite.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
                     fsDepthWrite.Source.find("gl_FragDepth") != std::string::npos,
-                "fast-math fragment shader writing gl_FragDepth must omit early_fragment_tests");
+                "fast-math fragment shader with out-of-range depth offset must write gl_FragDepth and omit early_fragment_tests");
+
+        // Wave 13B-2: Safe in-range affine viewport depth folding.
+        {
+            auto foldedSt = st;
+            foldedSt.Viewport.DepthRange = -0.5F;
+            foldedSt.Viewport.NearPlane = 0.25F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFolded;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, foldedSt, fsFolded, &err), err);
+            Require(fsFolded.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsFolded.Source.find("gl_FragDepth") == std::string::npos &&
+                        fsFolded.StateKey == fsFast.StateKey,
+                    "v9 in-range affine depth (-0.5, 0.25) without fog must fold to viewport and share raster-depth key");
+
+            auto revFoldedSt = st;
+            revFoldedSt.Viewport.DepthRange = 1.0F;
+            revFoldedSt.Viewport.NearPlane = 1.0F;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRevFolded;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, revFoldedSt, fsRevFolded, &err), err);
+            Require(fsRevFolded.Source.find("layout(early_fragment_tests) in;") != std::string::npos &&
+                        fsRevFolded.Source.find("gl_FragDepth") == std::string::npos,
+                    "v9 reversed-Z in-range depth (+1.0, 1.0) without fog must fold to viewport");
+
+            // With fog enabled, non-default affine depth MUST keep explicit gl_FragDepth!
+            auto fogPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            fogPkt->Registers[0x0E0U] = 5U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFogExplicit;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fogPkt, foldedSt, fsFogExplicit, &err), err);
+            Require(fsFogExplicit.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsFogExplicit.Source.find("gl_FragDepth") != std::string::npos,
+                    "fogged non-default affine depth must NOT fold to viewport");
+
+            // W-buffering MUST keep explicit gl_FragDepth!
+            auto wBufSt = foldedSt;
+            wBufSt.Viewport.ZBuffering = false;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsWBuf;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, wBufSt, fsWBuf, &err), err);
+            Require(fsWBuf.Source.find("layout(early_fragment_tests) in;") == std::string::npos &&
+                        fsWBuf.Source.find("gl_FragDepth") != std::string::npos,
+                    "W-buffering must never fold to viewport depth");
+        }
+
+        // Wave 13B-2: Split diffuse / specular / Fresnel lighting liveness.
+        {
+            auto diffOnlyPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            // Enable D0, D1, Fresnel, RR, RG, RB and geo0/geo1 in lighting regs,
+            // but TEV stage 0 reads ONLY primary_fragment_color.rgb (src=1, color op=Replace)
+            // and alpha reads vertex primary_color.a (src=0).
+            diffOnlyPkt->Registers[0x1C3U] = (3U << 2U) | (6U << 4U); // envCfg=6 (D0/D1/FR/RR/RG/RB) + Fresnel primary+secondary alpha
+            diffOnlyPkt->Registers[0x1C4U] = 0xFF00FFFFU; // D0/D1/Fresnel/RR/RG/RB enabled; spot/dist/shadow disabled
+            diffOnlyPkt->Registers[0x149U] = 1U | 4U | 8U; // directional + geo0 + geo1
+            diffOnlyPkt->Registers[0x0C0U] = 0x00000001U; // color src0=1 (primary frag), alpha src0=0 (vertex)
+            diffOnlyPkt->Registers[0x0C2U] = 0x00000000U; // color Replace, alpha Replace
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDiffOnly;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*diffOnlyPkt, st, fsDiffOnly, &err), err);
+            Require(fsDiffOnly.Source.find("pica_normalized_view") == std::string::npos &&
+                        fsDiffOnly.Source.find("vec3 h =") == std::string::npos &&
+                        fsDiffOnly.Source.find("pica_specular_sum") == std::string::npos &&
+                        fsDiffOnly.Source.find("pica_lighting_lut") == std::string::npos &&
+                        fsDiffOnly.Source.find("pica_diffuse_sum") != std::string::npos,
+                    "v9 diffuse-only lit draw must skip view vector, half-vector, specular LUTs, and Fresnel");
+
+            // Specular-only lit draw: skips diffuse, keeps view/half-vector and usampler2D binding=13.
+            auto specOnlyPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*diffOnlyPkt);
+            specOnlyPkt->Registers[0x0C0U] = 0x00000002U; // color src0=2 (secondary frag), alpha src0=0
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsSpecOnly;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*specOnlyPkt, st, fsSpecOnly, &err), err);
+            Require(fsSpecOnly.Source.find("pica_diffuse_sum") == std::string::npos &&
+                        fsSpecOnly.Source.find("vec3 diffuse =") == std::string::npos &&
+                        fsSpecOnly.Source.find("pica_normalized_view") != std::string::npos &&
+                        fsSpecOnly.Source.find("pica_specular_sum") != std::string::npos &&
+                        fsSpecOnly.Source.find("layout(set=0,binding=13) uniform usampler2D pica_lighting_lut;") != std::string::npos,
+                    "v9 specular-only lit draw must skip diffuse while keeping specular LUTs and binding=13");
+
+            // Fresnel-only lit draw (alpha reads primary_fragment_color.a, Fresnel input = NV):
+            // skips diffuse RGB, specular RGB, and light vector l!
+            auto fresnelOnlyPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*diffOnlyPkt);
+            fresnelOnlyPkt->Registers[0x0C0U] = 0x00010000U; // color src0=0 (vertex), alpha src0=1 (primary frag)
+            fresnelOnlyPkt->Registers[0x1D1U] = 2U << 12U;   // Fresnel (slot 3) input = NV (2)
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFresnelOnly;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*fresnelOnlyPkt, st, fsFresnelOnly, &err), err);
+            Require(fsFresnelOnly.Source.find("pica_specular_sum") == std::string::npos &&
+                        fsFresnelOnly.Source.find("vec3 diffuse =") == std::string::npos &&
+                        fsFresnelOnly.Source.find("vec3 l =") == std::string::npos &&
+                        fsFresnelOnly.Source.find("pica_lut_nv") != std::string::npos &&
+                        fsFresnelOnly.Source.find("pica_lighting_lut") != std::string::npos,
+                    "v9 Fresnel-NV-only lit draw must skip diffuse/specular/light-dir and keep Fresnel LUT");
+
+            // v8 dialect preserves full diffuse+specular for diffuse-only draw (pack compatibility).
+            Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV9Override pinV8(false);
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDiffV8;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*diffOnlyPkt, st, fsDiffV8, &err), err);
+            Require(fsDiffV8.Source.find("pica_specular_sum") != std::string::npos &&
+                        fsDiffV8.Source.find("pica_normalized_view") != std::string::npos,
+                    "v8 dialect must keep full lighting codegen for existing v8 shader pack compatibility");
+        }
+
+        // Wave 13B-2: Dead opaque alpha TEV elimination.
+        {
+            auto opaquePkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            opaquePkt->Registers[0x08FU] = 0U; // unlit
+            opaquePkt->Registers[0x0C0U] = 0x00000000U; // primary vertex color rgb + a
+            opaquePkt->Registers[0x0C2U] = 0x00000000U;
+            auto rgbaSt = st;
+            rgbaSt.OutputMerger.ColorWriteMask = 0x0FU;
+            rgbaSt.Framebuffer.ColorFormat = 0U; // RGBA8
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRgba;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*opaquePkt, rgbaSt, fsRgba, &err), err);
+            Require(fsRgba.Source.find("alpha_output_0") != std::string::npos &&
+                        fsRgba.Source.find("pica_color = vec4(combiner_output.rgb, combiner_output.a);") != std::string::npos,
+                    "RGBA8 with ColorWriteMask=0xF must keep alpha TEV");
+
+            auto rgbMaskSt = rgbaSt;
+            rgbMaskSt.OutputMerger.ColorWriteMask = 0x07U; // RGB-only mask
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRgbMask;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*opaquePkt, rgbMaskSt, fsRgbMask, &err), err);
+            Require(fsRgbMask.Source.find("alpha_output_0") == std::string::npos &&
+                        fsRgbMask.Source.find("pica_color = vec4(combiner_output.rgb, 1.0);") != std::string::npos &&
+                        fsRgbMask.StateKey != fsRgba.StateKey,
+                    "v9 opaque RGB-only draw (ColorWriteMask=0x7) must eliminate dead alpha TEV and distinct StateKey");
+
+            auto rgb8FbSt = rgbaSt;
+            rgb8FbSt.Framebuffer.ColorFormat = 1U; // RGB8 (no alpha channel)
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRgb8;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*opaquePkt, rgb8FbSt, fsRgb8, &err), err);
+            Require(fsRgb8.Source.find("alpha_output_0") == std::string::npos &&
+                        fsRgb8.StateKey == fsRgbMask.StateKey,
+                    "v9 opaque RGB8 framebuffer draw must eliminate dead alpha TEV and share dead-alpha key");
+
+            auto srcAlphaBlendSt = rgbMaskSt;
+            srcAlphaBlendSt.OutputMerger.Blend.Enabled = true;
+            srcAlphaBlendSt.OutputMerger.Blend.SourceColor = Sm3dlNativeGame::Sm3dlPicaBlendFactor::SourceAlpha;
+            srcAlphaBlendSt.OutputMerger.Blend.DestinationColor = Sm3dlNativeGame::Sm3dlPicaBlendFactor::OneMinusSourceAlpha;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsBlendAlpha;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*opaquePkt, srcAlphaBlendSt, fsBlendAlpha, &err), err);
+            Require(fsBlendAlpha.Source.find("alpha_output_0") != std::string::npos &&
+                        fsBlendAlpha.StateKey == fsRgba.StateKey,
+                    "SrcAlpha blend must keep alpha TEV live even when ColorWriteMask=0x7");
+
+            auto rgba5551St = rgbaSt;
+            rgba5551St.Framebuffer.ColorFormat = 2U; // RGBA5551 carries alpha!
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsRgba5551;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*opaquePkt, rgba5551St, fsRgba5551, &err), err);
+            Require(fsRgba5551.Source.find("alpha_output_0") != std::string::npos,
+                    "RGBA5551 (ColorFormat=2) carries alpha and must keep alpha TEV live");
+        }
 
         // Legacy v2..v7 fast-math dialect (FragmentFastMathV8 == false): matches
         // pre-v8 deko3d-fast.pack keys bit-for-bit (uses fast texture() sampling

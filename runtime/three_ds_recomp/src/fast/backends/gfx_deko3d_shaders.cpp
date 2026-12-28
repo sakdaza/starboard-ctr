@@ -390,6 +390,7 @@ bool ShaderStore::Init(Device& device) {
     }
     mFastConfigured = fast;
     mFastMathV8Configured = fast && ActiveFragmentFastMathV8();
+    mFastMathV9Configured = mFastMathV8Configured && ActiveFragmentFastMathV9();
     const std::string packPath = fast ? FastPackPath() : ExactPackPath();
     Log("shaders: fragment arithmetic %s, pack %s", fast ? "fast" : "exact", packPath.c_str());
     LoadPack(packPath.c_str(), mPack);
@@ -439,9 +440,9 @@ bool ShaderStore::Init(Device& device) {
         const std::vector<uint8_t> stateMapBytes = ReadWholeFile(ShaderStateMapCachePath());
         if (!stateMapBytes.empty() &&
             mStateMapCache.Deserialize(stateMapBytes, ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
-                                       static_cast<uint32_t>(mPack.Count()))) {
-            Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d)", mStateMapCache.Count(),
-                mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0);
+                                       static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured)) {
+            Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d v9=%d)", mStateMapCache.Count(),
+                mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0, mFastMathV9Configured ? 1 : 0);
             mStateMapCache.ForEachStageKey(preloadStageKey);
             mWarmStateMapSnapshot = mStateMapCache;
         }
@@ -596,7 +597,7 @@ void ShaderStore::Shutdown() noexcept {
     }
     if (mStateMapDirty && mStateMapCache.Count() != 0U) {
         auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
-                                                   static_cast<uint32_t>(mPack.Count()));
+                                                   static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured);
         mStateMapDirty = false;
         mStateMapUnsavedCount = 0U;
         if (mWorkerStarted) {
@@ -703,7 +704,7 @@ void ShaderStore::RecordShaderStateMap(ShaderStage stage, uint64_t stateKey, uin
     constexpr uint32_t kFlushBatch = 64U;
     if (mWorkerStarted && mStateMapUnsavedCount >= kFlushBatch) {
         auto serialized = mStateMapCache.Serialize(ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
-                                                   static_cast<uint32_t>(mPack.Count()));
+                                                   static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured);
         mStateMapDirty = false;
         mStateMapUnsavedCount = 0U;
         {

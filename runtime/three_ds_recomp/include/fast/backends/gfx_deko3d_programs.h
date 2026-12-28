@@ -125,6 +125,10 @@ template <typename T> struct PicaStageEntry {
     // Being compiled (deko3d: the console compiler's worker has the text):
     // not cached, so a later lookup can take the compiled stage.
     bool Pending = false;
+    // Canonical fragment stage flags (kShaderStageFlagNoDiscard,
+    // kShaderStageFlagNoFragDepth, kShaderStageFlagNoImageStore); 0 for vertex
+    // stages or unknown.
+    uint8_t StageFlags = 0U;
 };
 
 // Stage resolutions by canonical source identity. T is the shader object
@@ -208,6 +212,8 @@ template <typename T> struct PicaPendingStage {
     size_t UsedUniformBytes = static_cast<size_t>(-1);
     const T* FallbackShader = nullptr;
     size_t FallbackUsedUniformBytes = static_cast<size_t>(-1);
+    uint8_t StageFlags = 0U;
+    uint8_t FallbackStageFlags = 0U;
 };
 
 // Resolves a stage through `cache` and `pendingStages`, returning a ready
@@ -231,15 +237,19 @@ PicaStageEntry<T> ResolvePicaStageWithFallback(
                 &failed);
             if (shader == nullptr && !failed) {
                 if (hasFallback) {
-                    return {pending->second.FallbackShader, pending->second.FallbackUsedUniformBytes, true};
+                    return {pending->second.FallbackShader, pending->second.FallbackUsedUniformBytes, true,
+                            pending->second.FallbackStageFlags};
                 }
-                return {nullptr, pending->second.UsedUniformBytes, true};
+                return {nullptr, pending->second.UsedUniformBytes, true, pending->second.StageFlags};
             }
             const T* resolved = shader != nullptr ? shader : pending->second.FallbackShader;
             const size_t usedBytes = shader != nullptr
                                          ? pending->second.UsedUniformBytes
                                          : pending->second.FallbackUsedUniformBytes;
-            const PicaStageEntry<T> entry{resolved, usedBytes, false};
+            const uint8_t flags = shader != nullptr
+                                      ? pending->second.StageFlags
+                                      : pending->second.FallbackStageFlags;
+            const PicaStageEntry<T> entry{resolved, usedBytes, false, flags};
             cache.Insert(identity, entry);
             pendingStages.erase(pending);
             return entry;
@@ -266,7 +276,10 @@ void DrainPendingPicaStages(PicaStageCache<T>& cache, PendingMap& pendingStages,
             const size_t usedBytes = shader != nullptr
                                          ? it->second.UsedUniformBytes
                                          : it->second.FallbackUsedUniformBytes;
-            cache.Insert(it->first, {resolved, usedBytes, false});
+            const uint8_t flags = shader != nullptr
+                                      ? it->second.StageFlags
+                                      : it->second.FallbackStageFlags;
+            cache.Insert(it->first, {resolved, usedBytes, false, flags});
             it = pendingStages.erase(it);
         } else {
             ++it;

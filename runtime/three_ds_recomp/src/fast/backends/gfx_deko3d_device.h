@@ -287,6 +287,7 @@ class Device {
     // frame, or with the switch off.
     bool SubmitTail();
     [[nodiscard]] bool EarlyTail() const noexcept { return mEarlyTail; }
+    [[nodiscard]] bool ZcullEnabled() const noexcept { return mZcullEnabled; }
     [[nodiscard]] bool LastTailFinishedBeforeSwap() const noexcept { return mLastTailFinishedBeforeSwap; }
     [[nodiscard]] uint32_t SwapchainCount() const noexcept { return mSwapchainCount; }
 
@@ -400,6 +401,7 @@ class Device {
     bool mRenderTargetDirty = false;     // any 3D draw or RT clear since last DkBarrier_Full
     bool mCompressedTargetDirty = false; // compressed RT written since last DkBarrier_Full
     bool mEarlyTail = true; // config/deko3d_early_tail "0": off
+    bool mZcullEnabled = false; // main graphics queue HW ZCULL (config/deko3d_zcull "0": off)
     bool mLastTailFinishedBeforeSwap = false;
     bool mLogAlwaysDirect = false; // config/deko3d_log_sync
     std::thread mPresentThread;

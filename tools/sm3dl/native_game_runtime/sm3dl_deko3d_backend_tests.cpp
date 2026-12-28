@@ -7717,6 +7717,201 @@ int main() {
                   "ShouldGpuScaleForceTexture keeps color world textures eligible");
         }
       }
+
+      // Wave 13B-2: Safe Hardware ZCULL, In-Range Viewport Depth Folding, and
+      // Exact 256-Entry Read-Only-Z/S Fixed-Function ROP Alpha-Test.
+      {
+        using namespace Fast::Deko3d;
+        using C = Fast::Renderer3ds::PicaCompareFunction;
+        using S = Fast::Renderer3ds::PicaStencilAction;
+
+        // 1. ResolveDeko3dZcull default ON with config/deko3d_zcull=0 kill-switch.
+        Require(ResolveDeko3dZcull(false, "") && ResolveDeko3dZcull(true, "1") &&
+                    ResolveDeko3dZcull(true, "") && !ResolveDeko3dZcull(true, "0"),
+                "ResolveDeko3dZcull must default ON and honor config/deko3d_zcull=0 kill-switch");
+
+        // 2. PlanPicaDepthClearRect forces full-allocation clears when ZCULL is enabled.
+        const PicaRect zcullClear = PlanPicaDepthClearRect(720U, 1200U, 480U, 800U, false, true);
+        Require(zcullClear.X == 0U && zcullClear.Y == 0U && zcullClear.Width == 720U && zcullClear.Height == 1200U,
+                "PlanPicaDepthClearRect must clear full allocation under ZCULL on DRS frames");
+
+        // 3. PicaZcullTracker exhaustive invalidation invariants.
+        constexpr uint8_t kDkLess = 2U;
+        constexpr uint8_t kDkLequal = 4U;
+        constexpr uint8_t kDkGreater = 5U;
+        constexpr uint8_t kDkNotEqual = 6U;
+        constexpr uint8_t kDkGequal = 7U;
+        PicaZcullTracker zcull;
+        zcull.ResetFrame();
+
+        // Full-alloc extremal depth clear (1.0) needs no invalidation and sets known image.
+        Require(!zcull.OnDepthClear(/*zcullEnabled=*/true, /*imageId=*/101ULL, /*isMsaa=*/false,
+                                    /*isFullAlloc=*/true, /*clearDepthValue=*/1.0F),
+                "full-alloc extremal depth clear (1.0) must not emit ZCULL invalidate");
+
+        // DepthOnly prepass draw (Less + depth write + depthBias=4) -> clean, no invalidate!
+        PicaZcullDrawInfo prepassDraw{};
+        prepassDraw.ZcullEnabled = true;
+        prepassDraw.HasBoundDepth = true;
+        prepassDraw.DepthImageId = 101ULL;
+        prepassDraw.DepthIsMsaa = false;
+        prepassDraw.DepthTestEnabled = true;
+        prepassDraw.DepthWriteEnabled = true;
+        prepassDraw.DkDepthCompareOp = kDkLess;
+        const auto aPrepass = zcull.PrepareDraw(prepassDraw);
+        Require(!aPrepass.InvalidateBefore && !aPrepass.InvalidateAfter,
+                "first Less depth-writing draw after full clear must not invalidate ZCULL");
+
+        // Color draw immediately after prepass (LEqual + depth write + depthBias=0):
+        // depth_bias changes MUST NOT invalidate ZCULL!
+        PicaZcullDrawInfo colorDraw = prepassDraw;
+        colorDraw.DkDepthCompareOp = kDkLequal;
+        const auto aColor = zcull.PrepareDraw(colorDraw);
+        Require(!aColor.InvalidateBefore && !aColor.InvalidateAfter,
+                "depth_bias change with same compare direction must preserve ZCULL");
+
+        // Switching 1x <-> MSAA inside the same PICA target (different image view/flag) without full clear -> invalidate!
+        PicaZcullDrawInfo msaaDraw = colorDraw;
+        msaaDraw.DepthImageId = 102ULL;
+        msaaDraw.DepthIsMsaa = true;
+        const auto aMsaa = zcull.PrepareDraw(msaaDraw);
+        Require(aMsaa.InvalidateBefore && !aMsaa.InvalidateAfter,
+                "1x<->MSAA depth image switch without full clear must invalidate ZCULL");
+
+        // Recreated depth image (e.g. dock/scale change) with same MSAA flag -> invalidate!
+        PicaZcullDrawInfo resizedDraw = msaaDraw;
+        resizedDraw.DepthImageId = 202ULL;
+        const auto aResized = zcull.PrepareDraw(resizedDraw);
+        Require(aResized.InvalidateBefore && !aResized.InvalidateAfter,
+                "recreated depth image handle must invalidate ZCULL");
+
+        // Compare direction flip (<0 -> >0) with depth write -> invalidate before AND after!
+        PicaZcullDrawInfo revDirDraw = resizedDraw;
+        revDirDraw.DkDepthCompareOp = kDkGequal;
+        const auto aFlip = zcull.PrepareDraw(revDirDraw);
+        Require(aFlip.InvalidateBefore && aFlip.InvalidateAfter,
+                "compare direction flip (<0 <-> >0) with depth write must invalidate ZCULL");
+
+        // Unconditional depth write (!DepthTestEnabled && DepthWriteEnabled -> Always+write) -> invalidate after!
+        PicaZcullDrawInfo alwaysWriteDraw = revDirDraw;
+        alwaysWriteDraw.DepthTestEnabled = false;
+        alwaysWriteDraw.DepthWriteEnabled = true;
+        const auto aAlways = zcull.PrepareDraw(alwaysWriteDraw);
+        Require(!aAlways.InvalidateBefore && aAlways.InvalidateAfter,
+                "!DepthTestEnabled && DepthWriteEnabled (Always write) must invalidate ZCULL after draw");
+
+        // NotEqual depth write -> invalidate after!
+        PicaZcullDrawInfo neqWriteDraw = resizedDraw;
+        neqWriteDraw.DepthTestEnabled = true;
+        neqWriteDraw.DepthWriteEnabled = true;
+        neqWriteDraw.DkDepthCompareOp = kDkNotEqual;
+        const auto aNeq = zcull.PrepareDraw(neqWriteDraw);
+        Require(!aNeq.InvalidateBefore && aNeq.InvalidateAfter,
+                "NotEqual depth write must invalidate ZCULL after draw");
+
+        // Shader writing gl_FragDepth -> invalidate BEFORE and AFTER!
+        PicaZcullDrawInfo fragDepthDraw = resizedDraw;
+        fragDepthDraw.DkDepthCompareOp = kDkLess;
+        fragDepthDraw.ShaderWritesFragDepth = true;
+        const auto aFragDepth = zcull.PrepareDraw(fragDepthDraw);
+        Require(aFragDepth.InvalidateBefore && aFragDepth.InvalidateAfter,
+                "gl_FragDepth draw must invalidate ZCULL both before and after");
+
+        // Stencil enabled + WriteMask!=0 + Pass!=Keep ONLY (Fail=Keep, DepthFail=Keep) -> NO invalidate!
+        PicaZcullDrawInfo stencilPassOnly = resizedDraw;
+        stencilPassOnly.DkDepthCompareOp = kDkLess;
+        stencilPassOnly.StencilEnabled = true;
+        stencilPassOnly.StencilWriteMask = 0xFFU;
+        stencilPassOnly.StencilFailOrDepthFailModifies = false;
+        const auto aStencilPass = zcull.PrepareDraw(stencilPassOnly);
+        Require(!aStencilPass.InvalidateBefore && !aStencilPass.InvalidateAfter,
+                "stencil Pass-only modification (Fail=Keep, DepthFail=Keep) must not invalidate ZCULL");
+
+        // Stencil enabled + WriteMask!=0 + DepthFail!=Keep -> invalidate BEFORE and AFTER!
+        PicaZcullDrawInfo stencilDepthFail = stencilPassOnly;
+        stencilDepthFail.StencilFailOrDepthFailModifies = true;
+        const auto aStencilDf = zcull.PrepareDraw(stencilDepthFail);
+        Require(aStencilDf.InvalidateBefore && aStencilDf.InvalidateAfter,
+                "stencil DepthFail!=Keep with writeMask!=0 must invalidate ZCULL before and after");
+
+        // Scissored / partial depth clear -> must invalidate!
+        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/false, 1.0F),
+                "scissored/partial depth clear must invalidate ZCULL");
+
+        // Mid-range non-extremal depth clear (0.5) -> must invalidate!
+        Require(zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/true, 0.5F),
+                "mid-range non-extremal depth clear (0.5) must invalidate ZCULL");
+
+        // Full-alloc extremal clear resets compare direction so switching direction after clear needs NO barrier.
+        Require(!zcull.OnDepthClear(true, 202ULL, true, /*isFullAlloc=*/true, 0.0F),
+                "full-alloc extremal depth clear (0.0) must not emit ZCULL invalidate");
+        PicaZcullDrawInfo postClearGreater = resizedDraw;
+        postClearGreater.DkDepthCompareOp = kDkGreater;
+        const auto aPostClear = zcull.PrepareDraw(postClearGreater);
+        Require(!aPostClear.InvalidateBefore && !aPostClear.InvalidateAfter,
+                "full-alloc clear must reset compare direction without extra barrier on next draw");
+
+        // Depth MSAA resolve without already-emitted barrier arms invalidation on next draw.
+        zcull.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
+        const auto aAfterResolve = zcull.PrepareDraw(postClearGreater);
+        Require(aAfterResolve.InvalidateBefore && !aAfterResolve.InvalidateAfter,
+                "depth MSAA resolve/external write must invalidate ZCULL before next draw");
+
+        // 4. PlanPicaViewportDepth invariants.
+        const auto vpDef = PlanPicaViewportDepth(-1.0F, 0.0F, true, 0U, true, true, false);
+        Require(vpDef.Folded && vpDef.Near == 0.0F && vpDef.Far == 1.0F,
+                "default (-1, 0) Z-buffer depth always folds to [0, 1] even with fog/BeforeDepth");
+        const auto vpAffine = PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, false, true);
+        Require(vpAffine.Folded && std::fabs(vpAffine.Near - 0.25F) < 1e-6F &&
+                    std::fabs(vpAffine.Far - 0.75F) < 1e-6F,
+                "in-range affine depth (-0.5, 0.25) folds to near=0.25, far=0.75");
+        const auto vpRev = PlanPicaViewportDepth(1.0F, 1.0F, true, 0U, false, false, true);
+        Require(vpRev.Folded && std::fabs(vpRev.Near - 1.0F) < 1e-6F &&
+                    std::fabs(vpRev.Far - 0.0F) < 1e-6F,
+                "reversed-Z in-range depth (+1.0, 1.0) folds to near=1.0, far=0.0");
+        Require(!PlanPicaViewportDepth(-0.5F, 0.25F, false, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, true, false, true).Folded &&
+                    !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, true, true).Folded &&
+                    !PlanPicaViewportDepth(-0.5F, 0.25F, true, 0U, false, false, false).Folded &&
+                    !PlanPicaViewportDepth(-0.5F, 0.25F, true, 3U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, -1e-5F, true, 0U, false, false, true).Folded &&
+                    !PlanPicaViewportDepth(-1.0F, 1.0F, true, 0U, false, false, true).Folded,
+                "PlanPicaViewportDepth must reject W-buffer, fog, BeforeDepth, shadow mode, and out-of-range");
+
+        // 5. PicaRopAlphaThresholdTable exact 256-entry verification + PlanPicaRopAlphaTest.
+        const auto& alphaTable = PicaRopAlphaThresholdTable();
+        Require(alphaTable[0] == 0.0F, "PicaRopAlphaThresholdTable[0] must be 0.0F");
+        for (uint32_t k = 1U; k < 256U; ++k) {
+          const float t = alphaTable[k];
+          const float prev = std::nextafterf(t, 0.0F);
+          Require(static_cast<int>(t * 255.0F) == static_cast<int>(k) &&
+                      static_cast<int>(prev * 255.0F) < static_cast<int>(k),
+                  "PicaRopAlphaThresholdTable[k] must be exact smallest float with int(t*255) >= k");
+        }
+        const auto ropGt = PlanPicaRopAlphaTest(true, true, C::Greater, 128U, false, false, 0U, false);
+        Require(ropGt.HandledByRop && ropGt.DkAlphaCompareOp == 7U && ropGt.AlphaRef == alphaTable[129],
+                "ROP alpha Greater(128) must map to DkCompareOp_Gequal with table[129]");
+        const auto ropGt255 = PlanPicaRopAlphaTest(true, true, C::Greater, 255U, false, false, 0U, false);
+        Require(ropGt255.HandledByRop && ropGt255.DkAlphaCompareOp == 1U,
+                "ROP alpha Greater(255) must map to DkCompareOp_Never");
+        const auto ropLe255 = PlanPicaRopAlphaTest(true, true, C::LessOrEqual, 255U, false, false, 0U, false);
+        Require(ropLe255.HandledByRop && ropLe255.DkAlphaCompareOp == 8U,
+                "ROP alpha LessOrEqual(255) must map to DkCompareOp_Always");
+        const auto ropLt0 = PlanPicaRopAlphaTest(true, true, C::Less, 0U, false, false, 0U, false);
+        Require(ropLt0.HandledByRop && ropLt0.DkAlphaCompareOp == 1U,
+                "ROP alpha Less(0) must map to DkCompareOp_Never");
+        const auto ropGe0 = PlanPicaRopAlphaTest(true, true, C::GreaterOrEqual, 0U, false, false, 0U, false);
+        const auto ropGe0Az = PlanPicaRopAlphaTest(true, true, C::GreaterOrEqual, 0U, false, false, 0U, true);
+        Require(ropGe0.HandledByRop && ropGe0.DkAlphaCompareOp == 8U &&
+                    ropGe0Az.HandledByRop && ropGe0Az.DkAlphaCompareOp == 5U && ropGe0Az.AlphaRef == 0.0F,
+                "ROP alpha GreaterOrEqual(0) must preserve alphaZeroDrop when active");
+        Require(!PlanPicaRopAlphaTest(true, true, C::Greater, 128U, /*depthWrite=*/true, false, 0U, false).HandledByRop &&
+                    !PlanPicaRopAlphaTest(true, true, C::Greater, 128U, false, /*stencilWrites=*/true, 0U, false).HandledByRop &&
+                    !PlanPicaRopAlphaTest(false, true, C::Greater, 128U, false, false, 0U, false).HandledByRop &&
+                    !PlanPicaRopAlphaTest(true, true, C::Less, 128U, false, false, 0U, /*alphaZeroDrop=*/true).HandledByRop &&
+                    !PlanPicaRopAlphaTest(true, true, C::Equal, 128U, false, false, 0U, false).HandledByRop,
+                "PlanPicaRopAlphaTest must reject depth/stencil writers, shader-discard, Equal, and alphaZeroDrop+Less");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

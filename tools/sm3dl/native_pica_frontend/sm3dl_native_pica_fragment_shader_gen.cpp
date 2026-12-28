@@ -474,6 +474,34 @@ bool IsTextureUnitSupported(size_t texture, const Sm3dlPicaDecodedDrawState& sta
     return true;
 }
 
+struct ResolvedFragmentDialect {
+    bool FastMath = false;
+    bool FastMathV8 = false;
+    bool FastMathV9 = false;
+    bool Deko3dHw = false;
+};
+
+ResolvedFragmentDialect ResolveFragmentDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
+    switch (dialect) {
+    case Sm3dlPicaFastMathDialect::ForceFastV7:
+        return {true, false, false, false};
+    case Sm3dlPicaFastMathDialect::ForceFastV8:
+        return {true, true, false, false};
+    case Sm3dlPicaFastMathDialect::ForceFastV9:
+        return {true, true, true, true};
+    case Sm3dlPicaFastMathDialect::ForceExact:
+        return {false, false, false, false};
+    case Sm3dlPicaFastMathDialect::GlobalDefault:
+    default:
+        return {
+            TevExpressions::FragmentFastMath(),
+            TevExpressions::FragmentFastMathV8(),
+            TevExpressions::FragmentFastMathV9(),
+            TevExpressions::FragmentDeko3dHwFeaturesEnabled(),
+        };
+    }
+}
+
 } // namespace
 
 bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state, Sm3dlPicaTevMode mode) {
@@ -486,15 +514,145 @@ bool Sm3dlPicaFragmentDepthIsRasterDepth(const Sm3dlPicaDecodedDrawState& state,
            state.Viewport.ZBuffering && state.Viewport.DepthRange == -1.0F && state.Viewport.NearPlane == 0.0F;
 }
 
+bool Sm3dlPicaFragmentDepthCanFoldToViewport(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode,
+    bool usesBeforeDepthHook) {
+    if (mode != Sm3dlPicaTevMode::Specialized ||
+        state.OutputMerger.FragmentOperationMode == 3U ||
+        !state.Viewport.ZBuffering) {
+        return false;
+    }
+    if (state.Viewport.DepthRange == -1.0F && state.Viewport.NearPlane == 0.0F) {
+        return true;
+    }
+    const uint32_t fogMode = packet.Registers[0x0E0U] & 7U;
+    if (fogMode != 0U || usesBeforeDepthHook) {
+        return false;
+    }
+    const float nearZ = state.Viewport.NearPlane;
+    const float farZ = state.Viewport.NearPlane - state.Viewport.DepthRange;
+    if (!std::isfinite(nearZ) || !std::isfinite(farZ)) {
+        return false;
+    }
+    return nearZ >= 0.0F && nearZ <= 1.0F && farZ >= 0.0F && farZ <= 1.0F;
+}
+
+bool Sm3dlPicaFragmentOutputAlphaDead(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode) {
+    if (mode != Sm3dlPicaTevMode::Specialized ||
+        state.OutputMerger.FragmentOperationMode != 0U ||
+        state.Viewport.GlyphOutline > 0.0F) {
+        return false;
+    }
+    const uint32_t alphaTest = packet.Registers[0x104U];
+    const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
+    const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
+    if (alphaTestEnabled && alphaFunction != 1U) {
+        return false;
+    }
+    const bool writesRgb = (state.OutputMerger.ColorWriteMask & 0x7U) != 0U;
+    const bool writesAlpha = (state.OutputMerger.ColorWriteMask & 0x8U) != 0U;
+    // PICA GPUREG_COLORBUFFER_FORMAT: 0=RGBA8, 1=RGB8, 2=RGBA5551, 3=RGB565, 4=RGBA4.
+    const bool fbHasAlpha =
+        state.Framebuffer.ColorFormat != 1U && state.Framebuffer.ColorFormat != 3U;
+    if (!writesRgb || (writesAlpha && fbHasAlpha)) {
+        return false;
+    }
+    if (state.OutputMerger.Blend.Enabled) {
+        const auto readsSrcAlpha = [](Sm3dlPicaBlendFactor factor) noexcept {
+            return factor == Sm3dlPicaBlendFactor::SourceAlpha ||
+                   factor == Sm3dlPicaBlendFactor::OneMinusSourceAlpha ||
+                   factor == Sm3dlPicaBlendFactor::SourceAlphaSaturate;
+        };
+        if (readsSrcAlpha(state.OutputMerger.Blend.SourceColor) ||
+            readsSrcAlpha(state.OutputMerger.Blend.DestinationColor)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Sm3dlPicaCanUseRopAlphaTest(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaTevMode mode,
+    bool postModifiesAlpha) {
+    if (mode != Sm3dlPicaTevMode::Specialized ||
+        state.OutputMerger.FragmentOperationMode != 0U ||
+        postModifiesAlpha ||
+        state.Viewport.GlyphOutline > 0.0F) {
+        return false;
+    }
+    const auto& om = state.OutputMerger;
+    if (om.Depth.WriteEnabled) {
+        return false;
+    }
+    const bool stencilWrites =
+        om.Stencil.Enabled && om.Stencil.WriteMask != 0U &&
+        (om.Stencil.Fail != Sm3dlPicaStencilAction::Keep ||
+         om.Stencil.DepthFail != Sm3dlPicaStencilAction::Keep ||
+         om.Stencil.Pass != Sm3dlPicaStencilAction::Keep);
+    if (stencilWrites) {
+        return false;
+    }
+    const uint32_t alphaTest = packet.Registers[0x104U];
+    const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
+    if (!alphaTestEnabled) {
+        return false;
+    }
+    const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
+    const bool isLessOrLequal = alphaFunction == 4U || alphaFunction == 5U;
+    const bool isGreaterOrGequal = alphaFunction == 6U || alphaFunction == 7U;
+    if (!isLessOrLequal && !isGreaterOrGequal) {
+        return false;
+    }
+    if (isLessOrLequal && om.Blend.Enabled && !om.Stencil.Enabled) {
+        using E = Sm3dlPicaBlendEquation;
+        using F = Sm3dlPicaBlendFactor;
+        const auto& b = om.Blend;
+        const bool identity =
+            b.ColorEquation == E::Add && b.AlphaEquation == E::Add &&
+            b.SourceColor == F::One && b.DestinationColor == F::Zero &&
+            b.SourceAlpha == F::One && b.DestinationAlpha == F::Zero;
+        const bool alphaZeroCandidate =
+            !identity && b.ColorEquation == E::Add && b.AlphaEquation == E::Add &&
+            b.SourceColor == F::SourceAlpha &&
+            (b.DestinationColor == F::One ||
+             b.DestinationColor == F::OneMinusSourceAlpha) &&
+            ((om.ColorWriteMask & 0x8U) == 0U ||
+             b.DestinationAlpha == F::One ||
+             b.DestinationAlpha == F::OneMinusSourceAlpha);
+        if (alphaZeroCandidate) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
     const Sm3dlPicaDrawPacket& packet,
-    const Sm3dlPicaDecodedDrawState& state, Sm3dlPicaTevMode mode) {
+    const Sm3dlPicaDecodedDrawState& state, Sm3dlPicaTevMode mode,
+    Sm3dlPicaFastMathDialect dialect) {
+    const ResolvedFragmentDialect resolved = ResolveFragmentDialect(dialect);
+    const bool useFoldedDepth = resolved.FastMathV9 && resolved.Deko3dHw;
+    const bool rasterDepth =
+        useFoldedDepth ? Sm3dlPicaFragmentDepthCanFoldToViewport(packet, state, mode)
+                       : Sm3dlPicaFragmentDepthIsRasterDepth(state, mode);
+    const bool ropAlphaTestHandled =
+        useFoldedDepth && Sm3dlPicaCanUseRopAlphaTest(packet, state, mode);
+    const bool deadOpaqueAlpha =
+        resolved.FastMathV9 && Sm3dlPicaFragmentOutputAlphaDead(packet, state, mode);
+
     constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
     // Version the compiler semantics, not just the input register values.
     uint64_t key = HashWord(kFnvOffset, 0x54455605U);
     key = HashWord(key, packet.Registers[0x080U]);
     key = HashWord(key, static_cast<uint32_t>(mode));
-    if (Sm3dlPicaFragmentDepthIsRasterDepth(state, mode))
+    if (rasterDepth)
         key = HashWord(key, 0x5A524153U);
     key = HashWord(key, packet.Registers[0x08FU] & 1U);
     const bool lightingEnabled = Sm3dlPicaFragmentLightingEnabled(packet);
@@ -505,7 +663,8 @@ uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
         key = HashWord(key, static_cast<uint32_t>(lightingKey >> 32U));
     }
     key = HashWord(key, packet.Registers[0x0E0U] & 0x0001FF07U);
-    key = HashWord(key, packet.Registers[0x104U] & 0x71U);
+    key = HashWord(key, (packet.Registers[0x104U] & 0x71U) |
+                            (ropAlphaTestHandled ? (1U << 8U) : 0U));
     key = HashWord(key, packet.Registers[0x100U] & 3U);
     for (uint16_t base : kTevStageRegisters) {
         key = HashWord(key, packet.Registers[base]);
@@ -514,6 +673,9 @@ uint64_t ComputeSm3dlPicaFragmentShaderStateKey(
         key = HashWord(key, packet.Registers[base + 4U]);
     }
     key = HashWord(key, state.Textures[0].Type);
+    if (deadOpaqueAlpha) {
+        key = HashWord(key, 0x44454141U);
+    }
     if ((packet.Registers[0x080U] & (1U << 10U)) != 0U) {
         bool shadowProcTexReferenced = false;
         if (lightingEnabled) {
@@ -848,6 +1010,32 @@ bool GenerateSm3dlPicaFragmentShader(
                             : "PICA fog mode is invalid");
         return false;
     }
+    const ResolvedFragmentDialect resolvedDialect = ResolveFragmentDialect(dialect);
+    const bool fastMath = resolvedDialect.FastMath;
+    const bool fastMathV8 = resolvedDialect.FastMathV8;
+    const bool fastMathV9 = resolvedDialect.FastMathV9;
+    const bool deko3dHw = resolvedDialect.Deko3dHw;
+    const uint32_t alphaTest = packet.Registers[0x104U];
+    const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
+    const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
+    const bool ropAlphaTestHandled =
+        fastMathV9 && deko3dHw && !parametric &&
+        Sm3dlPicaCanUseRopAlphaTest(packet, state, mode);
+    // PICA alpha function 1 is ALWAYS (never discards); fold it out in v8+ fast-math
+    // specialized shaders so it does not disable hardware Early-Z. In v9 on Deko3D,
+    // eligible read-only-Z/S alpha tests run in fixed-function ROP via an exact
+    // 256-entry threshold table, omitting `discard;` while keeping Early-Z active.
+    const bool effectiveAlphaTest =
+        alphaTestEnabled && !(fastMathV8 && !parametric && alphaFunction == 1U) &&
+        !ropAlphaTestHandled;
+    const bool rasterDepth =
+        (fastMathV9 && deko3dHw)
+            ? Sm3dlPicaFragmentDepthCanFoldToViewport(packet, state, mode)
+            : Sm3dlPicaFragmentDepthIsRasterDepth(state, mode);
+    const bool earlyFragmentTests =
+        fastMathV8 && !parametric && rasterDepth &&
+        state.OutputMerger.FragmentOperationMode != 3U && !effectiveAlphaTest;
+
     PicaShaderSourceBuilder source(parametric ? 28672U : 12288U);
     auto& hooks = shader.Hooks;
     hooks.SchemaVersion =
@@ -856,7 +1044,7 @@ bool GenerateSm3dlPicaFragmentShader(
         Sm3dl::Renderer::kPicaFragmentOutputContractSchemaVersion,
         1U,
         0U,
-        state.OutputMerger.FragmentOperationMode == 3U || Sm3dlPicaFragmentDepthIsRasterDepth(state, mode)
+        state.OutputMerger.FragmentOperationMode == 3U || rasterDepth
             ? Sm3dl::Renderer::PicaFragmentDepthOutput::FixedFunction
             : Sm3dl::Renderer::PicaFragmentDepthOutput::ExplicitNative,
         false,
@@ -869,38 +1057,6 @@ bool GenerateSm3dlPicaFragmentShader(
         Sm3dl::Renderer::PicaShaderSemantic::PrimaryColorInput |
         Sm3dl::Renderer::PicaShaderSemantic::ViewVector |
         Sm3dl::Renderer::PicaShaderSemantic::CombinerOutput;
-    bool fastMath = false;
-    bool fastMathV8 = false;
-    switch (dialect) {
-    case Sm3dlPicaFastMathDialect::ForceFastV7:
-        fastMath = true;
-        fastMathV8 = false;
-        break;
-    case Sm3dlPicaFastMathDialect::ForceFastV8:
-        fastMath = true;
-        fastMathV8 = true;
-        break;
-    case Sm3dlPicaFastMathDialect::ForceExact:
-        fastMath = false;
-        fastMathV8 = false;
-        break;
-    case Sm3dlPicaFastMathDialect::GlobalDefault:
-    default:
-        fastMath = TevExpressions::FragmentFastMath();
-        fastMathV8 = TevExpressions::FragmentFastMathV8();
-        break;
-    }
-    const uint32_t alphaTest = packet.Registers[0x104U];
-    const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
-    const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
-    // PICA alpha function 1 is ALWAYS (never discards); fold it out in v8 fast-math
-    // specialized shaders so it does not disable hardware Early-Z.
-    const bool effectiveAlphaTest =
-        alphaTestEnabled && !(fastMathV8 && !parametric && alphaFunction == 1U);
-    const bool rasterDepth = Sm3dlPicaFragmentDepthIsRasterDepth(state, mode);
-    const bool earlyFragmentTests =
-        fastMathV8 && !parametric && rasterDepth &&
-        state.OutputMerger.FragmentOperationMode != 3U && !effectiveAlphaTest;
 
     source << "#version 450\n";
     if (earlyFragmentTests) {
@@ -1172,14 +1328,21 @@ bool GenerateSm3dlPicaFragmentShader(
     bool livePrimaryAlpha = parametric;
     uint8_t liveTevTexMask = 0U;
     bool liveProcTex = false;
-    // Fragment lighting only reaches the output through TEV sources 1 and 2.
-    bool liveFragmentLighting = parametric;
+    // Fragment lighting only reaches the output through TEV sources 1 (primary)
+    // and 2 (secondary), tracked per RGB/Alpha channel so v9 skips unused
+    // specular/Fresnel/diffuse lighting work.
+    Sm3dlPicaFragmentLightingLiveness lightingLiveness{
+        parametric, parametric, parametric, parametric};
     bool liveInitNextBufRgb = parametric;
     bool liveInitNextBufAlpha = parametric;
+    const bool deadOpaqueAlpha =
+        fastMathV9 && !parametric &&
+        Sm3dlPicaFragmentOutputAlphaDead(packet, state, mode);
     if (!parametric) {
         bool livePrevRgb = true;
         bool livePrevAlpha =
-            state.OutputMerger.FragmentOperationMode != 3U || alphaTestEnabled;
+            !deadOpaqueAlpha &&
+            (state.OutputMerger.FragmentOperationMode != 3U || alphaTestEnabled);
         bool liveBufRgb = false;
         bool liveBufAlpha = false;
         bool liveNextBufRgb = false;
@@ -1234,8 +1397,12 @@ bool GenerateSm3dlPicaFragmentShader(
                     } else if (src == 0x0U) {
                         if (colorModReadsRgb(mod)) livePrimaryRgb = true;
                         if (colorModReadsAlpha(mod)) livePrimaryAlpha = true;
-                    } else if (src == 0x1U || src == 0x2U) {
-                        liveFragmentLighting = true;
+                    } else if (src == 0x1U) {
+                        if (colorModReadsRgb(mod)) lightingLiveness.PrimaryRgb = true;
+                        if (colorModReadsAlpha(mod)) lightingLiveness.PrimaryAlpha = true;
+                    } else if (src == 0x2U) {
+                        if (colorModReadsRgb(mod)) lightingLiveness.SecondaryRgb = true;
+                        if (colorModReadsAlpha(mod)) lightingLiveness.SecondaryAlpha = true;
                     } else if (src >= 0x3U && src <= 0x5U) {
                         liveTevTexMask |= static_cast<uint8_t>(1U << (src - 0x3U));
                     } else if (src == 0x6U) {
@@ -1263,8 +1430,12 @@ bool GenerateSm3dlPicaFragmentShader(
                             } else if (src == 0x0U) {
                                 if (alphaModReadsAlpha(mod)) livePrimaryAlpha = true;
                                 if (alphaModReadsRgb(mod)) livePrimaryRgb = true;
-                            } else if (src == 0x1U || src == 0x2U) {
-                                liveFragmentLighting = true;
+                            } else if (src == 0x1U) {
+                                if (alphaModReadsAlpha(mod)) lightingLiveness.PrimaryAlpha = true;
+                                if (alphaModReadsRgb(mod)) lightingLiveness.PrimaryRgb = true;
+                            } else if (src == 0x2U) {
+                                if (alphaModReadsAlpha(mod)) lightingLiveness.SecondaryAlpha = true;
+                                if (alphaModReadsRgb(mod)) lightingLiveness.SecondaryRgb = true;
                             } else if (src >= 0x3U && src <= 0x5U) {
                                 liveTevTexMask |= static_cast<uint8_t>(1U << (src - 0x3U));
                             } else if (src == 0x6U) {
@@ -1296,20 +1467,31 @@ bool GenerateSm3dlPicaFragmentShader(
     // specialized program: the lighting enable is draw state the game leaves on
     // for materials that never read it, and each light setup it carries gave
     // the same compiled program another text (another shader to compile).
+    const bool liveFragmentLighting = lightingLiveness.Any();
     const bool materialLighting = fragmentLighting && liveFragmentLighting;
     if (materialLighting) {
+        const Sm3dlPicaFragmentLightingLiveness effectiveLiveness =
+            (fastMathV9 && !parametric) ? lightingLiveness
+                                        : Sm3dlPicaFragmentLightingLiveness{};
         if (!GenerateSm3dlPicaFragmentLightingSource(
                 packet, bumpTextureSample, shadowTextureSample,
                 lightingDeclarations,
-                lightingMainBody, error, purpose, parametric, fastMathV8)) {
+                lightingMainBody, error, purpose, parametric, fastMathV8,
+                effectiveLiveness)) {
             return false;
         }
-        hooks.Semantics |=
-            Sm3dl::Renderer::PicaShaderSemantic::MaterialNormal;
+        if (!fastMathV9 || parametric ||
+            lightingMainBody.find("vec3 normal = pica_lighting_normal;") !=
+                std::string::npos) {
+            hooks.Semantics |=
+                Sm3dl::Renderer::PicaShaderSemantic::MaterialNormal;
+        }
         if (lighting.BumpMode !=
                 Fast::Sm3dl::PicaLightingBumpMode::None &&
             lighting.BumpTextureUnit < hooks.TextureSamples.size() &&
-            state.Textures[lighting.BumpTextureUnit].Enabled) {
+            state.Textures[lighting.BumpTextureUnit].Enabled &&
+            (!fastMathV9 || parametric ||
+             lightingMainBody.find("pica_bump_sample") != std::string::npos)) {
             hooks.SampledTextureMask |= static_cast<uint8_t>(
                 1U << lighting.BumpTextureUnit);
         }
@@ -1317,7 +1499,9 @@ bool GenerateSm3dlPicaFragmentShader(
             lighting.ShadowTextureUnit < hooks.TextureSamples.size() &&
             state.Textures[lighting.ShadowTextureUnit].Enabled &&
             !(lighting.ShadowTextureUnit == 0U &&
-              state.Textures[0].Type >= 5U)) {
+              state.Textures[0].Type >= 5U) &&
+            (!fastMathV9 || parametric ||
+             lightingMainBody.find("pica_shadow_factor") != std::string::npos)) {
             hooks.SampledTextureMask |= static_cast<uint8_t>(
                 1U << lighting.ShadowTextureUnit);
         }
@@ -1588,9 +1772,13 @@ bool GenerateSm3dlPicaFragmentShader(
         if (!rasterDepth)
             source << "    gl_FragDepth = pica_depth;\n";
         if (!parametric && fogMode != 5U) {
-            source << "    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n";
+            source << (deadOpaqueAlpha
+                           ? "    pica_color = vec4(combiner_output.rgb, 1.0);\n"
+                           : "    pica_color = vec4(combiner_output.rgb, combiner_output.a);\n");
         } else if (!parametric) {
-            source << "    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n";
+            source << (deadOpaqueAlpha
+                           ? "    pica_color = vec4(byteround3(combiner_output.rgb), 1.0);\n"
+                           : "    pica_color = vec4(byteround3(combiner_output.rgb), combiner_output.a);\n");
         } else {
             source << "    pica_color = vec4(byteround3(combiner_output.rgb), byteround1(combiner_output.a));\n";
         }
@@ -1604,7 +1792,8 @@ bool GenerateSm3dlPicaFragmentShader(
         PopulateSm3dlPicaFragmentUniformState(packet, shader.Uniforms);
         uniformGuard.Populated = true;
     }
-    shader.StateKey = ComputeSm3dlPicaFragmentShaderStateKey(packet, state, mode);
+    shader.StateKey =
+        ComputeSm3dlPicaFragmentShaderStateKey(packet, state, mode, dialect);
     shader.Source = source.Take();
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);

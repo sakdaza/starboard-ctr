@@ -1867,6 +1867,8 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
         }
         return nullptr;
     }
+    depth.ImageId = mNextId++;
+    depth.MsaaImageId = 0U;
     depth.HwCompressed = useDepthHwComp;
     depth.Bytes = bytes;
     depth.LastUsedFrame = mFrame;
@@ -1903,6 +1905,7 @@ PicaDepthTarget* PicaTargets::GetDepth(const PicaDepthTargetKey& key, bool* crea
                                                     "depth target msaa")) != nullptr) {
             dkImageInitialize(&stored.DepthMsaa, &msaaDepth.Layout, stored.MsaaMemory, msaaDepth.Offset);
             dkImageViewDefaults(&stored.DepthMsaaView, &stored.DepthMsaa);
+            stored.MsaaImageId = mNextId++;
             stored.MsaaHwCompressed = useDepthHwComp;
             stored.MsaaBytes = msaaBytes;
             stored.MsaaSamples = mMsaaSamples;

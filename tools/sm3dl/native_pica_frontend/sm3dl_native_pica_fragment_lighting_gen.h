@@ -53,6 +53,21 @@ void PopulateSm3dlPicaFragmentLightingUniformState(
 Sm3dlPicaFragmentLightingUniformState
 BuildSm3dlPicaFragmentLightingUniformState(const Sm3dlPicaDrawPacket &packet);
 
+struct Sm3dlPicaFragmentLightingLiveness {
+  bool PrimaryRgb = true;
+  bool PrimaryAlpha = true;
+  bool SecondaryRgb = true;
+  bool SecondaryAlpha = true;
+
+  [[nodiscard]] constexpr bool Any() const noexcept {
+    return PrimaryRgb || PrimaryAlpha || SecondaryRgb || SecondaryAlpha;
+  }
+  [[nodiscard]] constexpr bool All() const noexcept {
+    return PrimaryRgb && PrimaryAlpha && SecondaryRgb && SecondaryAlpha;
+  }
+  bool operator==(const Sm3dlPicaFragmentLightingLiveness &) const = default;
+};
+
 bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              std::string_view bumpTextureSample,
                                              std::string_view shadowTextureSample,
@@ -61,6 +76,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              std::string *error = nullptr,
                                              Sm3dlPicaShaderBuildPurpose purpose = Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
                                              bool parametric = false,
-                                             bool fastMath = false);
+                                             bool fastMath = false,
+                                             Sm3dlPicaFragmentLightingLiveness liveness = {});
 
 } // namespace Sm3dlNativeGame

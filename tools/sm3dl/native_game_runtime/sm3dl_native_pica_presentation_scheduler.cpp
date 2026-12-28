@@ -575,21 +575,25 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
         const auto alphaTest = DecodeSm3dlPicaAlphaTest(
             plan.FragmentShader.Uniforms.FragmentControl[1]);
         // PICA alpha compare function 1 is ALWAYS (never discards).
-        const bool noDiscardFromState =
-            om.FragmentOperationMode == 0U &&
-            (!alphaTest.Enabled || alphaTest.Compare == 1U);
-        if (noDiscardFromState) {
-          rec.IsFullColorOverwrite = true;
-        } else if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
-          if ((plan.FragmentShader.PrewarmedStageFlags &
-               Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
+        // Never mark an alpha-tested draw as full-color overwrite even if its
+        // shader carries kShaderStageFlagNoDiscard via fixed-function ROP alpha
+        // testing: ROP alpha rejection still leaves pixels untouched.
+        const bool alphaCanDiscard =
+            alphaTest.Enabled && alphaTest.Compare != 1U;
+        if (!alphaCanDiscard) {
+          if (om.FragmentOperationMode == 0U) {
             rec.IsFullColorOverwrite = true;
-          }
-        } else {
-          const std::string_view fragText = plan.ResolvedFragmentShaderSource();
-          if (!fragText.empty() &&
-              fragText.find("discard") == std::string_view::npos) {
-            rec.IsFullColorOverwrite = true;
+          } else if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
+            if ((plan.FragmentShader.PrewarmedStageFlags &
+                 Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
+              rec.IsFullColorOverwrite = true;
+            }
+          } else {
+            const std::string_view fragText = plan.ResolvedFragmentShaderSource();
+            if (!fragText.empty() &&
+                fragText.find("discard") == std::string_view::npos) {
+              rec.IsFullColorOverwrite = true;
+            }
           }
         }
       }

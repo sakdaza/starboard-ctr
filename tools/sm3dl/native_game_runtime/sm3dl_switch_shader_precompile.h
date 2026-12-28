@@ -19,12 +19,13 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 8U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 9U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
+inline constexpr uint32_t kSwitchShaderPrecompileFastV9RecipeVersion = 9U;
 // Minimum recipe version accepted without forcing a blocking boot recompile on
 // existing installations. Keeping this at 2U guarantees users updating from
-// earlier releases (e.g. recipe=2 or recipe=6 packs) boot instantaneously
-// while matching their on-disk pack's fast-math dialect.
+// earlier releases (e.g. recipe=2, recipe=6, or recipe=8 packs) boot
+// instantaneously while matching their on-disk pack's fast-math dialect.
 inline constexpr uint32_t kSwitchShaderPrecompileMinCompatibleRecipeVersion = 2U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastCodegenMinVersion = 2U;
 // Hard upper bound (seconds) on blocking boot-time shader precompile when
@@ -49,9 +50,9 @@ struct PrecompileBootBudget {
     bool fastMath,
     bool forceFastV8Upgrade = false) noexcept {
     if (fastMath && forceFastV8Upgrade) {
-        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV8RecipeVersion
+        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV9RecipeVersion
                    ? titleMinCompatibleRecipeVersion
-                   : kSwitchShaderPrecompileFastV8RecipeVersion;
+                   : kSwitchShaderPrecompileFastV9RecipeVersion;
     }
     if (titleMinCompatibleRecipeVersion != 0U) {
         return titleMinCompatibleRecipeVersion;
@@ -59,7 +60,7 @@ struct PrecompileBootBudget {
     return kSwitchShaderPrecompileMinCompatibleRecipeVersion;
 }
 
-// Selects whether runtime fast-math fragment codegen uses Maxwell v8 GLSL
+// Selects whether runtime fast-math fragment codegen uses Maxwell v8+ GLSL
 // (early_fragment_tests, FMA byte rounding, branchless lighting/LUT decode)
 // or bit-identical legacy v2..v7 fast-math GLSL to maintain 100% cache hits
 // against an existing pre-v8 deko3d-fast.pack on SD.
@@ -79,6 +80,32 @@ struct PrecompileBootBudget {
     }
     if (hasValidExistingPack &&
         existingStampRecipeVersion < kSwitchShaderPrecompileFastV8RecipeVersion) {
+        return false;
+    }
+    return true;
+}
+
+// Selects whether runtime fast-math fragment codegen enables Wave 13B-2 v9
+// optimizations (split diffuse/specular/Fresnel lighting liveness, dead opaque
+// alpha TEV elimination, in-range viewport depth folding, and read-only-Z/S
+// ROP alpha-test Early-Z). Existing recipe=8 packs stay on v8 dialect until
+// the silent background upgrader swaps in the verified recipe=9 pack.
+[[nodiscard]] constexpr bool ResolveFastMathV9Mode(
+    bool fastMath,
+    bool hasValidExistingPack,
+    uint32_t existingStampRecipeVersion,
+    FastMathV8Override overrideMode = FastMathV8Override::Auto) noexcept {
+    if (!fastMath) {
+        return false;
+    }
+    if (overrideMode == FastMathV8Override::ForceV8) {
+        return true;
+    }
+    if (overrideMode == FastMathV8Override::ForceLegacyV7) {
+        return false;
+    }
+    if (hasValidExistingPack &&
+        existingStampRecipeVersion < kSwitchShaderPrecompileFastV9RecipeVersion) {
         return false;
     }
     return true;
@@ -109,11 +136,36 @@ struct StaticPrecompileExtractionStats {
     size_t CgfxFilesScanned = 0U;
     size_t ModelsScanned = 0U;
     size_t MaterialsScanned = 0U;
+    size_t ExtraFragmentStatesSeeded = 0U;
     size_t UniqueVertexJobs = 0U;
     size_t UniqueFragmentJobs = 0U;
     size_t GenerationFailures = 0U;
     bool FoundCodeBinEftTable = false;
 };
+
+struct ExtraFragmentStateRecord {
+    std::vector<std::pair<uint32_t, uint32_t>> Regs;
+    uint32_t Weight = 16U;
+    bool EmitExplicitDepth = true;
+    uint8_t Tex0Type = 0U;
+    uint8_t ColorWriteMask = 0x0FU;
+    uint8_t ColorFormat = 0U;
+    bool DepthWriteEnabled = true;
+};
+
+// Parses one ASCII line from an external captured fragment-state seed file:
+// optional leading label/id followed by whitespace-separated <hexreg>=<hexval>
+// register pairs and optional metadata keys (weight=, explicit_depth=,
+// tex0_type=, color_mask=, color_format=, depth_write=). Comments (# or ;) and
+// empty lines return false.
+[[nodiscard]] bool ParseExtraFragmentStateLine(std::string_view line,
+                                               ExtraFragmentStateRecord& outRecord);
+
+// Formats a PICA draw's structural fragment registers and output-merger flags
+// into a single canonical line accepted by ParseExtraFragmentStateLine.
+[[nodiscard]] std::string FormatSm3dlPicaFragmentStateRegs(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state);
 
 struct CompiledShaderBlob {
     Fast::Deko3d::ShaderStage Stage = Fast::Deko3d::ShaderStage::Fragment;
@@ -123,6 +175,7 @@ struct CompiledShaderBlob {
 
 struct StaticPrecompileExtractOptions {
     Sm3dlPicaFastMathDialect FastMathDialect = Sm3dlPicaFastMathDialect::GlobalDefault;
+    std::filesystem::path ExtraFragmentStatesPath;
     bool SingleThreaded = false;
     const std::atomic<bool>* CancelRequested = nullptr;
     std::function<void()> YieldCallback{};
@@ -256,6 +309,7 @@ struct BackgroundShaderUpgradeConfig {
     std::filesystem::path CacheDir;
     std::filesystem::path RomfsPath;
     std::filesystem::path CodeBinPath;
+    std::filesystem::path ExtraFragmentStatesPath;
     std::string UamIdentity;
     uint64_t RomfsSize = 0U;
     uint64_t CodeSize = 0U;

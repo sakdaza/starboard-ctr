@@ -505,6 +505,8 @@ struct PicaViewportF {
     float Y = 0.0F;
     float Width = 0.0F;
     float Height = 0.0F;
+    float Near = 0.0F;
+    float Far = 1.0F;
 
     bool operator==(const PicaViewportF&) const = default;
 };
@@ -568,10 +570,16 @@ inline constexpr uint32_t kMaxwellCompClearAlignY = 16U;
 
 // Depth-buffer clear scissor rectangle: clear only the active DRS sub-rectangle
 // (matching paired target.Extent), aligned outward to 64x16 Maxwell CBC tile
-// boundaries when HwCompression is enabled on the depth target.
+// boundaries when HwCompression is enabled on the depth target. When
+// forceFullAlloc is true (e.g. hardware ZCULL enabled), always clear the full
+// allocation so ZCULL super-tiles reset cleanly across DRS scale changes.
 [[nodiscard]] constexpr PicaRect PlanPicaDepthClearRect(uint32_t allocWidth, uint32_t allocHeight,
                                                         uint32_t activeWidth, uint32_t activeHeight,
-                                                        bool hwCompressed = false) noexcept {
+                                                        bool hwCompressed = false,
+                                                        bool forceFullAlloc = false) noexcept {
+    if (forceFullAlloc) {
+        return {0, 0, static_cast<int32_t>(allocWidth), static_cast<int32_t>(allocHeight)};
+    }
     const uint32_t w = (activeWidth > 0U && activeWidth < allocWidth) ? activeWidth : allocWidth;
     const uint32_t h = (activeHeight > 0U && activeHeight < allocHeight) ? activeHeight : allocHeight;
     if (hwCompressed) {

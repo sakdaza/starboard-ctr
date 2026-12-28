@@ -225,6 +225,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         const DkShader* Fragment = nullptr;
         size_t VertexUsedBytes = static_cast<size_t>(-1);
         size_t FragmentUsedBytes = static_cast<size_t>(-1);
+        uint8_t FragmentStageFlags = 0U;
     };
     // The shaders of a draw (package 3); no draw ever compiles.
     PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false);
@@ -235,7 +236,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                                       std::string_view fallbackCanonical = {},
                                                       uint64_t stateKey = 0U, uint16_t dialectFlags = 0U,
                                                       uint64_t prewarmedDkshKey = 0U,
-                                                      uint32_t prewarmedUsedBytes = 0U);
+                                                      uint32_t prewarmedUsedBytes = 0U,
+                                                      uint8_t prewarmedStageFlags = 0U);
     void LogPicaProgramCounters(const char* when);
     // Package 5 (gfx_deko3d_pica_draw.cpp).
     void InitPica();
@@ -478,8 +480,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t ActiveBufferCount = 0;
         bool OutputMergerValid = false;
         bool BlendEnable = false;
-        bool AlphaZeroDrop = false;
-        bool AlphaRefZeroSet = false;
+        uint8_t AlphaCompareOp = 8U; // DkCompareOp_Always
+        bool AlphaRefValid = false;
+        float LastAlphaRef = 0.0F;
         uint8_t LogicOp = 0;
         uint8_t ColorMask = 0;
         bool BlendStateValid = false;
@@ -533,6 +536,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         float ViewportY = 0.0F;
         float ViewportWidth = 0.0F;
         float ViewportHeight = 0.0F;
+        float ViewportNear = 0.0F;
+        float ViewportFar = 1.0F;
         uint32_t ScissorX1 = 0;
         uint32_t ScissorY1 = 0;
         uint32_t ScissorX2 = 0;
@@ -580,6 +585,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         return static_cast<size_t>(h) & (kProgramL1Slots - 1U);
     }
     Deko3dDrawStateCache mDrawState;
+    Deko3d::PicaZcullTracker mZcullTracker;
+    uint32_t mPackMissFragLogs = 0U;
     // GPU marks: the draws recorded since the last mark tested stencil
     // (Deko3d::Device::GpuMark::Stencil). MarkDrawRun closes the run.
     bool mDrawRunStencil = false;
@@ -600,8 +607,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // the top, so NDC -1 landed on the last row. A NegativeY viewport swizzle
     // undoes it before the viewport (p6b's negative-height viewport made the
     // hardware viewport clip rect garbage: black screen).
-    void ApplyDkViewport(DkCmdBuf cmd, float x, float y, float width, float height) noexcept {
-        const DkViewport viewport = {x, y, width, height, 0.0F, 1.0F};
+    void ApplyDkViewport(DkCmdBuf cmd, float x, float y, float width, float height,
+                         float nearZ = 0.0F, float farZ = 1.0F) noexcept {
+        const DkViewport viewport = {x, y, width, height, nearZ, farZ};
         dkCmdBufSetViewports(cmd, 0, &viewport, 1);
         if (!mDrawState.ViewportSwizzleSet) {
             const DkViewportSwizzle swizzle = {DkSwizzle_PositiveX, Deko3d::ClipYSwizzleNegates(mFlipY)

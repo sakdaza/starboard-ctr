@@ -1019,13 +1019,17 @@ struct Sm3dlPicaVulkanFragmentStructuralStateKey {
     //   bit 0      : Texture2UsesCoordinate1
     //   bits 1..3  : Textures[0..2].Enabled
     //   bits 4..15 : Textures[0..2].Type (4 bits each)
-    //   bit 16     : Sm3dlPicaFragmentDepthIsRasterDepth(state, Specialized)
-    //   bit 17     : Sm3dlPicaFragmentDepthIsRasterDepth(state, TevMode)
+    //   bit 16     : Specialized raster/folded depth
+    //   bit 17     : TevMode raster/folded depth
     //   bits 18..19: TevMode
     //   bit 20     : FragmentFastMath
     //   bit 21     : UberFragments
     //   bit 22     : HasValidLightingLuts
     //   bit 23     : FragmentFastMathV8
+    //   bit 24     : DeadOpaqueAlpha (v9)
+    //   bit 25     : RopAlphaTestHandled (v9 Deko3D)
+    //   bit 26     : FragmentFastMathV9
+    //   bit 27     : Deko3dHwFeaturesEnabled
     uint32_t StateFlags;
     uint32_t Reg080;
     uint32_t Reg08F;
