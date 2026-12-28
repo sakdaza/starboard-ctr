@@ -1232,16 +1232,23 @@ bool IsOnly128x128Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
 }
 
 bool IsOnly128x128Or128x256Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
-    bool sawEnabled = false;
+    uint32_t enabledCount = 0U;
     for (const auto& tex : draw.Textures) {
         if (!tex.State.Enabled) continue;
-        sawEnabled = true;
-        if (tex.State.Width != 128U ||
-            (tex.State.Height != 128U && tex.State.Height != 256U)) {
+        ++enabledCount;
+        if (enabledCount > 1U || tex.Slot != 0U) {
+            return false;
+        }
+        const bool is128x128Or128x256 =
+            tex.State.Width == 128U &&
+            (tex.State.Height == 128U || tex.State.Height == 256U);
+        const bool is256x256 =
+            tex.State.Width == 256U && tex.State.Height == 256U;
+        if (!is128x128Or128x256 && !is256x256) {
             return false;
         }
     }
-    return sawEnabled;
+    return enabledCount == 1U;
 }
 
 bool HasFlatBasisScaleChange(const Sm3dlPicaVulkanDrawPlan& previous,
@@ -1915,7 +1922,7 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
                 left->InputRate == Sm3dlPicaVertexInputRate::PerVertex &&
                 IsOnly8x8Texture(previous) && IsOnly8x8Texture(current);
             if ((attr.ComponentCount != 4U && !solid8x8Uv) ||
-                (current.VertexShader.TemporalProgram &&
+                (!solid8x8Uv && current.VertexShader.TemporalProgram &&
                  !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                      current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
                 return false;
@@ -4541,11 +4548,12 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
     constexpr size_t kRows = 0x56U;
     if (a.size() < 0x5DU || b.size() != a.size()) return move;
     // Three rows whose 3x3 part is a turn with a scale: rows or columns at
-    // right angles, of sizes within a factor of four (relaxed for extruded
-    // stencil shadow volumes whose vertical axis is scaled up to ~1000x).
+    // right angles, of sizes within a factor of 100 (so elongated translucent
+    // light shafts/beams still register a measurable move; relaxed further to
+    // ~1000x for extruded stencil shadow volumes).
     // Lighting and colour rows that changed are not taken for a place.
     const bool isStencil = StencilDraw(after);
-    const float maxAxisRatioSq = isStencil ? 1.0e6F : 16.0F;
+    const float maxAxisRatioSq = isStencil ? 1.0e6F : 1.0e4F;
     const auto transform = [maxAxisRatioSq](const auto& m, size_t row) {
         float v[3][3];
         for (size_t r = 0; r < 3U; ++r)
@@ -6783,6 +6791,8 @@ void BuildVisualDrawMatching(
                             }
                             hasMoveDelta = true;
                             moveDelta = move.Delta;
+                        } else if (scratch.CurrentMatched[open.Index] != 0U) {
+                            continue;
                         }
                     }
                     finalPairs.push_back({best, open.Index, bestPrevious, promote, hasMoveDelta, moveDelta});
@@ -7048,6 +7058,44 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
     const size_t maximumDrawCount = std::max(stats.PreviousDraws, stats.CurrentDraws);
     if (maximumDrawCount != 0U) {
         stats.MatchedDrawCoverage = static_cast<double>(stats.MatchedDraws) / static_cast<double>(maximumDrawCount);
+    }
+    const auto isOpaqueWorldDraw = [](const Sm3dlPicaVulkanDrawPlan& d) noexcept {
+        if (d.CompositionDomain == Sm3dlPicaCompositionDomain::Ui) {
+            return false;
+        }
+        if (d.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld) {
+            return true;
+        }
+        if (d.Composition.Layer != Sm3dlPicaCompositionLayer::Unknown) {
+            return false;
+        }
+        const auto& om = d.State.OutputMerger;
+        return om.ColorWriteMask != 0U && !om.Blend.Enabled &&
+               om.Depth.TestEnabled && om.Depth.WriteEnabled &&
+               om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+    };
+    size_t prevOpaqueWorldDraws = 0U;
+    for (const auto& d : previous.Draws) {
+        if (isOpaqueWorldDraw(d)) {
+            ++prevOpaqueWorldDraws;
+        }
+    }
+    size_t curOpaqueWorldDraws = 0U;
+    size_t matchedOpaqueWorldDraws = 0U;
+    for (size_t i = 0U; i < current.Draws.size(); ++i) {
+        if (!isOpaqueWorldDraw(current.Draws[i])) {
+            continue;
+        }
+        ++curOpaqueWorldDraws;
+        if (matching.PreviousByCurrent[i].has_value() &&
+            isOpaqueWorldDraw(previous.Draws[matching.PreviousByCurrent[i]->PreviousIndex])) {
+            ++matchedOpaqueWorldDraws;
+        }
+    }
+    const size_t maxOpaqueWorldDraws = std::max(prevOpaqueWorldDraws, curOpaqueWorldDraws);
+    if (maxOpaqueWorldDraws >= 4U) {
+        stats.OpaqueMatchedDrawCoverage =
+            static_cast<double>(matchedOpaqueWorldDraws) / static_cast<double>(maxOpaqueWorldDraws);
     }
     std::vector<double> localTopTargetDeltas;
     auto& topTargetDeltas = topTargetScratch != nullptr ? *topTargetScratch : localTopTargetDeltas;
@@ -7426,16 +7474,14 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                     // Guard against simultaneous opposite texture swaps across
                     // identical stacked/adjacent actors (e.g. two Paragoombas
                     // swapping open/closed eye textures on the same step so a
-                    // 1<->1 StrictUnique group cross-pairs across ~130 units):
+                    // 1<->1 StrictUnique group cross-pairs across ~130 units)
+                    // as well as untextured translucent light-shaft swaps:
                     // reject unconfirmed >95u StrictUnique jumps without
                     // collinear velocity.
                     const auto& strictMatch = *matching.PreviousByCurrent[currentIndex];
-                    const bool hasEnabledTexture = std::any_of(
-                        currentDraw.Textures.begin(), currentDraw.Textures.end(),
-                        [](const auto& tex) noexcept { return tex.State.Enabled; });
                     if (!jumps && moveHistory && strictMatch.EqualCardinality &&
                         kind == VisualDrawMatchKind::StrictUnique && !StencilDraw(currentDraw) &&
-                        hasEnabledTexture && move.TranslationDistance > 95.0F) {
+                        move.TranslationDistance > 95.0F) {
                         const size_t prev = strictMatch.PreviousIndex;
                         bool along = false;
                         if (prev < moveHistoryStore.Known.size() &&
@@ -14686,6 +14732,7 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             frag.AlphaReference = curFrag.AlphaReference;
             frag.ShadowTextureBias = curFrag.ShadowTextureBias;
             frag.ShadowOrthographic = curFrag.ShadowOrthographic;
+            frag.FragmentControl = curFrag.FragmentControl;
             if (curFrag.ProgramRevision == kSm3dlPicaProgramUnusedRevision) {
                 frag.ProgramRevision = kSm3dlPicaProgramUnusedRevision;
             } else {
@@ -14695,7 +14742,6 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                     frag.LightingProgram = curFrag.LightingProgram;
                     frag.ProgramRevision = curFrag.ProgramRevision;
                 }
-                frag.FragmentControl = curFrag.FragmentControl;
                 if (!reused || !frag.ProcTexProgram.Lut.SameStorage(curFrag.ProcTexProgram.Lut)) {
                     frag.ProcTexProgram.Lut = curFrag.ProcTexProgram.Lut;
                 }

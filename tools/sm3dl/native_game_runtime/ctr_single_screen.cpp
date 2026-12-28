@@ -154,6 +154,47 @@ bool HasPerspectiveCamera(const std::array<std::array<float, 4>, 96>& floats) {
     const auto& row = floats[89];
     return row[0] != 0.0F || row[1] != 0.0F || row[2] != 0.0F;
 }
+
+// Exact LayoutCamera proj (c86..c89) + view (c90..c92) constants used by
+// SM3DL's nw::eft 2D HUD effects (e.g. 2DCoinGet). Stereo-invariant: only
+// c87[2] and c90[3] shift with the 3D slider.
+bool IsSm3dlLayoutEffectCamera(const std::array<std::array<float, 4>, 96>& u) noexcept {
+    const auto& c86 = u[86];
+    const auto& c87 = u[87];
+    const auto& c88 = u[88];
+    const auto& c89 = u[89];
+    const auto& c90 = u[90];
+    const auto& c91 = u[91];
+    const auto& c92 = u[92];
+    return std::fabs(c86[0]) < 0.01F &&
+           std::fabs(c86[1] - 2.4142136F) < 0.02F &&
+           std::fabs(c86[2]) < 0.01F &&
+           std::fabs(c86[3]) < 0.01F &&
+           std::fabs(c87[0] + 1.4485281F) < 0.02F &&
+           std::fabs(c87[1]) < 0.01F &&
+           std::fabs(c87[2]) < 0.25F &&
+           std::fabs(c87[3]) < 0.01F &&
+           std::fabs(c88[0]) < 0.01F &&
+           std::fabs(c88[1]) < 0.01F &&
+           std::fabs(c88[2] - 2.4485281F) < 0.05F &&
+           std::fabs(c88[3] - 564.4996F) < 2.0F &&
+           std::fabs(c89[0]) < 0.01F &&
+           std::fabs(c89[1]) < 0.01F &&
+           std::fabs(c89[2] + 1.0F) < 0.01F &&
+           std::fabs(c89[3]) < 0.01F &&
+           std::fabs(c90[0] - 1.0F) < 0.01F &&
+           std::fabs(c90[1]) < 0.01F &&
+           std::fabs(c90[2]) < 0.01F &&
+           std::fabs(c90[3]) < 32.0F &&
+           std::fabs(c91[0]) < 0.01F &&
+           std::fabs(c91[1] - 1.0F) < 0.01F &&
+           std::fabs(c91[2]) < 0.01F &&
+           std::fabs(c91[3]) < 0.01F &&
+           std::fabs(c92[0]) < 0.01F &&
+           std::fabs(c92[1]) < 0.01F &&
+           std::fabs(c92[2] - 1.0F) < 0.01F &&
+           std::fabs(c92[3] + 289.70563F) < 1.0F;
+}
 } // namespace
 
 CtrTitleParallaxConfig ParseCtrTitleParallaxConfig(std::string_view text) noexcept {
@@ -300,6 +341,7 @@ void CtrSingleScreenComposer::StartFrameAfterMissedLowerPass() {
     mFirstUpperTransfer.reset();
     mComposedTarget.reset();
     mComposingLowerPass = false;
+    mUpper2dLayoutSeenThisFrame = false;
     ClearLowerElements();
     mPlaced.clear();
     if (++mConsecutiveMissedLowerPasses >= kMissedLowerPassesBeforeReset) ResetPrediction();
@@ -433,6 +475,7 @@ void CtrSingleScreenComposer::ResetPrediction() {
     mTitleCenteredLogoThisFrame = false;
     mTitleLogoBlendLatchedThisFrame = false;
     mTitleLogoBlendThisFrame = 0.0F;
+    mUpper2dLayoutSeenThisFrame = false;
     mUpperModalWindowActive = false;
     mUpperModalWindowBounds = {};
     mStarMedalPulseActive.fill(false);
@@ -495,6 +538,7 @@ void CtrSingleScreenComposer::Reset() {
     mUpperPhotoFrameSeenThisFrame = false;
     mPrevUpperPhotoFrameActive = false;
     mUpperBookWipeSeenThisFrame = false;
+    mUpper2dLayoutSeenThisFrame = false;
     mUpperModalWindowActive = false;
     mUpperModalWindowBounds = {};
     mUpperCurtain = {};
@@ -607,6 +651,7 @@ void CtrSingleScreenComposer::Reset() {
         mLastPlacedHudScale = HudScale();
         mPublishedUpperCurtain = {};
         mPublishedUpperCurtainActive.store(false, std::memory_order_relaxed);
+        mPublishedUpperIris = {};
         mPublishedScene.store(initialScene, std::memory_order_release);
     }
 
@@ -2011,6 +2056,9 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                                  wRow[rows.Selector[2]] != 0.0F;
         if (perspective) {
             mUpperFlatCandidate = CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow);
+            if (mUpperFlatCandidate) {
+                mUpper2dLayoutSeenThisFrame = true;
+            }
             if (rows.FirstRow == 86U && TitleParallaxActive() && mStereoOffset.has_value()) {
                 // Latch once per frame so every 3D draw in the frame shares the
                 // exact same camera phase (zero intra-frame shear).
@@ -2100,20 +2148,20 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             const bool layoutPiece =
                 movesUpper && CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
                 MoveUpperLayoutDraw(draw, wide, /*isLayoutRow=*/true);
-            // CounterCoin's pickup shine (starburst glow + radiating sparkles)
-            // is emitted by nw::eft through a dedicated 45-deg perspective
-            // camera at row 86 (2-attribute 32x32 billboards, <= 48 vertices)
-            // over the native top-left coin icon. Relocate it with the moved
-            // coin counter so the sparkle follows the compact 3D World HUD.
+            // CounterCoin's pickup shine (2DCoinGet starburst + sparkles) is
+            // emitted by nw::eft after 2D layout draws through LayoutCamera at
+            // c86..c92 (2-attribute 32x32 depth-non-writing billboards, <= 48
+            // vertices) over the native top-left coin icon. Relocate it with
+            // the moved coin counter so the sparkle follows the compact HUD.
             bool coinShinePiece = false;
             constexpr uint16_t kVertexCountRegister = 0x228U;
-            if (!layoutPiece && movesUpper && rows.FirstRow == 86U &&
+            if (!layoutPiece && movesUpper && mUpper2dLayoutSeenThisFrame && rows.FirstRow == 86U &&
                 (mUpperScene == CtrSingleScreenScene::Course || mUpperScene == CtrSingleScreenScene::Pause) &&
                 registers[kVertexCountRegister] <= 48U &&
-                std::fabs(draw.FloatUniforms[86][1] - 2.4142135F) < 0.02F &&
+                IsSm3dlLayoutEffectCamera(draw.FloatUniforms) &&
                 EnsureScratchDecoded(draw)) {
                 const auto& st = mScratchDecodedState;
-                if (!st.OutputMerger.Depth.TestEnabled && st.VertexInput.AttributeCount == 2U &&
+                if (!st.OutputMerger.Depth.WriteEnabled && st.VertexInput.AttributeCount == 2U &&
                     st.Textures[0].Enabled && st.Textures[0].Width == 32U && st.Textures[0].Height == 32U) {
                     coinShinePiece = MoveUpperLayoutDraw(draw, wide, /*isLayoutRow=*/false);
                 }
@@ -2220,10 +2268,12 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                             }
                         }
                     } else if (irisActive && isLayoutProj &&
-                               st.Textures[0].Enabled && st.Textures[0].Width == 128U &&
-                               (st.Textures[0].Height == 128U || st.Textures[0].Height == 256U)) {
-                        // Keep the 128x128 / 128x256 iris ring center unstretched so it matches
-                        // the 24-vertex outer black frame (which always takes 1/mWideFactor)
+                               st.Textures[0].Enabled && !st.Textures[1].Enabled && !st.Textures[2].Enabled &&
+                               ((st.Textures[0].Width == 128U &&
+                                 (st.Textures[0].Height == 128U || st.Textures[0].Height == 256U)) ||
+                                (st.Textures[0].Width == 256U && st.Textures[0].Height == 256U))) {
+                        // Keep the 128x128 / 128x256 / 256x256 iris ring center unstretched so it
+                        // matches the 24-vertex outer black frame (which always takes 1/mWideFactor)
                         // at every radius without horizontal overlap bars or ovalizing.
                         fillsView = false;
                     } else if (photoCardScene) {
@@ -2323,6 +2373,10 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
         return;
     }
     const Sm3dlPicaDecodedDrawState& state = mScratchDecodedState;
+    if (rows.Found && CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow) &&
+        !state.OutputMerger.Stencil.Enabled) {
+        mUpper2dLayoutSeenThisFrame = true;
+    }
     placed.VertexCount = state.VertexInput.VertexCount;
     mUpperFlatCandidate = true;
     bool placedPerspective = false;
@@ -2393,15 +2447,17 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             mUpperModalWindowBounds.Include({upperRect.Left, upperRect.Top});
             mUpperModalWindowBounds.Include({upperRect.Right, upperRect.Bottom});
         }
-        // Pin WinWipeRingC (128x128) and WipeMario/WipeLuigi (128x256) iris
-        // center quads to WidePlacement = 1, Shift = 0 so off-center shrinking
-        // irises never flip WideCanvasShift 0 -> +/-1 or separate from
-        // WinWipeRingLT mid-wipe.
+        // Pin WinWipeRingC (128x128), WipeMario (128x256), and WipeLuigi
+        // (256x256) iris center quads to WidePlacement = 1, Shift = 0 so
+        // off-center shrinking irises never flip WideCanvasShift 0 -> +/-1
+        // or separate from WinWipeRingLT mid-wipe.
         const bool irisActive =
             mUpperIris.RadiusY > 0.0F || mPrevUpperIris.RadiusY > 0.0F;
         if (irisActive && state.Textures[0].Enabled &&
-            state.Textures[0].Width == 128U &&
-            (state.Textures[0].Height == 128U || state.Textures[0].Height == 256U) &&
+            !state.Textures[1].Enabled && !state.Textures[2].Enabled &&
+            ((state.Textures[0].Width == 128U &&
+              (state.Textures[0].Height == 128U || state.Textures[0].Height == 256U)) ||
+             (state.Textures[0].Width == 256U && state.Textures[0].Height == 256U)) &&
             placed.VertexCount <= 12U) {
             const float w = placed.Right - placed.Left;
             const float h = placed.Bottom - placed.Top;
@@ -3345,6 +3401,7 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
     }
     const uint32_t outputHeight = TransferHeight(transfer.OutputSize);
     if (outputHeight == static_cast<uint32_t>(kCtrUpperScreenWidth)) {
+        mUpper2dLayoutSeenThisFrame = false;
         if (mHeldFill != HeldFill::None) {
             // The pass ended without a draw into the composed target.
             const HeldFill held = mHeldFill;
@@ -3713,6 +3770,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
     mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
     mUpperPhotoFrameSeenThisFrame = false;
     mUpperBookWipeSeenThisFrame = false;
+    mUpper2dLayoutSeenThisFrame = false;
     mUpperModalWindowActive = false;
     mUpperModalWindowBounds = {};
     const UpperCurtain publishedUpperCurtain = mUpperCurtain;
@@ -4000,6 +4058,7 @@ void CtrSingleScreenComposer::FinishFrame(const Sm3dlPicaDisplayTransfer& lowerT
         mLastPlacedHudScale = HudScale();
         mPublishedUpperCurtain = publishedUpperCurtain;
         mPublishedUpperCurtainActive.store(publishedUpperCurtain.Active, std::memory_order_relaxed);
+        mPublishedUpperIris = mPrevUpperIris;
         mPublishedFileSelectHighlightedSlot.store(observedFileSelectHighlightedSlot, std::memory_order_release);
         mPublishedScene.store(mScene, std::memory_order_release);
     }
@@ -4010,6 +4069,44 @@ bool CtrSingleScreenComposer::UpperCurtainCovers(float presentedX) const {
     std::lock_guard guard(mPlacedMutex);
     return mPublishedUpperCurtain.Active && presentedX >= mPublishedUpperCurtain.Left &&
            presentedX <= mPublishedUpperCurtain.Right;
+}
+
+bool CtrSingleScreenComposer::UpperIrisCoversUnlocked(float presentedX, float presentedY) const noexcept {
+    if (!(mPublishedUpperIris.RadiusX > 0.0F) || !(mPublishedUpperIris.RadiusY > 0.0F)) {
+        return false;
+    }
+    const float dx = (presentedX - mPublishedUpperIris.CenterX) / mPublishedUpperIris.RadiusX;
+    const float dy = (presentedY - mPublishedUpperIris.CenterY) / mPublishedUpperIris.RadiusY;
+    return dx * dx + dy * dy > 1.0F;
+}
+
+bool CtrSingleScreenComposer::UpperIrisCovers(float presentedX, float presentedY) const {
+    std::lock_guard guard(mPlacedMutex);
+    return UpperIrisCoversUnlocked(presentedX, presentedY);
+}
+
+bool CtrSingleScreenComposer::UpperIrisCoversButtonHint(const CtrButtonHint& hint, float hudScale,
+                                                        float scopeReserveSlideY) const {
+    std::lock_guard guard(mPlacedMutex);
+    if (UpperIrisCoversUnlocked(hint.Center.X, hint.Center.Y)) {
+        return true;
+    }
+    if (hint.Kind == CtrButtonHintKind::DpadUp &&
+        mPublishedScene.load(std::memory_order_acquire) == CtrSingleScreenScene::Course) {
+        if (auto placement = PlaceCtrReserveItem(CtrSingleScreenScene::Course, hudScale);
+            placement.has_value() && !placement->Hidden) {
+            placement->TargetY += scopeReserveSlideY;
+            const auto ring =
+                CtrLowerToUpper(CtrSingleScreenViewportFor(*placement), CtrCourseReserveItemTouchPoint());
+            const float wide = std::max(mWideFactor, 1.0F);
+            const float shift =
+                (wide - 1.0F) * kCtrUpperScreenWidth * 0.5F * (1.0F + placement->WideSide);
+            if (UpperIrisCoversUnlocked(ring.X + shift, ring.Y)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::vector<CtrSingleScreenComposer::PlacedElement> CtrSingleScreenComposer::LastPlacedElements() const {

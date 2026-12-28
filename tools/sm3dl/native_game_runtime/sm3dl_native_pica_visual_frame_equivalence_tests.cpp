@@ -515,6 +515,7 @@ void CompareStats(const Sm3dlPicaVisualTransitionStats& a, const Sm3dlPicaVisual
         a.AmbiguousCurrentDraws == b.AmbiguousCurrentDraws && a.UnmatchedPreviousDraws == b.UnmatchedPreviousDraws &&
         a.UnmatchedCurrentDraws == b.UnmatchedCurrentDraws && a.TopTargetMatchedDraws == b.TopTargetMatchedDraws &&
         SameBits(a.MatchedDrawCoverage, b.MatchedDrawCoverage) &&
+        SameBits(a.OpaqueMatchedDrawCoverage, b.OpaqueMatchedDrawCoverage) &&
         SameBits(a.MedianNormalizedContinuousDelta, b.MedianNormalizedContinuousDelta) &&
         SameBits(a.P90NormalizedContinuousDelta, b.P90NormalizedContinuousDelta) &&
         a.CameraMatchedDraws == b.CameraMatchedDraws && a.CameraDiscontinuousDraws == b.CameraDiscontinuousDraws;

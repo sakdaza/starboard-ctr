@@ -2288,11 +2288,23 @@ int main() {
             blinkResume.MedianNormalizedContinuousDelta = 1.5;
             Require(blinkTracker.Accept(blinkResume),
                     "invincibility blink with continuous 3D camera must not trigger scene-cut discontinuity");
+            Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats particleBurst = frozen;
+            particleBurst.MatchedDrawCoverage = 0.42;
+            particleBurst.OpaqueMatchedDrawCoverage = 0.92;
+            particleBurst.MedianNormalizedContinuousDelta = 2.0;
+            Require(blinkTracker.Accept(particleBurst),
+                    "boss-stomp particle burst with continuous camera and opaque world must not trigger scene-cut discontinuity");
             Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats trueSwap = frozen;
             trueSwap.MatchedDrawCoverage = 0.30;
             trueSwap.MedianNormalizedContinuousDelta = 2.0;
             Require(!blinkTracker.Accept(trueSwap),
                     "severe full-scene swap (<50% coverage) must still reject");
+            Sm3dlNativeGame::Sm3dlPicaVisualTransitionStats opaqueSwap = frozen;
+            opaqueSwap.MatchedDrawCoverage = 0.30;
+            opaqueSwap.OpaqueMatchedDrawCoverage = 0.25;
+            opaqueSwap.MedianNormalizedContinuousDelta = 2.0;
+            Require(!blinkTracker.Accept(opaqueSwap),
+                    "severe full-scene swap with low opaque coverage must still reject");
         }
         next = floats;
         next[16][3] = 1;

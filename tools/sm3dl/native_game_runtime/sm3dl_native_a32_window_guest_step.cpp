@@ -360,25 +360,12 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     singleScreenComposerStorage->SetSuppressFileSelectCursor(
         dockedTouchNav.ShouldSuppressFileSelectCursor());
   }
-  // The right stick turns the camera in a level on titles that turn it with
-  // D-pad left/right (ctr_title_profile.h). Switch: config/rstick_camera
-  // containing 0 turns it off; desktop: SM3DL_RSTICK_CAMERA=0.
-  static const bool rightStickCamera = [] {
-#if defined(__SWITCH__)
-    if (!SwitchConfigFilePresent("rstick_camera")) return true;
-    const std::string rstickPath =
-        StarboardCtr::GetTitleHooks().Identity.SwitchConfigPath("rstick_camera");
-    if (std::FILE *file = std::fopen(rstickPath.c_str(), "rb")) {
-      const int first = std::fgetc(file);
-      std::fclose(file);
-      return first != '0';
-    }
-    return true;
-#else
-    const char *value = std::getenv("SM3DL_RSTICK_CAMERA");
-    return value == nullptr || value[0] != '0';
-#endif
-  }();
+  // The right stick turns or pans the camera during gameplay on titles whose
+  // camera uses the D-pad (ctr_title_profile.h). Switch: config/rstick_camera
+  // containing 0 turns it off; desktop: SM3DL_RSTICK_CAMERA=0 (live Settings
+  // toggle via SettingsMenuRuntime::RightStickCameraOn()).
+  const bool rightStickCamera =
+      Sm3dlNativeGame::SettingsMenuRuntime::RightStickCameraOn();
   const auto singleScreenScene =
       singleScreenComposerStorage.has_value()
           ? singleScreenComposerStorage->Scene()
@@ -391,6 +378,24 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     Sm3dlNativeGame::MirrorRightStickToDpad(
         inputFrame, rightStickDpadState, inSingleScreenCourse,
         Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX());
+  } else if (titleProfile.RightStickPansCamera && rightStickCamera) {
+    const bool inWidescreenGameplay =
+        widescreenFilterStorage.has_value() &&
+        (!titleProfile.HasLowerHudRegions() ||
+         widescreenFilterStorage->LowerHudPresent()) &&
+        !widescreenFilterStorage->UpperBottomDialogActive() &&
+        !widescreenFilterStorage->UpperTopDialogActive() &&
+        !widescreenFilterStorage->UpperCenterModalActive() &&
+        !bottomScreenOverlayModalOpen &&
+        !titleOverlayLastResult.SwallowSticks &&
+        !titleOverlayLastResult.HoldsGuest;
+    Sm3dlNativeGame::MirrorRightStickToDpad(
+        inputFrame, rightStickDpadState, inWidescreenGameplay,
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraX(),
+        /*includeY=*/true,
+        Sm3dlNativeGame::SettingsMenuRuntime::InvertCameraY());
+  } else {
+    rightStickDpadState = {};
   }
   if (singleScreenComposerStorage.has_value()) {
     const bool pitchEnabled =
@@ -452,7 +457,8 @@ bool NativeA32WindowSession::SampleGuestRefreshInput(
     uint32_t lockedBits =
         (edgeRuntime.LastDeliveredButtons ^ inputFrame.Hid.Buttons) |
         Sm3dlNativeGame::NativeA32HidButtonMask(
-            Sm3dlNativeGame::NativeA32HidButton::Start);
+            Sm3dlNativeGame::NativeA32HidButton::Start) |
+        Sm3dlNativeGame::RightStickDpadHeldMask(rightStickDpadState);
     if (crouchJumpCourseAllowed &&
         (crouchJumpBufferState.Waiting != 0U ||
          (crouchJumpBufferState.CrouchHeld &&

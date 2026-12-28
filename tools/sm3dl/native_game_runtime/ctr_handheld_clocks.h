@@ -190,6 +190,33 @@ inline void SetLastAppliedSwitchApmConfig(uint32_t cfg) noexcept {
     }
 }
 
+// Aggregates all GPU timing results drained during one FinishRenderFrameCost()
+// call so a trailing Dropped repeat-scanout result (~0.7 ms, tailLate=false)
+// never overwrites an active Step/Full/Reduced 3D GPU result (~18.4 ms,
+// tailLate=true) before HandheldClockController::Update() runs.
+struct HandheldGpuDrainBatch {
+    bool SawAny = false;
+    bool HasActive = false;
+    bool AnyTailLate = false;
+    bool AnyDropped = false;
+    double ActiveGpuMs = 0.0;
+    uint8_t ActiveKind = 0U;
+
+    void Observe(uint8_t kind, double gpuMs, bool tailLate, uint8_t droppedKind) noexcept {
+        SawAny = true;
+        AnyTailLate = AnyTailLate || tailLate;
+        if (kind == droppedKind) {
+            AnyDropped = true;
+            return;
+        }
+        if (!HasActive || gpuMs >= ActiveGpuMs) {
+            HasActive = true;
+            ActiveGpuMs = gpuMs;
+            ActiveKind = kind;
+        }
+    }
+};
+
 class HandheldClockController {
   public:
     static constexpr uint32_t kWarmupFrames = 120U;
@@ -237,7 +264,8 @@ class HandheldClockController {
                                   HandheldGpuMode gpuMode,
                                   HandheldRamMode ramMode,
                                   bool isInterpFrame = false,
-                                  bool tailLate = false) noexcept {
+                                  bool tailLate = false,
+                                  bool interpDropped = false) noexcept {
         if (docked) {
             ResetCounters();
             ResetSmoothedUtil();
@@ -406,13 +434,15 @@ class HandheldClockController {
             ObservePendingRatioMeasurement(emaSample);
         }
 
-        // GPU step-UP (307 -> 384 -> 460): instant response on 1 frame > 93%
-        // or DRS drop, or 2 consecutive heavy frames > 84% (holding across the
-        // companion cheap interp half of a 30->60 pair so two consecutive heavy
-        // step frames trigger step-up reliably).
+        // GPU step-UP (307 -> 384 -> 460): instant response on 1 frame > 93%,
+        // DRS drop, or dropped 60fps interpolation, or 2 consecutive heavy
+        // frames > 84% (holding across the companion cheap interp half of a
+        // 30->60 pair so two consecutive heavy step frames trigger reliably).
         if (mGpuTier < 2U) {
-            if (drsDropped || (hasGpuSample && util > kGpuStepUpImmediateFraction)) {
-                const bool gpuLoadCause = hasGpuSample && util > kGpuStepUpImmediateFraction;
+            if (drsDropped || interpDropped || (hasGpuSample && util > kGpuStepUpImmediateFraction)) {
+                const bool gpuLoadCause =
+                    (hasGpuSample && util > kGpuStepUpImmediateFraction) ||
+                    (interpDropped && (!hasGpuSample || util >= kGpuTailLateStepUpMinUtil));
                 ++mGpuTier;
                 OnGpuStepUp(gpuLoadCause);
                 ResetCounters();
@@ -477,7 +507,7 @@ class HandheldClockController {
             const double downThreshold = DownThresholdForTier(mGpuTier);
             const bool peakSafeAtLowerClock =
                 !pairActive || (mSmoothedPeakUtil * expectedRatio < kGpuStepUpFraction);
-            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && !tailLate &&
+            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && !tailLate && !interpDropped &&
                 mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
                 ++mGpuLowFrames;
                 if (mGpuLowFrames >= mGpuStepDownHoldFrames) {

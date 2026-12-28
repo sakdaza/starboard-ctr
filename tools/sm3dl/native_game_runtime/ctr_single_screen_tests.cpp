@@ -9240,27 +9240,100 @@ void TestRc5Worker2ComposerFixes() {
         Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U,
                 "3D perspective 32x32 particle falsely triggered NoteUpperCurtain and hid Course HUD");
 
-        // (b) coinShinePiece (row 86, c86[1] == 2.4142, 2 attrs, 32x32, 800x240) -> HUD stays visible!
-        Sm3dlPicaDrawPacket coinShine = MakePerspectiveUpperDraw({-200.0F, 0.0F, 600.0F, 240.0F}, 2.4142135F);
+        // (b) coinShinePiece (preceding CounterCoin layout draw + full LayoutCamera c86..c92,
+        //     0x107 = 0x00000F41, 2 attrs, 32x32, 800x240) -> exercises live coinShinePiece path
+        //     and must NOT trigger NoteUpperCurtain or hide Course HUD!
+        Sm3dlPicaDrawPacket counterCoinLayout = MakeDraw(UpperQuad, Pass::Upper);
         {
-            const float ndcMaxX = 1.0F - 0.0F / 120.0F;
-            const float ndcMinX = 1.0F - 240.0F / 120.0F;
-            const float ndcMaxY = 1.0F - (-200.0F) / 200.0F;
-            const float ndcMinY = 1.0F - 600.0F / 200.0F;
+            using namespace Asm;
+            auto& shader = counterCoinLayout.VertexShader;
+            const std::array<uint32_t, 6> descriptors{
+                Descriptor("xyzw"),
+                Descriptor("xy", "yxyx", "xyzw", "zwzw"),
+                Descriptor("x", "xyzw", "xyzw"),
+                Descriptor("y", "xyzw", "xyzw"),
+                Descriptor("z", "xyzw", "xyzw"),
+                Descriptor("w", "xyzw", "xyzw"),
+            };
+            const std::array<uint32_t, 8> program{
+                F1(MOV, R(0), C(8), 0, 0),
+                F1(MOV, R(1), C(9), 0, 0),
+                Mad(R(0), V(0), C(9), R(1), 1),
+                F1(DP4, O(0), C(4), R(0), 2),
+                F1(DP4, O(0), C(5), R(0), 3),
+                F1(DP4, O(0), C(6), R(0), 4),
+                F1(DP4, O(0), C(7), R(0), 5),
+                F2(END, 0, 0),
+            };
+            for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+            for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+            shader.ProgramWordCount = program.size();
+            shader.SwizzleWordCount = descriptors.size();
+            const float ndcMaxX = 1.0F - 2.0F / 120.0F;
+            const float ndcMinX = 1.0F - 31.0F / 120.0F;
+            const float ndcMaxY = 1.0F - 5.5F / 200.0F;
+            const float ndcMinY = 1.0F - 66.0F / 200.0F;
             const float spanX = ndcMaxX - ndcMinX;
             const float spanY = ndcMaxY - ndcMinY;
             const float centerX = 0.5F * (ndcMaxX + ndcMinX);
             const float centerY = 0.5F * (ndcMaxY + ndcMinY);
-            coinShine.VertexShader.FloatUniforms[4] = {-spanY, -spanX, 0.5F * spanY, 0.5F * spanX};
-            coinShine.VertexShader.FloatUniforms[86] = {0.0F, 2.4142135F, -centerX, 0.0F};
-            coinShine.VertexShader.FloatUniforms[87] = {2.4142135F, 0.0F, -centerY, 0.0F};
+            shader.FloatUniforms[8] = {0.0F, 0.0F, -1.0F, 1.0F};
+            shader.FloatUniforms[9] = {-spanX, -spanY, 0.5F * spanX, 0.5F * spanY};
+            shader.FloatUniforms[4] = {1.0F, 0.0F, -centerX, 0.0F};
+            shader.FloatUniforms[5] = {0.0F, 1.0F, -centerY, 0.0F};
+            shader.FloatUniforms[6] = {0.0F, 0.0F, -0.5F, 0.0F};
+            shader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+            counterCoinLayout.Registers[0x082U] = (32U << 16U) | 256U;
+            counterCoinLayout.Registers[0x107U] = 0x00000F40U;
+        }
+        Sm3dlPicaDrawPacket coinShine = MakeDraw(UpperQuad, Pass::Upper);
+        {
+            using namespace Asm;
+            auto& shader = coinShine.VertexShader;
+            const std::array<uint32_t, 6> descriptors{
+                Descriptor("xyzw"),
+                Descriptor("xy", "xyzw", "xyzw", "zwzw"),
+                Descriptor("x", "xyzw", "xyzw"),
+                Descriptor("y", "xyzw", "xyzw"),
+                Descriptor("z", "xyzw", "xyzw"),
+                Descriptor("w", "xyzw", "xyzw"),
+            };
+            const std::array<uint32_t, 12> program{
+                F1(MOV, R(0), C(3), 0, 0),
+                F1(MOV, R(1), C(4), 0, 0),
+                Mad(R(0), V(0), C(4), R(1), 1),
+                F1(MOV, R(2), C(3), 0, 0),
+                F1(DP4, R(2), C(90), R(0), 2),
+                F1(DP4, R(2), C(91), R(0), 3),
+                F1(DP4, R(2), C(92), R(0), 4),
+                F1(DP4, O(0), C(86), R(2), 2),
+                F1(DP4, O(0), C(87), R(2), 3),
+                F1(DP4, O(0), C(88), R(2), 4),
+                F1(DP4, O(0), C(89), R(2), 5),
+                F2(END, 0, 0),
+            };
+            for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+            for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+            shader.ProgramWordCount = program.size();
+            shader.SwizzleWordCount = descriptors.size();
+            shader.FloatUniforms[3] = {0.0F, 0.0F, 0.0F, 1.0F};
+            // upperBounds {-200, 0, 600, 240} -> x_w in [-400, 400], y_w in [120, -120].
+            shader.FloatUniforms[4] = {800.0F, -240.0F, -400.0F, 120.0F};
+            shader.FloatUniforms[86] = {0.0F, 2.4142136F, 0.0F, 0.0F};
+            shader.FloatUniforms[87] = {-1.4485281F, 0.0F, 0.0F, 0.0F};
+            shader.FloatUniforms[88] = {0.0F, 0.0F, 2.4485281F, 564.4996F};
+            shader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 0.0F};
+            shader.FloatUniforms[90] = {1.0F, 0.0F, 0.0F, 0.0F};
+            shader.FloatUniforms[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            shader.FloatUniforms[92] = {0.0F, 0.0F, 1.0F, -289.70563F};
+            coinShine.Registers[0x107U] = 0x00000F41U;
             coinShine.Registers[0x202U] = (1U << 28U) | (1U << 17U); // 2 attributes, attr 1 fixed
             coinShine.Registers[0x2B9U] = 1U;
             coinShine.Registers[0x2BBU] = 0x10U;
             coinShine.Registers[0x082U] = (32U << 16U) | 32U;
         }
-        FeedCustomLowerFrame(stream, courseLower, 3U, {coinShine});
-        Require(fixture.Queue->TakePendingBatch().Draws.size() == 6U,
+        FeedCustomLowerFrame(stream, courseLower, 3U, {counterCoinLayout, coinShine});
+        Require(fixture.Queue->TakePendingBatch().Draws.size() == 7U && !composer.UpperCurtainActive(),
                 "coinShinePiece falsely triggered NoteUpperCurtain and hid Course HUD");
 
         // (c) 2D ortho 32x32 draws violating vertex count / width / height / top-bottom gates -> HUD stays visible!
@@ -9861,6 +9934,23 @@ void TestRc5Worker2ComposerFixes() {
                         batch.Draws[3].State.Viewport.WidePlacement == 1U &&
                         Near(batch.Draws[3].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
                     "Wave 21A: large starting iris (RadiusY=568) failed to pin 128x128/128x256 BEFORE WinWipeRingLT");
+        }
+
+        // Wave 22: WipeLuigi (256x256) also stays pinned to WidePlacement=1, Shift=0 during active iris.
+        const auto wipeLuigiOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 256U, 256U, 6U, 1.0F);
+        FeedCustomLowerFrame(stream, courseLower, 7U, {MakeIrisDraw(568.0F), wipeLuigiOrtho});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[3].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Wave 22: WipeLuigi (256x256) after WinWipeRingLT must pin to WidePlacement=1, Shift=0");
+        }
+        FeedCustomLowerFrame(stream, courseLower, 8U, {wipeLuigiOrtho, MakeIrisDraw(540.0F)});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[2].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[2].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Wave 22: WipeLuigi (256x256) BEFORE WinWipeRingLT must pin to WidePlacement=1, Shift=0");
         }
 
         // Wave 21A: Non-MOVA discrete taint on c7 (from CMP/IFC, NOT MOVA) is stripped for 8x8
@@ -10521,15 +10611,17 @@ void TestCutscenePhotoWidescreenFrame() {
         const auto irisLt540 = makeUnkIrisRingLt(540.0F);
         const auto ringCFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 128U);
         const auto wipeMarioFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 256U);
+        const auto wipeLuigiFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 256U, 256U);
 
         // Frame 1 (Unknown scene): WinWipeRingLT(24v 8x8, RadiusY=568) MUST trigger NoteUpperIris
-        // so WinWipeRingC (128x128) and WipeMario (128x256) keep fillsView=false (1/kWide).
+        // so WinWipeRingC (128x128), WipeMario (128x256), and WipeLuigi (256x256) keep fillsView=false (1/kWide).
         Require(unkComposer.Scene() == CtrSingleScreenScene::Unknown,
                 "Wave 21A: fresh composer must be in Unknown scene");
         unkStream.Fill();
         unkStream.Draw(irisLt568);
         unkStream.Draw(ringCFull);
         unkStream.Draw(wipeMarioFull);
+        unkStream.Draw(wipeLuigiFull);
         unkStream.Interrupt();
         unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
         unkStream.Fill();
@@ -10542,17 +10634,19 @@ void TestCutscenePhotoWidescreenFrame() {
         unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
         {
             const auto b1 = unknownFix.Queue->TakePendingBatch();
-            Require(b1.Draws.size() >= 3U &&
+            Require(b1.Draws.size() >= 4U &&
                         Near(b1.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
-                        Near(b1.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
-                    "Wave 21A: 24v 8x8 WinWipeRingLT in Unknown scene must trigger NoteUpperIris and keep 128x128/128x256 fillsView=false");
+                        Near(b1.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                        Near(b1.Draws[3].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 21A/22: 24v 8x8 WinWipeRingLT in Unknown scene must trigger NoteUpperIris and keep 128x128/128x256/256x256 fillsView=false");
         }
 
-        // Frame 2 (Unknown scene): WinWipeRingC and WipeMario drawn BEFORE WinWipeRingLT while
-        // mPrevUpperIris.RadiusY == 568 (> 260) MUST STILL keep fillsView=false (1/kWide).
+        // Frame 2 (Unknown scene): WinWipeRingC, WipeMario, and WipeLuigi drawn BEFORE WinWipeRingLT
+        // while mPrevUpperIris.RadiusY == 568 (> 260) MUST STILL keep fillsView=false (1/kWide).
         unkStream.Fill();
         unkStream.Draw(ringCFull);
         unkStream.Draw(wipeMarioFull);
+        unkStream.Draw(wipeLuigiFull);
         unkStream.Draw(irisLt540);
         unkStream.Interrupt();
         unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
@@ -10566,10 +10660,11 @@ void TestCutscenePhotoWidescreenFrame() {
         unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
         {
             const auto b2 = unknownFix.Queue->TakePendingBatch();
-            Require(b2.Draws.size() >= 3U &&
+            Require(b2.Draws.size() >= 4U &&
                         Near(b2.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
-                        Near(b2.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
-                    "Wave 21A: WinWipeRingC/WipeMario BEFORE WinWipeRingLT at RadiusY=568 must keep fillsView=false");
+                        Near(b2.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                        Near(b2.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 21A/22: WinWipeRingC/WipeMario/WipeLuigi BEFORE WinWipeRingLT at RadiusY=568 must keep fillsView=false");
         }
     }
 }
@@ -10706,6 +10801,278 @@ void TestOffscreenParkedLayoutBookCoverStaysStretched() {
     }
 }
 
+void TestCoinShineVsWorldAuraDiscriminator() {
+    gSection = "coin shine vs 3D Red Ring aura discriminator";
+    Fixture fixture;
+    auto& composer = *fixture.Composer;
+    Stream stream(composer);
+
+    std::vector<Sm3dlPicaDrawPacket> courseLower;
+    for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+
+    // Learn Course scene.
+    FeedCustomLowerFrame(stream, courseLower, 0U);
+    (void)fixture.Queue->TakePendingBatch();
+    FeedCustomLowerFrame(stream, courseLower, 1U);
+    const auto baselineBatch = fixture.Queue->TakePendingBatch();
+    Require(composer.Scene() == CtrSingleScreenScene::Course && baselineBatch.Draws.size() == 5U,
+            "failed to learn Course scene");
+    const Sm3dlPicaViewportState nativeUpperVp = baselineBatch.Draws[0].State.Viewport;
+
+    auto makeLayoutDraw = [](Rect upperBounds, uint16_t texW, uint16_t texH, bool ortho = false,
+                             bool stencilEnabled = false) {
+        using namespace Asm;
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        auto& shader = packet.VertexShader;
+        const std::array<uint32_t, 6> descriptors{
+            Descriptor("xyzw"),
+            Descriptor("xy", "yxyx", "xyzw", "zwzw"),
+            Descriptor("x", "xyzw", "xyzw"),
+            Descriptor("y", "xyzw", "xyzw"),
+            Descriptor("z", "xyzw", "xyzw"),
+            Descriptor("w", "xyzw", "xyzw"),
+        };
+        const std::array<uint32_t, 8> program{
+            F1(MOV, R(0), C(8), 0, 0),
+            F1(MOV, R(1), C(9), 0, 0),
+            Mad(R(0), V(0), C(9), R(1), 1),
+            F1(DP4, O(0), C(4), R(0), 2),
+            F1(DP4, O(0), C(5), R(0), 3),
+            F1(DP4, O(0), C(6), R(0), 4),
+            F1(DP4, O(0), C(7), R(0), 5),
+            F2(END, 0, 0),
+        };
+        for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+        for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+        shader.ProgramWordCount = program.size();
+        shader.SwizzleWordCount = descriptors.size();
+        const float ndcMaxX = 1.0F - upperBounds.Top / 120.0F;
+        const float ndcMinX = 1.0F - upperBounds.Bottom / 120.0F;
+        const float ndcMaxY = 1.0F - upperBounds.Left / 200.0F;
+        const float ndcMinY = 1.0F - upperBounds.Right / 200.0F;
+        const float spanX = ndcMaxX - ndcMinX;
+        const float spanY = ndcMaxY - ndcMinY;
+        const float centerX = 0.5F * (ndcMaxX + ndcMinX);
+        const float centerY = 0.5F * (ndcMaxY + ndcMinY);
+        shader.FloatUniforms[8] = {0.0F, 0.0F, -1.0F, 1.0F};
+        shader.FloatUniforms[9] = {-spanX, -spanY, 0.5F * spanX, 0.5F * spanY};
+        if (ortho) {
+            shader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, centerX};
+            shader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, centerY};
+            shader.FloatUniforms[6] = {0.0F, 0.0F, 0.5F, 0.0F};
+            shader.FloatUniforms[7] = {0.0F, 0.0F, 0.0F, 1.0F};
+        } else {
+            shader.FloatUniforms[4] = {1.0F, 0.0F, -centerX, 0.0F};
+            shader.FloatUniforms[5] = {0.0F, 1.0F, -centerY, 0.0F};
+            shader.FloatUniforms[6] = {0.0F, 0.0F, -0.5F, 0.0F};
+            shader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+        }
+        packet.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+        packet.Registers[0x107U] = 0x00000F40U;
+        if (stencilEnabled) {
+            packet.Registers[0x105U] = 1U;
+        }
+        return packet;
+    };
+
+    auto makeCameraEffectDraw = [](Rect upperBounds, uint32_t vertexCount, uint32_t depthColorMask,
+                                   float c87Z = 0.0F, float c90W = 0.0F,
+                                   float c88Z = 2.4485281F, float c88W = 564.4996F,
+                                   float c92W = -289.70563F) {
+        using namespace Asm;
+        Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+        auto& shader = packet.VertexShader;
+        const std::array<uint32_t, 6> descriptors{
+            Descriptor("xyzw"),
+            Descriptor("xy", "xyzw", "xyzw", "zwzw"),
+            Descriptor("x", "xyzw", "xyzw"),
+            Descriptor("y", "xyzw", "xyzw"),
+            Descriptor("z", "xyzw", "xyzw"),
+            Descriptor("w", "xyzw", "xyzw"),
+        };
+        const std::array<uint32_t, 12> program{
+            F1(MOV, R(0), C(3), 0, 0),
+            F1(MOV, R(1), C(4), 0, 0),
+            Mad(R(0), V(0), C(4), R(1), 1),
+            F1(MOV, R(2), C(3), 0, 0),
+            F1(DP4, R(2), C(90), R(0), 2),
+            F1(DP4, R(2), C(91), R(0), 3),
+            F1(DP4, R(2), C(92), R(0), 4),
+            F1(DP4, O(0), C(86), R(2), 2),
+            F1(DP4, O(0), C(87), R(2), 3),
+            F1(DP4, O(0), C(88), R(2), 4),
+            F1(DP4, O(0), C(89), R(2), 5),
+            F2(END, 0, 0),
+        };
+        for (size_t i = 0U; i < program.size(); ++i) shader.Program[i] = program[i];
+        for (size_t i = 0U; i < descriptors.size(); ++i) shader.Swizzles[i] = descriptors[i];
+        shader.ProgramWordCount = program.size();
+        shader.SwizzleWordCount = descriptors.size();
+        const float clipW = -c92W;
+        const auto worldX = [&](float ux) {
+            const float ndcY = 1.0F - ux / 200.0F;
+            return -c90W - (ndcY + c87Z) * clipW / 1.4485281F;
+        };
+        const auto worldY = [&](float uy) {
+            const float ndcX = 1.0F - uy / 120.0F;
+            return ndcX * clipW / 2.4142136F;
+        };
+        const float x0 = worldX(upperBounds.Left);
+        const float x1 = worldX(upperBounds.Right);
+        const float y0 = worldY(upperBounds.Top);
+        const float y1 = worldY(upperBounds.Bottom);
+        shader.FloatUniforms[3] = {0.0F, 0.0F, 0.0F, 1.0F};
+        shader.FloatUniforms[4] = {x1 - x0, y1 - y0, x0, y0};
+        shader.FloatUniforms[86] = {0.0F, 2.4142136F, 0.0F, 0.0F};
+        shader.FloatUniforms[87] = {-1.4485281F, 0.0F, c87Z, 0.0F};
+        shader.FloatUniforms[88] = {0.0F, 0.0F, c88Z, c88W};
+        shader.FloatUniforms[89] = {0.0F, 0.0F, -1.0F, 0.0F};
+        shader.FloatUniforms[90] = {1.0F, 0.0F, 0.0F, c90W};
+        shader.FloatUniforms[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+        shader.FloatUniforms[92] = {0.0F, 0.0F, 1.0F, c92W};
+        packet.Registers[0x107U] = depthColorMask;
+        packet.Registers[0x202U] = (1U << 28U) | (1U << 17U); // 2 attributes, attr 1 fixed
+        packet.Registers[0x2B9U] = 1U;
+        packet.Registers[0x2BBU] = 0x10U;
+        packet.Registers[0x082U] = (32U << 16U) | 32U;
+        packet.Registers[0x228U] = vertexCount;
+        return packet;
+    };
+
+    const auto counterCoin = makeLayoutDraw({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U);
+    const auto expectedCoinPlacement = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Course, CtrLowerScreenRect{5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U);
+    Require(expectedCoinPlacement.Moves, "expected Course CounterCoin placement to move");
+    const auto movedCoinVp = CtrUpperScreenViewportFor(expectedCoinPlacement);
+    Sm3dlPicaViewportState expectedCoinVp = nativeUpperVp;
+    expectedCoinVp.HalfWidth = movedCoinVp.HalfWidth;
+    expectedCoinVp.HalfHeight = movedCoinVp.HalfHeight;
+    expectedCoinVp.CornerX = movedCoinVp.CornerX;
+    expectedCoinVp.CornerY = movedCoinVp.CornerY;
+
+    // 1. Real 2DCoinGet[1] Star (6v, rotated peak bounds reaching widened
+    //    kCourseCoinsShineUpperRegion) & 2DCoinGet[0] Particle (24v) with
+    //    0x107 = 0x00000F41 (Depth.TestEnabled=true, WriteEnabled=false) drawn
+    //    AFTER CounterCoin -> BOTH relocate to Coin HUD, while depth-writing
+    //    (0x00001F41) LayoutCamera mesh does NOT relocate. Under HideHud,
+    //    CounterCoin + Star + Particle all drop cleanly.
+    const auto coinStar = makeCameraEffectDraw({-26.0F, -30.0F, 64.0F, 60.0F}, 6U, 0x00000F41U);
+    const auto coinParticle = makeCameraEffectDraw({-16.0F, -20.0F, 52.0F, 48.0F}, 24U, 0x00000F41U);
+    const auto depthWritingMesh = makeCameraEffectDraw({0.0F, 0.0F, 40.0F, 40.0F}, 6U, 0x00001F41U);
+    FeedCustomLowerFrame(stream, courseLower, 2U, {counterCoin, coinStar, coinParticle, depthWritingMesh});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 9U, "Case 1: expected 2 base + 4 upper + 3 lower draws");
+        const auto& coinDraw = batch.Draws[2];
+        const auto& starDraw = batch.Draws[3];
+        const auto& particleDraw = batch.Draws[4];
+        const auto& depthWriteDraw = batch.Draws[5];
+        Require(starDraw.State.OutputMerger.Depth.TestEnabled && !starDraw.State.OutputMerger.Depth.WriteEnabled,
+                "Case 1: 0x00000F41 Star must decode as Depth.TestEnabled=true, WriteEnabled=false");
+        Require(particleDraw.State.OutputMerger.Depth.TestEnabled &&
+                    !particleDraw.State.OutputMerger.Depth.WriteEnabled,
+                "Case 1: 0x00000F41 Particle must decode as Depth.TestEnabled=true, WriteEnabled=false");
+        Require(SameViewport(coinDraw.State.Viewport, expectedCoinVp),
+                "Case 1: CounterCoin layout draw did not relocate to Coin HUD");
+        Require(SameViewport(starDraw.State.Viewport, expectedCoinVp),
+                "Case 1: 2DCoinGet[1] Star (6v, 0x00000F41) did not relocate to Coin HUD");
+        Require(SameViewport(particleDraw.State.Viewport, expectedCoinVp),
+                "Case 1: 2DCoinGet[0] Particle (24v, 0x00000F41) did not relocate to Coin HUD");
+        Require(SameViewport(depthWriteDraw.State.Viewport, nativeUpperVp),
+                "Case 1: depth-writing (0x00001F41) draw was falsely relocated as coin shine");
+    }
+
+    // Case 1b: HideHud drops CounterCoin, 2DCoinGet[1] Star, and 2DCoinGet[0] Particle cleanly.
+    composer.SetHideHud(true);
+    FeedCustomLowerFrame(stream, courseLower, 3U, {counterCoin, coinStar, coinParticle});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 2U,
+                "Case 1b: HideHud did not drop CounterCoin + 2DCoinGet Star + 2DCoinGet Particle");
+    }
+    composer.SetHideHud(false);
+
+    // Case 1c: Ortho non-stencil 2D layout draw also sets mUpper2dLayoutSeenThisFrame,
+    //          while a stencil-enabled ortho draw does not.
+    const auto orthoStencilDraw = makeLayoutDraw({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U, /*ortho=*/true,
+                                                 /*stencilEnabled=*/true);
+    const auto orthoLayoutDraw = makeLayoutDraw({5.5F, 2.0F, 66.0F, 31.0F}, 32U, 256U, /*ortho=*/true,
+                                                /*stencilEnabled=*/false);
+    FeedCustomLowerFrame(stream, courseLower, 4U, {orthoStencilDraw, coinStar, orthoLayoutDraw, coinParticle});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 9U, "Case 1c: expected 2 base + 4 upper + 3 lower draws");
+        Require(SameViewport(batch.Draws[3].State.Viewport, nativeUpperVp),
+                "Case 1c: stencil-enabled ortho draw must not arm coinShinePiece");
+        Require(SameViewport(batch.Draws[5].State.Viewport, expectedCoinVp),
+                "Case 1c: non-stencil ortho layout draw did not arm coinShinePiece");
+    }
+
+    // 2. Stereo-shifted 2DCoinGet (c87[2] = -0.04F, c90[3] = 5.0F) -> STILL relocates to Coin HUD.
+    const auto stereoStar =
+        makeCameraEffectDraw({-20.0F, -24.0F, 56.0F, 52.0F}, 6U, 0x00000F41U, -0.04F, 5.0F);
+    const auto stereoParticle =
+        makeCameraEffectDraw({-14.0F, -18.0F, 50.0F, 46.0F}, 24U, 0x00000F41U, -0.04F, 5.0F);
+    FeedCustomLowerFrame(stream, courseLower, 5U, {counterCoin, stereoStar, stereoParticle});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 8U, "Case 2: expected 2 base + 3 upper + 3 lower draws");
+        Require(SameViewport(batch.Draws[3].State.Viewport, expectedCoinVp),
+                "Case 2: stereo-shifted 2DCoinGet Star did not relocate to Coin HUD");
+        Require(SameViewport(batch.Draws[4].State.Viewport, expectedCoinVp),
+                "Case 2: stereo-shifted 2DCoinGet Particle did not relocate to Coin HUD");
+    }
+
+    // 3. World 6-4 3D Red Ring aura (0x107 = 0x00000F41, 6v, 2 attrs, 32x32,
+    //    right over (0,0)-(40,40) with 45-deg world camera c88={0,0,1.001,50.05},
+    //    c92[3]=-1200) drawn BEFORE or AFTER CounterCoin -> NEVER relocated (and
+    //    never hidden under HideHud).
+    const auto redRingAura = makeCameraEffectDraw(
+        {0.0F, 0.0F, 40.0F, 40.0F}, 6U, 0x00000F41U, 0.0F, 0.0F, 1.001F, 50.05F, -1200.0F);
+    FeedCustomLowerFrame(stream, courseLower, 6U, {redRingAura, counterCoin, redRingAura});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 8U, "Case 3: expected 2 base + 3 upper + 3 lower draws");
+        Require(SameViewport(batch.Draws[2].State.Viewport, nativeUpperVp),
+                "Case 3: 3D Red Ring aura BEFORE CounterCoin was falsely relocated");
+        Require(SameViewport(batch.Draws[3].State.Viewport, expectedCoinVp),
+                "Case 3: CounterCoin did not relocate");
+        Require(SameViewport(batch.Draws[4].State.Viewport, nativeUpperVp),
+                "Case 3: 3D Red Ring aura AFTER CounterCoin was falsely relocated");
+    }
+    composer.SetHideHud(true);
+    FeedCustomLowerFrame(stream, courseLower, 7U, {counterCoin, redRingAura});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 3U && SameViewport(batch.Draws[2].State.Viewport, nativeUpperVp),
+                "Case 3b: HideHud falsely dropped or moved 3D Red Ring aura");
+    }
+    composer.SetHideHud(false);
+
+    // 4. Pre-layout LayoutCamera 32x32 draw BEFORE any 2D layout draw -> NEVER
+    //    relocated (proving mUpper2dLayoutSeenThisFrame resets cleanly per frame),
+    //    while a 2DCoinGet after CounterCoin in the same frame IS relocated.
+    FeedCustomLowerFrame(stream, courseLower, 8U, {coinStar, counterCoin, coinParticle});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 8U, "Case 4: expected 2 base + 3 upper + 3 lower draws");
+        Require(SameViewport(batch.Draws[2].State.Viewport, nativeUpperVp),
+                "Case 4: pre-layout LayoutCamera draw was falsely relocated (stale per-frame flag)");
+        Require(SameViewport(batch.Draws[3].State.Viewport, expectedCoinVp),
+                "Case 4: CounterCoin did not relocate");
+        Require(SameViewport(batch.Draws[4].State.Viewport, expectedCoinVp),
+                "Case 4: post-layout 2DCoinGet draw did not relocate");
+    }
+    // Also verify a standalone pre-layout LayoutCamera frame (with no layout draws at all)
+    // stays unmoved after frame 8 saw CounterCoin.
+    FeedCustomLowerFrame(stream, courseLower, 9U, {coinStar});
+    {
+        const auto batch = fixture.Queue->TakePendingBatch();
+        Require(batch.Draws.size() == 6U && SameViewport(batch.Draws[2].State.Viewport, nativeUpperVp),
+                "Case 4b: LayoutCamera draw with no 2D layout draws in frame was falsely relocated");
+    }
+}
+
 int main() {
     TestLowerDrawProbeHelpers();
     TestLowerPopupTouchPivotAndYieldDebounce();
@@ -10732,6 +11099,7 @@ int main() {
     TestWorldMapBlueClearRemap();
     TestHardwarePolishComposer();
     TestRc5Worker2ComposerFixes();
+    TestCoinShineVsWorldAuraDiscriminator();
     TestStarMedalPulseAndSlots();
     TestPauseTitleMoves();
     TestUpperIrisHidesLowerPieces();
@@ -12807,6 +13175,293 @@ int main() {
                 }
             }
         }
+    }
+    // Wave 22: Real nwfont_RectDrawerShader dead-texcoord filtering in NoteFlatRows
+    // (1-quad, 4-quad, static taint, all 3 cache keys) + UpperIrisCovers DpadUp sync.
+    {
+        gSection = "Wave 22 nwfont_RectDrawerShader dead-texcoord NoteFlatRows + UpperIrisCovers DpadUp sync";
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        constexpr float kWide = 16.0F / 15.0F;
+        composer.SetWidescreenFactor(kWide);
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Wave 22: expected Course scene");
+
+        // Real nwfont_RectDrawerShader shape: OutputMask = 0x1F (o0=pos, o1=color, o2=tex0, o3=tex1, o4=tex2).
+        // c6 = [alpha, uvIdx=0, rectIdx=1, mtxIdx=0]; reads c[64+uvIdx], c[65+uvIdx], c[66+uvIdx] into o2/o3/o4,
+        // and animates position from c[64+rectIdx] (= c65 for 1-quad, c65..c68 for 4-quad).
+        auto makeRectDrawer = [](uint32_t reg080, bool fourQuad, float sizeX, float alpha) {
+            using namespace Asm;
+            Sm3dlPicaDrawPacket packet = MakeDraw(fourQuad ? IrisLeft : UpperQuad, Pass::Upper);
+            if (fourQuad) {
+                packet.Registers[0x228] = 24U;
+            }
+            auto& shader = packet.VertexShader;
+            shader.Swizzles[0] = Descriptor("xy", "yzyz");
+            shader.Swizzles[1] = Descriptor("xyzw", "xyzw");
+            shader.Swizzles[2] = Descriptor("xy", "zwxy", "xyzw");
+            shader.Swizzles[3] = Descriptor("xy", "xyzw", "xyzw");
+            shader.Swizzles[4] = Descriptor("zw", "xyzw");
+            shader.Swizzles[5] = Descriptor("xyzw", "xxxx");
+            shader.Swizzles[6] = Descriptor("xy", "zzzz");
+            if (!fourQuad) {
+                shader.Program[0] = F1(MOVA, 0, C(6), 0, 0);          // a0.x = c6.y (0), a0.y = c6.z (1)
+                shader.Program[1] = F1(MOV, R(1), C(64), 0, 1, A0Y); // r1 = c65 (rect)
+                shader.Program[2] = F1(MUL, R(2), R(1), V(0), 2);
+                shader.Program[3] = F1(ADD, O(0), R(2), R(1), 3);
+                shader.Program[4] = F1(MOV, O(0), C(2), 0, 4);
+                shader.Program[5] = F1(MOV, O(1), C(6), 0, 5);       // o1 = c6.xxxx (alpha)
+                shader.Program[6] = F1(MOV, O(2), C(64), 0, 1, A0X); // o2 = c64 (tex0)
+                shader.Program[7] = F1(MOV, O(3), C(65), 0, 1, A0X); // o3 = c65 (tex1)
+                shader.Program[8] = F1(MOV, O(4), C(66), 0, 1, A0X); // o4 = c66 (tex2)
+                shader.Program[9] = F2(END, 0, 0);
+                shader.ProgramWordCount = 10U;
+            } else {
+                // 4-quad: v0.z selects quad index (IrisLeft..IrisBottom -> shift base so c[base+v0.z] = c65..c68).
+                shader.Program[0] = F1(MOVA, 0, V(0), 0, 6);
+                shader.Program[1] = F1(MOV, R(1), C(65U - static_cast<uint32_t>(IrisLeft)), 0, 1, A0Y);
+                shader.Program[2] = F1(MUL, R(2), R(1), V(0), 2);
+                shader.Program[3] = F1(ADD, O(0), R(2), R(1), 3);
+                shader.Program[4] = F1(MOV, O(0), C(2), 0, 4);
+                shader.Program[5] = F1(MOV, O(1), C(6), 0, 5);        // o1 = c6.xxxx
+                shader.Program[6] = F1(MOVA, 0, C(6), 0, 0);          // a0.x = c6.y (0)
+                shader.Program[7] = F1(MOV, O(2), C(64), 0, 1, A0X);  // o2 = c64 (tex0)
+                shader.Program[8] = F1(MOV, O(3), C(65), 0, 1, A0X);  // o3 = c65 (tex1)
+                shader.Program[9] = F1(MOV, O(4), C(66), 0, 1, A0X);  // o4 = c66 (tex2)
+                shader.Program[10] = F2(END, 0, 0);
+                shader.ProgramWordCount = 11U;
+            }
+            shader.SwizzleWordCount = 7U;
+            shader.FloatUniforms[2] = {0.0F, 0.0F, 0.0F, 1.0F};
+            shader.FloatUniforms[6] = {alpha, 0.0F, 1.0F, 0.0F};
+            shader.FloatUniforms[64] = {0.0F, 0.0F, 1.0F, 1.0F};
+            shader.FloatUniforms[65] = {-0.2F, -0.2F, sizeX, sizeX};
+            shader.FloatUniforms[66] = {0.1F, -0.2F, sizeX, sizeX};
+            shader.FloatUniforms[67] = {-0.2F, 0.1F, sizeX, sizeX};
+            shader.FloatUniforms[68] = {0.1F, 0.1F, sizeX, sizeX};
+            packet.Registers[0x2BD] = 0x1FU;       // o0..o4
+            packet.Registers[0x050] = 0x03020100U; // o0 = Position (0..3)
+            packet.Registers[0x051] = 0x0B0A0908U; // o1 = Color (8..11)
+            packet.Registers[0x052] = 0x1F1F0D0CU; // o2 = TexCoord0 (12, 13)
+            packet.Registers[0x053] = 0x1F1F0F0EU; // o3 = TexCoord1 (14, 15)
+            packet.Registers[0x054] = 0x1F1F1716U; // o4 = TexCoord2 (22, 23)
+            packet.Registers[0x080] = reg080;
+            packet.Registers[0x082] = (128U << 16U) | 128U;
+            return packet;
+        };
+        auto makeStaticRectDrawer = [](uint32_t reg080) {
+            using namespace Asm;
+            Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+            auto& shader = packet.VertexShader;
+            shader.Swizzles[0] = Descriptor("xyzw", "xyzw");
+            shader.Swizzles[1] = Descriptor("xy", "zwxy", "xyzw");
+            shader.Swizzles[2] = Descriptor("xy", "xyzw", "xyzw");
+            shader.Swizzles[3] = Descriptor("zw", "xyzw");
+            shader.Program[0] = F1(MUL, R(0), C(65), V(0), 1);
+            shader.Program[1] = F1(ADD, O(0), C(65), R(0), 2);
+            shader.Program[2] = F1(MOV, O(0), C(2), 0, 3);
+            shader.Program[3] = F1(MOV, O(1), C(6), 0, 0);
+            shader.Program[4] = F1(MOV, O(2), C(64), 0, 0);
+            shader.Program[5] = F1(MOV, O(3), C(65), 0, 0);
+            shader.Program[6] = F1(MOV, O(4), C(66), 0, 0);
+            shader.Program[7] = F2(END, 0, 0);
+            shader.ProgramWordCount = 8U;
+            shader.SwizzleWordCount = 4U;
+            shader.FloatUniforms[2] = {0.0F, 0.0F, 0.0F, 1.0F};
+            shader.FloatUniforms[6] = {1.0F, 1.0F, 1.0F, 1.0F};
+            shader.FloatUniforms[64] = {0.0F, 0.0F, 1.0F, 1.0F};
+            shader.FloatUniforms[65] = {-0.2F, -0.2F, 0.4F, 0.4F};
+            shader.FloatUniforms[66] = {0.0F, 0.0F, 1.0F, 1.0F};
+            packet.Registers[0x2BD] = 0x1FU;
+            packet.Registers[0x050] = 0x03020100U;
+            packet.Registers[0x051] = 0x0B0A0908U;
+            packet.Registers[0x052] = 0x1F1F0D0CU;
+            packet.Registers[0x053] = 0x1F1F0F0EU;
+            packet.Registers[0x054] = 0x1F1F1716U;
+            packet.Registers[0x080] = reg080;
+            packet.Registers[0x082] = (128U << 16U) | 128U;
+            return packet;
+        };
+
+        constexpr uint64_t kBit64 = uint64_t{1} << 0U;
+        constexpr uint64_t kBit65 = uint64_t{1} << 1U;
+        constexpr uint64_t kBit66 = uint64_t{1} << 2U;
+        constexpr uint64_t kBit67 = uint64_t{1} << 3U;
+        constexpr uint64_t kBit68 = uint64_t{1} << 4U;
+
+        // 1-quad MOVA: Tex0 only -> Tex0+Tex1 -> Tex0 only -> Tex0+Tex2(coord1) -> Tex0+Tex2(coord2) -> ProcTex.
+        // Repeated identical program/VBO proves MeasureMemo and FlatRowsMemo do not alias across texture enable masks!
+        const auto q1Tex0 = makeRectDrawer(0x1U, false, 0.8F, 0.0F);
+        const auto q1Tex01 = makeRectDrawer(0x3U, false, 0.8F, 0.0F);
+        const auto q1Tex02Coord1 = makeRectDrawer(0x5U | (1U << 13U), false, 0.8F, 0.0F);
+        const auto q1Tex02Coord2 = makeRectDrawer(0x5U, false, 0.8F, 0.0F);
+        const auto q1ProcTex = makeRectDrawer(0x1U | (1U << 10U), false, 0.8F, 0.0F);
+        // 4-quad MOVA: Tex0 only -> Tex0+Tex1 -> Tex0+Tex2(coord2).
+        const auto q4Tex0 = makeRectDrawer(0x1U, true, 0.8F, 0.0F);
+        const auto q4Tex01 = makeRectDrawer(0x3U, true, 0.8F, 0.0F);
+        const auto q4Tex02Coord2 = makeRectDrawer(0x5U, true, 0.8F, 0.0F);
+        // Static-taint shader: Tex0 only -> Tex0+Tex1 -> Tex0 only (proves StaticFlatFactsEntry cache key).
+        const auto stTex0 = makeStaticRectDrawer(0x1U);
+        const auto stTex01 = makeStaticRectDrawer(0x3U);
+
+        FeedCustomLowerFrame(stream, courseLower, 2U,
+                             {q1Tex0, q1Tex01, q1Tex0, q1Tex02Coord1, q1Tex02Coord2, q1ProcTex,
+                              q4Tex0, q4Tex01, q4Tex02Coord2, stTex0, stTex01, stTex0});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            // batch.Draws[0..1] are the upper pass prefix draws from FeedCustomLowerFrame; our draws start at [2].
+            const auto& fQ1Tex0 = batch.Draws[2].State.FlatRows;
+            const auto& fQ1Tex01 = batch.Draws[3].State.FlatRows;
+            const auto& fQ1Tex0Again = batch.Draws[4].State.FlatRows;
+            const auto& fQ1Tex02C1 = batch.Draws[5].State.FlatRows;
+            const auto& fQ1Tex02C2 = batch.Draws[6].State.FlatRows;
+            const auto& fQ1Proc = batch.Draws[7].State.FlatRows;
+            const auto& fQ4Tex0 = batch.Draws[8].State.FlatRows;
+            const auto& fQ4Tex01 = batch.Draws[9].State.FlatRows;
+            const auto& fQ4Tex02C2 = batch.Draws[10].State.FlatRows;
+            const auto& fStTex0 = batch.Draws[11].State.FlatRows;
+            const auto& fStTex01 = batch.Draws[12].State.FlatRows;
+            const auto& fStTex0Again = batch.Draws[13].State.FlatRows;
+
+            Require(fQ1Tex0.Known && (fQ1Tex0.PositionOnly[1] & kBit65) != 0ULL &&
+                        (fQ1Tex0.PositionOnly[1] & kBit64) == 0ULL,
+                    "Wave 22: 1-quad nwfont_RectDrawerShader (Tex0 only) must keep c65 in PositionOnly and exclude live c64");
+            Require(fQ1Tex01.Known && (fQ1Tex01.PositionOnly[1] & kBit65) == 0ULL,
+                    "Wave 22: enabling Tex1 must exclude c65 from PositionOnly without cache aliasing");
+            Require(fQ1Tex0Again.Known && (fQ1Tex0Again.PositionOnly[1] & kBit65) != 0ULL,
+                    "Wave 22: returning to Tex0-only must restore c65 in PositionOnly without cache aliasing");
+            Require(fQ1Tex02C1.Known && (fQ1Tex02C1.PositionOnly[1] & kBit65) == 0ULL,
+                    "Wave 22: Tex2 with Texture2UsesCoordinate1=true must keep tex1Coord live and exclude c65");
+            Require(fQ1Tex02C2.Known && (fQ1Tex02C2.PositionOnly[1] & kBit65) != 0ULL,
+                    "Wave 22: Tex2 with Texture2UsesCoordinate1=false leaves tex1Coord dead so c65 stays PositionOnly");
+            Require(fQ1Proc.Known && (fQ1Proc.PositionOnly[1] & kBit65) == 0ULL,
+                    "Wave 22: ProcTex enabled must keep all texcoords live and exclude c65");
+
+            const uint64_t all4 = kBit65 | kBit66 | kBit67 | kBit68;
+            Require(fQ4Tex0.Known && (fQ4Tex0.PositionOnly[1] & all4) == all4,
+                    "Wave 22: 4-quad nwfont_RectDrawerShader (Tex0 only) must keep c65..c68 in PositionOnly");
+            Require(fQ4Tex01.Known && (fQ4Tex01.PositionOnly[1] & kBit65) == 0ULL &&
+                        (fQ4Tex01.PositionOnly[1] & (kBit66 | kBit67 | kBit68)) == (kBit66 | kBit67 | kBit68),
+                    "Wave 22: 4-quad with Tex1 live excludes c65 while preserving c66..c68");
+            Require(fQ4Tex02C2.Known && (fQ4Tex02C2.PositionOnly[1] & kBit66) == 0ULL &&
+                        (fQ4Tex02C2.PositionOnly[1] & (kBit65 | kBit67 | kBit68)) == (kBit65 | kBit67 | kBit68),
+                    "Wave 22: 4-quad with Tex2(coord2) live excludes c66 while preserving c65/c67/c68");
+
+            Require(fStTex0.Known && (fStTex0.PositionOnly[1] & kBit65) != 0ULL &&
+                        fStTex01.Known && (fStTex01.PositionOnly[1] & kBit65) == 0ULL &&
+                        fStTex0Again.Known && (fStTex0Again.PositionOnly[1] & kBit65) != 0ULL,
+                    "Wave 22: StaticFlatFactsEntry must key on IgnoredOutputMask so static shaders never alias");
+
+            // End-to-end alpha=0.5 interpolation check using the exact FlatRows from NoteFlatRows:
+            // c65 animates SizeX/SizeY 0.8 -> 0.4, c6.x animates alpha 0.0 -> 1.0.
+            auto makeVisualIrisPlan = [&](uint64_t sub, float sizeX, float alpha) {
+                Sm3dlPicaVulkanDrawPlan plan;
+                plan.SubmissionId = sub;
+                plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::Ui;
+                plan.VertexShader.StateKey = 0x22990001ULL;
+                plan.FragmentShader.StateKey = 0x22990002ULL;
+                plan.VertexCount = 6U;
+                plan.State.Framebuffer.ColorPhysicalAddress = 0x18000000U;
+                plan.State.Framebuffer.Width = 240U;
+                plan.State.Framebuffer.Height = 400U;
+                plan.State.Viewport.HalfWidth = 120.0F;
+                plan.State.Viewport.HalfHeight = 200.0F;
+                plan.State.Viewport.DepthRange = 1.0F;
+                plan.State.Viewport.WidePlacement = 1U;
+                plan.State.Viewport.WideCanvasShift = 0.0F;
+                plan.State.FlatRows = fQ1Tex0;
+                Sm3dlPicaVulkanTextureBinding tex;
+                tex.Slot = 0U;
+                tex.State.Enabled = true;
+                tex.State.Width = 128U;
+                tex.State.Height = 128U;
+                tex.State.PhysicalAddress = 0x18650000U;
+                plan.Textures.push_back(tex);
+                plan.VertexShader.Uniforms.Floats[2] = {0.0F, 0.0F, 0.0F, 1.0F};
+                plan.VertexShader.Uniforms.Floats[6] = {alpha, 0.0F, 1.0F, 0.0F};
+                plan.VertexShader.Uniforms.Floats[64] = {0.0F, 0.0F, 1.0F, 1.0F};
+                plan.VertexShader.Uniforms.Floats[65] = {-0.2F, -0.2F, sizeX, sizeX};
+                return plan;
+            };
+            Sm3dlPicaVisualFrame vf0, vf1;
+            vf0.Sequence = 2201U;
+            vf1.Sequence = 2202U;
+            vf0.TopTransfer.InputPhysicalAddress = 0x18000000U;
+            vf1.TopTransfer.InputPhysicalAddress = 0x18000000U;
+            vf0.Draws.push_back(makeVisualIrisPlan(1U, 0.8F, 0.0F));
+            vf1.Draws.push_back(makeVisualIrisPlan(2U, 0.4F, 1.0F));
+            Sm3dlPicaVisualTransitionStats vStats;
+            Sm3dlPicaVisualFrameViewSample vSample;
+            const bool vOk = AnalyzeAndSampleSm3dlPicaVisualFrameView(vf0, vf1, 0.5F, vStats, vSample) &&
+                             vSample.Draws.size() == 1U && vSample.Draws[0].VertexUniforms.has_value();
+            Require(vOk &&
+                        Near(vSample.Draws[0].VertexUniforms->Floats[65][2], 0.6F, 1e-3F) &&
+                        Near(vSample.Draws[0].VertexUniforms->Floats[65][3], 0.6F, 1e-3F) &&
+                        Near(vSample.Draws[0].VertexUniforms->Floats[6][0], 0.5F, 1e-3F),
+                    "Wave 22: nwfont_RectDrawerShader NoteFlatRows facts must smoothly interpolate c65 SizeX/SizeY and c6.x alpha at 0.5");
+        }
+
+        // UpperIrisCovers + UpperIrisCoversButtonHint reserve-item DpadUp sync:
+        // Pick an iris radius strictly between the DpadUp rim badge distance and the reserve-item ring center distance
+        // so the rim badge sits slightly INSIDE the iris while the ring center is OUTSIDE -> DpadUp MUST be hidden!
+        const auto courseHints = CtrSingleScreenButtonHints(CtrSingleScreenScene::Course, -1, false, kWide, 0xFFU, 1.0F);
+        const auto reserveOpt = PlaceCtrReserveItem(CtrSingleScreenScene::Course, 1.0F);
+        Require(courseHints.size() == 1U && courseHints[0].Kind == CtrButtonHintKind::DpadUp && reserveOpt.has_value(),
+                "Wave 22: expected Course DpadUp hint and reserve_item placement");
+        const auto ringUpper =
+            CtrLowerToUpper(CtrSingleScreenViewportFor(*reserveOpt), CtrCourseReserveItemTouchPoint());
+        const float ringShift = (kWide - 1.0F) * kCtrUpperScreenWidth * 0.5F * (1.0F + reserveOpt->WideSide);
+        const float ringX = ringUpper.X + ringShift;
+        const float ringY = ringUpper.Y;
+        const float irisCenterX = 200.0F * kWide;
+        const float irisCenterY = 120.0F;
+        const auto irisMetric = [&](float px, float py) {
+            const float dx = (px - irisCenterX) / kWide;
+            const float dy = py - irisCenterY;
+            return std::sqrt(dx * dx + dy * dy);
+        };
+        const float dBadge = irisMetric(courseHints[0].Center.X, courseHints[0].Center.Y);
+        const float dRing = irisMetric(ringX, ringY);
+        Require(dBadge < dRing - 1.0F,
+                "Wave 22: expected DpadUp bottom-right rim badge to be closer to screen center than reserve ring center");
+        const float midHoleHalf = 0.5F * (dBadge + dRing);
+
+        FeedCustomLowerFrame(stream, courseLower, 3U, {MakeIrisDraw(midHoleHalf)});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(!composer.UpperIrisCovers(courseHints[0].Center.X, courseHints[0].Center.Y) &&
+                    composer.UpperIrisCovers(ringX, ringY) &&
+                    composer.UpperIrisCoversButtonHint(courseHints[0], 1.0F),
+                "Wave 22: UpperIrisCoversButtonHint must hide DpadUp when ring center is outside iris even if rim badge is slightly inside");
+
+        // Larger iris covering neither ring nor badge: both visible.
+        FeedCustomLowerFrame(stream, courseLower, 4U, {MakeIrisDraw(dRing + 20.0F)});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(!composer.UpperIrisCovers(courseHints[0].Center.X, courseHints[0].Center.Y) &&
+                    !composer.UpperIrisCovers(ringX, ringY) &&
+                    !composer.UpperIrisCoversButtonHint(courseHints[0], 1.0F),
+                "Wave 22: wide-open iris must not hide DpadUp or reserve ring");
+
+        // Frame without iris clears published iris cleanly.
+        FeedCustomLowerFrame(stream, courseLower, 5U, {});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(!composer.UpperIrisCovers(ringX, ringY) &&
+                    !composer.UpperIrisCoversButtonHint(courseHints[0], 1.0F),
+                "Wave 22: frame without iris must clear mPublishedUpperIris");
+
+        // Active iris cleared on Reset().
+        FeedCustomLowerFrame(stream, courseLower, 6U, {MakeIrisDraw(40.0F)});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.UpperIrisCovers(ringX, ringY), "Wave 22: small iris must cover reserve ring before Reset");
+        composer.Reset();
+        Require(!composer.UpperIrisCovers(ringX, ringY), "Wave 22: Reset must clear mPublishedUpperIris");
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

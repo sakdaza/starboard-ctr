@@ -864,8 +864,27 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     const uint16_t vertDialectFlags = static_cast<uint16_t>(
         (canonicalizeNormquat ? Fast::Deko3d::kShaderDialectCanonicalizeNormquat : 0U) |
         (parametricVertex ? Fast::Deko3d::kShaderDialectParametric : 0U));
+    const uint16_t posOnlyDialectFlags = static_cast<uint16_t>(
+        vertDialectFlags | Fast::Deko3d::kShaderDialectPositionOnly);
+    const auto clearVertexSpecializationFields = [&]() noexcept {
+        plan.VertexShader.PositionOnlyStateKey = 0U;
+        plan.VertexShader.PositionOnlyPrewarmedDkshKey = 0U;
+        plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes = 0U;
+        plan.VertexShader.PositionOnlyDialectFlags = 0U;
+        plan.VertexShader.PositionOnlySourceIdentity = {};
+        plan.VertexShader.UsedBoolMask = 0U;
+        plan.VertexShader.UsesAddressRegister = false;
+        plan.VertexShader.CodeWords = 0U;
+        if (plan.VertexShader.Blueprint != nullptr) {
+            plan.VertexShader.Blueprint.reset();
+        }
+        if (plan.SharedPositionOnlyVertexShaderSource != nullptr) {
+            plan.SharedPositionOnlyVertexShaderSource.reset();
+        }
+    };
     Sm3dlPicaVulkanCachedVertexStructuralState* vertexEntry = nullptr;
     if (geometryShaderEnabled) {
+        clearVertexSpecializationFields();
         vertexShaderKey = ComputeSm3dlPicaGeometryPassthroughVertexKey(
             gsConfig, canonicalizeNormquat);
         canonicalVertexProgramId = vertexShaderKey;
@@ -1087,6 +1106,18 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         plan.VertexShader.PrewarmedUsedUniformBytes =
             vertexEntry->PrewarmedUsedUniformBytes;
         plan.VertexShader.DialectFlags = vertDialectFlags;
+        plan.VertexShader.PositionOnlyStateKey = vertexEntry->PositionOnlyStateKey;
+        plan.VertexShader.PositionOnlyPrewarmedDkshKey =
+            vertexEntry->PositionOnlyPrewarmedDkshKey;
+        plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes =
+            vertexEntry->PositionOnlyPrewarmedUsedUniformBytes;
+        plan.VertexShader.PositionOnlyDialectFlags =
+            vertexEntry->PositionOnlyDialectFlags;
+        plan.VertexShader.PositionOnlySourceIdentity =
+            vertexEntry->PositionOnlyIdentity;
+        plan.VertexShader.UsedBoolMask = vertexEntry->UsedBoolMask;
+        plan.VertexShader.UsesAddressRegister = vertexEntry->UsesAddressRegister;
+        plan.VertexShader.CodeWords = vertexEntry->CodeWords;
         if (vertexEntry->PrewarmedDkshKey != 0U &&
             !plan.VertexShader.Source.empty()) {
             plan.VertexShader.Source.clear();
@@ -1094,9 +1125,12 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         AssignSharedPtr(plan.SharedVertexShaderSource, vertexEntry->Source);
         AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
                         vertexEntry->FallbackSource);
+        AssignSharedPtr(plan.SharedPositionOnlyVertexShaderSource,
+                        vertexEntry->PositionOnlySource);
         plan.VertexShader.SourceIdentity = vertexEntry->Identity;
         AssignSharedPtr(plan.VertexShader.TemporalProgram,
                         vertexEntry->TemporalProgram);
+        AssignSharedPtr(plan.VertexShader.Blueprint, vertexEntry->Blueprint);
         if constexpr (ConsumeResources) {
             PopulateSm3dlPicaVertexUniformState(
                 submission.Packet, plan.VertexShader.Uniforms,
@@ -1123,6 +1157,20 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             plan.VertexShader.PrewarmedUsedUniformBytes =
                 cachedVertex->second.PrewarmedUsedUniformBytes;
             plan.VertexShader.DialectFlags = vertDialectFlags;
+            plan.VertexShader.PositionOnlyStateKey =
+                cachedVertex->second.PositionOnlyStateKey;
+            plan.VertexShader.PositionOnlyPrewarmedDkshKey =
+                cachedVertex->second.PositionOnlyPrewarmedDkshKey;
+            plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes =
+                cachedVertex->second.PositionOnlyPrewarmedUsedUniformBytes;
+            plan.VertexShader.PositionOnlyDialectFlags =
+                cachedVertex->second.PositionOnlyDialectFlags;
+            plan.VertexShader.PositionOnlySourceIdentity =
+                cachedVertex->second.PositionOnlyIdentity;
+            plan.VertexShader.UsedBoolMask = cachedVertex->second.UsedBoolMask;
+            plan.VertexShader.UsesAddressRegister =
+                cachedVertex->second.UsesAddressRegister;
+            plan.VertexShader.CodeWords = cachedVertex->second.CodeWords;
             if (cachedVertex->second.PrewarmedDkshKey != 0U &&
                 !plan.VertexShader.Source.empty()) {
                 plan.VertexShader.Source.clear();
@@ -1131,7 +1179,11 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             cachedVertex->second.Source);
             AssignSharedPtr(plan.SharedFallbackVertexShaderSource,
                             cachedVertex->second.FallbackSource);
+            AssignSharedPtr(plan.SharedPositionOnlyVertexShaderSource,
+                            cachedVertex->second.PositionOnlySource);
             plan.VertexShader.SourceIdentity = cachedVertex->second.Identity;
+            AssignSharedPtr(plan.VertexShader.Blueprint,
+                            cachedVertex->second.Blueprint);
             const auto cachedTemporalProgram =
                 shaderCache->VertexTemporalPrograms.find(vertexShaderKey);
             if (cachedTemporalProgram !=
@@ -1146,12 +1198,29 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 vertexEntry->ParametricVertex = parametricVertex;
                 vertexEntry->Source = plan.SharedVertexShaderSource;
                 vertexEntry->FallbackSource = plan.SharedFallbackVertexShaderSource;
+                vertexEntry->PositionOnlySource =
+                    plan.SharedPositionOnlyVertexShaderSource;
                 vertexEntry->Identity = plan.VertexShader.SourceIdentity;
+                vertexEntry->PositionOnlyIdentity =
+                    plan.VertexShader.PositionOnlySourceIdentity;
                 vertexEntry->TemporalProgram = plan.VertexShader.TemporalProgram;
+                vertexEntry->Blueprint = plan.VertexShader.Blueprint;
                 vertexEntry->PrewarmedDkshKey = plan.VertexShader.PrewarmedDkshKey;
                 vertexEntry->PrewarmedUsedUniformBytes =
                     plan.VertexShader.PrewarmedUsedUniformBytes;
                 vertexEntry->DialectFlags = vertDialectFlags;
+                vertexEntry->PositionOnlyStateKey =
+                    plan.VertexShader.PositionOnlyStateKey;
+                vertexEntry->PositionOnlyPrewarmedDkshKey =
+                    plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                vertexEntry->PositionOnlyPrewarmedUsedUniformBytes =
+                    plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                vertexEntry->PositionOnlyDialectFlags =
+                    plan.VertexShader.PositionOnlyDialectFlags;
+                vertexEntry->UsedBoolMask = plan.VertexShader.UsedBoolMask;
+                vertexEntry->UsesAddressRegister =
+                    plan.VertexShader.UsesAddressRegister;
+                vertexEntry->CodeWords = plan.VertexShader.CodeWords;
             }
             if constexpr (ConsumeResources) {
                 PopulateSm3dlPicaVertexUniformState(
@@ -1177,6 +1246,22 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     shaderCache->WarmDkshLookupUserData) &&
                 warmVtx.DkshKey != 0U;
             if (warmVtxHit) {
+                Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmPosVtx{};
+                const bool warmPosVtxHit =
+                    shaderCache->WarmDkshLookup(
+                        Fast::Deko3d::ShaderStage::Vertex, vertexShaderKey,
+                        posOnlyDialectFlags, warmPosVtx,
+                        shaderCache->WarmDkshLookupUserData) &&
+                    warmPosVtx.DkshKey != 0U;
+                const auto vtxStats = AnalyzeSm3dlPicaVertexProgramStats(
+                    submission.Packet,
+                    submission.State.ShaderInterface.VertexMainOffset);
+                std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> blueprint;
+                if (!warmPosVtxHit || vtxStats.UsedBoolMask != 0U) {
+                    blueprint = BuildSm3dlPicaVertexShaderBlueprint(
+                        submission.Packet, submission.State, vertexShaderKey,
+                        vertDialectFlags, canonicalizeNormquat);
+                }
                 plan.VertexShader.StateKey = vertexShaderKey;
                 plan.VertexShader.PrewarmedDkshKey = warmVtx.DkshKey;
                 plan.VertexShader.PrewarmedUsedUniformBytes =
@@ -1186,6 +1271,23 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     MakePrewarmedPicaShaderSourceIdentity(
                         Fast::Deko3d::ShaderStage::Vertex, vertexShaderKey,
                         vertDialectFlags, warmVtx.DkshKey);
+                plan.VertexShader.PositionOnlyStateKey = vertexShaderKey;
+                plan.VertexShader.PositionOnlyDialectFlags = posOnlyDialectFlags;
+                plan.VertexShader.PositionOnlyPrewarmedDkshKey =
+                    warmPosVtxHit ? warmPosVtx.DkshKey : 0U;
+                plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes =
+                    warmPosVtxHit ? warmPosVtx.UsedUniformBytes : 0U;
+                plan.VertexShader.PositionOnlySourceIdentity =
+                    warmPosVtxHit
+                        ? MakePrewarmedPicaShaderSourceIdentity(
+                              Fast::Deko3d::ShaderStage::Vertex, vertexShaderKey,
+                              posOnlyDialectFlags, warmPosVtx.DkshKey)
+                        : Sm3dl::Renderer::PicaShaderSourceIdentity{};
+                plan.VertexShader.UsedBoolMask = vtxStats.UsedBoolMask;
+                plan.VertexShader.UsesAddressRegister =
+                    vtxStats.UsesAddressRegister;
+                plan.VertexShader.CodeWords = vtxStats.CodeWords;
+                plan.VertexShader.Blueprint = blueprint;
                 if (!plan.VertexShader.Source.empty()) {
                     plan.VertexShader.Source.clear();
                 }
@@ -1194,6 +1296,9 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 }
                 if (plan.SharedFallbackVertexShaderSource != nullptr) {
                     plan.SharedFallbackVertexShaderSource.reset();
+                }
+                if (plan.SharedPositionOnlyVertexShaderSource != nullptr) {
+                    plan.SharedPositionOnlyVertexShaderSource.reset();
                 }
                 if (plan.VertexShader.TemporalProgram != nullptr) {
                     plan.VertexShader.TemporalProgram.reset();
@@ -1209,27 +1314,54 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         submission.Packet, plan.VertexShader.Uniforms,
                         submission.State.Framebuffer.Flipped ? 1 : 0);
                 }
+                Sm3dlPicaVulkanCachedShaderSource cachedVtxEntry{};
+                cachedVtxEntry.Identity = plan.VertexShader.SourceIdentity;
+                cachedVtxEntry.PrewarmedDkshKey = warmVtx.DkshKey;
+                cachedVtxEntry.PrewarmedUsedUniformBytes =
+                    warmVtx.UsedUniformBytes;
+                cachedVtxEntry.DialectFlags = vertDialectFlags;
+                cachedVtxEntry.PositionOnlyStateKey =
+                    plan.VertexShader.PositionOnlyStateKey;
+                cachedVtxEntry.PositionOnlyPrewarmedDkshKey =
+                    plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                cachedVtxEntry.PositionOnlyPrewarmedUsedUniformBytes =
+                    plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                cachedVtxEntry.PositionOnlyDialectFlags = posOnlyDialectFlags;
+                cachedVtxEntry.PositionOnlyIdentity =
+                    plan.VertexShader.PositionOnlySourceIdentity;
+                cachedVtxEntry.UsedBoolMask = vtxStats.UsedBoolMask;
+                cachedVtxEntry.UsesAddressRegister =
+                    vtxStats.UsesAddressRegister;
+                cachedVtxEntry.CodeWords = vtxStats.CodeWords;
+                cachedVtxEntry.Blueprint = blueprint;
                 shaderCache->VertexSources.insert_or_assign(
-                    vertexShaderKey,
-                    Sm3dlPicaVulkanCachedShaderSource{
-                        nullptr,
-                        plan.VertexShader.SourceIdentity,
-                        nullptr,
-                        warmVtx.DkshKey,
-                        warmVtx.UsedUniformBytes,
-                        vertDialectFlags,
-                        0U});
+                    vertexShaderKey, std::move(cachedVtxEntry));
                 if (vertexEntry != nullptr) {
                     vertexEntry->HasSource = true;
                     vertexEntry->ParametricVertex = parametricVertex;
                     vertexEntry->Source.reset();
                     vertexEntry->FallbackSource.reset();
+                    vertexEntry->PositionOnlySource.reset();
                     vertexEntry->Identity = plan.VertexShader.SourceIdentity;
+                    vertexEntry->PositionOnlyIdentity =
+                        plan.VertexShader.PositionOnlySourceIdentity;
                     vertexEntry->TemporalProgram.reset();
+                    vertexEntry->Blueprint = std::move(blueprint);
                     vertexEntry->PrewarmedDkshKey = warmVtx.DkshKey;
                     vertexEntry->PrewarmedUsedUniformBytes =
                         warmVtx.UsedUniformBytes;
                     vertexEntry->DialectFlags = vertDialectFlags;
+                    vertexEntry->PositionOnlyStateKey =
+                        plan.VertexShader.PositionOnlyStateKey;
+                    vertexEntry->PositionOnlyPrewarmedDkshKey =
+                        plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                    vertexEntry->PositionOnlyPrewarmedUsedUniformBytes =
+                        plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                    vertexEntry->PositionOnlyDialectFlags = posOnlyDialectFlags;
+                    vertexEntry->UsedBoolMask = vtxStats.UsedBoolMask;
+                    vertexEntry->UsesAddressRegister =
+                        vtxStats.UsesAddressRegister;
+                    vertexEntry->CodeWords = vtxStats.CodeWords;
                 }
                 ++shaderCache->WarmDkshVertexHits;
                 ++shaderCache->VertexHits;
@@ -1245,9 +1377,49 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 if (!vtxOk) {
                     return false;
                 }
+                const auto vtxStats = AnalyzeSm3dlPicaVertexProgramStats(
+                    submission.Packet,
+                    submission.State.ShaderInterface.VertexMainOffset);
+                Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmPosVtx{};
+                const bool warmPosVtxHit =
+                    shaderCache != nullptr && minimalPlan &&
+                    shaderCache->SkipTemporalProgram &&
+                    shaderCache->WarmDkshLookup != nullptr &&
+                    shaderCache->WarmDkshLookup(
+                        Fast::Deko3d::ShaderStage::Vertex,
+                        plan.VertexShader.StateKey, posOnlyDialectFlags,
+                        warmPosVtx, shaderCache->WarmDkshLookupUserData) &&
+                    warmPosVtx.DkshKey != 0U;
+                std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> blueprint =
+                    BuildSm3dlPicaVertexShaderBlueprint(
+                        submission.Packet, submission.State,
+                        plan.VertexShader.StateKey, vertDialectFlags,
+                        canonicalizeNormquat);
                 plan.VertexShader.PrewarmedDkshKey = 0U;
                 plan.VertexShader.PrewarmedUsedUniformBytes = 0U;
                 plan.VertexShader.DialectFlags = vertDialectFlags;
+                plan.VertexShader.PositionOnlyStateKey =
+                    plan.VertexShader.StateKey;
+                plan.VertexShader.PositionOnlyDialectFlags = posOnlyDialectFlags;
+                plan.VertexShader.PositionOnlyPrewarmedDkshKey =
+                    warmPosVtxHit ? warmPosVtx.DkshKey : 0U;
+                plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes =
+                    warmPosVtxHit ? warmPosVtx.UsedUniformBytes : 0U;
+                plan.VertexShader.PositionOnlySourceIdentity =
+                    warmPosVtxHit
+                        ? MakePrewarmedPicaShaderSourceIdentity(
+                              Fast::Deko3d::ShaderStage::Vertex,
+                              plan.VertexShader.StateKey, posOnlyDialectFlags,
+                              warmPosVtx.DkshKey)
+                        : Sm3dl::Renderer::PicaShaderSourceIdentity{};
+                plan.VertexShader.UsedBoolMask = vtxStats.UsedBoolMask;
+                plan.VertexShader.UsesAddressRegister =
+                    vtxStats.UsesAddressRegister;
+                plan.VertexShader.CodeWords = vtxStats.CodeWords;
+                plan.VertexShader.Blueprint = blueprint;
+                if (plan.SharedPositionOnlyVertexShaderSource != nullptr) {
+                    plan.SharedPositionOnlyVertexShaderSource.reset();
+                }
                 if constexpr (ConsumeResources) {
                     plan.VertexFloatUniformNonZeroPageMask =
                         submission.Packet.VertexShader.FloatUniforms
@@ -1268,16 +1440,27 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         std::make_shared<const std::string>(
                             std::move(plan.VertexShader.Source));
                     plan.SharedFallbackVertexShaderSource = fallbackSource;
+                    Sm3dlPicaVulkanCachedShaderSource cachedVtxEntry{};
+                    cachedVtxEntry.Source = plan.SharedVertexShaderSource;
+                    cachedVtxEntry.Identity = plan.VertexShader.SourceIdentity;
+                    cachedVtxEntry.FallbackSource = fallbackSource;
+                    cachedVtxEntry.DialectFlags = vertDialectFlags;
+                    cachedVtxEntry.PositionOnlyStateKey =
+                        plan.VertexShader.PositionOnlyStateKey;
+                    cachedVtxEntry.PositionOnlyPrewarmedDkshKey =
+                        plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                    cachedVtxEntry.PositionOnlyPrewarmedUsedUniformBytes =
+                        plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                    cachedVtxEntry.PositionOnlyDialectFlags = posOnlyDialectFlags;
+                    cachedVtxEntry.PositionOnlyIdentity =
+                        plan.VertexShader.PositionOnlySourceIdentity;
+                    cachedVtxEntry.UsedBoolMask = vtxStats.UsedBoolMask;
+                    cachedVtxEntry.UsesAddressRegister =
+                        vtxStats.UsesAddressRegister;
+                    cachedVtxEntry.CodeWords = vtxStats.CodeWords;
+                    cachedVtxEntry.Blueprint = blueprint;
                     shaderCache->VertexSources.insert_or_assign(
-                        plan.VertexShader.StateKey,
-                        Sm3dlPicaVulkanCachedShaderSource{
-                            plan.SharedVertexShaderSource,
-                            plan.VertexShader.SourceIdentity,
-                            fallbackSource,
-                            0U,
-                            0U,
-                            vertDialectFlags,
-                            0U});
+                        plan.VertexShader.StateKey, std::move(cachedVtxEntry));
                     shaderCache->VertexTemporalPrograms.insert_or_assign(
                         plan.VertexShader.StateKey,
                         plan.VertexShader.TemporalProgram);
@@ -1286,12 +1469,28 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         vertexEntry->ParametricVertex = parametricVertex;
                         vertexEntry->Source = plan.SharedVertexShaderSource;
                         vertexEntry->FallbackSource = fallbackSource;
+                        vertexEntry->PositionOnlySource.reset();
                         vertexEntry->Identity = plan.VertexShader.SourceIdentity;
+                        vertexEntry->PositionOnlyIdentity =
+                            plan.VertexShader.PositionOnlySourceIdentity;
                         vertexEntry->TemporalProgram =
                             plan.VertexShader.TemporalProgram;
+                        vertexEntry->Blueprint = std::move(blueprint);
                         vertexEntry->PrewarmedDkshKey = 0U;
                         vertexEntry->PrewarmedUsedUniformBytes = 0U;
                         vertexEntry->DialectFlags = vertDialectFlags;
+                        vertexEntry->PositionOnlyStateKey =
+                            plan.VertexShader.PositionOnlyStateKey;
+                        vertexEntry->PositionOnlyPrewarmedDkshKey =
+                            plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                        vertexEntry->PositionOnlyPrewarmedUsedUniformBytes =
+                            plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                        vertexEntry->PositionOnlyDialectFlags =
+                            posOnlyDialectFlags;
+                        vertexEntry->UsedBoolMask = vtxStats.UsedBoolMask;
+                        vertexEntry->UsesAddressRegister =
+                            vtxStats.UsesAddressRegister;
+                        vertexEntry->CodeWords = vtxStats.CodeWords;
                     }
                     ++shaderCache->VertexMisses;
                 } else {
@@ -1753,7 +1952,10 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 plan.FragmentShader.PrewarmedDkshKey = 0U;
                 plan.FragmentShader.PrewarmedUsedUniformBytes = 0U;
                 plan.FragmentShader.DialectFlags = fragDialectFlags;
-                plan.FragmentShader.PrewarmedStageFlags = 0U;
+                plan.FragmentShader.PrewarmedStageFlags =
+                    Fast::Deko3d::ComputeCanonicalShaderStageFlags(
+                        Fast::Deko3d::ShaderStage::Fragment,
+                        plan.FragmentShader.Source);
                 if (shaderCache != nullptr) {
                     plan.SharedFragmentShaderSource =
                         std::make_shared<const std::string>(
@@ -1767,7 +1969,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                             0U,
                             0U,
                             fragDialectFlags,
-                            0U});
+                            plan.FragmentShader.PrewarmedStageFlags});
                     shaderCache->FragmentHooks.insert_or_assign(
                         fragmentCacheKey,
                         plan.FragmentShader.Hooks);

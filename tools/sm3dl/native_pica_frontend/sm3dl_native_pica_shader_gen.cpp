@@ -1180,7 +1180,316 @@ std::optional<Fast::Renderer3ds::PicaVertexSurfaceLayout> DecodeCmbSurface(
     return surface;
 }
 
+std::array<SemanticSource, 24> DecodeOutputSemantics(
+    uint32_t outputMask,
+    const std::array<uint32_t, 7>& outputMapRegisters) noexcept {
+    std::array<SemanticSource, 24> semantics{};
+    size_t packedOutput = 0U;
+    for (size_t outputRegister = 0U; outputRegister < 16U; ++outputRegister) {
+        if ((outputMask & (1U << outputRegister)) == 0U) {
+            continue;
+        }
+        if (packedOutput < outputMapRegisters.size()) {
+            const uint32_t map = outputMapRegisters[packedOutput];
+            for (size_t component = 0U; component < 4U; ++component) {
+                const uint8_t semantic =
+                    static_cast<uint8_t>((map >> (component * 8U)) & 0x1FU);
+                if (semantic < semantics.size()) {
+                    semantics[semantic] = {
+                        true, static_cast<uint8_t>(outputRegister),
+                        static_cast<uint8_t>(component)};
+                }
+            }
+        }
+        ++packedOutput;
+    }
+    return semantics;
+}
+
+std::string AssembleVertexShaderGlsl(
+    const std::string& body,
+    const std::array<SemanticSource, 24>& semantics,
+    bool positionOnly,
+    bool canonicalizeNormalQuaternion,
+    Sm3dlPicaTemporalVertexProgram* temporalProgram,
+    size_t* registerStateBeginOut = nullptr) {
+    using Sm3dl::Renderer::PicaVertexShaderHook;
+    const auto setHook = [&](PicaVertexShaderHook hook, size_t offset) {
+        if (temporalProgram != nullptr) {
+            temporalProgram->Hooks.Offsets[static_cast<size_t>(hook)] = offset;
+        }
+    };
+
+    const bool emitCanonicalizeNormquat =
+        !positionOnly &&
+        canonicalizeNormalQuaternion &&
+        (semantics[4].Present || semantics[5].Present ||
+         semantics[6].Present || semantics[7].Present);
+
+    PicaShaderSourceBuilder source(body.size() + 4096U);
+    source << "#version 450\n";
+    for (size_t index = 0; index < 16U; ++index) {
+        source << "layout(location=" << index << ") in vec4 "
+               << InputRegisterName(static_cast<uint32_t>(index)) << ";\n";
+    }
+    if (!positionOnly) {
+        source << "layout(location=0) out vec4 pica_primary_color;\n"
+                  "layout(location=1) out vec2 pica_texcoord0;\n"
+                  "layout(location=2) out vec2 pica_texcoord1;\n"
+                  "layout(location=3) out vec2 pica_texcoord2;\n"
+                  "layout(location=4) out float pica_texcoord0_w;\n"
+                  "layout(location=5) out vec4 pica_normquat;\n"
+                  "layout(location=6) out vec3 pica_view;\n";
+    }
+    source << "layout(set=0,binding=0,std140) uniform PicaVertexUniforms {\n"
+              "    uint b;\n"
+              "    int flip_viewport;\n";
+    if (emitCanonicalizeNormquat) {
+        source << "    int canonicalize_normquat;\n";
+    }
+    source << "    uvec4 i[4];\n"
+              "    vec4 f[96];\n"
+              "} uniforms;\n";
+    const size_t registerStateBegin = StreamOffset(source);
+    if (registerStateBeginOut != nullptr) {
+        *registerStateBeginOut = registerStateBegin;
+    }
+    setHook(PicaVertexShaderHook::GlobalDeclarations,
+            registerStateBegin);
+    setHook(PicaVertexShaderHook::RegisterStateBegin,
+            registerStateBegin);
+    for (size_t index = 0; index < 16U; ++index) {
+        source << "vec4 " << OutputRegisterName(static_cast<uint32_t>(index))
+               << " = vec4(0.0);\n";
+    }
+    source << body << '\n';
+    setHook(PicaVertexShaderHook::RegisterStateEnd,
+            StreamOffset(source));
+
+    const auto component = [&](size_t semantic, const char* fallback) {
+        if (!semantics[semantic].Present) {
+            return std::string(fallback);
+        }
+        return OutputRegisterName(semantics[semantic].Register) + "." +
+               "xyzw"[semantics[semantic].Component];
+    };
+    source << "void main() {";
+    setHook(PicaVertexShaderHook::MainBodyBegin,
+            StreamOffset(source));
+    source << "\n"
+              "    exec_shader();\n"
+           << "    vec4 pica_position = vec4(" << component(0, "1.0") << ", "
+           << component(1, "1.0") << ", " << component(2, "1.0") << ", "
+           << component(3, "1.0") << ");\n"
+              "    float pica_ndc_z = pica_position.z / pica_position.w;\n"
+              "    if (pica_ndc_z > 0.0 && pica_ndc_z < 0.000001) "
+              "pica_position.z = 0.0;\n"
+              "    if (pica_ndc_z < -1.0 && pica_ndc_z > -1.00001) "
+              "pica_position.z = -pica_position.w;\n"
+              "    if (uniforms.flip_viewport != 0) pica_position.y = "
+              "-pica_position.y;\n"
+              "    gl_Position = vec4(pica_position.x, pica_position.y, "
+              "-pica_position.z, pica_position.w);\n";
+    if (!positionOnly) {
+        source << "    pica_normquat = vec4(" << component(4, "1.0") << ", "
+               << component(5, "1.0") << ", " << component(6, "1.0") << ", "
+               << component(7, "1.0") << ");\n";
+        if (emitCanonicalizeNormquat) {
+            source << "    if (uniforms.canonicalize_normquat != 0) {\n"
+                      "        float pica_nq_len2 = dot(pica_normquat, pica_normquat);\n"
+                      "        vec4 pica_nq = (pica_nq_len2 > 1.0e-12) ? (pica_normquat * inversesqrt(pica_nq_len2)) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+                      "        vec3 pica_n = vec3(\n"
+                      "            2.0 * (pica_nq.x * pica_nq.z + pica_nq.w * pica_nq.y),\n"
+                      "            2.0 * (pica_nq.y * pica_nq.z - pica_nq.w * pica_nq.x),\n"
+                      "            1.0 - 2.0 * (pica_nq.x * pica_nq.x + pica_nq.y * pica_nq.y));\n"
+                      "        float pica_nz = max(pica_n.z, -0.999);\n"
+                      "        pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));\n"
+                      "    }\n";
+        }
+        source << "    vec4 pica_raw_primary_color = vec4(" << component(8, "1.0") << ", "
+               << component(9, "1.0") << ", " << component(10, "1.0") << ", "
+               << component(11, "1.0") << ");\n"
+                  "    pica_primary_color = min(abs(pica_raw_primary_color), "
+                  "vec4(1.0));\n"
+               << "    pica_texcoord0 = vec2(" << component(12, "1.0") << ", "
+               << component(13, "1.0") << ");\n"
+               << "    pica_texcoord1 = vec2(" << component(14, "1.0") << ", "
+               << component(15, "1.0") << ");\n"
+               << "    pica_texcoord0_w = " << component(16, "1.0") << ";\n"
+               << "    pica_view = vec3(" << component(18, "1.0") << ", "
+               << component(19, "1.0") << ", " << component(20, "1.0") << ");\n"
+               << "    pica_texcoord2 = vec2(" << component(22, "1.0") << ", "
+               << component(23, "1.0") << ");\n";
+    }
+    setHook(PicaVertexShaderHook::MainBodyEnd,
+            StreamOffset(source));
+    source << "}\n";
+    return source.Take();
+}
+
 } // namespace
+
+Sm3dlPicaVertexProgramStats AnalyzeSm3dlPicaVertexProgramStats(
+    const Sm3dlPicaDrawPacket& packet,
+    uint32_t mainOffset) noexcept {
+    Sm3dlPicaVertexProgramStats stats{};
+    const size_t progWords = std::min<size_t>(
+        packet.VertexShader.ProgramWordCount, packet.VertexShader.Program.size());
+    if (progWords == 0U || mainOffset >= progWords) {
+        return stats;
+    }
+    const auto inspectWord = [&](uint32_t word) noexcept {
+        const nihstro::Instruction instr{word};
+        const auto opcode = instr.opcode.Value();
+        const auto& info = opcode.GetInfo();
+        const auto id = opcode.EffectiveOpCode();
+        if (id == nihstro::OpCode::Id::MOVA) {
+            stats.UsesAddressRegister = true;
+        } else if (info.type == nihstro::OpCode::Type::Arithmetic) {
+            if (instr.common.address_register_index.Value() != 0U) {
+                stats.UsesAddressRegister = true;
+            }
+        } else if (info.type == nihstro::OpCode::Type::MultiplyAdd) {
+            if (instr.mad.address_register_index.Value() != 0U) {
+                stats.UsesAddressRegister = true;
+            }
+        } else if (id == nihstro::OpCode::Id::IFU ||
+                   id == nihstro::OpCode::Id::CALLU ||
+                   id == nihstro::OpCode::Id::JMPU) {
+            const uint32_t boolId = instr.flow_control.bool_uniform_id.Value();
+            if (boolId < 16U) {
+                stats.UsedBoolMask |= static_cast<uint16_t>(1U << boolId);
+            }
+        }
+    };
+
+    if (progWords <= 512U) {
+        std::array<uint16_t, 512> maxLimit{};
+        std::array<uint64_t, 8> visitedBits{};
+        struct Range {
+            uint16_t Start;
+            uint16_t Limit;
+        };
+        std::array<Range, 256> stack{};
+        size_t sp = 0U;
+        const auto pushRange = [&](size_t start, size_t limit) noexcept {
+            if (start >= progWords) return;
+            const size_t clampedLimit = std::min(limit, progWords);
+            if (start >= clampedLimit) return;
+            if (maxLimit[start] >= clampedLimit) return;
+            if (sp < stack.size()) {
+                stack[sp++] = {static_cast<uint16_t>(start),
+                               static_cast<uint16_t>(clampedLimit)};
+            }
+        };
+        pushRange(mainOffset, progWords);
+        bool stackOverflow = false;
+        while (sp > 0U) {
+            const Range range = stack[--sp];
+            for (size_t pc = range.Start; pc < range.Limit; ++pc) {
+                if (maxLimit[pc] >= range.Limit) break;
+                maxLimit[pc] = range.Limit;
+                const uint64_t bit = 1ULL << (pc & 63U);
+                const uint32_t word = packet.VertexShader.Program[pc];
+                if ((visitedBits[pc >> 6U] & bit) == 0U) {
+                    visitedBits[pc >> 6U] |= bit;
+                    ++stats.CodeWords;
+                    inspectWord(word);
+                }
+                const nihstro::Instruction instr{word};
+                const auto id = instr.opcode.Value().EffectiveOpCode();
+                if (id == nihstro::OpCode::Id::END) {
+                    break;
+                }
+                if (id == nihstro::OpCode::Id::JMPC ||
+                    id == nihstro::OpCode::Id::JMPU) {
+                    if (sp + 1U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    pushRange(instr.flow_control.dest_offset.Value(), range.Limit);
+                } else if (id == nihstro::OpCode::Id::CALL ||
+                           id == nihstro::OpCode::Id::CALLC ||
+                           id == nihstro::OpCode::Id::CALLU) {
+                    if (sp + 1U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t target = instr.flow_control.dest_offset.Value();
+                    const size_t count = instr.flow_control.num_instructions.Value();
+                    pushRange(target, target + count);
+                } else if (id == nihstro::OpCode::Id::LOOP) {
+                    if (sp + 2U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t loopEnd =
+                        static_cast<size_t>(instr.flow_control.dest_offset.Value()) + 1U;
+                    pushRange(loopEnd, range.Limit);
+                    pushRange(pc + 1U, std::min(loopEnd, static_cast<size_t>(range.Limit)));
+                    break;
+                } else if (id == nihstro::OpCode::Id::IFU ||
+                           id == nihstro::OpCode::Id::IFC) {
+                    if (sp + 2U >= stack.size()) {
+                        stackOverflow = true;
+                        break;
+                    }
+                    const size_t elseStart = instr.flow_control.dest_offset.Value();
+                    const size_t elseCount = instr.flow_control.num_instructions.Value();
+                    const size_t afterElse = elseStart + elseCount;
+                    pushRange(afterElse, range.Limit);
+                    if (elseCount > 0U) {
+                        pushRange(elseStart, afterElse);
+                    }
+                    pushRange(pc + 1U, std::min(elseStart, static_cast<size_t>(range.Limit)));
+                    break;
+                }
+            }
+            if (stackOverflow) break;
+        }
+        if (!stackOverflow) {
+            return stats;
+        }
+        stats = {};
+    }
+    stats.CodeWords = static_cast<uint32_t>(progWords);
+    for (size_t pc = 0U; pc < progWords; ++pc) {
+        inspectWord(packet.VertexShader.Program[pc]);
+    }
+    return stats;
+}
+
+std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint>
+BuildSm3dlPicaVertexShaderBlueprint(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    uint64_t baseStateKey,
+    uint16_t baseDialectFlags,
+    bool canonicalizeNormalQuaternion) {
+    const size_t progWords = std::min<size_t>(
+        packet.VertexShader.ProgramWordCount, packet.VertexShader.Program.size());
+    const size_t swizWords = std::min<size_t>(
+        packet.VertexShader.SwizzleWordCount, packet.VertexShader.Swizzles.size());
+    if (progWords == 0U || state.ShaderInterface.VertexMainOffset >= progWords) {
+        return nullptr;
+    }
+    auto bp = std::make_shared<Sm3dlPicaVertexShaderBlueprint>();
+    bp->BaseStateKey = baseStateKey;
+    bp->BaseDialectFlags = baseDialectFlags;
+    bp->CanonicalizeNormquat = canonicalizeNormalQuaternion;
+    bp->VertexMainOffset = state.ShaderInterface.VertexMainOffset;
+    bp->OutputMask = state.ShaderInterface.OutputMask;
+    for (size_t i = 0U; i < bp->OutputMapRegisters.size(); ++i) {
+        bp->OutputMapRegisters[i] = packet.Registers[0x50U + i];
+    }
+    bp->ProgramWords.assign(packet.VertexShader.Program.data(),
+                            packet.VertexShader.Program.data() + progWords);
+    bp->SwizzleWords.assign(packet.VertexShader.Swizzles.data(),
+                            packet.VertexShader.Swizzles.data() + swizWords);
+    bp->Stats = AnalyzeSm3dlPicaVertexProgramStats(
+        packet, state.ShaderInterface.VertexMainOffset);
+    return bp;
+}
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     const Sm3dlPicaDrawPacket& packet,
@@ -1448,9 +1757,9 @@ Sm3dlPicaVertexUniformState BuildSm3dlPicaVertexUniformState(
 bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDrawPacket& packet,
     const Sm3dlPicaDecodedDrawState& state,
-    Sm3dlPicaGeneratedVertexShader& shader, std::string* error,
-    bool requireTranslatedProgram, bool buildTemporalSources,
-    bool buildTemporalProgram, bool canonicalizeNormalQuaternion) {
+    Sm3dlPicaGeneratedVertexShader& shader,
+    const Sm3dlPicaVertexShaderGenOptions& options,
+    std::string* error) {
     shader.StateKey = 0U;
     shader.Source.clear();
     shader.SourceIdentity = {};
@@ -1464,7 +1773,7 @@ bool GenerateSm3dlPicaVertexShader(
         SetError(error, "PICA vertex program or entrypoint is invalid");
         return false;
     }
-    if (requireTranslatedProgram) {
+    if (options.RequireTranslatedProgram) {
         shader.Uniforms = {};
         SetError(error, "native vertex program is not in the translated title family; runtime translation is disabled");
         return false;
@@ -1473,7 +1782,8 @@ bool GenerateSm3dlPicaVertexShader(
         packet.VertexShader.Program.Values(),
         packet.VertexShader.Swizzles.Values(),
         state.ShaderInterface.VertexMainOffset, InputRegisterName,
-        OutputRegisterName, kAccuratePicaMultiplication);
+        OutputRegisterName, kAccuratePicaMultiplication,
+        options.SpecializedBoolMask);
     if (body.empty()) {
         shader.Uniforms = {};
         SetError(error, "PICA vertex program could not be decompiled");
@@ -1483,28 +1793,13 @@ bool GenerateSm3dlPicaVertexShader(
     using Sm3dl::Renderer::PicaVertexShaderHook;
     using Sm3dl::Renderer::PicaVertexShaderSemantic;
     std::shared_ptr<Sm3dlPicaTemporalVertexProgram> temporalProgram;
-    std::array<SemanticSource, 24> semantics{};
-    size_t packedOutput = 0;
-    for (size_t outputRegister = 0; outputRegister < 16U;
-         ++outputRegister) {
-        if ((state.ShaderInterface.OutputMask & (1U << outputRegister)) == 0U) {
-            continue;
-        }
-        if (packedOutput < 7U) {
-            const uint32_t map = packet.Registers[0x50U + packedOutput];
-            for (size_t component = 0; component < 4U; ++component) {
-                const uint8_t semantic =
-                    static_cast<uint8_t>((map >> (component * 8U)) & 0x1FU);
-                if (semantic < semantics.size()) {
-                    semantics[semantic] =
-                        {true, static_cast<uint8_t>(outputRegister),
-                         static_cast<uint8_t>(component)};
-                }
-            }
-        }
-        ++packedOutput;
+    std::array<uint32_t, 7> outputMapRegs{};
+    for (size_t i = 0U; i < outputMapRegs.size(); ++i) {
+        outputMapRegs[i] = packet.Registers[0x50U + i];
     }
-    if (buildTemporalProgram) {
+    const auto semantics = DecodeOutputSemantics(
+        state.ShaderInterface.OutputMask, outputMapRegs);
+    if (options.BuildTemporalProgram && !options.PositionOnly) {
         temporalProgram = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
         temporalProgram->AffineLayout = DescribeSm3dlAffineUniforms(packet, state);
         {
@@ -1601,112 +1896,20 @@ bool GenerateSm3dlPicaVertexShader(
             hooks.Semantics |= PicaVertexShaderSemantic::SurfaceProgram;
         }
     }
-    const auto setHook = [&](PicaVertexShaderHook hook, size_t offset) {
-        if (temporalProgram != nullptr) {
-            temporalProgram->Hooks.Offsets[static_cast<size_t>(hook)] = offset;
-        }
-    };
 
-    const bool emitCanonicalizeNormquat =
-        canonicalizeNormalQuaternion &&
-        (semantics[4].Present || semantics[5].Present ||
-         semantics[6].Present || semantics[7].Present);
+    size_t registerStateBegin = 0U;
+    std::string generatedSource = AssembleVertexShaderGlsl(
+        body, semantics, options.PositionOnly,
+        options.CanonicalizeNormalQuaternion, temporalProgram.get(),
+        &registerStateBegin);
 
-    PicaShaderSourceBuilder source(body.size() + 4096U);
-    source << "#version 450\n";
-    for (size_t index = 0; index < 16U; ++index) {
-        source << "layout(location=" << index << ") in vec4 "
-               << InputRegisterName(static_cast<uint32_t>(index)) << ";\n";
-    }
-    source << "layout(location=0) out vec4 pica_primary_color;\n"
-              "layout(location=1) out vec2 pica_texcoord0;\n"
-              "layout(location=2) out vec2 pica_texcoord1;\n"
-              "layout(location=3) out vec2 pica_texcoord2;\n"
-              "layout(location=4) out float pica_texcoord0_w;\n"
-              "layout(location=5) out vec4 pica_normquat;\n"
-              "layout(location=6) out vec3 pica_view;\n"
-              "layout(set=0,binding=0,std140) uniform PicaVertexUniforms {\n"
-              "    uint b;\n"
-              "    int flip_viewport;\n";
-    if (emitCanonicalizeNormquat) {
-        source << "    int canonicalize_normquat;\n";
-    }
-    source << "    uvec4 i[4];\n"
-              "    vec4 f[96];\n"
-              "} uniforms;\n";
-    const size_t registerStateBegin = StreamOffset(source);
-    setHook(PicaVertexShaderHook::GlobalDeclarations,
-            registerStateBegin);
-    setHook(PicaVertexShaderHook::RegisterStateBegin,
-            registerStateBegin);
-    for (size_t index = 0; index < 16U; ++index) {
-        source << "vec4 " << OutputRegisterName(static_cast<uint32_t>(index))
-               << " = vec4(0.0);\n";
-    }
-    source << body << '\n';
-    setHook(PicaVertexShaderHook::RegisterStateEnd,
-            StreamOffset(source));
-
-    const auto component = [&](size_t semantic, const char* fallback) {
-        if (!semantics[semantic].Present) {
-            return std::string(fallback);
-        }
-        return OutputRegisterName(semantics[semantic].Register) + "." +
-               "xyzw"[semantics[semantic].Component];
-    };
-    source << "void main() {";
-    setHook(PicaVertexShaderHook::MainBodyBegin,
-            StreamOffset(source));
-    source << "\n"
-              "    exec_shader();\n"
-           << "    vec4 pica_position = vec4(" << component(0, "1.0") << ", "
-           << component(1, "1.0") << ", " << component(2, "1.0") << ", "
-           << component(3, "1.0") << ");\n"
-              "    float pica_ndc_z = pica_position.z / pica_position.w;\n"
-              "    if (pica_ndc_z > 0.0 && pica_ndc_z < 0.000001) "
-              "pica_position.z = 0.0;\n"
-              "    if (pica_ndc_z < -1.0 && pica_ndc_z > -1.00001) "
-              "pica_position.z = -pica_position.w;\n"
-              "    if (uniforms.flip_viewport != 0) pica_position.y = "
-              "-pica_position.y;\n"
-              "    gl_Position = vec4(pica_position.x, pica_position.y, "
-              "-pica_position.z, pica_position.w);\n"
-           << "    pica_normquat = vec4(" << component(4, "1.0") << ", "
-           << component(5, "1.0") << ", " << component(6, "1.0") << ", "
-           << component(7, "1.0") << ");\n";
-    if (emitCanonicalizeNormquat) {
-        source << "    if (uniforms.canonicalize_normquat != 0) {\n"
-                  "        float pica_nq_len2 = dot(pica_normquat, pica_normquat);\n"
-                  "        vec4 pica_nq = (pica_nq_len2 > 1.0e-12) ? (pica_normquat * inversesqrt(pica_nq_len2)) : vec4(0.0, 0.0, 0.0, 1.0);\n"
-                  "        vec3 pica_n = vec3(\n"
-                  "            2.0 * (pica_nq.x * pica_nq.z + pica_nq.w * pica_nq.y),\n"
-                  "            2.0 * (pica_nq.y * pica_nq.z - pica_nq.w * pica_nq.x),\n"
-                  "            1.0 - 2.0 * (pica_nq.x * pica_nq.x + pica_nq.y * pica_nq.y));\n"
-                  "        float pica_nz = max(pica_n.z, -0.999);\n"
-                  "        pica_normquat = normalize(vec4(-pica_n.y, pica_n.x, 0.0, 1.0 + pica_nz));\n"
-                  "    }\n";
-    }
-    source << "    vec4 pica_raw_primary_color = vec4(" << component(8, "1.0") << ", "
-           << component(9, "1.0") << ", " << component(10, "1.0") << ", "
-           << component(11, "1.0") << ");\n"
-              "    pica_primary_color = min(abs(pica_raw_primary_color), "
-              "vec4(1.0));\n"
-           << "    pica_texcoord0 = vec2(" << component(12, "1.0") << ", "
-           << component(13, "1.0") << ");\n"
-           << "    pica_texcoord1 = vec2(" << component(14, "1.0") << ", "
-           << component(15, "1.0") << ");\n"
-           << "    pica_texcoord0_w = " << component(16, "1.0") << ";\n"
-           << "    pica_view = vec3(" << component(18, "1.0") << ", "
-           << component(19, "1.0") << ", " << component(20, "1.0") << ");\n"
-           << "    pica_texcoord2 = vec2(" << component(22, "1.0") << ", "
-           << component(23, "1.0") << ");\n";
-    setHook(PicaVertexShaderHook::MainBodyEnd,
-            StreamOffset(source));
-    source << "}\n";
-
-    shader.StateKey = ComputeSm3dlPicaVertexShaderStateKey(
-        packet, canonicalizeNormalQuaternion);
-    shader.Source = source.Take();
+    const uint64_t baseStateKey = ComputeSm3dlPicaVertexShaderStateKey(
+        packet, options.CanonicalizeNormalQuaternion);
+    shader.StateKey = options.SpecializedBoolMask.has_value()
+                          ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+                                baseStateKey, *options.SpecializedBoolMask)
+                          : baseStateKey;
+    shader.Source = std::move(generatedSource);
     shader.SourceIdentity =
         Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
     if (temporalProgram != nullptr) {
@@ -1718,7 +1921,7 @@ bool GenerateSm3dlPicaVertexShader(
             SetError(error, "generated PICA vertex hook layout is invalid");
             return false;
         }
-        if (buildTemporalSources) {
+        if (options.BuildTemporalSources) {
             const size_t registerStateEnd = hooks.Offset(
                 PicaVertexShaderHook::RegisterStateEnd);
             const size_t mainBodyBegin = hooks.Offset(
@@ -1737,6 +1940,68 @@ bool GenerateSm3dlPicaVertexShader(
     PopulateSm3dlPicaVertexUniformState(
         packet, shader.Uniforms, state.Framebuffer.Flipped ? 1 : 0);
     return true;
+}
+
+bool GenerateSm3dlPicaVertexShaderFromBlueprint(
+    const Sm3dlPicaVertexShaderBlueprint& blueprint,
+    bool positionOnly,
+    std::optional<uint16_t> specializedBoolMask,
+    Sm3dlPicaGeneratedVertexShader& shader,
+    std::string* error) {
+    shader.StateKey = 0U;
+    shader.Source.clear();
+    shader.SourceIdentity = {};
+    shader.TemporalProgram.reset();
+    if (blueprint.ProgramWords.empty() ||
+        blueprint.ProgramWords.size() > Pica::MAX_PROGRAM_CODE_LENGTH ||
+        blueprint.SwizzleWords.size() > Pica::MAX_SWIZZLE_DATA_LENGTH ||
+        blueprint.VertexMainOffset >= blueprint.ProgramWords.size()) {
+        SetError(error, "PICA vertex shader blueprint is invalid");
+        return false;
+    }
+    auto programCode = std::make_unique<Pica::ProgramCode>();
+    programCode->fill(0U);
+    std::copy(blueprint.ProgramWords.begin(), blueprint.ProgramWords.end(),
+              programCode->begin());
+    auto swizzleData = std::make_unique<Pica::SwizzleData>();
+    swizzleData->fill(0U);
+    std::copy(blueprint.SwizzleWords.begin(), blueprint.SwizzleWords.end(),
+              swizzleData->begin());
+
+    std::string body = Pica::Shader::Generator::GLSL::DecompileProgram(
+        *programCode, *swizzleData, blueprint.VertexMainOffset,
+        InputRegisterName, OutputRegisterName, kAccuratePicaMultiplication,
+        specializedBoolMask);
+    if (body.empty()) {
+        SetError(error, "PICA vertex shader blueprint could not be decompiled");
+        return false;
+    }
+    const auto semantics = DecodeOutputSemantics(
+        blueprint.OutputMask, blueprint.OutputMapRegisters);
+    shader.Source = AssembleVertexShaderGlsl(
+        body, semantics, positionOnly,
+        !positionOnly && blueprint.CanonicalizeNormquat, nullptr, nullptr);
+    shader.StateKey = specializedBoolMask.has_value()
+                          ? DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+                                blueprint.BaseStateKey, *specializedBoolMask)
+                          : blueprint.BaseStateKey;
+    shader.SourceIdentity =
+        Sm3dl::Renderer::IdentifyPicaShaderSource(shader.Source);
+    return true;
+}
+
+bool GenerateSm3dlPicaVertexShader(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaGeneratedVertexShader& shader, std::string* error,
+    bool requireTranslatedProgram, bool buildTemporalSources,
+    bool buildTemporalProgram, bool canonicalizeNormalQuaternion) {
+    Sm3dlPicaVertexShaderGenOptions options{};
+    options.RequireTranslatedProgram = requireTranslatedProgram;
+    options.BuildTemporalSources = buildTemporalSources;
+    options.BuildTemporalProgram = buildTemporalProgram;
+    options.CanonicalizeNormalQuaternion = canonicalizeNormalQuaternion;
+    return GenerateSm3dlPicaVertexShader(packet, state, shader, options, error);
 }
 
 } // namespace Sm3dlNativeGame

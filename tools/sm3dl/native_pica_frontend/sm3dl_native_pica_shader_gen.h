@@ -10,7 +10,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace Sm3dlNativeGame {
 
@@ -78,6 +80,43 @@ struct Sm3dlPicaTemporalVertexProgram {
     }
 };
 
+struct Sm3dlPicaVertexProgramStats {
+    uint16_t UsedBoolMask = 0U;
+    bool UsesAddressRegister = false;
+    uint32_t CodeWords = 0U;
+};
+
+struct Sm3dlPicaVertexShaderGenOptions {
+    bool RequireTranslatedProgram = false;
+    bool BuildTemporalSources = true;
+    bool BuildTemporalProgram = true;
+    bool CanonicalizeNormalQuaternion = false;
+    bool PositionOnly = false;
+    std::optional<uint16_t> SpecializedBoolMask = std::nullopt;
+};
+
+struct Sm3dlPicaVertexShaderBlueprint {
+    uint64_t BaseStateKey = 0U;
+    uint16_t BaseDialectFlags = 0U;
+    bool CanonicalizeNormquat = false;
+    uint32_t VertexMainOffset = 0U;
+    uint32_t OutputMask = 0U;
+    std::array<uint32_t, 7> OutputMapRegisters{};
+    std::vector<uint32_t> ProgramWords;
+    std::vector<uint32_t> SwizzleWords;
+    Sm3dlPicaVertexProgramStats Stats{};
+};
+
+[[nodiscard]] inline uint64_t DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+    uint64_t baseStateKey, uint16_t effectiveBoolMask) noexcept {
+    uint64_t key = baseStateKey ^ 0x424F4F4C53504543ULL;
+    key ^= static_cast<uint64_t>(effectiveBoolMask) * 0x9E3779B97F4A7C15ULL;
+    key ^= key >> 30U;
+    key *= 0xBF58476D1CE4E5B9ULL;
+    key ^= key >> 27U;
+    return key == 0U ? 1U : key;
+}
+
 struct Sm3dlPicaGeneratedVertexShader {
     Sm3dlPicaGeneratedVertexShader()
         : Uniforms(),
@@ -85,26 +124,66 @@ struct Sm3dlPicaGeneratedVertexShader {
           PrewarmedDkshKey(0),
           PrewarmedUsedUniformBytes(0),
           DialectFlags(0),
+          PositionOnlyStateKey(0),
+          PositionOnlyPrewarmedDkshKey(0),
+          PositionOnlyPrewarmedUsedUniformBytes(0),
+          PositionOnlyDialectFlags(0),
+          UsedBoolMask(0),
+          UsesAddressRegister(false),
+          CodeWords(0),
           SourceIdentity(),
+          PositionOnlySourceIdentity(),
           Source(),
-          TemporalProgram() {}
+          TemporalProgram(),
+          Blueprint() {}
     explicit Sm3dlPicaGeneratedVertexShader(Sm3dlPicaUninitializedTag tag) noexcept
         : Uniforms(tag),
           PrewarmedDkshKey(0),
           PrewarmedUsedUniformBytes(0),
           DialectFlags(0),
+          PositionOnlyStateKey(0),
+          PositionOnlyPrewarmedDkshKey(0),
+          PositionOnlyPrewarmedUsedUniformBytes(0),
+          PositionOnlyDialectFlags(0),
+          UsedBoolMask(0),
+          UsesAddressRegister(false),
+          CodeWords(0),
           SourceIdentity(
+              Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}),
+          PositionOnlySourceIdentity(
               Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}) {}
     Sm3dlPicaVertexUniformState Uniforms;
     uint64_t StateKey;
     uint64_t PrewarmedDkshKey;
     uint32_t PrewarmedUsedUniformBytes;
     uint16_t DialectFlags;
+    uint64_t PositionOnlyStateKey;
+    uint64_t PositionOnlyPrewarmedDkshKey;
+    uint32_t PositionOnlyPrewarmedUsedUniformBytes;
+    uint16_t PositionOnlyDialectFlags;
+    uint16_t UsedBoolMask;
+    bool UsesAddressRegister;
+    uint32_t CodeWords;
     Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
+    Sm3dl::Renderer::PicaShaderSourceIdentity PositionOnlySourceIdentity;
     std::string Source;
     std::shared_ptr<const Sm3dlPicaTemporalVertexProgram>
         TemporalProgram;
+    std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint>
+        Blueprint;
 };
+
+[[nodiscard]] Sm3dlPicaVertexProgramStats AnalyzeSm3dlPicaVertexProgramStats(
+    const Sm3dlPicaDrawPacket& packet,
+    uint32_t mainOffset) noexcept;
+
+[[nodiscard]] std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint>
+BuildSm3dlPicaVertexShaderBlueprint(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    uint64_t baseStateKey,
+    uint16_t baseDialectFlags,
+    bool canonicalizeNormalQuaternion);
 
 uint64_t ComputeSm3dlPicaVertexShaderStateKey(
     const Sm3dlPicaDrawPacket& packet,
@@ -119,6 +198,20 @@ void PopulateSm3dlPicaVertexUniformState(
 
 Sm3dlPicaVertexUniformState BuildSm3dlPicaVertexUniformState(
     const Sm3dlPicaDrawPacket& packet);
+
+bool GenerateSm3dlPicaVertexShader(
+    const Sm3dlPicaDrawPacket& packet,
+    const Sm3dlPicaDecodedDrawState& state,
+    Sm3dlPicaGeneratedVertexShader& shader,
+    const Sm3dlPicaVertexShaderGenOptions& options,
+    std::string* error = nullptr);
+
+bool GenerateSm3dlPicaVertexShaderFromBlueprint(
+    const Sm3dlPicaVertexShaderBlueprint& blueprint,
+    bool positionOnly,
+    std::optional<uint16_t> specializedBoolMask,
+    Sm3dlPicaGeneratedVertexShader& shader,
+    std::string* error = nullptr);
 
 bool GenerateSm3dlPicaVertexShader(
     const Sm3dlPicaDrawPacket& packet,

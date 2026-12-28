@@ -2723,6 +2723,7 @@ int main() {
                 rows.push_back(std::move(mc));
             }
             rows.push_back(makeBoolRow("camera_zoom", "Camera distance", false, 0U));
+            rows.push_back(makeBoolRow("rstick_camera", "Right-stick camera", true, 0U, std::string("0")));
             rows.push_back(makeBoolRow("invert_camera", "Invert camera", false, 0U));
             rows.push_back(makeBoolRow("invert_aim", "Invert aim", false, 0U));
             rows.push_back(makeBoolRow("motion_controls", "Motion controls", motionOn, 0U, std::string("0")));
@@ -2961,6 +2962,9 @@ int main() {
                         (std::string("redundant Left/Right hint in description: ") + r.Description).c_str());
             }
             Require(countInCategory(menu, "Camera") == 6U, "single-screen: Camera has 6 rows with motion ON");
+            Require(menu.Find("rstick_camera") != nullptr && menu.Find("rstick_camera")->Hidden &&
+                        !menu.Find("invert_camera")->Disabled,
+                    "single-screen: rstick_camera stays hidden and invert_camera stays enabled");
             Require(countInCategory(menu, "Audio") == 3U, "single-screen: Audio has 3 rows");
             Require(countInCategory(menu, "Save states") == 6U, "single-screen: Save states Manual has 6 rows");
             Require(countInCategory(menu, "System") == 3U, "single-screen: System has 3 top-level rows (Language, Updates >, Reset all)");
@@ -3239,6 +3243,91 @@ int main() {
             requireZeroScrollAllTabsAndSubPages(menu, "native-60");
         }
 
+        // 2b. Profile B2: RightStickPansCamera = true, SingleScreen = false,
+        //     RightStickTurnsCamera = false, ShowMotionSettings = false.
+        //     Camera exposes rstick_camera + invert_camera (omitting camera_zoom & invert_aim),
+        //     zero scrollbars, and toggling rstick_camera Off dims/disables invert_camera.
+        {
+            StandardPlacementProfile prof{};
+            prof.Native60Hz = true;
+            prof.SingleScreen = false;
+            prof.HasLowerHud = true;
+            prof.HasHudOverlay = true;
+            prof.BottomScreenCenteredOverlay = true;
+            prof.ShowDistanceFogSetting = false;
+            prof.RightStickTurnsCamera = false;
+            prof.RightStickPansCamera = true;
+            prof.ShowMotionSettings = false;
+            prof.HasRumble = true;
+            prof.ShowSystemMii = false;
+            prof.HasSwitchUpdater = true;
+            prof.HasMultiLanguage = true;
+
+            auto raw = makeFullRawRows(false, false, false, false);
+            std::vector<TitleRowPlacement> titleRows;
+            const auto placements = BuildStandardRowPlacements(prof, titleRows);
+            Menu menu(ApplyRowPlacements(std::move(raw), placements, false));
+            SyncHudSubrowState(menu);
+            SyncCameraRightStickSubrowState(menu);
+            ApplySavestateSubViewVisibility(menu, true, SavestateSubView::Manual);
+
+            Require(countInCategory(menu, "Camera") == 2U,
+                    "rstick-pan: Camera has exactly 2 rows (rstick_camera + invert_camera)");
+            const Row* rstickRow = menu.Find("rstick_camera");
+            const Row* invCamRow = menu.Find("invert_camera");
+            const Row* zoomRow = menu.Find("camera_zoom");
+            const Row* invAimRow = menu.Find("invert_aim");
+            Require(rstickRow != nullptr && !rstickRow->Hidden && rstickRow->Category == "Camera" &&
+                        rstickRow->Label == "Right-stick camera" &&
+                        rstickRow->Description == "Pan the camera with the right stick during gameplay" &&
+                        rstickRow->Current == 1 && rstickRow->DefaultValue == 1,
+                    "rstick-pan: rstick_camera placed in Camera, default On");
+            Require(invCamRow != nullptr && !invCamRow->Hidden && invCamRow->Category == "Camera" &&
+                        !invCamRow->Disabled && invCamRow->CanReset(),
+                    "rstick-pan: invert_camera placed in Camera and enabled while rstick_camera is On");
+            Require(zoomRow != nullptr && zoomRow->Hidden &&
+                        invAimRow != nullptr && invAimRow->Hidden,
+                    "rstick-pan: camera_zoom and invert_aim remain omitted from Camera");
+            requireZeroScrollAllTabsAndSubPages(menu, "rstick-pan");
+
+            // Navigate to Camera tab, toggle rstick_camera Off -> dims & disables invert_camera.
+            size_t camCatIdx = 0U;
+            for (size_t c = 0U; c < menu.Categories().size(); ++c) {
+                if (menu.Categories()[c] == "Camera") camCatIdx = c;
+            }
+            Buttons openBtn{}; openBtn.Key = true;
+            Buttons rightBtn{}; rightBtn.Right = true;
+            std::optional<Change> ch;
+            Step(menu, openBtn); Step(menu, none);
+            menu.SelectCategory(camCatIdx);
+            menu.SetFocusPane(FocusPane::Settings);
+            Require(menu.Rows()[menu.Selected()].Key == "rstick_camera",
+                    "rstick-pan: Camera starts on rstick_camera");
+            const size_t rstickIdx = menu.Selected();
+            Step(menu, a, &ch); Step(menu, none);
+            Require(ch.has_value() && menu.Rows()[rstickIdx].Current == 0 &&
+                        menu.FileText(rstickIdx) == std::optional<std::string>("0"),
+                    "rstick-pan: toggling rstick_camera Off writes '0' to config/rstick_camera");
+            SyncCameraRightStickSubrowState(menu);
+            Require(menu.Find("invert_camera")->Disabled && !menu.Find("invert_camera")->CanReset(),
+                    "rstick-pan: rstick_camera Off dims/disables invert_camera");
+            Step(menu, down); Step(menu, none);
+            Require(menu.Rows()[menu.Selected()].Key == "invert_camera" &&
+                        menu.Rows()[menu.Selected()].Disabled,
+                    "rstick-pan: Down focuses dimmed invert_camera");
+            Step(menu, rightBtn, &ch); Step(menu, none);
+            Step(menu, a, &ch); Step(menu, none);
+            Require(!ch.has_value() && menu.Find("invert_camera")->Current == 0,
+                    "rstick-pan: disabled invert_camera ignores Left/Right/A edits");
+
+            // ResetCategory on Camera restores rstick_camera On and re-enables invert_camera.
+            const auto camReset = menu.ResetCategory(camCatIdx);
+            SyncCameraRightStickSubrowState(menu);
+            Require(!camReset.empty() && menu.Find("rstick_camera")->Current == 1 &&
+                        !menu.Find("invert_camera")->Disabled && menu.Find("invert_camera")->CanReset(),
+                    "rstick-pan: ResetCategory restores rstick_camera On and re-enables invert_camera");
+        }
+
         // 3. Profile C: Dual-screen 30Hz with title `hud_mode` (merges cleanly into Display > HUD!) + System Mii + Dev unlocked.
         {
             StandardPlacementProfile prof{};
@@ -3354,7 +3443,7 @@ int main() {
             constexpr std::array<const char*, 11> kNonEnLangs{
                 "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
             };
-            constexpr std::array<const char*, 39> kNewKeys{
+            constexpr std::array<const char*, 41> kNewKeys{
                 "Frame rate",
                 "30 FPS",
                 "60 FPS",
@@ -3394,6 +3483,8 @@ int main() {
                 "Filmic 3D color and contrast",
                 "Soft glow on bright 3D lights",
                 "Contact shadows in 3D corners",
+                "Right-stick camera",
+                "Pan the camera with the right stick during gameplay",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kNewKeys) {
@@ -5418,6 +5509,90 @@ int main() {
                 }
                 Require(unpinnedCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
                         "filtered tailLate == false allows 384 -> 307 MHz step-down");
+
+                // Wave 22: real-hardware 307 MHz 30fps clock death-spiral regression tests.
+                // 1. HandheldGpuDrainBatch keeps active Step 18.45 ms + tailLate=true even when
+                //    a trailing Dropped 0.72 ms + tailLate=false drains in the same FinishRenderFrameCost().
+                {
+                    constexpr uint8_t kKindStep = 0U;
+                    constexpr uint8_t kKindFull = 1U;
+                    constexpr uint8_t kKindDropped = 3U;
+
+                    HandheldGpuDrainBatch batch;
+                    batch.Observe(kKindStep, 18.45, true, kKindDropped);
+                    batch.Observe(kKindDropped, 0.72, false, kKindDropped);
+                    Require(batch.SawAny && batch.HasActive && batch.AnyTailLate && batch.AnyDropped &&
+                                batch.ActiveKind == kKindStep &&
+                                std::abs(batch.ActiveGpuMs - 18.45) < 1e-6,
+                            "Wave 22: trailing Dropped 0.72 ms must not overwrite Step 18.45 ms or tailLate=true");
+
+                    // Multiple active frames in one drain keep max GPU ms and OR tailLate.
+                    HandheldGpuDrainBatch multiActive;
+                    multiActive.Observe(kKindFull, 9.20, false, kKindDropped);
+                    multiActive.Observe(kKindStep, 15.80, true, kKindDropped);
+                    Require(multiActive.HasActive && multiActive.AnyTailLate && !multiActive.AnyDropped &&
+                                multiActive.ActiveKind == kKindStep &&
+                                std::abs(multiActive.ActiveGpuMs - 15.80) < 1e-6,
+                            "Wave 22: multi-active drain takes max GPU ms and preserves tailLate");
+
+                    // Dropped-only drain reports HasActive=false, AnyDropped=true so 0.72 ms never pollutes EMA.
+                    HandheldGpuDrainBatch droppedOnly;
+                    droppedOnly.Observe(kKindDropped, 0.72, false, kKindDropped);
+                    Require(droppedOnly.SawAny && !droppedOnly.HasActive &&
+                                droppedOnly.AnyDropped && !droppedOnly.AnyTailLate,
+                            "Wave 22: Dropped-only drain keeps HasActive=false and AnyDropped=true");
+
+                    // Settled at 307 MHz: Step 18.45 ms + tailLate=true + trailing Dropped 0.72 ms
+                    // immediately breaks out of 307 -> 384 MHz on the very first frame!
+                    HandheldClockController spiralCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)spiralCtrl.Update(false, 6.5, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames * 2U + 40U; ++i) {
+                        (void)spiralCtrl.Update(false, 6.5, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(spiralCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                            "Wave 22: spiral test starts settled at 307 MHz");
+                    Require(spiralCtrl.Update(false, batch.ActiveGpuMs, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                              false, batch.AnyTailLate, batch.AnyDropped) ==
+                                kApmHandheldGpu384Ram1331,
+                            "Wave 22: aggregated Step 18.45 ms + Dropped immediately steps 307 -> 384 MHz");
+                    // Next frame sees Dropped-only (gpuMs=0.0, interpDropped=true): immediately steps 384 -> 460 MHz!
+                    Require(spiralCtrl.Update(false, 0.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                              false, false, true) ==
+                                kApmHandheldGpu460Ram1331,
+                            "Wave 22: Dropped-only (interpDropped=true) immediately steps 384 -> 460 MHz");
+                    // While interpDropped remains true at 460 MHz, GPU must NOT step down even on low gpuMs.
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames * 3U; ++i) {
+                        Require(spiralCtrl.Update(false, 5.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                  false, false, true) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 22: interpDropped=true blocks GPU step-down from 460 MHz");
+                    }
+
+                    // Independent check: settled at 307 MHz, pure interpDropped=true with gpuMs=0.0 steps 307 -> 384 MHz!
+                    HandheldClockController dropOnlyCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                        (void)dropOnlyCtrl.Update(false, 6.5, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames * 2U + 40U; ++i) {
+                        (void)dropOnlyCtrl.Update(false, 6.5, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(dropOnlyCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                            "Wave 22: drop-only test starts settled at 307 MHz");
+                    Require(dropOnlyCtrl.Update(false, 0.0, kBudget, false, false,
+                                                HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                false, false, true) ==
+                                kApmHandheldGpu384Ram1331,
+                            "Wave 22: interpDropped=true with gpuMs=0.0 immediately steps 307 -> 384 MHz");
+                }
             }
 
             // Wave 14A-2C: AsyncApmConfigDispatcher coalescing + clean shutdown.

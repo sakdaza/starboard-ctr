@@ -291,6 +291,7 @@ struct State {
     bool MotionControls = true;
     float CameraZoom = 1.0F;
     bool CameraPitch = true;
+    bool RightStickCamera = true;
     bool InvertCameraX = false;
     bool InvertCameraY = false;
     bool InvertAimX = false;

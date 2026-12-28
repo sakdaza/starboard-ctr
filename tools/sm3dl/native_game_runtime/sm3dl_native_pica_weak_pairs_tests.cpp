@@ -23,6 +23,7 @@
 // the model-view rows half a step beyond it while other rows keep the newer
 // step's values.
 #include "sm3dl_native_pica_visual_frame.h"
+#include "fast/renderer3ds/pica_vertex_temporal_policy.h"
 #include "fast/backends/pica_ab_cycle.h"
 
 #include <atomic>
@@ -6757,11 +6758,22 @@ int main() {
         Sm3dlPicaVisualTransitionStats blinkResume = frozen;
         blinkResume.MatchedDrawCoverage = 0.72;
         blinkResume.MedianNormalizedContinuousDelta = 1.5;
+        Sm3dlPicaVisualTransitionStats particleBurst = frozen;
+        particleBurst.MatchedDrawCoverage = 0.42;
+        particleBurst.OpaqueMatchedDrawCoverage = 0.92;
+        particleBurst.MedianNormalizedContinuousDelta = 2.0;
         Sm3dlPicaVisualTransitionStats trueSwap = frozen;
         trueSwap.MatchedDrawCoverage = 0.30;
         trueSwap.MedianNormalizedContinuousDelta = 2.0;
-        Check(allFrozenOk && blinkTracker.Accept(blinkResume) && !blinkTracker.Accept(trueSwap),
-              "Wave 20: post-hit invincibility blink with continuous 3D camera stays 60 FPS without false cut");
+        Sm3dlPicaVisualTransitionStats opaqueSwap = frozen;
+        opaqueSwap.MatchedDrawCoverage = 0.30;
+        opaqueSwap.OpaqueMatchedDrawCoverage = 0.25;
+        opaqueSwap.MedianNormalizedContinuousDelta = 2.0;
+        Check(allFrozenOk && blinkTracker.Accept(blinkResume) &&
+                  blinkTracker.Accept(particleBurst) &&
+                  !blinkTracker.Accept(trueSwap) &&
+                  !blinkTracker.Accept(opaqueSwap),
+              "Wave 20/22: blink and boss-stomp particle burst keep 60 FPS while full scene swaps still cut");
     }
 
     // Wave 21A Task 1: Stencil shadow-volume write coupling when color writes are
@@ -7108,6 +7120,107 @@ int main() {
                   "Wave 21A: rotating-BaseVertex indexed WipeMario (6v 128x256 + CLVC alpha fade) interpolates at alpha=0.5");
         }
 
+        // 2C-Wave22: Rotating-BaseVertex indexed WipeLuigi (6v 256x256 + uniform scale + CLVC alpha fade)
+        // plus solid8x8Uv with non-null TemporalProgram (UV location non-continuous).
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 19228U;
+            f1.Sequence = 19229U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            f0.Draws.push_back(makeIndexedWipeDraw(1U, 19308U, 6U, 32U, 0x100U, 0x14000000U,
+                                                   256U, 256U, 0x18638000U, 1.0F, 1.0F, 0U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(11U, 19308U, 6U, 64U, 0x380U, 0x14004000U,
+                                                   256U, 256U, 0x18638000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            const float midScale = sample.Draws[0].VertexUniforms.has_value()
+                                       ? sample.Draws[0].VertexUniforms->Floats[4][0]
+                                       : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][0];
+            const float midTx = sample.Draws[0].VertexUniforms.has_value()
+                                    ? sample.Draws[0].VertexUniforms->Floats[4][3]
+                                    : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            uint8_t midAlpha = 0U;
+            if (ok && sample.Draws[0].HasVertexBindingOverrides && !sample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeIndexedVert)) {
+                    WipeIndexedVert v{};
+                    std::memcpy(&v, bytes.data(), sizeof(v));
+                    midAlpha = v.Color[3];
+                }
+            }
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && stats.StructuralOrdinalMatchedDraws == 1U &&
+                      Near(midScale, 1.5F) && Near(midTx, 80.0F) && midAlpha == 128U,
+                  "Wave 22: rotating-BaseVertex indexed WipeLuigi (6v 256x256 + CLVC alpha fade) interpolates at alpha=0.5");
+
+            // Multi-texture 256x256 (Texture 0 + Texture 1 enabled) must NOT be treated as a single-tex WipeLuigi mask.
+            Sm3dlPicaVisualFrame mt0, mt1;
+            mt0.Sequence = 19230U;
+            mt1.Sequence = 19231U;
+            mt0.TopTransfer.InputPhysicalAddress = kTopColor;
+            mt1.TopTransfer.InputPhysicalAddress = kTopColor;
+            auto addTex1 = [](Sm3dlPicaVulkanDrawPlan plan) {
+                Sm3dlPicaVulkanTextureBinding tex1;
+                tex1.Slot = 1U;
+                tex1.State.Enabled = true;
+                tex1.State.Width = 256U;
+                tex1.State.Height = 256U;
+                tex1.State.PhysicalAddress = 0x18639000U;
+                plan.Textures.push_back(tex1);
+                return plan;
+            };
+            mt0.Draws.push_back(addTex1(makeIndexedWipeDraw(1U, 19309U, 6U, 32U, 0x100U, 0x14000000U,
+                                                            256U, 256U, 0x18638000U, 1.0F, 1.0F, 255U, 1.0F, 20.0F)));
+            mt1.Draws.push_back(addTex1(makeIndexedWipeDraw(11U, 19309U, 6U, 64U, 0x380U, 0x14004000U,
+                                                            256U, 256U, 0x18638000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F)));
+            Sm3dlPicaVisualTransitionStats mtStats;
+            Sm3dlPicaVisualFrameViewSample mtSample;
+            Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(mt0, mt1, 0.5F, mtStats, mtSample) &&
+                      mtSample.Draws.size() == 1U &&
+                      !mtSample.Draws[0].VertexUniforms.has_value(),
+                  "Wave 22: multi-texture 256x256 draw stays excluded from single-texture WipeLuigi relaxation");
+
+            // Latent solid8x8Uv bug fix: WinWipeRingLT (24v 8x8 + per-vertex UV stretch) with a non-null
+            // TemporalProgram where UV input Location 1 is non-continuous must still interpolate Location 0!
+            auto temporalProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            temporalProg->Hooks.TextureCoordinates[0].Operation =
+                Fast::Renderer3ds::PicaVertexTextureCoordinateOperation::CmbAffine;
+            temporalProg->Hooks.TextureCoordinates[0].SourceCount = 1U;
+            temporalProg->Hooks.TextureCoordinates[0].Sources[0].InputRegister = 1U;
+            Check(!Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(temporalProg->Hooks, 1U),
+                  "Wave 22: TemporalProgram marks UV attribute Location 1 non-continuous");
+            Sm3dlPicaVisualFrame lt0, lt1;
+            lt0.Sequence = 19232U;
+            lt1.Sequence = 19233U;
+            lt0.TopTransfer.InputPhysicalAddress = kTopColor;
+            lt1.TopTransfer.InputPhysicalAddress = kTopColor;
+            auto d0 = makeIndexedWipeDraw(2U, 19310U, 24U, 100U, 0x100U, 0x14000000U,
+                                          8U, 8U, 0x18610000U, 2.0F, 8.0F, 255U, 1.0F, 0.0F);
+            auto d1 = makeIndexedWipeDraw(12U, 19310U, 24U, 148U, 0x200U, 0x14004000U,
+                                          8U, 8U, 0x18610000U, 1.0F, 4.0F, 255U, 1.0F, 0.0F);
+            d0.VertexShader.TemporalProgram = temporalProg;
+            d1.VertexShader.TemporalProgram = temporalProg;
+            lt0.Draws.push_back(std::move(d0));
+            lt1.Draws.push_back(std::move(d1));
+            Sm3dlPicaVisualTransitionStats ltStats;
+            Sm3dlPicaVisualFrameViewSample ltSample;
+            const bool ltOk = AnalyzeAndSampleSm3dlPicaVisualFrameView(lt0, lt1, 0.5F, ltStats, ltSample) &&
+                              ltSample.Draws.size() == 1U;
+            WipeIndexedVert ltMid{};
+            bool ltHasVerts = false;
+            if (ltOk && ltSample.Draws[0].HasVertexBindingOverrides && !ltSample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = ltSample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeIndexedVert)) {
+                    std::memcpy(&ltMid, bytes.data(), sizeof(ltMid));
+                    ltHasVerts = true;
+                }
+            }
+            Check(ltOk && ltHasVerts && Near(ltMid.Pos[0], -150.0F, 1e-2F),
+                  "Wave 22: solid8x8Uv with non-null TemporalProgram interpolates WinWipeRingLT position at alpha=0.5");
+        }
+
         // 2D: HUD font sheets (32x256 PictureFont20 and 64x128 MessageFont) stay excluded even
         // with rotating BaseVertex and centered uniform scaling.
         {
@@ -7143,6 +7256,172 @@ int main() {
             Check(ok && Near(txAt(0U), 140.0F) && Near(txAt(1U), 140.0F) && Near(txAt(2U), 140.0F),
                   "Wave 21A: 32x256 and 64x128 HUD font sheets remain excluded from wipe interpolation");
         }
+    }
+
+    // Wave 22-GlassLightTree Fix 1A: FragmentControl must always be copied on
+    // odd-frame samples even when ProgramRevision == kSm3dlPicaProgramUnusedRevision
+    // (all prewarmed specialized shaders), and Sm3dlPicaFragmentUniformState's
+    // uninitialized constructor must zero-initialize FragmentControl.
+    {
+        const Sm3dlPicaFragmentUniformState uninitFrag(Sm3dlPicaUninitializedTag{});
+        const std::array<uint32_t, 4> kZeroControl{0U, 0U, 0U, 0U};
+        Check(uninitFrag.FragmentControl == kZeroControl,
+              "Wave 22-1A: Sm3dlPicaFragmentUniformState(UninitializedTag) zero-initializes FragmentControl");
+
+        const std::array<uint32_t, 4> kExpectedControl{
+            0x00000102U, 0x00000000U, 0x00000405U, 0x00000607U};
+        auto makeSpecializedGlassDraw = [&](uint64_t sub, float tevAlpha, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 19401U, model, 10.0F, camX, 1.0F);
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::TransparentWorld;
+            plan.State.OutputMerger.Depth.TestEnabled = true;
+            plan.State.OutputMerger.Depth.WriteEnabled = false;
+            plan.State.OutputMerger.Blend.Enabled = true;
+            plan.FragmentShader.Uniforms.ProgramRevision = kSm3dlPicaProgramUnusedRevision;
+            plan.FragmentShader.Uniforms.FragmentControl = kExpectedControl;
+            plan.FragmentShader.Uniforms.TevConstants[0] = {0.5F, 0.5F, 0.5F, tevAlpha};
+            return plan;
+        };
+
+        Sm3dlPicaVisualFrame f0, f1;
+        f0.Sequence = 19400U;
+        f1.Sequence = 19401U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeSpecializedGlassDraw(1U, 0.25F, 0.0F));
+        f1.Draws.push_back(makeSpecializedGlassDraw(2U, 0.75F, 2.0F));
+
+        // Pre-poison reused sample.Draws[0].FragmentUniforms->FragmentControl with 0xFFFFFFFFU
+        // (simulating stale alpha-test bits from a prior draw slot reuse on alpha == 0.5F).
+        Sm3dlPicaVisualTransitionStats stats;
+        Sm3dlPicaVisualFrameViewSample poisonedSample;
+        poisonedSample.Draws.resize(1U);
+        poisonedSample.Draws[0].FragmentUniforms.emplace();
+        poisonedSample.Draws[0].FragmentUniforms->FragmentControl = {
+            0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU};
+        const bool okPoisoned =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, poisonedSample) &&
+            poisonedSample.Draws.size() == 1U &&
+            poisonedSample.Draws[0].FragmentUniforms.has_value();
+        Check(okPoisoned &&
+                  poisonedSample.Draws[0].FragmentUniforms->ProgramRevision ==
+                      kSm3dlPicaProgramUnusedRevision &&
+                  poisonedSample.Draws[0].FragmentUniforms->FragmentControl == kExpectedControl &&
+                  Near(poisonedSample.Draws[0].FragmentUniforms->TevConstants[0][3], 0.5F),
+              "Wave 22-1A: reused pre-poisoned FragmentControl overwritten verbatim for kSm3dlPicaProgramUnusedRevision");
+
+        // Fresh empty sample must also populate FragmentControl verbatim.
+        Sm3dlPicaVisualFrameViewSample freshSample;
+        const bool okFresh =
+            AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, freshSample) &&
+            freshSample.Draws.size() == 1U &&
+            freshSample.Draws[0].FragmentUniforms.has_value();
+        Check(okFresh &&
+                  freshSample.Draws[0].FragmentUniforms->ProgramRevision ==
+                      kSm3dlPicaProgramUnusedRevision &&
+                  freshSample.Draws[0].FragmentUniforms->FragmentControl == kExpectedControl,
+              "Wave 22-1A: fresh sample populates FragmentControl verbatim for kSm3dlPicaProgramUnusedRevision");
+    }
+
+    // Wave 22-GlassLightTree Fix 1B: Elongated (20:1) untextured translucent light-shaft
+    // quad jumping >95 units across the screen (1 -> 1 StrictUnique) must register a
+    // measurable move and be marked as a jump (camera-only, NOT interpolated halfway).
+    {
+        auto f1Inst = [](uint32_t op, uint32_t dst, uint32_t addr, uint32_t src1, uint32_t src2, uint32_t desc) {
+            return (op << 26U) | (dst << 21U) | (addr << 19U) | (src1 << 12U) | (src2 << 7U) | desc;
+        };
+        auto swiz = [](uint32_t mask) { return (mask & 0xFU) | (0x1BU << 4U) | (0x1BU << 13U) | (0x1BU << 22U); };
+        auto shaftWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1Inst(0x01U, 16U, 0U, 32U + 25U, 0U, 1U),    // dp4 r0.x, c25, v0
+            f1Inst(0x01U, 16U, 0U, 32U + 26U, 0U, 2U),    // dp4 r0.y, c26, v0
+            f1Inst(0x01U, 16U, 0U, 32U + 27U, 0U, 3U),    // dp4 r0.z, c27, v0
+            f1Inst(0x01U, 17U, 0U, 32U + 0x5AU, 16U, 1U), // dp4 r1.x, c90, r0
+            f1Inst(0x01U, 17U, 0U, 32U + 0x5BU, 16U, 2U), // dp4 r1.y, c91, r0
+            f1Inst(0x01U, 17U, 0U, 32U + 0x5CU, 16U, 3U), // dp4 r1.z, c92, r0
+            f1Inst(0x01U, 0U, 0U, 32U + 0x56U, 17U, 1U),  // dp4 o0.x, c86, r1
+            f1Inst(0x01U, 0U, 0U, 32U + 0x57U, 17U, 2U),  // dp4 o0.y, c87, r1
+            f1Inst(0x01U, 0U, 0U, 32U + 0x58U, 17U, 3U),  // dp4 o0.z, c88, r1
+            f1Inst(0x01U, 0U, 0U, 32U + 0x59U, 17U, 4U),  // dp4 o0.w, c89, r1
+            0x22U << 26U,
+        });
+        auto shaftSwiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swiz(0xFU), swiz(0x8U), swiz(0x4U), swiz(0x2U), swiz(0x1U),
+        });
+        auto shaftProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        shaftProg->UsesWorldProjectionRows = true;
+        shaftProg->UsesViewRows = true;
+        shaftProg->ProgramWords = shaftWords;
+        shaftProg->SwizzleWords = shaftSwiz;
+
+        const auto makeLightShaft = [&](uint64_t sub, float posX, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = sub;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::TransparentWorld;
+            plan.VertexShader.StateKey = 0x221B0001ULL;
+            plan.FragmentShader.StateKey = 0x221B0002ULL;
+            plan.VertexShader.TemporalProgram = shaftProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.OutputMerger.Depth.TestEnabled = true;
+            plan.State.OutputMerger.Depth.WriteEnabled = false;
+            plan.State.OutputMerger.Blend.Enabled = true;
+            plan.State.VertexInput.AttributeCount = 4U;
+            plan.State.VertexInput.PhysicalBaseAddress = 0x20200000U;
+            plan.VertexCount = 6U;
+            // Untextured vertex-color beam: no enabled textures.
+            auto& u = plan.VertexShader.Uniforms.Floats;
+            // 20:1 elongated light shaft scale (axis ratio squared = 400 > old 16 limit).
+            u[25] = {1.0F, 0.0F, 0.0F, posX};
+            u[26] = {0.0F, 20.0F, 0.0F, 50.0F};
+            u[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            u[0x56] = {1.0F, 0.0F, 0.0F, 0.0F};
+            u[0x57] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[0x58] = {0.0F, 0.0F, -1.0F, -2.0F};
+            u[0x59] = {0.0F, 0.0F, -1.0F, 0.0F};
+            u[0x5A] = {1.0F, 0.0F, 0.0F, camX};
+            u[0x5B] = {0.0F, 1.0F, 0.0F, 0.0F};
+            u[0x5C] = {0.0F, 0.0F, 1.0F, -400.0F};
+            return plan;
+        };
+
+        Sm3dlPicaVisualFrame f0, f1Frame, f2;
+        f0.Sequence = 19410U;
+        f1Frame.Sequence = 19411U;
+        f2.Sequence = 19412U;
+        f0.TopTransfer.InputPhysicalAddress = kTopColor;
+        f1Frame.TopTransfer.InputPhysicalAddress = kTopColor;
+        f2.TopTransfer.InputPhysicalAddress = kTopColor;
+        f0.Draws.push_back(makeLightShaft(1U, 10.0F, 0.0F));
+        f1Frame.Draws.push_back(makeLightShaft(11U, 11.0F, 2.0F));
+        // Jump +140 units across the room on f2 (1 -> 1 StrictUnique untextured elongated quad).
+        f2.Draws.push_back(makeLightShaft(21U, 151.0F, 4.0F));
+
+        float jumpCost = 0.0F;
+        float jumpDist = 0.0F;
+        Check(MeasureSm3dlPicaVisualPairMoveForTest(f1Frame, f2, 0U, 0U, &jumpCost, &jumpDist) &&
+                  jumpDist > 135.0F && jumpDist < 145.0F,
+              "Wave 22-1B: 20:1 elongated light shaft produces move.Known=true with ~140u distance");
+
+        Sm3dlPicaVisualTransitionStats warmStats, jumpStats;
+        Sm3dlPicaVisualFrameViewSample warmSample, jumpSample;
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1Frame, 0.5F, warmStats, warmSample),
+              "Wave 22-1B: elongated untextured light-shaft warmup transition prepares");
+        Check(AnalyzeAndSampleSm3dlPicaVisualFrameView(f1Frame, f2, 0.5F, jumpStats, jumpSample) &&
+                  jumpSample.Draws.size() == 1U &&
+                  jumpStats.StrictUniqueMatchedDraws == 1U,
+              "Wave 22-1B: elongated untextured light-shaft jump transition prepares as 1->1 StrictUnique");
+        const auto& sampledFloats =
+            jumpSample.Draws[0].VertexUniforms.has_value()
+                ? jumpSample.Draws[0].VertexUniforms->Floats
+                : jumpSample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+        Check(Near(sampledFloats[25][3], 151.0F, 0.5F) &&
+                  Near(sampledFloats[0x5A][3], 3.0F, 0.1F),
+              "Wave 22-1B: >95u jump on 20:1 untextured light shaft snaps object to target (camera-only, no midpoint ghost)");
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");

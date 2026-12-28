@@ -31,6 +31,22 @@ namespace {
 std::atomic<uint32_t> gDeko3dWindowWidth{0U};
 std::atomic<uint32_t> gDeko3dWindowHeight{0U};
 std::atomic<uint64_t> gDeko3dShaderCompileEvents{0U};
+thread_local uint64_t gActiveFallbackVertexDkshKey = 0U;
+thread_local uint32_t gActiveFallbackVertexUsedBytes = 0U;
+
+struct ScopedVertexFallbackDksh {
+    uint64_t PrevKey = 0U;
+    uint32_t PrevUsed = 0U;
+    ScopedVertexFallbackDksh(uint64_t key, uint32_t used) noexcept
+        : PrevKey(gActiveFallbackVertexDkshKey), PrevUsed(gActiveFallbackVertexUsedBytes) {
+        gActiveFallbackVertexDkshKey = key;
+        gActiveFallbackVertexUsedBytes = used;
+    }
+    ~ScopedVertexFallbackDksh() noexcept {
+        gActiveFallbackVertexDkshKey = PrevKey;
+        gActiveFallbackVertexUsedBytes = PrevUsed;
+    }
+};
 } // namespace
 
 uint64_t Deko3dShaderCompileEvents() noexcept {
@@ -762,7 +778,12 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
     }
     auto& cache = stage == Deko3d::ShaderStage::Vertex ? mVertexStages : mFragmentStages;
     auto& pendingStages = stage == Deko3d::ShaderStage::Vertex ? mPendingVertexStages : mPendingFragmentStages;
-    return Deko3d::ResolvePicaStageWithFallback(
+    const size_t pendingBefore = pendingStages.size();
+    const uint64_t prewarmedFallbackKey =
+        stage == Deko3d::ShaderStage::Vertex ? gActiveFallbackVertexDkshKey : 0U;
+    const uint32_t prewarmedFallbackUsed =
+        stage == Deko3d::ShaderStage::Vertex ? gActiveFallbackVertexUsedBytes : 0U;
+    const auto resolved = Deko3d::ResolvePicaStageWithFallback(
         cache, pendingStages, identity, block, waitLimitNs,
         [&](uint64_t key, bool pollBlock, uint64_t pollWaitLimitNs, bool* failed) -> const DkShader* {
             gDeko3dShaderCompileEvents.fetch_add(1U, std::memory_order_relaxed);
@@ -795,6 +816,14 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     return {prewarmedShader, static_cast<size_t>(prewarmedUsedBytes), false, prewarmedStageFlags};
                 }
                 if (canonical.empty()) {
+                    if (prewarmedFallbackKey != 0U) {
+                        if (const DkShader* fallbackShader = mShaders.FindReadyKey(stage, prewarmedFallbackKey)) {
+                            const size_t fallbackBytes = prewarmedFallbackUsed != 0U
+                                                             ? static_cast<size_t>(prewarmedFallbackUsed)
+                                                             : static_cast<size_t>(-1);
+                            return {fallbackShader, fallbackBytes, false, 0U};
+                        }
+                    }
                     return {};
                 }
             }
@@ -833,17 +862,25 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             }
             uint64_t fallbackKey = 0U;
             size_t fallbackUsedBytes = static_cast<size_t>(-1);
-            if (!fallbackCanonical.empty() && stage == Deko3d::ShaderStage::Vertex) {
+            if (stage == Deko3d::ShaderStage::Vertex) {
                 const uint64_t primaryKey = Deko3d::ShaderTextKey(stage, translated);
                 if (!mShaders.HasReadyKey(stage, primaryKey)) {
-                    std::string translatedFallback;
-                    std::string fallbackError;
-                    if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
-                                                                   &fallbackError)) {
-                        const uint64_t candidateKey = Deko3d::ShaderTextKey(stage, translatedFallback);
-                        if (mShaders.HasReadyKey(stage, candidateKey)) {
-                            fallbackKey = candidateKey;
-                            fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                    if (prewarmedFallbackKey != 0U && prewarmedFallbackKey != primaryKey &&
+                        mShaders.HasReadyKey(stage, prewarmedFallbackKey)) {
+                        fallbackKey = prewarmedFallbackKey;
+                        fallbackUsedBytes = prewarmedFallbackUsed != 0U
+                                                ? static_cast<size_t>(prewarmedFallbackUsed)
+                                                : static_cast<size_t>(-1);
+                    } else if (!fallbackCanonical.empty()) {
+                        std::string translatedFallback;
+                        std::string fallbackError;
+                        if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
+                                                                       &fallbackError)) {
+                            const uint64_t candidateKey = Deko3d::ShaderTextKey(stage, translatedFallback);
+                            if (candidateKey != primaryKey && mShaders.HasReadyKey(stage, candidateKey)) {
+                                fallbackKey = candidateKey;
+                                fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                            }
                         }
                     }
                 }
@@ -893,9 +930,15 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             return {shader, usedFallback ? fallbackUsedBytes : usedBytes, false,
                     usedFallback ? uint8_t{0U} : canonicalStageFlags};
         });
+    if (pendingStages.size() != pendingBefore) {
+        InvalidateProgramCaches();
+    }
+    return resolved;
 }
 
 Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaVertexStage(const GfxNativePicaDrawView& draw) {
+    const ScopedVertexFallbackDksh fallbackDkshScope(draw.FallbackVertexDkshKey,
+                                                     draw.FallbackVertexUsedUniformBytes);
     const uint64_t allowanceNs = Deko3d::VertexWaitAllowanceNs(mVertexCompile, mVertexWaitSpentNs);
     if (mVertexCompile.Mode != Deko3d::VertexCompileMode::Wait) {
         return ResolvePicaStage(Deko3d::ShaderStage::Vertex, draw.VertexShaderSource, draw.VertexShaderSourceIdentity,
@@ -948,6 +991,8 @@ bool GfxRenderingAPIDeko3d::IsPlainNoSideEffectFragment(const GfxNativePicaDrawV
 
 GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw,
                                                                              bool noColorShader) {
+    const ScopedVertexFallbackDksh fallbackDkshScope(draw.FallbackVertexDkshKey,
+                                                     draw.FallbackVertexUsedUniformBytes);
     PicaProgram program;
     // Coupled stencil-write / stencil-test passes (e.g. shadow volumes and
     // their darkening pass) must not be half-skipped while a stage compiles:

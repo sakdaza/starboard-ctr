@@ -942,6 +942,10 @@ struct CtrTitleProfile {
     // stick: in a level the right stick also holds D-pad left or right
     // (config/rstick_camera containing 0 turns it off).
     bool RightStickTurnsCamera = false;
+    // The title pans its camera with the 4-way/8-way D-pad and reads no right
+    // stick: during gameplay the right stick also holds D-pad up/down/left/right
+    // (config/rstick_camera containing 0 turns it off).
+    bool RightStickPansCamera = false;
     // A foreground thread that runs this many dispatch slices (about 2 ms
     // each on the Switch) while no thread of it or above reaches a wait gives
     // the host its turn: the refresh goes on, the VBlank and the other
@@ -982,6 +986,7 @@ inline CtrTitleProfile Sm3dlTitleProfile(std::optional<uint64_t> titleId = std::
     profile.MapWorldTabShortcut = true;
     profile.ZlZrAsShoulders = true;
     profile.RightStickTurnsCamera = true;
+    profile.RightStickPansCamera = false;
     profile.ForegroundSpinSlices = 0U;
     profile.CrouchJumpBuffer = true;
     return profile;
@@ -997,6 +1002,7 @@ inline CtrTitleProfile GenericTitleProfile(std::optional<uint64_t> titleId = std
     profile.MapCharacterShortcut = {};
     profile.MapWorldTabShortcut = false;
     profile.RightStickTurnsCamera = false;
+    profile.RightStickPansCamera = false;
     profile.ForegroundSpinSlices = 64U;
     profile.CrouchJumpBuffer = false;
     return profile;

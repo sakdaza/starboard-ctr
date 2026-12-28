@@ -805,19 +805,23 @@ struct DepthPrepassTunerSnapshot {
 };
 static DepthPrepassTunerSnapshot gDepthPrepassTunerSnapshot;
 
+GpuVariantTuner::Config MakeDepthPrepassTunerConfig() noexcept {
+  GpuVariantTuner::Config cfg;
+  // Require a clear >= 6% GPU win before doubling vertex draws with a depth
+  // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
+  // 19-22 ms spikes), abort hurting trials in 2 frames, and drop a held
+  // prepass immediately if a vertex-heavy cutscene/boss spikes >= 14.5 ms.
+  cfg.MinGain = 0.06;
+  cfg.TrialPictures = 12U;
+  cfg.TrialAbortRegressFraction = 0.12;
+  cfg.HoldBSpikeMs = 14.5;
+  cfg.StartWithB = StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
+  return cfg;
+}
+
 GpuVariantTuner &DepthPrepassTuner() {
   static GpuVariantTuner tuner([] {
-    GpuVariantTuner::Config cfg;
-    // Require a clear >= 6% GPU win before doubling vertex draws with a depth
-    // prepass (hardware logs showed 10.82 vs 10.72 ms noise trips causing
-    // 19-22 ms spikes), abort hurting trials in 2 frames, and drop a held
-    // prepass immediately if a vertex-heavy cutscene/boss spikes >= 14.5 ms.
-    cfg.MinGain = 0.06;
-    cfg.TrialPictures = 12U;
-    cfg.TrialAbortRegressFraction = 0.12;
-    cfg.HoldBSpikeMs = 14.5;
-    cfg.StartWithB = StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled;
-    GpuVariantTuner initial(cfg);
+    GpuVariantTuner initial(MakeDepthPrepassTunerConfig());
     gDepthPrepassTunerSnapshot.State.store(
         static_cast<uint32_t>(initial.CurrentState()), std::memory_order_relaxed);
     gDepthPrepassTunerSnapshot.ChosenB.store(
@@ -855,15 +859,22 @@ std::atomic<bool> gDepthPrepassSamplingSuppressed{false};
 // (render thread) consumes it before querying or updating DepthPrepassTuner.
 std::atomic<uint32_t> gDepthPrepassSceneChangeGeneration{0U};
 uint32_t gDepthPrepassConsumedSceneChangeGeneration = 0U;
+// Cumulative counts preserved when StartDepthPrepassEnabled resets the tuner
+// back to Hold(prepass=ON) on a real scene transition.
+uint64_t gDepthPrepassRetiredTrials = 0U;
+uint64_t gDepthPrepassRetiredChoicesB = 0U;
+uint64_t gDepthPrepassRetiredChecks = 0U;
+uint64_t gDepthPrepassRetiredChecksConfirmed = 0U;
 
 void PublishDepthPrepassTunerSnapshot(const GpuVariantTuner &tuner) noexcept {
   auto &snapshot = gDepthPrepassTunerSnapshot;
   snapshot.State.store(static_cast<uint32_t>(tuner.CurrentState()), std::memory_order_relaxed);
   snapshot.ChosenB.store(tuner.ChosenB(), std::memory_order_relaxed);
-  snapshot.Trials.store(tuner.Trials(), std::memory_order_relaxed);
-  snapshot.ChoicesB.store(tuner.ChoicesB(), std::memory_order_relaxed);
-  snapshot.Checks.store(tuner.Checks(), std::memory_order_relaxed);
-  snapshot.ChecksConfirmed.store(tuner.ChecksConfirmed(), std::memory_order_relaxed);
+  snapshot.Trials.store(gDepthPrepassRetiredTrials + tuner.Trials(), std::memory_order_relaxed);
+  snapshot.ChoicesB.store(gDepthPrepassRetiredChoicesB + tuner.ChoicesB(), std::memory_order_relaxed);
+  snapshot.Checks.store(gDepthPrepassRetiredChecks + tuner.Checks(), std::memory_order_relaxed);
+  snapshot.ChecksConfirmed.store(gDepthPrepassRetiredChecksConfirmed + tuner.ChecksConfirmed(),
+                                 std::memory_order_relaxed);
   snapshot.LastMeanA.store(tuner.LastMeanA(), std::memory_order_relaxed);
   snapshot.LastMeanB.store(tuner.LastMeanB(), std::memory_order_relaxed);
 }
@@ -875,7 +886,18 @@ void ConsumePendingDepthPrepassSceneChange(GpuVariantTuner &tuner) noexcept {
     return;
   }
   gDepthPrepassConsumedSceneChangeGeneration = pending;
-  tuner.NotifySceneTransition();
+  if (StarboardCtr::GetTitleHooks().StartDepthPrepassEnabled) {
+    // Re-seed in Hold(B) (prepass=ON) on real scene changes so entering a heavy
+    // 3D course never inherits prepass=OFF (Idle or Hold(A)) from a prior menu
+    // or world-map screen and suffers dozens of overdraw frames before trial.
+    gDepthPrepassRetiredTrials += tuner.Trials();
+    gDepthPrepassRetiredChoicesB += tuner.ChoicesB();
+    gDepthPrepassRetiredChecks += tuner.Checks();
+    gDepthPrepassRetiredChecksConfirmed += tuner.ChecksConfirmed();
+    tuner = GpuVariantTuner(MakeDepthPrepassTunerConfig());
+  } else {
+    tuner.NotifySceneTransition();
+  }
   PublishDepthPrepassTunerSnapshot(tuner);
 }
 

@@ -175,6 +175,10 @@ struct Sm3dlPicaVisualTransitionStats {
     size_t UnmatchedCurrentDraws = 0;
     size_t TopTargetMatchedDraws = 0;
     double MatchedDrawCoverage = 0.0;
+    // Matched coverage over opaque 3D world draws only (-1.0 when fewer than 4
+    // opaque 3D world draws exist or not populated), so transient particle
+    // explosions in small rooms do not falsely trip scene-cut continuity.
+    double OpaqueMatchedDrawCoverage = -1.0;
     double MedianNormalizedContinuousDelta = 0.0;
     double P90NormalizedContinuousDelta = 0.0;
     size_t CameraMatchedDraws = 0;

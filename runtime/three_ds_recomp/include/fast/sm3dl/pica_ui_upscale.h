@@ -179,7 +179,8 @@ constexpr uint64_t kPicaUiMaxOutputBytes = 8ULL << 20;
 // ramps (<16 on either side) stay at 1x. Every upscaled output fits <= 8 MiB.
 [[nodiscard]] inline uint32_t PicaUiUpscaleFactor(uint32_t width, uint32_t height, uint32_t mipLevels,
                                                   uint8_t nativeFormat = 0U) noexcept {
-    if (mipLevels > 1U || width < 16U || height < 16U) {
+    // Exclude HILO8 (6) 2-channel normal/bump data textures unconditionally.
+    if (nativeFormat == 6U || mipLevels > 1U || width < 16U || height < 16U) {
         return 1U;
     }
     const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
@@ -224,8 +225,9 @@ constexpr uint64_t kPicaUiMaxOutputBytes = 8ULL << 20;
 // - Textures <= 256x256 upscale 4x (output <= 1024x1024, <= 4 MiB base RGBA8).
 // - Textures <= 512x512 upscale 2x (output <= 1024x1024, <= 4 MiB base RGBA8).
 [[nodiscard]] inline uint32_t PicaWorldUpscaleFactor(uint32_t width, uint32_t height, uint32_t mipLevels,
-                                                     uint8_t /*nativeFormat*/ = 0U) noexcept {
-    if (mipLevels > 1U || width < 16U || height < 16U || width > 512U || height > 512U) {
+                                                     uint8_t nativeFormat = 0U) noexcept {
+    // Exclude HILO8 (6) 2-channel normal/bump data textures unconditionally.
+    if (nativeFormat == 6U || mipLevels > 1U || width < 16U || height < 16U || width > 512U || height > 512U) {
         return 1U;
     }
     if (width <= 256U && height <= 256U) {

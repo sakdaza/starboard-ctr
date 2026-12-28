@@ -4,6 +4,7 @@
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/renderer3ds/pica_gl_shader_dialect.h"
 #include "sm3dl_native_pica_fragment_shader_gen.h"
+#include "sm3dl_native_pica_shader_gen.h"
 #include "sm3dl_native_pica_tev_expressions.h"
 
 #include <atomic>
@@ -703,8 +704,21 @@ void RunSyntheticTests() {
         std::string nqErr;
         Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(nqDir, {}, plainJobs, &plainStats, &nqErr),
                 ("ExtractStaticSm3dlShaders failed on plain SPBD VS: " + nqErr).c_str());
-        Require(plainStats.UniqueVertexJobs == 1U,
-                "VS without normquat semantics must emit exactly 1 deduplicated v6 vertex job");
+        size_t plainFullVerts = 0U;
+        size_t plainPosOnlyVerts = 0U;
+        for (const auto& j : plainJobs) {
+            if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
+            if (j.Glsl.find("pica_primary_color") == std::string::npos) {
+                ++plainPosOnlyVerts;
+                Require(j.Glsl.find("gl_Position = vec4(pica_position.x, pica_position.y, -2.0 * pica_position.z - pica_position.w, pica_position.w);") !=
+                            std::string::npos,
+                        "extracted position-only VS must translate clip-space Z identically to full VS");
+            } else {
+                ++plainFullVerts;
+            }
+        }
+        Require(plainStats.UniqueVertexJobs == 2U && plainFullVerts == 1U && plainPosOnlyVerts == 1U,
+                "VS without normquat semantics must emit 1 deduplicated v6 full job + 1 position-only job");
 
         {
             const auto blob = makeSpbdVs(true);
@@ -716,17 +730,100 @@ void RunSyntheticTests() {
         Require(Sm3dlNativeGame::ExtractStaticSm3dlShaders(nqDir, {}, bothJobs, &bothStats, &nqErr),
                 ("ExtractStaticSm3dlShaders failed on normquat SPBD VS: " + nqErr).c_str());
         size_t canonicalizedVertCount = 0U;
-        size_t plainVertCount = 0U;
+        size_t plainFullVertCount = 0U;
+        size_t posOnlyVertCount = 0U;
         for (const auto& j : bothJobs) {
             if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
-            if (j.Glsl.find("canonicalize_normquat") != std::string::npos) {
+            if (j.Glsl.find("pica_primary_color") == std::string::npos) {
+                ++posOnlyVertCount;
+            } else if (j.Glsl.find("canonicalize_normquat") != std::string::npos) {
                 ++canonicalizedVertCount;
             } else {
-                ++plainVertCount;
+                ++plainFullVertCount;
             }
         }
-        Require(bothStats.UniqueVertexJobs == 3U && plainVertCount == 2U && canonicalizedVertCount == 1U,
-                "host extraction must emit both v6 and canonicalized variants for normquat VS");
+        // Both SPBD programs have identical bytecode and position output mapping
+        // (differing only in o1=normquat), so their position-only GLSL deduplicates
+        // to 1 shared ShaderTextKey alongside the 2 v6 + 1 canonicalized full jobs.
+        Require(bothStats.UniqueVertexJobs == 4U && plainFullVertCount == 2U &&
+                    canonicalizedVertCount == 1U && posOnlyVertCount == 1U,
+                "host extraction must emit v6, canonicalized, and deduplicated position-only variants for VS");
+
+        // Verify Wave 22-PosVS dialect flag bit assignments and zero hash change
+        // to normal VS ShaderTextKey, plus ShaderStateMapCache isolation.
+        {
+            static_assert(Fast::Deko3d::kShaderDialectPositionOnly == (1U << 5U));
+            static_assert(Fast::Deko3d::kShaderDialectBoolSpecialized == (1U << 6U));
+            Sm3dlNativeGame::Sm3dlPicaDrawPacket refPkt;
+            refPkt.VertexShader.ProgramWordCount = 1U;
+            refPkt.VertexShader.SwizzleWordCount = 1U;
+            refPkt.VertexShader.Program[0U] = 0x88000000U;
+            refPkt.Registers[0x2BAU] = 0U;
+            refPkt.Registers[0x2BDU] = 1U;
+            refPkt.Registers[0x4FU] = 1U;
+            refPkt.Registers[0x50U] = 0x03020100U;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState refSt{};
+            refSt.ShaderInterface.VertexMainOffset = 0U;
+            refSt.ShaderInterface.OutputMask = 1U;
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader normalVs;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader posOnlyVs;
+            std::string vsErr;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(refPkt, refSt, normalVs, &vsErr),
+                    vsErr.c_str());
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions posOpts{};
+            posOpts.PositionOnly = true;
+            posOpts.BuildTemporalProgram = false;
+            posOpts.BuildTemporalSources = false;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        refPkt, refSt, posOnlyVs, posOpts, &vsErr),
+                    vsErr.c_str());
+            std::string normalGl43;
+            std::string posOnlyGl43;
+            Require(Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(normalVs.Source, normalGl43, &vsErr) &&
+                        Fast::Renderer3ds::TranslatePicaShaderToOpenGl43(posOnlyVs.Source, posOnlyGl43, &vsErr),
+                    vsErr.c_str());
+            const uint64_t normalKey =
+                Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, normalGl43);
+            const uint64_t posOnlyKey =
+                Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Vertex, posOnlyGl43);
+            Require(normalKey != posOnlyKey,
+                    "position-only VS must have a distinct ShaderTextKey from normal VS");
+            bool foundNormal = false;
+            bool foundPosOnly = false;
+            for (const auto& j : plainJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Vertex) continue;
+                if (j.Key == normalKey) foundNormal = true;
+                if (j.Key == posOnlyKey) foundPosOnly = true;
+            }
+            Require(foundNormal && foundPosOnly,
+                    "extracted vertex jobs must preserve exact normal VS ShaderTextKey and seed position-only key");
+
+            Fast::Deko3d::ShaderStateMapCache stateMap;
+            Require(stateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, normalVs.StateKey, 0U,
+                                    normalKey, 80U, 0U),
+                    "insert normal VS state map entry failed");
+            Require(stateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, normalVs.StateKey,
+                                    Fast::Deko3d::kShaderDialectPositionOnly, posOnlyKey, 64U, 0U),
+                    "insert position-only VS state map entry failed");
+            const uint64_t boolSpecKey =
+                Sm3dlNativeGame::DeriveSm3dlPicaBoolSpecializedVertexStateKey(normalVs.StateKey, 0x0003U);
+            Require(stateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, boolSpecKey,
+                                    Fast::Deko3d::kShaderDialectBoolSpecialized, posOnlyKey ^ 0x55ULL, 48U, 0U),
+                    "insert bool-specialized VS state map entry failed");
+            uint64_t outDksh = 0U;
+            uint32_t outUsed = 0U;
+            uint8_t outFlags = 0U;
+            Require(stateMap.Find(Fast::Deko3d::ShaderStage::Vertex, normalVs.StateKey, 0U,
+                                  outDksh, outUsed, outFlags) &&
+                        outDksh == normalKey && outUsed == 80U,
+                    "normal VS state map entry must resolve cleanly without colliding with position-only");
+            Require(stateMap.Find(Fast::Deko3d::ShaderStage::Vertex, normalVs.StateKey,
+                                  Fast::Deko3d::kShaderDialectPositionOnly,
+                                  outDksh, outUsed, outFlags) &&
+                        outDksh == posOnlyKey && outUsed == 64U,
+                    "position-only VS state map entry must resolve cleanly via kShaderDialectPositionOnly");
+        }
     }
 
     // 8. LzS\x01 + CMB v10 extraction.

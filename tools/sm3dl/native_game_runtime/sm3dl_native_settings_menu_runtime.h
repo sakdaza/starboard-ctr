@@ -139,6 +139,8 @@ void NoteButtonHintButtons(uint32_t heldKinds);
 [[nodiscard]] float CameraZoomFactor();
 // Live right-stick vertical camera tilt toggle (on by default; strictly neutral when stick untouched).
 [[nodiscard]] bool CameraPitchOn();
+// Live right-stick camera mirroring toggle (on by default; config/rstick_camera=0 turns it off).
+[[nodiscard]] bool RightStickCameraOn();
 [[nodiscard]] bool InvertCameraX();
 [[nodiscard]] bool InvertCameraY();
 // Live right-stick / first-person aim axis inversion (config/invert_aim,

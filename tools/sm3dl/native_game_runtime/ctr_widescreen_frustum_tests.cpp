@@ -1824,6 +1824,82 @@ int main() {
         Require(gate.Switches() <= 3U &&
                     maxConsecutiveDisabled >= CtrShadowMarginGate::kMaxDisableHoldRefreshes,
                 "flapping vista (104 off <-> 250 on) latches after one 8-refresh probe and never flaps");
+
+        // Wave 22-GlassLightTree Fix 2: HeavyVistaFarCapped() stays false on
+        // light course entries (< 110 draws/refresh) and normal gameplay, turns
+        // true only on observed heavy draw pressure (> 220 while enabled, or
+        // >= 110 on a heavy opening vista), and clears when returning to light play.
+        gate.Reset();
+        total = 0U;
+        Require(!gate.HeavyVistaFarCapped(), "HeavyVistaFarCapped starts false after Reset");
+        gate.Observe(total);
+        // Light & medium normal play (120 and 180 draws/refresh while enabled) never caps far-clip.
+        run(120U, 120U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "HeavyVistaFarCapped stays false during 120 draws/refresh normal play");
+        run(120U, 180U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "HeavyVistaFarCapped stays false during 180 draws/refresh medium play");
+        // Light course entry (< 110 draws/refresh, e.g. Night Forest at 90 draws/refresh):
+        // low-draw intro + opening hold + re-enable never engage HeavyVistaFarCapped().
+        gate.NotifyCourseEntry();
+        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "NotifyCourseEntry resets HeavyVistaFarCapped to false");
+        run(120U, 45U);
+        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "low-draw intro (<60) keeps HeavyVistaFarCapped false");
+        run(16U, 90U);
+        Require(!gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "light course entry (<110) keeps HeavyVistaFarCapped false throughout opening hold");
+        run(16U, 90U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "light course entry smoothly enables shadow margin with HeavyVistaFarCapped still false");
+
+        // Heavy opening vista (>= 110 draws/refresh on entry, e.g. 128 draws/refresh):
+        // caps on the first 8-refresh gameplay window and clears when returning to light play.
+        gate.NotifyCourseEntry();
+        Require(!gate.HeavyVistaFarCapped(), "HeavyVistaFarCapped starts false on new course entry");
+        run(8U, 128U);
+        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+                "heavy opening vista (>=110 draws/refresh) sets HeavyVistaFarCapped on first 8-refresh window");
+        run(40U, 128U);
+        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+                "heavy opening vista stays far-capped while >=110 draws/refresh");
+        run(16U, 90U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "returning to light play (<110) clears HeavyVistaFarCapped when shadow margin re-enables");
+
+        // Mid-course transition after stable light play into a heavy vista
+        // (> 220 draws/refresh while enabled) sets HeavyVistaFarCapped, and
+        // returning to light play (< 110) clears it once the 60-refresh hold ends.
+        run(180U, 90U);
+        run(16U, 280U);
+        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+                "mid-course >220 draws/refresh vista engages HeavyVistaFarCapped");
+        run(64U, 200U);
+        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+                "HeavyVistaFarCapped remains true while hold/load keeps shadow margin off");
+        run(16U, 90U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "HeavyVistaFarCapped clears once light play re-enables shadow margin");
+
+        // Borderline flapping vista (100 off <-> 240 on) stays far-capped while latched at ~75,
+        // and clears when walking into a <75 light room.
+        gate.Reset();
+        total = 0U;
+        gate.Observe(total);
+        gate.NotifyCourseEntry();
+        for (uint32_t i = 0U; i < 120U; ++i) {
+            total += gate.Enabled() ? 240U : 100U;
+            gate.Observe(total);
+        }
+        Require(!gate.Enabled() && gate.HeavyVistaFarCapped(),
+                "latched 100<->240 vista stays HeavyVistaFarCapped even at 100 draws/refresh");
+        run(200U, 65U);
+        Require(gate.Enabled() && !gate.HeavyVistaFarCapped(),
+                "walking from latched vista to <75 light room clears HeavyVistaFarCapped");
+        gate.Reset();
+        Require(!gate.HeavyVistaFarCapped(), "Reset clears HeavyVistaFarCapped");
     }
 
     WidescreenMeasureTests::RunFastNdcEquivalenceTests();

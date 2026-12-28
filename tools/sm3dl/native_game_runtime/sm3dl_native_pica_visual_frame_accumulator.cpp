@@ -753,8 +753,13 @@ bool Sm3dlPicaVisualContinuityTracker::Accept(
     const bool cameraContinuous =
         transition.CameraMatchedDraws >= 4U &&
         transition.CameraDiscontinuousDraws == 0U;
+    const double effectiveCoverage =
+        (cameraContinuous && transition.OpaqueMatchedDrawCoverage >= 0.0)
+            ? std::max(transition.MatchedDrawCoverage,
+                       transition.OpaqueMatchedDrawCoverage)
+            : transition.MatchedDrawCoverage;
     const bool structuralDiscontinuity =
-        transition.MatchedDrawCoverage <
+        effectiveCoverage <
         (cameraContinuous ? kCameraContinuousMinCoverage
                           : kMinimumMatchedDrawCoverage);
     const bool motionOutlier =

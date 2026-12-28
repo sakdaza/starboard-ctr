@@ -1440,15 +1440,13 @@ void CollectCodeBinFragmentRegs(std::span<const uint8_t> codeBytes,
 
 void EmitSingleVertexJob(const Sm3dlPicaDrawPacket& packet,
                          const Sm3dlPicaDecodedDrawState& state,
-                         bool canonicalizeNormquat,
+                         const Sm3dlPicaVertexShaderGenOptions& options,
                          std::unordered_set<uint64_t>& seenVertexKeys,
                          std::vector<StaticPrecompileShaderJob>& outJobs,
                          StaticPrecompileExtractionStats& stats) {
     Sm3dlPicaGeneratedVertexShader generated;
     std::string err;
-    if (!GenerateSm3dlPicaVertexShader(
-            packet, state, generated, &err, false, true, true,
-            canonicalizeNormquat)) {
+    if (!GenerateSm3dlPicaVertexShader(packet, state, generated, options, &err)) {
         return;
     }
     std::string translated;
@@ -1472,19 +1470,32 @@ void EmitVertexJobVariants(const Sm3dlPicaDrawPacket& packet,
                            std::unordered_set<uint64_t>& seenVertexKeys,
                            std::vector<StaticPrecompileShaderJob>& outJobs,
                            StaticPrecompileExtractionStats& stats) {
+    Sm3dlPicaVertexShaderGenOptions baseOpts{};
+    baseOpts.BuildTemporalSources = false;
+    baseOpts.BuildTemporalProgram = false;
 #if defined(__SWITCH__)
-    const bool canonicalize =
+    baseOpts.CanonicalizeNormalQuaternion =
         StarboardCtr::GetTitleIdentity().CanonicalizeVertexNormalQuaternion;
-    EmitSingleVertexJob(packet, state, canonicalize, seenVertexKeys, outJobs,
-                        stats);
+    EmitSingleVertexJob(packet, state, baseOpts, seenVertexKeys, outJobs, stats);
 #else
     // Host shader-pack builds cover titles with and without vertex normquat
     // canonicalization: emit standard v6 VS plus the canonicalized VS variant
     // (automatically deduped by ShaderTextKey when the VS does not output
     // normquat semantics).
-    EmitSingleVertexJob(packet, state, false, seenVertexKeys, outJobs, stats);
-    EmitSingleVertexJob(packet, state, true, seenVertexKeys, outJobs, stats);
+    baseOpts.CanonicalizeNormalQuaternion = false;
+    EmitSingleVertexJob(packet, state, baseOpts, seenVertexKeys, outJobs, stats);
+    baseOpts.CanonicalizeNormalQuaternion = true;
+    EmitSingleVertexJob(packet, state, baseOpts, seenVertexKeys, outJobs, stats);
 #endif
+    // Also emit the lean position-only VS variant (used by depth prepass and
+    // color-mask-zero stencil shadow volumes) so fresh packs pre-seed all
+    // position-only vertex stages without cold compiles.
+    Sm3dlPicaVertexShaderGenOptions posOnlyOpts{};
+    posOnlyOpts.BuildTemporalSources = false;
+    posOnlyOpts.BuildTemporalProgram = false;
+    posOnlyOpts.CanonicalizeNormalQuaternion = false;
+    posOnlyOpts.PositionOnly = true;
+    EmitSingleVertexJob(packet, state, posOnlyOpts, seenVertexKeys, outJobs, stats);
 }
 
 void EmitVertexJobsFromBytes(std::span<const uint8_t> raw,

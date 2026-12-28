@@ -1730,7 +1730,10 @@ void PicaResources::BeginFrame(uint64_t frame) {
         mGpuScaleForceLarge2dConfigPresent ? mGpuScaleForceLarge2dConfigValue : GpuScaleForceLargeUnreplaced2d();
     mFrameGpuScaleForceActive = mGpuScaleForceShadersReady && gpuScaleForceWanted;
     mFrameGpuScaleForceLarge2dActive = mGpuScaleForceShadersReady && gpuScaleForceLarge2dWanted;
-    mScaleForceBudget.BeginFrame(mDocked, Deko3dOpaqueBlackoutActive());
+    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
+    const bool hiddenTransitionSync = ShouldResetPackMissQuarantineForTransition(
+        packRuntime.SceneTransitionUploadBoost(), packRuntime.TransitionCurtainDrainActive());
+    mScaleForceBudget.BeginFrame(mDocked, Deko3dOpaqueBlackoutActive() || hiddenTransitionSync);
     SetGpuScaleForceDynamicDirtyActive(mFrameGpuScaleForceActive);
     mFrameWorldUpscaleActive =
         mFrameUiUpscaleActive && UpscaleUnmipmappedWorldTextures() && !mFrameGpuScaleForceActive;
@@ -1798,13 +1801,10 @@ void PicaResources::BeginFrame(uint64_t frame) {
         Log("resources: HD texture packs toggled %s at frame %llu", packActive ? "on" : "off",
             static_cast<unsigned long long>(frame));
     }
-    auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-    const bool hiddenTransition = ShouldResetPackMissQuarantineForTransition(
-        packRuntime.SceneTransitionUploadBoost(), packRuntime.TransitionCurtainDrainActive());
-    if (hiddenTransition && !mLastSceneTransitionSync) {
+    if (hiddenTransitionSync && !mLastSceneTransitionSync) {
         mPackMissQuarantine.Reset();
     }
-    mLastSceneTransitionSync = hiddenTransition;
+    mLastSceneTransitionSync = hiddenTransitionSync;
     const uint8_t downscaleShift = TexturePackDownscaleShift();
     if (packActive && downscaleShift != mLastTexturePackDownscaleShift) {
         mLastTexturePackDownscaleShift = downscaleShift;
@@ -3334,10 +3334,13 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             }
             return false;
         }
+        const bool isStaticWorld = !isDynamicSlot && !smooth2dArtwork;
+        const uint64_t maxBandPixels =
+            isStaticWorld ? mScaleForceBudget.MaxStaticWorldPixels() : mScaleForceBudget.MaxPixels();
         uint32_t bandCount = target.BandCount;
         uint32_t nextBand = target.NextBand;
         if (bandCount == 0U || nextBand >= bandCount) {
-            bandCount = ComputePicaScaleForceBandCount(dstW, dstH, scale, mScaleForceBudget.MaxPixels());
+            bandCount = ComputePicaScaleForceBandCount(dstW, dstH, scale, maxBandPixels);
             nextBand = 0U;
         }
         const PicaScaleForceBandRect rect = ComputePicaScaleForceBandRect(dstW, dstH, scale, nextBand, bandCount);
@@ -3346,7 +3349,10 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             (completedBand >= bandCount && target.MipLevels > 1U)
                 ? ComputePicaScaleForceMipPyramidPixels(dstW, dstH, target.MipLevels)
                 : 0U;
-        if (!mScaleForceBudget.TryConsume(rect.Pixels() + mipPixels)) {
+        const uint64_t passPixels = rect.Pixels() + mipPixels;
+        const bool consumed = isStaticWorld ? mScaleForceBudget.TryConsumeStaticWorld(passPixels)
+                                            : mScaleForceBudget.TryConsume(passPixels);
+        if (!consumed) {
             if (outDeferred != nullptr) {
                 *outDeferred = true;
             }
@@ -3386,8 +3392,11 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         return false;
     };
 
+    const bool isStaticWorldTarget = !useDynamicPool && !smooth2dArtwork;
+    const uint64_t initialMaxBandPixels =
+        isStaticWorldTarget ? mScaleForceBudget.MaxStaticWorldPixels() : mScaleForceBudget.MaxPixels();
     const uint32_t initialBandCount =
-        ComputePicaScaleForceBandCount(dstW, dstH, scale, mScaleForceBudget.MaxPixels());
+        ComputePicaScaleForceBandCount(dstW, dstH, scale, initialMaxBandPixels);
     const uint64_t initialBandMipPixels =
         (initialBandCount <= 1U && targetMipLevels > 1U)
             ? ComputePicaScaleForceMipPyramidPixels(dstW, dstH, targetMipLevels)
@@ -3557,7 +3566,10 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         return dkMakeTextureHandle(entry.ImageSlot, SamplerSlot(outSamplerKey));
     }
 
-    if (!mScaleForceBudget.CanConsume(initialBandPixels)) {
+    const bool canConsumeStaticInitial = isStaticWorldTarget
+                                             ? mScaleForceBudget.CanConsumeStaticWorld(initialBandPixels)
+                                             : mScaleForceBudget.CanConsume(initialBandPixels);
+    if (!canConsumeStaticInitial) {
         if (outDeferred != nullptr) {
             *outDeferred = true;
         }
@@ -3604,7 +3616,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 }
 
 DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
-                                         bool allowWorldUpscale, bool* multiLevelReplacementOut) {
+                                         bool allowWorldUpscale, bool* multiLevelReplacementOut,
+                                         bool isBumpMap) {
     if (multiLevelReplacementOut != nullptr) {
         *multiLevelReplacementOut = false;
     }
@@ -3618,13 +3631,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         mFrameGpuScaleForceLarge2dActive && levels == 1U && view.MinMipLevel == 0U && !unsupportedWrap;
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels);
+        /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
+        isBumpMap);
     const bool smooth2dArtworkBase = ShouldUseSmooth2dArtworkScaleForce(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
-        /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels);
+        /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels, isBumpMap);
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
-    if (mFrameUiUpscaleActive && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
+    if (mFrameUiUpscaleActive && !isBumpMap && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
         if (is2dUi) {
             upscaleFactor = Sm3dl::PicaUiUpscaleFactor(view.Width, view.Height, levels, view.NativeFormat);
         } else if (allowWorldUpscale && view.PhysicalAddress != 0U) {
@@ -3690,7 +3704,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (ShouldGpuScaleForceTexture(mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi,
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
                                        replTex.ReplacementWidth, replTex.ReplacementHeight,
-                                       allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels)) {
+                                       allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
+                                       isBumpMap)) {
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
@@ -4363,7 +4378,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 };
                 const bool mayBypassCpuDecodeViaEtc2 =
                     !wantUiUpscale && (view.NativeFormat == 12U || view.NativeFormat == 13U) &&
-                    Sm3dl::PicaEtc2UploadEnabled();
+                    Sm3dl::PicaDeko3dEtc2Enabled();
                 pack = packRuntime.ResolveOrQueue(packRequest);
                 pack = RetryPackWithLegacyHash(packRuntime, packRequest, view, is2dUi, {}, pack,
                                                !mayBypassCpuDecodeViaEtc2, &packLegacyDeferred);
@@ -4447,11 +4462,12 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             ctMatch = MatchColorTransform(view, {}, knownModern, knownLegacy, extraHash);
         }
     }
-    // config/gl_etc2 without a legacy-hash pack check pending: transcode
-    // directly to ETC2 before decoding RGBA8 on the CPU; refused textures fall
-    // through to RGBA8 below.
+    // Deko3D hardware RGB_ETC2 (on by default; config/deko3d_etc2=0 or
+    // config/gl_etc2=0 disables) without a legacy-hash pack check pending:
+    // transcode directly to ETC2 before decoding RGBA8 on the CPU; refused
+    // textures fall through to RGBA8 below.
     if ((!packActive || packChecked) && !wantUiUpscale && !ctMatch.Matched && !ctNeedsPostDecodeMatch &&
-        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled()) {
+        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaDeko3dEtc2Enabled()) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
             if (stored != nullptr) {
@@ -4623,10 +4639,10 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
         (void)Sm3dl::PicaUiUpscaleWorker::Instance().QueueRgba8(upscaleJobKey, decoded->Mips[0], view.NativeFormat);
     }
-    // config/gl_etc2 with a legacy-hash pack: after the texture pack had its
-    // look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
+    // Deko3D hardware RGB_ETC2 with a legacy-hash pack: after the texture pack
+    // had its look (its legacy hash needs the decoded pixels), ETC1 goes as ETC2.
     if (((packActive && !packChecked) || ctNeedsPostDecodeMatch) && !wantUiUpscale && !ctMatch.Matched &&
-        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaEtc2UploadEnabled() &&
+        (view.NativeFormat == 12U || view.NativeFormat == 13U) && Sm3dl::PicaDeko3dEtc2Enabled() &&
         !finalPackPending) {
         Texture* stored = nullptr;
         if (const DkResHandle handle = UploadEtc2(view, imageKey, samplerKey, levels, &stored)) {
@@ -6286,6 +6302,10 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         if (is2dUiOut != nullptr) {
             *is2dUiOut = is2dUi;
         }
+        uint8_t bumpTextureMask = static_cast<uint8_t>(draw.BumpTextureSlotMask & 0x07U);
+        if (bumpTextureMask == 0U) {
+            bumpTextureMask = ComputePicaBumpTextureSlotMask(draw.FragmentFeatures);
+        }
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
         for (const auto& texture : draw.Textures) {
             if (texture.Slot >= out.Textures.size()) {
@@ -6304,8 +6324,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     break;
                 case PicaTextureUse::Color: {
                     bool isMultiLevelReplacement = false;
+                    const bool isBumpMap = (bumpTextureMask & static_cast<uint8_t>(1U << texture.Slot)) != 0U;
                     out.Textures[texture.Slot] =
-                        TextureHandle(texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement);
+                        TextureHandle(texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement, isBumpMap);
                     if (isMultiLevelReplacement) {
                         multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);
                     }

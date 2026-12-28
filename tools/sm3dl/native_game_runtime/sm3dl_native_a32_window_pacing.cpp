@@ -215,20 +215,21 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
       drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.88 : 0.0;
     } else {
       // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
-      // scanout tail (no 3 ms hidden GL swap overhead). Keep normal stages at
-      // full 720p (3x) on stock handheld clocks while stepping down smoothly on
-      // sustained GPU-bound scenes (e.g. S4-5 FlashTeresaStage) instead of
-      // dropping to 48-57 FPS.
+      // scanout tail (no 3 ms hidden GL swap overhead). Match native 60 Hz's
+      // safety margin (DownFraction=0.88 -> ~14.42 ms/frame raw GPU,
+      // UpFraction=0.82 -> ~11.9 ms/frame at 2.75x) so steady 10.5-11.8 ms
+      // stages recover cleanly to full 3.00x (releasing RAM1600 and higher
+      // handheld clocks) while sustained GPU-bound scenes still step down.
       drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 3.0;
       drsConfig.GpuBoundFraction = 0.65;
-      drsConfig.DownFraction = 0.82;
-      drsConfig.UpFraction = 0.74;
+      drsConfig.DownFraction = deko3dTiming ? 0.88 : 0.82;
+      drsConfig.UpFraction = deko3dTiming ? 0.82 : 0.74;
       drsConfig.DownAfter = 2U;
       drsConfig.DownSettleSteps = 3U;
       drsConfig.EmergencyDownFraction = 0.96;
       drsConfig.SevereDownFraction = 1.08;
       drsConfig.TailLateImmediateAboveDown = false;
-      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.74 : 0.0;
+      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.82 : 0.0;
     }
     dynamicResolutionOptionEnabled = options.DynamicResolution;
     dynamicResolutionOptionText = options.DynamicResolutionText;
@@ -502,15 +503,15 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     interpolationPerf.DrsActive = dynamicResolutionActive;
     interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
   }
-  bool sawGpuResultThisFrame = false;
-  bool lastFilteredTailLateThisFrame = false;
+  Sm3dlNativeGame::HandheldGpuDrainBatch handheldDrain{};
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
                                bool tailLate, bool suppressDrsSample) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     spikeGpuKind = result.Kind;
-    sawGpuResultThisFrame = true;
-    lastFilteredTailLateThisFrame = tailLate;
+    handheldDrain.Observe(
+        result.Kind, result.Milliseconds, tailLate,
+        static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
     gpuMs[result.Kind] += result.Milliseconds;
     ++gpuFrames[result.Kind];
     // Dynamic resolution learns the GPU side only (a smaller image saves
@@ -569,8 +570,19 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     }
     onGpuResult(result, frame.TailLate, frameSuppressDrs);
   }
+  handheldClockSampleDropped = handheldDrain.AnyDropped;
+  if (handheldDrain.HasActive) {
+    handheldClockSampleValid = true;
+    handheldClockSampleDroppedOnly = false;
+    handheldClockSampleGpuMs = handheldDrain.ActiveGpuMs;
+    handheldClockSampleKind = handheldDrain.ActiveKind;
+  } else if (handheldDrain.SawAny) {
+    handheldClockSampleDroppedOnly = true;
+  } else {
+    handheldClockSampleDroppedOnly = false;
+  }
   gLatestFilteredGpuTailLate.store(
-      sawGpuResultThisFrame ? lastFilteredTailLateThisFrame : false,
+      handheldDrain.SawAny ? handheldDrain.AnyTailLate : false,
       std::memory_order_release);
   if (!gpuAvailable) {
     // No GPU clock (yet): render-thread time only. The swap is left out:

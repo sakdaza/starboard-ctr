@@ -3980,9 +3980,30 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     return nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
 }
 
+// Non-color data formats such as HILO8 (6), used for 2-channel tangent-space
+// normal/bump maps, must never be sharpened or contour-snapped by upscalers.
+[[nodiscard]] constexpr bool IsPicaScaleForceNonColorDataFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 6U;
+}
+
+// Extracts the bitmask of texture slots (bits 0..2) bound as PICA fragment-
+// lighting bump or tangent maps from PicaFragmentFeatureView.
+[[nodiscard]] inline uint8_t ComputePicaBumpTextureSlotMask(
+    const Renderer3ds::PicaFragmentFeatureView& features) noexcept {
+    if (!features.FragmentLightingEnabled || !features.FragmentLighting.Available()) {
+        return 0U;
+    }
+    if (features.FragmentLighting.BumpMode != Renderer3ds::PicaFragmentLightingBumpMode::None &&
+        features.FragmentLighting.BumpTextureUnit < 3U) {
+        return static_cast<uint8_t>(1U << features.FragmentLighting.BumpTextureUnit);
+    }
+    return 0U;
+}
+
 // Pure eligibility gate for real-time GPU single-pass xBRZ ScaleForce texture
 // upscaling:
-// - Excludes render-target/framebuffer textures unconditionally.
+// - Excludes render-target/framebuffer textures, bump/normal maps, and HILO8
+//   non-color data textures unconditionally (including 1.0x pack replacements).
 // - For 2D UI/artwork draws: disabled by default unless allowLargeUnreplaced2d
 //   is opted in, and even then strictly accepts static, unreplaced, non-font
 //   color artwork in [128..512] on both axes (0.00 ms per-frame after one-shot
@@ -4001,8 +4022,9 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                                                         bool allowLargeUnreplaced2d = false,
                                                         uint8_t nativeFormat = 0U,
                                                         bool isDynamic = false,
-                                                        uint32_t nativeMipLevels = 1U) noexcept {
-    if (isRenderTarget) {
+                                                        uint32_t nativeMipLevels = 1U,
+                                                        bool isBumpMap = false) noexcept {
+    if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat)) {
         return false;
     }
     // Unreplaced pure alpha/glyph mask atlases (A8/LA4/A4) never run xBRZ
@@ -4043,13 +4065,14 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 
 // Routes large unreplaced 2D artwork (postcards, illustrated 2D panels) that
 // enter GPU ScaleForce through the effectiveIs2dUi (allowLargeUnreplaced2d)
-// path onto the dedicated painterly Mitchell-Netravali 2D artwork shader while
-// leaving 3D world/tileset textures and panoramic backdrops on xBRZ Freescale.
+// path onto the dedicated crisp 2D artwork shader while leaving 3D world /
+// tileset textures and panoramic backdrops on xBRZ Freescale.
 [[nodiscard]] constexpr bool ShouldUseSmooth2dArtworkScaleForce(
     bool enabled, bool is2dUi, bool isRenderTarget, uint32_t nativeWidth, uint32_t nativeHeight,
     bool hasReplacement = false, bool allowLargeUnreplaced2d = false, uint8_t nativeFormat = 0U,
-    bool isDynamic = false, uint32_t nativeMipLevels = 1U) noexcept {
-    if (isRenderTarget || !is2dUi || !allowLargeUnreplaced2d || hasReplacement || isDynamic ||
+    bool isDynamic = false, uint32_t nativeMipLevels = 1U, bool isBumpMap = false) noexcept {
+    if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat) || !is2dUi ||
+        !allowLargeUnreplaced2d || hasReplacement || isDynamic ||
         IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
         return false;
     }
@@ -4414,6 +4437,12 @@ inline constexpr uint64_t kPicaScaleForceMaxPixelsHandheld = 256ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceMaxPixelsDocked = 384ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutHandheld = 256ULL * 1024ULL;
 inline constexpr uint64_t kPicaScaleForceMaxPixelsBlackoutDocked = 512ULL * 1024ULL;
+// Tight visible-gameplay cap for new static 3D world ScaleForce textures so
+// level-start bursts stream smoothly (~1-1.5 ms GPU/frame max) without 18-21 ms
+// hitches, while hidden transitions keep full blackout speed and dynamic-atlas
+// dirty updates + smooth 2D artwork panels keep full per-frame responsiveness.
+inline constexpr uint32_t kPicaScaleForceVisibleStaticMaxPasses = 2U;
+inline constexpr uint64_t kPicaScaleForceVisibleStaticMaxPixels = 256ULL * 1024ULL;
 inline constexpr uint32_t kPicaScaleForceMaxBands = 64U;
 // Small per-frame animated tile mutations (e.g. a few spinning coins <= 64 Kpx)
 // may piggyback one progressive atlas band on an otherwise untouched frame so
@@ -4481,15 +4510,21 @@ struct PicaScaleForceBandRect {
 class PicaScaleForceFrameBudget {
   public:
     constexpr void BeginFrame(bool docked, bool opaqueBlackout) noexcept {
+        mHiddenTransition = opaqueBlackout;
         mUsedPasses = 0U;
         mUsedPixels = 0U;
+        mUsedStaticWorldPasses = 0U;
         if (opaqueBlackout) {
             mMaxPasses = kPicaScaleForceMaxPassesBlackout;
             mMaxPixels = docked ? kPicaScaleForceMaxPixelsBlackoutDocked
                                 : kPicaScaleForceMaxPixelsBlackoutHandheld;
+            mMaxStaticWorldPasses = mMaxPasses;
+            mMaxStaticWorldPixels = mMaxPixels;
         } else {
             mMaxPasses = docked ? kPicaScaleForceMaxPassesDocked : kPicaScaleForceMaxPassesHandheld;
             mMaxPixels = docked ? kPicaScaleForceMaxPixelsDocked : kPicaScaleForceMaxPixelsHandheld;
+            mMaxStaticWorldPasses = kPicaScaleForceVisibleStaticMaxPasses;
+            mMaxStaticWorldPixels = std::min(mMaxPixels, kPicaScaleForceVisibleStaticMaxPixels);
         }
     }
 
@@ -4519,6 +4554,36 @@ class PicaScaleForceFrameBudget {
         return true;
     }
 
+    [[nodiscard]] constexpr bool CanConsumeStaticWorld(uint64_t pixels) const noexcept {
+        if (pixels == 0U) {
+            return true;
+        }
+        if (mHiddenTransition) {
+            return CanConsume(pixels);
+        }
+        if (mUsedStaticWorldPasses >= mMaxStaticWorldPasses || mUsedPasses >= mMaxPasses) {
+            return false;
+        }
+        if (mUsedPixels + pixels <= mMaxStaticWorldPixels) {
+            return true;
+        }
+        // Guarantee forward progress for a single banded strip or mipmapped
+        // static texture when nothing has spent GPU ScaleForce budget yet.
+        return mUsedPasses == 0U && mUsedPixels == 0U;
+    }
+
+    [[nodiscard]] constexpr bool TryConsumeStaticWorld(uint64_t pixels) noexcept {
+        if (!CanConsumeStaticWorld(pixels)) {
+            return false;
+        }
+        if (pixels > 0U) {
+            ++mUsedPasses;
+            ++mUsedStaticWorldPasses;
+            mUsedPixels += pixels;
+        }
+        return true;
+    }
+
     constexpr void RecordPixels(uint64_t pixels) noexcept {
         if (pixels > 0U) {
             ++mUsedPasses;
@@ -4526,18 +4591,26 @@ class PicaScaleForceFrameBudget {
         }
     }
 
+    [[nodiscard]] constexpr bool HiddenTransition() const noexcept { return mHiddenTransition; }
     [[nodiscard]] constexpr uint32_t MaxPasses() const noexcept { return mMaxPasses; }
     [[nodiscard]] constexpr uint64_t MaxPixels() const noexcept { return mMaxPixels; }
+    [[nodiscard]] constexpr uint32_t MaxStaticWorldPasses() const noexcept { return mMaxStaticWorldPasses; }
+    [[nodiscard]] constexpr uint64_t MaxStaticWorldPixels() const noexcept { return mMaxStaticWorldPixels; }
     [[nodiscard]] constexpr uint32_t UsedPasses() const noexcept { return mUsedPasses; }
+    [[nodiscard]] constexpr uint32_t UsedStaticWorldPasses() const noexcept { return mUsedStaticWorldPasses; }
     [[nodiscard]] constexpr uint64_t UsedPixels() const noexcept { return mUsedPixels; }
     [[nodiscard]] constexpr uint64_t RemainingPixels() const noexcept {
         return mMaxPixels > mUsedPixels ? (mMaxPixels - mUsedPixels) : 0U;
     }
 
   private:
+    bool mHiddenTransition = false;
     uint32_t mMaxPasses = kPicaScaleForceMaxPassesHandheld;
     uint64_t mMaxPixels = kPicaScaleForceMaxPixelsHandheld;
+    uint32_t mMaxStaticWorldPasses = kPicaScaleForceVisibleStaticMaxPasses;
+    uint64_t mMaxStaticWorldPixels = kPicaScaleForceVisibleStaticMaxPixels;
     uint32_t mUsedPasses = 0U;
+    uint32_t mUsedStaticWorldPasses = 0U;
     uint64_t mUsedPixels = 0U;
 };
 

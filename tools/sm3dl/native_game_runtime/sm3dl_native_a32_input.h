@@ -335,24 +335,45 @@ inline void MirrorZlZrToShoulders(NativeA32InputFrame& frame) noexcept {
     }
 }
 
-// Titles whose camera turns with D-pad left and right and that read no right
-// stick (ctr_title_profile.h, RightStickTurnsCamera): pushed past half of its
-// range the right stick also holds D-pad left or right, until it comes back
-// under a fifth of its range (the gap keeps a stick held near the edge from
-// pressing and releasing in turn). Only where `allowed` (in a level); outside
-// it nothing is added and the state is cleared.
+// Titles whose camera turns or pans with the D-pad and that read no right
+// stick (ctr_title_profile.h, RightStickTurnsCamera / RightStickPansCamera):
+// pushed past half of its range the right stick also holds D-pad left/right
+// (and up/down when includeY is true), until it comes back under a fifth of
+// its range (the gap keeps a stick held near the edge from pressing and
+// releasing in turn). Relative axes (e.g. mouse deltas) are ignored. Only
+// where `allowed`; outside it nothing is added and the state is cleared.
 struct RightStickDpadState {
     int8_t Held = 0;
+    int8_t HeldY = 0;
 };
+
+[[nodiscard]] constexpr uint32_t RightStickDpadHeldMask(
+    const RightStickDpadState& state) noexcept {
+    uint32_t mask = 0U;
+    if (state.Held > 0) {
+        mask |= NativeA32HidButtonMask(NativeA32HidButton::DpadRight);
+    } else if (state.Held < 0) {
+        mask |= NativeA32HidButtonMask(NativeA32HidButton::DpadLeft);
+    }
+    if (state.HeldY > 0) {
+        mask |= NativeA32HidButtonMask(NativeA32HidButton::DpadUp);
+    } else if (state.HeldY < 0) {
+        mask |= NativeA32HidButtonMask(NativeA32HidButton::DpadDown);
+    }
+    return mask;
+}
 
 inline void MirrorRightStickToDpad(NativeA32InputFrame& frame,
                                    RightStickDpadState& state,
                                    bool allowed,
-                                   bool invertX = false) noexcept {
+                                   bool invertX = false,
+                                   bool includeY = false,
+                                   bool invertY = false) noexcept {
     constexpr int32_t kPressAt = 77;    // half of the 154 maximum
     constexpr int32_t kReleaseUnder = 31;
-    if (!allowed) {
+    if (!allowed || frame.CStick.Kind == ThreeDsRecomp::Input::AxisInputKind::Relative) {
         state.Held = 0;
+        state.HeldY = 0;
         return;
     }
     const int32_t x = invertX ? -static_cast<int32_t>(frame.CStick.X)
@@ -364,11 +385,20 @@ inline void MirrorRightStickToDpad(NativeA32InputFrame& frame,
         held = -1;
     }
     state.Held = held;
-    if (held > 0) {
-        frame.Hid.Buttons |= NativeA32HidButtonMask(NativeA32HidButton::DpadRight);
-    } else if (held < 0) {
-        frame.Hid.Buttons |= NativeA32HidButtonMask(NativeA32HidButton::DpadLeft);
+    if (includeY) {
+        const int32_t y = invertY ? -static_cast<int32_t>(frame.CStick.Y)
+                                  : static_cast<int32_t>(frame.CStick.Y);
+        int8_t heldY = 0;
+        if (y >= kPressAt || (state.HeldY > 0 && y >= kReleaseUnder)) {
+            heldY = 1;
+        } else if (y <= -kPressAt || (state.HeldY < 0 && y <= -kReleaseUnder)) {
+            heldY = -1;
+        }
+        state.HeldY = heldY;
+    } else {
+        state.HeldY = 0;
     }
+    frame.Hid.Buttons |= RightStickDpadHeldMask(state);
 }
 
 // Smooth right-stick vertical camera pitch/tilt offset for 3D courses.

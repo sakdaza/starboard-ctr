@@ -254,10 +254,39 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
   const bool inCourseCamera =
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Course ||
       scene == Sm3dlNativeGame::CtrSingleScreenScene::Pause;
-  if (inCourseCamera && !lastFrustumInCourseCamera) {
-    shadowMarginGate.NotifyCourseEntry();
+  const bool inNonCourseScene =
+      scene != Sm3dlNativeGame::CtrSingleScreenScene::Unknown &&
+      scene != Sm3dlNativeGame::CtrSingleScreenScene::Window &&
+      !inCourseCamera;
+  const auto stageFn = StarboardCtr::GetTitleHooks().Cheats.CurrentStageName;
+  const char *stagePtr = stageFn != nullptr ? stageFn() : nullptr;
+  const std::string_view stageName =
+      stagePtr != nullptr ? std::string_view(stagePtr) : std::string_view{};
+  static const NativeA32WindowSession *lastFrustumStageSession = nullptr;
+  static std::string lastFrustumCourseStageName;
+  if (lastFrustumStageSession != this || runFrameCount == 0U) {
+    lastFrustumStageSession = this;
+    lastFrustumCourseStageName.clear();
   }
-  lastFrustumInCourseCamera = inCourseCamera;
+  if (inNonCourseScene) {
+    lastFrustumInCourseCamera = false;
+    lastFrustumCourseStageName.clear();
+  } else if (inCourseCamera) {
+    // Only notify course entry when coming from a non-course menu/map/title
+    // scene or when switching to a different guest stage, never on intra-course
+    // Warp Box Course -> Unknown -> Course blips inside the same stage.
+    const bool enteredFromNonCourse = !lastFrustumInCourseCamera;
+    const bool stageChanged =
+        !stageName.empty() && !lastFrustumCourseStageName.empty() &&
+        stageName != lastFrustumCourseStageName;
+    if (enteredFromNonCourse || stageChanged) {
+      shadowMarginGate.NotifyCourseEntry();
+    }
+    lastFrustumInCourseCamera = true;
+    if (!stageName.empty()) {
+      lastFrustumCourseStageName.assign(stageName);
+    }
+  }
   // The vertical shadow margin is dropped while the scene is heavy
   // (CtrShadowMarginGate): the draws it adds must never cost the 60 fps lock.
   if (submissionQueueStorage.has_value()) {
@@ -268,10 +297,11 @@ void NativeA32WindowSession::UpdateWidescreenFrustum(
       (enabled && (inCourseCamera || zoomOut > 1.0F || absPitch > 0.001F))
           ? std::clamp(vertFactor * vertFactor * vertFactor * 6.5F, minFar, 8.5F)
           : 1.0F;
-  if (inCourseCamera && !shadowMarginGate.Enabled()) {
-    // Heavy opening vista (e.g. W1-1 FirstStage at ~600 draws/step) or first
-    // 0.4s of course entry: keep 3.25x+ stock 3DS far-clip (6500+ vs 2000) so
-    // nothing visible pops in while capping extreme far-end actor CPU load.
+  if (inCourseCamera && shadowMarginGate.HeavyVistaFarCapped()) {
+    // Confirmed heavy vista (>220 draws/refresh while enabled, or >=110
+    // draws/refresh on a dense opening vista): keep 3.25x+ stock 3DS far-clip
+    // (6500+ vs 2000) while capping extreme far-end actor CPU load, leaving
+    // unmeasured / light course entries and warp landings at full 6.5x.
     const float heavyCap = std::max(
         Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap,
         Sm3dlNativeGame::CtrShadowMarginGate::kHeavyVistaFarFactorCap * zoomOut);
@@ -925,12 +955,6 @@ bool NativeA32WindowSession::RunFrame() {
           composer.MapFadeActive() ? Sm3dlNativeGame::CtrSingleScreenScene::Map : composer.Scene(),
           composer.SelectedWorldTab(), composer.CharacterButtonShown(),
           out.WideFactor, composer.UnlockedWorldTabMask(), hudScaleVal);
-      out.Hints.erase(
-          std::remove_if(out.Hints.begin(), out.Hints.end(),
-                         [&](const Sm3dlNativeGame::CtrButtonHint &hint) {
-                           return composer.UpperCurtainCovers(hint.Center.X);
-                         }),
-          out.Hints.end());
       const float scopeReserveSlideY =
           composer.Scene() == Sm3dlNativeGame::CtrSingleScreenScene::Course
               ? composer.ScopeHudReserveSlideOffsetY()
@@ -942,6 +966,14 @@ bool NativeA32WindowSession::RunFrame() {
           }
         }
       }
+      out.Hints.erase(
+          std::remove_if(out.Hints.begin(), out.Hints.end(),
+                         [&](const Sm3dlNativeGame::CtrButtonHint &hint) {
+                           return composer.UpperCurtainCovers(hint.Center.X) ||
+                                  composer.UpperIrisCoversButtonHint(
+                                      hint, hudScaleVal, scopeReserveSlideY);
+                         }),
+          out.Hints.end());
       out.HasVisible = !out.Hints.empty();
     }
     return out;
@@ -2516,6 +2548,7 @@ bool NativeA32WindowSession::RunFrame() {
     }
   }
   bottomScreenOverlayInputActive = false;
+  bottomScreenOverlayModalOpen = false;
   bottomScreenOverlayConsumeB = false;
   bottomScreenOverlaySyntheticTouch = false;
   if (hostGuiVisible || Sm3dlNativeGame::SettingsMenuRuntime::HoldsInput() ||
@@ -2689,6 +2722,7 @@ bool NativeA32WindowSession::RunFrame() {
       bottomScreenOverlayTabs.TouchWasDown = false;
     }
     const auto ovPostInput = computeOverlayVisibility();
+    bottomScreenOverlayModalOpen = ovPostInput.ModalOpen || ovPostInput.AutoModalActive;
     if (widescreenFilterStorage.has_value()) {
       const bool hideUpperHudForGameplayModalPost =
           ovPostInput.ModalOpen && !ovPostInput.BootPhase && !ovPostInput.AutoModalActive;
@@ -4644,19 +4678,28 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
   const bool drsDroppedNow =
       dynamicResolutionActive && dynamicResolution.Level() > 0U;
   const bool blackoutNow = Fast::Deko3dOpaqueBlackoutActive();
+  const double clockGpuMs =
+      (handheldClockSampleValid && !handheldClockSampleDroppedOnly)
+          ? handheldClockSampleGpuMs
+          : 0.0;
   const bool isInterpGpuSample =
-      visualInterpolationEnabled &&
-      (spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
-       spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced) ||
-       spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
+      visualInterpolationEnabled && handheldClockSampleValid &&
+      !handheldClockSampleDroppedOnly &&
+      (handheldClockSampleKind ==
+           static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
+       handheldClockSampleKind ==
+           static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced));
   const bool tailLateNow =
       Fast::Deko3dRendererSelected() &&
       gLatestFilteredGpuTailLate.load(std::memory_order_acquire);
+  const bool interpDroppedNow =
+      handheldClockSampleDropped ||
+      (visualInterpolationEnabled && cadenceGovernor.DropsInBetween());
   const uint32_t desiredCfg = handheldClockController.Update(
-      switchDockedNow, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
+      switchDockedNow, clockGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
-      isInterpGpuSample, tailLateNow);
+      isInterpGpuSample, tailLateNow, interpDroppedNow);
   if (desiredCfg == 0U) {
     return;
   }
@@ -4667,8 +4710,9 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
     return;
   }
   handheldClockLastDispatchedCfg = desiredCfg;
+  const double loggedGpuMs = (clockGpuMs > 0.0) ? clockGpuMs : spikeGpuMs;
   const Sm3dlNativeGame::ApmPerfDispatchRequest req{
-      desiredCfg, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
+      desiredCfg, loggedGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
   };
   Sm3dlNativeGame::SwitchApmAsyncDispatcher().Enqueue(
       req,

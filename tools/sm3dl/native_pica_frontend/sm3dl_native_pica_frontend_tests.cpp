@@ -3342,6 +3342,266 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Wave 22-PosVS: Position-only vertex shader codegen, static UsedBoolMask
+    // analysis, and decompile-time uniforms.b constant folding (IFU/CALLU/JMPU).
+    {
+        auto makeFlowInstr = [](nihstro::OpCode::Id op, uint32_t destOffset,
+                                uint32_t numInstrs, uint32_t boolId) -> uint32_t {
+            nihstro::Instruction instr{0U};
+            instr.opcode = op;
+            instr.flow_control.dest_offset = destOffset;
+            instr.flow_control.num_instructions = numInstrs;
+            instr.flow_control.bool_uniform_id = boolId;
+            return instr.hex;
+        };
+        auto makeMov = [](nihstro::DestRegister dst,
+                          nihstro::SourceRegister src) -> uint32_t {
+            return ArithmeticInstruction(nihstro::OpCode::Id::MOV, dst, src,
+                                         nihstro::SourceRegister::MakeInput(0), 0U);
+        };
+
+        // 1. Position-only VS strips all 7 varyings and canonicalize_normquat
+        //    while keeping exact gl_Position epilogue and untouched normal VS.
+        {
+            auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            pkt->VertexShader.ProgramWordCount = 6U;
+            pkt->VertexShader.SwizzleWordCount = 1U;
+            pkt->VertexShader.Swizzles[0U] = Swizzle(0xFU); // identity swizzle, full xyzw mask
+            pkt->VertexShader.Program[0U] = makeMov(
+                nihstro::DestRegister::MakeOutput(0),
+                nihstro::SourceRegister::MakeInput(0));
+            pkt->VertexShader.Program[1U] = makeMov(
+                nihstro::DestRegister::MakeOutput(1),
+                nihstro::SourceRegister::MakeInput(1));
+            pkt->VertexShader.Program[2U] = makeMov(
+                nihstro::DestRegister::MakeOutput(2),
+                nihstro::SourceRegister::MakeInput(2));
+            pkt->VertexShader.Program[3U] = makeMov(
+                nihstro::DestRegister::MakeOutput(3),
+                nihstro::SourceRegister::MakeInput(3));
+            pkt->VertexShader.Program[4U] = makeMov(
+                nihstro::DestRegister::MakeOutput(4),
+                nihstro::SourceRegister::MakeInput(4));
+            pkt->VertexShader.Program[5U] = (0x22U << 26U); // END
+            pkt->Registers[0x2BAU] = 0U;
+            pkt->Registers[0x2BDU] = 0x1FU;
+            pkt->Registers[0x4FU] = 5U;
+            pkt->Registers[0x50U] = 0x03020100U; // o0 -> position
+            pkt->Registers[0x51U] = 0x07060504U; // o1 -> normquat
+            pkt->Registers[0x52U] = 0x0B0A0908U; // o2 -> primary color
+            pkt->Registers[0x53U] = 0x1F1F0D0CU; // o3 -> texcoord0
+            pkt->Registers[0x54U] = 0x1F141312U; // o4 -> view
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            st.ShaderInterface.VertexMainOffset = 0U;
+            st.ShaderInterface.OutputMask = 0x1FU;
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader legacyVs;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader optsDefaultVs;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader posOnlyVs;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader posOnlyCanonFlagVs;
+            std::string err;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, legacyVs, &err, false, true, true, true),
+                    err);
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions defaultOpts{};
+            defaultOpts.CanonicalizeNormalQuaternion = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, optsDefaultVs, defaultOpts, &err),
+                    err);
+            Require(legacyVs.Source == optsDefaultVs.Source &&
+                        legacyVs.StateKey == optsDefaultVs.StateKey &&
+                        legacyVs.SourceIdentity == optsDefaultVs.SourceIdentity,
+                    "default options VS must remain 100% bit-identical to legacy overload");
+
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions posOpts{};
+            posOpts.PositionOnly = true;
+            posOpts.BuildTemporalProgram = false;
+            posOpts.BuildTemporalSources = false;
+            posOpts.CanonicalizeNormalQuaternion = false;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, posOnlyVs, posOpts, &err),
+                    err);
+            posOpts.CanonicalizeNormalQuaternion = true;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(
+                        *pkt, st, posOnlyCanonFlagVs, posOpts, &err),
+                    err);
+            Require(posOnlyVs.Source == posOnlyCanonFlagVs.Source,
+                    "PositionOnly VS source must omit canonicalize_normquat regardless of flag");
+            Require(posOnlyVs.Source.find("layout(location=0) out") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_primary_color") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_texcoord0") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_texcoord1") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_texcoord2") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_texcoord0_w") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_normquat") == std::string::npos &&
+                        posOnlyVs.Source.find("pica_view") == std::string::npos &&
+                        posOnlyVs.Source.find("canonicalize_normquat") == std::string::npos,
+                    "PositionOnly VS must strip all 7 varyings and canonicalize_normquat");
+            Require(posOnlyVs.Source.find("    uint b;\n    int flip_viewport;\n    uvec4 i[4];\n    vec4 f[96];\n} uniforms;\n") !=
+                            std::string::npos &&
+                        posOnlyVs.Source.find("gl_Position = vec4(pica_position.x, pica_position.y, -pica_position.z, pica_position.w);") !=
+                            std::string::npos &&
+                        posOnlyVs.Source.find("pica_ndc_z > 0.0 && pica_ndc_z < 0.000001") !=
+                            std::string::npos &&
+                        posOnlyVs.Source.find("pica_ndc_z < -1.0 && pica_ndc_z > -1.00001") !=
+                            std::string::npos &&
+                        posOnlyVs.Source.find("if (uniforms.flip_viewport != 0)") !=
+                            std::string::npos,
+                    "PositionOnly VS must preserve std140 UBO layout and exact gl_Position epilogue");
+
+            const auto bp = Sm3dlNativeGame::BuildSm3dlPicaVertexShaderBlueprint(
+                *pkt, st, legacyVs.StateKey, 0U, true);
+            Require(bp != nullptr, "BuildSm3dlPicaVertexShaderBlueprint failed");
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader fromBp;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(
+                        *bp, true, std::nullopt, fromBp, &err),
+                    err);
+            Require(fromBp.Source == posOnlyVs.Source &&
+                        fromBp.SourceIdentity == posOnlyVs.SourceIdentity,
+                    "blueprint PositionOnly VS must match direct generation bit-for-bit");
+        }
+
+        // 2. AnalyzeSm3dlPicaVertexProgramStats + SpecializedBoolMask constant
+        //    folding across IFU (with else), CALLU, and JMPU (normal + inverted).
+        {
+            auto pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>();
+            pkt->VertexShader.SwizzleWordCount = 1U;
+            pkt->VertexShader.Swizzles[0U] = Swizzle(0xFU);
+            // Program layout:
+            //   0: IFU b0, else=3, num=1
+            //   1:   MOV o0, v0
+            //   2:   MOVA a0, r0
+            //   3:   MOV o0, v1         (else branch of IFU b0)
+            //   4: CALLU b2, dest=10, num=1
+            //   5: JMPU b5 (normal, num=0), dest=7
+            //   6:   MOV o2, v3
+            //   7: JMPU !b7 (inverted, num=1), dest=9
+            //   8:   MOV o3, v4
+            //   9: END
+            //  10: MOV o1, v2           (subroutine for CALLU b2)
+            //  11: IFU b15, else=12, num=0 (unreachable dead tail!)
+            pkt->VertexShader.ProgramWordCount = 12U;
+            pkt->VertexShader.Program[0U] = makeFlowInstr(nihstro::OpCode::Id::IFU, 3U, 1U, 0U);
+            pkt->VertexShader.Program[1U] = makeMov(
+                nihstro::DestRegister::MakeOutput(0),
+                nihstro::SourceRegister::MakeInput(0));
+            pkt->VertexShader.Program[2U] = ArithmeticInstruction(
+                nihstro::OpCode::Id::MOVA, nihstro::DestRegister::MakeTemporary(0),
+                nihstro::SourceRegister::MakeTemporary(0),
+                nihstro::SourceRegister::MakeInput(0), 0U);
+            pkt->VertexShader.Program[3U] = makeMov(
+                nihstro::DestRegister::MakeOutput(0),
+                nihstro::SourceRegister::MakeInput(1));
+            pkt->VertexShader.Program[4U] = makeFlowInstr(nihstro::OpCode::Id::CALLU, 10U, 1U, 2U);
+            pkt->VertexShader.Program[5U] = makeFlowInstr(nihstro::OpCode::Id::JMPU, 7U, 0U, 5U);
+            pkt->VertexShader.Program[6U] = makeMov(
+                nihstro::DestRegister::MakeOutput(2),
+                nihstro::SourceRegister::MakeInput(3));
+            pkt->VertexShader.Program[7U] = makeFlowInstr(nihstro::OpCode::Id::JMPU, 9U, 1U, 7U);
+            pkt->VertexShader.Program[8U] = makeMov(
+                nihstro::DestRegister::MakeOutput(3),
+                nihstro::SourceRegister::MakeInput(4));
+            pkt->VertexShader.Program[9U] = (0x22U << 26U); // END
+            pkt->VertexShader.Program[10U] = makeMov(
+                nihstro::DestRegister::MakeOutput(1),
+                nihstro::SourceRegister::MakeInput(2));
+            pkt->VertexShader.Program[11U] = makeFlowInstr(nihstro::OpCode::Id::IFU, 12U, 0U, 15U);
+
+            pkt->Registers[0x2BAU] = 0U;
+            pkt->Registers[0x2BDU] = 0xFU;
+            pkt->Registers[0x4FU] = 4U;
+            pkt->Registers[0x50U] = 0x03020100U;
+            pkt->Registers[0x51U] = 0x07060504U;
+            pkt->Registers[0x52U] = 0x0B0A0908U;
+            pkt->Registers[0x53U] = 0x1F1F0D0CU;
+            Sm3dlNativeGame::Sm3dlPicaDecodedDrawState st{};
+            st.ShaderInterface.VertexMainOffset = 0U;
+            st.ShaderInterface.OutputMask = 0xFU;
+
+            const auto stats = Sm3dlNativeGame::AnalyzeSm3dlPicaVertexProgramStats(*pkt, 0U);
+            const uint16_t expectedMask =
+                static_cast<uint16_t>((1U << 0U) | (1U << 2U) | (1U << 5U) | (1U << 7U));
+            Require(stats.UsedBoolMask == expectedMask &&
+                        stats.UsesAddressRegister &&
+                        stats.CodeWords == 11U,
+                    "AnalyzeSm3dlPicaVertexProgramStats must report exact reachable bool mask, MOVA, and code words");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader fullVs;
+            std::string err;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pkt, st, fullVs, &err), err);
+            Require(fullVs.Source.find("uniforms.b") != std::string::npos,
+                    "unspecialized VS must retain dynamic uniforms.b tests");
+
+            // Mask A = 0x0005 (b0=1, b2=1, b5=0, b7=0):
+            //   IFU b0 -> then (pica_input0 live, pica_input1 dead)
+            //   CALLU b2 -> taken (pica_input2 live)
+            //   JMPU b5 -> not taken (pica_input3 live)
+            //   JMPU !b7 -> taken (pica_input4 dead!)
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions optA{};
+            optA.BuildTemporalProgram = false;
+            optA.BuildTemporalSources = false;
+            optA.SpecializedBoolMask = uint16_t{0x0005U};
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader specA;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pkt, st, specA, optA, &err), err);
+            Require(specA.Source.find("uniforms.b") == std::string::npos,
+                    "bool-specialized VS (mask A) must eliminate all uniforms.b checks");
+            Require(specA.Source.find("pica_input0.") != std::string::npos &&
+                        specA.Source.find("pica_input1.") == std::string::npos &&
+                        specA.Source.find("pica_input2.") != std::string::npos &&
+                        specA.Source.find("pica_input3.") != std::string::npos &&
+                        specA.Source.find("pica_input4.") == std::string::npos,
+                    "bool-specialized VS (mask A) must keep live branches and drop dead branches");
+
+            // Mask B = 0x00A0 (b0=0, b2=0, b5=1, b7=1):
+            //   IFU b0 -> else (pica_input0 dead, pica_input1 live)
+            //   CALLU b2 -> skipped (pica_input2 dead)
+            //   JMPU b5 -> taken (pica_input3 dead)
+            //   JMPU !b7 -> not taken (pica_input4 live!)
+            Sm3dlNativeGame::Sm3dlPicaVertexShaderGenOptions optB{};
+            optB.BuildTemporalProgram = false;
+            optB.BuildTemporalSources = false;
+            optB.SpecializedBoolMask = uint16_t{0x00A0U};
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader specB;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShader(*pkt, st, specB, optB, &err), err);
+            Require(specB.Source.find("uniforms.b") == std::string::npos,
+                    "bool-specialized VS (mask B) must eliminate all uniforms.b checks");
+            Require(specB.Source.find("pica_input0.") == std::string::npos &&
+                        specB.Source.find("pica_input1.") != std::string::npos &&
+                        specB.Source.find("pica_input2.") == std::string::npos &&
+                        specB.Source.find("pica_input3.") == std::string::npos &&
+                        specB.Source.find("pica_input4.") != std::string::npos,
+                    "bool-specialized VS (mask B) must keep live branches and drop dead branches");
+            Require(specA.StateKey != specB.StateKey &&
+                        specA.StateKey != fullVs.StateKey &&
+                        specB.StateKey != fullVs.StateKey,
+                    "bool-specialized VS variants must produce distinct StateKeys");
+
+            // Blueprint generation matches bit-for-bit for full + posOnly + bool-specialized.
+            const auto bp = Sm3dlNativeGame::BuildSm3dlPicaVertexShaderBlueprint(
+                *pkt, st, fullVs.StateKey, 0U, false);
+            Require(bp != nullptr && bp->Stats.UsedBoolMask == expectedMask,
+                    "blueprint must preserve UsedBoolMask");
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader bpSpecA;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(
+                        *bp, false, uint16_t{0x0005U}, bpSpecA, &err),
+                    err);
+            Require(bpSpecA.Source == specA.Source &&
+                        bpSpecA.StateKey == specA.StateKey &&
+                        bpSpecA.SourceIdentity == specA.SourceIdentity,
+                    "blueprint bool-specialized VS must match direct generation bit-for-bit");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedVertexShader bpPosSpecB;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaVertexShaderFromBlueprint(
+                        *bp, true, uint16_t{0x00A0U}, bpPosSpecB, &err),
+                    err);
+            Require(bpPosSpecB.Source.find("layout(location=0) out") == std::string::npos &&
+                        bpPosSpecB.Source.find("uniforms.b") == std::string::npos &&
+                        bpPosSpecB.Source.find("pica_input1.") != std::string::npos &&
+                        bpPosSpecB.Source.find("pica_input0.") == std::string::npos,
+                    "combined PositionOnly + BoolSpecialized VS must strip varyings and fold bools");
+        }
+    }
+
     std::cout << "sm3dl_native_pica_frontend_tests: ok\n";
     return 0;
 }

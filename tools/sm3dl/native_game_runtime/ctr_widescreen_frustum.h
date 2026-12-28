@@ -62,22 +62,26 @@ public:
     static constexpr float kEnableBelowDrawsPerRefresh = 110.0F;
     static constexpr float kCourseGameplayMinDrawsPerRefresh = 60.0F;
     static constexpr float kFlapLatchFactor = 0.75F;
-    // Reduced far-clip expansion cap when a heavy opening vista exceeds the
-    // draw-pressure budget (>440 draws/step) or during the opening 0.4s of a
-    // course entry: still 3.25x stock 3DS far-clip (6500 vs 2000) so nothing
-    // visible pops in, while avoiding 600-draw CPU/render-thread spikes.
+    // Reduced far-clip expansion cap once heavy draw pressure is confirmed
+    // (>220 draws/refresh while enabled, or >=110 draws/refresh on a heavy
+    // opening vista): still 3.25x stock 3DS far-clip (6500 vs 2000) while
+    // avoiding 600-draw CPU/render-thread spikes, and keeping light course
+    // entries / warp landings at full 6.5x far-clip with zero tree pop-in.
     static constexpr float kHeavyVistaFarFactorCap = 3.25F;
 
     void Reset() noexcept { *this = CtrShadowMarginGate{}; }
 
     // Called when transitioning into a course so heavy opening flyovers (like
     // W1-1 FirstStage at ~600 draws/step) start lean on frame 0 instead of
-    // paying +14% vertical overscan and 6.5x far-clip for the first 8 refreshes.
+    // paying +14% vertical overscan for the first 8 refreshes. Far-clip stays
+    // uncapped (HeavyVistaFarCapped() == false) until an 8-refresh gameplay
+    // window actually observes heavy draw pressure (>= 110 draws/refresh).
     // The opening hold waits for real gameplay draws (>= 60/refresh) before
     // counting down so dark fades, title cards, and low-draw intros never burn
     // the hold before gameplay frame 1.
     void NotifyCourseEntry() noexcept {
         mEnabled = false;
+        mConfirmedHeavyVista = false;
         mHold = kCourseEntryHoldRefreshes;
         mDisableHold = kMinimumHoldRefreshes;
         mRefreshesSinceEnable = kFlapWindowRefreshes;
@@ -122,9 +126,13 @@ public:
             mAwaitingCourseGameplay = false;
             mHold = (mHold > kWindowRefreshes) ? (mHold - kWindowRefreshes) : 0U;
         }
+        if (!mEnabled && mean >= kEnableBelowDrawsPerRefresh) {
+            mConfirmedHeavyVista = true;
+        }
         if (mHold != 0U) return;
         if (mEnabled && mean > kDisableAboveDrawsPerRefresh) {
             mEnabled = false;
+            mConfirmedHeavyVista = true;
             // If re-enabling the margin + far-clip immediately blew past the
             // draw budget (e.g. a 128 <-> 259 vista delta), tighten the enable
             // latch below the baseline that triggered the flap and back off the
@@ -144,6 +152,7 @@ public:
             ++mSwitches;
         } else if (!mEnabled && mean < mFlapLatchThreshold) {
             mEnabled = true;
+            mConfirmedHeavyVista = false;
             mEnableBaselineDraws = mean;
             // Do not lock mHold against disabling on false -> true so an
             // immediate >220 blow-up aborts in 1 window (~0.13s) instead of
@@ -155,12 +164,14 @@ public:
     }
 
     [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
+    [[nodiscard]] bool HeavyVistaFarCapped() const noexcept { return mConfirmedHeavyVista; }
     [[nodiscard]] float LastMeanDraws() const noexcept { return mLastMean; }
     [[nodiscard]] float FlapLatchThreshold() const noexcept { return mFlapLatchThreshold; }
     [[nodiscard]] uint64_t Switches() const noexcept { return mSwitches; }
 
 private:
     bool mEnabled = true;
+    bool mConfirmedHeavyVista = false;
     bool mHasLast = false;
     bool mAwaitingCourseGameplay = false;
     uint64_t mLastTotal = 0U;

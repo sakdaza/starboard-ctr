@@ -833,6 +833,11 @@ private:
   double spikeRenderWaitMs = 0.0;
   double spikeGpuMs = 0.0;
   uint8_t spikeGpuKind = 0U;
+  double handheldClockSampleGpuMs = 0.0;
+  uint8_t handheldClockSampleKind = 0U;
+  bool handheldClockSampleValid = false;
+  bool handheldClockSampleDropped = false;
+  bool handheldClockSampleDroppedOnly = false;
   bool spikeHasPrevious = false;
   uint64_t spikePrevTextures = 0U, spikePrevPrograms = 0U, spikePrevEvicted = 0U,
            spikePrevOom = 0U, spikePrevShaders = 0U, spikePrevDrsChanges = 0U;
@@ -999,6 +1004,7 @@ private:
   int bottomScreenStyleLast = -1;
   Sm3dlNativeGame::CtrCenteredOverlayTabController bottomScreenOverlayTabs{};
   bool bottomScreenOverlayInputActive = false;
+  bool bottomScreenOverlayModalOpen = false;
   // The title's native overlay (starboard_title_overlay.h): what its
   // HandleInput answered on the latest host frame.
   bool titleOverlayHoldsGuest = false;

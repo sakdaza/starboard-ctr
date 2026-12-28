@@ -52,10 +52,19 @@ struct PicaDrawView {
     uint16_t VertexShaderDialectFlags = 0;
     uint16_t FragmentShaderDialectFlags = 0;
     uint8_t PrewarmedFragmentStageFlags = 0;
-    // Optional pre-canonicalization (v6) vertex shader GLSL used as a zero-wait
-    // fallback while the primary canonicalized vertex shader compiles in the
-    // background on an OTA upgrade.
+    // Bitmask of texture slots (bits 0..2) bound as PICA fragment-lighting
+    // bump/tangent maps (GPUREG_LIGHTING_CONFIG0). Populated even for
+    // minimalView backends so texture upscalers never corrupt normal maps.
+    uint8_t BumpTextureSlotMask = 0;
+    // Optional pre-canonicalization (v6) or normal full vertex shader GLSL used
+    // as a zero-wait fallback while a primary vertex shader compiles in the
+    // background.
     std::string_view FallbackVertexShaderSource;
+    // Optional prewarmed DKSH key (and trimmed uniform byte count) of a ready
+    // fallback vertex shader so FindWithFallback resolves in O(1) even when
+    // FallbackVertexShaderSource is empty.
+    uint64_t FallbackVertexDkshKey = 0;
+    uint32_t FallbackVertexUsedUniformBytes = 0;
     PicaTemporalVertexProgramView TemporalVertexProgram;
     PicaShaderHookLayout FragmentShaderHooks;
     // The always-available program of the same draw (hybrid preparation):

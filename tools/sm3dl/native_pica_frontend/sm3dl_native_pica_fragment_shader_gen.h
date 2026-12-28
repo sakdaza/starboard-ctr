@@ -48,7 +48,8 @@ struct Sm3dlPicaFragmentUniformState {
           ProcTexProgram(tag),
           Lighting(tag),
           TevProgram(Fast::Renderer3ds::PicaUninitializedTag{}),
-          LightingProgram(Fast::Renderer3ds::PicaUninitializedTag{}) {}
+          LightingProgram(Fast::Renderer3ds::PicaUninitializedTag{}),
+          FragmentControl{} {}
     FogLutType FogLut;
     // Globally unique revision of Lighting when populated from cached decode
     // (0 when manually constructed, restored from savestate or interpolated).
@@ -82,8 +83,9 @@ inline constexpr uint64_t kSm3dlPicaLightingRevisionCleanBit = 1ULL << 63U;
 inline constexpr uint64_t kSm3dlPicaLightingDisabledRevision =
     (1ULL << 63U) | (1ULL << 62U);
 // Sentinel ProgramRevision when a specialized draw has no parametric/uber
-// shader attached and never reads TevProgram, LightingProgram, FragmentControl,
-// or ProcTexProgram (offsets >= 2112).
+// shader attached and never reads TevProgram, LightingProgram, or
+// ProcTexProgram (offsets >= 2112). FragmentControl is still read by the
+// backend ROP/alpha-test path and must always be populated.
 inline constexpr uint64_t kSm3dlPicaProgramUnusedRevision = 1ULL << 62U;
 
 struct Sm3dlPicaGeneratedFragmentShader {

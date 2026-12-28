@@ -6,6 +6,8 @@
 #include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/gfx_deko3d_pica_plan.h"
 #include "fast/backends/pica_ab_cycle.h"
+#include "fast/sm3dl/pica_etc1_transcode.h"
+#include "fast/sm3dl/pica_ui_upscale.h"
 #include "fast/sm3dl/scene_presentation_policy.h"
 #include "fast/backends/gfx_deko3d_programs.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
@@ -7328,6 +7330,8 @@ int main() {
                 12288U, 48U, "kScanoutSmaaBlendFragmentDksh limits");
       checkDksh(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh, sizeof(Fast::Deko3d::kScanoutXbrzFreescaleFragmentDksh),
                 65536U, 96U, "kScanoutXbrzFreescaleFragmentDksh limits");
+      checkDksh(Fast::Deko3d::kScanoutArtUpscaleFragmentDksh, sizeof(Fast::Deko3d::kScanoutArtUpscaleFragmentDksh),
+                16384U, 64U, "kScanoutArtUpscaleFragmentDksh limits");
 
       // Wave 3 Part A: PlanPicaBlockCompressedMips & IsBlockCompressed4x4DkFormat GOB-height guard.
       {
@@ -8339,6 +8343,177 @@ int main() {
                     budget.TryConsume(job256WithMips) &&
                     !budget.TryConsume(job256WithMips),
                 "mip-pyramid accounting caps 4x 256x256 mipmapped burst to 3/frame on handheld instead of 4");
+      }
+
+      // Wave 22-BumpDrsArtEtc2: bump/HILO8 upscaler exclusion, visible-frame
+      // vs hidden-transition ScaleForce static throttling, and Deko3D ETC2 policy.
+      {
+        using Fast::Deko3d::ComputePicaBumpTextureSlotMask;
+        using Fast::Deko3d::IsPicaScaleForceNonColorDataFormat;
+        using Fast::Deko3d::PicaScaleForceFrameBudget;
+        using Fast::Deko3d::kPicaScaleForceMaxPassesBlackout;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsBlackoutDocked;
+        using Fast::Deko3d::kPicaScaleForceMaxPixelsBlackoutHandheld;
+        using Fast::Deko3d::kPicaScaleForceVisibleStaticMaxPasses;
+        using Fast::Deko3d::kPicaScaleForceVisibleStaticMaxPixels;
+
+        // 1. Bump-map and HILO8 (format 6) exclusion across ScaleForce & CPU upscalers.
+        Require(IsPicaScaleForceNonColorDataFormat(6U) &&
+                    !IsPicaScaleForceNonColorDataFormat(0U) &&
+                    !IsPicaScaleForceNonColorDataFormat(5U) &&
+                    !IsPicaScaleForceNonColorDataFormat(12U) &&
+                    !IsPicaScaleForceNonColorDataFormat(13U),
+                "IsPicaScaleForceNonColorDataFormat identifies HILO8 (format 6) only");
+
+        Require(!ShouldGpuScaleForceTexture(
+                    /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 128U, 128U,
+                    /*hasReplacement=*/false, 0U, 0U, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/6U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false) &&
+                    !ShouldGpuScaleForceTexture(
+                        /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 128U, 128U,
+                        /*hasReplacement=*/true, 128U, 128U, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/6U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false) &&
+                    !ShouldGpuScaleForceTexture(
+                        /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                        /*hasReplacement=*/false, 0U, 0U, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/6U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false),
+                "ShouldGpuScaleForceTexture excludes HILO8 native, 1.0x replacement, and 2D textures");
+
+        Require(!ShouldGpuScaleForceTexture(
+                    /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 128U, 128U,
+                    /*hasReplacement=*/false, 0U, 0U, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/0U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/true) &&
+                    !ShouldGpuScaleForceTexture(
+                        /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 128U, 128U,
+                        /*hasReplacement=*/true, 128U, 128U, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/12U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/true) &&
+                    ShouldGpuScaleForceTexture(
+                        /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 128U, 128U,
+                        /*hasReplacement=*/false, 0U, 0U, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/12U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false),
+                "ShouldGpuScaleForceTexture excludes bump-mapped color textures (native & 1.0x pack) while keeping non-bump color textures");
+
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/6U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false) &&
+                    !ShouldUseSmooth2dArtworkScaleForce(
+                        /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                        /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/true) &&
+                    ShouldUseSmooth2dArtworkScaleForce(
+                        /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                        /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                        /*isDynamic=*/false, /*nativeMipLevels=*/1U, /*isBumpMap=*/false),
+                "ShouldUseSmooth2dArtworkScaleForce excludes HILO8 and bump maps");
+
+        Fast::Renderer3ds::PicaFragmentFeatureView bumpFeatures{};
+        Require(ComputePicaBumpTextureSlotMask(bumpFeatures) == 0U,
+                "ComputePicaBumpTextureSlotMask returns 0 when lighting is disabled");
+        bumpFeatures.FragmentLightingEnabled = true;
+        bumpFeatures.FragmentLighting.SchemaVersion =
+            Fast::Renderer3ds::kPicaFragmentLightingLayoutSchemaVersion;
+        bumpFeatures.FragmentLighting.BumpMode = Fast::Renderer3ds::PicaFragmentLightingBumpMode::None;
+        bumpFeatures.FragmentLighting.BumpTextureUnit = 1U;
+        Require(ComputePicaBumpTextureSlotMask(bumpFeatures) == 0U,
+                "ComputePicaBumpTextureSlotMask returns 0 when BumpMode is None");
+        bumpFeatures.FragmentLighting.BumpMode = Fast::Renderer3ds::PicaFragmentLightingBumpMode::NormalMap;
+        Require(ComputePicaBumpTextureSlotMask(bumpFeatures) == 0x02U,
+                "ComputePicaBumpTextureSlotMask sets slot 1 bit for NormalMap on unit 1");
+        bumpFeatures.FragmentLighting.BumpMode = Fast::Renderer3ds::PicaFragmentLightingBumpMode::TangentMap;
+        bumpFeatures.FragmentLighting.BumpTextureUnit = 2U;
+        Require(ComputePicaBumpTextureSlotMask(bumpFeatures) == 0x04U,
+                "ComputePicaBumpTextureSlotMask sets slot 2 bit for TangentMap on unit 2");
+        bumpFeatures.FragmentLighting.BumpTextureUnit = 3U;
+        Require(ComputePicaBumpTextureSlotMask(bumpFeatures) == 0U,
+                "ComputePicaBumpTextureSlotMask ignores out-of-range procedural unit 3");
+
+        Require(Fast::Sm3dl::PicaUiUpscaleFactor(128U, 128U, 1U, 6U) == 1U &&
+                    Fast::Sm3dl::PicaUiUpscaleFactor(128U, 128U, 1U, 0U) == 4U &&
+                    Fast::Sm3dl::PicaWorldUpscaleFactor(128U, 128U, 1U, 6U) == 1U &&
+                    Fast::Sm3dl::PicaWorldUpscaleFactor(128U, 128U, 1U, 0U) == 4U,
+                "PicaUiUpscaleFactor and PicaWorldUpscaleFactor return 1x for HILO8 (format 6)");
+
+        // 2. Visible-frame vs hidden-transition ScaleForce static-world budget throttling.
+        PicaScaleForceFrameBudget visHh{};
+        visHh.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+        Require(!visHh.HiddenTransition() &&
+                    visHh.MaxStaticWorldPasses() == kPicaScaleForceVisibleStaticMaxPasses &&
+                    visHh.MaxStaticWorldPasses() == 2U &&
+                    visHh.MaxStaticWorldPixels() == kPicaScaleForceVisibleStaticMaxPixels &&
+                    visHh.MaxStaticWorldPixels() == 256ULL * 1024ULL,
+                "visible handheld ScaleForce static budget caps at 2 passes and 256 Kpx");
+        const uint64_t static256Mips = (256ULL * 256ULL) + ComputePicaScaleForceMipPyramidPixels(256U, 256U, 4U);
+        const uint64_t static128Mips = (128ULL * 128ULL) + ComputePicaScaleForceMipPyramidPixels(128U, 128U, 3U);
+        Require(visHh.TryConsumeStaticWorld(static256Mips) &&
+                    visHh.TryConsumeStaticWorld(static256Mips) &&
+                    !visHh.TryConsumeStaticWorld(static128Mips) &&
+                    visHh.UsedStaticWorldPasses() == 2U,
+                "visible handheld static world burst caps at 2 textures per frame");
+        // Smooth 2D artwork panels stay responsive even after static-world pass cap is reached.
+        Require(visHh.TryConsume(64ULL * 1024ULL) && visHh.UsedPasses() == 3U,
+                "smooth 2D artwork ScaleForce stays responsive after static world pass cap");
+
+        PicaScaleForceFrameBudget visDocked{};
+        visDocked.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
+        Require(!visDocked.HiddenTransition() &&
+                    visDocked.MaxStaticWorldPasses() == 2U &&
+                    visDocked.MaxStaticWorldPixels() == 256ULL * 1024ULL &&
+                    visDocked.MaxPixels() == 384ULL * 1024ULL,
+                "visible docked keeps tight 2-pass / 256 Kpx static world cap while preserving 384 Kpx total budget");
+        const uint64_t static512Mips = (512ULL * 512ULL) + ComputePicaScaleForceMipPyramidPixels(512U, 512U, 5U);
+        Require(visDocked.TryConsumeStaticWorld(static512Mips) &&
+                    !visDocked.TryConsumeStaticWorld(static128Mips) &&
+                    visDocked.UsedStaticWorldPasses() == 1U,
+                "single 512x512 mipmapped static world texture consumes visible static budget without stacking");
+
+        visDocked.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/false);
+        Require(visDocked.TryConsumeStaticWorld(static128Mips) &&
+                    visDocked.TryConsumeStaticWorld(static128Mips) &&
+                    !visDocked.TryConsumeStaticWorld(static128Mips) &&
+                    visDocked.TryConsume(128ULL * 1024ULL),
+                "visible docked caps small static world textures at 2/frame while keeping smooth 2D/dynamic responsive");
+
+        PicaScaleForceFrameBudget hiddenHh{};
+        hiddenHh.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/true);
+        Require(hiddenHh.HiddenTransition() &&
+                    hiddenHh.MaxStaticWorldPasses() == kPicaScaleForceMaxPassesBlackout &&
+                    hiddenHh.MaxStaticWorldPixels() == kPicaScaleForceMaxPixelsBlackoutHandheld,
+                "hidden transition handheld restores full blackout static pass/pixel budget");
+        for (uint32_t i = 0U; i < kPicaScaleForceMaxPassesBlackout; ++i) {
+          Require(hiddenHh.TryConsumeStaticWorld(static128Mips),
+                  "hidden transition drains full 8-pass static world burst per frame");
+        }
+        Require(!hiddenHh.TryConsumeStaticWorld(static128Mips),
+                "hidden transition stops cleanly at blackout pass cap");
+
+        PicaScaleForceFrameBudget hiddenDocked{};
+        hiddenDocked.BeginFrame(/*docked=*/true, /*opaqueBlackout=*/true);
+        Require(hiddenDocked.HiddenTransition() &&
+                    hiddenDocked.MaxStaticWorldPasses() == kPicaScaleForceMaxPassesBlackout &&
+                    hiddenDocked.MaxStaticWorldPixels() == kPicaScaleForceMaxPixelsBlackoutDocked,
+                "hidden transition docked restores full 8-pass / 512 Kpx static budget");
+
+        // 3. Deko3D hardware RGB_ETC2 policy: default ON, config/deko3d_etc2 & config/gl_etc2 overrides.
+        Require(Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(false, "", false, ""),
+                "Deko3D ETC2 defaults ON when no override config is present");
+        Require(!Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "0", false, "") &&
+                    !Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "  0\n", false, "") &&
+                    !Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "false", false, ""),
+                "config/deko3d_etc2=0 disables Deko3D ETC2");
+        Require(Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "1", false, "") &&
+                    Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "", false, ""),
+                "config/deko3d_etc2=1 or empty enables Deko3D ETC2");
+        Require(!Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(false, "", true, "0") &&
+                    Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(false, "", true, "1"),
+                "config/gl_etc2=0 disables Deko3D ETC2 when deko3d_etc2 is absent");
+        Require(Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "1", true, "0") &&
+                    !Fast::Sm3dl::ResolvePicaDeko3dEtc2Enabled(true, "0", true, "1"),
+                "config/deko3d_etc2 takes precedence over config/gl_etc2");
+        if (std::getenv("SM3DL_DEKO3D_ETC2") == nullptr && std::getenv("SM3DL_GL_ETC2") == nullptr) {
+          Require(Fast::Sm3dl::PicaDeko3dEtc2Enabled() && !Fast::Sm3dl::PicaEtc2UploadEnabled(),
+                  "PicaDeko3dEtc2Enabled defaults true while legacy OpenGL PicaEtc2UploadEnabled defaults false");
+        }
       }
     }
   }

@@ -472,6 +472,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         if (Deferred == nullptr && !other.HasUninitializedLightBinding()) {
             SharedVertexShaderSource = other.SharedVertexShaderSource;
             SharedFallbackVertexShaderSource = other.SharedFallbackVertexShaderSource;
+            SharedPositionOnlyVertexShaderSource =
+                other.SharedPositionOnlyVertexShaderSource;
             SharedFragmentShaderSource = other.SharedFragmentShaderSource;
             SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
             SharedIndexBytes = other.SharedIndexBytes;
@@ -530,6 +532,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         VertexFloatUniformNonZeroPageMask = 0x00FFFFFFU;
         SharedVertexShaderSource = other.SharedVertexShaderSource;
         SharedFallbackVertexShaderSource = other.SharedFallbackVertexShaderSource;
+        SharedPositionOnlyVertexShaderSource =
+            other.SharedPositionOnlyVertexShaderSource;
         SharedFragmentShaderSource = other.SharedFragmentShaderSource;
         SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
         SharedIndexBytes = other.SharedIndexBytes;
@@ -593,6 +597,8 @@ struct Sm3dlPicaVulkanDrawPlan {
             SharedVertexShaderSource = std::move(other.SharedVertexShaderSource);
             SharedFallbackVertexShaderSource =
                 std::move(other.SharedFallbackVertexShaderSource);
+            SharedPositionOnlyVertexShaderSource =
+                std::move(other.SharedPositionOnlyVertexShaderSource);
             SharedFragmentShaderSource =
                 std::move(other.SharedFragmentShaderSource);
             UberFragmentShader = other.UberFragmentShader;
@@ -670,6 +676,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         SharedVertexShaderSource = std::move(other.SharedVertexShaderSource);
         SharedFallbackVertexShaderSource =
             std::move(other.SharedFallbackVertexShaderSource);
+        SharedPositionOnlyVertexShaderSource =
+            std::move(other.SharedPositionOnlyVertexShaderSource);
         SharedFragmentShaderSource =
             std::move(other.SharedFragmentShaderSource);
         UberFragmentShader = other.UberFragmentShader;
@@ -706,6 +714,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         if (Deferred != nullptr) Deferred.reset();
         if (SharedVertexShaderSource != nullptr) SharedVertexShaderSource.reset();
         if (SharedFallbackVertexShaderSource != nullptr) SharedFallbackVertexShaderSource.reset();
+        if (SharedPositionOnlyVertexShaderSource != nullptr) SharedPositionOnlyVertexShaderSource.reset();
         if (SharedFragmentShaderSource != nullptr) SharedFragmentShaderSource.reset();
         if (SharedUberFragmentShaderSource != nullptr) SharedUberFragmentShaderSource.reset();
         if (SharedIndexBytes != nullptr) SharedIndexBytes.reset();
@@ -734,7 +743,16 @@ struct Sm3dlPicaVulkanDrawPlan {
         VertexShader.PrewarmedDkshKey = 0U;
         VertexShader.PrewarmedUsedUniformBytes = 0U;
         VertexShader.DialectFlags = 0U;
+        VertexShader.PositionOnlyStateKey = 0U;
+        VertexShader.PositionOnlyPrewarmedDkshKey = 0U;
+        VertexShader.PositionOnlyPrewarmedUsedUniformBytes = 0U;
+        VertexShader.PositionOnlyDialectFlags = 0U;
+        VertexShader.PositionOnlySourceIdentity = {};
+        VertexShader.UsedBoolMask = 0U;
+        VertexShader.UsesAddressRegister = false;
+        VertexShader.CodeWords = 0U;
         if (VertexShader.TemporalProgram != nullptr) VertexShader.TemporalProgram.reset();
+        if (VertexShader.Blueprint != nullptr) VertexShader.Blueprint.reset();
         if (!FragmentShader.Source.empty()) {
             FragmentShader.Source.clear();
             FragmentShader.Source.shrink_to_fit();
@@ -784,6 +802,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     // ReleasePayloads, and destruction.
     std::shared_ptr<const std::string> SharedVertexShaderSource;
     std::shared_ptr<const std::string> SharedFallbackVertexShaderSource;
+    std::shared_ptr<const std::string> SharedPositionOnlyVertexShaderSource;
     std::shared_ptr<const std::string> SharedFragmentShaderSource;
     std::shared_ptr<const std::string> SharedUberFragmentShaderSource;
     std::shared_ptr<const std::vector<uint8_t>> SharedIndexBytes;
@@ -873,6 +892,12 @@ struct Sm3dlPicaVulkanDrawPlan {
                  : std::string_view{};
     }
 
+    std::string_view ResolvedPositionOnlyVertexShaderSource() const {
+      return SharedPositionOnlyVertexShaderSource != nullptr
+                 ? std::string_view(*SharedPositionOnlyVertexShaderSource)
+                 : std::string_view{};
+    }
+
     std::string_view ResolvedFragmentShaderSource() const {
         return SharedFragmentShaderSource != nullptr
                    ? std::string_view(*SharedFragmentShaderSource)
@@ -917,6 +942,16 @@ struct Sm3dlPicaVulkanCachedShaderSource {
     uint32_t PrewarmedUsedUniformBytes = 0U;
     uint16_t DialectFlags = 0U;
     uint8_t PrewarmedStageFlags = 0U;
+    uint64_t PositionOnlyStateKey = 0U;
+    uint64_t PositionOnlyPrewarmedDkshKey = 0U;
+    uint32_t PositionOnlyPrewarmedUsedUniformBytes = 0U;
+    uint16_t PositionOnlyDialectFlags = 0U;
+    Sm3dl::Renderer::PicaShaderSourceIdentity PositionOnlyIdentity;
+    std::shared_ptr<const std::string> PositionOnlySource;
+    uint16_t UsedBoolMask = 0U;
+    bool UsesAddressRegister = false;
+    uint32_t CodeWords = 0U;
+    std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> Blueprint;
 };
 
 struct Sm3dlPicaVulkanVertexStructuralStateKey {
@@ -997,6 +1032,16 @@ struct Sm3dlPicaVulkanCachedVertexStructuralState {
     uint64_t PrewarmedDkshKey = 0U;
     uint32_t PrewarmedUsedUniformBytes = 0U;
     uint16_t DialectFlags = 0U;
+    uint64_t PositionOnlyStateKey = 0U;
+    uint64_t PositionOnlyPrewarmedDkshKey = 0U;
+    uint32_t PositionOnlyPrewarmedUsedUniformBytes = 0U;
+    uint16_t PositionOnlyDialectFlags = 0U;
+    Sm3dl::Renderer::PicaShaderSourceIdentity PositionOnlyIdentity;
+    std::shared_ptr<const std::string> PositionOnlySource;
+    uint16_t UsedBoolMask = 0U;
+    bool UsesAddressRegister = false;
+    uint32_t CodeWords = 0U;
+    std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> Blueprint;
 };
 
 struct Sm3dlPicaVulkanCachedUberFragment {

@@ -27,6 +27,11 @@ using nihstro::SwizzlePattern;
 
 constexpr u32 PROGRAM_END = MAX_PROGRAM_CODE_LENGTH;
 
+constexpr bool EvalSpecializedBool(u16 mask, u32 index, bool invert_test) noexcept {
+    const bool bit_set = (index < 16U) && (((mask >> index) & 1U) != 0U);
+    return invert_test ? !bit_set : bit_set;
+}
+
 class DecompileFail : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -60,8 +65,9 @@ struct Subroutine {
 /// Analyzes shader code and produces a set of subroutines.
 class ControlFlowAnalyzer {
 public:
-    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset)
-        : program_code(program_code) {
+    ControlFlowAnalyzer(const ProgramCode& program_code, u32 main_offset,
+                        std::optional<u16> specialized_bool_mask = std::nullopt)
+        : program_code(program_code), specialized_bool_mask(specialized_bool_mask) {
 
         // Recursively finds all subroutines.
         const Subroutine& program_main = AddSubroutine(main_offset, PROGRAM_END);
@@ -75,6 +81,7 @@ public:
 
 private:
     const ProgramCode& program_code;
+    const std::optional<u16> specialized_bool_mask;
     std::set<Subroutine> subroutines;
     std::map<std::pair<u32, u32>, ExitMethod> exit_method_map;
 
@@ -141,6 +148,16 @@ private:
             }
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
+                if (instr.opcode.Value() == OpCode::Id::JMPU &&
+                    specialized_bool_mask.has_value()) {
+                    const bool invert_test = (instr.flow_control.num_instructions & 1) != 0;
+                    if (EvalSpecializedBool(*specialized_bool_mask,
+                                            instr.flow_control.bool_uniform_id, invert_test)) {
+                        labels.insert(instr.flow_control.dest_offset);
+                        return exit_method = Scan(instr.flow_control.dest_offset, end, labels);
+                    }
+                    break;
+                }
                 labels.insert(instr.flow_control.dest_offset);
                 ExitMethod no_jmp = Scan(offset + 1, end, labels);
                 ExitMethod jmp = Scan(instr.flow_control.dest_offset, end, labels);
@@ -164,6 +181,20 @@ private:
             }
             case OpCode::Id::CALLC:
             case OpCode::Id::CALLU: {
+                if (instr.opcode.Value() == OpCode::Id::CALLU &&
+                    specialized_bool_mask.has_value()) {
+                    if (!EvalSpecializedBool(*specialized_bool_mask,
+                                             instr.flow_control.bool_uniform_id, false)) {
+                        break;
+                    }
+                    auto& call = AddSubroutine(instr.flow_control.dest_offset,
+                                               instr.flow_control.dest_offset +
+                                                   instr.flow_control.num_instructions);
+                    if (call.exit_method == ExitMethod::AlwaysEnd)
+                        return exit_method = ExitMethod::AlwaysEnd;
+                    ExitMethod after_call = Scan(offset + 1, end, labels);
+                    return exit_method = SeriesExit(call.exit_method, after_call);
+                }
                 auto& call = AddSubroutine(instr.flow_control.dest_offset,
                                            instr.flow_control.dest_offset +
                                                instr.flow_control.num_instructions);
@@ -173,6 +204,27 @@ private:
             }
             case OpCode::Id::IFU:
             case OpCode::Id::IFC: {
+                if (instr.opcode.Value() == OpCode::Id::IFU &&
+                    specialized_bool_mask.has_value()) {
+                    const u32 else_offset = instr.flow_control.dest_offset;
+                    const u32 endif_offset = else_offset + instr.flow_control.num_instructions;
+                    if (EvalSpecializedBool(*specialized_bool_mask,
+                                            instr.flow_control.bool_uniform_id, false)) {
+                        auto& if_sub = AddSubroutine(offset + 1, else_offset);
+                        if (if_sub.exit_method == ExitMethod::AlwaysEnd)
+                            return exit_method = ExitMethod::AlwaysEnd;
+                        ExitMethod after_call = Scan(endif_offset, end, labels);
+                        return exit_method = SeriesExit(if_sub.exit_method, after_call);
+                    }
+                    if (instr.flow_control.num_instructions != 0) {
+                        auto& else_sub = AddSubroutine(else_offset, endif_offset);
+                        if (else_sub.exit_method == ExitMethod::AlwaysEnd)
+                            return exit_method = ExitMethod::AlwaysEnd;
+                        ExitMethod after_call = Scan(endif_offset, end, labels);
+                        return exit_method = SeriesExit(else_sub.exit_method, after_call);
+                    }
+                    return exit_method = Scan(else_offset, end, labels);
+                }
                 auto& if_sub = AddSubroutine(offset + 1, instr.flow_control.dest_offset);
                 ExitMethod else_method;
                 if (instr.flow_control.num_instructions != 0) {
@@ -270,10 +322,11 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul)
+                  bool sanitize_mul, std::optional<u16> specialized_bool_mask = std::nullopt)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
+          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul),
+          specialized_bool_mask(specialized_bool_mask) {
 
         if (sanitize_mul) {
             AnalyzeMayBeInf();
@@ -524,6 +577,24 @@ private:
                     }
                     if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
                         const u32 target = instr.flow_control.dest_offset.Value();
+                        if (op == OpCode::Id::JMPU && specialized_bool_mask.has_value()) {
+                            const bool invert_test = (instr.flow_control.num_instructions & 1) != 0;
+                            if (EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id,
+                                                    invert_test)) {
+                                if (target < PROGRAM_END) {
+                                    changed |= pc_inf_state[target].Merge(cur);
+                                }
+                            } else {
+                                if (pc + 1 < limit) {
+                                    changed |= pc_inf_state[pc + 1].Merge(cur);
+                                } else {
+                                    changed |= sub_out[key].Merge(cur);
+                                }
+                            }
+                            ++pc;
+                            continue;
+                        }
                         if (target < PROGRAM_END) {
                             changed |= pc_inf_state[target].Merge(cur);
                         }
@@ -536,18 +607,37 @@ private:
                         continue;
                     }
                     if (op == OpCode::Id::CALL || op == OpCode::Id::CALLC || op == OpCode::Id::CALLU) {
+                        bool unconditional_call = (op == OpCode::Id::CALL);
+                        if (op == OpCode::Id::CALLU && specialized_bool_mask.has_value()) {
+                            if (!EvalSpecializedBool(*specialized_bool_mask,
+                                                     instr.flow_control.bool_uniform_id, false)) {
+                                if (pc + 1 < limit) {
+                                    changed |= pc_inf_state[pc + 1].Merge(cur);
+                                } else {
+                                    changed |= sub_out[key].Merge(cur);
+                                }
+                                ++pc;
+                                continue;
+                            }
+                            unconditional_call = true;
+                        }
                         const u32 cb = instr.flow_control.dest_offset.Value();
                         const u32 ce = cb + instr.flow_control.num_instructions.Value();
+                        const auto* callee = FindSubroutine(cb, ce);
+                        if (callee == nullptr) {
+                            ++pc;
+                            continue;
+                        }
                         const auto ckey = std::make_pair(cb, ce);
                         const auto [cit, cinserted] = sub_in.try_emplace(ckey, cur);
                         changed |= cinserted || cit->second.Merge(cur);
-                        const auto& callee = GetSubroutine(cb, ce);
                         InfState after = sub_out[ckey];
-                        if (op != OpCode::Id::CALL) {
+                        if (!unconditional_call) {
                             after.Merge(cur);
                         }
-                        if (op == OpCode::Id::CALL && callee.exit_method == ExitMethod::AlwaysEnd) {
-                            break;
+                        if (unconditional_call && callee->exit_method == ExitMethod::AlwaysEnd) {
+                            ++pc;
+                            continue;
                         }
                         if (pc + 1 < limit) {
                             changed |= pc_inf_state[pc + 1].Merge(after);
@@ -561,30 +651,77 @@ private:
                         const u32 if_b = pc + 1;
                         const u32 else_b = instr.flow_control.dest_offset.Value();
                         const u32 endif_b = else_b + instr.flow_control.num_instructions.Value();
+                        if (op == OpCode::Id::IFU && specialized_bool_mask.has_value()) {
+                            if (EvalSpecializedBool(*specialized_bool_mask,
+                                                    instr.flow_control.bool_uniform_id, false)) {
+                                const auto* if_sub = FindSubroutine(if_b, else_b);
+                                if (if_sub != nullptr) {
+                                    const auto tkey = std::make_pair(if_b, else_b);
+                                    const auto [tit, tinserted] = sub_in.try_emplace(tkey, cur);
+                                    changed |= tinserted || tit->second.Merge(cur);
+                                    if (if_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                        if (endif_b < limit) {
+                                            changed |= pc_inf_state[endif_b].Merge(sub_out[tkey]);
+                                        } else {
+                                            changed |= sub_out[key].Merge(sub_out[tkey]);
+                                        }
+                                    }
+                                }
+                            } else if (instr.flow_control.num_instructions != 0) {
+                                const auto* else_sub = FindSubroutine(else_b, endif_b);
+                                if (else_sub != nullptr) {
+                                    const auto ekey = std::make_pair(else_b, endif_b);
+                                    const auto [eit, einserted] = sub_in.try_emplace(ekey, cur);
+                                    changed |= einserted || eit->second.Merge(cur);
+                                    if (else_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                        if (endif_b < limit) {
+                                            changed |= pc_inf_state[endif_b].Merge(sub_out[ekey]);
+                                        } else {
+                                            changed |= sub_out[key].Merge(sub_out[ekey]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (endif_b < limit) {
+                                    changed |= pc_inf_state[endif_b].Merge(cur);
+                                } else {
+                                    changed |= sub_out[key].Merge(cur);
+                                }
+                            }
+                            pc = endif_b;
+                            continue;
+                        }
+                        const auto* if_sub = FindSubroutine(if_b, else_b);
+                        if (if_sub == nullptr) {
+                            pc = endif_b;
+                            continue;
+                        }
                         const auto tkey = std::make_pair(if_b, else_b);
                         const auto [tit, tinserted] = sub_in.try_emplace(tkey, cur);
                         changed |= tinserted || tit->second.Merge(cur);
-                        const auto& if_sub = GetSubroutine(if_b, else_b);
                         InfState after{};
-                        if (if_sub.exit_method != ExitMethod::AlwaysEnd) {
+                        if (if_sub->exit_method != ExitMethod::AlwaysEnd) {
                             after.Merge(sub_out[tkey]);
                         }
-                        bool both_end = (if_sub.exit_method == ExitMethod::AlwaysEnd);
+                        bool both_end = (if_sub->exit_method == ExitMethod::AlwaysEnd);
                         if (instr.flow_control.num_instructions != 0) {
-                            const auto ekey = std::make_pair(else_b, endif_b);
-                            const auto [eit, einserted] = sub_in.try_emplace(ekey, cur);
-                            changed |= einserted || eit->second.Merge(cur);
-                            const auto& else_sub = GetSubroutine(else_b, endif_b);
-                            if (else_sub.exit_method != ExitMethod::AlwaysEnd) {
-                                after.Merge(sub_out[ekey]);
-                                both_end = false;
+                            const auto* else_sub = FindSubroutine(else_b, endif_b);
+                            if (else_sub != nullptr) {
+                                const auto ekey = std::make_pair(else_b, endif_b);
+                                const auto [eit, einserted] = sub_in.try_emplace(ekey, cur);
+                                changed |= einserted || eit->second.Merge(cur);
+                                if (else_sub->exit_method != ExitMethod::AlwaysEnd) {
+                                    after.Merge(sub_out[ekey]);
+                                    both_end = false;
+                                }
                             }
                         } else {
                             after.Merge(cur);
                             both_end = false;
                         }
                         if (both_end) {
-                            break;
+                            pc = endif_b;
+                            continue;
                         }
                         if (endif_b < limit) {
                             changed |= pc_inf_state[endif_b].Merge(after);
@@ -597,11 +734,15 @@ private:
                     if (op == OpCode::Id::LOOP) {
                         const u32 lb = pc + 1;
                         const u32 le = instr.flow_control.dest_offset.Value() + 1;
+                        const auto* loop_sub = FindSubroutine(lb, le);
+                        if (loop_sub == nullptr) {
+                            pc = le;
+                            continue;
+                        }
                         const auto lkey = std::make_pair(lb, le);
                         const auto [lit, linserted] = sub_in.try_emplace(lkey, cur);
                         changed |= linserted || lit->second.Merge(cur);
-                        const auto& loop_sub = GetSubroutine(lb, le);
-                        if (loop_sub.exit_method != ExitMethod::AlwaysEnd) {
+                        if (loop_sub->exit_method != ExitMethod::AlwaysEnd) {
                             // Loop body output feeds back into next iteration AND loop exit
                             changed |= sub_in[lkey].Merge(sub_out[lkey]);
                             if (le < limit) {
@@ -610,7 +751,8 @@ private:
                                 changed |= sub_out[key].Merge(sub_out[lkey]);
                             }
                         } else {
-                            break;
+                            pc = le;
+                            continue;
                         }
                         pc = le;
                         continue;
@@ -641,6 +783,13 @@ private:
             const Instruction instr = {program_code[pc]};
             const OpCode::Id op = instr.opcode.Value();
             if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
+                if (op == OpCode::Id::JMPU && specialized_bool_mask.has_value()) {
+                    const bool invert_test = (instr.flow_control.num_instructions & 1) != 0;
+                    if (!EvalSpecializedBool(*specialized_bool_mask,
+                                             instr.flow_control.bool_uniform_id, invert_test)) {
+                        continue;
+                    }
+                }
                 const u32 dest = instr.flow_control.dest_offset.Value();
                 if (dest <= pc || dest > end) {
                     return false;
@@ -662,6 +811,11 @@ private:
         }
         return true;
     }
+    const Subroutine* FindSubroutine(u32 begin, u32 end) const {
+        auto iter = subroutines.find(Subroutine{begin, end});
+        return iter != subroutines.end() ? &*iter : nullptr;
+    }
+
     /// Gets the Subroutine object corresponding to the specified address.
     const Subroutine& GetSubroutine(u32 begin, u32 end) const {
         auto iter = subroutines.find(Subroutine{begin, end});
@@ -749,6 +903,10 @@ private:
 
     /// Generates code representing a bool uniform
     std::string GetUniformBool(u32 index, bool invert_test = false) const {
+        if (specialized_bool_mask.has_value()) {
+            return EvalSpecializedBool(*specialized_bool_mask, index, invert_test) ? "true"
+                                                                                   : "false";
+        }
         return fmt::format("(uniforms.b & {}u) {} 0u", 1 << index, invert_test ? "==" : "!=");
     }
 
@@ -1108,6 +1266,17 @@ private:
 
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
+                if (instr.opcode.Value() == OpCode::Id::JMPU &&
+                    specialized_bool_mask.has_value()) {
+                    const bool invert_test = (instr.flow_control.num_instructions & 1) != 0;
+                    if (EvalSpecializedBool(*specialized_bool_mask,
+                                            instr.flow_control.bool_uniform_id, invert_test)) {
+                        shader.AddLine("{{ jmp_to = {}u; break; }}",
+                                       instr.flow_control.dest_offset.Value());
+                        offset = PROGRAM_END - 1;
+                    }
+                    break;
+                }
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::JMPC) {
                     condition = EvaluateCondition(instr.flow_control);
@@ -1129,11 +1298,20 @@ private:
             case OpCode::Id::CALL:
             case OpCode::Id::CALLC:
             case OpCode::Id::CALLU: {
+                bool unconditional_call = (instr.opcode.Value() == OpCode::Id::CALL);
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::CALLC) {
                     condition = EvaluateCondition(instr.flow_control);
                 } else if (instr.opcode.Value() == OpCode::Id::CALLU) {
-                    condition = GetUniformBool(instr.flow_control.bool_uniform_id);
+                    if (specialized_bool_mask.has_value()) {
+                        if (!EvalSpecializedBool(*specialized_bool_mask,
+                                                 instr.flow_control.bool_uniform_id, false)) {
+                            break;
+                        }
+                        unconditional_call = true;
+                    } else {
+                        condition = GetUniformBool(instr.flow_control.bool_uniform_id);
+                    }
                 }
 
                 if (condition.empty()) {
@@ -1148,8 +1326,7 @@ private:
                                                    instr.flow_control.num_instructions);
 
                 CallSubroutine(call_sub);
-                if (instr.opcode.Value() == OpCode::Id::CALL &&
-                    call_sub.exit_method == ExitMethod::AlwaysEnd) {
+                if (unconditional_call && call_sub.exit_method == ExitMethod::AlwaysEnd) {
                     offset = PROGRAM_END - 1;
                 }
 
@@ -1164,17 +1341,37 @@ private:
 
             case OpCode::Id::IFC:
             case OpCode::Id::IFU: {
+                const u32 if_offset = offset + 1;
+                const u32 else_offset = instr.flow_control.dest_offset;
+                const u32 endif_offset =
+                    instr.flow_control.dest_offset + instr.flow_control.num_instructions;
+
+                if (instr.opcode.Value() == OpCode::Id::IFU &&
+                    specialized_bool_mask.has_value()) {
+                    if (EvalSpecializedBool(*specialized_bool_mask,
+                                            instr.flow_control.bool_uniform_id, false)) {
+                        auto& if_sub = GetSubroutine(if_offset, else_offset);
+                        CallSubroutine(if_sub);
+                        offset = (if_sub.exit_method == ExitMethod::AlwaysEnd) ? (PROGRAM_END - 1)
+                                                                               : (endif_offset - 1);
+                    } else if (instr.flow_control.num_instructions != 0) {
+                        auto& else_sub = GetSubroutine(else_offset, endif_offset);
+                        CallSubroutine(else_sub);
+                        offset = (else_sub.exit_method == ExitMethod::AlwaysEnd)
+                                     ? (PROGRAM_END - 1)
+                                     : (endif_offset - 1);
+                    } else {
+                        offset = endif_offset - 1;
+                    }
+                    break;
+                }
+
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::IFC) {
                     condition = EvaluateCondition(instr.flow_control);
                 } else {
                     condition = GetUniformBool(instr.flow_control.bool_uniform_id);
                 }
-
-                const u32 if_offset = offset + 1;
-                const u32 else_offset = instr.flow_control.dest_offset;
-                const u32 endif_offset =
-                    instr.flow_control.dest_offset + instr.flow_control.num_instructions;
 
                 shader.AddLine("if ({}) {{", condition);
                 ++shader.scope;
@@ -1288,6 +1485,16 @@ private:
                 if (op == OpCode::Id::JMPC || op == OpCode::Id::JMPU) {
                     offset_reg_cache.clear();
                     shader.AddLine("// {}: {}", pc, instr.opcode.Value().GetInfo().name);
+                    if (op == OpCode::Id::JMPU && specialized_bool_mask.has_value()) {
+                        const bool invert_test = (instr.flow_control.num_instructions & 1) != 0;
+                        if (EvalSpecializedBool(*specialized_bool_mask,
+                                                instr.flow_control.bool_uniform_id, invert_test)) {
+                            shader.AddLine("jmp_to = {}u;", instr.flow_control.dest_offset.Value());
+                            break;
+                        }
+                        ++pc;
+                        continue;
+                    }
                     std::string condition;
                     if (op == OpCode::Id::JMPC) {
                         condition = EvaluateCondition(instr.flow_control);
@@ -1424,6 +1631,7 @@ private:
     const RegGetter& inputreg_getter;
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
+    const std::optional<u16> specialized_bool_mask;
     std::array<InfState, PROGRAM_END> pc_inf_state{};
     std::map<std::pair<u32, u32>, std::string> offset_reg_cache;
 
@@ -1432,12 +1640,15 @@ private:
 
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
-                             const RegGetter& outputreg_getter, bool sanitize_mul) {
+                             const RegGetter& outputreg_getter, bool sanitize_mul,
+                             std::optional<u16> specialized_bool_mask) {
 
     try {
-        auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
+        auto subroutines =
+            ControlFlowAnalyzer(program_code, main_offset, specialized_bool_mask).MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
-                                inputreg_getter, outputreg_getter, sanitize_mul);
+                                inputreg_getter, outputreg_getter, sanitize_mul,
+                                specialized_bool_mask);
         return generator.MoveShaderCode();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());

@@ -4,16 +4,19 @@
 #include "starboard_title_identity.h"
 #include "sm3dl_native_vertex_binaries.h"
 
+#include "fast/backends/gfx_deko3d_shader_pack.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 
 namespace Sm3dlNativeGame {
 std::span<const Fast::Renderer3ds::PicaVertexArtifact> NativePicaVertexProgramFamily() {
@@ -382,6 +385,77 @@ struct PackedFragmentSlot {
     uint64_t Generation = 0U;
 };
 
+struct VertexSpecTrackerKey {
+    uint64_t BaseStateKey = 0U;
+    uint16_t BaseDialectFlags = 0U;
+
+    bool operator==(const VertexSpecTrackerKey&) const = default;
+};
+
+struct VertexSpecTrackerKeyHash {
+    size_t operator()(const VertexSpecTrackerKey& k) const noexcept {
+        uint64_t v = k.BaseStateKey ^ (static_cast<uint64_t>(k.BaseDialectFlags) << 48U);
+        v *= 0x9E3779B97F4A7C15ULL;
+        return static_cast<size_t>(v ^ (v >> 32U));
+    }
+};
+
+struct VertexSpecTracker {
+    static constexpr uint32_t kMinStabilityHits = 4U;
+    static constexpr size_t kMaxMasksPerVs = 16U;
+
+    struct MaskSlot {
+        uint16_t EffectiveMask = 0U;
+        uint32_t HitCount = 0U;
+        // [0] = full color VS, [1] = position-only VS.
+        bool Resolved[2] = {false, false};
+        uint64_t StateKey[2] = {0U, 0U};
+        uint16_t DialectFlags[2] = {0U, 0U};
+        uint64_t PrewarmedDkshKey[2] = {0U, 0U};
+        uint32_t PrewarmedUsedUniformBytes[2] = {0U, 0U};
+        Sm3dl::Renderer::PicaShaderSourceIdentity Identity[2]{};
+        std::shared_ptr<const std::string> Source[2];
+    };
+
+    bool PosOnlyResolved = false;
+    uint64_t PosOnlyPrewarmedDkshKey = 0U;
+    uint32_t PosOnlyPrewarmedUsedUniformBytes = 0U;
+    Sm3dl::Renderer::PicaShaderSourceIdentity PosOnlyIdentity{};
+    std::shared_ptr<const std::string> PosOnlySource;
+
+    std::array<MaskSlot, kMaxMasksPerVs> Masks{};
+    uint8_t MaskCount = 0U;
+    bool Overflowed = false;
+};
+
+struct VertexSpecializationCache {
+    static constexpr size_t kMaxTrackedVertexShaders = 256U;
+    VertexSpecTrackerKey LastKey{};
+    VertexSpecTracker* LastTracker = nullptr;
+    std::unordered_map<VertexSpecTrackerKey, VertexSpecTracker,
+                       VertexSpecTrackerKeyHash>
+        Trackers;
+
+    VertexSpecTracker& FindOrCreate(uint64_t baseStateKey,
+                                    uint16_t baseDialectFlags) {
+        const VertexSpecTrackerKey key{baseStateKey, baseDialectFlags};
+        if (LastTracker != nullptr && LastKey == key) {
+            return *LastTracker;
+        }
+        auto it = Trackers.find(key);
+        if (it == Trackers.end()) {
+            if (Trackers.size() >= kMaxTrackedVertexShaders) {
+                Trackers.clear();
+                LastTracker = nullptr;
+            }
+            it = Trackers.emplace(key, VertexSpecTracker{}).first;
+        }
+        LastKey = key;
+        LastTracker = &it->second;
+        return *LastTracker;
+    }
+};
+
 struct PackedUniformScratch {
     alignas(16) std::array<uint8_t, Fast::Sm3dl::kPicaPackedVertexUniformSize>
         Vertex{};
@@ -393,6 +467,7 @@ struct PackedUniformScratch {
     std::array<Sm3dl::Renderer::PicaVertexAttributeView, 16> Attributes{};
     std::array<Sm3dl::Renderer::PicaTextureView, 3> Textures{};
     Sm3dl::Renderer::PicaDrawView Draw{};
+    std::unique_ptr<VertexSpecializationCache> VertexSpecCache;
     const Sm3dlPicaTemporalVertexProgram* LastTemporalProgramPtr = nullptr;
     uint64_t LastTemporalProgramId = 0U;
     bool HasTemporalVertexProgram = false;
@@ -400,6 +475,13 @@ struct PackedUniformScratch {
     bool HasLightingLut = false;
     bool HasFullViewFields = false;
     bool InUse = false;
+
+    VertexSpecializationCache& EnsureVertexSpecCache() {
+        if (VertexSpecCache == nullptr) [[unlikely]] {
+            VertexSpecCache = std::make_unique<VertexSpecializationCache>();
+        }
+        return *VertexSpecCache;
+    }
 };
 
 // Shared across all WithSm3dlPicaVulkanDrawView template instantiations and
@@ -830,6 +912,251 @@ bool WithSm3dlPicaVulkanDrawView(
         plan.VertexShader.PrewarmedUsedUniformBytes;
     draw.VertexShaderDialectFlags = plan.VertexShader.DialectFlags;
     draw.FallbackVertexShaderSource = plan.ResolvedFallbackVertexShaderSource();
+    draw.FallbackVertexDkshKey = 0U;
+    draw.FallbackVertexUsedUniformBytes = 0U;
+
+    const auto alphaTest = DecodeSm3dlPicaAlphaTest(fragmentUniformState.FragmentControl[1]);
+    std::shared_ptr<const std::string> pinnedSpecializedVsSource;
+    if (minimalView && plan.VertexShader.StateKey != 0U) {
+        const auto isNoColorWrite = [&]() noexcept -> bool {
+            if ((plan.State.OutputMerger.ColorWriteMask & 0xFU) == 0U) {
+                return true;
+            }
+            const auto& om = plan.State.OutputMerger;
+            if (om.Blend.Enabled) {
+                return om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add &&
+                       om.Blend.AlphaEquation == Sm3dlPicaBlendEquation::Add &&
+                       om.Blend.SourceColor == Sm3dlPicaBlendFactor::Zero &&
+                       om.Blend.DestinationColor == Sm3dlPicaBlendFactor::One &&
+                       om.Blend.SourceAlpha == Sm3dlPicaBlendFactor::Zero &&
+                       om.Blend.DestinationAlpha == Sm3dlPicaBlendFactor::One;
+            }
+            return om.LogicOperation == Sm3dlPicaLogicOperation::NoOp;
+        };
+        const bool effectiveAlphaTest =
+            alphaTest.Enabled &&
+            SameValueEnum<Sm3dl::Renderer::PicaCompareFunction>(alphaTest.Compare) !=
+                Sm3dl::Renderer::PicaCompareFunction::Always;
+        const auto isPlainNoSideEffectFragment = [&]() noexcept -> bool {
+            constexpr uint8_t kPlainMask =
+                Fast::Deko3d::kShaderStageFlagPlainNoSideEffect;
+            if ((plan.FragmentShader.PrewarmedStageFlags & kPlainMask) == kPlainMask) {
+                return true;
+            }
+            if (plan.FragmentShader.PrewarmedStageFlags != 0U) {
+                return false;
+            }
+            const std::string_view fragSrc = plan.ResolvedFragmentShaderSource();
+            if (fragSrc.empty()) {
+                return false;
+            }
+            return (Fast::Deko3d::ComputeCanonicalShaderStageFlags(
+                        Fast::Deko3d::ShaderStage::Fragment, fragSrc) &
+                    kPlainMask) == kPlainMask;
+        };
+        const bool positionOnlyEligible =
+            plainDepthOnly ||
+            (isNoColorWrite() && !effectiveAlphaTest && isPlainNoSideEffectFragment());
+        const auto* blueprint = plan.VertexShader.Blueprint.get();
+        const uint16_t usedBoolMask = plan.VertexShader.UsedBoolMask;
+        const bool boolSpecEligible =
+            blueprint != nullptr && usedBoolMask != 0U &&
+            (positionOnlyEligible || plan.VertexShader.CodeWords >= 96U ||
+             plan.VertexShader.UsesAddressRegister ||
+             std::popcount(usedBoolMask) >= 2);
+        const auto setFallbackToNormal = [&](bool preferWarmPosOnly) noexcept {
+            if (preferWarmPosOnly &&
+                plan.VertexShader.PositionOnlyPrewarmedDkshKey != 0U) {
+                draw.FallbackVertexDkshKey =
+                    plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                draw.FallbackVertexUsedUniformBytes =
+                    plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                draw.FallbackVertexShaderSource =
+                    plan.ResolvedPositionOnlyVertexShaderSource();
+                return;
+            }
+            draw.FallbackVertexDkshKey = plan.VertexShader.PrewarmedDkshKey;
+            draw.FallbackVertexUsedUniformBytes =
+                plan.VertexShader.PrewarmedUsedUniformBytes;
+            draw.FallbackVertexShaderSource = plan.ResolvedVertexShaderSource();
+        };
+
+        bool swappedVertex = false;
+        if (boolSpecEligible) {
+            auto& tracker = scratch.EnsureVertexSpecCache().FindOrCreate(
+                plan.VertexShader.StateKey, plan.VertexShader.DialectFlags);
+            if (!tracker.Overflowed) {
+                const uint16_t effectiveB = static_cast<uint16_t>(
+                    vertexUniformState.BooleanMask & usedBoolMask);
+                VertexSpecTracker::MaskSlot* slot = nullptr;
+                for (uint8_t i = 0U; i < tracker.MaskCount; ++i) {
+                    if (tracker.Masks[i].EffectiveMask == effectiveB) {
+                        slot = &tracker.Masks[i];
+                        if (slot->HitCount < VertexSpecTracker::kMinStabilityHits) {
+                            ++slot->HitCount;
+                        }
+                        break;
+                    }
+                }
+                if (slot == nullptr) {
+                    if (tracker.MaskCount < VertexSpecTracker::kMaxMasksPerVs) {
+                        slot = &tracker.Masks[tracker.MaskCount++];
+                        slot->EffectiveMask = effectiveB;
+                        slot->HitCount = 1U;
+                    } else {
+                        tracker.Overflowed = true;
+                    }
+                }
+                if (slot != nullptr &&
+                    slot->HitCount >= VertexSpecTracker::kMinStabilityHits) {
+                    const size_t modeIdx = positionOnlyEligible ? 1U : 0U;
+                    if (!slot->Resolved[modeIdx]) {
+                        slot->Resolved[modeIdx] = true;
+                        const uint64_t specStateKey =
+                            DeriveSm3dlPicaBoolSpecializedVertexStateKey(
+                                plan.VertexShader.StateKey, effectiveB);
+                        const uint16_t specDialectFlags = static_cast<uint16_t>(
+                            plan.VertexShader.DialectFlags |
+                            Fast::Deko3d::kShaderDialectBoolSpecialized |
+                            (positionOnlyEligible
+                                 ? Fast::Deko3d::kShaderDialectPositionOnly
+                                 : 0U));
+                        slot->StateKey[modeIdx] = specStateKey;
+                        slot->DialectFlags[modeIdx] = specDialectFlags;
+                        uint64_t warmDkshKey = 0U;
+                        uint32_t warmUsedBytes = 0U;
+                        uint8_t warmStageFlags = 0U;
+                        if (Fast::Deko3d::LookupWarmShaderState(
+                                Fast::Deko3d::ShaderStage::Vertex, specStateKey,
+                                specDialectFlags, warmDkshKey, warmUsedBytes,
+                                warmStageFlags) &&
+                            warmDkshKey != 0U) {
+                            slot->PrewarmedDkshKey[modeIdx] = warmDkshKey;
+                            slot->PrewarmedUsedUniformBytes[modeIdx] =
+                                warmUsedBytes;
+                            slot->Identity[modeIdx] =
+                                MakePrewarmedPicaShaderSourceIdentity(
+                                    Fast::Deko3d::ShaderStage::Vertex,
+                                    specStateKey, specDialectFlags, warmDkshKey);
+                        } else {
+                            Sm3dlPicaGeneratedVertexShader specGenerated(
+                                kSm3dlPicaUninitialized);
+                            if (GenerateSm3dlPicaVertexShaderFromBlueprint(
+                                    *blueprint, positionOnlyEligible,
+                                    effectiveB, specGenerated)) {
+                                slot->Source[modeIdx] =
+                                    std::make_shared<const std::string>(
+                                        std::move(specGenerated.Source));
+                                slot->Identity[modeIdx] =
+                                    specGenerated.SourceIdentity;
+                            }
+                        }
+                    }
+                    if (slot->PrewarmedDkshKey[modeIdx] != 0U ||
+                        slot->Source[modeIdx] != nullptr) {
+                        draw.VertexShaderKey = slot->StateKey[modeIdx];
+                        draw.VertexShaderDialectFlags =
+                            slot->DialectFlags[modeIdx];
+                        draw.PrewarmedVertexDkshKey =
+                            slot->PrewarmedDkshKey[modeIdx];
+                        draw.PrewarmedVertexUsedUniformBytes =
+                            slot->PrewarmedUsedUniformBytes[modeIdx];
+                        draw.VertexShaderSourceIdentity =
+                            slot->Identity[modeIdx];
+                        pinnedSpecializedVsSource = slot->Source[modeIdx];
+                        draw.VertexShaderSource =
+                            pinnedSpecializedVsSource != nullptr
+                                ? std::string_view(*pinnedSpecializedVsSource)
+                                : std::string_view{};
+                        setFallbackToNormal(positionOnlyEligible);
+                        swappedVertex = true;
+                    }
+                }
+            }
+        }
+        if (!swappedVertex && positionOnlyEligible) {
+            const uint64_t posStateKey =
+                plan.VertexShader.PositionOnlyStateKey != 0U
+                    ? plan.VertexShader.PositionOnlyStateKey
+                    : plan.VertexShader.StateKey;
+            const uint16_t posDialectFlags =
+                plan.VertexShader.PositionOnlyDialectFlags != 0U
+                    ? plan.VertexShader.PositionOnlyDialectFlags
+                    : static_cast<uint16_t>(
+                          plan.VertexShader.DialectFlags |
+                          Fast::Deko3d::kShaderDialectPositionOnly);
+            if (plan.VertexShader.PositionOnlyPrewarmedDkshKey != 0U) {
+                draw.VertexShaderKey = posStateKey;
+                draw.VertexShaderDialectFlags = posDialectFlags;
+                draw.PrewarmedVertexDkshKey =
+                    plan.VertexShader.PositionOnlyPrewarmedDkshKey;
+                draw.PrewarmedVertexUsedUniformBytes =
+                    plan.VertexShader.PositionOnlyPrewarmedUsedUniformBytes;
+                draw.VertexShaderSourceIdentity =
+                    plan.VertexShader.PositionOnlySourceIdentity;
+                draw.VertexShaderSource = {};
+                setFallbackToNormal(false);
+            } else if (plan.SharedPositionOnlyVertexShaderSource != nullptr) {
+                draw.VertexShaderKey = posStateKey;
+                draw.VertexShaderDialectFlags = posDialectFlags;
+                draw.PrewarmedVertexDkshKey = 0U;
+                draw.PrewarmedVertexUsedUniformBytes = 0U;
+                draw.VertexShaderSourceIdentity =
+                    plan.VertexShader.PositionOnlySourceIdentity;
+                draw.VertexShaderSource =
+                    *plan.SharedPositionOnlyVertexShaderSource;
+                setFallbackToNormal(false);
+            } else if (blueprint != nullptr) {
+                auto& tracker = scratch.EnsureVertexSpecCache().FindOrCreate(
+                    plan.VertexShader.StateKey, plan.VertexShader.DialectFlags);
+                if (!tracker.PosOnlyResolved) {
+                    tracker.PosOnlyResolved = true;
+                    uint64_t warmDkshKey = 0U;
+                    uint32_t warmUsedBytes = 0U;
+                    uint8_t warmStageFlags = 0U;
+                    if (Fast::Deko3d::LookupWarmShaderState(
+                            Fast::Deko3d::ShaderStage::Vertex, posStateKey,
+                            posDialectFlags, warmDkshKey, warmUsedBytes,
+                            warmStageFlags) &&
+                        warmDkshKey != 0U) {
+                        tracker.PosOnlyPrewarmedDkshKey = warmDkshKey;
+                        tracker.PosOnlyPrewarmedUsedUniformBytes = warmUsedBytes;
+                        tracker.PosOnlyIdentity =
+                            MakePrewarmedPicaShaderSourceIdentity(
+                                Fast::Deko3d::ShaderStage::Vertex, posStateKey,
+                                posDialectFlags, warmDkshKey);
+                    } else {
+                        Sm3dlPicaGeneratedVertexShader posGenerated(
+                            kSm3dlPicaUninitialized);
+                        if (GenerateSm3dlPicaVertexShaderFromBlueprint(
+                                *blueprint, true, std::nullopt, posGenerated)) {
+                            tracker.PosOnlySource =
+                                std::make_shared<const std::string>(
+                                    std::move(posGenerated.Source));
+                            tracker.PosOnlyIdentity =
+                                posGenerated.SourceIdentity;
+                        }
+                    }
+                }
+                if (tracker.PosOnlyPrewarmedDkshKey != 0U ||
+                    tracker.PosOnlySource != nullptr) {
+                    draw.VertexShaderKey = posStateKey;
+                    draw.VertexShaderDialectFlags = posDialectFlags;
+                    draw.PrewarmedVertexDkshKey =
+                        tracker.PosOnlyPrewarmedDkshKey;
+                    draw.PrewarmedVertexUsedUniformBytes =
+                        tracker.PosOnlyPrewarmedUsedUniformBytes;
+                    draw.VertexShaderSourceIdentity = tracker.PosOnlyIdentity;
+                    pinnedSpecializedVsSource = tracker.PosOnlySource;
+                    draw.VertexShaderSource =
+                        pinnedSpecializedVsSource != nullptr
+                            ? std::string_view(*pinnedSpecializedVsSource)
+                            : std::string_view{};
+                    setFallbackToNormal(false);
+                }
+            }
+        }
+    }
     if (!minimalView) {
         // Immutable title-owned family: the backend selects the effective program
         // after applying typed instrumentation, never by a scene/material identity.
@@ -911,6 +1238,14 @@ bool WithSm3dlPicaVulkanDrawView(
             scratch.HasUberFragmentShader = false;
         }
     }
+    draw.BumpTextureSlotMask =
+        (!replaceFragmentShader && plan.FragmentFeatures.FragmentLightingEnabled &&
+         plan.FragmentFeatures.FragmentLighting.Available() &&
+         plan.FragmentFeatures.FragmentLighting.BumpMode !=
+             Sm3dl::Renderer::PicaFragmentLightingBumpMode::None &&
+         plan.FragmentFeatures.FragmentLighting.BumpTextureUnit < 3U)
+            ? static_cast<uint8_t>(1U << plan.FragmentFeatures.FragmentLighting.BumpTextureUnit)
+            : 0U;
     if (!minimalView) {
         draw.FragmentFeatures.SurfaceColorResponse = plan.FragmentFeatures.SurfaceColorResponse;
         draw.FragmentFeatures.SchemaVersion =
@@ -1030,7 +1365,6 @@ bool WithSm3dlPicaVulkanDrawView(
         plan.State.OutputMerger.Blend.DestinationAlpha);
     std::copy(blendConstantColor.begin(), blendConstantColor.end(),
               draw.Blend.ConstantColor);
-    const auto alphaTest = DecodeSm3dlPicaAlphaTest(fragmentUniformState.FragmentControl[1]);
     draw.AlphaTestEnabled = alphaTest.Enabled;
     draw.AlphaCompare =
         SameValueEnum<Sm3dl::Renderer::PicaCompareFunction>(alphaTest.Compare);

@@ -1906,6 +1906,16 @@ inline void SyncHudSubrowState(Menu& menu) noexcept {
     (void)menu.SetRowDisabled("hud_scale", hudHidden);
 }
 
+// Synchronises dependent right-stick camera rows (Invert camera) so they
+// appear cleanly dimmed/inactive whenever Right-stick camera
+// (`rstick_camera`, Current == 0) is Off.
+inline void SyncCameraRightStickSubrowState(Menu& menu) noexcept {
+    const Row* rstick = menu.Find("rstick_camera");
+    const bool rstickOff =
+        (rstick != nullptr && !rstick->Hidden && rstick->Current == 0);
+    (void)menu.SetRowDisabled("invert_camera", rstickOff);
+}
+
 // Pure helpers for the Hardware MSAA row (`config/deko3d_msaa`):
 //   0 = Default (delete override file -> uses title's DefaultDeko3dMsaa)
 //   1 = Off     ("0")
@@ -2601,6 +2611,7 @@ struct StandardPlacementProfile {
     bool BottomScreenCenteredOverlay = false;
     bool ShowDistanceFogSetting = true;
     bool RightStickTurnsCamera = false;
+    bool RightStickPansCamera = false;
     bool ShowMotionSettings = true;
     bool HasRumble = false;
     bool ShowSystemMii = false;
@@ -2730,9 +2741,15 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"left_stick_deadzone", "Controls", "Adjust left stick inner deadzone", "controls_tuning"});
     placements.push_back({"right_stick_deadzone", "Controls", "Adjust right stick inner deadzone", "controls_tuning"});
 
-    // --- Camera (4-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
+    // --- Camera (2-6 rows, zero scrollbar; gyro sub-rows hide when motion is Off) ---
     if (p.SingleScreen) {
         placements.push_back({"camera_zoom", "Camera", "Adjust how far back the camera sits"});
+    }
+    if (p.RightStickPansCamera) {
+        placements.push_back({"rstick_camera", "Camera",
+                              "Pan the camera with the right stick during gameplay"});
+    }
+    if (p.SingleScreen || p.RightStickPansCamera) {
         placements.push_back({"invert_camera", "Camera", "Flip the right-stick camera axes"});
     }
     if (ShowRightStickAimInvertRows(p.RightStickTurnsCamera, p.ShowMotionSettings)) {

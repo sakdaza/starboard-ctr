@@ -1344,6 +1344,12 @@ std::vector<Row> MakeRows() {
         rows.push_back(OnOff("camera_pitch", "Right-stick tilt", Applies::Now, on, 0U, std::string("0")));
     }
     {
+        // Right-stick camera mirroring (on by default; config/rstick_camera=0 turns it off).
+        const auto text = ReadSetting("rstick_camera", "SM3DL_RSTICK_CAMERA");
+        const bool on = !text.has_value() || text->empty() || (*text)[0] != '0';
+        rows.push_back(OnOff("rstick_camera", "Right-stick camera", Applies::Now, on, 0U, std::string("0")));
+    }
+    {
         // Invert right-stick camera axes: off / X / Y / both.
         Row row;
         row.Key = row.File = "invert_camera";
@@ -1992,6 +1998,7 @@ std::vector<Row> MakeRows() {
     placeProfile.BottomScreenCenteredOverlay = profile.BottomScreenCenteredOverlay;
     placeProfile.ShowDistanceFogSetting = titleHooks.ShowDistanceFogSetting;
     placeProfile.RightStickTurnsCamera = profile.RightStickTurnsCamera;
+    placeProfile.RightStickPansCamera = profile.RightStickPansCamera;
     placeProfile.ShowMotionSettings = titleHooks.ShowMotionSettings;
     placeProfile.HasRumble = !titleHooks.DspHaptics.empty();
     placeProfile.ShowSystemMii = titleHooks.ShowMiiSettings && titleHooks.ShowSystemMiiSettings;
@@ -3432,6 +3439,10 @@ void Apply(State& state, const Change& change) {
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "camera_pitch") state.CameraPitch = row.Current == 1;
+    if (row.Key == "rstick_camera") {
+        state.RightStickCamera = row.Current == 1;
+        SyncCameraRightStickSubrowState(state.TheMenu);
+    }
     if (row.Key == "invert_camera") {
         state.InvertCameraX = (row.Current == 1 || row.Current == 3);
         state.InvertCameraY = (row.Current == 2 || row.Current == 3);
@@ -3821,6 +3832,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     SyncHudSubrowState(state.TheMenu);
     SyncCameraMotionSubrowVisibility(state.TheMenu);
+    SyncCameraRightStickSubrowState(state.TheMenu);
     ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr, state.ActiveSavestateSubView);
     if (const Row* row = state.TheMenu.Find("fps_counter")) {
         state.FpsCounterPosition = std::clamp(row->Current, 0, 2);
@@ -3838,6 +3850,7 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         state.CameraZoom = kZooms[static_cast<size_t>(std::clamp(row->Current, 0, 3))];
     }
     if (const Row* row = state.TheMenu.Find("camera_pitch")) state.CameraPitch = row->Current == 1;
+    if (const Row* row = state.TheMenu.Find("rstick_camera")) state.RightStickCamera = row->Current == 1;
     if (const Row* row = state.TheMenu.Find("invert_camera")) {
         state.InvertCameraX = (row->Current == 1 || row->Current == 3);
         state.InvertCameraY = (row->Current == 2 || row->Current == 3);
@@ -4347,6 +4360,7 @@ bool Sample(Buttons buttons) {
                         }
                     }
                     SyncCameraMotionSubrowVisibility(state.TheMenu);
+                    SyncCameraRightStickSubrowState(state.TheMenu);
                 }
                 if (resetsHudScale) {
                     state.HudScaleDockedIdx = static_cast<int>(kCtrHudDefaultScaleIndex);
@@ -4395,6 +4409,7 @@ bool Sample(Buttons buttons) {
                     }
                 }
                 SyncCameraMotionSubrowVisibility(state.TheMenu);
+                SyncCameraRightStickSubrowState(state.TheMenu);
                 ApplySavestateSubViewVisibility(state.TheMenu, state.Savestates != nullptr,
                                                 state.ActiveSavestateSubView);
                 // Reset both docked and handheld HUD scales and unhide HUD so neither mode retains an override.
@@ -5420,6 +5435,7 @@ bool ClockOverlayOn() { return Get().ClockOverlay; }
 bool MotionControlsOn() { return Get().MotionControls; }
 float CameraZoomFactor() { return Get().CameraZoom; }
 bool CameraPitchOn() { return Get().CameraPitch; }
+bool RightStickCameraOn() { return Get().RightStickCamera; }
 bool InvertCameraX() { return Get().InvertCameraX; }
 bool InvertCameraY() { return Get().InvertCameraY; }
 bool InvertAimX() { return Get().InvertAimX; }

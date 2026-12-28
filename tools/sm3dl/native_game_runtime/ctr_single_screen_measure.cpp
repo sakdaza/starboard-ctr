@@ -2848,8 +2848,20 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     const uint64_t swizzleIdentity = shader.Swizzles.MutationIdentity();
     const uint32_t entryPoint = state.ShaderInterface.VertexMainOffset;
     const uint32_t outputMask = state.ShaderInterface.OutputMask & 0xFFFFU;
-    // Colour / alpha output components (semantics 8-11), 4 bits per output register.
+    // Colour / alpha output components (semantics 8-11) and dead/unmapped
+    // output components (semantic 31 or disabled texture coordinates), 4 bits
+    // per output register. Do NOT ignore semantic 0 (unprogrammed 0x50+i == 0).
+    const bool procTexEnabled = (draw.Registers[0x080U] & (1U << 10U)) != 0U;
+    const bool tex0CoordLive = state.Textures[0].Enabled || procTexEnabled;
+    const bool tex1CoordLive =
+        state.Textures[1].Enabled ||
+        (state.Textures[2].Enabled && state.Texture2UsesCoordinate1) ||
+        procTexEnabled;
+    const bool tex2CoordLive =
+        (state.Textures[2].Enabled && !state.Texture2UsesCoordinate1) ||
+        procTexEnabled;
     uint64_t colorMaskBits = 0U;
+    uint64_t ignoredOutputMaskBits = 0U;
     {
         unsigned mapIndex = 0U;
         for (uint32_t m = outputMask; m != 0U && mapIndex < 7U; m &= m - 1U) {
@@ -2857,14 +2869,23 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             const uint32_t map = draw.Registers[kOutputMapRegister + mapIndex++];
             for (unsigned c = 0U; c < 4U; ++c) {
                 const uint32_t semantic = (map >> (c * 8U)) & 0x1FU;
+                const uint64_t bit = uint64_t{1} << (reg * 4U + c);
                 if (semantic >= 8U && semantic <= 11U) {
-                    colorMaskBits |= uint64_t{1} << (reg * 4U + c);
+                    colorMaskBits |= bit;
+                } else if (semantic == 31U ||
+                           (!tex0CoordLive && (semantic == 12U || semantic == 13U || semantic == 16U)) ||
+                           (!tex1CoordLive && (semantic == 14U || semantic == 15U)) ||
+                           (!tex2CoordLive && (semantic == 22U || semantic == 23U))) {
+                    ignoredOutputMaskBits |= bit;
                 }
             }
         }
     }
     const auto isColorComponent = [&](unsigned reg, unsigned component) noexcept {
         return ((colorMaskBits >> (reg * 4U + component)) & 1ULL) != 0ULL;
+    };
+    const auto isIgnoredComponent = [&](unsigned reg, unsigned component) noexcept {
+        return ((ignoredOutputMaskBits >> (reg * 4U + component)) & 1ULL) != 0ULL;
     };
     if (shader.ProgramWordCount <= shader.Program.size() &&
         shader.SwizzleWordCount <= shader.Swizzles.size()) {
@@ -2891,7 +2912,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                    (static_cast<uint64_t>(positionComponents) << 58U);
             const uint64_t borderSalt = preserveWindowBorderC7 ? 0x517CC1B727220A95ULL : 0ULL;
             const size_t slot = static_cast<size_t>(
-                ((programIdentity ^ swizzleIdentity ^ meta ^ colorMaskBits ^ boolLo ^ boolHi ^ borderSalt) *
+                ((programIdentity ^ swizzleIdentity ^ meta ^ colorMaskBits ^
+                  (ignoredOutputMaskBits * 0x94D049BB133111EBULL) ^ boolLo ^ boolHi ^ borderSalt) *
                  0x9E3779B97F4A7C15ULL) >>
                 59U);
             cacheSlot = &mStaticFlatFactsCache[slot];
@@ -2900,6 +2922,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                  (cacheSlot->ProgramIdentity ^ programIdentity) |
                  (cacheSlot->SwizzleIdentity ^ swizzleIdentity) |
                  (cacheSlot->ColorMask ^ colorMaskBits) |
+                 (cacheSlot->IgnoredOutputMask ^ ignoredOutputMaskBits) |
                  (cacheSlot->BoolLo ^ boolLo) |
                  (cacheSlot->BoolHi ^ boolHi)) == 0U &&
                 cacheSlot->PreserveC7 == preserveWindowBorderC7) {
@@ -2937,6 +2960,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                             reg == position.Register && (positionComponents & (1U << component)) != 0U;
                         if (isPosition) {
                             add(vertexPosition, staticTaint->Outputs[reg][component]);
+                        } else if (isIgnoredComponent(reg, component)) {
+                            continue;
                         } else if (isColorComponent(reg, component)) {
                             add(vertexColor, staticTaint->Outputs[reg][component]);
                         } else {
@@ -2966,6 +2991,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                                   programIdentity,
                                   swizzleIdentity,
                                   colorMaskBits,
+                                  ignoredOutputMaskBits,
                                   boolLo,
                                   boolHi,
                                   facts,
@@ -2980,6 +3006,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                               programIdentity,
                               swizzleIdentity,
                               colorMaskBits,
+                              ignoredOutputMaskBits,
                               boolLo,
                               boolHi,
                               {},
@@ -3002,7 +3029,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             m.FlatOutputMask == outputMask &&
             m.FlatPositionRegister == position.Register &&
             m.FlatPositionComponents == positionComponents &&
-            m.FlatColorMask == colorMaskBits) {
+            m.FlatColorMask == colorMaskBits &&
+            m.FlatIgnoredOutputMask == ignoredOutputMaskBits) {
             bool same = true;
             if (m.FlatDiscreteCount != 0U) {
                 const auto* stored = mMeasureFlatDiscretePool.data() + m.FlatDiscreteOffset;
@@ -3067,6 +3095,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         m.FlatPositionRegister = position.Register;
         m.FlatPositionComponents = static_cast<uint8_t>(positionComponents);
         m.FlatColorMask = colorMaskBits;
+        m.FlatIgnoredOutputMask = ignoredOutputMaskBits;
         m.FlatFacts = facts;
         m.FlatPreserveC7 = preserveWindowBorderC7;
         m.FlatValid = true;
@@ -3112,7 +3141,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         regToSlotPtr = &localRegToSlot;
     }
     uint64_t inputHash = 1469598103934665603ULL ^ (uint64_t{positionComponents} << 40U) ^ position.Register ^
-                         (uint64_t{preserveWindowBorderC7 ? 1U : 0U} << 48U);
+                         (uint64_t{preserveWindowBorderC7 ? 1U : 0U} << 48U) ^
+                         (ignoredOutputMaskBits * 0x94D049BB133111EBULL);
     const size_t attrLimit = std::min<size_t>(input.AttributeCount, 16U);
     std::array<uint8_t, 16> attrSlot;
     for (size_t attribute = 0; attribute < attrLimit; ++attribute) {
@@ -3137,7 +3167,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         if (mFlatRowsMemoHashes[slot] != inputHash) continue;
         const FlatRowsMemo& memo = mFlatRowsMemo[slot];
         if (memo.ProgramIdentity != programIdentity || memo.SwizzleIdentity != swizzleIdentity ||
-            memo.ColorMask != colorMaskBits || memo.PreserveC7 != preserveWindowBorderC7 ||
+            memo.ColorMask != colorMaskBits || memo.IgnoredOutputMask != ignoredOutputMaskBits ||
+            memo.PreserveC7 != preserveWindowBorderC7 ||
             memo.EntryPoint != entryPoint || memo.VertexCount != input.VertexCount ||
             memo.OutputMask != state.ShaderInterface.OutputMask ||
             !SameBytes16(&memo.IntegerUniforms, &shader.IntegerUniforms) ||
@@ -3195,7 +3226,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     program.Taint = &taint;
     uint64_t posOutputCompMask = 0ULL;
     uint64_t colorOutputCompMask = 0ULL;
-    uint64_t nonColorOutputCompMask = 0ULL;
+    uint64_t otherOutputCompMask = 0ULL;
     for (uint32_t outMask = state.ShaderInterface.OutputMask & 0xFFFFU;
          outMask != 0U; outMask &= outMask - 1U) {
         const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
@@ -3204,17 +3235,18 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             const bool isPosition = reg == position.Register && (positionComponents & (1U << component)) != 0U;
             if (isPosition) {
                 posOutputCompMask |= bit;
-                nonColorOutputCompMask |= bit;
+            } else if (isIgnoredComponent(reg, component)) {
+                continue;
             } else if (isColorComponent(reg, component)) {
                 colorOutputCompMask |= bit;
             } else {
-                nonColorOutputCompMask |= bit;
+                otherOutputCompMask |= bit;
             }
         }
     }
     program.PositionOutputComponentMask = posOutputCompMask;
     program.ColorOutputComponentMask = colorOutputCompMask;
-    program.NonColorOutputComponentMask = nonColorOutputCompMask;
+    program.NonColorOutputComponentMask = otherOutputCompMask;
     program.TrackComponentMasks = true;
 
     using Rows = std::array<uint64_t, 2>;
@@ -3262,6 +3294,8 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                 const bool isPosition = reg == position.Register && (positionComponents & (1U << component)) != 0U;
                 if (isPosition) {
                     add(vertexPosition, taint.Outputs[reg][component]);
+                } else if (isIgnoredComponent(reg, component)) {
+                    continue;
                 } else if (isColorComponent(reg, component)) {
                     add(colorRows, taint.Outputs[reg][component]);
                 } else {
@@ -3301,7 +3335,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
             if ((indexedRead[word] & bit) == 0U) continue;
             if ((discrete[word] & bit) == 0U || (movaDiscrete[word] & bit) != 0U) continue;
             if (discreteComp[r] == 0U && posComp[r] != 0U &&
-                colorComp[r] == 0U && (nonColorComp[r] & ~posComp[r]) == 0U) {
+                colorComp[r] == 0U && nonColorComp[r] == 0U) {
                 discrete[word] &= ~bit;
                 otherRows[word] &= ~bit;
                 colorRows[word] &= ~bit;
@@ -3310,7 +3344,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
         if ((discrete[0] & kWindowBorderRowBit) != 0U &&
             (movaDiscrete[0] & kWindowBorderRowBit) == 0U &&
             discreteComp[7U] == 0U && posComp[7U] != 0U && colorComp[7U] == 0U) {
-            if ((nonColorComp[7U] & ~posComp[7U]) == 0U) {
+            if (nonColorComp[7U] == 0U) {
                 discrete[0] &= ~kWindowBorderRowBit;
                 otherRows[0] &= ~kWindowBorderRowBit;
                 colorRows[0] &= ~kWindowBorderRowBit;
@@ -3339,7 +3373,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     if (componentMasksKnown && (discrete[0] != 0U || discrete[1] != 0U)) {
         for (size_t r = 0U; r < 96U; ++r) {
             const uint8_t d4 = static_cast<uint8_t>(discreteComp[r] & 0x0FU);
-            const uint8_t c4 = static_cast<uint8_t>((colorComp[r] & ~nonColorComp[r] & ~d4) & 0x0FU);
+            const uint8_t c4 = static_cast<uint8_t>((colorComp[r] & ~(posComp[r] | nonColorComp[r]) & ~d4) & 0x0FU);
             facts.DiscreteComponentMasks[r] = static_cast<uint8_t>((c4 << 4U) | d4);
         }
         facts.ComponentMasksKnown = true;
@@ -3358,6 +3392,7 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     memo.SwizzleIdentity = swizzleIdentity;
     memo.InputHash = inputHash;
     memo.ColorMask = colorMaskBits;
+    memo.IgnoredOutputMask = ignoredOutputMaskBits;
     memo.EntryPoint = entryPoint;
     memo.VertexCount = input.VertexCount;
     memo.OutputMask = state.ShaderInterface.OutputMask;

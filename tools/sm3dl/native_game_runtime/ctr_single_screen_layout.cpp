@@ -82,7 +82,7 @@ constexpr float kPauseLevelLabelScale = 0.60F;
 // y -21.4..46.4). AnchorX = 3.0 aligns the Coin icon centre (17.5 - 3.0 = 14.5)
 // directly underneath Mario's head icon centre (+14.5 px in Lives) at the same
 // 0.58x optical scale across all HUD scale presets.
-constexpr CtrLowerScreenRect kCourseCoinsShineUpperRegion{-24.0F, -28.0F, 72.0F, 54.0F};
+constexpr CtrLowerScreenRect kCourseCoinsShineUpperRegion{-28.0F, -32.0F, 72.0F, 62.0F};
 constexpr CtrScreenPoint kCourseCoinsAnchor{3.0F, 16.5F};
 constexpr CtrLowerScreenRect kCourseTimerUpperRegion{264.0F, -32.0F, 416.0F, 64.0F};
 constexpr CtrScreenPoint kCourseTimerAnchor{397.2F, 16.5F};

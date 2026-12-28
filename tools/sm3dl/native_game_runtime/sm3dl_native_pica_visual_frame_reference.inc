@@ -935,6 +935,44 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
     if (maximumDrawCount != 0U) {
         stats.MatchedDrawCoverage = static_cast<double>(stats.MatchedDraws) / static_cast<double>(maximumDrawCount);
     }
+    const auto isOpaqueWorldDraw = [](const Sm3dlPicaVulkanDrawPlan& d) noexcept {
+        if (d.CompositionDomain == Sm3dlPicaCompositionDomain::Ui) {
+            return false;
+        }
+        if (d.Composition.Layer == Sm3dlPicaCompositionLayer::OpaqueWorld) {
+            return true;
+        }
+        if (d.Composition.Layer != Sm3dlPicaCompositionLayer::Unknown) {
+            return false;
+        }
+        const auto& om = d.State.OutputMerger;
+        return om.ColorWriteMask != 0U && !om.Blend.Enabled &&
+               om.Depth.TestEnabled && om.Depth.WriteEnabled &&
+               om.Depth.Compare != Sm3dlPicaCompareFunction::Always;
+    };
+    size_t prevOpaqueWorldDraws = 0U;
+    for (const auto& d : previous.Draws) {
+        if (isOpaqueWorldDraw(d)) {
+            ++prevOpaqueWorldDraws;
+        }
+    }
+    size_t curOpaqueWorldDraws = 0U;
+    size_t matchedOpaqueWorldDraws = 0U;
+    for (size_t i = 0U; i < current.Draws.size(); ++i) {
+        if (!isOpaqueWorldDraw(current.Draws[i])) {
+            continue;
+        }
+        ++curOpaqueWorldDraws;
+        if (matching.PreviousByCurrent[i].has_value() &&
+            isOpaqueWorldDraw(previous.Draws[matching.PreviousByCurrent[i]->PreviousIndex])) {
+            ++matchedOpaqueWorldDraws;
+        }
+    }
+    const size_t maxOpaqueWorldDraws = std::max(prevOpaqueWorldDraws, curOpaqueWorldDraws);
+    if (maxOpaqueWorldDraws >= 4U) {
+        stats.OpaqueMatchedDrawCoverage =
+            static_cast<double>(matchedOpaqueWorldDraws) / static_cast<double>(maxOpaqueWorldDraws);
+    }
     std::vector<double> topTargetDeltas;
     if (drawDeltas != nullptr) {
         drawDeltas->assign(current.Draws.size(), {});

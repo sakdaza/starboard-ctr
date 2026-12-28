@@ -419,6 +419,12 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     }
     // True when an active fullscreen upper wipe curtain covers presented X.
     [[nodiscard]] bool UpperCurtainCovers(float presentedX) const;
+    // True when an active upper-screen iris wipe covers presented (X, Y).
+    [[nodiscard]] bool UpperIrisCovers(float presentedX, float presentedY) const;
+    // True when an active upper-screen iris wipe covers a button hint (or, for
+    // Course's DpadUp reserve-item badge, covers its companion reserve ring).
+    [[nodiscard]] bool UpperIrisCoversButtonHint(const CtrButtonHint& hint, float hudScale = 1.0F,
+                                                 float scopeReserveSlideY = 0.0F) const;
     // The world map shows one world at rest: no world change's fade, and the
     // new map's pieces have come in. The L/R world shortcut taps a tab only
     // then (one world per press; the game takes a new tap while it still
@@ -660,12 +666,15 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
     };
     UpperIris mUpperIris;
     UpperIris mPrevUpperIris;
+    UpperIris mPublishedUpperIris;
     bool mUpperPhotoFrameSeenThisFrame = false;
     bool mPrevUpperPhotoFrameActive = false;
     bool mUpperBookWipeSeenThisFrame = false;
+    bool mUpper2dLayoutSeenThisFrame = false;
     bool mUpperModalWindowActive = false;
     CtrLowerScreenRect mUpperModalWindowBounds{};
     [[nodiscard]] bool OutsideUpperIris(float presentedX, float presentedY) const noexcept;
+    [[nodiscard]] bool UpperIrisCoversUnlocked(float presentedX, float presentedY) const noexcept;
     void NoteUpperIris(const DrawView& draw, const Sm3dlPicaDecodedDrawState& state, const CtrLowerScreenRect& upper);
     // Horizontal span of an active fullscreen WipeCurtain (yellow level-card /
     // course-clear zigzag curtain, 800x240 with a 32x32 texture) in presented
@@ -739,6 +748,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint64_t SwizzleIdentity = 0;
         uint64_t InputHash = 0;
         uint64_t ColorMask = 0;
+        uint64_t IgnoredOutputMask = 0;
         uint32_t EntryPoint = 0;
         uint32_t VertexCount = 0;
         uint32_t OutputMask = 0;
@@ -981,6 +991,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint16_t FlatOutputMask = 0;
         uint32_t FlatDiscreteOffset = 0;
         uint64_t FlatColorMask = 0;
+        uint64_t FlatIgnoredOutputMask = 0;
         Sm3dlPicaFlatRowFacts FlatFacts;
         // Content fallback metadata and pool slice (cold on version hits).
         uint16_t ActiveRegMask = 0;
@@ -1257,6 +1268,7 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         uint64_t ProgramIdentity = 0U;
         uint64_t SwizzleIdentity = 0U;
         uint64_t ColorMask = 0U;
+        uint64_t IgnoredOutputMask = 0U;
         uint64_t BoolLo = 0U;
         uint64_t BoolHi = 0U;
         Sm3dlPicaFlatRowFacts Facts;

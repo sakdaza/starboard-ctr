@@ -464,6 +464,8 @@ inline constexpr uint16_t kShaderDialectFastMathV8 = 1U << 1U;
 inline constexpr uint16_t kShaderDialectParametric = 1U << 2U;
 inline constexpr uint16_t kShaderDialectCanonicalizeNormquat = 1U << 3U;
 inline constexpr uint16_t kShaderDialectFastMathV9 = 1U << 4U;
+inline constexpr uint16_t kShaderDialectPositionOnly = 1U << 5U;
+inline constexpr uint16_t kShaderDialectBoolSpecialized = 1U << 6U;
 
 inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
 inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;

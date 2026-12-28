@@ -6,6 +6,7 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(__SWITCH__)
@@ -101,6 +102,58 @@ inline bool PicaEtc2UploadEnabled() {
 #else
         const char* value = std::getenv("SM3DL_GL_ETC2");
         return value != nullptr && value[0] == '1';
+#endif
+    }();
+    return enabled;
+}
+
+// Pure policy resolver for Deko3D hardware RGB_ETC2 uploads.
+// Defaults ON on Deko3D (Maxwell GM20B natively samples DkImageFormat_RGB_ETC2
+// at 4 bpp, cutting base ETC1 VRAM & TMU bandwidth by 8x) unless explicitly
+// disabled by config/deko3d_etc2=0 or config/gl_etc2=0.
+[[nodiscard]] constexpr bool ResolvePicaDeko3dEtc2Enabled(bool deko3dPresent, std::string_view deko3dText,
+                                                           bool glPresent, std::string_view glText) noexcept {
+    const auto parseFlag = [](std::string_view text) noexcept -> bool {
+        while (!text.empty() &&
+               (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+            text.remove_prefix(1U);
+        }
+        if (text.empty()) {
+            return true;
+        }
+        const char c = text.front();
+        return c != '0' && c != 'n' && c != 'N' && c != 'f' && c != 'F';
+    };
+    if (deko3dPresent) {
+        return parseFlag(deko3dText);
+    }
+    if (glPresent) {
+        return parseFlag(glText);
+    }
+    return true;
+}
+
+inline bool PicaDeko3dEtc2Enabled() {
+    static const bool enabled = [] {
+#if defined(__SWITCH__)
+        std::string deko3dText;
+        bool deko3dPresent = false;
+        if (std::ifstream file(Fast::Deko3d::SwitchPath("config/deko3d_etc2")); file.good()) {
+            deko3dPresent = true;
+            std::getline(file, deko3dText);
+        }
+        std::string glText;
+        bool glPresent = false;
+        if (std::ifstream file(Fast::Deko3d::SwitchPath("config/gl_etc2")); file.good()) {
+            glPresent = true;
+            std::getline(file, glText);
+        }
+        return ResolvePicaDeko3dEtc2Enabled(deko3dPresent, deko3dText, glPresent, glText);
+#else
+        const char* deko3dEnv = std::getenv("SM3DL_DEKO3D_ETC2");
+        const char* glEnv = std::getenv("SM3DL_GL_ETC2");
+        return ResolvePicaDeko3dEtc2Enabled(deko3dEnv != nullptr, deko3dEnv != nullptr ? deko3dEnv : "",
+                                            glEnv != nullptr, glEnv != nullptr ? glEnv : "");
 #endif
     }();
     return enabled;

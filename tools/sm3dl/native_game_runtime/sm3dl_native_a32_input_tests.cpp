@@ -142,6 +142,7 @@ void TestSingleScreenInput() {
                 generic.ReserveItemShortcut.ButtonMask == 0U &&
                 generic.MapCharacterShortcut.ButtonMask == 0U &&
                 !generic.MapWorldTabShortcut && !generic.RightStickTurnsCamera &&
+                !generic.RightStickPansCamera &&
                 !generic.CrouchJumpBuffer && generic.ForegroundSpinSlices == 64U,
             "GenericTitleProfile must keep SM3DL-specific input shortcuts off");
     const auto fallback = SelectCtrTitleProfile(std::nullopt);
@@ -168,8 +169,9 @@ void TestSingleScreenInput() {
         Require((frame.Hid.Buttons & NativeA32HidButtonMask(NativeA32HidButton::R)) != 0U,
                 "ZR does not also press R");
     }
-    Require(sm3dl.RightStickTurnsCamera && fallback.RightStickTurnsCamera,
-            "right stick camera must be on for the SM3DL profile");
+    Require(sm3dl.RightStickTurnsCamera && fallback.RightStickTurnsCamera &&
+                !sm3dl.RightStickPansCamera && !fallback.RightStickPansCamera,
+            "right stick camera must be on (turn-only, not pan) for the SM3DL profile");
     {
         const uint32_t left = NativeA32HidButtonMask(NativeA32HidButton::DpadLeft);
         const uint32_t right = NativeA32HidButtonMask(NativeA32HidButton::DpadRight);
@@ -200,6 +202,124 @@ void TestSingleScreenInput() {
             MirrorRightStickToDpad(invFrame, invState, true, true);
             Require((invFrame.Hid.Buttons & left) != 0U && (invFrame.Hid.Buttons & right) == 0U,
                     "inverted right-stick X must map positive stick to D-pad left");
+        }
+
+        // 4-way/8-way right-stick D-pad camera pan (includeY=true): cardinals,
+        // diagonals, Y hysteresis, axis inversion, allowed=false, Relative ignore,
+        // physical D-pad preservation, and RightStickDpadHeldMask.
+        {
+            const uint32_t up = NativeA32HidButtonMask(NativeA32HidButton::DpadUp);
+            const uint32_t down = NativeA32HidButtonMask(NativeA32HidButton::DpadDown);
+            const uint32_t dpadAll = left | right | up | down;
+            RightStickDpadState panState;
+            Require(RightStickDpadHeldMask(panState) == 0U,
+                    "initial RightStickDpadHeldMask must be 0");
+
+            const auto applyPan = [&](int16_t x, int16_t y, bool allowed,
+                                      bool invertX = false, bool invertY = false,
+                                      ThreeDsRecomp::Input::AxisInputKind kind =
+                                          ThreeDsRecomp::Input::AxisInputKind::Absolute,
+                                      uint32_t initialButtons =
+                                          NativeA32HidButtonMask(NativeA32HidButton::B)) {
+                NativeA32InputFrame frame;
+                frame.Hid.Buttons = initialButtons;
+                frame.CStick.X = x;
+                frame.CStick.Y = y;
+                frame.CStick.Kind = kind;
+                MirrorRightStickToDpad(frame, panState, allowed, invertX, true, invertY);
+                return frame.Hid.Buttons;
+            };
+
+            // Y hysteresis (press at 77, hold down to 31, release under 31).
+            Require((applyPan(0, 76, true) & dpadAll) == 0U &&
+                        RightStickDpadHeldMask(panState) == 0U,
+                    "right-stick Y=76 must not press D-pad up");
+            Require((applyPan(0, 77, true) & dpadAll) == up &&
+                        panState.Held == 0 && panState.HeldY == 1 &&
+                        RightStickDpadHeldMask(panState) == up,
+                    "right-stick Y=77 must press D-pad up");
+            Require((applyPan(0, 31, true) & dpadAll) == up &&
+                        RightStickDpadHeldMask(panState) == up,
+                    "right-stick Y=31 must keep holding D-pad up");
+            Require((applyPan(0, 30, true) & dpadAll) == 0U &&
+                        panState.HeldY == 0 && RightStickDpadHeldMask(panState) == 0U,
+                    "right-stick Y=30 must release D-pad up");
+            Require((applyPan(0, -76, true) & dpadAll) == 0U,
+                    "right-stick Y=-76 must not press D-pad down");
+            Require((applyPan(0, -77, true) & dpadAll) == down &&
+                        panState.HeldY == -1 && RightStickDpadHeldMask(panState) == down,
+                    "right-stick Y=-77 must press D-pad down");
+            Require((applyPan(0, -31, true) & dpadAll) == down,
+                    "right-stick Y=-31 must keep holding D-pad down");
+            Require((applyPan(0, -30, true) & dpadAll) == 0U && panState.HeldY == 0,
+                    "right-stick Y=-30 must release D-pad down");
+
+            // 8-way diagonals (109 ~= 154 * cos(45 deg) > 77 on both axes).
+            Require((applyPan(109, 109, true) & dpadAll) == (right | up) &&
+                        RightStickDpadHeldMask(panState) == (right | up),
+                    "diagonal (109, 109) must hold D-pad right + up");
+            Require((applyPan(-109, -109, true) & dpadAll) == (left | down) &&
+                        RightStickDpadHeldMask(panState) == (left | down),
+                    "diagonal (-109, -109) must hold D-pad left + down");
+            Require((applyPan(109, -109, true) & dpadAll) == (right | down) &&
+                        RightStickDpadHeldMask(panState) == (right | down),
+                    "diagonal (109, -109) must hold D-pad right + down");
+            Require((applyPan(-109, 109, true) & dpadAll) == (left | up) &&
+                        RightStickDpadHeldMask(panState) == (left | up),
+                    "diagonal (-109, 109) must hold D-pad left + up");
+
+            // Physical D-pad bits are OR'd seamlessly alongside right stick.
+            const uint32_t combined = applyPan(100, 0, true, false, false,
+                                               ThreeDsRecomp::Input::AxisInputKind::Absolute,
+                                               up | NativeA32HidButtonMask(NativeA32HidButton::A));
+            Require((combined & (right | up | NativeA32HidButtonMask(NativeA32HidButton::A))) ==
+                            (right | up | NativeA32HidButtonMask(NativeA32HidButton::A)) &&
+                        RightStickDpadHeldMask(panState) == right,
+                    "right-stick pan must OR with physical D-pad without dropping other buttons");
+
+            // Invert X, Invert Y, and Invert Both.
+            panState = {};
+            Require((applyPan(109, 109, true, true, false) & dpadAll) == (left | up),
+                    "invertX=true must flip horizontal pan only");
+            panState = {};
+            Require((applyPan(109, 109, true, false, true) & dpadAll) == (right | down),
+                    "invertY=true must flip vertical pan only");
+            panState = {};
+            Require((applyPan(109, 109, true, true, true) & dpadAll) == (left | down),
+                    "invertX=true + invertY=true must flip both pan axes");
+
+            // allowed=false clears both X and Y holds so sub-threshold stick does not resume.
+            Require((applyPan(109, 109, true) & dpadAll) == (right | up),
+                    "establish diagonal hold before allowed=false check");
+            Require((applyPan(109, 109, false) & dpadAll) == 0U &&
+                        panState.Held == 0 && panState.HeldY == 0 &&
+                        RightStickDpadHeldMask(panState) == 0U,
+                    "allowed=false must clear both Held and HeldY");
+            Require((applyPan(40, 40, true) & dpadAll) == 0U,
+                    "re-entering gameplay below press threshold must not resume cleared hold");
+
+            // AxisInputKind::Relative (mouse deltas) must be ignored and clear held state.
+            Require((applyPan(109, 109, true) & dpadAll) == (right | up),
+                    "establish diagonal hold before Relative axis check");
+            Require((applyPan(120, 120, true, false, false,
+                              ThreeDsRecomp::Input::AxisInputKind::Relative) & dpadAll) == 0U &&
+                        panState.Held == 0 && panState.HeldY == 0 &&
+                        RightStickDpadHeldMask(panState) == 0U,
+                    "Relative axis input must be ignored and clear both Held and HeldY");
+
+            // Switching back to includeY=false clears any stale HeldY bit.
+            Require((applyPan(109, 109, true) & dpadAll) == (right | up),
+                    "establish diagonal hold before includeY=false check");
+            {
+                NativeA32InputFrame xOnlyFrame;
+                xOnlyFrame.CStick.X = 109;
+                xOnlyFrame.CStick.Y = 109;
+                MirrorRightStickToDpad(xOnlyFrame, panState, true, false, false, false);
+                Require((xOnlyFrame.Hid.Buttons & dpadAll) == right &&
+                            panState.Held == 1 && panState.HeldY == 0 &&
+                            RightStickDpadHeldMask(panState) == right,
+                        "includeY=false must emit horizontal only and clear HeldY");
+            }
         }
 
         // Right-stick vertical course camera pitch/tilt: deadzone, sign, invert, return to neutral.
