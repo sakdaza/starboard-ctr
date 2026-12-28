@@ -81,6 +81,12 @@ extern size_t __malloc_max_sbrked_mem __attribute__((weak));
 
 namespace Sm3dlA32Window {
 
+extern std::atomic<bool> gLatestFilteredGpuTailLate;
+bool IsSameSeamlessWorldTileTransition(std::string_view prev,
+                                       std::string_view next) noexcept;
+bool IsAutoSavePreMaterializePending(
+    const NativeA32WindowSession *session) noexcept;
+
 #if defined(__SWITCH__)
 bool SwitchConfigFilePresent(std::string_view name);
 #endif
@@ -1820,9 +1826,13 @@ bool NativeA32WindowSession::RunFrame() {
     const std::string_view stageView =
         stageNow != nullptr ? std::string_view(stageNow) : std::string_view{};
     if (stageView != lastDelayStageName) {
+      const bool seamlessTileTransition =
+          IsSameSeamlessWorldTileTransition(lastDelayStageName, stageView);
       lastDelayStageName.assign(stageView);
       inputFrameDelay.CoolForSceneTransition();
-      Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+      if (!seamlessTileTransition) {
+        Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+      }
     }
   }
   if (singleScreenComposerStorage.has_value()) {
@@ -1874,10 +1884,15 @@ bool NativeA32WindowSession::RunFrame() {
                       : DelayBucket::SingleNonStep;
   const auto suppressFrameDelayFn =
       StarboardCtr::GetTitleHooks().SuppressInputFrameDelay;
+  const bool autoSavePendingThisFrame =
+      autoSaveThumbArmed || autoSaveThumbReady ||
+      autoSaveQuiescentDeferFrames > 0 ||
+      IsAutoSavePreMaterializePending(this);
   const bool delayEligible =
       !Sm3dlNativeGame::SettingsMenuRuntime::HoldsGame() &&
       !Sm3dlNativeGame::IsSwitchFastLoadBoostActive() &&
       !suppressDelayForVisualState && !suppressDelayForRawCopy &&
+      !autoSavePendingThisFrame &&
       !resumeDiscontinuity && guestRefreshesDue > 0U &&
       hostArgs.FixedDeltaSeconds <= 0.0 && !hostArgs.ThroughputBenchmark &&
       (suppressFrameDelayFn == nullptr || !suppressFrameDelayFn());
@@ -2832,6 +2847,19 @@ bool NativeA32WindowSession::RunFrame() {
   }
   Sm3dlNativeGame::NativeA32InputFrame inputFrame;
   phaseTiming.InputPollSeconds += SecondsSince(inputPhaseStart);
+  // Fire armed or deferred auto-savestate work (thumbnail consumption, paced
+  // deferred raw-copy pre-materialization, or final quiescent capture) BEFORE
+  // beginRendererFrame opens the next GPU timestamp slot (t[0]) and before new
+  // GX commands are queued.
+  if ((autoSaveQuiescentDeferFrames > 0 || autoSaveThumbArmed ||
+       autoSaveThumbReady || IsAutoSavePreMaterializePending(this)) &&
+      !guestRefreshInterrupted && !hostGuiVisible &&
+      preparationScreen.Done() &&
+      !Fast::Sm3dl::GraphicsSettingsRuntime::Instance()
+           .PresentationTransactionActiveFast() &&
+      !rendererFrameWasInactive.load()) {
+    ServiceAutoSavestate(0.0, hostGuiVisible, /*preRefreshQuiescentPass=*/true);
+  }
   const auto rendererFrameStart = FastClockNow();
   CpuProbe::Scope cpuRendererStart(CpuProbe::Phase::RendererStart);
   const auto beginRendererFrame = [&, width, height,
@@ -3018,13 +3046,6 @@ bool NativeA32WindowSession::RunFrame() {
   cpuRendererStart.Stop();
   phaseTiming.FrameStartSeconds += FastSecondsSince(phaseStart);
   pairCadence.ConsumePlannedOverride();
-  // If a prior frame deferred an armed auto-savestate because async GX work was
-  // still busy at frame end, fire it cleanly here at the quiescent pre-refresh
-  // boundary before new GX commands are queued.
-  if (autoSaveQuiescentDeferFrames > 0 && !guestRefreshInterrupted &&
-      !hostGuiVisible) {
-    ServiceAutoSavestate(0.0, hostGuiVisible, /*preRefreshQuiescentPass=*/true);
-  }
   // Half-step presents: a refresh the previous pass paused is finished
   // first (its input and services were set when it started). While the mode
   // is active such a pass then runs at most the one refresh that follows,
@@ -4629,7 +4650,8 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
        spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced) ||
        spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
   const bool tailLateNow =
-      Fast::Deko3dRendererSelected() && !Fast::Deko3dLastTailFinishedBeforeSwap();
+      Fast::Deko3dRendererSelected() &&
+      gLatestFilteredGpuTailLate.load(std::memory_order_acquire);
   const uint32_t desiredCfg = handheldClockController.Update(
       switchDockedNow, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),

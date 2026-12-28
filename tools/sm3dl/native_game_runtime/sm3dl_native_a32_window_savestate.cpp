@@ -9,6 +9,7 @@
 #include "fast/renderer3ds/pica_guest_extent_snapshot.h"
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -59,7 +60,83 @@ bool SaveDataSnapshotsEqual(const Sm3dlNativeGame::CtrSaveDataSnapshot &a,
   return true;
 }
 
+struct AutoSavePreMaterializeState {
+  const NativeA32WindowSession *Session = nullptr;
+  bool Active = false;
+  bool Done = false;
+  int StepsCompleted = 0;
+  uint32_t NextScanPage = 0U;
+
+  void BindSession(const NativeA32WindowSession *session) noexcept {
+    if (Session != session) {
+      Session = session;
+      Reset();
+    }
+  }
+
+  void Arm() noexcept {
+    Active = true;
+    Done = false;
+    StepsCompleted = 0;
+    NextScanPage = 0U;
+  }
+
+  void Reset() noexcept {
+    Active = false;
+    Done = false;
+    StepsCompleted = 0;
+    NextScanPage = 0U;
+  }
+};
+
+AutoSavePreMaterializeState &PreMaterializeStateFor(
+    const NativeA32WindowSession *session) noexcept {
+  static AutoSavePreMaterializeState state{};
+  state.BindSession(session);
+  return state;
+}
+
+bool FindNextDeferredGuestPage(const Sm3dlNativeGame::NativeA32Memory &memory,
+                               uint32_t minPage, uint32_t &outPage,
+                               uint32_t &outAddr, size_t &outLen) {
+  if (!memory.HasDeferredWrites()) {
+    return false;
+  }
+  const auto regions = memory.Regions();
+  for (const auto &info : regions) {
+    if (!info.Writable || info.Size == 0U) {
+      continue;
+    }
+    const uint64_t regionStart = info.BaseAddress;
+    const uint64_t regionEnd = regionStart + info.Size;
+    const uint64_t firstPage = regionStart >> 12U;
+    const uint64_t lastPage = (regionEnd - 1U) >> 12U;
+    if (lastPage < static_cast<uint64_t>(minPage)) {
+      continue;
+    }
+    const uint64_t startPage =
+        std::max<uint64_t>(firstPage, static_cast<uint64_t>(minPage));
+    for (uint64_t gp = startPage; gp <= lastPage; ++gp) {
+      if (memory.IsGuestPageDeferred(static_cast<size_t>(gp))) {
+        const uint64_t pageStart = gp << 12U;
+        const uint64_t low = std::max(regionStart, pageStart);
+        const uint64_t high = std::min(regionEnd, pageStart + 4096ULL);
+        outPage = static_cast<uint32_t>(gp);
+        outAddr = static_cast<uint32_t>(low);
+        outLen = static_cast<size_t>(high - low);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 } // namespace
+
+bool IsAutoSavePreMaterializePending(
+    const NativeA32WindowSession *session) noexcept {
+  return PreMaterializeStateFor(session).Active;
+}
 
 void NativeA32WindowSession::RestoreSavestateTiming(const Sm3dlNativeGame::NativeA32SavestateRuntimeState &runtime) {
   auto &frameRatePolicy = *frameRatePolicyStorage;
@@ -847,6 +924,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     autoSaveShadowPrepFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
+    PreMaterializeStateFor(this).Reset();
     consecutiveZeroDrawRefreshes = 0U;
     lastFrameOpaqueBlackout = false;
     curtainHdReadiness.Reset();
@@ -1026,7 +1104,9 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   if (savestateLibrary == nullptr) {
     return;
   }
-  if (preRefreshQuiescentPass && autoSaveQuiescentDeferFrames <= 0) {
+  auto &preMat = PreMaterializeStateFor(this);
+  if (preRefreshQuiescentPass && autoSaveQuiescentDeferFrames <= 0 &&
+      !autoSaveThumbArmed && !autoSaveThumbReady && !preMat.Active) {
     return;
   }
   {
@@ -1066,6 +1146,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveShadowPrepFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
+    preMat.Reset();
     return;
   }
 
@@ -1191,6 +1272,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
             autoSaveThumbArmed = false;
             autoSaveThumbWaitFrames = 0;
             autoSaveThumbReady = false;
+            preMat.Reset();
             autoSavestateScheduler.NoteBackoff(2.0);
           }
         }
@@ -1203,6 +1285,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         autoSaveThumbReady = false;
         autoSaveQuiescentDeferFrames = 0;
         autoSaveShadowPrepFrames = 0;
+        preMat.Reset();
       }
     }
     return;
@@ -1229,6 +1312,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   // downsample+copy first, then consume it on the very next frame (with a
   // 4-frame fallback so saves never block even on a busy GPU).
   constexpr int kMaxThumbWaitFrames = 4;
+  constexpr int kMaxPreMaterializeSteps = 4;
   if (!autoSaveThumbReady) {
     if (!autoSaveThumbArmed) {
       autoSaveThumbWidth = 0U;
@@ -1237,19 +1321,26 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         autoSaveThumbArmed = true;
         autoSaveThumbWaitFrames = 0;
         autoSaveQuiescentDeferFrames = 0;
+        if (process.Memory().HasDeferredWrites()) {
+          preMat.Arm();
+        } else {
+          preMat.Reset();
+        }
         return;
       }
       autoSaveThumbReady = true;
     } else {
       const bool gotThumb = api.TryConsumeAsyncThumbnail(
           autoSaveThumbScratch, autoSaveThumbWidth, autoSaveThumbHeight);
-      if (!gotThumb && ++autoSaveThumbWaitFrames < kMaxThumbWaitFrames) {
-        return;
-      }
-      autoSaveThumbArmed = false;
-      autoSaveThumbWaitFrames = 0;
-      autoSaveThumbReady = true;
-      if (!gotThumb) {
+      if (gotThumb) {
+        autoSaveThumbArmed = false;
+        autoSaveThumbWaitFrames = 0;
+        autoSaveThumbReady = true;
+      } else if (!preRefreshQuiescentPass &&
+                 ++autoSaveThumbWaitFrames >= kMaxThumbWaitFrames) {
+        autoSaveThumbArmed = false;
+        autoSaveThumbWaitFrames = 0;
+        autoSaveThumbReady = true;
         autoSaveThumbWidth = 0U;
         autoSaveThumbHeight = 0U;
       }
@@ -1266,9 +1357,76 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     if (!preRefreshQuiescentPass &&
         ++autoSaveQuiescentDeferFrames >= kMaxQuiescentDeferFrames) {
       autoSaveQuiescentDeferFrames = 0;
+      autoSaveThumbArmed = false;
+      autoSaveThumbWaitFrames = 0;
       autoSaveThumbReady = false;
+      preMat.Reset();
       autoSavestateScheduler.NoteBackoff(2.0);
     }
+    return;
+  }
+
+  // Spread deferred raw-copy readbacks across the pre-refresh quiescent
+  // boundary (at most one surface per frame, BEFORE beginRendererFrame and
+  // with InputFrameDelay suppressed) so TrySaveNativeA32StateAutoAsync does
+  // not stall Core 0 reading back multiple surfaces on the save frame.
+  if (process.Memory().HasDeferredWrites()) {
+    if (!preRefreshQuiescentPass &&
+        renderStream.CurrentMode() ==
+            Sm3dlNativeGame::NativeRenderCommandStream::Mode::Worker) {
+      if (!preMat.Active && !preMat.Done) {
+        preMat.Arm();
+      }
+      if (++autoSaveQuiescentDeferFrames >= kMaxQuiescentDeferFrames) {
+        autoSaveQuiescentDeferFrames = 0;
+        autoSaveThumbArmed = false;
+        autoSaveThumbWaitFrames = 0;
+        autoSaveThumbReady = false;
+        preMat.Reset();
+        autoSavestateScheduler.NoteBackoff(2.0);
+      }
+      return;
+    }
+    if (preRefreshQuiescentPass && !preMat.Done &&
+        preMat.StepsCompleted < kMaxPreMaterializeSteps) {
+      uint32_t page = 0U;
+      uint32_t addr = 0U;
+      size_t len = 0U;
+      if (FindNextDeferredGuestPage(process.Memory(), preMat.NextScanPage, page,
+                                    addr, len)) {
+        const auto view = process.Memory().SynchronousReadView(addr, len);
+        if (!view.empty()) {
+          ++preMat.StepsCompleted;
+          uint32_t nextPage = 0U;
+          uint32_t unusedAddr = 0U;
+          size_t unusedLen = 0U;
+          if (preMat.StepsCompleted < kMaxPreMaterializeSteps &&
+              page < std::numeric_limits<uint32_t>::max() &&
+              FindNextDeferredGuestPage(process.Memory(), page + 1U, nextPage,
+                                        unusedAddr, unusedLen)) {
+            preMat.Active = true;
+            preMat.NextScanPage = nextPage;
+          } else {
+            preMat.Active = false;
+            preMat.Done = true;
+          }
+          if (autoSaveQuiescentDeferFrames == 0) {
+            autoSaveQuiescentDeferFrames = 1;
+          }
+          return;
+        }
+        preMat.Active = false;
+        preMat.Done = true;
+      } else {
+        preMat.Active = false;
+        preMat.Done = true;
+      }
+    }
+  } else {
+    preMat.Active = false;
+  }
+
+  if (!autoSaveThumbReady) {
     return;
   }
 
@@ -1305,6 +1463,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
                 << saveSnapErr << '\n';
       autoSaveQuiescentDeferFrames = 0;
       autoSaveThumbReady = false;
+      preMat.Reset();
       autoSavestateScheduler.NoteBackoff(15.0);
       return;
     }
@@ -1339,6 +1498,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveQuiescentDeferFrames = 0;
     autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
+    preMat.Reset();
     autoSavestateScheduler.NoteStarted();
     autoSaveCaptureGeneration.fetch_add(1U, std::memory_order_release);
     break;
@@ -1350,6 +1510,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveQuiescentDeferFrames = 0;
     autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
+    preMat.Reset();
     autoSavestateScheduler.NoteBackoff(30.0);
     break;
   case Sm3dlNativeGame::AutoSavestateStatus::Failed:
@@ -1358,6 +1519,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveQuiescentDeferFrames = 0;
     autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
+    preMat.Reset();
     autoSavestateScheduler.NoteBackoff(15.0);
     break;
   }

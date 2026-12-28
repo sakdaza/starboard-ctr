@@ -5287,11 +5287,12 @@ class AzaharTexturePackRuntime::Impl {
     void SetSceneTransitionSync(bool enabled, bool allowBlockingWait, bool allowUploadBoost) noexcept {
         const bool prev = mSceneTransitionSyncAtomic.exchange(enabled, std::memory_order_acq_rel);
         mSceneTransitionBlockingWaitAtomic.store(enabled && allowBlockingWait, std::memory_order_release);
-        mSceneTransitionUploadBoostAtomic.store(enabled && allowUploadBoost, std::memory_order_release);
-        if (enabled && !prev) {
+        const bool boost = enabled && allowUploadBoost;
+        const bool prevBoost = mSceneTransitionUploadBoostAtomic.exchange(boost, std::memory_order_acq_rel);
+        if ((enabled && !prev) || (boost && !prevBoost)) {
             std::scoped_lock lock(mMutex);
             mWorkAvailable.notify_all();
-        } else if (!enabled && prev) {
+        } else if ((!enabled && prev) || (!boost && prevBoost)) {
             mTexCacheCv.notify_all();
         }
     }
@@ -6150,7 +6151,8 @@ class AzaharTexturePackRuntime::Impl {
                 mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
                 mBootPrewarmBlockingDone.load(std::memory_order_acquire);
             const bool transitionActive =
-                mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+                mSceneTransitionUploadBoostAtomic.load(std::memory_order_acquire) ||
+                mTransitionCurtainDrainAtomic.load(std::memory_order_acquire);
             const bool preferSyncActive =
                 mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
             const bool onDemandWork =
@@ -6175,7 +6177,7 @@ class AzaharTexturePackRuntime::Impl {
         (void)svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x6);
         auto assistActive = [&]() noexcept -> bool {
             return mTransitionCurtainDrainAtomic.load(std::memory_order_acquire) ||
-                   mSceneTransitionSyncAtomic.load(std::memory_order_acquire) ||
+                   mSceneTransitionUploadBoostAtomic.load(std::memory_order_acquire) ||
                    (mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
                     mBootPrewarmBlockingDone.load(std::memory_order_acquire));
         };
@@ -6327,7 +6329,8 @@ class AzaharTexturePackRuntime::Impl {
                     mBootPrewarmBlockingTotal.load(std::memory_order_acquire) >
                         mBootPrewarmBlockingDone.load(std::memory_order_acquire);
                 const bool transitionActive =
-                    mSceneTransitionSyncAtomic.load(std::memory_order_acquire);
+                    mSceneTransitionUploadBoostAtomic.load(std::memory_order_acquire) ||
+                    mTransitionCurtainDrainAtomic.load(std::memory_order_acquire);
                 const bool preferSyncActive =
                     mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
                 const bool onDemandWork =

@@ -1718,6 +1718,10 @@ bool GenerateSm3dlPicaFragmentShader(
     if (rasterDepth) {
         source << "    float pica_z_over_w = -gl_FragCoord.z;\n"
                   "    float pica_depth = gl_FragCoord.z;\n";
+    } else if (fastMath) {
+        source << "    precise float pica_z_over_w = -gl_FragCoord.z;\n"
+                  "    precise float pica_depth = pica_z_over_w * fragment_uniforms.depth_scale + fragment_uniforms.depth_offset;\n"
+                  "    if (fragment_uniforms.w_buffering != 0) pica_depth /= gl_FragCoord.w;\n";
     } else {
         source << "    float pica_z_over_w = -gl_FragCoord.z;\n"
                   "    float pica_depth = pica_z_over_w * fragment_uniforms.depth_scale + fragment_uniforms.depth_offset;\n"
@@ -1770,7 +1774,8 @@ bool GenerateSm3dlPicaFragmentShader(
             "    pica_color = vec4(0.0);\n";
     } else {
         if (!rasterDepth)
-            source << "    gl_FragDepth = pica_depth;\n";
+            source << (fastMath ? "    gl_FragDepth = clamp(pica_depth, 0.0, 1.0);\n"
+                                : "    gl_FragDepth = pica_depth;\n");
         if (!parametric && fogMode != 5U) {
             source << (deadOpaqueAlpha
                            ? "    pica_color = vec4(combiner_output.rgb, 1.0);\n"

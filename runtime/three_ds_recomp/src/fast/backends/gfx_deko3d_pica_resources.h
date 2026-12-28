@@ -357,6 +357,7 @@ class PicaResources {
         bool IsDynamicSlot = false;
         bool SkipUpscale = false;
         bool SeedBlitFromDynamicSource = false;
+        bool Smooth2dArtwork = false;
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
         std::vector<DirtyAtlasRect> ScissorRects;
@@ -768,7 +769,7 @@ class PicaResources {
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
                                         bool* outDeferred = nullptr, bool is2dUi = false,
-                                        bool* multiLevelOut = nullptr);
+                                        bool* multiLevelOut = nullptr, bool smooth2dArtwork = false);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();

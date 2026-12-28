@@ -2178,8 +2178,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             const uint32_t vertexCount = registers[kVertexCountRegister];
             const bool isLayoutProj = CtrSingleScreenIsLayoutProjectionRow(rows.FirstRow);
             const bool irisActive =
-                mUpperIris.RadiusY > 0.0F ||
-                (mPrevUpperIris.RadiusY > 0.0F && mPrevUpperIris.RadiusY <= 260.0F);
+                mUpperIris.RadiusY > 0.0F || mPrevUpperIris.RadiusY > 0.0F;
             const bool photoCardScene =
                 wide && isLayoutProj && !coinShinePiece &&
                 (mUpperScene == CtrSingleScreenScene::PhotoAlbumMenu ||
@@ -2222,8 +2221,8 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                         }
                     } else if (irisActive && isLayoutProj &&
                                st.Textures[0].Enabled && st.Textures[0].Width == 128U &&
-                               st.Textures[0].Height == 128U) {
-                        // Keep the 128x128 iris ring center unstretched so it matches
+                               (st.Textures[0].Height == 128U || st.Textures[0].Height == 256U)) {
+                        // Keep the 128x128 / 128x256 iris ring center unstretched so it matches
                         // the 24-vertex outer black frame (which always takes 1/mWideFactor)
                         // at every radius without horizontal overlap bars or ovalizing.
                         fillsView = false;
@@ -2394,14 +2393,15 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             mUpperModalWindowBounds.Include({upperRect.Left, upperRect.Top});
             mUpperModalWindowBounds.Include({upperRect.Right, upperRect.Bottom});
         }
-        // Pin WinWipeRingC (128x128 iris ring center) to WidePlacement = 1,
-        // Shift = 0 so off-center shrinking irises never flip WideCanvasShift
-        // 0 -> +/-1 or separate from WinWipeRingLT mid-wipe.
+        // Pin WinWipeRingC (128x128) and WipeMario/WipeLuigi (128x256) iris
+        // center quads to WidePlacement = 1, Shift = 0 so off-center shrinking
+        // irises never flip WideCanvasShift 0 -> +/-1 or separate from
+        // WinWipeRingLT mid-wipe.
         const bool irisActive =
-            mUpperIris.RadiusY > 0.0F ||
-            (mPrevUpperIris.RadiusY > 0.0F && mPrevUpperIris.RadiusY <= 260.0F);
+            mUpperIris.RadiusY > 0.0F || mPrevUpperIris.RadiusY > 0.0F;
         if (irisActive && state.Textures[0].Enabled &&
-            state.Textures[0].Width == 128U && state.Textures[0].Height == 128U &&
+            state.Textures[0].Width == 128U &&
+            (state.Textures[0].Height == 128U || state.Textures[0].Height == 256U) &&
             placed.VertexCount <= 12U) {
             const float w = placed.Right - placed.Left;
             const float h = placed.Bottom - placed.Top;

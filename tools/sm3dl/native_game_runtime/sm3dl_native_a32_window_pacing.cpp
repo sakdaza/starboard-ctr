@@ -10,6 +10,7 @@
 #include "fast/backends/gl_frame_profiler.h"
 #include "fast/backends/gl_pica_dynamic_scale.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,48 @@ const char* mesa_switch_shader_cache_status(void) __attribute__((weak));
 }
 
 namespace Sm3dlA32Window {
+
+// Latest Deko3dIsEarlyTailLate-filtered tail-late flag observed by
+// FinishRenderFrameCost(), read by UpdateSwitchHandheldClocks() so pipelined
+// 60 Hz triple-buffered frames do not falsely pin handheld GPU clocks at 461 MHz.
+std::atomic<bool> gLatestFilteredGpuTailLate{false};
+
+// Seamless overworld area transitions change only a compact grid-tile suffix
+// after '_' on the same world prefix (e.g. "FieldLight_A15" -> "FieldLight_A16").
+// Keeping the depth-prepass A/B decision across these border crossings avoids
+// spurious re-trials on identical shading.
+bool IsSameSeamlessWorldTileTransition(std::string_view prev,
+                                       std::string_view next) noexcept {
+  if (prev.empty() || next.empty() || prev == next) {
+    return false;
+  }
+  const size_t prevSep = prev.rfind('_');
+  const size_t nextSep = next.rfind('_');
+  if (prevSep == std::string_view::npos || nextSep == std::string_view::npos ||
+      prevSep == 0U || prevSep != nextSep) {
+    return false;
+  }
+  if (prev.substr(0U, prevSep) != next.substr(0U, nextSep)) {
+    return false;
+  }
+  const auto isGridTileSuffix = [](std::string_view suffix) noexcept -> bool {
+    if (suffix.size() < 2U || suffix.size() > 4U) {
+      return false;
+    }
+    const char head = suffix[0];
+    if (head < 'A' || head > 'Z') {
+      return false;
+    }
+    for (size_t i = 1U; i < suffix.size(); ++i) {
+      if (suffix[i] < '0' || suffix[i] > '9') {
+        return false;
+      }
+    }
+    return true;
+  };
+  return isGridTileSuffix(prev.substr(prevSep + 1U)) &&
+         isGridTileSuffix(next.substr(nextSep + 1U));
+}
 
 Sm3dlNativeGame::NativeGpuFrameTimer &GpuFrameTimer() {
   static Sm3dlNativeGame::NativeGpuFrameTimer timer;
@@ -459,11 +502,15 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     interpolationPerf.DrsActive = dynamicResolutionActive;
     interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
   }
+  bool sawGpuResultThisFrame = false;
+  bool lastFilteredTailLateThisFrame = false;
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
                                bool tailLate, bool suppressDrsSample) {
     if (result.Kind >= gpuMs.size()) return;
     spikeGpuMs = result.Milliseconds; // newest GPU result (logs/spikes.txt)
     spikeGpuKind = result.Kind;
+    sawGpuResultThisFrame = true;
+    lastFilteredTailLateThisFrame = tailLate;
     gpuMs[result.Kind] += result.Milliseconds;
     ++gpuFrames[result.Kind];
     // Dynamic resolution learns the GPU side only (a smaller image saves
@@ -522,6 +569,9 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     }
     onGpuResult(result, frame.TailLate, frameSuppressDrs);
   }
+  gLatestFilteredGpuTailLate.store(
+      sawGpuResultThisFrame ? lastFilteredTailLateThisFrame : false,
+      std::memory_order_release);
   if (!gpuAvailable) {
     // No GPU clock (yet): render-thread time only. The swap is left out:
     // it includes the vsync wait, which made every pair look over budget
@@ -600,8 +650,10 @@ void NativeA32WindowSession::ObservePresentCadence(uint8_t frameKind, double pac
     const std::string_view currentStageView =
         activeStageName != nullptr ? std::string_view(activeStageName) : std::string_view{};
     if (currentStageView != lastObservedStageName) {
+      const bool seamlessTileTransition =
+          IsSameSeamlessWorldTileTransition(lastObservedStageName, currentStageView);
       lastObservedStageName.assign(currentStageView);
-      if (!currentStageView.empty()) {
+      if (!currentStageView.empty() && !seamlessTileTransition) {
         Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
       }
       if (hitchWriter.has_value()) {

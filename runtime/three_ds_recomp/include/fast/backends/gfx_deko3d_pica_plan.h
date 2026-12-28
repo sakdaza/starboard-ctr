@@ -117,10 +117,11 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
 
 // Packs the 2-bit upscale mode (0..3) and 2-bit DRS LOD bias magnitude (0..3)
 // into PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
-[[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters) noexcept {
+[[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters,
+                                                       bool smooth2dArtwork = false) noexcept {
     const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
     const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
-    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U));
+    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U));
 }
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
@@ -3292,6 +3293,43 @@ class SceneTransitionSyncTracker {
     bool mHiddenTransitionActive = false;
 };
 
+// Pure gating helpers for SceneTransitionSync bursts: quarantine wipes,
+// 64/frame pack resolve bursts, and the 3rd auxiliary transition decode worker
+// activate strictly during hidden transitions (UpperFadeActive || LoadingPhase
+// || black-curtain drain) rather than visible mid-gameplay stage/FS crossings.
+[[nodiscard]] constexpr bool ShouldResetPackMissQuarantineForTransition(
+    bool hiddenTransitionActive, bool curtainDrainActive) noexcept {
+    return hiddenTransitionActive || curtainDrainActive;
+}
+
+[[nodiscard]] constexpr uint32_t ResolveTransitionPackResolvesPerFrame(
+    bool curtainHdDrain, bool curtainDrainActive, bool hiddenTransitionActive,
+    bool preferSyncPack, bool modernOnlyPack, uint32_t normalResolves) noexcept {
+    if (curtainHdDrain) {
+        return UINT32_MAX;
+    }
+    if (curtainDrainActive) {
+        return kTransitionCurtainDrainPackResolvesPerFrame;
+    }
+    if (hiddenTransitionActive) {
+        return kTransitionSyncPackResolvesPerFrame;
+    }
+    if (preferSyncPack) {
+        return kUiMenuPackResolvesPerFrame;
+    }
+    if (modernOnlyPack) {
+        return normalResolves > kNormalModernPackResolvesPerFrame
+                   ? normalResolves
+                   : kNormalModernPackResolvesPerFrame;
+    }
+    return normalResolves;
+}
+
+[[nodiscard]] constexpr bool ShouldWakeTransitionDecodeWorker(
+    bool curtainDrainActive, bool hiddenTransitionActive, bool bootPrewarmBlocking) noexcept {
+    return curtainDrainActive || hiddenTransitionActive || bootPrewarmBlocking;
+}
+
 // Smooth 60 FPS black-curtain hold for draining pending HD texture-pack decodes
 // and GPU replacement uploads across blackout scene/stage transitions without
 // blocking Core 0 or stuttering DSP audio.
@@ -4003,6 +4041,32 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     return true;
 }
 
+// Routes large unreplaced 2D artwork (postcards, illustrated 2D panels) that
+// enter GPU ScaleForce through the effectiveIs2dUi (allowLargeUnreplaced2d)
+// path onto the dedicated painterly Mitchell-Netravali 2D artwork shader while
+// leaving 3D world/tileset textures and panoramic backdrops on xBRZ Freescale.
+[[nodiscard]] constexpr bool ShouldUseSmooth2dArtworkScaleForce(
+    bool enabled, bool is2dUi, bool isRenderTarget, uint32_t nativeWidth, uint32_t nativeHeight,
+    bool hasReplacement = false, bool allowLargeUnreplaced2d = false, uint8_t nativeFormat = 0U,
+    bool isDynamic = false, uint32_t nativeMipLevels = 1U) noexcept {
+    if (isRenderTarget || !is2dUi || !allowLargeUnreplaced2d || hasReplacement || isDynamic ||
+        IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
+        return false;
+    }
+    const bool worldBackdropOnFallback2d =
+        enabled && is2dUi && !IsPicaScaleForceFontOrMaskFormat(nativeFormat) &&
+        (nativeMipLevels > 1U ||
+         (!isDynamic && (nativeWidth > kPicaScaleForceDynamicDimThreshold ||
+                         nativeHeight > kPicaScaleForceDynamicDimThreshold)));
+    if (worldBackdropOnFallback2d) {
+        return false;
+    }
+    return nativeWidth >= kPicaScaleForceLarge2dMinDim &&
+           nativeHeight >= kPicaScaleForceLarge2dMinDim &&
+           nativeWidth <= kPicaScaleForceLarge2dMaxDim &&
+           nativeHeight <= kPicaScaleForceLarge2dMaxDim;
+}
+
 [[nodiscard]] constexpr uint8_t PicaScaleForceWrapCode(PicaWrap wrap) noexcept {
     if (wrap == PicaWrap::Repeat) {
         return 1U;
@@ -4084,7 +4148,8 @@ static_assert(sizeof(PicaScaleForcePassParams) == 32U);
 
 // Cache key for static (<= 512x512) GPU 2x/4x ScaleForce targets. Distinguishes
 // unreplaced native textures (PackSourceId == 0) from 1.0x pack replacements
-// (PackSourceId != 0), Repeat/Mirror wrap variants, and scale factor.
+// (PackSourceId != 0), Repeat/Mirror wrap variants, scale factor, and 2D artwork
+// cubic mode vs 3D xBRZ Freescale mode.
 struct PicaScaleForceStaticKey {
     uint64_t ContentHash = 0U;
     uint64_t PackSourceId = 0U;
@@ -4093,6 +4158,7 @@ struct PicaScaleForceStaticKey {
     uint8_t Format = 0U;
     uint8_t WrapFlags = 0U;
     uint8_t ScaleFactor = 4U;
+    bool Smooth2dArtwork = false;
 
     constexpr bool operator==(const PicaScaleForceStaticKey&) const noexcept = default;
 };
@@ -4106,7 +4172,7 @@ struct PicaScaleForceStaticKeyHash {
         mix(key.PackSourceId);
         mix((static_cast<uint64_t>(key.Width) << 40U) | (static_cast<uint64_t>(key.Height) << 24U) |
             (static_cast<uint64_t>(key.Format) << 16U) | (static_cast<uint64_t>(key.WrapFlags) << 8U) |
-            key.ScaleFactor);
+            static_cast<uint64_t>(key.ScaleFactor & 0x7FU) | (key.Smooth2dArtwork ? 0x80ULL : 0ULL));
         return static_cast<size_t>(value ^ (value >> 32U));
     }
 };
@@ -4474,6 +4540,60 @@ class PicaScaleForceFrameBudget {
     uint32_t mUsedPasses = 0U;
     uint64_t mUsedPixels = 0U;
 };
+
+// Exact mip-pyramid pixel cost (sum of Mip 1..mipLevels-1, ~pixels / 3 for
+// full pyramids) charged to PicaScaleForceFrameBudget so sudden region bursts
+// of mipmapped 4x ScaleForce textures cannot overrun a frame's GPU budget.
+[[nodiscard]] constexpr uint64_t ComputePicaScaleForceMipPyramidPixels(
+    uint32_t dstW, uint32_t dstH, uint32_t mipLevels) noexcept {
+    if (dstW == 0U || dstH == 0U || mipLevels <= 1U) {
+        return 0U;
+    }
+    uint64_t total = 0U;
+    uint32_t w = dstW;
+    uint32_t h = dstH;
+    for (uint32_t lv = 1U; lv < mipLevels; ++lv) {
+        w = w > 1U ? (w >> 1U) : 1U;
+        h = h > 1U ? (h >> 1U) : 1U;
+        total += static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    }
+    return total;
+}
+
+// Area-based mip-chain pixel cost for partial/banded dynamic atlas updates.
+[[nodiscard]] constexpr uint64_t ComputePicaScaleForceAreaMipPixels(
+    uint64_t basePixels, uint32_t mipLevels) noexcept {
+    if (basePixels == 0U || mipLevels <= 1U) {
+        return 0U;
+    }
+    uint64_t total = 0U;
+    uint64_t levelPixels = basePixels;
+    for (uint32_t lv = 1U; lv < mipLevels && levelPixels > 0U; ++lv) {
+        levelPixels >>= 2U;
+        total += levelPixels;
+    }
+    return total;
+}
+
+// Pure selector for the lean <= 24-GPR fused SMAA 1x + CAS + Grade (unit gamma)
+// + Bloom/GI fragment shader (scanout_post_smaa_lean_fsh.glsl) when AO / convex
+// shine, Lightroom, depth-attenuated CAS (casfar), non-unit gamma, and debug
+// views are all inactive.
+[[nodiscard]] constexpr bool CanUseLeanSmaaPostPass(
+    bool aoActive, bool lightroomActive, float casFarFade, float gamma,
+    bool hasLeanShader, float aoDebug = 0.0F) noexcept {
+    return hasLeanShader && !aoActive && !lightroomActive &&
+           casFarFade <= 0.0F && gamma == 1.0F && aoDebug == 0.0F;
+}
+
+template <typename PostParamsT>
+[[nodiscard]] constexpr bool CanUseLeanSmaaPostPass(
+    const PostParamsT& params, bool hasLeanShader) noexcept {
+    const bool aoActive = params.AoStrength > 0.0F || params.AoShine > 0.0F;
+    const bool lightroomActive = params.Lightroom != 0.0F;
+    return CanUseLeanSmaaPostPass(aoActive, lightroomActive, params.CasFarFade,
+                                  params.Gamma, hasLeanShader, params.AoDebug);
+}
 
 // Pure gate deciding whether a progressive dynamic-atlas band (bandPixels) may
 // run on the current frame alongside `dirtyPixels` (0 for no-op frames, >0 for

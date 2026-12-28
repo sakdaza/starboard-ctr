@@ -3290,6 +3290,10 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
     // MOVA-indexed pane transform rows (c32..c95, e.g. nw::lyt Z-row c34 used
     // in a non-MOVA stereo-depth CMP/IFC guard) whose pure data flow feeds only
     // clip position and never feeds MOVA, colour, or UVs stay PositionOnly.
+    // Likewise strip non-MOVA discrete taint on c7 when it feeds clip position
+    // without touching MOVA or colour (and either has pure position data flow
+    // for iris ring quads like 128x128 WinWipeRingC, or preserves border UV
+    // scaling on 8x8 solid window borders like WinWipeRingLT).
     if (componentMasksKnown) {
         for (size_t r = 32U; r < 96U; ++r) {
             const uint64_t bit = uint64_t{1} << (r & 63U);
@@ -3301,6 +3305,18 @@ void CtrSingleScreenComposer::NoteFlatRows(const DrawView& draw, const Sm3dlPica
                 discrete[word] &= ~bit;
                 otherRows[word] &= ~bit;
                 colorRows[word] &= ~bit;
+            }
+        }
+        if ((discrete[0] & kWindowBorderRowBit) != 0U &&
+            (movaDiscrete[0] & kWindowBorderRowBit) == 0U &&
+            discreteComp[7U] == 0U && posComp[7U] != 0U && colorComp[7U] == 0U) {
+            if ((nonColorComp[7U] & ~posComp[7U]) == 0U) {
+                discrete[0] &= ~kWindowBorderRowBit;
+                otherRows[0] &= ~kWindowBorderRowBit;
+                colorRows[0] &= ~kWindowBorderRowBit;
+            } else if (preserveWindowBorderC7) {
+                discrete[0] &= ~kWindowBorderRowBit;
+                colorRows[0] &= ~kWindowBorderRowBit;
             }
         }
     }

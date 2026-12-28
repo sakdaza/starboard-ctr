@@ -9841,6 +9841,75 @@ void TestRc5Worker2ComposerFixes() {
                         Near(batch.Draws[2].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
                     "Gate C failed to pin WinWipeRingC (before WinWipeRingLT) to WidePlacement=1, Shift=0");
         }
+        // Wave 21A: Large starting iris (RadiusY=568 > 260) keeps both WinWipeRingC (128x128)
+        // and WipeMario (128x256) pinned to WidePlacement=1, Shift=0 even when drawn BEFORE WinWipeRingLT.
+        const auto wipeMarioOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 256U, 6U, 1.0F);
+        FeedCustomLowerFrame(stream, courseLower, 5U, {MakeIrisDraw(568.0F), ringCenter, wipeMarioOrtho});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[3].State.Viewport.WideCanvasShift, 0.0F, 1e-3F) &&
+                        batch.Draws[4].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[4].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Wave 21A: large starting iris (RadiusY=568) failed to pin 128x128/128x256 after WinWipeRingLT");
+        }
+        FeedCustomLowerFrame(stream, courseLower, 6U, {ringCenter, wipeMarioOrtho, MakeIrisDraw(540.0F)});
+        {
+            const auto batch = fixture.Queue->TakePendingBatch();
+            Require(batch.Draws[2].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[2].State.Viewport.WideCanvasShift, 0.0F, 1e-3F) &&
+                        batch.Draws[3].State.Viewport.WidePlacement == 1U &&
+                        Near(batch.Draws[3].State.Viewport.WideCanvasShift, 0.0F, 1e-3F),
+                    "Wave 21A: large starting iris (RadiusY=568) failed to pin 128x128/128x256 BEFORE WinWipeRingLT");
+        }
+
+        // Wave 21A: Non-MOVA discrete taint on c7 (from CMP/IFC, NOT MOVA) is stripped for 8x8
+        // window-border draws (preserving border UV scaling) and for pure-position 128x128 draws,
+        // while 64x64 UV-tainted draws remain excluded.
+        {
+            auto makeCmpC7Draw = [](uint16_t texW, uint16_t texH, bool feedUvFromC7) {
+                using namespace Asm;
+                Sm3dlPicaDrawPacket packet = MakeDraw(UpperQuad, Pass::Upper);
+                auto& shader = packet.VertexShader;
+                shader.Swizzles[0] = Descriptor("xyzw");
+                shader.Swizzles[1] = Descriptor("zw");
+                shader.Program[0] = F1(MUL, R(0), C(7), V(0), 0);
+                shader.Program[1] = Cmp(C(7), V(0), LT, EQ, 0);
+                shader.Program[2] = F2(IFC, 4U, 1U, CondX, true, false);
+                shader.Program[3] = F2(NOP, 0, 0);
+                shader.Program[4] = F1(ADD, O(0), C(1), R(0), 0);
+                shader.Program[5] = F1(MOV, O(0), C(2), 0, 1);
+                shader.Program[6] = feedUvFromC7 ? F1(MOV, O(1), R(0), 0, 0) : F1(MOV, O(1), V(0), 0, 0);
+                shader.Program[7] = F2(END, 0, 0);
+                shader.ProgramWordCount = 8U;
+                shader.SwizzleWordCount = 2U;
+                shader.FloatUniforms[1] = {0.0F, 0.0F, 0.0F, 0.0F};
+                shader.FloatUniforms[7] = {0.5F, 0.5F, 0.0F, 0.0F};
+                packet.Registers[0x2BD] = 3U;          // o0 (position) + o1 (texcoord0)
+                packet.Registers[0x051] = 0x1F1F0D0CU; // semantics 12, 13 = TexCoord0
+                packet.Registers[0x080] = 1U;
+                packet.Registers[0x082] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+                return packet;
+            };
+            const auto cmp64Uv = makeCmpC7Draw(64U, 64U, true);
+            const auto cmp8Uv = makeCmpC7Draw(8U, 8U, true);
+            const auto cmp128Pos = makeCmpC7Draw(128U, 128U, false);
+            FeedCustomLowerFrame(stream, courseLower, 7U, {cmp64Uv, cmp8Uv, cmp128Pos});
+            const auto batch = fixture.Queue->TakePendingBatch();
+            constexpr uint64_t kBit7 = uint64_t{1} << 7U;
+            Require(batch.Draws[2].State.FlatRows.Known &&
+                        (batch.Draws[2].State.FlatRows.PositionOnly[0] & kBit7) == 0U &&
+                        (batch.Draws[2].State.FlatRows.Discrete[0] & kBit7) != 0U,
+                    "Wave 21A: 64x64 draw with UV-tainted CMP c7 must NOT strip c7 into PositionOnly");
+            Require(batch.Draws[3].State.FlatRows.Known &&
+                        (batch.Draws[3].State.FlatRows.PositionOnly[0] & kBit7) != 0U &&
+                        (batch.Draws[3].State.FlatRows.Discrete[0] & kBit7) == 0U,
+                    "Wave 21A: 8x8 border draw with non-MOVA CMP c7 must strip discrete and preserve c7 in PositionOnly");
+            Require(batch.Draws[4].State.FlatRows.Known &&
+                        (batch.Draws[4].State.FlatRows.PositionOnly[0] & kBit7) != 0U &&
+                        (batch.Draws[4].State.FlatRows.Discrete[0] & kBit7) == 0U,
+                    "Wave 21A: 128x128 pure-position draw with non-MOVA CMP c7 must strip discrete and preserve c7");
+        }
     }
 }
 
@@ -10343,6 +10412,166 @@ void TestCutscenePhotoWidescreenFrame() {
             "foreground photo sprite must stretch in lockstep with WinFrame");
     Require(Near(batch.Draws[4].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F),
             "exact 400x240 PicFlash quad must stretch to 16:9");
+
+    // Wave 21A: In Unknown scene (no recognized lower sprites), a perspective layout
+    // 24-vertex 8x8 WinWipeRingLT iris frame with RadiusY=568 triggers NoteUpperIris via
+    // UpperRuleMayApply, keeping fullscreen-spanning 128x128 WinWipeRingC and 128x256
+    // WipeMario unstretched (fillsView=false, row5[1] == 1/kWide) both after WinWipeRingLT
+    // AND before WinWipeRingLT on the following frame (mPrevUpperIris.RadiusY=568).
+    {
+        Fixture unknownFix;
+        auto& unkComposer = *unknownFix.Composer;
+        unkComposer.SetWidescreenFactor(kWide);
+        Stream unkStream(unkComposer);
+        uint32_t unkVboOff = kScratchVboBase;
+
+        auto makeUnkLayoutDraw = [&](float minX, float minY, float maxX, float maxY, uint32_t vertexCount,
+                                     uint16_t texW, uint16_t texH) {
+            std::vector<float> verts(static_cast<size_t>(vertexCount) * 4U, 0.0F);
+            for (uint32_t i = 0U; i < vertexCount; ++i) {
+                verts[i * 4U + 0U] = (i & 1U) ? maxX : minX;
+                verts[i * 4U + 1U] = (i & 2U) ? maxY : minY;
+                verts[i * 4U + 2U] = -1.0F;
+                verts[i * 4U + 3U] = 1.0F;
+            }
+            const uint32_t vboOff = unkVboOff;
+            unkVboOff += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+            Require(unknownFix.Memory.WriteBytes(
+                        kGuestBase + vboOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                 verts.size() * sizeof(float))),
+                    "write wave21a unknown iris vertices");
+            Sm3dlPicaDrawPacket pkt;
+            pkt.VertexShader = shader;
+            pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+            pkt.Registers[0x11CU] = (kPhysicalBase + kDepthOffset) / 8U;
+            pkt.Registers[0x11DU] = (kPhysicalBase + kColorOffset) / 8U;
+            pkt.Registers[0x11EU] = 240U | (399U << 12U) | (1U << 24U);
+            pkt.Registers[0x041U] = encodeF24(120.0F);
+            pkt.Registers[0x043U] = encodeF24(200.0F);
+            pkt.Registers[0x2BDU] = 1U;
+            pkt.Registers[0x050U] = 0x03020100U;
+            pkt.Registers[0x080U] = 1U;
+            pkt.Registers[0x082U] = (static_cast<uint32_t>(texW) << 16U) | static_cast<uint32_t>(texH);
+            pkt.Registers[0x085U] = (kPhysicalBase + 0x00010000U) / 8U;
+            pkt.Registers[0x107U] = 0x1F01U;
+            pkt.Registers[0x200U] = (kPhysicalBase / 16U) << 1U;
+            pkt.Registers[0x201U] = 0x0000000FU;
+            pkt.Registers[0x202U] = 0U;
+            pkt.Registers[0x203U] = vboOff;
+            pkt.Registers[0x204U] = 0U;
+            pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            pkt.Registers[0x228U] = vertexCount;
+            return pkt;
+        };
+
+        auto makeUnkIrisRingLt = [&](float holeHalfPx) {
+            // Presented x = (1 - ndcY) * 200, presented y = (1 - ndcX) * 120.
+            // Build an exact 24-vertex square hollow frame with inner half-size holeHalfPx
+            // and outer margin 405.5 px (matching NoteUpperIris's kIrisMargin = 811.0 px).
+            constexpr float kMarginPx = 405.5F;
+            const float px0 = 200.0F - holeHalfPx - kMarginPx;
+            const float px1 = 200.0F - holeHalfPx;
+            const float px2 = 200.0F + holeHalfPx;
+            const float px3 = 200.0F + holeHalfPx + kMarginPx;
+            const float py0 = 120.0F - holeHalfPx - kMarginPx;
+            const float py1 = 120.0F - holeHalfPx;
+            const float py2 = 120.0F + holeHalfPx;
+            const float py3 = 120.0F + holeHalfPx + kMarginPx;
+            const auto toNdcX = [](float py) { return 1.0F - py / 120.0F; };
+            const auto toNdcY = [](float px) { return 1.0F - px / 200.0F; };
+            std::vector<float> verts;
+            verts.reserve(24U * 4U);
+            auto pushQuad = [&](float ax0, float ay0, float ax1, float ay1) {
+                const float xLo = toNdcX(ay1);
+                const float xHi = toNdcX(ay0);
+                const float yLo = toNdcY(ax1);
+                const float yHi = toNdcY(ax0);
+                const float pts[6][2] = {
+                    {xLo, yLo}, {xHi, yLo}, {xLo, yHi},
+                    {xHi, yLo}, {xHi, yHi}, {xLo, yHi},
+                };
+                for (const auto& p : pts) {
+                    verts.push_back(p[0]);
+                    verts.push_back(p[1]);
+                    verts.push_back(-1.0F);
+                    verts.push_back(1.0F);
+                }
+            };
+            pushQuad(px0, py0, px1, py3);
+            pushQuad(px2, py0, px3, py3);
+            pushQuad(px1, py0, px2, py1);
+            pushQuad(px1, py2, px2, py3);
+            const uint32_t vboOff = unkVboOff;
+            unkVboOff += static_cast<uint32_t>((verts.size() * sizeof(float) + 63U) & ~63U);
+            Require(unknownFix.Memory.WriteBytes(
+                        kGuestBase + vboOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                 verts.size() * sizeof(float))),
+                    "write wave21a unknown iris ringLT vertices");
+            Sm3dlPicaDrawPacket pkt = makeUnkLayoutDraw(-1.0F, -1.0F, 1.0F, 1.0F, 24U, 8U, 8U);
+            pkt.Registers[0x203U] = vboOff;
+            return pkt;
+        };
+
+        const auto irisLt568 = makeUnkIrisRingLt(568.0F);
+        const auto irisLt540 = makeUnkIrisRingLt(540.0F);
+        const auto ringCFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 128U);
+        const auto wipeMarioFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 256U);
+
+        // Frame 1 (Unknown scene): WinWipeRingLT(24v 8x8, RadiusY=568) MUST trigger NoteUpperIris
+        // so WinWipeRingC (128x128) and WipeMario (128x256) keep fillsView=false (1/kWide).
+        Require(unkComposer.Scene() == CtrSingleScreenScene::Unknown,
+                "Wave 21A: fresh composer must be in Unknown scene");
+        unkStream.Fill();
+        unkStream.Draw(irisLt568);
+        unkStream.Draw(ringCFull);
+        unkStream.Draw(wipeMarioFull);
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+        unkStream.Interrupt();
+        unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        {
+            const auto b1 = unknownFix.Queue->TakePendingBatch();
+            Require(b1.Draws.size() >= 3U &&
+                        Near(b1.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                        Near(b1.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 21A: 24v 8x8 WinWipeRingLT in Unknown scene must trigger NoteUpperIris and keep 128x128/128x256 fillsView=false");
+        }
+
+        // Frame 2 (Unknown scene): WinWipeRingC and WipeMario drawn BEFORE WinWipeRingLT while
+        // mPrevUpperIris.RadiusY == 568 (> 260) MUST STILL keep fillsView=false (1/kWide).
+        unkStream.Fill();
+        unkStream.Draw(ringCFull);
+        unkStream.Draw(wipeMarioFull);
+        unkStream.Draw(irisLt540);
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        unkStream.Interrupt();
+        unkStream.Transfer(kColorOffset, kRightFramebufferOffsets[1], kUpperTransferSize);
+        unkStream.Fill();
+        unkStream.Draw(MakeDraw(UpperQuad, Pass::Lower));
+        unkStream.Interrupt();
+        unkStream.Transfer(kLowerTransferInputOffset, kLowerFramebufferOffset, kLowerTransferSize);
+        {
+            const auto b2 = unknownFix.Queue->TakePendingBatch();
+            Require(b2.Draws.size() >= 3U &&
+                        Near(b2.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F) &&
+                        Near(b2.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 21A: WinWipeRingC/WipeMario BEFORE WinWipeRingLT at RadiusY=568 must keep fillsView=false");
+        }
+    }
 }
 
 void TestOffscreenParkedLayoutBookCoverStaysStretched() {

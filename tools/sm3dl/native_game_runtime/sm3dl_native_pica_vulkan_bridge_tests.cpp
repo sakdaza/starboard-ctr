@@ -11,12 +11,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3583,6 +3585,60 @@ int main() {
                     std::fabs(vpBackend.ViewportWidth - 240.0F) < 1e-5F &&
                     std::fabs(vpBackend.ViewportHeight - 400.0F) < 1e-5F,
                 "negative SubpixelShiftX/Y must purely translate viewport without resizing");
+    }
+
+    // Wave 21B: NotifySm3dlPicaDepthPrepassSceneChange() must be lock-free
+    // atomic (deferred until consumed on the render thread) so Core-0 stage
+    // transitions never race Core-2's DepthPrepassTuner.
+    {
+        Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(0); // Auto
+        // Drive the auto tuner from Idle -> Trial -> Hold(A) where plain A
+        // (13.0 ms >= EnterMs 12.5 ms) beats prepass B (15.0 ms).
+        for (int i = 0; i < 6; ++i) {
+            Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(false, 13.0);
+        }
+        for (int i = 0; i < 16; ++i) {
+            Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(false, 13.0);
+            Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(true, 15.0);
+        }
+        const std::string beforeNotify = Sm3dlNativeGame::Sm3dlPicaDepthPrepassAutoReport();
+        Require(beforeNotify.find("prepass_state=2") != std::string::npos &&
+                    beforeNotify.find("prepass_on=0") != std::string::npos,
+                "prepass auto tuner must settle in Hold(A) before scene-change test: " + beforeNotify);
+
+        // Notify from a separate thread; snapshot must stay untouched until the
+        // consumer thread consumes the atomic generation counter.
+        std::thread notifier([] {
+            Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+        });
+        notifier.join();
+        const std::string rightAfterNotify = Sm3dlNativeGame::Sm3dlPicaDepthPrepassAutoReport();
+        Require(rightAfterNotify.find("prepass_state=2") != std::string::npos,
+                "NotifySm3dlPicaDepthPrepassSceneChange must defer tuner mutation to render thread: " +
+                    rightAfterNotify);
+
+        // Next consumer-thread observation consumes the scene transition and
+        // resets Hold(A) (mean >= EnterMs) back to Idle (prepass_state=0).
+        Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(false, 8.0);
+        const std::string afterConsume = Sm3dlNativeGame::Sm3dlPicaDepthPrepassAutoReport();
+        Require(afterConsume.find("prepass_state=0") != std::string::npos &&
+                    afterConsume.find("prepass_on=0") != std::string::npos,
+                "consumer thread must apply pending scene change to reset Hold(A) -> Idle: " +
+                    afterConsume);
+
+        // Cross-thread stress: concurrent notifications while consumer observes.
+        std::atomic<bool> stopStress{false};
+        std::thread stressProducer([&] {
+            for (int i = 0; i < 2000; ++i) {
+                Sm3dlNativeGame::NotifySm3dlPicaDepthPrepassSceneChange();
+            }
+            stopStress.store(true, std::memory_order_release);
+        });
+        while (!stopStress.load(std::memory_order_acquire)) {
+            Sm3dlNativeGame::ObserveSm3dlPicaDepthPrepassGpuTime(false, 10.0);
+            (void)Sm3dlNativeGame::Sm3dlPicaDepthPrepassAutoReport();
+        }
+        stressProducer.join();
     }
 
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";

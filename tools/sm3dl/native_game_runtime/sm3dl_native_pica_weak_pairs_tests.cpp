@@ -6764,6 +6764,387 @@ int main() {
               "Wave 20: post-hit invincibility blink with continuous 3D camera stays 60 FPS without false cut");
     }
 
+    // Wave 21A Task 1: Stencil shadow-volume write coupling when color writes are
+    // suppressed via LogicOperation::NoOp or Blend(Zero, One) with ColorWriteMask=0xF.
+    {
+        auto makeSuppressedShadowPass = [&](uint64_t sub, Sm3dlPicaCullMode cull,
+                                            Sm3dlPicaStencilAction passOp, bool useBlendZeroOne,
+                                            float tx, float camX) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, 48U, model, tx, camX, 1.0F);
+            plan.VertexShader.StateKey = 0x77320ULL;
+            plan.FragmentShader.StateKey = 0x77321ULL;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.CullMode = cull;
+            plan.State.OutputMerger.ColorWriteMask = 0xFU;
+            plan.State.OutputMerger.Depth.TestEnabled = true;
+            plan.State.OutputMerger.Depth.WriteEnabled = false;
+            plan.State.OutputMerger.Stencil.Enabled = true;
+            plan.State.OutputMerger.Stencil.WriteMask = 0xFFU;
+            plan.State.OutputMerger.Stencil.Pass = passOp;
+            if (useBlendZeroOne) {
+                plan.State.OutputMerger.Blend.Enabled = true;
+                plan.State.OutputMerger.Blend.ColorEquation = Sm3dlPicaBlendEquation::Add;
+                plan.State.OutputMerger.Blend.AlphaEquation = Sm3dlPicaBlendEquation::Add;
+                plan.State.OutputMerger.Blend.SourceColor = Sm3dlPicaBlendFactor::Zero;
+                plan.State.OutputMerger.Blend.DestinationColor = Sm3dlPicaBlendFactor::One;
+                plan.State.OutputMerger.Blend.SourceAlpha = Sm3dlPicaBlendFactor::Zero;
+                plan.State.OutputMerger.Blend.DestinationAlpha = Sm3dlPicaBlendFactor::One;
+                plan.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOperation::Copy;
+            } else {
+                plan.State.OutputMerger.Blend.Enabled = false;
+                plan.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOperation::NoOp;
+            }
+            plan.VertexShader.Uniforms.Floats[25] = {1.0F, 0.0F, 0.0F, tx};
+            plan.VertexShader.Uniforms.Floats[26] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[27] = {0.0F, 0.0F, 1.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[90] = {1.0F, 0.0F, 0.0F, camX};
+            plan.VertexShader.Uniforms.Floats[91] = {0.0F, 1.0F, 0.0F, 0.0F};
+            plan.VertexShader.Uniforms.Floats[92] = {0.0F, 0.0F, 1.0F, 0.0F};
+            return plan;
+        };
+
+        // 1A: LogicOperation::NoOp with ColorWriteMask == 0xF: matched pair stays coupled
+        // and interpolates; half-matched or divergent previous drops both cleanly together.
+        for (const bool useBlendZeroOne : {false, true}) {
+            // Coupled match: both halves present in prev (tx=10) and cur (tx=30) -> both interpolate to 20.
+            {
+                Sm3dlPicaVisualFrame f0, f1;
+                f0.Sequence = useBlendZeroOne ? 19200U : 19210U;
+                f1.Sequence = useBlendZeroOne ? 19201U : 19211U;
+                f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                f0.Draws.push_back(makeSuppressedShadowPass(1U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 10.0F, 0.0F));
+                f0.Draws.push_back(makeSuppressedShadowPass(2U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                                            Sm3dlPicaStencilAction::DecrementWrap,
+                                                            useBlendZeroOne, 10.0F, 0.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(11U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(12U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                                            Sm3dlPicaStencilAction::DecrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                Sm3dlPicaVisualTransitionStats stats;
+                Sm3dlPicaVisualFrameViewSample sample;
+                const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                                sample.Draws.size() == 2U;
+                const auto& u0 = sample.Draws[0].VertexUniforms.has_value()
+                                     ? sample.Draws[0].VertexUniforms->Floats
+                                     : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+                const auto& u1 = sample.Draws[1].VertexUniforms.has_value()
+                                     ? sample.Draws[1].VertexUniforms->Floats
+                                     : sample.Draws[1].BasePlan->VertexShader.Uniforms.Floats;
+                Check(ok && stats.MatchedDraws == 2U &&
+                          Near(u0[25][3], 20.0F) && Near(u1[25][3], 20.0F) &&
+                          std::memcmp(u0.data(), u1.data(), sizeof(u0)) == 0,
+                      useBlendZeroOne
+                          ? "Wave 21A: Blend(Zero,One) ColorWriteMask=0xF coupled shadow pair interpolates cleanly"
+                          : "Wave 21A: LogicOp::NoOp ColorWriteMask=0xF coupled shadow pair interpolates cleanly");
+            }
+            // Half-matched: only Front in prev -> BOTH halves drop together (0 matches, identical uniforms at tx=30).
+            {
+                Sm3dlPicaVisualFrame f0, f1;
+                f0.Sequence = useBlendZeroOne ? 19202U : 19212U;
+                f1.Sequence = useBlendZeroOne ? 19203U : 19213U;
+                f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                f0.Draws.push_back(makeSuppressedShadowPass(1U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 10.0F, 0.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(11U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(12U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                                            Sm3dlPicaStencilAction::DecrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                Sm3dlPicaVisualTransitionStats stats;
+                Sm3dlPicaVisualFrameViewSample sample;
+                const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                                sample.Draws.size() == 2U;
+                const auto& u0 = sample.Draws[0].VertexUniforms.has_value()
+                                     ? sample.Draws[0].VertexUniforms->Floats
+                                     : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+                const auto& u1 = sample.Draws[1].VertexUniforms.has_value()
+                                     ? sample.Draws[1].VertexUniforms->Floats
+                                     : sample.Draws[1].BasePlan->VertexShader.Uniforms.Floats;
+                Check(ok && stats.MatchedDraws == 0U &&
+                          Near(u0[25][3], 30.0F) && Near(u1[25][3], 30.0F) &&
+                          std::memcmp(u0.data(), u1.data(), sizeof(u0)) == 0,
+                      useBlendZeroOne
+                          ? "Wave 21A: half-matched Blend(Zero,One) ColorWriteMask=0xF shadow pair drops both halves"
+                          : "Wave 21A: half-matched LogicOp::NoOp ColorWriteMask=0xF shadow pair drops both halves");
+            }
+            // Divergent previous volumes (Front at tx=10, Back at tx=80) -> BOTH halves drop cleanly together.
+            {
+                Sm3dlPicaVisualFrame f0, f1;
+                f0.Sequence = useBlendZeroOne ? 19204U : 19214U;
+                f1.Sequence = useBlendZeroOne ? 19205U : 19215U;
+                f0.TopTransfer.InputPhysicalAddress = kTopColor;
+                f1.TopTransfer.InputPhysicalAddress = kTopColor;
+                f0.Draws.push_back(makeSuppressedShadowPass(1U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 10.0F, 0.0F));
+                f0.Draws.push_back(makeSuppressedShadowPass(2U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                                            Sm3dlPicaStencilAction::DecrementWrap,
+                                                            useBlendZeroOne, 80.0F, 0.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(11U, Sm3dlPicaCullMode::KeepClockwise,
+                                                            Sm3dlPicaStencilAction::IncrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                f1.Draws.push_back(makeSuppressedShadowPass(12U, Sm3dlPicaCullMode::KeepCounterClockwise,
+                                                            Sm3dlPicaStencilAction::DecrementWrap,
+                                                            useBlendZeroOne, 30.0F, 2.0F));
+                Sm3dlPicaVisualTransitionStats stats;
+                Sm3dlPicaVisualFrameViewSample sample;
+                const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                                sample.Draws.size() == 2U;
+                const auto& u0 = sample.Draws[0].VertexUniforms.has_value()
+                                     ? sample.Draws[0].VertexUniforms->Floats
+                                     : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats;
+                const auto& u1 = sample.Draws[1].VertexUniforms.has_value()
+                                     ? sample.Draws[1].VertexUniforms->Floats
+                                     : sample.Draws[1].BasePlan->VertexShader.Uniforms.Floats;
+                Check(ok && stats.MatchedDraws == 0U &&
+                          Near(u0[25][3], 30.0F) && Near(u1[25][3], 30.0F) &&
+                          std::memcmp(u0.data(), u1.data(), sizeof(u0)) == 0,
+                      useBlendZeroOne
+                          ? "Wave 21A: divergent Blend(Zero,One) ColorWriteMask=0xF shadow pair drops both halves"
+                          : "Wave 21A: divergent LogicOp::NoOp ColorWriteMask=0xF shadow pair drops both halves");
+            }
+        }
+    }
+
+    // Wave 21A Task 2: Death circle wipe 60 FPS smooth interpolation:
+    //  - Rotating-BaseVertex indexed WinWipeRingLT (24v 8x8 + border UV stretch)
+    //  - Rotating-BaseVertex indexed WinWipeRingC (6v 128x128 + uniform scale + CLVC alpha fade)
+    //  - Rotating-BaseVertex indexed WipeMario (6v 128x256 + uniform scale + CLVC alpha fade)
+    //  - Stage 3 Structural must NOT swallow unique same-texture flat wipe draws
+    //  - HUD font sheets (32x256, 64x128) remain excluded
+    {
+        struct WipeIndexedVert {
+            float Pos[3];
+            float Uv[2];
+            uint8_t Color[4];
+        };
+        auto makeIndexedWipeDraw = [&](uint64_t sub, uint64_t key, uint32_t vertCount,
+                                       uint16_t baseIndex, uint32_t dataOffset, uint32_t physBase,
+                                       uint32_t texW, uint32_t texH, uint32_t texAddr,
+                                       float posScale, float uvScale, uint8_t alphaByte,
+                                       float uniformScale, float uniformTx) {
+            Sm3dlPicaVulkanDrawPlan plan = Draw(sub, vertCount, flat, 0.0F, 0.0F, 1.0F);
+            plan.VertexShader.StateKey = key;
+            plan.FragmentShader.StateKey = key + 500U;
+            plan.VertexCount = vertCount;
+            plan.Indexed = true;
+            plan.IndicesAre16Bit = true;
+            plan.BaseVertex = -static_cast<int32_t>(baseIndex);
+            plan.State.Viewport.WidePlacement = 1U;
+            plan.State.Viewport.WideCanvasShift = 0.0F;
+            plan.State.VertexInput.Indexed = true;
+            plan.State.VertexInput.IndicesAre16Bit = true;
+            plan.State.VertexInput.PhysicalBaseAddress = physBase;
+            plan.State.VertexInput.IndexPhysicalAddress = physBase + 0x2000U + dataOffset;
+            plan.State.VertexInput.VertexOffset = baseIndex;
+            plan.State.VertexInput.AttributeCount = 3U;
+            plan.State.VertexInput.Loaders[0].PhysicalAddress = physBase + dataOffset;
+            plan.State.VertexInput.Loaders[0].DataOffset = dataOffset;
+            plan.State.VertexInput.Loaders[0].ByteStride = sizeof(WipeIndexedVert);
+            plan.State.VertexInput.Loaders[0].ComponentCount = 3U;
+
+            const uint32_t uniqueVerts = (vertCount == 6U) ? 4U : vertCount;
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(WipeIndexedVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(static_cast<size_t>(uniqueVerts) * sizeof(WipeIndexedVert));
+            for (uint32_t i = 0U; i < uniqueVerts; ++i) {
+                WipeIndexedVert v{};
+                v.Pos[0] = ((i & 1U) ? 100.0F : -100.0F) * posScale;
+                v.Pos[1] = (((i >> 1U) & 1U) ? 100.0F : -100.0F) * posScale + static_cast<float>(i / 4U) * 10.0F;
+                v.Pos[2] = 0.0F;
+                v.Uv[0] = ((i & 1U) ? 1.0F : 0.0F) * uvScale;
+                v.Uv[1] = (((i >> 1U) & 1U) ? 1.0F : 0.0F) * uvScale;
+                v.Color[0] = 0U;
+                v.Color[1] = 0U;
+                v.Color[2] = 0U;
+                v.Color[3] = alphaByte;
+                std::memcpy(vb.Bytes.data() + static_cast<size_t>(i) * sizeof(WipeIndexedVert), &v, sizeof(v));
+            }
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+            plan.VertexAttributes.push_back({2U, 0U, Sm3dlPicaVertexFormat::UnsignedByte, 4U, 20U});
+
+            plan.IndexBytes.resize(static_cast<size_t>(vertCount) * sizeof(uint16_t));
+            static constexpr uint16_t kQuadOrder[6] = {0U, 1U, 2U, 2U, 1U, 3U};
+            for (uint32_t i = 0U; i < vertCount; ++i) {
+                const uint16_t local = (vertCount == 6U) ? kQuadOrder[i] : static_cast<uint16_t>(i);
+                const uint16_t raw = static_cast<uint16_t>(baseIndex + local);
+                std::memcpy(plan.IndexBytes.data() + static_cast<size_t>(i) * sizeof(uint16_t), &raw, sizeof(raw));
+            }
+
+            Sm3dlPicaVulkanTextureBinding tex;
+            tex.Slot = 0U;
+            tex.State.Enabled = true;
+            tex.State.Width = texW;
+            tex.State.Height = texH;
+            tex.State.PhysicalAddress = texAddr;
+            plan.Textures.push_back(tex);
+
+            plan.State.FlatRows.Known = true;
+            plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+            plan.VertexShader.Uniforms.Floats[4] = {uniformScale, 0.0F, 0.0F, uniformTx};
+            plan.VertexShader.Uniforms.Floats[5] = {0.0F, uniformScale, 0.0F, 0.0F};
+            return plan;
+        };
+
+        // 2A: Rotating-BaseVertex indexed WinWipeRingLT (24v 8x8 + per-vertex pos shrink + UV stretch),
+        // with a decoy different-texture 24v 8x8 draw sharing slot 0 in prev so Stage 3 cannot swallow it.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 19220U;
+            f1.Sequence = 19221U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            // Decoy draw at baseIndex=148, dataOffset=0x200 with a different texture disappears in f1.
+            f0.Draws.push_back(makeIndexedWipeDraw(1U, 19301U, 24U, 148U, 0x200U, 0x14000000U,
+                                                   8U, 8U, 0x18990000U, 1.0F, 1.0F, 255U, 1.0F, 0.0F));
+            // Real WinWipeRingLT rotates from baseIndex=100 -> 148 (colliding with decoy's structural slot!)
+            // while shrinking positions 2.0 -> 1.0 and stretching 8x8 border UVs 8.0 -> 4.0.
+            f0.Draws.push_back(makeIndexedWipeDraw(2U, 19301U, 24U, 100U, 0x100U, 0x14000000U,
+                                                   8U, 8U, 0x18610000U, 2.0F, 8.0F, 255U, 1.0F, 0.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(12U, 19301U, 24U, 148U, 0x200U, 0x14004000U,
+                                                   8U, 8U, 0x18610000U, 1.0F, 4.0F, 255U, 1.0F, 0.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            WipeIndexedVert mid0{};
+            bool hasVerts = false;
+            if (ok && sample.Draws[0].HasVertexBindingOverrides && !sample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeIndexedVert)) {
+                    std::memcpy(&mid0, bytes.data(), sizeof(WipeIndexedVert));
+                    hasVerts = true;
+                }
+            }
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && stats.StructuralOrdinalMatchedDraws == 1U &&
+                      hasVerts && Near(mid0.Pos[0], -150.0F, 1e-2F),
+                  "Wave 21A: rotating-BaseVertex indexed WinWipeRingLT (24v 8x8 + UV stretch) interpolates at alpha=0.5");
+        }
+
+        // 2B: Rotating-BaseVertex indexed WinWipeRingC (6v 128x128 + uniform scale + CLVC alpha 0->255),
+        // with a different-texture 6v 128x128 decoy sharing structural slot in prev.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 19222U;
+            f1.Sequence = 19223U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            f0.Draws.push_back(makeIndexedWipeDraw(1U, 19302U, 6U, 44U, 0x300U, 0x14000000U,
+                                                   128U, 128U, 0x18991000U, 1.0F, 1.0F, 255U, 1.0F, 0.0F));
+            f0.Draws.push_back(makeIndexedWipeDraw(2U, 19302U, 6U, 20U, 0x100U, 0x14000000U,
+                                                   128U, 128U, 0x18620000U, 1.0F, 1.0F, 0U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(12U, 19302U, 6U, 44U, 0x300U, 0x14004000U,
+                                                   128U, 128U, 0x18620000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            const float midScale = sample.Draws[0].VertexUniforms.has_value()
+                                       ? sample.Draws[0].VertexUniforms->Floats[4][0]
+                                       : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][0];
+            const float midTx = sample.Draws[0].VertexUniforms.has_value()
+                                    ? sample.Draws[0].VertexUniforms->Floats[4][3]
+                                    : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            uint8_t midAlpha = 0U;
+            if (ok && sample.Draws[0].HasVertexBindingOverrides && !sample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeIndexedVert)) {
+                    WipeIndexedVert v{};
+                    std::memcpy(&v, bytes.data(), sizeof(v));
+                    midAlpha = v.Color[3];
+                }
+            }
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && stats.StructuralOrdinalMatchedDraws == 1U &&
+                      Near(midScale, 1.5F) && Near(midTx, 80.0F) && midAlpha == 128U,
+                  "Wave 21A: rotating-BaseVertex indexed WinWipeRingC (6v 128x128 + CLVC alpha fade) interpolates at alpha=0.5");
+        }
+
+        // 2C: Rotating-BaseVertex indexed WipeMario (6v 128x256 + uniform scale + CLVC alpha fade).
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 19224U;
+            f1.Sequence = 19225U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            f0.Draws.push_back(makeIndexedWipeDraw(1U, 19303U, 6U, 32U, 0x100U, 0x14000000U,
+                                                   128U, 256U, 0x18630000U, 1.0F, 1.0F, 0U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(11U, 19303U, 6U, 64U, 0x380U, 0x14004000U,
+                                                   128U, 256U, 0x18630000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 1U;
+            const float midScale = sample.Draws[0].VertexUniforms.has_value()
+                                       ? sample.Draws[0].VertexUniforms->Floats[4][0]
+                                       : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][0];
+            const float midTx = sample.Draws[0].VertexUniforms.has_value()
+                                    ? sample.Draws[0].VertexUniforms->Floats[4][3]
+                                    : sample.Draws[0].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            uint8_t midAlpha = 0U;
+            if (ok && sample.Draws[0].HasVertexBindingOverrides && !sample.Draws[0].VertexBindings.empty()) {
+                const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                if (bytes.size() >= sizeof(WipeIndexedVert)) {
+                    WipeIndexedVert v{};
+                    std::memcpy(&v, bytes.data(), sizeof(v));
+                    midAlpha = v.Color[3];
+                }
+            }
+            Check(ok && stats.PipelineOrdinalMatchedDraws == 0U && stats.StructuralOrdinalMatchedDraws == 1U &&
+                      Near(midScale, 1.5F) && Near(midTx, 80.0F) && midAlpha == 128U,
+                  "Wave 21A: rotating-BaseVertex indexed WipeMario (6v 128x256 + CLVC alpha fade) interpolates at alpha=0.5");
+        }
+
+        // 2D: HUD font sheets (32x256 PictureFont20 and 64x128 MessageFont) stay excluded even
+        // with rotating BaseVertex and centered uniform scaling.
+        {
+            Sm3dlPicaVisualFrame f0, f1;
+            f0.Sequence = 19226U;
+            f1.Sequence = 19227U;
+            f0.TopTransfer.InputPhysicalAddress = kTopColor;
+            f1.TopTransfer.InputPhysicalAddress = kTopColor;
+            // 32x256 PictureFont20 (6v): always excluded from dynamic flat promotion.
+            f0.Draws.push_back(makeIndexedWipeDraw(1U, 19304U, 6U, 12U, 0x100U, 0x14000000U,
+                                                   32U, 256U, 0x18640000U, 1.0F, 1.0F, 255U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(11U, 19304U, 6U, 24U, 0x300U, 0x14004000U,
+                                                   32U, 256U, 0x18640000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            // 64x128 MessageFont (12v): excluded from dynamic flat wipe/UI promotion.
+            f0.Draws.push_back(makeIndexedWipeDraw(2U, 19305U, 12U, 12U, 0x200U, 0x14000000U,
+                                                   64U, 128U, 0x18650000U, 1.0F, 1.0F, 255U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(12U, 19305U, 12U, 36U, 0x400U, 0x14004000U,
+                                                   64U, 128U, 0x18650000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            // 64x128 MessageFont (6v, wide 120px jump): does not receive 260-unit wipe relaxation.
+            f0.Draws.push_back(makeIndexedWipeDraw(3U, 19306U, 6U, 12U, 0x280U, 0x14000000U,
+                                                   64U, 128U, 0x18660000U, 1.0F, 1.0F, 255U, 1.0F, 20.0F));
+            f1.Draws.push_back(makeIndexedWipeDraw(13U, 19306U, 6U, 36U, 0x480U, 0x14004000U,
+                                                   64U, 128U, 0x18660000U, 1.0F, 1.0F, 255U, 2.0F, 140.0F));
+            Sm3dlPicaVisualTransitionStats stats;
+            Sm3dlPicaVisualFrameViewSample sample;
+            const bool ok = AnalyzeAndSampleSm3dlPicaVisualFrameView(f0, f1, 0.5F, stats, sample) &&
+                            sample.Draws.size() == 3U;
+            const auto txAt = [&](size_t idx) {
+                return sample.Draws[idx].VertexUniforms.has_value()
+                           ? sample.Draws[idx].VertexUniforms->Floats[4][3]
+                           : sample.Draws[idx].BasePlan->VertexShader.Uniforms.Floats[4][3];
+            };
+            Check(ok && Near(txAt(0U), 140.0F) && Near(txAt(1U), 140.0F) && Near(txAt(2U), 140.0F),
+                  "Wave 21A: 32x256 and 64x128 HUD font sheets remain excluded from wipe interpolation");
+        }
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

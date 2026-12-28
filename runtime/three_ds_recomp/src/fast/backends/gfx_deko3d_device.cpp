@@ -1168,11 +1168,22 @@ bool Device::ReadImageRgba8(const DkImageView& view, uint32_t width, uint32_t he
     const DkCopyBuf destination{dkMemBlockGetGpuAddr(mRawReadback), 0U, 0U};
     dkCmdBufCopyImageToBuffer(mCmd, &view, &rect, &destination, 0U);
     dkCmdBufBarrier(mCmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    // Bracket mid-frame synchronous readback submits with Draws/Idle marks so
+    // the CPU wait and subsequent work before the next command list are billed
+    // to Idle instead of inflating SplitGpuScene into fake +2f gpu_late spikes.
+    const bool bracketIdle = mTimestamps != nullptr && mFrameOpen && mWindowSlot < 0 &&
+                             EarlySubmitMarksFit(mSlots[mSlot].MarkCount, kMaxGpuMarks);
+    if (bracketIdle) {
+        Mark(GpuMark::Draws);
+    }
     Submit();
     if (CheckQueueError("read_image.wait")) {
         return false;
     }
     dkQueueWaitIdle(mQueue);
+    if (bracketIdle) {
+        Mark(GpuMark::Idle);
+    }
     outRgba.resize(static_cast<size_t>(bytes));
     std::memcpy(outRgba.data(), dkMemBlockGetCpuAddr(mRawReadback), static_cast<size_t>(bytes));
     return true;

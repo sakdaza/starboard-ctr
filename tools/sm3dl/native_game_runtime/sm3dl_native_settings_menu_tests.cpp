@@ -5394,6 +5394,30 @@ int main() {
                                 kApmHandheldGpu384Ram1331,
                             "tailLate == true blocks GPU step-down even at low raw GPU ms");
                 }
+
+                // Wave 21B: pipelined 60 Hz triple-buffered frames where raw
+                // TailFinishedBeforeSwap is false but Deko3dIsEarlyTailLate filters
+                // tailLate to false must step down cleanly from 460 -> 384 -> 307 MHz
+                // rather than staying pinned at 460.8 MHz.
+                HandheldClockController unpinnedCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)unpinnedCtrl.Update(false, 6.5, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                Require(unpinnedCtrl.CurrentConfig() == kApmHandheldGpu460Ram1331,
+                        "unpinned 60 Hz test starts at 460 MHz after warmup");
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames + 10U; ++i) {
+                    (void)unpinnedCtrl.Update(false, 6.5, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                Require(unpinnedCtrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
+                        "filtered tailLate == false allows 460 -> 384 MHz step-down");
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames + 10U; ++i) {
+                    (void)unpinnedCtrl.Update(false, 6.5, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                Require(unpinnedCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                        "filtered tailLate == false allows 384 -> 307 MHz step-down");
             }
 
             // Wave 14A-2C: AsyncApmConfigDispatcher coalescing + clean shutdown.

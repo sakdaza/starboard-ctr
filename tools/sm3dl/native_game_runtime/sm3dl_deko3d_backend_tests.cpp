@@ -8169,6 +8169,177 @@ int main() {
                     !PlanPicaRopAlphaTest(true, true, C::Equal, 128U, false, false, 0U, false).HandledByRop,
                 "PlanPicaRopAlphaTest must reject depth/stencil writers, shader-discard, Equal, and alphaZeroDrop+Less");
       }
+
+      // Wave 21C: Smooth2dArtwork routing & key separation, HiddenTransitionActive
+      // burst gating, Lean SMAA+post predicate, and mip-pyramid budget accounting.
+      {
+        // 1. Smooth2dArtwork routing & static/L1 key separation.
+        Require(ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "effectiveIs2dUi large unreplaced 2D artwork routes to Smooth2dArtwork shader");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/false, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "3D world textures stay on xBRZ Freescale (Smooth2dArtwork=false)");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/false, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "2D artwork requires allowLargeUnreplaced2d");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/true, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "replaced 2D textures do not route to Smooth2dArtwork");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 1024U, 512U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "panoramic >512 fallback-2D backdrops stay on xBRZ Freescale");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/12U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/3U),
+                "mipmapped fallback-2D world textures stay on xBRZ Freescale");
+        Require(!ShouldUseSmooth2dArtworkScaleForce(
+                    /*enabled=*/true, /*is2dUi=*/true, /*isRenderTarget=*/false, 256U, 256U,
+                    /*hasReplacement=*/false, /*allowLargeUnreplaced2d=*/true, /*nativeFormat=*/5U,
+                    /*isDynamic=*/false, /*nativeMipLevels=*/1U),
+                "font/mask 2D formats do not route to Smooth2dArtwork");
+
+        const uint8_t clampWrap = PicaScaleForceWrapFlags(PicaWrap::ClampToEdge, PicaWrap::ClampToEdge);
+        const PicaScaleForceStaticKey sfWorldKey{0xABCD1234ULL, 0U, 256U, 256U, 12U, clampWrap, 4U, false};
+        const PicaScaleForceStaticKey sfArtKey{0xABCD1234ULL, 0U, 256U, 256U, 12U, clampWrap, 4U, true};
+        const PicaScaleForceStaticKeyHash sfHash{};
+        Require(!(sfWorldKey == sfArtKey) && sfHash(sfWorldKey) != sfHash(sfArtKey),
+                "PicaScaleForceStaticKey encodes Smooth2dArtwork mode bit in equality and hash");
+        Require(PackPicaTextureKeyMode(3U, 0, false) != PackPicaTextureKeyMode(3U, 0, true),
+                "PackPicaTextureKeyMode separates Smooth2dArtwork from xBRZ in texture L1 key");
+
+        // 2. HiddenTransitionActive gating for SceneTransitionSync bursts.
+        SceneTransitionSyncTracker tr;
+        Require(tr.Observe({.StageChanged = true}) && !tr.HiddenTransitionActive(),
+                "visible StageChanged arms tracker without hidden transition flag");
+        Require(!ShouldResetPackMissQuarantineForTransition(tr.HiddenTransitionActive(), false),
+                "visible StageChanged must not wipe pack miss quarantine");
+        Require(ResolveTransitionPackResolvesPerFrame(false, false, tr.HiddenTransitionActive(), false, false,
+                                                      kNormalPackResolvesPerFrame) == kNormalPackResolvesPerFrame,
+                "visible StageChanged must not spike pack resolves to 64/frame");
+        Require(!ShouldWakeTransitionDecodeWorker(false, tr.HiddenTransitionActive(), false),
+                "visible StageChanged must not wake 3rd transition decode worker");
+
+        tr.Reset();
+        Require(tr.Observe({.FsReadBytesDelta = SceneTransitionSyncTracker::kFsBurstBytesThreshold}) &&
+                    !tr.HiddenTransitionActive(),
+                "visible FS read burst does not set HiddenTransitionActive");
+        Require(!ShouldResetPackMissQuarantineForTransition(tr.HiddenTransitionActive(), false) &&
+                    ResolveTransitionPackResolvesPerFrame(false, false, tr.HiddenTransitionActive(), false, true,
+                                                          kNormalPackResolvesPerFrame) ==
+                        kNormalModernPackResolvesPerFrame &&
+                    !ShouldWakeTransitionDecodeWorker(false, tr.HiddenTransitionActive(), false),
+                "visible FS burst keeps quarantine intact, normal modern resolve pacing, and 3rd worker asleep");
+
+        tr.Reset();
+        Require(tr.Observe({.UpperFadeActive = true}) && tr.HiddenTransitionActive(),
+                "UpperFadeActive enables HiddenTransitionActive");
+        Require(ShouldResetPackMissQuarantineForTransition(tr.HiddenTransitionActive(), false) &&
+                    ResolveTransitionPackResolvesPerFrame(false, false, tr.HiddenTransitionActive(), false, false,
+                                                          kNormalPackResolvesPerFrame) ==
+                        kTransitionSyncPackResolvesPerFrame &&
+                    ShouldWakeTransitionDecodeWorker(false, tr.HiddenTransitionActive(), false),
+                "hidden UpperFadeActive enables quarantine reset, 64/frame resolves, and 3rd decode worker");
+
+        tr.Reset();
+        Require(tr.Observe({.LoadingPhase = true}) && tr.HiddenTransitionActive(),
+                "LoadingPhase enables HiddenTransitionActive");
+        Require(ShouldResetPackMissQuarantineForTransition(tr.HiddenTransitionActive(), false) &&
+                    ResolveTransitionPackResolvesPerFrame(false, false, tr.HiddenTransitionActive(), false, false,
+                                                          kNormalPackResolvesPerFrame) ==
+                        kTransitionSyncPackResolvesPerFrame &&
+                    ShouldWakeTransitionDecodeWorker(false, tr.HiddenTransitionActive(), false),
+                "hidden LoadingPhase enables quarantine reset, 64/frame resolves, and 3rd decode worker");
+        Require(ShouldResetPackMissQuarantineForTransition(false, true) &&
+                    ResolveTransitionPackResolvesPerFrame(false, true, false, false, false,
+                                                          kNormalPackResolvesPerFrame) ==
+                        kTransitionCurtainDrainPackResolvesPerFrame &&
+                    ShouldWakeTransitionDecodeWorker(true, false, false),
+                "curtain drain enables quarantine reset, 128/frame resolves, and 3rd decode worker");
+
+        // 3. Lean <=24-GPR fused SMAA + post selection predicate.
+        const PicaScanoutUvParams leanUv{};
+        const PicaPostTuning sm3dlHandheld =
+            ParsePicaPostTuning("look=neutral vib=0.18 cas=0.35 bloom=0.25 gi=0.20 lr=0.0");
+        const PicaScanoutPostParams leanSmaaParams = BuildPicaScanoutPostParams(
+            leanUv, /*fxaa=*/false, /*grade=*/true, /*bloom=*/true, sm3dlHandheld, /*sharpen=*/true);
+        Require(CanUseLeanSmaaPostPass(leanSmaaParams, /*hasLeanShader=*/true),
+                "CanUseLeanSmaaPostPass selects lean shader when ao=0, lightroom=0, casfar=0, gamma=1");
+        Require(CanUseLeanSmaaPostPass(/*aoActive=*/false, /*lightroomActive=*/false, 0.0F, 1.0F, true),
+                "CanUseLeanSmaaPostPass scalar overload accepts clean handheld SMAA+post state");
+
+        PicaScanoutPostParams smaaWithAo = leanSmaaParams;
+        smaaWithAo.AoStrength = 0.35F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithAo, true),
+                "CanUseLeanSmaaPostPass rejects active AO strength");
+
+        PicaScanoutPostParams smaaWithShine = leanSmaaParams;
+        smaaWithShine.AoShine = 0.20F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithShine, true),
+                "CanUseLeanSmaaPostPass rejects active AO convex shine");
+
+        PicaScanoutPostParams smaaWithLr = leanSmaaParams;
+        smaaWithLr.Lightroom = 1.0F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithLr, true),
+                "CanUseLeanSmaaPostPass rejects active Lightroom");
+
+        PicaScanoutPostParams smaaWithCasFar = leanSmaaParams;
+        smaaWithCasFar.CasFarFade = 0.50F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithCasFar, true),
+                "CanUseLeanSmaaPostPass rejects active casFar");
+
+        PicaScanoutPostParams smaaWithGamma = leanSmaaParams;
+        smaaWithGamma.Gamma = 1.15F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithGamma, true),
+                "CanUseLeanSmaaPostPass rejects non-unit gamma");
+
+        PicaScanoutPostParams smaaWithDebug = leanSmaaParams;
+        smaaWithDebug.AoDebug = 1.0F;
+        Require(!CanUseLeanSmaaPostPass(smaaWithDebug, true),
+                "CanUseLeanSmaaPostPass rejects active debug view");
+
+        Require(!CanUseLeanSmaaPostPass(leanSmaaParams, false),
+                "CanUseLeanSmaaPostPass rejects missing lean shader");
+
+        // 4. Mip-pyramid pixel budget accounting.
+        Require(ComputePicaScaleForceMipPyramidPixels(512U, 512U, 1U) == 0U &&
+                    ComputePicaScaleForceMipPyramidPixels(0U, 512U, 5U) == 0U,
+                "single-mip or empty ScaleForce target charges 0 mip-pyramid pixels");
+        // 512x512 with 5 mips: 256^2 + 128^2 + 64^2 + 32^2 = 87,040 (~base/3).
+        const uint64_t mips512 = ComputePicaScaleForceMipPyramidPixels(512U, 512U, 5U);
+        Require(mips512 == (256ULL * 256ULL + 128ULL * 128ULL + 64ULL * 64ULL + 32ULL * 32ULL),
+                "ComputePicaScaleForceMipPyramidPixels matches exact Mip 1..4 area sum");
+        // 256x256 with 4 mips: 128^2 + 64^2 + 32^2 = 21,504.
+        const uint64_t mips256 = ComputePicaScaleForceMipPyramidPixels(256U, 256U, 4U);
+        Require(mips256 == (128ULL * 128ULL + 64ULL * 64ULL + 32ULL * 32ULL),
+                "ComputePicaScaleForceMipPyramidPixels matches 256x256 4-mip area sum");
+        Require(ComputePicaScaleForceAreaMipPixels(65536ULL, 1U) == 0U &&
+                    ComputePicaScaleForceAreaMipPixels(65536ULL, 3U) == (16384ULL + 4096ULL),
+                "ComputePicaScaleForceAreaMipPixels computes exact partial dynamic mip area");
+
+        // Verify handheld budget (262,144 px) fits 3x 256x256 mipmapped jobs
+        // (3 * (65,536 + 21,504) = 261,120 <= 262,144) and defers the 4th
+        // (which previously slipped in when mip pixels went uncounted!).
+        PicaScaleForceFrameBudget budget;
+        budget.BeginFrame(/*docked=*/false, /*opaqueBlackout=*/false);
+        const uint64_t job256WithMips = (256ULL * 256ULL) + mips256;
+        Require(budget.TryConsume(job256WithMips) &&
+                    budget.TryConsume(job256WithMips) &&
+                    budget.TryConsume(job256WithMips) &&
+                    !budget.TryConsume(job256WithMips),
+                "mip-pyramid accounting caps 4x 256x256 mipmapped burst to 3/frame on handheld instead of 4");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

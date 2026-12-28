@@ -851,6 +851,33 @@ std::atomic<uint64_t> gLastObservedShaderCompileEvents{0U};
 // the pass alone.
 std::atomic<int> gDepthPrepassMenuMode{-1};
 std::atomic<bool> gDepthPrepassSamplingSuppressed{false};
+// Lock-free scene-change counter: Core 0 increments it atomically, and Core 2
+// (render thread) consumes it before querying or updating DepthPrepassTuner.
+std::atomic<uint32_t> gDepthPrepassSceneChangeGeneration{0U};
+uint32_t gDepthPrepassConsumedSceneChangeGeneration = 0U;
+
+void PublishDepthPrepassTunerSnapshot(const GpuVariantTuner &tuner) noexcept {
+  auto &snapshot = gDepthPrepassTunerSnapshot;
+  snapshot.State.store(static_cast<uint32_t>(tuner.CurrentState()), std::memory_order_relaxed);
+  snapshot.ChosenB.store(tuner.ChosenB(), std::memory_order_relaxed);
+  snapshot.Trials.store(tuner.Trials(), std::memory_order_relaxed);
+  snapshot.ChoicesB.store(tuner.ChoicesB(), std::memory_order_relaxed);
+  snapshot.Checks.store(tuner.Checks(), std::memory_order_relaxed);
+  snapshot.ChecksConfirmed.store(tuner.ChecksConfirmed(), std::memory_order_relaxed);
+  snapshot.LastMeanA.store(tuner.LastMeanA(), std::memory_order_relaxed);
+  snapshot.LastMeanB.store(tuner.LastMeanB(), std::memory_order_relaxed);
+}
+
+void ConsumePendingDepthPrepassSceneChange(GpuVariantTuner &tuner) noexcept {
+  const uint32_t pending =
+      gDepthPrepassSceneChangeGeneration.load(std::memory_order_acquire);
+  if (pending == gDepthPrepassConsumedSceneChangeGeneration) {
+    return;
+  }
+  gDepthPrepassConsumedSceneChangeGeneration = pending;
+  tuner.NotifySceneTransition();
+  PublishDepthPrepassTunerSnapshot(tuner);
+}
 
 // Once per presented picture.
 bool DepthPrepassEnabled() {
@@ -859,10 +886,12 @@ bool DepthPrepassEnabled() {
   if (menu < 0 && Fast::PicaAbCycle::Toggled(Fast::PicaAbCycle::kDepthPrepass)) return mode == DepthPrepassMode::Off;
   if (mode == DepthPrepassMode::On) return true;
   if (mode == DepthPrepassMode::Off) return false;
+  auto &tuner = DepthPrepassTuner();
+  ConsumePendingDepthPrepassSceneChange(tuner);
   if (gDepthPrepassSamplingSuppressed.load(std::memory_order_relaxed)) {
-    return DepthPrepassTuner().HeldVariant();
+    return tuner.HeldVariant();
   }
-  return DepthPrepassTuner().NextPicture();
+  return tuner.NextPicture();
 }
 
 // Depth-only pass of the opaque geometry. Before the first draw into the
@@ -2406,6 +2435,8 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
   const int menu = gDepthPrepassMenuMode.load(std::memory_order_relaxed);
   const DepthPrepassMode mode = menu >= 0 ? static_cast<DepthPrepassMode>(menu) : ConfiguredDepthPrepassMode();
   if (mode != DepthPrepassMode::Auto) return;
+  auto &tuner = DepthPrepassTuner();
+  ConsumePendingDepthPrepassSceneChange(tuner);
 #if defined(__SWITCH__)
   const uint64_t compileEvents = Fast::Deko3dShaderCompileEvents();
   const uint64_t previousCompileEvents =
@@ -2421,17 +2452,8 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs) {
     return;
   }
 #endif
-  auto &tuner = DepthPrepassTuner();
   tuner.Observe(usedPrepass, gpuMs);
-  auto &snapshot = gDepthPrepassTunerSnapshot;
-  snapshot.State.store(static_cast<uint32_t>(tuner.CurrentState()), std::memory_order_relaxed);
-  snapshot.ChosenB.store(tuner.ChosenB(), std::memory_order_relaxed);
-  snapshot.Trials.store(tuner.Trials(), std::memory_order_relaxed);
-  snapshot.ChoicesB.store(tuner.ChoicesB(), std::memory_order_relaxed);
-  snapshot.Checks.store(tuner.Checks(), std::memory_order_relaxed);
-  snapshot.ChecksConfirmed.store(tuner.ChecksConfirmed(), std::memory_order_relaxed);
-  snapshot.LastMeanA.store(tuner.LastMeanA(), std::memory_order_relaxed);
-  snapshot.LastMeanB.store(tuner.LastMeanB(), std::memory_order_relaxed);
+  PublishDepthPrepassTunerSnapshot(tuner);
 }
 
 void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept {
@@ -2439,11 +2461,7 @@ void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept {
 }
 
 void NotifySm3dlPicaDepthPrepassSceneChange() noexcept {
-  auto &tuner = DepthPrepassTuner();
-  tuner.NotifySceneTransition();
-  auto &snapshot = gDepthPrepassTunerSnapshot;
-  snapshot.State.store(static_cast<uint32_t>(tuner.CurrentState()), std::memory_order_relaxed);
-  snapshot.ChosenB.store(tuner.ChosenB(), std::memory_order_relaxed);
+  gDepthPrepassSceneChangeGeneration.fetch_add(1U, std::memory_order_release);
 }
 
 int Sm3dlPicaConfiguredDepthPrepassMenuValue() {

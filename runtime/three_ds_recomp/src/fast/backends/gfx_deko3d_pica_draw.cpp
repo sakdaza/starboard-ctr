@@ -33,6 +33,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -79,6 +80,10 @@ constexpr uint64_t kScanoutBloomDownMsaaFragmentKey = 0xDE0C3D5CA0000014ULL;
 constexpr uint64_t kScanoutResolveGradeMsaaFragmentKey = 0xDE0C3D5CA0000015ULL;
 constexpr uint64_t kScanoutPostSmaaFragmentKey = 0xDE0C3D5CA0000016ULL;
 constexpr uint64_t kScanoutPostMsaaLeanFragmentKey = 0xDE0C3D5CA0000017ULL;
+constexpr uint64_t kScanoutArtUpscaleFragmentKey = 0xDE0C3D5CA0000018ULL;
+constexpr uint64_t kScanoutPostSmaaLeanFragmentKey = 0xDE0C3D5CA0000019ULL;
+
+std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
 std::optional<std::string> ReadConfigFirstLine(std::string_view configName) {
     if (!ConfigFilePresent(configName)) {
@@ -395,18 +400,25 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutSmaaBlendFragmentKey, std::span<const uint8_t>(kScanoutSmaaBlendFragmentDksh));
     mScanoutPostSmaaFragment = mShaders.Embedded(
         kScanoutPostSmaaFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFragmentDksh));
+    const DkShader* artUpscaleFrag = mShaders.Embedded(
+        kScanoutArtUpscaleFragmentKey, std::span<const uint8_t>(kScanoutArtUpscaleFragmentDksh));
+    const DkShader* postSmaaLeanFrag = mShaders.Embedded(
+        kScanoutPostSmaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaLeanFragmentDksh));
+    gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
-    Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu xbrz %s",
+    Deko3d::Log("pica: remaster bloom %s, configured %d; half-res ao %s, configured %d; gpu xbrz %s (art_upscale %s)",
                 (mScanoutBloomDownFragment != nullptr && mScanoutBloomBlurFragment != nullptr) ? "ready" : "MISSING",
                 mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
-                scaleForceReady ? "ready" : "MISSING");
-    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
+                scaleForceReady ? "ready" : "MISSING",
+                artUpscaleFrag != nullptr ? "ready" : "MISSING");
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_smaa_post %s, lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
                 "flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING",
                 SmaaShadersReady() ? "ready" : "MISSING",
                 FusedSmaaPostShadersReady() ? "ready" : "MISSING",
+                postSmaaLeanFrag != nullptr ? "ready" : "MISSING",
                 mScanoutPostMsaaLeanFragment != nullptr ? "ready" : "MISSING",
                 mScanoutResolveGradeMsaaFragment != nullptr ? "ready" : "MISSING",
                 mPostAaMode == Deko3d::kDeko3dPostAaModeSmaa
@@ -444,7 +456,7 @@ void GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot(void* user, char* outBuf, s
     std::snprintf(
         outBuf, outBufSize,
         "target=%ux%u(alloc=%ux%u,msaa=%u,active=%d,dirty=%d,cbc=%d) depth=%ux%u(msaa=%u,cbc=%d) "
-        "bound_msaa=%d/%d cfg_msaa=%u depth_samp=%d calls(d=%llu f=%llu t=%llu) issued=%llu",
+        "bound_msaa=%d/%d cfg_msaa=%u depth_samp=%d lean_smaa_post=%llu calls(d=%llu f=%llu t=%llu) issued=%llu",
         target != nullptr ? target->Extent.Width : 0U, target != nullptr ? target->Extent.Height : 0U,
         target != nullptr ? target->Alloc.Width : 0U, target != nullptr ? target->Alloc.Height : 0U,
         target != nullptr ? static_cast<unsigned>(target->MsaaSamples) : 0U,
@@ -457,6 +469,7 @@ void GfxRenderingAPIDeko3d::FormatDiagnosticSnapshot(void* user, char* outBuf, s
         self->mBoundTargetIsMsaa ? 1 : 0, self->mBoundDepthIsMsaa ? 1 : 0,
         static_cast<unsigned>(self->mTargets.MsaaSamples()),
         self->mTargets.DepthSamplingEnabled() ? 1 : 0,
+        static_cast<unsigned long long>(gLeanSmaaPostPasses.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(self->mCalls.Draws),
         static_cast<unsigned long long>(self->mCalls.Fills),
         static_cast<unsigned long long>(self->mCalls.Transfers),
@@ -1554,7 +1567,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         mBoundDepthIsMsaa = false;
         mDrawState.MultisampleValid = false;
         mDrawState.ScissorValid = false;
-        mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
+        mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
     }
     if (needDepthTarget && depth == nullptr) {
         ++mCounters.PicaDrawsSkipped;
@@ -2483,7 +2496,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         draw.Stencil.DepthFail != Renderer3ds::PicaStencilAction::Keep;
     const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
     if (zcullActions.InvalidateBefore) {
-        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
     }
 
     const auto issueDraw = [&]() {
@@ -2786,7 +2799,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     issueDraw();
     if (zcullActions.InvalidateAfter) {
-        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
+        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
     }
     mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed && merger.ColorMask != 0U) {
@@ -3818,40 +3831,148 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
     dkCmdBufBindVtxAttribState(cmd, nullptr, 0);
     dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
 
-    const DkShader* xbrzShaders[] = {mScanoutVertex, mScanoutXbrzFreescaleFragment};
+    const DkShader* artUpscaleFrag = mShaders.Embedded(
+        kScanoutArtUpscaleFragmentKey, std::span<const uint8_t>(kScanoutArtUpscaleFragmentDksh));
     const bool flip = Deko3d::ClipYSwizzleNegates(mFlipY);
-    bool xbrzShaderBound = false;
+
+    struct PreparedScaleForceJob {
+        uint32_t JobIndex = 0U;
+        DkImageView Mip0View{};
+        DkImageView PrevMipView{};
+        uint32_t PrevMipW = 0U;
+        uint32_t PrevMipH = 0U;
+        uint32_t CompletedMipLevel = 0U;
+        std::vector<Deko3d::ScaleForceMipDownsampleRects> DynamicMipRects;
+        bool HasStaticMipWork = false;
+        bool HasDynamicMipWork = false;
+    };
+    std::vector<PreparedScaleForceJob> prepared;
+    prepared.reserve(jobCount);
+    bool anySeedBlit = false;
+    bool anyUpscale = false;
+    bool anySubTileBlits = false;
+    uint32_t maxMipLevels = 1U;
     for (uint32_t i = 0U; i < jobCount; ++i) {
         const auto& job = jobs[i];
         DkImageView dstView{};
         if (!mResources.BuildPendingScaleForceRenderView(job, dstView)) {
             continue;
         }
+        PreparedScaleForceJob p{};
+        p.JobIndex = i;
+        p.Mip0View = dstView;
+        p.PrevMipView = dstView;
+        p.PrevMipW = job.DstWidth;
+        p.PrevMipH = job.DstHeight;
         if (job.SeedBlitFromDynamicSource && job.IsDynamicSlot) {
+            anySeedBlit = true;
+        }
+        if (!job.SkipUpscale) {
+            anyUpscale = true;
+        }
+        if (!job.SubTileBlits.empty()) {
+            anySubTileBlits = true;
+        }
+        if (job.MipLevels > 1U) {
+            if (!job.IsDynamicSlot) {
+                p.HasStaticMipWork = true;
+                maxMipLevels = std::max<uint32_t>(maxMipLevels, job.MipLevels);
+            } else {
+                const Deko3d::DirtyAtlasRect fullDst{0U, 0U, job.DstWidth, job.DstHeight};
+                if (job.SeedBlitFromDynamicSource || (!job.SkipUpscale && job.ScissorRects.empty())) {
+                    const auto full =
+                        Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
+                    if (!full.Empty()) {
+                        p.DynamicMipRects.push_back(full);
+                    }
+                } else {
+                    const uint64_t halfAtlasArea =
+                        (static_cast<uint64_t>(job.DstWidth) * static_cast<uint64_t>(job.DstHeight)) >> 1U;
+                    uint64_t accumArea = 0U;
+                    auto addRect = [&](const Deko3d::DirtyAtlasRect& r) {
+                        const auto planned =
+                            Deko3d::ComputeScaleForceMipDownsampleRects(r, job.DstWidth, job.DstHeight);
+                        if (!planned.Empty()) {
+                            accumArea += planned.Mip0.Area();
+                            p.DynamicMipRects.push_back(planned);
+                        }
+                    };
+                    if (!job.SkipUpscale) {
+                        for (const Deko3d::DirtyAtlasRect& r : job.ScissorRects) {
+                            addRect(r);
+                        }
+                    }
+                    for (const auto& blit : job.SubTileBlits) {
+                        addRect(blit.DstRect);
+                    }
+                    if (accumArea > halfAtlasArea) {
+                        p.DynamicMipRects.clear();
+                        const auto full =
+                            Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
+                        if (!full.Empty()) {
+                            p.DynamicMipRects.push_back(full);
+                        }
+                    }
+                }
+                if (!p.DynamicMipRects.empty()) {
+                    p.HasDynamicMipWork = true;
+                    maxMipLevels = std::max<uint32_t>(maxMipLevels, std::min<uint32_t>(job.MipLevels, 3U));
+                }
+            }
+        }
+        prepared.push_back(std::move(p));
+    }
+
+    // Phase 1a: Run any dynamic-atlas 2D linear seed blits first, then drain
+    // Subch 3 once before Phase 1b 3D ROP upscale draws.
+    if (anySeedBlit) {
+        bool emittedSeedBlit = false;
+        for (const auto& p : prepared) {
+            const auto& job = jobs[p.JobIndex];
+            if (!(job.SeedBlitFromDynamicSource && job.IsDynamicSlot)) {
+                continue;
+            }
             DkImageView srcView{};
             if (mResources.BuildDynamicSourceView(job.DynamicSlotIndex, srcView)) {
                 const DkImageRect srcRect = {0U, 0U, 0U, job.SrcWidth, job.SrcHeight, 1U};
                 const DkImageRect dstRect = {0U, 0U, 0U, job.DstWidth, job.DstHeight, 1U};
-                dkCmdBufBlitImage(cmd, &srcView, &srcRect, &dstView, &dstRect, DkBlitFlag_FilterLinear, 0U);
-                // Drain Subch 3 2D seed blit before Subch 0 3D ROP xBRZ band draw.
-                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                dkCmdBufBlitImage(cmd, &srcView, &srcRect, &p.Mip0View, &dstRect, DkBlitFlag_FilterLinear, 0U);
                 mDevice.NoteRenderTargetWrite();
+                emittedSeedBlit = true;
             }
         }
-        if (!job.SkipUpscale) {
+        if (emittedSeedBlit && anyUpscale) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        }
+    }
+
+    // Phase 1b: Run base 2x/4x upscale pass for all pending jobs in the batch,
+    // routing painterly 2D artwork to scanout_art_upscale and 3D world/tileset
+    // textures to scanout_xbrz_freescale.
+    if (anyUpscale) {
+        const DkShader* boundFragShader = nullptr;
+        for (const auto& p : prepared) {
+            const auto& job = jobs[p.JobIndex];
+            if (job.SkipUpscale) {
+                continue;
+            }
             const PicaScaleForcePassParams sfParams =
                 BuildPicaScaleForcePassParams(job.SrcWidth, job.SrcHeight, job.DstWidth, job.DstHeight, flip);
-            const DkGpuAddr uboGpu = params.Gpu + static_cast<DkGpuAddr>(i) * DK_UNIFORM_BUF_ALIGNMENT;
-            std::memcpy(static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(i) * DK_UNIFORM_BUF_ALIGNMENT,
-                        &sfParams, sizeof(sfParams));
+            const DkGpuAddr uboGpu = params.Gpu + static_cast<DkGpuAddr>(p.JobIndex) * DK_UNIFORM_BUF_ALIGNMENT;
+            std::memcpy(
+                static_cast<uint8_t*>(params.Cpu) + static_cast<size_t>(p.JobIndex) * DK_UNIFORM_BUF_ALIGNMENT,
+                &sfParams, sizeof(sfParams));
             const DkResHandle srcHandle = dkMakeTextureHandle(job.SrcImageSlot, job.SrcSamplerSlot);
 
-            const DkImageView* dstColors[] = {&dstView};
+            const DkImageView* dstColors[] = {&p.Mip0View};
             dkCmdBufBindRenderTargets(cmd, dstColors, 1, nullptr);
             ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(job.DstWidth), static_cast<float>(job.DstHeight));
-            if (!xbrzShaderBound) {
-                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, xbrzShaders, 2);
-                xbrzShaderBound = true;
+            const DkShader* targetFrag =
+                (job.Smooth2dArtwork && artUpscaleFrag != nullptr) ? artUpscaleFrag : mScanoutXbrzFreescaleFragment;
+            if (boundFragShader != targetFrag) {
+                const DkShader* sfShaders[] = {mScanoutVertex, targetFrag};
+                dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, sfShaders, 2);
+                boundFragShader = targetFrag;
             }
             dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, uboGpu, DK_UNIFORM_BUF_ALIGNMENT);
             dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, srcHandle);
@@ -3872,13 +3993,16 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
             mDevice.NoteRenderTargetWrite();
             ++mCounters.PicaScaleForcePasses;
         }
-        if (!job.SubTileBlits.empty()) {
-            if (!job.SkipUpscale) {
-                // Drain 3D ROP xBRZ writes before Subch 3 2D-engine blits
-                // composite matched HD pack sub-tiles on top (GPU-only, no L2Cache).
-                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                mDevice.ClearRenderTargetDirty();
-            }
+    }
+
+    // Phase 1c: Composite matched HD pack sub-tiles once after all 3D upscales.
+    if (anySubTileBlits) {
+        if (anyUpscale) {
+            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            mDevice.ClearRenderTargetDirty();
+        }
+        for (const auto& p : prepared) {
+            const auto& job = jobs[p.JobIndex];
             for (const auto& blit : job.SubTileBlits) {
                 DkImageView packView{};
                 if (!mResources.BuildSubTilePackView(blit.PackKey, packView)) {
@@ -3887,104 +4011,73 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
                 const DkImageRect srcRect = {blit.SrcRect.X, blit.SrcRect.Y, 0U, blit.SrcRect.W, blit.SrcRect.H, 1U};
                 const DkImageRect dstRect = {blit.DstRect.X, blit.DstRect.Y, 0U, blit.DstRect.W, blit.DstRect.H, 1U};
                 const uint32_t flags = blit.UseLinearFilter ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest;
-                dkCmdBufBlitImage(cmd, &packView, &srcRect, &dstView, &dstRect, flags, 0U);
+                dkCmdBufBlitImage(cmd, &packView, &srcRect, &p.Mip0View, &dstRect, flags, 0U);
                 mDevice.NoteRenderTargetWrite();
                 mResources.NoteSubTileBlitExecuted();
             }
         }
-        if (job.MipLevels > 1U) {
-            const bool fullStaticMipPyramid = !job.IsDynamicSlot;
-            if (fullStaticMipPyramid) {
-                // One-shot full mip pyramid (Mip 0 -> 1 -> ... -> N-1) for
-                // static 4x ScaleForce world textures.
-                DkImageView prevView = dstView;
-                uint32_t prevW = job.DstWidth;
-                uint32_t prevH = job.DstHeight;
-                for (uint32_t lv = 1U; lv < job.MipLevels; ++lv) {
-                    const uint32_t curW = std::max<uint32_t>(1U, prevW >> 1U);
-                    const uint32_t curH = std::max<uint32_t>(1U, prevH >> 1U);
-                    DkImageView curView{};
-                    if (!mResources.BuildPendingScaleForceRenderView(job, curView, lv)) {
-                        break;
-                    }
-                    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                    if (lv == 1U) {
-                        mDevice.ClearRenderTargetDirty();
-                    }
-                    const DkImageRect srcR = {0U, 0U, 0U, prevW, prevH, 1U};
-                    const DkImageRect dstR = {0U, 0U, 0U, curW, curH, 1U};
-                    dkCmdBufBlitImage(cmd, &prevView, &srcR, &curView, &dstR, DkBlitFlag_FilterLinear, 0U);
-                    prevView = curView;
-                    prevW = curW;
-                    prevH = curH;
-                }
-                mDevice.NoteRenderTargetWrite();
-            } else {
-                DkImageView mip1View{};
-                if (mResources.BuildPendingScaleForceRenderView(job, mip1View, 1U)) {
-                    std::vector<Deko3d::ScaleForceMipDownsampleRects> mipRects;
-                    const Deko3d::DirtyAtlasRect fullDst{0U, 0U, job.DstWidth, job.DstHeight};
-                    if (job.SeedBlitFromDynamicSource || (!job.SkipUpscale && job.ScissorRects.empty())) {
-                        const auto full = Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
-                        if (!full.Empty()) {
-                            mipRects.push_back(full);
-                        }
-                    } else {
-                        const uint64_t halfAtlasArea =
-                            (static_cast<uint64_t>(job.DstWidth) * static_cast<uint64_t>(job.DstHeight)) >> 1U;
-                        uint64_t accumArea = 0U;
-                        auto addRect = [&](const Deko3d::DirtyAtlasRect& r) {
-                            const auto planned = Deko3d::ComputeScaleForceMipDownsampleRects(r, job.DstWidth, job.DstHeight);
-                            if (!planned.Empty()) {
-                                accumArea += planned.Mip0.Area();
-                                mipRects.push_back(planned);
-                            }
-                        };
-                        if (!job.SkipUpscale) {
-                            for (const Deko3d::DirtyAtlasRect& r : job.ScissorRects) {
-                                addRect(r);
-                            }
-                        }
-                        for (const auto& blit : job.SubTileBlits) {
-                            addRect(blit.DstRect);
-                        }
-                        if (accumArea > halfAtlasArea) {
-                            mipRects.clear();
-                            const auto full =
-                                Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
-                            if (!full.Empty()) {
-                                mipRects.push_back(full);
-                            }
-                        }
-                    }
-                    if (!mipRects.empty()) {
-                        // Drain Mip 0 writes (3D ROP xBRZ and/or 2D sub-tile blits)
-                        // before Subch 3 2D linear downsample Mip 0 -> Mip 1.
-                        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                        mDevice.ClearRenderTargetDirty();
-                        for (const auto& mr : mipRects) {
-                            const DkImageRect srcR = {mr.Mip0.X, mr.Mip0.Y, 0U, mr.Mip0.W, mr.Mip0.H, 1U};
-                            const DkImageRect dstR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
-                            dkCmdBufBlitImage(cmd, &dstView, &srcR, &mip1View, &dstR, DkBlitFlag_FilterLinear, 0U);
-                        }
-                        if (job.MipLevels >= 3U) {
-                            DkImageView mip2View{};
-                            if (mResources.BuildPendingScaleForceRenderView(job, mip2View, 2U)) {
-                                // Drain Mip 1 2D writes before Mip 1 -> Mip 2 linear downsample.
-                                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                                for (const auto& mr : mipRects) {
-                                    const DkImageRect srcR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
-                                    const DkImageRect dstR = {mr.Mip2.X, mr.Mip2.Y, 0U, mr.Mip2.W, mr.Mip2.H, 1U};
-                                    dkCmdBufBlitImage(cmd, &mip1View, &srcR, &mip2View, &dstR, DkBlitFlag_FilterLinear, 0U);
-                                }
-                            }
-                        }
-                        mDevice.NoteRenderTargetWrite();
-                    }
-                }
+    }
+
+    // Phase 2: Batch mip-pyramid generation grouped by mip level across all
+    // mipmapped jobs (1 pipeline drain per mip level instead of per texture).
+    for (uint32_t lv = 1U; lv < maxMipLevels; ++lv) {
+        bool anyAtLevel = false;
+        for (const auto& p : prepared) {
+            const auto& job = jobs[p.JobIndex];
+            if ((p.HasStaticMipWork && lv < job.MipLevels && p.CompletedMipLevel + 1U == lv) ||
+                (p.HasDynamicMipWork && lv < job.MipLevels && lv <= 2U && p.CompletedMipLevel + 1U == lv)) {
+                anyAtLevel = true;
+                break;
             }
         }
-        mDevice.Checkpoint("xbrz", job.DstWidth, job.DstHeight);
+        if (!anyAtLevel) {
+            continue;
+        }
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        if (lv == 1U) {
+            mDevice.ClearRenderTargetDirty();
+        }
+        for (auto& p : prepared) {
+            const auto& job = jobs[p.JobIndex];
+            if (p.HasStaticMipWork && lv < job.MipLevels && p.CompletedMipLevel + 1U == lv) {
+                const uint32_t curW = std::max<uint32_t>(1U, p.PrevMipW >> 1U);
+                const uint32_t curH = std::max<uint32_t>(1U, p.PrevMipH >> 1U);
+                DkImageView curView{};
+                if (!mResources.BuildPendingScaleForceRenderView(job, curView, lv)) {
+                    p.HasStaticMipWork = false;
+                    continue;
+                }
+                const DkImageRect srcR = {0U, 0U, 0U, p.PrevMipW, p.PrevMipH, 1U};
+                const DkImageRect dstR = {0U, 0U, 0U, curW, curH, 1U};
+                dkCmdBufBlitImage(cmd, &p.PrevMipView, &srcR, &curView, &dstR, DkBlitFlag_FilterLinear, 0U);
+                p.PrevMipView = curView;
+                p.PrevMipW = curW;
+                p.PrevMipH = curH;
+                p.CompletedMipLevel = lv;
+                mDevice.NoteRenderTargetWrite();
+            } else if (p.HasDynamicMipWork && lv < job.MipLevels && lv <= 2U && p.CompletedMipLevel + 1U == lv) {
+                DkImageView curView{};
+                if (!mResources.BuildPendingScaleForceRenderView(job, curView, lv)) {
+                    p.HasDynamicMipWork = false;
+                    continue;
+                }
+                for (const auto& mr : p.DynamicMipRects) {
+                    const auto& srcRect = (lv == 1U) ? mr.Mip0 : mr.Mip1;
+                    const auto& dstRect = (lv == 1U) ? mr.Mip1 : mr.Mip2;
+                    const DkImageRect srcR = {srcRect.X, srcRect.Y, 0U, srcRect.W, srcRect.H, 1U};
+                    const DkImageRect dstR = {dstRect.X, dstRect.Y, 0U, dstRect.W, dstRect.H, 1U};
+                    dkCmdBufBlitImage(cmd, &p.PrevMipView, &srcR, &curView, &dstR, DkBlitFlag_FilterLinear, 0U);
+                }
+                p.PrevMipView = curView;
+                p.CompletedMipLevel = lv;
+                mDevice.NoteRenderTargetWrite();
+            }
+        }
+    }
+
+    for (const auto& p : prepared) {
+        const auto& job = jobs[p.JobIndex];
+        mDevice.Checkpoint(job.Smooth2dArtwork ? "art_upscale" : "xbrz", job.DstWidth, job.DstHeight);
     }
 
     // Full GM20B ROP/2D -> TEX barrier before the upcoming PICA draw samples
@@ -4626,6 +4719,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
+    bool useLeanSmaaPost = false;
+    const DkShader* postSmaaLeanFrag = nullptr;
     if (usePostShader) {
         const float currentScale = PicaTargetNominalScale(target.Extent);
         const bool fxaaActive = !smaaRendered && PicaPostFxaaActiveForTarget(
@@ -4651,6 +4746,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         }
         if (useFusedSmaaPost) {
             SetPicaScanoutPostMsaaMaxCoord(post, contentW, contentH);
+            postSmaaLeanFrag = mShaders.Embedded(
+                kScanoutPostSmaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaLeanFragmentDksh));
+            useLeanSmaaPost = Deko3d::CanUseLeanSmaaPostPass(post, postSmaaLeanFrag != nullptr);
         }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
@@ -4658,7 +4756,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     }
 
     const DkShader* postFragShader =
-        usePostShader ? (useFusedSmaaPost ? mScanoutPostSmaaFragment : mScanoutPostFragment) : mScanoutFxaaFragment;
+        usePostShader
+            ? (useFusedSmaaPost ? (useLeanSmaaPost ? postSmaaLeanFrag : mScanoutPostSmaaFragment)
+                                : mScanoutPostFragment)
+            : mScanoutFxaaFragment;
     const DkShader* shaders[] = {mScanoutVertex, postFragShader};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
     dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, params.Gpu, postUboBytes);
@@ -4666,12 +4767,14 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     if (usePostShader) {
         const uint32_t bloomSlot = bloomRendered ? mTargets.Bloom().ResultSlot() : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
-        const uint32_t depthSlot =
-            (aoRendered || wantDepthCas) && depthSampleSlot != PicaResources::kMaxImages ? depthSampleSlot
-                                                                                         : target.ColorSlot;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
-        const uint32_t halfAoSlot = aoRendered ? mTargets.Ao().Slot : target.ColorSlot;
-        dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(halfAoSlot, mNearestClampSampler));
+        if (!useLeanSmaaPost) {
+            const uint32_t depthSlot =
+                (aoRendered || wantDepthCas) && depthSampleSlot != PicaResources::kMaxImages ? depthSampleSlot
+                                                                                             : target.ColorSlot;
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 2, dkMakeTextureHandle(depthSlot, mNearestClampSampler));
+            const uint32_t halfAoSlot = aoRendered ? mTargets.Ao().Slot : target.ColorSlot;
+            dkCmdBufBindTexture(cmd, DkStage_Fragment, 3, dkMakeTextureHandle(halfAoSlot, mNearestClampSampler));
+        }
         if (useFusedSmaaPost) {
             dkCmdBufBindTexture(cmd, DkStage_Fragment, 4,
                                 dkMakeTextureHandle(mTargets.Smaa().WeightsSlot, mNearestClampSampler));
@@ -4684,7 +4787,10 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     }
     if (useFusedSmaaPost) {
         ++mCounters.PicaFusedSmaaPostPasses;
-        mDevice.Checkpoint("smaa.fused.post", contentW, contentH);
+        if (useLeanSmaaPost) {
+            gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+        }
+        mDevice.Checkpoint(useLeanSmaaPost ? "smaa.lean.post" : "smaa.fused.post", contentW, contentH);
     }
 
     std::swap(target.Memory, target.FxaaAltMemory);

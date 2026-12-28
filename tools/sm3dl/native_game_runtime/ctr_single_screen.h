@@ -523,7 +523,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
         const uint32_t dimensions = registers[kTexture0DimensionsRegister];
         const uint16_t texW = static_cast<uint16_t>((dimensions >> 16U) & 0x7FFU);
         const uint16_t texH = static_cast<uint16_t>(dimensions & 0x7FFU);
-        if (texW == 16U && texH == 16U && registers[kVertexCountRegister] == 24U) {
+        if (((texW == 16U && texH == 16U) || (texW == 8U && texH == 8U)) &&
+            registers[kVertexCountRegister] == 24U) {
             return true;
         }
         if (registers[kVertexCountRegister] <= 12U &&

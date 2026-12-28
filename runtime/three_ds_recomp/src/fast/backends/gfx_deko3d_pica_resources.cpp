@@ -1799,11 +1799,12 @@ void PicaResources::BeginFrame(uint64_t frame) {
             static_cast<unsigned long long>(frame));
     }
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
-    const bool sceneTransitionSync = packRuntime.SceneTransitionSync();
-    if (sceneTransitionSync && !mLastSceneTransitionSync) {
+    const bool hiddenTransition = ShouldResetPackMissQuarantineForTransition(
+        packRuntime.SceneTransitionUploadBoost(), packRuntime.TransitionCurtainDrainActive());
+    if (hiddenTransition && !mLastSceneTransitionSync) {
         mPackMissQuarantine.Reset();
     }
-    mLastSceneTransitionSync = sceneTransitionSync;
+    mLastSceneTransitionSync = hiddenTransition;
     const uint8_t downscaleShift = TexturePackDownscaleShift();
     if (packActive && downscaleShift != mLastTexturePackDownscaleShift) {
         mLastTexturePackDownscaleShift = downscaleShift;
@@ -2884,7 +2885,9 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     job.DynamicSlotIndex = slotIdx;
                     job.ScissorRects.push_back(band.DstRect);
                     job.SubTileBlits = std::move(blits);
-                    mScaleForceBudget.RecordPixels(band.DstRect.Area());
+                    const uint64_t bandArea = band.DstRect.Area();
+                    mScaleForceBudget.RecordPixels(
+                        bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
                     mPendingScaleForceJobs.push_back(std::move(job));
                     ++mStats.ScaleForcePassesQueued;
                     ++mStats.ScaleForceIncrementalPasses;
@@ -3086,7 +3089,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         job.MipLevels = slot.MipLevels;
                         job.IsDynamicSlot = true;
                         job.DynamicSlotIndex = slotIdx;
-                        mScaleForceBudget.RecordPixels(dirtyPixels);
+                        mScaleForceBudget.RecordPixels(
+                            dirtyPixels + ComputePicaScaleForceAreaMipPixels(dirtyPixels, slot.MipLevels));
                         job.ScissorRects = std::move(scissorRects);
                         job.SubTileBlits = std::move(blits);
                         mPendingScaleForceJobs.push_back(std::move(job));
@@ -3259,10 +3263,14 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         job.SeedBlitFromDynamicSource = band0.NeedsSeedBlit;
         if (band0.BandCount > 1U) {
             job.ScissorRects.push_back(band0.DstRect);
-            mScaleForceBudget.RecordPixels(band0.DstRect.Area());
+            const uint64_t bandArea = band0.DstRect.Area();
+            mScaleForceBudget.RecordPixels(
+                bandArea + ComputePicaScaleForceAreaMipPixels(bandArea, slot.MipLevels));
             ++mStats.ScaleForceIncrementalPasses;
         } else {
-            mScaleForceBudget.RecordPixels(static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH));
+            const uint64_t fullArea = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH);
+            mScaleForceBudget.RecordPixels(
+                fullArea + ComputePicaScaleForceMipPyramidPixels(dstW, dstH, slot.MipLevels));
         }
         job.SubTileBlits = std::move(blits);
         ++mStats.ScaleForcePassesQueued;
@@ -3281,7 +3289,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                                                    uint32_t srcImageSlot, uint64_t packSourceId,
                                                    bool colorTransformMatched, bool isReplacement, bool addrDynamic,
                                                    uint64_t** outLastUsedFrame, bool* outDeferred, bool is2dUi,
-                                                   bool* multiLevelOut) {
+                                                   bool* multiLevelOut, bool smooth2dArtwork) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -3333,7 +3341,12 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
             nextBand = 0U;
         }
         const PicaScaleForceBandRect rect = ComputePicaScaleForceBandRect(dstW, dstH, scale, nextBand, bandCount);
-        if (!mScaleForceBudget.TryConsume(rect.Pixels())) {
+        const uint32_t completedBand = nextBand + 1U;
+        const uint64_t mipPixels =
+            (completedBand >= bandCount && target.MipLevels > 1U)
+                ? ComputePicaScaleForceMipPyramidPixels(dstW, dstH, target.MipLevels)
+                : 0U;
+        if (!mScaleForceBudget.TryConsume(rect.Pixels() + mipPixels)) {
             if (outDeferred != nullptr) {
                 *outDeferred = true;
             }
@@ -3347,12 +3360,12 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         job.DstWidth = dstW;
         job.DstHeight = dstH;
         job.IsDynamicSlot = isDynamicSlot;
+        job.Smooth2dArtwork = !isDynamicSlot && smooth2dArtwork;
         job.DynamicSlotIndex = dynamicSlotIdx;
         job.StaticKey = staticKey;
         if (bandCount > 1U) {
             job.ScissorRects.push_back({rect.X, rect.Y, rect.W, rect.H});
         }
-        const uint32_t completedBand = nextBand + 1U;
         if (completedBand >= bandCount) {
             job.MipLevels = target.MipLevels;
         }
@@ -3375,8 +3388,12 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
     const uint32_t initialBandCount =
         ComputePicaScaleForceBandCount(dstW, dstH, scale, mScaleForceBudget.MaxPixels());
+    const uint64_t initialBandMipPixels =
+        (initialBandCount <= 1U && targetMipLevels > 1U)
+            ? ComputePicaScaleForceMipPyramidPixels(dstW, dstH, targetMipLevels)
+            : 0U;
     const uint64_t initialBandPixels =
-        ComputePicaScaleForceBandRect(dstW, dstH, scale, 0U, initialBandCount).Pixels();
+        ComputePicaScaleForceBandRect(dstW, dstH, scale, 0U, initialBandCount).Pixels() + initialBandMipPixels;
 
     if (useDynamicPool) {
         DkImageLayoutMaker sizeMaker;
@@ -3521,7 +3538,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
     const PicaScaleForceStaticKey staticKey{
         contentHash, packSourceId, view.Width, view.Height, view.NativeFormat, wrapFlags,
-        static_cast<uint8_t>(scale),
+        static_cast<uint8_t>(scale), smooth2dArtwork,
     };
     if (const auto found = mScaleForceStatic.find(staticKey); found != mScaleForceStatic.end()) {
         ScaleForceTarget& entry = found->second;
@@ -3602,6 +3619,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
         /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels);
+    const bool smooth2dArtworkBase = ShouldUseSmooth2dArtworkScaleForce(
+        mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
+        /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels);
     uint32_t upscaleFactor = 1U;
     bool isWorldUpscale = false;
     if (mFrameUiUpscaleActive && !unsupportedWrap && !(is2dUi && wantGpuScaleForceBase)) {
@@ -3617,7 +3637,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
     const uint8_t upscaleModeCode =
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
-    const uint8_t textureKeyUpscaleMode = PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias);
+    const uint8_t textureKeyUpscaleMode =
+        PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -3700,7 +3721,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
                     /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
-                    &sfMultiLevel)) {
+                    &sfMultiLevel, smooth2dArtworkBase)) {
                 if (multiLevelReplacementOut != nullptr && sfMultiLevel) {
                     *multiLevelReplacementOut = true;
                 }
@@ -3861,7 +3882,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
         const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
         const bool curtainDrain = packRuntime.TransitionCurtainDrainActive();
-        const bool transitionSync = packRuntime.SceneTransitionSync() || curtainDrain || curtainHdDrain;
+        const bool hiddenTransitionSync = packRuntime.SceneTransitionUploadBoost();
+        const bool transitionSync = hiddenTransitionSync || curtainDrain || curtainHdDrain;
         const bool transitionBlockingWait = !curtainDrain && packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
         const bool syncWaitBootPrewarmOnly = false;
@@ -3886,18 +3908,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             // packs hash raw PICA bytes in microseconds without CPU decode.
             const bool modernOnlyPack =
                 packRuntime.PackUsesNewHash() && !packRuntime.PackHasLegacyTextures() && !mDumpTextures;
-            const uint32_t maxPackResolvesPerFrame =
-                curtainHdDrain
-                    ? UINT32_MAX
-                    : (curtainDrain
-                           ? kTransitionCurtainDrainPackResolvesPerFrame
-                           : (transitionSync
-                                  ? kTransitionSyncPackResolvesPerFrame
-                                  : (preferSyncPack
-                                         ? kUiMenuPackResolvesPerFrame
-                                         : (modernOnlyPack ? std::max(EffectivePackResolvesPerFrame(),
-                                                                      kNormalModernPackResolvesPerFrame)
-                                                           : EffectivePackResolvesPerFrame()))));
+            const uint32_t maxPackResolvesPerFrame = ResolveTransitionPackResolvesPerFrame(
+                curtainHdDrain, curtainDrain, hiddenTransitionSync, preferSyncPack, modernOnlyPack,
+                EffectivePackResolvesPerFrame());
             if (mPackResolvesThisFrame >= maxPackResolvesPerFrame) {
                 NotePackPendingThisFrame();
                 return 0U;
@@ -4308,7 +4321,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
         const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
-        const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
+        const bool transitionSync =
+            packRuntime.SceneTransitionUploadBoost() || packRuntime.TransitionCurtainDrainActive() || curtainHdDrain;
         const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
         const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
         const bool syncWaitBootPrewarmOnly = false;
@@ -4497,7 +4511,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
             const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
             const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
-            const bool transitionSync = packRuntime.SceneTransitionSync() || curtainHdDrain;
+            const bool transitionSync =
+                packRuntime.SceneTransitionUploadBoost() || packRuntime.TransitionCurtainDrainActive() ||
+                curtainHdDrain;
             const bool transitionBlockingWait = packRuntime.SceneTransitionBlockingWait();
             const bool preferSyncPack = packRuntime.PreferSyncUiPackDecode();
             const bool syncWaitBootPrewarmOnly = false;

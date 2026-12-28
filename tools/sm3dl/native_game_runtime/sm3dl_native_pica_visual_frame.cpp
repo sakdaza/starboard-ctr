@@ -828,9 +828,21 @@ bool IsStencilWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
              s.Pass == Sm3dlPicaStencilAction::Keep);
 }
 bool IsStencilShadowVolumeWriteDraw(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
-    return IsStencilWriteDraw(draw) &&
-           draw.State.OutputMerger.ColorWriteMask == 0U &&
-           !draw.State.OutputMerger.Depth.WriteEnabled;
+    const auto& om = draw.State.OutputMerger;
+    if (!IsStencilWriteDraw(draw) || om.Depth.WriteEnabled) {
+        return false;
+    }
+    const bool noColorWrite =
+        (om.ColorWriteMask & 0xFU) == 0U ||
+        (!om.Blend.Enabled && om.LogicOperation == Sm3dlPicaLogicOperation::NoOp) ||
+        (om.Blend.Enabled &&
+         om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add &&
+         om.Blend.AlphaEquation == Sm3dlPicaBlendEquation::Add &&
+         om.Blend.SourceColor == Sm3dlPicaBlendFactor::Zero &&
+         om.Blend.DestinationColor == Sm3dlPicaBlendFactor::One &&
+         om.Blend.SourceAlpha == Sm3dlPicaBlendFactor::Zero &&
+         om.Blend.DestinationAlpha == Sm3dlPicaBlendFactor::One);
+    return noColorWrite;
 }
 bool AreCoupledStencilVolumePair(const Sm3dlPicaVulkanDrawPlan& a,
                                  const Sm3dlPicaVulkanDrawPlan& b);
@@ -998,9 +1010,57 @@ bool CompatibleFlatWidePlacement(const Sm3dlPicaViewportState& previous,
            std::fabs(current.WideCanvasShift) <= 1.0e-3F;
 }
 
+bool EqualIndexBytes(const Sm3dlPicaVulkanDrawPlan& left,
+                     const Sm3dlPicaVulkanDrawPlan& right);
+
+bool EqualNormalizedIndexBytes(const Sm3dlPicaVulkanDrawPlan& left,
+                               const Sm3dlPicaVulkanDrawPlan& right) {
+    if (left.Indexed != right.Indexed) {
+        return false;
+    }
+    if (!left.Indexed) {
+        return left.BaseVertex == right.BaseVertex && EqualIndexBytes(left, right);
+    }
+    if (left.IndicesAre16Bit != right.IndicesAre16Bit) {
+        return false;
+    }
+    if (left.BaseVertex == right.BaseVertex) {
+        return EqualIndexBytes(left, right);
+    }
+    const auto leftBytes = left.ResolvedIndexBytes();
+    const auto rightBytes = right.ResolvedIndexBytes();
+    if (leftBytes.size() != rightBytes.size() || leftBytes.empty()) {
+        return false;
+    }
+    const int64_t leftBase = static_cast<int64_t>(left.BaseVertex);
+    const int64_t rightBase = static_cast<int64_t>(right.BaseVertex);
+    if (left.IndicesAre16Bit) {
+        if ((leftBytes.size() & 1U) != 0U) {
+            return false;
+        }
+        for (size_t off = 0U; off < leftBytes.size(); off += 2U) {
+            uint16_t l = 0U;
+            uint16_t r = 0U;
+            std::memcpy(&l, leftBytes.data() + off, sizeof(l));
+            std::memcpy(&r, rightBytes.data() + off, sizeof(r));
+            if (static_cast<int64_t>(l) + leftBase != static_cast<int64_t>(r) + rightBase) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (size_t i = 0U; i < leftBytes.size(); ++i) {
+        if (static_cast<int64_t>(leftBytes[i]) + leftBase !=
+            static_cast<int64_t>(rightBytes[i]) + rightBase) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool FlatSameGeometry(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
     if (previous.VertexShader.StateKey != current.VertexShader.StateKey ||
-        previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
+        previous.VertexCount != current.VertexCount ||
         previous.VertexBindings.size() != current.VertexBindings.size() ||
         !CompatibleFlatWidePlacement(previous.State.Viewport, current.State.Viewport)) {
         return false;
@@ -1008,7 +1068,7 @@ bool FlatSameGeometry(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     const auto sameBytes = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
     };
-    if (!sameBytes(previous.ResolvedIndexBytes(), current.ResolvedIndexBytes())) return false;
+    if (!EqualNormalizedIndexBytes(previous, current)) return false;
     for (size_t index = 0; index < current.VertexBindings.size(); ++index) {
         if (!sameBytes(previous.VertexBindings[index].ResolvedBytes(), current.VertexBindings[index].ResolvedBytes()))
             return false;
@@ -1026,7 +1086,7 @@ bool FlatColorOnlyVertexDiff(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3d
     if (outPerInstanceDiff != nullptr) *outPerInstanceDiff = false;
     if (outPerVertexColorDiff != nullptr) *outPerVertexColorDiff = false;
     if (previous.VertexShader.StateKey != current.VertexShader.StateKey ||
-        previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
+        previous.VertexCount != current.VertexCount ||
         previous.VertexBindings.size() != current.VertexBindings.size() ||
         previous.VertexAttributes.size() != current.VertexAttributes.size() ||
         !CompatibleFlatWidePlacement(previous.State.Viewport, current.State.Viewport)) {
@@ -1035,7 +1095,7 @@ bool FlatColorOnlyVertexDiff(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3d
     const auto sameBytes = [](std::span<const uint8_t> a, std::span<const uint8_t> b) {
         return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
     };
-    if (!sameBytes(previous.ResolvedIndexBytes(), current.ResolvedIndexBytes())) return false;
+    if (!EqualNormalizedIndexBytes(previous, current)) return false;
     bool perInstanceDiff = false;
     bool perVertexDiff = false;
     for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
@@ -1147,12 +1207,37 @@ bool IsHudFontSheetTexture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
     return false;
 }
 
+bool IsOnly8x8Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    bool sawEnabled = false;
+    for (const auto& tex : draw.Textures) {
+        if (!tex.State.Enabled) continue;
+        sawEnabled = true;
+        if (tex.State.Width != 8U || tex.State.Height != 8U) {
+            return false;
+        }
+    }
+    return sawEnabled;
+}
+
 bool IsOnly128x128Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
     bool sawEnabled = false;
     for (const auto& tex : draw.Textures) {
         if (!tex.State.Enabled) continue;
         sawEnabled = true;
         if (tex.State.Width != 128U || tex.State.Height != 128U) {
+            return false;
+        }
+    }
+    return sawEnabled;
+}
+
+bool IsOnly128x128Or128x256Texture(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    bool sawEnabled = false;
+    for (const auto& tex : draw.Textures) {
+        if (!tex.State.Enabled) continue;
+        sawEnabled = true;
+        if (tex.State.Width != 128U ||
+            (tex.State.Height != 128U && tex.State.Height != 256U)) {
             return false;
         }
     }
@@ -1204,10 +1289,10 @@ bool IsCentered128x128UniformWipe(const Sm3dlPicaVulkanDrawPlan& previous,
                                   const Sm3dlPicaVulkanDrawPlan& current) noexcept {
     return current.VertexCount <= 12U &&
            !IsPictureFont20Texture(current) &&
-           IsOnly128x128Texture(current) &&
+           IsOnly128x128Or128x256Texture(current) &&
            std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
            std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
-           FlatSameGeometry(previous, current) &&
+           FlatSameGeometryOrColorOnly(previous, current) &&
            HasFlatBasisScaleChange(previous, current);
 }
 
@@ -1278,11 +1363,17 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     const bool isPictureFont20 = IsPictureFont20Texture(current);
     const bool isHudFontSheet = IsHudFontSheetTexture(current);
     const bool is128x128Wipe =
-        !isPictureFont20 && IsOnly128x128Texture(current) &&
-        (allowPositionPerVertex ||
-         (anyBasisChange && current.VertexCount <= 12U &&
-          std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
-          std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F));
+        !isPictureFont20 &&
+        ((IsOnly128x128Texture(current) &&
+          (allowPositionPerVertex ||
+           (anyBasisChange && current.VertexCount <= 12U &&
+            std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
+            std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F))) ||
+         (current.VertexCount <= 12U && IsOnly128x128Or128x256Texture(current) &&
+          (allowPositionPerVertex ||
+           (anyBasisChange &&
+            std::fabs(previous.State.Viewport.WideCanvasShift) <= 1.0e-3F &&
+            std::fabs(current.State.Viewport.WideCanvasShift) <= 1.0e-3F))));
     // Restrict the 260-unit relaxation to untextured draws, non-font wipe
     // textures (e.g. 8x8 MyBase), or centered 128x128 wipe rings (per-vertex
     // or actively uniform-scaled quads <=12 verts). Equal-cardinality UI groups
@@ -1674,11 +1765,11 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
     if (outPerVertexColorDiff != nullptr) *outPerVertexColorDiff = false;
     if (!FlatBlendEnabled() || IsPictureFont20Texture(current) ||
         previous.VertexShader.StateKey != current.VertexShader.StateKey ||
-        previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
+        previous.VertexCount != current.VertexCount ||
         previous.VertexBindings.size() != current.VertexBindings.size() ||
         previous.VertexAttributes.size() != current.VertexAttributes.size() ||
         !CompatibleFlatWidePlacement(previous.State.Viewport, current.State.Viewport) ||
-        !EqualIndexBytes(previous, current)) {
+        !EqualNormalizedIndexBytes(previous, current)) {
         return false;
     }
     bool anyPerVertexDiff = false;
@@ -1815,18 +1906,26 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
                 anyPosDiff = true;
             }
         } else if (attrDiff) {
-            // Allow 4-component RGBA8/float4 color fades alongside position motion
-            // while keeping 2-component UVs strictly byte-identical.
-            if (attr.ComponentCount != 4U ||
+            // Allow 4-component RGBA8/float4 color fades alongside position motion,
+            // and 2-component UV stretches on solid 8x8 window-border textures
+            // (e.g. WinWipeRingLT), while keeping all other 2-component UVs
+            // strictly byte-identical so font/atlas glyph swaps never blend.
+            const bool solid8x8Uv =
+                attr.ComponentCount == 2U &&
+                left->InputRate == Sm3dlPicaVertexInputRate::PerVertex &&
+                IsOnly8x8Texture(previous) && IsOnly8x8Texture(current);
+            if ((attr.ComponentCount != 4U && !solid8x8Uv) ||
                 (current.VertexShader.TemporalProgram &&
                  !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                      current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
                 return false;
             }
-            if (left->InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
-                perInstanceColorDiff = true;
-            } else {
-                perVertexColorDiff = true;
+            if (attr.ComponentCount == 4U) {
+                if (left->InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
+                    perInstanceColorDiff = true;
+                } else {
+                    perVertexColorDiff = true;
+                }
             }
         }
     }
@@ -3046,7 +3145,10 @@ bool IsDynamicFlatWipePair(const Sm3dlPicaVulkanDrawPlan& previous,
     if (!SameTextureAddresses(previous, current)) return false;
     if (IsPictureFont20Texture(current)) return false;
     if (IsHudFontSheetTexture(current)) {
-        if (!IsOnly128x128Texture(current) ||
+        const bool isWipeTex =
+            IsOnly128x128Texture(current) ||
+            (current.VertexCount <= 12U && IsOnly128x128Or128x256Texture(current));
+        if (!isWipeTex ||
             (!FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique) &&
              !IsCentered128x128UniformWipe(previous, current))) {
             return false;
@@ -3082,13 +3184,37 @@ bool IsDynamicFlatUiPair(const Sm3dlPicaVulkanDrawPlan& previous,
            FlatPerVertexPositionOnly(previous, current, nullptr, nullptr, match.Unique);
 }
 
+void HashNormalizedIndexBytes(uint64_t& hash, const Sm3dlPicaVulkanDrawPlan& plan) noexcept {
+    const auto indexBytes = plan.ResolvedIndexBytes();
+    if (!plan.Indexed || indexBytes.empty() ||
+        (plan.IndicesAre16Bit && (indexBytes.size() & 1U) != 0U)) {
+        HashValue(hash, plan.BaseVertex);
+        HashByteSpanFast(hash, indexBytes);
+        return;
+    }
+    const int64_t base = static_cast<int64_t>(plan.BaseVertex);
+    HashValue(hash, indexBytes.size());
+    if (plan.IndicesAre16Bit) {
+        for (size_t off = 0U; off < indexBytes.size(); off += 2U) {
+            uint16_t raw = 0U;
+            std::memcpy(&raw, indexBytes.data() + off, sizeof(raw));
+            const int64_t normalized = static_cast<int64_t>(raw) + base;
+            HashValue(hash, normalized);
+        }
+    } else {
+        for (size_t i = 0U; i < indexBytes.size(); ++i) {
+            const int64_t normalized = static_cast<int64_t>(indexBytes[i]) + base;
+            HashValue(hash, normalized);
+        }
+    }
+}
+
 uint64_t ComputeDynamicFlatDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
     uint64_t hash = kFnvOffset;
     HashValue(hash, plan.VertexShader.StateKey);
     HashValue(hash, plan.FragmentShader.StateKey);
     HashValue(hash, plan.Indexed);
     HashValue(hash, plan.IndicesAre16Bit);
-    HashValue(hash, plan.BaseVertex);
     HashValue(hash, plan.VertexCount);
     for (const auto& binding : plan.VertexBindings) {
         HashValue(hash, binding.Binding);
@@ -3103,7 +3229,7 @@ uint64_t ComputeDynamicFlatDrawIdentity(const Sm3dlPicaVulkanDrawPlan& plan) {
         HashValue(hash, attribute.ComponentCount);
         HashValue(hash, attribute.ByteOffset);
     }
-    HashByteSpanFast(hash, plan.ResolvedIndexBytes());
+    HashNormalizedIndexBytes(hash, plan);
     for (const auto& texture : plan.Textures) {
         HashValue(hash, texture.Slot);
         HashValue(hash, texture.State.Enabled);
@@ -3137,7 +3263,6 @@ bool HaveMatchingDynamicFlatLayout(const Sm3dlPicaVulkanDrawPlan& previous,
         previous.FragmentShader.StateKey != current.FragmentShader.StateKey ||
         previous.Indexed != current.Indexed ||
         previous.IndicesAre16Bit != current.IndicesAre16Bit ||
-        previous.BaseVertex != current.BaseVertex ||
         previous.VertexCount != current.VertexCount ||
         previous.VertexBindings.size() != current.VertexBindings.size() ||
         previous.VertexAttributes.size() != current.VertexAttributes.size() ||
@@ -3186,7 +3311,7 @@ bool HaveMatchingDynamicFlatLayout(const Sm3dlPicaVulkanDrawPlan& previous,
             return false;
         }
     }
-    return EqualIndexBytes(previous, current);
+    return EqualNormalizedIndexBytes(previous, current);
 }
 
 struct VisualDrawMatching {
@@ -6390,6 +6515,99 @@ void BuildVisualDrawMatching(
             &matching.AmbiguousCurrent, activeViews, activeMoveState);
     }
 
+    // Promote flat-layer dynamic-VBO draws (such as ring-buffered WipeRing /
+    // iris wipes whose DataOffset, VertexOffset, BaseVertex, or
+    // PhysicalBaseAddress rotates every frame) into exact StructuralOrdinal
+    // matches so FlatPerVertexPositionOnly and FlatPositionRows run at 60 Hz.
+    // Unique same-texture flat wipe/UI draws run BEFORE Stage 3 Structural so
+    // texture-agnostic Structural groups cannot swallow, cross-pair, or degrade
+    // their Unique/EqualCardinality flags.
+    const auto matchDynamicFlat = [&](bool uniqueOnly) {
+        if (!hasUnmatched(scratch.PreviousMatched) || !hasUnmatched(scratch.CurrentMatched)) {
+            return;
+        }
+        bool anyUnmatchedPrevFlat = false;
+        for (size_t i = 0; i < previous.Draws.size(); ++i) {
+            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
+                anyUnmatchedPrevFlat = true;
+                break;
+            }
+        }
+        bool anyUnmatchedCurrFlat = false;
+        if (anyUnmatchedPrevFlat) {
+            for (size_t i = 0; i < current.Draws.size(); ++i) {
+                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
+                    anyUnmatchedCurrFlat = true;
+                    break;
+                }
+            }
+        }
+        if (!anyUnmatchedPrevFlat || !anyUnmatchedCurrFlat) {
+            return;
+        }
+        auto& prevKeys = scratch.PreviousKeys;
+        auto& currKeys = scratch.CurrentKeys;
+        prevKeys.clear();
+        currKeys.clear();
+        for (size_t i = 0; i < previous.Draws.size(); ++i) {
+            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
+                prevKeys.push_back(
+                    {ComputeDynamicFlatDrawIdentity(previous.Draws[i]), static_cast<uint32_t>(i)});
+            }
+        }
+        for (size_t i = 0; i < current.Draws.size(); ++i) {
+            if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
+                currKeys.push_back(
+                    {ComputeDynamicFlatDrawIdentity(current.Draws[i]), static_cast<uint32_t>(i)});
+            }
+        }
+        std::sort(prevKeys.begin(), prevKeys.end());
+        std::sort(currKeys.begin(), currKeys.end());
+        ForEachCommonVisualGroup(
+            prevKeys, currKeys,
+            [&](std::span<const VisualKeyedDraw> prevGroup,
+                std::span<const VisualKeyedDraw> currGroup) {
+                if (prevGroup.empty() || prevGroup.size() != currGroup.size()) return;
+                const size_t n = prevGroup.size();
+                if (uniqueOnly && n != 1U) return;
+                const bool unique = (n == 1U);
+                for (size_t k = 0; k < n; ++k) {
+                    const size_t prevIdx = prevGroup[k].second;
+                    const size_t currIdx = currGroup[k].second;
+                    if (scratch.PreviousMatched[prevIdx] != 0U ||
+                        scratch.CurrentMatched[currIdx] != 0U) {
+                        return;
+                    }
+                    const auto& prevDraw = previous.Draws[prevIdx];
+                    const auto& currDraw = current.Draws[currIdx];
+                    if (!HaveMatchingDynamicFlatLayout(prevDraw, currDraw)) return;
+                    const VisualDrawMatch candidate{
+                        prevIdx, VisualDrawMatchKind::StructuralOrdinal, unique, true};
+                    const bool accept =
+                        uniqueOnly
+                            ? (IsDynamicFlatWipePair(prevDraw, currDraw, candidate) ||
+                               (!currDraw.Textures.empty() &&
+                                IsDynamicFlatUiPair(prevDraw, currDraw, candidate)))
+                            : (IsDynamicFlatWipePair(prevDraw, currDraw, candidate) ||
+                               IsDynamicFlatUiPair(prevDraw, currDraw, candidate));
+                    if (!accept) {
+                        return;
+                    }
+                }
+                for (size_t k = 0; k < n; ++k) {
+                    const size_t prevIdx = prevGroup[k].second;
+                    const size_t currIdx = currGroup[k].second;
+                    matching.PreviousByCurrent[currIdx] = {
+                        prevIdx, VisualDrawMatchKind::StructuralOrdinal, unique, true};
+                    scratch.PreviousMatched[prevIdx] = 1U;
+                    scratch.CurrentMatched[currIdx] = 1U;
+                    ++matching.StructuralOrdinalMatches;
+                }
+            });
+    };
+
+    matchDynamicFlat(/*uniqueOnly=*/true);
+
     bool haveStructuralIdentities = false;
     if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
         const auto previousStructural =
@@ -6418,83 +6636,7 @@ void BuildVisualDrawMatching(
         }
     }
 
-    // Promote unique flat-layer dynamic-VBO draws (such as ring-buffered
-    // WipeRing / iris wipes whose DataOffset, VertexOffset, or
-    // PhysicalBaseAddress rotates every frame) out of PipelineOrdinal into
-    // unique StructuralOrdinal matches so FlatPerVertexPositionOnly and
-    // FlatPositionRows run at 60 Hz.
-    if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
-        bool anyUnmatchedPrevFlat = false;
-        for (size_t i = 0; i < previous.Draws.size(); ++i) {
-            if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
-                anyUnmatchedPrevFlat = true;
-                break;
-            }
-        }
-        bool anyUnmatchedCurrFlat = false;
-        if (anyUnmatchedPrevFlat) {
-            for (size_t i = 0; i < current.Draws.size(); ++i) {
-                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
-                    anyUnmatchedCurrFlat = true;
-                    break;
-                }
-            }
-        }
-        if (anyUnmatchedPrevFlat && anyUnmatchedCurrFlat) {
-            auto& prevKeys = scratch.PreviousKeys;
-            auto& currKeys = scratch.CurrentKeys;
-            prevKeys.clear();
-            currKeys.clear();
-            for (size_t i = 0; i < previous.Draws.size(); ++i) {
-                if (scratch.PreviousMatched[i] == 0U && FlatLayerDraw(previous.Draws[i])) {
-                    prevKeys.push_back(
-                        {ComputeDynamicFlatDrawIdentity(previous.Draws[i]), static_cast<uint32_t>(i)});
-                }
-            }
-            for (size_t i = 0; i < current.Draws.size(); ++i) {
-                if (scratch.CurrentMatched[i] == 0U && FlatLayerDraw(current.Draws[i])) {
-                    currKeys.push_back(
-                        {ComputeDynamicFlatDrawIdentity(current.Draws[i]), static_cast<uint32_t>(i)});
-                }
-            }
-            std::sort(prevKeys.begin(), prevKeys.end());
-            std::sort(currKeys.begin(), currKeys.end());
-            ForEachCommonVisualGroup(
-                prevKeys, currKeys,
-                [&](std::span<const VisualKeyedDraw> prevGroup,
-                    std::span<const VisualKeyedDraw> currGroup) {
-                    if (prevGroup.empty() || prevGroup.size() != currGroup.size()) return;
-                    const size_t n = prevGroup.size();
-                    const bool unique = (n == 1U);
-                    for (size_t k = 0; k < n; ++k) {
-                        const size_t prevIdx = prevGroup[k].second;
-                        const size_t currIdx = currGroup[k].second;
-                        if (scratch.PreviousMatched[prevIdx] != 0U ||
-                            scratch.CurrentMatched[currIdx] != 0U) {
-                            return;
-                        }
-                        const auto& prevDraw = previous.Draws[prevIdx];
-                        const auto& currDraw = current.Draws[currIdx];
-                        if (!HaveMatchingDynamicFlatLayout(prevDraw, currDraw)) return;
-                        const VisualDrawMatch candidate{
-                            prevIdx, VisualDrawMatchKind::StructuralOrdinal, unique, true};
-                        if (!IsDynamicFlatWipePair(prevDraw, currDraw, candidate) &&
-                            !IsDynamicFlatUiPair(prevDraw, currDraw, candidate)) {
-                            return;
-                        }
-                    }
-                    for (size_t k = 0; k < n; ++k) {
-                        const size_t prevIdx = prevGroup[k].second;
-                        const size_t currIdx = currGroup[k].second;
-                        matching.PreviousByCurrent[currIdx] = {
-                            prevIdx, VisualDrawMatchKind::StructuralOrdinal, unique, true};
-                        scratch.PreviousMatched[prevIdx] = 1U;
-                        scratch.CurrentMatched[currIdx] = 1U;
-                        ++matching.StructuralOrdinalMatches;
-                    }
-                });
-        }
-    }
+    matchDynamicFlat(/*uniqueOnly=*/false);
 
     if (hasUnmatched(scratch.PreviousMatched) && hasUnmatched(scratch.CurrentMatched)) {
         const auto previousPipeline =
