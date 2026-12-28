@@ -3893,66 +3893,94 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
             }
         }
         if (job.MipLevels > 1U) {
-            DkImageView mip1View{};
-            if (mResources.BuildPendingScaleForceRenderView(job, mip1View, 1U)) {
-                std::vector<Deko3d::ScaleForceMipDownsampleRects> mipRects;
-                const Deko3d::DirtyAtlasRect fullDst{0U, 0U, job.DstWidth, job.DstHeight};
-                if (job.SeedBlitFromDynamicSource || (!job.SkipUpscale && job.ScissorRects.empty())) {
-                    const auto full = Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
-                    if (!full.Empty()) {
-                        mipRects.push_back(full);
+            const bool fullStaticMipPyramid = !job.IsDynamicSlot;
+            if (fullStaticMipPyramid) {
+                // One-shot full mip pyramid (Mip 0 -> 1 -> ... -> N-1) for
+                // static 4x ScaleForce world textures.
+                DkImageView prevView = dstView;
+                uint32_t prevW = job.DstWidth;
+                uint32_t prevH = job.DstHeight;
+                for (uint32_t lv = 1U; lv < job.MipLevels; ++lv) {
+                    const uint32_t curW = std::max<uint32_t>(1U, prevW >> 1U);
+                    const uint32_t curH = std::max<uint32_t>(1U, prevH >> 1U);
+                    DkImageView curView{};
+                    if (!mResources.BuildPendingScaleForceRenderView(job, curView, lv)) {
+                        break;
                     }
-                } else {
-                    const uint64_t halfAtlasArea =
-                        (static_cast<uint64_t>(job.DstWidth) * static_cast<uint64_t>(job.DstHeight)) >> 1U;
-                    uint64_t accumArea = 0U;
-                    auto addRect = [&](const Deko3d::DirtyAtlasRect& r) {
-                        const auto planned = Deko3d::ComputeScaleForceMipDownsampleRects(r, job.DstWidth, job.DstHeight);
-                        if (!planned.Empty()) {
-                            accumArea += planned.Mip0.Area();
-                            mipRects.push_back(planned);
-                        }
-                    };
-                    if (!job.SkipUpscale) {
-                        for (const Deko3d::DirtyAtlasRect& r : job.ScissorRects) {
-                            addRect(r);
-                        }
+                    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                    if (lv == 1U) {
+                        mDevice.ClearRenderTargetDirty();
                     }
-                    for (const auto& blit : job.SubTileBlits) {
-                        addRect(blit.DstRect);
-                    }
-                    if (accumArea > halfAtlasArea) {
-                        mipRects.clear();
-                        const auto full =
-                            Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
+                    const DkImageRect srcR = {0U, 0U, 0U, prevW, prevH, 1U};
+                    const DkImageRect dstR = {0U, 0U, 0U, curW, curH, 1U};
+                    dkCmdBufBlitImage(cmd, &prevView, &srcR, &curView, &dstR, DkBlitFlag_FilterLinear, 0U);
+                    prevView = curView;
+                    prevW = curW;
+                    prevH = curH;
+                }
+                mDevice.NoteRenderTargetWrite();
+            } else {
+                DkImageView mip1View{};
+                if (mResources.BuildPendingScaleForceRenderView(job, mip1View, 1U)) {
+                    std::vector<Deko3d::ScaleForceMipDownsampleRects> mipRects;
+                    const Deko3d::DirtyAtlasRect fullDst{0U, 0U, job.DstWidth, job.DstHeight};
+                    if (job.SeedBlitFromDynamicSource || (!job.SkipUpscale && job.ScissorRects.empty())) {
+                        const auto full = Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
                         if (!full.Empty()) {
                             mipRects.push_back(full);
                         }
-                    }
-                }
-                if (!mipRects.empty()) {
-                    // Drain Mip 0 writes (3D ROP xBRZ and/or 2D sub-tile blits)
-                    // before Subch 3 2D linear downsample Mip 0 -> Mip 1.
-                    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                    mDevice.ClearRenderTargetDirty();
-                    for (const auto& mr : mipRects) {
-                        const DkImageRect srcR = {mr.Mip0.X, mr.Mip0.Y, 0U, mr.Mip0.W, mr.Mip0.H, 1U};
-                        const DkImageRect dstR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
-                        dkCmdBufBlitImage(cmd, &dstView, &srcR, &mip1View, &dstR, DkBlitFlag_FilterLinear, 0U);
-                    }
-                    if (job.MipLevels >= 3U) {
-                        DkImageView mip2View{};
-                        if (mResources.BuildPendingScaleForceRenderView(job, mip2View, 2U)) {
-                            // Drain Mip 1 2D writes before Mip 1 -> Mip 2 linear downsample.
-                            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-                            for (const auto& mr : mipRects) {
-                                const DkImageRect srcR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
-                                const DkImageRect dstR = {mr.Mip2.X, mr.Mip2.Y, 0U, mr.Mip2.W, mr.Mip2.H, 1U};
-                                dkCmdBufBlitImage(cmd, &mip1View, &srcR, &mip2View, &dstR, DkBlitFlag_FilterLinear, 0U);
+                    } else {
+                        const uint64_t halfAtlasArea =
+                            (static_cast<uint64_t>(job.DstWidth) * static_cast<uint64_t>(job.DstHeight)) >> 1U;
+                        uint64_t accumArea = 0U;
+                        auto addRect = [&](const Deko3d::DirtyAtlasRect& r) {
+                            const auto planned = Deko3d::ComputeScaleForceMipDownsampleRects(r, job.DstWidth, job.DstHeight);
+                            if (!planned.Empty()) {
+                                accumArea += planned.Mip0.Area();
+                                mipRects.push_back(planned);
+                            }
+                        };
+                        if (!job.SkipUpscale) {
+                            for (const Deko3d::DirtyAtlasRect& r : job.ScissorRects) {
+                                addRect(r);
+                            }
+                        }
+                        for (const auto& blit : job.SubTileBlits) {
+                            addRect(blit.DstRect);
+                        }
+                        if (accumArea > halfAtlasArea) {
+                            mipRects.clear();
+                            const auto full =
+                                Deko3d::ComputeScaleForceMipDownsampleRects(fullDst, job.DstWidth, job.DstHeight);
+                            if (!full.Empty()) {
+                                mipRects.push_back(full);
                             }
                         }
                     }
-                    mDevice.NoteRenderTargetWrite();
+                    if (!mipRects.empty()) {
+                        // Drain Mip 0 writes (3D ROP xBRZ and/or 2D sub-tile blits)
+                        // before Subch 3 2D linear downsample Mip 0 -> Mip 1.
+                        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                        mDevice.ClearRenderTargetDirty();
+                        for (const auto& mr : mipRects) {
+                            const DkImageRect srcR = {mr.Mip0.X, mr.Mip0.Y, 0U, mr.Mip0.W, mr.Mip0.H, 1U};
+                            const DkImageRect dstR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
+                            dkCmdBufBlitImage(cmd, &dstView, &srcR, &mip1View, &dstR, DkBlitFlag_FilterLinear, 0U);
+                        }
+                        if (job.MipLevels >= 3U) {
+                            DkImageView mip2View{};
+                            if (mResources.BuildPendingScaleForceRenderView(job, mip2View, 2U)) {
+                                // Drain Mip 1 2D writes before Mip 1 -> Mip 2 linear downsample.
+                                dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+                                for (const auto& mr : mipRects) {
+                                    const DkImageRect srcR = {mr.Mip1.X, mr.Mip1.Y, 0U, mr.Mip1.W, mr.Mip1.H, 1U};
+                                    const DkImageRect dstR = {mr.Mip2.X, mr.Mip2.Y, 0U, mr.Mip2.W, mr.Mip2.H, 1U};
+                                    dkCmdBufBlitImage(cmd, &mip1View, &srcR, &mip2View, &dstR, DkBlitFlag_FilterLinear, 0U);
+                                }
+                            }
+                        }
+                        mDevice.NoteRenderTargetWrite();
+                    }
                 }
             }
         }

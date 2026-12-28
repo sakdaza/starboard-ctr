@@ -24,10 +24,13 @@
 #include "sm3dl/renderer/texture_color_transform.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -496,6 +499,7 @@ class PicaResources {
         uint8_t Format = 0U;
         uint64_t Bytes = 0U;
         std::vector<uint8_t> LastRawBytes;
+        std::vector<uint64_t> Last4KPageHashes;
         bool LastRawValid = false;
         uint64_t LastSubTileRuleRevision = 0U;
         uint64_t LastSubTilePackGeneration = 0U;
@@ -763,7 +767,8 @@ class PicaResources {
     DkResHandle TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                         uint32_t srcImageSlot, uint64_t packSourceId, bool colorTransformMatched,
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
-                                        bool* outDeferred = nullptr);
+                                        bool* outDeferred = nullptr, bool is2dUi = false,
+                                        bool* multiLevelOut = nullptr);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();
@@ -849,6 +854,19 @@ class PicaResources {
     bool mWarmTopUpExhausted = false;
     bool mToppedUpWarmSlabThisFrame = false;
     bool TopUpOneWarmSlab() noexcept;
+    void StartSlabPrewarmer(bool fullRam) noexcept;
+    void StopSlabPrewarmer() noexcept;
+    void NotifySlabPrewarmer() noexcept;
+    DkMemBlock TryTakePrewarmedImageSlab(uint8_t tier) noexcept;
+    std::mutex mSlabPrewarmMutex;
+    std::condition_variable mSlabPrewarmCv;
+    std::thread mSlabPrewarmThread;
+    std::vector<DkMemBlock> mReadySmallImageSlabs;
+    std::vector<DkMemBlock> mReadyHugeImageSlabs;
+    size_t mTargetReadySmallSlabs = 0U;
+    size_t mTargetReadyHugeSlabs = 0U;
+    bool mSlabPrewarmStop = false;
+    bool mSlabPrewarmFailed = false;
     std::vector<PicaLargeStagingSlotMeta> mLargeStagingMetaScratch;
     std::array<std::vector<uint8_t>, kMaxPicaMipLevels> mEtc2Scratch;
     std::vector<uint8_t> mColorTransformScratchA;

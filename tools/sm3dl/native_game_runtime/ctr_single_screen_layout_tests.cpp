@@ -2317,6 +2317,19 @@ void TestHideHudLayout() {
                                                        false, true, 1.0F, true);
     Require(!clearCoins.Hidden && clearCoins.Moves && !clearTimer.Hidden && clearTimer.Moves,
             "HideHud must never hide Course Clear tally counters");
+    // Wave 19: Course Clear stopwatch icon slides across x = 200 down to ~175 during
+    // tally; it must stay on the Timer branch instead of flipping to the Coins offset.
+    const CtrLowerScreenRect stopwatchMid{174.0F, 58.0F, 196.0F, 82.0F};
+    const CtrLowerScreenRect timerDigitsMid{202.0F, 58.0F, 240.0F, 82.0F};
+    const auto placedStopwatch = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, stopwatchMid, 32U, 256U, false, false, true, 1.0F, false);
+    const auto placedTimerDigits = PlaceCtrUpperScreenElement(
+        CtrSingleScreenScene::Unknown, timerDigitsMid, 32U, 256U, false, false, true, 1.0F, false);
+    Require(placedStopwatch.Moves && placedTimerDigits.Moves &&
+                std::fabs(placedStopwatch.AnchorX - placedTimerDigits.AnchorX) < 1.0F &&
+                std::fabs(placedStopwatch.TargetX - placedTimerDigits.TargetX) < 1.0F &&
+                placedStopwatch.WideSide == placedTimerDigits.WideSide,
+            "Course Clear stopwatch crossing x=200 keeps Timer offset instead of flipping to Coins");
 
     // Window/Dialog over Course (coveredByWindow=true) does not hide HUD either.
     const auto coveredCoins =

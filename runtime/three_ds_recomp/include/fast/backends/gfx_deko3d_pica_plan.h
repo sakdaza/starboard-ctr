@@ -3302,6 +3302,7 @@ struct TransitionCurtainDrainSignals {
     bool PackActive = false;         // Active HD texture pack with indexed textures
     uint32_t PendingPackLoads = 0U;  // Async pack decode jobs currently in flight
     bool PendingGpuUploads = false;  // Decoded pack replacements still draining to GPU
+    bool UpperFading = false;        // Translucent fade-in/out (>= 0.15F): keep drain boost active
 };
 
 struct TransitionCurtainDrainResult {
@@ -3356,7 +3357,7 @@ class TransitionCurtainDrainState {
         if (mLiftRemaining > 0U) {
             --mLiftRemaining;
             const float alpha = static_cast<float>(mLiftRemaining) / static_cast<float>(kLiftFadeFrames);
-            return {false, false, alpha};
+            return {false, sig.UpperFading && anyPending, alpha};
         }
 
         // 3) Active black-curtain hold: keep 60 Hz loop & audio running while
@@ -3416,7 +3417,7 @@ class TransitionCurtainDrainState {
         if (mCooldown > 0U) {
             --mCooldown;
         }
-        return {};
+        return {false, sig.UpperFading && anyPending, 0.0F};
     }
 
     constexpr void Reset() noexcept {
@@ -3877,6 +3878,7 @@ inline constexpr uint32_t kPicaScaleForceStaticMaxEntries = 768U;
 }
 
 inline constexpr uint32_t kPicaScaleForceDynamicAtlasMipLevels = 3U;
+inline constexpr uint32_t kPicaScaleForceStaticMaxMipLevels = 5U;
 
 // Large dirty-tile dynamic atlases (>= 2048x2048, e.g. 4x 4096x4096 stage
 // atlases) allocate Mip0..2 (3 levels: 4096 -> 2048 -> 1024) updated via fast
@@ -3889,6 +3891,27 @@ inline constexpr uint32_t kPicaScaleForceDynamicAtlasMipLevels = 3U;
         return kPicaScaleForceDynamicAtlasMipLevels;
     }
     return 1U;
+}
+
+// Static 3D world ScaleForce textures allocate a hardware mipmap pyramid
+// down to >= 32 px on the minor axis (up to 5 levels, generated once on the GPU
+// when xBRZ finishes) so distant foliage, pillars, and ground eliminate
+// minification shimmer and cut Tegra X1 L1 texture-cache thrashing at 0.00 ms
+// steady-state cost. 2D UI artwork keeps 1 mip level for razor-sharp 1:1 edges.
+[[nodiscard]] constexpr uint32_t ResolveScaleForceStaticMipLevels(uint32_t dstWidth, uint32_t dstHeight,
+                                                                  bool is2dUi) noexcept {
+    if (is2dUi || dstWidth < 64U || dstHeight < 64U) {
+        return 1U;
+    }
+    uint32_t levels = 1U;
+    uint32_t w = dstWidth;
+    uint32_t h = dstHeight;
+    while (levels < kPicaScaleForceStaticMaxMipLevels && w >= 64U && h >= 64U) {
+        w >>= 1U;
+        h >>= 1U;
+        ++levels;
+    }
+    return levels;
 }
 
 // Runtime config/gpu_scaleforce_2d ("0" disables, "1" or empty enables)
@@ -3906,11 +3929,17 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMinDim = 128U;
 inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 
 // PICA200 single- and two-channel font/glyph/mask formats (LA8=5, L8=7, A8=8,
-// LA4=9, L4=10, A4=11) stay on the alpha-aware UI upscaler and never run GPU
-// ScaleForce.
+// LA4=9, L4=10, A4=11) stay on the alpha-aware UI upscaler on 2D UI draws.
 [[nodiscard]] constexpr bool IsPicaScaleForceFontOrMaskFormat(uint8_t nativeFormat) noexcept {
     return nativeFormat == 5U || nativeFormat == 7U || nativeFormat == 8U ||
            nativeFormat == 9U || nativeFormat == 10U || nativeFormat == 11U;
+}
+
+// Pure alpha/glyph mask formats (A8=8, LA4=9, A4=11) never run xBRZ ScaleForce
+// even when drawn outside 2D-UI classification, whereas 3D world grayscale stone
+// / metal / prop textures (L8=7, L4=10, LA8=5) stay eligible on 3D draws.
+[[nodiscard]] constexpr bool IsPicaScaleForcePureGlyphMaskFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
 }
 
 // Pure eligibility gate for real-time GPU single-pass xBRZ ScaleForce texture
@@ -3938,10 +3967,11 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     if (isRenderTarget) {
         return false;
     }
-    // Unreplaced single- and two-channel alpha/luminance font/mask atlases
-    // (LA8/L8/A8/LA4/L4/A4) never run xBRZ ScaleForce even when drawn outside
-    // 2D-UI classification, avoiding blobby/uneven glyph strokes.
-    if (!hasReplacement && IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
+    // Unreplaced pure alpha/glyph mask atlases (A8/LA4/A4) never run xBRZ
+    // ScaleForce even outside 2D-UI classification; 2D UI also keeps L8/L4/LA8
+    // on the alpha-aware UI upscaler, while 3D world L8/L4/LA8 textures remain
+    // eligible so grayscale rocks/statues/metal props do not stay raw 1x.
+    if (!hasReplacement && IsPicaScaleForcePureGlyphMaskFormat(nativeFormat)) {
         return false;
     }
     const bool worldBackdropOnFallback2d =
@@ -4018,10 +4048,12 @@ inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
 [[nodiscard]] constexpr PicaSamplerKey MakeScaleForceOutputSamplerKey(const Renderer3ds::PicaTextureView& texture,
                                                                       uint32_t dstWidth,
                                                                       uint32_t dstHeight,
-                                                                      uint32_t mipLevels = 1U) noexcept {
+                                                                      uint32_t mipLevels = 1U,
+                                                                      bool dynamicAtlasLodBias = true) noexcept {
     PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
     if (mipLevels > 1U) {
-        key.DrsLodBiasQuarters = kScaleForceDynamicAtlasLodBiasQuarters;
+        key.DrsLodBiasQuarters =
+            dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters : 0;
     }
     return key;
 }

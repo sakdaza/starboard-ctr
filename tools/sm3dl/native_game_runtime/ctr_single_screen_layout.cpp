@@ -1562,7 +1562,11 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
                (!textureKnown || hudFontTexture) && upperBounds.Top >= -24.0F &&
                upperBounds.Height() <= 48.0F && upperBounds.Width() <= 140.0F) {
         const float cy = upperBounds.CenterY();
-        if (upperBounds.CenterX() < kCtrUpperScreenWidth * 0.5F && cy < kCourseResultCoinsEndY) {
+        // Coins glide on the left (x <= ~155) while Timer glides from the right
+        // toward center-left with the stopwatch icon crossing x = 200 down to ~175.
+        // Split at x = 160 so the stopwatch never flips into the Coins branch.
+        constexpr float kCourseResultCoinsMaxCenterX = 160.0F;
+        if (upperBounds.CenterX() < kCourseResultCoinsMaxCenterX && cy < kCourseResultCoinsEndY) {
             const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultCoinsEndY - kCourseResultStartY),
                                        0.0F, 1.0F);
             const float ease = t * t * (3.0F - 2.0F * t);
@@ -1574,7 +1578,7 @@ CtrUpperScreenPlacement PlaceCtrUpperScreenElement(CtrSingleScreenScene scene,
             placement.TargetX = kHudMarginX + (kCourseCoinsAnchor.X - kHudMarginX) * ease;
             placement.TargetY = row2Y + (kCourseCoinsAnchor.Y - row2Y) * ease;
             placement.WideSide = -(1.0F - ease);
-        } else if (upperBounds.CenterX() >= kCtrUpperScreenWidth * 0.5F && cy < kCourseResultTimerEndY) {
+        } else if (upperBounds.CenterX() >= kCourseResultCoinsMaxCenterX && cy < kCourseResultTimerEndY) {
             const float t = std::clamp((cy - kCourseResultStartY) / (kCourseResultTimerEndY - kCourseResultStartY),
                                        0.0F, 1.0F);
             const float ease = t * t * (3.0F - 2.0F * t);

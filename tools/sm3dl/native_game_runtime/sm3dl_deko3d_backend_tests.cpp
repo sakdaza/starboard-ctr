@@ -4753,6 +4753,24 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
               !IsPicaScaleForceFontOrMaskFormat(0U) && !IsPicaScaleForceFontOrMaskFormat(12U) &&
               !IsPicaScaleForceFontOrMaskFormat(13U),
           "IsPicaScaleForceFontOrMaskFormat excludes LA8/L8/A8/LA4/L4/A4 fonts and masks");
+  Require(IsPicaScaleForcePureGlyphMaskFormat(8U) && IsPicaScaleForcePureGlyphMaskFormat(9U) &&
+              IsPicaScaleForcePureGlyphMaskFormat(11U) &&
+              !IsPicaScaleForcePureGlyphMaskFormat(5U) && !IsPicaScaleForcePureGlyphMaskFormat(7U) &&
+              !IsPicaScaleForcePureGlyphMaskFormat(10U),
+          "IsPicaScaleForcePureGlyphMaskFormat isolates A8/LA4/A4 while allowing 3D world LA8/L8/L4");
+  Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 7U, false, 1U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 128U, 128U, false, 0U, 0U, false, 5U, false, 1U) &&
+              ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 10U, false, 1U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 8U, false, 1U) &&
+              !ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 11U, false, 1U),
+          "3D world ScaleForce accepts L8/LA8/L4 grayscale stone/metal textures while still excluding A8/A4 masks");
+  Require(ResolveScaleForceStaticMipLevels(512U, 512U, false) == 5U &&
+              ResolveScaleForceStaticMipLevels(256U, 256U, false) == 4U &&
+              ResolveScaleForceStaticMipLevels(128U, 128U, false) == 3U &&
+              ResolveScaleForceStaticMipLevels(64U, 64U, false) == 2U &&
+              ResolveScaleForceStaticMipLevels(32U, 32U, false) == 1U &&
+              ResolveScaleForceStaticMipLevels(512U, 512U, true) == 1U,
+          "ResolveScaleForceStaticMipLevels generates full 3D world mip pyramid down to 32 px and 1 mip for 2D UI");
   Require(ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U, true, 0U, false) &&
               ShouldGpuScaleForceTexture(false, true, false, 512U, 256U, false, 0U, 0U, true, 12U, false) &&
               ShouldGpuScaleForceTexture(false, true, false, 512U, 512U, false, 0U, 0U, true, 13U, false),
@@ -4829,6 +4847,14 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 mipOutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                 mipOutKey.WrapS == PicaWrap::Repeat && mipOutKey.WrapT == PicaWrap::MirroredRepeat,
             "mipmapped ScaleForce output sampler enables linear Mip0..2 filtering with crisp -0.75 LOD bias");
+    Fast::Renderer3ds::PicaTextureView staticTex = tex;
+    staticTex.Width = 128U;
+    staticTex.Height = 128U;
+    const PicaSamplerKey staticMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false);
+    Require(staticMipOutKey.MinLinear && staticMipOutKey.MagLinear &&
+                staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
+                staticMipOutKey.MaxLevel == 4U && staticMipOutKey.DrsLodBiasQuarters == 0,
+            "static 3D ScaleForce mipmapped sampler uses neutral 0 LOD bias to prevent foliage/brick shimmer");
 
     const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, 4096U, 2048U, true);
     Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
@@ -5217,6 +5243,27 @@ void TestDirtyTileAtlasPlannerAndSubTileRules() {
   Require(plan.Mode == DirtyAtlasUpdateMode::Incremental && plan.DirtyRects.size() <= kDirtyAtlasMaxRects &&
               plan.UpscaleScissorRects.size() <= kDirtyAtlasMaxRects,
           "24 scattered dirty tiles coalesce within the 16-rect budget");
+  // Page-hash accelerated PlanDirtyTileAtlasUpdate produces identical dirty/halo/scissor rects.
+  {
+    const size_t pages = atlasBytes >> 12U;
+    std::vector<uint64_t> prevPh(pages), curPh(pages);
+    for (size_t p = 0U; p < pages; ++p) {
+      uint64_t h0 = 0x123456789ABCDEF0ULL ^ p;
+      uint64_t h1 = 0x123456789ABCDEF0ULL ^ p;
+      for (size_t i = 0U; i < 4096U; ++i) {
+        h0 = (h0 * 1099511628211ULL) ^ shadow[(p << 12U) + i];
+        h1 = (h1 * 1099511628211ULL) ^ manyCur[(p << 12U) + i];
+      }
+      prevPh[p] = h0;
+      curPh[p] = h1;
+    }
+    DirtyAtlasUpdatePlan hintedPlan{};
+    PlanDirtyTileAtlasUpdate(kFmt, kW, kH, 4U, shadow, manyCur, hintedPlan, false, false, prevPh, curPh);
+    Require(hintedPlan.Mode == plan.Mode && hintedPlan.DirtyTiles == plan.DirtyTiles &&
+                hintedPlan.DirtyRects == plan.DirtyRects &&
+                hintedPlan.UpscaleScissorRects == plan.UpscaleScissorRects,
+            "4 KiB page-hash fast-skip produces identical DirtyAtlasUpdatePlan");
+  }
 
   // > 25% dirty tiles -> FullRefresh (4097 / 16384 > 1/4).
   std::vector<uint8_t> bigCur = shadow;
@@ -5864,6 +5911,34 @@ void TestTransitionCurtainDrainState() {
     heavyLiftPrev = r.CurtainAlpha;
   }
   Require(heavyLiftPrev == 0.0F, "heavy scene curtain lift finishes cleanly at 0.0");
+
+  // Wave 19: translucent fade-in/out (UpperFading=true) keeps DrainBoostActive while
+  // pending HD pack work exists without holding the opaque black curtain.
+  {
+    TransitionCurtainDrainState fadeState{};
+    const auto duringFade = fadeState.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 3U,
+        .PendingGpuUploads = false,
+        .UpperFading = true,
+    });
+    Require(!duringFade.HoldBlackCurtain && duringFade.DrainBoostActive && duringFade.CurtainAlpha == 0.0F,
+            "UpperFading keeps DrainBoostActive while pending loads exist without black curtain");
+    const auto afterFade = fadeState.Observe({
+        .UpperBlackout = false,
+        .StageOrModeChanged = false,
+        .LoadingPhase = false,
+        .PackActive = true,
+        .PendingPackLoads = 3U,
+        .PendingGpuUploads = false,
+        .UpperFading = false,
+    });
+    Require(!afterFade.HoldBlackCurtain && !afterFade.DrainBoostActive,
+            "DrainBoostActive clears once UpperFading finishes");
+  }
 }
 
 void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
@@ -7879,12 +7954,20 @@ int main() {
                     std::fabs(vpf.Height - 1200.0F) < 1e-5F,
                 "PlanPicaViewportF preserves exact fractional origin and scaled extent");
 
-        // 3. ShouldGpuScaleForceTexture excludes unreplaced alpha/luminance font/mask formats
-        //    (LA8=5, L8=7, A8=8, LA4=9, L4=10, A4=11) regardless of is2dUi while keeping color formats.
+        // 3. ShouldGpuScaleForceTexture excludes all alpha/luminance font/mask formats
+        //    (LA8=5, L8=7, A8=8, LA4=9, L4=10, A4=11) on 2D UI, and excludes pure glyph/mask
+        //    formats (A8=8, LA4=9, A4=11) on 3D world draws while allowing 3D grayscale LA8/L8/L4.
         for (const uint8_t fontFmt : {uint8_t{5U}, uint8_t{7U}, uint8_t{8U}, uint8_t{9U}, uint8_t{10U}, uint8_t{11U}}) {
-          Require(!ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, true, fontFmt, false, 1U) &&
-                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, false, 0U, 0U, true, fontFmt, false, 1U),
-                  "ShouldGpuScaleForceTexture excludes unreplaced alpha/luminance font/mask formats");
+          Require(!ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, false, 0U, 0U, true, fontFmt, false, 1U),
+                  "ShouldGpuScaleForceTexture excludes 2D UI alpha/luminance font/mask formats");
+        }
+        for (const uint8_t pureMaskFmt : {uint8_t{8U}, uint8_t{9U}, uint8_t{11U}}) {
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, true, pureMaskFmt, false, 1U),
+                  "ShouldGpuScaleForceTexture excludes pure glyph/mask formats (A8/LA4/A4) on 3D world draws");
+        }
+        for (const uint8_t worldGrayFmt : {uint8_t{5U}, uint8_t{7U}, uint8_t{10U}}) {
+          Require(ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, worldGrayFmt, false, 1U),
+                  "ShouldGpuScaleForceTexture allows 3D world LA8/L8/L4 stone/metal textures");
         }
         for (const uint8_t colorFmt : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U}, uint8_t{4U}, uint8_t{12U}, uint8_t{13U}}) {
           Require(ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, colorFmt, false, 1U),

@@ -417,8 +417,12 @@ bool PicaResources::Init(Device& device) {
             }
             if (warmReserve.HdPackExtraStaging) {
                 mPendingWarmStagingBytes.push_back(8U << 20);
+                // Keep one 24 MiB staging block warm for 2048x2048+mip RGBA8 HD
+                // pack textures so live replacement uploads never hit MakeBlock.
+                mPendingWarmStagingBytes.push_back(24U << 20);
             }
         }
+        StartSlabPrewarmer(fullTitleOverrideRam);
         if (mTexturePack) {
             // Always index discovered packs asynchronously on the pack worker
             // even when hd_textures starts Off so Settings > HD texture packs
@@ -731,6 +735,7 @@ void PicaResources::Shutdown() noexcept {
     mHugeImageSlabs.clear();
     mHugeImageSlabEmptySince.clear();
     mHugeImageSlabPool.Clear();
+    StopSlabPrewarmer();
     if (mFixed != nullptr) {
         dkMemBlockDestroy(mFixed);
         mFixed = nullptr;
@@ -1052,6 +1057,124 @@ bool DetectEarlyTexturePackDir(std::filesystem::path& packDirOut) {
 }
 } // namespace
 
+void PicaResources::StartSlabPrewarmer(bool fullRam) noexcept {
+    StopSlabPrewarmer();
+    if (mDevice == nullptr) {
+        return;
+    }
+    mTargetReadySmallSlabs = fullRam ? 2U : 1U;
+    mTargetReadyHugeSlabs = fullRam ? 1U : 0U;
+    {
+        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+        mSlabPrewarmStop = false;
+        mSlabPrewarmFailed = false;
+    }
+    mSlabPrewarmThread = std::thread([this]() {
+        Device* const dev = mDevice;
+        while (true) {
+            uint8_t wantTier = 0xFFU;
+            {
+                std::unique_lock<std::mutex> lock(mSlabPrewarmMutex);
+                mSlabPrewarmCv.wait(lock, [&]() {
+                    if (mSlabPrewarmStop) {
+                        return true;
+                    }
+                    if (mSlabPrewarmFailed) {
+                        return false;
+                    }
+                    return mReadySmallImageSlabs.size() < mTargetReadySmallSlabs ||
+                           mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs;
+                });
+                if (mSlabPrewarmStop) {
+                    return;
+                }
+                if (mReadySmallImageSlabs.size() < mTargetReadySmallSlabs) {
+                    wantTier = 0U;
+                } else if (mReadyHugeImageSlabs.size() < mTargetReadyHugeSlabs) {
+                    wantTier = 2U;
+                }
+            }
+            if (wantTier == 0xFFU || dev == nullptr) {
+                continue;
+            }
+            const uint32_t bytes = wantTier == 2U ? kHugeImageSlabBytes : kImageSlabBytes;
+            const char* label = wantTier == 2U ? "bg prewarm huge image slab" : "bg prewarm image slab";
+            DkMemBlock block = dev->MakeBlock(bytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
+            if (block == nullptr) {
+                std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+                mSlabPrewarmFailed = true;
+                continue;
+            }
+            bool destroyNow = false;
+            {
+                std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+                if (mSlabPrewarmStop) {
+                    destroyNow = true;
+                } else if (wantTier == 2U) {
+                    mReadyHugeImageSlabs.push_back(block);
+                } else {
+                    mReadySmallImageSlabs.push_back(block);
+                }
+            }
+            if (destroyNow) {
+                dkMemBlockDestroy(block);
+                return;
+            }
+        }
+    });
+}
+
+void PicaResources::StopSlabPrewarmer() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+        mSlabPrewarmStop = true;
+    }
+    mSlabPrewarmCv.notify_all();
+    if (mSlabPrewarmThread.joinable()) {
+        mSlabPrewarmThread.join();
+    }
+    std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+    for (DkMemBlock b : mReadySmallImageSlabs) {
+        if (b != nullptr) {
+            dkMemBlockDestroy(b);
+        }
+    }
+    mReadySmallImageSlabs.clear();
+    for (DkMemBlock b : mReadyHugeImageSlabs) {
+        if (b != nullptr) {
+            dkMemBlockDestroy(b);
+        }
+    }
+    mReadyHugeImageSlabs.clear();
+    mTargetReadySmallSlabs = 0U;
+    mTargetReadyHugeSlabs = 0U;
+    mSlabPrewarmFailed = false;
+}
+
+void PicaResources::NotifySlabPrewarmer() noexcept {
+    if (!mSlabPrewarmThread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+        mSlabPrewarmFailed = false;
+    }
+    mSlabPrewarmCv.notify_one();
+}
+
+DkMemBlock PicaResources::TryTakePrewarmedImageSlab(uint8_t tier) noexcept {
+    DkMemBlock block = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mSlabPrewarmMutex);
+        auto& q = tier == 2U ? mReadyHugeImageSlabs : mReadySmallImageSlabs;
+        if (!q.empty()) {
+            block = q.back();
+            q.pop_back();
+        }
+    }
+    return block;
+}
+
 PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, uint32_t alignment, const char* what) {
     if (mDevice == nullptr || bytes == 0U) {
         return {};
@@ -1106,10 +1229,14 @@ PicaResources::ImageSlabBlock PicaResources::AllocateImageBlock(uint32_t bytes, 
                 }
             }
             if (slab == nullptr) {
+                slab = TryTakePrewarmedImageSlab(tier);
+            }
+            if (slab == nullptr) {
                 const char* label = tier == 2U ? "huge image slab"
                                                : (tier == 1U ? "large image slab" : "image slab");
                 slab = mDevice->MakeBlock(slabBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, label);
             }
+            NotifySlabPrewarmer();
             if (slab != nullptr) {
                 const uint32_t slabIdx = pool.AddSlab(slabBytes);
                 if (slabIdx < slabs.size()) {
@@ -2199,6 +2326,7 @@ void PicaResources::DestroyDynamicSourceImage(ScaleForceDynamicSource& source) n
     source.Format = 0U;
     source.Bytes = 0U;
     source.LastRawBytes.clear();
+    source.Last4KPageHashes.clear();
     source.LastRawValid = false;
     source.LastSubTileRuleRevision = 0U;
     source.LastSubTilePackGeneration = 0U;
@@ -2220,6 +2348,7 @@ void PicaResources::RetireDynamicSourceImage(ScaleForceDynamicSource& source, ui
     source.Format = 0U;
     source.Bytes = 0U;
     source.LastRawBytes.clear();
+    source.Last4KPageHashes.clear();
     source.LastRawValid = false;
     source.LastSubTileRuleRevision = 0U;
     source.LastSubTilePackGeneration = 0U;
@@ -2544,6 +2673,7 @@ void PicaResources::InvalidatePendingScaleForceJob(const PendingScaleForceJob& j
             mScaleForceDynamicSlots[job.DynamicSlotIndex].NextBand = 0U;
             mScaleForceDynamicSlots[job.DynamicSlotIndex].LastBandFrame = ~0ULL;
             mScaleForceDynamicSources[job.DynamicSlotIndex].LastRawValid = false;
+            mScaleForceDynamicSources[job.DynamicSlotIndex].Last4KPageHashes.clear();
             mScaleForceDynamicSources[job.DynamicSlotIndex].PendingSubTilePackRetry = false;
             mScaleForceDynamicSources[job.DynamicSlotIndex].ProgressiveRefresh.Reset();
             mScaleForceDynamicPool.InvalidateSlotContent(job.DynamicSlotIndex);
@@ -2672,6 +2802,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                 RetireDynamicSourceImage(src, evictFrame);
             } else {
                 src.LastRawValid = false;
+                src.Last4KPageHashes.clear();
                 src.ProgressiveRefresh.Reset();
             }
         }
@@ -2813,9 +2944,20 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     if (canIncremental) {
         const bool wrapRepeatS = srcSamplerKey.WrapS != PicaWrap::ClampToEdge;
         const bool wrapRepeatT = srcSamplerKey.WrapT != PicaWrap::ClampToEdge;
+        const size_t baseFullPages = baseBytes >> 12U;
+        const std::span<const uint64_t> curBasePageHashes =
+            (baseFullPages > 0U && view.Native4KPageHashes.size() >= baseFullPages)
+                ? view.Native4KPageHashes.first(baseFullPages)
+                : std::span<const uint64_t>{};
         PlanDirtyTileAtlasUpdate(view.NativeFormat, view.Width, view.Height, scale, src.LastRawBytes, rawSpan,
-                                 mDirtyAtlasPlanScratch, wrapRepeatS, wrapRepeatT);
+                                 mDirtyAtlasPlanScratch, wrapRepeatS, wrapRepeatT, src.Last4KPageHashes,
+                                 curBasePageHashes);
         if (mDirtyAtlasPlanScratch.Mode == DirtyAtlasUpdateMode::NoOp) {
+            if (!curBasePageHashes.empty()) {
+                src.Last4KPageHashes.assign(curBasePageHashes.begin(), curBasePageHashes.end());
+            } else {
+                src.Last4KPageHashes.clear();
+            }
             return finishNoOp(/*countDirtyNoOp=*/true);
         }
         if (mDirtyAtlasPlanScratch.Mode == DirtyAtlasUpdateMode::Incremental &&
@@ -2893,6 +3035,11 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             offset += rectBytes;
                         }
                         mImageUploaded = true;
+                        if (!curBasePageHashes.empty()) {
+                            src.Last4KPageHashes.assign(curBasePageHashes.begin(), curBasePageHashes.end());
+                        } else {
+                            src.Last4KPageHashes.clear();
+                        }
 
                         std::vector<DirtyAtlasRect> scissorRects = mDirtyAtlasPlanScratch.UpscaleScissorRects;
                         std::vector<DirtyAtlasRect> subTileRects = mDirtyAtlasPlanScratch.HaloSourceRects;
@@ -3056,6 +3203,14 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     mStats.TextureUploadBytes += fullBytes;
 
     src.LastRawBytes.assign(rawSpan.begin(), rawSpan.end());
+    const size_t fullRefreshBasePages = baseBytes >> 12U;
+    if (fullRefreshBasePages > 0U && view.Native4KPageHashes.size() >= fullRefreshBasePages) {
+        src.Last4KPageHashes.assign(view.Native4KPageHashes.begin(),
+                                    view.Native4KPageHashes.begin() +
+                                        static_cast<std::ptrdiff_t>(fullRefreshBasePages));
+    } else {
+        src.Last4KPageHashes.clear();
+    }
     src.Format = view.NativeFormat;
     src.LastRawValid = true;
 
@@ -3125,7 +3280,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
 DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
                                                    uint32_t srcImageSlot, uint64_t packSourceId,
                                                    bool colorTransformMatched, bool isReplacement, bool addrDynamic,
-                                                   uint64_t** outLastUsedFrame, bool* outDeferred) {
+                                                   uint64_t** outLastUsedFrame, bool* outDeferred, bool is2dUi,
+                                                   bool* multiLevelOut) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -3143,11 +3299,17 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     const uint32_t dstH = static_cast<uint32_t>(view.Height) * scale;
     const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKey(view);
     const uint8_t wrapFlags = PicaScaleForceWrapFlags(srcSamplerKey.WrapS, srcSamplerKey.WrapT);
-    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(view, dstW, dstH);
     const bool useDynamicPool =
         view.Width > kPicaScaleForceDynamicDimThreshold || view.Height > kPicaScaleForceDynamicDimThreshold ||
         (addrDynamic && !isReplacement &&
          static_cast<uint32_t>(view.Width) * static_cast<uint32_t>(view.Height) >= 256U * 256U);
+    const uint32_t targetMipLevels =
+        useDynamicPool ? 1U : ResolveScaleForceStaticMipLevels(dstW, dstH, is2dUi);
+    const PicaSamplerKey outSamplerKey = MakeScaleForceOutputSamplerKey(
+        view, dstW, dstH, targetMipLevels, /*dynamicAtlasLodBias=*/false);
+    if (multiLevelOut != nullptr && targetMipLevels > 1U) {
+        *multiLevelOut = true;
+    }
 
     // Advances a single budgeted xBRZ pass (full target or one horizontal band
     // when the target exceeds the per-frame pixel budget). Returns true once
@@ -3190,10 +3352,13 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         if (bandCount > 1U) {
             job.ScissorRects.push_back({rect.X, rect.Y, rect.W, rect.H});
         }
+        const uint32_t completedBand = nextBand + 1U;
+        if (completedBand >= bandCount) {
+            job.MipLevels = target.MipLevels;
+        }
         mPendingScaleForceJobs.push_back(std::move(job));
         ++mStats.ScaleForcePassesQueued;
         target.LastBandFrame = mFrame;
-        const uint32_t completedBand = nextBand + 1U;
         if (completedBand >= bandCount) {
             target.Rendered = true;
             target.BandCount = 0U;
@@ -3382,7 +3547,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         return 0U;
     }
 
-    const uint64_t estBytes = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
+    const uint64_t estBytes =
+        static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * (targetMipLevels > 1U ? 6ULL : 4ULL);
     if (mScaleForceStaticBytes + estBytes > kPicaScaleForceStaticBudgetBytes ||
         mScaleForceStatic.size() >= kPicaScaleForceStaticMaxEntries) {
         EvictScaleForceStatic();
@@ -3400,7 +3566,7 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
     if (!emplaced) {
         return 0U;
     }
-    if (!CreateScaleForceTarget(inserted->second, dstW, dstH)) {
+    if (!CreateScaleForceTarget(inserted->second, dstW, dstH, targetMipLevels)) {
         mScaleForceStatic.erase(inserted);
         return 0U;
     }
@@ -3505,11 +3671,16 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                        replTex.ReplacementWidth, replTex.ReplacementHeight,
                                        allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels)) {
             uint64_t* sfLastUsed = nullptr;
+            bool sfMultiLevel = false;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
-                    /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred)) {
+                    /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred, is2dUi,
+                    &sfMultiLevel)) {
+                if (multiLevelReplacementOut != nullptr && sfMultiLevel) {
+                    *multiLevelReplacementOut = true;
+                }
                 if (canInsertL1 && !(packActive && replTex.PackPending)) {
-                    InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed);
+                    InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed, sfMultiLevel);
                 }
                 return sfHandle;
             }
@@ -3525,10 +3696,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             !(packActive && nativeTex.PackPending) &&
             nativeTex.ImageSlot != kFallbackColorImage) {
             uint64_t* sfLastUsed = nullptr;
+            bool sfMultiLevel = false;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
-                    /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred)) {
-                InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed);
+                    /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
+                    &sfMultiLevel)) {
+                if (multiLevelReplacementOut != nullptr && sfMultiLevel) {
+                    *multiLevelReplacementOut = true;
+                }
+                InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed, sfMultiLevel);
                 return sfHandle;
             }
         }
@@ -4627,8 +4803,8 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         ClearPreUploadedReplacements(/*retireForGpu=*/true);
     }
     mPreUploadGeneration = packGen;
-    constexpr size_t kMaxPreUploadedTextures = 64U;
-    constexpr uint64_t kMaxSinglePreUploadBytes = 8ULL << 20;
+    constexpr size_t kMaxPreUploadedTextures = 256U;
+    constexpr uint64_t kMaxSinglePreUploadBytes = 16ULL << 20;
     if (mPreUploadedReplacements.size() >= kMaxPreUploadedTextures ||
         mTextureBytes + (8ULL << 20) >= mBudgetBytes ||
         (mReplacementUploadNsThisFrame + mNativeTexCreateNsThisFrame) >= budgetNs) {

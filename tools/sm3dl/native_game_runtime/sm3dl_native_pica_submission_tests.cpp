@@ -2562,6 +2562,158 @@ int main() {
                 "same-frame dynamic vertex and index misses must bump-allocate from shared arena chunks");
     }
 
+    // Wave 19: GetSynchronousWritePointer preserves O(1) GlobalWriteCertificate +
+    // GpuRegisteredPagesWriteGen, and page-incremental large dynamic texture capture
+    // recycles buffers with bit-exact GF(2) CRC32/CRC32C 4 KiB page combine.
+    {
+        using namespace Sm3dlNativeGame;
+        NativeA32Memory mem;
+        constexpr uint32_t kGuestBase = 0x14000000U;
+        constexpr uint32_t kPhysBase = 0x20000000U;
+        constexpr size_t kRegionBytes = 0x00400000U;
+        std::string err;
+        Require(mem.MapRegion({"wave19_atlas", kGuestBase, kRegionBytes, true, false}, &err),
+                err);
+
+        // 1. GetSynchronousWritePointer must NOT poison GlobalWriteCertificate or GpuRegisteredPagesWriteGen.
+        const uint64_t cert0 = mem.GlobalWriteCertificateAcquire();
+        Require(cert0 != 0U, "initial GlobalWriteCertificateAcquire active");
+        uint8_t* syncPtr = mem.GetSynchronousWritePointer(kGuestBase + 0x1000U, 256U);
+        Require(syncPtr != nullptr, "GetSynchronousWritePointer returns valid writable pointer");
+        syncPtr[0] = 0x5AU;
+        syncPtr[255] = 0xA5U;
+        Require(mem.GlobalWriteCertificateAcquire() > cert0 &&
+                    mem.GpuRegisteredPagesWriteGenAcquire() != 0U,
+                "GetSynchronousWritePointer preserves O(1) certificates without escaping");
+
+        // 2. Bit-exact GF(2) 4 KiB CRC32/CRC32C page combine matches HashSm3dlPicaSnapshot
+        //    on both exact 4 KiB multiples (1 MiB) and non-4 KiB tails.
+        std::vector<uint8_t> bigBuf((1U << 20) + 333U);
+        for (size_t i = 0U; i < bigBuf.size(); ++i) {
+            bigBuf[i] = static_cast<uint8_t>((i * 131U + 17U) ^ (i >> 7U));
+        }
+        const size_t fullPages = bigBuf.size() >> 12U;
+        std::vector<uint64_t> pageHashes(fullPages);
+        for (size_t p = 0U; p < fullPages; ++p) {
+            pageHashes[p] = HashSm3dlPicaSnapshotZeroSeed(
+                std::span<const uint8_t>(bigBuf).subspan(p << 12U, kSm3dlPicaSnapshotHashPageBytes));
+        }
+        const uint64_t combinedFull = CombineSm3dlPicaSnapshot4KPages(
+            pageHashes, std::span<const uint8_t>(bigBuf).subspan(fullPages << 12U));
+        const uint64_t directFull = HashSm3dlPicaSnapshot(bigBuf);
+        Require(combinedFull == directFull,
+                "CombineSm3dlPicaSnapshot4KPages must be bit-identical to HashSm3dlPicaSnapshot (1 MiB + tail)");
+        // Mutate a single page and update ONLY that page's hash.
+        bigBuf[(73U << 12U) + 19U] ^= 0xFFU;
+        pageHashes[73U] = HashSm3dlPicaSnapshotZeroSeed(
+            std::span<const uint8_t>(bigBuf).subspan(73U << 12U, kSm3dlPicaSnapshotHashPageBytes));
+        Require(CombineSm3dlPicaSnapshot4KPages(
+                    pageHashes, std::span<const uint8_t>(bigBuf).subspan(fullPages << 12U)) ==
+                    HashSm3dlPicaSnapshot(bigBuf),
+                "single-page CRC32/CRC32C update remains bit-identical after mutation");
+
+        // 3. Page-incremental large dynamic texture capture (1024x1024 ETC1A4 = 1 MiB):
+        //    verifies identical ContentHash / BaseLevelContentHash, populated SharedPageHashes,
+        //    buffer recycling after in-flight frames drop, and O(dirty pages) CopiedBytes.
+        constexpr uint32_t kAtlasOff = 0x00100000U;
+        constexpr size_t kAtlasBytes = 1024U * 1024U; // 1024x1024 ETC1A4 (format 13) = 1 MiB
+        constexpr uint32_t kVtxOff = 0x00020000U;
+        std::vector<uint8_t> atlas(kAtlasBytes, 0x22U);
+        for (size_t i = 0U; i < kAtlasBytes; i += 64U) {
+            atlas[i] = static_cast<uint8_t>((i >> 6U) & 0xFFU);
+        }
+        Require(mem.WriteBytes(kGuestBase + kAtlasOff, atlas), "seed 1 MiB atlas");
+        std::array<uint8_t, 36> triVerts{};
+        Require(mem.WriteBytes(kGuestBase + kVtxOff, triVerts), "seed tri verts");
+
+        Sm3dlPicaPhysicalMemoryView memView(
+            mem, {{kPhysBase, kGuestBase, kRegionBytes}});
+        Sm3dlNativePicaSubmissionQueue q(memView);
+        q.SetLeanCapture(true);
+
+        auto makeAtlasDraw = [&]() {
+            Sm3dlPicaDrawPacket p{};
+            p.CommandListAddress = kGuestBase + 0x1000U;
+            p.Indexed = false;
+            p.Registers[0x11CU] = (kPhysBase + 0x00030000U) >> 3U;
+            p.Registers[0x11DU] = (kPhysBase + 0x00040000U) >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x080U] = 1U; // enable TEX0
+            p.Registers[0x082U] = (1024U << 16U) | 1024U;
+            p.Registers[0x085U] = (kPhysBase + kAtlasOff) >> 3U;
+            p.Registers[0x08EU] = 13U; // ETC1A4
+            p.Registers[0x200U] = kPhysBase >> 3U;
+            p.Registers[0x201U] = 0x0000000BU;
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = kVtxOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (12U << 16U) | (1U << 28U);
+            p.Registers[0x228U] = 3U;
+            p.Registers[0x22AU] = 0U;
+            return p;
+        };
+        Require(q.SubmitDrawPacket(makeAtlasDraw(), &err), err);
+        auto draw0 = q.TakePendingDraws();
+        Require(draw0.size() == 1U, "atlas draw0 count");
+        const Sm3dlPicaResourceSnapshot* tex0 = nullptr;
+        for (const auto& r : draw0[0].Resources) {
+            if (r.Kind == Sm3dlPicaResourceKind::Texture) tex0 = &r;
+        }
+        Require(tex0 != nullptr && tex0->SharedPageHashes != nullptr &&
+                    tex0->SharedPageHashes->size() == 256U &&
+                    tex0->ContentHash == HashSm3dlPicaSnapshot(atlas) &&
+                    tex0->BaseLevelContentHash == HashSm3dlPicaSnapshot(atlas),
+                "initial 1 MiB atlas capture produces bit-exact hash and 256 4 KiB page hashes");
+
+        // Mutate 1 single page (page 5) -> verify bit-exact hash & page hash delta.
+        const uint8_t oldByte5 = atlas[(5U << 12U) + 128U];
+        atlas[(5U << 12U) + 128U] = 0xEEU;
+        Require(mem.WriteBytes(kGuestBase + kAtlasOff + (5U << 12U) + 128U,
+                               std::span<const uint8_t>(atlas).subspan((5U << 12U) + 128U, 1U)),
+                "mutate 1 byte in atlas page 5");
+        Require(q.SubmitDrawPacket(makeAtlasDraw(), &err), err);
+        auto draw1 = q.TakePendingDraws();
+        const Sm3dlPicaResourceSnapshot* tex1 = nullptr;
+        for (const auto& r : draw1[0].Resources) {
+            if (r.Kind == Sm3dlPicaResourceKind::Texture) tex1 = &r;
+        }
+        Require(tex1 != nullptr && tex1->SharedBytes != tex0->SharedBytes &&
+                    tex1->ContentHash == HashSm3dlPicaSnapshot(atlas) &&
+                    tex1->SharedPageHashes != nullptr &&
+                    (*tex1->SharedPageHashes)[5U] != (*tex0->SharedPageHashes)[5U] &&
+                    (*tex1->SharedPageHashes)[6U] == (*tex0->SharedPageHashes)[6U],
+                "1-page atlas mutation updates exact page hash and keeps previous snapshot intact");
+        // Verify draw0 snapshot still has its exact original byte!
+        Require(tex0->ResolvedBytes()[(5U << 12U) + 128U] == oldByte5 &&
+                    tex1->ResolvedBytes()[(5U << 12U) + 128U] == 0xEEU,
+                "in-flight atlas snapshot bytes remain immutable while new snapshot sees mutation");
+
+        // Drop draw0 so RecycledPool[0] reaches use_count() == 1, mutate page 9, and verify
+        // recycled slot copies ONLY the dirty pages (<= 8 KiB instead of 1024 KiB)!
+        const uint8_t* recycledPtr = tex0->SharedBytes->data();
+        draw0.clear();
+        const uint64_t copiedBefore = q.Counters().CopiedBytes;
+        const uint64_t hashedBefore = q.Counters().HashedBytes;
+        atlas[(9U << 12U) + 64U] = 0x99U;
+        Require(mem.WriteBytes(kGuestBase + kAtlasOff + (9U << 12U) + 64U,
+                               std::span<const uint8_t>(atlas).subspan((9U << 12U) + 64U, 1U)),
+                "mutate 1 byte in atlas page 9");
+        Require(q.SubmitDrawPacket(makeAtlasDraw(), &err), err);
+        auto draw2 = q.TakePendingDraws();
+        const Sm3dlPicaResourceSnapshot* tex2 = nullptr;
+        for (const auto& r : draw2[0].Resources) {
+            if (r.Kind == Sm3dlPicaResourceKind::Texture) tex2 = &r;
+        }
+        const uint64_t copiedDelta = q.Counters().CopiedBytes - copiedBefore;
+        const uint64_t hashedDelta = q.Counters().HashedBytes - hashedBefore;
+        Require(tex2 != nullptr && tex2->SharedBytes->data() == recycledPtr &&
+                    tex2->ContentHash == HashSm3dlPicaSnapshot(atlas) &&
+                    tex2->ResolvedBytes()[(5U << 12U) + 128U] == 0xEEU &&
+                    tex2->ResolvedBytes()[(9U << 12U) + 64U] == 0x99U &&
+                    copiedDelta <= 16384U && hashedDelta <= 8192U,
+                "recycled 1 MiB atlas slot reuses backing buffer with O(dirty pages) copy & hash");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

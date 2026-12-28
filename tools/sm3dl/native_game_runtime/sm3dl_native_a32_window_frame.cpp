@@ -3869,6 +3869,7 @@ bool NativeA32WindowSession::RunFrame() {
         .PendingPackLoads = packActiveForCurtain ? packRuntime.PendingLoadsCount() : 0U,
         .PendingGpuUploads = packActiveForCurtain &&
                              Fast::Deko3d::HasPendingReplacementUploads(),
+        .UpperFading = upperFadeAlphaNow >= 0.15F,
     };
     const auto curtainState = transitionCurtainDrain.Observe(curtainSignals);
     lastFrameTransitionCurtainAlpha = curtainState.CurtainAlpha;
@@ -4627,11 +4628,13 @@ void NativeA32WindowSession::UpdateSwitchHandheldClocks(bool switchDockedNow) no
       (spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Full) ||
        spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Reduced) ||
        spikeGpuKind == static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Dropped));
+  const bool tailLateNow =
+      Fast::Deko3dRendererSelected() && !Fast::Deko3dLastTailFinishedBeforeSwap();
   const uint32_t desiredCfg = handheldClockController.Update(
       switchDockedNow, spikeGpuMs, frameBudgetMs, drsDroppedNow, blackoutNow,
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
       Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting(),
-      isInterpGpuSample);
+      isInterpGpuSample, tailLateNow);
   if (desiredCfg == 0U) {
     return;
   }

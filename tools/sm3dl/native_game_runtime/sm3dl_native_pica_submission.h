@@ -50,7 +50,63 @@ inline constexpr std::array<uint32_t, 256U> kPicaSnapshotCrc32Table =
 inline constexpr std::array<uint32_t, 256U> kPicaSnapshotCrc32cTable =
     MakeReflectedCrc32Table(0x82F63B78U);
 
+[[nodiscard]] constexpr uint32_t Gf2MatVec32(
+    const std::array<uint32_t, 32U>& mat, uint32_t vec) noexcept {
+    uint32_t out = 0U;
+    for (uint32_t bit = 0U; bit < 32U; ++bit) {
+        if ((vec & (1U << bit)) != 0U) {
+            out ^= mat[bit];
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] constexpr std::array<std::array<uint32_t, 16U>, 8U>
+MakeReflectedCrc32ZeroExtend4KNibbles(uint32_t polynomial) noexcept {
+    std::array<uint32_t, 32U> mat{};
+    for (uint32_t bit = 0U; bit < 32U; ++bit) {
+        uint32_t crc = 1U << bit;
+        for (int step = 0; step < 8; ++step) {
+            crc = (crc >> 1U) ^ (polynomial & (0U - (crc & 1U)));
+        }
+        mat[bit] = crc;
+    }
+    // Square 12 times: M^(2^12) = M^4096 bytes.
+    for (int sq = 0; sq < 12; ++sq) {
+        std::array<uint32_t, 32U> next{};
+        for (uint32_t bit = 0U; bit < 32U; ++bit) {
+            next[bit] = Gf2MatVec32(mat, mat[bit]);
+        }
+        mat = next;
+    }
+    std::array<std::array<uint32_t, 16U>, 8U> nibbles{};
+    for (uint32_t n = 0U; n < 8U; ++n) {
+        for (uint32_t v = 0U; v < 16U; ++v) {
+            nibbles[n][v] = Gf2MatVec32(mat, v << (n * 4U));
+        }
+    }
+    return nibbles;
+}
+
+inline constexpr std::array<std::array<uint32_t, 16U>, 8U>
+    kPicaSnapshotCrc32ZeroExtend4K =
+        MakeReflectedCrc32ZeroExtend4KNibbles(0xEDB88320U);
+inline constexpr std::array<std::array<uint32_t, 16U>, 8U>
+    kPicaSnapshotCrc32cZeroExtend4K =
+        MakeReflectedCrc32ZeroExtend4KNibbles(0x82F63B78U);
+
+[[nodiscard]] inline uint32_t ApplyCrc32ZeroExtend4K(
+    const std::array<std::array<uint32_t, 16U>, 8U>& nibbles,
+    uint32_t crc) noexcept {
+    return nibbles[0][crc & 0xFU] ^ nibbles[1][(crc >> 4U) & 0xFU] ^
+           nibbles[2][(crc >> 8U) & 0xFU] ^ nibbles[3][(crc >> 12U) & 0xFU] ^
+           nibbles[4][(crc >> 16U) & 0xFU] ^ nibbles[5][(crc >> 20U) & 0xFU] ^
+           nibbles[6][(crc >> 24U) & 0xFU] ^ nibbles[7][(crc >> 28U) & 0xFU];
+}
+
 } // namespace detail
+
+inline constexpr size_t kSm3dlPicaSnapshotHashPageBytes = 4096U;
 
 inline constexpr uint64_t kSm3dlPicaSnapshotHashSeed = 0x9E3779B97F4A7C15ULL;
 
@@ -119,6 +175,38 @@ inline uint64_t ContinueSm3dlPicaSnapshotHash(uint64_t hash, std::span<const uin
 
 inline uint64_t HashSm3dlPicaSnapshot(std::span<const uint8_t> bytes) noexcept {
     return ContinueSm3dlPicaSnapshotHash(kSm3dlPicaSnapshotHashSeed, bytes);
+}
+
+inline uint64_t HashSm3dlPicaSnapshotZeroSeed(
+    std::span<const uint8_t> bytes) noexcept {
+    return ContinueSm3dlPicaSnapshotHash(0ULL, bytes);
+}
+
+inline uint64_t CombineSm3dlPicaSnapshot4KPageHash(
+    uint64_t runningHash, uint64_t pageZeroHash) noexcept {
+    const uint32_t c1 =
+        detail::ApplyCrc32ZeroExtend4K(detail::kPicaSnapshotCrc32ZeroExtend4K,
+                                       static_cast<uint32_t>(runningHash)) ^
+        static_cast<uint32_t>(pageZeroHash);
+    const uint32_t c2 =
+        detail::ApplyCrc32ZeroExtend4K(
+            detail::kPicaSnapshotCrc32cZeroExtend4K,
+            static_cast<uint32_t>(runningHash >> 32U)) ^
+        static_cast<uint32_t>(pageZeroHash >> 32U);
+    return (static_cast<uint64_t>(c2) << 32U) | static_cast<uint64_t>(c1);
+}
+
+inline uint64_t CombineSm3dlPicaSnapshot4KPages(
+    std::span<const uint64_t> pageZeroHashes,
+    std::span<const uint8_t> tailBytes = {}) noexcept {
+    uint64_t hash = kSm3dlPicaSnapshotHashSeed;
+    for (const uint64_t pageZeroHash : pageZeroHashes) {
+        hash = CombineSm3dlPicaSnapshot4KPageHash(hash, pageZeroHash);
+    }
+    if (!tailBytes.empty()) {
+        hash = ContinueSm3dlPicaSnapshotHash(hash, tailBytes);
+    }
+    return hash;
 }
 
 class NativeA32Memory;
@@ -298,6 +386,9 @@ struct Sm3dlPicaResourceSnapshot {
 
     std::vector<uint8_t> Bytes;
     std::shared_ptr<const std::vector<uint8_t>> SharedBytes;
+    // Optional per-4 KiB zero-seeded CRC32/CRC32C hashes for large dynamic
+    // textures (>= 128 KiB), reused by downstream dirty-tile atlas diffing.
+    std::shared_ptr<const std::vector<uint64_t>> SharedPageHashes;
     // Explicit GPU producers of this immutable snapshot. Referenced bytes are
     // not CPU payload: their slots in ResolvedBytes are zeroed and must be
     // replaced by the immutable GPU version. Only uncovered bytes come from RAM.
@@ -1180,8 +1271,15 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
 
     struct TextureSnapshotCacheEntry {
+        struct RecycledBufferSlot {
+            std::shared_ptr<std::vector<uint8_t>> Bytes;
+            std::vector<uint64_t> PageGens;
+        };
         std::shared_ptr<const std::vector<uint8_t>> SourceBytes;
         std::shared_ptr<const std::vector<uint8_t>> ResolvedBytes;
+        std::vector<uint64_t> PageGens;
+        std::shared_ptr<const std::vector<uint64_t>> PageHashes;
+        std::vector<RecycledBufferSlot> RecycledPool;
         uint64_t SourceHash = 0;
         uint64_t ContentHash = 0;
         uint64_t BaseLevelContentHash = 0;
@@ -1572,6 +1670,7 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     std::unordered_map<uint32_t, SeenStaticVertexRange> mSeenStaticVertexBounds;
     std::vector<DeferredVertexCapture> mDeferredVertexCaptures;
     std::vector<uint64_t> mSpanPageWriteGenerations;
+    std::vector<uint64_t> mTexturePageWriteGenerations;
     size_t mVertexSpanCacheBytes = 0U;
     uint64_t mVertexSpanSequence = 0U;
     uint64_t mSubmitEpoch = 0U;

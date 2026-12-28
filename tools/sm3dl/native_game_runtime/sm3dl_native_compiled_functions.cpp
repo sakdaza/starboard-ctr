@@ -758,11 +758,11 @@ bool ExecuteAudioEffectProcessFourChannelDelay(
         }
     }
 
-    uint8_t* stateWrite = memory.GetWritePointer(stateAddress, stateSize);
+    uint8_t* stateWrite = memory.GetSynchronousWritePointer(stateAddress, stateSize);
     for (uint32_t channel = 0U; channel < channelCount; ++channel) {
         auto& view = channels[channel];
-        view.Input = memory.GetWritePointer(view.InputAddress, sampleBytes);
-        view.Delay = memory.GetWritePointer(view.DelayAddress, sampleBytes);
+        view.Input = memory.GetSynchronousWritePointer(view.InputAddress, sampleBytes);
+        view.Delay = memory.GetSynchronousWritePointer(view.DelayAddress, sampleBytes);
         if (view.Input == nullptr || view.Delay == nullptr) {
             ++gStats.RetainedArmFallbacks;
             return false;
@@ -865,11 +865,11 @@ bool ExecuteAudioEffectProcessStereoReverb(
         }
     }
 
-    uint8_t* stateWrite = memory.GetWritePointer(stateAddress, stateSize);
+    uint8_t* stateWrite = memory.GetSynchronousWritePointer(stateAddress, stateSize);
     for (auto& channel : channels) {
         for (size_t buffer = 0U; buffer < channel.Buffers.size(); ++buffer) {
             channel.Buffers[buffer] =
-                memory.GetWritePointer(channel.Addresses[buffer], sampleBytes);
+                memory.GetSynchronousWritePointer(channel.Addresses[buffer], sampleBytes);
             if (channel.Buffers[buffer] == nullptr) {
                 ++gStats.RetainedArmFallbacks;
                 return false;

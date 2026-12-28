@@ -5360,6 +5360,40 @@ int main() {
                                            HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
                         "300th calm frame releases RAM 1600 -> 1331 while keeping GPU at 460 until calm GPU hold");
+
+                // Wave 19: early_tail_late guard blocks GPU step-down while late and steps GPU UP
+                // after kGpuTailLateStepUpFrames sustained late-tail frames with util >= 0.55.
+                HandheldClockController tailCtrl;
+                for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                    (void)tailCtrl.Update(false, 8.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                // Step down cleanly to 307 MHz first when tails are on time.
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames * 2U + 40U; ++i) {
+                    (void)tailCtrl.Update(false, 7.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto, false, false);
+                }
+                Require(tailCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331,
+                        "tail-late test starts settled at 307 MHz GPU");
+                // 3 late-tail frames at util=0.63 (10.5/16.67) must not yet step up.
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuTailLateStepUpFrames - 1U; ++i) {
+                    Require(tailCtrl.Update(false, 10.5, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto, false, true) ==
+                                kApmHandheldGpu307Ram1331,
+                            "transient <4 tail-late frames do not immediately bump GPU clock");
+                }
+                // 4th sustained late-tail frame steps 307 -> 384 MHz!
+                Require(tailCtrl.Update(false, 10.5, kBudget, false, false,
+                                        HandheldGpuMode::Auto, HandheldRamMode::Auto, false, true) ==
+                            kApmHandheldGpu384Ram1331,
+                        "4th sustained tail-late frame at >=55% GPU util steps 307 -> 384 MHz");
+                // While tailLate remains true at low GPU util, GPU must NOT step back down to 307.
+                for (uint32_t i = 0U; i < HandheldClockController::kGpuStepDownFrames * 4U; ++i) {
+                    Require(tailCtrl.Update(false, 6.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto, false, true) ==
+                                kApmHandheldGpu384Ram1331,
+                            "tailLate == true blocks GPU step-down even at low raw GPU ms");
+                }
             }
 
             // Wave 14A-2C: AsyncApmConfigDispatcher coalescing + clean shutdown.

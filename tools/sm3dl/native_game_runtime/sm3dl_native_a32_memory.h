@@ -418,6 +418,11 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     bool ReadBytes(uint32_t address, std::span<uint8_t> bytes) const;
     const uint8_t* GetReadPointer(uint32_t address, size_t size = 1) const;
     uint8_t* GetWritePointer(uint32_t address, size_t size = 1);
+    // Synchronous-only host write view: performs identical deferred-read
+    // resolution, watch notification, write-trace capture, and page dirty/CoW
+    // tracking as GetWritePointer without poisoning mEscapedWritePointers,
+    // because the returned pointer never outlives the synchronous host helper.
+    uint8_t* GetSynchronousWritePointer(uint32_t address, size_t size = 1);
     std::optional<uint32_t>
     GetGuestAddress(const void* pointer, size_t size = 1) const noexcept;
     bool WriteBytes(uint32_t address, std::span<const uint8_t> bytes);

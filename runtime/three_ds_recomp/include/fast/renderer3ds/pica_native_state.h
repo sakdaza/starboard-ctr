@@ -202,6 +202,9 @@ struct PicaTextureView {
     // (R in bits 0..7, G in 8..15, B in 16..23, A in 24..31); used when
     // NativeWrapS or NativeWrapT selects ClampToBorder (1).
     uint32_t BorderColor = 0;
+    // Optional per-4 KiB zero-seeded CRC32/CRC32C hashes of NativeBytes for
+    // large dynamic textures (>= 128 KiB), allowing O(pages) dirty-tile skips.
+    std::span<const uint64_t> Native4KPageHashes;
 };
 
 // Whether a native texture format stores alpha per texel. RGB8, RGB565,

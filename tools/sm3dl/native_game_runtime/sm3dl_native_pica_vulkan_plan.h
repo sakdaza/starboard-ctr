@@ -294,6 +294,7 @@ struct Sm3dlPicaVulkanTextureBinding {
     bool NativeBaseLevelContentHashAvailable = false;
     std::vector<uint8_t> NativeBytes;
     std::shared_ptr<const std::vector<uint8_t>> SharedNativeBytes;
+    std::shared_ptr<const std::vector<uint64_t>> SharedNative4KPageHashes;
     uint64_t NativeContentHash = 0;
     uint64_t NativeBaseLevelContentHash = 0;
     // Explicit producers of this binding's bytes, carried from the immutable
@@ -305,6 +306,12 @@ struct Sm3dlPicaVulkanTextureBinding {
         return SharedNativeBytes != nullptr
                    ? std::span<const uint8_t>(*SharedNativeBytes)
                    : std::span<const uint8_t>(NativeBytes);
+    }
+
+    [[nodiscard]] std::span<const uint64_t> ResolvedNative4KPageHashes() const noexcept {
+        return SharedNative4KPageHashes != nullptr
+                   ? std::span<const uint64_t>(*SharedNative4KPageHashes)
+                   : std::span<const uint64_t>{};
     }
 };
 

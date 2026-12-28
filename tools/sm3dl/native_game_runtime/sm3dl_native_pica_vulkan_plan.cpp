@@ -2395,6 +2395,15 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         } else {
             textureBinding.NativeBytes = resource->Bytes;
         }
+        if (resource->SharedPageHashes != nullptr) {
+            if constexpr (ConsumeResources) {
+                textureBinding.SharedNative4KPageHashes =
+                    std::move(resource->SharedPageHashes);
+            } else {
+                textureBinding.SharedNative4KPageHashes =
+                    resource->SharedPageHashes;
+            }
+        }
         textureBinding.NativeContentHash = resource->ContentHash;
         textureBinding.NativeContentHashAvailable =
             resource->ContentHashAvailable;

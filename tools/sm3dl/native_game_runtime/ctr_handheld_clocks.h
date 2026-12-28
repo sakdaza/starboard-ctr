@@ -194,6 +194,7 @@ class HandheldClockController {
   public:
     static constexpr uint32_t kWarmupFrames = 120U;
     static constexpr uint32_t kGpuStepUpFrames = 2U;
+    static constexpr uint32_t kGpuTailLateStepUpFrames = 4U;
     static constexpr uint32_t kGpuStepDownFrames = 120U;
     static constexpr uint32_t kGpuStepDownMaxHoldFrames = 960U;
     static constexpr uint32_t kBounceWindowFrames = 300U;
@@ -206,6 +207,7 @@ class HandheldClockController {
 
     static constexpr double kGpuStepUpFraction = 0.84;
     static constexpr double kGpuStepUpImmediateFraction = 0.93;
+    static constexpr double kGpuTailLateStepUpMinUtil = 0.55;
     static constexpr double kGpuStepDownTargetPostUtil = 0.80;
     static constexpr double kGpuStepDownThresholdMax = 0.74;
     static constexpr double kGpuStepDownFrom460Fraction = 0.68;
@@ -234,7 +236,8 @@ class HandheldClockController {
                                   bool drsDropped, bool opaqueBlackout,
                                   HandheldGpuMode gpuMode,
                                   HandheldRamMode ramMode,
-                                  bool isInterpFrame = false) noexcept {
+                                  bool isInterpFrame = false,
+                                  bool tailLate = false) noexcept {
         if (docked) {
             ResetCounters();
             ResetSmoothedUtil();
@@ -429,6 +432,21 @@ class HandheldClockController {
                 }
                 return CurrentConfig();
             }
+            if (tailLate && hasGpuSample && util >= kGpuTailLateStepUpMinUtil) {
+                ++mGpuTailLateFrames;
+                mGpuLowFrames = 0U;
+                if (mGpuTailLateFrames >= kGpuTailLateStepUpFrames) {
+                    ++mGpuTier;
+                    OnGpuStepUp(/*causedByGpuLoad=*/true);
+                    ResetCounters();
+                    ResetSmoothedUtil();
+                    ResetPairWindow();
+                }
+                return CurrentConfig();
+            }
+            if (!tailLate && mGpuTailLateFrames > 0U) {
+                --mGpuTailLateFrames;
+            }
             if (pairActive && isInterpFrame && peakSample > kGpuStepUpFraction) {
                 // Cheap interp companion frame right after a heavy step frame:
                 // hold mGpuHighFrames so the next heavy step completes the pair.
@@ -438,6 +456,7 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
         } else {
             mGpuHighFrames = 0U;
+            mGpuTailLateFrames = 0U;
         }
 
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
@@ -458,7 +477,7 @@ class HandheldClockController {
             const double downThreshold = DownThresholdForTier(mGpuTier);
             const bool peakSafeAtLowerClock =
                 !pairActive || (mSmoothedPeakUtil * expectedRatio < kGpuStepUpFraction);
-            if (hasGpuSample && mHasSmoothedUtil && !drsDropped &&
+            if (hasGpuSample && mHasSmoothedUtil && !drsDropped && !tailLate &&
                 mSmoothedUtil < downThreshold && peakSafeAtLowerClock) {
                 ++mGpuLowFrames;
                 if (mGpuLowFrames >= mGpuStepDownHoldFrames) {
@@ -539,6 +558,7 @@ class HandheldClockController {
 
     void ResetCounters() noexcept {
         mGpuHighFrames = 0U;
+        mGpuTailLateFrames = 0U;
         mGpuLowFrames = 0U;
         mRamHighFrames = 0U;
         mRamDrsHighFrames = 0U;
@@ -705,6 +725,7 @@ class HandheldClockController {
     bool mRam1600 = false;
     uint32_t mWarmupRemaining = kWarmupFrames;
     uint32_t mGpuHighFrames = 0U;
+    uint32_t mGpuTailLateFrames = 0U;
     uint32_t mGpuLowFrames = 0U;
     uint32_t mRamHighFrames = 0U;
     uint32_t mRamDrsHighFrames = 0U;

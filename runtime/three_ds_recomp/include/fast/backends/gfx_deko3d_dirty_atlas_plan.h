@@ -246,7 +246,9 @@ inline void FillFullRefreshPlan(uint32_t srcW, uint32_t srcH, uint32_t scaleFact
 inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32_t srcH, uint32_t scaleFactor,
                                      std::span<const uint8_t> prevRaw, std::span<const uint8_t> curRaw,
                                      DirtyAtlasUpdatePlan& outPlan, bool wrapRepeatS = false,
-                                     bool wrapRepeatT = false) {
+                                     bool wrapRepeatT = false,
+                                     std::span<const uint64_t> prev4KPageHashes = {},
+                                     std::span<const uint64_t> cur4KPageHashes = {}) {
     outPlan.Clear();
     const uint32_t tileBytes = DirtyTileBytesPer8x8Block(nativeFormat);
     const size_t expectedBytes = DirtyTileBaseLevelBytes(nativeFormat, srcW, srcH);
@@ -266,16 +268,53 @@ inline void PlanDirtyTileAtlasUpdate(uint8_t nativeFormat, uint32_t srcW, uint32
     const uint8_t* const prevBase = prevRaw.data();
     const uint8_t* const curBase = curRaw.data();
     const size_t rowTileBytes = static_cast<size_t>(tilesX) * tileBytes;
+    const size_t baseFullPages = expectedBytes >> 12U;
+    const bool usePageHashes =
+        baseFullPages > 0U && prev4KPageHashes.size() >= baseFullPages &&
+        cur4KPageHashes.size() >= baseFullPages;
 
     std::vector<DirtyAtlasRect> tileRects;
     tileRects.reserve(kDirtyAtlasMaxRects * 2U);
     uint32_t dirtyTiles = 0U;
 
     for (uint32_t ty = 0U; ty < tilesY; ++ty) {
-        const uint8_t* const prevRow = prevBase + static_cast<size_t>(ty) * rowTileBytes;
-        const uint8_t* const curRow = curBase + static_cast<size_t>(ty) * rowTileBytes;
+        const size_t rowByteStart = static_cast<size_t>(ty) * rowTileBytes;
+        const size_t rowByteEnd = rowByteStart + rowTileBytes;
+        if (usePageHashes) {
+            const size_t p0 = rowByteStart >> 12U;
+            const size_t p1 = (rowByteEnd - 1U) >> 12U;
+            if (p1 < baseFullPages) {
+                bool rowClean = true;
+                for (size_t p = p0; p <= p1; ++p) {
+                    if (prev4KPageHashes[p] != cur4KPageHashes[p]) {
+                        rowClean = false;
+                        break;
+                    }
+                }
+                if (rowClean) {
+                    continue;
+                }
+            }
+        }
+        const uint8_t* const prevRow = prevBase + rowByteStart;
+        const uint8_t* const curRow = curBase + rowByteStart;
+        if (std::memcmp(prevRow, curRow, rowTileBytes) == 0) {
+            continue;
+        }
         uint32_t tx = 0U;
         while (tx < tilesX) {
+            if (usePageHashes) {
+                const size_t tileByteStart = rowByteStart + static_cast<size_t>(tx) * tileBytes;
+                const size_t p = tileByteStart >> 12U;
+                const size_t pEnd = (tileByteStart + tileBytes - 1U) >> 12U;
+                if (p == pEnd && p < baseFullPages && prev4KPageHashes[p] == cur4KPageHashes[p]) {
+                    const size_t nextPageByte = (p + 1U) << 12U;
+                    const size_t skipBytes = std::min<size_t>(nextPageByte, rowByteEnd) - tileByteStart;
+                    const uint32_t skipTiles = static_cast<uint32_t>(skipBytes / tileBytes);
+                    tx += std::max<uint32_t>(1U, skipTiles);
+                    continue;
+                }
+            }
             if (IsDirtyAtlasTileEqual(prevRow + static_cast<size_t>(tx) * tileBytes,
                                       curRow + static_cast<size_t>(tx) * tileBytes, tileBytes)) {
                 ++tx;

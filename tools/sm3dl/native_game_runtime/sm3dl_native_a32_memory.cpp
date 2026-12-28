@@ -1969,6 +1969,30 @@ uint8_t* NativeA32Memory::GetWritePointer(uint32_t address, size_t size) {
     return destination;
 }
 
+uint8_t* NativeA32Memory::GetSynchronousWritePointer(uint32_t address,
+                                                     size_t size) {
+    auto* region = const_cast<Region*>(FindRegionFast(
+        mRegions, mHotRegions, mPageRegions, address, size, PageShift, AmbiguousPage));
+    if (region == nullptr || !region->Writable) {
+        return nullptr;
+    }
+    if (!mDeferredWrites.empty() && !ResolveDeferredRead(address, size)) {
+        return nullptr;
+    }
+    if (!mWatchSuppressed && Watches(address, size)) [[unlikely]] {
+        ++mWatchCounters.PointerWrites;
+    }
+    uint8_t* destination = region->Bytes.data() +
+                           static_cast<size_t>(address - region->BaseAddress);
+    if (mTraceWriteFingerprint) {
+        mPendingTracedPointerWrites.emplace_back(address, size);
+    }
+    NotifyObservedWrite(address, size);
+    ++mRangeGeneration;
+    MarkRangeWritten(address, size, CurrentRangeGeneration());
+    return destination;
+}
+
 std::optional<uint32_t>
 NativeA32Memory::GetGuestAddress(const void* pointer,
                                  size_t size) const noexcept {
