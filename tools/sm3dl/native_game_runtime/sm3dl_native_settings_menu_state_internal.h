@@ -467,6 +467,10 @@ struct State {
     bool CodePatchAvailable = false;
     bool CodePatchActiveAtBoot = false;
     std::string CodePatchLabel = "Code Patch";
+    bool DevModeUnlocked = false;
+    int8_t DisplayBrightnessPercent = 0;
+    uint8_t DisplayColorProfile = 0U;
+    uint8_t DisplayScreenScalePercent = 100U;
     bool PauseGame = true;
     bool MiiEditorRequested = false;
     int MiiEditorPendingFrames = 0;
@@ -505,7 +509,6 @@ struct State {
     bool VersionDropdownPrevA = false;
     bool VersionDropdownPrevB = false;
     bool VersionDropdownWaitRelease = false;
-    bool DevModeUnlocked = false;
     int DevUnlockTaps = 0;
     bool DevJustUnlocked = false;
     // The updater's last status text written to the log (logs show what the menu showed: the end-to-end

@@ -5173,3 +5173,143 @@ TEST_F(Sm3dlAzaharTexturePackTest, TexCacheSkips1xWorldReplacementsAndCaches2x) 
         EXPECT_EQ(rt.Snapshot().TexCacheHits, 1U);
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, AlphaAtlasFontRetains4096StreamCapAndClampsTwoZoneSpurs) {
+    using namespace Sm3dl::Renderer;
+
+    // 1. Stream ceiling & byte-cap policy for 256x256 -> 4096x4096 R8Alpha font sheets (16 MiB).
+    {
+        const auto uiLim = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
+        EXPECT_TRUE(IsAlphaAtlasNativeFormat(5U));
+        EXPECT_TRUE(IsAlphaAtlasNativeFormat(8U));
+        EXPECT_TRUE(IsAlphaAtlasNativeFormat(9U));
+        EXPECT_TRUE(IsAlphaAtlasNativeFormat(11U));
+        EXPECT_FALSE(IsAlphaAtlasNativeFormat(0U));
+        EXPECT_FALSE(IsAlphaAtlasNativeFormat(12U));
+        EXPECT_EQ(ComputeAzaharStreamMaxDim(uiLim, true, 256U, 256U, 11U), 4096U);
+        EXPECT_EQ(ComputeAzaharStreamMaxDim(uiLim, true, 256U, 256U, 8U), 4096U);
+        EXPECT_EQ(ComputeAzaharStreamMaxDim(uiLim, false, 256U, 256U, 11U), 4096U);
+        EXPECT_EQ(ComputeAzaharStreamMaxDim(uiLim, true, 256U, 256U, 0U), 2048U);
+        // 4096x4096 at 1 B/px (R8Alpha) == 16 MiB -> fits without halving.
+        EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(4096U, 4096U, 1U, true, 256U, 256U, uiLim));
+        // 4096x4096 at 2 B/px (RG8) == 32 MiB > 16 MiB -> halves cleanly to 2048x2048 (8 MiB).
+        EXPECT_TRUE(ShouldDownscaleForSwitchByteCap(4096U, 4096U, 2U, true, 256U, 256U, uiLim));
+        EXPECT_FALSE(ShouldDownscaleForSwitchByteCap(2048U, 2048U, 2U, true, 256U, 256U, uiLim));
+        // Tight custom cap (< 16 MiB) must not allow 4096px.
+        AzaharSwitchTextureLimits tinyLim{};
+        tinyLim.MaxDimension = 1024U;
+        tinyLim.MaxBytes = 4ULL << 20;
+        tinyLim.UiKeepMaxBytes = 4ULL << 20;
+        EXPECT_EQ(ComputeAzaharStreamMaxDim(tinyLim, true, 256U, 256U, 11U), 1024U);
+    }
+
+    // 2. 2-zone bordered A4/A8 font spur cleanup: eliminates protruding AI serif spurs
+    //    outside native non-zero support while preserving valid curved AA margins and
+    //    operating identically for both flip_png_files=true and flip_png_files=false.
+    const auto morton8 = [](uint32_t x, uint32_t y) noexcept {
+        return ((x & 1U) << 0U) | ((y & 1U) << 1U) | ((x & 2U) << 1U) | ((y & 2U) << 2U) | ((x & 4U) << 2U) |
+               ((y & 4U) << 3U);
+    };
+    constexpr uint16_t kW = 32U;
+    constexpr uint16_t kH = 32U;
+    constexpr uint32_t kHdW = 128U; // 4x scale
+    constexpr uint32_t kHdH = 128U;
+    const auto encodeA4 = [&](const std::vector<uint8_t>& plane) {
+        std::vector<uint8_t> out((kW * kH) / 2U, 0U);
+        const uint32_t tilesX = kW / 8U;
+        for (uint32_t y = 0U; y < kH; ++y) {
+            for (uint32_t x = 0U; x < kW; ++x) {
+                const uint32_t px = ((y / 8U) * tilesX + (x / 8U)) * 64U + morton8(x & 7U, y & 7U);
+                const uint8_t nib = static_cast<uint8_t>((plane[static_cast<size_t>(y) * kW + x] + 8U) / 17U) & 0x0FU;
+                uint8_t& byte = out[px >> 1U];
+                if ((px & 1U) != 0U) {
+                    byte = static_cast<uint8_t>((byte & 0x0FU) | (nib << 4U));
+                } else {
+                    byte = static_cast<uint8_t>((byte & 0xF0U) | nib);
+                }
+            }
+        }
+        return out;
+    };
+
+    // Build a 2-zone bordered stem glyph occupying native [10..21] x [8..23]:
+    // border = 136, inner core = 255. Native texel (9, 8) and (8, 8) are empty (alpha == 0).
+    std::vector<uint8_t> nativePlane(kW * kH, 0U);
+    for (uint32_t y = 8U; y < 24U; ++y) {
+        for (uint32_t x = 10U; x < 22U; ++x) {
+            const bool core = (x >= 13U && x < 19U && y >= 11U && y < 21U);
+            nativePlane[static_cast<size_t>(y) * kW + x] = core ? 255U : 136U;
+        }
+    }
+    const std::vector<uint8_t> nativeA4 = encodeA4(nativePlane);
+    const uint64_t hash = AzaharCityHash64(nativeA4);
+
+    for (const bool flipPng : {true, false}) {
+        const auto packDir = Root / (flipPng ? "two_zone_spur_flip_t" : "two_zone_spur_flip_f");
+        std::filesystem::create_directories(packDir);
+        WriteTextFile(packDir / "pack.json",
+                      std::string(R"({"name":"TwoZoneSpur","options":{"use_new_hash":true,"flip_png_files":)") +
+                          (flipPng ? "true" : "false") + "}}");
+
+        std::vector<uint8_t> hdRgba(kHdW * kHdH * 4U, 0U);
+        const auto setHd = [&](uint32_t ny, uint32_t dyFromTopOfNative, uint32_t hx, uint8_t alpha) {
+            // Map native (ny, dyFromTopOfNative) into PNG storage coordinates matching flipPng.
+            const uint32_t blockY = (flipPng ? ny : (kH - 1U - ny)) * 4U;
+            const uint32_t dy = flipPng ? dyFromTopOfNative : (3U - dyFromTopOfNative);
+            hdRgba[(static_cast<size_t>(blockY + dy) * kHdW + hx) * 4U + 3U] = alpha;
+        };
+        // Fill valid glyph body at exact native footprint with native plateau 136 / core 255.
+        for (uint32_t ny = 8U; ny < 24U; ++ny) {
+            for (uint32_t nx = 10U; nx < 22U; ++nx) {
+                const uint8_t a = nativePlane[static_cast<size_t>(ny) * kW + nx];
+                for (uint32_t dy = 0U; dy < 4U; ++dy) {
+                    for (uint32_t dx = 0U; dx < 4U; ++dx) {
+                        setHd(ny, dy, nx * 4U + dx, a);
+                    }
+                }
+            }
+        }
+        // 1) Valid AA feather at native (9, 12), subpixel dx=3 (dist = 0.125 native px <= 0.25 from stem x=10):
+        //    MUST be preserved 100% intact!
+        setHd(12U, 2U, 9U * 4U + 3U, 120U);
+        // 2) Protruding AI serif spur at native (9, 8), subpixel dx=0 (dist = 0.875 native px >= 0.50 from stem):
+        //    MUST be zeroed!
+        setHd(8U, 1U, 9U * 4U + 0U, 136U);
+        setHd(8U, 1U, 9U * 4U + 1U, 136U); // dist = 0.625 native px >= 0.50 -> zeroed!
+        // 3) Isolated AI speck at native (6, 8) (no non-zero native neighbors at all):
+        //    MUST be zeroed!
+        setHd(8U, 0U, 6U * 4U + 2U, 180U);
+
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(kW, kH, hash, 11U, 0U), kHdW, kHdH, hdRgba);
+
+        AzaharTexturePackRuntime rt;
+        rt.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = true,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+        });
+        rt.WaitForPendingLoads();
+
+        const auto repl = rt.ResolveAndMaybeDump({
+            .Width = kW, .Height = kH, .NativeFormat = 11U, .MipLevel = 0U,
+            .NativeBytes = nativeA4, .UiTexture = true,
+        });
+        ASSERT_NE(repl, nullptr);
+        EXPECT_EQ(repl->Format, AzaharTexturePixelFormat::R8Alpha);
+        const auto base = repl->BasePixelSpan();
+        const auto getHd = [&](uint32_t ny, uint32_t dyFromTopOfNative, uint32_t hx) -> uint8_t {
+            // Note: DecodeCustomTexture flips rows when !flipPng so final GPU buffer
+            // has native row ny at blockY = ny * 4 (or mirrored consistently).
+            const uint32_t blockY = ny * 4U;
+            return base[static_cast<size_t>(blockY + dyFromTopOfNative) * kHdW + hx];
+        };
+        EXPECT_EQ(getHd(12U, 2U, 14U * 4U + 2U), 255U); // Stem core preserved
+        EXPECT_EQ(getHd(12U, 2U, 10U * 4U + 0U), 136U); // Stem border preserved
+        EXPECT_EQ(getHd(12U, 2U, 9U * 4U + 3U), 120U);  // Valid <=0.25px AA curve margin preserved
+        EXPECT_EQ(getHd(8U, 1U, 9U * 4U + 0U), 0U);     // Protruding AI serif spur zeroed
+        EXPECT_EQ(getHd(8U, 1U, 9U * 4U + 1U), 0U);     // Protruding AI serif spur zeroed
+        EXPECT_EQ(getHd(8U, 0U, 6U * 4U + 2U), 0U);     // Isolated AI speck zeroed
+    }
+}

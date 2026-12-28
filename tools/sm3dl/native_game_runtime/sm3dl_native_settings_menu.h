@@ -2138,6 +2138,205 @@ inline constexpr const char* kAntiAliasingFooterNote =
     }
 }
 
+// Pure helpers for universal Display Brightness (`config/display_brightness`):
+//   -20%, -15%, -10%, -5%, 0% (default), +5%, +10%, +15%, +20%.
+inline constexpr std::array<int8_t, 9> kDisplayBrightnessSteps{
+    -20, -15, -10, -5, 0, 5, 10, 15, 20,
+};
+inline constexpr int kDefaultDisplayBrightnessIndex = 4;
+
+[[nodiscard]] constexpr int8_t DisplayBrightnessPercentForIndex(int index) noexcept {
+    const int clamped = index < 0 ? 0 : (index >= static_cast<int>(kDisplayBrightnessSteps.size())
+                                             ? static_cast<int>(kDisplayBrightnessSteps.size()) - 1
+                                             : index);
+    return kDisplayBrightnessSteps[static_cast<size_t>(clamped)];
+}
+
+[[nodiscard]] constexpr int DisplayBrightnessIndexForPercent(int8_t percent) noexcept {
+    const int clamped = percent < -20 ? -20 : (percent > 20 ? 20 : percent);
+    const int snapped = (clamped >= 0) ? ((clamped + 2) / 5) * 5 : ((clamped - 2) / 5) * 5;
+    return (snapped + 20) / 5;
+}
+
+[[nodiscard]] inline int ParseDisplayBrightnessMenuIndex(std::optional<std::string_view> content) noexcept {
+    if (!content.has_value()) {
+        return kDefaultDisplayBrightnessIndex;
+    }
+    std::string_view sv = *content;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '%')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) {
+        return kDefaultDisplayBrightnessIndex;
+    }
+    int sign = 1;
+    if (sv.front() == '+') {
+        sv.remove_prefix(1U);
+    } else if (sv.front() == '-') {
+        sign = -1;
+        sv.remove_prefix(1U);
+    }
+    if (sv.empty()) {
+        return kDefaultDisplayBrightnessIndex;
+    }
+    int mag = 0;
+    for (char ch : sv) {
+        if (ch < '0' || ch > '9') {
+            return kDefaultDisplayBrightnessIndex;
+        }
+        mag = mag * 10 + (ch - '0');
+        if (mag > 100) mag = 100;
+    }
+    return DisplayBrightnessIndexForPercent(static_cast<int8_t>(std::clamp(sign * mag, -20, 20)));
+}
+
+[[nodiscard]] inline Row BuildDisplayBrightnessRow(std::optional<std::string_view> savedText) {
+    Row row;
+    row.Key = row.File = "display_brightness";
+    row.Label = "Brightness";
+    row.When = Applies::Now;
+    row.IsSlider = true;
+    row.Values = {
+        {"-20%", std::string("-20"), 0U},
+        {"-15%", std::string("-15"), 0U},
+        {"-10%", std::string("-10"), 0U},
+        {"-5%", std::string("-5"), 0U},
+        {"0%", std::nullopt, 0U},
+        {"+5%", std::string("5"), 0U},
+        {"+10%", std::string("10"), 0U},
+        {"+15%", std::string("15"), 0U},
+        {"+20%", std::string("20"), 0U},
+    };
+    row.Configured = row.Current = ParseDisplayBrightnessMenuIndex(savedText);
+    row.DefaultValue = kDefaultDisplayBrightnessIndex;
+    row.Resettable = true;
+    return row;
+}
+
+// Pure helpers for universal Display Color Profile (`config/color_profile`):
+//   0 = Default, 1 = Vivid, 2 = Warm, 3 = Original 3DS.
+inline constexpr size_t kDisplayColorProfileCount = 4U;
+
+[[nodiscard]] inline int ParseDisplayColorProfileMenuIndex(std::optional<std::string_view> content) noexcept {
+    if (!content.has_value()) {
+        return 0;
+    }
+    std::string_view sv = *content;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1U);
+    }
+    const auto is = [&](std::string_view token) noexcept -> bool {
+        if (sv.size() != token.size()) return false;
+        for (size_t i = 0U; i < token.size(); ++i) {
+            const char c = sv[i];
+            const char lower = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower != token[i]) return false;
+        }
+        return true;
+    };
+    if (is("vivid") || is("1")) return 1;
+    if (is("warm") || is("2")) return 2;
+    if (is("original") || is("original_3ds") || is("original3ds") || is("raw") || is("3")) return 3;
+    return 0;
+}
+
+[[nodiscard]] inline Row BuildDisplayColorProfileRow(std::optional<std::string_view> savedText) {
+    Row row;
+    row.Key = row.File = "color_profile";
+    row.Label = "Color profile";
+    row.When = Applies::Now;
+    row.Values = {
+        {"Default", std::nullopt, 0U},
+        {"Vivid", std::string("vivid"), 0U},
+        {"Warm", std::string("warm"), 0U},
+        {"Original 3DS", std::string("original"), 0U},
+    };
+    row.Configured = row.Current = ParseDisplayColorProfileMenuIndex(savedText);
+    row.DefaultValue = 0;
+    row.Resettable = true;
+    return row;
+}
+
+// Pure helpers for universal Display Screen Size (`config/screen_scale`):
+//   100% (default), 98%, 96%, 94%, 92% TV overscan safe-area adjustment.
+inline constexpr std::array<uint8_t, 5> kDisplayScreenScaleSteps{
+    100U, 98U, 96U, 94U, 92U,
+};
+
+[[nodiscard]] constexpr uint8_t DisplayScreenScalePercentForIndex(int index) noexcept {
+    const int clamped = index < 0 ? 0 : (index >= static_cast<int>(kDisplayScreenScaleSteps.size())
+                                             ? static_cast<int>(kDisplayScreenScaleSteps.size()) - 1
+                                             : index);
+    return kDisplayScreenScaleSteps[static_cast<size_t>(clamped)];
+}
+
+[[nodiscard]] constexpr int DisplayScreenScaleIndexForPercent(uint8_t percent) noexcept {
+    const int clamped = percent < 92U ? 92 : (percent > 100U ? 100 : static_cast<int>(percent));
+    const int snapped = ((clamped + 1) / 2) * 2;
+    return (100 - snapped) / 2;
+}
+
+[[nodiscard]] inline int ParseDisplayScreenScaleMenuIndex(std::optional<std::string_view> content) noexcept {
+    if (!content.has_value()) {
+        return 0;
+    }
+    std::string_view sv = *content;
+    const size_t nl = sv.find_first_of("\r\n");
+    if (nl != std::string_view::npos) {
+        sv = sv.substr(0U, nl);
+    }
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '%')) {
+        sv.remove_suffix(1U);
+    }
+    if (sv.empty()) {
+        return 0;
+    }
+    int value = 0;
+    for (char ch : sv) {
+        if (ch < '0' || ch > '9') {
+            return 0;
+        }
+        value = value * 10 + (ch - '0');
+        if (value > 1000) value = 1000;
+    }
+    return DisplayScreenScaleIndexForPercent(static_cast<uint8_t>(std::clamp(value, 92, 100)));
+}
+
+[[nodiscard]] inline Row BuildDisplayScreenScaleRow(std::optional<std::string_view> savedText) {
+    Row row;
+    row.Key = row.File = "screen_scale";
+    row.Label = "Screen size";
+    row.When = Applies::Now;
+    row.Values = {
+        {"100%", std::nullopt, 0U},
+        {"98%", std::string("98"), 0U},
+        {"96%", std::string("96"), 0U},
+        {"94%", std::string("94"), 0U},
+        {"92%", std::string("92"), 0U},
+    };
+    row.Configured = row.Current = ParseDisplayScreenScaleMenuIndex(savedText);
+    row.DefaultValue = 0;
+    row.Resettable = true;
+    return row;
+}
+
 // Collects short English tokens for the Graphics sub-page live parent summary
 // (e.g. {"SMAA 1x", "Grade", "Bloom"} or {"4x MSAA", "Grade"} or {"2D upscale"} or {"Off"}).
 [[nodiscard]] inline std::vector<std::string> CollectGraphicsSummaryTokens(const Menu& menu) {
@@ -2362,7 +2561,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     }
     const bool titleProvidesHudMode = (titleHudMode != nullptr);
 
-    // --- Display (4-5 top-level rows + Graphics & HUD sub-pages, zero scrollbar) ---
+    // --- Display (6-8 top-level rows + Graphics & HUD sub-pages, zero scrollbar) ---
     if (!p.Native60Hz) {
         placements.push_back({"fps60", "Display", "Choose between 60 FPS and original 30 FPS (next start)"});
     }
@@ -2371,6 +2570,12 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     placements.push_back({"hd_textures", "Display", ""});
     placements.push_back({"subpage_hud", "Display",
                           "HUD visibility, size, relocation, and bottom-screen layout"});
+    placements.push_back({"display_brightness", "Display",
+                          "Adjust overall screen brightness"});
+    placements.push_back({"color_profile", "Display",
+                          "Choose display color profile"});
+    placements.push_back({"screen_scale", "Display",
+                          "Adjust screen size for TV overscan"});
     // Place title-provided `hud_mode` inside Display -> HUD so HUD settings stay unified.
     if (titleProvidesHudMode) {
         titleHudMode->Placed = true;
@@ -2412,13 +2617,11 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
                               "hud"});
     }
 
-    // --- Performance (5 top-level rows, zero scrollbar) ---
+    // --- Performance (4 top-level rows, zero scrollbar) ---
     placements.push_back({"handheld_gpu", "Performance",
                           "Official Switch handheld profiles (no overclocking). Docked unchanged."});
     placements.push_back({"handheld_ram", "Performance",
-                          "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU."});
-    placements.push_back({"texcache", "Performance",
-                          "Cache compressed world HD textures for faster loads and higher FPS"});
+                          "Official Switch handheld profiles (no overclocking). 1600 MHz locks 460 MHz GPU."});
     placements.push_back({"fps_counter", "Performance",
                           "Show the FPS counter in a bottom corner"});
     placements.push_back({"clock_overlay", "Performance",
@@ -2516,6 +2719,11 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     pushTitleRowsForCategory("System");
     placements.push_back({"reset_all_settings", "System",
                           "Reset every setting across all tabs to defaults"});
+
+    // --- Developer (hidden until Developer Options are unlocked; texcache stays ON by default) ---
+    placements.push_back({"texcache", "Developer",
+                          "Cache compressed world HD textures for faster loads and higher FPS"});
+    pushTitleRowsForCategory("Developer");
 
     // Preserve any additional custom non-empty categories registered by a title
     // before sweeping unplaced power-user/developer rows into hidden Advanced.

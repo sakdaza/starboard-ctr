@@ -975,17 +975,45 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(aoRow));
 
         // Drill-down sub-page link rows (Display > Graphics, Display > HUD,
-        // Controls > Sticks).
+        // Controls > Sticks) and universal zero-overhead console Display rows
+        // (Brightness, Color profile, Screen size).
         rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
         rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+        {
+            const auto brightText = ReadSetting("display_brightness", "SM3DL_DISPLAY_BRIGHTNESS");
+            rows.push_back(BuildDisplayBrightnessRow(
+                brightText.has_value() ? std::optional<std::string_view>(*brightText) : std::nullopt));
+            const auto profileText = ReadSetting("color_profile", "SM3DL_COLOR_PROFILE");
+            rows.push_back(BuildDisplayColorProfileRow(
+                profileText.has_value() ? std::optional<std::string_view>(*profileText) : std::nullopt));
+            const auto scaleText = ReadSetting("screen_scale", "SM3DL_SCREEN_SCALE");
+            rows.push_back(BuildDisplayScreenScaleRow(
+                scaleText.has_value() ? std::optional<std::string_view>(*scaleText) : std::nullopt));
+        }
         Row sticksLink = MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning");
         sticksLink.Hidden = (Get().ControlConfig == nullptr);
         rows.push_back(std::move(sticksLink));
 
+        // Determine Developer Options unlock state before building Developer rows
+        // (persisted in config/dev_mode or pre-configured prerelease channel).
+        {
+            const auto devFile = ReadSetting("dev_mode", "SM3DL_DEV_MODE");
+            bool devUnlocked = OnUnlessZero(devFile);
+#if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
+            const auto chanFile = ReadSetting("update_channel", nullptr);
+            const std::string chanTrimmed = chanFile.has_value() ? TrimLine(*chanFile) : std::string{};
+            const bool preConfigured = (chanTrimmed == "prerelease" || chanTrimmed == "pre-release" ||
+                                        chanTrimmed == "beta" || chanTrimmed == "1");
+            devUnlocked = devUnlocked || preConfigured;
+#endif
+            Get().DevModeUnlocked = devUnlocked;
+        }
+
         // Performance tab: official Horizon OS handheld GPU & RAM clock
         // profiles (config/handheld_gpu + config/handheld_ram, with automatic
-        // legacy config/apm_perf=0 -> 307/1331 migration), texture compression
-        // cache, and live clock overlay.
+        // legacy config/apm_perf=0 -> 307/1331 migration) and live clock overlay.
+        // Texture compression cache (`texcache`) lives in Developer Options
+        // (hidden from regular players while remaining ON by default).
         {
             const auto gpuText = ReadSetting("handheld_gpu", "SM3DL_HANDHELD_GPU");
             const auto ramText = ReadSetting("handheld_ram", "SM3DL_HANDHELD_RAM");
@@ -1031,6 +1059,7 @@ std::vector<Row> MakeRows() {
             Row texCacheRow =
                 OnOff("texcache", "Texture compression cache", Applies::Now, texCacheOn, 0U, std::string("0"));
             texCacheRow.Values[1].FileText = std::nullopt;
+            texCacheRow.Hidden = !Get().DevModeUnlocked;
             rows.push_back(std::move(texCacheRow));
 
             const auto clockOverlayText = ReadSetting("clock_overlay", "SM3DL_CLOCK_OVERLAY");
@@ -1241,7 +1270,7 @@ std::vector<Row> MakeRows() {
         {
             Row toastRow;
             toastRow.Key = toastRow.File = "autosave_toast";
-            toastRow.Label = "Auto-save notice";
+            toastRow.Label = "Auto-save toast";
             toastRow.When = Applies::Now;
             toastRow.Hidden = !hasSavestates;
             toastRow.Values = {
@@ -1890,13 +1919,11 @@ std::vector<Row> MakeRows() {
         // "prerelease" = rolling pre-release builds (/releases/download/prerelease/).
         // Pre-release option stays locked until unlocked via the 7-press Easter egg
         // (persisted in config/dev_mode) or pre-configured on SD.
-        const auto devFile = ReadSetting("dev_mode", nullptr);
         const auto chanFile = ReadSetting("update_channel", nullptr);
         const std::string chanTrimmed = chanFile.has_value() ? TrimLine(*chanFile) : std::string{};
         const bool preConfigured = (chanTrimmed == "prerelease" || chanTrimmed == "pre-release" ||
                                     chanTrimmed == "beta" || chanTrimmed == "1");
-        const bool devUnlocked = OnUnlessZero(devFile) || preConfigured;
-        Get().DevModeUnlocked = devUnlocked;
+        const bool devUnlocked = Get().DevModeUnlocked;
 
         Row row;
         row.Key = row.File = "update_channel";
@@ -3032,6 +3059,7 @@ void Apply(State& state, const Change& change) {
                     "update_channel",
                     {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 0);
                 state.TheMenu.SetRowHidden("update_version", false);
+                state.TheMenu.SetRowHidden("texcache", false);
                 if (state.Updater != nullptr) {
                     state.Updater->SetAllowDowngrade(false);
                 }
@@ -3341,6 +3369,24 @@ void Apply(State& state, const Change& change) {
     }
     if (row.Key == "post_grade" || row.Key == "post_sharpen" || row.Key == "post_bloom" ||
         row.Key == "post_ao" || row.Key == "ui_upscale") {
+        BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "display_brightness") {
+        const int8_t pct = DisplayBrightnessPercentForIndex(row.Current);
+        state.DisplayBrightnessPercent = pct;
+        Fast::Deko3d::SetDisplayBrightnessPercent(pct);
+        BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "color_profile") {
+        const uint8_t profile = static_cast<uint8_t>(std::clamp(row.Current, 0, 3));
+        state.DisplayColorProfile = profile;
+        Fast::Deko3d::SetDisplayColorProfile(profile);
+        BumpLiveDisplayRevision(state);
+    }
+    if (row.Key == "screen_scale") {
+        const uint8_t pct = DisplayScreenScalePercentForIndex(row.Current);
+        state.DisplayScreenScalePercent = pct;
+        Fast::Deko3d::SetDisplayScreenScalePercent(pct);
         BumpLiveDisplayRevision(state);
     }
     if (row.Key == "handheld_gpu") {
@@ -3852,6 +3898,21 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
     }
     if (const Row* row = state.TheMenu.Find("texcache")) {
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().SetTextureCacheEnabled(row->Current == 1);
+    }
+    if (const Row* row = state.TheMenu.Find("display_brightness")) {
+        const int8_t pct = DisplayBrightnessPercentForIndex(row->Current);
+        state.DisplayBrightnessPercent = pct;
+        Fast::Deko3d::SetDisplayBrightnessPercent(pct);
+    }
+    if (const Row* row = state.TheMenu.Find("color_profile")) {
+        const uint8_t profile = static_cast<uint8_t>(std::clamp(row->Current, 0, 3));
+        state.DisplayColorProfile = profile;
+        Fast::Deko3d::SetDisplayColorProfile(profile);
+    }
+    if (const Row* row = state.TheMenu.Find("screen_scale")) {
+        const uint8_t pct = DisplayScreenScalePercentForIndex(row->Current);
+        state.DisplayScreenScalePercent = pct;
+        Fast::Deko3d::SetDisplayScreenScalePercent(pct);
     }
     if (const auto packPrefsText = ReadMultilineSetting("texture_packs", "SM3DL_TEXTURE_PACKS");
         packPrefsText.has_value()) {
@@ -5357,6 +5418,9 @@ bool SetTitleSetting(std::string_view key, int valueIndex) {
 bool DistanceFogOn() { return Get().DistanceFogPercent > 0U; }
 uint32_t DistanceFogPercent() { return Get().DistanceFogPercent; }
 uint8_t HdTextureScaleShift() { return Get().HdTextureScaleShift; }
+int8_t DisplayBrightnessPercent() noexcept { return Get().DisplayBrightnessPercent; }
+uint8_t DisplayColorProfile() noexcept { return Get().DisplayColorProfile; }
+uint8_t DisplayScreenScalePercent() noexcept { return Get().DisplayScreenScalePercent; }
 Sm3dlNativeGame::HandheldGpuMode HandheldGpuModeSetting() noexcept {
     return static_cast<Sm3dlNativeGame::HandheldGpuMode>(
         std::clamp<uint8_t>(Get().HandheldGpuMode.load(std::memory_order_acquire), 0U, 3U));

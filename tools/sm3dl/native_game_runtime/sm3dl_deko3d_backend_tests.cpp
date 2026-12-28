@@ -7483,6 +7483,152 @@ int main() {
                     !ShouldTreatMissingTransferSourceAsFatal(true, true),
                 "missing PICA display transfer source must recover non-fatally across live target resets");
       }
+      // Universal console Display settings (Brightness, Color profile, Screen size)
+      // + alpha-atlas font sampler LOD bias & 4096px stream cap.
+      {
+        using namespace Fast::Deko3d;
+        // 1. Config parsers & clamping.
+        Require(ParseDisplayBrightnessPercent("") == 0 &&
+                    ParseDisplayBrightnessPercent("-20%") == -20 &&
+                    ParseDisplayBrightnessPercent("-13") == -15 &&
+                    ParseDisplayBrightnessPercent("+15%") == 15 &&
+                    ParseDisplayBrightnessPercent("50") == 20 &&
+                    ParseDisplayBrightnessPercent("-50") == -20 &&
+                    ParseDisplayBrightnessPercent("bad") == 0,
+                "ParseDisplayBrightnessPercent snaps and clamps to -20..+20%");
+        Require(ParseDisplayColorProfile("") == kDisplayColorProfileDefault &&
+                    ParseDisplayColorProfile("vivid") == kDisplayColorProfileVivid &&
+                    ParseDisplayColorProfile("WARM\n") == kDisplayColorProfileWarm &&
+                    ParseDisplayColorProfile("original_3ds") == kDisplayColorProfileOriginal3ds &&
+                    ParseDisplayColorProfile("raw") == kDisplayColorProfileOriginal3ds &&
+                    ParseDisplayColorProfile("other") == kDisplayColorProfileDefault,
+                "ParseDisplayColorProfile parses Default/Vivid/Warm/Original 3DS");
+        Require(ParseDisplayScreenScalePercent("") == 100U &&
+                    ParseDisplayScreenScalePercent("98%") == 98U &&
+                    ParseDisplayScreenScalePercent("96") == 96U &&
+                    ParseDisplayScreenScalePercent("94") == 94U &&
+                    ParseDisplayScreenScalePercent("92") == 92U &&
+                    ParseDisplayScreenScalePercent("80") == 92U &&
+                    ParseDisplayScreenScalePercent("110") == 100U &&
+                    ParseDisplayScreenScalePercent("bogus") == 100U,
+                "ParseDisplayScreenScalePercent snaps and clamps to 92..100%");
+
+        // 2. Brightness & Color profile math (zero-cost at default, works when post_grade=0,
+        //    routes through fast 9-GPR resolve+grade when Lightroom==0, never clobbers post_tune).
+        const PicaScanoutUvParams uv = PlanPicaScanoutUv(true, 1080U, 1920U, 1080U, 1920U);
+        const PicaPostTuning tune = ParsePicaPostTuning("ev=0.1 vib=0.15 sat=0.05");
+        Require(!HasPicaDisplayScanoutGradeOverride(0, kPicaColorProfileDefault) &&
+                    !HasPicaDisplayScanoutGradeOverride(0, kPicaColorProfileOriginal3ds) &&
+                    HasPicaDisplayScanoutGradeOverride(10, kPicaColorProfileDefault) &&
+                    HasPicaDisplayScanoutGradeOverride(-15, kPicaColorProfileOriginal3ds) &&
+                    HasPicaDisplayScanoutGradeOverride(0, kPicaColorProfileVivid) &&
+                    HasPicaDisplayScanoutGradeOverride(0, kPicaColorProfileWarm),
+                "HasPicaDisplayScanoutGradeOverride stays false at Default/Original 3DS + 0% (zero extra cost)");
+        Require(IsEffectivePicaTitleGradeActive(true, tune, false, kPicaColorProfileDefault) &&
+                    !IsEffectivePicaTitleGradeActive(true, tune, false, kPicaColorProfileOriginal3ds) &&
+                    !IsEffectivePicaTitleGradeActive(false, tune, false, kPicaColorProfileDefault) &&
+                    IsEffectivePicaPostGradeNonIdentity(false, tune, false, 15, kPicaColorProfileDefault) &&
+                    !IsEffectivePicaPostGradeNonIdentity(true, tune, false, 0, kPicaColorProfileOriginal3ds),
+                "Original 3DS disables title color grade cleanly while Brightness works even when post_grade=0");
+
+        // Brightness +15% with post_grade=0: pure Exposure=1.15, Grade=1, Lightroom=0 (fast 9-GPR eligible!).
+        PicaScanoutPostParams brightNoGrade = BuildPicaScanoutPostParams(uv, false, false, false, tune, false);
+        ApplyPicaDisplayGradeOverrides(brightNoGrade, 15, kPicaColorProfileDefault);
+        Require(brightNoGrade.Grade == 1.0F &&
+                    std::fabs(brightNoGrade.Exposure - 1.15F) < 1e-5F &&
+                    brightNoGrade.Gamma == 1.0F &&
+                    brightNoGrade.Saturation == 0.0F &&
+                    brightNoGrade.Vibrance == 0.0F &&
+                    brightNoGrade.Lift == 1.0F &&
+                    brightNoGrade.Lightroom == 0.0F &&
+                    CanUseFastMsaa2xResolveGradePass(true, brightNoGrade.Grade != 0.0F, false, false, false,
+                                                     false, false, brightNoGrade.Lightroom != 0.0F, true),
+                "Brightness with post_grade=0 sets pure exposure multiplier and stays fast 9-GPR eligible");
+
+        // Vivid composes +0.22 vibrance / +0.06 saturation on top of active post_tune without Lightroom overhead.
+        PicaScanoutPostParams vividParams = BuildPicaScanoutPostParams(uv, false, true, false, tune, false);
+        const float baseVib = vividParams.Vibrance;
+        const float baseSat = vividParams.Saturation;
+        ApplyPicaDisplayGradeOverrides(vividParams, -10, kPicaColorProfileVivid);
+        Require(std::fabs(vividParams.Vibrance - (baseVib + 0.22F)) < 1e-5F &&
+                    std::fabs(vividParams.Saturation - (baseSat + 0.06F)) < 1e-5F &&
+                    std::fabs(vividParams.Exposure - tune.Exposure * 0.90F) < 1e-5F &&
+                    vividParams.Lightroom == 0.0F,
+                "Vivid profile composes +0.22 vibrance, +0.06 saturation, and brightness multiplier cleanly");
+
+        // Warm composes gentle warm gamma + Lightroom bands cleanly both from neutral and on top of bloom Lightroom.
+        PicaScanoutPostParams warmParams = BuildPicaScanoutPostParams(uv, false, false, false, tune, false);
+        ApplyPicaDisplayGradeOverrides(warmParams, 0, kPicaColorProfileWarm);
+        Require(warmParams.Grade == 1.0F && warmParams.Lightroom == 1.0F &&
+                    std::fabs(warmParams.Gamma - 0.96F) < 1e-5F &&
+                    std::fabs(warmParams.Vibrance - 0.05F) < 1e-5F &&
+                    warmParams.LightroomHue[7] == warmParams.LightroomHue[0] &&
+                    warmParams.LightroomSat[7] == warmParams.LightroomSat[0] &&
+                    warmParams.LightroomSat[0] > 1.0F && warmParams.LightroomSat[5] < 1.0F,
+                "Warm profile sets warm gamma, wrapped Lightroom bands, and softened cool blues");
+
+        // 3. Screen size TV overscan safe-area viewport + ImGui safe scissor math.
+        const PicaRect safe100 = ComputePicaScreenSafeArea(1920U, 1080U, 100U);
+        const PicaRect safe94 = ComputePicaScreenSafeArea(1920U, 1080U, 94U);
+        const PicaRect safe92 = ComputePicaScreenSafeArea(1280U, 720U, 92U);
+        Require(safe100.X == 0 && safe100.Y == 0 && safe100.Width == 1920 && safe100.Height == 1080 &&
+                    safe94.X > 0 && safe94.Y > 0 && (safe94.Width & 1) == 0 && (safe94.Height & 1) == 0 &&
+                    safe94.X * 2 + safe94.Width == 1920 && safe94.Y * 2 + safe94.Height == 1080 &&
+                    safe92.X > 0 && safe92.Y > 0 && (safe92.Width & 1) == 0 && (safe92.Height & 1) == 0 &&
+                    safe92.X * 2 + safe92.Width == 1280 && safe92.Y * 2 + safe92.Height == 720,
+                "ComputePicaScreenSafeArea keeps exact full window at 100% and centered symmetric even rect below 100%");
+        const PicaScanoutPlacement place100 = PlanPicaScanoutInSafeArea(240U, 400U, 1920U, 4.5F, 1920U, 1080U, 100U);
+        const PicaScanoutPlacement place94 = PlanPicaScanoutInSafeArea(240U, 400U, 1920U, 4.5F, 1920U, 1080U, 94U);
+        Require(place100.CoversWindow && !place94.CoversWindow &&
+                    place94.Viewport.X == safe94.X && place94.Viewport.Y == safe94.Y &&
+                    place94.Viewport.Width == safe94.Width && place94.Viewport.Height == safe94.Height,
+                "PlanPicaScanoutInSafeArea sets CoversWindow=false below 100% for clean black border clear");
+        const UiRect uiScissor92 = ImGuiClipToSafeScissor(
+            0.0F, 0.0F, 1280.0F, 720.0F, 0.0F, 0.0F, 1280.0F, 720.0F,
+            static_cast<uint32_t>(safe92.X), static_cast<uint32_t>(safe92.Y),
+            static_cast<uint32_t>(safe92.Width), static_cast<uint32_t>(safe92.Height),
+            1280U, 720U);
+        Require(uiScissor92.X == static_cast<uint32_t>(safe92.X) &&
+                    uiScissor92.Y == static_cast<uint32_t>(safe92.Y) &&
+                    uiScissor92.Width == static_cast<uint32_t>(safe92.Width) &&
+                    uiScissor92.Height == static_cast<uint32_t>(safe92.Height),
+                "ImGuiClipToSafeScissor maps full-canvas ImGui clip rect identically to TV safe area");
+
+        // 4. Multi-mip alpha-atlas font sampler negative LOD bias (-3 quarters = -0.75)
+        //    + 4096px ComputeAzaharStreamMaxDim for 256x256 A4/A8 font packs.
+        for (const uint8_t fmt : {uint8_t{5U}, uint8_t{8U}, uint8_t{9U}, uint8_t{11U}}) {
+          Fast::Renderer3ds::PicaTextureView fontView{};
+          fontView.Width = 256U;
+          fontView.Height = 256U;
+          fontView.NativeFormat = fmt;
+          fontView.MinLinear = true;
+          fontView.MagLinear = true;
+          fontView.MipLinear = true;
+          const auto multiMipFont = MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 3U, 0);
+          const auto singleMipFont = MakePicaReplacementSamplerKey(fontView, 4096U, 4096U, 1U, 0);
+          Require(multiMipFont.DrsLodBiasQuarters == kPicaAlphaAtlasMipLodBiasQuarters &&
+                      multiMipFont.DrsLodBiasQuarters == -3 &&
+                      multiMipFont.LodBiasRaw == 0 &&
+                      singleMipFont.DrsLodBiasQuarters == 0,
+                  "MakePicaReplacementSamplerKey applies -0.75 LOD bias (-3 quarters) to multi-mip alpha-atlas fonts only");
+        }
+        for (const uint8_t worldFmt : {uint8_t{0U}, uint8_t{1U}, uint8_t{12U}, uint8_t{13U}}) {
+          Fast::Renderer3ds::PicaTextureView worldView{};
+          worldView.Width = 256U;
+          worldView.Height = 256U;
+          worldView.NativeFormat = worldFmt;
+          const auto worldKey = MakePicaReplacementSamplerKey(worldView, 2048U, 2048U, 5U, -3);
+          Require(worldKey.DrsLodBiasQuarters == 0,
+                  "MakePicaReplacementSamplerKey keeps DrsLodBiasQuarters=0 on non-alpha world textures");
+        }
+        using namespace Sm3dl::Renderer;
+        const auto uiLimits = ResolveSwitchTexturePackLimits(true, 256U, 256U, 0U);
+        Require(ComputeAzaharStreamMaxDim(uiLimits, true, 256U, 256U, 11U) == 4096U &&
+                    ComputeAzaharStreamMaxDim(uiLimits, true, 256U, 256U, 8U) == 4096U &&
+                    ComputeAzaharStreamMaxDim(uiLimits, false, 256U, 256U, 11U) == 4096U &&
+                    ComputeAzaharStreamMaxDim(uiLimits, true, 256U, 256U, 0U) == 2048U,
+                "ComputeAzaharStreamMaxDim retains 4096px for 256x256 A4/A8 alpha-atlas font packs within 16 MiB");
+      }
     }
   }
   std::puts("sm3dl_deko3d_backend_tests: ok");

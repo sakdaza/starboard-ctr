@@ -175,6 +175,10 @@ bool SetTitleSetting(std::string_view key, int valueIndex);
 [[nodiscard]] uint32_t DistanceFogPercent();
 // Live HD texture pack decode downscale shift (0 = Full, 1 = Half, 2 = Quarter).
 [[nodiscard]] uint8_t HdTextureScaleShift();
+// Universal console Display settings (zero GPU overhead at defaults).
+[[nodiscard]] int8_t DisplayBrightnessPercent() noexcept;
+[[nodiscard]] uint8_t DisplayColorProfile() noexcept;
+[[nodiscard]] uint8_t DisplayScreenScalePercent() noexcept;
 // Live Switch official Horizon OS handheld clock profile modes (lock-free, safe from render thread).
 [[nodiscard]] Sm3dlNativeGame::HandheldGpuMode HandheldGpuModeSetting() noexcept;
 [[nodiscard]] Sm3dlNativeGame::HandheldRamMode HandheldRamModeSetting() noexcept;

@@ -87,6 +87,18 @@ inline std::atomic<int8_t>& LiveDeko3dPostAaModeOverrideValue() noexcept {
     static std::atomic<int8_t> mode{-1};
     return mode;
 }
+inline std::atomic<int8_t>& DisplayBrightnessPercentValue() noexcept {
+    static std::atomic<int8_t> percent{0};
+    return percent;
+}
+inline std::atomic<uint8_t>& DisplayColorProfileValue() noexcept {
+    static std::atomic<uint8_t> profile{0U};
+    return profile;
+}
+inline std::atomic<uint8_t>& DisplayScreenScalePercentValue() noexcept {
+    static std::atomic<uint8_t> percent{100U};
+    return percent;
+}
 struct DynamicAtlasSubTileState {
     std::mutex Mutex;
     std::atomic<uint64_t> Revision{0U};
@@ -358,6 +370,156 @@ inline void SetLiveDeko3dPostAaModeOverride(int8_t mode) noexcept {
 
 [[nodiscard]] inline int8_t LiveDeko3dPostAaModeOverride() noexcept {
     return detail::LiveDeko3dPostAaModeOverrideValue().load(std::memory_order_acquire);
+}
+
+// Universal console Display settings (zero-GPU-overhead at default values):
+// - DisplayBrightnessPercent: -20..+20 (5% steps, default 0).
+// - DisplayColorProfile: 0=Default, 1=Vivid, 2=Warm, 3=Original 3DS.
+// - DisplayScreenScalePercent: 92..100 (2% steps, default 100).
+inline constexpr uint8_t kDisplayColorProfileDefault = 0U;
+inline constexpr uint8_t kDisplayColorProfileVivid = 1U;
+inline constexpr uint8_t kDisplayColorProfileWarm = 2U;
+inline constexpr uint8_t kDisplayColorProfileOriginal3ds = 3U;
+
+[[nodiscard]] constexpr int8_t ClampDisplayBrightnessPercent(int value) noexcept {
+    const int clamped = value < -20 ? -20 : (value > 20 ? 20 : value);
+    // Snap to nearest 5% step (-20, -15, -10, -5, 0, +5, +10, +15, +20).
+    const int snapped = (clamped >= 0) ? ((clamped + 2) / 5) * 5 : ((clamped - 2) / 5) * 5;
+    return static_cast<int8_t>(snapped < -20 ? -20 : (snapped > 20 ? 20 : snapped));
+}
+
+[[nodiscard]] constexpr uint8_t ClampDisplayColorProfile(uint8_t profile) noexcept {
+    return profile <= kDisplayColorProfileOriginal3ds ? profile : kDisplayColorProfileDefault;
+}
+
+[[nodiscard]] constexpr uint8_t ClampDisplayScreenScalePercent(int value) noexcept {
+    const int clamped = value < 92 ? 92 : (value > 100 ? 100 : value);
+    // Snap to nearest 2% step (92, 94, 96, 98, 100).
+    const int snapped = ((clamped + 1) / 2) * 2;
+    return static_cast<uint8_t>(snapped < 92 ? 92 : (snapped > 100 ? 100 : snapped));
+}
+
+inline void SetDisplayBrightnessPercent(int8_t percent) noexcept {
+    detail::DisplayBrightnessPercentValue().store(
+        ClampDisplayBrightnessPercent(static_cast<int>(percent)), std::memory_order_release);
+}
+
+[[nodiscard]] inline int8_t DisplayBrightnessPercent() noexcept {
+    return detail::DisplayBrightnessPercentValue().load(std::memory_order_acquire);
+}
+
+inline void SetDisplayColorProfile(uint8_t profile) noexcept {
+    detail::DisplayColorProfileValue().store(ClampDisplayColorProfile(profile), std::memory_order_release);
+}
+
+[[nodiscard]] inline uint8_t DisplayColorProfile() noexcept {
+    return detail::DisplayColorProfileValue().load(std::memory_order_acquire);
+}
+
+inline void SetDisplayScreenScalePercent(uint8_t percent) noexcept {
+    detail::DisplayScreenScalePercentValue().store(
+        ClampDisplayScreenScalePercent(static_cast<int>(percent)), std::memory_order_release);
+}
+
+[[nodiscard]] inline uint8_t DisplayScreenScalePercent() noexcept {
+    return detail::DisplayScreenScalePercentValue().load(std::memory_order_acquire);
+}
+
+// Pure parsers for config/display_brightness, config/color_profile, config/screen_scale.
+[[nodiscard]] inline int8_t ParseDisplayBrightnessPercent(std::string_view content) noexcept {
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.front()))) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() &&
+           (std::isspace(static_cast<unsigned char>(content.back())) || content.back() == '%')) {
+        content.remove_suffix(1U);
+    }
+    if (content.empty()) {
+        return 0;
+    }
+    int sign = 1;
+    if (content.front() == '+') {
+        content.remove_prefix(1U);
+    } else if (content.front() == '-') {
+        sign = -1;
+        content.remove_prefix(1U);
+    }
+    if (content.empty()) {
+        return 0;
+    }
+    int magnitude = 0;
+    for (char ch : content) {
+        if (ch < '0' || ch > '9') {
+            return 0;
+        }
+        magnitude = magnitude * 10 + (ch - '0');
+        if (magnitude > 100) {
+            magnitude = 100;
+        }
+    }
+    return ClampDisplayBrightnessPercent(sign * magnitude);
+}
+
+[[nodiscard]] inline uint8_t ParseDisplayColorProfile(std::string_view content) noexcept {
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.front()))) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.back()))) {
+        content.remove_suffix(1U);
+    }
+    const auto is = [&](std::string_view name) noexcept {
+        if (content.size() != name.size()) return false;
+        for (size_t index = 0U; index < name.size(); ++index) {
+            if (std::tolower(static_cast<unsigned char>(content[index])) != name[index]) return false;
+        }
+        return true;
+    };
+    if (is("vivid") || is("1")) {
+        return kDisplayColorProfileVivid;
+    }
+    if (is("warm") || is("2")) {
+        return kDisplayColorProfileWarm;
+    }
+    if (is("original") || is("original_3ds") || is("original3ds") || is("raw") || is("3")) {
+        return kDisplayColorProfileOriginal3ds;
+    }
+    return kDisplayColorProfileDefault;
+}
+
+[[nodiscard]] inline uint8_t ParseDisplayScreenScalePercent(std::string_view content) noexcept {
+    const size_t newline = content.find_first_of("\r\n");
+    if (newline != std::string_view::npos) {
+        content = content.substr(0U, newline);
+    }
+    while (!content.empty() && std::isspace(static_cast<unsigned char>(content.front()))) {
+        content.remove_prefix(1U);
+    }
+    while (!content.empty() &&
+           (std::isspace(static_cast<unsigned char>(content.back())) || content.back() == '%')) {
+        content.remove_suffix(1U);
+    }
+    if (content.empty()) {
+        return 100U;
+    }
+    int value = 0;
+    for (char ch : content) {
+        if (ch < '0' || ch > '9') {
+            return 100U;
+        }
+        value = value * 10 + (ch - '0');
+        if (value > 1000) {
+            value = 1000;
+        }
+    }
+    return ClampDisplayScreenScalePercent(value);
 }
 
 // Registers (or replaces) title-agnostic sub-tile HD pack compositing rules

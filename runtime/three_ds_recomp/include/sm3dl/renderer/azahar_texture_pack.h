@@ -130,16 +130,32 @@ inline constexpr uint32_t kAzaharSwitchDefaultLargeNativeThreshold = 512U;
 
 inline constexpr uint32_t kAzaharSwitchUiStreamHardMaxDim = 4096U;
 
+// PICA alpha / luminance-alpha formats commonly used for font and UI sheets:
+// 5 = LA8, 8 = A8, 9 = LA4, 11 = A4.
+[[nodiscard]] constexpr bool IsAlphaAtlasNativeFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
+}
+
 // Computes the streaming decode dimension ceiling for libpng and post-decode
 // dimension capping. For 2D UI / fonts, preserves up to native * UiKeepScale
 // (capped at 4096px) BEFORE format compaction so 1024x1024 A4 fonts stay
 // 4096x4096 R8Alpha (16 MiB <= UiKeepMaxBytes) instead of being prematurely
-// downscaled to 2048x2048 during streaming. Full-color 4096x4096 RGBA8 UI
-// (64 MiB) is then cleanly reduced to 2048x2048 (16 MiB) by
-// ShouldDownscaleForSwitchByteCap using its actual compacted bytes-per-pixel.
+// downscaled to 2048x2048 during streaming. Single-channel alpha-atlas font
+// sheets (A4/A8/LA4/LA8) also retain up to 4096px whenever their compacted
+// 1 B/px budget fits comfortably (<= 16 MiB, e.g. 256x256 -> 4096x4096 R8Alpha
+// = 16 MiB). Full-color 4096x4096 RGBA8 UI (64 MiB) or 2 B/px RG8 (32 MiB) is
+// then cleanly reduced to 2048x2048 by ShouldDownscaleForSwitchByteCap using
+// its actual compacted bytes-per-pixel.
 [[nodiscard]] constexpr uint32_t ComputeAzaharStreamMaxDim(
     const AzaharSwitchTextureLimits& limits, bool uiTexture,
-    uint16_t nativeWidth, uint16_t nativeHeight) noexcept {
+    uint16_t nativeWidth, uint16_t nativeHeight, uint8_t nativeFormat = 0U) noexcept {
+    if (IsAlphaAtlasNativeFormat(nativeFormat)) {
+        const uint64_t capBytes =
+            limits.UiKeepMaxBytes > limits.MaxBytes ? limits.UiKeepMaxBytes : limits.MaxBytes;
+        if (capBytes >= 4096ULL * 4096ULL) {
+            return kAzaharSwitchUiStreamHardMaxDim;
+        }
+    }
     if (!uiTexture) {
         return limits.MaxDimension;
     }

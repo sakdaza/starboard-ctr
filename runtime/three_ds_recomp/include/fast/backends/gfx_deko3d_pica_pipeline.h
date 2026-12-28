@@ -1199,6 +1199,58 @@ struct PicaScanoutPlacement {
     return placement;
 }
 
+// Centered TV overscan safe area for config/screen_scale (92..100%).
+// At 100%, returns the exact full window {0, 0, windowWidth, windowHeight}
+// with zero overhead. Below 100%, rounds to even dimensions centered inside
+// the window so letterbox margins remain symmetric on both sides.
+[[nodiscard]] inline PicaRect ComputePicaScreenSafeArea(uint32_t windowWidth, uint32_t windowHeight,
+                                                        uint8_t screenScalePercent) noexcept {
+    const int ww = static_cast<int>(windowWidth);
+    const int wh = static_cast<int>(windowHeight);
+    if (ww <= 0 || wh <= 0 || screenScalePercent >= 100U) {
+        return {0, 0, ww, wh};
+    }
+    const int clamped = std::clamp<int>(static_cast<int>(screenScalePercent), 92, 100);
+    int safeW = static_cast<int>(std::lround(static_cast<double>(ww) * static_cast<double>(clamped) / 100.0));
+    int safeH = static_cast<int>(std::lround(static_cast<double>(wh) * static_cast<double>(clamped) / 100.0));
+    if (ww >= 2) {
+        safeW = std::clamp(safeW & ~1, 2, ww);
+    } else {
+        safeW = std::max(1, safeW);
+    }
+    if (wh >= 2) {
+        safeH = std::clamp(safeH & ~1, 2, wh);
+    } else {
+        safeH = std::max(1, safeH);
+    }
+    return {(ww - safeW) / 2, (wh - safeH) / 2, safeW, safeH};
+}
+
+// Fits the primary scanout inside the active TV overscan safe area.
+// CoversWindow is true only when screenScalePercent >= 100 and the viewport
+// covers the full physical swapchain window (guaranteeing black border clear
+// whenever Screen size < 100%).
+[[nodiscard]] inline PicaScanoutPlacement PlanPicaScanoutInSafeArea(
+    uint32_t outputWidth, uint32_t outputHeight, uint32_t displayAllocHeight, float allocScale,
+    uint32_t windowWidth, uint32_t windowHeight, uint8_t screenScalePercent) noexcept {
+    const PicaRect safe = ComputePicaScreenSafeArea(windowWidth, windowHeight, screenScalePercent);
+    if (safe.Width <= 0 || safe.Height <= 0) {
+        return {};
+    }
+    PicaScanoutPlacement placement = PlanPicaScanout(
+        outputWidth, outputHeight, displayAllocHeight, allocScale,
+        static_cast<uint32_t>(safe.Width), static_cast<uint32_t>(safe.Height));
+    placement.Viewport.X += safe.X;
+    placement.Viewport.Y += safe.Y;
+    const int ww = static_cast<int>(windowWidth);
+    const int wh = static_cast<int>(windowHeight);
+    placement.CoversWindow = screenScalePercent >= 100U &&
+                             placement.Viewport.X <= 0 && placement.Viewport.Y <= 0 &&
+                             placement.Viewport.X + placement.Viewport.Width >= ww &&
+                             placement.Viewport.Y + placement.Viewport.Height >= wh;
+    return placement;
+}
+
 // Whether SubmitPicaDisplayTransfer can scan out `source->Color` directly
 // without copying into a separate PicaDisplay image (including when dynamic
 // resolution or a sub-rectangle lower screen such as 240x320 inside a 240x400
@@ -2211,6 +2263,132 @@ struct PicaLightroomBands {
         params.AoDebug = static_cast<float>(tuning.Debug);
     }
     return params;
+}
+
+// Universal Display Brightness & Color Profile helpers (zero cost at defaults).
+// Color profile values match Fast::Deko3d::kDisplayColorProfile*:
+//   0 = Default, 1 = Vivid, 2 = Warm, 3 = Original 3DS.
+inline constexpr uint8_t kPicaColorProfileDefault = 0U;
+inline constexpr uint8_t kPicaColorProfileVivid = 1U;
+inline constexpr uint8_t kPicaColorProfileWarm = 2U;
+inline constexpr uint8_t kPicaColorProfileOriginal3ds = 3U;
+
+// Subtle warm Lightroom palette for the "Warm" Display color profile:
+// gently nudges reds/yellows/greens toward warm amber and softens cool blues.
+inline constexpr float kPicaWarmLightroomHueShift[7] = {0.06F, 0.03F, -0.08F, -0.08F, -0.06F, -0.05F, 0.08F};
+inline constexpr float kPicaWarmLightroomSaturation[7] = {0.05F, 0.05F, 0.02F, 0.0F, -0.06F, -0.06F, 0.02F};
+
+[[nodiscard]] constexpr float ComputePicaDisplayBrightnessMultiplier(int8_t brightnessPercent) noexcept {
+    const int clamped = brightnessPercent < -20 ? -20 : (brightnessPercent > 20 ? 20 : brightnessPercent);
+    return 1.0F + static_cast<float>(clamped) * 0.01F;
+}
+
+[[nodiscard]] constexpr bool HasPicaDisplayScanoutGradeOverride(int8_t brightnessPercent,
+                                                                uint8_t colorProfile) noexcept {
+    return brightnessPercent != 0 ||
+           colorProfile == kPicaColorProfileVivid ||
+           colorProfile == kPicaColorProfileWarm;
+}
+
+[[nodiscard]] constexpr PicaLightroomBands BuildPicaWarmLightroomBands() noexcept {
+    constexpr float kCentre[8] = {0.0F,        1.0F / 12.0F, 2.0F / 12.0F,  4.0F / 12.0F,
+                                  6.0F / 12.0F, 8.0F / 12.0F, 10.0F / 12.0F, 1.0F};
+    PicaLightroomBands bands;
+    for (int i = 0; i < 7; ++i) {
+        const float shift = kPicaWarmLightroomHueShift[i];
+        float from = kCentre[i];
+        float to = kCentre[i + 1];
+        if (shift < 0.0F) {
+            from = (i == 0) ? kCentre[7] : kCentre[i];
+            to = (i == 0) ? kCentre[6] : kCentre[i - 1];
+        }
+        const float t = shift < 0.0F ? -shift : shift;
+        bands.Hue[i] = from + (to - from) * t;
+        bands.Sat[i] = 1.0F + kPicaWarmLightroomSaturation[i];
+    }
+    bands.Hue[7] = bands.Hue[0];
+    bands.Sat[7] = bands.Sat[0];
+    return bands;
+}
+
+// Applies Display Brightness (-20..+20%) and Color Profile (Vivid / Warm) on
+// top of scanout grade uniforms without mutating config/post_tune on disk.
+// Original 3DS disables title post_grade upstream before this function runs
+// (while still allowing Brightness adjustments on top of raw 3DS colors).
+// At 0% brightness + Default (or Original 3DS), this function is a strict no-op.
+inline void ApplyPicaDisplayGradeOverrides(PicaScanoutPostParams& params, int8_t brightnessPercent,
+                                           uint8_t colorProfile) noexcept {
+    if (!HasPicaDisplayScanoutGradeOverride(brightnessPercent, colorProfile)) {
+        return;
+    }
+    if (colorProfile == kPicaColorProfileVivid) {
+        params.Vibrance = std::clamp(params.Vibrance + 0.22F, -1.0F, 1.0F);
+        params.Saturation = std::clamp(params.Saturation + 0.06F, -0.9F, 0.9F);
+    } else if (colorProfile == kPicaColorProfileWarm) {
+        params.Gamma = std::clamp(params.Gamma * 0.96F, 0.25F, 4.0F);
+        params.Vibrance = std::clamp(params.Vibrance + 0.05F, -1.0F, 1.0F);
+        const PicaLightroomBands warm = BuildPicaWarmLightroomBands();
+        if (params.Lightroom == 0.0F) {
+            params.Lightroom = 1.0F;
+            for (int i = 0; i < 8; ++i) {
+                params.LightroomHue[i] = warm.Hue[i];
+                params.LightroomSat[i] = warm.Sat[i];
+            }
+        } else {
+            const PicaLightroomBands neutral = BuildPicaLightroomBands(0.0F);
+            for (int i = 0; i < 7; ++i) {
+                float delta = warm.Hue[i] - neutral.Hue[i];
+                if (delta > 0.5F) {
+                    delta -= 1.0F;
+                } else if (delta < -0.5F) {
+                    delta += 1.0F;
+                }
+                float h = params.LightroomHue[i] + delta;
+                if (h < 0.0F) {
+                    h += 1.0F;
+                } else if (h >= 1.0F) {
+                    h -= 1.0F;
+                }
+                params.LightroomHue[i] = h;
+                params.LightroomSat[i] = std::clamp(params.LightroomSat[i] * warm.Sat[i], 0.0F, 2.0F);
+            }
+            params.LightroomHue[7] = params.LightroomHue[0];
+            params.LightroomSat[7] = params.LightroomSat[0];
+        }
+    }
+    if (brightnessPercent != 0) {
+        params.Exposure = std::clamp(
+            params.Exposure * ComputePicaDisplayBrightnessMultiplier(brightnessPercent), 0.25F, 4.0F);
+    }
+    const bool gradeNonIdentity =
+        std::fabs(params.Exposure - 1.0F) > 1.0e-4F ||
+        std::fabs(params.Gamma - 1.0F) > 1.0e-4F ||
+        std::fabs(params.Saturation) > 1.0e-4F ||
+        std::fabs(params.Vibrance) > 1.0e-4F ||
+        std::fabs(params.Lift - 1.0F) > 1.0e-4F;
+    params.Grade = gradeNonIdentity ? 1.0F : 0.0F;
+}
+
+// Effective title-grade check for the 3D remaster pass (ApplyTargetFxaa):
+// Original 3DS disables title color grading cleanly so raw 3DS colors pass
+// straight through (and 2x+ MSAA takes the zero-cost hardware resolve path
+// when no sharpen/bloom/AO/EdgeAA is active).
+[[nodiscard]] inline bool IsEffectivePicaTitleGradeActive(bool frameGradeActive, const PicaPostTuning& tuning,
+                                                          bool bloomMode, uint8_t colorProfile) noexcept {
+    if (!frameGradeActive || colorProfile == kPicaColorProfileOriginal3ds) {
+        return false;
+    }
+    return IsPicaPostGradeNonIdentity(tuning, bloomMode);
+}
+
+// Effective combined grade check (title grade + display brightness/profile).
+[[nodiscard]] inline bool IsEffectivePicaPostGradeNonIdentity(bool frameGradeActive, const PicaPostTuning& tuning,
+                                                              bool bloomMode, int8_t brightnessPercent,
+                                                              uint8_t colorProfile) noexcept {
+    if (HasPicaDisplayScanoutGradeOverride(brightnessPercent, colorProfile)) {
+        return true;
+    }
+    return IsEffectivePicaTitleGradeActive(frameGradeActive, tuning, bloomMode, colorProfile);
 }
 
 // Turns the depth crease AO on in params built by BuildPicaScanoutPostParams

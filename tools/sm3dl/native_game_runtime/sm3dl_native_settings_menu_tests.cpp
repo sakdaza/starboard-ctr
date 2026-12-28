@@ -2602,6 +2602,9 @@ int main() {
             }
             rows.push_back(MakeSubPageLinkRow("subpage_graphics", "Graphics", "graphics"));
             rows.push_back(MakeSubPageLinkRow("subpage_hud", "HUD", "hud"));
+            rows.push_back(BuildDisplayBrightnessRow(std::nullopt));
+            rows.push_back(BuildDisplayColorProfileRow(std::nullopt));
+            rows.push_back(BuildDisplayScreenScaleRow(std::nullopt));
             rows.push_back(MakeSubPageLinkRow("subpage_controls_tuning", "Sticks", "controls_tuning"));
             rows.push_back(MakeSubPageLinkRow("subpage_updates", "Updates", "updates"));
             {
@@ -2632,6 +2635,7 @@ int main() {
                 texCache.Key = texCache.File = "texcache";
                 texCache.Label = "Texture compression cache";
                 texCache.When = Applies::Now;
+                texCache.Hidden = !devUnlocked;
                 texCache.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
                 texCache.Configured = texCache.Current = 1;
                 texCache.DefaultValue = 1;
@@ -2747,7 +2751,7 @@ int main() {
             }
             rows.push_back(makeBoolRow("autosave_interval_sec", "Auto-save interval", false, 0U));
             rows.push_back(makeBoolRow("autosave_max_keep", "Snapshots kept", false, 0U));
-            rows.push_back(makeBoolRow("autosave_toast", "Auto-save notice", false, 0U));
+            rows.push_back(makeBoolRow("autosave_toast", "Auto-save toast", false, 0U));
             rows.push_back(makeBoolRow("savestate_shortcuts", "Quick slot shortcuts", false, 0U));
             rows.push_back(makeBoolRow("language", "Language", false, 0U));
             rows.push_back(makeBoolRow("mii", "Active Mii", false, 0U));
@@ -2923,9 +2927,16 @@ int main() {
                         menu.Categories()[0] == "Display" &&
                         menu.Categories()[1] == "Performance",
                     "single-screen: Performance sits directly after Display in top-level category tabs");
-            Require(countInCategory(menu, "Display") == 5U, "single-screen: Display has 5 top-level rows (4 built-in + 1 title, no fps_counter)");
-            Require(countInCategory(menu, "Performance") == 5U,
-                    "single-screen: Performance has 5 top-level rows (Handheld GPU, Handheld RAM, Texture compression cache, FPS counter, Show clock speeds)");
+            Require(countInCategory(menu, "Display") == 8U,
+                    "single-screen: Display has 8 top-level rows (7 built-in + 1 title, zero scrollbar)");
+            Require(countInCategory(menu, "Performance") == 4U,
+                    "single-screen: Performance has 4 top-level rows (Handheld GPU, Handheld RAM, FPS counter, Show clock speeds)");
+            Require(countInCategory(menu, "Developer") == 0U &&
+                        menu.Find("texcache") != nullptr &&
+                        menu.Find("texcache")->Category == "Developer" &&
+                        menu.Find("texcache")->Hidden &&
+                        menu.Find("texcache")->Current == 1,
+                    "single-screen: Developer tab is hidden while locked and texcache stays ON by default");
             Require(countInSubPage(menu, "Display", "graphics") == 7U,
                     "single-screen: Display > Graphics has 7 individually customisable rows");
             Require(countInSubPage(menu, "Display", "hud") == 3U, "single-screen: Display > HUD has 3 rows (Show HUD, HUD size, HUD relocation)");
@@ -3168,11 +3179,14 @@ int main() {
             Require(taps == 7, "updates subpage: 7 A-presses on locked update_channel emit 7 unlock taps");
             Require(menu.ReplaceRowValues("update_channel",
                                           {{"Stable", std::nullopt, 0U}, {"Pre-release", std::string("prerelease"), 0U}}, 1) &&
-                        menu.SetRowHidden("update_version", false),
-                    "updates subpage: dev unlock reveals update_version inside Updates");
+                        menu.SetRowHidden("update_version", false) &&
+                        menu.SetRowHidden("texcache", false),
+                    "updates subpage: dev unlock reveals update_version inside Updates and Developer tab with texcache");
             Require(countInSubPage(menu, "System", "updates") == 4U &&
+                        countInCategory(menu, "Developer") == 1U &&
+                        menu.Categories().back() == "Developer" &&
                         FormatUpdatesSubPageSummary(menu, false, false) == "Pre-release",
-                    "updates subpage: shows 4 rows when dev unlocked and 'Pre-release' summary");
+                    "updates subpage: shows 4 rows when dev unlocked, exposes Developer tab after System, and 'Pre-release' summary");
             requireZeroScrollAllTabsAndSubPages(menu, "single-screen-dev");
         }
 
@@ -3210,8 +3224,9 @@ int main() {
                         menu.Categories()[1] == "Performance" &&
                         menu.Categories()[2] == "Appearance",
                     "native-60: tab order is Display, Performance, Appearance, ...");
-            Require(countInCategory(menu, "Display") == 4U, "native-60: Display has 4 top-level rows");
-            Require(countInCategory(menu, "Performance") == 5U, "native-60: Performance has 5 top-level rows");
+            Require(countInCategory(menu, "Display") == 7U, "native-60: Display has 7 top-level rows");
+            Require(countInCategory(menu, "Performance") == 4U, "native-60: Performance has 4 top-level rows");
+            Require(countInCategory(menu, "Developer") == 0U, "native-60: Developer tab hidden when dev locked");
             Require(countInSubPage(menu, "Display", "graphics") == 6U,
                     "native-60: Display > Graphics omits Distance fog when ShowDistanceFogSetting=false");
             Require(countInSubPage(menu, "Display", "hud") == 4U,
@@ -3274,11 +3289,12 @@ int main() {
                         menu.Find("hud_mode")->Category == "Display" &&
                         menu.Find("hud_mode")->SubPage == "hud",
                     "hud_mode: title hud_mode merges cleanly inside Display > HUD");
-            Require(countInCategory(menu, "Display") == 4U &&
+            Require(countInCategory(menu, "Display") == 7U &&
                         countInSubPage(menu, "Display", "hud") == 4U,
-                    "dual-screen hud_mode: Display has 4 top-level rows and 4 HUD sub-page rows");
-            Require(countInCategory(menu, "Performance") == 5U,
-                    "dual-screen hud_mode: Performance has 5 top-level rows");
+                    "dual-screen hud_mode: Display has 7 top-level rows and 4 HUD sub-page rows");
+            Require(countInCategory(menu, "Performance") == 4U &&
+                        countInCategory(menu, "Developer") == 1U,
+                    "dual-screen hud_mode: Performance has 4 top-level rows and Developer has texcache when unlocked");
             Require(FormatHudSubPageSummary(menu) == "Normal",
                     "hud_mode summary: Standard mode shows HUD size 'Normal'");
             (void)menu.SetRowValue("hud_mode", 1);
@@ -3323,8 +3339,8 @@ int main() {
             const size_t cheatRows = countInCategory(menu, "Cheats");
             const size_t dispRows = countInCategory(menu, "Display");
             const size_t perfRows = countInCategory(menu, "Performance");
-            Require(advRows >= 10U && cheatRows == 12U && dispRows == 4U && perfRows == 5U,
-                    "listAll: Advanced exposes remaining developer rows while Display stays 4 rows and Performance stays 5 rows");
+            Require(advRows >= 10U && cheatRows == 12U && dispRows == 7U && perfRows == 4U,
+                    "listAll: Advanced exposes remaining developer rows while Display stays 7 rows and Performance stays 4 rows");
 
             const size_t maxRows = menu.MaxCategoryRowCount();
             const auto disp720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, maxRows, dispRows);
@@ -3714,7 +3730,7 @@ int main() {
                 "Apply",
                 "Minimum 5s when enabled",
                 "Snapshots kept",
-                "Auto-save notice",
+                "Auto-save toast",
                 "How often to capture rewind snapshots",
                 "Number of rewind snapshots to keep",
                 "Show a brief notice when auto-saving",
@@ -4726,10 +4742,15 @@ int main() {
                 texCache.Key = texCache.File = "texcache";
                 texCache.Label = "Texture compression cache";
                 texCache.When = Applies::Now;
+                texCache.Hidden = true;
                 texCache.Values = {{"Off", std::string("0"), 0U}, {"On", std::nullopt, 0U}};
                 texCache.Configured = texCache.Current = 1;
                 texCache.DefaultValue = 1;
                 rows.push_back(std::move(texCache));
+
+                rows.push_back(BuildDisplayBrightnessRow(std::nullopt));
+                rows.push_back(BuildDisplayColorProfileRow(std::nullopt));
+                rows.push_back(BuildDisplayScreenScaleRow(std::nullopt));
 
                 Row fpsCtr;
                 fpsCtr.Key = fpsCtr.File = "fps_counter";
@@ -4825,7 +4846,8 @@ int main() {
             Require(graphicsRows == 7U,
                     "Display > Graphics keeps exact 7 rows with 6-option unified AA (zero scrollbar)");
 
-            // Performance top-level tab placement directly after Display with exact 5 rows.
+            // Performance top-level tab placement directly after Display with exact 4 rows,
+            // and Developer-only texcache placement (hidden until unlocked, ON by default).
             Require(menu.Find("subpage_performance") == nullptr,
                     "System no longer contains subpage_performance link");
             Require(menu.Categories().size() >= 2U &&
@@ -4841,12 +4863,14 @@ int main() {
                         menu.Find("handheld_ram")->Category == "Performance" &&
                         menu.Find("handheld_ram")->SubPage.empty() &&
                         menu.Find("handheld_ram")->Description ==
-                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU." &&
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz locks 460 MHz GPU." &&
                         menu.Find("texcache") != nullptr &&
-                        menu.Find("texcache")->Category == "Performance" &&
+                        menu.Find("texcache")->Category == "Developer" &&
                         menu.Find("texcache")->SubPage.empty() &&
+                        menu.Find("texcache")->Hidden &&
                         menu.Find("texcache")->Label == "Texture compression cache" &&
                         menu.Find("texcache")->DefaultValue == 1 &&
+                        menu.Find("texcache")->Current == 1 &&
                         menu.Find("texcache")->Description ==
                             "Cache compressed world HD textures for faster loads and higher FPS" &&
                         menu.Find("fps_counter") != nullptr &&
@@ -4868,26 +4892,38 @@ int main() {
                         menu.Find("clock_overlay")->Values[1].FileText == std::optional<std::string>("1") &&
                         menu.Find("clock_overlay")->Description ==
                             "Show live CPU, GPU, and RAM clock speeds on screen",
-                    "Performance top-level tab exposes Handheld GPU, Handheld RAM, Texture compression cache, FPS counter, and Show clock speeds");
+                    "Performance exposes 4 clean rows and Developer holds hidden default-ON texcache");
             {
                 std::vector<std::string> perfKeys;
+                std::vector<std::string> displayKeys;
                 bool displayHasFps = false;
                 for (const Row& r : menu.Rows()) {
                     if (!r.Hidden && r.Category == "Performance" && r.SubPage.empty()) {
                         perfKeys.push_back(r.Key);
                     }
-                    if (!r.Hidden && r.Category == "Display" && r.Key == "fps_counter") {
-                        displayHasFps = true;
+                    if (!r.Hidden && r.Category == "Display" && r.SubPage.empty()) {
+                        displayKeys.push_back(r.Key);
+                        if (r.Key == "fps_counter") displayHasFps = true;
                     }
                 }
                 Require(!displayHasFps, "Display no longer contains fps_counter");
-                Require(perfKeys.size() == 5U &&
+                Require(perfKeys.size() == 4U &&
                             perfKeys[0] == "handheld_gpu" &&
                             perfKeys[1] == "handheld_ram" &&
-                            perfKeys[2] == "texcache" &&
-                            perfKeys[3] == "fps_counter" &&
-                            perfKeys[4] == "clock_overlay",
-                        "Performance top-level tab lists exact 5 rows in order");
+                            perfKeys[2] == "fps_counter" &&
+                            perfKeys[3] == "clock_overlay",
+                        "Performance top-level tab lists exact 4 rows in order (texcache moved to Developer)");
+                Require(menu.Find("display_brightness") != nullptr &&
+                            menu.Find("display_brightness")->Category == "Display" &&
+                            menu.Find("display_brightness")->IsSlider &&
+                            menu.Find("display_brightness")->Current == 4 &&
+                            menu.Find("color_profile") != nullptr &&
+                            menu.Find("color_profile")->Category == "Display" &&
+                            menu.Find("color_profile")->Current == 0 &&
+                            menu.Find("screen_scale") != nullptr &&
+                            menu.Find("screen_scale")->Category == "Display" &&
+                            menu.Find("screen_scale")->Current == 0,
+                        "Display exposes Brightness (slider, 0%), Color profile (Default), and Screen size (100%)");
                 const Row* clkRow = menu.Find("clock_overlay");
                 const size_t clkIdx = static_cast<size_t>(clkRow - menu.Rows().data());
                 Require(!menu.FileText(clkIdx).has_value(),
@@ -4902,10 +4938,10 @@ int main() {
                         "clock_overlay resets cleanly back to Off");
             }
             const auto layout720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 7U);
-            const auto perf720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 5U);
-            const auto perf1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, menu.MaxCategoryRowCount(), 5U);
+            const auto perf720 = ComputeMenuLayoutMetrics(1280.0F, 720.0F, true, menu.MaxCategoryRowCount(), 4U);
+            const auto perf1080 = ComputeMenuLayoutMetrics(1920.0F, 1080.0F, true, menu.MaxCategoryRowCount(), 4U);
             Require(!layout720.Scrollable && !perf720.Scrollable && !perf1080.Scrollable,
-                    "Display > Graphics (7 rows), Performance (5 rows), and System fit with zero scrollbar at 720p and 1080p");
+                    "Display > Graphics (7 rows), Performance (4 rows), and System fit with zero scrollbar at 720p and 1080p");
         }
 
         // 3. Official Horizon OS Dynamic Handheld GPU & RAM Clock Controller (ctr_handheld_clocks.h).
@@ -5282,11 +5318,25 @@ int main() {
                 "1331 MHz",
                 "1600 MHz",
                 "Official Switch handheld profiles (no overclocking). Docked unchanged.",
-                "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.",
+                "Official Switch handheld profiles (no overclocking). 1600 MHz locks 460 MHz GPU.",
                 "Texture compression cache",
                 "Cache compressed world HD textures for faster loads and higher FPS",
                 "Show clock speeds",
                 "Show live CPU, GPU, and RAM clock speeds on screen",
+            };
+            constexpr std::array<const char*, 12> kDisplayAndDevKeys{
+                "Auto-save toast",
+                "Developer",
+                "Texture pack cache and developer options",
+                "Brightness",
+                "Adjust overall screen brightness",
+                "Color profile",
+                "Choose display color profile",
+                "Vivid",
+                "Warm",
+                "Original 3DS",
+                "Screen size",
+                "Adjust screen size for TV overscan",
             };
             for (const char* lang : kNonEnLangs) {
                 for (const char* key : kWave2c1Keys) {
@@ -5296,6 +5346,13 @@ int main() {
                     Require(std::string_view(tr).find('&') == std::string_view::npos,
                             (std::string("wave2c1 i18n contains '&' for ") + lang + ": " + key).c_str());
                 }
+                for (const char* key : kDisplayAndDevKeys) {
+                    const char* tr = TranslateUiText(key, lang);
+                    Require(tr != nullptr && tr[0] != '\0',
+                            (std::string("display/dev i18n missing key '") + key + "' for " + lang).c_str());
+                    Require(std::string_view(tr).find('&') == std::string_view::npos,
+                            (std::string("display/dev i18n contains '&' for ") + lang + ": " + key).c_str());
+                }
                 Require(std::string_view(TranslateUiText("Default", lang)) != "Default",
                         (std::string("Default label untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText(
@@ -5303,8 +5360,8 @@ int main() {
                             "Official Switch handheld profiles (no overclocking). Docked unchanged.",
                         (std::string("handheld_gpu footer untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText(
-                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.", lang)) !=
-                            "Official Switch handheld profiles (no overclocking). 1600 MHz uses 460 MHz GPU.",
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz locks 460 MHz GPU.", lang)) !=
+                            "Official Switch handheld profiles (no overclocking). 1600 MHz locks 460 MHz GPU.",
                         (std::string("handheld_ram footer untranslated for ") + lang).c_str());
                 Require(std::string_view(TranslateUiText(
                             "FXAA: fast. SMAA: crisp textures. MSAA: 3D hardware edges.", lang)) !=
@@ -5344,6 +5401,75 @@ int main() {
             const auto onText = menu.FileText(static_cast<size_t>(cp - menu.Rows().data()));
             Require(onText.has_value() && *onText == "1",
                     "code_patch_enabled On writes '1' to config/code_patch_enabled");
+        }
+        // Universal Display settings parsing, round-trip file values, and defaults:
+        // Brightness (-20%..+20%, default 0%), Color profile (Default/Vivid/Warm/Original 3DS),
+        // Screen size (100%..92%, default 100%).
+        {
+            Require(ParseDisplayBrightnessMenuIndex(std::nullopt) == 4 &&
+                        ParseDisplayBrightnessMenuIndex("0") == 4 &&
+                        ParseDisplayBrightnessMenuIndex("-20%") == 0 &&
+                        ParseDisplayBrightnessMenuIndex("-15") == 1 &&
+                        ParseDisplayBrightnessMenuIndex("-10") == 2 &&
+                        ParseDisplayBrightnessMenuIndex("-5") == 3 &&
+                        ParseDisplayBrightnessMenuIndex("+5%") == 5 &&
+                        ParseDisplayBrightnessMenuIndex("10") == 6 &&
+                        ParseDisplayBrightnessMenuIndex("15") == 7 &&
+                        ParseDisplayBrightnessMenuIndex("+20") == 8 &&
+                        ParseDisplayBrightnessMenuIndex("99") == 8 &&
+                        ParseDisplayBrightnessMenuIndex("-99") == 0 &&
+                        ParseDisplayBrightnessMenuIndex("bogus") == 4,
+                    "ParseDisplayBrightnessMenuIndex parses, snaps, and clamps -20%..+20% cleanly");
+            const Row bRow = BuildDisplayBrightnessRow("-10");
+            Require(bRow.Key == "display_brightness" && bRow.File == "display_brightness" &&
+                        bRow.Label == "Brightness" && bRow.When == Applies::Now &&
+                        bRow.IsSlider && bRow.Values.size() == 9U &&
+                        bRow.DefaultValue == 4 && bRow.Current == 2 &&
+                        !bRow.Values[4].FileText.has_value() &&
+                        bRow.Values[0].Name == "-20%" && bRow.Values[4].Name == "0%" &&
+                        bRow.Values[8].Name == "+20%" &&
+                        DisplayBrightnessPercentForIndex(bRow.Current) == -10,
+                    "BuildDisplayBrightnessRow builds exact 9-step slider with 0% default");
+
+            Require(ParseDisplayColorProfileMenuIndex(std::nullopt) == 0 &&
+                        ParseDisplayColorProfileMenuIndex("default") == 0 &&
+                        ParseDisplayColorProfileMenuIndex("vivid\n") == 1 &&
+                        ParseDisplayColorProfileMenuIndex("1") == 1 &&
+                        ParseDisplayColorProfileMenuIndex("WARM") == 2 &&
+                        ParseDisplayColorProfileMenuIndex("2") == 2 &&
+                        ParseDisplayColorProfileMenuIndex("original") == 3 &&
+                        ParseDisplayColorProfileMenuIndex("original_3ds") == 3 &&
+                        ParseDisplayColorProfileMenuIndex("raw") == 3 &&
+                        ParseDisplayColorProfileMenuIndex("3") == 3 &&
+                        ParseDisplayColorProfileMenuIndex("unknown") == 0,
+                    "ParseDisplayColorProfileMenuIndex parses Default/Vivid/Warm/Original 3DS");
+            const Row cRow = BuildDisplayColorProfileRow("warm");
+            Require(cRow.Key == "color_profile" && cRow.File == "color_profile" &&
+                        cRow.Label == "Color profile" && cRow.When == Applies::Now &&
+                        cRow.Values.size() == 4U && cRow.DefaultValue == 0 && cRow.Current == 2 &&
+                        !cRow.Values[0].FileText.has_value() &&
+                        cRow.Values[1].Name == "Vivid" &&
+                        cRow.Values[2].Name == "Warm" &&
+                        cRow.Values[3].Name == "Original 3DS",
+                    "BuildDisplayColorProfileRow builds exact 4-option profile selector");
+
+            Require(ParseDisplayScreenScaleMenuIndex(std::nullopt) == 0 &&
+                        ParseDisplayScreenScaleMenuIndex("100%") == 0 &&
+                        ParseDisplayScreenScaleMenuIndex("98") == 1 &&
+                        ParseDisplayScreenScaleMenuIndex("96\n") == 2 &&
+                        ParseDisplayScreenScaleMenuIndex("94%") == 3 &&
+                        ParseDisplayScreenScaleMenuIndex("92") == 4 &&
+                        ParseDisplayScreenScaleMenuIndex("80") == 4 &&
+                        ParseDisplayScreenScaleMenuIndex("120") == 0 &&
+                        ParseDisplayScreenScaleMenuIndex("bad") == 0,
+                    "ParseDisplayScreenScaleMenuIndex parses and clamps 100%..92% overscan values");
+            const Row sRow = BuildDisplayScreenScaleRow("94");
+            Require(sRow.Key == "screen_scale" && sRow.File == "screen_scale" &&
+                        sRow.Label == "Screen size" && sRow.When == Applies::Now &&
+                        sRow.Values.size() == 5U && sRow.DefaultValue == 0 && sRow.Current == 3 &&
+                        !sRow.Values[0].FileText.has_value() &&
+                        DisplayScreenScalePercentForIndex(sRow.Current) == 94U,
+                    "BuildDisplayScreenScaleRow builds exact 5-step 100%..92% selector");
         }
         // Lazy Save states slot refresh policy: never touch microSD when Settings
         // is closed, when opening onto Video/Display/Performance/System, or when

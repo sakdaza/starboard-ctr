@@ -688,10 +688,13 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     if (width == 0U || height == 0U) {
         return;
     }
+    const PicaRect safe = ComputePicaScreenSafeArea(width, height, mFrameDisplayScreenScalePercent);
+    const uint32_t safeX = static_cast<uint32_t>(std::max(0, safe.X));
+    const uint32_t safeY = static_cast<uint32_t>(std::max(0, safe.Y));
+    const uint32_t safeW = static_cast<uint32_t>(std::max(1, safe.Width));
+    const uint32_t safeH = static_cast<uint32_t>(std::max(1, safe.Height));
     const float displayWidth = data->DisplaySize.x > 0.0F ? data->DisplaySize.x : static_cast<float>(width);
     const float displayHeight = data->DisplaySize.y > 0.0F ? data->DisplaySize.y : static_cast<float>(height);
-    const float scaleX = static_cast<float>(width) / displayWidth;
-    const float scaleY = static_cast<float>(height) / displayHeight;
 
     // Pre-scan draw lists to compute combined vertex/index buffer sizes and
     // avoid binding/uploading when all commands are clipped or empty.
@@ -725,9 +728,11 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
                 continue;
             }
             const UiRect scissor =
-                ImGuiClipToScissor(command.ClipRect.x * scaleX, command.ClipRect.y * scaleY,
-                                   command.ClipRect.z * scaleX, command.ClipRect.w * scaleY,
-                                   data->DisplayPos.x * scaleX, data->DisplayPos.y * scaleY, width, height);
+                ImGuiClipToSafeScissor(command.ClipRect.x, command.ClipRect.y,
+                                       command.ClipRect.z, command.ClipRect.w,
+                                       data->DisplayPos.x, data->DisplayPos.y,
+                                       displayWidth, displayHeight,
+                                       safeX, safeY, safeW, safeH, width, height);
             if (scissor.Width == 0U || scissor.Height == 0U) {
                 continue;
             }
@@ -808,7 +813,8 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
     dkColorWriteStateDefaults(&writeState);
     dkCmdBufBindColorWriteState(cmd, &writeState);
 
-    ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height));
+    ApplyDkViewport(cmd, static_cast<float>(safeX), static_cast<float>(safeY),
+                    static_cast<float>(safeW), static_cast<float>(safeH));
 
     DkVtxAttribState attributes[3] = {};
     attributes[0].bufferId = 0;
@@ -875,9 +881,11 @@ void GfxRenderingAPIDeko3d::RenderImGui(const ImDrawData* data) {
                 continue;
             }
             const UiRect scissor =
-                ImGuiClipToScissor(command.ClipRect.x * scaleX, command.ClipRect.y * scaleY,
-                                   command.ClipRect.z * scaleX, command.ClipRect.w * scaleY,
-                                   data->DisplayPos.x * scaleX, data->DisplayPos.y * scaleY, width, height);
+                ImGuiClipToSafeScissor(command.ClipRect.x, command.ClipRect.y,
+                                       command.ClipRect.z, command.ClipRect.w,
+                                       data->DisplayPos.x, data->DisplayPos.y,
+                                       displayWidth, displayHeight,
+                                       safeX, safeY, safeW, safeH, width, height);
             if (scissor.Width == 0U || scissor.Height == 0U) {
                 continue;
             }

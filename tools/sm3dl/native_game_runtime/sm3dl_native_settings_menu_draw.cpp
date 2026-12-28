@@ -518,6 +518,25 @@ void DrawCategoryIcon(ImDrawList* list, const std::string& category, ImVec2 c, f
         }
         return;
     }
+    if (category == "Developer") {
+        // Crisp </> developer code brackets glyph.
+        const float yOff = s * 0.44F;
+        const ImVec2 leftChev[3] = {
+            ImVec2(std::round(c.x - s * 0.44F), std::round(c.y - yOff)),
+            ImVec2(std::round(c.x - s * 0.90F), std::round(c.y)),
+            ImVec2(std::round(c.x - s * 0.44F), std::round(c.y + yOff)),
+        };
+        const ImVec2 rightChev[3] = {
+            ImVec2(std::round(c.x + s * 0.44F), std::round(c.y - yOff)),
+            ImVec2(std::round(c.x + s * 0.90F), std::round(c.y)),
+            ImVec2(std::round(c.x + s * 0.44F), std::round(c.y + yOff)),
+        };
+        list->AddPolyline(leftChev, 3, colour, 0, stroke);
+        list->AddPolyline(rightChev, 3, colour, 0, stroke);
+        list->AddLine(ImVec2(std::round(c.x + s * 0.16F), std::round(c.y - s * 0.62F)),
+                      ImVec2(std::round(c.x - s * 0.16F), std::round(c.y + s * 0.62F)), colour, stroke);
+        return;
+    }
     // Clean 2x2 grid fallback for any custom category name.
     const float g = s * 0.16F;
     const float cell = s * 0.56F;
@@ -2575,6 +2594,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                               ? "Language, software updates, and settings reset"
                               : "Software updates and settings reset";
             }
+        } else if (cat == "Developer") {
+            catNote = "Texture pack cache and developer options";
         }
         const float accentW = std::max(3.0F, std::round(height * 0.0032F));
         const float accentH = std::round(noteSize * 0.92F);

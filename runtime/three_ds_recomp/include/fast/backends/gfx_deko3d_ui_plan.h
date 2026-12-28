@@ -115,6 +115,33 @@ ImGuiVertexToUi(float px, float py, float u, float v, uint32_t rgba, float displ
     return {left, top, right > left ? right - left : 0U, bottom > top ? bottom - top : 0U};
 }
 
+// Maps an ImGui clip rect into a centered TV overscan safe area inside the
+// swapchain window. At 100% (safe == {0, 0, fbWidth, fbHeight}) this matches
+// ImGuiClipToScissor verbatim.
+[[nodiscard]] constexpr UiRect ImGuiClipToSafeScissor(float x0, float y0, float x1, float y1, float displayX,
+                                                      float displayY, float displayWidth, float displayHeight,
+                                                      uint32_t safeX, uint32_t safeY, uint32_t safeWidth,
+                                                      uint32_t safeHeight, uint32_t fbWidth,
+                                                      uint32_t fbHeight) noexcept {
+    if (safeWidth == 0U || safeHeight == 0U || fbWidth == 0U || fbHeight == 0U) {
+        return {0U, 0U, 0U, 0U};
+    }
+    const float w = displayWidth > 0.0F ? displayWidth : static_cast<float>(safeWidth);
+    const float h = displayHeight > 0.0F ? displayHeight : static_cast<float>(safeHeight);
+    const float sx = static_cast<float>(safeWidth) / w;
+    const float sy = static_cast<float>(safeHeight) / h;
+    const uint32_t maxX = safeX + safeWidth <= fbWidth ? safeX + safeWidth : fbWidth;
+    const uint32_t maxY = safeY + safeHeight <= fbHeight ? safeY + safeHeight : fbHeight;
+    const auto clampAxis = [](float value, uint32_t lo, uint32_t hi) noexcept {
+        return static_cast<uint32_t>(std::clamp(value, static_cast<float>(lo), static_cast<float>(hi)));
+    };
+    const uint32_t left = clampAxis(static_cast<float>(safeX) + (x0 - displayX) * sx, safeX, maxX);
+    const uint32_t top = clampAxis(static_cast<float>(safeY) + (y0 - displayY) * sy, safeY, maxY);
+    const uint32_t right = clampAxis(static_cast<float>(safeX) + (x1 - displayX) * sx, safeX, maxX);
+    const uint32_t bottom = clampAxis(static_cast<float>(safeY) + (y1 - displayY) * sy, safeY, maxY);
+    return {left, top, right > left ? right - left : 0U, bottom > top ? bottom - top : 0U};
+}
+
 // ---- samplers ---------------------------------------------------------------
 
 [[nodiscard]] constexpr PicaWrap UiWrap(Renderer3ds::NativeTextureWrap wrap) noexcept {

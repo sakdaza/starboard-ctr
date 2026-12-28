@@ -1,8 +1,8 @@
 #ifdef ENABLE_OPENGL
 
 #include "fast/backends/gfx_opengl.h"
-#if defined(__SWITCH__)
 #include "fast/backends/gfx_deko3d.h"
+#if defined(__SWITCH__)
 #include "fast/backends/gfx_sdl.h"
 #endif
 
@@ -1712,10 +1712,14 @@ struct GfxRenderingAPIOGL::NativePicaState {
     GLint ScanoutUvOffsetLocation = -1;
     GLint ScanoutUvMinLocation = -1;
     GLint ScanoutUvMaxLocation = -1;
+    GLint ScanoutDisplayGradeLocation = -1;
+    GLint ScanoutDisplayTintLocation = -1;
     std::array<float, 2> ScanoutUvScale{1.0F, 1.0F};
     std::array<float, 2> ScanoutUvOffset{0.0F, 0.0F};
     std::array<float, 2> ScanoutUvMin{0.0F, 0.0F};
     std::array<float, 2> ScanoutUvMax{1.0F, 1.0F};
+    std::array<float, 4> ScanoutDisplayGrade{1.0F, 1.0F, 0.0F, 0.0F};
+    std::array<float, 3> ScanoutDisplayTint{1.0F, 1.0F, 1.0F};
     uint16_t EnabledAttributeMask = 0U;
     std::array<uint8_t, 16> AttributeDivisors{};
     std::array<PicaGlAttributeState, 16> AttributeStates{};
@@ -2398,6 +2402,32 @@ void PresentPicaGlPost(GfxRenderingAPIOGL::NativePicaState& state,
     }
     SetPicaGlScanoutContent(state, flip, currentWidth, currentHeight,
                             currentTextureWidth, currentTextureHeight);
+    if (state.ScanoutDisplayGradeLocation >= 0 && state.ScanoutDisplayTintLocation >= 0) {
+        const int8_t brightnessPct = Fast::Deko3d::DisplayBrightnessPercent();
+        const uint8_t colorProfile = Fast::Deko3d::DisplayColorProfile();
+        float exposure = Fast::Deko3d::ComputePicaDisplayBrightnessMultiplier(brightnessPct);
+        float gamma = 1.0F;
+        float sat = 0.0F;
+        float vib = 0.0F;
+        std::array<float, 3> tint{1.0F, 1.0F, 1.0F};
+        if (colorProfile == Fast::Deko3d::kDisplayColorProfileVivid) {
+            vib = 0.22F;
+            sat = 0.06F;
+        } else if (colorProfile == Fast::Deko3d::kDisplayColorProfileWarm) {
+            gamma = 0.96F;
+            vib = 0.05F;
+            tint = {1.03F, 1.00F, 0.94F};
+        }
+        const std::array<float, 4> grade{exposure, gamma, sat, vib};
+        if (grade != state.ScanoutDisplayGrade) {
+            glUniform4f(state.ScanoutDisplayGradeLocation, grade[0], grade[1], grade[2], grade[3]);
+            state.ScanoutDisplayGrade = grade;
+        }
+        if (tint != state.ScanoutDisplayTint) {
+            glUniform3f(state.ScanoutDisplayTintLocation, tint[0], tint[1], tint[2]);
+            state.ScanoutDisplayTint = tint;
+        }
+    }
     DrawPicaGlPostTriangle(current);
 }
 
@@ -2520,6 +2550,8 @@ uniform vec2 pica_uv_scale;
 uniform vec2 pica_uv_offset;
 uniform vec2 pica_uv_min;
 uniform vec2 pica_uv_max;
+uniform vec4 pica_display_grade; // x: exposure, y: gamma, z: saturation, w: vibrance
+uniform vec3 pica_display_tint;  // warm profile RGB balance (1,1,1 when neutral)
 in vec2 pica_uv;
 layout(location=0) out vec4 pica_color;
 void main() {
@@ -2528,7 +2560,26 @@ void main() {
     // origin before applying the same portrait-to-landscape transform.
     vec2 uv = vec2(pica_uv.y, pica_uv.x);
     if (pica_flip_y != 0) uv.y = 1.0 - uv.y;
-    pica_color = texture(pica_scanout, clamp(uv * pica_uv_scale + pica_uv_offset, pica_uv_min, pica_uv_max));
+    vec4 rgba = texture(pica_scanout, clamp(uv * pica_uv_scale + pica_uv_offset, pica_uv_min, pica_uv_max));
+    if (pica_display_grade.x != 1.0 || pica_display_grade.y != 1.0 ||
+        pica_display_grade.z != 0.0 || pica_display_grade.w != 0.0 ||
+        pica_display_tint != vec3(1.0)) {
+        vec3 c = clamp(rgba.rgb * pica_display_grade.x * pica_display_tint, 0.0, 1.0);
+        if (pica_display_grade.y != 1.0) {
+            c = pow(c, vec3(pica_display_grade.y));
+        }
+        if (pica_display_grade.z != 0.0) {
+            vec3 diff = (c - vec3(dot(c, vec3(1.0 / 3.0)))) * pica_display_grade.z;
+            c = (c + diff) / (vec3(1.0) + diff);
+        }
+        if (pica_display_grade.w != 0.0) {
+            float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+            float luma = dot(c, vec3(0.299, 0.587, 0.114));
+            c = clamp(c + (c - vec3(luma)) * (pica_display_grade.w * (1.0 - sat)), 0.0, 1.0);
+        }
+        rgba.rgb = c;
+    }
+    pica_color = rgba;
 }
 )glsl";
     const GLuint vertex = CompilePicaGlShader(GL_VERTEX_SHADER, kScanoutVertex);
@@ -2560,6 +2611,10 @@ void main() {
             glGetUniformLocation(state.ScanoutProgram, "pica_uv_min");
         state.ScanoutUvMaxLocation =
             glGetUniformLocation(state.ScanoutProgram, "pica_uv_max");
+        state.ScanoutDisplayGradeLocation =
+            glGetUniformLocation(state.ScanoutProgram, "pica_display_grade");
+        state.ScanoutDisplayTintLocation =
+            glGetUniformLocation(state.ScanoutProgram, "pica_display_tint");
         if (state.ScanoutUvScaleLocation >= 0) {
             glUniform2f(state.ScanoutUvScaleLocation, 1.0F, 1.0F);
         }
@@ -2572,10 +2627,18 @@ void main() {
         if (state.ScanoutUvMaxLocation >= 0) {
             glUniform2f(state.ScanoutUvMaxLocation, 1.0F, 1.0F);
         }
+        if (state.ScanoutDisplayGradeLocation >= 0) {
+            glUniform4f(state.ScanoutDisplayGradeLocation, 1.0F, 1.0F, 0.0F, 0.0F);
+        }
+        if (state.ScanoutDisplayTintLocation >= 0) {
+            glUniform3f(state.ScanoutDisplayTintLocation, 1.0F, 1.0F, 1.0F);
+        }
         state.ScanoutUvScale = {1.0F, 1.0F};
         state.ScanoutUvOffset = {0.0F, 0.0F};
         state.ScanoutUvMin = {0.0F, 0.0F};
         state.ScanoutUvMax = {1.0F, 1.0F};
+        state.ScanoutDisplayGrade = {1.0F, 1.0F, 0.0F, 0.0F};
+        state.ScanoutDisplayTint = {1.0F, 1.0F, 1.0F};
     } catch (...) {
         glDeleteShader(fragment);
         glDeleteShader(vertex);
@@ -5891,27 +5954,20 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                                   static_cast<double>(scanoutHeight) /
                                   static_cast<double>(outputHeight))))
                     : display.AllocHeight;
-            const float presentedWidth = static_cast<float>(scanoutHeight) *
-                static_cast<float>(scanoutAllocHeight) /
-                (static_cast<float>(scanoutHeight) *
-                 static_cast<float>(sourceTarget.AllocScale));
-            const float presentedHeight = static_cast<float>(scanoutWidth);
-            const float scale = std::min(
-                static_cast<float>(windowWidth) / presentedWidth,
-                static_cast<float>(windowHeight) / presentedHeight);
-            int viewportWidth = std::max(
-                1, static_cast<int>(std::lround(presentedWidth * scale)));
-            int viewportHeight = std::max(
-                1, static_cast<int>(std::lround(presentedHeight * scale)));
-            // Rounding of the widened extent must not leave a 1-pixel bar.
-            if (std::abs(viewportWidth - windowWidth) <= 2) {
-                viewportWidth = windowWidth;
-            }
-            if (std::abs(viewportHeight - windowHeight) <= 2) {
-                viewportHeight = windowHeight;
-            }
-            int viewportX = (windowWidth - viewportWidth) / 2;
-            int viewportY = (windowHeight - viewportHeight) / 2;
+            const uint8_t screenScale = Fast::Deko3d::DisplayScreenScalePercent();
+            const Fast::Deko3d::PicaRect safeArea = Fast::Deko3d::ComputePicaScreenSafeArea(
+                static_cast<uint32_t>(std::max(1, windowWidth)),
+                static_cast<uint32_t>(std::max(1, windowHeight)), screenScale);
+            const Fast::Deko3d::PicaScanoutPlacement safePlacement =
+                Fast::Deko3d::PlanPicaScanoutInSafeArea(
+                    scanoutWidth, scanoutHeight, scanoutAllocHeight,
+                    sourceTarget.AllocScale,
+                    static_cast<uint32_t>(std::max(1, windowWidth)),
+                    static_cast<uint32_t>(std::max(1, windowHeight)), screenScale);
+            int viewportWidth = safePlacement.Viewport.Width;
+            int viewportHeight = safePlacement.Viewport.Height;
+            int viewportX = safePlacement.Viewport.X;
+            int viewportY = std::max(0, windowHeight - safePlacement.Viewport.Y - viewportHeight);
             const bool pipTopRight =
                 transfer.PresentationMode ==
                 GfxNativePicaPresentationMode::PictureInPictureTopRight;
@@ -5930,10 +5986,12 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                 transfer.PresentRectWidth > 0.0F &&
                 transfer.PresentRectHeight > 0.0F;
             if (hasPresentRect) {
-                const float rx = transfer.PresentRectX * static_cast<float>(windowWidth);
-                const float ry = transfer.PresentRectY * static_cast<float>(windowHeight);
-                const float rw = transfer.PresentRectWidth * static_cast<float>(windowWidth);
-                const float rh = transfer.PresentRectHeight * static_cast<float>(windowHeight);
+                const float rx = static_cast<float>(safeArea.X) +
+                                 transfer.PresentRectX * static_cast<float>(safeArea.Width);
+                const float ry = static_cast<float>(safeArea.Y) +
+                                 transfer.PresentRectY * static_cast<float>(safeArea.Height);
+                const float rw = transfer.PresentRectWidth * static_cast<float>(safeArea.Width);
+                const float rh = transfer.PresentRectHeight * static_cast<float>(safeArea.Height);
                 viewportX = static_cast<int>(std::lround(rx));
                 viewportWidth = std::max(1, static_cast<int>(std::lround(rw)));
                 viewportHeight = std::max(1, static_cast<int>(std::lround(rh)));
@@ -5944,18 +6002,18 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
             } else if (pip || centeredOverlay) {
                 const auto overlayRect = centeredOverlay
                     ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
-                          static_cast<uint32_t>(windowWidth),
-                          static_cast<uint32_t>(windowHeight),
+                          static_cast<uint32_t>(std::max(1, safeArea.Width)),
+                          static_cast<uint32_t>(std::max(1, safeArea.Height)),
                           static_cast<float>(scanoutHeight),
                           static_cast<float>(scanoutWidth))
                     : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
-                          static_cast<uint32_t>(windowWidth),
-                          static_cast<uint32_t>(windowHeight),
+                          static_cast<uint32_t>(std::max(1, safeArea.Width)),
+                          static_cast<uint32_t>(std::max(1, safeArea.Height)),
                           static_cast<float>(scanoutHeight),
                           static_cast<float>(scanoutWidth), pipTopRight,
                           transfer.PictureInPictureHeightFraction);
                 if (overlayRect.Valid()) {
-                    viewportX = static_cast<int>(std::lround(overlayRect.X));
+                    viewportX = safeArea.X + static_cast<int>(std::lround(overlayRect.X));
                     viewportWidth = std::max(
                         1, static_cast<int>(std::lround(overlayRect.Width)));
                     viewportHeight = std::max(
@@ -5963,7 +6021,7 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                     // OpenGL viewport Y starts at the bottom edge of the window.
                     viewportY = std::max(
                         0, windowHeight -
-                               static_cast<int>(std::lround(overlayRect.Y)) -
+                               (safeArea.Y + static_cast<int>(std::lround(overlayRect.Y))) -
                                viewportHeight);
                 }
             }
@@ -5991,13 +6049,17 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                 // draw over the already-presented primary screen and must not
                 // clear it either.
                 if (!pip && !centeredOverlay &&
-                    !(mNativePica->Lean && !hasPresentRect &&
+                    !(mNativePica->Lean && screenScale >= 100U && !hasPresentRect &&
                       PicaGlScale::ScanoutCoversWindow(
                           viewportX, viewportY, viewportWidth,
                           viewportHeight, windowWidth, windowHeight))) {
                     glViewport(0, 0, windowWidth, windowHeight);
-                    glClearColor(mClearColor[0], mClearColor[1],
-                                 mClearColor[2], mClearColor[3]);
+                    if (screenScale < 100U) {
+                        glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
+                    } else {
+                        glClearColor(mClearColor[0], mClearColor[1],
+                                     mClearColor[2], mClearColor[3]);
+                    }
                     glClear(GL_COLOR_BUFFER_BIT);
                     glViewport(viewportX, viewportY,
                                viewportWidth, viewportHeight);
@@ -6032,6 +6094,35 @@ bool GfxRenderingAPIOGL::SubmitPicaDisplayTransfer(
                     display.AllocHeight, outputWidth, outputHeight,
                     transfer.ScanoutCropX, transfer.ScanoutCropY,
                     transfer.ScanoutCropWidth, transfer.ScanoutCropHeight);
+                if (mNativePica->ScanoutDisplayGradeLocation >= 0 &&
+                    mNativePica->ScanoutDisplayTintLocation >= 0) {
+                    const int8_t brightnessPct = Fast::Deko3d::DisplayBrightnessPercent();
+                    const uint8_t colorProfile = Fast::Deko3d::DisplayColorProfile();
+                    float exposure = Fast::Deko3d::ComputePicaDisplayBrightnessMultiplier(brightnessPct);
+                    float gamma = 1.0F;
+                    float sat = 0.0F;
+                    float vib = 0.0F;
+                    std::array<float, 3> tint{1.0F, 1.0F, 1.0F};
+                    if (colorProfile == Fast::Deko3d::kDisplayColorProfileVivid) {
+                        vib = 0.22F;
+                        sat = 0.06F;
+                    } else if (colorProfile == Fast::Deko3d::kDisplayColorProfileWarm) {
+                        gamma = 0.96F;
+                        vib = 0.05F;
+                        tint = {1.03F, 1.00F, 0.94F};
+                    }
+                    const std::array<float, 4> grade{exposure, gamma, sat, vib};
+                    if (grade != mNativePica->ScanoutDisplayGrade) {
+                        glUniform4f(mNativePica->ScanoutDisplayGradeLocation,
+                                    grade[0], grade[1], grade[2], grade[3]);
+                        mNativePica->ScanoutDisplayGrade = grade;
+                    }
+                    if (tint != mNativePica->ScanoutDisplayTint) {
+                        glUniform3f(mNativePica->ScanoutDisplayTintLocation,
+                                    tint[0], tint[1], tint[2]);
+                        mNativePica->ScanoutDisplayTint = tint;
+                    }
+                }
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, display.Color);
                 glDrawArrays(GL_TRIANGLES, 0, 3);

@@ -286,6 +286,24 @@ void GfxRenderingAPIDeko3d::InitPica() {
     if (const auto repaint = ReadConfigFirstLine("post_repaint")) {
         mPostRepaint = repaint->empty() || (*repaint)[0] != '0';
     }
+    if (const auto brightness = ReadConfigFirstLine("display_brightness")) {
+        Deko3d::SetDisplayBrightnessPercent(Deko3d::ParseDisplayBrightnessPercent(*brightness));
+    } else if (const char* envBrightness = std::getenv("SM3DL_DISPLAY_BRIGHTNESS");
+               envBrightness != nullptr && *envBrightness != '\0') {
+        Deko3d::SetDisplayBrightnessPercent(Deko3d::ParseDisplayBrightnessPercent(envBrightness));
+    }
+    if (const auto profile = ReadConfigFirstLine("color_profile")) {
+        Deko3d::SetDisplayColorProfile(Deko3d::ParseDisplayColorProfile(*profile));
+    } else if (const char* envProfile = std::getenv("SM3DL_COLOR_PROFILE");
+               envProfile != nullptr && *envProfile != '\0') {
+        Deko3d::SetDisplayColorProfile(Deko3d::ParseDisplayColorProfile(envProfile));
+    }
+    if (const auto screenScale = ReadConfigFirstLine("screen_scale")) {
+        Deko3d::SetDisplayScreenScalePercent(Deko3d::ParseDisplayScreenScalePercent(*screenScale));
+    } else if (const char* envScreenScale = std::getenv("SM3DL_SCREEN_SCALE");
+               envScreenScale != nullptr && *envScreenScale != '\0') {
+        Deko3d::SetDisplayScreenScalePercent(Deko3d::ParseDisplayScreenScalePercent(envScreenScale));
+    }
     if (const auto tune = ReadConfigFirstLine("post_tune")) {
         mPostTuning = ParsePicaPostTuning(*tune);
         Deko3d::Log("pica: post tune \"%s\": lift %.3f gi %.3f gisat %.3f gifade %.3f ao %.3f r %.2f k %.2f max %.3f "
@@ -4100,8 +4118,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         return;
     }
     const bool bloomMode = mFrameBloomActive && mScanoutPostFragment != nullptr && !skipBlackoutPostFx;
-    const bool grade = mFrameGradeActive && mScanoutPostFragment != nullptr &&
-                       Deko3d::IsPicaPostGradeNonIdentity(mPostTuning, bloomMode);
+    const bool grade = mScanoutPostFragment != nullptr &&
+                       Deko3d::IsEffectivePicaTitleGradeActive(
+                           mFrameGradeActive, mPostTuning, bloomMode, mFrameDisplayColorProfile);
     const bool sharpen = mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F && mScanoutPostFragment != nullptr;
     const bool hasMatchingDepth = sceneDepth != nullptr && sceneDepth->Alloc.Width == allocW &&
                                   sceneDepth->Alloc.Height == allocH;
@@ -4642,6 +4661,11 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     bool scanoutBloomMode = false;
     PicaBloomPlan scanoutBloomPlan{};
     const auto scanoutRemaster = PicaAbCycle::CurrentRemasterSwitches(mGrade, mSharpen, mBloom, mAo);
+    const int8_t displayBrightness = mFrameDisplayBrightnessPercent;
+    const uint8_t displayColorProfile = mFrameDisplayColorProfile;
+    const uint8_t displayScreenScale = mFrameDisplayScreenScalePercent;
+    const bool scanoutTitleGrade =
+        scanoutRemaster.Grade && displayColorProfile != Deko3d::kDisplayColorProfileOriginal3ds;
     if (!overlay && !pip && !centeredOverlay && !roundMask && display.Saw3dDraws && !display.FxaaApplied &&
         !Deko3d::ShouldSkipBlackoutPostEffects(Deko3dOpaqueBlackoutActive()) &&
         mScanoutPostFragment != nullptr && scanoutRemaster.Bloom) {
@@ -4653,7 +4677,7 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                 transfer.ScanoutCropWidth, transfer.ScanoutCropHeight, transfer.ScanoutSourceX,
                 transfer.ScanoutSourceY, transfer.ScanoutSourceWidth, transfer.ScanoutSourceHeight);
             scanoutBloomRendered = RenderPicaBloom(display.ImageSlot, bloomUv, &scanoutBloomPlan,
-                                                   display.HwCompressed, scanoutRemaster.Grade);
+                                                   display.HwCompressed, scanoutTitleGrade);
             if (scanoutBloomRendered) {
                 BindWindowTarget(); // the bloom passes unbound the window
             }
@@ -4672,8 +4696,9 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
                           static_cast<double>(plan.AllocHeight) * static_cast<double>(scanoutHeight) /
                           static_cast<double>(plan.OutputHeight))))
             : plan.AllocHeight;
-    PicaScanoutPlacement placement =
-        PlanPicaScanout(scanoutWidth, scanoutHeight, scanoutAllocHeight, allocScale, windowWidth, windowHeight);
+    const PicaRect safeArea = ComputePicaScreenSafeArea(windowWidth, windowHeight, displayScreenScale);
+    PicaScanoutPlacement placement = PlanPicaScanoutInSafeArea(
+        scanoutWidth, scanoutHeight, scanoutAllocHeight, allocScale, windowWidth, windowHeight, displayScreenScale);
     const bool hasPresentRect =
         std::isfinite(transfer.PresentRectX) &&
         std::isfinite(transfer.PresentRectY) &&
@@ -4682,10 +4707,10 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
         transfer.PresentRectWidth > 0.0F &&
         transfer.PresentRectHeight > 0.0F;
     if (hasPresentRect) {
-        const float rx = transfer.PresentRectX * static_cast<float>(windowWidth);
-        const float ry = transfer.PresentRectY * static_cast<float>(windowHeight);
-        const float rw = transfer.PresentRectWidth * static_cast<float>(windowWidth);
-        const float rh = transfer.PresentRectHeight * static_cast<float>(windowHeight);
+        const float rx = static_cast<float>(safeArea.X) + transfer.PresentRectX * static_cast<float>(safeArea.Width);
+        const float ry = static_cast<float>(safeArea.Y) + transfer.PresentRectY * static_cast<float>(safeArea.Height);
+        const float rw = transfer.PresentRectWidth * static_cast<float>(safeArea.Width);
+        const float rh = transfer.PresentRectHeight * static_cast<float>(safeArea.Height);
         placement.Viewport = {static_cast<int32_t>(std::lround(rx)),
                               static_cast<int32_t>(std::lround(ry)),
                               std::max(1, static_cast<int32_t>(std::lround(rw))),
@@ -4694,15 +4719,19 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     } else if (pip || centeredOverlay) {
         const auto overlayRect = centeredOverlay
             ? ::Sm3dl::Renderer::PlaceUiCenteredOverlay(
-                  windowWidth, windowHeight, static_cast<float>(scanoutHeight),
+                  static_cast<uint32_t>(std::max(1, safeArea.Width)),
+                  static_cast<uint32_t>(std::max(1, safeArea.Height)),
+                  static_cast<float>(scanoutHeight),
                   static_cast<float>(scanoutWidth))
             : ::Sm3dl::Renderer::PlaceUiPictureInPicture(
-                  windowWidth, windowHeight, static_cast<float>(scanoutHeight),
+                  static_cast<uint32_t>(std::max(1, safeArea.Width)),
+                  static_cast<uint32_t>(std::max(1, safeArea.Height)),
+                  static_cast<float>(scanoutHeight),
                   static_cast<float>(scanoutWidth), pipTopRight,
                   transfer.PictureInPictureHeightFraction);
         if (overlayRect.Valid()) {
-            placement.Viewport = {static_cast<int32_t>(std::lround(overlayRect.X)),
-                                  static_cast<int32_t>(std::lround(overlayRect.Y)),
+            placement.Viewport = {safeArea.X + static_cast<int32_t>(std::lround(overlayRect.X)),
+                                  safeArea.Y + static_cast<int32_t>(std::lround(overlayRect.Y)),
                                   std::max(1, static_cast<int32_t>(std::lround(overlayRect.Width))),
                                   std::max(1, static_cast<int32_t>(std::lround(overlayRect.Height)))};
             placement.CoversWindow = false;
@@ -4711,8 +4740,12 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const DkScissor whole = {0, 0, windowWidth, windowHeight};
     dkCmdBufSetScissors(cmd, 0, &whole, 1);
     if (!overlay && !pip && !centeredOverlay && !(mPicaLean && placement.CoversWindow)) {
-        dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, mClearColor[0], mClearColor[1], mClearColor[2],
-                                mClearColor[3]);
+        if (displayScreenScale < 100U) {
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 1.0F);
+        } else {
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, mClearColor[0], mClearColor[1], mClearColor[2],
+                                    mClearColor[3]);
+        }
     }
     FlushPicaInvalidations();
 
@@ -4768,13 +4801,19 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool postEligible =
         !overlay && !pip && !centeredOverlay && display.Saw3dDraws && !display.FxaaApplied && !skipBlackoutPostFx;
     const bool fxaaOn = !display.MsaaResolved && !display.FxaaApplied && mFrameFxaaActive;
-    const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr && scanoutRemaster.Grade;
+    const bool gradeEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
+                              Deko3d::IsEffectivePicaTitleGradeActive(
+                                  scanoutRemaster.Grade, mPostTuning, scanoutBloomMode, displayColorProfile);
+    const bool displayGradeOverride =
+        !roundMask && !skipBlackoutPostFx && mScanoutPostFragment != nullptr &&
+        Deko3d::HasPicaDisplayScanoutGradeOverride(displayBrightness, displayColorProfile);
     const bool sharpenEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
                                 scanoutRemaster.Sharpen && mPostTuning.SharpenStrength > 0.0F;
     const bool bloomEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr && scanoutBloomMode;
     const bool edgeAaEnabled = postEligible && !roundMask && display.MsaaResolved &&
                                mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr;
-    const bool postShaderEnabled = gradeEnabled || sharpenEnabled || bloomEnabled || edgeAaEnabled;
+    const bool postShaderEnabled =
+        gradeEnabled || displayGradeOverride || sharpenEnabled || bloomEnabled || edgeAaEnabled;
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;
     if (postShaderEnabled) {
         const bool scanoutBloomPost =
@@ -4783,14 +4822,21 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
             display.AllocWidth > 0U
                 ? allocScale * static_cast<float>(display.ContentWidth) / static_cast<float>(display.AllocWidth)
                 : allocScale;
-        const bool scanoutFxaaActive = PicaPostFxaaActiveAtScale(
+        const bool scanoutFxaaActive = postEligible && PicaPostFxaaActiveAtScale(
             fxaaOn, gradeEnabled, sharpenEnabled ? mPostTuning.SharpenStrength : 0.0F, currentScale, allocScale);
         PicaScanoutPostParams post =
             BuildPicaScanoutPostParams(uvParams, scanoutFxaaActive, gradeEnabled, scanoutBloomPost,
                                        mPostTuning, sharpenEnabled);
-        ApplyPicaDrsCasAttenuation(post, currentScale);
-        EnablePicaScanoutPostEdgeAa(post, mPostTuning,
-                                    display.MsaaResolved ? std::max<uint8_t>(2U, display.MsaaSamples) : 1U);
+        if (displayGradeOverride) {
+            ApplyPicaDisplayGradeOverrides(post, displayBrightness, displayColorProfile);
+        }
+        if (sharpenEnabled) {
+            ApplyPicaDrsCasAttenuation(post, currentScale);
+        }
+        if (edgeAaEnabled) {
+            EnablePicaScanoutPostEdgeAa(post, mPostTuning,
+                                        display.MsaaResolved ? std::max<uint8_t>(2U, display.MsaaSamples) : 1U);
+        }
         if (bloomEnabled && scanoutBloomRendered) {
             SetPicaScanoutPostBloomSubrect(post, scanoutBloomPlan);
         }

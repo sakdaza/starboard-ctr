@@ -186,6 +186,17 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     return key;
 }
 
+// PICA alpha / luminance-alpha formats commonly used for font and UI atlases:
+// 5 = LA8, 8 = A8, 9 = LA4, 11 = A4.
+[[nodiscard]] constexpr bool IsPicaAlphaAtlasFormat(uint8_t nativeFormat) noexcept {
+    return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
+}
+
+// Negative LOD bias (-0.75 = -3 quarters, safely inside WriteSamplerDescriptor's
+// [-1.0, 4.0] clamp) for multi-mip alpha-atlas font sheets so 720p dialogue and
+// intro text samples crisp Mip0 instead of 2x2 box-blurred Mip1/Mip2.
+inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
+
 // Custom texture-pack replacements upload either a single level or a full
 // pre-generated mip chain. Upscaled HD sheets promote Nearest to Linear so
 // non-integer scaling does not skip texels, and multi-level replacements
@@ -207,11 +218,13 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
         key.MaxLevel = static_cast<uint8_t>(mipLevels - 1U);
         // Clamp guest PICA LOD bias (both positive blur and negative sharpen
         // authored for tiny native 3DS textures) to 0 on multi-level HD pack
-        // replacements and keep DrsLodBiasQuarters = 0 so 2048px 4K ground,
-        // floor, desk, and grass textures never alias or shimmer below Nyquist.
+        // replacements. World color textures keep DrsLodBiasQuarters = 0 so 4K
+        // surfaces never shimmer, while multi-mip alpha-atlas font sheets apply
+        // a crisp -0.75 LOD bias (-3 quarters) so 720p text samples sharp Mip0.
         key.LodBiasRaw = 0;
         (void)drsLodBiasQuarters;
-        key.DrsLodBiasQuarters = 0;
+        key.DrsLodBiasQuarters =
+            IsPicaAlphaAtlasFormat(texture.NativeFormat) ? kPicaAlphaAtlasMipLodBiasQuarters : 0;
     }
     return key;
 }

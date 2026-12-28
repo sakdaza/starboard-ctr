@@ -324,6 +324,9 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             mFrameAoActive = remaster.Ao;
         }
         mFrameAlphaZeroDropActive = mAlphaZeroDrop != PicaAbCycle::Toggled(PicaAbCycle::kAlphaZero);
+        mFrameDisplayBrightnessPercent = Deko3d::DisplayBrightnessPercent();
+        mFrameDisplayColorProfile = Deko3d::DisplayColorProfile();
+        mFrameDisplayScreenScalePercent = Deko3d::DisplayScreenScalePercent();
         mFrameEffectiveEarlySubmitDraws =
             Deko3d::EffectiveEarlySubmitDraws(mEarlySubmitDraws, PicaAbCycle::Toggled(PicaAbCycle::kEarlySubmit));
         mResources.BeginFrame(mResourcesFrame);

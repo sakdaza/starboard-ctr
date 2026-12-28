@@ -291,7 +291,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // world textures queued during PicaResources::Prepare().
     void ExecutePendingScaleForcePasses();
     [[nodiscard]] bool FrameAnyPostEffectActive() const noexcept {
-        return mFrameGradeActive ||
+        return (mFrameGradeActive && mFrameDisplayColorProfile != Deko3d::kDisplayColorProfileOriginal3ds) ||
                (mFrameSharpenActive && mPostTuning.SharpenStrength > 0.0F) ||
                mFrameBloomActive ||
                (mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F));
@@ -449,6 +449,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mFrameBloomActive = false;
     bool mFrameAoActive = false;  // mAo turned by PicaAbCycle::kAo (independent of grade)
     bool mFrameAlphaZeroDropActive = false;
+    int8_t mFrameDisplayBrightnessPercent = 0;
+    uint8_t mFrameDisplayColorProfile = Deko3d::kDisplayColorProfileDefault;
+    uint8_t mFrameDisplayScreenScalePercent = 100U;
     uint32_t mFrameEffectiveEarlySubmitDraws = 0;
     bool mLastDocked = false;
     uint32_t mDockPollCalls = 0; // StartFrame calls since the dock state was last asked

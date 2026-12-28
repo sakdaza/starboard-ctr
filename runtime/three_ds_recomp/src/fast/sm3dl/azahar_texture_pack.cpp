@@ -72,12 +72,6 @@ void FlipRows(std::span<uint8_t> pixels, uint32_t width, uint32_t height, uint32
     }
 }
 
-bool IsAlphaAtlasNativeFormat(uint8_t nativeFormat) noexcept {
-    // PICA alpha / luminance-alpha formats commonly used for font and UI sheets:
-    // 5 = LA8, 8 = A8, 9 = LA4, 11 = A4.
-    return nativeFormat == 5U || nativeFormat == 8U || nativeFormat == 9U || nativeFormat == 11U;
-}
-
 bool DecodeNativeAlphaAtlas(uint8_t nativeFormat, uint16_t width, uint16_t height,
                             std::span<const uint8_t> nativeBytes,
                             std::vector<uint8_t>& outLum, std::vector<uint8_t>& outAlpha) noexcept {
@@ -234,7 +228,7 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
     bool allOpaqueMax = true;
     uint8_t fallbackRgb = 0U;
     std::array<uint64_t, 256> hdAlphaHist{};
-    std::vector<uint8_t> hdHasAlpha(nativePixels, 0U);
+    std::vector<uint8_t> hdMaxAlpha(nativePixels, 0U);
     for (uint32_t ny = 0U; ny < nativeH; ++ny) {
         const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
         const size_t nRow = static_cast<size_t>(ny) * nativeW;
@@ -266,9 +260,7 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                     }
                 }
             }
-            if (maxA > 8U) {
-                hdHasAlpha[nRow + nx] = 1U;
-            }
+            hdMaxAlpha[nRow + nx] = maxA;
         }
     }
 
@@ -306,6 +298,104 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
         }
     }
 
+    // Conservative native-support mask clamp for 2-zone bordered A4/A8 font
+    // sheets: eliminates asymmetric 1-2px AI-upscaler serif spurs sticking out
+    // into texels where the native glyph is completely empty (alpha == 0),
+    // while keeping a smooth <= 0.5 native-texel AA margin around every
+    // genuine native stroke/curve so curved contours are never clipped.
+    bool spursClamped = false;
+    if (nativePlateau != 0U && (nativeFormat == 11U || nativeFormat == 8U)) {
+        constexpr float kKeepRadiusSq = 0.25F * 0.25F;
+        constexpr float kZeroRadiusSq = 0.50F * 0.50F;
+        const float invSx = 1.0F / static_cast<float>(sx);
+        const float invSy = 1.0F / static_cast<float>(sy);
+        for (uint32_t ny = 0U; ny < nativeH; ++ny) {
+            const size_t nRow = static_cast<size_t>(ny) * nativeW;
+            const uint32_t hdBlockY = (flipPngFiles ? ny : (nativeH - 1U - ny)) * sy;
+            for (uint32_t nx = 0U; nx < nativeW; ++nx) {
+                if (nativeAlpha[nRow + nx] != 0U || hdMaxAlpha[nRow + nx] == 0U) {
+                    continue;
+                }
+                uint8_t nbrMask = 0U;
+                uint8_t bit = 0U;
+                for (int oy = -1; oy <= 1; ++oy) {
+                    const int nny = static_cast<int>(ny) + oy;
+                    for (int ox = -1; ox <= 1; ++ox) {
+                        if (ox == 0 && oy == 0) {
+                            continue;
+                        }
+                        const int nnx = static_cast<int>(nx) + ox;
+                        if (nny >= 0 && nny < static_cast<int>(nativeH) &&
+                            nnx >= 0 && nnx < static_cast<int>(nativeW) &&
+                            nativeAlpha[static_cast<size_t>(nny) * nativeW + static_cast<uint32_t>(nnx)] != 0U) {
+                            nbrMask |= static_cast<uint8_t>(1U << bit);
+                        }
+                        ++bit;
+                    }
+                }
+                const uint32_t hdBlockX = nx * sx;
+                if (nbrMask == 0U) {
+                    for (uint32_t dy = 0U; dy < sy; ++dy) {
+                        uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
+                        for (uint32_t dx = 0U; dx < sx; ++dx) {
+                            if (rowPtr[dx * 4U + 3U] != 0U) {
+                                rowPtr[dx * 4U + 3U] = 0U;
+                                spursClamped = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (uint32_t dy = 0U; dy < sy; ++dy) {
+                    const float vRaw = (static_cast<float>(dy) + 0.5F) * invSy;
+                    const float v = flipPngFiles ? vRaw : (1.0F - vRaw);
+                    uint8_t* rowPtr = hdRgba + (static_cast<size_t>(hdBlockY + dy) * hdW + hdBlockX) * 4U;
+                    for (uint32_t dx = 0U; dx < sx; ++dx) {
+                        uint8_t& a = rowPtr[dx * 4U + 3U];
+                        if (a == 0U) {
+                            continue;
+                        }
+                        const float u = (static_cast<float>(dx) + 0.5F) * invSx;
+                        float minDistSq = 16.0F;
+                        uint8_t nBit = 0U;
+                        for (int oy = -1; oy <= 1; ++oy) {
+                            const float dyN = (oy < 0) ? v : ((oy > 0) ? (1.0F - v) : 0.0F);
+                            for (int ox = -1; ox <= 1; ++ox) {
+                                if (ox == 0 && oy == 0) {
+                                    continue;
+                                }
+                                if ((nbrMask & static_cast<uint8_t>(1U << nBit)) != 0U) {
+                                    const float dxN = (ox < 0) ? u : ((ox > 0) ? (1.0F - u) : 0.0F);
+                                    const float dSq = dxN * dxN + dyN * dyN;
+                                    if (dSq < minDistSq) {
+                                        minDistSq = dSq;
+                                    }
+                                }
+                                ++nBit;
+                            }
+                        }
+                        if (minDistSq <= kKeepRadiusSq) {
+                            continue;
+                        }
+                        if (minDistSq >= kZeroRadiusSq) {
+                            a = 0U;
+                            spursClamped = true;
+                        } else {
+                            const float t = (0.50F - std::sqrt(minDistSq)) * 4.0F;
+                            const float keep = t * t * (3.0F - 2.0F * t);
+                            const uint8_t nextA = static_cast<uint8_t>(
+                                std::clamp<int>(static_cast<int>(std::lround(static_cast<float>(a) * keep)), 0, 255));
+                            if (nextA != a) {
+                                a = nextA;
+                                spursClamped = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 8-connected components over native non-zero alpha pixels: any genuine
     // glyph (>= 8 opaque pixels) with < 6% HD overlap was omitted by the pack.
     std::vector<uint8_t> visited(nativePixels, 0U);
@@ -335,7 +425,7 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
                 component.push_back(idx);
                 if (nativeAlpha[idx] >= 64U) {
                     ++opaqueCount;
-                    if (hdHasAlpha[idx] != 0U) {
+                    if (hdMaxAlpha[idx] > 8U) {
                         ++hdOverlap;
                     }
                 }
@@ -376,7 +466,7 @@ bool PatchMissingAlphaAtlasGlyphs(uint8_t* hdRgba, uint32_t hdW, uint32_t hdH,
         }
     }
     if (!anyMissing) {
-        return plateauNormalized;
+        return plateauNormalized || spursClamped;
     }
 
     std::vector<uint8_t> nativeZone0;
@@ -2905,9 +2995,10 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     const uint32_t minHeight = std::max<uint32_t>(1U, static_cast<uint32_t>(nativeHeight));
     AzaharSwitchTextureLimits switchLimits{};
     uint32_t streamMaxDim = 0U;
+    const bool uiBudget = uiTexture || IsAlphaAtlasNativeFormat(nativeFormat);
     if (enforceSwitchLimits) {
-        switchLimits = ResolveSwitchTexturePackLimits(uiTexture, nativeWidth, nativeHeight, maxWorldDimension);
-        streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiTexture, nativeWidth, nativeHeight);
+        switchLimits = ResolveSwitchTexturePackLimits(uiBudget, nativeWidth, nativeHeight, maxWorldDimension);
+        streamMaxDim = ComputeAzaharStreamMaxDim(switchLimits, uiBudget, nativeWidth, nativeHeight, nativeFormat);
     }
     std::shared_ptr<std::vector<uint8_t>> pixels;
     std::unique_ptr<stbi_uc, StbiImageDeleter> decoded;
@@ -3028,7 +3119,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
         // screen (icon/font atlases reach ~4 output px per native texel), so
         // UI keeps up to 4x native detail within a 16 MiB level-0 cap using
         // the compacted GPU pixel size (1 B/px R8Alpha, 2 B/px RG8, 4 B/px RGBA8).
-        while (ShouldDownscaleForSwitchByteCap(curW, curH, bpp, uiTexture, minWidth, minHeight, switchLimits) &&
+        while (ShouldDownscaleForSwitchByteCap(curW, curH, bpp, uiBudget, minWidth, minHeight, switchLimits) &&
                curW >= 2U && curH >= 2U) {
             if (pixelFormat == AzaharTexturePixelFormat::Rgba8) {
                 downscaleHalfOnce();

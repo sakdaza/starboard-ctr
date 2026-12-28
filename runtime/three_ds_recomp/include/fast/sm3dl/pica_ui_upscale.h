@@ -742,7 +742,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     const auto iOutW = static_cast<int32_t>(outW);
     const bool wrapRepeatT = (wrapT == PicaUiWrapMode::Repeat);
 
-    // 1. Identify all-zero source rows and build native-scale edge confidence map.
+    // 1. Identify all-zero source rows, optional multi-glyph atlas gutters,
+    //    and build native-scale edge confidence map.
     std::vector<uint8_t> rowZero(height, 0U);
     bool allZero = true;
     for (uint32_t y = 0U; y < height; ++y) {
@@ -756,6 +757,158 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
             std::memset(mip1Dst, 0, static_cast<size_t>(mip1W) * (outH >> 1U));
         }
         return;
+    }
+
+    // Detect interior empty gutter rows/columns separating multiple glyphs in
+    // clamped UI/font atlases so 4-tap Mitchell + 3x3 Sobel + localMin/Max
+    // never bleed across 1-texel gutters between adjacent glyphs. Single-glyph
+    // icons, WorldArtwork, and Repeat/MirroredRepeat textures stay untouched.
+    const bool gutterClampAllowed =
+        (mode == PicaUiUpscaleMode::Ui && wrapS == PicaUiWrapMode::Clamp && wrapT == PicaUiWrapMode::Clamp);
+    struct RowBand {
+        uint32_t Y0 = 0U;
+        uint32_t Y1 = 0U;
+        uint32_t DomLo = 0U;
+        uint32_t DomHi = 0U;
+        bool HasColGutters = false;
+        std::vector<uint8_t> ColInteriorGutter;
+        std::vector<uint32_t> ColDomLo;
+        std::vector<uint32_t> ColDomHi;
+    };
+    std::vector<RowBand> rowBands;
+    std::vector<uint8_t> rowInteriorGutter(height, 0U);
+    std::vector<int32_t> rowBandOf(height, -1);
+    std::vector<uint32_t> rowVDomLo(height, 0U);
+    std::vector<uint32_t> rowVDomHi(height, height - 1U);
+    bool useRowGutterClamp = false;
+    bool anyColGutterClamp = false;
+
+    if (gutterClampAllowed) {
+        uint32_t y = 0U;
+        while (y < height) {
+            while (y < height && rowZero[y] != 0U) {
+                ++y;
+            }
+            if (y >= height) {
+                break;
+            }
+            const uint32_t y0 = y;
+            while (y + 1U < height && rowZero[y + 1U] == 0U) {
+                ++y;
+            }
+            const uint32_t y1 = y;
+            RowBand band;
+            band.Y0 = y0;
+            band.Y1 = y1;
+            rowBands.push_back(std::move(band));
+            ++y;
+        }
+        useRowGutterClamp = rowBands.size() >= 2U;
+        if (useRowGutterClamp) {
+            for (size_t b = 0U; b < rowBands.size(); ++b) {
+                uint32_t domLo = 0U;
+                if (b > 0U) {
+                    const uint32_t gap = rowBands[b].Y0 - rowBands[b - 1U].Y1 - 1U;
+                    domLo = rowBands[b].Y0 - (gap >> 1U);
+                }
+                uint32_t domHi = height - 1U;
+                if (b + 1U < rowBands.size()) {
+                    const uint32_t gap = rowBands[b + 1U].Y0 - rowBands[b].Y1 - 1U;
+                    domHi = rowBands[b].Y1 + (gap >> 1U);
+                }
+                rowBands[b].DomLo = domLo;
+                rowBands[b].DomHi = domHi;
+                for (uint32_t ry = domLo; ry <= domHi; ++ry) {
+                    rowBandOf[ry] = static_cast<int32_t>(b);
+                    rowVDomLo[ry] = domLo;
+                    rowVDomHi[ry] = domHi;
+                }
+                if (b + 1U < rowBands.size()) {
+                    const uint32_t gap = rowBands[b + 1U].Y0 - rowBands[b].Y1 - 1U;
+                    if ((gap & 1U) != 0U) {
+                        const uint32_t mid = rowBands[b].Y1 + 1U + (gap >> 1U);
+                        rowInteriorGutter[mid] = 1U;
+                        rowBandOf[mid] = -1;
+                        rowVDomLo[mid] = mid;
+                        rowVDomHi[mid] = mid;
+                    }
+                }
+            }
+        } else if (!rowBands.empty()) {
+            rowBands[0].DomLo = 0U;
+            rowBands[0].DomHi = height - 1U;
+            for (uint32_t ry = 0U; ry < height; ++ry) {
+                rowBandOf[ry] = 0;
+                rowVDomLo[ry] = 0U;
+                rowVDomHi[ry] = height - 1U;
+            }
+        }
+        // Segment horizontal glyph spans inside each row band.
+        std::vector<uint8_t> colNonZero(width, 0U);
+        for (size_t b = 0U; b < rowBands.size(); ++b) {
+            RowBand& band = rowBands[b];
+            std::fill(colNonZero.begin(), colNonZero.end(), 0U);
+            for (uint32_t ry = band.Y0; ry <= band.Y1; ++ry) {
+                const uint8_t* r = src + static_cast<size_t>(ry) * width;
+                for (uint32_t x = 0U; x < width; ++x) {
+                    if (r[x] != 0U) {
+                        colNonZero[x] = 1U;
+                    }
+                }
+            }
+            struct Span {
+                uint32_t X0 = 0U;
+                uint32_t X1 = 0U;
+            };
+            std::vector<Span> spans;
+            uint32_t x = 0U;
+            while (x < width) {
+                while (x < width && colNonZero[x] == 0U) {
+                    ++x;
+                }
+                if (x >= width) {
+                    break;
+                }
+                const uint32_t x0 = x;
+                while (x + 1U < width && colNonZero[x + 1U] != 0U) {
+                    ++x;
+                }
+                spans.push_back({x0, x});
+                ++x;
+            }
+            if (spans.size() >= 2U) {
+                band.HasColGutters = true;
+                anyColGutterClamp = true;
+                band.ColInteriorGutter.assign(width, 0U);
+                band.ColDomLo.assign(width, 0U);
+                band.ColDomHi.assign(width, width - 1U);
+                for (size_t s = 0U; s < spans.size(); ++s) {
+                    uint32_t domLo = 0U;
+                    if (s > 0U) {
+                        const uint32_t gap = spans[s].X0 - spans[s - 1U].X1 - 1U;
+                        domLo = spans[s].X0 - (gap >> 1U);
+                    }
+                    uint32_t domHi = width - 1U;
+                    if (s + 1U < spans.size()) {
+                        const uint32_t gap = spans[s + 1U].X0 - spans[s].X1 - 1U;
+                        domHi = spans[s].X1 + (gap >> 1U);
+                    }
+                    for (uint32_t cx = domLo; cx <= domHi; ++cx) {
+                        band.ColDomLo[cx] = domLo;
+                        band.ColDomHi[cx] = domHi;
+                    }
+                    if (s + 1U < spans.size()) {
+                        const uint32_t gap = spans[s + 1U].X0 - spans[s].X1 - 1U;
+                        if ((gap & 1U) != 0U) {
+                            const uint32_t mid = spans[s].X1 + 1U + (gap >> 1U);
+                            band.ColInteriorGutter[mid] = 1U;
+                            band.ColDomLo[mid] = mid;
+                            band.ColDomHi[mid] = mid;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     const size_t nativeCount = static_cast<size_t>(width) * height;
@@ -775,21 +928,43 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     const float gradEdge1 = worldMode ? 0.50F : 0.40F;
 
     for (uint32_t y = 0U; y < height; ++y) {
-        const uint32_t ym1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) - 1, ih, wrapT));
-        const uint32_t yp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) + 1, ih, wrapT));
-        if (rowZero[ym1] != 0U && rowZero[y] != 0U && rowZero[yp1] != 0U) {
+        if (useRowGutterClamp && rowInteriorGutter[y] != 0U) {
             continue;
         }
-        const uint8_t* rM = src + static_cast<size_t>(ym1) * width;
+        const uint32_t ym1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) - 1, ih, wrapT));
+        const uint32_t yp1 = static_cast<uint32_t>(WrapCoord(static_cast<int32_t>(y) + 1, ih, wrapT));
+        const bool maskTop = useRowGutterClamp && (ym1 < rowVDomLo[y] || ym1 > rowVDomHi[y]);
+        const bool maskBot = useRowGutterClamp && (yp1 < rowVDomLo[y] || yp1 > rowVDomHi[y]);
+        if ((maskTop || rowZero[ym1] != 0U) && rowZero[y] != 0U && (maskBot || rowZero[yp1] != 0U)) {
+            continue;
+        }
+        const uint8_t* rM = maskTop ? nullptr : (src + static_cast<size_t>(ym1) * width);
         const uint8_t* rC = src + static_cast<size_t>(y) * width;
-        const uint8_t* rP = src + static_cast<size_t>(yp1) * width;
+        const uint8_t* rP = maskBot ? nullptr : (src + static_cast<size_t>(yp1) * width);
         const size_t rowOff = static_cast<size_t>(y) * width;
+        const RowBand* colBand =
+            (anyColGutterClamp && rowBandOf[y] >= 0 && rowBands[static_cast<size_t>(rowBandOf[y])].HasColGutters)
+                ? &rowBands[static_cast<size_t>(rowBandOf[y])]
+                : nullptr;
         for (uint32_t x = 0U; x < width; ++x) {
+            if (colBand != nullptr && colBand->ColInteriorGutter[x] != 0U) {
+                continue;
+            }
             const uint32_t xm1 = (x > 0U) ? (x - 1U) : static_cast<uint32_t>(WrapCoord(-1, iw, wrapS));
             const uint32_t xp1 = (x + 1U < width) ? (x + 1U) : static_cast<uint32_t>(WrapCoord(iw, iw, wrapS));
-            const uint8_t p00 = rM[xm1], p01 = rM[x], p02 = rM[xp1];
-            const uint8_t p10 = rC[xm1], p11 = rC[x], p12 = rC[xp1];
-            const uint8_t p20 = rP[xm1], p21 = rP[x], p22 = rP[xp1];
+            const bool maskL =
+                colBand != nullptr && (xm1 < colBand->ColDomLo[x] || xm1 > colBand->ColDomHi[x]);
+            const bool maskR =
+                colBand != nullptr && (xp1 < colBand->ColDomLo[x] || xp1 > colBand->ColDomHi[x]);
+            const uint8_t p00 = (rM != nullptr && !maskL) ? rM[xm1] : 0U;
+            const uint8_t p01 = (rM != nullptr) ? rM[x] : 0U;
+            const uint8_t p02 = (rM != nullptr && !maskR) ? rM[xp1] : 0U;
+            const uint8_t p10 = !maskL ? rC[xm1] : 0U;
+            const uint8_t p11 = rC[x];
+            const uint8_t p12 = !maskR ? rC[xp1] : 0U;
+            const uint8_t p20 = (rP != nullptr && !maskL) ? rP[xm1] : 0U;
+            const uint8_t p21 = (rP != nullptr) ? rP[x] : 0U;
+            const uint8_t p22 = (rP != nullptr && !maskR) ? rP[xp1] : 0U;
             const uint8_t mn = std::min({p00, p01, p02, p10, p11, p12, p20, p21, p22});
             const uint8_t mx = std::max({p00, p01, p02, p10, p11, p12, p20, p21, p22});
             localMinMap[rowOff + x] = mn;
@@ -830,6 +1005,7 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     std::vector<uint16_t> zeroVRow(outW, 0U);
     std::array<std::vector<int16_t>, 4> hRing;
     std::array<bool, 4> hZero{true, true, true, true};
+    std::array<uint32_t, 4> hSrcY{0U, 0U, 0U, 0U};
     for (auto& r : hRing) {
         r.resize(outW);
     }
@@ -846,30 +1022,95 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
 
     const auto computeHRow = [&](int32_t sy, uint32_t slot) noexcept {
         const uint32_t ry = static_cast<uint32_t>(WrapCoord(sy, ih, wrapT));
+        hSrcY[slot] = ry;
         if (rowZero[ry] != 0U) {
             hZero[slot] = true;
             return;
         }
         hZero[slot] = false;
-        FillPaddedRow(src + static_cast<size_t>(ry) * width, width, wrapS, paddedSrc.data());
+        const uint8_t* srcRow = src + static_cast<size_t>(ry) * width;
+        FillPaddedRow(srcRow, width, wrapS, paddedSrc.data());
         if (scale == 4U) {
             MitchellHorizRow4x(paddedSrc.data(), width, hRing[slot].data());
         } else {
             MitchellHorizRow2x(paddedSrc.data(), width, hRing[slot].data());
         }
+        if (anyColGutterClamp && rowBandOf[ry] >= 0) {
+            const RowBand& band = rowBands[static_cast<size_t>(rowBandOf[ry])];
+            if (band.HasColGutters) {
+                int16_t* hDst = hRing[slot].data();
+                const auto evalTap = [&](int32_t tx, uint32_t domLo, uint32_t domHi) noexcept -> int32_t {
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp<int32_t>(tx, 0, iw - 1));
+                    if (clamped < domLo || clamped > domHi) {
+                        return 0;
+                    }
+                    return static_cast<int32_t>(srcRow[clamped]);
+                };
+                for (uint32_t x = 0U; x < width; ++x) {
+                    if (band.ColInteriorGutter[x] != 0U) {
+                        std::memset(hDst + x * scale, 0, scale * sizeof(int16_t));
+                        continue;
+                    }
+                    const uint32_t domLo = band.ColDomLo[x];
+                    const uint32_t domHi = band.ColDomHi[x];
+                    const bool nearLeft = (domLo > 0U && x < domLo + 2U);
+                    const bool nearRight = (domHi + 1U < width && x + 2U > domHi);
+                    if (!nearLeft && !nearRight) {
+                        continue;
+                    }
+                    const int32_t ix = static_cast<int32_t>(x);
+                    const int32_t p0 = evalTap(ix - 2, domLo, domHi);
+                    const int32_t p1 = evalTap(ix - 1, domLo, domHi);
+                    const int32_t p2 = static_cast<int32_t>(srcRow[x]);
+                    const int32_t p3 = evalTap(ix + 1, domLo, domHi);
+                    const int32_t p4 = evalTap(ix + 2, domLo, domHi);
+                    if (scale == 4U) {
+                        hDst[x * 4U + 0U] = static_cast<int16_t>(
+                            (p0 * kMitchell4xM375[0] + p1 * kMitchell4xM375[1] + p2 * kMitchell4xM375[2] +
+                             p3 * kMitchell4xM375[3] + 512) >> 10);
+                        hDst[x * 4U + 1U] = static_cast<int16_t>(
+                            (p0 * kMitchell4xM125[0] + p1 * kMitchell4xM125[1] + p2 * kMitchell4xM125[2] +
+                             p3 * kMitchell4xM125[3] + 512) >> 10);
+                        hDst[x * 4U + 2U] = static_cast<int16_t>(
+                            (p1 * kMitchell4xP125[0] + p2 * kMitchell4xP125[1] + p3 * kMitchell4xP125[2] +
+                             p4 * kMitchell4xP125[3] + 512) >> 10);
+                        hDst[x * 4U + 3U] = static_cast<int16_t>(
+                            (p1 * kMitchell4xP375[0] + p2 * kMitchell4xP375[1] + p3 * kMitchell4xP375[2] +
+                             p4 * kMitchell4xP375[3] + 512) >> 10);
+                    } else {
+                        hDst[x * 2U + 0U] = static_cast<int16_t>(
+                            (p0 * kMitchell2xM250[0] + p1 * kMitchell2xM250[1] + p2 * kMitchell2xM250[2] +
+                             p3 * kMitchell2xM250[3] + 512) >> 10);
+                        hDst[x * 2U + 1U] = static_cast<int16_t>(
+                            (p1 * kMitchell2xP250[0] + p2 * kMitchell2xP250[1] + p3 * kMitchell2xP250[2] +
+                             p4 * kMitchell2xP250[3] + 512) >> 10);
+                    }
+                }
+            }
+        }
     };
 
-    const auto computeVRow = [&](uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    const auto computeVRow = [&](uint32_t ownerY, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
                                  const std::array<int16_t, 4>& w, uint32_t vSlot) noexcept {
-        if (hZero[s0] && hZero[s1] && hZero[s2] && hZero[s3]) {
+        if (useRowGutterClamp && rowInteriorGutter[ownerY] != 0U) {
+            vZero[vSlot] = true;
+            return;
+        }
+        const uint32_t vLo = rowVDomLo[ownerY];
+        const uint32_t vHi = rowVDomHi[ownerY];
+        const bool z0 = hZero[s0] || (useRowGutterClamp && (hSrcY[s0] < vLo || hSrcY[s0] > vHi));
+        const bool z1 = hZero[s1] || (useRowGutterClamp && (hSrcY[s1] < vLo || hSrcY[s1] > vHi));
+        const bool z2 = hZero[s2] || (useRowGutterClamp && (hSrcY[s2] < vLo || hSrcY[s2] > vHi));
+        const bool z3 = hZero[s3] || (useRowGutterClamp && (hSrcY[s3] < vLo || hSrcY[s3] > vHi));
+        if (z0 && z1 && z2 && z3) {
             vZero[vSlot] = true;
             return;
         }
         vZero[vSlot] = false;
-        MitchellVertRow(hZero[s0] ? zeroHRow.data() : hRing[s0].data(),
-                        hZero[s1] ? zeroHRow.data() : hRing[s1].data(),
-                        hZero[s2] ? zeroHRow.data() : hRing[s2].data(),
-                        hZero[s3] ? zeroHRow.data() : hRing[s3].data(), w, vRing[vSlot].data(), outW);
+        MitchellVertRow(z0 ? zeroHRow.data() : hRing[s0].data(),
+                        z1 ? zeroHRow.data() : hRing[s1].data(),
+                        z2 ? zeroHRow.data() : hRing[s2].data(),
+                        z3 ? zeroHRow.data() : hRing[s3].data(), w, vRing[vSlot].data(), outW);
     };
 
     const float invConfDenom = (scale == 4U) ? (1.0F / (64.0F * 255.0F)) : (1.0F / (16.0F * 255.0F));
@@ -878,7 +1119,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     const auto emitOutputRow = [&](uint32_t oy, const uint16_t* vM, bool zM, const uint16_t* vC, bool zC,
                                    const uint16_t* vP, bool zP) noexcept {
         uint8_t* outRow = dst + static_cast<size_t>(oy) * outW;
-        if (zM && zC && zP) {
+        const uint32_t ownerSy = (scale == 4U) ? (oy >> 2U) : (oy >> 1U);
+        if ((zM && zC && zP) || (useRowGutterClamp && rowInteriorGutter[ownerSy] != 0U)) {
             std::memset(outRow, 0, outW);
             if (mip1Dst != nullptr && (oy & 1U) == 1U) {
                 uint8_t* mipRow = mip1Dst + static_cast<size_t>(oy >> 1U) * mip1W;
@@ -894,6 +1136,16 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         if (zM) vM = zeroVRow.data();
         if (zC) vC = zeroVRow.data();
         if (zP) vP = zeroVRow.data();
+        if (useRowGutterClamp) {
+            const uint32_t vDomLo = rowVDomLo[ownerSy];
+            const uint32_t vDomHi = rowVDomHi[ownerSy];
+            if (oy > 0U && (((oy - 1U) / scale) < vDomLo)) {
+                vM = zeroVRow.data();
+            }
+            if (oy + 1U < outH && (((oy + 1U) / scale) > vDomHi)) {
+                vP = zeroVRow.data();
+            }
+        }
 
         uint32_t ny0 = 0U, ny1 = 0U, wy0 = 0U, wy1 = 0U;
         if (scale == 4U) {
@@ -934,6 +1186,12 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                 wy1 = 1U;
             }
         }
+        if (useRowGutterClamp) {
+            const uint32_t vDomLo = rowVDomLo[ownerSy];
+            const uint32_t vDomHi = rowVDomHi[ownerSy];
+            ny0 = std::clamp(ny0, vDomLo, vDomHi);
+            ny1 = std::clamp(ny1, vDomLo, vDomHi);
+        }
 
         const uint8_t* ec0 = edgeConf.data() + static_cast<size_t>(ny0) * width;
         const uint8_t* ec1 = edgeConf.data() + static_cast<size_t>(ny1) * width;
@@ -942,19 +1200,33 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         const uint8_t* mx0 = localMaxMap.data() + static_cast<size_t>(ny0) * width;
         const uint8_t* mx1 = localMaxMap.data() + static_cast<size_t>(ny1) * width;
 
-        const auto evalSdfPixel = [&](uint32_t ox, float conf, float loClamp, float hiClamp) noexcept {
+        const RowBand* outColBand =
+            (anyColGutterClamp && rowBandOf[ownerSy] >= 0 &&
+             rowBands[static_cast<size_t>(rowBandOf[ownerSy])].HasColGutters)
+                ? &rowBands[static_cast<size_t>(rowBandOf[ownerSy])]
+                : nullptr;
+
+        const auto evalSdfPixel = [&](uint32_t ox, float conf, float loClamp, float hiClamp,
+                                      uint32_t oxDomLo, uint32_t oxDomHi) noexcept {
             const uint16_t cVal = vC[ox];
             if (conf <= 0.0F) {
                 outRow[ox] = static_cast<uint8_t>((cVal + 8U) >> 4U);
                 return;
             }
+            const bool maskOxM1 = (ox == oxDomLo && oxDomLo > 0U);
+            const bool maskOxP1 = (ox == oxDomHi && oxDomHi + 1U < outW);
             const uint32_t oxM1 = (ox > 0U) ? (ox - 1U) : static_cast<uint32_t>(WrapCoord(-1, iOutW, wrapS));
             const uint32_t oxP1 =
                 (ox + 1U < outW) ? (ox + 1U) : static_cast<uint32_t>(WrapCoord(iOutW, iOutW, wrapS));
-            const int32_t igx = (static_cast<int32_t>(vM[oxP1]) + 2 * vC[oxP1] + vP[oxP1]) -
-                                (static_cast<int32_t>(vM[oxM1]) + 2 * vC[oxM1] + vP[oxM1]);
-            const int32_t igy = (static_cast<int32_t>(vP[oxM1]) + 2 * vP[ox] + vP[oxP1]) -
-                                (static_cast<int32_t>(vM[oxM1]) + 2 * vM[ox] + vM[oxP1]);
+            const int32_t mL = maskOxM1 ? 0 : static_cast<int32_t>(vM[oxM1]);
+            const int32_t cL = maskOxM1 ? 0 : static_cast<int32_t>(vC[oxM1]);
+            const int32_t pL = maskOxM1 ? 0 : static_cast<int32_t>(vP[oxM1]);
+            const int32_t mR = maskOxP1 ? 0 : static_cast<int32_t>(vM[oxP1]);
+            const int32_t cR = maskOxP1 ? 0 : static_cast<int32_t>(vC[oxP1]);
+            const int32_t pR = maskOxP1 ? 0 : static_cast<int32_t>(vP[oxP1]);
+            const int32_t igx = (mR + 2 * cR + pR) - (mL + 2 * cL + pL);
+            const int32_t igy = (pL + 2 * static_cast<int32_t>(vP[ox]) + pR) -
+                                (mL + 2 * static_cast<int32_t>(vM[ox]) + mR);
             const float f = static_cast<float>(cVal) * kInv4080;
             const float gradMag = std::sqrt(static_cast<float>(igx * igx + igy * igy)) * kInvGradQ4;
             const float d = (f - 0.5F) / std::max(gradMag, 0.11F);
@@ -967,8 +1239,22 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         };
 
         for (uint32_t sx = 0U; sx < width; ++sx) {
-            const uint32_t nxL = (sx > 0U) ? (sx - 1U) : static_cast<uint32_t>(WrapCoord(-1, iw, wrapS));
-            const uint32_t nxR = (sx + 1U < width) ? (sx + 1U) : static_cast<uint32_t>(WrapCoord(iw, iw, wrapS));
+            if (outColBand != nullptr && outColBand->ColInteriorGutter[sx] != 0U) {
+                std::memset(outRow + sx * scale, 0, scale);
+                continue;
+            }
+            uint32_t nxL = (sx > 0U) ? (sx - 1U) : static_cast<uint32_t>(WrapCoord(-1, iw, wrapS));
+            uint32_t nxR = (sx + 1U < width) ? (sx + 1U) : static_cast<uint32_t>(WrapCoord(iw, iw, wrapS));
+            uint32_t oxDomLo = 0U;
+            uint32_t oxDomHi = outW - 1U;
+            if (outColBand != nullptr) {
+                const uint32_t cLo = outColBand->ColDomLo[sx];
+                const uint32_t cHi = outColBand->ColDomHi[sx];
+                nxL = std::clamp(nxL, cLo, cHi);
+                nxR = std::clamp(nxR, cLo, cHi);
+                oxDomLo = cLo * scale;
+                oxDomHi = (cHi + 1U) * scale - 1U;
+            }
             if (scale == 4U) {
                 const uint32_t oxBase = sx * 4U;
                 // Left half (subX = 0, 1): bilinear between nxL and sx.
@@ -984,8 +1270,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                             static_cast<float>(wy0 * (3U * e00 + 5U * e10) + wy1 * (3U * e01 + 5U * e11)) * invConfDenom;
                         const float c1 =
                             static_cast<float>(wy0 * (1U * e00 + 7U * e10) + wy1 * (1U * e01 + 7U * e11)) * invConfDenom;
-                        evalSdfPixel(oxBase + 0U, c0, loC, hiC);
-                        evalSdfPixel(oxBase + 1U, c1, loC, hiC);
+                        evalSdfPixel(oxBase + 0U, c0, loC, hiC, oxDomLo, oxDomHi);
+                        evalSdfPixel(oxBase + 1U, c1, loC, hiC, oxDomLo, oxDomHi);
                     }
                 }
                 // Right half (subX = 2, 3): bilinear between sx and nxR.
@@ -1001,8 +1287,8 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                             static_cast<float>(wy0 * (7U * e00 + 1U * e10) + wy1 * (7U * e01 + 1U * e11)) * invConfDenom;
                         const float c3 =
                             static_cast<float>(wy0 * (5U * e00 + 3U * e10) + wy1 * (5U * e01 + 3U * e11)) * invConfDenom;
-                        evalSdfPixel(oxBase + 2U, c2, loC, hiC);
-                        evalSdfPixel(oxBase + 3U, c3, loC, hiC);
+                        evalSdfPixel(oxBase + 2U, c2, loC, hiC, oxDomLo, oxDomHi);
+                        evalSdfPixel(oxBase + 3U, c3, loC, hiC, oxDomLo, oxDomHi);
                     }
                 }
             } else {
@@ -1017,7 +1303,7 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                         const float hiC = static_cast<float>(std::max({mx0[nxL], mx0[sx], mx1[nxL], mx1[sx]})) * kInv255;
                         const float c0 =
                             static_cast<float>(wy0 * (1U * e00 + 3U * e10) + wy1 * (1U * e01 + 3U * e11)) * invConfDenom;
-                        evalSdfPixel(oxBase + 0U, c0, loC, hiC);
+                        evalSdfPixel(oxBase + 0U, c0, loC, hiC, oxDomLo, oxDomHi);
                     }
                 }
                 // Right subpixel (subX = 1): bilinear between sx (3) and nxR (1).
@@ -1030,7 +1316,7 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
                         const float hiC = static_cast<float>(std::max({mx0[sx], mx0[nxR], mx1[sx], mx1[nxR]})) * kInv255;
                         const float c1 =
                             static_cast<float>(wy0 * (3U * e00 + 1U * e10) + wy1 * (3U * e01 + 1U * e11)) * invConfDenom;
-                        evalSdfPixel(oxBase + 1U, c1, loC, hiC);
+                        evalSdfPixel(oxBase + 1U, c1, loC, hiC, oxDomLo, oxDomHi);
                     }
                 }
             }
@@ -1078,7 +1364,7 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
     // When wrapT == Repeat, row -1 (which equals outH - 1) uses the exact same
     // H-rows {-2, -1, 0, 1} == {h-2, h-1, 0, 1} mod h with the last positive phase.
     if (wrapRepeatT) {
-        computeVRow(0U, 1U, 2U, 3U, scale == 4U ? kMitchell4xP375 : kMitchell2xP250, 2U);
+        computeVRow(height - 1U, 0U, 1U, 2U, 3U, scale == 4U ? kMitchell4xP375 : kMitchell2xP250, 2U);
     }
 
     for (uint32_t y = 0U; y < height; ++y) {
@@ -1088,21 +1374,21 @@ inline void UpscaleScalarContour(const uint8_t* src, uint32_t width, uint32_t he
         const uint32_t sP1 = (y + 3U) & 3U;
         if (scale == 4U) {
             const uint32_t oy0 = y * 4U;
-            computeVRow(sM2, sM1, s0, sP1, kMitchell4xM375, oy0 % 3U);
+            computeVRow(y, sM2, sM1, s0, sP1, kMitchell4xM375, oy0 % 3U);
             pushVRow(oy0);
-            computeVRow(sM2, sM1, s0, sP1, kMitchell4xM125, (oy0 + 1U) % 3U);
+            computeVRow(y, sM2, sM1, s0, sP1, kMitchell4xM125, (oy0 + 1U) % 3U);
             pushVRow(oy0 + 1U);
             computeHRow(static_cast<int32_t>(y) + 2, sM2);
-            computeVRow(sM1, s0, sP1, sM2, kMitchell4xP125, (oy0 + 2U) % 3U);
+            computeVRow(y, sM1, s0, sP1, sM2, kMitchell4xP125, (oy0 + 2U) % 3U);
             pushVRow(oy0 + 2U);
-            computeVRow(sM1, s0, sP1, sM2, kMitchell4xP375, (oy0 + 3U) % 3U);
+            computeVRow(y, sM1, s0, sP1, sM2, kMitchell4xP375, (oy0 + 3U) % 3U);
             pushVRow(oy0 + 3U);
         } else {
             const uint32_t oy0 = y * 2U;
-            computeVRow(sM2, sM1, s0, sP1, kMitchell2xM250, oy0 % 3U);
+            computeVRow(y, sM2, sM1, s0, sP1, kMitchell2xM250, oy0 % 3U);
             pushVRow(oy0);
             computeHRow(static_cast<int32_t>(y) + 2, sM2);
-            computeVRow(sM1, s0, sP1, sM2, kMitchell2xP250, (oy0 + 1U) % 3U);
+            computeVRow(y, sM1, s0, sP1, sM2, kMitchell2xP250, (oy0 + 1U) % 3U);
             pushVRow(oy0 + 1U);
         }
     }

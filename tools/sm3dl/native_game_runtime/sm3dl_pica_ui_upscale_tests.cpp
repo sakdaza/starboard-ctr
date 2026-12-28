@@ -952,6 +952,103 @@ int main() {
               "4x 512x1024 R8Alpha font retains Mip1 under the 12 MiB single-channel mip budget");
     }
 
+    // 20. Cross-glyph gutter clamping in UpscaleScalarContour: closely packed
+    //     font glyphs separated by a 1-texel empty horizontal or vertical gutter
+    //     must NEVER bleed into the gutter or into neighboring glyphs at 2x or 4x.
+    {
+        constexpr uint32_t kW = 24U;
+        constexpr uint32_t kH = 24U;
+        // 2x2 glyph grid with 1-texel empty gutters at col x=11 and row y=11:
+        //   TL glyph: [3..10] x [3..10]
+        //   TR glyph: [12..19] x [3..10]
+        //   BL glyph: [3..10] x [12..19]
+        //   BR glyph: [12..19] x [12..19]
+        const auto buildAtlas = [&](uint8_t tlVal, uint8_t neighborVal, bool twoZone, bool altNeighborShape) {
+            auto rgba = MakeRgba(kW, kH, 0U, 0U, 0U, 0U);
+            const auto paintGlyph = [&](uint32_t x0, uint32_t y0, uint8_t val, bool hollow) {
+                for (uint32_t y = y0; y < y0 + 8U; ++y) {
+                    for (uint32_t x = x0; x < x0 + 8U; ++x) {
+                        if (hollow && x >= x0 + 2U && x < x0 + 6U && y >= y0 + 2U && y < y0 + 6U) {
+                            continue;
+                        }
+                        uint8_t a = val;
+                        if (twoZone && val != 0U) {
+                            const bool core = (x >= x0 + 2U && x < x0 + 6U && y >= y0 + 2U && y < y0 + 6U);
+                            a = core ? 255U : 136U;
+                        }
+                        const size_t idx = (static_cast<size_t>(y) * kW + x) * 4U;
+                        rgba[idx + 0U] = a;
+                        rgba[idx + 1U] = a;
+                        rgba[idx + 2U] = a;
+                        rgba[idx + 3U] = a;
+                    }
+                }
+            };
+            paintGlyph(3U, 3U, tlVal, false);
+            paintGlyph(12U, 3U, neighborVal, altNeighborShape);
+            paintGlyph(3U, 12U, neighborVal, altNeighborShape);
+            paintGlyph(12U, 12U, neighborVal, altNeighborShape);
+            return rgba;
+        };
+
+        for (const uint32_t scale : {2U, 4U}) {
+            // Test standard 1-zone A4 (11), 2-zone bordered A4 (11), and LA4 (9).
+            for (const int variant : {0, 1, 2}) {
+                const uint8_t fmt = (variant == 2) ? 9U : 11U;
+                const bool twoZone = (variant == 1);
+                const auto atlasFull = buildAtlas(255U, 255U, twoZone, false);
+                const auto atlasAltNeighbors = buildAtlas(255U, twoZone ? 255U : 68U, twoZone, true);
+                PicaUiUpscaleResult resFull;
+                PicaUiUpscaleResult resAlt;
+                Check(UpscalePicaUiForFormat(atlasFull, fmt, kW, kH, scale, PicaUiWrapMode::Clamp,
+                                             PicaUiWrapMode::Clamp, resFull, PicaUiUpscaleMode::Ui) &&
+                          UpscalePicaUiForFormat(atlasAltNeighbors, fmt, kW, kH, scale, PicaUiWrapMode::Clamp,
+                                                 PicaUiWrapMode::Clamp, resAlt, PicaUiUpscaleMode::Ui),
+                      "gutter-clamped font atlas upscale succeeds");
+                const uint32_t outW = kW * scale;
+                const uint32_t outH = kH * scale;
+                const auto readAlpha = [&](const PicaUiUpscaleResult& r, uint32_t ox, uint32_t oy) -> uint8_t {
+                    if (r.Format == PicaUiUpscaleFormat::R8Alpha) {
+                        return r.CompactPixels[static_cast<size_t>(oy) * outW + ox];
+                    }
+                    return r.CompactPixels[(static_cast<size_t>(oy) * outW + ox) * 2U + 1U];
+                };
+                // 1) Every pixel inside the 1-texel vertical gutter (row y=11) and
+                //    horizontal gutter (col x=11) must be strictly 0!
+                uint32_t gutterNonZero = 0U;
+                for (uint32_t oy = 11U * scale; oy < 12U * scale; ++oy) {
+                    for (uint32_t ox = 0U; ox < outW; ++ox) {
+                        if (readAlpha(resFull, ox, oy) != 0U) {
+                            ++gutterNonZero;
+                        }
+                    }
+                }
+                for (uint32_t oy = 0U; oy < outH; ++oy) {
+                    for (uint32_t ox = 11U * scale; ox < 12U * scale; ++ox) {
+                        if (readAlpha(resFull, ox, oy) != 0U) {
+                            ++gutterNonZero;
+                        }
+                    }
+                }
+                Check(gutterNonZero == 0U,
+                      "1-texel horizontal and vertical font gutters remain strictly zero (zero cross-glyph bleed)");
+
+                // 2) Top-left glyph pixels [3..10] x [3..10] must be bit-identical
+                //    regardless of what neighboring glyphs sit across the 1-texel gutter!
+                uint32_t crossGlyphDiffs = 0U;
+                for (uint32_t oy = 3U * scale; oy < 11U * scale; ++oy) {
+                    for (uint32_t ox = 3U * scale; ox < 11U * scale; ++ox) {
+                        if (readAlpha(resFull, ox, oy) != readAlpha(resAlt, ox, oy)) {
+                            ++crossGlyphDiffs;
+                        }
+                    }
+                }
+                Check(crossGlyphDiffs == 0U,
+                      "glyph upscaling is bit-exact invariant to neighboring glyphs across a 1-texel gutter");
+            }
+        }
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "sm3dl_pica_ui_upscale_tests: %d failure(s)\n", gFailures);
         return 1;

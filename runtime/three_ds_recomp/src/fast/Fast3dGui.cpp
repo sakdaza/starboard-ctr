@@ -673,6 +673,33 @@ std::shared_ptr<ImDrawData> CloneImGuiDrawData(const ImDrawData* source) {
     return copy;
 }
 
+// Scales cloned ImGui draw lists inward into the centered TV overscan safe area
+// for non-Deko3D backends when Screen size < 100%. No-op at 100%.
+void ApplyDisplaySafeAreaToImGuiDrawData(ImDrawData* data, uint8_t screenScalePercent) {
+    if (data == nullptr || screenScalePercent >= 100U ||
+        !(data->DisplaySize.x > 0.0F) || !(data->DisplaySize.y > 0.0F)) {
+        return;
+    }
+    const float scale = static_cast<float>(Deko3d::ClampDisplayScreenScalePercent(screenScalePercent)) * 0.01F;
+    const float offX = data->DisplayPos.x + data->DisplaySize.x * (1.0F - scale) * 0.5F;
+    const float offY = data->DisplayPos.y + data->DisplaySize.y * (1.0F - scale) * 0.5F;
+    const float baseX = data->DisplayPos.x;
+    const float baseY = data->DisplayPos.y;
+    for (ImDrawList* list : data->CmdLists) {
+        if (list == nullptr) continue;
+        for (ImDrawVert& v : list->VtxBuffer) {
+            v.pos.x = offX + (v.pos.x - baseX) * scale;
+            v.pos.y = offY + (v.pos.y - baseY) * scale;
+        }
+        for (ImDrawCmd& cmd : list->CmdBuffer) {
+            cmd.ClipRect.x = offX + (cmd.ClipRect.x - baseX) * scale;
+            cmd.ClipRect.y = offY + (cmd.ClipRect.y - baseY) * scale;
+            cmd.ClipRect.z = offX + (cmd.ClipRect.z - baseX) * scale;
+            cmd.ClipRect.w = offY + (cmd.ClipRect.w - baseY) * scale;
+        }
+    }
+}
+
 // Render thread only: what drew the overlay in the frame being rendered, kept
 // so an extra frame presented from the same game pass (the in-between
 // picture of config/fps60_pair) shows the overlay too.
@@ -841,21 +868,33 @@ void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
         case WindowBackend::FAST3D_SDL_OPENGL:
             if (OpenGlContextCurrent()) {
                 FlushDeferredWindowClear();
-                ImGui_ImplOpenGL3_RenderDrawData(data);
-                // Desktop: the in-between picture of the same pass shows the
-                // overlay too, as with the render worker and deko3d (button
-                // hints blinked in every other picture of Linux flicker runs).
-                if (data != nullptr && data->TotalVtxCount > 0) {
-                    gDeferredGuiReplay = [copy = CloneImGuiDrawData(data)] {
-                        ImGui_ImplOpenGL3_RenderDrawData(copy.get());
+                const uint8_t screenScale = Deko3d::DisplayScreenScalePercent();
+                if (screenScale < 100U && data != nullptr && data->TotalVtxCount > 0) {
+                    auto scaled = CloneImGuiDrawData(data);
+                    ApplyDisplaySafeAreaToImGuiDrawData(scaled.get(), screenScale);
+                    ImGui_ImplOpenGL3_RenderDrawData(scaled.get());
+                    gDeferredGuiReplay = [scaled = std::move(scaled)] {
+                        ImGui_ImplOpenGL3_RenderDrawData(scaled.get());
                     };
+                } else {
+                    ImGui_ImplOpenGL3_RenderDrawData(data);
+                    // Desktop: the in-between picture of the same pass shows the
+                    // overlay too, as with the render worker and deko3d (button
+                    // hints blinked in every other picture of Linux flicker runs).
+                    if (data != nullptr && data->TotalVtxCount > 0) {
+                        gDeferredGuiReplay = [copy = CloneImGuiDrawData(data)] {
+                            ImGui_ImplOpenGL3_RenderDrawData(copy.get());
+                        };
+                    }
                 }
             } else if (mRendererRouting.Deferred && data != nullptr && data->TotalVtxCount > 0) {
                 // Render worker (Switch): the copy is drawn where the context
                 // is current, in renderer order (before the swap). Only frames
                 // that draw something (config/fps_counter, an open window) pay
                 // for it; the backend's device objects are made there once.
-                std::function<void()> draw = [copy = CloneImGuiDrawData(data)] {
+                auto copy = CloneImGuiDrawData(data);
+                ApplyDisplaySafeAreaToImGuiDrawData(copy.get(), Deko3d::DisplayScreenScalePercent());
+                std::function<void()> draw = [copy = std::move(copy)] {
                     FlushDeferredWindowClear();
                     ImGui_ImplOpenGL3_NewFrame();
                     ImGui_ImplOpenGL3_RenderDrawData(copy.get());
