@@ -2336,8 +2336,10 @@ TEST_F(Sm3dlAzaharTexturePackTest, SameHashInVariantSubfolderDoesNotShadowShallo
     const std::vector<uint8_t> native(8U * 8U * 4U, 0x4BU);
     const uint64_t hash = AzaharCityHash64(native);
     const std::string pngName = MakeAzaharTextureFilename(8U, 8U, hash, 0U, 0U);
-    WriteAzaharTexturePng(ui / pngName, 16U, 16U, std::vector<uint8_t>(16U * 16U * 4U, 0x20U));
-    WriteAzaharTexturePng(german / pngName, 32U, 32U, std::vector<uint8_t>(32U * 32U * 4U, 0xC0U));
+    std::vector<uint8_t> uiPx(16U * 16U * 4U, 0x20U);
+    std::vector<uint8_t> germanPx(16U * 16U * 4U, 0xC0U);
+    WriteAzaharTexturePng(ui / pngName, 16U, 16U, uiPx);
+    WriteAzaharTexturePng(german / pngName, 16U, 16U, germanPx);
 
     AzaharTexturePackRuntime runtime;
     runtime.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = packRoot});
@@ -2347,6 +2349,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, SameHashInVariantSubfolderDoesNotShadowShallo
     ASSERT_NE(repl, nullptr);
     EXPECT_EQ(repl->Width, 16U);
     EXPECT_EQ(repl->Height, 16U);
+    EXPECT_EQ(*repl->Rgba8, uiPx);
     EXPECT_EQ(repl->SourcePath.filename().string(), pngName);
     EXPECT_EQ(repl->SourcePath.parent_path().filename().string(), "UI");
 }
@@ -2695,12 +2698,15 @@ TEST_F(Sm3dlAzaharTexturePackTest, UiTextureRequestsDecodeWithBleedAndUpgradeCac
     EXPECT_EQ(ui.Replacement->MipLevelCount(), 3U);
     EXPECT_EQ(ui.Replacement->CompactExtraMips, nullptr);
 
-    // A world request that already shows the UI decode stays Unchanged.
+    // With GenerateMipmaps=true, a world request does not share the UI cache slot
+    // via allowUiCacheForWorld, so LoadedSourceId re-returns Ready with the cached
+    // replacement (which already carries 3 mips) and a fresh world request reuses it.
     const auto again = runtime.ResolveOrQueue({
         .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
         .NativeBytes = nativeBytes, .LoadedSourceId = ui.Replacement->SourceId,
     });
-    EXPECT_EQ(again.State, AzaharTextureResolveState::Unchanged);
+    ASSERT_EQ(again.State, AzaharTextureResolveState::Ready);
+    EXPECT_EQ(again.Replacement, ui.Replacement);
     // And a fresh world request accepts the cached UI decode as is.
     const auto reuse = runtime.ResolveOrQueue({
         .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
@@ -2826,8 +2832,8 @@ TEST_F(Sm3dlAzaharTexturePackTest, SkipMipmapAndMip0PriorityAndDeepNestedPackJso
         redPx[i + 0U] = 250U; redPx[i + 3U] = 255U;
         bluePx[i + 2U] = 240U; bluePx[i + 3U] = 255U;
     }
-    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(128U, 128U, sharedHash, 0U, 1U), 8U, 8U, redPx);
-    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(256U, 256U, sharedHash, 0U, 0U), 8U, 8U, bluePx);
+    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(4U, 4U, sharedHash, 0U, 1U), 8U, 8U, redPx);
+    WriteAzaharTexturePng(keepDir / MakeAzaharTextureFilename(8U, 8U, sharedHash, 0U, 0U), 8U, 8U, bluePx);
     {
         AzaharTexturePackRuntime rt;
         rt.Configure({.LoadCustomTextures = true, .UserDirectory = Root, .LoadDirectory = keepDir});
@@ -3123,12 +3129,14 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSkipsUnmatchedSeedsPrioritizesUiAn
         rt.WaitForPendingLoads();
     }
 
-    // Verify the persisted manifest marks the Title logo with ui=1 so the next
-    // boot prewarms it blocking on the loading screen with 0 ms stall.
+    // Verify the persisted manifest records the Title logo while preserving its
+    // true UiTexture=false flag (0) instead of poisoning world textures with ui=1
+    // during PreferSyncUiPackDecode.
     std::ifstream persisted(manifestPath);
     ASSERT_TRUE(persisted.good());
     std::ostringstream expectedToken;
-    expectedToken << std::hex << titleLogoHash << std::dec << " 1 8 8 0 1";
+    expectedToken << std::hex << std::nouppercase << std::setw(16) << std::setfill('0')
+                  << titleLogoHash << std::dec << " 1 8 8 0 0";
     std::string fileText((std::istreambuf_iterator<char>(persisted)),
                          std::istreambuf_iterator<char>());
     EXPECT_NE(fileText.find(expectedToken.str()), std::string::npos);
@@ -3577,7 +3585,8 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeep
         // Pre-populate manifest with upgradeHash marked UiTexture=false (old manifest),
         // then observe it as UiTexture=true and verify MergeBootPrewarmUnionLocked ORs UiTexture.
         std::ofstream mf(manifestPath);
-        mf << std::hex << std::uppercase << std::setw(16) << std::setfill('0') << upgradeHash
+        mf << "v1\n"
+           << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << upgradeHash
            << " 1 32 32 0 0\n";
     }
 
@@ -3665,7 +3674,7 @@ TEST_F(Sm3dlAzaharTexturePackTest, BootPrewarmSeedUiFlagMergeUnionAndUpgradeKeep
         std::string line;
         bool sawUpgradedUi = false;
         std::ostringstream wantHex;
-        wantHex << std::hex << std::uppercase << std::setw(16) << std::setfill('0') << upgradeHash;
+        wantHex << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << upgradeHash;
         while (std::getline(mfIn, line)) {
             if (line.find(wantHex.str()) != std::string::npos) {
                 sawUpgradedUi = line.ends_with(" 1") || line.ends_with(" 1\r");

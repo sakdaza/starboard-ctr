@@ -193,13 +193,16 @@ void main() {
         }
         bool edge = false;
         float edgeRange = 0.0;
+        float edgeWeight = 0.0;
         vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
         if (pica_post10.x > 0.0) {
             float lumaRange = lumaMax - lumaMin;
             vec3 rgbSpan = rgbMax - rgbMin;
             float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
             edgeRange = max(lumaRange, chromaRange * 0.65);
-            edge = edgeRange >= max(0.0625, lumaMax * 0.125);
+            float edgeThresh = max(0.0625, lumaMax * 0.125);
+            edgeWeight = smoothstep(edgeThresh, edgeThresh * 2.5, edgeRange);
+            edge = edgeWeight > 0.0;
             if (chromaRange > lumaRange * 1.5) {
                 edgeWeights = (rgbSpan.r >= chromaRange)
                                   ? vec3(1.0, 0.0, 0.0)
@@ -246,7 +249,7 @@ void main() {
                 float kAvg = (2.0 * (kN + kS + kW + kE) + (kTop + kBot)) * (1.0 / 12.0);
                 float subpix = clamp(abs(kAvg - kM) / max(edgeRange, 0.0625), 0.0, 1.0);
                 float subpixSmooth = (-2.0 * subpix + 3.0) * subpix * subpix;
-                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.5;
+                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.25;
             }
             float edgeVert = abs(kTop - 2.0 * kN) +
                              2.0 * abs(kW - 2.0 * kM + kE) +
@@ -270,7 +273,7 @@ void main() {
             int spanSum = 0;
             int minDst = 99;
             float nearEnd = 0.0;
-            bool foundEnd = false;
+            int endsFound = 0;
             int maxDst = unitU * 5;
             for (int side = -1; side <= unitU; side += 2) {
                 int dst = 1;
@@ -289,24 +292,26 @@ void main() {
                         break;
                     }
                 }
-                if (sideDone && (!foundEnd || dst < minDst)) {
-                    foundEnd = true;
-                    minDst = dst;
-                    nearEnd = endVal;
+                if (sideDone) {
+                    ++endsFound;
+                    if (dst < minDst) {
+                        minDst = dst;
+                        nearEnd = endVal;
+                    }
                 }
                 spanSum += dst;
             }
             float spanLen = float(spanSum);
-            bool goodSpan = foundEnd && (centerLess != (nearEnd < 0.0));
+            bool goodSpan = (endsFound == 2) && (centerLess != (nearEnd < 0.0));
             bool hasSpan = goodSpan && spanLen >= 2.0;
-            float pixelOffset = hasSpan ? max(0.0, 0.5 - float(minDst) / spanLen) : 0.0;
-            float finalOffset = max(pixelOffset, subpixOffset);
+            float pixelOffset = hasSpan ? min(0.25, max(0.0, 0.5 - float(minDst) / spanLen)) : 0.0;
+            float finalOffset = min(0.25, max(pixelOffset, subpixOffset)) * edgeWeight;
             if (finalOffset > 0.0) {
                 color = mix(color, Resolve2Rgb(clamp(p + normalStep, ivec2(0), maxCoord)),
                             finalOffset * pica_post10.x);
             }
             if (hasSpan) {
-                casDelta *= (1.0 - pica_post10.x);
+                casDelta *= (1.0 - pica_post10.x * edgeWeight);
             }
         }
         if (pica_post0.y > 0.0) {

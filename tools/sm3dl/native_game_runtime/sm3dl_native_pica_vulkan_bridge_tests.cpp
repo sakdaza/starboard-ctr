@@ -3534,6 +3534,57 @@ int main() {
                 "HasUncapturedRawCopy must clear once C1, C2, and C3 have all executed");
     }
 
+    // Wave 13B-1 (4B): SubpixelShiftX/Y must apply pure viewport translation
+    // without resizing ViewportWidth/ViewportHeight, matching MeasureOrthoScreenBounds sign.
+    {
+        struct CaptureViewportBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            float ViewportX = 0.0F;
+            float ViewportY = 0.0F;
+            float ViewportWidth = 0.0F;
+            float ViewportHeight = 0.0F;
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw,
+                                std::string*) override {
+                ViewportX = draw.ViewportX;
+                ViewportY = draw.ViewportY;
+                ViewportWidth = draw.ViewportWidth;
+                ViewportHeight = draw.ViewportHeight;
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override {
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView&, std::string*) override {
+                return true;
+            }
+        } vpBackend;
+
+        auto shiftedPlan = firstPlan;
+        shiftedPlan.State.Viewport.CornerX = 0;
+        shiftedPlan.State.Viewport.CornerY = 0;
+        shiftedPlan.State.Viewport.HalfWidth = 120.0F;
+        shiftedPlan.State.Viewport.HalfHeight = 200.0F;
+        // Positive shift (quad shifted -0.5 in PICA fbX/fbY => top=+0.5, bottom=240.5 => shiftX=+0.5).
+        shiftedPlan.State.Viewport.SubpixelShiftX = 0.5F;
+        shiftedPlan.State.Viewport.SubpixelShiftY = 0.25F;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(vpBackend, shiftedPlan, &error), error);
+        Require(std::fabs(vpBackend.ViewportX - 0.5F) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportY - 0.25F) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportWidth - 240.0F) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportHeight - 400.0F) < 1e-5F,
+                "positive SubpixelShiftX/Y must purely translate viewport without resizing");
+
+        // Negative shift (quad shifted +0.5 in PICA fbX/fbY => top=-0.5, bottom=239.5 => shiftX=-0.5).
+        shiftedPlan.State.Viewport.SubpixelShiftX = -0.5F;
+        shiftedPlan.State.Viewport.SubpixelShiftY = -0.375F;
+        Require(Sm3dlNativeGame::SubmitSm3dlPicaVulkanDrawPlan(vpBackend, shiftedPlan, &error), error);
+        Require(std::fabs(vpBackend.ViewportX - (-0.5F)) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportY - (-0.375F)) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportWidth - 240.0F) < 1e-5F &&
+                    std::fabs(vpBackend.ViewportHeight - 400.0F) < 1e-5F,
+                "negative SubpixelShiftX/Y must purely translate viewport without resizing");
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

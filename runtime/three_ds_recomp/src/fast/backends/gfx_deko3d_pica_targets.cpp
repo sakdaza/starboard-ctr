@@ -2924,6 +2924,14 @@ bool PicaTargets::ReadRawCopyBytes(uint64_t renderTargetNamespace, uint64_t comp
 
 DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& texture, uint64_t renderTargetNamespace,
                                             bool* targetRebound, bool* unprocessed3d) {
+    const auto copySamplerSlot = [&](uint32_t backingW, uint32_t backingH, bool unprocessed) noexcept {
+        PicaSamplerKey key = MakePicaSamplerKey(texture, 1U);
+        if (backingW > texture.Width || backingH > texture.Height || unprocessed) {
+            key.MinLinear = true;
+            key.MagLinear = true;
+        }
+        return mResources->SamplerSlot(key);
+    };
     const uint32_t mipLevels = Sm3dl::PicaTextureMipCount(texture.Width, texture.Height, texture.MaxMipLevel);
     if (mipLevels == 1U && !texture.CopyReferences.empty() && !mDerivedCopies.empty()) {
         const uint64_t refId = PicaRawCopy::ComputeCopyReferenceIdentity(texture, renderTargetNamespace);
@@ -2937,7 +2945,8 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             if (unprocessed3d != nullptr) {
                 *unprocessed3d = cached->second.Unprocessed3d;
             }
-            const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
+            const uint32_t samplerSlot =
+                copySamplerSlot(cached->second.ImageWidth, cached->second.ImageHeight, cached->second.Unprocessed3d);
             return dkMakeTextureHandle(cached->second.ImageSlot, samplerSlot);
         }
     }
@@ -2960,7 +2969,14 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
         *unprocessed3d = carriesUnprocessed3d;
     }
 
-    const uint32_t samplerSlot = mResources->SamplerSlot(MakePicaSamplerKey(texture, 1U));
+    uint32_t backingW = resolution.ImageWidth;
+    uint32_t backingH = resolution.ImageHeight;
+    if (resolution.DirectBind) {
+        const auto& directMeta = mCopySurfaces.at(resolution.DirectSurfaceIdentity).Meta;
+        backingW = std::max(backingW, directMeta.ImageWidth);
+        backingH = std::max(backingH, directMeta.ImageHeight);
+    }
+    const uint32_t samplerSlot = copySamplerSlot(backingW, backingH, carriesUnprocessed3d);
     if (resolution.DirectBind) {
         auto& surface = mCopySurfaces.at(resolution.DirectSurfaceIdentity);
         bool canDirectBind = true;
@@ -3216,7 +3232,9 @@ DkResHandle PicaTargets::ResolveCopyTexture(const GfxNativePicaTextureView& text
             const uint32_t dstH = rect.DestinationY1 - rect.DestinationY0;
             const DkImageRect srcRect = {rect.SourceX0, rect.SourceY0, 0U, srcW, srcH, 1U};
             const DkImageRect dstRect = {rect.DestinationX0, rect.DestinationY0, 0U, dstW, dstH, 1U};
-            dkCmdBufBlitImage(cmd, &producer.View, &srcRect, &stored.View, &dstRect, DkBlitFlag_FilterNearest, 0);
+            const uint32_t blitFilter =
+                (srcW == dstW && srcH == dstH) ? DkBlitFlag_FilterNearest : DkBlitFlag_FilterLinear;
+            dkCmdBufBlitImage(cmd, &producer.View, &srcRect, &stored.View, &dstRect, blitFilter, 0);
             if (hasValidUnion) {
                 const bool atLeft = padLeft > 0U && rect.DestinationX0 == unionMinX;
                 const bool atRight = padRight > 0U && rect.DestinationX1 == unionMaxX;

@@ -1343,6 +1343,8 @@ void NativeA32WindowSession::Setup() {
         filter.SetWidenDepthTestedOrthoDraws(titleProfile.WidenDepthTestedOrthoDraws);
         filter.SetAllowPassthroughUpper2d(titleProfile.AllowPassthroughUpper2d);
         filter.SetStretchDepthTestedOrthoDraws(titleProfile.StretchDepthTestedOrthoDraws);
+        filter.SetDisableAutoUpperEdgeAnchor(titleProfile.DisableAutoUpperEdgeAnchor);
+        filter.SetLowerHudMissingGraceFrames(titleProfile.LowerHudMissingGraceFrames);
         bool hudDebug = false;
 #if defined(__SWITCH__)
         hudDebug = static_cast<bool>(OpenSwitchBootConfig("widescreen_hud_debug"));

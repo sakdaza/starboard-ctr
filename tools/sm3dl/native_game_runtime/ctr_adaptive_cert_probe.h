@@ -15,7 +15,8 @@ namespace Sm3dlNativeGame {
 // When guest writes pause (synchronous GX, menus, idle frames), a confirmed
 // probe immediately resets the backoff so the O(1) certificate fast path
 // resumes without delay.
-class AdaptiveGlobalCertProbe {
+template <bool UseGpuRegisteredPages = false>
+class AdaptiveGlobalCertProbeBase {
   public:
     static constexpr uint32_t kInitialCooldown = 64U;
     static constexpr uint32_t kMaxCooldown = 1024U;
@@ -31,6 +32,24 @@ class AdaptiveGlobalCertProbe {
 
     [[nodiscard]] bool InCooldown() const noexcept { return mCooldown > 0U; }
 
+    template <typename MemoryT>
+    [[nodiscard]] static uint64_t ReadCertRelaxed(const MemoryT& memory) noexcept {
+        if constexpr (UseGpuRegisteredPages) {
+            return memory.GpuRegisteredPagesWriteGen();
+        } else {
+            return memory.GlobalWriteCertificate();
+        }
+    }
+
+    template <typename MemoryT>
+    [[nodiscard]] static uint64_t ReadCertAcquire(const MemoryT& memory) noexcept {
+        if constexpr (UseGpuRegisteredPages) {
+            return memory.GpuRegisteredPagesWriteGenAcquire();
+        } else {
+            return memory.GlobalWriteCertificateAcquire();
+        }
+    }
+
     // Relaxed read skipped while in cooldown so Core 1 never touches Core 0's
     // hot mRangeGeneration cache line during active concurrent execution.
     template <typename MemoryT>
@@ -38,7 +57,7 @@ class AdaptiveGlobalCertProbe {
         if (mCooldown > 0U) {
             return 0U;
         }
-        return memory.GlobalWriteCertificate();
+        return ReadCertRelaxed(memory);
     }
 
     // Acquire a global write certificate for one draw/probe, respecting
@@ -51,7 +70,7 @@ class AdaptiveGlobalCertProbe {
             --mCooldown;
             return 0U;
         }
-        const uint64_t cert = memory.GlobalWriteCertificateAcquire();
+        const uint64_t cert = ReadCertAcquire(memory);
         if (cert == 0U) {
             return 0U;
         }
@@ -73,7 +92,7 @@ class AdaptiveGlobalCertProbe {
         if (cert == 0U) {
             return false;
         }
-        if (memory.GlobalWriteCertificateAcquire() == cert) {
+        if (ReadCertAcquire(memory) == cert) {
             mCooldownStep = kInitialCooldown;
             return true;
         }
@@ -99,5 +118,8 @@ class AdaptiveGlobalCertProbe {
     uint32_t mCooldownStep = kInitialCooldown;
     bool mHasLastCert = false;
 };
+
+using AdaptiveGlobalCertProbe = AdaptiveGlobalCertProbeBase<false>;
+using AdaptiveGpuPageCertProbe = AdaptiveGlobalCertProbeBase<true>;
 
 } // namespace Sm3dlNativeGame

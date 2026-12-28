@@ -1995,31 +1995,25 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited. Each submitted list takes control memory of
-// the command buffer (32 bytes, 48 when it crosses a command chunk), and
-// deko3d's dkCmdBufClear puts back only the newest chunk of control memory
-// (1 KiB each): a frame that needs a second chunk would lose the first one
-// for good, every frame. 12 parts are 384 to 576 bytes on top of the 150 to
-// 250 bytes a frame used before, inside one chunk.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 12U;
+// Parts per frame are limited: cap mid-frame submits to 1 early kickoff (at
+// ~64 draws) so the GPU starts work immediately while the render thread records
+// the rest of the frame, followed by 1 final flush at EndFrame/SubmitTail.
+// This avoids up to 12 mid-frame dkQueueSubmitCommands + dkQueueFlush +
+// DkBarrier_Full round-trips on draw-heavy 3D scenes.
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
 
-// Draws per part for this frame: the configured size, or more when the
-// previous frame had so many draws that the parts would run out before its
-// end (the parts then spread over the whole frame).
-[[nodiscard]] constexpr uint32_t EarlySubmitPartDraws(uint32_t configured, uint32_t previousFrameDraws) noexcept {
-    if (configured == 0U) {
-        return 0U;
-    }
-    // floor(draws / size) <= max parts  <=>  size > draws / (max parts + 1).
-    const uint32_t spread = previousFrameDraws / (kEarlySubmitMaxPartsPerFrame + 1U) + 1U;
-    return std::max(configured, spread);
+// Draws before the single early kickoff: returns the configured draw count
+// (default 64) when enabled so the GPU wakes up early regardless of total
+// frame draw count, and 0 when disabled.
+[[nodiscard]] constexpr uint32_t EarlySubmitPartDraws(uint32_t configured,
+                                                      [[maybe_unused]] uint32_t previousFrameDraws) noexcept {
+    return configured;
 }
 
-// Decides whether to submit the current partial scene to the GPU. The first
-// part kicks at `perPart` draws so the GPU begins work early; subsequent parts
-// double the batch interval (2 * perPart) to cut Horizon OS nvgpu IOCTL
-// overhead once the GPU is busy, and any kick within `perPart / 2` draws of
-// the previous frame's end is skipped so the final submit carries the tail.
+// Decides whether to submit the current partial scene to the GPU. Fires at most
+// once per frame (kEarlySubmitMaxPartsPerFrame = 1) at `perPart` (~64) draws so
+// the GPU begins work early, skipping the kickoff when the previous frame ended
+// within `perPart / 2` draws so short frames go in a single final flush.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
@@ -2027,8 +2021,7 @@ constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 12U;
     if (perPart == 0U || partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
         return false;
     }
-    const uint32_t threshold = partsSubmittedThisFrame == 0U ? perPart : (perPart * 2U);
-    if (drawsSincePart < threshold) {
+    if (drawsSincePart < perPart) {
         return false;
     }
     if (previousFrameDraws > 0U && drawsThisFrame + (perPart / 2U) >= previousFrameDraws) {
@@ -2603,6 +2596,153 @@ class PicaUniformDedupCache {
     size_t mLastHit = 0U;
     size_t mNext = 0U;
     bool mHasExternalPtr = false;
+};
+
+// Fast O(1) 2-way set-associative vertex uniform dedup cache.
+// Borrows frame-stable external pointers directly with ZERO owned payload copies,
+// ZERO 64-slot linear scans, and ZERO open-addressed backward-shift evictions.
+// Non-frame-stable (`!borrowExternalPtr`) uploads bypass `Remember` completely
+// and stream directly to GPU ring memory without any second memcpy.
+template <size_t Sets = 32U>
+class PicaVertexUniform2WayCache {
+  public:
+    static_assert(Sets >= 1U && Sets <= 256U && (Sets & (Sets - 1U)) == 0U);
+    using DedupHelper = PicaUniformDedupCache<4U, 1664U>;
+    using Match = DedupHelper::Match;
+    using ProbeWords = DedupHelper::ProbeWords;
+
+    void Reset() noexcept {
+        mFrame = ~0ULL;
+        ++mEpoch;
+        if (mEpoch == 0U) {
+            mEpoch = 1U;
+            for (auto& set : mSets) {
+                set[0].Epoch = 0U;
+                set[1].Epoch = 0U;
+            }
+        }
+        mHasEntriesThisFrame = false;
+    }
+
+    void ClearExternalPointers() noexcept {
+        if (!mHasEntriesThisFrame) {
+            return;
+        }
+        Reset();
+    }
+
+    [[nodiscard]] bool HasEntriesForFrame(uint64_t frame) const noexcept {
+        return mHasEntriesThisFrame && mFrame == frame;
+    }
+
+    [[nodiscard]] Match Find(uint64_t frame, uint64_t invalidAddress, size_t blockBytes,
+                             std::span<const uint8_t> bytes, size_t send, uint32_t size,
+                             ProbeWords* probesOut = nullptr) noexcept {
+        if (send > bytes.size() || !mHasEntriesThisFrame || mFrame != frame) {
+            return {};
+        }
+        const ProbeWords probes = DedupHelper::ExtractProbes(bytes.data(), send);
+        if (probesOut != nullptr) {
+            *probesOut = probes;
+        }
+        const size_t setIdx = SetIndex(blockBytes, send, probes);
+        auto& ways = mSets[setIdx];
+        const auto matches = [&](const Way& w) noexcept -> bool {
+            if (w.Epoch != mEpoch || w.Frame != frame || w.Address == invalidAddress ||
+                w.BlockBytes != blockBytes || w.SentBytes != send || w.BoundSize < size) {
+                return false;
+            }
+            if (send == 0U) {
+                return true;
+            }
+            if (w.ExternalPtr == nullptr) {
+                return false;
+            }
+            if (w.ExternalPtr == bytes.data()) {
+                return true;
+            }
+            if (send >= 8U) {
+                if (w.HeadWord != probes.Head || w.ExactTailWord != probes.Tail) {
+                    return false;
+                }
+                if (send >= 88U && w.ProbeWord != probes.Probe) {
+                    return false;
+                }
+                if (send >= 24U && w.ExactMidWord != probes.Mid) {
+                    return false;
+                }
+            }
+            return DedupHelper::UniformBytesEqual(w.ExternalPtr, bytes.data(), send);
+        };
+        if (matches(ways[0])) {
+            return {ways[0].Address, ways[0].BoundSize, true};
+        }
+        if (matches(ways[1])) {
+            std::swap(ways[0], ways[1]);
+            return {ways[0].Address, ways[0].BoundSize, true};
+        }
+        return {};
+    }
+
+    void Remember(uint64_t frame, uint64_t address, uint32_t boundSize, size_t blockBytes,
+                  std::span<const uint8_t> bytes, size_t copy,
+                  const ProbeWords* precomputedProbes = nullptr, bool borrowExternalPtr = false) noexcept {
+        if (!borrowExternalPtr || copy == 0U || copy > bytes.size() || bytes.data() == nullptr) {
+            return;
+        }
+        if (mFrame != frame) {
+            mFrame = frame;
+            mHasEntriesThisFrame = false;
+        }
+        const ProbeWords probes = (precomputedProbes != nullptr && precomputedProbes->Valid)
+                                      ? *precomputedProbes
+                                      : DedupHelper::ExtractProbes(bytes.data(), copy);
+        const size_t setIdx = SetIndex(blockBytes, copy, probes);
+        auto& ways = mSets[setIdx];
+        ways[1] = ways[0];
+        Way& dst = ways[0];
+        dst.Frame = frame;
+        dst.Epoch = mEpoch;
+        dst.Address = address;
+        dst.BoundSize = boundSize;
+        dst.SentBytes = static_cast<uint32_t>(copy);
+        dst.BlockBytes = blockBytes;
+        dst.HeadWord = probes.Head;
+        dst.ProbeWord = probes.Probe;
+        dst.ExactMidWord = probes.Mid;
+        dst.ExactTailWord = probes.Tail;
+        dst.ExternalPtr = bytes.data();
+        mHasEntriesThisFrame = true;
+    }
+
+  private:
+    struct Way {
+        uint64_t Frame = ~0ULL;
+        uint64_t Epoch = 0U;
+        uint64_t Address = UINT64_MAX;
+        const uint8_t* ExternalPtr = nullptr;
+        size_t BlockBytes = 0U;
+        uint32_t BoundSize = 0U;
+        uint32_t SentBytes = 0U;
+        uint64_t HeadWord = 0U;
+        uint64_t ProbeWord = 0U;
+        uint64_t ExactMidWord = 0U;
+        uint64_t ExactTailWord = 0U;
+    };
+
+    [[nodiscard]] static size_t SetIndex(size_t blockBytes, size_t send, const ProbeWords& p) noexcept {
+        uint64_t h = p.Head ^ std::rotl(p.Tail, 19) ^ std::rotl(p.Mid, 37) ^ std::rotl(p.Probe, 51);
+        h ^= (static_cast<uint64_t>(blockBytes) << 16U) ^ static_cast<uint64_t>(send);
+        h ^= h >> 33U;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33U;
+        return static_cast<size_t>(h) & (Sets - 1U);
+    }
+
+    std::array<std::array<Way, 2U>, Sets> mSets{};
+    uint64_t mFrame = ~0ULL;
+    uint64_t mEpoch = 1U;
+    bool mHasEntriesThisFrame = false;
 };
 
 // ---- texture pack live preview boost --------------------------------------
@@ -3466,6 +3606,12 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                                                         bool isDynamic = false,
                                                         uint32_t nativeMipLevels = 1U) noexcept {
     if (isRenderTarget) {
+        return false;
+    }
+    // Unreplaced single- and two-channel alpha/luminance font/mask atlases
+    // (LA8/L8/A8/LA4/L4/A4) never run xBRZ ScaleForce even when drawn outside
+    // 2D-UI classification, avoiding blobby/uneven glyph strokes.
+    if (!hasReplacement && IsPicaScaleForceFontOrMaskFormat(nativeFormat)) {
         return false;
     }
     const bool worldBackdropOnFallback2d =

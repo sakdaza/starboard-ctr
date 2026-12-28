@@ -1208,6 +1208,35 @@ bool IsCentered128x128UniformWipe(const Sm3dlPicaVulkanDrawPlan& previous,
            HasFlatBasisScaleChange(previous, current);
 }
 
+bool HasPerVertexUvAttribute(const Sm3dlPicaVulkanDrawPlan& plan) noexcept {
+    if (plan.Textures.empty() || plan.VertexBindings.empty()) {
+        return false;
+    }
+    bool hasEnabledTex = false;
+    for (const auto& tex : plan.Textures) {
+        if (tex.State.Enabled) {
+            hasEnabledTex = true;
+            break;
+        }
+    }
+    if (!hasEnabledTex) {
+        return false;
+    }
+    for (const auto& attr : plan.VertexAttributes) {
+        if (attr.Location == 0U || attr.ComponentCount != 2U) {
+            continue;
+        }
+        for (const auto& binding : plan.VertexBindings) {
+            if (binding.Binding == attr.Binding &&
+                binding.InputRate == Sm3dlPicaVertexInputRate::PerVertex &&
+                !binding.ResolvedBytes().empty()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current,
                       std::array<uint64_t, 2>& rows, bool strictUnique = false,
                       bool allowPositionPerVertex = false,
@@ -1259,7 +1288,19 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     // stay strictly bounded at 24/48 units so cross-paired counters never fly.
     const bool allowWideStepRelaxation =
         current.Textures.empty() || !isHudFontSheet || is128x128Wipe;
-    const float strictBaseStep = isHudFontSheet ? 24.0F : 48.0F;
+    // When per-vertex UVs are present and already verified byte-identical by
+    // allowPositionPerVertex / FlatSameGeometryOrColorOnly (excluding
+    // PictureFont20 and large multi-glyph batches >54 verts), fast UI slides
+    // (File Select cards, 9-slice dialogue panels) cannot swap glyphs and can
+    // safely use wider step bounds without triggering cross-paired digit snaps.
+    const bool unverifiedMultiGlyph = isHudFontSheet && current.VertexCount > 54U;
+    const bool provenByteIdenticalUvs =
+        !isPictureFont20 && !unverifiedMultiGlyph &&
+        (HasPerVertexUvAttribute(current) ||
+         (!gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) &&
+          current.Textures.empty() && !current.VertexBindings.empty()));
+    const float strictBaseStep =
+        provenByteIdenticalUvs ? 96.0F : (isHudFontSheet ? 24.0F : 48.0F);
     // Full-screen MOVA-indexed layout slides (e.g. StageStartInfo Mario x N,
     // Star Medals, WORLD 1-1 banner, FileSelect, Pause) move up to ~110 native
     // px/step at peak ease velocity while keeping identical cardinality/UVs and
@@ -1274,7 +1315,9 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             ? 260.0F
             : (fullScreenLayoutSlide
                    ? 140.0F
-                   : ((equalCardinality && !isPictureFont20) ? 72.0F : strictBaseStep));
+                   : ((provenByteIdenticalUvs && (equalCardinality || strictUnique))
+                          ? 140.0F
+                          : ((equalCardinality && !isPictureFont20) ? 72.0F : strictBaseStep)));
     float transJumpSq = 0.0F;
     float wzyxMaxStepXSq = 0.0F;
     float wzyxMaxStepYSq = 0.0F;
@@ -1405,7 +1448,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
     if (transJumpSq > maxFlatStep * maxFlatStep) {
         return reject();
     }
-    if (otherRowsChanged && equalCardinality && transJumpSq > strictBaseStep * strictBaseStep) {
+    if (!provenByteIdenticalUvs && otherRowsChanged && equalCardinality &&
+        transJumpSq > strictBaseStep * strictBaseStep) {
         return reject();
     }
     if (isPictureFont20 && otherRowsChanged &&
@@ -1430,7 +1474,8 @@ bool FlatPositionRows(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVu
             return reject();
         }
     }
-    if (isHudFontSheet && otherRowsChanged && transJumpSq > 6.0F * 6.0F) {
+    if (isHudFontSheet && !provenByteIdenticalUvs && otherRowsChanged &&
+        transJumpSq > 6.0F * 6.0F) {
         return reject();
     }
     return rows[0] != 0U || rows[1] != 0U;
@@ -1554,9 +1599,10 @@ bool EqualBytes(std::span<const uint8_t> left, std::span<const uint8_t> right) {
 
 bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
                        const Sm3dlPicaVulkanVertexBinding &right) {
-  if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes) {
-    return left.SharedByteOffset == right.SharedByteOffset &&
-           left.SharedByteSize == right.SharedByteSize;
+  if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes &&
+      left.SharedByteOffset == right.SharedByteOffset &&
+      left.SharedByteSize == right.SharedByteSize) {
+    return true;
   }
   if (left.ContentVersionAvailable && right.ContentVersionAvailable &&
       left.SourcePhysicalAddress == right.SourcePhysicalAddress &&
@@ -1570,7 +1616,9 @@ bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
 bool EqualIndexBytes(const Sm3dlPicaVulkanDrawPlan &left,
                      const Sm3dlPicaVulkanDrawPlan &right) {
   if (left.SharedIndexBytes != nullptr &&
-      left.SharedIndexBytes == right.SharedIndexBytes) {
+      left.SharedIndexBytes == right.SharedIndexBytes &&
+      left.SharedIndexByteOffset == right.SharedIndexByteOffset &&
+      left.SharedIndexByteSize == right.SharedIndexByteSize) {
     return true;
   }
   if (left.IndexContentVersionAvailable && right.IndexContentVersionAvailable &&
@@ -1590,11 +1638,16 @@ const Sm3dlPicaVulkanVertexBinding* FindVertexBindingHint(
     return FindVertexBinding(plan, binding);
 }
 
-// Unique 2D wipe/iris draws (e.g. the 24-vertex WipeRing circle) animate by
-// rewriting only vertex positions (Location 0) while keeping all UV, colour,
-// and index bytes identical. Allow 60fps per-vertex blending only when every
-// non-position attribute is byte-identical so font/atlas UV swaps never blend.
-bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm3dlPicaVulkanDrawPlan& current) {
+// Unique 2D wipe/iris draws (e.g. the 24-vertex WipeRing circle) and sliding
+// flat UI cards/dialogs animate by rewriting vertex positions (Location 0) and
+// optionally 4-component RGBA8/float4 colors while keeping all 2-component UVs
+// and index bytes strictly byte-identical so font/atlas UV swaps never blend.
+bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous,
+                               const Sm3dlPicaVulkanDrawPlan& current,
+                               bool* outPerInstanceColorDiff = nullptr,
+                               bool* outPerVertexColorDiff = nullptr) {
+    if (outPerInstanceColorDiff != nullptr) *outPerInstanceColorDiff = false;
+    if (outPerVertexColorDiff != nullptr) *outPerVertexColorDiff = false;
     if (!FlatBlendEnabled() || IsPictureFont20Texture(current) ||
         previous.VertexShader.StateKey != current.VertexShader.StateKey ||
         previous.VertexCount != current.VertexCount || previous.BaseVertex != current.BaseVertex ||
@@ -1604,7 +1657,8 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
         !EqualIndexBytes(previous, current)) {
         return false;
     }
-    bool anyBindingDiff = false;
+    bool anyPerVertexDiff = false;
+    bool anyPerInstanceDiff = false;
     for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
         const auto& right = current.VertexBindings[idx];
         const auto* left = FindVertexBindingHint(previous, right.Binding, idx);
@@ -1616,16 +1670,27 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
         if (leftBytes.size() != rightBytes.size()) return false;
         const bool same = leftBytes.empty() || std::memcmp(leftBytes.data(), rightBytes.data(), leftBytes.size()) == 0;
         if (!same) {
-            if (right.InputRate != Sm3dlPicaVertexInputRate::PerVertex) return false;
-            anyBindingDiff = true;
+            if (right.InputRate == Sm3dlPicaVertexInputRate::PerVertex) {
+                anyPerVertexDiff = true;
+            } else {
+                anyPerInstanceDiff = true;
+            }
         }
     }
-    if (!anyBindingDiff) return false;
+    if (!anyPerVertexDiff) return false;
     bool anyPosDiff = false;
-    for (const auto& attr : current.VertexAttributes) {
+    bool perInstanceColorDiff = false;
+    bool perVertexColorDiff = false;
+    for (size_t i = 0; i < current.VertexAttributes.size(); ++i) {
+        const auto& la = previous.VertexAttributes[i];
+        const auto& attr = current.VertexAttributes[i];
+        if (la.Location != attr.Location || la.Binding != attr.Binding || la.Format != attr.Format ||
+            la.ComponentCount != attr.ComponentCount || la.ByteOffset != attr.ByteOffset) {
+            return false;
+        }
         const auto* left = FindVertexBinding(previous, attr.Binding);
         const auto* right = FindVertexBinding(current, attr.Binding);
-        if (left == nullptr || right == nullptr || left->InputRate != Sm3dlPicaVertexInputRate::PerVertex) {
+        if (left == nullptr || right == nullptr) {
             continue;
         }
         const size_t componentBytes = VertexFormatByteSize(attr.Format);
@@ -1645,7 +1710,8 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
         }
         if (attr.Location == 0U) {
             if (attrDiff) {
-                if (attr.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+                if (left->InputRate != Sm3dlPicaVertexInputRate::PerVertex ||
+                    attr.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
                     (current.VertexShader.TemporalProgram &&
                      !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                          current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
@@ -1704,10 +1770,27 @@ bool FlatPerVertexPositionOnly(const Sm3dlPicaVulkanDrawPlan& previous, const Sm
                 anyPosDiff = true;
             }
         } else if (attrDiff) {
-            return false;
+            // Allow 4-component RGBA8/float4 color fades alongside position motion
+            // while keeping 2-component UVs strictly byte-identical.
+            if (attr.ComponentCount != 4U ||
+                (current.VertexShader.TemporalProgram &&
+                 !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
+                     current.VertexShader.TemporalProgram->Hooks, attr.Location))) {
+                return false;
+            }
+            if (left->InputRate == Sm3dlPicaVertexInputRate::PerInstance) {
+                perInstanceColorDiff = true;
+            } else {
+                perVertexColorDiff = true;
+            }
         }
     }
-    return anyPosDiff;
+    if (!anyPosDiff || (anyPerInstanceDiff && !perInstanceColorDiff)) {
+        return false;
+    }
+    if (outPerInstanceColorDiff != nullptr) *outPerInstanceColorDiff = perInstanceColorDiff;
+    if (outPerVertexColorDiff != nullptr) *outPerVertexColorDiff = perVertexColorDiff;
+    return true;
 }
 
 inline long RoundHalfAwayFromZeroFinite(float value) noexcept {
@@ -1724,7 +1807,8 @@ inline long RoundHalfAwayFromZeroFinite(float value) noexcept {
 bool InterpolatableVertexValuesDiffer(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current,
-    Sm3dlPicaVertexInputRate inputRate) {
+    Sm3dlPicaVertexInputRate inputRate,
+    bool allowUnsignedByteColor = false) {
     bool candidateBytesDiffer = false;
     for (size_t idx = 0; idx < current.VertexBindings.size(); ++idx) {
         const auto& right = current.VertexBindings[idx];
@@ -1743,7 +1827,10 @@ bool InterpolatableVertexValuesDiffer(
         return false;
     }
     for (const auto& attribute : current.VertexAttributes) {
-        if (attribute.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+        const bool allowU8 = allowUnsignedByteColor &&
+                             attribute.Location != 0U &&
+                             attribute.ComponentCount == 4U;
+        if ((attribute.Format == Sm3dlPicaVertexFormat::UnsignedByte && !allowU8) ||
             (current.VertexShader.TemporalProgram &&
              !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                  current.VertexShader.TemporalProgram->Hooks, attribute.Location))) {
@@ -1783,10 +1870,14 @@ bool InterpolateVertexValues(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
     Sm3dlPicaVertexInputRate inputRate,
-    std::span<Sm3dlPicaVulkanVertexBinding> outputBindings) {
+    std::span<Sm3dlPicaVulkanVertexBinding> outputBindings,
+    bool allowUnsignedByteColor = false) {
     bool interpolated = false;
     for (const auto& attribute : current.VertexAttributes) {
-        if (attribute.Format == Sm3dlPicaVertexFormat::UnsignedByte ||
+        const bool allowU8 = allowUnsignedByteColor &&
+                             attribute.Location != 0U &&
+                             attribute.ComponentCount == 4U;
+        if ((attribute.Format == Sm3dlPicaVertexFormat::UnsignedByte && !allowU8) ||
             (current.VertexShader.TemporalProgram &&
              !Fast::Renderer3ds::IsPicaVertexInputContinuousForPresentation(
                  current.VertexShader.TemporalProgram->Hooks, attribute.Location))) {
@@ -1996,8 +2087,31 @@ bool InterpolateVertexValues(
             }
             break;
         }
-        case Sm3dlPicaVertexFormat::UnsignedByte:
+        case Sm3dlPicaVertexFormat::UnsignedByte: {
+            if (!allowU8) {
+                break;
+            }
+            for (size_t recordOffset = attribute.ByteOffset;
+                 recordOffset + attributeBytes <= totalBytes;
+                 recordOffset += stride) {
+                for (size_t component = 0; component < componentCount; ++component) {
+                    const size_t offset = recordOffset + component;
+                    const uint8_t leftValue = leftData[offset];
+                    const uint8_t rightValue = rightData[offset];
+                    if (leftValue == rightValue) {
+                        dstData[offset] = leftValue;
+                        continue;
+                    }
+                    const auto value = std::clamp<long>(
+                        RoundHalfAwayFromZeroFinite(InterpolateFinite(static_cast<float>(leftValue),
+                                                                      static_cast<float>(rightValue), alpha)),
+                        0L, 255L);
+                    dstData[offset] = static_cast<uint8_t>(value);
+                    interpolated = true;
+                }
+            }
             break;
+        }
         }
     }
     return interpolated;
@@ -2913,7 +3027,10 @@ bool IsDynamicFlatUiPair(const Sm3dlPicaVulkanDrawPlan& previous,
     if (IsPictureFont20Texture(current)) {
         return false;
     }
-    if (match.Unique && IsHudFontSheetTexture(current) && current.VertexCount > 6U) {
+    const uint32_t maxUniqueFontVerts =
+        gNw4cViewMatrixUniforms.load(std::memory_order_relaxed) ? 6U : 54U;
+    if (match.Unique && IsHudFontSheetTexture(current) &&
+        current.VertexCount > maxUniqueFontVerts) {
         return false;
     }
     return FlatSameGeometryOrColorOnly(previous, current) ||
@@ -4143,7 +4260,7 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
             std::shared_ptr<const std::vector<uint8_t>> IdxBytes;
             std::shared_ptr<const std::vector<uint8_t>> WeightBytes;
             std::shared_ptr<const std::vector<uint8_t>> IndexBytes;
-            std::array<uint64_t, 12> Key{};
+            std::array<uint64_t, 13> Key{};
             std::array<float, 3> RawAnchor{};
             bool HasAnchor = false;
             bool Valid = false;
@@ -4158,13 +4275,16 @@ std::optional<std::array<float, 3>> Nw4cSkinnedVertexAnchor(
                    uint64_t{b->InputRate == Sm3dlPicaVertexInputRate::PerInstance ? 1U : 0U};
         };
         const uint32_t idxScaleBits = useSkeletonHooks ? std::bit_cast<uint32_t>(boneIndexScale) : 0U;
-        const std::array<uint64_t, 12> key{
+        const std::array<uint64_t, 13> key{
             (uint64_t{posBinding->SharedByteOffset} << 32U) | uint64_t{posBinding->SharedByteSize},
             idxBinding != nullptr
                 ? ((uint64_t{idxBinding->SharedByteOffset} << 32U) | uint64_t{idxBinding->SharedByteSize})
                 : 0ULL,
             weightBinding != nullptr
                 ? ((uint64_t{weightBinding->SharedByteOffset} << 32U) | uint64_t{weightBinding->SharedByteSize})
+                : 0ULL,
+            plan.Indexed
+                ? ((uint64_t{plan.SharedIndexByteOffset} << 32U) | uint64_t{plan.SharedIndexByteSize})
                 : 0ULL,
             packAttr(posBinding, posAttr),
             packAttr(idxBinding, idxAttr),
@@ -6931,14 +7051,17 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 }
             }
         }
+        const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
         delta.PerInstanceVertex =
             perInstanceCandidateDiff &&
             InterpolatableVertexValuesDiffer(
-                previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance);
+                previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance,
+                allowFlatU8Color);
         delta.PerVertex =
             perVertexCandidateDiff &&
             InterpolatableVertexValuesDiffer(
-                previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerVertex);
+                previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerVertex,
+                allowFlatU8Color);
         const ContinuousVertexUniformAnalysis vertexUniformAnalysis =
             analyzeContinuousVertexUniforms(previousDraw, currentDraw, checkQuiet, isTopTarget);
         const bool continuousVertexUniformsDiffer = vertexUniformAnalysis.Differ;
@@ -7108,10 +7231,11 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 const bool flatUnique = kind == VisualDrawMatchKind::StrictUnique || dynamicFlatWipe;
                 const bool flatPerVertexAllowed = flatUnique || currentMatch.EqualCardinality;
                 const bool flatStrict = isFlat && !weakPair && !records && FlatBlendEnabled();
-                const bool flatPerVertex =
-                    flatStrict && flatPerVertexAllowed && FlatPerVertexPositionOnly(previousDraw, currentDraw);
                 bool flatColorPerInst = false;
                 bool flatColorPerVert = false;
+                const bool flatPerVertex =
+                    flatStrict && flatPerVertexAllowed &&
+                    FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
                 const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
                 const bool flatColorOnly =
                     flatStrict && !flatPerVertex && !flatSameGeo &&
@@ -7620,13 +7744,13 @@ std::optional<uint32_t> CmbPaletteVertexSlots(
 // draw-index shifts and deduplicates repeated buffers within the same frame.
 struct CmbSlotsMemo {
     std::shared_ptr<const std::vector<uint8_t>> PreviousBytes, CurrentBytes, Indices;
-    std::array<uint64_t, 8> Layout{};
+    std::array<uint64_t, 9> Layout{};
     uint64_t Hash = 0U;
     uint64_t LastUsedGeneration = 0U;
     std::optional<uint32_t> Result;
 };
 
-std::array<uint64_t, 8> CmbSlotsLayout(
+std::array<uint64_t, 9> CmbSlotsLayout(
     const Sm3dlPicaVulkanVertexBinding& prevBinding, const Sm3dlPicaVulkanVertexAttribute& left,
     const Sm3dlPicaVulkanVertexBinding& curBinding, const Sm3dlPicaVulkanVertexAttribute& right,
     const Sm3dlPicaVulkanDrawPlan& current, size_t influences) noexcept {
@@ -7640,16 +7764,20 @@ std::array<uint64_t, 8> CmbSlotsLayout(
         return (uint64_t(attribute.Binding) << 48) | (uint64_t(static_cast<uint8_t>(attribute.Format)) << 40) |
                (uint64_t(attribute.ComponentCount) << 32) | uint64_t(attribute.ByteOffset);
     };
+    const uint64_t indexSliceBits =
+        current.Indexed
+            ? ((uint64_t(current.SharedIndexByteOffset) << 32) | uint64_t(current.SharedIndexByteSize))
+            : 0ULL;
     return {bindingBits(prevBinding), bindingBits(curBinding), attributeBits(left), attributeBits(right),
             (uint64_t(current.VertexCount) << 8) | (current.Indexed ? 2U : 0U) | (current.IndicesAre16Bit ? 1U : 0U),
             (uint64_t(uint32_t(current.BaseVertex)) << 8) | uint64_t(influences),
-            sliceBits(prevBinding), sliceBits(curBinding)};
+            sliceBits(prevBinding), sliceBits(curBinding), indexSliceBits};
 }
 
 inline uint64_t HashCmbSlotsKey(const std::vector<uint8_t>* previousBytes,
                                 const std::vector<uint8_t>* currentBytes,
                                 const std::vector<uint8_t>* indices,
-                                const std::array<uint64_t, 8>& layout) noexcept {
+                                const std::array<uint64_t, 9>& layout) noexcept {
     auto mix = [](uint64_t x) noexcept {
         x ^= x >> 33U;
         x *= 0xFF51AFD7ED558CCDULL;
@@ -7699,7 +7827,7 @@ struct CmbSlotsCache {
                          const std::vector<uint8_t>* previousBytes,
                          const std::vector<uint8_t>* currentBytes,
                          const std::vector<uint8_t>* indices,
-                         const std::array<uint64_t, 8>& layout) noexcept {
+                         const std::array<uint64_t, 9>& layout) noexcept {
         if (Table.empty()) return nullptr;
         const size_t mask = Table.size() - 1U;
         size_t slot = static_cast<size_t>(hash) & mask;
@@ -9711,7 +9839,8 @@ std::optional<PlaceView> InvertPlaceViewCached(const std::array<float, 4>* viewR
 
 bool RootPlaceJumps(const std::array<std::array<float, 4>, 96>& before,
                     const std::array<std::array<float, 4>, 96>& after,
-                    size_t rootStart, bool& usedCameraView) noexcept {
+                    size_t rootStart, bool& usedCameraView,
+                    size_t cameraViewRow = 0x5AU) noexcept {
     const std::array<float, 4>* b = &before[rootStart];
     const std::array<float, 4>* a = &after[rootStart];
     if (!Rows3AllPlain(b) || !Rows3AllPlain(a)) {
@@ -9751,19 +9880,21 @@ bool RootPlaceJumps(const std::array<std::array<float, 4>, 96>& before,
     if (bestCost <= kMaxRootTranslation) [[likely]] {
         return false;
     }
-    usedCameraView = true;
-    const auto prevView = InvertPlaceViewCached(&before[0x5AU]);
-    const auto curView = InvertPlaceViewCached(&after[0x5AU]);
-    if (prevView && curView) {
-        DrawPlace vFrom, vTo;
-        if (MatrixPlace(b, *prevView, vFrom) && MatrixPlace(a, *curView, vTo)) {
-            const float viewCost = PlaceCost(vFrom, vTo);
-            if (viewCost < bestCost) {
-                bestCost = viewCost;
-                const float vdx = vTo.Translation[0] - vFrom.Translation[0];
-                const float vdy = vTo.Translation[1] - vFrom.Translation[1];
-                const float vdz = vTo.Translation[2] - vFrom.Translation[2];
-                bestTransSq = vdx * vdx + vdy * vdy + vdz * vdz;
+    if (cameraViewRow + 3U <= before.size()) {
+        usedCameraView = true;
+        const auto prevView = InvertPlaceViewCached(&before[cameraViewRow]);
+        const auto curView = InvertPlaceViewCached(&after[cameraViewRow]);
+        if (prevView && curView) {
+            DrawPlace vFrom, vTo;
+            if (MatrixPlace(b, *prevView, vFrom) && MatrixPlace(a, *curView, vTo)) {
+                const float viewCost = PlaceCost(vFrom, vTo);
+                if (viewCost < bestCost) {
+                    bestCost = viewCost;
+                    const float vdx = vTo.Translation[0] - vFrom.Translation[0];
+                    const float vdy = vTo.Translation[1] - vFrom.Translation[1];
+                    const float vdz = vTo.Translation[2] - vFrom.Translation[2];
+                    bestTransSq = vdx * vdx + vdy * vdy + vdz * vdz;
+                }
             }
         }
     }
@@ -9781,8 +9912,8 @@ bool RootPlaceJumps(const std::array<std::array<float, 4>, 96>& before,
 //   into one of 16 clock-LRU slots; draws #3..#N replay bit-identical outputs
 //   after verifying every inspected input row (plus camera view if used).
 struct PaletteMemoEntry {
-    static constexpr size_t kMaxRows = 86U;
-    static constexpr size_t kMaxSlots = 29U;
+    static constexpr size_t kMaxRows = 96U;
+    static constexpr size_t kMaxSlots = 32U;
     uint32_t AlphaBits = 0U;
     uint8_t Base = 0U;
     uint8_t TrimmedEnd = 0U;
@@ -9790,6 +9921,7 @@ struct PaletteMemoEntry {
     uint8_t PendingCount = 0U;
     uint8_t PaletteSlotCount = 0U;
     uint8_t Flags = 0U;  // bit0=Used, bit1=SawAnyValidBone, bit2=PaletteFailed, bit3=StoppedEarly, bit4=UsedCam
+    uint8_t CameraViewRow = 0x5AU;
     uint32_t ReferencedSlotMask = 0U;
     std::array<uint8_t, kMaxSlots> PaletteSlots{};
     std::array<uint8_t, kMaxSlots> PendingStarts{};
@@ -10456,7 +10588,7 @@ struct SkeletonSlotsMemoEntry {
     std::shared_ptr<const std::vector<uint8_t>> PrevBytes;
     std::shared_ptr<const std::vector<uint8_t>> CurBytes;
     std::shared_ptr<const std::vector<uint8_t>> Indices;
-    std::array<uint64_t, 8> Layout{};
+    std::array<uint64_t, 9> Layout{};
     uint32_t ScaleBits = 0U;
     uint16_t BaseAndMask = 0U;
     uint32_t Result = 0U;
@@ -10677,9 +10809,24 @@ void ApplyRigidUniformMatrixGroups(
     if (!RigidMatrixBlendEnabled()) return;
     if (!(alpha > 0.0F) || alpha == 1.0F) return;
     const auto& program = current.VertexShader.TemporalProgram;
-    if (!program || !program->UsesWorldProjectionRows) return;
+    if (!program) return;
+    const bool nw4cRows = program->UsesWorldProjectionRows;
+    Dp4CameraUniformRows dp4Rows{};
+    if (!nw4cRows) {
+        if (NonNw4cFlatOrthoDraw(current)) return;
+        dp4Rows = FindDp4CameraUniformRows(*program);
+        if (!dp4Rows.HasProjection ||
+            !HasPerspectiveProjectionAt(previous.VertexShader.Uniforms.Floats,
+                                        dp4Rows.ProjectionFirstRow) ||
+            !HasPerspectiveProjectionAt(current.VertexShader.Uniforms.Floats,
+                                        dp4Rows.ProjectionFirstRow)) {
+            return;
+        }
+    }
 
-    constexpr size_t kRows = 0x56U;
+    const size_t kRows =
+        nw4cRows ? size_t{0x56U}
+                 : std::min<size_t>(vertexUniforms.Floats.size(), 96U);
     const auto& before = previous.VertexShader.Uniforms.Floats;
     const auto& after = current.VertexShader.Uniforms.Floats;
     if (before.size() < kRows || after.size() < kRows ||
@@ -10688,8 +10835,10 @@ void ApplyRigidUniformMatrixGroups(
     }
 
     const DrawUniformReads reads = UniformReadsByDraw(current);
-    // Restrict masks to rows [0, kRows) = [0, 86): word 0 holds [0..63], word 1 holds [64..85].
-    constexpr uint64_t kHighMask = (uint64_t{1} << (kRows - 64U)) - 1U;
+    // Restrict masks to rows [0, kRows): word 0 holds [0..63], word 1 holds [64..kRows-1].
+    const uint64_t kHighMask =
+        (kRows >= 96U) ? uint64_t{0xFFFFFFFFULL}
+                       : ((uint64_t{1} << (kRows - 64U)) - 1U);
     const uint64_t direct0 = reads.Direct[0];
     const uint64_t direct1 = reads.Direct[1] & kHighMask;
     const uint64_t indexed0 = reads.Indexed[0];
@@ -10756,6 +10905,28 @@ void ApplyRigidUniformMatrixGroups(
         }
         return false;
     };
+
+    const size_t cameraViewRow =
+        nw4cRows ? size_t{0x5AU}
+                 : (dp4Rows.HasView && dp4Rows.ViewFirstRow + 3U <= kRows
+                        ? dp4Rows.ViewFirstRow
+                        : size_t{96U});
+    if (!nw4cRows) {
+        for (size_t r = 0U; r < 4U; ++r) {
+            const size_t pRow = dp4Rows.ProjectionFirstRow + r;
+            if (pRow < 64U) {
+                handled0 |= uint64_t{1} << pRow;
+            } else if (pRow < kRows) {
+                handled1 |= uint64_t{1} << (pRow - 64U);
+            }
+        }
+        if (dp4Rows.HasView && dp4Rows.ViewFirstRow + 3U <= kRows) {
+            (void)processDirectGroup(dp4Rows.ViewFirstRow);
+        }
+        if (dp4Rows.HasModel && dp4Rows.ModelFirstRow + 3U <= kRows) {
+            (void)processDirectGroup(dp4Rows.ModelFirstRow);
+        }
+    }
 
     // Process one contiguous 3-row bone palette atomically with guarded
     // root-relative blending: when the first valid bone M_0 is strictly rigid,
@@ -11084,7 +11255,7 @@ void ApplyRigidUniformMatrixGroups(
                     }
                     if (reducedCount > otherCount / 2U) {
                         const PreScanSlot& rps = preSlots[chosen.PreSlotIdx];
-                        if (!RootPlaceJumps(before, after, chosen.Start, usedCameraViewOut) &&
+                        if (!RootPlaceJumps(before, after, chosen.Start, usedCameraViewOut, cameraViewRow) &&
                             TryInvertAffine3x4(&before[chosen.Start], rootInvBefore) &&
                             TryInvertAffine3x4(&after[chosen.Start], rootInvAfter) &&
                             BlendQuatScaleRigid3x4<true>(
@@ -11326,8 +11497,10 @@ void ApplyRigidUniformMatrixGroups(
                 const size_t rowsToCheck = e.InspectedRows;
                 if (rowsToCheck == 0U || base + rowsToCheck > kRows) return false;
                 if ((e.Flags & 16U) != 0U &&
-                    (!Sm3dlPicaBytesEqualFixed16<48>(&before[0x5AU], e.CamBefore.data()) ||
-                     !Sm3dlPicaBytesEqualFixed16<48>(&after[0x5AU], e.CamAfter.data()))) {
+                    (e.CameraViewRow != static_cast<uint8_t>(cameraViewRow) ||
+                     cameraViewRow + 3U > before.size() ||
+                     !Sm3dlPicaBytesEqualFixed16<48>(&before[cameraViewRow], e.CamBefore.data()) ||
+                     !Sm3dlPicaBytesEqualFixed16<48>(&after[cameraViewRow], e.CamAfter.data()))) {
                     return false;
                 }
                 return RowsRangeEqual(&before[base], e.BeforeRows.data(), rowsToCheck) &&
@@ -11437,11 +11610,12 @@ void ApplyRigidUniformMatrixGroups(
                 1U | (sawAnyValidBone ? 2U : 0U) | (paletteFailed ? 4U : 0U) |
                 (stoppedEarly ? 8U : 0U) | (usedCameraView ? 16U : 0U));
             dst.ReferencedSlotMask = referencedSlotMask;
+            dst.CameraViewRow = static_cast<uint8_t>(cameraViewRow);
             std::memcpy(dst.BeforeRows.data(), &before[base], inspectedRows * 16U);
             std::memcpy(dst.AfterRows.data(), &after[base], inspectedRows * 16U);
-            if (usedCameraView) {
-                std::memcpy(dst.CamBefore.data(), &before[0x5AU], 48U);
-                std::memcpy(dst.CamAfter.data(), &after[0x5AU], 48U);
+            if (usedCameraView && cameraViewRow + 3U <= before.size()) {
+                std::memcpy(dst.CamBefore.data(), &before[cameraViewRow], 48U);
+                std::memcpy(dst.CamAfter.data(), &after[cameraViewRow], 48U);
             }
             for (size_t i = 0; i < pendingCount; ++i) {
                 dst.PendingStarts[i] = static_cast<uint8_t>(pendingWrites[i].Start);
@@ -12162,7 +12336,16 @@ void InterpolateVisualVertexUniforms(
                 blendRowRange(dp4Rows.ProjectionFirstRow, 4U);
             }
             if (dp4Rows.HasView) {
-                blendRowRange(dp4Rows.ViewFirstRow, 3U);
+                const size_t viewFirst = dp4Rows.ViewFirstRow;
+                const bool useRigid =
+                    alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
+                    viewFirst + 3U <= vertexUniforms.Floats.size() &&
+                    !Rows3Equal(&before[viewFirst], &after[viewFirst]) &&
+                    InterpolateRigidTransform3x4(&before[viewFirst], &after[viewFirst], alpha,
+                                                 &vertexUniforms.Floats[viewFirst]);
+                if (!useRigid) {
+                    blendRowRange(viewFirst, 3U);
+                }
             }
         }
         return;
@@ -13404,9 +13587,13 @@ void InterpolateVisualVertexUniforms(
         }
     }
     if (!CmbAffineLayouts(previous, current)) {
-        constexpr uint64_t kRigidHighMask = (uint64_t{1} << (0x56U - 64U)) - 1U;
+        const bool nw4cRows =
+            current.VertexShader.TemporalProgram &&
+            current.VertexShader.TemporalProgram->UsesWorldProjectionRows;
+        const uint64_t rigidHighMask =
+            nw4cRows ? ((uint64_t{1} << (0x56U - 64U)) - 1U) : uint64_t{0xFFFFFFFFULL};
         if (changedRows == nullptr ||
-            ((*changedRows)[0] | ((*changedRows)[1] & kRigidHighMask)) != 0U) {
+            ((*changedRows)[0] | ((*changedRows)[1] & rigidHighMask)) != 0U) {
             ApplyRigidUniformMatrixGroups(previous, current, alpha, vertexUniforms, nullptr, changedRows);
         }
         return;
@@ -13418,13 +13605,46 @@ void InterpolateVisualVertexUniforms(
     if (!selected) return;
     const auto& layout = current.VertexShader.TemporalProgram->AffineLayout;
     // Palette outputs feed model-view inputs: two coordinate spaces, hence
-    // separate motions. Commit both groups together or keep scalar fallback.
-    // ModelView (c4..c6) and Palette (c20..c49) are disjoint, and
-    // InterpolatePicaFactoredUniformGroup leaves output untouched on failure.
+    // separate motions. Commit both groups together; when factored motion fails
+    // or is rejected (MotionIndex == -2), fall back to per-bone rigid/polar
+    // SLERP across ModelView and active Palette slots instead of leaving raw
+    // chord-shrinking linear floats.
     const size_t mvFirst = layout.ModelView.FirstUniform;
     if (mvFirst + 3U <= vertexUniforms.Floats.size()) {
+        const uint32_t alphaBits = std::bit_cast<uint32_t>(alpha);
+        const auto fallbackCmbPerBoneSlerp = [&]() noexcept {
+            if (!RigidMatrixBlendEnabled()) {
+                return;
+            }
+            const auto slerpSlot = [&](size_t firstRow) noexcept {
+                if (firstRow + 3U > vertexUniforms.Floats.size() ||
+                    Rows3Equal(&before[firstRow], &after[firstRow])) {
+                    return;
+                }
+                std::array<std::array<float, 4>, 3> out{};
+                if (InterpolateRigidTransform3x4Cached(&before[firstRow], &after[firstRow], alpha, alphaBits,
+                                                       out.data()) ||
+                    InterpolatePolarTransform3x4(&before[firstRow], &after[firstRow], alpha, out)) {
+                    vertexUniforms.Floats[firstRow + 0U] = out[0];
+                    vertexUniforms.Floats[firstRow + 1U] = out[1];
+                    vertexUniforms.Floats[firstRow + 2U] = out[2];
+                }
+            };
+            slerpSlot(mvFirst);
+            if (layout.Palette.Valid()) {
+                uint32_t mask = *selected;
+                while (mask != 0U) {
+                    const size_t slot = static_cast<size_t>(std::countr_zero(mask));
+                    mask &= mask - 1U;
+                    if (slot < layout.Palette.MatrixCount) {
+                        slerpSlot(static_cast<size_t>(layout.Palette.FirstUniform) + slot * 3U);
+                    }
+                }
+            }
+        };
         if (palette != nullptr &&
             (palette->ModelViewMotionIndex == -2 || palette->MotionIndex == -2)) {
+            fallbackCmbPerBoneSlerp();
             return;
         }
         std::array<std::array<float, 4>, 3> savedModelView;
@@ -13439,8 +13659,8 @@ void InterpolateVisualVertexUniforms(
             mvOk = Fast::Renderer3ds::InterpolatePicaFactoredUniformGroup(
                 before, after, layout.ModelView, 1U, alpha, vertexUniforms.Floats);
         }
+        bool palOk = false;
         if (mvOk) {
-            bool palOk = false;
             if (palette != nullptr && motionCache != nullptr && palette->MotionIndex >= 0) {
                 const auto& palPrepared = motionCache->Set->Motions[static_cast<size_t>(palette->MotionIndex)];
                 palOk = Fast::Renderer3ds::InterpolatePicaFactoredUniformGroupPrepared(
@@ -13453,6 +13673,9 @@ void InterpolateVisualVertexUniforms(
             if (!palOk) {
                 std::memcpy(&vertexUniforms.Floats[mvFirst], savedModelView.data(), sizeof(savedModelView));
             }
+        }
+        if (!mvOk || !palOk) {
+            fallbackCmbPerBoneSlerp();
         }
     }
 }
@@ -13727,10 +13950,11 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
             InterpolateVisualVertexUniforms(previous, current, alpha, output.VertexShader.Uniforms, nullptr, nullptr,
                                             true, nullptr, true);
         } else if (flat && weakPairPolicy == 0 && FlatBlendEnabled()) {
-            const bool flatPerVertex =
-                (strictUnique || equalCardinality) && FlatPerVertexPositionOnly(previous, current);
             bool flatColorPerInst = false;
             bool flatColorPerVert = false;
+            const bool flatPerVertex =
+                (strictUnique || equalCardinality) &&
+                FlatPerVertexPositionOnly(previous, current, &flatColorPerInst, &flatColorPerVert);
             const bool flatSameGeo = FlatSameGeometry(previous, current);
             const bool flatColorOnly =
                 !flatPerVertex && !flatSameGeo &&
@@ -13751,12 +13975,12 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
                     bool vtxBlended = false;
                     if (flatColorPerInst &&
                         InterpolateVertexValues(previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
-                                                output.VertexBindings)) {
+                                                output.VertexBindings, true)) {
                         vtxBlended = true;
                     }
                     if ((flatPerVertex || flatColorPerVert) &&
                         InterpolateVertexValues(previous, current, alpha, Sm3dlPicaVertexInputRate::PerVertex,
-                                                output.VertexBindings)) {
+                                                output.VertexBindings, true)) {
                         vtxBlended = true;
                     }
                     if (vtxBlended) {
@@ -13902,15 +14126,18 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
             if (drawDeltas != nullptr) {
                 delta = (*drawDeltas)[currentIndex];
             } else {
+                const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
                 delta.PerInstanceVertex =
-                    InterpolatableVertexValuesDiffer(previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance);
+                    InterpolatableVertexValuesDiffer(previousDraw, currentDraw, Sm3dlPicaVertexInputRate::PerInstance,
+                                                     allowFlatU8Color);
                 delta.PerVertex =
                     PerVertexBlendAllowed(currentDraw) &&
                     previousDraw.BaseVertex == currentDraw.BaseVertex &&
                     EqualIndexBytes(previousDraw, currentDraw) &&
                     InterpolatableVertexValuesDiffer(
                         previousDraw, currentDraw,
-                        Sm3dlPicaVertexInputRate::PerVertex);
+                        Sm3dlPicaVertexInputRate::PerVertex,
+                        allowFlatU8Color);
                 delta.VertexUniforms =
                     VertexUniformBlendAllowed(currentDraw) &&
                     ContinuousVertexUniformValuesDiffer(previousDraw,
@@ -13936,10 +14163,11 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                                             WeakPairPolicy() == 1 && delta.VertexUniforms && !isFlat;
                     const bool flatStrict = isFlat && !weakPair && !weakRecords && FlatBlendEnabled();
                     const bool flatPerVertexAllowed = flatUnique || match->EqualCardinality;
-                    const bool flatPerVertex =
-                        flatStrict && flatPerVertexAllowed && FlatPerVertexPositionOnly(previousDraw, currentDraw);
                     bool flatColorPerInst = false;
                     bool flatColorPerVert = false;
+                    const bool flatPerVertex =
+                        flatStrict && flatPerVertexAllowed &&
+                        FlatPerVertexPositionOnly(previousDraw, currentDraw, &flatColorPerInst, &flatColorPerVert);
                     const bool flatSameGeo = flatStrict && FlatSameGeometry(previousDraw, currentDraw);
                     const bool flatColorOnly =
                         flatStrict && !flatPerVertex && !flatSameGeo &&
@@ -14206,13 +14434,14 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                 }
             }
             sampled.HasVertexBindingOverrides = true;
+            const bool allowFlatU8Color = FlatLayerDraw(currentDraw);
             if (delta.PerInstanceVertex) {
                 InterpolateVertexValues(previousDraw, currentDraw, alpha, Sm3dlPicaVertexInputRate::PerInstance,
-                                        sampled.VertexBindings);
+                                        sampled.VertexBindings, allowFlatU8Color);
             }
             if (delta.PerVertex) {
                 InterpolateVertexValues(previousDraw, currentDraw, alpha, Sm3dlPicaVertexInputRate::PerVertex,
-                                        sampled.VertexBindings);
+                                        sampled.VertexBindings, allowFlatU8Color);
             }
         }
         if (delta.Continuous) {
@@ -14780,6 +15009,30 @@ VisualProjectionRows ReadProjection(const Fast::Renderer3ds::PicaVertexTransform
     return rows;
 }
 
+bool HasPerspectiveProjectionRows(const VisualProjectionRows& rows) noexcept {
+    constexpr float kEpsilon = 1.0e-6F;
+    const auto isZero = [](float v) noexcept { return std::abs(v) <= kEpsilon; };
+    for (size_t r = 0U; r < 4U; ++r) {
+        for (size_t c = 0U; c < 4U; ++c) {
+            if (!std::isfinite(rows[r][c])) return false;
+        }
+    }
+    const auto& r0 = rows[0U];
+    const auto& r1 = rows[1U];
+    const auto& r3 = rows[3U];
+    if (isZero(r3[0]) && isZero(r3[1]) && !isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[0], r0[1]);
+        const float horizontal = std::hypot(r1[0], r1[1]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    if (!isZero(r3[1]) && isZero(r3[2]) && isZero(r3[3])) {
+        const float vertical = std::hypot(r0[3], r0[2]);
+        const float horizontal = std::hypot(r1[3], r1[2]);
+        return vertical > kEpsilon && horizontal > kEpsilon;
+    }
+    return false;
+}
+
 // True unless the draw is carried with camera rows and those rows do not hold the scene camera's projection.
 bool CarryRowsProjectionAccepts(const Sm3dlPicaVulkanDrawPlan& draw, const VisualProjectionRows& scene) {
     const int overrideMode = gCarryRowsProjectionOverride.load(std::memory_order_relaxed);
@@ -14788,7 +15041,12 @@ bool CarryRowsProjectionAccepts(const Sm3dlPicaVulkanDrawPlan& draw, const Visua
     const auto resolved = ResolveCarryLayoutUnpaired(draw);
     const auto& layout = resolved ? *resolved : CarryCameraRowsLayout();
     const auto proj = ReadProjection(layout, draw.VertexShader.Uniforms.Floats);
+    const bool bothPerspective =
+        HasPerspectiveProjectionRows(proj) && HasPerspectiveProjectionRows(scene);
     for (size_t r = 0; r < 4U; ++r) {
+        if (bothPerspective && r == 2U) {
+            continue;
+        }
         for (size_t c = 0; c < 4U; ++c) {
             const float e = scene[r][c];
             if (!(std::abs(proj[r][c] - e) <= 1.0e-3F * std::max(1.0F, std::abs(e)))) return false;
@@ -15708,15 +15966,37 @@ void CarryVisualUniforms(const Fast::Renderer3ds::PicaVertexTransformLayout& lay
                          bool movedIsPrevious, const VisualProjectionRows& ownProjectionMatch,
                          const VisualProjectionRows& otherProjection, float alpha, VisualUniformFloats& floats) {
     const auto own = ReadAffine(floats, layout.ViewFirstUniform);
-    const auto moved = MultiplyAffine(motion, own);
-    for (size_t r = 0; r < 3; ++r)
+    VisualAffine effectiveMotion = motion;
+    const bool rotationOnly =
+        std::abs(own[0][3]) <= 1.0e-3 &&
+        std::abs(own[1][3]) <= 1.0e-3 &&
+        std::abs(own[2][3]) <= 1.0e-3;
+    if (rotationOnly) {
+        effectiveMotion[0][3] = 0.0;
+        effectiveMotion[1][3] = 0.0;
+        effectiveMotion[2][3] = 0.0;
+    }
+    const auto moved = MultiplyAffine(effectiveMotion, own);
+    std::array<std::array<float, 4>, 3> ownF{};
+    std::array<std::array<float, 4>, 3> movedF{};
+    for (size_t r = 0; r < 3; ++r) {
         for (size_t c = 0; c < 4; ++c) {
-            const float ownValue = floats[layout.ViewFirstUniform + r][c];
-            const float movedValue = static_cast<float>(moved[r][c]);
-            floats[layout.ViewFirstUniform + r][c] = movedIsPrevious
-                ? InterpolateFinite(movedValue, ownValue, alpha)
-                : InterpolateFinite(ownValue, movedValue, alpha);
+            ownF[r][c] = floats[layout.ViewFirstUniform + r][c];
+            movedF[r][c] = static_cast<float>(moved[r][c]);
         }
+    }
+    const auto& fromM = movedIsPrevious ? movedF : ownF;
+    const auto& toM = movedIsPrevious ? ownF : movedF;
+    if (!(alpha > 0.0F && alpha < 1.0F && RigidMatrixBlendEnabled() &&
+          InterpolateRigidTransform3x4(fromM.data(), toM.data(), alpha,
+                                       &floats[layout.ViewFirstUniform]))) {
+        for (size_t r = 0; r < 3; ++r) {
+            for (size_t c = 0; c < 4; ++c) {
+                floats[layout.ViewFirstUniform + r][c] =
+                    InterpolateFinite(fromM[r][c], toM[r][c], alpha);
+            }
+        }
+    }
     if (ReadProjection(layout, floats) != ownProjectionMatch) return;
     for (size_t r = 0; r < 4; ++r)
         for (size_t c = 0; c < 4; ++c) {

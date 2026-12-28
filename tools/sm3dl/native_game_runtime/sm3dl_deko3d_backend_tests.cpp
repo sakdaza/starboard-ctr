@@ -2274,16 +2274,18 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
-  // Adaptive early-submit cadence: first kick at perPart (64), subsequent
-  // kicks at 2*perPart (128), skipping kicks within perPart/2 of previous end.
+  // Adaptive early-submit cadence: 1 early kickoff at perPart (64) + 1 final
+  // flush (capped by kEarlySubmitMaxPartsPerFrame == 1U to avoid mid-frame
+  // dkQueueSubmitCommands/DkBarrier_Full bubbles).
+  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps mid-frame kickoffs to 1");
   Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit never kicks");
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
-  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U), "second part waits for 2*perPart (128)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U), "second part blocked by 1-kickoff cap");
   Require(!ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 204U),
           "kick within perPart/2 of previous frame end is skipped");
-  Require(ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 380U),
-          "second part kicks at 2*perPart when plenty of draws remain");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 380U),
+          "second mid-frame kick is suppressed even on large frames (1 early + 1 final)");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 0U),
@@ -2337,24 +2339,19 @@ void TestEarlySubmit() {
   Require(EarlySubmitMarksFit(0U, 64U) && EarlySubmitMarksFit(62U, 64U) && !EarlySubmitMarksFit(63U, 64U) &&
               !EarlySubmitMarksFit(64U, 64U),
           "a part needs room for two marks");
-  // Parts per frame are limited (the command buffer's control memory): with
-  // more draws than the parts cover, the parts grow so that they spread over
-  // the frame; a frame of the previous frame's size never needs a 13th part.
+  // Single early kickoff cap: EarlySubmitPartDraws preserves the configured
+  // kickoff draw count (e.g. 64) regardless of total frame draw count, and
+  // EarlySubmitPartAllowed allows at most kEarlySubmitMaxPartsPerFrame (1)
+  // mid-frame submission before the final EndFrame flush.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
   Require(EarlySubmitPartDraws(64U, 0U) == 64U && EarlySubmitPartDraws(64U, 100U) == 64U &&
+              EarlySubmitPartDraws(64U, 5000U) == 64U &&
               EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
-          "the configured size while the parts cover the frame");
-  for (const uint32_t draws : {1U, 31U, 32U, 63U, 64U, 95U, 96U, 384U, 415U, 416U, 417U, 1000U, 5000U, 100000U}) {
-    for (const uint32_t configured : {4U, 32U, 64U, 96U, 512U}) {
-      const uint32_t perPart = EarlySubmitPartDraws(configured, draws);
-      Require(perPart >= configured, "never smaller than configured");
-      Require(draws / perPart <= kEarlySubmitMaxPartsPerFrame, "the parts cover the frame");
-    }
-  }
-  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) && EarlySubmitPartAllowed(11U, 0U, 64U, true) &&
-              !EarlySubmitPartAllowed(12U, 0U, 64U, true),
-          "at most 12 parts per frame");
+          "configured kickoff threshold is preserved across small and large frames");
+  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
+              !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
+          "at most kEarlySubmitMaxPartsPerFrame (1) early part per frame");
   Require(!EarlySubmitPartAllowed(0U, 63U, 64U, true) && EarlySubmitPartAllowed(0U, 63U, 64U, false),
           "the marks only count when the GPU timer is there");
   // 12 lists of 48 bytes on top of a frame's 250 bytes stay inside one
@@ -6237,45 +6234,76 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
           "PicaPostFxaaActiveForTarget disables FXAA on 2x/4x/8x MSAA targets while preserving 1x behavior");
   {
     const PicaPostTuning defEdge = ParsePicaPostTuning("");
-    Require(defEdge.EdgeAa == 0.0F, "edgeaa defaults to 0.0F");
+    Require(defEdge.EdgeAa == 0.0F && !defEdge.MsaaEdgeAaOverride,
+            "edgeaa defaults to 0.0F and msaa_edgeaa defaults to false");
     const PicaPostTuning parsedEdge = ParsePicaPostTuning("edgeaa=0.85 cas=0.0");
-    Require(std::fabs(parsedEdge.EdgeAa - 0.85F) < 1e-6F, "edgeaa parses valid [0, 1] strength");
+    Require(std::fabs(parsedEdge.EdgeAa - 0.85F) < 1e-6F && !parsedEdge.MsaaEdgeAaOverride,
+            "edgeaa parses valid [0, 1] strength without forcing MSAA edgeaa");
+    const PicaPostTuning explicitMsaaEdge = ParsePicaPostTuning("edgeaa=0.85 cas=0.0 msaa_edgeaa=1");
+    Require(std::fabs(explicitMsaaEdge.EdgeAa - 0.85F) < 1e-6F &&
+                explicitMsaaEdge.MsaaEdgeAaOverride,
+            "msaa_edgeaa=1 explicitly opts hardware MSAA into post edgeaa");
+    const PicaPostTuning explicitMsaaEdgeOff = ParsePicaPostTuning("edgeaa=0.85 msaa_edgeaa=0");
+    Require(!explicitMsaaEdgeOff.MsaaEdgeAaOverride &&
+                !ShouldEnablePicaMsaaEdgeAa(2U, explicitMsaaEdgeOff),
+            "msaa_edgeaa=0 explicitly disables MSAA edgeaa");
     const PicaPostTuning badEdge = ParsePicaPostTuning("edgeaa=-0.1 edgeaa=1.5");
     Require(badEdge.EdgeAa == 0.0F, "edgeaa ignores out-of-range values");
     const std::string fmtEdge = FormatPicaPostTuning(parsedEdge);
     Require(fmtEdge.find("edgeaa=") != std::string::npos &&
+                fmtEdge.find("msaa_edgeaa=") == std::string::npos &&
                 std::fabs(ParsePicaPostTuning(fmtEdge).EdgeAa - 0.85F) < 1e-4F,
-            "FormatPicaPostTuning round-trips edgeaa cleanly");
+            "FormatPicaPostTuning round-trips edgeaa cleanly and omits auto msaa_edgeaa");
+    const std::string fmtMsaaEdge = FormatPicaPostTuning(explicitMsaaEdge);
+    Require(fmtMsaaEdge.find("msaa_edgeaa=1") != std::string::npos &&
+                ParsePicaPostTuning(fmtMsaaEdge).MsaaEdgeAaOverride,
+            "FormatPicaPostTuning round-trips explicit msaa_edgeaa=1");
     Require(FormatPicaPostTuning(defEdge).find("edgeaa=") == std::string::npos,
             "FormatPicaPostTuning omits default zero edgeaa");
 
     const PicaScanoutUvParams uv =
         PlanPicaScanoutUv(false, 1080U, 1920U, 1080U, 1920U, 0U, 0U, 0U, 0U, 0U, 0U);
-    PicaScanoutPostParams msaaPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
-    EnablePicaScanoutPostEdgeAa(msaaPost, parsedEdge, 4U);
+    // Default MSAA behavior: legacy edgeaa=0.85 stays OFF on hardware MSAA to
+    // avoid moving edge bars on 0.5px interp frames and unlock 9-GPR fast resolve+grade.
+    PicaScanoutPostParams msaaDefaultOff = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
+    EnablePicaScanoutPostEdgeAa(msaaDefaultOff, parsedEdge, 2U);
+    Require(msaaDefaultOff.Fxaa == 0.0F && msaaDefaultOff.EdgeAa == 0.0F &&
+                !ShouldEnablePicaMsaaEdgeAa(2U, parsedEdge) &&
+                !ShouldEnablePicaMsaaEdgeAa(4U, parsedEdge) &&
+                CanUseFastMsaa2xResolveGradePass(
+                    true, true, false, false, false, false,
+                    ShouldEnablePicaMsaaEdgeAa(2U, parsedEdge), false, true) &&
+                !CanUseFastMsaa2xResolveGradePass(
+                    true, true, false, false, false, false,
+                    ShouldEnablePicaMsaaEdgeAa(2U, explicitMsaaEdge), false, true),
+            "EnablePicaScanoutPostEdgeAa stays off by default on MSAA and unlocks 9-GPR fast resolve+grade");
+
+    // Explicit opt-in (msaa_edgeaa=1) activates EdgeAA on 2x/4x/8x MSAA targets.
+    PicaScanoutPostParams msaaPost = BuildPicaScanoutPostParams(uv, false, false, false, explicitMsaaEdge);
+    EnablePicaScanoutPostEdgeAa(msaaPost, explicitMsaaEdge, 4U);
     Require(msaaPost.Fxaa == 0.0F && std::fabs(msaaPost.EdgeAa - 0.85F) < 1e-6F &&
                 std::fabs(msaaPost.FxaaSubpix) < 1e-6F,
-            "EnablePicaScanoutPostEdgeAa activates edgeaa with subpix=0 on 4x MSAA targets");
+            "EnablePicaScanoutPostEdgeAa activates edgeaa with subpix=0 on 4x MSAA when opted in");
 
-    PicaScanoutPostParams msaa2xPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
-    EnablePicaScanoutPostEdgeAa(msaa2xPost, parsedEdge, 2U);
+    PicaScanoutPostParams msaa2xPost = BuildPicaScanoutPostParams(uv, false, false, false, explicitMsaaEdge);
+    EnablePicaScanoutPostEdgeAa(msaa2xPost, explicitMsaaEdge, 2U);
     Require(msaa2xPost.Fxaa == 0.0F && std::fabs(msaa2xPost.EdgeAa - 0.85F) < 1e-6F &&
                 std::fabs(msaa2xPost.FxaaSubpix - 0.15F) < 1e-6F,
-            "EnablePicaScanoutPostEdgeAa activates mild subpix=0.15 on 2x MSAA targets");
+            "EnablePicaScanoutPostEdgeAa activates mild subpix=0.15 on 2x MSAA when opted in");
 
-    PicaScanoutPostParams msaa8xPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
-    EnablePicaScanoutPostEdgeAa(msaa8xPost, parsedEdge, 8U);
+    PicaScanoutPostParams msaa8xPost = BuildPicaScanoutPostParams(uv, false, false, false, explicitMsaaEdge);
+    EnablePicaScanoutPostEdgeAa(msaa8xPost, explicitMsaaEdge, 8U);
     Require(msaa8xPost.Fxaa == 0.0F && std::fabs(msaa8xPost.EdgeAa - 0.85F) < 1e-6F &&
                 std::fabs(msaa8xPost.FxaaSubpix) < 1e-6F,
-            "EnablePicaScanoutPostEdgeAa keeps subpix=0 on 8x MSAA targets");
+            "EnablePicaScanoutPostEdgeAa keeps subpix=0 on 8x MSAA when opted in");
 
-    PicaScanoutPostParams oneXPost = BuildPicaScanoutPostParams(uv, false, false, false, parsedEdge);
-    EnablePicaScanoutPostEdgeAa(oneXPost, parsedEdge, 1U);
+    PicaScanoutPostParams oneXPost = BuildPicaScanoutPostParams(uv, false, false, false, explicitMsaaEdge);
+    EnablePicaScanoutPostEdgeAa(oneXPost, explicitMsaaEdge, 1U);
     Require(oneXPost.Fxaa == 0.0F && oneXPost.EdgeAa == 0.0F,
             "EnablePicaScanoutPostEdgeAa stays zero on 1x targets");
 
-    PicaScanoutPostParams fxaaPost = BuildPicaScanoutPostParams(uv, true, false, false, parsedEdge);
-    EnablePicaScanoutPostEdgeAa(fxaaPost, parsedEdge, 4U);
+    PicaScanoutPostParams fxaaPost = BuildPicaScanoutPostParams(uv, true, false, false, explicitMsaaEdge);
+    EnablePicaScanoutPostEdgeAa(fxaaPost, explicitMsaaEdge, 4U);
     Require(fxaaPost.Fxaa == 1.0F && fxaaPost.EdgeAa == 0.0F,
             "EnablePicaScanoutPostEdgeAa stays zero when full FXAA is already enabled");
 
@@ -7294,7 +7322,7 @@ int main() {
                 "ConfigurePicaAoPassParamsForMsaa packs pixel radius and maxCoord");
 
         // Post10[0..1] (EdgeAa, FxaaSubpix) and Post10[2..3] (MsaaMaxCoord) must coexist without overlap.
-        const PicaPostTuning edgeTuning = ParsePicaPostTuning("edgeaa=0.85");
+        const PicaPostTuning edgeTuning = ParsePicaPostTuning("edgeaa=0.85 msaa_edgeaa=1");
         PicaScanoutPostParams postParams{};
         EnablePicaScanoutPostEdgeAa(postParams, edgeTuning, 2U);
         SetPicaScanoutPostMsaaMaxCoord(postParams, 1080U, 1920U);
@@ -7628,6 +7656,66 @@ int main() {
                     ComputeAzaharStreamMaxDim(uiLimits, false, 256U, 256U, 11U) == 4096U &&
                     ComputeAzaharStreamMaxDim(uiLimits, true, 256U, 256U, 0U) == 2048U,
                 "ComputeAzaharStreamMaxDim retains 4096px for 256x256 A4/A8 alpha-atlas font packs within 16 MiB");
+      }
+      // Wave 13B-1: O(1) 2-way vertex uniform cache, exact float viewport planning,
+      // and unreplaced alpha/luminance font ScaleForce exclusion.
+      {
+        // 1. PicaVertexUniform2WayCache<32U>: zero-copy external borrow, O(1) lookup,
+        //    non-borrowing skip, and O(1) epoch invalidation on ClearExternalPointers.
+        PicaVertexUniform2WayCache<32U> vtxCache;
+        std::array<uint8_t, 256> bufA{};
+        std::array<uint8_t, 256> bufB{};
+        std::array<uint8_t, 256> bufACopy{};
+        for (size_t i = 0U; i < bufA.size(); ++i) {
+          bufA[i] = static_cast<uint8_t>(i * 3U + 1U);
+          bufB[i] = static_cast<uint8_t>(i * 5U + 7U);
+          bufACopy[i] = bufA[i];
+        }
+        // Non-borrowing remember is intentionally skipped (caller streams directly).
+        vtxCache.Remember(10U, 0x1000ULL, 256U, 256U, bufA, 256U, nullptr, false);
+        Require(!vtxCache.HasEntriesForFrame(10U) &&
+                    !vtxCache.Find(10U, UINT64_MAX, 256U, bufA, 256U, 256U).Found,
+                "PicaVertexUniform2WayCache skips caching when borrowExternalPtr is false");
+
+        // Borrowing remember caches O(1) hit for both same pointer and distinct pointer with equal bytes.
+        PicaVertexUniform2WayCache<32U>::ProbeWords probesA{};
+        Require(!vtxCache.Find(10U, UINT64_MAX, 256U, bufA, 256U, 256U, &probesA).Found,
+                "empty 2-way cache misses cleanly");
+        vtxCache.Remember(10U, 0x2000ULL, 256U, 256U, bufA, 256U, &probesA, true);
+        vtxCache.Remember(10U, 0x3000ULL, 256U, 256U, bufB, 256U, nullptr, true);
+        const auto hitSamePtr = vtxCache.Find(10U, UINT64_MAX, 256U, bufA, 256U, 256U);
+        const auto hitCopyBytes = vtxCache.Find(10U, UINT64_MAX, 256U, bufACopy, 256U, 256U);
+        const auto hitB = vtxCache.Find(10U, UINT64_MAX, 256U, bufB, 256U, 256U);
+        Require(hitSamePtr.Found && hitSamePtr.Address == 0x2000ULL &&
+                    hitCopyBytes.Found && hitCopyBytes.Address == 0x2000ULL &&
+                    hitB.Found && hitB.Address == 0x3000ULL,
+                "PicaVertexUniform2WayCache hits by pointer identity and byte equality");
+        Require(!vtxCache.Find(11U, UINT64_MAX, 256U, bufA, 256U, 256U).Found,
+                "PicaVertexUniform2WayCache isolates entries across frame indices");
+        vtxCache.ClearExternalPointers();
+        Require(!vtxCache.HasEntriesForFrame(10U) &&
+                    !vtxCache.Find(10U, UINT64_MAX, 256U, bufA, 256U, 256U).Found,
+                "PicaVertexUniform2WayCache::ClearExternalPointers invalidates via O(1) epoch bump");
+
+        // 2. PlanPicaViewportF preserves exact subpixel floating-point coordinates without truncation.
+        const PicaViewportF vpf = PlanPicaViewportF(-0.5F, 0.25F, 240.0F, 400.0F, 3.0F);
+        Require(std::fabs(vpf.X - (-1.5F)) < 1e-5F &&
+                    std::fabs(vpf.Y - 0.75F) < 1e-5F &&
+                    std::fabs(vpf.Width - 720.0F) < 1e-5F &&
+                    std::fabs(vpf.Height - 1200.0F) < 1e-5F,
+                "PlanPicaViewportF preserves exact fractional origin and scaled extent");
+
+        // 3. ShouldGpuScaleForceTexture excludes unreplaced alpha/luminance font/mask formats
+        //    (LA8=5, L8=7, A8=8, LA4=9, L4=10, A4=11) regardless of is2dUi while keeping color formats.
+        for (const uint8_t fontFmt : {uint8_t{5U}, uint8_t{7U}, uint8_t{8U}, uint8_t{9U}, uint8_t{10U}, uint8_t{11U}}) {
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, true, fontFmt, false, 1U) &&
+                      !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, false, 0U, 0U, true, fontFmt, false, 1U),
+                  "ShouldGpuScaleForceTexture excludes unreplaced alpha/luminance font/mask formats");
+        }
+        for (const uint8_t colorFmt : {uint8_t{0U}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U}, uint8_t{4U}, uint8_t{12U}, uint8_t{13U}}) {
+          Require(ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, colorFmt, false, 1U),
+                  "ShouldGpuScaleForceTexture keeps color world textures eligible");
+        }
       }
     }
   }

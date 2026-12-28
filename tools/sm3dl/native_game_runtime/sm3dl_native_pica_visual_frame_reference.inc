@@ -92,9 +92,10 @@ bool EqualBytes(std::span<const uint8_t> left, std::span<const uint8_t> right) {
 
 bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
                        const Sm3dlPicaVulkanVertexBinding &right) {
-  if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes) {
-    return left.SharedByteOffset == right.SharedByteOffset &&
-           left.SharedByteSize == right.SharedByteSize;
+  if (left.SharedBytes != nullptr && left.SharedBytes == right.SharedBytes &&
+      left.SharedByteOffset == right.SharedByteOffset &&
+      left.SharedByteSize == right.SharedByteSize) {
+    return true;
   }
   if (left.ContentVersionAvailable && right.ContentVersionAvailable &&
       left.SourcePhysicalAddress == right.SourcePhysicalAddress &&
@@ -108,7 +109,9 @@ bool EqualBindingBytes(const Sm3dlPicaVulkanVertexBinding &left,
 bool EqualIndexBytes(const Sm3dlPicaVulkanDrawPlan &left,
                      const Sm3dlPicaVulkanDrawPlan &right) {
   if (left.SharedIndexBytes != nullptr &&
-      left.SharedIndexBytes == right.SharedIndexBytes) {
+      left.SharedIndexBytes == right.SharedIndexBytes &&
+      left.SharedIndexByteOffset == right.SharedIndexByteOffset &&
+      left.SharedIndexByteSize == right.SharedIndexByteSize) {
     return true;
   }
   if (left.IndexContentVersionAvailable && right.IndexContentVersionAvailable &&

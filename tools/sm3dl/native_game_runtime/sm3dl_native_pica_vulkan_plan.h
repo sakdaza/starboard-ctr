@@ -468,6 +468,8 @@ struct Sm3dlPicaVulkanDrawPlan {
             SharedFragmentShaderSource = other.SharedFragmentShaderSource;
             SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
             SharedIndexBytes = other.SharedIndexBytes;
+            SharedIndexByteOffset = other.SharedIndexByteOffset;
+            SharedIndexByteSize = other.SharedIndexByteSize;
             LightingLuts = other.LightingLuts;
             VertexBindings = other.VertexBindings;
             IndexBytes = other.IndexBytes;
@@ -524,6 +526,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         SharedFragmentShaderSource = other.SharedFragmentShaderSource;
         SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
         SharedIndexBytes = other.SharedIndexBytes;
+        SharedIndexByteOffset = other.SharedIndexByteOffset;
+        SharedIndexByteSize = other.SharedIndexByteSize;
         LightingLuts = other.LightingLuts;
         VertexBindings = other.VertexBindings;
         IndexBytes = other.IndexBytes;
@@ -591,6 +595,8 @@ struct Sm3dlPicaVulkanDrawPlan {
             VertexAttributes = std::move(other.VertexAttributes);
             IndexBytes = std::move(other.IndexBytes);
             SharedIndexBytes = std::move(other.SharedIndexBytes);
+            SharedIndexByteOffset = other.SharedIndexByteOffset;
+            SharedIndexByteSize = other.SharedIndexByteSize;
             IndexPhysicalAddress = other.IndexPhysicalAddress;
             IndexContentVersion = other.IndexContentVersion;
             IndexContentVersionAvailable = other.IndexContentVersionAvailable;
@@ -666,6 +672,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         VertexAttributes = std::move(other.VertexAttributes);
         IndexBytes = std::move(other.IndexBytes);
         SharedIndexBytes = std::move(other.SharedIndexBytes);
+        SharedIndexByteOffset = other.SharedIndexByteOffset;
+        SharedIndexByteSize = other.SharedIndexByteSize;
         IndexPhysicalAddress = other.IndexPhysicalAddress;
         IndexContentVersion = other.IndexContentVersion;
         IndexContentVersionAvailable = other.IndexContentVersionAvailable;
@@ -694,6 +702,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         if (SharedFragmentShaderSource != nullptr) SharedFragmentShaderSource.reset();
         if (SharedUberFragmentShaderSource != nullptr) SharedUberFragmentShaderSource.reset();
         if (SharedIndexBytes != nullptr) SharedIndexBytes.reset();
+        SharedIndexByteOffset = 0U;
+        SharedIndexByteSize = 0U;
         if (LightingLuts != nullptr) LightingLuts.reset();
         if (!VertexBindings.empty()) VertexBindings.clear();
         VertexBindings.shrink_to_fit();
@@ -770,6 +780,8 @@ struct Sm3dlPicaVulkanDrawPlan {
     std::shared_ptr<const std::string> SharedFragmentShaderSource;
     std::shared_ptr<const std::string> SharedUberFragmentShaderSource;
     std::shared_ptr<const std::vector<uint8_t>> SharedIndexBytes;
+    uint32_t SharedIndexByteOffset = 0U;
+    uint32_t SharedIndexByteSize = 0U;
     std::shared_ptr<const Sm3dlPicaLightingLutState> LightingLuts;
     std::vector<uint8_t> IndexBytes;
     Sm3dlPicaSmallVector<Sm3dlPicaVulkanVertexBinding, 2> VertexBindings;
@@ -831,9 +843,15 @@ struct Sm3dlPicaVulkanDrawPlan {
 
     [[nodiscard]]
     std::span<const uint8_t> ResolvedIndexBytes() const {
-      return SharedIndexBytes != nullptr
-                 ? std::span<const uint8_t>(*SharedIndexBytes)
-                 : std::span<const uint8_t>(IndexBytes);
+      if (SharedIndexBytes != nullptr) {
+        if (SharedIndexByteSize != 0U) {
+          return std::span<const uint8_t>(
+              SharedIndexBytes->data() + SharedIndexByteOffset,
+              SharedIndexByteSize);
+        }
+        return std::span<const uint8_t>(*SharedIndexBytes);
+      }
+      return std::span<const uint8_t>(IndexBytes);
     }
 
     std::string_view ResolvedVertexShaderSource() const {

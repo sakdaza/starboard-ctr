@@ -229,6 +229,7 @@ size_t NativeA32CtrHostServices::DeliverFinishedPicaJobs(
     (void)memory;
     return 0U;
 #else
+    memory.DrainPendingGpuPageRegistrations();
     if (mConfig.PicaAsync == nullptr || !mConfig.PicaAsync->FinishedPending()) {
         return 0U;
     }
@@ -482,6 +483,7 @@ NativeA32HostResult NativeA32CtrHostServices::HandleGspRequest(
             bool sawTextureCopyInBurst = false;
             const auto flushGxBatch = [&] {
                 if (!pendingGxBatch.empty() && mConfig.PicaAsync != nullptr) {
+                    memory.DrainPendingGpuPageRegistrations();
                     mConfig.PicaAsync->SubmitBatch(pendingGxBatch);
                     pendingGxBatch.clear();
                 }

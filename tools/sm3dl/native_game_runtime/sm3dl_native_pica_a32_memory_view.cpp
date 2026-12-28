@@ -68,6 +68,28 @@ uint64_t Sm3dlPicaPhysicalMemoryView::GlobalWriteCertificateAcquire() const noex
     return mNativeMemory->GlobalWriteCertificateAcquire();
 }
 
+uint64_t Sm3dlPicaPhysicalMemoryView::GpuRegisteredPagesWriteGen() const noexcept {
+    if (mNativeMemory == nullptr || mHasPhysicalAliases) {
+        return 0U;
+    }
+    return mNativeMemory->GpuRegisteredPagesWriteGen();
+}
+
+uint64_t Sm3dlPicaPhysicalMemoryView::GpuRegisteredPagesWriteGenAcquire() const noexcept {
+    if (mNativeMemory == nullptr || mHasPhysicalAliases) {
+        return 0U;
+    }
+    return mNativeMemory->GpuRegisteredPagesWriteGenAcquire();
+}
+
+bool Sm3dlPicaPhysicalMemoryView::RegisterGpuPagesGuest(uint32_t guestAddress,
+                                                        size_t size) const noexcept {
+    if (mNativeMemory == nullptr || mHasPhysicalAliases) {
+        return false;
+    }
+    return mNativeMemory->RegisterGpuPages(guestAddress, size);
+}
+
 namespace {
 
 [[gnu::noinline]] std::optional<uint64_t> RangeWriteGenerationSlow(

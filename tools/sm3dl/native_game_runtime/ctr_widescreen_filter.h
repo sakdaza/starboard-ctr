@@ -118,6 +118,12 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     void SetStretchDepthTestedOrthoDraws(bool enabled) noexcept {
         mStretchDepthTestedOrthoDraws = enabled;
     }
+    void SetDisableAutoUpperEdgeAnchor(bool enabled) noexcept {
+        mDisableAutoUpperEdgeAnchor = enabled;
+    }
+    void SetLowerHudMissingGraceFrames(uint32_t frames) noexcept {
+        mLowerHudMissingGraceFrames = frames;
+    }
 
     void SetLowerDrawProbes(const CtrTitleProfile::LowerDrawProbe* probes, size_t count) noexcept {
         mLowerDrawProbeCount = 0U;
@@ -193,6 +199,9 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
             mLastLowerHudPresenceMask.store(0U, std::memory_order_relaxed);
             mLowerHudAbsentFrames.store(255U, std::memory_order_relaxed);
         }
+    }
+    [[nodiscard]] bool LowerHudSuppressed() const noexcept {
+        return mLowerHudSuppressed.load(std::memory_order_relaxed);
     }
 
     void SetLowerHudRequiresUpper3dScene(bool required) noexcept {
@@ -790,6 +799,7 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
                                                   uint8_t positionReg);
 
     void ReleaseWithheldUpperTransfer(std::string* error);
+    void HandleSkippedLowerPassWithheldUpper(std::string* error);
 
     bool EnsureScratchDecoded(const std::array<uint32_t, 0x300>& registers,
                               bool indexed,
@@ -1362,6 +1372,10 @@ class CtrWidescreenFilter final : public Sm3dlPicaPacketSink {
     bool mWidenDepthTestedOrthoDraws = false;
     bool mAllowPassthroughUpper2d = false;
     bool mStretchDepthTestedOrthoDraws = false;
+    bool mDisableAutoUpperEdgeAnchor = false;
+    uint32_t mLowerHudMissingGraceFrames = 0U;
+    uint32_t mConsecutiveSkippedLowerPasses = 0U;
+    uint32_t mLowerDrawsBelowMinStreak = 0U;
     uint16_t mLastUpperFramebufferHeight = static_cast<uint16_t>(kCtrUpperScreenWidth);
     float mUpperDimModalScale = 0.0F;
     std::atomic<bool> mLowerPopupTransformSuppressed{false};

@@ -262,9 +262,16 @@ void ResetRenderHeadroomTiming() noexcept {
   out.AutoModalActive =
       out.ModalOpen && tabs.AutoModalOpenedOverlay &&
       autoModalRuleActive && tabs.ActiveTab == 0U;
+  const bool autoCornerSuppressedByFade =
+      out.AutoModeRule != nullptr &&
+      out.AutoModeRule->CoexistsWithLowerHud &&
+      widescreenFilter.has_value() &&
+      (widescreenFilter->UpperOpaqueFullscreenFadeActive() ||
+       widescreenFilter->LowerHudSuppressed());
   out.AutoCornerCardActive =
       titleProfile.BottomScreenPictureInPicture &&
-      !out.ModalOpen && autoCornerRuleActive;
+      !out.ModalOpen && !hideHudNow && !autoCornerSuppressedByFade &&
+      autoCornerRuleActive;
 
   const bool upperDialogSuppressesCorner =
       titleProfile.CornerMinimap.AutoHideDuringUpperDialog &&

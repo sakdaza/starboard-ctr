@@ -975,21 +975,10 @@ bool WithSm3dlPicaVulkanDrawView(
     draw.ViewportY = static_cast<float>(viewport.CornerY);
     draw.ViewportWidth = viewport.HalfWidth * 2.0F;
     draw.ViewportHeight = viewport.HalfHeight * 2.0F;
-    // Expand the shifted viewport edge without pulling the opposite edge
-    // inward so hardware [-1, +1] NDC clipping never cuts off the outer row
-    // or column on either side.
-    if (viewport.SubpixelShiftX < 0.0F) {
-        draw.ViewportX += viewport.SubpixelShiftX;
-        draw.ViewportWidth -= viewport.SubpixelShiftX;
-    } else if (viewport.SubpixelShiftX > 0.0F) {
-        draw.ViewportWidth += viewport.SubpixelShiftX;
-    }
-    if (viewport.SubpixelShiftY < 0.0F) {
-        draw.ViewportY += viewport.SubpixelShiftY;
-        draw.ViewportHeight -= viewport.SubpixelShiftY;
-    } else if (viewport.SubpixelShiftY > 0.0F) {
-        draw.ViewportHeight += viewport.SubpixelShiftY;
-    }
+    // Pure subpixel translation preserves exact 1:1 scale across the target so
+    // full-screen PoT-copy quads never stretch or split across tile seams.
+    draw.ViewportX += viewport.SubpixelShiftX;
+    draw.ViewportY += viewport.SubpixelShiftY;
     draw.WidescreenPlacement = viewport.WidePlacement;
     draw.WidescreenCanvasShift = viewport.WideCanvasShift;
     draw.BottomScrimAlpha = viewport.BottomScrimAlpha;

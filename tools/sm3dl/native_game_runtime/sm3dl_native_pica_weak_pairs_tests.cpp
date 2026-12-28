@@ -6050,6 +6050,511 @@ int main() {
         SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
     }
 
+    // Wave 13B-1 (Module 2A, 2B, 2C):
+    // 2A: Non-NW4C 3D rigid/bone SLERP (View, Model, indexed bones; excludes Projection)
+    //     + CMB per-bone rigid/polar SLERP fallback when factored motion fails (MotionIndex == -2).
+    // 2B: Skybox jitter fix (CarryRowsProjectionAccepts ignores near/far row 2 for perspective
+    //     draws while rejecting ortho; CarryVisualUniforms zeroes translation on rotation-only
+    //     skybox view and SLERPs rotation; cameraRowsOnly && !nw4cView uses rigid SLERP).
+    // 2C: 2D flat-ortho UI 60 FPS (position + RGBA8 color fade with identical UVs; UV change
+    //     rejected; FlatPositionRows 96/140 relaxation + otherRowsChanged exemption with
+    //     identical UVs; IsDynamicFlatUiPair 54-vertex 9-slice box).
+    {
+        auto makeDp4 = [](uint32_t dest, uint32_t cRow, uint32_t src2, uint32_t addrReg = 0U) noexcept -> uint32_t {
+            // PICA DP4 (opcode 0x02): dest[25:21], addr[20:19], src1[18:12], src2[11:7]
+            return (0x02U << 26U) | ((dest & 0x1FU) << 21U) | ((addrReg & 0x3U) << 19U) |
+                   (((32U + cRow) & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U);
+        };
+        auto makeMov = [](uint32_t dest, uint32_t src1) noexcept -> uint32_t {
+            return (0x13U << 26U) | ((dest & 0x1FU) << 21U) | ((src1 & 0x7FU) << 12U);
+        };
+        auto rotZ3x4 = [](float rad, float tx, float ty, float tz) noexcept
+            -> std::array<std::array<float, 4>, 3> {
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            return {{
+                {c, -s, 0.0F, tx},
+                {s,  c, 0.0F, ty},
+                {0.0F, 0.0F, 1.0F, tz},
+            }};
+        };
+        auto rowNorm3 = [](const std::array<float, 4>& r) noexcept -> float {
+            return std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        };
+        constexpr float kHalfPi = 1.57079632679F;
+        constexpr float kCos45 = 0.70710678118F;
+        constexpr float kQuarterPi = 0.78539816339F;
+        constexpr float kCos225 = 0.92387953251F;
+        constexpr float kSin225 = 0.38268343236F;
+
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+
+        // --- 2A-1: Non-NW4C 3D rigid/bone SLERP (excludes Projection, SLERPs View/Model/Indexed bones) ---
+        {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+            auto skinnedProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            skinnedProg->UsesWorldProjectionRows = false;
+            skinnedProg->UsesAddressRegister = true;
+            skinnedProg->OutputSemantics[0] = {0U, 0U};
+            skinnedProg->OutputSemantics[1] = {0U, 1U};
+            skinnedProg->OutputSemantics[2] = {0U, 2U};
+            skinnedProg->OutputSemantics[3] = {0U, 3U};
+            auto words = std::make_shared<std::vector<uint32_t>>();
+            // Indexed bone read at c20..c22 (addrReg=1 -> a0.x)
+            words->push_back(makeDp4(17U, 20U, 0U, 1U));
+            words->push_back(makeDp4(17U, 21U, 0U, 1U));
+            words->push_back(makeDp4(17U, 22U, 0U, 1U));
+            // Model c8..c10 -> r18
+            words->push_back(makeDp4(18U, 8U, 17U));
+            words->push_back(makeDp4(18U, 9U, 17U));
+            words->push_back(makeDp4(18U, 10U, 17U));
+            // View c4..c6 -> r19
+            words->push_back(makeDp4(19U, 4U, 18U));
+            words->push_back(makeDp4(19U, 5U, 18U));
+            words->push_back(makeDp4(19U, 6U, 18U));
+            // Projection c0..c3 -> o0
+            words->push_back(makeDp4(0U, 0U, 19U));
+            words->push_back(makeDp4(0U, 1U, 19U));
+            words->push_back(makeDp4(0U, 2U, 19U));
+            words->push_back(makeDp4(0U, 3U, 19U));
+            words->push_back(0x21U << 26U); // END
+            skinnedProg->ProgramWords = words;
+
+            auto makeNonNw4c3d = [&](uint64_t subId, float angle, float projNear) {
+                Sm3dlPicaVulkanDrawPlan d{};
+                d.SubmissionId = subId;
+                d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                d.VertexShader.StateKey = 0x13B12A01ULL;
+                d.FragmentShader.StateKey = 0x13B12A02ULL;
+                d.VertexShader.TemporalProgram = skinnedProg;
+                d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.DepthRange = 1.0F;
+                d.State.OutputMerger.Depth.TestEnabled = true;
+                d.State.OutputMerger.Depth.WriteEnabled = true;
+                d.State.VertexInput.AttributeCount = 4U;
+                d.VertexCount = 36U;
+                auto& f = d.VertexShader.Uniforms.Floats;
+                f[0] = {0.0F, 2.4142F, 0.0F, 0.0F};
+                f[1] = {-1.4485F, 0.0F, 0.0F, 0.0F};
+                f[2] = {0.0F, 0.0F, -1.001F, projNear};
+                f[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                const auto viewM = rotZ3x4(angle, 0.0F, 0.0F, -50.0F);
+                const auto modelM = rotZ3x4(angle, 10.0F, 0.0F, 0.0F);
+                const auto bone0M = rotZ3x4(angle, 1.0F, 2.0F, 3.0F);
+                const auto bone1M = rotZ3x4(angle, -1.0F, 4.0F, 0.0F);
+                for (size_t r = 0; r < 3U; ++r) {
+                    f[4U + r] = viewM[r];
+                    f[8U + r] = modelM[r];
+                    f[20U + r] = bone0M[r];
+                    f[23U + r] = bone1M[r];
+                }
+                return d;
+            };
+
+            // Smooth 45-deg step: full rigid/bone SLERP (linear chord norm would be 0.9239, SLERP is 1.0).
+            Sm3dlPicaVisualFrame prevF, curF;
+            prevF.Sequence = 19001U;
+            curF.Sequence = 19002U;
+            prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+            curF.TopTransfer.InputPhysicalAddress = kTopColor;
+            prevF.Draws.push_back(makeNonNw4c3d(1U, 0.0F, -0.2F));
+            curF.Draws.push_back(makeNonNw4c3d(2U, kQuarterPi, -0.4F));
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualTransitionOptions opts;
+            opts.ExactStep = true;
+            tr.SetOptions(opts);
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                      sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value(),
+                  "2A-1: non-NW4C 3D skinned draw prepares and samples");
+            if (sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value()) {
+                const auto& sf = sample.Draws[0].VertexUniforms->Floats;
+                // Projection stays linearly interpolated (excluded from rigid SLERP).
+                Check(Near(sf[2][3], -0.3F, 1e-4F),
+                      "2A-1: projection row c2 excluded from rigid SLERP");
+                // View, Model, and indexed bones 0 & 1 must be SLERPed (unit row norm ~1.0, cos/sin 22.5 deg).
+                for (const size_t baseRow : {size_t{4U}, size_t{8U}, size_t{20U}, size_t{23U}}) {
+                    Check(Near(rowNorm3(sf[baseRow]), 1.0F, 2e-3F) &&
+                              Near(sf[baseRow][0], kCos225, 2e-3F) &&
+                              Near(sf[baseRow][1], -kSin225, 2e-3F),
+                          "2A-1: non-NW4C rigid/bone matrix SLERPs without chord shrinkage at row " +
+                              std::to_string(baseRow));
+                }
+            }
+
+            // 2B-2: cameraRowsOnly && !nw4cView (forced by 90-deg Model jump) still SLERPs View row c4..c6!
+            {
+                Sm3dlPicaVisualFrame jp, jc;
+                jp.Sequence = 19002U;
+                jc.Sequence = 19003U;
+                jp.TopTransfer.InputPhysicalAddress = kTopColor;
+                jc.TopTransfer.InputPhysicalAddress = kTopColor;
+                jp.Draws.push_back(makeNonNw4c3d(1U, 0.0F, -0.2F));
+                jc.Draws.push_back(makeNonNw4c3d(2U, kHalfPi, -0.4F));
+                Sm3dlPicaPreparedVisualTransition jtr;
+                jtr.SetOptions(opts);
+                Sm3dlPicaVisualFrameViewSample jsample;
+                Check(jtr.Prepare(jp, jc) && jtr.Sample(jp, jc, 0.5F, jsample) &&
+                          jsample.Draws.size() == 1U && jsample.Draws[0].VertexUniforms.has_value(),
+                      "2B-2: non-NW4C cameraRowsOnly draw prepares and samples");
+                if (jsample.Draws.size() == 1U && jsample.Draws[0].VertexUniforms.has_value()) {
+                    const auto& jsf = jsample.Draws[0].VertexUniforms->Floats;
+                    Check(Near(rowNorm3(jsf[4U]), 1.0F, 2e-3F) &&
+                              Near(jsf[4U][0], kCos45, 2e-3F) &&
+                              Near(jsf[4U][1], -kCos45, 2e-3F),
+                          "2B-2: cameraRowsOnly && !nw4cView SLERPs dp4Rows.ViewFirstRow without chord shrinkage");
+                }
+            }
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        }
+
+        // --- 2A-2: CMB per-bone rigid/polar SLERP fallback when factored motion fails (MotionIndex == -2) ---
+        {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+            auto cmbProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            cmbProg->UsesWorldProjectionRows = false;
+            cmbProg->AffineLayout.ModelView = {4U, 1U};
+            cmbProg->AffineLayout.Palette = {20U, 10U};
+
+            auto boneBuf = std::make_shared<std::vector<uint8_t>>(12U * 4U, 0U);
+            for (size_t v = 0; v < 12U; ++v) {
+                (*boneBuf)[v * 4U + 0U] = (v < 6U) ? 0U : 1U; // touches slots 0 and 1
+            }
+
+            auto makeCmbFallback = [&](uint64_t subId, float angle) {
+                Sm3dlPicaVulkanDrawPlan d{};
+                d.SubmissionId = subId;
+                d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                d.VertexShader.StateKey = 0x13B12A10ULL;
+                d.FragmentShader.StateKey = 0x13B12A11ULL;
+                d.VertexShader.TemporalProgram = cmbProg;
+                d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.DepthRange = 1.0F;
+                d.State.OutputMerger.Depth.TestEnabled = true;
+                d.VertexCount = 12U;
+                Sm3dlPicaVulkanVertexBinding bBinding;
+                bBinding.Binding = 1U;
+                bBinding.ByteStride = 4U;
+                bBinding.SharedBytes = boneBuf;
+                d.VertexBindings.push_back(bBinding);
+                d.VertexAttributes.push_back({6U, 1U, Sm3dlPicaVertexFormat::UnsignedByte, 1U, 0U});
+                auto& u = d.VertexShader.Uniforms;
+                u.BooleanMask = 4U; // 1-influence skinned CMB
+                u.Floats[0] = {1.2F, 0.0F, 0.0F, 0.0F};
+                u.Floats[1] = {0.0F, 2.1F, 0.0F, 0.0F};
+                u.Floats[2] = {0.0F, 0.0F, -1.0F, -2.0F};
+                u.Floats[3] = {0.0F, 0.0F, -1.0F, 0.0F};
+                u.Floats[89] = {0.0F, 0.0F, 0.0F, 1.0F};
+                u.Floats[93] = {0.0F, 1.0F, 2.0F, 3.0F};
+                u.Floats[95] = {3.0F, 4.0F, 5.0F, 32.0F};
+                const auto mv = rotZ3x4(angle, 0.0F, 0.0F, -100.0F);
+                const auto b0 = rotZ3x4(angle, 3.0F, 0.0F, 0.0F);
+                for (size_t r = 0; r < 3U; ++r) {
+                    u.Floats[4U + r] = mv[r];
+                    u.Floats[20U + r] = b0[r];
+                    // Slot 1 (c23..c25) intentionally degenerate/zero so factored palette motion fails (-2).
+                    u.Floats[23U + r] = {0.0F, 0.0F, 0.0F, 0.0F};
+                }
+                return d;
+            };
+
+            Sm3dlPicaVisualFrame prevF, curF;
+            prevF.Sequence = 19003U;
+            curF.Sequence = 19004U;
+            prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+            curF.TopTransfer.InputPhysicalAddress = kTopColor;
+            prevF.Draws.push_back(makeCmbFallback(1U, 0.0F));
+            curF.Draws.push_back(makeCmbFallback(2U, kHalfPi));
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualTransitionOptions opts;
+            opts.ExactStep = true;
+            tr.SetOptions(opts);
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                      sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value(),
+                  "2A-2: CMB fallback draw prepares and samples");
+            if (sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value()) {
+                const auto& sf = sample.Draws[0].VertexUniforms->Floats;
+                Check(Near(rowNorm3(sf[4U]), 1.0F, 2e-3F) && Near(sf[4U][0], kCos45, 2e-3F) &&
+                          Near(rowNorm3(sf[20U]), 1.0F, 2e-3F) && Near(sf[20U][0], kCos45, 2e-3F),
+                      "2A-2: CMB per-bone SLERP fallback preserves unit length on ModelView and active bone 0");
+            }
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        }
+
+        // --- 2B: Skybox jitter fix (CarryRowsProjectionAccepts near/far row 2 + rotation-only translation zero + SLERP) ---
+        {
+            SetSm3dlPicaVisualCarryCameraRowsOverride(1);
+            SetSm3dlPicaVisualCarryRowsProjectionOverride(1);
+            auto camWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                makeDp4(16U, 0x5AU, 0U), makeDp4(16U, 0x5BU, 0U), makeDp4(16U, 0x5CU, 0U),
+                makeDp4(0U, 0x56U, 16U), makeDp4(0U, 0x57U, 16U), makeDp4(0U, 0x58U, 16U), makeDp4(0U, 0x59U, 16U),
+                0x21U << 26U,
+            });
+            auto camProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            camProg->UsesWorldProjectionRows = true;
+            camProg->ProgramWords = camWords;
+
+            auto makeSkySceneDraw = [&](uint64_t subId, uint64_t vkey, uint32_t verts,
+                                        float angle, float tx, float ty, float tz,
+                                        std::array<float, 4> projRow2, bool ortho) {
+                Sm3dlPicaVulkanDrawPlan d{};
+                d.SubmissionId = subId;
+                d.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                d.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                d.VertexShader.StateKey = vkey;
+                d.FragmentShader.StateKey = 0x13B12B01ULL;
+                d.VertexShader.TemporalProgram = camProg;
+                d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                d.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.DepthRange = 1.0F;
+                d.State.OutputMerger.Depth.TestEnabled = true;
+                d.VertexCount = verts;
+                auto& f = d.VertexShader.Uniforms.Floats;
+                if (ortho) {
+                    f[0x56] = {0.0F, 0.005F, 0.0F, 0.0F};
+                    f[0x57] = {-0.008F, 0.0F, 0.0F, 0.0F};
+                    f[0x58] = {0.0F, 0.0F, -0.001F, -1.0F};
+                    f[0x59] = {0.0F, 0.0F, 0.0F, 1.0F};
+                } else {
+                    f[0x56] = {0.0F, 2.4142136F, 0.0F, 0.0F};
+                    f[0x57] = {-1.4485281F, 0.0F, 0.0F, 0.0F};
+                    f[0x58] = projRow2;
+                    f[0x59] = {0.0F, 0.0F, -1.0F, 0.0F};
+                }
+                const auto vm = rotZ3x4(angle, tx, ty, tz);
+                for (size_t r = 0; r < 3U; ++r) f[0x5AU + r] = vm[r];
+                return d;
+            };
+
+            const std::array<float, 4> worldNearFar{0.0F, 0.0F, -1.001F, -0.2F};
+            const std::array<float, 4> skyNearFar{0.0F, 0.0F, -1.0001F, -20.0F};
+            Sm3dlPicaVisualFrame prevF, curF;
+            prevF.Sequence = 19005U;
+            curF.Sequence = 19006U;
+            prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+            curF.TopTransfer.InputPhysicalAddress = kTopColor;
+            // Two matched world donors rotating 60 deg + translating (+50, 0, -20).
+            for (uint32_t i = 0; i < 2U; ++i) {
+                prevF.Draws.push_back(makeSkySceneDraw(10U + i, 0x13B12B10ULL, 30U + i * 6U,
+                                                       0.0F, 0.0F, 0.0F, -10.0F, worldNearFar, false));
+                curF.Draws.push_back(makeSkySceneDraw(20U + i, 0x13B12B10ULL, 30U + i * 6U,
+                                                      1.0471975F, 50.0F, 0.0F, -30.0F, worldNearFar, false));
+            }
+            // Unpaired skybox draw: different near/far row 2, rotation-only view (translation == 0).
+            curF.Draws.push_back(makeSkySceneDraw(30U, 0x13B12B20ULL, 96U,
+                                                  1.0471975F, 0.0F, 0.0F, 0.0F, skyNearFar, false));
+            // Unpaired ortho HUD draw: must still be rejected by CarryRowsProjectionAccepts!
+            curF.Draws.push_back(makeSkySceneDraw(31U, 0x13B12B30ULL, 6U,
+                                                  0.0F, 0.0F, 0.0F, 0.0F, worldNearFar, true));
+
+            Sm3dlPicaPreparedVisualTransition tr;
+            Sm3dlPicaVisualTransitionOptions opts;
+            opts.ExactStep = true;
+            opts.CarryUnmatched = true;
+            tr.SetOptions(opts);
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Prepare(prevF, curF) &&
+                      tr.UnmatchedStats().CameraMeasured &&
+                      tr.UnmatchedStats().CarriedCurrent == 1U &&
+                      tr.UnmatchedStats().RowsProjectionRejected == 1U &&
+                      tr.Sample(prevF, curF, 0.5F, sample) &&
+                      sample.Draws.size() == 4U,
+                  "2B: CarryRowsProjectionAccepts accepts skybox near/far row 2 difference and rejects ortho HUD");
+            if (sample.Draws.size() == 4U && sample.Draws[2].VertexUniforms.has_value()) {
+                const auto& sf = sample.Draws[2].VertexUniforms->Floats;
+                Check(std::fabs(sf[0x5AU][3]) < 1e-3F &&
+                          std::fabs(sf[0x5BU][3]) < 1e-3F &&
+                          std::fabs(sf[0x5CU][3]) < 1e-3F,
+                      "2B: rotation-only skybox carry zeroes camera translation");
+                Check(Near(rowNorm3(sf[0x5AU]), 1.0F, 2e-3F) &&
+                          Near(sf[0x5AU][0], std::cos(0.5235987F), 2e-3F),
+                      "2B: skybox carry uses rigid SLERP (unit row norm at 30 deg midpoint)");
+            }
+            SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
+            SetSm3dlPicaVisualCarryRowsProjectionOverride(-1);
+        }
+
+        // --- 2C: Non-NW4C 2D flat-ortho UI 60 FPS (position + RGBA8 color fade, UV guard, 96/140 slide, 9-slice) ---
+        {
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
+            auto flatProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+            flatProg->UsesWorldProjectionRows = false;
+            flatProg->OutputSemantics[0] = {0U, 0U};
+            flatProg->OutputSemantics[1] = {0U, 1U};
+            flatProg->OutputSemantics[2] = {0U, 2U};
+            flatProg->OutputSemantics[3] = {0U, 3U};
+            flatProg->ProgramWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+                makeDp4(0U, 0U, 0U), makeDp4(0U, 1U, 0U), makeDp4(0U, 2U, 0U), makeDp4(0U, 3U, 0U),
+                makeMov(1U, 32U + 10U),
+                0x21U << 26U,
+            });
+
+            struct UiVert {
+                float X, Y, Z;
+                float U, V;
+                uint8_t R, G, B, A;
+            };
+            auto makeUiVb = [&](float dx, float uvShift, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                                uint32_t vertCount) {
+                std::vector<uint8_t> bytes(vertCount * sizeof(UiVert));
+                for (uint32_t i = 0; i < vertCount; ++i) {
+                    UiVert v{};
+                    v.X = static_cast<float>(i % 3U) * 20.0F + dx;
+                    v.Y = static_cast<float>((i / 3U) % 3U) * 16.0F;
+                    v.Z = 0.0F;
+                    v.U = static_cast<float>(i & 1U) + uvShift;
+                    v.V = static_cast<float>((i >> 1U) & 1U);
+                    v.R = r;
+                    v.G = g;
+                    v.B = b;
+                    v.A = a;
+                    std::memcpy(bytes.data() + i * sizeof(UiVert), &v, sizeof(UiVert));
+                }
+                return std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+            };
+            auto makeFlatUiDraw = [&](uint64_t subId, uint64_t vkey,
+                                      std::shared_ptr<const std::vector<uint8_t>> vb,
+                                      uint32_t vertCount, float uniformTx, float colorRow) {
+                Sm3dlPicaVulkanDrawPlan d{};
+                d.SubmissionId = subId;
+                d.CompositionDomain = Sm3dlPicaCompositionDomain::Ui;
+                d.Composition.Layer = Sm3dlPicaCompositionLayer::Ui;
+                d.VertexShader.StateKey = vkey;
+                d.FragmentShader.StateKey = 0x13B12C01ULL;
+                d.VertexShader.TemporalProgram = flatProg;
+                d.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                d.State.Framebuffer.Width = 240U;
+                d.State.Framebuffer.Height = 400U;
+                d.State.Viewport.HalfWidth = 120.0F;
+                d.State.Viewport.HalfHeight = 200.0F;
+                d.State.Viewport.DepthRange = 1.0F;
+                d.State.OutputMerger.Depth.TestEnabled = false;
+                d.State.OutputMerger.Depth.WriteEnabled = false;
+                d.State.FlatRows.Known = true;
+                d.State.FlatRows.Read = {uint64_t{0xFU} | (uint64_t{1} << 10U), 0ULL};
+                d.State.FlatRows.PositionOnly = {uint64_t{0xFU}, 0ULL};
+                d.VertexCount = vertCount;
+                Sm3dlPicaVulkanVertexBinding bind{};
+                bind.Binding = 0U;
+                bind.ByteStride = sizeof(UiVert);
+                bind.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                bind.SharedBytes = std::move(vb);
+                d.VertexBindings.push_back(std::move(bind));
+                d.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 0U});
+                d.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 12U});
+                d.VertexAttributes.push_back({2U, 0U, Sm3dlPicaVertexFormat::UnsignedByte, 4U, 20U});
+                Sm3dlPicaVulkanTextureBinding tb{};
+                tb.Slot = 0U;
+                tb.State.Enabled = true;
+                tb.State.PhysicalAddress = 0x24000000U;
+                tb.State.Width = 256U;
+                tb.State.Height = 256U;
+                d.Textures.push_back(tb);
+                auto& f = d.VertexShader.Uniforms.Floats;
+                f[0] = {1.0F, 0.0F, 0.0F, uniformTx};
+                f[1] = {0.0F, 1.0F, 0.0F, 0.0F};
+                f[2] = {0.0F, 0.0F, 1.0F, 0.0F};
+                f[3] = {0.0F, 0.0F, 0.0F, 1.0F};
+                f[10] = {colorRow, colorRow, colorRow, 1.0F};
+                return d;
+            };
+
+            // 2C-1: Position slide + RGBA8 vertex color fade with identical UVs -> blends BOTH.
+            {
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19010U;
+                curF.Sequence = 19011U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C10ULL,
+                                                     makeUiVb(0.0F, 0.0F, 0U, 0U, 0U, 0U, 6U),
+                                                     6U, 0.0F, 1.0F));
+                curF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C10ULL,
+                                                    makeUiVb(30.0F, 0.0F, 200U, 100U, 50U, 255U, 6U),
+                                                    6U, 0.0F, 1.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U && sample.Draws[0].HasVertexBindingOverrides &&
+                          !sample.Draws[0].VertexBindings.empty(),
+                      "2C-1: flat-ortho quad sliding + RGBA8 color fading blends per-vertex");
+                if (sample.Draws.size() == 1U && sample.Draws[0].HasVertexBindingOverrides &&
+                    !sample.Draws[0].VertexBindings.empty()) {
+                    const auto bytes = sample.Draws[0].VertexBindings[0].ResolvedBytes();
+                    if (bytes.size() >= sizeof(UiVert)) {
+                        UiVert mid{};
+                        std::memcpy(&mid, bytes.data(), sizeof(UiVert));
+                        Check(Near(mid.X, 15.0F, 1e-3F) &&
+                                  mid.R == 100U && mid.G == 50U && mid.B == 25U && mid.A == 128U,
+                              "2C-1: blended vertex has exact midpoint X=15 and RGBA8={100,50,25,128}");
+                    }
+                }
+            }
+
+            // 2C-2: Changed 2-component UVs must reject per-vertex blend (no glyph/sprite smearing).
+            {
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19012U;
+                curF.Sequence = 19013U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C20ULL,
+                                                     makeUiVb(0.0F, 0.0F, 0U, 0U, 0U, 0U, 6U),
+                                                     6U, 0.0F, 1.0F));
+                curF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C20ULL,
+                                                    makeUiVb(30.0F, 0.25F, 200U, 100U, 50U, 255U, 6U),
+                                                    6U, 0.0F, 1.0F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U && !sample.Draws[0].HasVertexBindingOverrides,
+                      "2C-2: differing 2-component UVs reject per-vertex flat UI blend");
+            }
+
+            // 2C-3: FlatPositionRows 96/140 relaxation + otherRowsChanged exemption + 54-vert 9-slice box.
+            {
+                Sm3dlPicaVisualFrame prevF, curF;
+                prevF.Sequence = 19014U;
+                curF.Sequence = 19015U;
+                prevF.TopTransfer.InputPhysicalAddress = kTopColor;
+                curF.TopTransfer.InputPhysicalAddress = kTopColor;
+                auto vb54 = makeUiVb(0.0F, 0.0F, 255U, 255U, 255U, 255U, 54U);
+                prevF.Draws.push_back(makeFlatUiDraw(1U, 0x13B12C30ULL, vb54, 54U, 0.0F, 0.2F));
+                curF.Draws.push_back(makeFlatUiDraw(2U, 0x13B12C30ULL, vb54, 54U, 110.0F, 0.8F));
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Prepare(prevF, curF) && tr.Sample(prevF, curF, 0.5F, sample) &&
+                          sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value(),
+                      "2C-3: 54-vertex 9-slice box with byte-identical UVs slides 110px while color uniform changes");
+                if (sample.Draws.size() == 1U && sample.Draws[0].VertexUniforms.has_value()) {
+                    Check(Near(sample.Draws[0].VertexUniforms->Floats[0][3], 55.0F, 1e-3F),
+                          "2C-3: 54-vertex 9-slice translation interpolates cleanly to 55.0 at alpha=0.5");
+                }
+            }
+            SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        }
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
+    }
+
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");
     return gFailures == 0 ? 0 : 1;
 }

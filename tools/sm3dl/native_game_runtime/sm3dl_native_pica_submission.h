@@ -209,6 +209,10 @@ class Sm3dlPicaPhysicalMemoryView {
         uint64_t& maxGenerationOut) const;
     uint64_t GlobalWriteCertificate() const noexcept;
     uint64_t GlobalWriteCertificateAcquire() const noexcept;
+    uint64_t GpuRegisteredPagesWriteGen() const noexcept;
+    uint64_t GpuRegisteredPagesWriteGenAcquire() const noexcept;
+    bool RegisterGpuPagesGuest(uint32_t guestAddress,
+                               size_t size) const noexcept;
     bool Read(uint32_t physicalAddress, std::span<uint8_t> output) const;
     bool ReadWithGuest(uint32_t physicalAddress, std::span<uint8_t> output,
                        uint32_t& guestAddressOut) const;
@@ -1281,6 +1285,9 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
 
     bool ConfirmGlobalCert(uint64_t& drawGlobalCert) noexcept;
+    bool RegisterGpuCertPagesLocked(uint32_t physicalAddress, size_t byteCount,
+                                    bool hasResolvedGuestAddr,
+                                    uint32_t resolvedGuestAddr) const noexcept;
     bool CaptureIndexAndVertexResources(Sm3dlPicaDrawSubmission &submission,
                                         uint64_t &drawGlobalCert,
                                         size_t l1SetMask,
@@ -1608,11 +1615,11 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     uint32_t mCommandListBatchDepth = 0U;
     const Sm3dlNativePicaSubmissionQueue* mPrevBatchLockedQueue = nullptr;
-    // Adaptive global write certificate cooldown (64 -> 1024 exponential backoff):
-    // under gx_worker=1, Core 0 writes continuously so per-draw LDAR on
-    // mRangeGeneration bounces Core 0's cache line without hitting
-    // LastVerifiedGlobalCert.
-    AdaptiveGlobalCertProbe mGlobalCertProbe;
+    // Adaptive GPU-registered-page write certificate cooldown (64 -> 1024):
+    // tracks only pages previously captured as GPU geometry/textures so
+    // unrelated Core 0 CPU stack/heap writes never knock submission off the
+    // O(1) certificate fast path.
+    AdaptiveGpuPageCertProbe mGlobalCertProbe;
     PendingRenderTargetStamp mPendingColorStamp{};
     PendingRenderTargetStamp mPendingDepthStamp{};
     bool mLastBatchStampedFbValid = false;
@@ -1633,6 +1640,94 @@ class Sm3dlNativePicaSubmissionQueue final : public Sm3dlPicaPacketSink {
     };
     RenderTargetGenerationMemo mColorGenerationMemo{};
     RenderTargetGenerationMemo mDepthGenerationMemo{};
+    // Per-frame / recyclable bump arena for geometry snapshot misses. Each
+    // chunk is a fixed-size vector whose address never reallocates, so disjoint
+    // slices held via shared_ptr across queued frames are race-free without a
+    // per-draw malloc/free or atomic control-block allocation.
+    struct GeometryBumpArena {
+        static constexpr size_t kAlign = 16U;
+        size_t ChunkCapacity = 131072U;
+        size_t MaxSliceBytes = 32768U;
+        size_t MaxPooledChunks = 16U;
+        std::shared_ptr<std::vector<uint8_t>> ActiveChunk;
+        size_t ActiveOffset = 0U;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> Pool;
+
+        struct Allocation {
+            std::shared_ptr<const std::vector<uint8_t>> Bytes;
+            uint32_t Offset = 0U;
+            uint32_t Size = 0U;
+        };
+
+        static std::shared_ptr<const std::vector<uint8_t>> EmptySharedBytes() {
+            static const auto kEmpty =
+                std::make_shared<const std::vector<uint8_t>>();
+            return kEmpty;
+        }
+
+        Allocation Allocate(std::span<const uint8_t> source) {
+            const size_t size = source.size();
+            if (size == 0U) {
+                return {EmptySharedBytes(), 0U, 0U};
+            }
+            if (size > MaxSliceBytes ||
+                size > std::numeric_limits<uint32_t>::max()) {
+                return {std::make_shared<const std::vector<uint8_t>>(
+                            source.begin(), source.end()),
+                        0U, 0U};
+            }
+            const size_t alignedOffset =
+                (ActiveOffset + (kAlign - 1U)) & ~(kAlign - 1U);
+            if (ActiveChunk == nullptr ||
+                alignedOffset + size > ChunkCapacity) {
+                AcquireChunk();
+            }
+            const size_t offset =
+                (ActiveOffset + (kAlign - 1U)) & ~(kAlign - 1U);
+            std::memcpy(ActiveChunk->data() + offset, source.data(), size);
+            ActiveOffset = offset + size;
+            return {ActiveChunk, static_cast<uint32_t>(offset),
+                    static_cast<uint32_t>(size)};
+        }
+
+        void Reset() noexcept {
+            ActiveChunk.reset();
+            ActiveOffset = 0U;
+            Pool.clear();
+        }
+
+      private:
+        void AcquireChunk() {
+            if (ActiveChunk != nullptr) {
+                if (ActiveChunk.use_count() == 1) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    ActiveOffset = 0U;
+                    return;
+                }
+                if (Pool.size() < MaxPooledChunks) {
+                    Pool.push_back(std::move(ActiveChunk));
+                } else {
+                    ActiveChunk.reset();
+                }
+            }
+            for (size_t i = 0U; i < Pool.size(); ++i) {
+                if (Pool[i].use_count() == 1) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    ActiveChunk = std::move(Pool[i]);
+                    Pool[i] = std::move(Pool.back());
+                    Pool.pop_back();
+                    ActiveOffset = 0U;
+                    return;
+                }
+            }
+            auto chunk = std::make_shared<std::vector<uint8_t>>();
+            chunk->resize(ChunkCapacity);
+            ActiveChunk = std::move(chunk);
+            ActiveOffset = 0U;
+        }
+    };
+    GeometryBumpArena mDynamicGeometryArena{131072U, 32768U, 16U};
+    GeometryBumpArena mStaticGeometryArena{32768U, 8192U, 8U};
     Sm3dlPicaDecodedDrawState mCachedDecodedState{};
     std::array<uint64_t, 8> mCachedDecodedPageIds{};
     bool mCachedDecodedStateValid = false;

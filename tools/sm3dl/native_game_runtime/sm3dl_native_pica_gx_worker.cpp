@@ -162,6 +162,10 @@ NativePicaGxWorkerStats NativePicaGxWorker::Stats() const {
 }
 
 void NativePicaGxWorker::Loop() {
+    SetOnPicaGxWorkerThread(true);
+    struct WorkerThreadResetGuard {
+        ~WorkerThreadResetGuard() noexcept { SetOnPicaGxWorkerThread(false); }
+    } workerThreadResetGuard;
     PlaceSwitchThread(SwitchThreadRole::PicaFrontend);
     std::unique_lock lock(mMutex);
     for (;;) {

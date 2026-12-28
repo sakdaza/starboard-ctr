@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <span>
@@ -204,6 +206,34 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         return mRangeGeneration;
 #endif
     }
+    // Monotonic write generation bumped ONLY when a guest write touches a page
+    // previously registered by GPU geometry/texture capture (or on memory
+    // reset/map/unmap/clear/restore). Unrelated Core 0 CPU stack/heap writes
+    // leave this read-mostly cache line untouched so Core 1's cert probe stays
+    // in its O(1) fast path without cache-line bouncing against mRangeGeneration.
+    uint64_t GpuRegisteredPagesWriteGen() const noexcept {
+        if (!mRangeVersionsValid || !mEscapedWritePointers.empty() ||
+            mGpuPageTrack == nullptr) [[unlikely]] {
+            return 0U;
+        }
+        return mGpuPageTrack->WriteGen.load(std::memory_order_relaxed);
+    }
+    uint64_t GpuRegisteredPagesWriteGenAcquire() const noexcept {
+        if (!mRangeVersionsValid || !mEscapedWritePointers.empty() ||
+            mGpuPageTrack == nullptr) [[unlikely]] {
+            return 0U;
+        }
+        return mGpuPageTrack->WriteGen.load(std::memory_order_acquire);
+    }
+    // Registers [guestAddress, guestAddress + size) as GPU-tracked pages.
+    // Returns true iff every page in the range is armed right now (so a cert
+    // acquired on GpuRegisteredPagesWriteGenAcquire() will be invalidated by
+    // any future write to those pages). On the async GX worker thread, un-armed
+    // pages are queued for Core 0 to arm in DrainPendingGpuPageRegistrations()
+    // and this returns false until Core 0 has armed them.
+    bool RegisterGpuPages(uint32_t guestAddress, size_t size) const noexcept;
+    void DrainPendingGpuPageRegistrations() noexcept;
+    void ClearGpuRegisteredPages() noexcept;
     std::optional<uint64_t> RangeWriteGeneration(uint32_t address,
                                                  size_t size) const noexcept;
     bool ReadRangePageWriteGenerations(uint32_t address, size_t size,
@@ -771,12 +801,21 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     void MarkRangeWritten(uint32_t address, size_t size, uint64_t generation) noexcept {
         if (generation == 0U || generation < CurrentRangeGeneration()) [[unlikely]]
             mRangeVersionsValid = false;
+        const size_t first = address >> PageShift;
         const size_t last = (uint64_t{address} + size - 1U) >> PageShift;
-        for (size_t page = address >> PageShift; page <= last; ++page) {
+        for (size_t page = first; page <= last; ++page) {
             auto& group = mFastPageGroups[page / FastGroupPageCount];
             if (group) group[page & FastGroupPageMask].WriteGeneration = generation;
         }
+        if (mGpuPageTrack != nullptr &&
+            mGpuPageTrack->HasAnyRegistered.load(std::memory_order_relaxed)) [[unlikely]] {
+            OnGpuTrackedRangeWritten(first, last);
+        }
     }
+    void OnGpuTrackedRangeWritten(size_t firstPage, size_t lastPage) noexcept;
+    void RestoreFastWriteAfterGpuUntrap(size_t page) noexcept;
+    void ResetGpuRegisteredPages() noexcept;
+    [[nodiscard]] bool IsGpuRegisteredPage(size_t page) const noexcept;
 
     static constexpr uint32_t PageShift = 12U;
     static constexpr size_t PageSize = size_t{1} << PageShift;
@@ -842,7 +881,6 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     mutable std::vector<Region> mRegions;
     std::vector<uint16_t> mPageRegions;
     uint64_t mWriteTraceFingerprint = 14695981039346656037ULL;
-    bool mTraceWriteFingerprint = false;
     mutable uint64_t mFastReadMismatchCount = 0;
     mutable uint32_t mLastFastReadMismatchAddress = 0;
     mutable uint64_t mLastFastReadMismatchValue = 0;
@@ -873,6 +911,7 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
     mutable RangeWatchCounters mWatchCounters;
     bool mWatchActive = false;
     bool mWatchSuppressed = false;
+    bool mTraceWriteFingerprint = false;
     WriteObserver mWriteObserver;
     std::vector<std::pair<uint32_t, size_t>> mObservedWriteRanges;
     std::vector<size_t> mObservedWritePages;
@@ -902,6 +941,18 @@ class alignas(64) NativeA32Memory final : public sm3dl::recomp::a32::MemoryBus {
         uint16_t Index[kCount]{};
     };
     HotRegions mHotRegions{};
+    struct alignas(64) GpuPageTrackState {
+        static constexpr size_t kBitmapWords = PageCount / 64U;
+        alignas(64) std::atomic<uint64_t> WriteGen{1U};
+        alignas(64) std::atomic<bool> HasAnyRegistered{false};
+        std::atomic<bool> HasPending{false};
+        std::atomic<std::atomic<uint64_t>*> RegisteredBitmap{nullptr};
+        std::unique_ptr<std::atomic<uint64_t>[]> OwnedBitmap;
+        std::mutex PendingMutex;
+        std::vector<std::pair<size_t, size_t>> PendingRanges;
+    };
+    mutable std::unique_ptr<GpuPageTrackState> mGpuPageTrack =
+        std::make_unique<GpuPageTrackState>();
     bool ResolveDeferredRead(uint32_t address, size_t size) const;
     void DiscardDeferredWrites(uint32_t address, size_t size) const;
     void ReleaseDeferredPageTraps() const;

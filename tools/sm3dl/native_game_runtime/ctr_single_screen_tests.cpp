@@ -12416,6 +12416,167 @@ int main() {
                             !warpBatch.DisplayTransfers[2].InputCopyReferences.empty(),
                         "4F: all 4 transfers (raw C1 + B2L C2 + L2B C3 + upper LCD) preserved with CopyReferences");
             }
+
+            // Wave 13B-1 (4A & 4C):
+            // (a) 2D artwork alpha-fade 16:9 lock when StretchDepthTestedOrthoDraws && !CurrentUpper3dSceneSeen;
+            // (b) DisableAutoUpperEdgeAnchor prevents splitting unconfigured centered upper banners;
+            // (c) LowerHudMissingGraceFrames holds lifted HUD across 1-2 frame lower-pass skips
+            //     and releases cleanly once grace expires.
+            {
+                auto writeRectVbo = [&](uint32_t vboOff, float left, float right, float top, float bottom) {
+                    const float minX = 1.0F - bottom / 120.0F;
+                    const float maxX = 1.0F - top / 120.0F;
+                    const float minY = 1.0F - right / 200.0F;
+                    const float maxY = 1.0F - left / 200.0F;
+                    const float verts[16] = {
+                        minX, minY, 0.0F, 1.0F,
+                        maxX, minY, 0.0F, 1.0F,
+                        minX, maxY, 0.0F, 1.0F,
+                        maxX, maxY, 0.0F, 1.0F,
+                    };
+                    Require(rawMem.WriteBytes(
+                                kGuestBase + vboOff,
+                                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts))),
+                            "wave13b1: write rect vbo");
+                };
+                constexpr uint32_t kRectArtOff = 0x00681000U;
+                constexpr uint32_t kRectSmallOff = 0x00681100U;
+                constexpr uint32_t kRectLeftOff = 0x00681200U;
+                constexpr uint32_t kRectRightOff = 0x00681300U;
+                writeRectVbo(kRectArtOff, 10.0F, 210.0F, 20.0F, 220.0F);   // 200x200 artwork panel
+                writeRectVbo(kRectSmallOff, 150.0F, 210.0F, 90.0F, 150.0F); // 60x60 small UI icon
+                writeRectVbo(kRectLeftOff, 10.0F, 130.0F, 10.0F, 42.0F);    // left-side banner
+                writeRectVbo(kRectRightOff, 270.0F, 390.0F, 10.0F, 42.0F);  // right-side banner
+
+                auto makeRectDraw = [&](uint32_t colorOff, uint32_t fbH, uint32_t vboOff,
+                                        uint32_t texW, uint32_t texH) {
+                    auto pkt = makeSizedDraw(colorOff, kDepthDOff, 240U, fbH, false, true, kStaticTexOff);
+                    pkt.Registers[0x082U] = (texW << 16U) | texH;
+                    pkt.Registers[0x203U] = vboOff;
+                    pkt.Registers[0x228U] = 4U;
+                    return pkt;
+                };
+
+                // (a) 4A: 2D artwork alpha-fade 16:9 lock (depthTest=0, 512x256 artwork panel stays stretched;
+                //     small 60x60 128x128 UI icon stays centered).
+                {
+                    Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                    CtrWidescreenFilter wf(q, testMem, kWide);
+                    wf.SetStretchDepthTestedOrthoDraws(true);
+                    Require(wf.SubmitDrawPacket(makeRectDraw(kEyeAOff, 400U, kRectArtOff, 512U, 256U), &err), err);
+                    Require(wf.SubmitDrawPacket(makeRectDraw(kEyeAOff, 400U, kRectSmallOff, 128U, 128U), &err), err);
+                    const auto batch = q.TakePendingBatch();
+                    Require(batch.Draws.size() == 2U &&
+                                batch.Draws[0].State.Viewport.WidePlacement == 1U &&
+                                batch.Draws[1].State.Viewport.WidePlacement == 2U &&
+                                wf.Stats().UpperOrthoStretchedDraws == 1U &&
+                                wf.Stats().UpperOrthoCenteredDraws == 1U,
+                            "4A: depthless 512x256 2D artwork fade stays 16:9 stretched while small icon stays centered");
+                }
+
+                // (b) 4C: DisableAutoUpperEdgeAnchor keeps left/right banners centered instead of splitting.
+                for (const bool disableAnchor : {false, true}) {
+                    Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                    CtrWidescreenFilter wf(q, testMem, kWide);
+                    wf.SetDisableAutoUpperEdgeAnchor(disableAnchor);
+                    Require(wf.SubmitDrawPacket(makeRectDraw(kEyeAOff, 400U, kRectLeftOff, 128U, 128U), &err), err);
+                    Require(wf.SubmitDrawPacket(makeRectDraw(kEyeAOff, 400U, kRectRightOff, 128U, 128U), &err), err);
+                    const auto batch = q.TakePendingBatch();
+                    Require(batch.Draws.size() == 2U, "4C-anchor: draw count");
+                    if (disableAnchor) {
+                        Require(wf.Stats().UpperOrthoLeftDraws == 0U &&
+                                    wf.Stats().UpperOrthoRightDraws == 0U &&
+                                    wf.Stats().UpperOrthoCenteredDraws == 2U &&
+                                    batch.Draws[0].State.Viewport.WideCanvasShift == 0.0F &&
+                                    batch.Draws[1].State.Viewport.WideCanvasShift == 0.0F,
+                                "4C: DisableAutoUpperEdgeAnchor keeps left/right banners centered");
+                    } else {
+                        Require(wf.Stats().UpperOrthoLeftDraws == 1U &&
+                                    wf.Stats().UpperOrthoRightDraws == 1U &&
+                                    batch.Draws[0].State.Viewport.WideCanvasShift > 0.0F &&
+                                    batch.Draws[1].State.Viewport.WideCanvasShift < 0.0F,
+                                "4C: default auto upper edge anchor still anchors left/right HUD");
+                    }
+                }
+
+                // (c) 4C: LowerHudMissingGraceFrames=2 suppresses 1-2 frame lower-pass skips
+                //     without releasing uncomposed upper transfers, then releases cleanly after grace.
+                {
+                    Sm3dlNativePicaSubmissionQueue q(testMem, true);
+                    CtrWidescreenFilter wf(q, testMem, kWide);
+                    CtrTitleProfile::LowerHudRegion region{};
+                    region.SrcLeft = 0.0F;
+                    region.SrcTop = 0.0F;
+                    region.SrcRight = 320.0F;
+                    region.SrcBottom = 240.0F;
+                    region.AnchorX = 0.0F;
+                    region.AnchorY = 0.0F;
+                    region.TargetX = 0.0F;
+                    region.TargetY = 0.0F;
+                    region.Scale = 1.0F;
+                    wf.SetLowerHudRegions(&region, 1U, 0U);
+                    wf.SetLowerHudComposeEnabled(true);
+                    wf.SetLowerHudMissingGraceFrames(2U);
+
+                    const auto upper3d = makeSizedDraw(kEyeAOff, kDepthDOff, 240U, 400U, true, false, UINT32_MAX);
+                    // Lower pass shares the same target color buffer as upper (sets mSawLowerPassToSameTarget).
+                    const auto lowerUi = makeRectDraw(kEyeAOff, 320U, kRectSmallOff, 128U, 128U);
+                    auto sameTargetLowerXfer = makeLowerXfer();
+                    sameTargetLowerXfer.InputAddress = kGuestBase + kEyeAOff;
+
+                    // Warm up 2 normal upper+lower frames so composed lower HUD is active.
+                    for (int f = 0; f < 2; ++f) {
+                        Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                        Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                        Require(wf.SubmitDrawPacket(lowerUi, &err), err);
+                        Require(wf.SubmitDisplayTransfer(sameTargetLowerXfer, nullptr, &err, nullptr), err);
+                        (void)q.TakePendingBatch();
+                    }
+                    Require(wf.Stats().ComposedLowerHudFrames >= 1U,
+                            "4C-grace: steady gameplay must compose lower HUD before skip test");
+
+                    // Frame A: upper transfer withheld (0 transfers emitted immediately).
+                    Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                    auto bA = q.TakePendingBatch();
+                    Require(bA.DisplayTransfers.empty(), "4C-grace: frame A upper transfer withheld");
+
+                    // Frame B (1st skipped lower pass, within grace=2): frame A dropped cleanly (not released uncomposed),
+                    // frame B withheld cleanly.
+                    Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                    auto bB = q.TakePendingBatch();
+                    Require(bB.DisplayTransfers.empty(),
+                            "4C-grace: 1st skipped lower pass held within grace (zero uncomposed flicker)");
+
+                    // Frame C (2nd skipped lower pass, still within grace=2): frame B dropped cleanly, frame C withheld.
+                    Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                    auto bC = q.TakePendingBatch();
+                    Require(bC.DisplayTransfers.empty(),
+                            "4C-grace: 2nd skipped lower pass held within grace (zero uncomposed flicker)");
+
+                    // Frame D (3rd consecutive skipped lower pass, grace exhausted): releases frame C AND submits frame D.
+                    Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                    auto bD = q.TakePendingBatch();
+                    Require(bD.DisplayTransfers.size() >= 1U,
+                            "4C-grace: after 2 grace skips expire, uncomposed upper transfer releases cleanly");
+
+                    // Lower pass returns: resets skip streak and resumes composed HUD cleanly.
+                    const uint64_t composedBeforeResume = wf.Stats().ComposedLowerHudFrames;
+                    Require(wf.SubmitDrawPacket(lowerUi, &err), err);
+                    Require(wf.SubmitDisplayTransfer(sameTargetLowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+                    Require(wf.SubmitDrawPacket(upper3d, &err), err);
+                    Require(wf.SubmitDisplayTransfer(makeUpperXfer(kEyeAOff, kLcdL0Off), nullptr, &err, nullptr), err);
+                    Require(wf.SubmitDrawPacket(lowerUi, &err), err);
+                    Require(wf.SubmitDisplayTransfer(sameTargetLowerXfer, nullptr, &err, nullptr), err);
+                    (void)q.TakePendingBatch();
+                    Require(wf.Stats().ComposedLowerHudFrames > composedBeforeResume,
+                            "4C-grace: normal lower pass resets skip streak and resumes HUD composition");
+                }
+            }
         }
     }
     std::cout << "ctr_single_screen_tests: ok\n";

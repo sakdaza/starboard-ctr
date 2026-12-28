@@ -53,7 +53,16 @@ void AddWriteRange(std::vector<std::pair<uint32_t, size_t>>& ranges,
 namespace {
 std::atomic<GuestMemoryTableChangeHook> gTableChangeHook{nullptr};
 std::atomic<void*> gTableChangeHookUser{nullptr};
+thread_local bool gOnPicaGxWorkerThread = false;
 } // namespace
+
+void SetOnPicaGxWorkerThread(bool onWorker) noexcept {
+    gOnPicaGxWorkerThread = onWorker;
+}
+
+bool IsOnPicaGxWorkerThread() noexcept {
+    return gOnPicaGxWorkerThread;
+}
 
 void SetGuestMemoryTableChangeHook(GuestMemoryTableChangeHook hook,
                                    void* user) noexcept {
@@ -73,12 +82,12 @@ NativeA32Memory::NativeA32Memory(const NativeA32Memory& other)
       mRegions((other.MaterializeDeferredWrites()
                     ? other.mRegions
                     : throw std::runtime_error("cannot copy deferred guest memory"))),
-      mWriteTraceFingerprint(other.mWriteTraceFingerprint),
-      mTraceWriteFingerprint(other.mTraceWriteFingerprint),
-      mFastReadMismatchCount(other.mFastReadMismatchCount),
-      mLastFastReadMismatchAddress(other.mLastFastReadMismatchAddress),
-      mLastFastReadMismatchValue(other.mLastFastReadMismatchValue),
-      mLastCheckedReadMismatchValue(other.mLastCheckedReadMismatchValue) {
+    mWriteTraceFingerprint(other.mWriteTraceFingerprint),
+    mFastReadMismatchCount(other.mFastReadMismatchCount),
+    mLastFastReadMismatchAddress(other.mLastFastReadMismatchAddress),
+    mLastFastReadMismatchValue(other.mLastFastReadMismatchValue),
+    mLastCheckedReadMismatchValue(other.mLastCheckedReadMismatchValue),
+    mTraceWriteFingerprint(other.mTraceWriteFingerprint) {
     RebuildPageTable();
 }
 
@@ -149,6 +158,21 @@ NativeA32Memory& NativeA32Memory::operator=(NativeA32Memory&& other) noexcept {
     mDeferredPages = std::move(other.mDeferredPages);
     mHotRegions = other.mHotRegions;
     other.mHotRegions = {};
+    // Transfer GPU page tracking state and advance WriteGen monotonically so
+    // any certificate sampled before this move is strictly invalidated while
+    // keeping FastPage::Write traps aligned with the transferred page table.
+    const uint64_t prevThisGpuGen =
+        mGpuPageTrack != nullptr ? mGpuPageTrack->WriteGen.load(std::memory_order_acquire) : 1U;
+    const uint64_t prevOtherGpuGen =
+        other.mGpuPageTrack != nullptr ? other.mGpuPageTrack->WriteGen.load(std::memory_order_acquire) : 1U;
+    mGpuPageTrack = std::move(other.mGpuPageTrack);
+    if (mGpuPageTrack == nullptr) {
+        mGpuPageTrack = std::make_unique<GpuPageTrackState>();
+    }
+    const uint64_t nextGpuGen = std::max(prevThisGpuGen, prevOtherGpuGen) + 1U;
+    mGpuPageTrack->WriteGen.store(nextGpuGen == 0U ? 1U : nextGpuGen, std::memory_order_release);
+    other.mGpuPageTrack = std::make_unique<GpuPageTrackState>();
+    other.mGpuPageTrack->WriteGen.store(nextGpuGen + 1U, std::memory_order_release);
     // Backing allocations and their fast pointers move together. Only the
     // destination's certificate epoch changes; no page-table allocation.
     for (auto& group : mFastPageGroups) {
@@ -292,6 +316,9 @@ bool NativeA32Memory::MapRegion(const NativeA32MemoryRegionConfig& config,
         }
     }
     RefreshHotRegions();
+    if (mGpuPageTrack != nullptr) {
+        mGpuPageTrack->WriteGen.fetch_add(1U, std::memory_order_release);
+    }
     return true;
 }
 
@@ -331,6 +358,7 @@ void NativeA32Memory::RefreshHotRegions() noexcept {
 
 void NativeA32Memory::RebuildPageTable() {
     GuestMemoryBeforeTableChange();
+    ResetGpuRegisteredPages();
     mPageRegions.assign(PageCount, 0U);
     ClearFlatRead();
     for (auto& group : mFastPageGroups) {
@@ -408,9 +436,218 @@ void NativeA32Memory::AssignFastPointers(size_t page, FastPage& entry,
     entry.Read = mTraceWriteFingerprint ? nullptr : bytes;
     SetFlatRead(page, entry.Read);
     entry.Write = !mTraceWriteFingerprint && writable &&
+                          !IsGpuRegisteredPage(page) &&
                           !std::binary_search(mObservedWritePages.begin(),
                                               mObservedWritePages.end(), page)
                       ? const_cast<uint8_t*>(bytes) : nullptr;
+}
+
+bool NativeA32Memory::IsGpuRegisteredPage(size_t page) const noexcept {
+    if (mGpuPageTrack == nullptr ||
+        !mGpuPageTrack->HasAnyRegistered.load(std::memory_order_relaxed) ||
+        page >= PageCount) {
+        return false;
+    }
+    const auto* bitmap = mGpuPageTrack->RegisteredBitmap.load(std::memory_order_acquire);
+    if (bitmap == nullptr) {
+        return false;
+    }
+    return (bitmap[page >> 6U].load(std::memory_order_acquire) &
+            (uint64_t{1} << (page & 63U))) != 0U;
+}
+
+void NativeA32Memory::ResetGpuRegisteredPages() noexcept {
+    if (mGpuPageTrack == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard lock(mGpuPageTrack->PendingMutex);
+        mGpuPageTrack->PendingRanges.clear();
+        mGpuPageTrack->HasPending.store(false, std::memory_order_release);
+    }
+    if (mGpuPageTrack->HasAnyRegistered.exchange(false, std::memory_order_acq_rel)) {
+        auto* bitmap = mGpuPageTrack->RegisteredBitmap.load(std::memory_order_acquire);
+        if (bitmap != nullptr) {
+            for (size_t i = 0U; i < GpuPageTrackState::kBitmapWords; ++i) {
+                bitmap[i].store(0U, std::memory_order_relaxed);
+            }
+        }
+    }
+    mGpuPageTrack->WriteGen.fetch_add(1U, std::memory_order_release);
+}
+
+void NativeA32Memory::ClearGpuRegisteredPages() noexcept {
+    GuestMemoryBeforeTableChange();
+    ResetGpuRegisteredPages();
+    RefreshFastPointers();
+}
+
+void NativeA32Memory::RestoreFastWriteAfterGpuUntrap(size_t page) noexcept {
+    auto& group = mFastPageGroups[page / FastGroupPageCount];
+    if (!group) {
+        return;
+    }
+    FastPage& entry = group[page & FastGroupPageMask];
+    if (entry.Bytes == nullptr || entry.Write != nullptr || mTraceWriteFingerprint) {
+        return;
+    }
+    if (std::binary_search(mObservedWritePages.begin(), mObservedWritePages.end(), page) ||
+        std::binary_search(mTrappedPages.begin(), mTrappedPages.end(), page) ||
+        std::binary_search(mDeferredPages.begin(), mDeferredPages.end(), page)) {
+        return;
+    }
+    const uint32_t address = static_cast<uint32_t>(page << PageShift);
+    const auto* region = FindRegion(address, PageSize);
+    if (region != nullptr && region->Writable) {
+        entry.Write = const_cast<uint8_t*>(entry.Bytes);
+    }
+}
+
+void NativeA32Memory::OnGpuTrackedRangeWritten(size_t firstPage, size_t lastPage) noexcept {
+    if (mGpuPageTrack == nullptr) {
+        return;
+    }
+    auto* bitmap = mGpuPageTrack->RegisteredBitmap.load(std::memory_order_acquire);
+    if (bitmap == nullptr) {
+        return;
+    }
+    size_t inlineCleared[32];
+    size_t inlineCount = 0U;
+    bool overflowed = false;
+    bool hitAny = false;
+    for (size_t page = firstPage; page <= lastPage && page < PageCount; ++page) {
+        const size_t wordIdx = page >> 6U;
+        const uint64_t bit = uint64_t{1} << (page & 63U);
+        if ((bitmap[wordIdx].load(std::memory_order_relaxed) & bit) != 0U) {
+            const uint64_t prev = bitmap[wordIdx].fetch_and(~bit, std::memory_order_acq_rel);
+            if ((prev & bit) != 0U) {
+                hitAny = true;
+                if (inlineCount < 32U) {
+                    inlineCleared[inlineCount++] = page;
+                } else {
+                    overflowed = true;
+                }
+            }
+        }
+    }
+    if (!hitAny) {
+        return;
+    }
+    // Bump WriteGen BEFORE restoring FastPage::Write so any concurrent reader
+    // that observes the old WriteGen sees the cleared bit (or observes the new
+    // WriteGen after the bit was cleared).
+    mGpuPageTrack->WriteGen.fetch_add(1U, std::memory_order_release);
+    if (!overflowed) {
+        for (size_t i = 0U; i < inlineCount; ++i) {
+            RestoreFastWriteAfterGpuUntrap(inlineCleared[i]);
+        }
+    } else {
+        for (size_t page = firstPage; page <= lastPage && page < PageCount; ++page) {
+            if (!IsGpuRegisteredPage(page)) {
+                RestoreFastWriteAfterGpuUntrap(page);
+            }
+        }
+    }
+}
+
+bool NativeA32Memory::RegisterGpuPages(uint32_t guestAddress, size_t size) const noexcept {
+    if (size == 0U || !mRangeVersionsValid || !mEscapedWritePointers.empty() ||
+        mGpuPageTrack == nullptr ||
+        uint64_t{guestAddress} + size > (uint64_t{1} << 32U)) {
+        return false;
+    }
+    const size_t firstPage = guestAddress >> PageShift;
+    const size_t lastPage = static_cast<size_t>((uint64_t{guestAddress} + size - 1U) >> PageShift);
+    auto* bitmap = mGpuPageTrack->RegisteredBitmap.load(std::memory_order_acquire);
+    if (bitmap != nullptr) {
+        bool allArmed = true;
+        for (size_t page = firstPage; page <= lastPage; ++page) {
+            if ((bitmap[page >> 6U].load(std::memory_order_acquire) &
+                 (uint64_t{1} << (page & 63U))) == 0U) {
+                allArmed = false;
+                break;
+            }
+        }
+        if (allArmed) {
+            return true;
+        }
+    }
+    if (IsOnPicaGxWorkerThread()) {
+        std::lock_guard lock(mGpuPageTrack->PendingMutex);
+        if (mGpuPageTrack->PendingRanges.size() < 4096U) {
+            mGpuPageTrack->PendingRanges.emplace_back(firstPage, lastPage);
+            mGpuPageTrack->HasPending.store(true, std::memory_order_release);
+        }
+        return false;
+    }
+    if (bitmap == nullptr) {
+        try {
+            auto owned = std::make_unique<std::atomic<uint64_t>[]>(GpuPageTrackState::kBitmapWords);
+            for (size_t i = 0U; i < GpuPageTrackState::kBitmapWords; ++i) {
+                owned[i].store(0U, std::memory_order_relaxed);
+            }
+            bitmap = owned.get();
+            mGpuPageTrack->OwnedBitmap = std::move(owned);
+            mGpuPageTrack->RegisteredBitmap.store(bitmap, std::memory_order_release);
+        } catch (...) {
+            return false;
+        }
+    }
+    for (size_t page = firstPage; page <= lastPage; ++page) {
+        const auto& group = mFastPageGroups[page / FastGroupPageCount];
+        if (!group) {
+            return false;
+        }
+        group[page & FastGroupPageMask].Write = nullptr;
+        bitmap[page >> 6U].fetch_or(uint64_t{1} << (page & 63U), std::memory_order_release);
+    }
+    mGpuPageTrack->HasAnyRegistered.store(true, std::memory_order_release);
+    return true;
+}
+
+void NativeA32Memory::DrainPendingGpuPageRegistrations() noexcept {
+    if (mGpuPageTrack == nullptr ||
+        !mGpuPageTrack->HasPending.load(std::memory_order_acquire)) [[likely]] {
+        return;
+    }
+    std::vector<std::pair<size_t, size_t>> ranges;
+    {
+        std::lock_guard lock(mGpuPageTrack->PendingMutex);
+        ranges.swap(mGpuPageTrack->PendingRanges);
+        mGpuPageTrack->HasPending.store(false, std::memory_order_release);
+    }
+    if (ranges.empty()) {
+        return;
+    }
+    auto* bitmap = mGpuPageTrack->RegisteredBitmap.load(std::memory_order_acquire);
+    if (bitmap == nullptr) {
+        try {
+            auto owned = std::make_unique<std::atomic<uint64_t>[]>(GpuPageTrackState::kBitmapWords);
+            for (size_t i = 0U; i < GpuPageTrackState::kBitmapWords; ++i) {
+                owned[i].store(0U, std::memory_order_relaxed);
+            }
+            bitmap = owned.get();
+            mGpuPageTrack->OwnedBitmap = std::move(owned);
+            mGpuPageTrack->RegisteredBitmap.store(bitmap, std::memory_order_release);
+        } catch (...) {
+            return;
+        }
+    }
+    bool armedAny = false;
+    for (const auto& [firstPage, lastPage] : ranges) {
+        for (size_t page = firstPage; page <= lastPage && page < PageCount; ++page) {
+            const auto& group = mFastPageGroups[page / FastGroupPageCount];
+            if (!group) {
+                continue;
+            }
+            group[page & FastGroupPageMask].Write = nullptr;
+            bitmap[page >> 6U].fetch_or(uint64_t{1} << (page & 63U), std::memory_order_release);
+            armedAny = true;
+        }
+    }
+    if (armedAny) {
+        mGpuPageTrack->HasAnyRegistered.store(true, std::memory_order_release);
+    }
 }
 
 void NativeA32Memory::RefreshFastPointers() noexcept {

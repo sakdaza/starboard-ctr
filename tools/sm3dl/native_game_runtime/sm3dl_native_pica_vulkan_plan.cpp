@@ -1962,6 +1962,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         if (plan.SharedIndexBytes != nullptr) {
             plan.SharedIndexBytes.reset();
         }
+        plan.SharedIndexByteOffset = 0U;
+        plan.SharedIndexByteSize = 0U;
         plan.VertexBindings.clear();
         plan.VertexAttributes.clear();
         plan.GeometryIdentity = 0U;
@@ -2016,6 +2018,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         if (plan.SharedIndexBytes != nullptr) {
             plan.SharedIndexBytes.reset();
         }
+        plan.SharedIndexByteOffset = 0U;
+        plan.SharedIndexByteSize = 0U;
         uint32_t compactOutCount = gsConfig.CompactGsOutputCount();
         std::vector<uint8_t> emittedBytes;
         uint32_t emittedVertexCount = 3U;
@@ -2109,10 +2113,14 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
           } else {
             AssignSharedPtr(plan.SharedIndexBytes, indices->SharedBytes);
           }
+          plan.SharedIndexByteOffset = indices->SharedByteOffset;
+          plan.SharedIndexByteSize = indices->SharedByteSize;
         } else {
           if (plan.SharedIndexBytes != nullptr) {
             plan.SharedIndexBytes.reset();
           }
+          plan.SharedIndexByteOffset = 0U;
+          plan.SharedIndexByteSize = 0U;
           if constexpr (ConsumeResources) {
             plan.IndexBytes = std::move(indices->Bytes);
           } else {
@@ -2126,6 +2134,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         if (plan.SharedIndexBytes != nullptr) {
             plan.SharedIndexBytes.reset();
         }
+        plan.SharedIndexByteOffset = 0U;
+        plan.SharedIndexByteSize = 0U;
     }
 
     plan.VertexAttributes.SetSizeUninitialized(16U);

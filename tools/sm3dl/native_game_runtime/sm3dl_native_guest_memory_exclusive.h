@@ -21,5 +21,7 @@ using GuestMemoryTableChangeHook = void (*)(void* user);
 void SetGuestMemoryTableChangeHook(GuestMemoryTableChangeHook hook,
                                    void* user) noexcept;
 void GuestMemoryBeforeTableChange() noexcept;
+void SetOnPicaGxWorkerThread(bool onWorker) noexcept;
+[[nodiscard]] bool IsOnPicaGxWorkerThread() noexcept;
 
 } // namespace Sm3dlNativeGame

@@ -822,7 +822,13 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       cachedNode->second.ResolvedSpan().size() == byteCount &&
       sourceWriteGeneration.has_value() &&
       cachedNode->second.SourceWriteGeneration == *sourceWriteGeneration) {
-    if (certBefore != 0U) {
+    const bool isDynamicBase =
+        kind == Sm3dlPicaResourceKind::VertexLoader &&
+        vertexBaseAddress != 0U &&
+        IsDynamicVertexBaseLocked(vertexBaseAddress);
+    if (certBefore != 0U && !isDynamicBase &&
+        RegisterGpuCertPagesLocked(physicalAddress, byteCount,
+                                   hasResolvedGuestAddr, resolvedGuestAddr)) {
       certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
     }
     if (mRuntimeProfilingEnabled) {
@@ -991,9 +997,20 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
         mGeometrySnapshotCache.erase(evictedKey);
       }
     }
+    const bool isDynamicMiss =
+        cacheEntryAvailable ||
+        (kind == Sm3dlPicaResourceKind::VertexLoader &&
+         vertexBaseAddress != 0U &&
+         IsDynamicVertexBaseLocked(vertexBaseAddress));
     GeometrySnapshotCacheEntry entry;
-    entry.Bytes = std::make_shared<const std::vector<uint8_t>>(source->begin(),
-                                                               source->end());
+    {
+      auto alloc = (isDynamicMiss ? mDynamicGeometryArena : mStaticGeometryArena)
+                       .Allocate(*source);
+      entry.Bytes = std::move(alloc.Bytes);
+      entry.SharedByteOffset = alloc.Offset;
+      entry.SharedByteSize = alloc.Size;
+      entry.SharedBackingVersion = 0U;
+    }
     entry.VertexBaseAddress = vertexBaseAddress;
     mCounters.CopiedBytes += source->size();
     if (mLeanCapture) {
@@ -1014,6 +1031,8 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       if (mMemory.TranslateSingleGuest(physicalAddress, byteCount, guestAddr)) {
         entry.CachedGuestAddress = guestAddr;
         entry.HasCachedGuestAddress = true;
+        resolvedGuestAddr = guestAddr;
+        hasResolvedGuestAddr = true;
       }
     }
     if (mNextGeometryContentVersion == 0U) {
@@ -1036,16 +1055,21 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
       }
       mGeometrySnapshotL1.Insert(l1Set, cachedNode);
     }
-    if (certBefore != 0U && sourceWriteGeneration.has_value()) {
+    // Never register pages for a dynamic mutation miss: keeping streaming
+    // vertex/index buffers untracked lets Core 0 write them at full speed
+    // without triggering one-shot traps that invalidate static GPU certs.
+    if (certBefore != 0U && sourceWriteGeneration.has_value() &&
+        !isDynamicMiss &&
+        RegisterGpuCertPagesLocked(physicalAddress, byteCount,
+                                   hasResolvedGuestAddr, resolvedGuestAddr)) {
       certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
     }
   } else {
     if (cachedNode->second.Bytes == nullptr) {
-      cachedNode->second.Bytes =
-          std::make_shared<const std::vector<uint8_t>>(source->begin(),
-                                                       source->end());
-      cachedNode->second.SharedByteOffset = 0U;
-      cachedNode->second.SharedByteSize = 0U;
+      auto alloc = mStaticGeometryArena.Allocate(*source);
+      cachedNode->second.Bytes = std::move(alloc.Bytes);
+      cachedNode->second.SharedByteOffset = alloc.Offset;
+      cachedNode->second.SharedByteSize = alloc.Size;
       cachedNode->second.SharedBackingVersion = 0U;
       mCounters.CopiedBytes += source->size();
     }
@@ -1054,7 +1078,14 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureGeometryResource(
     }
     cachedNode->second.SourceWriteGeneration = sourceWriteGeneration.value_or(0U);
     cachedNode->second.LastVerifiedGlobalCert = 0U;
-    if (certBefore != 0U && sourceWriteGeneration.has_value()) {
+    const bool isDynamicBase =
+        kind == Sm3dlPicaResourceKind::VertexLoader &&
+        vertexBaseAddress != 0U &&
+        IsDynamicVertexBaseLocked(vertexBaseAddress);
+    if (certBefore != 0U && sourceWriteGeneration.has_value() &&
+        !isDynamicBase &&
+        RegisterGpuCertPagesLocked(physicalAddress, byteCount,
+                                   hasResolvedGuestAddr, resolvedGuestAddr)) {
       certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
     }
   }
@@ -1215,6 +1246,9 @@ void Sm3dlNativePicaSubmissionQueue::InsertGeometrySnapshotFromSpanLocked(
     entry.CachedGuestAddress = guestAddr;
     entry.HasCachedGuestAddress = true;
   }
+  (void)RegisterGpuCertPagesLocked(physicalAddress, byteCount,
+                                   entry.HasCachedGuestAddress,
+                                   entry.CachedGuestAddress);
   GeometrySnapshotCacheMap::value_type *node = nullptr;
   if (existing != mGeometrySnapshotCache.end()) {
     node = &*existing;
@@ -1506,8 +1540,16 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
             }
           }
           GeometrySnapshotCacheEntry entry;
-          entry.Bytes = std::make_shared<const std::vector<uint8_t>>(
-              source->begin(), source->end());
+          {
+            auto alloc = (existing != mGeometrySnapshotCache.end()
+                              ? mDynamicGeometryArena
+                              : mStaticGeometryArena)
+                             .Allocate(*source);
+            entry.Bytes = std::move(alloc.Bytes);
+            entry.SharedByteOffset = alloc.Offset;
+            entry.SharedByteSize = alloc.Size;
+            entry.SharedBackingVersion = 0U;
+          }
           entry.VertexBaseAddress = baseAddr;
           mCounters.CopiedBytes += source->size();
           if (mRuntimeProfilingEnabled) {
@@ -1533,6 +1575,9 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
             entry.CachedGuestAddress = guestAddr;
             entry.HasCachedGuestAddress = true;
           }
+          (void)RegisterGpuCertPagesLocked(item.PhysicalAddress, item.ByteSize,
+                                           entry.HasCachedGuestAddress,
+                                           entry.CachedGuestAddress);
           GeometrySnapshotCacheMap::value_type *node = nullptr;
           if (existing != mGeometrySnapshotCache.end()) {
             node = &*existing;
@@ -1556,6 +1601,9 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
           auto &dst =
               mStagedDraws[item.StagedDrawIndex].Resources[item.ResourceIndex];
           dst.SharedBytes = node->second.Bytes;
+          dst.SharedByteOffset = node->second.SharedByteOffset;
+          dst.SharedByteSize = node->second.SharedByteSize;
+          dst.SharedBackingVersion = node->second.SharedBackingVersion;
           dst.ContentVersion = node->second.ContentVersion;
           dst.ContentVersionAvailable = true;
         }
@@ -1596,6 +1644,8 @@ void Sm3dlNativePicaSubmissionQueue::ResolveDeferredVertexCapturesLocked() {
           newSpan.CachedGuestAddress = spanGuestAddr;
           newSpan.HasCachedGuestAddress = true;
         }
+        (void)RegisterGpuCertPagesLocked(spanStart, spanSize, hasSpanGuestAddr,
+                                         spanGuestAddr);
         mCounters.CopiedBytes += spanSize;
         if (mRuntimeProfilingEnabled) {
           mRuntimeProfile.GeometrySnapshotCacheMisses += clusterCount;
@@ -1724,7 +1774,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureIndexAndVertexResources(
     if (mLeanCapture && indexEntry != nullptr &&
         indexEntry->IndexRangeKind == rangeKind &&
         indexEntry->Bytes != nullptr &&
-        indexEntry->Bytes->data() == indexBytes.data()) {
+        indexEntry->ResolvedSpan().data() == indexBytes.data()) {
       minimumIndex = indexEntry->IndexMinimum;
       maximumIndex = indexEntry->IndexMaximum;
       ++mCounters.IndexRangeReuses;
@@ -1737,7 +1787,7 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureIndexAndVertexResources(
                         maximumIndex);
       }
       if (mLeanCapture && indexEntry != nullptr && indexEntry->Bytes != nullptr &&
-          indexEntry->Bytes->data() == indexBytes.data()) {
+          indexEntry->ResolvedSpan().data() == indexBytes.data()) {
         indexEntry->IndexRangeKind = rangeKind;
         indexEntry->IndexMinimum = minimumIndex;
         indexEntry->IndexMaximum = maximumIndex;
@@ -1874,6 +1924,36 @@ bool Sm3dlNativePicaSubmissionQueue::ObservePhysicalWriteSpan(
         mMemory.ForEachGuestAlias(address, byteCount, mGuestWriteRegistrar);
 }
 
+bool Sm3dlNativePicaSubmissionQueue::RegisterGpuCertPagesLocked(
+    uint32_t physicalAddress, size_t byteCount, bool hasResolvedGuestAddr,
+    uint32_t resolvedGuestAddr) const noexcept {
+    if (byteCount == 0U) {
+        return false;
+    }
+    if (!mMemory.HasNativeMemory()) {
+        return true;
+    }
+    if (mMemory.HasPhysicalAliases()) {
+        bool allRegistered = true;
+        const bool visited = mMemory.ForEachGuestAlias(
+            physicalAddress, byteCount,
+            [&](uint32_t guest, size_t segBytes) {
+                if (!mMemory.RegisterGpuPagesGuest(guest, segBytes)) {
+                    allRegistered = false;
+                    return false;
+                }
+                return true;
+            });
+        return visited && allRegistered;
+    }
+    uint32_t guest = resolvedGuestAddr;
+    if (!hasResolvedGuestAddr &&
+        !mMemory.TranslateSingleGuest(physicalAddress, byteCount, guest)) {
+        return false;
+    }
+    return mMemory.RegisterGpuPagesGuest(guest, byteCount);
+}
+
 void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     for (auto& [key, entry] : mGeometrySnapshotCache) {
         entry.SourceWriteGeneration = 0;
@@ -1889,6 +1969,10 @@ void Sm3dlNativePicaSubmissionQueue::ResetSnapshotObservation() {
     mSeenStaticVertexBounds.clear();
     mCopyBaseCache.clear();
     mCopyBaseCacheBytes = 0U;
+    mColorGenerationMemo = {};
+    mDepthGenerationMemo = {};
+    mDynamicGeometryArena.Reset();
+    mStaticGeometryArena.Reset();
     mGlobalCertProbe.Reset();
 }
 
@@ -2383,7 +2467,10 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                             cachedNode->second.SourceWriteGeneration ==
                                 *sourceWriteGeneration) {
                             verified = true;
-                            if (certBefore != 0U) {
+                            if (certBefore != 0U &&
+                                RegisterGpuCertPagesLocked(
+                                    texture.PhysicalAddress, cachedByteCount,
+                                    hasResolvedGuestAddr, resolvedGuestAddr)) {
                                 certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
                             }
                         }
@@ -2491,7 +2578,10 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                             baseWriteGen = mMemory.RangeWriteGenerationGuest(baseGuestAddr, *byteCount);
                             if (baseWriteGen.has_value() && baseEntry->SourceWriteGeneration == *baseWriteGen) {
                                 reuseBase = true;
-                                if (certBefore != 0U) {
+                                if (certBefore != 0U &&
+                                    RegisterGpuCertPagesLocked(
+                                        resource.PhysicalAddress, *byteCount,
+                                        hasBaseGuestAddr, baseGuestAddr)) {
                                     certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
                                 }
                             } else {
@@ -2522,7 +2612,10 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                                 if (allGapsMatch) {
                                     reuseBase = true;
                                     baseEntry->SourceWriteGeneration = baseWriteGen.value_or(0U);
-                                    if (certBefore != 0U && baseWriteGen.has_value()) {
+                                    if (certBefore != 0U && baseWriteGen.has_value() &&
+                                        RegisterGpuCertPagesLocked(
+                                            resource.PhysicalAddress, *byteCount,
+                                            hasBaseGuestAddr, baseGuestAddr)) {
                                         certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
                                     }
                                 }
@@ -2605,7 +2698,10 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                             mCopyBaseCache.push_back(std::move(fresh));
                             baseEntry = &mCopyBaseCache.back();
                         }
-                        if (certBefore != 0U && baseWriteGen.has_value()) {
+                        if (certBefore != 0U && baseWriteGen.has_value() &&
+                            RegisterGpuCertPagesLocked(
+                                resource.PhysicalAddress, *byteCount,
+                                hasBaseGuestAddr, baseGuestAddr)) {
                             certStamps.Add(&baseEntry->LastVerifiedGlobalCert);
                         }
                     }
@@ -2668,7 +2764,10 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
             if (mRuntimeProfilingEnabled) {
                 ++mRuntimeProfile.TextureSnapshotCacheHits;
             }
-            if (globalCertAfter != 0U) {
+            if (globalCertAfter != 0U &&
+                RegisterGpuCertPagesLocked(resource.PhysicalAddress, *byteCount,
+                                           hasResolvedGuestAddr,
+                                           resolvedGuestAddr)) {
                 certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
             }
             resource.SharedBytes = cachedNode->second.ResolvedBytes;
@@ -2820,9 +2919,6 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
         }
         cachedNode->second.SourceWriteGeneration = sourceWriteGeneration.value_or(0U);
         cachedNode->second.LastVerifiedGlobalCert = 0U;
-        if (globalCertAfter != 0U && sourceWriteGeneration.has_value()) {
-            certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
-        }
         if (!cachedNode->second.HasCachedGuestAddress) {
             if (hasResolvedGuestAddr) {
                 cachedNode->second.CachedGuestAddress = resolvedGuestAddr;
@@ -2833,8 +2929,18 @@ bool Sm3dlNativePicaSubmissionQueue::CaptureTextureResources(
                                                  *byteCount, guestAddr)) {
                     cachedNode->second.CachedGuestAddress = guestAddr;
                     cachedNode->second.HasCachedGuestAddress = true;
+                    resolvedGuestAddr = guestAddr;
+                    hasResolvedGuestAddr = true;
                 }
             }
+        }
+        const bool textureMutated = cacheMetadataAvailable && !cacheHit;
+        if (globalCertAfter != 0U && sourceWriteGeneration.has_value() &&
+            !textureMutated &&
+            RegisterGpuCertPagesLocked(resource.PhysicalAddress, *byteCount,
+                                       hasResolvedGuestAddr,
+                                       resolvedGuestAddr)) {
+            certStamps.Add(&cachedNode->second.LastVerifiedGlobalCert);
         }
         resource.SharedBytes = cachedNode->second.ResolvedBytes;
         resource.ContentHash = cachedNode->second.ContentHash;
@@ -3049,13 +3155,28 @@ std::optional<uint64_t>
 Sm3dlNativePicaSubmissionQueue::RenderTargetGenerationLocked(
     uint32_t address, size_t byteCount, RenderTargetGenerationMemo& memo) {
     const uint64_t certificate =
-        mGlobalCertProbe.InCooldown() ? 0U : mMemory.GlobalWriteCertificateAcquire();
+        mGlobalCertProbe.InCooldown()
+            ? 0U
+            : (mMemory.HasNativeMemory()
+                   ? mMemory.GpuRegisteredPagesWriteGenAcquire()
+                   : mMemory.GlobalWriteCertificateAcquire());
     if (certificate != 0U && memo.Certificate == certificate &&
         memo.Address == address && memo.ByteCount == byteCount) {
         return memo.Generation;
     }
     const auto generation = mMemory.RangeWriteGeneration(address, byteCount);
-    memo = {certificate, address, byteCount, generation};
+    uint64_t memoCert = 0U;
+    if (certificate != 0U &&
+        RegisterGpuCertPagesLocked(address, byteCount, false, 0U)) {
+        const uint64_t certAfter =
+            mMemory.HasNativeMemory()
+                ? mMemory.GpuRegisteredPagesWriteGenAcquire()
+                : mMemory.GlobalWriteCertificateAcquire();
+        if (certAfter == certificate) {
+            memoCert = certificate;
+        }
+    }
+    memo = {memoCert, address, byteCount, generation};
     return generation;
 }
 

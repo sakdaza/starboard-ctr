@@ -320,13 +320,13 @@ inline constexpr std::int32_t kGlWidescreenCornerHeight = 40; // lines
 // entry) sampled with GL_NEAREST on magnification.
 // The menu is built from atlas pieces drawn one texel per native pixel (orthographic 320x240,
 // anisotropy 1): at the 3DS resolution each pixel falls on the center of a texel and the
-// linear filter returns the exact texel. With internal resolution N×, the fragments at the
+// linear filter returns the exact texel. With internal resolution Nx, the fragments at the
 // edge of a piece fall 1/(2N) of a texel from the boundary and the linear filter mixes in the
 // neighboring atlas texel: in the "Please select a file." header the seam between the corner
 // and the middle became a light vertical line at ~28 px from each edge (absent at scale 1,
 // present at 2 and 3). Nearest at an integer scale reproduces the native result pixel for
-// pixel (the same texel in each of the N×N fragments) and does not read outside the piece;
-// minification stays linear. A fractional scale (1.5×) stays linear: nearest would give texels
+// pixel (the same texel in each of the NxN fragments) and does not read outside the piece;
+// minification stays linear. A fractional scale (1.5x) stays linear: nearest would give texels
 // of unequal widths.
 // Read once: Switch, config/menu_nearest ("0" turns it off; without the file, on); elsewhere,
 // SM3DL_GL_MENU_NEAREST.
@@ -384,8 +384,15 @@ struct GlWidescreenPresentedAxis {
     std::int32_t ViewportEnd = 0;
     std::int32_t ScissorBegin = 0;
     std::int32_t ScissorEnd = 0;
+    float ViewportBeginF = 0.0F;
+    float ViewportEndF = 0.0F;
 
-    bool operator==(const GlWidescreenPresentedAxis&) const = default;
+    bool operator==(const GlWidescreenPresentedAxis& other) const noexcept {
+        return ViewportBegin == other.ViewportBegin &&
+               ViewportEnd == other.ViewportEnd &&
+               ScissorBegin == other.ScissorBegin &&
+               ScissorEnd == other.ScissorEnd;
+    }
 };
 
 [[nodiscard]] inline GlWidescreenPresentedAxis ResolveGlWidescreenPresentedAxis(
@@ -407,27 +414,36 @@ struct GlWidescreenPresentedAxis {
                              (1.0F + std::clamp(placement.CanvasShift, -1.0F, 1.0F))) -
                   originY * input.ResolutionScale)
                : 0.0F;
-    const auto edge = [&](float native) {
-        return static_cast<std::int32_t>(std::lround(offset + native * scale));
+    const auto edgeF = [&](float native) noexcept {
+        return offset + native * scale;
+    };
+    const auto edge = [&](float native) noexcept {
+        return static_cast<std::int32_t>(std::lround(edgeF(native)));
     };
     GlWidescreenPresentedAxis axis;
-    axis.ViewportBegin = edge(input.ViewportY);
-    axis.ViewportEnd = edge(input.ViewportY + input.ViewportHeight);
+    axis.ViewportBeginF = edgeF(input.ViewportY);
+    axis.ViewportEndF = edgeF(input.ViewportY + input.ViewportHeight);
+    axis.ViewportBegin = static_cast<std::int32_t>(std::lround(axis.ViewportBeginF));
+    axis.ViewportEnd = static_cast<std::int32_t>(std::lround(axis.ViewportEndF));
     if (placement.FillTarget) {
         // The geometry reaches FillHorizontalExtent of the viewport: that extent is mapped to
         // the whole presented width of the target.
         const float centre = visibleBegin + visibleSpan * 0.5F;
         const float half = (visibleSpan * 0.5F) / std::max(placement.FillHorizontalExtent, 1.0e-3F);
-        axis.ViewportBegin = static_cast<std::int32_t>(std::floor(centre - half));
-        axis.ViewportEnd = static_cast<std::int32_t>(std::ceil(centre + half));
+        axis.ViewportBeginF = centre - half;
+        axis.ViewportEndF = centre + half;
+        axis.ViewportBegin = static_cast<std::int32_t>(std::floor(axis.ViewportBeginF));
+        axis.ViewportEnd = static_cast<std::int32_t>(std::ceil(axis.ViewportEndF));
     } else if (placement.CompensateWidening) {
         // The hook widened the frustum by the target's factor: the viewport grows by the same
         // amount around the center and the proportions return to the native ones.
         const float centre =
             offset + (input.ViewportY + input.ViewportHeight * 0.5F) * scale;
         const float half = input.ViewportHeight * 0.5F * input.TargetScaleY;
-        axis.ViewportBegin = static_cast<std::int32_t>(std::lround(centre - half));
-        axis.ViewportEnd = static_cast<std::int32_t>(std::lround(centre + half));
+        axis.ViewportBeginF = centre - half;
+        axis.ViewportEndF = centre + half;
+        axis.ViewportBegin = static_cast<std::int32_t>(std::lround(axis.ViewportBeginF));
+        axis.ViewportEnd = static_cast<std::int32_t>(std::lround(axis.ViewportEndF));
     }
     axis.ScissorBegin = 0;
     axis.ScissorEnd = static_cast<std::int32_t>(input.TargetHeight);

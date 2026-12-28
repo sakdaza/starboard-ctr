@@ -54,8 +54,11 @@ void main() {
         float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
         float edgeRange = max(lumaRange, chromaRange * 0.65);
 
-        // Skip low-contrast regions (flat colours, skies, subtle gradients).
-        if (edgeRange >= max(0.0625, lumaMax * 0.125)) {
+        // Skip low-contrast regions (flat colours, skies, subtle gradients) with
+        // a smooth threshold ramp so 0.5px interpolated edges never pop.
+        float edgeThresh = max(0.0625, lumaMax * 0.125);
+        float edgeWeight = smoothstep(edgeThresh, edgeThresh * 2.5, edgeRange);
+        if (edgeWeight > 0.0) {
             vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
             float kMin = lumaMin;
             float kMax = lumaMax;
@@ -97,7 +100,7 @@ void main() {
             float rangeMax = max(kMax, max(max(kNW, kNE), max(kSW, kSE)));
             bool inRange = (kB >= rangeMin && kB <= rangeMax);
             float edgeBlend = inRange ? clamp(dirGrad / max(rangeMax - rangeMin, 1.0 / 64.0), 0.0, 1.0) : 0.0;
-            finalRgb = mix(finalRgb, inRange ? rgbB : rgbA, max(edgeBlend, 0.40));
+            finalRgb = mix(finalRgb, inRange ? rgbB : rgbA, max(edgeBlend, 0.25) * edgeWeight);
         }
     }
     pica_color = vec4(finalRgb, rgbaM.a);

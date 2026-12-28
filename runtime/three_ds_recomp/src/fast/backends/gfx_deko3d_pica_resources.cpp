@@ -5710,7 +5710,7 @@ bool PicaResources::TryPrepareCachedGeometryFast(const GfxNativePicaDrawView& dr
     // window while cutting per-frame registry hash/LRU traffic by ~94%.
     const bool needRegistryTouch =
         cached.LastTouchedFrame == 0U || mFrame < cached.LastTouchedFrame ||
-        (mFrame - cached.LastTouchedFrame) >= 16U || mGeometryGpu.size() >= 4096U;
+        (mFrame - cached.LastTouchedFrame) >= 16U || mGeometryGpu.size() >= 8192U;
     if (needRegistryTouch) {
         if (!mGeometryRegistry.TouchHit(draw.GeometryIdentity, draw.GeometryContentVersion, mFrame)) {
             return false;
@@ -6062,6 +6062,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     }
     // Textures first: an unsupported one rejects the draw before any upload.
     const bool noFragment = draw.DepthOnly || skipFragment;
+    uint8_t multiLevelReplacementMask = 0U;
     if (!noFragment) {
         // Classify 2D UI draws whenever UI upscaling or an HD pack is live: pack
         // replacements for UI use opacity-correct filtering (UiTexture).
@@ -6078,7 +6079,6 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             *is2dUiOut = is2dUi;
         }
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
-        uint8_t multiLevelReplacementMask = 0U;
         for (const auto& texture : draw.Textures) {
             if (texture.Slot >= out.Textures.size()) {
                 return fail("PICA texture slot is invalid");
@@ -6108,23 +6108,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         out.LightingLut = draw.LightingLut.PackedEntries.empty()
                               ? dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler)
                               : LightingLutHandle(draw.LightingLut);
-        std::array<float, 4> clampedLodBias{};
-        const bool clampFragmentLodBias =
-            multiLevelReplacementMask != 0U &&
-            ClampPicaReplacementFragmentLodBias(draw.FragmentUniformBytes, multiLevelReplacementMask, clampedLodBias);
-        if (clampFragmentLodBias) {
-            mClampedFragmentUniformScratch.assign(draw.FragmentUniformBytes.begin(), draw.FragmentUniformBytes.end());
-            std::memcpy(mClampedFragmentUniformScratch.data() + Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
-                        clampedLodBias.data(), sizeof(clampedLodBias));
-        }
-        // Remember whether we prepared a patched copy for uniform upload below.
-        if (!clampFragmentLodBias && !mClampedFragmentUniformScratch.empty()) {
-            mClampedFragmentUniformScratch.clear();
-        }
     } else {
-        if (!mClampedFragmentUniformScratch.empty()) {
-            mClampedFragmentUniformScratch.clear();
-        }
         if (is2dUiOut != nullptr) {
             *is2dUiOut = false;
         }
@@ -6164,58 +6148,115 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
     }
 
     // Uniform blocks: trim to the prefix each shader stage actually reads
-    // (config/gl_uniform_trim, default on) and deduplicate over that prefix
-    // across a small per-frame cache so alternating materials reuse GPU streams.
-    const auto uniforms = [&]<size_t Slots, size_t MaxBytes, size_t OverflowMaxBytes>(
-                              std::span<const uint8_t> bytes, size_t usedBytes,
-                              PicaUniformDedupCache<Slots, MaxBytes, OverflowMaxBytes>& cache, DkGpuAddr& address,
-                              uint32_t& size, bool multiSlot, uint64_t contentGen, bool borrowExternalPtr) {
+    // (config/gl_uniform_trim, default on) and deduplicate over that prefix.
+    const auto prepareVertexUniforms = [&]() -> bool {
+        const std::span<const uint8_t> bytes = draw.VertexUniformBytes;
         if (bytes.empty()) {
             return true;
         }
-        const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, usedBytes, bytes.size());
+        const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, vertexUsedBytes, bytes.size());
         const uint32_t maxBind = PicaUniformBindBytes(bytes.size());
-        size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
-        FragmentGenFastEntry* fastEntry = nullptr;
+        uint32_t size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
+        const bool borrowExternalPtr = draw.VertexUniformBytesFrameStable;
         VertexPtrFastEntry* vertexFastEntry = nullptr;
-        if (contentGen != 0U) {
-            fastEntry = &mFragmentGenFast[contentGen & (kFragmentGenFastSlots - 1U)];
-            if (fastEntry->Frame == mFrame && fastEntry->Generation == contentGen &&
-                fastEntry->BlockBytes == bytes.size() && fastEntry->SentBytes >= send &&
-                fastEntry->BoundSize >= size) [[likely]] {
-                address = fastEntry->Address;
-                size = fastEntry->BoundSize;
-                ++mStats.UniformReuses;
-                return true;
-            }
-        } else if (borrowExternalPtr) {
+        if (borrowExternalPtr) {
             const uintptr_t ptrKey = reinterpret_cast<uintptr_t>(bytes.data());
-            const size_t slot =
-                ((ptrKey >> 6U) ^ (ptrKey >> 15U)) & (kVertexPtrFastSlots - 1U);
+            const size_t slot = ((ptrKey >> 6U) ^ (ptrKey >> 15U)) & (kVertexPtrFastSlots - 1U);
             vertexFastEntry = &mVertexPtrFast[slot];
-            if (vertexFastEntry->Frame == mFrame &&
-                vertexFastEntry->Epoch == mVertexPtrEpoch &&
-                vertexFastEntry->Data == bytes.data() &&
-                vertexFastEntry->BlockBytes == bytes.size() &&
-                vertexFastEntry->SentBytes >= send &&
-                vertexFastEntry->BoundSize >= size) [[likely]] {
-                address = vertexFastEntry->Address;
-                size = vertexFastEntry->BoundSize;
+            if (vertexFastEntry->Frame == mFrame && vertexFastEntry->Epoch == mVertexPtrEpoch &&
+                vertexFastEntry->Data == bytes.data() && vertexFastEntry->BlockBytes == bytes.size() &&
+                vertexFastEntry->SentBytes >= send && vertexFastEntry->BoundSize >= size) [[likely]] {
+                out.VertexUniforms = vertexFastEntry->Address;
+                out.VertexUniformBytes = vertexFastEntry->BoundSize;
                 ++mStats.UniformReuses;
                 return true;
             }
         }
-        typename PicaUniformDedupCache<Slots, MaxBytes, OverflowMaxBytes>::ProbeWords probes{};
-        if (const auto hit = cache.Find(mFrame, DK_GPU_ADDR_INVALID, bytes.size(), bytes, send, size, multiSlot,
-                                        /*allowPrefixScan=*/false, &probes);
+        PicaVertexUniform2WayCache<32U>::ProbeWords probes{};
+        if (mLastVertexUniforms.HasEntriesForFrame(mFrame)) {
+            if (const auto hit = mLastVertexUniforms.Find(mFrame, DK_GPU_ADDR_INVALID, bytes.size(), bytes, send, size,
+                                                          borrowExternalPtr ? &probes : nullptr);
+                hit.Found) {
+                out.VertexUniforms = hit.Address;
+                out.VertexUniformBytes = hit.BoundSize;
+                if (vertexFastEntry != nullptr) {
+                    *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), hit.Address,
+                                        bytes.size(), static_cast<uint32_t>(send), hit.BoundSize};
+                }
+                ++mStats.UniformReuses;
+                return true;
+            }
+        }
+        const StreamSpan stream = mDevice->Stream(size, kDekoUniformAlignment);
+        if (stream.Cpu == nullptr) {
+            ++mStats.StreamFailures;
+            return false;
+        }
+        const size_t copy = std::min<size_t>(send, size);
+        if (copy != 0U) {
+            std::memcpy(stream.Cpu, bytes.data(), copy);
+        }
+        out.VertexUniforms = stream.Gpu;
+        out.VertexUniformBytes = size;
+        if (borrowExternalPtr) {
+            mLastVertexUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy,
+                                         copy == send ? &probes : nullptr, /*borrowExternalPtr=*/true);
+            if (vertexFastEntry != nullptr) {
+                *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), stream.Gpu,
+                                    bytes.size(), static_cast<uint32_t>(copy), size};
+            }
+        }
+        ++mStats.UniformUploads;
+        mStats.UniformBytes += copy;
+        return true;
+    };
+
+    const auto prepareFragmentUniforms = [&]() -> bool {
+        const std::span<const uint8_t> rawBytes = draw.FragmentUniformBytes;
+        if (rawBytes.empty()) {
+            return true;
+        }
+        const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, fragmentUsedBytes, rawBytes.size());
+        const uint32_t maxBind = PicaUniformBindBytes(rawBytes.size());
+        uint32_t size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
+        const uint64_t contentGen = draw.FragmentUniformGeneration;
+        const uint8_t replMask = static_cast<uint8_t>(multiLevelReplacementMask & 0x07U);
+        FragmentGenFastEntry* fastEntry = nullptr;
+        if (contentGen != 0U) {
+            const size_t fastSlot =
+                static_cast<size_t>(contentGen ^ (uint64_t{replMask} * 0x9e3779b97f4a7c15ULL)) &
+                (kFragmentGenFastSlots - 1U);
+            fastEntry = &mFragmentGenFast[fastSlot];
+            if (fastEntry->Frame == mFrame && fastEntry->Generation == contentGen &&
+                fastEntry->ReplacementMask == replMask && fastEntry->BlockBytes == rawBytes.size() &&
+                fastEntry->SentBytes >= send && fastEntry->BoundSize >= size) [[likely]] {
+                out.FragmentUniforms = fastEntry->Address;
+                out.FragmentUniformBytes = fastEntry->BoundSize;
+                ++mStats.UniformReuses;
+                return true;
+            }
+        }
+        std::array<float, 4> clampedLodBias{};
+        const bool clampFragmentLodBias =
+            replMask != 0U && ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias);
+        std::span<const uint8_t> bytes = rawBytes;
+        bool borrowExternalPtr = DrawFragmentUniformBytesFrameStable(draw);
+        if (clampFragmentLodBias) {
+            mClampedFragmentUniformScratch.assign(rawBytes.begin(), rawBytes.end());
+            std::memcpy(mClampedFragmentUniformScratch.data() + Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
+                        clampedLodBias.data(), sizeof(clampedLodBias));
+            bytes = std::span<const uint8_t>(mClampedFragmentUniformScratch);
+            borrowExternalPtr = false;
+        }
+        PicaUniformDedupCache<64U, 2560U, 6144U>::ProbeWords probes{};
+        if (const auto hit = mLastFragmentUniforms.Find(mFrame, DK_GPU_ADDR_INVALID, bytes.size(), bytes, send, size,
+                                                        /*multiSlot=*/true, /*allowPrefixScan=*/false, &probes);
             hit.Found) {
-            address = hit.Address;
-            size = hit.BoundSize;
+            out.FragmentUniforms = hit.Address;
+            out.FragmentUniformBytes = hit.BoundSize;
             if (fastEntry != nullptr) {
-                *fastEntry = {mFrame, contentGen, address, bytes.size(), static_cast<uint32_t>(send), size};
-            } else if (vertexFastEntry != nullptr) {
-                *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), address,
-                                    bytes.size(), static_cast<uint32_t>(send), size};
+                *fastEntry = {mFrame, contentGen, hit.Address, bytes.size(),
+                              static_cast<uint32_t>(send), hit.BoundSize, replMask};
             }
             ++mStats.UniformReuses;
             return true;
@@ -6229,31 +6270,20 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         if (copy != 0U) {
             std::memcpy(stream.Cpu, bytes.data(), copy);
         }
-        address = stream.Gpu;
-        cache.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy, multiSlot,
-                       copy == send ? &probes : nullptr, borrowExternalPtr);
+        out.FragmentUniforms = stream.Gpu;
+        out.FragmentUniformBytes = size;
+        mLastFragmentUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy, /*multiSlot=*/true,
+                                       copy == send ? &probes : nullptr, borrowExternalPtr);
         if (fastEntry != nullptr) {
-            *fastEntry = {mFrame, contentGen, address, bytes.size(), static_cast<uint32_t>(copy), size};
-        } else if (vertexFastEntry != nullptr) {
-            *vertexFastEntry = {mFrame, mVertexPtrEpoch, bytes.data(), address,
-                                bytes.size(), static_cast<uint32_t>(copy), size};
+            *fastEntry = {mFrame, contentGen, stream.Gpu, bytes.size(),
+                          static_cast<uint32_t>(copy), size, replMask};
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;
         return true;
     };
-    const bool useClampedFragUniforms = !noFragment && !mClampedFragmentUniformScratch.empty();
-    const std::span<const uint8_t> fragUniformBytes =
-        useClampedFragUniforms ? std::span<const uint8_t>(mClampedFragmentUniformScratch)
-                               : draw.FragmentUniformBytes;
-    const uint64_t fragUniformGen = useClampedFragUniforms ? 0U : draw.FragmentUniformGeneration;
-    const bool fragUniformFrameStable =
-        useClampedFragUniforms ? false : DrawFragmentUniformBytesFrameStable(draw);
-    if (!uniforms(draw.VertexUniformBytes, vertexUsedBytes, mLastVertexUniforms, out.VertexUniforms,
-                  out.VertexUniformBytes, /*multiSlot=*/true, 0U, draw.VertexUniformBytesFrameStable) ||
-        (!noFragment &&
-         !uniforms(fragUniformBytes, fragmentUsedBytes, mLastFragmentUniforms, out.FragmentUniforms,
-                   out.FragmentUniformBytes, /*multiSlot=*/true, fragUniformGen, fragUniformFrameStable))) {
+
+    if (!prepareVertexUniforms() || (!noFragment && !prepareFragmentUniforms())) {
         return fail("deko3d uniform stream memory");
     }
     return true;

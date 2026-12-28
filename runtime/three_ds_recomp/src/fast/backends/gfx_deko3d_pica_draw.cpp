@@ -1810,10 +1810,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     // Compute viewport and scissor up front so zero-area draws return before
     // mutating bound GPU state.
     const float scale = target.Extent.Scale;
-    PicaRect viewport;
+    PicaViewportF viewport;
     PicaRect scissor;
     if (!target.Extent.Wide) {
-        viewport = PlanPicaViewport(draw.ViewportX, draw.ViewportY, draw.ViewportWidth, draw.ViewportHeight, scale);
+        viewport = PlanPicaViewportF(draw.ViewportX, draw.ViewportY, draw.ViewportWidth, draw.ViewportHeight, scale);
         scissor = PlanPicaScissor(draw.ScissorMode, draw.ScissorX1, draw.ScissorY1, draw.ScissorX2, draw.ScissorY2,
                                   scale, target.Extent.Width, target.Extent.Height);
     } else {
@@ -1824,7 +1824,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         const float activeOriginY = draw.FramebufferHeight == 416U ? mLastPaddedTopViewportY : 0.0F;
         const bool uniformsAvailable =
             draw.VertexUniformBytes.size() >= Sm3dl::kPicaPackedVertexFloatOffset + 4U * Sm3dl::kPicaPackedVec4Bytes;
-        const bool hasProj = mWidescreenMenus && uniformsAvailable && draw.WidescreenPlacement == 0U;
+        const bool hasProj = (draw.WidescreenPlacement == 0U) && mWidescreenMenus && uniformsAvailable;
         const uint8_t* rawProj =
             hasProj ? (draw.VertexUniformBytes.data() + Sm3dl::kPicaPackedVertexFloatOffset) : nullptr;
         const bool texturesEmpty = draw.Textures.empty();
@@ -1916,10 +1916,11 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             axisInput.TargetScaleY = target.Extent.ScaleY;
             const auto axis = Sm3dl::ResolveGlWidescreenPresentedAxis(placement, axisInput);
             const auto edgeX = [&](float native) { return static_cast<int32_t>(std::lround(native * scale)); };
-            const int32_t viewportX0 = edgeX(draw.ViewportX);
-            viewport = {viewportX0, axis.ViewportBegin,
-                        std::max<int32_t>(0, edgeX(draw.ViewportX + draw.ViewportWidth) - viewportX0),
-                        axis.ViewportEnd - axis.ViewportBegin};
+            const float viewportX0F = draw.ViewportX * scale;
+            const float viewportX1F = (draw.ViewportX + draw.ViewportWidth) * scale;
+            viewport = {viewportX0F, axis.ViewportBeginF,
+                        std::max(0.0F, viewportX1F - viewportX0F),
+                        std::max(0.0F, axis.ViewportEndF - axis.ViewportBeginF)};
             int32_t scissorX0 = 0;
             int32_t scissorX1 = static_cast<int32_t>(target.Extent.Width);
             if (draw.ScissorMode == 3U) {
@@ -1970,7 +1971,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             }
         }
     }
-    if (viewport.Width <= 0 || viewport.Height <= 0) {
+    if (!(viewport.Width > 0.0F) || !(viewport.Height > 0.0F)) {
         ++mCounters.PicaNoEffectSkipped;
         return false;
     }
@@ -2357,8 +2358,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     mDevice.Checkpoint("draw.raster");
 
     if (!mDrawState.ViewportValid || !(mDrawState.Viewport == viewport)) {
-        ApplyDkViewport(cmd, static_cast<float>(viewport.X), static_cast<float>(viewport.Y),
-                        static_cast<float>(viewport.Width), static_cast<float>(viewport.Height));
+        ApplyDkViewport(cmd, viewport.X, viewport.Y, viewport.Width, viewport.Height);
         mDrawState.ViewportValid = true;
         mDrawState.Viewport = viewport;
     }
@@ -4126,7 +4126,9 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
                                   sceneDepth->Alloc.Height == allocH;
     const bool wantAo = mFrameAoActive && mScanoutPostFragment != nullptr && !skipBlackoutPostFx &&
                         (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F) && hasMatchingDepth;
-    const bool wantEdgeAa = target.MsaaSamples > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr;
+    const bool wantEdgeAa =
+        Deko3d::ShouldEnablePicaMsaaEdgeAa(target.MsaaSamples, mPostTuning) &&
+        mScanoutPostFragment != nullptr;
     const bool wantSmaa = Deko3d::ShouldUsePicaSmaa(
         mFrameSmaaActive, target.MsaaSamples, skipBlackoutPostFx, SmaaShadersReady());
     const bool usePostShader = grade || sharpen || bloomMode || wantAo || wantEdgeAa;
@@ -4810,8 +4812,10 @@ void GfxRenderingAPIDeko3d::DrawPicaScanout(const GfxNativePicaDisplayTransferVi
     const bool sharpenEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr &&
                                 scanoutRemaster.Sharpen && mPostTuning.SharpenStrength > 0.0F;
     const bool bloomEnabled = postEligible && !roundMask && mScanoutPostFragment != nullptr && scanoutBloomMode;
-    const bool edgeAaEnabled = postEligible && !roundMask && display.MsaaResolved &&
-                               mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr;
+    const bool edgeAaEnabled =
+        postEligible && !roundMask && display.MsaaResolved &&
+        Deko3d::ShouldEnablePicaMsaaEdgeAa(std::max<uint8_t>(2U, display.MsaaSamples), mPostTuning) &&
+        mScanoutPostFragment != nullptr;
     const bool postShaderEnabled =
         gradeEnabled || displayGradeOverride || sharpenEnabled || bloomEnabled || edgeAaEnabled;
     const bool fxaaEnabled = postEligible && mScanoutFxaaFragment != nullptr && fxaaOn;

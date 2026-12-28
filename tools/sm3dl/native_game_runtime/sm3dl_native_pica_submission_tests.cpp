@@ -2379,6 +2379,189 @@ int main() {
         }
     }
 
+    // Wave 13B-1: GpuRegisteredPagesWriteGen O(1) cert fast path & per-frame
+    // dynamic geometry bump arena (vertex + indexed slices across queued frames).
+    {
+        using namespace Sm3dlNativeGame;
+        NativeA32Memory mem;
+        std::string err;
+        Require(mem.MapRegion({"wave13b1_gpu_cert_arena", 0x14000000U, 0x20000U, true, false}, &err),
+                err);
+        Sm3dlPicaPhysicalMemoryView view(mem, {{0x20000000U, 0x14000000U, 0x20000U}});
+        Sm3dlNativePicaSubmissionQueue q(view, true);
+        q.SetLeanCapture(true);
+
+        constexpr uint32_t kVtxOff = 0x1000U;      // tracked vertex page
+        constexpr uint32_t kIdxOff = 0x2000U;      // tracked index page
+        constexpr uint32_t kTexOff = 0x4000U;      // tracked texture page
+        constexpr uint32_t kUntrackedOff = 0x1E000U; // unrelated CPU stack/heap page
+        constexpr uint32_t kVtxGuest = 0x14000000U + kVtxOff;
+        constexpr uint32_t kIdxGuest = 0x14000000U + kIdxOff;
+        constexpr uint32_t kTexGuest = 0x14000000U + kTexOff;
+        constexpr uint32_t kUntrackedGuest = 0x14000000U + kUntrackedOff;
+
+        std::array<uint8_t, 64> vtxBytes{};
+        std::array<uint8_t, 12> idxBytes{};
+        std::array<uint8_t, 256> texBytes{};
+        vtxBytes.fill(0x11U);
+        for (uint16_t i = 0U; i < 6U; ++i) {
+            idxBytes[i * 2U] = static_cast<uint8_t>(i & 3U);
+            idxBytes[i * 2U + 1U] = 0U;
+        }
+        texBytes.fill(0x22U);
+        Require(mem.WriteBytes(kVtxGuest, vtxBytes) &&
+                    mem.WriteBytes(kIdxGuest, idxBytes) &&
+                    mem.WriteBytes(kTexGuest, texBytes),
+                "seed wave13b1 buffers");
+
+        auto makeIndexedDraw = [&]() {
+            Sm3dlPicaDrawPacket p{};
+            p.Indexed = true;
+            p.Registers[0x11CU] = 0x2001C000U >> 3U;
+            p.Registers[0x11DU] = 0x20018000U >> 3U;
+            p.Registers[0x11EU] = 16U | (15U << 12U);
+            p.Registers[0x200U] = 0x20000000U >> 3U;
+            p.Registers[0x201U] = 0x0000000BU; // attr0: 3x float
+            p.Registers[0x202U] = 0U;
+            p.Registers[0x203U] = kVtxOff;
+            p.Registers[0x204U] = 0U;
+            p.Registers[0x205U] = (12U << 16U) | (1U << 28U);
+            p.Registers[0x227U] = 0x80000000U | kIdxOff; // 16-bit index
+            p.Registers[0x228U] = 6U;
+            p.Registers[0x080U] = 1U;
+            p.Registers[0x082U] = (8U << 16U) | 8U;
+            p.Registers[0x085U] = (0x20000000U + kTexOff) >> 3U;
+            p.Registers[0x08EU] = 0U; // RGBA8
+            return p;
+        };
+
+        // 1. First capture registers GPU pages for vertex, index, and texture buffers.
+        Require(q.SubmitDrawPacket(makeIndexedDraw(), &err), err);
+        auto warmDraws = q.TakePendingDraws();
+        Require(warmDraws.size() == 1U && warmDraws[0].Resources.size() >= 3U,
+                "wave13b1 warm draw captured vtx + idx + tex");
+
+        const uint64_t gpuGenAfterWarm = mem.GpuRegisteredPagesWriteGen();
+        const uint64_t globalCertBeforeNoise = mem.GlobalWriteCertificate();
+
+        const auto findRes = [](const Sm3dlPicaDrawSubmission& s, Sm3dlPicaResourceKind k) {
+            for (const auto& r : s.Resources) {
+                if (r.Kind == k) return &r;
+            }
+            return static_cast<const Sm3dlPicaResourceSnapshot*>(nullptr);
+        };
+        const auto* warmVtx = findRes(warmDraws[0], Sm3dlPicaResourceKind::VertexLoader);
+        const auto* warmIdx = findRes(warmDraws[0], Sm3dlPicaResourceKind::IndexBuffer);
+        const auto* warmTex = findRes(warmDraws[0], Sm3dlPicaResourceKind::Texture);
+        Require(warmVtx != nullptr && warmIdx != nullptr && warmTex != nullptr,
+                "wave13b1 warm draw missing vtx/idx/tex resource");
+
+        // 2. Heavy writes to an UNTRACKED CPU page must bump GlobalWriteCertificate
+        //    without bumping GpuRegisteredPagesWriteGen, keeping O(1) cert hits active.
+        q.BeginCommandListBatch();
+        for (uint32_t step = 0U; step < 32U; ++step) {
+            const std::array<uint8_t, 4> cpuNoise{
+                static_cast<uint8_t>(step), 0xA5U, 0x5AU, 0xFFU};
+            Require(mem.WriteBytes(kUntrackedGuest + (step & 7U) * 4U, cpuNoise),
+                    "write untracked cpu page");
+            Require(q.SubmitDrawPacket(makeIndexedDraw(), &err), err);
+        }
+        q.EndCommandListBatch();
+        const auto quietBatch = q.TakePendingDraws();
+        Require(quietBatch.size() == 32U, "wave13b1 quiet batch size");
+        Require(mem.GlobalWriteCertificate() >= globalCertBeforeNoise + 32U,
+                "untracked CPU writes must still advance GlobalWriteCertificate");
+        Require(mem.GpuRegisteredPagesWriteGen() == gpuGenAfterWarm,
+                "untracked CPU writes must NOT bump GpuRegisteredPagesWriteGen");
+        for (const auto& d : quietBatch) {
+            const auto* dv = findRes(d, Sm3dlPicaResourceKind::VertexLoader);
+            const auto* di = findRes(d, Sm3dlPicaResourceKind::IndexBuffer);
+            const auto* dt = findRes(d, Sm3dlPicaResourceKind::Texture);
+            Require(dv != nullptr && di != nullptr && dt != nullptr &&
+                        dv->ContentVersion == warmVtx->ContentVersion &&
+                        di->ContentVersion == warmIdx->ContentVersion &&
+                        dt->ContentVersion == warmTex->ContentVersion,
+                    "untracked CPU writes must preserve O(1) cached resource versions");
+        }
+
+        // 3. A single write to a TRACKED vertex or texture page bumps GpuRegisteredPagesWriteGen
+        //    and invalidates the cached snapshot immediately.
+        const std::array<uint8_t, 4> mutVtx{0x77U, 0x88U, 0x99U, 0xAAU};
+        Require(mem.WriteBytes(kVtxGuest, mutVtx), "mutate tracked vertex page");
+        const uint64_t gpuGenAfterVtxWrite = mem.GpuRegisteredPagesWriteGen();
+        Require(gpuGenAfterVtxWrite > gpuGenAfterWarm,
+                "write to tracked vertex page must bump GpuRegisteredPagesWriteGen");
+        Require(q.SubmitDrawPacket(makeIndexedDraw(), &err), err);
+        const auto afterVtxMut = q.TakePendingDraws();
+        const auto* mutVtxRes = afterVtxMut.size() == 1U
+                                    ? findRes(afterVtxMut[0], Sm3dlPicaResourceKind::VertexLoader)
+                                    : nullptr;
+        Require(mutVtxRes != nullptr &&
+                    mutVtxRes->ResolvedBytes()[0] == 0x77U &&
+                    mutVtxRes->ContentVersion != warmVtx->ContentVersion,
+                "tracked vertex mutation invalidated cache and captured updated bytes");
+
+        // 4. ClearGpuRegisteredPages also bumps GpuRegisteredPagesWriteGen monotonically.
+        const uint64_t gpuGenBeforeClear = mem.GpuRegisteredPagesWriteGen();
+        mem.ClearGpuRegisteredPages();
+        Require(mem.GpuRegisteredPagesWriteGen() > gpuGenBeforeClear,
+                "ClearGpuRegisteredPages must bump GpuRegisteredPagesWriteGen");
+
+        // 5. Dynamic geometry bump arena: retain in-flight snapshots across multiple chunks
+        //    while mutating both vertex and index buffers every draw; verify every in-flight
+        //    snapshot keeps its exact original bytes and index slices propagate cleanly.
+        std::vector<Sm3dlPicaDrawSubmission> inFlight;
+        std::vector<uint8_t> expectedVtxByte;
+        std::vector<uint16_t> expectedIdx0;
+        for (uint32_t frame = 0U; frame < 16U; ++frame) {
+            for (uint32_t draw = 0U; draw < 4U; ++draw) {
+                const uint8_t tag = static_cast<uint8_t>(0x30U + frame * 4U + draw);
+                const uint16_t idx0 = static_cast<uint16_t>((frame + draw) & 3U);
+                vtxBytes[0] = tag;
+                vtxBytes[11] = static_cast<uint8_t>(tag ^ 0x5AU);
+                idxBytes[0] = static_cast<uint8_t>(idx0);
+                idxBytes[1] = 0U;
+                Require(mem.WriteBytes(kVtxGuest, vtxBytes) &&
+                            mem.WriteBytes(kIdxGuest, idxBytes),
+                        "write dynamic frame vertex+index bytes");
+                Require(q.SubmitDrawPacket(makeIndexedDraw(), &err), err);
+                auto taken = q.TakePendingDraws();
+                Require(taken.size() == 1U, "dynamic frame draw count");
+                inFlight.push_back(std::move(taken[0]));
+                expectedVtxByte.push_back(tag);
+                expectedIdx0.push_back(idx0);
+            }
+        }
+        for (size_t i = 0U; i < inFlight.size(); ++i) {
+            const Sm3dlPicaResourceSnapshot* vtxSnap = nullptr;
+            const Sm3dlPicaResourceSnapshot* idxSnap = nullptr;
+            for (const auto& r : inFlight[i].Resources) {
+                if (r.Kind == Sm3dlPicaResourceKind::VertexLoader) vtxSnap = &r;
+                if (r.Kind == Sm3dlPicaResourceKind::IndexBuffer) idxSnap = &r;
+            }
+            Require(vtxSnap != nullptr && idxSnap != nullptr, "in-flight draw has vtx + idx snapshots");
+            const auto vSpan = vtxSnap->ResolvedBytes();
+            const auto iSpan = idxSnap->ResolvedBytes();
+            Require(vSpan.size() >= 12U &&
+                        vSpan[0] == expectedVtxByte[i] &&
+                        vSpan[11] == static_cast<uint8_t>(expectedVtxByte[i] ^ 0x5AU) &&
+                        iSpan.size() >= 2U &&
+                        iSpan[0] == static_cast<uint8_t>(expectedIdx0[i]),
+                    "in-flight dynamic geometry arena snapshot bytes corrupted across frames");
+        }
+        // Verify two dynamic draws from the same frame share arena chunk backing with distinct offsets.
+        const auto* vA = findRes(inFlight[4U], Sm3dlPicaResourceKind::VertexLoader);
+        const auto* vB = findRes(inFlight[5U], Sm3dlPicaResourceKind::VertexLoader);
+        const auto* iA = findRes(inFlight[4U], Sm3dlPicaResourceKind::IndexBuffer);
+        const auto* iB = findRes(inFlight[5U], Sm3dlPicaResourceKind::IndexBuffer);
+        Require(vA != nullptr && vB != nullptr && iA != nullptr && iB != nullptr &&
+                    vA->SharedBytes == vB->SharedBytes &&
+                    vA->SharedByteOffset != vB->SharedByteOffset &&
+                    iA->SharedBytes == iB->SharedBytes &&
+                    iA->SharedByteOffset != iB->SharedByteOffset,
+                "same-frame dynamic vertex and index misses must bump-allocate from shared arena chunks");
+    }
+
     std::cout << "sm3dl_native_pica_submission_tests: ok\n";
     return 0;
 }

@@ -968,7 +968,7 @@ class PicaResources {
     bool mDescriptorWritten = false;
     bool mGeometryUploaded = false;
     bool mFallbacksUploaded = false;
-    PicaUniformDedupCache<64U, 1664U> mLastVertexUniforms;
+    PicaVertexUniform2WayCache<32U> mLastVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;
     struct FragmentGenFastEntry {
         uint64_t Frame = ~0ULL;
@@ -977,6 +977,7 @@ class PicaResources {
         size_t BlockBytes = 0U;
         uint32_t SentBytes = 0U;
         uint32_t BoundSize = 0U;
+        uint8_t ReplacementMask = 0U;
     };
     static constexpr size_t kFragmentGenFastSlots = 256U;
     std::array<FragmentGenFastEntry, kFragmentGenFastSlots> mFragmentGenFast{};

@@ -226,6 +226,7 @@ void main() {
         vec3 rgbMax = max(color, max(max(cN, cS), max(cW, cE)));
         bool edge = false;
         float edgeRange = 0.0;
+        float edgeWeight = 0.0;
         vec3 edgeWeights = vec3(0.299, 0.587, 0.114);
         if (pica_post0.x != 0.0 || wantEdgeAa) {
             float lumaM = Luma(color);
@@ -239,7 +240,9 @@ void main() {
             vec3 rgbSpan = rgbMax - rgbMin;
             float chromaRange = max(rgbSpan.r, max(rgbSpan.g, rgbSpan.b));
             edgeRange = max(lumaRange, chromaRange * 0.65);
-            edge = edgeRange >= max(0.0625, lumaMax * 0.125);
+            float edgeThresh = max(0.0625, lumaMax * 0.125);
+            edgeWeight = smoothstep(edgeThresh, edgeThresh * 2.5, edgeRange);
+            edge = edgeWeight > 0.0;
             if (chromaRange > lumaRange * 1.5) {
                 edgeWeights = (rgbSpan.r >= chromaRange)
                                   ? vec3(1.0, 0.0, 0.0)
@@ -288,7 +291,7 @@ void main() {
                 float kAvg = (2.0 * (kN + kS + kW + kE) + (kNW + kNE + kSW + kSE)) * (1.0 / 12.0);
                 float subpix = clamp(abs(kAvg - kM) / max(edgeRange, 0.0625), 0.0, 1.0);
                 float subpixSmooth = (-2.0 * subpix + 3.0) * subpix * subpix;
-                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.5;
+                subpixOffset = subpixSmooth * subpixSmooth * pica_post10.y * 0.25;
             }
             float edgeVert = abs(kNW - 2.0 * kN + kNE) +
                              2.0 * abs(kW - 2.0 * kM + kE) +
@@ -334,7 +337,7 @@ void main() {
                     break;
                 }
             }
-            bool foundEnd = doneN || doneP;
+            bool foundEnd = doFxaa ? (doneN || doneP) : (doneN && doneP);
             float spanLen = dstN + dstP;
             bool useN = doneN && (!doneP || dstN < dstP);
             float nearEnd = useN ? endN : endP;
@@ -344,13 +347,16 @@ void main() {
             float pixelOffset = (goodSpan && spanLen >= minSpan)
                                     ? max(0.0, 0.5 - nearDst / spanLen)
                                     : 0.0;
-            float finalOffset = max(pixelOffset, subpixOffset);
+            if (doEdgeAa) {
+                pixelOffset = min(0.25, pixelOffset);
+            }
+            float finalOffset = max(pixelOffset, subpixOffset) * edgeWeight;
             float aaStrength = doFxaa ? 1.0 : pica_post10.x;
             if (finalOffset > 0.0) {
                 color = SampleClamped(baseUv + normalStep * (finalOffset * aaStrength)).rgb;
             }
             if (!doFxaa && goodSpan && spanLen >= 2.0) {
-                casDelta *= (1.0 - pica_post10.x);
+                casDelta *= (1.0 - pica_post10.x * edgeWeight);
             }
         }
         if (!doFxaa && pica_post0.y > 0.0) {

@@ -133,6 +133,10 @@ struct CtrTitleProfile {
     // (such as world skybox or cloud planes without perspective W) edge-to-edge
     // in 16:9 instead of anchoring them to 5:3 screen edges.
     bool StretchDepthTestedOrthoDraws = false;
+    // Disable automatic left/right 16:9 edge-anchoring of unmatched upper-screen
+    // 2D ortho draws (e.g. for titles that lift gameplay HUD from the lower
+    // screen so centered 3-slice upper banners are never split apart).
+    bool DisableAutoUpperEdgeAnchor = false;
     // Present the toggled lower screen as a large centered overlay (~76% height)
     // rather than a corner PiP, toggled with Minus (-) and quick-tab triggers.
     bool BottomScreenCenteredOverlay = false;
@@ -607,6 +611,10 @@ struct CtrTitleProfile {
     // with a full-screen blended dim scrim drawn after HUD elements (used by
     // titles that dim/lock the touchscreen during cutscenes and dialogue).
     bool LowerHudSuppressOnLowerDimOverlay = false;
+    // Grace frames to hold steady gameplay lifted lower HUD across brief 1-2
+    // frame lower-pass skips (such as quadrant/streaming loads) without a
+    // 1-frame uncomposed HUD flicker (0 = disabled).
+    uint32_t LowerHudMissingGraceFrames = 0U;
     [[nodiscard]] constexpr bool HasLowerHudRegions() const noexcept {
         return LowerHudRegionCount > 0U;
     }

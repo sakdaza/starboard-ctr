@@ -527,9 +527,9 @@ bool SamePlan(const Sm3dlPicaVulkanDrawPlan& a, const Sm3dlPicaVulkanDrawPlan& b
            a.State.Framebuffer.ColorPhysicalAddress == b.State.Framebuffer.ColorPhysicalAddress &&
            a.State.Viewport.CornerX == b.State.Viewport.CornerX &&
            a.State.Viewport.HalfWidth == b.State.Viewport.HalfWidth &&
-           a.VertexCount == b.VertexCount && a.IndexBytes == b.IndexBytes &&
-           (a.SharedIndexBytes == nullptr) == (b.SharedIndexBytes == nullptr) &&
-           (a.SharedIndexBytes == nullptr || *a.SharedIndexBytes == *b.SharedIndexBytes) &&
+           a.VertexCount == b.VertexCount &&
+           std::equal(a.ResolvedIndexBytes().begin(), a.ResolvedIndexBytes().end(),
+                      b.ResolvedIndexBytes().begin(), b.ResolvedIndexBytes().end()) &&
            a.GeometryIdentity == b.GeometryIdentity &&
            std::memcmp(a.VertexShader.Uniforms.Floats.data(), b.VertexShader.Uniforms.Floats.data(),
                        sizeof(a.VertexShader.Uniforms.Floats)) == 0 &&

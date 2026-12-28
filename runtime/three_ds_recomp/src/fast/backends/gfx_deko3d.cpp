@@ -379,7 +379,8 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
                 !fusedMsaaLikely &&
                 (((mFrameFxaaActive || mFrameSmaaActive) && mTargets.MsaaSamples() <= 1U) ||
                  (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
-                 (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr));
+                 (Deko3d::ShouldEnablePicaMsaaEdgeAa(mTargets.MsaaSamples(), mPostTuning) &&
+                  mScanoutPostFragment != nullptr));
             mTargets.PrewarmOnePostImage(wantFxaaAlt, wantBloom, wantAo);
         }
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by

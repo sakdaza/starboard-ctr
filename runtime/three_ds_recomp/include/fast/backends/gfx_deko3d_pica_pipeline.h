@@ -500,6 +500,15 @@ struct PicaRect {
     bool operator==(const PicaRect&) const = default;
 };
 
+struct PicaViewportF {
+    float X = 0.0F;
+    float Y = 0.0F;
+    float Width = 0.0F;
+    float Height = 0.0F;
+
+    bool operator==(const PicaViewportF&) const = default;
+};
+
 // Maxwell GM20B HwCompression (CBC) tile alignment for partial DRS clears
 // across 1x/2x/4x/8x 32bpp color and Z24S8 surfaces (64x16 pixels = exact
 // integer multiple of 16x16 ROP tiles and 1x..8x MSAA GOB boundaries).
@@ -580,6 +589,17 @@ inline constexpr uint32_t kMaxwellCompClearAlignY = 16U;
     const auto vh = static_cast<int64_t>(static_cast<int32_t>(height));
     return {ScaledEdge(vx, scale), ScaledEdge(vy, scale), ScaledEdge(vx + vw, scale) - ScaledEdge(vx, scale),
             ScaledEdge(vy + vh, scale) - ScaledEdge(vy, scale)};
+}
+
+// Floating-point viewport on a non-widened target: preserves subpixel viewport
+// shifts cleanly without integer truncation.
+[[nodiscard]] inline PicaViewportF PlanPicaViewportF(float x, float y, float width, float height,
+                                                     float scale) noexcept {
+    const float x0 = x * scale;
+    const float y0 = y * scale;
+    const float x1 = (x + width) * scale;
+    const float y1 = (y + height) * scale;
+    return {x0, y0, std::max(0.0F, x1 - x0), std::max(0.0F, y1 - y0)};
 }
 
 // Scissor (mode 3 = inclusive rectangle; anything else = the whole target).
@@ -1669,6 +1689,11 @@ struct PicaPostTuning {
     float CasFarFade = 0.0F;
     float EdgeAa = 0.0F;
     float FxaaSubpix = kPicaFxaaSubpix;
+    // Explicit opt-in required to run post-resolve EdgeAA on hardware MSAA
+    // targets (`msaa_edgeaa=1`). Legacy `edgeaa=...` configs stay OFF on MSAA
+    // so hardware MSAA silhouettes stay clean and the 9-GPR resolve+grade
+    // shader runs whenever AO/Bloom/CAS/Lightroom are inactive.
+    bool MsaaEdgeAaOverride = false;
 };
 
 // Named looks for config/post_tune ("look=NAME", then any key overrides it,
@@ -1840,6 +1865,8 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
             tuning.CasFarFade = v;
         } else if (key == "edgeaa" && v <= 1.0F) {
             tuning.EdgeAa = v;
+        } else if (key == "msaa_edgeaa" && v <= 1.0F) {
+            tuning.MsaaEdgeAaOverride = v > 0.0F;
         } else if ((key == "subpix" || key == "fxaasubpix") && v <= 1.0F) {
             tuning.FxaaSubpix = v;
         }
@@ -1889,6 +1916,9 @@ template <typename Visit> inline void ForEachPicaPostTuningItem(std::string_view
         if (en > 0 && static_cast<size_t>(en) < sizeof(eaBuf)) {
             out.append(eaBuf, static_cast<size_t>(en));
         }
+    }
+    if (tuning.MsaaEdgeAaOverride) {
+        out.append(" msaa_edgeaa=1");
     }
     if (std::fabs(tuning.FxaaSubpix - kPicaFxaaSubpix) > 1.0e-4F) {
         char spBuf[32];
@@ -2437,12 +2467,22 @@ inline void EnablePicaScanoutPostDepthCas(PicaScanoutPostParams& params, const P
     params.CasFarRef = tuning.AoFar > 0.0F ? tuning.AoFar : kPicaAoFarFade;
 }
 
+// Hardware MSAA targets already resolve 3D geometry silhouettes; post-resolve
+// EdgeAA stays OFF by default on MSAA (avoiding coarse edge bars on 0.5px
+// interpolated frames and unlocking the 9-GPR resolve+grade shader) unless
+// explicitly enabled with `msaa_edgeaa=1`.
+[[nodiscard]] constexpr bool ShouldEnablePicaMsaaEdgeAa(
+    uint8_t msaaSamples, const PicaPostTuning& tuning) noexcept {
+    return msaaSamples > 1U && tuning.MsaaEdgeAaOverride && tuning.EdgeAa > 0.0F;
+}
+
 // Enables silhouette post-AA and silhouette CAS attenuation on hardware MSAA
-// targets (msaaSamples > 1) when tuning.EdgeAa > 0. Applies mild subpixel
-// smoothing (0.15) on 2x MSAA only; 4x/8x MSAA keeps subpix=0.0.
+// targets (msaaSamples > 1) when explicitly opted in via `msaa_edgeaa=1` and
+// tuning.EdgeAa > 0. Applies mild subpixel smoothing (0.15) on 2x MSAA only;
+// 4x/8x MSAA keeps subpix=0.0.
 inline void EnablePicaScanoutPostEdgeAa(PicaScanoutPostParams& params, const PicaPostTuning& tuning,
                                         uint8_t msaaSamples) noexcept {
-    if (msaaSamples <= 1U || params.Fxaa != 0.0F || !(tuning.EdgeAa > 0.0F)) {
+    if (!ShouldEnablePicaMsaaEdgeAa(msaaSamples, tuning) || params.Fxaa != 0.0F) {
         return;
     }
     params.EdgeAa = std::clamp(tuning.EdgeAa, 0.0F, 1.0F);

@@ -10,6 +10,8 @@ void CtrWidescreenFilter::ApplyProfileLayout(const CtrTitleProfile& profile) noe
     SetLowerHudSuppressOnLowerDimOverlay(profile.LowerHudSuppressOnLowerDimOverlay);
     SetAllowPassthroughUpper2d(profile.AllowPassthroughUpper2d);
     SetStretchDepthTestedOrthoDraws(profile.StretchDepthTestedOrthoDraws);
+    SetDisableAutoUpperEdgeAnchor(profile.DisableAutoUpperEdgeAnchor);
+    SetLowerHudMissingGraceFrames(profile.LowerHudMissingGraceFrames);
     SetUpperDimModalScale(profile.UpperDimModalScale);
     SetUpperHudRegions(profile.UpperHudRegions.data(), profile.UpperHudRegionCount);
     SetLowerPopupTransform(profile.PopupTransform);
@@ -200,6 +202,8 @@ void CtrWidescreenFilter::Reset() noexcept {
     mOffscreenRttAddrCount = 0U;
     mUpper3dSceneGracePasses = 0U;
     mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
+    mConsecutiveSkippedLowerPasses = 0U;
+    mLowerDrawsBelowMinStreak = 0U;
     {
         std::lock_guard guard(mHudTagMutex);
         mPendingHudTags.clear();
@@ -657,14 +661,14 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             return finishSuppressedTransfer();
         }
         if (mHeldFillActive) {
-            ReleaseWithheldUpperTransfer(error);
+            HandleSkippedLowerPassWithheldUpper(error);
             mQueue.RestoreHeldColorFill();
             mHeldFillActive = false;
             if (mUpperTransfersPerFrame > 0U && mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
                 mUpperTransfersThisFrame = 0U;
             }
         } else if (mWithheldUpperTransfer.has_value()) {
-            ReleaseWithheldUpperTransfer(error);
+            HandleSkippedLowerPassWithheldUpper(error);
             if (mUpperTransfersPerFrame > 0U && mUpperTransfersThisFrame >= mUpperTransfersPerFrame) {
                 mUpperTransfersThisFrame = 0U;
             }
@@ -857,16 +861,24 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         mUpperSolidBlackoutActive.store(
             upperSolidBlackout,
             std::memory_order_relaxed);
+        const bool lowerDrawsReady =
+            mLowerHudMinLowerDraws == 0U ||
+            mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws ||
+            (mLowerHudMissingGraceFrames > 0U && mStats.ComposedLowerHudFrames > 0U &&
+             mLowerDrawsBelowMinStreak <= mLowerHudMissingGraceFrames);
+        const bool skipGraceExhausted =
+            mLowerHudMissingGraceFrames > 0U &&
+            mConsecutiveSkippedLowerPasses > mLowerHudMissingGraceFrames;
         const bool hudComposeReady =
             mLowerHudComposeEnabled.load(std::memory_order_relaxed) &&
             !mLowerHudSuppressed.load(std::memory_order_relaxed) &&
+            !skipGraceExhausted &&
             (!mLowerHudSuppressOnFullscreenFade || !upperFullscreenFadeCover) &&
             (!mLowerHudSuppressOnLowerDimOverlay || !mLastLowerDimOverlaySeen) &&
             mUpperPauseDimStreak < 2U &&
             mLowerHudRegionCount > 0U &&
             (!mLowerHudRequiresUpper3dScene || mCurrentUpper3dSceneSeen) &&
-            (mLowerHudMinLowerDraws == 0U ||
-             mLastLowerTexturedDraws.load(std::memory_order_relaxed) >= mLowerHudMinLowerDraws);
+            lowerDrawsReady;
         const bool subtitleComposeReady =
             (ActiveSubtitleStripRule() != nullptr) && SubtitleComposeAllowed();
         const bool wantCompose =
@@ -962,6 +974,12 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
             mDebugDumpThisPass = true;
             --mDebugDumpsRemaining;
         }
+        mConsecutiveSkippedLowerPasses = 0U;
+        if (mLowerHudMinLowerDraws == 0U || draws >= mLowerHudMinLowerDraws) {
+            mLowerDrawsBelowMinStreak = 0U;
+        } else if (mLowerDrawsBelowMinStreak < 255U) {
+            ++mLowerDrawsBelowMinStreak;
+        }
         mLastLowerTexturedDraws.store(draws, std::memory_order_relaxed);
         mLastLowerNonBackdropDraws.store(nonBackdropDraws, std::memory_order_relaxed);
         mLastMatchedLowerHudMask.store(matchedHudMask, std::memory_order_relaxed);
@@ -1040,6 +1058,8 @@ bool CtrWidescreenFilter::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransfer& 
         if (hasContent) {
             mSawNonEmptyLowerTransfer.store(true, std::memory_order_relaxed);
             mEmptyLowerTransferStreak.store(0U, std::memory_order_relaxed);
+    mConsecutiveSkippedLowerPasses = 0U;
+    mLowerDrawsBelowMinStreak = 0U;
         } else {
             const uint32_t prev = mEmptyLowerTransferStreak.load(std::memory_order_relaxed);
             mEmptyLowerTransferStreak.store(prev < 10000U ? prev + 1U : prev,
@@ -1329,6 +1349,30 @@ void CtrWidescreenFilter::FinalizeAlignedSubtitleDraws() noexcept {
     if (rawMaxBottom > rule.SubtitleSpec.SrcTop) {
         BackpatchAlignedSubtitleDraws(static_cast<uint8_t>(activeIdx), rawMaxBottom);
     }
+}
+
+void CtrWidescreenFilter::HandleSkippedLowerPassWithheldUpper(std::string* error) {
+    if (!mWithheldUpperTransfer.has_value()) {
+        return;
+    }
+    const bool dropWithinGrace =
+        mLowerHudMissingGraceFrames > 0U &&
+        mStats.ComposedLowerHudFrames > 0U &&
+        mConsecutiveSkippedLowerPasses < mLowerHudMissingGraceFrames &&
+        !mUpperOpaqueFullscreenFadeSeenThisPass &&
+        !mUpperSolidBlackoutSeenThisPass &&
+        !mLowerHudSuppressed.load(std::memory_order_relaxed);
+    if (dropWithinGrace) {
+        ++mConsecutiveSkippedLowerPasses;
+        mWithheldUpperTransfer.reset();
+        PublishWithheldUpperTransfer(mWithheldUpperTransfer);
+        return;
+    }
+    if (mLowerHudMissingGraceFrames > 0U &&
+        mConsecutiveSkippedLowerPasses <= mLowerHudMissingGraceFrames) {
+        ++mConsecutiveSkippedLowerPasses;
+    }
+    ReleaseWithheldUpperTransfer(error);
 }
 
 void CtrWidescreenFilter::ReleaseWithheldUpperTransfer(std::string* error) {
@@ -2331,7 +2375,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
     // withheld upper transfer first so the upper frame is never overwritten
     // before capture.
     if (mWithheldUpperTransfer.has_value() && colorPhys == mComposedColorPhys) {
-        ReleaseWithheldUpperTransfer(error);
+        HandleSkippedLowerPassWithheldUpper(error);
         if (mHeldFillActive) {
             mQueue.RestoreHeldColorFill();
             mHeldFillActive = false;
@@ -3016,10 +3060,21 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
                 }
                 return true;
             }
-            if (mStretchDepthTestedOrthoDraws && !isDepthlessColorOverlay) {
+            const bool texEnabled = (registers[0x080U] & 0x07U) != 0U;
+            const uint32_t tex0Dim = registers[0x082U];
+            const uint32_t tex0W = (tex0Dim >> 16U) & 0x7FFU;
+            const uint32_t tex0H = tex0Dim & 0x7FFU;
+            const bool stretch2dArtworkFade =
+                mStretchDepthTestedOrthoDraws && !mCurrentUpper3dSceneSeen &&
+                isDepthlessColorOverlay && texEnabled &&
+                ((tex0W == 512U && tex0H == 256U && (right - left) >= 100.0F && (bottom - top) >= 160.0F) ||
+                 (left <= 6.0F && right >= 394.0F && (bottom - top) >= 160.0F));
+            if ((mStretchDepthTestedOrthoDraws && !isDepthlessColorOverlay) || stretch2dArtworkFade) {
                 // Depth-tested world/skybox/cloud planes with ortho or constant-W
                 // shaders belong to the 3D scene and must stretch edge-to-edge in
-                // 16:9 rather than anchoring or clipping at 5:3 edges.
+                // 16:9 rather than anchoring or clipping at 5:3 edges; full-height
+                // 2D artwork panels transitioning between opaque (depthTest=1) and
+                // alpha fade (depthTest=0) with no 3D scene present also stay 16:9.
                 if (mWideFactor > 1.0F) {
                     mQueue.SetNextDrawWidescreen(1U, 0.0F);
                 }
@@ -3032,6 +3087,7 @@ bool CtrWidescreenFilter::PrepareDraw(const std::array<uint32_t, 0x300>& registe
             }
             const bool stencilTested = HasStencilTestEnabled(registers);
             const bool allowEdgeAnchor =
+                !mDisableAutoUpperEdgeAnchor &&
                 (!mWidenDepthTestedOrthoDraws || isDepthlessColorOverlay) && !stencilTested;
             const bool inUpperDimModal = isDepthlessColorOverlay && IsUpperDimModalActive();
             const bool inDialogueBand =

@@ -307,7 +307,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                ((mFrameFxaaActive && mScanoutFxaaFragment != nullptr) ||
                 (mFrameSmaaActive && SmaaShadersReady()) ||
                 (FrameAnyPostEffectActive() && mScanoutPostFragment != nullptr) ||
-                (mTargets.MsaaSamples() > 1U && mPostTuning.EdgeAa > 0.0F && mScanoutPostFragment != nullptr));
+                (Deko3d::ShouldEnablePicaMsaaEdgeAa(mTargets.MsaaSamples(), mPostTuning) &&
+                 mScanoutPostFragment != nullptr));
     }
     [[nodiscard]] bool FrameDepthSamplingNeeded() const noexcept {
         return (mFrameAoActive && (mPostTuning.Ao > 0.0F || mPostTuning.AoShine > 0.0F)) ||
@@ -497,7 +498,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         DkFace CullMode = DkFace_None;
         DkFrontFace FrontFace = DkFrontFace_CCW;
         bool ViewportValid = false;
-        Deko3d::PicaRect Viewport{};
+        Deko3d::PicaViewportF Viewport{};
         bool ViewportSwizzleSet = false;
         bool ScissorValid = false;
         DkScissor Scissor{};
@@ -543,7 +544,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         float Scale = 0.0F;
         float ScaleY = 0.0F;
         std::array<uint8_t, 64> ProjBytes{};
-        Deko3d::PicaRect Viewport{};
+        Deko3d::PicaViewportF Viewport{};
         Deko3d::PicaRect Scissor{};
     };
     static constexpr size_t kWideViewportCacheSlots = 4U;

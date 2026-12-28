@@ -654,5 +654,28 @@ TEST(GlWidescreenMenuPolicy, ParsesTheSwitch) {
     EXPECT_TRUE(ParseGlWidescreenSetting("", true));
 }
 
+TEST(GlWidescreenMenuPolicy, PreservesExactFloatViewportAlongFractionalWidescreenAxis) {
+    // 16:9 console axis with fractional subpixel shifted viewport (y = -0.5..399.5).
+    GlWidescreenPresentedAxisInput fractionalInput{};
+    fractionalInput.ViewportY = -0.5F;
+    fractionalInput.ViewportHeight = 400.0F;
+    fractionalInput.FramebufferHeight = 400U;
+    fractionalInput.TargetHeight = 1920U;
+    fractionalInput.ResolutionScale = 4.5F;
+    fractionalInput.TargetScaleY = 1920.0F / 400.0F;
+    const auto stretched = ResolveGlWidescreenPresentedAxis({false, false}, fractionalInput);
+    EXPECT_NEAR(stretched.ViewportBeginF, -0.5F * (1920.0F / 400.0F), 1e-3F);
+    EXPECT_NEAR(stretched.ViewportEndF, 399.5F * (1920.0F / 400.0F), 1e-3F);
+    EXPECT_NEAR(stretched.ViewportEndF - stretched.ViewportBeginF, 1920.0F, 1e-3F);
+    // Scissor remains rounded integer while ViewportBeginF/EndF retain exact float precision.
+    const GlWidescreenPresentedAxisInput menuInput = ConsoleAxis(40.25F, 320.0F);
+    const auto framed = ResolveGlWidescreenPresentedAxis({true, false}, menuInput);
+    EXPECT_NEAR(framed.ViewportBeginF, 26.0F + 40.25F * 2.0F, 1e-4F);
+    EXPECT_NEAR(framed.ViewportEndF, 26.0F + 360.25F * 2.0F, 1e-4F);
+    EXPECT_NEAR(framed.ViewportEndF - framed.ViewportBeginF, 320.0F * 2.0F, 1e-4F);
+    EXPECT_EQ(framed.ScissorBegin, 26);
+    EXPECT_EQ(framed.ScissorEnd, 826);
+}
+
 } // namespace
 } // namespace Fast::Sm3dl
