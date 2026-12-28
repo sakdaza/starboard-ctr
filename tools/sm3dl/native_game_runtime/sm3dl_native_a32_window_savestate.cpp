@@ -844,6 +844,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     autoSaveThumbWaitFrames = 0;
     autoSaveThumbReady = false;
     autoSaveQuiescentDeferFrames = 0;
+    autoSaveShadowPrepFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
     consecutiveZeroDrawRefreshes = 0U;
@@ -1062,6 +1063,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     autoSaveThumbWaitFrames = 0;
     autoSaveThumbReady = false;
     autoSaveQuiescentDeferFrames = 0;
+    autoSaveShadowPrepFrames = 0;
     autoSaveThumbWidth = 0U;
     autoSaveThumbHeight = 0U;
     return;
@@ -1177,7 +1179,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         }
         const double remainingSec =
             autoSavestateScheduler.RemainingGameplaySeconds(signals);
-        const bool inPreSyncWindow = (remainingSec <= 1.5);
+        const bool inPreSyncWindow = (remainingSec <= 6.0);
         Sm3dlNativeGame::TickAutoSavestateShadowMirror(process, inPreSyncWindow);
         if (remainingSec <= 0.0 && !picaQuiescentNow &&
             !signals.MenuOrPaused && !signals.AppletOrModalOpen &&
@@ -1200,7 +1202,25 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
         autoSaveThumbWaitFrames = 0;
         autoSaveThumbReady = false;
         autoSaveQuiescentDeferFrames = 0;
+        autoSaveShadowPrepFrames = 0;
       }
+    }
+    return;
+  }
+
+  // Ensure the incremental dirty-page shadow mirror has completed a pre-sync
+  // sweep before final Core-0 capture (e.g. after returning from Home Menu or
+  // right after a large stage load) so TrySaveNativeA32StateAutoAsync copies
+  // only the tiny 1-frame delta (<1 ms) and never triggers a multi-core LPDDR4
+  // copy storm that stalls the GPU.
+  constexpr int kMaxShadowPrepFrames = 180;
+  if (!Sm3dlNativeGame::IsAutoSavestateShadowMirrorReadyForLowLatencyCapture(process) &&
+      autoSaveShadowPrepFrames < kMaxShadowPrepFrames) {
+    if (!preRefreshQuiescentPass) {
+      Sm3dlNativeGame::WarmAutoSavestateStagingAsync(
+          process, saveDataDirectory, saveJournalMut, saveMutationGen);
+      Sm3dlNativeGame::TickAutoSavestateShadowMirror(process, /*inPreSyncWindow=*/true);
+      ++autoSaveShadowPrepFrames;
     }
     return;
   }
@@ -1317,6 +1337,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   case Sm3dlNativeGame::AutoSavestateStatus::Started:
     inFlightAutoSaveRingIndex = ringIdx;
     autoSaveQuiescentDeferFrames = 0;
+    autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
     autoSavestateScheduler.NoteStarted();
     autoSaveCaptureGeneration.fetch_add(1U, std::memory_order_release);
@@ -1327,6 +1348,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
   case Sm3dlNativeGame::AutoSavestateStatus::SkippedLowMemory:
     std::cerr << "sm3dl_native_game: " << autoErr << '\n';
     autoSaveQuiescentDeferFrames = 0;
+    autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
     autoSavestateScheduler.NoteBackoff(30.0);
     break;
@@ -1334,6 +1356,7 @@ void NativeA32WindowSession::ServiceAutoSavestate(double dtSeconds,
     std::cerr << "sm3dl_native_game: auto-savestate failed: " << autoErr
               << '\n';
     autoSaveQuiescentDeferFrames = 0;
+    autoSaveShadowPrepFrames = 0;
     autoSaveThumbReady = false;
     autoSavestateScheduler.NoteBackoff(15.0);
     break;

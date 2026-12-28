@@ -684,29 +684,29 @@ void TestSingleScreenInput() {
                             "delay resumes smoothly once the 16-pass post-fade cooldown finishes");
                 }
                 {
-                    // Interpolated 30->60 Hz safety margin cushion (+2.75 ms): lowers
-                    // Stage 1 single cap (14.0 -> 11.25 ms) and widens end-to-end margin
-                    // (2.75 -> 5.50 ms) so heavy 5-Castle steps absorb +2.5 ms variance
-                    // without blowing past 16.67 ms or grazing 17.0 ms hairline ticks.
+                    // Interpolated 30->60 Hz safety margin cushion (+1.25 ms): lowers
+                    // Stage 1 single cap (14.0 -> 12.75 ms) and widens end-to-end margin
+                    // (2.75 -> 4.00 ms) so interpolated steps keep ~3.25 ms total Stage 1
+                    // margin for Core-1 StepPrePrepare while cutting real-hardware input lag.
                     InputFrameDelay cushioned;
                     cushioned.SetUnifiedAdaptiveEnabled(true);
                     cushioned.SetCrossBoundaryEnabled(true);
                     cushioned.SetExtraSafetyMarginMs(
                         InputFrameDelay::kDefaultInterpolatedSafetyMarginMs);
-                    Require(std::fabs(cushioned.ActiveCapMsForBucket(Bucket::SingleStep) - 11.25) < 1e-9,
-                            "interpolated safety cushion caps single-frame Stage 1 at 11.25 ms");
+                    Require(std::fabs(cushioned.ActiveCapMsForBucket(Bucket::SingleStep) - 12.75) < 1e-9,
+                            "interpolated safety cushion caps single-frame Stage 1 at 12.75 ms");
                     for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
                         cushioned.Observe(Bucket::SingleStep, 14.1, 0.0);
                         cushioned.ObserveRenderHeadroom(
                             Bucket::SingleStep, {0.0, 11.0, 10.5, true, false});
                     }
-                    // Light room (H_r = 10.5 ms > 5.5 ms): Stage 1 = 9.35 ms, Stage 2 = 5.0 ms -> 14.35 ms.
-                    Require(std::fabs(cushioned.Stage1DelayMs(Bucket::SingleStep) - 9.35) < 1e-9 &&
-                                std::fabs(cushioned.CrossBoundaryDelayMs(Bucket::SingleStep) - 5.0) < 1e-9 &&
-                                std::fabs(cushioned.DelayMs(Bucket::SingleStep) - 14.35) < 1e-9,
-                            "interpolated safety margin keeps full 5.5 ms render margin on light rooms");
-                    // Heavy 5-Castle render headroom (H_r = 4.5 ms <= 5.5 ms) zeroes Stage 2
-                    // completely while keeping Stage 1 safely at 9.35 ms (< 11.25 ms cap).
+                    // Light room (H_r = 10.5 ms > 4.0 ms): Stage 1 = 10.85 ms, Stage 2 = 6.5 ms -> 17.35 ms.
+                    Require(std::fabs(cushioned.Stage1DelayMs(Bucket::SingleStep) - 10.85) < 1e-9 &&
+                                std::fabs(cushioned.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.5) < 1e-9 &&
+                                std::fabs(cushioned.DelayMs(Bucket::SingleStep) - 17.35) < 1e-9,
+                            "interpolated safety margin keeps full 4.0 ms render margin on light rooms");
+                    // Heavy render headroom (H_r = 3.5 ms <= 4.0 ms) zeroes Stage 2
+                    // completely while keeping Stage 1 safely at 10.85 ms (< 12.75 ms cap).
                     InputFrameDelay tightRender;
                     tightRender.SetUnifiedAdaptiveEnabled(true);
                     tightRender.SetCrossBoundaryEnabled(true);
@@ -715,11 +715,11 @@ void TestSingleScreenInput() {
                     for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
                         tightRender.Observe(Bucket::SingleStep, 14.1, 0.0);
                         tightRender.ObserveRenderHeadroom(
-                            Bucket::SingleStep, {0.0, 5.5, 4.5, true, false});
+                            Bucket::SingleStep, {0.0, 5.5, 3.5, true, false});
                     }
                     Require(tightRender.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
-                                std::fabs(tightRender.Stage1DelayMs(Bucket::SingleStep) - 9.35) < 1e-9,
-                            "heavy 5-Castle render headroom disables Stage 2 cleanly under safety margin");
+                                std::fabs(tightRender.Stage1DelayMs(Bucket::SingleStep) - 10.85) < 1e-9,
+                            "heavy render headroom disables Stage 2 cleanly under safety margin");
                 }
             }
 
@@ -905,19 +905,23 @@ void TestSingleScreenInput() {
                         "unified adaptive backoff recovers immediately from sudden 5.3 -> 13.2 ms GPU+GX spike with 0 deadline misses");
 
                 // 6) GPU-aware Stage 1 cap & zero Stage 2 margin-stealing on tight
-                //    high-GPU / low-CPU 60fps scenes (e.g. cpu=4-5 ms, gpu=12.3-13.4 ms).
+                //    high-GPU / low-CPU 60fps scenes: Stage 1 stays uncapped up to
+                //    13.17 ms GPU (gpuFree >= 3.5 ms) so real-hardware 11-13 ms 60fps
+                //    titles keep full pre-boundary late polling, while tapering smoothly
+                //    over 13.17..15.17 ms to 0.0 ms at >= 15.17 ms GPU.
                 {
                     constexpr double kPeriod60 = 1000.0 / 60.0;
                     Require(std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 5.3, 14.0) - 14.0) < 1e-9 &&
-                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 10.5, 14.0) - 14.0) < 1e-9 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 12.3, 14.0) <= 3.1 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 13.4, 14.0) <= 0.25 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 14.0, 14.0) == 0.0 &&
-                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(1000.0 / 30.0, 13.4, 14.0) - 14.0) < 1e-9,
-                            "ComputeStage1GpuCapMs leaves <=10.67 ms 60fps and 30fps uncapped while cooling 12.3-14.0 ms GPU smoothly");
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 12.7, 14.0) - 14.0) < 1e-9 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 13.4, 14.0) >= 10.0 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 14.5, 14.0) <= 2.0 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 15.2, 14.0) == 0.0 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(1000.0 / 30.0, 14.5, 14.0) - 14.0) < 1e-9,
+                            "ComputeStage1GpuCapMs keeps <=13.17 ms 60fps uncapped while cooling 13.4-15.2 ms GPU smoothly");
 
                     // Unified mode with smallestRender <= endToEndMargin (2.75 ms)
-                    // must return 0.0 Stage 2 even when mExtraSafetyMarginMs == 0.0.
+                    // must return 0.0 Stage 2 even when mExtraSafetyMarginMs == 0.0,
+                    // while retaining full pre-boundary Stage 1 on 12.3 ms GPU frames.
                     InputFrameDelay tightNative60;
                     tightNative60.SetUnifiedAdaptiveEnabled(true);
                     for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
@@ -926,15 +930,15 @@ void TestSingleScreenInput() {
                             Bucket::Native30, {0.0, 11.0, 2.2, true, false, 0.0, 12.3, kPeriod60});
                     }
                     Require(tightNative60.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
-                                tightNative60.Stage1DelayMs(Bucket::Native30) <= 3.1 &&
-                                tightNative60.DelayMs(Bucket::Native30) <= 3.1,
-                            "high-GPU / low-CPU 60fps (cpu=5 ms, gpu=12.3 ms) zeroes Stage 2 and cools Stage 1 <= 3.1 ms");
+                                std::fabs(tightNative60.Stage1DelayMs(Bucket::Native30) - 9.5) < 1e-9 &&
+                                std::fabs(tightNative60.DelayMs(Bucket::Native30) - 9.5) < 1e-9,
+                            "high-GPU / low-CPU 60fps (cpu=5 ms, gpu=12.3 ms) zeroes Stage 2 while keeping full 9.5 ms Stage 1");
 
                     // Tight-GPU early_tail_late (!GpuFinishedBeforeSwap with tight
-                    // GpuWallSlackMs / heavy GpuMs) backs Stage 1 down even when RenderIdleMs == 0.
-                    for (int i = 0; i < 4; ++i) {
+                    // GpuWallSlackMs / heavy GpuMs) backs Stage 1 down smoothly to 0.0 ms.
+                    for (int i = 0; i < 10; ++i) {
                         tightNative60.ObserveRenderHeadroom(
-                            Bucket::Native30, {0.0, 10.0, 1.5, false, false, 0.0, 12.8, kPeriod60});
+                            Bucket::Native30, {0.0, 10.0, 1.5, false, false, 0.0, 14.2, kPeriod60});
                     }
                     Require(tightNative60.DelayMs(Bucket::Native30) == 0.0,
                             "repeated tight-GPU early_tail_late cools Stage 1 all the way to 0.0 ms");
@@ -1008,8 +1012,8 @@ void TestSingleScreenInput() {
                         prevCrossActive = expCross > 0.0;
                     }
                     const double avgSteadyDelay = steadyDelaySum / static_cast<double>(steadyCount);
-                    Require(steadyTailLates == 0U && avgSteadyDelay <= 3.0,
-                            "high-GPU / low-CPU 60fps simulation cools frame delay and keeps early_tail_late == 0");
+                    Require(steadyTailLates == 0U && avgSteadyDelay >= 6.0,
+                            "high-GPU / low-CPU 60fps simulation preserves full pre-boundary Stage 1 while keeping early_tail_late == 0");
                 }
             }
         }

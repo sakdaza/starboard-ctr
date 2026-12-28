@@ -4760,10 +4760,12 @@ inline constexpr uint8_t kDeko3dMsaaMode2x = 2U;
 inline constexpr uint8_t kDeko3dMsaaMode4x = 4U;
 inline constexpr uint8_t kDeko3dMsaaMode8x = 8U;
 inline constexpr uint8_t kDeko3dMsaaModeAutoUltra = 9U;
+inline constexpr uint8_t kDeko3dMsaaModeDocked2x = 10U;
 
 [[nodiscard]] constexpr uint8_t SanitizeDeko3dMsaaMode(uint8_t mode) noexcept {
     return (mode == kDeko3dMsaaModeAuto || mode == kDeko3dMsaaMode2x || mode == kDeko3dMsaaMode4x ||
-            mode == kDeko3dMsaaMode8x || mode == kDeko3dMsaaModeAutoUltra)
+            mode == kDeko3dMsaaMode8x || mode == kDeko3dMsaaModeAutoUltra ||
+            mode == kDeko3dMsaaModeDocked2x)
                ? mode
                : kDeko3dMsaaModeOff;
 }
@@ -4826,6 +4828,9 @@ inline constexpr uint8_t kDeko3dMsaaModeAutoUltra = 9U;
     }
     if (is("9") || is("ultra") || is("auto-ultra") || is("auto_ultra")) {
         return kDeko3dMsaaModeAutoUltra;
+    }
+    if (is("10") || is("docked") || is("docked2x") || is("docked-2x") || is("docked_2x")) {
+        return kDeko3dMsaaModeDocked2x;
     }
     return fallback;
 }
@@ -4940,6 +4945,8 @@ inline constexpr int8_t kDeko3dLivePostAaOverrideUseTitleDefault = -2;
         return 8U;
     case kDeko3dMsaaModeAutoUltra:
         return isDocked ? 8U : 4U;
+    case kDeko3dMsaaModeDocked2x:
+        return isDocked ? 2U : 0U;
     case kDeko3dMsaaModeOff:
     default:
         return 0U;

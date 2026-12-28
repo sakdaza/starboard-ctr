@@ -639,20 +639,28 @@ class ShaderStateMapCache {
     }
 
     bool Deserialize(std::span<const uint8_t> bytes, std::string_view expectedUamIdentity, bool expectedFastMath,
-                     bool expectedFastMathV8, uint32_t expectedPackCount, bool expectedFastMathV9 = false) {
+                     bool expectedFastMathV8, uint32_t expectedPackCount, bool expectedFastMathV9 = false,
+                     bool allowPackCountMismatch = false, bool* outPackCountMatched = nullptr) {
         mEntries.clear();
+        if (outPackCountMatched != nullptr) {
+            *outPackCountMatched = false;
+        }
         if (bytes.size() < sizeof(ShaderStateMapHeader)) {
             return false;
         }
         ShaderStateMapHeader hdr{};
         std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        const bool packCountMatched = (hdr.PackCount == expectedPackCount);
         if (hdr.Magic != kShaderStateMapMagic || hdr.Version != kShaderStateMapVersion ||
             hdr.DialectHeaderFlags !=
                 EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8, expectedFastMathV9) ||
-            hdr.PackCount != expectedPackCount ||
+            (!packCountMatched && !allowPackCountMismatch) ||
             hdr.UamIdentityHash != HashShaderStateUamIdentity(expectedUamIdentity) ||
             hdr.EntryCount > kMaxEntries) {
             return false;
+        }
+        if (outPackCountMatched != nullptr) {
+            *outPackCountMatched = packCountMatched;
         }
         const size_t expectedSize =
             sizeof(ShaderStateMapHeader) + static_cast<size_t>(hdr.EntryCount) * sizeof(ShaderStateMapDiskEntry);
@@ -675,6 +683,20 @@ class ShaderStateMapCache {
                              ShaderStateMapValue{row.DkshKey, row.UsedUniformBytes, row.StageFlags, {0U, 0U, 0U}});
         }
         return true;
+    }
+
+    template <typename Pred>
+    size_t RetainIf(Pred&& keep) {
+        size_t removed = 0U;
+        for (auto it = mEntries.begin(); it != mEntries.end();) {
+            if (!keep(static_cast<ShaderStage>(it->first.Stage), it->second.DkshKey)) {
+                it = mEntries.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
     }
 
   private:

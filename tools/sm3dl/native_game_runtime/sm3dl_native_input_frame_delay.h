@@ -109,7 +109,7 @@ class InputFrameDelay {
     static constexpr double kNearMissMs = kHardNearMissMs;
     static constexpr uint32_t kCooldownPasses = 6U;
     static constexpr uint32_t kSceneTransitionCooldownPasses = 16U;
-    static constexpr double kDefaultInterpolatedSafetyMarginMs = 2.75;
+    static constexpr double kDefaultInterpolatedSafetyMarginMs = 1.25;
 
     static constexpr double kRenderMarginMs = 2.5;
     static constexpr double kRenderMinSafeSlackMs = 1.0;
@@ -121,8 +121,12 @@ class InputFrameDelay {
     static constexpr double kStage1RenderStepDownMs = 1.0;
     static constexpr double kStage1RenderRecoveryStepMs = 1.0;
     static constexpr uint32_t kStage1RenderRecoveryPasses = 6U;
-    static constexpr double kStage1GpuFullHeadroomMs = 6.0;
-    static constexpr double kStage1GpuFloorMs = 3.0;
+    // Stage 1 pre-boundary delay finishes before D_{K-1} and does not consume
+    // frame K's GPU window; only taper Stage 1 when GPU headroom drops below
+    // 3.5 ms (>13.17 ms at 60 Hz) down to a 1.5 ms floor (>15.17 ms at 60 Hz).
+    static constexpr double kStage1GpuFullHeadroomMs = 3.5;
+    static constexpr double kStage1GpuFloorMs = 1.5;
+    static constexpr double kStage2GpuMinFreeMs = 3.5;
 
     // Unified adaptive low-latency constants (active when
     // SetUnifiedAdaptiveEnabled(true)).
@@ -453,7 +457,7 @@ class InputFrameDelay {
         if (state.Cooldown > 0U || state.Count < kWindow) return 0.0;
         if (state.Stage1RenderPenaltyMs > 0.0) return 0.0;
         if (state.RenderCooldown > 0U || state.RenderCount < kWindow) return 0.0;
-        if (state.GpuFreeCount > 0U && MinGpuFree(state) < kStage1GpuFullHeadroomMs) {
+        if (state.GpuFreeCount > 0U && MinGpuFree(state) < kStage2GpuMinFreeMs) {
             return 0.0;
         }
         const double smallestRender = MinRenderHeadroom(state);

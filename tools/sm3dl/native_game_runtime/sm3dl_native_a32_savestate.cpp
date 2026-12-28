@@ -785,6 +785,7 @@ struct AutoSavestateShadowMirror {
     uint64_t SweepSafeGen = 0U;
     size_t SweepRegionIdx = 0U;
     size_t SweepPageIdx = 0U;
+    bool PreSyncReady = false;
 
     // Reusable scratch for dirty page collection during final capture (0 steady-state allocs).
     std::vector<std::pair<size_t, size_t>> DirtyPageScratch;
@@ -804,6 +805,7 @@ struct AutoSavestateShadowMirror {
         SweepSafeGen = 0U;
         SweepRegionIdx = 0U;
         SweepPageIdx = 0U;
+        PreSyncReady = false;
     }
 };
 
@@ -900,11 +902,11 @@ struct AutoSavestateManager {
 
     void WorkerLoop() {
 #if defined(__SWITCH__)
-        // Pin auto-savestate compression and SD I/O strictly off Core 0
-        // (Core 2 ideal, Cores 1-2 mask 0x6) at low background priority 0x3B
-        // so active gameplay on Core 0 never experiences compression hitches.
+        // Pin auto-savestate compression and SD I/O strictly to Core 1
+        // (off Core 0 Game and Core 2 Render) at low background priority 0x3B
+        // so active gameplay and rendering never experience compression hitches.
         const Handle self = threadGetCurHandle();
-        (void)svcSetThreadCoreMask(self, 2, 0x6U);
+        (void)svcSetThreadCoreMask(self, 1, 0x2U);
         (void)svcSetThreadPriority(self, 0x3B);
         {
             std::scoped_lock lock(JobMutex);
@@ -4287,6 +4289,7 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
             mgr.ShadowMirror.SweepActive = false;
             mgr.ShadowMirror.SweepRegionIdx = 0U;
             mgr.ShadowMirror.SweepPageIdx = 0U;
+            mgr.ShadowMirror.PreSyncReady = false;
             usedIncrementalShadow = true;
         } else {
             mgr.ShadowMirror.Invalidate();
@@ -4338,6 +4341,7 @@ AutoSavestateStatus TrySaveNativeA32StateAutoAsync(
                     mgr.ShadowMirror.BaseGen = preCopyCert;
                     mgr.ShadowMirror.Seeding = false;
                     mgr.ShadowMirror.SweepActive = false;
+                    mgr.ShadowMirror.PreSyncReady = false;
                 }
             }
         }
@@ -4794,6 +4798,7 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                 mgr.ShadowMirror.Seeding = false;
                 mgr.ShadowMirror.Valid = true;
                 mgr.ShadowMirror.BaseGen = mgr.ShadowMirror.SeedSafeGen;
+                mgr.ShadowMirror.PreSyncReady = true;
             }
             {
                 std::scoped_lock metricsLock(mgr.MetricsMutex);
@@ -4818,8 +4823,10 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
         }
         if (!mgr.ShadowMirror.SweepActive) {
             if (cert == mgr.ShadowMirror.BaseGen && !memory.HasDeferredWrites()) {
+                mgr.ShadowMirror.PreSyncReady = true;
                 return;
             }
+            mgr.ShadowMirror.PreSyncReady = false;
             mgr.ShadowMirror.SweepActive = true;
             mgr.ShadowMirror.SweepStartGen = cert;
             mgr.ShadowMirror.SweepSafeGen = cert;
@@ -4896,6 +4903,7 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
 #endif
         if (mgr.ShadowMirror.SweepRegionIdx >= mgr.ShadowMirror.Layout.size()) {
             mgr.ShadowMirror.SweepActive = false;
+            mgr.ShadowMirror.PreSyncReady = true;
             if (mgr.ShadowMirror.SweepSafeGen > mgr.ShadowMirror.BaseGen) {
                 mgr.ShadowMirror.BaseGen = mgr.ShadowMirror.SweepSafeGen;
             }
@@ -4908,6 +4916,31 @@ void TickAutoSavestateShadowMirror(const NativeA32Process& process,
         }
     } catch (...) {
     }
+}
+
+bool IsAutoSavestateShadowMirrorReadyForLowLatencyCapture(
+    const NativeA32Process& process) noexcept {
+    auto& mgr = GlobalAutoSavestate();
+    if (GlobalAsyncSavestate().IsPending() || mgr.IsPending()) {
+        return false;
+    }
+    std::unique_lock lock(mgr.JobMutex, std::try_to_lock);
+    if (!lock.owns_lock() || mgr.HasJob || mgr.HasWarmJob ||
+        mgr.HasWarmSaveDataJob || mgr.IsPending()) {
+        return false;
+    }
+    if (mgr.ShadowInvalidatePending.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const auto& memory = process.Memory();
+    const uint64_t cert = memory.GlobalWriteCertificateAcquire();
+    if (cert == 0U) {
+        return true; // Write tracking inactive: do not defer indefinitely.
+    }
+    return mgr.ShadowMirror.Valid && !mgr.ShadowMirror.Seeding &&
+           !mgr.ShadowMirror.SweepActive && mgr.ShadowMirror.PreSyncReady &&
+           mgr.ShadowMirror.BoundMemory == &memory &&
+           cert >= mgr.ShadowMirror.BaseGen;
 }
 
 size_t CaptureSavestateNonZeroPagesSegmentedForTest(std::span<const uint8_t> bytes,

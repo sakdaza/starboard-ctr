@@ -6148,6 +6148,7 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
               ParseDeko3dMsaaConfig(4U, false, "") == kDeko3dMsaaMode4x &&
               ParseDeko3dMsaaConfig(8U, false, "") == kDeko3dMsaaMode8x &&
               ParseDeko3dMsaaConfig(9U, false, "") == kDeko3dMsaaModeAutoUltra &&
+              ParseDeko3dMsaaConfig(10U, false, "") == kDeko3dMsaaModeDocked2x &&
               ParseDeko3dMsaaConfig(99U, false, "") == kDeko3dMsaaModeOff,
           "ParseDeko3dMsaaConfig falls back to sanitized title default when config file is absent");
   Require(ParseDeko3dMsaaConfig(0U, true, "") == kDeko3dMsaaModeAuto &&
@@ -6166,6 +6167,8 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
               ParseDeko3dMsaaConfig(0U, true, "ultra") == kDeko3dMsaaModeAutoUltra &&
               ParseDeko3dMsaaConfig(0U, true, "auto-ultra") == kDeko3dMsaaModeAutoUltra &&
               ParseDeko3dMsaaConfig(0U, true, "AUTO_ULTRA\n") == kDeko3dMsaaModeAutoUltra &&
+              ParseDeko3dMsaaConfig(0U, true, "10") == kDeko3dMsaaModeDocked2x &&
+              ParseDeko3dMsaaConfig(0U, true, "docked2x") == kDeko3dMsaaModeDocked2x &&
               ParseDeko3dMsaaConfig(2U, true, "invalid") == kDeko3dMsaaMode2x,
           "ParseDeko3dMsaaConfig parses off/auto/2x/4x/8x/auto-ultra tokens case-insensitively");
 
@@ -6189,6 +6192,8 @@ void TestDeko3dHardwareMsaaPolicyAndStateMachine() {
               ResolveDeko3dMsaaSamples(kDeko3dMsaaMode8x, true, true) == 8U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, true, true) == 8U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaModeAutoUltra, false, true) == 4U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeDocked2x, true, false) == 2U &&
+              ResolveDeko3dMsaaSamples(kDeko3dMsaaModeDocked2x, false, false) == 0U &&
               ResolveDeko3dMsaaSamples(kDeko3dMsaaMode2x, false, true) == 2U,
           "ResolveDeko3dMsaaSamples resolves 2x/4x/8x/auto-ultra cleanly with or without depth sampling");
 

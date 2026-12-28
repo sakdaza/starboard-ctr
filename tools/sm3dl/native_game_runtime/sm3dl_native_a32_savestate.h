@@ -279,6 +279,12 @@ bool TryAdoptWarmedAutoSavestateSaveData(
 void TickAutoSavestateShadowMirror(const NativeA32Process& process,
                                    bool inPreSyncWindow) noexcept;
 
+// Returns true once the incremental auto-savestate shadow mirror has completed
+// initial seeding and at least one pre-sync dirty-page sweep so the final
+// auto-savestate capture copies only the tiny 1-frame delta on Core 0.
+[[nodiscard]] bool IsAutoSavestateShadowMirrorReadyForLowLatencyCapture(
+    const NativeA32Process& process) noexcept;
+
 // Invalidates the incremental auto-savestate shadow mirror (lock-free; safe to
 // call at any time, e.g. on LoadState or process reset).
 void InvalidateAutoSavestateShadowMirror() noexcept;

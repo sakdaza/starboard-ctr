@@ -564,6 +564,7 @@ private:
   int autoSaveThumbWaitFrames = 0;
   bool autoSaveThumbReady = false;
   int autoSaveQuiescentDeferFrames = 0;
+  int autoSaveShadowPrepFrames = 0;
   std::vector<uint8_t> autoSaveThumbScratch;
   uint32_t autoSaveThumbWidth = 0U;
   uint32_t autoSaveThumbHeight = 0U;

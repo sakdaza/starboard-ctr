@@ -2092,7 +2092,8 @@ inline constexpr const char* kAntiAliasingFooterNote =
         (resolvedMsaaMode == 1U && docked)) {
         return 5; // 4x MSAA
     }
-    if (resolvedMsaaMode == 2U || (resolvedMsaaMode == 1U && !docked)) {
+    if (resolvedMsaaMode == 2U || (resolvedMsaaMode == 1U && !docked) ||
+        (resolvedMsaaMode == 10U && docked)) {
         return 4; // 2x MSAA
     }
     return 1 + static_cast<int>(ParsePostAaConfigMode(fxaaText)); // 1=Off, 2=FXAA, 3=SMAA 1x

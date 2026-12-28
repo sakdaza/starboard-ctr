@@ -438,11 +438,25 @@ bool ShaderStore::Init(Device& device) {
             mStageMetaCache.ForEachStageKey(preloadStageKey);
         }
         const std::vector<uint8_t> stateMapBytes = ReadWholeFile(ShaderStateMapCachePath());
+        bool stateMapPackCountMatched = false;
         if (!stateMapBytes.empty() &&
             mStateMapCache.Deserialize(stateMapBytes, ShaderCompilerIdentity(), mFastConfigured, mFastMathV8Configured,
-                                       static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured)) {
-            Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d v9=%d)", mStateMapCache.Count(),
-                mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0, mFastMathV9Configured ? 1 : 0);
+                                       static_cast<uint32_t>(mPack.Count()), mFastMathV9Configured,
+                                       /*allowPackCountMismatch=*/true, &stateMapPackCountMatched)) {
+            if (!stateMapPackCountMatched) {
+                const size_t pruned = mStateMapCache.RetainIf([&](ShaderStage, uint64_t dkshKey) {
+                    return !mPack.Find(dkshKey).empty();
+                });
+                if (mStateMapCache.Count() != 0U) {
+                    mStateMapDirty = true;
+                }
+                Log("shaders: migrated %zu cached state-map entries across pack update (pruned %zu, fast=%d v8=%d v9=%d)",
+                    mStateMapCache.Count(), pruned, mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0,
+                    mFastMathV9Configured ? 1 : 0);
+            } else {
+                Log("shaders: loaded %zu cached state-map entries (fast=%d v8=%d v9=%d)", mStateMapCache.Count(),
+                    mFastConfigured ? 1 : 0, mFastMathV8Configured ? 1 : 0, mFastMathV9Configured ? 1 : 0);
+            }
             mStateMapCache.ForEachStageKey(preloadStageKey);
             mWarmStateMapSnapshot = mStateMapCache;
         }
@@ -501,9 +515,11 @@ bool ShaderStore::Init(Device& device) {
         mPreloadDoneBytes = 0U;
         mPreloadStart = std::chrono::steady_clock::now();
         std::vector<std::string> leftovers;
+        size_t skippedPackCovered = 0U;
         // Scan compiled/ with POSIX opendir/readdir without per-file stat():
         // eliminates hundreds of synchronous Horizon FAT32 stat IPCs at boot.
-        // CompileWorker enforces gCompiledRamCache.MaxBytes() while preloading.
+        // Skip keys already present in the in-RAM shader pack so upgraded packs
+        // never trigger redundant microSD background reads during boot/title loads.
         if (DIR* dir = ::opendir(compiledDir.c_str())) {
             while (const dirent* ent = ::readdir(dir)) {
                 const char* rawName = ent->d_name;
@@ -524,6 +540,10 @@ bool ShaderStore::Init(Device& device) {
                 std::memcpy(keyBuf, name.data(), 16U);
                 keyBuf[16] = '\0';
                 const uint64_t key = std::strtoull(keyBuf, nullptr, 16);
+                if (!mPack.Find(key).empty()) {
+                    ++skippedPackCovered;
+                    continue;
+                }
                 mCachedKeys.insert(key);
                 mPendingPreloads.push_back({key, compiledDir + "/" + std::string(name)});
             }
@@ -536,9 +556,9 @@ bool ShaderStore::Init(Device& device) {
         if (!leftovers.empty()) {
             Log("shaders: removed %zu unfinished cache files", leftovers.size());
         }
-        if (mPreloadTargetCount != 0U) {
-            Log("shaders: queued %zu/%zu cached stages for background RAM preload", mPreloadTargetCount,
-                mCachedKeys.size());
+        if (mPreloadTargetCount != 0U || skippedPackCovered != 0U) {
+            Log("shaders: queued %zu/%zu cached stages for background RAM preload (skipped %zu already in pack)",
+                mPreloadTargetCount, mCachedKeys.size(), skippedPackCovered);
         }
         auto* thread = new Thread{};
         // Priority 0x3B (the game's threads run at 0x2B-0x2E and Horizon does
