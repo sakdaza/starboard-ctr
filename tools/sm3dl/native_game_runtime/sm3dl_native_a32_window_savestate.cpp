@@ -120,7 +120,7 @@ bool FindNextDeferredGuestPage(const Sm3dlNativeGame::NativeA32Memory &memory,
       if (memory.IsGuestPageDeferred(static_cast<size_t>(gp))) {
         const uint64_t pageStart = gp << 12U;
         const uint64_t low = std::max(regionStart, pageStart);
-        const uint64_t high = std::min(regionEnd, pageStart + 4096ULL);
+        const uint64_t high = std::min<uint64_t>(regionEnd, pageStart + uint64_t{4096U});
         outPage = static_cast<uint32_t>(gp);
         outAddr = static_cast<uint32_t>(low);
         outLen = static_cast<size_t>(high - low);
