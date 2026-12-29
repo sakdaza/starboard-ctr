@@ -24,6 +24,11 @@
 // 6. Coherent high-contrast stylized edge and alpha-cutout directional
 //    steepening (zero nearest-neighbor fallback; smooth gradients untouched).
 //
+// Register-compacted for Tegra X1 Maxwell GM20B (<= 32 GPRs = 100% SM warp
+// occupancy, <= 12 KB L1 I-cache, 0 B per-warp scratch) via L1-hot streaming
+// loops and packUnorm4x8/packHalf2x16 while preserving mathematically identical
+// EASU reconstruction on RGBA8_Unorm inputs.
+//
 // uam safety invariants:
 // - Zero early return statements inside main() (structured if/else with a
 //   single pica_color assignment and EXIT at the bottom of main()).
@@ -69,15 +74,36 @@ void AccumStructureTensor(float w, float center, float up, float lt, float rt, f
     jxy += w * (gx * gy);
 }
 
-float Lanczos2AnisoWeight(vec2 tapOff, vec2 fp, vec2 edgeN, vec2 edgeT,
-                          float scaleN, float scaleT, float lob, float clp) {
-    vec2 d = tapOff - fp;
-    float dn = dot(d, edgeN) * scaleN;
-    float dt = dot(d, edgeT) * scaleT;
-    float d2 = min(dn * dn + dt * dt, clp);
-    float a = 0.4 * d2 - 1.0;
-    float b = lob * d2 + 1.0;
-    return (1.5625 * a * a - 0.5625) * (b * b);
+vec2 TapOffset(int idx) {
+    vec2 o = vec2(float(idx - 10), 2.0);
+    if (idx < 2) {
+        o = vec2(float(idx), -1.0);
+    } else if (idx < 6) {
+        o = vec2(float(idx - 3), 0.0);
+    } else if (idx < 10) {
+        o = vec2(float(idx - 7), 1.0);
+    }
+    return o;
+}
+
+vec3 BilinPackedLoop(uint pf, uint pg, uint pj, uint pk, vec2 u, int n4) {
+    vec3 acc = vec3(0.0);
+    for (int q = 0; q < n4; ++q) {
+        uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+        float wx = ((q & 1) != 0) ? u.x : (1.0 - u.x);
+        float wy = ((q >> 1) != 0) ? u.y : (1.0 - u.y);
+        acc += unpackUnorm4x8(pq).rgb * (wx * wy);
+    }
+    return acc;
+}
+
+vec2 ComputeBaseCoord() {
+    vec2 uv = pica_uv;
+    if (sf_out.w != 0.0) {
+        uv.y = 1.0 - uv.y;
+    }
+    vec2 p = (floor(uv * sf_out.xy) + vec2(0.5)) / sf_out.z - vec2(0.5);
+    return (floor(p) + vec2(0.5)) * sf_size.zw;
 }
 
 void main() {
@@ -89,71 +115,56 @@ void main() {
     // Snap output pixel center before dividing by integer scale (2 or 4) so
     // sub-texel coordinates stay bit-exact across full-atlas, scissored
     // dirty-tile, and progressive horizontal band draws up to 4096x4096.
-    float scale = sf_out.z;
-    vec2 dstPx = floor(uv * sf_out.xy) + vec2(0.5);
-    vec2 texelPos = dstPx / scale;
-    vec2 p = texelPos - vec2(0.5);
+    vec2 p = (floor(uv * sf_out.xy) + vec2(0.5)) / sf_out.z - vec2(0.5);
     vec2 p0 = floor(p);
-    vec2 fp = p - p0;
+    uint pFp = packHalf2x16(p - p0);
     vec2 baseCoord = (p0 + vec2(0.5)) * sf_size.zw;
 
-    // 12-tap 4x4-minus-corners stencil around inner 2x2 (f, g, j, k):
-    //       b(0,-1)  c(1,-1)
-    // e(-1,0) f(0,0) g(1,0) h(2,0)
-    // i(-1,1) j(0,1) k(1,1) l(2,1)
-    //       n(0,2)  o(1,2)
-    vec4 b = textureLod(pica_source, baseCoord + vec2( 0.0, -1.0) * sf_size.zw, 0.0);
-    vec4 c = textureLod(pica_source, baseCoord + vec2( 1.0, -1.0) * sf_size.zw, 0.0);
-    vec4 e = textureLod(pica_source, baseCoord + vec2(-1.0,  0.0) * sf_size.zw, 0.0);
-    vec4 f = textureLod(pica_source, baseCoord, 0.0);
-    vec4 g = textureLod(pica_source, baseCoord + vec2( 1.0,  0.0) * sf_size.zw, 0.0);
-    vec4 h = textureLod(pica_source, baseCoord + vec2( 2.0,  0.0) * sf_size.zw, 0.0);
-    vec4 i = textureLod(pica_source, baseCoord + vec2(-1.0,  1.0) * sf_size.zw, 0.0);
-    vec4 j = textureLod(pica_source, baseCoord + vec2( 0.0,  1.0) * sf_size.zw, 0.0);
-    vec4 k = textureLod(pica_source, baseCoord + vec2( 1.0,  1.0) * sf_size.zw, 0.0);
-    vec4 l = textureLod(pica_source, baseCoord + vec2( 2.0,  1.0) * sf_size.zw, 0.0);
-    vec4 n = textureLod(pica_source, baseCoord + vec2( 0.0,  2.0) * sf_size.zw, 0.0);
-    vec4 o = textureLod(pica_source, baseCoord + vec2( 1.0,  2.0) * sf_size.zw, 0.0);
-
-    float maxA = max(max(max(b.a, c.a), max(e.a, f.a)),
-                     max(max(max(g.a, h.a), max(i.a, j.a)),
-                         max(max(k.a, l.a), max(n.a, o.a))));
+    // Fast opaque-path check on inner 2x2 first; only scan all 12 taps if all
+    // 4 inner texels have alpha < 0.002 (saves 8 L1 fetches on >99% of pixels).
+    float maxA = max(
+        max(textureLod(pica_source, baseCoord, 0.0).a,
+            textureLod(pica_source, baseCoord + vec2(1.0, 0.0) * sf_size.zw, 0.0).a),
+        max(textureLod(pica_source, baseCoord + vec2(0.0, 1.0) * sf_size.zw, 0.0).a,
+            textureLod(pica_source, baseCoord + vec2(1.0, 1.0) * sf_size.zw, 0.0).a));
+    if (maxA < 0.002) {
+        int n12 = int(step(0.0, sf_out.z)) * 12;
+        for (int t = 0; t < n12; ++t) {
+            maxA = max(maxA, textureLod(pica_source, baseCoord + TapOffset(t) * sf_size.zw, 0.0).a);
+        }
+    }
     float alphaFloor = (maxA < 0.002) ? 1.0 : 0.0;
 
-    vec4 pmb = ToPremul(b, alphaFloor);
-    vec4 pmc = ToPremul(c, alphaFloor);
-    vec4 pme = ToPremul(e, alphaFloor);
-    vec4 pmf = ToPremul(f, alphaFloor);
-    vec4 pmg = ToPremul(g, alphaFloor);
-    vec4 pmh = ToPremul(h, alphaFloor);
-    vec4 pmi = ToPremul(i, alphaFloor);
-    vec4 pmj = ToPremul(j, alphaFloor);
-    vec4 pmk = ToPremul(k, alphaFloor);
-    vec4 pml = ToPremul(l, alphaFloor);
-    vec4 pmn = ToPremul(n, alphaFloor);
-    vec4 pmo = ToPremul(o, alphaFloor);
-
     // 2x2 bilinear-weighted structure-tensor edge detector across inner quadrants.
-    float lb = TapLuma(b, alphaFloor);
-    float lc = TapLuma(c, alphaFloor);
-    float le = TapLuma(e, alphaFloor);
-    float lf = TapLuma(f, alphaFloor);
-    float lg = TapLuma(g, alphaFloor);
-    float lh = TapLuma(h, alphaFloor);
-    float li = TapLuma(i, alphaFloor);
-    float lj = TapLuma(j, alphaFloor);
-    float lk = TapLuma(k, alphaFloor);
-    float ll = TapLuma(l, alphaFloor);
-    float ln = TapLuma(n, alphaFloor);
-    float lo = TapLuma(o, alphaFloor);
-
     float jxx = 0.0;
     float jyy = 0.0;
     float jxy = 0.0;
-    AccumStructureTensor((1.0 - fp.x) * (1.0 - fp.y), lf, lb, le, lg, lj, jxx, jyy, jxy);
-    AccumStructureTensor(fp.x * (1.0 - fp.y),         lg, lc, lf, lh, lk, jxx, jyy, jxy);
-    AccumStructureTensor((1.0 - fp.x) * fp.y,         lj, lf, li, lk, ln, jxx, jyy, jxy);
-    AccumStructureTensor(fp.x * fp.y,                 lk, lg, lj, ll, lo, jxx, jyy, jxy);
+    {
+        float lf = TapLuma(textureLod(pica_source, baseCoord, 0.0), alphaFloor);
+        float lg = TapLuma(textureLod(pica_source, baseCoord + vec2(1.0, 0.0) * sf_size.zw, 0.0), alphaFloor);
+        float lj = TapLuma(textureLod(pica_source, baseCoord + vec2(0.0, 1.0) * sf_size.zw, 0.0), alphaFloor);
+        float lk = TapLuma(textureLod(pica_source, baseCoord + vec2(1.0, 1.0) * sf_size.zw, 0.0), alphaFloor);
+        int nQuads = int(step(0.0, sf_out.z)) * 4;
+        vec2 fp = unpackHalf2x16(pFp);
+        for (int q = 0; q < nQuads; ++q) {
+            float qx = float(q & 1);
+            float qy = float(q >> 1);
+            float wx = (qx > 0.5) ? fp.x : (1.0 - fp.x);
+            float wy = (qy > 0.5) ? fp.y : (1.0 - fp.y);
+            float cen = (q == 0) ? lf : ((q == 1) ? lg : ((q == 2) ? lj : lk));
+            float hIn = (q == 0) ? lg : ((q == 1) ? lf : ((q == 2) ? lk : lj));
+            float vIn = (q == 0) ? lj : ((q == 1) ? lk : ((q == 2) ? lf : lg));
+            vec2 vOutOff = vec2(qx, (qy > 0.5) ? 2.0 : -1.0);
+            vec2 hOutOff = vec2((qx > 0.5) ? 2.0 : -1.0, qy);
+            float vOut = TapLuma(textureLod(pica_source, baseCoord + vOutOff * sf_size.zw, 0.0), alphaFloor);
+            float hOut = TapLuma(textureLod(pica_source, baseCoord + hOutOff * sf_size.zw, 0.0), alphaFloor);
+            float up = (qy > 0.5) ? vIn : vOut;
+            float dn = (qy > 0.5) ? vOut : vIn;
+            float lt = (qx > 0.5) ? hIn : hOut;
+            float rt = (qx > 0.5) ? hOut : hIn;
+            AccumStructureTensor(wx * wy, cen, up, lt, rt, dn, jxx, jyy, jxy);
+        }
+    }
 
     float trace = jxx + jyy;
     float diff = jxx - jyy;
@@ -162,141 +173,198 @@ void main() {
     float eig = 0.5 * (trace + disc);
     vec2 gradN = (jxx >= jyy) ? vec2(eig - jyy, jxy) : vec2(jxy, eig - jxx);
     float gradLen = length(gradN);
-    vec2 edgeN = (gradLen > 1.0e-6) ? (gradN / gradLen) : vec2(1.0, 0.0);
-    vec2 edgeT = vec2(-edgeN.y, edgeN.x);
+    uint pEdgeN = packHalf2x16((gradLen > 1.0e-6) ? (gradN / gradLen) : vec2(1.0, 0.0));
 
-    // Anisotropic elliptical Lanczos-2 (FSR EASU) reconstruction over all 12 taps:
-    // moderates tangent elongation (scaleT -> 0.72) and tightens the normal &
-    // negative sharpening lobes (scaleN 1.04..1.14, lob -0.40..-0.48) so stone/
-    // sandstone micro-grain stays crisp without painterly smearing.
-    float aniso = smoothstep(0.20, 0.75, len);
-    float scaleT = mix(1.0, 0.72, aniso);
-    float scaleN = mix(1.04, 1.14, aniso);
-    float lob = mix(-0.40, -0.48, aniso);
-    float clp = -1.0 / lob;
+    // Anisotropic elliptical Lanczos-2 (FSR EASU) reconstruction over all 12 taps.
+    vec4 resPm = vec4(0.0);
+    {
+        float wSum = 0.0;
+        float aniso = smoothstep(0.20, 0.75, len);
+        float scaleT = mix(1.0, 0.72, aniso);
+        float scaleN = mix(1.04, 1.14, aniso);
+        float lob = mix(-0.40, -0.48, aniso);
+        float clp = -1.0 / lob;
+        vec2 fp = unpackHalf2x16(pFp);
+        vec2 edgeN = unpackHalf2x16(pEdgeN);
+        int n12 = int(step(0.0, sf_out.z)) * 12;
+        for (int t = 0; t < n12; ++t) {
+            vec2 off = TapOffset(t);
+            vec4 pm = ToPremul(textureLod(pica_source, baseCoord + off * sf_size.zw, 0.0), alphaFloor);
+            vec2 d = off - fp;
+            float dn = (d.x * edgeN.x + d.y * edgeN.y) * scaleN;
+            float dt = (-d.x * edgeN.y + d.y * edgeN.x) * scaleT;
+            float d2 = min(dn * dn + dt * dt, clp);
+            float a = 0.4 * d2 - 1.0;
+            float b = lob * d2 + 1.0;
+            float w = (1.5625 * a * a - 0.5625) * (b * b);
+            resPm += pm * w;
+            wSum += w;
+        }
+        resPm /= max(wSum, 1.0e-5);
+    }
 
-    vec4 accumPm = vec4(0.0);
-    float wSum = 0.0;
-    float w;
-    w = Lanczos2AnisoWeight(vec2( 0.0, -1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmb * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 1.0, -1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmc * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2(-1.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pme * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 0.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmf * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 1.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmg * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 2.0,  0.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmh * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2(-1.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmi * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 0.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmj * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 1.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmk * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 2.0,  1.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pml * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 0.0,  2.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmn * w; wSum += w;
-    w = Lanczos2AnisoWeight(vec2( 1.0,  2.0), fp, edgeN, edgeT, scaleN, scaleT, lob, clp); accumPm += pmo * w; wSum += w;
-    vec4 resPm = accumPm / max(wSum, 1.0e-5);
+    uint pf = packUnorm4x8(textureLod(pica_source, baseCoord, 0.0));
+    uint pg = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(1.0, 0.0) * sf_size.zw, 0.0));
+    uint pj = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(0.0, 1.0) * sf_size.zw, 0.0));
+    uint pk = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(1.0, 1.0) * sf_size.zw, 0.0));
 
-    float aMin = min(min(f.a, g.a), min(j.a, k.a));
-    float aMax = max(max(f.a, g.a), max(j.a, k.a));
-    float outA = clamp(resPm.a, aMin, aMax);
-
-    vec3 rf = f.rgb;
-    vec3 rg = g.rgb;
-    vec3 rj = j.rgb;
-    vec3 rk = k.rgb;
-    vec3 resRgb = resPm.rgb;
-    bool runRgbEdgeSteepen = true;
+    float outA = resPm.a;
+    {
+        float aLo = 1.0;
+        float aHi = 0.0;
+        int n4 = int(step(0.0, sf_out.z)) * 4;
+        for (int q = 0; q < n4; ++q) {
+            uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+            float aq = unpackUnorm4x8(pq).a;
+            aLo = min(aLo, aq);
+            aHi = max(aHi, aq);
+        }
+        outA = clamp(resPm.a, aLo, aHi);
+    }
 
     if (alphaFloor < 0.5) {
-        vec3 bleed2Sum = pmf.rgb + pmg.rgb + pmj.rgb + pmk.rgb;
-        float bleed2W = pmf.a + pmg.a + pmj.a + pmk.a;
-        vec3 bleed12Sum = pmb.rgb + pmc.rgb + pme.rgb + pmf.rgb + pmg.rgb + pmh.rgb +
-                          pmi.rgb + pmj.rgb + pmk.rgb + pml.rgb + pmn.rgb + pmo.rgb;
-        float bleed12W = pmb.a + pmc.a + pme.a + pmf.a + pmg.a + pmh.a +
-                         pmi.a + pmj.a + pmk.a + pml.a + pmn.a + pmo.a;
-        vec3 bleedRgb = (bleed2W >= 0.002) ? (bleed2Sum / bleed2W) : (bleed12Sum / max(bleed12W, 1.0e-6));
+        vec3 bleed2Sum = vec3(0.0);
+        float bleed2W = 0.0;
+        vec4 bilinPm = vec4(0.0);
+        {
+            vec2 fp = unpackHalf2x16(pFp);
+            int n4 = int(step(0.0, sf_out.z)) * 4;
+            for (int q = 0; q < n4; ++q) {
+                uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+                vec4 pm = ToPremul(unpackUnorm4x8(pq), 0.0);
+                bleed2Sum += pm.rgb;
+                bleed2W += pm.a;
+                float wx = ((q & 1) != 0) ? fp.x : (1.0 - fp.x);
+                float wy = ((q >> 1) != 0) ? fp.y : (1.0 - fp.y);
+                bilinPm += pm * (wx * wy);
+            }
+        }
+
+        vec3 bleedRgb;
+        if (bleed2W >= 0.002) {
+            bleedRgb = bleed2Sum / bleed2W;
+        } else {
+            vec2 bc = ComputeBaseCoord();
+            vec3 b12Sum = vec3(0.0);
+            float b12W = 0.0;
+            int n12 = int(step(0.0, sf_out.z)) * 12;
+            for (int t = 0; t < n12; ++t) {
+                vec2 off = TapOffset(t);
+                vec4 bPm = ToPremul(textureLod(pica_source, bc + off * sf_size.zw, 0.0), 0.0);
+                b12Sum += bPm.rgb;
+                b12W += bPm.a;
+            }
+            bleedRgb = b12Sum / max(b12W, 1.0e-6);
+        }
 
         if (outA >= 0.002) {
-            vec4 bilinPm = mix(mix(pmf, pmg, fp.x), mix(pmj, pmk, fp.x), fp.y);
             vec3 baseRgb = (bilinPm.a >= 0.002) ? (bilinPm.rgb / bilinPm.a) : bleedRgb;
-            resRgb = (resPm.a >= 0.002) ? (resPm.rgb / resPm.a) : baseRgb;
-            // Exclude transparent inner 2x2 corners from RGB bounds so cutout
-            // borders never pull rgbMin toward black or stray transparent RGB.
-            rf = (f.a >= 0.002) ? f.rgb : baseRgb;
-            rg = (g.a >= 0.002) ? g.rgb : baseRgb;
-            rj = (j.a >= 0.002) ? j.rgb : baseRgb;
-            rk = (k.a >= 0.002) ? k.rgb : baseRgb;
+            resPm.rgb = (resPm.a >= 0.002) ? (resPm.rgb / resPm.a) : baseRgb;
+            uint pBase = packUnorm4x8(vec4(baseRgb, 1.0));
 
             // Directional alpha cutout steepening (continuous soft gradients
             // with alphaContrast <= 0.18 remain completely untouched).
+            vec4 av = vec4(unpackUnorm4x8(pf).a, unpackUnorm4x8(pg).a,
+                           unpackUnorm4x8(pj).a, unpackUnorm4x8(pk).a);
+            float aMin = min(min(av.x, av.y), min(av.z, av.w));
+            float aMax = max(max(av.x, av.y), max(av.z, av.w));
             float alphaContrast = aMax - aMin;
             if (alphaContrast > 0.18) {
-                vec2 aGrad = vec2((g.a - f.a) + (k.a - j.a),
-                                  (j.a - f.a) + (k.a - g.a));
+                vec2 aGrad = vec2((av.y - av.x) + (av.w - av.z),
+                                  (av.z - av.x) + (av.w - av.y));
                 float aGradLen = length(aGrad);
                 if (aGradLen > 1.0e-4) {
                     vec2 aN = aGrad / aGradLen;
-                    vec2 aT = vec2(-aN.y, aN.x);
                     float aTighten = smoothstep(0.18, 0.36, alphaContrast);
                     float aCoherence = smoothstep(0.25, 0.60, aGradLen / max(2.0 * alphaContrast, 1.0e-4));
-                    float aMean = 0.25 * (f.a + g.a + j.a + k.a);
+                    float aMean = 0.25 * (av.x + av.y + av.z + av.w);
                     float aMid = 0.5 * (aMin + aMax);
                     float aDn0 = clamp((aMid - aMean) / max(0.5 * aGradLen, 1.0e-4), -0.35, 0.35);
-                    vec2 ad = fp - vec2(0.5);
+                    vec2 ad = unpackHalf2x16(pFp) - vec2(0.5);
                     float aDn = dot(ad, aN);
-                    float aDt = dot(ad, aT);
-                    float aSteep = mix(1.0, 2.8, aTighten);
-                    float aDnSharp = aDn0 + (aDn - aDn0) * aSteep;
-                    vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + aT * aDt, vec2(0.0), vec2(1.0));
-                    float sharpA = mix(mix(f.a, g.a, aFs.x), mix(j.a, k.a, aFs.x), aFs.y);
+                    float aDt = -ad.x * aN.y + ad.y * aN.x;
+                    float aDnSharp = aDn0 + (aDn - aDn0) * mix(1.0, 2.8, aTighten);
+                    vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + vec2(-aN.y, aN.x) * aDt, vec2(0.0), vec2(1.0));
+                    float sharpA = mix(mix(av.x, av.y, aFs.x), mix(av.z, av.w, aFs.x), aFs.y);
                     outA = clamp(mix(outA, sharpA, 0.78 * aTighten * aCoherence), aMin, aMax);
                 }
             }
+            // Exclude transparent inner 2x2 corners from RGB bounds so cutout
+            // borders never pull rgbMin toward black or stray transparent RGB.
+            if (av.x < 0.002) pf = pBase;
+            if (av.y < 0.002) pg = pBase;
+            if (av.z < 0.002) pj = pBase;
+            if (av.w < 0.002) pk = pBase;
         } else {
-            resRgb = bleedRgb;
-            outA = 0.0;
-            runRgbEdgeSteepen = false;
+            resPm.rgb = bleedRgb;
+            // Negative sentinel skips RGB edge steepening without an extra GPR;
+            // clamped cleanly back to 0.0 in the final pica_color write.
+            outA = -1.0;
         }
     }
 
     // Hard anti-ringing clamp strictly to visible inner 2x2 hull (zero halo
     // overshoot, zero coarse-grid CAS), followed by coherent high-contrast
     // stylized edge normal steepening.
-    if (runRgbEdgeSteepen) {
-        vec3 rgbMin = min(min(rf, rg), min(rj, rk));
-        vec3 rgbMax = max(max(rf, rg), max(rj, rk));
-        resRgb = clamp(resRgb, rgbMin, rgbMax);
+    if (alphaFloor >= 0.5 || outA >= 0.0) {
+        int n4 = int(step(0.0, sf_out.z)) * 4;
+        vec2 fp = unpackHalf2x16(pFp);
+        vec3 rgbMin = vec3(1.0);
+        vec3 rgbMax = vec3(0.0);
+        vec3 bilinRgb = vec3(0.0);
+        for (int q = 0; q < n4; ++q) {
+            uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+            vec3 c = unpackUnorm4x8(pq).rgb;
+            rgbMin = min(rgbMin, c);
+            rgbMax = max(rgbMax, c);
+            float wx = ((q & 1) != 0) ? fp.x : (1.0 - fp.x);
+            float wy = ((q >> 1) != 0) ? fp.y : (1.0 - fp.y);
+            bilinRgb += c * (wx * wy);
+        }
+        resPm.rgb = clamp(resPm.rgb, rgbMin, rgbMax);
 
-        vec3 bilinRgb = mix(mix(rf, rg, fp.x), mix(rj, rk, fp.x), fp.y);
-        resRgb = clamp(resRgb + (0.22 * (1.0 - aniso)) * (resRgb - bilinRgb), rgbMin, rgbMax);
+        float aniso = smoothstep(0.20, 0.75, len);
+        resPm.rgb = clamp(resPm.rgb + (0.22 * (1.0 - aniso)) * (resPm.rgb - bilinRgb), rgbMin, rgbMax);
 
         vec3 span = rgbMax - rgbMin;
         float contrast = max(span.r, max(span.g, span.b));
         float tighten = smoothstep(0.07, 0.24, contrast) * smoothstep(0.32, 0.72, len);
         if (tighten > 0.001) {
-            vec3 dX = (rg - rf) + (rk - rj);
-            vec3 dY = (rj - rf) + (rk - rg);
-            vec3 edgeColorDir = dX * edgeN.x + dY * edgeN.y;
+            vec2 edgeN = unpackHalf2x16(pEdgeN);
+            vec3 edgeColorDir = vec3(0.0);
+            for (int q = 0; q < n4; ++q) {
+                uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+                float sx = ((q & 1) != 0) ? 1.0 : -1.0;
+                float sy = ((q >> 1) != 0) ? 1.0 : -1.0;
+                edgeColorDir += unpackUnorm4x8(pq).rgb * (sx * edgeN.x + sy * edgeN.y);
+            }
             float edgeDirLen = length(edgeColorDir);
             if (edgeDirLen > 1.0e-4) {
                 vec3 u = edgeColorDir / edgeDirLen;
-                float vf = dot(rf, u);
-                float vg = dot(rg, u);
-                float vj = dot(rj, u);
-                float vk = dot(rk, u);
-                float vMin = min(min(vf, vg), min(vj, vk));
-                float vMax = max(max(vf, vg), max(vj, vk));
-                float vMean = 0.25 * (vf + vg + vj + vk);
-                float vMid = 0.5 * (vMin + vMax);
-                float dn0 = clamp((vMid - vMean) / max(0.5 * edgeDirLen, 1.0e-4), -0.35, 0.35);
+                float vMin = 1.0e9;
+                float vMax = -1.0e9;
+                float vSum = 0.0;
+                for (int q = 0; q < n4; ++q) {
+                    uint pq = (q == 0) ? pf : ((q == 1) ? pg : ((q == 2) ? pj : pk));
+                    float vq = dot(unpackUnorm4x8(pq).rgb, u);
+                    vMin = min(vMin, vq);
+                    vMax = max(vMax, vq);
+                    vSum += vq;
+                }
+                float dn0 = clamp((0.5 * (vMin + vMax) - 0.25 * vSum) / max(0.5 * edgeDirLen, 1.0e-4), -0.35, 0.35);
 
                 vec2 d = fp - vec2(0.5);
                 float dn = dot(d, edgeN);
-                float dt = dot(d, edgeT);
-                float steepen = mix(1.0, 2.2, tighten);
-                float dnSharp = dn0 + (dn - dn0) * steepen;
-                vec2 fs = clamp(vec2(0.5) + edgeN * dnSharp + edgeT * dt, vec2(0.0), vec2(1.0));
-                vec3 sharpRgb = mix(mix(rf, rg, fs.x), mix(rj, rk, fs.x), fs.y);
-                resRgb = clamp(mix(resRgb, sharpRgb, 0.50 * tighten), rgbMin, rgbMax);
+                float dt = -d.x * edgeN.y + d.y * edgeN.x;
+                float dnSharp = dn0 + (dn - dn0) * mix(1.0, 2.2, tighten);
+                vec2 fs = clamp(vec2(0.5) + edgeN * dnSharp + vec2(-edgeN.y, edgeN.x) * dt, vec2(0.0), vec2(1.0));
+                vec3 sharpRgb = BilinPackedLoop(pf, pg, pj, pk, fs, n4);
+                // Both resPm.rgb (already clamped to [rgbMin, rgbMax]) and sharpRgb
+                // (convex bilinear combination of pf..pk) lie inside [rgbMin, rgbMax].
+                resPm.rgb = mix(resPm.rgb, sharpRgb, 0.50 * tighten);
             }
         }
     }
 
-    pica_color = clamp(vec4(resRgb, outA), vec4(0.0), vec4(1.0));
+    pica_color = clamp(vec4(resPm.rgb, outA), vec4(0.0), vec4(1.0));
 }

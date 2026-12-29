@@ -6236,6 +6236,32 @@ void TestSuperWave3VisualParityAndShaderBytecodeAudit() {
             "kScanoutBloomBlurFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutXbrzFreescaleFragmentDksh, sizeof(kScanoutXbrzFreescaleFragmentDksh), 1U,
             "kScanoutXbrzFreescaleFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t sfCodeSz = 0U;
+    uint32_t sfProgOff = 0U;
+    uint32_t sfGprs = 0U;
+    std::memcpy(&sfCodeSz, kScanoutXbrzFreescaleFragmentDksh + 12U, sizeof(sfCodeSz));
+    std::memcpy(&sfProgOff, kScanoutXbrzFreescaleFragmentDksh + 16U, sizeof(sfProgOff));
+    std::memcpy(&sfGprs, kScanoutXbrzFreescaleFragmentDksh + sfProgOff + 8U, sizeof(sfGprs));
+    Require(sfCodeSz <= 12288U,
+            "kScanoutXbrzFreescaleFragmentDksh code section must fit strictly inside Maxwell 12 KB L1 I-cache");
+    Require(sfGprs > 0U && sfGprs <= 32U,
+            "kScanoutXbrzFreescaleFragmentDksh must stay <= 32 GPRs for 100% Maxwell SM occupancy");
+  }
+  auditDksh(kScanoutArtUpscaleFragmentDksh, sizeof(kScanoutArtUpscaleFragmentDksh), 1U,
+            "kScanoutArtUpscaleFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
+  {
+    uint32_t artCodeSz = 0U;
+    uint32_t artProgOff = 0U;
+    uint32_t artGprs = 0U;
+    std::memcpy(&artCodeSz, kScanoutArtUpscaleFragmentDksh + 12U, sizeof(artCodeSz));
+    std::memcpy(&artProgOff, kScanoutArtUpscaleFragmentDksh + 16U, sizeof(artProgOff));
+    std::memcpy(&artGprs, kScanoutArtUpscaleFragmentDksh + artProgOff + 8U, sizeof(artGprs));
+    Require(artCodeSz <= 12288U,
+            "kScanoutArtUpscaleFragmentDksh code section must fit strictly inside Maxwell 12 KB L1 I-cache");
+    Require(artGprs > 0U && artGprs <= 36U,
+            "kScanoutArtUpscaleFragmentDksh must stay <= 36 GPRs for high Maxwell SM occupancy");
+  }
   auditDksh(kScanoutDepthResolveFragmentDksh, sizeof(kScanoutDepthResolveFragmentDksh), 1U,
             "kScanoutDepthResolveFragmentDksh: 0 scratch, 1 EXIT, 0 RET, 0 TLD4S");
   auditDksh(kScanoutColorResolveFragmentDksh, sizeof(kScanoutColorResolveFragmentDksh), 1U,

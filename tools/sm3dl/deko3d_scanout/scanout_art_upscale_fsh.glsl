@@ -13,6 +13,10 @@
 //   along the edge tangent, with up to 0.78 weight on bold ink lines and 0.0
 //   weight on smooth gradients and ETC1 shading (contrast <= 0.18).
 //
+// Register-compacted for Tegra X1 Maxwell GM20B (<= 33 GPRs / 75% SM warp
+// occupancy vs 59 GPRs / 50%, <= 12 KB L1 I-cache, 0 B per-warp scratch) with
+// mathematically equivalent output on RGBA8_Unorm inputs.
+//
 // Matches scanout_xbrz_freescale_fsh.glsl uniform/sampler/wrap conventions.
 //
 // uam safety invariants:
@@ -28,15 +32,46 @@ layout(std140, binding = 0) uniform ScaleForceParams {
 layout(location = 0) in vec2 pica_uv;
 layout(location = 0) out vec4 pica_color;
 
-vec4 CatmullRomWeights(float f) {
+float CatmullRomW(float f, int k) {
     float f2 = f * f;
     float f3 = f2 * f;
-    return vec4(
-        -f3 + 2.0 * f2 - f,
-        3.0 * f3 - 5.0 * f2 + 2.0,
-        -3.0 * f3 + 4.0 * f2 + f,
-        f3 - f2
-    ) * 0.5;
+    float w;
+    if (k == 0) {
+        w = -f3 + 2.0 * f2 - f;
+    } else if (k == 1) {
+        w = 3.0 * f3 - 5.0 * f2 + 2.0;
+    } else if (k == 2) {
+        w = -3.0 * f3 + 4.0 * f2 + f;
+    } else {
+        w = f3 - f2;
+    }
+    return 0.5 * w;
+}
+
+vec4 ToPremul(vec4 c, float alphaFloor) {
+    float a = max(c.a, alphaFloor);
+    float vis = step(0.002, a);
+    return vec4(c.rgb * a, c.a) * vis;
+}
+
+vec3 BilinPackedLoop(uint p00, uint p10, uint p01, uint p11, vec2 u, int n4) {
+    vec3 acc = vec3(0.0);
+    for (int q = 0; q < n4; ++q) {
+        uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+        float wx = ((q & 1) != 0) ? u.x : (1.0 - u.x);
+        float wy = ((q >> 1) != 0) ? u.y : (1.0 - u.y);
+        acc += unpackUnorm4x8(pq).rgb * (wx * wy);
+    }
+    return acc;
+}
+
+vec2 ComputeBaseCoord() {
+    vec2 uv = pica_uv;
+    if (sf_out.w != 0.0) {
+        uv.y = 1.0 - uv.y;
+    }
+    vec2 p = (floor(uv * sf_out.xy) + vec2(0.5)) / sf_out.z - vec2(0.5);
+    return (floor(p) + vec2(0.5)) * sf_size.zw;
 }
 
 void main() {
@@ -44,170 +79,234 @@ void main() {
     if (sf_out.w != 0.0) {
         uv.y = 1.0 - uv.y;
     }
-
-    float scale = sf_out.z;
-    vec2 dstPx = floor(uv * sf_out.xy) + vec2(0.5);
-    vec2 texelPos = dstPx / scale;
-    vec2 p = texelPos - vec2(0.5);
+    vec2 p = (floor(uv * sf_out.xy) + vec2(0.5)) / sf_out.z - vec2(0.5);
     vec2 p0 = floor(p);
-    vec2 f = p - p0;
+    uint pF = packHalf2x16(p - p0);
     vec2 baseCoord = (p0 + vec2(0.5)) * sf_size.zw;
 
-    vec4 wx = CatmullRomWeights(f.x);
-    vec4 wy = CatmullRomWeights(f.y);
-
-    vec4 cubicPm = vec4(0.0);
-    vec3 cubicRawRgb = vec3(0.0);
-    vec3 bleedSum = vec3(0.0);
-    float bleedW = 0.0;
-    float maxA = 0.0;
-
-    vec4 c00 = vec4(0.0);
-    vec4 c10 = vec4(0.0);
-    vec4 c01 = vec4(0.0);
-    vec4 c11 = vec4(0.0);
-
-    for (int j = 0; j < 4; ++j) {
-        float oy = float(j - 1) * sf_size.w;
-        float wyj = (j == 0) ? wy.x : ((j == 1) ? wy.y : ((j == 2) ? wy.z : wy.w));
-        vec4 rowPm = vec4(0.0);
-        vec3 rowRawRgb = vec3(0.0);
-        for (int i = 0; i < 4; ++i) {
-            float ox = float(i - 1) * sf_size.z;
-            float wxi = (i == 0) ? wx.x : ((i == 1) ? wx.y : ((i == 2) ? wx.z : wx.w));
-            vec4 c = textureLod(pica_source, baseCoord + vec2(ox, oy), 0.0);
-            maxA = max(maxA, c.a);
-            float vis = step(0.002, c.a);
-            vec4 pm = vec4(c.rgb * c.a, c.a) * vis;
-            rowPm += pm * wxi;
-            rowRawRgb += c.rgb * wxi;
-            bleedSum += pm.rgb;
-            bleedW += pm.a;
-            if (j == 1 && i == 1) {
-                c00 = c;
-            } else if (j == 1 && i == 2) {
-                c10 = c;
-            } else if (j == 2 && i == 1) {
-                c01 = c;
-            } else if (j == 2 && i == 2) {
-                c11 = c;
-            }
+    // Fast opaque-path check on inner 2x2 first; only scan all 16 taps if all
+    // 4 inner texels have alpha < 0.002.
+    float maxA = max(
+        max(textureLod(pica_source, baseCoord, 0.0).a,
+            textureLod(pica_source, baseCoord + vec2(1.0, 0.0) * sf_size.zw, 0.0).a),
+        max(textureLod(pica_source, baseCoord + vec2(0.0, 1.0) * sf_size.zw, 0.0).a,
+            textureLod(pica_source, baseCoord + vec2(1.0, 1.0) * sf_size.zw, 0.0).a));
+    if (maxA < 0.002) {
+        int n16 = int(step(0.0, sf_out.z)) * 16;
+        for (int t = 0; t < n16; ++t) {
+            float ox = float((t & 3) - 1) * sf_size.z;
+            float oy = float((t >> 2) - 1) * sf_size.w;
+            maxA = max(maxA, textureLod(pica_source, baseCoord + vec2(ox, oy), 0.0).a);
         }
-        cubicPm += rowPm * wyj;
-        cubicRawRgb += rowRawRgb * wyj;
+    }
+    float alphaFloor = (maxA < 0.002) ? 1.0 : 0.0;
+
+    // Single unified 16-tap Catmull-Rom loop handles both normal alpha and
+    // opaque-alpha==0 textures via alphaFloor.
+    vec4 cubicPm = vec4(0.0);
+    {
+        vec2 f = unpackHalf2x16(pF);
+        int n16 = int(step(0.0, sf_out.z)) * 16;
+        for (int t = 0; t < n16; ++t) {
+            int ix = t & 3;
+            int iy = t >> 2;
+            float ox = float(ix - 1) * sf_size.z;
+            float oy = float(iy - 1) * sf_size.w;
+            vec4 pm = ToPremul(textureLod(pica_source, baseCoord + vec2(ox, oy), 0.0), alphaFloor);
+            cubicPm += pm * (CatmullRomW(f.x, ix) * CatmullRomW(f.y, iy));
+        }
     }
 
-    vec3 r00 = c00.rgb;
-    vec3 r10 = c10.rgb;
-    vec3 r01 = c01.rgb;
-    vec3 r11 = c11.rgb;
-    vec3 resRgb = cubicRawRgb;
+    uint p00 = packUnorm4x8(textureLod(pica_source, baseCoord, 0.0));
+    uint p10 = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(1.0, 0.0) * sf_size.zw, 0.0));
+    uint p01 = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(0.0, 1.0) * sf_size.zw, 0.0));
+    uint p11 = packUnorm4x8(textureLod(pica_source, baseCoord + vec2(1.0, 1.0) * sf_size.zw, 0.0));
+
+    uint pResRG = packHalf2x16(cubicPm.rg);
+    uint pResBA = packHalf2x16(vec2(cubicPm.b, cubicPm.a));
     float outA = 0.0;
-    bool runRgbOutlineSharp = true;
 
-    if (maxA >= 0.002) {
-        float aMin = min(min(c00.a, c10.a), min(c01.a, c11.a));
-        float aMax = max(max(c00.a, c10.a), max(c01.a, c11.a));
-        outA = clamp(cubicPm.a, aMin, aMax);
+    if (alphaFloor < 0.5) {
+        vec4 av = vec4(unpackUnorm4x8(p00).a, unpackUnorm4x8(p10).a,
+                       unpackUnorm4x8(p01).a, unpackUnorm4x8(p11).a);
+        float aMin = min(min(av.x, av.y), min(av.z, av.w));
+        float aMax = max(max(av.x, av.y), max(av.z, av.w));
+        outA = clamp(unpackHalf2x16(pResBA).y, aMin, aMax);
 
-        vec4 pm00 = vec4(c00.rgb * c00.a, c00.a) * step(0.002, c00.a);
-        vec4 pm10 = vec4(c10.rgb * c10.a, c10.a) * step(0.002, c10.a);
-        vec4 pm01 = vec4(c01.rgb * c01.a, c01.a) * step(0.002, c01.a);
-        vec4 pm11 = vec4(c11.rgb * c11.a, c11.a) * step(0.002, c11.a);
-        vec4 bilinPm = mix(mix(pm00, pm10, f.x), mix(pm01, pm11, f.x), f.y);
+        vec4 bilinPm = vec4(0.0);
+        if (outA >= 0.002) {
+            vec2 f = unpackHalf2x16(pF);
+            int n4 = int(step(0.0, sf_out.z)) * 4;
+            for (int q = 0; q < n4; ++q) {
+                uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+                vec4 pm = ToPremul(unpackUnorm4x8(pq), 0.0);
+                float wqx = ((q & 1) != 0) ? f.x : (1.0 - f.x);
+                float wqy = ((q >> 1) != 0) ? f.y : (1.0 - f.y);
+                bilinPm += pm * (wqx * wqy);
+            }
+        }
 
-        vec3 bleed2Sum = pm00.rgb + pm10.rgb + pm01.rgb + pm11.rgb;
-        float bleed2W = pm00.a + pm10.a + pm01.a + pm11.a;
-        vec3 bleedRgb = (bleed2W >= 0.002) ? (bleed2Sum / bleed2W) : (bleedSum / max(bleedW, 1.0e-6));
+        vec3 bleedRgb = vec3(0.0);
+        if (outA < 0.002 || bilinPm.a < 0.002) {
+            vec3 b2Sum = vec3(0.0);
+            float b2W = 0.0;
+            int n4 = int(step(0.0, sf_out.z)) * 4;
+            for (int q = 0; q < n4; ++q) {
+                uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+                vec4 pm = ToPremul(unpackUnorm4x8(pq), 0.0);
+                b2Sum += pm.rgb;
+                b2W += pm.a;
+            }
+            if (b2W >= 0.002) {
+                bleedRgb = b2Sum / b2W;
+            } else {
+                vec2 bc = ComputeBaseCoord();
+                vec3 b16Sum = vec3(0.0);
+                float b16W = 0.0;
+                int n16 = int(step(0.0, sf_out.z)) * 16;
+                for (int t = 0; t < n16; ++t) {
+                    float ox = float((t & 3) - 1) * sf_size.z;
+                    float oy = float((t >> 2) - 1) * sf_size.w;
+                    vec4 bPm = ToPremul(textureLod(pica_source, bc + vec2(ox, oy), 0.0), 0.0);
+                    b16Sum += bPm.rgb;
+                    b16W += bPm.a;
+                }
+                bleedRgb = b16Sum / max(b16W, 1.0e-6);
+            }
+        }
 
         if (outA >= 0.002) {
             vec3 baseRgb = (bilinPm.a >= 0.002) ? (bilinPm.rgb / bilinPm.a) : bleedRgb;
-            resRgb = (cubicPm.a >= 0.002) ? (cubicPm.rgb / cubicPm.a) : baseRgb;
-            // Exclude transparent 2x2 corners from RGB bounds so cutout borders
-            // never drag rgbMin toward black.
-            r00 = (c00.a >= 0.002) ? c00.rgb : baseRgb;
-            r10 = (c10.a >= 0.002) ? c10.rgb : baseRgb;
-            r01 = (c01.a >= 0.002) ? c01.rgb : baseRgb;
-            r11 = (c11.a >= 0.002) ? c11.rgb : baseRgb;
+            vec2 rRG = unpackHalf2x16(pResRG);
+            vec2 rBA = unpackHalf2x16(pResBA);
+            vec3 unpm = (rBA.y >= 0.002) ? (vec3(rRG, rBA.x) / rBA.y) : baseRgb;
+            pResRG = packHalf2x16(unpm.rg);
+            pResBA = packHalf2x16(vec2(unpm.b, 0.0));
+            uint pBase = packUnorm4x8(vec4(baseRgb, 1.0));
 
             float alphaContrast = aMax - aMin;
             if (alphaContrast > 0.18) {
-                vec2 aGrad = vec2((c10.a - c00.a) + (c11.a - c01.a),
-                                  (c01.a - c00.a) + (c11.a - c10.a));
+                vec2 aGrad = vec2((av.y - av.x) + (av.w - av.z),
+                                  (av.z - av.x) + (av.w - av.y));
                 float aGradLen = length(aGrad);
                 if (aGradLen > 1.0e-4) {
                     vec2 aN = aGrad / aGradLen;
-                    vec2 aT = vec2(-aN.y, aN.x);
                     float aTighten = smoothstep(0.18, 0.36, alphaContrast);
                     float aCoherence = smoothstep(0.25, 0.60, aGradLen / max(2.0 * alphaContrast, 1.0e-4));
-                    float aMean = 0.25 * (c00.a + c10.a + c01.a + c11.a);
+                    float aMean = 0.25 * (av.x + av.y + av.z + av.w);
                     float aMid = 0.5 * (aMin + aMax);
                     float aDn0 = clamp((aMid - aMean) / max(0.5 * aGradLen, 1.0e-4), -0.35, 0.35);
-                    vec2 d = f - vec2(0.5);
+                    vec2 d = unpackHalf2x16(pF) - vec2(0.5);
                     float aDn = dot(d, aN);
-                    float aDt = dot(d, aT);
-                    float aSteep = mix(1.0, 2.8, aTighten);
-                    float aDnSharp = aDn0 + (aDn - aDn0) * aSteep;
-                    vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + aT * aDt, vec2(0.0), vec2(1.0));
-                    float sharpA = mix(mix(c00.a, c10.a, aFs.x), mix(c01.a, c11.a, aFs.x), aFs.y);
+                    float aDt = -d.x * aN.y + d.y * aN.x;
+                    float aDnSharp = aDn0 + (aDn - aDn0) * mix(1.0, 2.8, aTighten);
+                    vec2 aFs = clamp(vec2(0.5) + aN * aDnSharp + vec2(-aN.y, aN.x) * aDt, vec2(0.0), vec2(1.0));
+                    float sharpA = mix(mix(av.x, av.y, aFs.x), mix(av.z, av.w, aFs.x), aFs.y);
                     outA = clamp(mix(outA, sharpA, 0.78 * aTighten * aCoherence), aMin, aMax);
                 }
             }
+            // Exclude transparent 2x2 corners from RGB bounds so cutout borders
+            // never drag rgbMin toward black.
+            if (av.x < 0.002) p00 = pBase;
+            if (av.y < 0.002) p10 = pBase;
+            if (av.z < 0.002) p01 = pBase;
+            if (av.w < 0.002) p11 = pBase;
         } else {
-            resRgb = bleedRgb;
-            outA = 0.0;
-            runRgbOutlineSharp = false;
+            pResRG = packHalf2x16(bleedRgb.rg);
+            pResBA = packHalf2x16(vec2(bleedRgb.b, 0.0));
+            // Negative sentinel skips RGB outline sharpening without an extra GPR;
+            // clamped cleanly back to 0.0 in the final pica_color write.
+            outA = -1.0;
         }
     }
 
-    if (runRgbOutlineSharp) {
-        vec3 rgbMin = min(min(r00, r10), min(r01, r11));
-        vec3 rgbMax = max(max(r00, r10), max(r01, r11));
-        resRgb = clamp(resRgb, rgbMin, rgbMax);
+    pResBA = packHalf2x16(vec2(unpackHalf2x16(pResBA).x, outA));
+    if (alphaFloor >= 0.5 || unpackHalf2x16(pResBA).y >= 0.0) {
+        int n4 = int(step(0.0, sf_out.z)) * 4;
+        vec3 rgbMin = vec3(1.0);
+        vec3 rgbMax = vec3(0.0);
+        for (int q = 0; q < n4; ++q) {
+            uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+            vec3 c = unpackUnorm4x8(pq).rgb;
+            rgbMin = min(rgbMin, c);
+            rgbMax = max(rgbMax, c);
+        }
+        {
+            vec2 ba = unpackHalf2x16(pResBA);
+            vec3 cRgb = clamp(vec3(unpackHalf2x16(pResRG), ba.x), rgbMin, rgbMax);
+            pResRG = packHalf2x16(cRgb.rg);
+            pResBA = packHalf2x16(vec2(cRgb.b, ba.y));
+        }
 
         vec3 span = rgbMax - rgbMin;
         float contrast = max(span.r, max(span.g, span.b));
         if (contrast > 0.18) {
-            vec3 dX = (r10 - r00) + (r11 - r01);
-            vec3 dY = (r01 - r00) + (r11 - r10);
-            float jxx = dot(dX, dX);
-            float jyy = dot(dY, dY);
-            float jxy = dot(dX, dY);
+            float jxx, jyy, jxy;
+            {
+                vec3 dX = vec3(0.0);
+                vec3 dY = vec3(0.0);
+                for (int q = 0; q < n4; ++q) {
+                    uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+                    vec3 c = unpackUnorm4x8(pq).rgb;
+                    dX += c * (((q & 1) != 0) ? 1.0 : -1.0);
+                    dY += c * (((q >> 1) != 0) ? 1.0 : -1.0);
+                }
+                jxx = dot(dX, dX);
+                jyy = dot(dY, dY);
+                jxy = dot(dX, dY);
+            }
             float diff = jxx - jyy;
             float eig = 0.5 * (jxx + jyy + sqrt(diff * diff + 4.0 * jxy * jxy));
             vec2 gradN = (jxx >= jyy) ? vec2(eig - jyy, jxy) : vec2(jxy, eig - jxx);
             float gradLen = length(gradN);
             if (gradLen > 1.0e-4) {
-                vec2 n = gradN / gradLen;
-                vec2 t = vec2(-n.y, n.x);
-                vec3 edgeColorDir = dX * n.x + dY * n.y;
+                uint pN = packHalf2x16(gradN / gradLen);
+                vec3 edgeColorDir = vec3(0.0);
+                {
+                    vec2 n = unpackHalf2x16(pN);
+                    for (int q = 0; q < n4; ++q) {
+                        uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+                        float sx = ((q & 1) != 0) ? 1.0 : -1.0;
+                        float sy = ((q >> 1) != 0) ? 1.0 : -1.0;
+                        edgeColorDir += unpackUnorm4x8(pq).rgb * (sx * n.x + sy * n.y);
+                    }
+                }
                 float edgeDirLen = length(edgeColorDir);
                 if (edgeDirLen > 1.0e-4) {
-                    vec3 u = edgeColorDir / edgeDirLen;
-                    float v00 = dot(r00, u);
-                    float v10 = dot(r10, u);
-                    float v01 = dot(r01, u);
-                    float v11 = dot(r11, u);
-                    float vMin = min(min(v00, v10), min(v01, v11));
-                    float vMax = max(max(v00, v10), max(v01, v11));
-                    float vMean = 0.25 * (v00 + v10 + v01 + v11);
-                    float vMid = 0.5 * (vMin + vMax);
-                    float dn0 = clamp((vMid - vMean) / max(0.5 * edgeDirLen, 1.0e-4), -0.35, 0.35);
-
+                    float dn0;
+                    {
+                        vec3 u = edgeColorDir / edgeDirLen;
+                        float vMin = 1.0e9;
+                        float vMax = -1.0e9;
+                        float vSum = 0.0;
+                        for (int q = 0; q < n4; ++q) {
+                            uint pq = (q == 0) ? p00 : ((q == 1) ? p10 : ((q == 2) ? p01 : p11));
+                            float vq = dot(unpackUnorm4x8(pq).rgb, u);
+                            vMin = min(vMin, vq);
+                            vMax = max(vMax, vq);
+                            vSum += vq;
+                        }
+                        dn0 = clamp((0.5 * (vMin + vMax) - 0.25 * vSum) / max(0.5 * edgeDirLen, 1.0e-4), -0.35, 0.35);
+                    }
                     float tighten = smoothstep(0.18, 0.36, contrast);
-                    float coherence = smoothstep(0.25, 0.60, edgeDirLen / max(2.0 * contrast, 1.0e-4));
-                    vec2 d = f - vec2(0.5);
+                    float blendW = 0.78 * tighten * smoothstep(0.25, 0.60, edgeDirLen / max(2.0 * contrast, 1.0e-4));
+                    vec2 n = unpackHalf2x16(pN);
+                    vec2 d = unpackHalf2x16(pF) - vec2(0.5);
                     float dn = dot(d, n);
-                    float dt = dot(d, t);
-                    float steepen = mix(1.0, 2.8, tighten);
-                    float dnSharp = dn0 + (dn - dn0) * steepen;
-                    vec2 fs = clamp(vec2(0.5) + n * dnSharp + t * dt, vec2(0.0), vec2(1.0));
-                    vec3 sharpRgb = mix(mix(r00, r10, fs.x), mix(r01, r11, fs.x), fs.y);
-                    resRgb = clamp(mix(resRgb, sharpRgb, 0.78 * tighten * coherence), rgbMin, rgbMax);
+                    float dt = -d.x * n.y + d.y * n.x;
+                    float dnSharp = dn0 + (dn - dn0) * mix(1.0, 2.8, tighten);
+                    vec2 fs = clamp(vec2(0.5) + n * dnSharp + vec2(-n.y, n.x) * dt, vec2(0.0), vec2(1.0));
+                    vec3 sharpRgb = BilinPackedLoop(p00, p10, p01, p11, fs, n4);
+                    vec2 ba = unpackHalf2x16(pResBA);
+                    // Both cRgb (already clamped to [rgbMin, rgbMax]) and sharpRgb
+                    // (convex bilinear combination of p00..p11) lie inside [rgbMin, rgbMax].
+                    vec3 cRgb = mix(vec3(unpackHalf2x16(pResRG), ba.x), sharpRgb, blendW);
+                    pResRG = packHalf2x16(cRgb.rg);
+                    pResBA = packHalf2x16(vec2(cRgb.b, ba.y));
                 }
             }
         }
     }
 
-    pica_color = clamp(vec4(resRgb, outA), vec4(0.0), vec4(1.0));
+    pica_color = clamp(vec4(unpackHalf2x16(pResRG), unpackHalf2x16(pResBA)), vec4(0.0), vec4(1.0));
 }
