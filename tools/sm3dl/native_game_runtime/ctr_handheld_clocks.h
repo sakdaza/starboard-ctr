@@ -230,7 +230,7 @@ class HandheldClockController {
     static constexpr uint32_t kRatioMeasureSampleFrames = 20U;
     static constexpr uint32_t kRamStepUpFrames = 6U;
     static constexpr uint32_t kRamDrsStepUpFrames = 10U;
-    static constexpr uint32_t kRamStepDownFrames = 300U;
+    static constexpr uint32_t kRamStepDownFrames = 180U;
 
     static constexpr double kGpuStepUpFraction = 0.84;
     static constexpr double kGpuStepUpImmediateFraction = 0.93;
@@ -248,8 +248,8 @@ class HandheldClockController {
     static constexpr double kRatioMeasureMinPreUtil = 0.25;
     static constexpr double kGpuUtilEmaAlpha = 1.0 / 16.0;
     static constexpr double kRamStepUpFraction = 0.86;
-    static constexpr double kRamStepDownFraction = 0.72;
-    static constexpr double kRamStepDownBlackoutFraction = 0.76;
+    static constexpr double kRamStepDownFraction = 0.78;
+    static constexpr double kRamStepDownBlackoutFraction = 0.82;
 
     // Evaluates one rendered frame and returns the target official Horizon OS
     // ApmPerformanceMode_Normal configuration, or 0U when docked (docked mode
@@ -722,11 +722,13 @@ class HandheldClockController {
         }
 
         // Currently at 1600 MHz RAM: step back down to 1331 MHz after
-        // >= 300 consecutive frames with smoothed utilization < 72% OR during
-        // an invisible opaqueBlackout curtain under < 76% (never on missing GPU timing).
+        // >= 180 consecutive frames (~3s) with smoothed utilization < 78% OR during
+        // an invisible opaqueBlackout curtain under < 82% (never on missing GPU timing).
+        // Blackout release ignores stale drsDropped from the level that just ended so
+        // RAM 1600 never gets trapped across stage transitions.
         mRamHighFrames = 0U;
         mRamDrsHighFrames = 0U;
-        if (hasGpuSample && opaqueBlackout && !drsDropped &&
+        if (hasGpuSample && opaqueBlackout &&
             peakSample < kRamStepDownBlackoutFraction) {
             mRam1600 = false;
             mRamLowFrames = 0U;

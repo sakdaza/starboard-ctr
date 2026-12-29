@@ -100,6 +100,33 @@ inline constexpr std::array<Member, 25> kFragmentMembers{{
      Sm3dl::kPicaPackedFragmentUniformSize - Sm3dl::kPicaPackedFragmentProcTexOffset, 0U},
 }};
 
+// Compact v10 fragment UBO layout (specialized Deko3D shaders): omits the
+// 1,024-byte fog_lut[64] array at offset 144 (moved into row 24 of the RG16F
+// combined lighting+fog LUT texture), shifting texture_lod_bias..shadow_* down
+// by 1,024 bytes.
+inline constexpr std::array<Member, 20> kFragmentMembersCompact{{
+    {"tev_constants", Sm3dl::kPicaPackedFragmentTevConstantsOffset, kVec4, 6U},
+    {"combiner_buffer_color", Sm3dl::kPicaPackedFragmentCombinerBufferOffset, kVec4, 0U},
+    {"alpha_reference", Sm3dl::kPicaPackedFragmentAlphaReferenceOffset, 4U, 0U},
+    {"depth_scale", Sm3dl::kPicaPackedFragmentDepthScaleOffset, 4U, 0U},
+    {"depth_offset", Sm3dl::kPicaPackedFragmentDepthOffsetOffset, 4U, 0U},
+    {"w_buffering", Sm3dl::kPicaPackedFragmentWBufferingOffset, 4U, 0U},
+    {"fog_color", Sm3dl::kPicaPackedFragmentFogColorOffset, kVec4, 0U},
+    {"texture_lod_bias", Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset, kVec4, 0U},
+    {"lighting_specular0", Sm3dl::kPicaPackedFragmentCompactLightingSpecular0Offset, kVec4, 8U},
+    {"lighting_specular1", Sm3dl::kPicaPackedFragmentCompactLightingSpecular1Offset, kVec4, 8U},
+    {"lighting_diffuse", Sm3dl::kPicaPackedFragmentCompactLightingDiffuseOffset, kVec4, 8U},
+    {"lighting_ambient", Sm3dl::kPicaPackedFragmentCompactLightingAmbientOffset, kVec4, 8U},
+    {"lighting_position", Sm3dl::kPicaPackedFragmentCompactLightingPositionOffset, kVec4, 8U},
+    {"lighting_spot_direction", Sm3dl::kPicaPackedFragmentCompactLightingSpotDirectionOffset, kVec4, 8U},
+    {"lighting_attenuation", Sm3dl::kPicaPackedFragmentCompactLightingAttenuationOffset, kVec4, 8U},
+    {"lighting_global_ambient", Sm3dl::kPicaPackedFragmentCompactLightingGlobalAmbientOffset, kVec4, 0U},
+    {"shadow_texture_bias", Sm3dl::kPicaPackedFragmentCompactShadowTextureBiasOffset, 4U, 0U},
+    {"shadow_orthographic", Sm3dl::kPicaPackedFragmentCompactShadowOrthographicOffset, 4U, 0U},
+    {"shadow_bias_constant", Sm3dl::kPicaPackedFragmentCompactShadowBiasConstantOffset, 4U, 0U},
+    {"shadow_bias_linear", Sm3dl::kPicaPackedFragmentCompactShadowBiasLinearOffset, 4U, 0U},
+}};
+
 constexpr bool IsIdent(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_';
@@ -254,6 +281,11 @@ inline size_t VertexUsedBytes(std::string_view source) {
 // Fragment GLSL (block "fragment_uniforms").
 inline size_t FragmentUsedBytes(std::string_view source) {
     return UsedBytes(source, "fragment_uniforms", detail::kFragmentMembers);
+}
+
+// Compact v10 fragment GLSL (block "fragment_uniforms" without fog_lut[64]).
+inline size_t FragmentUsedBytesCompact(std::string_view source) {
+    return UsedBytes(source, "fragment_uniforms", detail::kFragmentMembersCompact);
 }
 
 // Prefixes of a program (vertex + fragment): each block counts as the largest

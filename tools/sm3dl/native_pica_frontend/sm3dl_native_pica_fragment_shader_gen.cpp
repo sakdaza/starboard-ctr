@@ -478,25 +478,29 @@ struct ResolvedFragmentDialect {
     bool FastMath = false;
     bool FastMathV8 = false;
     bool FastMathV9 = false;
+    bool FastMathV10 = false;
     bool Deko3dHw = false;
 };
 
 ResolvedFragmentDialect ResolveFragmentDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV7:
-        return {true, false, false, false};
+        return {true, false, false, false, false};
     case Sm3dlPicaFastMathDialect::ForceFastV8:
-        return {true, true, false, false};
+        return {true, true, false, false, false};
     case Sm3dlPicaFastMathDialect::ForceFastV9:
-        return {true, true, true, true};
+        return {true, true, true, false, true};
+    case Sm3dlPicaFastMathDialect::ForceFastV10:
+        return {true, true, true, true, true};
     case Sm3dlPicaFastMathDialect::ForceExact:
-        return {false, false, false, false};
+        return {false, false, false, false, false};
     case Sm3dlPicaFastMathDialect::GlobalDefault:
     default:
         return {
             TevExpressions::FragmentFastMath(),
             TevExpressions::FragmentFastMathV8(),
             TevExpressions::FragmentFastMathV9(),
+            TevExpressions::FragmentFastMathV10(),
             TevExpressions::FragmentDeko3dHwFeaturesEnabled(),
         };
     }
@@ -1014,7 +1018,9 @@ bool GenerateSm3dlPicaFragmentShader(
     const bool fastMath = resolvedDialect.FastMath;
     const bool fastMathV8 = resolvedDialect.FastMathV8;
     const bool fastMathV9 = resolvedDialect.FastMathV9;
+    const bool fastMathV10 = resolvedDialect.FastMathV10;
     const bool deko3dHw = resolvedDialect.Deko3dHw;
+    const bool useV10Deko3d = fastMathV10 && deko3dHw && !parametric;
     const uint32_t alphaTest = packet.Registers[0x104U];
     const bool alphaTestEnabled = (alphaTest & 1U) != 0U;
     const uint8_t alphaFunction = static_cast<uint8_t>((alphaTest >> 4U) & 7U);
@@ -1084,9 +1090,11 @@ bool GenerateSm3dlPicaFragmentShader(
               "    float depth_scale;\n"
               "    float depth_offset;\n"
               "    int w_buffering;\n"
-              "    vec4 fog_color;\n"
-              "    vec4 fog_lut[64];\n"
-              "    vec4 texture_lod_bias;\n"
+              "    vec4 fog_color;\n";
+    if (!useV10Deko3d) {
+        source << "    vec4 fog_lut[64];\n";
+    }
+    source << "    vec4 texture_lod_bias;\n"
               "    vec4 lighting_specular0[8];\n"
                   "    vec4 lighting_specular1[8];\n"
                   "    vec4 lighting_diffuse[8];\n"
@@ -1477,7 +1485,7 @@ bool GenerateSm3dlPicaFragmentShader(
                 packet, bumpTextureSample, shadowTextureSample,
                 lightingDeclarations,
                 lightingMainBody, error, purpose, parametric, fastMathV8,
-                effectiveLiveness)) {
+                effectiveLiveness, useV10Deko3d)) {
             return false;
         }
         if (!fastMathV9 || parametric ||
@@ -1507,6 +1515,10 @@ bool GenerateSm3dlPicaFragmentShader(
         }
     }
     source << lightingDeclarations;
+    if (useV10Deko3d && fogMode == 5U &&
+        lightingDeclarations.find("pica_lighting_lut") == std::string::npos) {
+        source << "layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;\n";
+    }
     hooks.Offsets[static_cast<size_t>(
         Sm3dl::Renderer::PicaShaderHook::GlobalDeclarations)] =
         StreamOffset(source);
@@ -1744,15 +1756,26 @@ bool GenerateSm3dlPicaFragmentShader(
                   "    }\n";
     } else if (fogMode == 5U) {
         const bool fogFlip = (packet.Registers[0x0E0U] & (1U << 16U)) != 0U;
-        source << "    float fog_index = "
-               << (fogFlip ? "(1.0 - pica_depth)" : "pica_depth")
-               << " * 128.0;\n"
-                  "    float fog_i = clamp(floor(fog_index), 0.0, 127.0);\n"
-                  "    int fog_entry_index = int(fog_i);\n"
-                  "    vec4 fog_pair = fragment_uniforms.fog_lut[fog_entry_index >> 1];\n"
-                  "    vec2 fog_entry = (fog_entry_index & 1) == 0 ? fog_pair.xy : fog_pair.zw;\n"
-                  "    float fog_factor = clamp(fog_entry.x + fog_entry.y * (fog_index - fog_i), 0.0, 1.0);\n"
-                  "    combiner_output.rgb = mix(fragment_uniforms.fog_color.rgb, combiner_output.rgb, fog_factor);\n";
+        if (useV10Deko3d) {
+            source << "    float fog_index = "
+                   << (fogFlip ? "(1.0 - pica_depth)" : "pica_depth")
+                   << " * 128.0;\n"
+                      "    float fog_i = clamp(floor(fog_index), 0.0, 127.0);\n"
+                      "    int fog_entry_index = int(fog_i);\n"
+                      "    vec2 fog_entry = texelFetch(pica_lighting_lut, ivec2(fog_entry_index, 24), 0).rg;\n"
+                      "    float fog_factor = clamp(fma(fog_entry.y, fog_index - fog_i, fog_entry.x), 0.0, 1.0);\n"
+                      "    combiner_output.rgb = mix(fragment_uniforms.fog_color.rgb, combiner_output.rgb, fog_factor);\n";
+        } else {
+            source << "    float fog_index = "
+                   << (fogFlip ? "(1.0 - pica_depth)" : "pica_depth")
+                   << " * 128.0;\n"
+                      "    float fog_i = clamp(floor(fog_index), 0.0, 127.0);\n"
+                      "    int fog_entry_index = int(fog_i);\n"
+                      "    vec4 fog_pair = fragment_uniforms.fog_lut[fog_entry_index >> 1];\n"
+                      "    vec2 fog_entry = (fog_entry_index & 1) == 0 ? fog_pair.xy : fog_pair.zw;\n"
+                      "    float fog_factor = clamp(fog_entry.x + fog_entry.y * (fog_index - fog_i), 0.0, 1.0);\n"
+                      "    combiner_output.rgb = mix(fragment_uniforms.fog_color.rgb, combiner_output.rgb, fog_factor);\n";
+        }
     }
     hooks.Offsets[static_cast<size_t>(
         Sm3dl::Renderer::PicaShaderHook::BeforeNativeColor)] =

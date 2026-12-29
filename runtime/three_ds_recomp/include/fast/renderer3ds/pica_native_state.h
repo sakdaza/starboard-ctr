@@ -220,6 +220,7 @@ struct PicaTextureView {
 }
 
 inline constexpr size_t kPicaLightingLutPackedEntryCount = 24U * 256U;
+inline constexpr size_t kPicaFogLutFloatCount = 128U * 2U;
 
 // Packed native table words remain owned by the title/frontend. The common
 // contract carries only an immutable view and its content identity.
@@ -231,6 +232,18 @@ struct PicaLightingLutView {
     [[nodiscard]] bool Valid() const noexcept {
         return PackedEntries.size() == kPicaLightingLutPackedEntryCount &&
                ContentHashAvailable && ContentHash != 0U;
+    }
+};
+
+// Pre-decoded fog LUT (128 pairs of value + difference floats, already scaled
+// by runtime fogStrengthPercent) and its O(1) mutation/scaling identity.
+struct PicaFogLutView {
+    std::span<const float> Entries;
+    uint64_t Identity = 0;
+    bool IdentityAvailable = false;
+
+    [[nodiscard]] bool Valid() const noexcept {
+        return Entries.size() == kPicaFogLutFloatCount && IdentityAvailable;
     }
 };
 

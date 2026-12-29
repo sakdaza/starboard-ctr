@@ -32,8 +32,10 @@ inline constexpr std::size_t kPicaPackedFragmentWBufferingOffset =
 inline constexpr std::size_t kPicaPackedFragmentFogColorOffset = 128U;
 inline constexpr std::size_t kPicaPackedFragmentFogLutOffset =
     kPicaPackedFragmentFogColorOffset + kPicaPackedVec4Bytes;
+inline constexpr std::size_t kPicaPackedFragmentFogLutBytes =
+    64U * kPicaPackedVec4Bytes;
 inline constexpr std::size_t kPicaPackedFragmentTextureLodBiasOffset =
-    kPicaPackedFragmentFogLutOffset + 64U * kPicaPackedVec4Bytes;
+    kPicaPackedFragmentFogLutOffset + kPicaPackedFragmentFogLutBytes;
 inline constexpr std::size_t kPicaPackedFragmentBaseUniformSize =
     kPicaPackedFragmentTextureLodBiasOffset + kPicaPackedVec4Bytes;
 
@@ -82,6 +84,7 @@ static_assert(kPicaPackedVertexCanonicalizeNormquatOffset == 8U);
 static_assert(kPicaPackedVertexFloatOffset == 80U);
 static_assert(kPicaPackedFragmentFogColorOffset == 128U);
 static_assert(kPicaPackedFragmentFogLutOffset == 144U);
+static_assert(kPicaPackedFragmentFogLutBytes == 1024U);
 static_assert(kPicaPackedFragmentTextureLodBiasOffset == 1168U);
 static_assert(kPicaPackedFragmentBaseUniformSize == 1184U);
 static_assert(kPicaPackedFragmentLightingGlobalAmbientOffset == 2080U);
@@ -89,10 +92,57 @@ static_assert(kPicaPackedFragmentShadowTextureBiasOffset == 2096U);
 static_assert(kPicaPackedFragmentShadowOrthographicOffset == 2100U);
 static_assert(kPicaPackedFragmentShadowBiasConstantOffset == 2104U);
 static_assert(kPicaPackedFragmentShadowBiasLinearOffset == 2108U);
+static_assert(kPicaPackedFragmentLegacyUniformSize == 2112U);
 static_assert(kPicaPackedFragmentTevProgramOffset == 2112U);
 static_assert(kPicaPackedFragmentLightingProgramOffset == 2224U);
 static_assert(kPicaPackedFragmentControlOffset == 2480U);
 static_assert(kPicaPackedFragmentProcTexOffset == 2496U);
 static_assert(kPicaPackedFragmentUniformSize == 6112U);
+
+// Compact v10 fragment UBO layout (Deko3D specialized shaders): omits
+// vec4 fog_lut[64] (1,024 B at offset 144, moved to row 24 of the RG16F
+// combined lighting+fog LUT), shifting texture_lod_bias..shadow_* down by 1,024 B.
+inline constexpr std::size_t kPicaPackedFragmentCompactPrefixBytes =
+    kPicaPackedFragmentFogLutOffset;
+inline constexpr std::size_t kPicaPackedFragmentCompactTextureLodBiasOffset =
+    kPicaPackedFragmentTextureLodBiasOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactBaseUniformSize =
+    kPicaPackedFragmentBaseUniformSize - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingSpecular0Offset =
+    kPicaPackedFragmentLightingSpecular0Offset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingSpecular1Offset =
+    kPicaPackedFragmentLightingSpecular1Offset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingDiffuseOffset =
+    kPicaPackedFragmentLightingDiffuseOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingAmbientOffset =
+    kPicaPackedFragmentLightingAmbientOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingPositionOffset =
+    kPicaPackedFragmentLightingPositionOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingSpotDirectionOffset =
+    kPicaPackedFragmentLightingSpotDirectionOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingAttenuationOffset =
+    kPicaPackedFragmentLightingAttenuationOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactLightingGlobalAmbientOffset =
+    kPicaPackedFragmentLightingGlobalAmbientOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactShadowTextureBiasOffset =
+    kPicaPackedFragmentShadowTextureBiasOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactShadowOrthographicOffset =
+    kPicaPackedFragmentShadowOrthographicOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactShadowBiasConstantOffset =
+    kPicaPackedFragmentShadowBiasConstantOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactShadowBiasLinearOffset =
+    kPicaPackedFragmentShadowBiasLinearOffset - kPicaPackedFragmentFogLutBytes;
+inline constexpr std::size_t kPicaPackedFragmentCompactUniformSize =
+    kPicaPackedFragmentLegacyUniformSize - kPicaPackedFragmentFogLutBytes;
+
+static_assert(kPicaPackedFragmentCompactPrefixBytes == 144U);
+static_assert(kPicaPackedFragmentCompactTextureLodBiasOffset == 144U);
+static_assert(kPicaPackedFragmentCompactBaseUniformSize == 160U);
+static_assert(kPicaPackedFragmentCompactLightingSpecular0Offset == 160U);
+static_assert(kPicaPackedFragmentCompactLightingGlobalAmbientOffset == 1056U);
+static_assert(kPicaPackedFragmentCompactShadowTextureBiasOffset == 1072U);
+static_assert(kPicaPackedFragmentCompactShadowBiasLinearOffset == 1084U);
+static_assert(kPicaPackedFragmentCompactUniformSize == 1088U);
+static_assert(kPicaPackedFragmentLegacyUniformSize - kPicaPackedFragmentCompactUniformSize == 1024U);
 
 } // namespace Fast::Sm3dl

@@ -235,9 +235,10 @@ class PicaResources {
     static constexpr uint32_t kGeometrySlabBytes = 16U << 20;
     static constexpr uint32_t kGeometrySlabMaxAlloc = 8U << 20;
     // Fixed image slots.
-    static constexpr uint32_t kFallbackColorImage = 0U; // white RGBA8 1x1
-    static constexpr uint32_t kFallbackIntegerImage = 1U; // R32UI 1x1 0xFFFFFFFF
-    static constexpr uint32_t kReservedImages = 2U;
+    static constexpr uint32_t kFallbackColorImage = kPicaFallbackColorImageSlot;         // white RGBA8 1x1
+    static constexpr uint32_t kFallbackIntegerImage = kPicaFallbackIntegerImageSlot;     // R32UI 1x1 0xFFFFFFFF
+    static constexpr uint32_t kFallbackFloatLutImage = kPicaFallbackFloatLutImageSlot;   // RG16F 1x1 (1.0h, 0.0h)
+    static constexpr uint32_t kReservedImages = kPicaReservedImageSlots;
     static constexpr uint32_t kNearestSampler = 0U;
 
     struct ImageSlabBlock {
@@ -287,7 +288,8 @@ class PicaResources {
                  const std::array<DkResHandle, 3>* preResolvedTextures = nullptr, bool geometryCacheEnabled = true,
                  size_t vertexUsedBytes = static_cast<size_t>(-1),
                  size_t fragmentUsedBytes = static_cast<size_t>(-1), bool need2dUiClass = false,
-                 bool* is2dUiOut = nullptr, bool skipFragment = false);
+                 bool* is2dUiOut = nullptr, bool skipFragment = false, bool useFloatLut = false,
+                 bool compactFragmentUbo = false);
 
     // Separated invalidations so steady-state frames without copy-engine image
     // uploads never stall command-list prefetch behind DkBarrier_Full.
@@ -402,8 +404,8 @@ class PicaResources {
     }
     [[nodiscard]] Sm3dl::PicaGeometryRegistryStats GeometryStats() const { return mGeometryRegistry.Stats(); }
     [[nodiscard]] size_t LiveTextures() const noexcept { return mTextures.size(); }
-    [[nodiscard]] size_t LiveLuts() const noexcept { return mLuts.size(); }
-    [[nodiscard]] uint64_t LutBytes() const noexcept { return mLutBytes; }
+    [[nodiscard]] size_t LiveLuts() const noexcept { return mLuts.size() + mFloatLuts.size(); }
+    [[nodiscard]] uint64_t LutBytes() const noexcept { return mLutBytes + mFloatLutBytes; }
     [[nodiscard]] uint64_t BudgetBytes() const noexcept { return mBudgetBytes; }
     [[nodiscard]] size_t GeometryBuffersLive() const noexcept { return mGeometryGpu.size(); }
     [[nodiscard]] uint64_t GeometryBufferBytes() const noexcept {
@@ -713,6 +715,8 @@ class PicaResources {
                 entry.Entry = nullptr;
             }
         }
+        mLastFloatLutValid = false;
+        mLastFloatLutEntry = nullptr;
     }
 
     void InvalidateL1Caches() noexcept {
@@ -723,8 +727,11 @@ class PicaResources {
 
     DkResHandle TextureHandle(const Renderer3ds::PicaTextureView& texture, bool is2dUi = false,
                               bool allowWorldUpscale = false, bool* multiLevelReplacementOut = nullptr,
-                              bool isBumpMap = false);
+                              bool isBumpMap = false, bool isSoftTranslucentVfx = false,
+                              bool isAlphaTestDissolve = false);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
+    DkResHandle FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
+                               const Renderer3ds::PicaFogLutView& fog);
     // A sampled 2D image sub-allocated from image slabs (or its own block if oversized).
     bool CreateImage(Texture& texture, DkImageFormat format, uint32_t width, uint32_t height, uint32_t levels);
     void UploadLevel(const Texture& texture, uint32_t level, uint32_t width, uint32_t height, DkGpuAddr source);
@@ -788,6 +795,7 @@ class PicaResources {
     DkMemBlock mFixed = nullptr; // fallback images
     DkImage mFallbackColor{};
     DkImage mFallbackInteger{};
+    DkImage mFallbackFloatLut{};
     DkMemBlock mConstant = nullptr; // (0, 0, 0, 1) floats, CPU-visible
     DkGpuAddr mConstantGpu = DK_GPU_ADDR_INVALID;
     DescriptorSlots<kMaxImages> mImageSlots{kReservedImages};
@@ -874,6 +882,7 @@ class PicaResources {
     std::vector<uint8_t> mColorTransformScratchA;
     std::vector<uint8_t> mColorTransformScratchB;
     std::vector<uint8_t> mClampedFragmentUniformScratch;
+    std::array<uint8_t, Sm3dl::kPicaPackedFragmentCompactUniformSize> mCompactFragmentUniformScratch{};
     uint64_t mDedicatedGeometryBytes = 0;
     std::vector<Sm3dl::PicaNriSourceVertexStream> mScratchStreams;
     std::vector<Sm3dl::PicaNriSourceVertexAttribute> mScratchAttributes;
@@ -975,12 +984,19 @@ class PicaResources {
     PicaPackMissQuarantine mPackMissQuarantine{};
     bool mLastSceneTransitionSync = false;
     std::unordered_map<uint64_t, Texture> mLuts;
+    std::unordered_map<uint64_t, Texture> mFloatLuts;
+    bool mLastFloatLutValid = false;
+    uint64_t mLastFloatLutKey = 0U;
+    DkResHandle mLastFloatLutHandle = 0U;
+    Texture* mLastFloatLutEntry = nullptr;
     std::array<TextureL1Set, kTextureL1Sets> mTextureL1{};
     std::array<LutL1Set, kLutL1Sets> mLutL1{};
     std::vector<PicaImageKey> mTextureEvictions;
     std::vector<uint64_t> mLutEvictions;
+    std::vector<uint64_t> mFloatLutEvictions;
     uint64_t mTextureBytes = 0;
     uint64_t mLutBytes = 0;
+    uint64_t mFloatLutBytes = 0;
     uint64_t mFrame = 0;
     uint64_t mBudgetBytes = 0;
     bool mBeginFrameInvalidate = false;
@@ -998,6 +1014,7 @@ class PicaResources {
         uint32_t SentBytes = 0U;
         uint32_t BoundSize = 0U;
         uint8_t ReplacementMask = 0U;
+        bool Compact = false;
     };
     static constexpr size_t kFragmentGenFastSlots = 256U;
     std::array<FragmentGenFastEntry, kFragmentGenFastSlots> mFragmentGenFast{};

@@ -910,6 +910,7 @@ struct Sm3dlPicaVulkanDrawOverrides {
     const Sm3dlPicaFragmentUniformState* FragmentUniforms = nullptr;
     const Fast::Renderer3ds::PicaNativeLightBinding* LightBinding = nullptr;
     const Sm3dlPicaViewportState* Viewport = nullptr;
+    const Sm3dlPicaScissorState* Scissor = nullptr;
     const std::array<float, 4>* BlendConstantColor = nullptr;
     const std::vector<Sm3dlPicaVulkanVertexBinding>* VertexBindings = nullptr;
     // The depth-only copy of the draw (PicaDrawView::DepthOnly).
@@ -1082,6 +1083,7 @@ struct Sm3dlPicaVulkanFragmentStructuralStateKey {
     //   bit 25     : RopAlphaTestHandled (v9 Deko3D)
     //   bit 26     : FragmentFastMathV9
     //   bit 27     : Deko3dHwFeaturesEnabled
+    //   bit 28     : FragmentFastMathV10
     uint32_t StateFlags;
     uint32_t Reg080;
     uint32_t Reg08F;

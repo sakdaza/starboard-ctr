@@ -77,6 +77,7 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              Sm3dlPicaShaderBuildPurpose purpose = Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
                                              bool parametric = false,
                                              bool fastMath = false,
-                                             Sm3dlPicaFragmentLightingLiveness liveness = {});
+                                             Sm3dlPicaFragmentLightingLiveness liveness = {},
+                                             bool fastMathV10 = false);
 
 } // namespace Sm3dlNativeGame

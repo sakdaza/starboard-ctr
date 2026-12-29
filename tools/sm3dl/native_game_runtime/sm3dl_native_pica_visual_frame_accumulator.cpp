@@ -49,6 +49,7 @@ bool ViewSm3dlPicaVisualFrame(
         view.VertexUniforms.reset();
         view.FragmentUniforms.reset();
         view.Viewport.reset();
+        view.Scissor.reset();
         view.BlendConstantColor.reset();
         view.LightBinding.reset();
         // Not cleared: without HasVertexBindingOverrides they are ignored,
@@ -90,6 +91,7 @@ bool ViewSm3dlPicaVisualFrameForHudPreview(
         view.VertexUniforms.reset();
         view.FragmentUniforms.reset();
         view.Viewport.reset();
+        view.Scissor.reset();
         view.BlendConstantColor.reset();
         view.LightBinding.reset();
         view.HasVertexBindingOverrides = false;

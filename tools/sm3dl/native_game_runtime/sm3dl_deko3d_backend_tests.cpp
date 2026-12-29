@@ -18,6 +18,7 @@
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
+#include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_opengl_pica_uniform_trim.h"
 
 #include <cstddef>
 #include <array>
@@ -503,19 +504,31 @@ void TestSamplerAndTextureKeys() {
     Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x2U, patched) &&
                 patched[0] == -1.5F && patched[1] == 0.0F && patched[2] == -0.5F && patched[3] == 0.0F,
             "positive guest bias on multi-level replacement must clamp to 0.0 while native slots stay intact");
-    // Slot 0 is multi-level HD replacement (negative -1.5), slot 2 is native (-0.5):
-    // clamps slot 0 to 0.0 while leaving slot 1 (+0.75) and native slot 2 (-0.5) intact.
+    // Slot 0 is multi-level HD replacement (extreme negative -1.5), slot 2 is native (-0.5):
+    // clamps slot 0 to -0.5 while leaving slot 1 (+0.75) and native slot 2 (-0.5) intact.
     Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x1U, patched) &&
-                patched[0] == 0.0F && patched[1] == 0.75F && patched[2] == -0.5F && patched[3] == 0.0F,
-            "ClampPicaReplacementFragmentLodBias must zero negative bias strictly on multi-level HD replacement slots");
-    // All 3 slots are multi-level HD replacements: clamps negative and positive biases to 0.0.
+                patched[0] == -0.5F && patched[1] == 0.75F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias must clamp extreme negative bias (< -0.5) to -0.5 on masked slots");
+    // All 3 slots are multi-level HD replacements: clamps -1.5 -> -0.5, +0.75 -> 0.0, preserves -0.5.
     Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(fragUbo, 0x7U, patched) &&
-                patched[0] == 0.0F && patched[1] == 0.0F && patched[2] == 0.0F && patched[3] == 0.0F,
-            "ClampPicaReplacementFragmentLodBias must zero all masked non-zero slots");
-    // Already-zero replacement slot returns false (no redundant UBO patch).
-    std::vector<uint8_t> zeroBiasUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
-    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(zeroBiasUbo, 0x7U, patched),
-            "ClampPicaReplacementFragmentLodBias returns false when masked slots are already 0.0");
+                patched[0] == -0.5F && patched[1] == 0.0F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias must clamp masked slots to [-0.5, 0.0]");
+    // Already-in-range [-0.5, 0.0] slots (including modest authored negative sharpen) return false.
+    std::vector<uint8_t> inRangeBiasUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+    const std::array<float, 4> inRangeBias{0.0F, -0.102F, -0.5F, 0.0F};
+    std::memcpy(inRangeBiasUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, inRangeBias.data(),
+                sizeof(inRangeBias));
+    Require(!Fast::Deko3d::ClampPicaReplacementFragmentLodBias(inRangeBiasUbo, 0x7U, patched) &&
+                patched[0] == 0.0F && patched[1] == -0.102F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias preserves authored negative sharpen bias in [-0.5, 0.0]");
+    // Clamps +1.25 -> 0.0 and -1.5 -> -0.5 while preserving -0.102 on masked slots.
+    std::vector<uint8_t> mixedBiasUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+    const std::array<float, 4> mixedBias{1.25F, -0.102F, -1.5F, 0.0F};
+    std::memcpy(mixedBiasUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, mixedBias.data(),
+                sizeof(mixedBias));
+    Require(Fast::Deko3d::ClampPicaReplacementFragmentLodBias(mixedBiasUbo, 0x7U, patched) &&
+                patched[0] == 0.0F && patched[1] == -0.102F && patched[2] == -0.5F && patched[3] == 0.0F,
+            "ClampPicaReplacementFragmentLodBias clamps +1.25 -> 0.0, -1.5 -> -0.5, and preserves -0.102");
   }
   // Anisotropic filtering: filtered mipmapped samplers only.
   Require(Fast::Deko3d::PicaSamplerMaxAnisotropy(hdPackMips, Fast::Deko3d::kPicaDefaultMaxAnisotropy) == 8.0F &&
@@ -4855,8 +4868,13 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
     const PicaSamplerKey staticMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 5U, false);
     Require(staticMipOutKey.MinLinear && staticMipOutKey.MagLinear &&
                 staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
-                staticMipOutKey.MaxLevel == 4U && staticMipOutKey.DrsLodBiasQuarters == 0,
-            "static 3D ScaleForce mipmapped sampler uses neutral 0 LOD bias to prevent foliage/brick shimmer");
+                staticMipOutKey.MaxLevel == 4U &&
+                staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
+                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -2,
+            "static 3D ScaleForce mipmapped sampler applies -0.50 (-2 quarters) LOD bias for crisp oblique Mip0");
+    const PicaSamplerKey staticSingleMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 1U, false);
+    Require(staticSingleMipOutKey.Mip == PicaMipFilter::None && staticSingleMipOutKey.DrsLodBiasQuarters == 0,
+            "single-mip static ScaleForce output sampler keeps neutral 0 LOD bias");
 
     const PicaScaleForcePassParams passParams = BuildPicaScaleForcePassParams(1024U, 512U, 4096U, 2048U, true);
     Require(passParams.SrcWidth == 1024.0F && passParams.SrcHeight == 512.0F &&
@@ -8513,6 +8531,324 @@ int main() {
         if (std::getenv("SM3DL_DEKO3D_ETC2") == nullptr && std::getenv("SM3DL_GL_ETC2") == nullptr) {
           Require(Fast::Sm3dl::PicaDeko3dEtc2Enabled() && !Fast::Sm3dl::PicaEtc2UploadEnabled(),
                   "PicaDeko3dEtc2Enabled defaults true while legacy OpenGL PicaEtc2UploadEnabled defaults false");
+        }
+
+        // 4. Wave 23 Pillar 2: RG16F combined Lighting+Fog LUT, fallback slots,
+        //    kShaderStageFlagFloatLut / kShaderStageFlagCompactFragmentUbo, and
+        //    compact v10 fragment UBO (-1,024 B/draw) layout + dedup isolation.
+        {
+          // (a) Dedicated fallback slot invariants (kFallbackIntegerImage == 1U untouched!).
+          Require(kPicaFallbackColorImageSlot == 0U &&
+                      kPicaFallbackIntegerImageSlot == 1U &&
+                      kPicaFallbackFloatLutImageSlot == 2U &&
+                      kPicaReservedImageSlots == 3U,
+                  "fallback slots must preserve integer=1 and add dedicated floatLut=2 with reserved=3");
+          Require(HalfBitsToFloat(static_cast<uint16_t>(kPicaFloatLutIdentityTexel & 0xFFFFU)) == 1.0F &&
+                      HalfBitsToFloat(static_cast<uint16_t>(kPicaFloatLutIdentityTexel >> 16U)) == 0.0F,
+                  "kPicaFloatLutIdentityTexel must decode to (1.0h, 0.0h)");
+
+          // (b) RG16F Lighting + Fog LUT encode/decode accuracy, including steep
+          //     fog slope [-2.001, +2.001] with ZERO clamping!
+          std::vector<uint32_t> lightingEntries(24U * 256U, 0U);
+          auto packPicaLutWord = [](uint32_t val12, uint32_t mag11, bool neg) -> uint32_t {
+            return (val12 & 0xFFFU) | ((mag11 & 0x7FFU) << 12U) | (neg ? 0x800000U : 0U);
+          };
+          lightingEntries[0U] = packPicaLutWord(0U, 0U, false);
+          lightingEntries[1U] = packPicaLutWord(1U, 1U, true);
+          lightingEntries[2U] = packPicaLutWord(2048U, 1024U, false);
+          lightingEntries[3U] = packPicaLutWord(4095U, 2047U, true);
+          lightingEntries[23U * 256U + 255U] = packPicaLutWord(4095U, 2047U, false);
+
+          std::array<float, 256U> fogEntries{};
+          for (size_t i = 0U; i < 128U; ++i) {
+            fogEntries[i * 2U] = static_cast<float>(i) / 127.0F;
+            fogEntries[i * 2U + 1U] = 0.0F;
+          }
+          // Steepest legal PICA fog slopes: -4096/2047 (~-2.000977) and +4095/2047 (~+2.000488).
+          fogEntries[0U] = 1.0F;
+          fogEntries[1U] = -4096.0F / 2047.0F;
+          fogEntries[2U] = 0.0F;
+          fogEntries[3U] = 4095.0F / 2047.0F;
+          // 50% scaled steep fog slope
+          fogEntries[4U] = 0.5F + 0.5F * 0.25F;
+          fogEntries[5U] = (-4096.0F / 2047.0F) * 0.5F;
+          // Entry 127 replicated into cols 128..255
+          fogEntries[127U * 2U] = 0.25F;
+          fogEntries[127U * 2U + 1U] = -1.75F;
+
+          std::vector<uint32_t> rg16f(kPicaFloatLutTexelCount, 0U);
+          EncodePicaFloatLut256x25(lightingEntries, fogEntries, rg16f.data());
+          const auto unpackTexel = [](uint32_t texel) -> std::pair<float, float> {
+            return {HalfBitsToFloat(static_cast<uint16_t>(texel & 0xFFFFU)),
+                    HalfBitsToFloat(static_cast<uint16_t>(texel >> 16U))};
+          };
+          const auto [lv0, ld0] = unpackTexel(rg16f[0U]);
+          const auto [lv1, ld1] = unpackTexel(rg16f[1U]);
+          const auto [lv2, ld2] = unpackTexel(rg16f[2U]);
+          const auto [lv3, ld3] = unpackTexel(rg16f[3U]);
+          const auto [lvEnd, ldEnd] = unpackTexel(rg16f[23U * 256U + 255U]);
+          Require(lv0 == 0.0F && ld0 == 0.0F &&
+                      std::abs(lv1 - (1.0F / 4095.0F)) < 1.0e-5F &&
+                      std::abs(ld1 - (-1.0F / 2047.0F)) < 1.0e-5F &&
+                      std::abs(lv2 - (2048.0F / 4095.0F)) < 5.0e-4F &&
+                      std::abs(ld2 - (1024.0F / 2047.0F)) < 5.0e-4F &&
+                      std::abs(lv3 - 1.0F) < 1.0e-5F && std::abs(ld3 - (-1.0F)) < 1.0e-5F &&
+                      std::abs(lvEnd - 1.0F) < 1.0e-5F && std::abs(ldEnd - 1.0F) < 1.0e-5F,
+                  "RG16F lighting LUT rows 0..23 must decode accurately within FP16 precision");
+
+          const size_t fogBase = kPicaFloatLutFogRow * kPicaFloatLutWidth;
+          const auto [fv0, fd0] = unpackTexel(rg16f[fogBase + 0U]);
+          const auto [fv1, fd1] = unpackTexel(rg16f[fogBase + 1U]);
+          const auto [fv2, fd2] = unpackTexel(rg16f[fogBase + 2U]);
+          const auto [fv127, fd127] = unpackTexel(rg16f[fogBase + 127U]);
+          const auto [fv255, fd255] = unpackTexel(rg16f[fogBase + 255U]);
+          Require(fv0 == 1.0F && fd0 < -1.99F && std::abs(fd0 - (-4096.0F / 2047.0F)) < 2.0e-3F &&
+                      fv1 == 0.0F && fd1 > 1.99F && std::abs(fd1 - (4095.0F / 2047.0F)) < 2.0e-3F &&
+                      std::abs(fv2 - 0.625F) < 1.0e-3F && std::abs(fd2 - (-1.0004885F)) < 2.0e-3F &&
+                      fv127 == 0.25F && fd127 == -1.75F &&
+                      fv255 == fv127 && fd255 == fd127,
+                  "RG16F fog LUT row 24 must preserve steep [-2.001, +2.001] slopes without clamping and replicate col 127");
+
+          // Empty lighting / empty fog fills identity (1.0h, 0.0h) cleanly.
+          std::vector<uint32_t> emptyRg16f(kPicaFloatLutTexelCount, 0U);
+          EncodePicaFloatLut256x25({}, {}, emptyRg16f.data());
+          Require(emptyRg16f[0U] == kPicaFloatLutIdentityTexel &&
+                      emptyRg16f[fogBase] == kPicaFloatLutIdentityTexel &&
+                      emptyRg16f[kPicaFloatLutTexelCount - 1U] == kPicaFloatLutIdentityTexel,
+                  "empty lighting/fog inputs must encode identity (1.0h, 0.0h)");
+
+          // Cache key distinguishes valid all-zero fog (100% fog) from absent fog.
+          const uint64_t kZeroFog = ComputePicaFloatLutCacheKey(0x1234ULL, true, 0ULL, true);
+          const uint64_t kNoFog = ComputePicaFloatLutCacheKey(0x1234ULL, true, 0ULL, false);
+          const uint64_t kUnlitFog = ComputePicaFloatLutCacheKey(0ULL, false, 0x5678ULL, true);
+          Require(kZeroFog != kNoFog && kZeroFog != kUnlitFog && kNoFog != kUnlitFog,
+                  "float LUT cache key must distinguish all-zero fog from absent fog and unlit fog");
+
+          // (c) kShaderStageFlagFloatLut & kShaderStageFlagCompactFragmentUbo detection.
+          const std::string_view kLegacyFrag =
+              "layout(set=0,binding=4,std140) uniform PicaFragmentUniforms {\n"
+              "    vec4 tev_constants[6];\n"
+              "    vec4 fog_lut[64];\n"
+              "    vec4 texture_lod_bias;\n"
+              "    vec4 lighting_global_ambient;\n"
+              "} fragment_uniforms;\n"
+              "layout(set=0,binding=13) uniform usampler2D pica_lighting_lut;\n"
+              "void main() { vec4 x = fragment_uniforms.lighting_global_ambient; }\n";
+          const std::string_view kV10LitFrag =
+              "layout(set=0,binding=4,std140) uniform PicaFragmentUniforms {\n"
+              "    vec4 tev_constants[6];\n"
+              "    vec4 texture_lod_bias;\n"
+              "    vec4 lighting_global_ambient;\n"
+              "} fragment_uniforms;\n"
+              "layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;\n"
+              "void main() { vec4 x = fragment_uniforms.lighting_global_ambient; }\n";
+          const std::string_view kV10UnlitFrag =
+              "layout(set=0,binding=4,std140) uniform PicaFragmentUniforms {\n"
+              "    vec4 tev_constants[6];\n"
+              "    vec4 texture_lod_bias;\n"
+              "} fragment_uniforms;\n"
+              "void main() { float b = fragment_uniforms.texture_lod_bias[0]; }\n";
+          const uint8_t legacyFlags = ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, kLegacyFrag);
+          const uint8_t v10LitFlags = ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, kV10LitFrag);
+          const uint8_t v10UnlitFlags = ComputeCanonicalShaderStageFlags(ShaderStage::Fragment, kV10UnlitFrag);
+          Require((legacyFlags & (kShaderStageFlagFloatLut | kShaderStageFlagCompactFragmentUbo)) == 0U,
+                  "legacy usampler2D + fog_lut[64] shader must clear FloatLut and CompactFragmentUbo flags");
+          Require((v10LitFlags & kShaderStageFlagFloatLut) != 0U &&
+                      (v10LitFlags & kShaderStageFlagCompactFragmentUbo) != 0U,
+                  "v10 sampler2D + compact UBO shader must set both FloatLut and CompactFragmentUbo flags");
+          Require((v10UnlitFlags & kShaderStageFlagFloatLut) == 0U &&
+                      (v10UnlitFlags & kShaderStageFlagCompactFragmentUbo) != 0U,
+                  "v10 unlit unfogged shader must set CompactFragmentUbo and clear FloatLut");
+
+          // (d) ShaderStateMapCache v9 vs v10 dialect isolation and flag round-trip.
+          Require(EncodeShaderStateHeaderDialectFlags(true, true, true, false) == 7U &&
+                      EncodeShaderStateHeaderDialectFlags(true, true, true, true) == 15U,
+                  "EncodeShaderStateHeaderDialectFlags must allocate bit 3 for fastMathV10");
+          {
+            ShaderStateMapCache v10Map;
+            const uint16_t v10Dialect = kShaderDialectFastMath | kShaderDialectFastMathV8 |
+                                        kShaderDialectFastMathV9 | kShaderDialectFastMathV10;
+            Require(v10Map.Insert(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v10Dialect,
+                                  0x1010101010101010ULL, 1072U, v10LitFlags),
+                    "insert v10 entry into ShaderStateMapCache");
+            const auto blob = v10Map.Serialize("uam-v10-test", true, true, 1668U, true, true);
+            ShaderStateMapCache wrongV9;
+            Require(!wrongV9.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, false),
+                    "v10 state map must not load into a v9 session");
+            ShaderStateMapCache loadedV10;
+            uint64_t outKey = 0U;
+            uint32_t outUsed = 0U;
+            uint8_t outFlags = 0U;
+            Require(loadedV10.Deserialize(blob, "uam-v10-test", true, true, 1668U, true, false, nullptr, true) &&
+                        loadedV10.Find(ShaderStage::Fragment, 0xCAFEBABE12345678ULL, v10Dialect, outKey, outUsed,
+                                       outFlags) &&
+                        outKey == 0x1010101010101010ULL && outUsed == 1072U && outFlags == v10LitFlags,
+                    "v10 state map must round-trip compact used bytes and FloatLut|CompactFragmentUbo flags");
+          }
+
+          // (e) Compact v10 fragment UBO layout size (-1,024 B) & packing/dedup compatibility.
+          Require(Fast::PicaGlUniformTrim::FragmentUsedBytes(kLegacyFrag) == 2096U &&
+                      Fast::PicaGlUniformTrim::FragmentUsedBytesCompact(kV10LitFrag) == 1072U &&
+                      Fast::PicaGlUniformTrim::FragmentUsedBytes(kLegacyFrag) -
+                              Fast::PicaGlUniformTrim::FragmentUsedBytesCompact(kV10LitFrag) ==
+                          1024U,
+                  "compact v10 lit fragment UBO must shrink by exactly 1,024 B (2096 -> 1072)");
+          Require(Fast::PicaGlUniformTrim::FragmentUsedBytesCompact(kV10UnlitFrag) == 160U &&
+                      Fast::PicaGlUniformTrim::FragmentUsedBytes(
+                          "void main() { float b = fragment_uniforms.texture_lod_bias[0]; }") == 1184U,
+                  "compact v10 textured unlit fragment UBO must shrink by exactly 1,024 B (1184 -> 160)");
+          Require(Fast::PicaGlUniformTrim::FragmentUsedBytesCompact(
+                      "void main() { float s = fragment_uniforms.shadow_bias_linear; }") == 1088U &&
+                      Fast::PicaGlUniformTrim::FragmentUsedBytes(
+                          "void main() { float s = fragment_uniforms.shadow_bias_linear; }") == 2112U,
+                  "compact v10 max fragment UBO must shrink by exactly 1,024 B (2112 -> 1088)");
+
+          std::vector<uint8_t> legacyBlock(Fast::Sm3dl::kPicaPackedFragmentUniformSize, 0U);
+          for (size_t i = 0U; i < 144U; ++i) {
+            legacyBlock[i] = static_cast<uint8_t>((i * 7U + 3U) & 0xFFU);
+          }
+          // Poison the 1,024-byte fog_lut hole [144..1168) to prove it is skipped.
+          std::memset(legacyBlock.data() + 144U, 0xEE, 1024U);
+          const std::array<float, 4> origLod{-1.5F, 2.0F, -0.5F, 0.0F};
+          std::memcpy(legacyBlock.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
+                      origLod.data(), sizeof(origLod));
+          for (size_t i = 1184U; i < 2112U; ++i) {
+            legacyBlock[i] = static_cast<uint8_t>((i * 13U + 5U) & 0xFFU);
+          }
+          std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> compactBlock{};
+          const std::array<float, 4> clampedLod{0.0F, 2.0F, 0.0F, 0.0F};
+          const size_t packedBytes = PackCompactPicaFragmentUniforms(
+              legacyBlock, compactBlock.data(), compactBlock.size(), &clampedLod);
+          Require(packedBytes == 1088U &&
+                      std::memcmp(compactBlock.data(), legacyBlock.data(), 144U) == 0 &&
+                      std::memcmp(compactBlock.data() + 144U, clampedLod.data(), sizeof(clampedLod)) == 0 &&
+                      std::memcmp(compactBlock.data() + 160U, legacyBlock.data() + 1184U, 2112U - 1184U) == 0,
+                  "PackCompactPicaFragmentUniforms must pack [0..144) + clamped lod + [1184..2112) cleanly");
+
+          // Dedup cache never aliases legacy (6112 B) and compact (1088 B) blocks.
+          PicaUniformDedupCache<64U, 2560U, 6144U> dedup;
+          dedup.Remember(1U, 0x10000ULL, 256U, Fast::Sm3dl::kPicaPackedFragmentUniformSize,
+                         legacyBlock, 144U, true, nullptr, false);
+          const auto compactMiss = dedup.Find(1U, UINT64_MAX, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize,
+                                              compactBlock, 144U, 256U, true, false);
+          Require(!compactMiss.Found,
+                  "compact fragment UBO must never alias legacy fragment UBO in dedup cache");
+          dedup.Remember(1U, 0x20000ULL, 256U, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize,
+                         compactBlock, 144U, true, nullptr, false);
+          const auto compactHit = dedup.Find(1U, UINT64_MAX, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize,
+                                             compactBlock, 144U, 256U, true, false);
+          const auto legacyHit = dedup.Find(1U, UINT64_MAX, Fast::Sm3dl::kPicaPackedFragmentUniformSize,
+                                            legacyBlock, 144U, 256U, true, false);
+          Require(compactHit.Found && compactHit.Address == 0x20000ULL &&
+                      legacyHit.Found && legacyHit.Address == 0x10000ULL,
+                  "legacy and compact fragment UBOs must coexist independently in dedup cache");
+        }
+
+        // Wave 23: Skip GPU xBRZ ScaleForce on small soft translucent VFX and
+        // tiny AlphaTest dissolve heightmaps, plus oblique mip sharpness polish.
+        {
+          using Fast::Deko3d::ClampPicaReplacementFragmentLodBias;
+          using Fast::Deko3d::MakePicaTextureKey;
+          using Fast::Deko3d::MakeScaleForceOutputSamplerKey;
+          using Fast::Deko3d::PackPicaTextureKeyMode;
+          using Fast::Deko3d::ShouldGpuScaleForceTexture;
+          using Fast::Deko3d::kScaleForceDynamicAtlasLodBiasQuarters;
+          using Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters;
+
+          // (a) Soft translucent VFX (<=128x128 with min axis <=64) skipped when unreplaced.
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+                                              false, /*isSoftTranslucentVfx=*/true, /*isAlphaTestDissolve=*/false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 16U, false, 0U, 0U, false, 7U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 128U, false, 0U, 0U, false, 12U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false),
+                  "soft translucent VFX (64x32, 32x16, 32x32, 64x64, 128x64, 64x128) skip GPU ScaleForce");
+
+          // Opaque world textures, larger translucent sheets, 1.0x pack replacements,
+          // and 2D UI artwork stay eligible / untouched.
+          Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+                                             false, /*isSoftTranslucentVfx=*/false, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 16U, false, 0U, 0U, false, 7U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/false, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 128U, 128U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 256U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 256U, 256U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, /*hasReplacement=*/true, 64U, 32U,
+                                                 false, 12U, false, 1U, false, /*isSoftTranslucentVfx=*/true, false) &&
+                      ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U,
+                                                 /*allowLargeUnreplaced2d=*/true, 12U, false, 1U, false, true, true),
+                  "opaque 64x32, large translucent (>=128x128 / 256x256), 1.0x pack replacements, and 2D UI stay eligible");
+
+          // (b) Tiny AlphaTest dissolve heightmaps (min axis <= 32) skipped when unreplaced;
+          // >= 64x64 alpha-cutout foliage/fences and opaque 32x64 stay eligible.
+          Require(!ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                              false, false, /*isAlphaTestDissolve=*/true) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 13U, false, 1U,
+                                                  false, false, /*isAlphaTestDissolve=*/true) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 13U, false, 1U,
+                                                  false, false, /*isAlphaTestDissolve=*/true) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 16U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                  false, false, /*isAlphaTestDissolve=*/true),
+                  "tiny AlphaTest dissolve heightmaps (32x64, 64x32, 32x32, 16x64) skip GPU ScaleForce");
+          Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                             false, false, /*isAlphaTestDissolve=*/true) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, false, /*isAlphaTestDissolve=*/true) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 13U, false, 1U,
+                                                 false, false, /*isAlphaTestDissolve=*/false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, /*hasReplacement=*/true, 32U, 64U,
+                                                 false, 13U, false, 1U, false, false, /*isAlphaTestDissolve=*/true),
+                  "64x64+ AlphaTest foliage/fences, non-AlphaTest 32x64, and 1.0x pack replacements stay eligible");
+
+          // (c) Excluded VFX texture key (mode 0) never aliases ScaleForce L1 key (mode 3).
+          Fast::Renderer3ds::PicaTextureView vfxTex{};
+          vfxTex.PhysicalAddress = 0x18200000U;
+          vfxTex.Width = 64U;
+          vfxTex.Height = 32U;
+          vfxTex.NativeFormat = 13U;
+          vfxTex.MinLinear = true;
+          vfxTex.MagLinear = true;
+          const auto vfxNativeKey = MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(0U, 0));
+          const auto vfxScaleForceKey = MakePicaTextureKey(vfxTex, 0xABCD1234ULL, PackPicaTextureKeyMode(3U, 0));
+          Require(!(vfxNativeKey == vfxScaleForceKey),
+                  "excluded VFX native PicaTextureKey (mode 0) must not alias GPU ScaleForce L1 entry (mode 3)");
+
+          // (d) ClampPicaReplacementFragmentLodBias preserves [-0.5, 0.0], clamps +1.25 -> 0.0 and -1.5 -> -0.5.
+          std::vector<uint8_t> lodUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
+          const std::array<float, 4> inBias{1.25F, -0.102F, -1.5F, 0.0F};
+          std::memcpy(lodUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, inBias.data(),
+                      sizeof(inBias));
+          std::array<float, 4> outBias{};
+          Require(ClampPicaReplacementFragmentLodBias(lodUbo, 0x7U, outBias) &&
+                      outBias[0] == 0.0F && outBias[1] == -0.102F && outBias[2] == -0.5F && outBias[3] == 0.0F,
+                  "Wave 23 ClampPicaReplacementFragmentLodBias clamps +1.25 -> 0.0, -1.5 -> -0.5, keeps -0.102");
+          Require(!ClampPicaReplacementFragmentLodBias(lodUbo, 0x2U, outBias) && outBias[1] == -0.102F,
+                  "Wave 23 ClampPicaReplacementFragmentLodBias returns false when masked slot is already in [-0.5, 0.0]");
+
+          // (e) MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world targets.
+          Fast::Renderer3ds::PicaTextureView floorTex{};
+          floorTex.Width = 128U;
+          floorTex.Height = 128U;
+          floorTex.NativeFormat = 12U;
+          floorTex.NativeWrapS = 2U;
+          floorTex.NativeWrapT = 2U;
+          const auto staticFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false);
+          const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
+          const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
+          Require(staticFloorKey.DrsLodBiasQuarters == -2 &&
+                      staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
+                      dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
+                      singleMipKey.DrsLodBiasQuarters == 0,
+                  "MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world textures");
         }
       }
     }

@@ -473,6 +473,7 @@ struct PackedUniformScratch {
     bool HasTemporalVertexProgram = false;
     bool HasUberFragmentShader = false;
     bool HasLightingLut = false;
+    bool HasFogLut = false;
     bool HasFullViewFields = false;
     bool InUse = false;
 
@@ -588,6 +589,8 @@ bool WithSm3dlPicaVulkanDrawView(
     const bool needFragmentUniforms = fragmentState && !plainDepthOnly;
     std::span<const uint8_t> fragmentUniforms;
     uint64_t fragmentUniformGeneration = 0U;
+    uint64_t fogLutIdentity = 0U;
+    bool hasFogLut = false;
     if (needFragmentUniforms) {
         const PackedViewportFogBlock vf{
             viewport.DepthRange, viewport.NearPlane,
@@ -740,6 +743,8 @@ bool WithSm3dlPicaVulkanDrawView(
             fragmentUniforms = std::span<const uint8_t>(
                 fragmentPtr, Fast::Sm3dl::kPicaPackedFragmentUniformSize);
         }
+        fogLutIdentity = fogId;
+        hasFogLut = true;
     }
     if (timing != nullptr) {
         const auto now = Clock::now();
@@ -1303,6 +1308,22 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.LightingLut = {};
         scratch.HasLightingLut = false;
     }
+    if (hasFogLut &&
+        fragmentUniforms.size() >=
+            Fast::Sm3dl::kPicaPackedFragmentFogLutOffset +
+                Fast::Renderer3ds::kPicaFogLutFloatCount * sizeof(float)) {
+        draw.FogLut.Entries = std::span<const float>(
+            reinterpret_cast<const float*>(
+                fragmentUniforms.data() +
+                Fast::Sm3dl::kPicaPackedFragmentFogLutOffset),
+            Fast::Renderer3ds::kPicaFogLutFloatCount);
+        draw.FogLut.Identity = fogLutIdentity;
+        draw.FogLut.IdentityAvailable = true;
+        scratch.HasFogLut = true;
+    } else if (scratch.HasFogLut) {
+        draw.FogLut = {};
+        scratch.HasFogLut = false;
+    }
     draw.Topology = SameValueEnum<Sm3dl::Renderer::PicaTopology>(
         plan.State.Topology);
     draw.CullMode = SameValueEnum<Sm3dl::Renderer::NativeCullMode>(
@@ -1333,11 +1354,15 @@ bool WithSm3dlPicaVulkanDrawView(
         plan.State.Framebuffer.DepthPhysicalAddress;
     draw.FramebufferColorFormat = plan.State.Framebuffer.ColorFormat;
     draw.FramebufferDepthFormat = plan.State.Framebuffer.DepthFormat;
-    draw.ScissorMode = static_cast<uint8_t>(plan.State.Scissor.Mode);
-    draw.ScissorX1 = plan.State.Scissor.X1;
-    draw.ScissorY1 = plan.State.Scissor.Y1;
-    draw.ScissorX2 = plan.State.Scissor.X2;
-    draw.ScissorY2 = plan.State.Scissor.Y2;
+    const Sm3dlPicaScissorState& scissor =
+        (overrides != nullptr && overrides->Scissor != nullptr)
+            ? *overrides->Scissor
+            : plan.State.Scissor;
+    draw.ScissorMode = static_cast<uint8_t>(scissor.Mode);
+    draw.ScissorX1 = scissor.X1;
+    draw.ScissorY1 = scissor.Y1;
+    draw.ScissorX2 = scissor.X2;
+    draw.ScissorY2 = scissor.Y2;
     draw.ColorWriteMask = plan.State.OutputMerger.ColorWriteMask;
     draw.FragmentOperationMode =
         plan.State.OutputMerger.FragmentOperationMode;

@@ -19,9 +19,10 @@
 
 namespace Sm3dlNativeGame {
 
-inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 9U;
+inline constexpr uint32_t kSwitchShaderPrecompileRecipeVersion = 10U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV8RecipeVersion = 8U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastV9RecipeVersion = 9U;
+inline constexpr uint32_t kSwitchShaderPrecompileFastV10RecipeVersion = 10U;
 // Minimum recipe version accepted without forcing a blocking boot recompile on
 // existing installations. Keeping this at 2U guarantees users updating from
 // earlier releases (e.g. recipe=2, recipe=6, or recipe=8 packs) boot
@@ -50,9 +51,9 @@ struct PrecompileBootBudget {
     bool fastMath,
     bool forceFastV8Upgrade = false) noexcept {
     if (fastMath && forceFastV8Upgrade) {
-        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV9RecipeVersion
+        return titleMinCompatibleRecipeVersion > kSwitchShaderPrecompileFastV10RecipeVersion
                    ? titleMinCompatibleRecipeVersion
-                   : kSwitchShaderPrecompileFastV9RecipeVersion;
+                   : kSwitchShaderPrecompileFastV10RecipeVersion;
     }
     if (titleMinCompatibleRecipeVersion != 0U) {
         return titleMinCompatibleRecipeVersion;
@@ -106,6 +107,32 @@ struct PrecompileBootBudget {
     }
     if (hasValidExistingPack &&
         existingStampRecipeVersion < kSwitchShaderPrecompileFastV9RecipeVersion) {
+        return false;
+    }
+    return true;
+}
+
+// Selects whether runtime fast-math fragment codegen enables Wave 23 v10
+// optimizations (pre-decoded RG16F lighting+fog LUT, compact -1,024 B fragment
+// UBO, and CPU-normalized directional lights). Existing recipe 2..9 packs stay
+// on their matching v7/v8/v9 dialect until the silent Core-1 background
+// upgrader swaps in the verified recipe=10 pack.
+[[nodiscard]] constexpr bool ResolveFastMathV10Mode(
+    bool fastMath,
+    bool hasValidExistingPack,
+    uint32_t existingStampRecipeVersion,
+    FastMathV8Override overrideMode = FastMathV8Override::Auto) noexcept {
+    if (!fastMath) {
+        return false;
+    }
+    if (overrideMode == FastMathV8Override::ForceV8) {
+        return true;
+    }
+    if (overrideMode == FastMathV8Override::ForceLegacyV7) {
+        return false;
+    }
+    if (hasValidExistingPack &&
+        existingStampRecipeVersion < kSwitchShaderPrecompileFastV10RecipeVersion) {
         return false;
     }
     return true;

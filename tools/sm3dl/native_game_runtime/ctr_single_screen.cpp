@@ -3006,13 +3006,14 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
             if (mWideFactor > 1.0F && !placement.WideStretch) {
                 presentedShift = placement.WideSide * (mWideFactor - 1.0F) * kCtrUpperScreenWidth * 0.5F;
             }
-            const float baseTop = element.Bounds.Top - 2.0F;
-            const float baseBottom = element.Bounds.Bottom + 2.0F;
+            const float baseTop = element.Bounds.Top - 3.0F;
+            const float baseBottom = element.Bounds.Bottom + 3.0F;
             // Map lower-screen clip bounds directly through the moved upper-screen
             // viewport and clamp only at the upper-screen target edges (0..239 x 0..399),
             // never at lower-screen y=0: when a medal pulses upward past lower y=0,
             // it still sits ~20 px below the top of the upper screen and stays unclipped.
-            const auto toMovedTargetClip = [&](float clipL, float clipT, float clipR, float clipB) noexcept {
+            const auto toMovedTargetClip = [&](float clipL, float clipT, float clipR, float clipB,
+                                               bool roundInnerLeft, bool roundInnerRight) noexcept {
                 Sm3dlPicaScissorState moved{};
                 if (!(viewport.HalfWidth > 0.0F) || !(viewport.HalfHeight > 0.0F)) {
                     return moved;
@@ -3031,8 +3032,12 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
                 }
                 const float x1 = std::clamp(std::floor(left), 0.0F, kMaxX);
                 const float x2 = std::clamp(std::ceil(right) - 1.0F, 0.0F, kMaxX);
-                const float y1 = std::clamp(std::floor(top), 0.0F, kMaxY);
-                const float y2 = std::clamp(std::ceil(bottom) - 1.0F, 0.0F, kMaxY);
+                // On an inner neighbor seam of a pulsing medal, round to nearest
+                // upper-screen pixel instead of outward floor/ceil so a +1 upper-px
+                // quantization jump can never uncover the neighbor medal's scaled outline.
+                const float y1 = std::clamp(roundInnerRight ? std::round(top) : std::floor(top), 0.0F, kMaxY);
+                const float y2 =
+                    std::clamp((roundInnerLeft ? std::round(bottom) : std::ceil(bottom)) - 1.0F, 0.0F, kMaxY);
                 if (x2 < x1 || y2 < y1) {
                     return moved;
                 }
@@ -3048,11 +3053,22 @@ bool CtrSingleScreenComposer::HandleLowerDraw(const DrawView& draw, bool compose
                 const float p = pulsing ? slotScale[s] : 1.0F;
                 const float mx = slot.CenterX;
                 const float my = slot.CenterY;
-                const float clipL = pulsing ? (mx + (slot.ClipLeft - mx) * p) : slot.ClipLeft;
-                const float clipR = pulsing ? (mx + (slot.ClipRight - mx) * p) : slot.ClipRight;
+                // Medal glyphs have pitch 30.0 and disc+outline radius ~13.0 in
+                // 320x240 lower coords (neighbor outline starts at ~16.1 from mx).
+                // Tightening pulsing inner seams to 14.3 keeps >0.25 upper-px
+                // clearance outside the pulsing medal and >0.53 upper-px clearance
+                // away from the adjacent medal's scaled outline across all scales.
+                constexpr float kPulsingInnerHalfWidth = 14.3F;
+                const bool hasLeftNeighbor = s > 0U;
+                const bool hasRightNeighbor = static_cast<uint8_t>(s + 1U) < slots.Count;
+                const float baseClipL = (pulsing && hasLeftNeighbor) ? (mx - kPulsingInnerHalfWidth) : slot.ClipLeft;
+                const float baseClipR = (pulsing && hasRightNeighbor) ? (mx + kPulsingInnerHalfWidth) : slot.ClipRight;
+                const float clipL = pulsing ? (mx + (baseClipL - mx) * p) : baseClipL;
+                const float clipR = pulsing ? (mx + (baseClipR - mx) * p) : baseClipR;
                 const float clipT = pulsing ? (my + (baseTop - my) * p) : baseTop;
                 const float clipB = pulsing ? (my + (baseBottom - my) * p) : baseBottom;
-                const Sm3dlPicaScissorState movedClip = toMovedTargetClip(clipL, clipT, clipR, clipB);
+                const Sm3dlPicaScissorState movedClip = toMovedTargetClip(
+                    clipL, clipT, clipR, clipB, pulsing && hasLeftNeighbor, pulsing && hasRightNeighbor);
                 if (movedClip.Mode != Sm3dlPicaScissorMode::Include) {
                     return true;
                 }

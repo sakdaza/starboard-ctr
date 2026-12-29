@@ -230,11 +230,17 @@ inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
     return key;
 }
 
-// Clamps non-zero guest fragment_uniforms.texture_lod_bias[slot] lanes (both
-// negative sharpen and positive blur authored for low-res native 3DS textures)
-// to 0.0F for texture slots (bits 0..2) bound to multi-level HD pack
-// replacements. Native 3DS textures (bit == 0) remain untouched. Returns true
-// iff any lane changed and writes the 4 resulting float lanes to patchedOut.
+// Minimum preserved guest negative LOD bias on multi-level HD pack / ScaleForce
+// textures so modest game-authored sharpen biases (e.g. -0.102 on lava) remain
+// intact while extreme negative values cannot cause Nyquist shimmer.
+inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
+
+// Clamps positive blur (> 0.0F -> 0.0F) and extreme negative sharpen (< -0.5F
+// -> -0.5F) guest fragment_uniforms.texture_lod_bias[slot] lanes for texture
+// slots (bits 0..2) bound to multi-level HD pack or ScaleForce textures, while
+// preserving modest authored negative sharpen bias in [-0.5F, 0.0F]. Native 3DS
+// textures (bit == 0) remain untouched. Returns true iff any lane changed and
+// writes the 4 resulting float lanes to patchedOut.
 [[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
     std::span<const uint8_t> fragmentUniformBytes, uint8_t multiLevelReplacementMask,
     std::array<float, 4>& patchedOut) noexcept {
@@ -248,8 +254,14 @@ inline constexpr int8_t kPicaAlphaAtlasMipLodBiasQuarters = -3;
     std::memcpy(patchedOut.data(), fragmentUniformBytes.data() + kOffset, sizeof(patchedOut));
     bool changed = false;
     for (size_t slot = 0U; slot < 3U; ++slot) {
-        if ((multiLevelReplacementMask & (1U << slot)) != 0U && patchedOut[slot] != 0.0F) {
+        if ((multiLevelReplacementMask & (1U << slot)) == 0U) {
+            continue;
+        }
+        if (patchedOut[slot] > 0.0F) {
             patchedOut[slot] = 0.0F;
+            changed = true;
+        } else if (patchedOut[slot] < kPicaReplacementMinFragmentLodBias) {
+            patchedOut[slot] = kPicaReplacementMinFragmentLodBias;
             changed = true;
         }
     }
@@ -4015,6 +4027,12 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 //   non-dynamic) non-font color textures that fall into fallback 2D-UI
 //   classification (e.g. depthless background layers that the CPU UI upscaler
 //   skips) remain eligible for ScaleForce rather than falling back to blurry 1x.
+// - Excludes unreplaced small soft translucent VFX billboards/clouds/fog
+//   (depth-write disabled + blended, <=128x128 with min axis <=64) and tiny
+//   AlphaTest dissolve heightmaps (min axis <=32) so xBRZ + CAS never turns
+//   smooth gradient VFX masks into blocky staircases while keeping >=64x64
+//   alpha-cutout foliage/fences, opaque world textures, 2D UI, and HD packs
+//   untouched.
 [[nodiscard]] constexpr bool ShouldGpuScaleForceTexture(bool enabled, bool is2dUi, bool isRenderTarget,
                                                         uint32_t nativeWidth, uint32_t nativeHeight,
                                                         bool hasReplacement = false, uint32_t replacementWidth = 0U,
@@ -4023,7 +4041,9 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
                                                         uint8_t nativeFormat = 0U,
                                                         bool isDynamic = false,
                                                         uint32_t nativeMipLevels = 1U,
-                                                        bool isBumpMap = false) noexcept {
+                                                        bool isBumpMap = false,
+                                                        bool isSoftTranslucentVfx = false,
+                                                        bool isAlphaTestDissolve = false) noexcept {
     if (isRenderTarget || isBumpMap || IsPicaScaleForceNonColorDataFormat(nativeFormat)) {
         return false;
     }
@@ -4059,6 +4079,13 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     }
     if (hasReplacement) {
         return replacementWidth == nativeWidth && replacementHeight == nativeHeight;
+    }
+    if (isSoftTranslucentVfx && nativeWidth <= 128U && nativeHeight <= 128U &&
+        std::min(nativeWidth, nativeHeight) <= 64U) {
+        return false;
+    }
+    if (isAlphaTestDissolve && std::min(nativeWidth, nativeHeight) <= 32U) {
+        return false;
     }
     return true;
 }
@@ -4127,6 +4154,11 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
 // still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
 inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
+// Moderate negative sampler LOD bias (-0.50) for multi-mip static 3D world
+// ScaleForce textures: with 8x anisotropy on 720p handheld, this keeps sharp
+// xBRZ Mip0 on oblique grazing floor tiles and walls instead of dropping early
+// into 2x2 box-blurred Mip1/2.
+inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -2;
 
 // Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
@@ -4139,8 +4171,8 @@ inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
                                                                       bool dynamicAtlasLodBias = true) noexcept {
     PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
     if (mipLevels > 1U) {
-        key.DrsLodBiasQuarters =
-            dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters : 0;
+        key.DrsLodBiasQuarters = dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters
+                                                     : kScaleForceStaticWorldLodBiasQuarters;
     }
     return key;
 }
@@ -5554,6 +5586,204 @@ struct PicaCopyImagePoolMeta {
     (void)allowMissingSourceAfterReset;
     (void)hasPreservedDisplay;
     return false;
+}
+
+// ---- Wave 23 v10 RG16F combined Lighting+Fog LUT & compact fragment UBO ----
+
+// Fixed Deko3D image descriptor slots:
+//   0: fallback color RGBA8 1x1 white
+//   1: fallback integer R32UI 1x1 0xFFFFFFFF (Shadow2D & legacy usampler2D LUT)
+//   2: fallback float LUT RG16F 1x1 (1.0h, 0.0h) (v10 sampler2D LUT)
+inline constexpr uint32_t kPicaFallbackColorImageSlot = 0U;
+inline constexpr uint32_t kPicaFallbackIntegerImageSlot = 1U;
+inline constexpr uint32_t kPicaFallbackFloatLutImageSlot = 2U;
+inline constexpr uint32_t kPicaReservedImageSlots = 3U;
+
+inline constexpr uint32_t kPicaFloatLutWidth = 256U;
+inline constexpr uint32_t kPicaFloatLutLightingRows = 24U;
+inline constexpr uint32_t kPicaFloatLutFogRow = 24U;
+inline constexpr uint32_t kPicaFloatLutHeight = 25U;
+inline constexpr uint32_t kPicaFloatLutTexelCount = kPicaFloatLutWidth * kPicaFloatLutHeight;
+inline constexpr uint32_t kPicaFloatLutByteSize = kPicaFloatLutTexelCount * 4U;
+inline constexpr uint16_t kPicaHalfOneBits = 0x3C00U;
+inline constexpr uint16_t kPicaHalfZeroBits = 0x0000U;
+// Packed RG16F texel (r = 1.0h, g = 0.0h): identity for both lighting and fog.
+inline constexpr uint32_t kPicaFloatLutIdentityTexel =
+    static_cast<uint32_t>(kPicaHalfOneBits) | (static_cast<uint32_t>(kPicaHalfZeroBits) << 16U);
+
+// Exact IEEE-754 binary32 -> binary16 conversion (round to nearest even,
+// non-finite clamped safely so GPU sampling never observes NaN/Inf).
+[[nodiscard]] inline uint16_t FloatToHalfBits(float value) noexcept {
+    if (!std::isfinite(value)) {
+        return 0U;
+    }
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    const __fp16 h = static_cast<__fp16>(std::clamp(value, -65504.0F, 65504.0F));
+    uint16_t bits = 0U;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+#else
+    uint32_t f = 0U;
+    std::memcpy(&f, &value, sizeof(f));
+    const uint32_t sign = (f >> 16U) & 0x8000U;
+    const uint32_t exp = (f >> 23U) & 0xFFU;
+    const uint32_t frac = f & 0x007FFFFFU;
+    const int32_t halfExp = static_cast<int32_t>(exp) - 127 + 15;
+    if (halfExp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7BFFU);
+    }
+    if (halfExp <= 0) {
+        if (halfExp < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        const uint32_t mant = frac | 0x00800000U;
+        const uint32_t shift = static_cast<uint32_t>(14 - halfExp);
+        const uint32_t roundBit = uint32_t{1U} << (shift - 1U);
+        const uint32_t sticky = mant & (roundBit - 1U);
+        uint32_t halfMant = mant >> shift;
+        if ((mant & roundBit) != 0U && (sticky != 0U || (halfMant & 1U) != 0U)) {
+            ++halfMant;
+        }
+        return static_cast<uint16_t>(sign | halfMant);
+    }
+    uint32_t halfMant = frac >> 13U;
+    const uint32_t rem = frac & 0x1FFFU;
+    if (rem > 0x1000U || (rem == 0x1000U && (halfMant & 1U) != 0U)) {
+        ++halfMant;
+        if (halfMant == 0x400U) {
+            halfMant = 0U;
+            if (halfExp + 1 >= 31) {
+                return static_cast<uint16_t>(sign | 0x7BFFU);
+            }
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(halfExp + 1) << 10U));
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(halfExp) << 10U) | halfMant);
+#endif
+}
+
+[[nodiscard]] inline float HalfBitsToFloat(uint16_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000U) << 16U;
+    const uint32_t exp = (bits >> 10U) & 0x1FU;
+    const uint32_t mant = bits & 0x03FFU;
+    uint32_t outBits = 0U;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            outBits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400U) == 0U) {
+                m <<= 1U;
+                --e;
+            }
+            m &= 0x03FFU;
+            outBits = sign | (static_cast<uint32_t>(e + 127) << 23U) | (m << 13U);
+        }
+    } else if (exp == 0x1FU) {
+        outBits = sign | 0x7F800000U | (mant << 13U);
+    } else {
+        outBits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+    }
+    float out = 0.0F;
+    std::memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
+
+[[nodiscard]] inline uint32_t PackRg16FloatTexel(float r, float g) noexcept {
+    return static_cast<uint32_t>(FloatToHalfBits(r)) |
+           (static_cast<uint32_t>(FloatToHalfBits(g)) << 16U);
+}
+
+[[nodiscard]] constexpr uint64_t ComputePicaFloatLutCacheKey(uint64_t lightingHash, bool lightingValid,
+                                                             uint64_t fogIdentity, bool fogValid) noexcept {
+    const uint64_t tag = (lightingValid ? 1ULL : 0ULL) | (fogValid ? 2ULL : 0ULL);
+    uint64_t h = (lightingValid ? lightingHash : 0ULL) ^
+                 ((fogValid ? fogIdentity : 0ULL) * 0x9E3779B97F4A7C15ULL) ^
+                 (tag * 0xBF58476D1CE4E5B9ULL);
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31U;
+    return h == 0ULL ? 1ULL : h;
+}
+
+// Encodes the combined 256x25 RG16F LUT texture sequentially into dstRg16f
+// (6,400 uint32_t texels, write-only so write-combined staging buffers never
+// stall on readbacks):
+//   Rows 0..23: 24 PICA lighting LUT tables x 256 entries, pre-decoded to (value, diff)
+//               (or identity (1.0h, 0.0h) when lightingEntries is empty).
+//   Row 24:     128 PICA fog LUT entries at cols 0..127 (replicated entry 127
+//               at cols 128..255), holding [0, 1] value and [-2.001, +2.001]
+//               slope with zero clamping (or identity (1.0h, 0.0h) when empty).
+inline void EncodePicaFloatLut256x25(std::span<const uint32_t> lightingEntries,
+                                     std::span<const float> fogEntries,
+                                     uint32_t* dstRg16f) noexcept {
+    if (dstRg16f == nullptr) {
+        return;
+    }
+    constexpr size_t kLightingCount = kPicaFloatLutWidth * kPicaFloatLutLightingRows;
+    if (lightingEntries.size() == kLightingCount) {
+        for (size_t i = 0U; i < kLightingCount; ++i) {
+            const uint32_t raw = lightingEntries[i];
+            const float value = static_cast<float>(raw & 0xFFFU) / 4095.0F;
+            const float mag = static_cast<float>((raw >> 12U) & 0x7FFU) / 2047.0F;
+            const float diff = (raw & 0x800000U) != 0U ? -mag : mag;
+            dstRg16f[i] = PackRg16FloatTexel(value, diff);
+        }
+    } else {
+        for (size_t i = 0U; i < kLightingCount; ++i) {
+            dstRg16f[i] = kPicaFloatLutIdentityTexel;
+        }
+    }
+    uint32_t* fogRow = dstRg16f + kLightingCount;
+    if (fogEntries.size() == 128U * 2U) {
+        uint32_t lastTexel = kPicaFloatLutIdentityTexel;
+        for (size_t col = 0U; col < 128U; ++col) {
+            lastTexel = PackRg16FloatTexel(fogEntries[col * 2U], fogEntries[col * 2U + 1U]);
+            fogRow[col] = lastTexel;
+        }
+        for (size_t col = 128U; col < kPicaFloatLutWidth; ++col) {
+            fogRow[col] = lastTexel;
+        }
+    } else {
+        for (size_t col = 0U; col < kPicaFloatLutWidth; ++col) {
+            fogRow[col] = kPicaFloatLutIdentityTexel;
+        }
+    }
+}
+
+// Compacts a legacy packed PICA fragment uniform block (with fog_lut[64] at
+// [144..1168)) into the v10 compact layout ([0..144) + [1168..1168+tail)),
+// optionally patching multi-level HD pack texture_lod_bias at compact offset 144.
+[[nodiscard]] inline size_t PackCompactPicaFragmentUniforms(
+    std::span<const uint8_t> legacyBytes, uint8_t* dst, size_t copyBytes,
+    const std::array<float, 4>* clampedLodBias = nullptr) noexcept {
+    if (dst == nullptr || copyBytes == 0U) {
+        return 0U;
+    }
+    constexpr size_t kPrefix = Sm3dl::kPicaPackedFragmentCompactPrefixBytes;
+    constexpr size_t kTailSrc = Sm3dl::kPicaPackedFragmentTextureLodBiasOffset;
+    const size_t maxLegacyTail =
+        legacyBytes.size() > kTailSrc
+            ? std::min<size_t>(legacyBytes.size() - kTailSrc,
+                               Sm3dl::kPicaPackedFragmentCompactUniformSize - kPrefix)
+            : 0U;
+    const size_t availCompact = std::min<size_t>(legacyBytes.size(), kPrefix) + maxLegacyTail;
+    const size_t outBytes = std::min<size_t>(copyBytes, availCompact);
+    const size_t prefixCopy = std::min<size_t>(outBytes, kPrefix);
+    if (prefixCopy != 0U) {
+        std::memcpy(dst, legacyBytes.data(), prefixCopy);
+    }
+    if (outBytes > kPrefix) {
+        const size_t tailCopy = outBytes - kPrefix;
+        std::memcpy(dst + kPrefix, legacyBytes.data() + kTailSrc, tailCopy);
+        if (clampedLodBias != nullptr && outBytes >= kPrefix + sizeof(*clampedLodBias)) {
+            std::memcpy(dst + kPrefix, clampedLodBias->data(), sizeof(*clampedLodBias));
+        }
+    }
+    return outBytes;
 }
 
 } // namespace Fast::Deko3d

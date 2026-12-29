@@ -95,6 +95,7 @@ struct PicaDrawView {
     uint32_t VertexCount = 0;
     std::span<const PicaTextureView> Textures;
     PicaLightingLutView LightingLut;
+    PicaFogLutView FogLut;
     PicaTopology Topology = PicaTopology::TriangleList;
     NativeCullMode CullMode = NativeCullMode::KeepAll;
     float ViewportX = 0.0F;

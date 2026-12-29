@@ -427,6 +427,14 @@ struct Scene {
             for (size_t v = 0; v < count; ++v) plan.IndexBytes[v] = static_cast<uint8_t>(v % 250);
             plan.VertexCount = static_cast<uint32_t>(count);
             plan.State.Viewport.HalfWidth = 120.0F + std::sin(t) * 0.5F * static_cast<float>(m % 2);
+            if ((m % 2U) == 0U) {
+                plan.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+                const uint16_t inset = static_cast<uint16_t>(10 + (Frame % 15U) * 2U);
+                plan.State.Scissor.X1 = inset;
+                plan.State.Scissor.Y1 = inset;
+                plan.State.Scissor.X2 = static_cast<uint16_t>(230U - inset);
+                plan.State.Scissor.Y2 = static_cast<uint16_t>(390U - inset);
+            }
             frame.Draws.push_back(std::move(plan));
         }
 
@@ -559,6 +567,13 @@ void CompareSamples(const Sm3dlPicaVisualFrameViewSample& a, const Sm3dlPicaVisu
                                      x.Viewport->CornerX == y.Viewport->CornerX &&
                                      x.Viewport->CornerY == y.Viewport->CornerY)),
                 "viewport differs " + at);
+        Require(x.Scissor.has_value() == y.Scissor.has_value() &&
+                    (!x.Scissor || (x.Scissor->Mode == y.Scissor->Mode &&
+                                    x.Scissor->X1 == y.Scissor->X1 &&
+                                    x.Scissor->Y1 == y.Scissor->Y1 &&
+                                    x.Scissor->X2 == y.Scissor->X2 &&
+                                    x.Scissor->Y2 == y.Scissor->Y2)),
+                "scissor differs " + at);
         Require(x.BlendConstantColor.has_value() == y.BlendConstantColor.has_value() &&
                     (!x.BlendConstantColor || SameBits(*x.BlendConstantColor, *y.BlendConstantColor)),
                 "blend constant differs " + at);

@@ -10012,7 +10012,7 @@ uint64_t PollTestRepeatStarMedalEvent() noexcept {
 void TestStarMedalPulseAndSlots() {
     gSection = "repeat star medal 60 FPS pulse curve, slot geometry, and projection transform";
 
-    // 1. Pulse scale curve edge cases (0 ms, fast 75 ms pop-up to 1.42x, smooth 205 ms settle to 280 ms,
+    // 1. Pulse scale curve edge cases (0 ms, fast 75 ms pop-up to 1.30x, smooth 205 ms settle to 280 ms,
     //    negative, NaN/Inf).
     Require(Near(kStarMedalPulseDurationMs, 280.0F, 1e-6F) &&
                 Near(kStarMedalPulseAttackMs, 75.0F, 1e-6F),
@@ -10031,10 +10031,10 @@ void TestStarMedalPulseAndSlots() {
             "pulse on +Inf must clamp to 1.0");
     Require(Near(ComputeStarMedalPulseScale(bitFloat(0xFF800000U)), 1.0F, 1e-6F),
             "pulse on -Inf must clamp to 1.0");
-    Require(Near(ComputeStarMedalPulseScale(75.0F), 1.42F, 1e-4F), "pulse peak at 75 ms must reach 1.42");
-    Require(ComputeStarMedalPulseScale(30.0F) > 1.15F &&
+    Require(Near(ComputeStarMedalPulseScale(75.0F), 1.30F, 1e-4F), "pulse peak at 75 ms must reach 1.30");
+    Require(ComputeStarMedalPulseScale(30.0F) > 1.12F &&
                 ComputeStarMedalPulseScale(30.0F) < ComputeStarMedalPulseScale(75.0F) &&
-                ComputeStarMedalPulseScale(200.0F) > 1.05F &&
+                ComputeStarMedalPulseScale(200.0F) > 1.03F &&
                 ComputeStarMedalPulseScale(200.0F) < ComputeStarMedalPulseScale(75.0F) &&
                 ComputeStarMedalPulseScale(260.0F) > 1.005F &&
                 ComputeStarMedalPulseScale(260.0F) < ComputeStarMedalPulseScale(200.0F),
@@ -10189,7 +10189,7 @@ void TestStarMedalPulseAndSlots() {
                 kCtrLowerScreenHeight * (pDraw.State.Viewport.HalfWidth / kCtrTargetHalfWidth);
             const uint16_t clampedTopX2 = static_cast<uint16_t>(
                 std::clamp(std::ceil(lowerYZeroTargetX) - 1.0F, 0.0F, kCtrUpperScreenHeight - 1.0F));
-            Require(pRow0 > 1.30F && pRow0 <= 1.421F && Near(pRow0, pRow1, 1e-4F) &&
+            Require(pRow0 > 1.22F && pRow0 <= 1.301F && Near(pRow0, pRow1, 1e-4F) &&
                         Near(pu[4][3], pRow0 + (1.0F - pRow0) * ndcX, 1e-4F) &&
                         Near(pu[5][3], pRow1 + (1.0F - pRow1) * ndcY, 1e-4F) &&
                         pDraw.State.Scissor.Mode == Sm3dlPicaScissorMode::Include &&
@@ -10213,11 +10213,40 @@ void TestStarMedalPulseAndSlots() {
             const float ndcX = 1.0F - 21.5F / 120.0F;
             const float ndcY = 1.0F - 160.0F / 160.0F;
             Require(pulseBatch.Draws.size() == 7U &&
-                        pRow0 > 1.20F && pRow0 <= 1.421F && Near(pRow0, pRow1, 1e-4F) &&
+                        pRow0 > 1.15F && pRow0 <= 1.301F && Near(pRow0, pRow1, 1e-4F) &&
                         Near(pu[4][3], pRow0 + (1.0F - pRow0) * ndcX, 1e-4F) &&
                         Near(pu[5][3], pRow1 + (1.0F - pRow1) * ndcY, 1e-4F) &&
                         pulseBatch.Draws[4].State.Scissor.Mode == Sm3dlPicaScissorMode::Include,
                     "pulsing slot 1 must emit last with exact sub-pixel TransformNextDrawProjectionRows scaling");
+        }
+
+        // Trigger repeat Star Medal on slot 2 (rightmost medal, seq=3) and verify the
+        // inner left scissor boundary strictly contains Medal 3's own rim (radius 13.0)
+        // while strictly excluding Medal 2's scaled right outline (radius 16.09 from 190).
+        composer.Reset();
+        FeedCustomLowerFrame(stream, courseLower, 20U);
+        (void)fixture.Queue->TakePendingBatch();
+        gTestRepeatStarMedalEvent.store((3ULL << 2U) | 2U, std::memory_order_relaxed);
+        FeedCustomLowerFrame(stream, courseLower, 21U);
+        (void)fixture.Queue->TakePendingBatch();
+        for (int step = 0; step < 5; ++step) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+            FeedCustomLowerFrame(stream, courseLower, static_cast<uint32_t>(22 + step));
+            const auto pulseBatch = fixture.Queue->TakePendingBatch();
+            if (pulseBatch.Draws.size() != 7U) {
+                continue;
+            }
+            const auto& pDraw = pulseBatch.Draws[4];
+            const float p = pDraw.Packet.VertexShader.FloatUniforms[4][1] / (-1.0F / 120.0F);
+            const float scaleY = pDraw.State.Viewport.HalfHeight / kCtrLowerTargetHalfHeight;
+            const float ownRimY = static_cast<float>(pDraw.State.Viewport.CornerY) +
+                                  (kCtrLowerScreenWidth - (190.0F - 13.0F * p)) * scaleY;
+            const float neighborOutlineY = static_cast<float>(pDraw.State.Viewport.CornerY) +
+                                           (kCtrLowerScreenWidth - (190.0F - 16.09F * p)) * scaleY;
+            const float scissorLeftEdgeY = static_cast<float>(pDraw.State.Scissor.Y2) + 1.0F;
+            Require(pDraw.State.Scissor.Mode == Sm3dlPicaScissorMode::Include &&
+                        scissorLeftEdgeY > ownRimY && scissorLeftEdgeY < neighborOutlineY,
+                    "pulsing slot 2 inner scissor must contain Medal 3 and strictly exclude Medal 2 outline");
         }
 
         // Savestate restore (Reset) with same event seq=2 must NOT re-trigger the pulse!
@@ -10250,7 +10279,7 @@ void TestStarMedalPulseAndSlots() {
             }
             FeedCustomLowerFrame(stream, splitLower, 8U);
             (void)fixture.Queue->TakePendingBatch();
-            gTestRepeatStarMedalEvent.store((3ULL << 2U) | 0U, std::memory_order_relaxed);
+            gTestRepeatStarMedalEvent.store((4ULL << 2U) | 0U, std::memory_order_relaxed);
             FeedCustomLowerFrame(stream, splitLower, 9U);
             (void)fixture.Queue->TakePendingBatch();
             std::this_thread::sleep_for(std::chrono::milliseconds(65));

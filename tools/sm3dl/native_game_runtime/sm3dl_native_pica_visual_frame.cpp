@@ -2640,6 +2640,16 @@ bool ContinuousViewportValuesDiffer(
            ViewportPlacementGlides(previous.State.Viewport, current.State.Viewport);
 }
 
+bool ContinuousScissorValuesDiffer(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    const auto& a = previous.State.Scissor;
+    const auto& b = current.State.Scissor;
+    return a.Mode == Sm3dlPicaScissorMode::Include &&
+           b.Mode == Sm3dlPicaScissorMode::Include &&
+           (a.X1 != b.X1 || a.Y1 != b.Y1 || a.X2 != b.X2 || a.Y2 != b.Y2);
+}
+
 inline void UpdateRowNormalizedDelta(const std::array<float, 4>& beforeRow,
                                      const std::array<float, 4>& afterRow,
                                      double& maximum) noexcept {
@@ -3344,6 +3354,7 @@ struct VisualDrawDeltaFlags {
     bool VertexUniformsPositionOnly = false;
     bool FragmentUniforms = false;
     bool Viewport = false;
+    bool Scissor = false;
     bool BlendConstantColor = false;
     bool LightBinding = false;
     bool PerInstanceVertex = false;
@@ -7429,6 +7440,8 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             ContinuousFragmentUniformValuesDiffer(previousDraw, currentDraw, &lightingDiffMemo);
         delta.Viewport =
             ContinuousViewportValuesDiffer(previousDraw, currentDraw);
+        delta.Scissor =
+            ContinuousScissorValuesDiffer(previousDraw, currentDraw);
         delta.BlendConstantColor =
             previousDraw.State.OutputMerger.Blend.ConstantColor !=
             currentDraw.State.OutputMerger.Blend.ConstantColor;
@@ -7608,6 +7621,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 // changed size within CompatibleFlatWidePlacement): the
                 // in-between frame places it part of the way, like its rows.
                 const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
+                const bool keepScissor = flatCompat && delta.Scissor && !flatPositionRejected;
                 const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
                 const bool keepPerVert =
                     (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
@@ -7618,6 +7632,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
                 delta.FragmentUniforms = keepFrag;
                 delta.BlendConstantColor = keepBlend;
                 delta.Viewport = keepViewport;
+                delta.Scissor = keepScissor;
                 delta.PerInstanceVertex = keepPerInst;
                 delta.PerVertex = keepPerVert;
             }
@@ -7625,14 +7640,18 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
         if (disableMask != 0U) {
             if (disableMask & 0x01U) delta.VertexUniforms = false;
             if (disableMask & 0x02U) delta.FragmentUniforms = false;
-            if (disableMask & 0x04U) delta.Viewport = false;
+            if (disableMask & 0x04U) {
+                delta.Viewport = false;
+                delta.Scissor = false;
+            }
             if (disableMask & 0x08U) delta.BlendConstantColor = false;
             if (disableMask & 0x10U) delta.LightBinding = false;
             if (disableMask & 0x20U) delta.PerInstanceVertex = false;
         }
         delta.Continuous = delta.PerInstanceVertex || delta.PerVertex ||
                            delta.VertexUniforms || delta.FragmentUniforms ||
-                           delta.Viewport || delta.BlendConstantColor || delta.LightBinding;
+                           delta.Viewport || delta.Scissor ||
+                           delta.BlendConstantColor || delta.LightBinding;
         if (delta.Continuous) {
             ++stats.ChangedContinuousDraws;
         }
@@ -14248,6 +14267,32 @@ void InterpolateVisualViewport(
     }
 }
 
+void InterpolateVisualScissor(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current, float alpha,
+    Sm3dlPicaScissorState& scissor) noexcept {
+    if (previous.State.Scissor.Mode != Sm3dlPicaScissorMode::Include ||
+        current.State.Scissor.Mode != Sm3dlPicaScissorMode::Include) {
+        return;
+    }
+    alpha = std::clamp(alpha, 0.0F, 1.0F);
+    const auto blendCoord = [alpha](uint16_t before, uint16_t after) noexcept -> uint16_t {
+        const float blended =
+            InterpolateFinite(static_cast<float>(before), static_cast<float>(after), alpha);
+        const long rounded = std::clamp<long>(std::lround(blended), 0L, 4095L);
+        return static_cast<uint16_t>(rounded);
+    };
+    scissor.Mode = Sm3dlPicaScissorMode::Include;
+    const uint16_t x1 = blendCoord(previous.State.Scissor.X1, current.State.Scissor.X1);
+    const uint16_t y1 = blendCoord(previous.State.Scissor.Y1, current.State.Scissor.Y1);
+    const uint16_t x2 = blendCoord(previous.State.Scissor.X2, current.State.Scissor.X2);
+    const uint16_t y2 = blendCoord(previous.State.Scissor.Y2, current.State.Scissor.Y2);
+    scissor.X1 = x1;
+    scissor.Y1 = y1;
+    scissor.X2 = std::max(x1, x2);
+    scissor.Y2 = std::max(y1, y2);
+}
+
 void InterpolateVisualBlendConstantColor(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
@@ -14327,6 +14372,9 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
                     InterpolateVisualFragmentUniforms(previous, current, alpha, output.FragmentShader.Uniforms, true);
                     InterpolateVisualBlendConstantColor(previous, current, alpha,
                                                         output.State.OutputMerger.Blend.ConstantColor);
+                    if (ContinuousScissorValuesDiffer(previous, current)) {
+                        InterpolateVisualScissor(previous, current, alpha, output.State.Scissor);
+                    }
                     bool vtxBlended = false;
                     if (flatColorPerInst &&
                         InterpolateVertexValues(previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
@@ -14350,6 +14398,9 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
                                            output.FragmentShader.Uniforms, output.State.Viewport,
                                            output.State.OutputMerger.Blend.ConstantColor, palette, sharedMotion,
                                            weakPairPolicy, true, motionCache);
+    if (ContinuousScissorValuesDiffer(previous, current)) {
+        InterpolateVisualScissor(previous, current, alpha, output.State.Scissor);
+    }
     InterpolateVisualLightBinding(previous.LightBinding, current.LightBinding, alpha, output.LightBinding, scenePoints);
     const bool perInstanceInterpolated = InterpolateVertexValues(
         previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
@@ -14502,6 +14553,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                                                           currentDraw);
                 delta.Viewport = ContinuousViewportValuesDiffer(previousDraw,
                                                                 currentDraw);
+                delta.Scissor = ContinuousScissorValuesDiffer(previousDraw,
+                                                              currentDraw);
                 delta.BlendConstantColor =
                     previousDraw.State.OutputMerger.Blend.ConstantColor !=
                     currentDraw.State.OutputMerger.Blend.ConstantColor;
@@ -14537,6 +14590,7 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     const bool keepFrag = flatCompat && delta.FragmentUniforms && !flatPositionRejected;
                     const bool keepBlend = flatCompat && delta.BlendConstantColor && !flatPositionRejected;
                     const bool keepViewport = flatCompat && delta.Viewport && !flatPositionRejected;
+                    const bool keepScissor = flatCompat && delta.Scissor && !flatPositionRejected;
                     const bool keepPerInst = flatColorPerInst && delta.PerInstanceVertex && !flatPositionRejected;
                     const bool keepPerVert =
                         (flatPerVertex || flatColorPerVert) && !flatPositionRejected;
@@ -14547,13 +14601,15 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                     delta.FragmentUniforms = keepFrag;
                     delta.BlendConstantColor = keepBlend;
                     delta.Viewport = keepViewport;
+                    delta.Scissor = keepScissor;
                     delta.PerInstanceVertex = keepPerInst;
                     delta.PerVertex = keepPerVert;
                 }
                 delta.Continuous =
                     delta.PerInstanceVertex || delta.PerVertex ||
                     delta.VertexUniforms || delta.FragmentUniforms ||
-                    delta.Viewport || delta.BlendConstantColor || delta.LightBinding;
+                    delta.Viewport || delta.Scissor ||
+                    delta.BlendConstantColor || delta.LightBinding;
             }
             if (delta.Continuous) {
                 ++output.InterpolatedDraws;
@@ -14637,6 +14693,7 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
         if (!match.has_value()) {
             sampled.FragmentUniforms.reset();
             sampled.Viewport.reset();
+            sampled.Scissor.reset();
             sampled.BlendConstantColor.reset();
             sampled.LightBinding.reset();
             if (!palettes.empty() && palettes.Draws[currentIndex].CarriedIndex >= 0) {
@@ -14758,6 +14815,13 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
                                       *sampled.Viewport);
         } else {
             sampled.Viewport.reset();
+        }
+        if (delta.Scissor) {
+            sampled.Scissor.emplace(currentDraw.State.Scissor);
+            InterpolateVisualScissor(previousDraw, currentDraw, alpha,
+                                     *sampled.Scissor);
+        } else {
+            sampled.Scissor.reset();
         }
         if (delta.BlendConstantColor) {
             sampled.BlendConstantColor.emplace(currentDraw.State.OutputMerger.Blend.ConstantColor);
@@ -15414,18 +15478,36 @@ bool CarryRowsProjectionAccepts(const Sm3dlPicaVulkanDrawPlan& draw, const Visua
 
 struct VisualUnmatchedCarry {
     bool Camera = false;
+    bool HasCameraViews = false;
     // previous camera = Forward x current camera, for static world geometry
     // (whether the producer puts the camera in the view or the model rows).
     VisualAffine Forward{};
     VisualAffine Backward{};
+    VisualAffine ViewPrevious{};
+    VisualAffine ViewCurrent{};
+    VisualAffine ViewPreviousInv{};
+    VisualAffine ViewCurrentInv{};
     VisualProjectionRows ProjectionPrevious{}, ProjectionCurrent{};
     std::vector<uint8_t> CarryCurrent;  // 0 = none, 1 = layout/camera rows, 2 = particle matrices, 3 = c3-c5 view-model stencil
+    struct MatchedParticleSlot {
+        uint8_t RelBase = 0U;  // matrix base is 32 + RelBase (rows base..base+2)
+        float QuatPrev[4]{};
+        float QuatCur[4]{};
+        float ScalePrev[3]{};
+        float ScaleCur[3]{};
+        float PosPrev[3]{};
+        float PosCur[3]{};
+    };
     struct ParticleCurrentEntry {
         uint32_t Current = 0;
-        uint64_t BasesMask = 0ULL;
+        uint64_t BasesMask = 0ULL;         // unmatched slots still needing camera carry
+        uint64_t MatchedBasesMask = 0ULL;  // slots covered by MatchedParticleSlots
+        uint32_t MatchedSlotOffset = 0U;
+        uint32_t MatchedSlotCount = 0U;
         std::array<uint8_t, 4> ProjectionPerm{0U, 1U, 2U, 3U};
     };
     std::vector<ParticleCurrentEntry> ParticleCurrent;
+    std::vector<MatchedParticleSlot> MatchedParticleSlots;
     struct Insert {
         uint32_t AfterCurrent = 0;
         uint32_t Previous = 0;
@@ -15445,14 +15527,181 @@ struct VisualUnmatchedCarry {
 
     void Clear() {
         Camera = false;
+        HasCameraViews = false;
         CarryCurrent.clear();
         ParticleCurrent.clear();
+        MatchedParticleSlots.clear();
         Inserts.clear();
         CurrentUnpairedPrograms.clear();
         RenderedTargets.clear();
         Stats = {};
     }
 };
+
+struct ParticleBatchGroupKey {
+    uint64_t VertexKey = 0U;
+    uint64_t FragmentKey = 0U;
+    uint64_t TextureSignature = 0U;
+
+    bool operator==(const ParticleBatchGroupKey&) const = default;
+};
+
+uint64_t ParticleBatchTextureSignature(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    uint64_t h = kFnvOffset;
+    for (uint8_t slot = 0U; slot < 3U; ++slot) {
+        const Sm3dlPicaTextureState* resolved = nullptr;
+        if (draw.State.Textures[slot].Enabled) {
+            resolved = &draw.State.Textures[slot];
+        } else {
+            for (const auto& binding : draw.Textures) {
+                if (binding.Slot == slot && binding.State.Enabled) {
+                    resolved = &binding.State;
+                    break;
+                }
+            }
+        }
+        const bool enabled = resolved != nullptr;
+        HashValue(h, enabled);
+        if (enabled) {
+            HashValue(h, resolved->PhysicalAddress);
+            HashValue(h, resolved->Width);
+            HashValue(h, resolved->Height);
+            HashValue(h, resolved->Format);
+        }
+    }
+    return h;
+}
+
+ParticleBatchGroupKey MakeParticleBatchGroupKey(const Sm3dlPicaVulkanDrawPlan& draw) noexcept {
+    return {
+        draw.VertexShader.StateKey,
+        draw.FragmentShader.StateKey,
+        ParticleBatchTextureSignature(draw),
+    };
+}
+
+struct ExtractedParticleSlot {
+    uint32_t OwnerIndex = 0U;  // previous draw index, or index into currentParticleDraws
+    uint8_t RelBase = 0U;
+    uint8_t Rank2 = 0U;
+    std::array<double, 3> Pos{};
+    std::array<double, 3> Scales{};
+    double MaxScale = 0.0;
+    double CamDist = 0.0;
+    float Quat[4]{};
+    float ScaleF[3]{};
+    float PosF[3]{};
+};
+
+bool ExtractParticleWorldSlot(const VisualAffine& world, const VisualAffine& viewModel,
+                              ExtractedParticleSlot& out) noexcept {
+    if (!FiniteAffine(world) || !FiniteAffine(viewModel)) {
+        return false;
+    }
+    const double s0 = std::sqrt(world[0][0] * world[0][0] + world[1][0] * world[1][0] + world[2][0] * world[2][0]);
+    const double s1 = std::sqrt(world[0][1] * world[0][1] + world[1][1] * world[1][1] + world[2][1] * world[2][1]);
+    const double s2 = std::sqrt(world[0][2] * world[0][2] + world[1][2] * world[1][2] + world[2][2] * world[2][2]);
+    if (!std::isfinite(s0) || !std::isfinite(s1) || !std::isfinite(s2) ||
+        s0 <= 1.0e-5 || s1 <= 1.0e-5) {
+        return false;
+    }
+    const double camDist = std::sqrt(viewModel[0][3] * viewModel[0][3] +
+                                     viewModel[1][3] * viewModel[1][3] +
+                                     viewModel[2][3] * viewModel[2][3]);
+    if (!std::isfinite(camDist)) {
+        return false;
+    }
+    double ux[3] = {world[0][0] / s0, world[1][0] / s0, world[2][0] / s0};
+    double uy[3] = {world[0][1] / s1, world[1][1] / s1, world[2][1] / s1};
+    double uz[3] = {0.0, 0.0, 0.0};
+    const auto dot3 = [](const double a[3], const double b[3]) noexcept {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+    const double dxy = std::abs(dot3(ux, uy));
+    if (!std::isfinite(dxy) || dxy > 0.05) {
+        return false;
+    }
+    if (s2 > 1.0e-5) {
+        uz[0] = world[0][2] / s2;
+        uz[1] = world[1][2] / s2;
+        uz[2] = world[2][2] / s2;
+        const double dxz = std::abs(dot3(ux, uz));
+        const double dyz = std::abs(dot3(uy, uz));
+        if (!std::isfinite(dxz) || !std::isfinite(dyz) || dxz > 0.05 || dyz > 0.05) {
+            return false;
+        }
+        const double detU =
+            ux[0] * (uy[1] * uz[2] - uy[2] * uz[1]) -
+            uy[0] * (ux[1] * uz[2] - ux[2] * uz[1]) +
+            uz[0] * (ux[1] * uy[2] - ux[2] * uy[1]);
+        if (!std::isfinite(detU) || detU <= 0.5) {
+            return false;
+        }
+        out.Rank2 = 0U;
+        out.MaxScale = std::max({s0, s1, s2});
+        out.Scales = {s0, s1, s2};
+        out.ScaleF[0] = static_cast<float>(s0);
+        out.ScaleF[1] = static_cast<float>(s1);
+        out.ScaleF[2] = static_cast<float>(s2);
+    } else {
+        uz[0] = ux[1] * uy[2] - ux[2] * uy[1];
+        uz[1] = ux[2] * uy[0] - ux[0] * uy[2];
+        uz[2] = ux[0] * uy[1] - ux[1] * uy[0];
+        const double uzNorm = std::sqrt(dot3(uz, uz));
+        if (!std::isfinite(uzNorm) || uzNorm <= 0.5) {
+            return false;
+        }
+        uz[0] /= uzNorm;
+        uz[1] /= uzNorm;
+        uz[2] /= uzNorm;
+        out.Rank2 = 1U;
+        out.MaxScale = std::max(s0, s1);
+        out.Scales = {s0, s1, 0.0};
+        out.ScaleF[0] = static_cast<float>(s0);
+        out.ScaleF[1] = static_cast<float>(s1);
+        out.ScaleF[2] = 0.0F;
+    }
+    // Re-orthonormalize right-handed basis (ux, uy, uz) to exact SO(3).
+    uy[0] = uz[1] * ux[2] - uz[2] * ux[1];
+    uy[1] = uz[2] * ux[0] - uz[0] * ux[2];
+    uy[2] = uz[0] * ux[1] - uz[1] * ux[0];
+    const double uyNorm = std::sqrt(dot3(uy, uy));
+    if (!std::isfinite(uyNorm) || uyNorm <= 0.5) {
+        return false;
+    }
+    uy[0] /= uyNorm;
+    uy[1] /= uyNorm;
+    uy[2] /= uyNorm;
+    uz[0] = ux[1] * uy[2] - ux[2] * uy[1];
+    uz[1] = ux[2] * uy[0] - ux[0] * uy[2];
+    uz[2] = ux[0] * uy[1] - ux[1] * uy[0];
+    float rMat[3][3]{};
+    for (size_t r = 0U; r < 3U; ++r) {
+        rMat[r][0] = static_cast<float>(ux[r]);
+        rMat[r][1] = static_cast<float>(uy[r]);
+        rMat[r][2] = static_cast<float>(uz[r]);
+    }
+    MatrixToQuaternion(rMat, out.Quat[0], out.Quat[1], out.Quat[2], out.Quat[3]);
+    out.Pos = {world[0][3], world[1][3], world[2][3]};
+    out.PosF[0] = static_cast<float>(world[0][3]);
+    out.PosF[1] = static_cast<float>(world[1][3]);
+    out.PosF[2] = static_cast<float>(world[2][3]);
+    out.CamDist = camDist;
+    return true;
+}
+
+bool ParticleWorldSlotMoved(const ExtractedParticleSlot& a,
+                            const ExtractedParticleSlot& b) noexcept {
+    for (size_t i = 0U; i < 3U; ++i) {
+        const float pScale = std::max({1.0F, std::abs(a.PosF[i]), std::abs(b.PosF[i])});
+        if (std::abs(a.PosF[i] - b.PosF[i]) > 1.0e-4F * pScale) return true;
+        const float sScale = std::max({1.0F, std::abs(a.ScaleF[i]), std::abs(b.ScaleF[i])});
+        if (std::abs(a.ScaleF[i] - b.ScaleF[i]) > 1.0e-4F * sScale) return true;
+    }
+    const float qDot = std::abs(a.Quat[0] * b.Quat[0] + a.Quat[1] * b.Quat[1] +
+                                a.Quat[2] * b.Quat[2] + a.Quat[3] * b.Quat[3]);
+    return qDot < 0.999999F;
+}
 
 // SM3DL_INTERP_CARRY_DUMP=<file> (desktop): per transition with a measured camera, the chosen motion; per
 // carried unpaired draw (camera-rows path), its view rows before and after the move.
@@ -15902,6 +16151,21 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
             const auto& layout = resolvedDonor ? *resolvedDonor : CarryCameraRowsLayout();
             carry.ProjectionCurrent = ReadProjection(layout, donor.VertexShader.Uniforms.Floats);
             carry.ProjectionPrevious = ReadProjection(layout, donorPrevious.VertexShader.Uniforms.Floats);
+            if (layout.ViewFirstUniform + 3U <= donor.VertexShader.Uniforms.Floats.size() &&
+                layout.ViewFirstUniform + 3U <= donorPrevious.VertexShader.Uniforms.Floats.size()) {
+                const auto vPrev = ReadAffine(donorPrevious.VertexShader.Uniforms.Floats, layout.ViewFirstUniform);
+                const auto vCur = ReadAffine(donor.VertexShader.Uniforms.Floats, layout.ViewFirstUniform);
+                const auto vPrevInv = InvertAffine(vPrev);
+                const auto vCurInv = InvertAffine(vCur);
+                if (vPrevInv && vCurInv && FiniteAffine(vPrev) && FiniteAffine(vCur) &&
+                    NearAffine(MultiplyAffine(vPrev, *vCurInv), carry.Forward)) {
+                    carry.HasCameraViews = true;
+                    carry.ViewPrevious = vPrev;
+                    carry.ViewCurrent = vCur;
+                    carry.ViewPreviousInv = *vPrevInv;
+                    carry.ViewCurrentInv = *vCurInv;
+                }
+            }
         }
     }
     carry.Stats.CameraMeasured = carry.Camera;
@@ -15932,30 +16196,43 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
     }
 
-    const bool matchedParticleCameraMoving =
-        carryParticles && nw4cCarry && carry.Camera &&
+    const bool particleCameraMoved =
+        carry.Camera &&
         (CarryCameraMoved(carry.Forward) || carry.ProjectionCurrent != carry.ProjectionPrevious);
+    struct CurrentParticleDrawCandidate {
+        uint32_t Current = 0U;
+        uint64_t AllBasesMask = 0ULL;
+        std::array<uint8_t, 4> ProjectionPerm{0U, 1U, 2U, 3U};
+        ParticleBatchGroupKey Group{};
+        bool IsMatched = false;
+        bool HasMovedMatchedParticle = false;
+    };
+    std::vector<CurrentParticleDrawCandidate> currentParticleDraws;
     carry.CarryCurrent.assign(current.Draws.size(), 0U);
     for (size_t c = 0; c < current.Draws.size(); ++c) {
         const auto& draw = current.Draws[c];
         if (matching.PreviousByCurrent[c]) {
-            // Matched NW4C particle batches (e.g. steady-state torch flames whose
-            // vertex count does not change between 30 Hz steps) have
+            // Matched NW4C SPBD particle batches (e.g. steady-state torch flames,
+            // rotating FireBars, expanding fire rings, candle flames) have
             // !UsesWorldProjectionRows so VertexUniformBlendAllowed() is false.
-            // Without camera-carrying their view-space particle matrices, they stay
-            // at View(1.0) on alpha=0.5 frames while the world and glow halos sit at
-            // View(0.5), causing flames to oscillate left/right off braziers during
-            // camera motion. Carry them with the same scene-projection + matrix-base
-            // proof used for unpaired particles (HUD 3D icons and 1/120 effects stay
-            // excluded).
-            if (matchedParticleCameraMoving && IsMatchedParticleCarryCandidate(draw, topInput)) {
+            // Collect them on both moving AND stationary cameras so per-particle
+            // world-space matching interpolates each particle's own world motion
+            // (W_prev -> W_cur) as well as camera motion (HUD 3D icons and 1/120
+            // effects stay excluded via MatchParticleSceneProjection).
+            if (carryParticles && nw4cCarry && carry.Camera && IsMatchedParticleCarryCandidate(draw, topInput)) {
                 const auto projPerm =
                     MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
                 if (projPerm) {
                     const uint64_t bases = CollectParticleMatrixBases(draw);
                     if (bases != 0ULL) {
-                        carry.CarryCurrent[c] = 2U;
-                        carry.ParticleCurrent.push_back({static_cast<uint32_t>(c), bases, *projPerm});
+                        currentParticleDraws.push_back({
+                            static_cast<uint32_t>(c),
+                            bases,
+                            *projPerm,
+                            MakeParticleBatchGroupKey(draw),
+                            true,
+                            false,
+                        });
                     }
                 }
             }
@@ -15978,7 +16255,16 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         if (IsCarrySkeletalCharacterDraw(draw)) {
             continue;
         }
-        if (blinkHistory != nullptr && blinkHistory->RecentlyVanished(CarryBlinkSignature(draw))) {
+        // Fluctuating-count SPBD particle batches (e.g. 36 -> 42 -> 36 verts)
+        // collide in CarryBlinkSignature (vkey, fkey, VertexCount) and must never
+        // be mistaken for damage-blinking characters by BlinkHistory.
+        std::optional<std::array<uint8_t, 4>> unmatchedParticleProjPerm;
+        if (carryParticles && nw4cCarry && carry.Camera && IsMatchedParticleCarryCandidate(draw, topInput)) {
+            unmatchedParticleProjPerm =
+                MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
+        }
+        if (!unmatchedParticleProjPerm.has_value() && blinkHistory != nullptr &&
+            blinkHistory->RecentlyVanished(CarryBlinkSignature(draw))) {
             continue;
         }
         if (!curUnmatchedSkeletalPos.empty() &&
@@ -16026,15 +16312,232 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                 if (knownWorld && CollectParticleMatrixBases(draw) != 0ULL) ++carry.Stats.WithoutCamera;
                 continue;
             }
-            const auto projPerm =
-                MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats, carry.ProjectionCurrent);
+            const auto projPerm = unmatchedParticleProjPerm.has_value()
+                                      ? unmatchedParticleProjPerm
+                                      : MatchParticleSceneProjection(draw.VertexShader.Uniforms.Floats,
+                                                                     carry.ProjectionCurrent);
             if (!projPerm) continue;
             const uint64_t bases = CollectParticleMatrixBases(draw);
             if (bases != 0ULL) {
                 carry.CarryCurrent[c] = 2U;
-                carry.ParticleCurrent.push_back({static_cast<uint32_t>(c), bases, *projPerm});
                 ++carry.Stats.CarriedCurrent;
+                currentParticleDraws.push_back({
+                    static_cast<uint32_t>(c),
+                    bases,
+                    *projPerm,
+                    MakeParticleBatchGroupKey(draw),
+                    false,
+                    false,
+                });
             }
+        }
+    }
+    // Per-particle world-space matching across previous and current SPBD particle
+    // batches (both matched and unmatched) grouped by (vkey, fkey, texture).
+    std::vector<uint8_t> prevDrawUsedByParticleMatch;
+    if (!currentParticleDraws.empty()) {
+        std::vector<std::vector<VisualUnmatchedCarry::MatchedParticleSlot>> matchedByDraw(
+            currentParticleDraws.size());
+        if (carry.HasCameraViews) {
+            std::vector<ParticleBatchGroupKey> activeGroups;
+            activeGroups.reserve(currentParticleDraws.size());
+            for (const auto& entry : currentParticleDraws) {
+                if (std::find(activeGroups.begin(), activeGroups.end(), entry.Group) == activeGroups.end()) {
+                    activeGroups.push_back(entry.Group);
+                }
+            }
+            struct PreviousParticleDrawCandidate {
+                uint32_t Previous = 0U;
+                uint64_t AllBasesMask = 0ULL;
+                size_t GroupIndex = 0U;
+            };
+            std::vector<PreviousParticleDrawCandidate> prevParticleDraws;
+            const uint32_t prevTopInput = previous.TopTransfer.InputPhysicalAddress;
+            for (size_t p = 0U; p < previous.Draws.size(); ++p) {
+                const auto& prevDraw = previous.Draws[p];
+                if (prevDraw.State.Framebuffer.ColorPhysicalAddress != prevTopInput ||
+                    prevDraw.State.FlatRows.Known || prevDraw.State.OutputMerger.Stencil.Enabled) {
+                    continue;
+                }
+                const auto& program = prevDraw.VertexShader.TemporalProgram;
+                if (!program || program->UsesWorldProjectionRows) {
+                    continue;
+                }
+                const bool knownWorld = CarryWorldLayer(prevDraw);
+                if (!knownWorld && (!CarryUnknownWorldLayer(prevDraw) || NonNw4cFlatOrthoDraw(prevDraw))) {
+                    continue;
+                }
+                const ParticleBatchGroupKey key = MakeParticleBatchGroupKey(prevDraw);
+                const auto groupIt = std::find(activeGroups.begin(), activeGroups.end(), key);
+                if (groupIt == activeGroups.end()) {
+                    continue;
+                }
+                if (!MatchParticleSceneProjection(prevDraw.VertexShader.Uniforms.Floats, carry.ProjectionPrevious)
+                         .has_value()) {
+                    continue;
+                }
+                const uint64_t bases = CollectParticleMatrixBases(prevDraw);
+                if (bases == 0ULL) {
+                    continue;
+                }
+                prevParticleDraws.push_back({
+                    static_cast<uint32_t>(p),
+                    bases,
+                    static_cast<size_t>(groupIt - activeGroups.begin()),
+                });
+            }
+            if (!prevParticleDraws.empty()) {
+                prevDrawUsedByParticleMatch.assign(previous.Draws.size(), 0U);
+                constexpr size_t kMaxParticlesPerGroup = 128U;
+                std::vector<ExtractedParticleSlot> prevSlots;
+                std::vector<ExtractedParticleSlot> curSlots;
+                struct PairCandidate {
+                    double Cost = 0.0;
+                    uint32_t PrevIdx = 0U;
+                    uint32_t CurIdx = 0U;
+                };
+                std::vector<PairCandidate> pairs;
+                std::vector<uint8_t> prevUsed;
+                std::vector<uint8_t> curUsed;
+                for (size_t g = 0U; g < activeGroups.size(); ++g) {
+                    prevSlots.clear();
+                    curSlots.clear();
+                    for (const auto& prevCand : prevParticleDraws) {
+                        if (prevCand.GroupIndex != g) continue;
+                        const auto& floats = previous.Draws[prevCand.Previous].VertexShader.Uniforms.Floats;
+                        uint64_t mask = prevCand.AllBasesMask;
+                        while (mask != 0ULL) {
+                            const unsigned relBase = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= mask - 1ULL;
+                            const size_t base = 32U + static_cast<size_t>(relBase);
+                            if (base + 3U > floats.size()) continue;
+                            const auto vm = ReadAffine(floats, base);
+                            const auto world = MultiplyAffine(carry.ViewPreviousInv, vm);
+                            ExtractedParticleSlot slot{};
+                            if (!ExtractParticleWorldSlot(world, vm, slot)) continue;
+                            slot.OwnerIndex = prevCand.Previous;
+                            slot.RelBase = static_cast<uint8_t>(relBase);
+                            prevSlots.push_back(slot);
+                        }
+                    }
+                    for (size_t d = 0U; d < currentParticleDraws.size(); ++d) {
+                        if (!(currentParticleDraws[d].Group == activeGroups[g])) continue;
+                        const auto& floats = current.Draws[currentParticleDraws[d].Current].VertexShader.Uniforms.Floats;
+                        uint64_t mask = currentParticleDraws[d].AllBasesMask;
+                        while (mask != 0ULL) {
+                            const unsigned relBase = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= mask - 1ULL;
+                            const size_t base = 32U + static_cast<size_t>(relBase);
+                            if (base + 3U > floats.size()) continue;
+                            const auto vm = ReadAffine(floats, base);
+                            const auto world = MultiplyAffine(carry.ViewCurrentInv, vm);
+                            ExtractedParticleSlot slot{};
+                            if (!ExtractParticleWorldSlot(world, vm, slot)) continue;
+                            slot.OwnerIndex = static_cast<uint32_t>(d);
+                            slot.RelBase = static_cast<uint8_t>(relBase);
+                            curSlots.push_back(slot);
+                        }
+                    }
+                    if (prevSlots.empty() || curSlots.empty() ||
+                        prevSlots.size() > kMaxParticlesPerGroup ||
+                        curSlots.size() > kMaxParticlesPerGroup) {
+                        continue;
+                    }
+                    pairs.clear();
+                    for (size_t i = 0U; i < prevSlots.size(); ++i) {
+                        const auto& ps = prevSlots[i];
+                        for (size_t j = 0U; j < curSlots.size(); ++j) {
+                            const auto& cs = curSlots[j];
+                            if (ps.Rank2 != cs.Rank2) continue;
+                            const size_t axisCount = ps.Rank2 != 0U ? 2U : 3U;
+                            bool scaleOk = true;
+                            double scaleDiff = 0.0;
+                            for (size_t a = 0U; a < axisCount; ++a) {
+                                if (cs.Scales[a] < 0.5 * ps.Scales[a] || cs.Scales[a] > 2.0 * ps.Scales[a]) {
+                                    scaleOk = false;
+                                    break;
+                                }
+                                scaleDiff += std::abs(cs.Scales[a] - ps.Scales[a]);
+                            }
+                            if (!scaleOk) continue;
+                            const double dx = cs.Pos[0] - ps.Pos[0];
+                            const double dy = cs.Pos[1] - ps.Pos[1];
+                            const double dz = cs.Pos[2] - ps.Pos[2];
+                            const double distSq = dx * dx + dy * dy + dz * dz;
+                            const double maxRadius = std::max(ps.MaxScale, cs.MaxScale);
+                            const double minCamDist = std::min(ps.CamDist, cs.CamDist);
+                            const double maxDist = std::max(
+                                std::min(maxRadius * 4.0, 400.0),
+                                std::min(220.0, minCamDist * 0.35));
+                            if (distSq > maxDist * maxDist) continue;
+                            const double cost = std::sqrt(distSq) + 0.1 * scaleDiff;
+                            pairs.push_back({cost, static_cast<uint32_t>(i), static_cast<uint32_t>(j)});
+                        }
+                    }
+                    if (pairs.empty()) continue;
+                    std::sort(pairs.begin(), pairs.end(), [](const PairCandidate& a, const PairCandidate& b) {
+                        if (a.Cost != b.Cost) return a.Cost < b.Cost;
+                        if (a.CurIdx != b.CurIdx) return a.CurIdx < b.CurIdx;
+                        return a.PrevIdx < b.PrevIdx;
+                    });
+                    prevUsed.assign(prevSlots.size(), 0U);
+                    curUsed.assign(curSlots.size(), 0U);
+                    for (const auto& pair : pairs) {
+                        if (prevUsed[pair.PrevIdx] != 0U || curUsed[pair.CurIdx] != 0U) continue;
+                        const auto& ps = prevSlots[pair.PrevIdx];
+                        const auto& cs = curSlots[pair.CurIdx];
+                        const float qDot =
+                            ps.Quat[0] * cs.Quat[0] + ps.Quat[1] * cs.Quat[1] +
+                            ps.Quat[2] * cs.Quat[2] + ps.Quat[3] * cs.Quat[3];
+                        if (!std::isfinite(qDot) || std::abs(qDot) < 0.25F) {
+                            continue;
+                        }
+                        prevUsed[pair.PrevIdx] = 1U;
+                        curUsed[pair.CurIdx] = 1U;
+                        prevDrawUsedByParticleMatch[ps.OwnerIndex] = 1U;
+                        auto& drawEntry = currentParticleDraws[cs.OwnerIndex];
+                        if (ParticleWorldSlotMoved(ps, cs)) {
+                            drawEntry.HasMovedMatchedParticle = true;
+                        }
+                        VisualUnmatchedCarry::MatchedParticleSlot matchedSlot{};
+                        matchedSlot.RelBase = cs.RelBase;
+                        const float qSign = qDot < 0.0F ? -1.0F : 1.0F;
+                        for (size_t k = 0U; k < 4U; ++k) {
+                            matchedSlot.QuatPrev[k] = ps.Quat[k];
+                            matchedSlot.QuatCur[k] = cs.Quat[k] * qSign;
+                        }
+                        for (size_t k = 0U; k < 3U; ++k) {
+                            matchedSlot.ScalePrev[k] = ps.ScaleF[k];
+                            matchedSlot.ScaleCur[k] = cs.ScaleF[k];
+                            matchedSlot.PosPrev[k] = ps.PosF[k];
+                            matchedSlot.PosCur[k] = cs.PosF[k];
+                        }
+                        matchedByDraw[cs.OwnerIndex].push_back(matchedSlot);
+                    }
+                }
+            }
+        }
+        for (size_t d = 0U; d < currentParticleDraws.size(); ++d) {
+            const auto& entry = currentParticleDraws[d];
+            if (entry.IsMatched && !particleCameraMoved && !entry.HasMovedMatchedParticle) {
+                continue;
+            }
+            carry.CarryCurrent[entry.Current] = 2U;
+            const uint32_t offset = static_cast<uint32_t>(carry.MatchedParticleSlots.size());
+            uint64_t matchedMask = 0ULL;
+            for (const auto& slot : matchedByDraw[d]) {
+                carry.MatchedParticleSlots.push_back(slot);
+                matchedMask |= (uint64_t{1} << slot.RelBase);
+            }
+            const uint32_t count = static_cast<uint32_t>(carry.MatchedParticleSlots.size()) - offset;
+            carry.ParticleCurrent.push_back({
+                entry.Current,
+                entry.AllBasesMask & ~matchedMask,
+                matchedMask,
+                offset,
+                count,
+                entry.ProjectionPerm,
+            });
         }
     }
     // Keep CarryCurrent identical across complementary stencil shadow-volume
@@ -16161,6 +16664,9 @@ void BuildVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         }
         if (std::binary_search(currentUnpairedPrograms.begin(), currentUnpairedPrograms.end(),
                                previous.Draws[p].VertexShader.StateKey)) {
+            continue;
+        }
+        if (p < prevDrawUsedByParticleMatch.size() && prevDrawUsedByParticleMatch[p] != 0U) {
             continue;
         }
         const auto& draw = previous.Draws[p];
@@ -16371,6 +16877,7 @@ void ResetVisualDrawView(Sm3dlPicaVisualDrawView& view, const Sm3dlPicaVulkanDra
     view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
     view.FragmentUniforms.reset();
     view.Viewport.reset();
+    view.Scissor.reset();
     view.BlendConstantColor.reset();
     view.LightBinding.reset();
     view.HasVertexBindingOverrides = false;
@@ -16381,20 +16888,46 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
                                const VisualUnmatchedCarry& carry, float alpha,
                                Sm3dlPicaVisualFrameViewSample& output) {
     if (!carry.Camera || !(alpha > 0.0F && alpha < 1.0F)) return;
+    VisualAffine viewAlpha{};
+    bool hasViewAlpha = false;
+    if (carry.HasCameraViews && !carry.MatchedParticleSlots.empty()) {
+        if (!CarryCameraMoved(carry.Forward)) {
+            viewAlpha = carry.ViewCurrent;
+            hasViewAlpha = FiniteAffine(viewAlpha);
+        } else {
+            std::array<std::array<float, 4>, 3> vPrevF{};
+            std::array<std::array<float, 4>, 3> vCurF{};
+            std::array<std::array<float, 4>, 3> vOutF{};
+            for (size_t r = 0U; r < 3U; ++r) {
+                for (size_t col = 0U; col < 4U; ++col) {
+                    vPrevF[r][col] = static_cast<float>(carry.ViewPrevious[r][col]);
+                    vCurF[r][col] = static_cast<float>(carry.ViewCurrent[r][col]);
+                }
+            }
+            const bool rigidOk =
+                RigidMatrixBlendEnabled() &&
+                InterpolateRigidTransform3x4(vPrevF.data(), vCurF.data(), alpha, vOutF.data());
+            for (size_t r = 0U; r < 3U; ++r) {
+                for (size_t col = 0U; col < 4U; ++col) {
+                    viewAlpha[r][col] = rigidOk
+                        ? static_cast<double>(vOutF[r][col])
+                        : static_cast<double>(InterpolateFinite(vPrevF[r][col], vCurF[r][col], alpha));
+                }
+            }
+            hasViewAlpha = FiniteAffine(viewAlpha);
+        }
+    }
     size_t particleIdx = 0U;
     for (size_t c = 0; c < carry.CarryCurrent.size() && c < output.Draws.size(); ++c) {
         const uint8_t kind = carry.CarryCurrent[c];
         if (kind == 0U) continue;
-        uint64_t particleBases = 0ULL;
-        std::array<uint8_t, 4> particleProjPerm{0U, 1U, 2U, 3U};
+        const VisualUnmatchedCarry::ParticleCurrentEntry* particleEntry = nullptr;
         if (kind == 2U) {
             while (particleIdx < carry.ParticleCurrent.size() && carry.ParticleCurrent[particleIdx].Current < c) {
                 ++particleIdx;
             }
             if (particleIdx < carry.ParticleCurrent.size() && carry.ParticleCurrent[particleIdx].Current == c) {
-                particleBases = carry.ParticleCurrent[particleIdx].BasesMask;
-                particleProjPerm = carry.ParticleCurrent[particleIdx].ProjectionPerm;
-                ++particleIdx;
+                particleEntry = &carry.ParticleCurrent[particleIdx++];
             }
         }
         auto& view = output.Draws[c];
@@ -16403,8 +16936,49 @@ void ApplyVisualUnmatchedCarry(const Sm3dlPicaVisualFrame& previous, const Sm3dl
         view.VertexUniforms.emplace(draw.VertexShader.Uniforms);
         view.VertexUniformNonZeroPageMask = 0x00FFFFFFU;
         if (kind == 2U) {
-            CarryParticleUniforms(particleBases, particleProjPerm, carry.Forward, true, carry.ProjectionCurrent,
-                                  carry.ProjectionPrevious, alpha, view.VertexUniforms->Floats);
+            if (particleEntry != nullptr) {
+                auto& floats = view.VertexUniforms->Floats;
+                uint64_t fallbackBases = particleEntry->BasesMask;
+                if (particleEntry->MatchedSlotCount != 0U && hasViewAlpha) {
+                    const size_t begin = particleEntry->MatchedSlotOffset;
+                    const size_t end = std::min(begin + particleEntry->MatchedSlotCount,
+                                                carry.MatchedParticleSlots.size());
+                    for (size_t s = begin; s < end; ++s) {
+                        const auto& slot = carry.MatchedParticleSlots[s];
+                        const size_t base = 32U + static_cast<size_t>(slot.RelBase);
+                        if (base + 3U > floats.size()) continue;
+                        std::array<std::array<float, 4>, 3> worldOutF{};
+                        const bool blendedOk = BlendQuatScaleRigid3x4<true>(
+                            slot.QuatPrev, slot.ScalePrev, slot.PosPrev, false,
+                            slot.QuatCur, slot.ScaleCur, slot.PosCur, false,
+                            alpha, worldOutF.data());
+                        if (blendedOk) {
+                            VisualAffine worldOut{};
+                            for (size_t r = 0U; r < 3U; ++r) {
+                                for (size_t col = 0U; col < 4U; ++col) {
+                                    worldOut[r][col] = static_cast<double>(worldOutF[r][col]);
+                                }
+                            }
+                            const VisualAffine vm = MultiplyAffine(viewAlpha, worldOut);
+                            if (FiniteAffine(vm)) {
+                                for (size_t r = 0U; r < 3U; ++r) {
+                                    for (size_t col = 0U; col < 4U; ++col) {
+                                        floats[base + r][col] = static_cast<float>(vm[r][col]);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        fallbackBases |= (uint64_t{1} << slot.RelBase);
+                    }
+                } else if (particleEntry->MatchedSlotCount != 0U) {
+                    fallbackBases |= particleEntry->MatchedBasesMask;
+                }
+                if (fallbackBases != 0ULL || carry.ProjectionCurrent != carry.ProjectionPrevious) {
+                    CarryParticleUniforms(fallbackBases, particleEntry->ProjectionPerm, carry.Forward, true,
+                                          carry.ProjectionCurrent, carry.ProjectionPrevious, alpha, floats);
+                }
+            }
         } else if (kind == 3U) {
             // View-space c3-c5 (View*Model) stencil shadow volume: left-multiply
             // c3-c5 by carry.Forward (V0*inv(V1)) and interpolate toward own
@@ -17145,6 +17719,7 @@ Sm3dlPicaVulkanDrawOverrides Sm3dlPicaVisualDrawView::Overrides() const {
     overrides.VertexUniforms = VertexUniforms.has_value() ? &*VertexUniforms : nullptr;
     overrides.FragmentUniforms = FragmentUniforms.has_value() ? &*FragmentUniforms : nullptr;
     overrides.Viewport = Viewport.has_value() ? &*Viewport : nullptr;
+    overrides.Scissor = Scissor.has_value() ? &*Scissor : nullptr;
     overrides.BlendConstantColor = BlendConstantColor.has_value() ? &*BlendConstantColor : nullptr;
     overrides.LightBinding = LightBinding.has_value() ? &*LightBinding : nullptr;
     overrides.VertexBindings = HasVertexBindingOverrides ? &VertexBindings : nullptr;

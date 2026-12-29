@@ -19,7 +19,9 @@ using ::Fast::Renderer3ds::PicaStencilAction;
 using ::Fast::Renderer3ds::PicaTopology;
 using ::Fast::Renderer3ds::PicaVertexFormat;
 
+using ::Fast::Renderer3ds::kPicaFogLutFloatCount;
 using ::Fast::Renderer3ds::kPicaLightingLutPackedEntryCount;
+using ::Fast::Renderer3ds::PicaFogLutView;
 using ::Fast::Renderer3ds::PicaLightingLutView;
 using ::Fast::Renderer3ds::PicaStencilState;
 using ::Fast::Renderer3ds::PicaTextureView;

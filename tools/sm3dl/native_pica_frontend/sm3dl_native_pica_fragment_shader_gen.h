@@ -28,6 +28,7 @@ enum class Sm3dlPicaFastMathDialect : uint8_t {
     ForceFastV8 = 2,
     ForceExact = 3,
     ForceFastV9 = 4,
+    ForceFastV10 = 5,
 };
 
 struct Sm3dlPicaFragmentUniformState {

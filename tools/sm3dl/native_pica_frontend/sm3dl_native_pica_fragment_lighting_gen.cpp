@@ -4,8 +4,10 @@
 #include "fast/sm3dl/pica_fragment_lighting.h"
 #include "fast/renderer3ds/pica_lighting_program.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <sstream>
@@ -204,6 +206,54 @@ std::string LightingLutLookupDeclarationFast() {
       "}\n";
 }
 
+// Wave 23 v10 Maxwell lighting LUT lookup: pre-decoded RG16F texture eliminates
+// integer bit-unpacking and sign-bit extraction ALU on every LUT tap.
+std::string LightingLutLookupDeclarationFastFloat() {
+  return
+      "layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;\n"
+      "float pica_lighting_lut_lookup(int table_index, int entry_index, float delta) {\n"
+      "    vec2 entry = texelFetch(pica_lighting_lut, ivec2(entry_index, table_index), 0).rg;\n"
+      "    return fma(entry.g, delta, entry.r);\n"
+      "}\n";
+}
+
+// Normalizes directional light vectors without distance attenuation on CPU with
+// a zero-length and non-finite guard (no NaN, no Inf, no -0.0f). Safe for all
+// legacy/exact/parametric/GL/VK shaders (re-normalizing a unit vector is a no-op).
+inline void StoreNormalizedDirectionalLightPosition(
+    std::array<float, 4> &dst, const std::array<float, 3> &pos) noexcept {
+  const float x = pos[0];
+  const float y = pos[1];
+  const float z = pos[2];
+  const float lenSq = x * x + y * y + z * z;
+  if (lenSq > 0.0F && std::isfinite(lenSq)) {
+    const float invLen = 1.0F / std::sqrt(std::max(lenSq, 1.0e-30F));
+    const float nx = x * invLen;
+    const float ny = y * invLen;
+    const float nz = z * invLen;
+    dst = {nx == 0.0F ? 0.0F : nx, ny == 0.0F ? 0.0F : ny,
+           nz == 0.0F ? 0.0F : nz, 0.0F};
+    return;
+  }
+  if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z) &&
+      !std::isfinite(lenSq)) {
+    const double dx = static_cast<double>(x);
+    const double dy = static_cast<double>(y);
+    const double dz = static_cast<double>(z);
+    const double dLenSq = dx * dx + dy * dy + dz * dz;
+    if (dLenSq > 0.0 && std::isfinite(dLenSq)) {
+      const double invLen = 1.0 / std::sqrt(dLenSq);
+      const float nx = static_cast<float>(dx * invLen);
+      const float ny = static_cast<float>(dy * invLen);
+      const float nz = static_cast<float>(dz * invLen);
+      dst = {nx == 0.0F ? 0.0F : nx, ny == 0.0F ? 0.0F : ny,
+             nz == 0.0F ? 0.0F : nz, 0.0F};
+      return;
+    }
+  }
+  dst = {0.0F, 0.0F, 0.0F, 0.0F};
+}
+
 std::string LightingLutUnsignedDeclarationFast() {
   return
       "float pica_lighting_lut_unsigned(int table_index, float position) {\n"
@@ -371,7 +421,12 @@ void PopulateSm3dlPicaFragmentLightingUniformState(
     storeVec3(uniforms.Specular1[index], light.Specular1.Rgb.data());
     storeVec3(uniforms.Diffuse[index], light.Diffuse.Rgb.data());
     storeVec3(uniforms.Ambient[index], light.Ambient.Rgb.data());
-    storeVec3(uniforms.Position[index], light.Position.data());
+    if (light.Directional && !light.DistanceAttenuationEnabled) {
+      StoreNormalizedDirectionalLightPosition(uniforms.Position[index],
+                                              light.Position);
+    } else {
+      storeVec3(uniforms.Position[index], light.Position.data());
+    }
     storeVec3(uniforms.SpotDirection[index], light.SpotDirection.data());
     storeVec2(uniforms.Attenuation[index], &light.DistanceAttenuationBias);
   }
@@ -382,8 +437,13 @@ void PopulateSm3dlPicaFragmentLightingUniformState(
     uniforms.Specular1[index] = ColorVector(light.Specular1);
     uniforms.Diffuse[index] = ColorVector(light.Diffuse);
     uniforms.Ambient[index] = ColorVector(light.Ambient);
-    uniforms.Position[index] = {light.Position[0], light.Position[1],
-                                light.Position[2], 0.0F};
+    if (light.Directional && !light.DistanceAttenuationEnabled) {
+      StoreNormalizedDirectionalLightPosition(uniforms.Position[index],
+                                              light.Position);
+    } else {
+      uniforms.Position[index] = {light.Position[0], light.Position[1],
+                                  light.Position[2], 0.0F};
+    }
     uniforms.SpotDirection[index] = {light.SpotDirection[0],
                                      light.SpotDirection[1],
                                      light.SpotDirection[2], 0.0F};
@@ -410,7 +470,8 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
                                              Sm3dlPicaShaderBuildPurpose purpose,
                                              bool parametric,
                                              bool fastMath,
-                                             Sm3dlPicaFragmentLightingLiveness liveness) {
+                                             Sm3dlPicaFragmentLightingLiveness liveness,
+                                             bool fastMathV10) {
   declarations.clear();
   mainBody.clear();
   if (!Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers)) {
@@ -611,7 +672,8 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       declarations = LightingFastArithmeticDeclarations(needBumpNormal || needTangent);
     }
     if (anyUnsignedLut || anySignedLut) {
-      declarations += LightingLutLookupDeclarationFast();
+      declarations += fastMathV10 ? LightingLutLookupDeclarationFastFloat()
+                                  : LightingLutLookupDeclarationFast();
       if (anyUnsignedLut) declarations += LightingLutUnsignedDeclarationFast();
       if (anySignedLut) declarations += LightingLutSignedDeclarationFast();
     }
@@ -741,6 +803,8 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
         geo0 || geo1;
     const bool needL = !pruneLiveness || distAtten || needSpotVec || needH || needRawNdotl;
 
+    const bool cpuNormalizedDirectional =
+        fastMath && fastMathV10 && directional && !distAtten;
     source << "    {\n";
     if (needL) {
       source << "        vec3 l = fragment_uniforms.lighting_position[" << i << "].xyz"
@@ -748,7 +812,9 @@ bool GenerateSm3dlPicaFragmentLightingSource(const Sm3dlPicaDrawPacket &packet,
       if (distAtten) {
         source << "        float distance_to_light = " << lenFn << "(l);\n";
       }
-      source << "        l = pica_lighting_normalize(l);\n";
+      if (!cpuNormalizedDirectional) {
+        source << "        l = pica_lighting_normalize(l);\n";
+      }
     }
     if (needSpotVec) {
       source << "        vec3 spot = fragment_uniforms.lighting_spot_direction[" << i << "].xyz;\n";

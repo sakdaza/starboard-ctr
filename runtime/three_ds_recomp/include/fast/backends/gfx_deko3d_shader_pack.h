@@ -57,6 +57,10 @@ inline std::atomic<bool>& ActiveFragmentFastMathV9Flag() noexcept {
     static std::atomic<bool> flag{true};
     return flag;
 }
+inline std::atomic<bool>& ActiveFragmentFastMathV10Flag() noexcept {
+    static std::atomic<bool> flag{true};
+    return flag;
+}
 } // namespace detail
 
 inline void SetActiveFragmentFastMathV8(bool enabled) noexcept {
@@ -73,6 +77,14 @@ inline void SetActiveFragmentFastMathV9(bool enabled) noexcept {
 
 [[nodiscard]] inline bool ActiveFragmentFastMathV9() noexcept {
     return detail::ActiveFragmentFastMathV9Flag().load(std::memory_order_acquire);
+}
+
+inline void SetActiveFragmentFastMathV10(bool enabled) noexcept {
+    detail::ActiveFragmentFastMathV10Flag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool ActiveFragmentFastMathV10() noexcept {
+    return detail::ActiveFragmentFastMathV10Flag().load(std::memory_order_acquire);
 }
 
 #if defined(__SWITCH__)
@@ -466,10 +478,13 @@ inline constexpr uint16_t kShaderDialectCanonicalizeNormquat = 1U << 3U;
 inline constexpr uint16_t kShaderDialectFastMathV9 = 1U << 4U;
 inline constexpr uint16_t kShaderDialectPositionOnly = 1U << 5U;
 inline constexpr uint16_t kShaderDialectBoolSpecialized = 1U << 6U;
+inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
 
 inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
 inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;
 inline constexpr uint8_t kShaderStageFlagNoImageStore = 1U << 2U;
+inline constexpr uint8_t kShaderStageFlagFloatLut = 1U << 3U;
+inline constexpr uint8_t kShaderStageFlagCompactFragmentUbo = 1U << 4U;
 inline constexpr uint8_t kShaderStageFlagPlainNoSideEffect =
     kShaderStageFlagNoDiscard | kShaderStageFlagNoFragDepth | kShaderStageFlagNoImageStore;
 
@@ -489,13 +504,22 @@ inline constexpr uint8_t kShaderStageFlagPlainNoSideEffect =
         canonical.find("imageAtomic") == std::string_view::npos) {
         flags |= kShaderStageFlagNoImageStore;
     }
+    if (canonical.find("uniform sampler2D pica_lighting_lut") != std::string_view::npos) {
+        flags |= kShaderStageFlagFloatLut;
+    }
+    if (canonical.find("uniform PicaFragmentUniforms") != std::string_view::npos &&
+        canonical.find("fog_lut[") == std::string_view::npos) {
+        flags |= kShaderStageFlagCompactFragmentUbo;
+    }
     return flags;
 }
 
 [[nodiscard]] constexpr uint32_t EncodeShaderStateHeaderDialectFlags(bool fastMath, bool fastMathV8,
-                                                                     bool fastMathV9 = false) noexcept {
+                                                                     bool fastMathV9 = false,
+                                                                     bool fastMathV10 = false) noexcept {
     return (fastMath ? 1U : 0U) | ((fastMath && fastMathV8) ? 2U : 0U) |
-           ((fastMath && fastMathV8 && fastMathV9) ? 4U : 0U);
+           ((fastMath && fastMathV8 && fastMathV9) ? 4U : 0U) |
+           ((fastMath && fastMathV8 && fastMathV9 && fastMathV10) ? 8U : 0U);
 }
 
 [[nodiscard]] inline uint64_t HashShaderStateUamIdentity(std::string_view uamIdentity) noexcept {
@@ -609,7 +633,8 @@ class ShaderStateMapCache {
     }
 
     [[nodiscard]] std::vector<uint8_t> Serialize(std::string_view uamIdentity, bool fastMath, bool fastMathV8,
-                                                 uint32_t packCount, bool fastMathV9 = false) const {
+                                                 uint32_t packCount, bool fastMathV9 = false,
+                                                 bool fastMathV10 = false) const {
         std::vector<ShaderStateMapDiskEntry> rows;
         rows.reserve(mEntries.size());
         for (const auto& [k, v] : mEntries) {
@@ -629,7 +654,7 @@ class ShaderStateMapCache {
         ShaderStateMapHeader hdr{};
         hdr.Magic = kShaderStateMapMagic;
         hdr.Version = kShaderStateMapVersion;
-        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8, fastMathV9);
+        hdr.DialectHeaderFlags = EncodeShaderStateHeaderDialectFlags(fastMath, fastMathV8, fastMathV9, fastMathV10);
         hdr.PackCount = packCount;
         hdr.UamIdentityHash = HashShaderStateUamIdentity(uamIdentity);
         hdr.EntryCount = static_cast<uint32_t>(rows.size());
@@ -642,7 +667,8 @@ class ShaderStateMapCache {
 
     bool Deserialize(std::span<const uint8_t> bytes, std::string_view expectedUamIdentity, bool expectedFastMath,
                      bool expectedFastMathV8, uint32_t expectedPackCount, bool expectedFastMathV9 = false,
-                     bool allowPackCountMismatch = false, bool* outPackCountMatched = nullptr) {
+                     bool allowPackCountMismatch = false, bool* outPackCountMatched = nullptr,
+                     bool expectedFastMathV10 = false) {
         mEntries.clear();
         if (outPackCountMatched != nullptr) {
             *outPackCountMatched = false;
@@ -654,8 +680,8 @@ class ShaderStateMapCache {
         std::memcpy(&hdr, bytes.data(), sizeof(hdr));
         const bool packCountMatched = (hdr.PackCount == expectedPackCount);
         if (hdr.Magic != kShaderStateMapMagic || hdr.Version != kShaderStateMapVersion ||
-            hdr.DialectHeaderFlags !=
-                EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8, expectedFastMathV9) ||
+            hdr.DialectHeaderFlags != EncodeShaderStateHeaderDialectFlags(expectedFastMath, expectedFastMathV8,
+                                                                          expectedFastMathV9, expectedFastMathV10) ||
             (!packCountMatched && !allowPackCountMismatch) ||
             hdr.UamIdentityHash != HashShaderStateUamIdentity(expectedUamIdentity) ||
             hdr.EntryCount > kMaxEntries) {

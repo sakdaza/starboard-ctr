@@ -3081,21 +3081,24 @@ int main(int argc, char** argv) {
         Require(Sm3dlNativeGame::TevExpressions::FragmentFastMath(),
                 "ScopedFastMathToggle must enable FragmentFastMath");
 
-        // Fast-math opaque draw: early_fragment_tests on, branchless LUT & quat normal, no precise.
+        // Fast-math v9 opaque draw: early_fragment_tests on, branchless usampler2D LUT & quat normal, no precise.
         Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsFast;
-        Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsFast, &err), err);
-        Require(fsFast.Source.find("layout(early_fragment_tests) in;") != std::string::npos,
-                "fast-math opaque lit fragment shader missing layout(early_fragment_tests) in;");
-        Require(fsFast.Source.find("precise ") == std::string::npos,
-                "fast-math opaque lit fragment shader still contains precise");
-        Require(fsFast.Source.find("uintBitsToFloat(") != std::string::npos,
-                "fast-math opaque lit fragment shader missing branchless uintBitsToFloat LUT decode");
-        Require(fsFast.Source.find("& 255") != std::string::npos,
-                "fast-math opaque lit fragment shader missing branchless & 255 signed LUT wrap");
-        Require(fsFast.Source.find("pica_quaternion_rotate") == std::string::npos,
-                "fast-math opaque lit fragment shader without bump must not emit pica_quaternion_rotate");
-        Require(fsFast.Source.find("discard;") == std::string::npos,
-                "fast-math opaque lit fragment shader must not emit discard");
+        {
+            Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV10Override pinV9(false);
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*pkt, st, fsFast, &err), err);
+            Require(fsFast.Source.find("layout(early_fragment_tests) in;") != std::string::npos,
+                    "fast-math opaque lit fragment shader missing layout(early_fragment_tests) in;");
+            Require(fsFast.Source.find("precise ") == std::string::npos,
+                    "fast-math opaque lit fragment shader still contains precise");
+            Require(fsFast.Source.find("uintBitsToFloat(") != std::string::npos,
+                    "v9 fast-math opaque lit fragment shader missing branchless uintBitsToFloat LUT decode");
+            Require(fsFast.Source.find("& 255") != std::string::npos,
+                    "fast-math opaque lit fragment shader missing branchless & 255 signed LUT wrap");
+            Require(fsFast.Source.find("pica_quaternion_rotate") == std::string::npos,
+                    "fast-math opaque lit fragment shader without bump must not emit pica_quaternion_rotate");
+            Require(fsFast.Source.find("discard;") == std::string::npos,
+                    "fast-math opaque lit fragment shader must not emit discard");
+        }
 
         // Alpha test enabled with function ALWAYS (1): folded out -> no discard, keeps early_fragment_tests.
         pkt->Registers[0x104U] = 1U | (1U << 4U) | (0x80U << 8U);
@@ -3221,17 +3224,32 @@ int main(int argc, char** argv) {
                         fsDiffOnly.Source.find("pica_diffuse_sum") != std::string::npos,
                     "v9 diffuse-only lit draw must skip view vector, half-vector, specular LUTs, and Fresnel");
 
-            // Specular-only lit draw: skips diffuse, keeps view/half-vector and usampler2D binding=13.
+            // Specular-only lit draw: skips diffuse, keeps view/half-vector and binding=13
+            // (usampler2D in v9, sampler2D RG16F in v10).
             auto specOnlyPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*diffOnlyPkt);
             specOnlyPkt->Registers[0x0C0U] = 0x00000002U; // color src0=2 (secondary frag), alpha src0=0
-            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsSpecOnly;
-            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*specOnlyPkt, st, fsSpecOnly, &err), err);
-            Require(fsSpecOnly.Source.find("pica_diffuse_sum") == std::string::npos &&
-                        fsSpecOnly.Source.find("vec3 diffuse =") == std::string::npos &&
-                        fsSpecOnly.Source.find("pica_normalized_view") != std::string::npos &&
-                        fsSpecOnly.Source.find("pica_specular_sum") != std::string::npos &&
-                        fsSpecOnly.Source.find("layout(set=0,binding=13) uniform usampler2D pica_lighting_lut;") != std::string::npos,
-                    "v9 specular-only lit draw must skip diffuse while keeping specular LUTs and binding=13");
+            {
+                Sm3dlNativeGame::TevExpressions::ScopedFragmentFastMathV10Override pinV9(false);
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsSpecOnlyV9;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*specOnlyPkt, st, fsSpecOnlyV9, &err), err);
+                Require(fsSpecOnlyV9.Source.find("pica_diffuse_sum") == std::string::npos &&
+                            fsSpecOnlyV9.Source.find("vec3 diffuse =") == std::string::npos &&
+                            fsSpecOnlyV9.Source.find("pica_normalized_view") != std::string::npos &&
+                            fsSpecOnlyV9.Source.find("pica_specular_sum") != std::string::npos &&
+                            fsSpecOnlyV9.Source.find("layout(set=0,binding=13) uniform usampler2D pica_lighting_lut;") != std::string::npos,
+                        "v9 specular-only lit draw must skip diffuse while keeping specular LUTs and usampler2D binding=13");
+            }
+            {
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsSpecOnlyV10;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*specOnlyPkt, st, fsSpecOnlyV10, &err), err);
+                Require(fsSpecOnlyV10.Source.find("pica_diffuse_sum") == std::string::npos &&
+                            fsSpecOnlyV10.Source.find("vec3 diffuse =") == std::string::npos &&
+                            fsSpecOnlyV10.Source.find("pica_normalized_view") != std::string::npos &&
+                            fsSpecOnlyV10.Source.find("pica_specular_sum") != std::string::npos &&
+                            fsSpecOnlyV10.Source.find("layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;") != std::string::npos &&
+                            fsSpecOnlyV10.Source.find("usampler2D pica_lighting_lut") == std::string::npos,
+                        "v10 specular-only lit draw must skip diffuse while using RG16F sampler2D binding=13");
+            }
 
             // Fresnel-only lit draw (alpha reads primary_fragment_color.a, Fresnel input = NV):
             // skips diffuse RGB, specular RGB, and light vector l!
@@ -3339,6 +3357,186 @@ int main(int argc, char** argv) {
                     err);
             Require(uberV7.Source == uberV8.Source,
                     "parametric uber shaders must remain bit-identical across v7 and v8 fast-math dialects");
+        }
+
+        // Wave 23 Pillar 2 (v10): pre-decoded RG16F combined lighting+fog LUT,
+        // compact fragment UBO (-1,024 B without fog_lut[64]), and CPU-normalized
+        // directional lights (only when Directional && !DistanceAttenuationEnabled).
+        {
+            // (a) Lit + fogged v10 shader: single sampler2D binding=13 declaration,
+            //     RG16F texelFetch for both lighting LUT and fog row 24, no fog_lut[64],
+            //     no uintBitsToFloat, and clean GLSL 4.30 translation.
+            auto v10Pkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*pkt);
+            v10Pkt->Registers[0x0E0U] = 5U;          // fog enabled
+            v10Pkt->Registers[0x104U] = 0U;          // no alpha test
+            v10Pkt->Registers[0x1D9U] = 0x00000010U; // permutation: slot0=light0, slot1=light1
+            v10Pkt->Registers[0x1C4U] = 0xFF00FFFFU; // D0/D1 LUTs enabled; shadow/spot/distAtten disabled
+            v10Pkt->Registers[0x149U] = 1U;          // light 0: directional, no distAtten
+            v10Pkt->Registers[0x159U] = 0U;          // light 1: point light (not directional)
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsV10;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v10Pkt, st, fsV10, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            constexpr std::string_view kFloatLutDecl =
+                "layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;";
+            const size_t lutDeclPos = fsV10.Source.find(kFloatLutDecl);
+            Require(lutDeclPos != std::string::npos &&
+                        fsV10.Source.find("pica_lighting_lut;", lutDeclPos + kFloatLutDecl.size()) ==
+                            std::string::npos,
+                    "v10 lit+fogged shader must declare sampler2D pica_lighting_lut exactly once");
+            Require(fsV10.Source.find("usampler2D pica_lighting_lut") == std::string::npos &&
+                        fsV10.Source.find("uintBitsToFloat(") == std::string::npos &&
+                        fsV10.Source.find("vec4 fog_lut[64];") == std::string::npos &&
+                        fsV10.Source.find("fragment_uniforms.fog_lut[") == std::string::npos &&
+                        fsV10.Source.find("texelFetch(pica_lighting_lut, ivec2(entry_index, table_index), 0).rg;") !=
+                            std::string::npos &&
+                        fsV10.Source.find("fma(entry.g, delta, entry.r)") != std::string::npos &&
+                        fsV10.Source.find("texelFetch(pica_lighting_lut, ivec2(fog_entry_index, 24), 0).rg;") !=
+                            std::string::npos &&
+                        fsV10.Source.find("clamp(fma(fog_entry.y, fog_index - fog_i, fog_entry.x), 0.0, 1.0)") !=
+                            std::string::npos,
+                    "v10 lit+fogged shader must use compact UBO and RG16F lighting+fog texelFetch");
+            // Light 0 (directional, no distAtten) skips pica_lighting_normalize(l);
+            // Light 1 (point light) keeps + pica_view and pica_lighting_normalize(l).
+            const size_t l0Pos = fsV10.Source.find("vec3 l = fragment_uniforms.lighting_position[0].xyz;");
+            const size_t l1Pos = fsV10.Source.find("vec3 l = fragment_uniforms.lighting_position[1].xyz + pica_view;");
+            Require(l0Pos != std::string::npos && l1Pos != std::string::npos && l0Pos < l1Pos,
+                    "v10 shader must emit directional light 0 and point light 1");
+            const std::string_view l0Block(fsV10.Source.data() + l0Pos, l1Pos - l0Pos);
+            Require(l0Block.find("l = pica_lighting_normalize(l);") == std::string_view::npos,
+                    "v10 directional light without distAtten must omit GPU normalize(l)");
+            const std::string_view l1Tail(fsV10.Source.data() + l1Pos);
+            Require(l1Tail.find("l = pica_lighting_normalize(l);") != std::string_view::npos,
+                    "v10 point light must keep GPU normalize(l)");
+
+            // (b) Directional light WITH distance attenuation MUST keep GPU length(l) and normalize(l)!
+            auto dirDistPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*v10Pkt);
+            dirDistPkt->Registers[0x1C2U] = 0U;          // 1 light (light 0)
+            dirDistPkt->Registers[0x149U] = 1U;          // directional
+            dirDistPkt->Registers[0x1C4U] = 0xFE00FFFFU; // bit 24 clear -> light 0 distAtten enabled!
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsDirDist;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *dirDistPkt, st, fsDirDist, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(fsDirDist.Source.find("float distance_to_light = length(l);") != std::string::npos &&
+                        fsDirDist.Source.find("l = pica_lighting_normalize(l);") != std::string::npos,
+                    "v10 directional light with distance attenuation must keep length(l) and normalize(l)");
+
+            // (c) Unlit + fogged v10 shader: still emits sampler2D binding=13 for fog row 24!
+            auto unlitFogPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*v10Pkt);
+            unlitFogPkt->Registers[0x08FU] = 0U;
+            unlitFogPkt->Registers[0x0C0U] = 0x00000000U;
+            unlitFogPkt->Registers[0x0C2U] = 0x00000000U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsUnlitFog;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *unlitFogPkt, st, fsUnlitFog, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(fsUnlitFog.Source.find("layout(set=0,binding=13) uniform sampler2D pica_lighting_lut;") !=
+                            std::string::npos &&
+                        fsUnlitFog.Source.find("texelFetch(pica_lighting_lut, ivec2(fog_entry_index, 24), 0).rg;") !=
+                            std::string::npos &&
+                        fsUnlitFog.Source.find("vec4 fog_lut[64];") == std::string::npos,
+                    "v10 unlit+fogged shader must declare sampler2D binding=13 and sample row 24");
+
+            // (d) Unlit + unfogged v10 shader: omits fog_lut[64] and does not declare pica_lighting_lut.
+            auto unlitPlainPkt = std::make_unique<Sm3dlNativeGame::Sm3dlPicaDrawPacket>(*unlitFogPkt);
+            unlitPlainPkt->Registers[0x0E0U] = 0U;
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsUnlitPlain;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *unlitPlainPkt, st, fsUnlitPlain, &err,
+                        Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(fsUnlitPlain.Source.find("vec4 fog_lut[64];") == std::string::npos &&
+                        fsUnlitPlain.Source.find("pica_lighting_lut") == std::string::npos,
+                    "v10 unlit+unfogged shader must omit fog_lut[64] and pica_lighting_lut");
+
+            // (e) Exact, v9, non-Deko3D (GL/VK), and Parametric uber paths MUST keep
+            //     legacy usampler2D + fog_lut[64] + GPU normalize(l).
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsExactFog;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v10Pkt, st, fsExactFog, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Specialized,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceExact),
+                    err);
+            Require(fsExactFog.Source.find("usampler2D pica_lighting_lut;") != std::string::npos &&
+                        fsExactFog.Source.find("vec4 fog_lut[64];") != std::string::npos &&
+                        fsExactFog.Source.find("fragment_uniforms.fog_lut[") != std::string::npos &&
+                        fsExactFog.Source.find("l = pica_lighting_normalize(l);") != std::string::npos,
+                    "Exact mode must keep usampler2D, fog_lut[64], and GPU normalize");
+
+            Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsUberV10;
+            Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(
+                        *v10Pkt, st, fsUberV10, &err, Sm3dlNativeGame::Sm3dlPicaShaderBuildPurpose::RuntimeDraw,
+                        Sm3dlNativeGame::Sm3dlPicaTevMode::Parametric,
+                        Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10),
+                    err);
+            Require(fsUberV10.Source.find("usampler2D pica_lighting_lut;") != std::string::npos &&
+                        fsUberV10.Source.find("vec4 fog_lut[64];") != std::string::npos,
+                    "Parametric uber must remain on usampler2D and full UBO even under ForceFastV10");
+
+            {
+                Sm3dlNativeGame::TevExpressions::SetFragmentDeko3dHwFeaturesEnabled(false);
+                Sm3dlNativeGame::Sm3dlPicaGeneratedFragmentShader fsNonDeko;
+                Require(Sm3dlNativeGame::GenerateSm3dlPicaFragmentShader(*v10Pkt, st, fsNonDeko, &err), err);
+                Sm3dlNativeGame::TevExpressions::ResetFragmentDeko3dHwFeaturesOverride();
+                Require(fsNonDeko.Source.find("usampler2D pica_lighting_lut;") != std::string::npos &&
+                            fsNonDeko.Source.find("vec4 fog_lut[64];") != std::string::npos,
+                        "non-Deko3D (OpenGL/Vulkan) backend must stay on usampler2D and legacy UBO");
+            }
+
+            // (f) CPU directional light normalization + zero-length / distAtten / point safety.
+            Fast::Sm3dl::PicaFragmentLightingState litState{};
+            litState.Enabled = true;
+            litState.ActiveLightCount = 5U;
+            // Light 0: directional, no distAtten -> normalized (3, 4, 0) -> (0.6, 0.8, 0.0)
+            litState.Lights[0].Directional = true;
+            litState.Lights[0].DistanceAttenuationEnabled = false;
+            litState.Lights[0].Position = {3.0F, 4.0F, 0.0F};
+            // Light 1: directional, no distAtten, zero-length -> safe (0, 0, 0) with no NaN/Inf
+            litState.Lights[1].Directional = true;
+            litState.Lights[1].DistanceAttenuationEnabled = false;
+            litState.Lights[1].Position = {0.0F, 0.0F, 0.0F};
+            // Light 2: directional, WITH distAtten -> preserved unnormalized (3, 4, 0)
+            litState.Lights[2].Directional = true;
+            litState.Lights[2].DistanceAttenuationEnabled = true;
+            litState.Lights[2].Position = {3.0F, 4.0F, 0.0F};
+            // Light 3: point light -> preserved unnormalized (3, 4, 0)
+            litState.Lights[3].Directional = false;
+            litState.Lights[3].DistanceAttenuationEnabled = false;
+            litState.Lights[3].Position = {3.0F, 4.0F, 0.0F};
+            // Light 4: directional with -0.0f component -> no negative zero emitted
+            litState.Lights[4].Directional = true;
+            litState.Lights[4].DistanceAttenuationEnabled = false;
+            litState.Lights[4].Position = {-0.0F, 2.0F, 0.0F};
+
+            Sm3dlNativeGame::Sm3dlPicaFragmentLightingUniformState packedLit{};
+            Sm3dlNativeGame::PopulateSm3dlPicaFragmentLightingUniformState(litState, packedLit);
+            Require(std::abs(packedLit.Position[0][0] - 0.6F) < 1.0e-6F &&
+                        std::abs(packedLit.Position[0][1] - 0.8F) < 1.0e-6F &&
+                        packedLit.Position[0][2] == 0.0F && packedLit.Position[0][3] == 0.0F,
+                    "CPU directional light normalization must normalize (3,4,0) to (0.6,0.8,0)");
+            Require(packedLit.Position[1][0] == 0.0F && packedLit.Position[1][1] == 0.0F &&
+                        packedLit.Position[1][2] == 0.0F && packedLit.Position[1][3] == 0.0F &&
+                        std::isfinite(packedLit.Position[1][0]),
+                    "zero-length directional light must normalize safely to (0,0,0) with no NaN/Inf");
+            Require(packedLit.Position[2][0] == 3.0F && packedLit.Position[2][1] == 4.0F &&
+                        packedLit.Position[2][2] == 0.0F,
+                    "directional light with distance attenuation must NOT be normalized on CPU");
+            Require(packedLit.Position[3][0] == 3.0F && packedLit.Position[3][1] == 4.0F &&
+                        packedLit.Position[3][2] == 0.0F,
+                    "point light position must NOT be normalized on CPU");
+            uint32_t negZeroCheckBits = 0U;
+            std::memcpy(&negZeroCheckBits, &packedLit.Position[4][0], sizeof(negZeroCheckBits));
+            Require(negZeroCheckBits == 0U && std::abs(packedLit.Position[4][1] - 1.0F) < 1.0e-6F,
+                    "CPU normalized directional light must scrub -0.0f components");
         }
     }
 

@@ -120,6 +120,7 @@ struct Sm3dlPicaVisualDrawView {
     std::optional<Sm3dlPicaVertexUniformState> VertexUniforms;
     std::optional<Sm3dlPicaFragmentUniformState> FragmentUniforms;
     std::optional<Sm3dlPicaViewportState> Viewport;
+    std::optional<Sm3dlPicaScissorState> Scissor;
     std::optional<std::array<float, 4>> BlendConstantColor;
     std::optional<Fast::Renderer3ds::PicaNativeLightBinding> LightBinding;
     std::vector<Sm3dlPicaVulkanVertexBinding> VertexBindings;

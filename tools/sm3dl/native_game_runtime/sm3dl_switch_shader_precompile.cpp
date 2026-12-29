@@ -21,6 +21,7 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2439,6 +2440,7 @@ bool EqualsAsciiCaseInsensitive(std::string_view a, std::string_view b) noexcept
 bool IsFastMathV9ActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV9:
+    case Sm3dlPicaFastMathDialect::ForceFastV10:
         return true;
     case Sm3dlPicaFastMathDialect::ForceFastV7:
     case Sm3dlPicaFastMathDialect::ForceFastV8:
@@ -2453,6 +2455,7 @@ bool IsFastMathV9ActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
 bool IsDeko3dHwActiveForDialect(Sm3dlPicaFastMathDialect dialect) noexcept {
     switch (dialect) {
     case Sm3dlPicaFastMathDialect::ForceFastV9:
+    case Sm3dlPicaFastMathDialect::ForceFastV10:
         return true;
     case Sm3dlPicaFastMathDialect::ForceFastV7:
     case Sm3dlPicaFastMathDialect::ForceFastV8:
@@ -3535,11 +3538,15 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         const bool useV9 = ResolveFastMathV9Mode(
             fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
+        const bool useV10 = ResolveFastMathV10Mode(
+            fastMath, hasValidExistingPack, existingStampRecipe, v8Override);
         TevExpressions::SetFragmentFastMathV8Enabled(useV8);
         TevExpressions::SetFragmentFastMathV9Enabled(useV9);
+        TevExpressions::SetFragmentFastMathV10Enabled(useV10);
         Fast::Deko3d::SetActiveFragmentFastMathV8(useV8);
         Fast::Deko3d::SetActiveFragmentFastMathV9(useV9);
-        return std::pair<bool, bool>{useV8, useV9};
+        Fast::Deko3d::SetActiveFragmentFastMathV10(useV10);
+        return std::tuple<bool, bool, bool>{useV8, useV9, useV10};
     };
 
     if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
@@ -3572,7 +3579,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     if (hasValidExistingPack && !existingStamp.empty()) {
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
-            const auto [useV8, useV9] = applyExistingPackDialect();
+            const auto [useV8, useV9, useV10] = applyExistingPackDialect();
             // Clean any leftover boot partial logs only when actually present
             // in shadercache/ (avoids 4 unconditional FAT32 unlink IPCs per boot).
             std::error_code rmEc;
@@ -3600,10 +3607,11 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                              "SM3DL_SHADER_PRECOMPILE armed silent background v%u->v%u upgrade "
                              "(instant boot on legacy v%s)\n",
                              existingStampRecipe, kSwitchShaderPrecompileRecipeVersion,
-                             useV8 ? "8" : "7");
+                             useV9 ? "9" : (useV8 ? "8" : "7"));
             }
-            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d fast_math_v9=%d)\n",
-                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0, useV9 ? 1 : 0);
+            std::fprintf(stderr,
+                         "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d fast_math_v9=%d fast_math_v10=%d)\n",
+                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0, useV9 ? 1 : 0, useV10 ? 1 : 0);
             return true;
         }
         updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
@@ -3612,11 +3620,14 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const PrecompileBootBudget bootBudget = ComputePrecompileBootBudget(hasValidExistingPack);
     const bool compileV8 = fastMath && (v8Override != FastMathV8Override::ForceLegacyV7);
     const bool compileV9 = compileV8;
+    const bool compileV10 = compileV8;
     const uint32_t targetRecipe = (fastMath && !compileV8) ? 7U : kSwitchShaderPrecompileRecipeVersion;
     TevExpressions::SetFragmentFastMathV8Enabled(compileV8);
     TevExpressions::SetFragmentFastMathV9Enabled(compileV9);
+    TevExpressions::SetFragmentFastMathV10Enabled(compileV10);
     Fast::Deko3d::SetActiveFragmentFastMathV8(compileV8);
     Fast::Deko3d::SetActiveFragmentFastMathV9(compileV9);
+    Fast::Deko3d::SetActiveFragmentFastMathV10(compileV10);
     const std::string expectedStamp = BuildShaderPrecompileStamp(
         uamIdentity, fastMath, romfsSize, codeSize, targetRecipe);
 
@@ -4189,13 +4200,13 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
         mConfig.OnToast("Updating shaders");
     }
 
-    // Extract v9 shader set offline with explicit ForceFastV9 dialect so live
-    // gameplay threads stay 100% isolated on legacy v7/v8 without touching globals.
+    // Extract v10 shader set offline with explicit ForceFastV10 dialect so live
+    // gameplay threads stay 100% isolated on legacy v7/v8/v9 without touching globals.
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats{};
     std::string extractErr;
     StaticPrecompileExtractOptions extractOpts{};
-    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV9;
+    extractOpts.FastMathDialect = Sm3dlPicaFastMathDialect::ForceFastV10;
     extractOpts.ExtraFragmentStatesPath = mConfig.ExtraFragmentStatesPath;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;
@@ -4384,9 +4395,9 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     mSwappedToV8.store(true, std::memory_order_release);
     mCompleted.store(true, std::memory_order_release);
     std::fprintf(stderr,
-                 "SM3DL_SHADER_BG_UPGRADE complete: v%u->v8 entries=%zu compiled=%zu resumed=%zu reused=%zu "
+                 "SM3DL_SHADER_BG_UPGRADE complete: v%u->v%u entries=%zu compiled=%zu resumed=%zu reused=%zu "
                  "failed=%zu yields=%llu\n",
-                 mConfig.ExistingRecipeVersion, verifiedCount,
+                 mConfig.ExistingRecipeVersion, kSwitchShaderPrecompileRecipeVersion, verifiedCount,
                  mCompiledThisRun.load(std::memory_order_relaxed), resumedFromPart, reusedFromPack,
                  mFailedCompiles.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(mPacingYields.load(std::memory_order_relaxed)));

@@ -1842,9 +1842,15 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     bool is2dUi = false;
     const size_t fragmentUsedBytes =
         uberPlan.DisableFragmentUniformTrim ? PicaGlUniformTrim::kAll : program.FragmentUsedBytes;
+    const bool useFloatLut =
+        !noColorShader &&
+        (program.FragmentStageFlags & Deko3d::kShaderStageFlagFloatLut) != 0U;
+    const bool compactFragmentUbo =
+        !noColorShader &&
+        (program.FragmentStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U;
     if (!mResources.Prepare(draw, mDrawResources, &mDrawPrepareError, hasCopiedTextures ? &copiedTextures : nullptr,
                             mGeometryCacheEnabled, program.VertexUsedBytes, fragmentUsedBytes, needFxaaClass,
-                            &is2dUi, noColorShader)) {
+                            &is2dUi, noColorShader, useFloatLut, compactFragmentUbo)) {
         if (mResources.HasPendingScaleForceJobs()) [[unlikely]] {
             mResources.DiscardPendingScaleForceJobs();
         }

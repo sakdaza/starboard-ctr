@@ -87,7 +87,7 @@ inline constexpr float kStarMedalPulseAttackMs = 75.0F;
         return 1.0F;
     }
     constexpr float kPi = 3.14159265358979323846F;
-    constexpr float kPeakGain = 0.42F;
+    constexpr float kPeakGain = 0.30F;
     if (elapsedMs <= kStarMedalPulseAttackMs) {
         const float u = elapsedMs / kStarMedalPulseAttackMs;
         return 1.0F + kPeakGain * std::sin(kPi * 0.5F * u);

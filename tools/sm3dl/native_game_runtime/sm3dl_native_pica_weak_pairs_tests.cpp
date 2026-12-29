@@ -3097,13 +3097,11 @@ int main() {
                           sample.Draws.size() == curMatched.Draws.size(),
                       "matched particle carry: sample succeeds");
 
-                const auto midOf = [](const Rows3& a, const Rows3& b) -> Rows3 {
-                    Rows3 out{};
-                    for (size_t r = 0; r < 3U; ++r)
-                        for (size_t c = 0; c < 4U; ++c) out[r][c] = 0.5F * (a[r][c] + b[r][c]);
-                    return out;
-                };
-                const Rows3 expectMatchedCur = midOf(mulAffine(deltaForward, worldPCur), worldPCur);
+                // Matched world-space particle slots interpolate via V(alpha) * W(alpha)
+                // using rigid SLERP for camera yaw (0 -> 12 deg lands at exact 6 deg),
+                // matching the brazier/world scene camera without linear chord shrinkage.
+                const Rows3 midView = makeYawView(6.0F, 2.0F, -2.0F, -4.5F);
+                const Rows3 expectMatchedCur = mulAffine(midView, worldP);
                 bool okMatchedFlame = false;
                 bool okMatchedHud = false;
                 for (const auto& d : sample.Draws) {
@@ -7422,6 +7420,601 @@ int main() {
         Check(Near(sampledFloats[25][3], 151.0F, 0.5F) &&
                   Near(sampledFloats[0x5A][3], 3.0F, 0.1F),
               "Wave 22-1B: >95u jump on 20:1 untextured light shaft snaps object to target (camera-only, no midpoint ghost)");
+    }
+
+    // Wave 23: 60fps per-particle world-space interpolation for SPBD c32..c95
+    // particle batches + BlinkHistory exclusion + dynamic State.Scissor interpolation.
+    {
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(true);
+        SetSm3dlPicaVisualWeakPairPolicy(1);
+        SetSm3dlPicaVisualCarryCameraRowsOverride(0);
+        SetSm3dlPicaVisualCarryParticlesOverride(1);
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(1);
+
+        constexpr uint32_t kTopColor = 0x18650000U;
+        using Rows3 = std::array<std::array<float, 4>, 3>;
+        using Proj4 = std::array<std::array<float, 4>, 4>;
+        const auto f1Addr = [](uint32_t op, uint32_t dst, uint32_t idx, uint32_t src1, uint32_t src2,
+                               uint32_t desc) -> uint32_t {
+            return (op << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+                   ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+        };
+        const auto swizDesc = [](uint32_t mask) -> uint32_t {
+            return (mask & 0xFU) | (0x1BU << 5U) | (0x1BU << 14U) | (0x1BU << 23U);
+        };
+        const auto swizDescWzyxSrc2 = [](uint32_t mask) -> uint32_t {
+            return (mask & 0xFU) | (0x1BU << 5U) | (0xE4U << 14U) | (0x1BU << 23U);
+        };
+        const auto writeRows3 = [](std::array<std::array<float, 4>, 96>& f, size_t base, const Rows3& rows) {
+            for (size_t r = 0U; r < 3U; ++r) f[base + r] = rows[r];
+        };
+        const auto readRows3 = [](const std::array<std::array<float, 4>, 96>& f, size_t base) -> Rows3 {
+            return {f[base], f[base + 1U], f[base + 2U]};
+        };
+        const auto mulAffine = [](const Rows3& a, const Rows3& b) -> Rows3 {
+            Rows3 out{};
+            for (size_t r = 0U; r < 3U; ++r) {
+                for (size_t c = 0U; c < 4U; ++c) {
+                    float val = (c == 3U) ? a[r][3] : 0.0F;
+                    for (size_t k = 0U; k < 3U; ++k) val += a[r][k] * b[k][c];
+                    out[r][c] = val;
+                }
+            }
+            return out;
+        };
+        const auto invertRigid = [](const Rows3& m) -> Rows3 {
+            Rows3 inv{};
+            for (size_t r = 0U; r < 3U; ++r)
+                for (size_t c = 0U; c < 3U; ++c) inv[r][c] = m[c][r];
+            for (size_t r = 0U; r < 3U; ++r) {
+                inv[r][3] = -(inv[r][0] * m[0][3] + inv[r][1] * m[1][3] + inv[r][2] * m[2][3]);
+            }
+            return inv;
+        };
+        const auto rowsNear = [](const Rows3& a, const Rows3& b, float tol = 2.0e-2F) -> bool {
+            for (size_t r = 0U; r < 3U; ++r)
+                for (size_t c = 0U; c < 4U; ++c)
+                    if (std::abs(a[r][c] - b[r][c]) > tol) return false;
+            return true;
+        };
+        const auto makeYawView = [](float yawDeg, float tx, float ty, float tz) -> Rows3 {
+            const float rad = yawDeg * 3.14159265358979323846F / 180.0F;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            return {{{c, 0.0F, -s, tx}, {0.0F, 1.0F, 0.0F, ty}, {s, 0.0F, c, tz}}};
+        };
+        const auto makeRotZScalePos = [](float deg, float scale, float tx, float ty, float tz) -> Rows3 {
+            const float rad = deg * 3.14159265358979323846F / 180.0F;
+            const float c = std::cos(rad) * scale;
+            const float s = std::sin(rad) * scale;
+            return {{{c, -s, 0.0F, tx}, {s, c, 0.0F, ty}, {0.0F, 0.0F, scale, tz}}};
+        };
+        const Proj4 sceneProj{{{0.0F, 2.4142136F, 0.0F, 0.0F},
+                               {-1.4485281F, 0.0F, 0.0F, 0.0F},
+                               {0.0F, 0.0F, -1.001001F, -10.01001F},
+                               {0.0F, 0.0F, -1.0F, 0.0F}}};
+        const auto permuteWzyx = [](const Proj4& p) -> Proj4 {
+            Proj4 out{};
+            for (size_t r = 0U; r < 4U; ++r) out[r] = {p[r][3], p[r][2], p[r][1], p[r][0]};
+            return out;
+        };
+
+        auto rowDonorWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1Addr(0x01U, 16U, 0U, 32U + 0x5AU, 0U, 1U),
+            f1Addr(0x01U, 16U, 0U, 32U + 0x5BU, 0U, 2U),
+            f1Addr(0x01U, 16U, 0U, 32U + 0x5CU, 0U, 3U),
+            f1Addr(0x01U, 0U, 0U, 32U + 0x56U, 16U, 1U),
+            f1Addr(0x01U, 0U, 0U, 32U + 0x57U, 16U, 2U),
+            f1Addr(0x01U, 0U, 0U, 32U + 0x58U, 16U, 3U),
+            f1Addr(0x01U, 0U, 0U, 32U + 0x59U, 16U, 4U),
+            0x22U << 26U,
+        });
+        auto rowDonorSwiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+        });
+        auto rowDonorProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        rowDonorProg->UsesWorldProjectionRows = true;
+        rowDonorProg->ProgramWords = rowDonorWords;
+        rowDonorProg->SwizzleWords = rowDonorSwiz;
+
+        auto spbdWords = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            f1Addr(0x12U, 0U, 0U, 0U, 0U, 1U),          // mova a0.x, v0.x
+            f1Addr(0x01U, 16U, 1U, 32U + 32U, 1U, 1U),  // r0.x = dot(c32[a0.x], v1)
+            f1Addr(0x01U, 16U, 1U, 32U + 33U, 1U, 2U),  // r0.y = dot(c33[a0.x], v1)
+            f1Addr(0x01U, 16U, 1U, 32U + 34U, 1U, 3U),  // r0.z = dot(c34[a0.x], v1)
+            f1Addr(0x13U, 16U, 0U, 32U + 4U, 0U, 4U),   // r0.w = c4.w
+            f1Addr(0x01U, 0U, 0U, 32U + 0U, 16U, 5U),   // o0.x = dot(c0, r0.wzyx)
+            f1Addr(0x01U, 0U, 0U, 32U + 1U, 16U, 6U),   // o0.y = dot(c1, r0.wzyx)
+            f1Addr(0x01U, 0U, 0U, 32U + 2U, 16U, 7U),   // o0.z = dot(c2, r0.wzyx)
+            f1Addr(0x01U, 0U, 0U, 32U + 3U, 16U, 8U),   // o0.w = dot(c3, r0.wzyx)
+            f1Addr(0x13U, 1U, 1U, 32U + 36U, 0U, 0U),   // o1 = c36[a0.x] (extra row, mask 0x17)
+            0x22U << 26U,
+        });
+        auto spbdSwiz = std::make_shared<std::vector<uint32_t>>(std::initializer_list<uint32_t>{
+            swizDesc(0xFU), swizDesc(0x8U), swizDesc(0x4U), swizDesc(0x2U), swizDesc(0x1U),
+            swizDescWzyxSrc2(0x8U), swizDescWzyxSrc2(0x4U), swizDescWzyxSrc2(0x2U), swizDescWzyxSrc2(0x1U),
+        });
+        auto spbdProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+        spbdProg->UsesWorldProjectionRows = false;
+        spbdProg->UsesAddressRegister = true;
+        spbdProg->ProgramWords = spbdWords;
+        spbdProg->SwizzleWords = spbdSwiz;
+        spbdProg->OutputSemantics[0] = {0U, 0U};
+        spbdProg->OutputSemantics[1] = {0U, 1U};
+        spbdProg->OutputSemantics[2] = {0U, 2U};
+        spbdProg->OutputSemantics[3] = {0U, 3U};
+
+        const auto makeDonor = [&](uint64_t subId, uint32_t idx, const Rows3& viewRows) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = subId;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+            plan.Composition.TemporalIdentity = {700U + idx, 0x7000U + idx, 0x7100U, 1U, 1U};
+            plan.VertexShader.StateKey = 0x230D0001ULL;
+            plan.FragmentShader.StateKey = 0x230D0002ULL;
+            plan.VertexShader.TemporalProgram = rowDonorProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.VertexCount = 24U + idx;
+            auto& f = plan.VertexShader.Uniforms.Floats;
+            for (size_t r = 0U; r < 4U; ++r) f[0x56U + r] = sceneProj[r];
+            writeRows3(f, 0x5AU, viewRows);
+            return plan;
+        };
+
+        const auto makeSpbdBatch = [&](uint64_t subId, uint32_t texAddr, const std::vector<Rows3>& vmMats) {
+            Sm3dlPicaVulkanDrawPlan plan;
+            plan.SubmissionId = subId;
+            plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+            plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+            plan.VertexShader.StateKey = 0x4F04573823000001ULL;
+            plan.FragmentShader.StateKey = 0x4F04573823000002ULL;
+            plan.VertexShader.TemporalProgram = spbdProg;
+            plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+            plan.State.Framebuffer.DepthPhysicalAddress = kTopColor + 0x100000U;
+            plan.State.Framebuffer.Width = 240U;
+            plan.State.Framebuffer.Height = 400U;
+            plan.State.Viewport.HalfWidth = 120.0F;
+            plan.State.Viewport.HalfHeight = 200.0F;
+            plan.State.Viewport.DepthRange = 1.0F;
+            plan.State.Textures[0].Enabled = true;
+            plan.State.Textures[0].PhysicalAddress = texAddr;
+            plan.State.Textures[0].Width = 64U;
+            plan.State.Textures[0].Height = 64U;
+
+            struct PVert {
+                float a0Idx;
+                float pos[3];
+            };
+            const size_t count = vmMats.size();
+            Sm3dlPicaVulkanVertexBinding vb;
+            vb.Binding = 0U;
+            vb.ByteStride = sizeof(PVert);
+            vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+            vb.Bytes.resize(count * 6U * sizeof(PVert));
+            for (size_t p = 0U; p < count; ++p) {
+                for (size_t q = 0U; q < 6U; ++q) {
+                    PVert v{};
+                    v.a0Idx = static_cast<float>(p * 5U);
+                    v.pos[0] = (q % 2U == 0U) ? -0.5F : 0.5F;
+                    v.pos[1] = (q % 3U == 0U) ? -0.5F : 0.5F;
+                    v.pos[2] = 0.0F;
+                    std::memcpy(vb.Bytes.data() + (p * 6U + q) * sizeof(PVert), &v, sizeof(PVert));
+                }
+            }
+            plan.VertexBindings.push_back(std::move(vb));
+            plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 1U, 0U});
+            plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 3U, 4U});
+            plan.VertexCount = static_cast<uint32_t>(count * 6U);
+
+            auto& f = plan.VertexShader.Uniforms.Floats;
+            const Proj4 projPerm = permuteWzyx(sceneProj);
+            for (size_t r = 0U; r < 4U; ++r) f[r] = projPerm[r];
+            f[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+            for (size_t p = 0U; p < count; ++p) {
+                writeRows3(f, 32U + p * 5U, vmMats[p]);
+                f[32U + p * 5U + 4U] = {0.25F, 0.5F, 0.75F, 1.0F};
+            }
+            return plan;
+        };
+
+        // Test 1: Stationary camera + matched SPBD FireBar rotating 6 fireballs (c32..c95).
+        {
+            const Rows3 staticView = makeYawView(0.0F, 0.0F, -100.0F, -900.0F);
+            std::vector<Rows3> prevVm, curVm, expectMidVm;
+            constexpr float kAnglePrev = 0.0F;
+            constexpr float kAngleCur = 8.0F;
+            for (size_t k = 0U; k < 6U; ++k) {
+                const float r = 60.0F * static_cast<float>(k + 1U);
+                const float radPrev = kAnglePrev * 3.14159265358979323846F / 180.0F;
+                const float radCur = kAngleCur * 3.14159265358979323846F / 180.0F;
+                const float xPrev = r * std::cos(radPrev);
+                const float yPrev = r * std::sin(radPrev);
+                const float xCur = r * std::cos(radCur);
+                const float yCur = r * std::sin(radCur);
+                const Rows3 wPrev = makeRotZScalePos(10.0F * static_cast<float>(k), 32.0F, xPrev, yPrev, 0.0F);
+                const Rows3 wCur = makeRotZScalePos(10.0F * static_cast<float>(k) + 20.0F, 32.0F, xCur, yCur, 0.0F);
+                const Rows3 wMid = makeRotZScalePos(10.0F * static_cast<float>(k) + 10.0F, 32.0F,
+                                                    0.5F * (xPrev + xCur), 0.5F * (yPrev + yCur), 0.0F);
+                prevVm.push_back(mulAffine(staticView, wPrev));
+                curVm.push_back(mulAffine(staticView, wCur));
+                expectMidVm.push_back(mulAffine(staticView, wMid));
+            }
+            // Also include a stationary matched batch (W_prev == W_cur) on the same stationary camera
+            // to verify it skips unnecessary VertexUniforms allocation.
+            const std::vector<Rows3> staticFlameVm = {
+                mulAffine(staticView, makeRotZScalePos(0.0F, 24.0F, -200.0F, 40.0F, 0.0F)),
+            };
+
+            Sm3dlPicaVisualFrame prev, cur;
+            prev.Sequence = 23001U;
+            cur.Sequence = 23002U;
+            prev.TopTransfer.InputPhysicalAddress = kTopColor;
+            cur.TopTransfer.InputPhysicalAddress = kTopColor;
+            for (uint32_t i = 0U; i < 3U; ++i) {
+                prev.Draws.push_back(makeDonor(10U + i, i, staticView));
+                cur.Draws.push_back(makeDonor(20U + i, i, staticView));
+            }
+            prev.Draws.push_back(makeSpbdBatch(100U, 0x24001000U, prevVm));
+            cur.Draws.push_back(makeSpbdBatch(100U, 0x24001000U, curVm));
+            prev.Draws.push_back(makeSpbdBatch(101U, 0x24002000U, staticFlameVm));
+            cur.Draws.push_back(makeSpbdBatch(101U, 0x24002000U, staticFlameVm));
+
+            const Sm3dlPicaVisualTransitionOptions opts{.ExactStep = true, .CarryUnmatched = true};
+            Sm3dlPicaPreparedVisualTransition tr;
+            tr.SetOptions(opts);
+            Check(tr.Prepare(prev, cur) && tr.UnmatchedStats().UnmatchedCurrent == 0U &&
+                      tr.UnmatchedStats().CarriedCurrent == 0U,
+                  "Wave 23-1: stationary-camera matched FireBar transition prepares with 0 unmatched draws");
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == cur.Draws.size(),
+                  "Wave 23-1: stationary-camera FireBar sample succeeds");
+            bool fireBarOk = false;
+            bool staticFlameSkipped = false;
+            for (const auto& d : sample.Draws) {
+                if (d.BasePlan->SubmissionId == 100U && d.VertexUniforms.has_value()) {
+                    const auto& fl = d.VertexUniforms->Floats;
+                    fireBarOk = true;
+                    for (size_t k = 0U; k < 6U; ++k) {
+                        if (!rowsNear(readRows3(fl, 32U + k * 5U), expectMidVm[k], 2.0e-2F) ||
+                            fl[32U + k * 5U + 4U] != std::array<float, 4>{0.25F, 0.5F, 0.75F, 1.0F}) {
+                            fireBarOk = false;
+                            break;
+                        }
+                    }
+                } else if (d.BasePlan->SubmissionId == 101U) {
+                    staticFlameSkipped = !d.VertexUniforms.has_value();
+                }
+            }
+            Check(fireBarOk, "Wave 23-1: stationary-camera FireBar 6 fireballs interpolate smoothly to midpoint at alpha=0.5");
+            Check(staticFlameSkipped, "Wave 23-1: stationary non-moving SPBD batch on stationary camera skips override");
+        }
+
+        // Test 2: Moving camera + SPBD particle expiration/spawn (slot shift & VertexCount change)
+        // + rank-2 flat billboard + negative-determinant safety fallback.
+        {
+            const Rows3 viewPrev = makeYawView(0.0F, 0.0F, -100.0F, -800.0F);
+            const Rows3 viewCur = makeYawView(10.0F, 40.0F, -100.0F, -780.0F);
+            const Rows3 viewMid = makeYawView(5.0F, 20.0F, -100.0F, -790.0F);
+            const Rows3 deltaForward = mulAffine(viewPrev, invertRigid(viewCur));
+
+            // Prev batch (3 particles = 18 verts):
+            //   slot 0: expiring ember high up (y=600)
+            //   slot 1: surviving 40:1 aspect-ratio billboard A (sx=40, sy=40, sz=1, y=100 -> 130, spins 0 -> 30 deg)
+            //   slot 2: surviving flat rank-2 billboard B (col2 == 0, y=180 -> 210, spins 10 -> 40 deg)
+            const Rows3 wExp = makeRotZScalePos(0.0F, 20.0F, 0.0F, 600.0F, 0.0F);
+            Rows3 wAPrev = makeRotZScalePos(0.0F, 40.0F, -40.0F, 100.0F, 0.0F);
+            Rows3 wACur = makeRotZScalePos(30.0F, 40.0F, -30.0F, 130.0F, 0.0F);
+            Rows3 wAMid = makeRotZScalePos(15.0F, 40.0F, -35.0F, 115.0F, 0.0F);
+            wAPrev[2][2] = 1.0F;
+            wACur[2][2] = 1.0F;
+            wAMid[2][2] = 1.0F;
+            Rows3 wBPrev = makeRotZScalePos(10.0F, 20.0F, 50.0F, 180.0F, 0.0F);
+            Rows3 wBCur = makeRotZScalePos(40.0F, 20.0F, 60.0F, 210.0F, 0.0F);
+            Rows3 wBMid = makeRotZScalePos(25.0F, 20.0F, 55.0F, 195.0F, 0.0F);
+            wBPrev[2][2] = 0.0F;
+            wBCur[2][2] = 0.0F;
+            wBMid[2][2] = 0.0F;
+            // Newly spawned ember C far from expiring ember (y=-20), plus reflected negative-det slot D.
+            const Rows3 wNewC = makeRotZScalePos(0.0F, 18.0F, 120.0F, -20.0F, 0.0F);
+            Rows3 wReflD = makeRotZScalePos(0.0F, 20.0F, -120.0F, 10.0F, 0.0F);
+            wReflD[0][0] = -wReflD[0][0];  // det < 0 -> must fall back cleanly to camera carry
+
+            const Rows3 vmNewCCur = mulAffine(viewCur, wNewC);
+            const Rows3 vmReflDCur = mulAffine(viewCur, wReflD);
+
+            Sm3dlPicaVisualFrame prev, cur;
+            prev.Sequence = 23010U;
+            cur.Sequence = 23011U;
+            prev.TopTransfer.InputPhysicalAddress = kTopColor;
+            cur.TopTransfer.InputPhysicalAddress = kTopColor;
+            for (uint32_t i = 0U; i < 3U; ++i) {
+                prev.Draws.push_back(makeDonor(30U + i, i, viewPrev));
+                cur.Draws.push_back(makeDonor(40U + i, i, viewCur));
+            }
+            prev.Draws.push_back(makeSpbdBatch(200U, 0x24003000U, {
+                mulAffine(viewPrev, wExp),
+                mulAffine(viewPrev, wAPrev),
+                mulAffine(viewPrev, wBPrev),
+            }));
+            // Current batch has 4 particles (24 verts -> unmatched) with surviving slots shifted left by 1.
+            cur.Draws.push_back(makeSpbdBatch(201U, 0x24003000U, {
+                mulAffine(viewCur, wACur),
+                mulAffine(viewCur, wBCur),
+                vmNewCCur,
+                vmReflDCur,
+            }));
+
+            const Sm3dlPicaVisualTransitionOptions opts{.ExactStep = true, .CarryUnmatched = true};
+            Sm3dlPicaPreparedVisualTransition tr;
+            tr.SetOptions(opts);
+            Check(tr.Prepare(prev, cur) && tr.UnmatchedStats().CarriedCurrent == 1U &&
+                      tr.UnmatchedStats().InsertedPrevious == 0U,
+                  "Wave 23-2: moving-camera shifted SPBD batch carries without doubling previous batch");
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == cur.Draws.size(),
+                  "Wave 23-2: moving-camera shifted SPBD sample succeeds");
+
+            const auto midOf = [](const Rows3& a, const Rows3& b) -> Rows3 {
+                Rows3 out{};
+                for (size_t r = 0U; r < 3U; ++r)
+                    for (size_t c = 0U; c < 4U; ++c) out[r][c] = 0.5F * (a[r][c] + b[r][c]);
+                return out;
+            };
+            const Rows3 expectA = mulAffine(viewMid, wAMid);
+            const Rows3 expectB = mulAffine(viewMid, wBMid);
+            const Rows3 expectNewC = midOf(mulAffine(deltaForward, vmNewCCur), vmNewCCur);
+            const Rows3 expectReflD = midOf(mulAffine(deltaForward, vmReflDCur), vmReflDCur);
+
+            bool okA = false, okB = false, okNewC = false, okReflD = false;
+            for (const auto& d : sample.Draws) {
+                if (d.BasePlan->SubmissionId == 201U && d.VertexUniforms.has_value()) {
+                    const auto& fl = d.VertexUniforms->Floats;
+                    okA = rowsNear(readRows3(fl, 32U + 0U), expectA, 2.0e-2F);
+                    okB = rowsNear(readRows3(fl, 32U + 5U), expectB, 2.0e-2F);
+                    okNewC = rowsNear(readRows3(fl, 32U + 10U), expectNewC, 2.0e-2F);
+                    okReflD = rowsNear(readRows3(fl, 32U + 15U), expectReflD, 2.0e-2F);
+                }
+            }
+            Check(okA, "Wave 23-2: surviving shifted particle A interpolates V(0.5)*W(0.5) cleanly");
+            Check(okB, "Wave 23-2: surviving shifted rank-2 billboard B rotates without shrinkage and preserves col2=0");
+            Check(okNewC, "Wave 23-2: newly spawned particle C falls back cleanly to camera carry");
+            Check(okReflD, "Wave 23-2: negative-determinant particle D falls back safely to camera carry");
+        }
+
+        // Test 3: Fluctuating SPBD particle batch (36 -> 42 -> 36 verts) is NOT dropped by BlinkHistory.
+        {
+            const Rows3 v0 = makeYawView(0.0F, 0.0F, -100.0F, -800.0F);
+            const Rows3 v1 = makeYawView(2.0F, 10.0F, -100.0F, -800.0F);
+            const Rows3 v2 = makeYawView(4.0F, 20.0F, -100.0F, -800.0F);
+            const Rows3 vMid12 = makeYawView(3.0F, 15.0F, -100.0F, -800.0F);
+
+            const auto makeEmbers = [&](size_t count, float yOffset, const Rows3& viewRows) {
+                std::vector<Rows3> mats;
+                mats.reserve(count);
+                for (size_t i = 0U; i < count; ++i) {
+                    mats.push_back(mulAffine(
+                        viewRows,
+                        makeRotZScalePos(0.0F, 20.0F, -150.0F + 60.0F * static_cast<float>(i),
+                                         yOffset + 10.0F * static_cast<float>(i), 0.0F)));
+                }
+                return mats;
+            };
+            const auto makeFrame = [&](uint64_t seq, const Rows3& viewRows, size_t particleCount, float yOffset) {
+                Sm3dlPicaVisualFrame f;
+                f.Sequence = seq;
+                f.TopTransfer.InputPhysicalAddress = kTopColor;
+                for (uint32_t i = 0U; i < 3U; ++i) {
+                    f.Draws.push_back(makeDonor(50U + i, i, viewRows));
+                }
+                f.Draws.push_back(makeSpbdBatch(300U + seq, 0x24004000U, makeEmbers(particleCount, yOffset, viewRows)));
+                return f;
+            };
+
+            const Sm3dlPicaVisualFrame f0 = makeFrame(23020U, v0, 6U, 0.0F);    // 36 verts
+            const Sm3dlPicaVisualFrame f1 = makeFrame(23021U, v1, 7U, 20.0F);   // 42 verts (36 vanishes!)
+            const Sm3dlPicaVisualFrame f2 = makeFrame(23022U, v2, 6U, 40.0F);   // 36 verts returns!
+
+            const Sm3dlPicaVisualTransitionOptions opts{.ExactStep = true, .CarryUnmatched = true};
+            Sm3dlPicaPreparedVisualTransition tr;
+            tr.SetOptions(opts);
+            Check(tr.Prepare(f0, f1) && tr.UnmatchedStats().CarriedCurrent == 1U,
+                  "Wave 23-3: transition 36->42 verts records 36-vert signature in BlinkHistory");
+            Check(tr.Prepare(f1, f2) && tr.UnmatchedStats().CarriedCurrent == 1U,
+                  "Wave 23-3: returning 36-vert SPBD batch is NOT dropped by BlinkHistory");
+            Sm3dlPicaVisualFrameViewSample sample;
+            Check(tr.Sample(f1, f2, 0.5F, sample), "Wave 23-3: 42->36 SPBD sample succeeds");
+            const Rows3 expectP0 = mulAffine(vMid12, makeRotZScalePos(0.0F, 20.0F, -150.0F, 30.0F, 0.0F));
+            bool okReturning = false;
+            for (const auto& d : sample.Draws) {
+                if (d.BasePlan->SubmissionId == 300U + 23022U && d.VertexUniforms.has_value()) {
+                    okReturning = rowsNear(readRows3(d.VertexUniforms->Floats, 32U), expectP0, 2.0e-2F);
+                }
+            }
+            Check(okReturning, "Wave 23-3: returning 36-vert SPBD batch interpolates smoothly at alpha=0.5");
+        }
+
+        // Test 4: Dynamic State.Scissor interpolation (matched 3D draw + pulsing Star Medal flat draw).
+        {
+            const Rows3 viewRows = makeYawView(0.0F, 0.0F, 0.0F, -500.0F);
+            // 4A: Regular matched draw with Include scissor + Disabled->Include guard + direct InterpolateSm3dlPicaVisualDraw.
+            {
+                Sm3dlPicaVisualFrame prev, cur;
+                prev.Sequence = 23030U;
+                cur.Sequence = 23031U;
+                prev.TopTransfer.InputPhysicalAddress = kTopColor;
+                cur.TopTransfer.InputPhysicalAddress = kTopColor;
+
+                auto dPrev = makeDonor(400U, 0U, viewRows);
+                auto dCur = makeDonor(400U, 0U, viewRows);
+                dPrev.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+                dPrev.State.Scissor.X1 = 20U;
+                dPrev.State.Scissor.Y1 = 40U;
+                dPrev.State.Scissor.X2 = 120U;
+                dPrev.State.Scissor.Y2 = 200U;
+                dCur.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+                dCur.State.Scissor.X1 = 40U;
+                dCur.State.Scissor.Y1 = 80U;
+                dCur.State.Scissor.X2 = 160U;
+                dCur.State.Scissor.Y2 = 280U;
+
+                auto mPrev = makeDonor(401U, 1U, viewRows);
+                auto mCur = makeDonor(401U, 1U, viewRows);
+                mPrev.State.Scissor.Mode = Sm3dlPicaScissorMode::Disabled;
+                mCur.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+                mCur.State.Scissor.X1 = 10U;
+                mCur.State.Scissor.Y1 = 10U;
+                mCur.State.Scissor.X2 = 50U;
+                mCur.State.Scissor.Y2 = 50U;
+
+                prev.Draws.push_back(dPrev);
+                cur.Draws.push_back(dCur);
+                prev.Draws.push_back(mPrev);
+                cur.Draws.push_back(mCur);
+
+                Sm3dlPicaPreparedVisualTransition tr;
+                Check(tr.Prepare(prev, cur), "Wave 23-4A: scissor transition prepares");
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == 2U,
+                      "Wave 23-4A: scissor sample succeeds");
+                const auto& scView = sample.Draws[0];
+                Check(scView.Scissor.has_value() && scView.Overrides().Scissor == &*scView.Scissor &&
+                          scView.Scissor->Mode == Sm3dlPicaScissorMode::Include &&
+                          scView.Scissor->X1 == 30U && scView.Scissor->Y1 == 60U &&
+                          scView.Scissor->X2 == 140U && scView.Scissor->Y2 == 240U,
+                      "Wave 23-4A: Include scissor interpolates to midpoint (30,60)-(140,240) and wires Overrides().Scissor");
+                Check(!sample.Draws[1].Scissor.has_value() && sample.Draws[1].Overrides().Scissor == nullptr,
+                      "Wave 23-4A: Disabled->Include scissor mode mismatch does not interpolate");
+
+                Sm3dlPicaVulkanDrawPlan directOut;
+                Check(InterpolateSm3dlPicaVisualDraw(dPrev, dCur, 0.5F, directOut) &&
+                          directOut.State.Scissor.Mode == Sm3dlPicaScissorMode::Include &&
+                          directOut.State.Scissor.X1 == 30U && directOut.State.Scissor.Y1 == 60U &&
+                          directOut.State.Scissor.X2 == 140U && directOut.State.Scissor.Y2 == 240U,
+                      "Wave 23-4A: InterpolateSm3dlPicaVisualDraw interpolates State.Scissor cleanly");
+            }
+
+            // 4B: Pulsing Star Medal flat 2D draw (equal-cardinality 3-slot group with projection-row
+            // pulse on FloatUniforms[4..5] + dynamic Include scissor + WeakPairPolicy=1).
+            {
+                auto flatProg = std::make_shared<Sm3dlPicaTemporalVertexProgram>();
+                flatProg->UsesWorldProjectionRows = false;
+                const auto makeStarMedalSlot = [&](uint64_t subId, float pulseScale,
+                                                   uint16_t sx1, uint16_t sy1, uint16_t sx2, uint16_t sy2,
+                                                   bool pictureFontJump = false) {
+                    Sm3dlPicaVulkanDrawPlan plan;
+                    plan.SubmissionId = subId;
+                    plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                    plan.Composition.Layer = Sm3dlPicaCompositionLayer::Unknown;
+                    plan.VertexShader.StateKey = 0x230F0001ULL;
+                    plan.FragmentShader.StateKey = 0x230F0002ULL;
+                    plan.VertexShader.TemporalProgram = flatProg;
+                    plan.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+                    plan.State.Framebuffer.Width = 240U;
+                    plan.State.Framebuffer.Height = 400U;
+                    plan.State.Viewport.CornerX = 180;
+                    plan.State.Viewport.CornerY = 100;
+                    plan.State.Viewport.HalfWidth = 60.0F;
+                    plan.State.Viewport.HalfHeight = 80.0F;
+                    plan.State.Viewport.DepthRange = 1.0F;
+                    plan.State.Viewport.WidePlacement = 2U;
+                    plan.State.FlatRows.Known = true;
+                    plan.State.FlatRows.Read = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+                    plan.State.FlatRows.PositionOnly = {(uint64_t{1} << 4U) | (uint64_t{1} << 5U), 0ULL};
+                    plan.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+                    plan.State.Scissor.X1 = sx1;
+                    plan.State.Scissor.Y1 = sy1;
+                    plan.State.Scissor.X2 = sx2;
+                    plan.State.Scissor.Y2 = sy2;
+                    Sm3dlPicaVulkanTextureBinding tex;
+                    tex.Slot = 0U;
+                    tex.State.Enabled = true;
+                    tex.State.PhysicalAddress = 0x25000000U;
+                    tex.State.Width = pictureFontJump ? 32U : 128U;
+                    tex.State.Height = pictureFontJump ? 256U : 128U;
+                    plan.Textures.push_back(tex);
+                    plan.State.Textures[0] = tex.State;
+
+                    Sm3dlPicaVulkanVertexBinding vb;
+                    vb.Binding = 0U;
+                    vb.ByteStride = 16U;
+                    vb.InputRate = Sm3dlPicaVertexInputRate::PerVertex;
+                    vb.Bytes.assign(6U * 16U, 0x11U);
+                    plan.VertexBindings.push_back(std::move(vb));
+                    plan.VertexAttributes.push_back({0U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 0U});
+                    plan.VertexAttributes.push_back({1U, 0U, Sm3dlPicaVertexFormat::Float, 2U, 8U});
+                    plan.VertexCount = 6U;
+
+                    // Projection rows modified by ctr_single_screen::emitSlot (p scaling around medal center).
+                    const float ndcX = 0.80F;
+                    const float ndcY = 0.0F;
+                    auto& fl = plan.VertexShader.Uniforms.Floats;
+                    fl[4] = {0.0F, -pulseScale / 120.0F, 0.0F, pulseScale + (1.0F - pulseScale) * ndcX};
+                    fl[5] = {pulseScale / 160.0F, 0.0F, 0.0F, -pulseScale + (1.0F - pulseScale) * ndcY};
+                    return plan;
+                };
+
+                Sm3dlPicaVisualFrame prev, cur;
+                prev.Sequence = 23040U;
+                cur.Sequence = 23041U;
+                prev.TopTransfer.InputPhysicalAddress = kTopColor;
+                cur.TopTransfer.InputPhysicalAddress = kTopColor;
+                // Slots 0 & 1 steady, slot 2 pulsing 1.00 -> 1.20 with expanding scissor.
+                prev.Draws.push_back(makeStarMedalSlot(500U, 1.00F, 200U, 150U, 224U, 174U));
+                prev.Draws.push_back(makeStarMedalSlot(501U, 1.00F, 200U, 180U, 224U, 204U));
+                prev.Draws.push_back(makeStarMedalSlot(502U, 1.00F, 200U, 210U, 224U, 234U));
+                cur.Draws.push_back(makeStarMedalSlot(510U, 1.00F, 200U, 150U, 224U, 174U));
+                cur.Draws.push_back(makeStarMedalSlot(511U, 1.00F, 200U, 180U, 224U, 204U));
+                cur.Draws.push_back(makeStarMedalSlot(512U, 1.20F, 196U, 206U, 228U, 238U));
+
+                Sm3dlPicaPreparedVisualTransition tr;
+                Check(tr.Prepare(prev, cur), "Wave 23-4B: pulsing Star Medal transition prepares");
+                Sm3dlPicaVisualFrameViewSample sample;
+                Check(tr.Sample(prev, cur, 0.5F, sample) && sample.Draws.size() == 3U,
+                      "Wave 23-4B: pulsing Star Medal sample succeeds");
+                const auto& medalView = sample.Draws[2];
+                Check(medalView.VertexUniforms.has_value() &&
+                          Near(medalView.VertexUniforms->Floats[4][1], -1.10F / 120.0F, 1.0e-4F) &&
+                          Near(medalView.VertexUniforms->Floats[5][0], 1.10F / 160.0F, 1.0e-4F),
+                      "Wave 23-4B: pulsing Star Medal projection rows interpolate to 1.10x at alpha=0.5");
+                Check(medalView.Scissor.has_value() &&
+                          medalView.Scissor->Mode == Sm3dlPicaScissorMode::Include &&
+                          medalView.Scissor->X1 == 198U && medalView.Scissor->Y1 == 208U &&
+                          medalView.Scissor->X2 == 226U && medalView.Scissor->Y2 == 236U,
+                      "Wave 23-4B: pulsing Star Medal State.Scissor interpolates to midpoint (198,208)-(226,236)");
+                Check(!sample.Draws[0].Scissor.has_value() && !sample.Draws[1].Scissor.has_value(),
+                      "Wave 23-4B: non-pulsing Star Medal slots leave Scissor override unset");
+
+                // Rejected flat draw (PictureFont20 large jump): Scissor must snap with rejected position!
+                Sm3dlPicaVisualFrame rejPrev, rejCur;
+                rejPrev.Sequence = 23050U;
+                rejCur.Sequence = 23051U;
+                rejPrev.TopTransfer.InputPhysicalAddress = kTopColor;
+                rejCur.TopTransfer.InputPhysicalAddress = kTopColor;
+                auto rp = makeStarMedalSlot(600U, 1.00F, 100U, 100U, 120U, 120U, true);
+                auto rc = makeStarMedalSlot(601U, 1.50F, 10U, 10U, 40U, 40U, true);
+                rc.VertexShader.Uniforms.Floats[4][3] += 0.8F;  // large cross-screen jump
+                rejPrev.Draws.push_back(rp);
+                rejCur.Draws.push_back(rc);
+                Sm3dlPicaPreparedVisualTransition rejTr;
+                Sm3dlPicaVisualFrameViewSample rejSample;
+                Check(rejTr.Prepare(rejPrev, rejCur) && rejTr.Sample(rejPrev, rejCur, 0.5F, rejSample),
+                      "Wave 23-4B: rejected PictureFont20 flat draw transition prepares");
+                Check(!rejSample.Draws[0].VertexUniforms.has_value() && !rejSample.Draws[0].Scissor.has_value(),
+                      "Wave 23-4B: rejected flat draw snaps Scissor alongside rejected VertexUniforms");
+            }
+        }
+
+        SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
+        SetSm3dlPicaVisualCarryParticlesOverride(-1);
+        SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);
+        SetSm3dlPicaVisualWeakPairPolicy(-1);
+        SetSm3dlPicaVisualNw4cViewMatrixUniforms(false);
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_pica_weak_pairs_tests: all passed\n");

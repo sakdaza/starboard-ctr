@@ -907,9 +907,12 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                                 static_cast<unsigned>(dialectFlags), static_cast<unsigned>(canonicalStageFlags));
                 }
             }
-            const size_t usedBytes = stage == Deko3d::ShaderStage::Vertex
-                                         ? PicaGlUniformTrim::VertexUsedBytes(translated)
-                                         : PicaGlUniformTrim::FragmentUsedBytes(translated);
+            const size_t usedBytes =
+                stage == Deko3d::ShaderStage::Vertex
+                    ? PicaGlUniformTrim::VertexUsedBytes(translated)
+                    : ((canonicalStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U
+                           ? PicaGlUniformTrim::FragmentUsedBytesCompact(translated)
+                           : PicaGlUniformTrim::FragmentUsedBytes(translated));
             if (key != 0U && ((shader != nullptr && !usedFallback) || pending)) {
                 if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
                     mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key,

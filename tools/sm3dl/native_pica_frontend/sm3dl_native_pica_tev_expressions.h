@@ -64,6 +64,11 @@ inline std::atomic<int8_t>& FastMathV9Override() noexcept {
     static std::atomic<int8_t> state{-1};
     return state;
 }
+inline std::atomic<int8_t>& FastMathV10Override() noexcept {
+    // -1 = unset (platform/env default), 0 = pin v9 dialect, 1 = Wave 23 v10 fast-math.
+    static std::atomic<int8_t> state{-1};
+    return state;
+}
 inline std::atomic<int8_t>& Deko3dHwShaderFeaturesOverride() noexcept {
     // -1 = platform default (Deko3dRendererSelected on Switch, true on host fast-math).
     static std::atomic<int8_t> state{-1};
@@ -81,6 +86,11 @@ inline int8_t& ThreadLocalFastMathV8Override() noexcept {
 }
 inline int8_t& ThreadLocalFastMathV9Override() noexcept {
     // -1 = inherit global, 0 = pin v8 dialect, 1 = force v9 Maxwell (thread-isolated).
+    static thread_local int8_t state = -1;
+    return state;
+}
+inline int8_t& ThreadLocalFastMathV10Override() noexcept {
+    // -1 = inherit global, 0 = pin v9 dialect, 1 = force v10 Maxwell (thread-isolated).
     static thread_local int8_t state = -1;
     return state;
 }
@@ -169,6 +179,41 @@ inline bool FragmentFastMathV9() {
     return FragmentFastMath() && FragmentFastMathV9Configured();
 }
 
+inline void SetFragmentFastMathV10Enabled(bool enabled) noexcept {
+    Detail::FastMathV10Override().store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+inline void ResetFragmentFastMathV10Override() noexcept {
+    Detail::FastMathV10Override().store(-1, std::memory_order_release);
+}
+
+inline bool FragmentFastMathV10Configured() noexcept {
+    if (!FragmentFastMathV9Configured()) {
+        return false;
+    }
+    const int8_t tl = Detail::ThreadLocalFastMathV10Override();
+    if (tl >= 0) {
+        return tl != 0;
+    }
+    const int8_t ov = Detail::FastMathV10Override().load(std::memory_order_acquire);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+#if defined(__SWITCH__)
+    return true;
+#else
+    const char* value = std::getenv("SM3DL_SHADER_FAST_V10");
+    if (value != nullptr && value[0] == '0') {
+        return false;
+    }
+    return true;
+#endif
+}
+
+inline bool FragmentFastMathV10() {
+    return FragmentFastMath() && FragmentFastMathV10Configured();
+}
+
 // True when the active backend supports Deko3D hardware viewport depth-range
 // folding and read-only-Z/S fixed-function ROP alpha testing.
 inline void SetFragmentDeko3dHwFeaturesEnabled(bool enabled) noexcept {
@@ -213,28 +258,45 @@ struct ScopedFragmentFastMathV9Override {
     ScopedFragmentFastMathV9Override& operator=(const ScopedFragmentFastMathV9Override&) = delete;
 };
 
+struct ScopedFragmentFastMathV10Override {
+    int8_t Prev = -1;
+    explicit ScopedFragmentFastMathV10Override(bool enabled) noexcept
+        : Prev(Detail::FastMathV10Override().exchange(enabled ? 1 : 0, std::memory_order_acq_rel)) {}
+    ~ScopedFragmentFastMathV10Override() {
+        Detail::FastMathV10Override().store(Prev, std::memory_order_release);
+    }
+    ScopedFragmentFastMathV10Override(const ScopedFragmentFastMathV10Override&) = delete;
+    ScopedFragmentFastMathV10Override& operator=(const ScopedFragmentFastMathV10Override&) = delete;
+};
+
 // Thread-isolated override for offline/background shader compilation so a
-// background upgrader can generate v9 GLSL concurrently while live gameplay
-// threads remain strictly on the active session's v7/v8 dialect with zero
+// background upgrader can generate v10 GLSL concurrently while live gameplay
+// threads remain strictly on the active session's v7/v8/v9 dialect with zero
 // global state mutation.
 struct ScopedThreadLocalFastMathDialect {
     int8_t PrevFast = -1;
     int8_t PrevV8 = -1;
     int8_t PrevV9 = -1;
+    int8_t PrevV10 = -1;
     ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8) noexcept
-        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, false) {}
+        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, false, false) {}
     ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8, bool fastMathV9) noexcept
+        : ScopedThreadLocalFastMathDialect(fastMath, fastMathV8, fastMathV9, false) {}
+    ScopedThreadLocalFastMathDialect(bool fastMath, bool fastMathV8, bool fastMathV9, bool fastMathV10) noexcept
         : PrevFast(Detail::ThreadLocalFastMathOverride()),
           PrevV8(Detail::ThreadLocalFastMathV8Override()),
-          PrevV9(Detail::ThreadLocalFastMathV9Override()) {
+          PrevV9(Detail::ThreadLocalFastMathV9Override()),
+          PrevV10(Detail::ThreadLocalFastMathV10Override()) {
         Detail::ThreadLocalFastMathOverride() = fastMath ? 1 : 0;
         Detail::ThreadLocalFastMathV8Override() = fastMathV8 ? 1 : 0;
         Detail::ThreadLocalFastMathV9Override() = fastMathV9 ? 1 : 0;
+        Detail::ThreadLocalFastMathV10Override() = fastMathV10 ? 1 : 0;
     }
     ~ScopedThreadLocalFastMathDialect() {
         Detail::ThreadLocalFastMathOverride() = PrevFast;
         Detail::ThreadLocalFastMathV8Override() = PrevV8;
         Detail::ThreadLocalFastMathV9Override() = PrevV9;
+        Detail::ThreadLocalFastMathV10Override() = PrevV10;
     }
     ScopedThreadLocalFastMathDialect(const ScopedThreadLocalFastMathDialect&) = delete;
     ScopedThreadLocalFastMathDialect& operator=(const ScopedThreadLocalFastMathDialect&) = delete;

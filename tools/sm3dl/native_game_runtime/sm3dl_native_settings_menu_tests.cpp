@@ -5188,21 +5188,23 @@ int main() {
                         kApmHandheldGpu460Ram1600,
                     "Auto RAM steps 1331 -> 1600 on 6th consecutive frame > 86% while at 460 MHz");
 
-            // Auto RAM step-DOWN: needs >= 300 consecutive frames with smoothed util < 72%,
-            // OR opaqueBlackout < 76%. Test at 11.76 ms (70.56% < 72%), with a single-frame
-            // 12.5 ms (75%) ripple that must NOT reset the EMA-smoothed countdown.
-            for (uint32_t i = 0U; i < 299U; ++i) {
-                const double frameMs = (i == 150U) ? 12.5 : 11.76;
+            // Auto RAM step-DOWN: needs >= 180 consecutive frames with smoothed util < 78%,
+            // OR opaqueBlackout < 82% (even if stale drsDropped is still set on transition).
+            // Test at 12.6 ms (75.6% < 78%), with a single-frame 13.5 ms (81%) ripple that
+            // must NOT reset the EMA-smoothed countdown.
+            for (uint32_t i = 0U; i < HandheldClockController::kRamStepDownFrames - 1U; ++i) {
+                const double frameMs = (i == 90U) ? 13.5 : 12.6;
                 Require(ctrl.Update(false, frameMs, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1600,
-                        "Auto RAM holds 1600 MHz for first 299 calm frames (< 72% EMA)");
+                        "Auto RAM holds 1600 MHz for first 179 calm frames (< 78% EMA)");
             }
-            Require(ctrl.Update(false, 11.76, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            Require(ctrl.Update(false, 12.6, kBudget, false, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
-                    "Auto RAM steps 1600 -> 1331 on 300th calm frame under 72% smoothed util");
+                    "Auto RAM steps 1600 -> 1331 on 180th calm frame under 78% smoothed util");
 
             // Transient DRS drop (< 10 consecutive frames) while at 460 MHz must NOT latch 1600 MHz RAM;
-            // 10 consecutive drsDropped frames boost RAM cleanly, and opaqueBlackout < 76% releases it.
+            // 10 consecutive drsDropped frames boost RAM cleanly, and opaqueBlackout < 82% releases it
+            // even when drsDropped is still set from the level that just ended.
             for (uint32_t i = 0U; i < 9U; ++i) {
                 Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                             kApmHandheldGpu460Ram1331,
@@ -5220,12 +5222,12 @@ int main() {
             Require(ctrl.Update(false, 14.0, kBudget, true, false, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
                     "10th consecutive drsDropped frame at 460 MHz boosts RAM to 1600 MHz");
-            Require(ctrl.Update(false, 13.0, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+            Require(ctrl.Update(false, 13.9, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1600,
-                    "opaqueBlackout at 78% (>= 76%) keeps 1600 MHz RAM");
-            Require(ctrl.Update(false, 12.2, kBudget, false, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                    "opaqueBlackout at 83.4% (>= 82%) keeps 1600 MHz RAM");
+            Require(ctrl.Update(false, 13.0, kBudget, true, true, HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                         kApmHandheldGpu460Ram1331,
-                    "opaqueBlackout under 76% cleanly releases 1600 -> 1331 MHz RAM");
+                    "opaqueBlackout under 82% cleanly releases 1600 -> 1331 MHz RAM even with stale drsDropped");
 
             // Manual pins: 307, 384, 460+1331, 460+1600, 460+Auto.
             Require(ctrl.Update(false, 15.0, kBudget, true, false, HandheldGpuMode::Mhz307, HandheldRamMode::Auto) ==

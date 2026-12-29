@@ -327,6 +327,16 @@ bool ContinuousViewportValuesDiffer(
                current.State.Viewport.NearPlane;
 }
 
+bool ContinuousScissorValuesDiffer(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current) noexcept {
+    const auto& a = previous.State.Scissor;
+    const auto& b = current.State.Scissor;
+    return a.Mode == Sm3dlPicaScissorMode::Include &&
+           b.Mode == Sm3dlPicaScissorMode::Include &&
+           (a.X1 != b.X1 || a.Y1 != b.Y1 || a.X2 != b.X2 || a.Y2 != b.Y2);
+}
+
 double NormalizedVertexUniformDelta(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current) {
@@ -588,6 +598,7 @@ struct VisualDrawDeltaFlags {
     bool VertexUniforms = false;
     bool FragmentUniforms = false;
     bool Viewport = false;
+    bool Scissor = false;
     bool BlendConstantColor = false;
     bool LightBinding = false;
     bool PerInstanceVertex = false;
@@ -997,13 +1008,16 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             ContinuousFragmentUniformValuesDiffer(previousDraw, currentDraw);
         delta.Viewport =
             ContinuousViewportValuesDiffer(previousDraw, currentDraw);
+        delta.Scissor =
+            ContinuousScissorValuesDiffer(previousDraw, currentDraw);
         delta.BlendConstantColor =
             previousDraw.State.OutputMerger.Blend.ConstantColor !=
             currentDraw.State.OutputMerger.Blend.ConstantColor;
         delta.LightBinding = previousDraw.LightBinding != currentDraw.LightBinding;
         delta.Continuous = delta.PerInstanceVertex || delta.PerVertex ||
                            delta.VertexUniforms || delta.FragmentUniforms ||
-                           delta.Viewport || delta.BlendConstantColor || delta.LightBinding;
+                           delta.Viewport || delta.Scissor ||
+                           delta.BlendConstantColor || delta.LightBinding;
         if (delta.Continuous) {
             ++stats.ChangedContinuousDraws;
         }
@@ -1532,6 +1546,32 @@ void InterpolateVisualViewport(
     viewport.NearPlane = InterpolateFinite(previous.State.Viewport.NearPlane, current.State.Viewport.NearPlane, alpha);
 }
 
+void InterpolateVisualScissor(
+    const Sm3dlPicaVulkanDrawPlan& previous,
+    const Sm3dlPicaVulkanDrawPlan& current, float alpha,
+    Sm3dlPicaScissorState& scissor) noexcept {
+    if (previous.State.Scissor.Mode != Sm3dlPicaScissorMode::Include ||
+        current.State.Scissor.Mode != Sm3dlPicaScissorMode::Include) {
+        return;
+    }
+    alpha = std::clamp(alpha, 0.0F, 1.0F);
+    const auto blendCoord = [alpha](uint16_t before, uint16_t after) noexcept -> uint16_t {
+        const float blended =
+            InterpolateFinite(static_cast<float>(before), static_cast<float>(after), alpha);
+        const long rounded = std::clamp<long>(std::lround(blended), 0L, 4095L);
+        return static_cast<uint16_t>(rounded);
+    };
+    scissor.Mode = Sm3dlPicaScissorMode::Include;
+    const uint16_t x1 = blendCoord(previous.State.Scissor.X1, current.State.Scissor.X1);
+    const uint16_t y1 = blendCoord(previous.State.Scissor.Y1, current.State.Scissor.Y1);
+    const uint16_t x2 = blendCoord(previous.State.Scissor.X2, current.State.Scissor.X2);
+    const uint16_t y2 = blendCoord(previous.State.Scissor.Y2, current.State.Scissor.Y2);
+    scissor.X1 = x1;
+    scissor.Y1 = y1;
+    scissor.X2 = std::max(x1, x2);
+    scissor.Y2 = std::max(y1, y2);
+}
+
 void InterpolateVisualBlendConstantColor(
     const Sm3dlPicaVulkanDrawPlan& previous,
     const Sm3dlPicaVulkanDrawPlan& current, float alpha,
@@ -1569,6 +1609,9 @@ void InterpolateCompatibleVisualDraw(const Sm3dlPicaVulkanDrawPlan& previous, co
     InterpolateCompatibleVisualRenderState(previous, current, alpha, output.VertexShader.Uniforms,
                                            output.FragmentShader.Uniforms, output.State.Viewport,
                                            output.State.OutputMerger.Blend.ConstantColor, palette);
+    if (ContinuousScissorValuesDiffer(previous, current)) {
+        InterpolateVisualScissor(previous, current, alpha, output.State.Scissor);
+    }
     InterpolateVisualLightBinding(previous.LightBinding, current.LightBinding, alpha, output.LightBinding, scenePoints);
     const bool perInstanceInterpolated = InterpolateVertexValues(
         previous, current, alpha, Sm3dlPicaVertexInputRate::PerInstance,
@@ -1632,6 +1675,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                                                           currentDraw);
                 delta.Viewport = ContinuousViewportValuesDiffer(previousDraw,
                                                                 currentDraw);
+                delta.Scissor = ContinuousScissorValuesDiffer(previousDraw,
+                                                              currentDraw);
                 delta.BlendConstantColor =
                     previousDraw.State.OutputMerger.Blend.ConstantColor !=
                     currentDraw.State.OutputMerger.Blend.ConstantColor;
@@ -1639,7 +1684,8 @@ bool SampleVisualFrameWithMatching(const Sm3dlPicaVisualFrame& previous, const S
                 delta.Continuous =
                     delta.PerInstanceVertex || delta.PerVertex ||
                     delta.VertexUniforms || delta.FragmentUniforms ||
-                    delta.Viewport || delta.BlendConstantColor || delta.LightBinding;
+                    delta.Viewport || delta.Scissor ||
+                    delta.BlendConstantColor || delta.LightBinding;
             }
             if (delta.Continuous) {
                 ++output.InterpolatedDraws;
@@ -1699,6 +1745,7 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
         sampled.VertexUniforms.reset();
         sampled.FragmentUniforms.reset();
         sampled.Viewport.reset();
+        sampled.Scissor.reset();
         sampled.BlendConstantColor.reset();
         sampled.LightBinding.reset();
         sampled.HasVertexBindingOverrides = false;
@@ -1736,6 +1783,11 @@ bool SampleVisualFrameViewWithMatching(const Sm3dlPicaVisualFrame& previous, con
             sampled.Viewport.emplace(currentDraw.State.Viewport);
             InterpolateVisualViewport(previousDraw, currentDraw, alpha,
                                       *sampled.Viewport);
+        }
+        if (delta.Scissor) {
+            sampled.Scissor.emplace(currentDraw.State.Scissor);
+            InterpolateVisualScissor(previousDraw, currentDraw, alpha,
+                                     *sampled.Scissor);
         }
         if (delta.BlendConstantColor) {
             sampled.BlendConstantColor.emplace(currentDraw.State.OutputMerger.Blend.ConstantColor);

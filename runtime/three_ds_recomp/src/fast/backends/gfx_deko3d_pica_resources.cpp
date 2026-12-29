@@ -267,6 +267,7 @@ bool PicaResources::Init(Device& device) {
     };
     place(mFallbackColor, DkImageFormat_RGBA8_Unorm);
     place(mFallbackInteger, DkImageFormat_R32_Uint);
+    place(mFallbackFloatLut, DkImageFormat_RG16_Float);
     // The constant attribute every absent vertex attribute reads (GL: a
     // disabled array reads (0, 0, 0, 1)). CPU-visible: the image block above
     // has no CPU address.
@@ -280,6 +281,7 @@ bool PicaResources::Init(Device& device) {
     mConstantGpu = dkMemBlockGetGpuAddr(mConstant);
     WriteImageDescriptor(kFallbackColorImage, mFallbackColor);
     WriteImageDescriptor(kFallbackIntegerImage, mFallbackInteger);
+    WriteImageDescriptor(kFallbackFloatLutImage, mFallbackFloatLut);
     if (SamplerSlot(NearestClampKey()) != kNearestSampler) {
         return false;
     }
@@ -694,6 +696,15 @@ void PicaResources::Shutdown() noexcept {
         Destroy(lut);
     }
     mLuts.clear();
+    mLutBytes = 0U;
+    for (auto& [key, lut] : mFloatLuts) {
+        Destroy(lut);
+    }
+    mFloatLuts.clear();
+    mFloatLutEvictions.clear();
+    mFloatLutBytes = 0U;
+    mLastFloatLutValid = false;
+    mLastFloatLutEntry = nullptr;
     for (const RetiredImage& retired : mRetiredImages) {
         FreeImageBlock(retired.Allocation);
         FreeImageSlot(retired.ImageSlot);
@@ -1326,8 +1337,9 @@ void PicaResources::WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& 
     // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
     // to texture(..., bias) / textureLod(...). 4K HD packs keep
     // DrsLodBiasQuarters = 0 (zero Nyquist shimmer); multi-mip xBRZ dynamic
-    // atlases opt into kScaleForceDynamicAtlasLodBiasQuarters (-0.75) so 720p
-    // handheld samples crisp Mip 0 instead of box-blurred Mip 1/2.
+    // atlases opt into kScaleForceDynamicAtlasLodBiasQuarters (-0.75) and static
+    // world ScaleForce targets opt into kScaleForceStaticWorldLodBiasQuarters
+    // (-0.50) so 720p handheld keeps crisp Mip 0 instead of box-blurred Mip 1/2.
     sampler.lodBias = std::clamp(static_cast<float>(key.DrsLodBiasQuarters) * 0.25F, -1.0F, 4.0F);
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
@@ -1917,18 +1929,24 @@ void PicaResources::BeginFrame(uint64_t frame) {
     CollectRetiredGeometry(frame);
     CollectRetiredImages(frame);
     if (!mFallbacksUploaded) {
-        // Fallback contents: white, and an empty Shadow2D texel.
-        const StreamSpan staging = mDevice->Stream(2U * kStagingAlignment, kStagingAlignment);
+        // Fallback contents: white RGBA8, empty Shadow2D R32UI, and identity (1.0h, 0.0h) RG16F LUT.
+        const StreamSpan staging = mDevice->Stream(3U * kStagingAlignment, kStagingAlignment);
         if (staging.Cpu != nullptr) {
             const uint32_t white = 0xFFFFFFFFU;
+            const uint32_t identityFloatLut = kPicaFloatLutIdentityTexel;
             std::memcpy(staging.Cpu, &white, sizeof(white));
             std::memcpy(static_cast<uint8_t*>(staging.Cpu) + kStagingAlignment, &white, sizeof(white));
+            std::memcpy(static_cast<uint8_t*>(staging.Cpu) + 2U * kStagingAlignment, &identityFloatLut,
+                        sizeof(identityFloatLut));
             Texture color;
             color.Image = mFallbackColor;
             UploadLevel(color, 0U, 1U, 1U, staging.Gpu);
             Texture integer;
             integer.Image = mFallbackInteger;
             UploadLevel(integer, 0U, 1U, 1U, staging.Gpu + kStagingAlignment);
+            Texture floatLut;
+            floatLut.Image = mFallbackFloatLut;
+            UploadLevel(floatLut, 0U, 1U, 1U, staging.Gpu + 2U * kStagingAlignment);
             mFallbacksUploaded = true;
         }
     }
@@ -1936,7 +1954,7 @@ void PicaResources::BeginFrame(uint64_t frame) {
     dkCmdBufBindImageDescriptorSet(cmd, mImageDescriptorsGpu, kMaxImages);
     dkCmdBufBindSamplerDescriptorSet(cmd, mSamplerDescriptorsGpu, kMaxSamplers);
     mBeginFrameInvalidate = true;
-    if (mTextureBytes > mBudgetBytes || mLutBytes > (8ULL << 20) ||
+    if (mTextureBytes > mBudgetBytes || (mLutBytes + mFloatLutBytes) > (8ULL << 20) ||
         mScaleForceStaticBytes > kPicaScaleForceStaticBudgetBytes ||
         mScaleForceStatic.size() > kPicaScaleForceStaticMaxEntries || (frame % 30U) == 0U) {
         Evict();
@@ -1951,7 +1969,8 @@ void PicaResources::Evict() {
     // (run9 frame 69629). Above mBudgetBytes the least recently used images go
     // first; above 3/4 of the descriptor slots the 30 s idle trim returns.
     PicaGlResidency::Policy policy{mBudgetBytes};
-    if (mTextures.size() + mLuts.size() < (kMaxImages / 4U) * 3U) {
+    const size_t totalLutEntries = mLuts.size() + mFloatLuts.size();
+    if (mTextures.size() + totalLutEntries < (kMaxImages / 4U) * 3U) {
         policy.MaxIdleFrames = std::numeric_limits<uint64_t>::max();
     }
     // Whatever the bytes and idle times: keep 1/8 of the image descriptors
@@ -1959,7 +1978,7 @@ void PicaResources::Evict() {
     // could otherwise take all 4096 and every new one would draw white).
     // Console runs peaked at 1198 textures, so this only acts on runaway growth.
     constexpr uint64_t kTextureSlotCap = (kMaxImages / 8U) * 7U;
-    policy.MaxEntries = kTextureSlotCap > mLuts.size() ? kTextureSlotCap - mLuts.size() : 0U;
+    policy.MaxEntries = kTextureSlotCap > totalLutEntries ? kTextureSlotCap - totalLutEntries : 0U;
     const bool needsTextureEvictionCheck =
         mTextureBytes > policy.BudgetBytes ||
         mTextures.size() > policy.MaxEntries ||
@@ -2000,6 +2019,20 @@ void PicaResources::Evict() {
         mLutBytes -= std::min(mLutBytes, found->second.Bytes);
         RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
         mLuts.erase(found);
+    }
+    PicaGlResidency::CollectEvictions(mFloatLuts, mFrame, mFloatLutBytes, lutPolicy, mFloatLutEvictions);
+    if (!mFloatLutEvictions.empty()) {
+        mLastFloatLutValid = false;
+        mLastFloatLutEntry = nullptr;
+    }
+    for (const uint64_t key : mFloatLutEvictions) {
+        const auto found = mFloatLuts.find(key);
+        if (found == mFloatLuts.end()) {
+            continue;
+        }
+        mFloatLutBytes -= std::min(mFloatLutBytes, found->second.Bytes);
+        RetireImage(found->second, std::min(found->second.LastUsedFrame, mFrame));
+        mFloatLuts.erase(found);
     }
     EvictScaleForceStatic();
     CollectRetiredImages(mFrame);
@@ -2639,9 +2672,10 @@ void PicaResources::EvictScaleForceStatic() {
     policy.BudgetBytes = kPicaScaleForceStaticBudgetBytes;
     policy.MaxEntries = kPicaScaleForceStaticMaxEntries;
     policy.MinIdleFrames = kFramesInFlight;
-    policy.MaxIdleFrames = (mTextures.size() + mLuts.size() + mScaleForceStatic.size() < (kMaxImages / 4U) * 3U)
-                               ? std::numeric_limits<uint64_t>::max()
-                               : 1800U;
+    policy.MaxIdleFrames =
+        (mTextures.size() + mLuts.size() + mFloatLuts.size() + mScaleForceStatic.size() < (kMaxImages / 4U) * 3U)
+            ? std::numeric_limits<uint64_t>::max()
+            : 1800U;
     if (mScaleForceStaticBytes <= policy.BudgetBytes && mScaleForceStatic.size() <= policy.MaxEntries &&
         policy.MaxIdleFrames == std::numeric_limits<uint64_t>::max()) {
         return;
@@ -3617,7 +3651,8 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
 
 DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& view, bool is2dUi,
                                          bool allowWorldUpscale, bool* multiLevelReplacementOut,
-                                         bool isBumpMap) {
+                                         bool isBumpMap, bool isSoftTranslucentVfx,
+                                         bool isAlphaTestDissolve) {
     if (multiLevelReplacementOut != nullptr) {
         *multiLevelReplacementOut = false;
     }
@@ -3632,7 +3667,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const bool wantGpuScaleForceBase = ShouldGpuScaleForceTexture(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
         /*hasReplacement=*/false, 0U, 0U, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
-        isBumpMap);
+        isBumpMap, isSoftTranslucentVfx, isAlphaTestDissolve);
     const bool smooth2dArtworkBase = ShouldUseSmooth2dArtworkScaleForce(
         mFrameGpuScaleForceActive && view.MinMipLevel == 0U, is2dUi, /*isRenderTarget=*/false, view.Width, view.Height,
         /*hasReplacement=*/false, allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels, isBumpMap);
@@ -3705,7 +3740,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                        /*isRenderTarget=*/false, view.Width, view.Height, /*hasReplacement=*/true,
                                        replTex.ReplacementWidth, replTex.ReplacementHeight,
                                        allowLargeUnreplaced2d, view.NativeFormat, /*isDynamic=*/false, levels,
-                                       isBumpMap)) {
+                                       isBumpMap, isSoftTranslucentVfx, isAlphaTestDissolve)) {
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
@@ -5822,6 +5857,59 @@ DkResHandle PicaResources::LightingLutHandle(const Renderer3ds::PicaLightingLutV
     return handle;
 }
 
+DkResHandle PicaResources::FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
+                                          const Renderer3ds::PicaFogLutView& fog) {
+    const DkResHandle fallback = dkMakeTextureHandle(kFallbackFloatLutImage, kNearestSampler);
+    const bool lightingValid = lighting.Valid();
+    const bool fogValid = fog.Valid();
+    if (!lightingValid && !fogValid) {
+        return fallback;
+    }
+    const uint64_t key = ComputePicaFloatLutCacheKey(
+        lightingValid ? lighting.ContentHash : 0ULL, lightingValid,
+        fogValid ? fog.Identity : 0ULL, fogValid);
+    if (mLastFloatLutValid && mLastFloatLutKey == key) [[likely]] {
+        mLastFloatLutEntry->LastUsedFrame = mFrame;
+        return mLastFloatLutHandle;
+    }
+    if (const auto found = mFloatLuts.find(key); found != mFloatLuts.end()) {
+        found->second.LastUsedFrame = mFrame;
+        const DkResHandle handle = dkMakeTextureHandle(found->second.ImageSlot, kNearestSampler);
+        mLastFloatLutValid = true;
+        mLastFloatLutKey = key;
+        mLastFloatLutHandle = handle;
+        mLastFloatLutEntry = &found->second;
+        return handle;
+    }
+    const StreamSpan staging = mDevice->Stream(kPicaFloatLutByteSize, kStagingAlignment);
+    if (staging.Cpu == nullptr) {
+        ++mStats.StreamFailures;
+        return fallback;
+    }
+    Texture texture;
+    if (!CreateImage(texture, DkImageFormat_RG16_Float, kPicaFloatLutWidth, kPicaFloatLutHeight, 1U)) {
+        ++mStats.TextureFailures;
+        return fallback;
+    }
+    EncodePicaFloatLut256x25(
+        lightingValid ? lighting.PackedEntries : std::span<const uint32_t>{},
+        fogValid ? fog.Entries : std::span<const float>{},
+        static_cast<uint32_t*>(staging.Cpu));
+    UploadLevel(texture, 0U, kPicaFloatLutWidth, kPicaFloatLutHeight, staging.Gpu);
+    WriteImageDescriptor(texture.ImageSlot, texture.Image);
+    texture.SamplerSlot = kNearestSampler;
+    texture.LastUsedFrame = mFrame;
+    mFloatLutBytes += texture.Bytes;
+    ++mStats.LutsCreated;
+    const auto inserted = mFloatLuts.emplace(key, texture).first;
+    const DkResHandle handle = dkMakeTextureHandle(inserted->second.ImageSlot, kNearestSampler);
+    mLastFloatLutValid = true;
+    mLastFloatLutKey = key;
+    mLastFloatLutHandle = handle;
+    mLastFloatLutEntry = &inserted->second;
+    return handle;
+}
+
 namespace {
 [[nodiscard]] inline bool SourceAttributesEqual(const Renderer3ds::PicaVertexAttributeView* a,
                                                 const Renderer3ds::PicaVertexAttributeView* b,
@@ -6262,7 +6350,7 @@ bool PicaResources::PrepareCachedGeometry(const GfxNativePicaDrawView& draw, Pic
 bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources& out, std::string* error,
                             const std::array<DkResHandle, 3>* preResolvedTextures, bool geometryCacheEnabled,
                             size_t vertexUsedBytes, size_t fragmentUsedBytes, bool need2dUiClass, bool* is2dUiOut,
-                            bool skipFragment) {
+                            bool skipFragment, bool useFloatLut, bool compactFragmentUbo) {
     mHadPicaDrawThisFrame = true;
     const auto fail = [&](const char* why) {
         if (error != nullptr) {
@@ -6306,6 +6394,10 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         if (bumpTextureMask == 0U) {
             bumpTextureMask = ComputePicaBumpTextureSlotMask(draw.FragmentFeatures);
         }
+        const bool isSoftTranslucentVfx =
+            !is2dUi && !draw.DepthWriteEnabled && !Renderer3ds::PicaBlendReplacesDestination(draw.Blend);
+        const bool isAlphaTestDissolve =
+            !is2dUi && draw.AlphaTestEnabled && draw.AlphaCompare != Renderer3ds::PicaCompareFunction::Always;
         out.Textures.fill(dkMakeTextureHandle(kFallbackColorImage, kNearestSampler));
         for (const auto& texture : draw.Textures) {
             if (texture.Slot >= out.Textures.size()) {
@@ -6325,8 +6417,9 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 case PicaTextureUse::Color: {
                     bool isMultiLevelReplacement = false;
                     const bool isBumpMap = (bumpTextureMask & static_cast<uint8_t>(1U << texture.Slot)) != 0U;
-                    out.Textures[texture.Slot] =
-                        TextureHandle(texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement, isBumpMap);
+                    out.Textures[texture.Slot] = TextureHandle(
+                        texture, is2dUi, allowWorldUpscale, &isMultiLevelReplacement, isBumpMap,
+                        isSoftTranslucentVfx, isAlphaTestDissolve);
                     if (isMultiLevelReplacement) {
                         multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);
                     }
@@ -6334,9 +6427,15 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 }
             }
         }
-        out.LightingLut = draw.LightingLut.PackedEntries.empty()
-                              ? dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler)
-                              : LightingLutHandle(draw.LightingLut);
+        if (useFloatLut) {
+            out.LightingLut = (!draw.LightingLut.Valid() && !draw.FogLut.Valid())
+                                  ? dkMakeTextureHandle(kFallbackFloatLutImage, kNearestSampler)
+                                  : FloatLutHandle(draw.LightingLut, draw.FogLut);
+        } else {
+            out.LightingLut = draw.LightingLut.PackedEntries.empty()
+                                  ? dkMakeTextureHandle(kFallbackIntegerImage, kNearestSampler)
+                                  : LightingLutHandle(draw.LightingLut);
+        }
     } else {
         if (is2dUiOut != nullptr) {
             *is2dUiOut = false;
@@ -6445,19 +6544,25 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         if (rawBytes.empty()) {
             return true;
         }
-        const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, fragmentUsedBytes, rawBytes.size());
-        const uint32_t maxBind = PicaUniformBindBytes(rawBytes.size());
+        const bool useCompact =
+            compactFragmentUbo && rawBytes.size() >= Sm3dl::kPicaPackedFragmentLegacyUniformSize;
+        const size_t logicalBlockBytes =
+            useCompact ? Sm3dl::kPicaPackedFragmentCompactUniformSize : rawBytes.size();
+        const size_t send = PicaGlUniformTrim::SendBytes(mUniformTrim, fragmentUsedBytes, logicalBlockBytes);
+        const uint32_t maxBind = PicaUniformBindBytes(logicalBlockBytes);
         uint32_t size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
         const uint64_t contentGen = draw.FragmentUniformGeneration;
         const uint8_t replMask = static_cast<uint8_t>(multiLevelReplacementMask & 0x07U);
         FragmentGenFastEntry* fastEntry = nullptr;
         if (contentGen != 0U) {
             const size_t fastSlot =
-                static_cast<size_t>(contentGen ^ (uint64_t{replMask} * 0x9e3779b97f4a7c15ULL)) &
+                static_cast<size_t>(contentGen ^
+                                    ((uint64_t{replMask} | (useCompact ? 8ULL : 0ULL)) * 0x9e3779b97f4a7c15ULL)) &
                 (kFragmentGenFastSlots - 1U);
             fastEntry = &mFragmentGenFast[fastSlot];
             if (fastEntry->Frame == mFrame && fastEntry->Generation == contentGen &&
-                fastEntry->ReplacementMask == replMask && fastEntry->BlockBytes == rawBytes.size() &&
+                fastEntry->ReplacementMask == replMask && fastEntry->Compact == useCompact &&
+                fastEntry->BlockBytes == logicalBlockBytes &&
                 fastEntry->SentBytes >= send && fastEntry->BoundSize >= size) [[likely]] {
                 out.FragmentUniforms = fastEntry->Address;
                 out.FragmentUniformBytes = fastEntry->BoundSize;
@@ -6470,7 +6575,17 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             replMask != 0U && ClampPicaReplacementFragmentLodBias(rawBytes, replMask, clampedLodBias);
         std::span<const uint8_t> bytes = rawBytes;
         bool borrowExternalPtr = DrawFragmentUniformBytesFrameStable(draw);
-        if (clampFragmentLodBias) {
+        if (useCompact) {
+            if (send > Sm3dl::kPicaPackedFragmentCompactPrefixBytes) {
+                const size_t packed = PackCompactPicaFragmentUniforms(
+                    rawBytes, mCompactFragmentUniformScratch.data(), send,
+                    clampFragmentLodBias ? &clampedLodBias : nullptr);
+                bytes = std::span<const uint8_t>(mCompactFragmentUniformScratch.data(), packed);
+                borrowExternalPtr = false;
+            } else {
+                bytes = rawBytes.subspan(0U, std::min<size_t>(rawBytes.size(), logicalBlockBytes));
+            }
+        } else if (clampFragmentLodBias) {
             mClampedFragmentUniformScratch.assign(rawBytes.begin(), rawBytes.end());
             std::memcpy(mClampedFragmentUniformScratch.data() + Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
                         clampedLodBias.data(), sizeof(clampedLodBias));
@@ -6478,14 +6593,14 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             borrowExternalPtr = false;
         }
         PicaUniformDedupCache<64U, 2560U, 6144U>::ProbeWords probes{};
-        if (const auto hit = mLastFragmentUniforms.Find(mFrame, DK_GPU_ADDR_INVALID, bytes.size(), bytes, send, size,
-                                                        /*multiSlot=*/true, /*allowPrefixScan=*/false, &probes);
+        if (const auto hit = mLastFragmentUniforms.Find(mFrame, DK_GPU_ADDR_INVALID, logicalBlockBytes, bytes, send,
+                                                        size, /*multiSlot=*/true, /*allowPrefixScan=*/false, &probes);
             hit.Found) {
             out.FragmentUniforms = hit.Address;
             out.FragmentUniformBytes = hit.BoundSize;
             if (fastEntry != nullptr) {
-                *fastEntry = {mFrame, contentGen, hit.Address, bytes.size(),
-                              static_cast<uint32_t>(send), hit.BoundSize, replMask};
+                *fastEntry = {mFrame, contentGen, hit.Address, logicalBlockBytes,
+                              static_cast<uint32_t>(send), hit.BoundSize, replMask, useCompact};
             }
             ++mStats.UniformReuses;
             return true;
@@ -6495,17 +6610,17 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
             ++mStats.StreamFailures;
             return false;
         }
-        const size_t copy = std::min<size_t>(send, size);
+        const size_t copy = std::min<size_t>(send, std::min<size_t>(size, bytes.size()));
         if (copy != 0U) {
             std::memcpy(stream.Cpu, bytes.data(), copy);
         }
         out.FragmentUniforms = stream.Gpu;
         out.FragmentUniformBytes = size;
-        mLastFragmentUniforms.Remember(mFrame, stream.Gpu, size, bytes.size(), bytes, copy, /*multiSlot=*/true,
+        mLastFragmentUniforms.Remember(mFrame, stream.Gpu, size, logicalBlockBytes, bytes, copy, /*multiSlot=*/true,
                                        copy == send ? &probes : nullptr, borrowExternalPtr);
         if (fastEntry != nullptr) {
-            *fastEntry = {mFrame, contentGen, stream.Gpu, bytes.size(),
-                          static_cast<uint32_t>(copy), size, replMask};
+            *fastEntry = {mFrame, contentGen, stream.Gpu, logicalBlockBytes,
+                          static_cast<uint32_t>(copy), size, replMask, useCompact};
         }
         ++mStats.UniformUploads;
         mStats.UniformBytes += copy;
