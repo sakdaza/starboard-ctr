@@ -181,6 +181,61 @@ void WriteSwitchBootStatus(const char* status, const std::string& detail = {}) {
         stream << "detail=" << detail << '\n';
     }
 }
+
+bool MaybeReturnToBenchWaiter(const StarboardCtr::TitleIdentity& titleId,
+                              const char* exitState,
+                              const std::string& detail = {}) {
+    const std::string cfgPath = titleId.SwitchConfigPath("bench_return_nro");
+    std::string returnNro;
+    {
+        std::ifstream in(cfgPath);
+        if (!in || !std::getline(in, returnNro)) {
+            return false;
+        }
+    }
+    while (!returnNro.empty() &&
+           (returnNro.back() == '\r' || returnNro.back() == ' ')) {
+        returnNro.pop_back();
+    }
+    std::remove(cfgPath.c_str()); // one-shot: never trap manual launches
+    if (returnNro.empty()) {
+        return false;
+    }
+    if (returnNro.front() == '/') {
+        returnNro.insert(0, "sdmc:");
+    }
+    std::string jobId;
+    const std::string idPath = titleId.SwitchConfigPath("bench_job_id");
+    if (std::ifstream idIn(idPath); idIn && std::getline(idIn, jobId)) {
+        while (!jobId.empty() &&
+               (jobId.back() == '\r' || jobId.back() == ' ')) {
+            jobId.pop_back();
+        }
+    }
+    std::remove(idPath.c_str());
+    std::fflush(stderr);
+    const char* tmp = "sdmc:/switch/starboard_bench/status.txt.tmp";
+    const char* dst = "sdmc:/switch/starboard_bench/status.txt";
+    if (std::ofstream out(tmp, std::ios::trunc); out) {
+        out << "state=done\nid=" << jobId << "\napp=" << titleId.Slug
+            << "\nexit=" << exitState << '\n';
+        if (!detail.empty()) {
+            std::string clean = detail;
+            for (char& c : clean) {
+                if (c == '\r' || c == '\n') {
+                    c = ' ';
+                }
+            }
+            out << "detail=" << clean << '\n';
+        }
+    }
+    std::remove(dst);
+    std::rename(tmp, dst);
+    if (envHasNextLoad()) {
+        (void)envSetNextLoad(returnNro.c_str(), "");
+    }
+    return true;
+}
 #endif
 
 void SetRendererEnvironment(const char* name,
@@ -349,7 +404,8 @@ int main(int argc, char** argv) {
     const bool switchInteractiveLaunch =
         argc <= 1 &&
         (!Sm3dlNativeGame::SwitchBootConfigFilePresent("extra_args.txt") ||
-         !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good());
+         !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good()) &&
+        !Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_return_nro");
 #endif
     bool runtimeEntered = false;
     try {
@@ -1176,6 +1232,7 @@ int main(int argc, char** argv) {
         DestroyContextForDemo();
 #if defined(__SWITCH__)
         WriteSwitchBootStatus("completed");
+        (void)MaybeReturnToBenchWaiter(titleId, "completed");
 #endif
         return 0;
 #else
@@ -1191,6 +1248,9 @@ int main(int argc, char** argv) {
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
         DestroyContextForDemo();
 #if defined(__SWITCH__)
+        if (MaybeReturnToBenchWaiter(titleId, "failed", ex.what())) {
+            return 1;
+        }
         if (switchInteractiveLaunch) {
             Sm3dlNativeGame::ShowSwitchStartupNotice(
                 runtimeEntered ? "Runtime error" : "Could not start",
