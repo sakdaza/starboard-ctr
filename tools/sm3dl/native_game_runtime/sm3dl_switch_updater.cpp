@@ -1773,6 +1773,11 @@ bool& SwitchSocketsActiveFlag() noexcept {
     return sActive;
 }
 
+bool& SwitchCurlInitializedFlag() noexcept {
+    static bool sCurlActive = false;
+    return sCurlActive;
+}
+
 bool EnsureSwitchSocketsInitialized() noexcept {
     std::lock_guard<std::mutex> lock(SwitchSocketsMutex());
     bool& active = SwitchSocketsActiveFlag();
@@ -1832,13 +1837,13 @@ void LogSwitchUpdaterHop(const char* what, int hop, std::string_view url, CURLco
 }
 
 bool InitSwitchCurlGlobal(std::string* error) {
-    static std::once_flag curlInitOnce;
-    static CURLcode curlInitResult = CURLE_FAILED_INIT;
-    std::call_once(curlInitOnce, []() {
-        curlInitResult = curl_global_init(CURL_GLOBAL_DEFAULT);
-    });
-    if (curlInitResult != CURLE_OK) {
-        return SetError(error, "curl_global_init failed");
+    std::lock_guard<std::mutex> lock(SwitchSocketsMutex());
+    bool& curlActive = SwitchCurlInitializedFlag();
+    if (!curlActive) {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+            return SetError(error, "curl_global_init failed");
+        }
+        curlActive = true;
     }
     return true;
 }
@@ -2216,6 +2221,14 @@ bool ScheduleSwitchNroReload(const char* nroPath, std::string* error) noexcept {
 void ShutdownSwitchSockets() noexcept {
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER_CURL)
     std::lock_guard<std::mutex> lock(SwitchSocketsMutex());
+    // Release libcurl's global mbedTLS/ssl session (sslExit()) BEFORE tearing
+    // down bsd:u sockets; otherwise consecutive envSetNextLoad relaunches leak
+    // an ssl IPC session per launch until nn::ssl aborts with 2011-0102.
+    bool& curlActive = SwitchCurlInitializedFlag();
+    if (curlActive) {
+        curl_global_cleanup();
+        curlActive = false;
+    }
     bool& active = SwitchSocketsActiveFlag();
     if (active) {
         socketExit();

@@ -4056,8 +4056,9 @@ void Init(const std::filesystem::path& romfsImage, uint64_t romfsOffset, uint64_
         const Row* autoRow = state.TheMenu.Find("auto_update_check");
         const bool autoCheckEnabled = autoRow != nullptr && autoRow->Current == 1;
         const bool explicitUrlOverride = ReadSetting("update_url", nullptr).has_value();
+        const bool benchReturnActive = ReadSetting("bench_return_nro", nullptr).has_value();
         if (autoCheckEnabled && ValidateSwitchReleaseUrl(manifestUrl) &&
-            (state.Script.empty() || explicitUrlOverride)) {
+            ((state.Script.empty() && !benchReturnActive) || explicitUrlOverride)) {
             state.UpdaterCancel.store(false, std::memory_order_release);
             state.BackgroundCheckRunning.store(true, std::memory_order_release);
             SwitchUpdaterUiController* controller = state.Updater.get();
