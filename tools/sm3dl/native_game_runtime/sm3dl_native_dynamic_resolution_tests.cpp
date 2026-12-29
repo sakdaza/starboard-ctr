@@ -1173,6 +1173,239 @@ void TestUploadBurstAndWarmupSuppression() {
 
 } // namespace
 
+// The stall-outlier discard is capped at kDrsMaxConsecutiveOutlierDiscards
+// step frames in a row: a 1-3 frame stall (capture, screenshot, OS hitch) is
+// ignored whole, a longer run above the limit is a sustained GPU overload and
+// is observed like any other sample.
+void TestSustainedOutlierCap() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  using Sm3dlNativeGame::kDrsMaxConsecutiveOutlierDiscards;
+  const double budget60 = 1000.0 / 60.0;
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, /*visualInterpolationEnabled=*/false,
+                                       /*deko3dTiming=*/true);
+  CHECK(kDrsMaxConsecutiveOutlierDiscards == 3U);
+  CHECK(Near(cfg.OutlierPairBudgetMultiple, 2.5));
+  CHECK(cfg.EmergencyAfter == 2U);
+  const double kStallMs = 250.0;
+  const auto warm = [&](DynamicResolutionController &c) {
+    c.Configure(cfg, budget60);
+    for (int i = 0; i < 20; ++i) {
+      CHECK(!c.ObservePair(13.0));
+    }
+    CHECK(c.OutlierStreak() == 0U);
+    CHECK(c.Stats().Outliers == 0U);
+  };
+
+  // 1) Exactly 3 consecutive stall frames are discarded whole: no EMA
+  //    poisoning, no tail-late bookkeeping, no scale change.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    const double avgBefore = c.AveragePairMs();
+    const uint64_t stepsBefore = c.Stats().Steps;
+    for (uint32_t i = 0U; i < 3U; ++i) {
+      CHECK(!c.ObservePair(kStallMs, false, /*tailLate=*/true));
+      CHECK(c.OutlierStreak() == i + 1U);
+      CHECK(c.Stats().Outliers == i + 1U);
+    }
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    CHECK(c.Stats().Steps == stepsBefore + 3U);
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+
+    // 2) The 4th consecutive frame above the limit is observed (first
+    //    severe frame of EmergencyAfter=2), the 5th drops the scale.
+    CHECK(!c.ObservePair(kStallMs));
+    CHECK(c.OutlierStreak() == 3U);
+    CHECK(c.Stats().Outliers == 3U);
+    CHECK(c.AveragePairMs() > avgBefore + 1.0);
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.ObservePair(kStallMs));
+    CHECK(c.Scale() < 3.0F);
+    CHECK(c.Stats().Downs == 1U);
+    CHECK(c.Stats().Outliers == 3U);
+
+    // A sustained overload keeps being observed down to the minimum scale;
+    // nothing else in the run is discarded.
+    for (int i = 0; i < 200; ++i) {
+      (void)c.ObservePair(kStallMs);
+    }
+    CHECK(Near(c.Scale(), 2.0));
+    CHECK(c.Stats().Outliers == 3U);
+    CHECK(c.OutlierStreak() == 3U);
+
+    // One normal sample ends the run: the next stall gets the full
+    // 3-frame allowance again.
+    (void)c.ObservePair(9.0);
+    CHECK(c.OutlierStreak() == 0U);
+    const uint64_t changesBefore = c.Stats().Changes;
+    for (uint32_t i = 0U; i < 3U; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+    }
+    CHECK(c.Stats().Outliers == 6U);
+    CHECK(c.Stats().Changes == changesBefore);
+  }
+
+  // 3) Stalls separated by a single normal sample never accumulate: 3 + 3
+  //    frames above the limit around one 13.0 ms frame are all discarded.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    const double avgBefore = c.AveragePairMs();
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+    }
+    CHECK(!c.ObservePair(13.0));
+    CHECK(c.OutlierStreak() == 0U);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(360.0, false, true));
+    }
+    CHECK(c.OutlierStreak() == 3U);
+    CHECK(c.Stats().Outliers == 6U);
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+  }
+
+  // 4) A periodic 2-frame hitch (e.g. a capture every few frames) is
+  //    ignored forever: the cap only counts consecutive frames.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (int i = 0; i < 50; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+      CHECK(!c.ObservePair(kStallMs));
+      CHECK(c.OutlierStreak() == 2U);
+      CHECK(!c.ObservePair(13.0));
+      CHECK(c.OutlierStreak() == 0U);
+    }
+    CHECK(c.Stats().Outliers == 100U);
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+  }
+
+  // 5) ResetOutlierStreak() (a suppressed step sample: stage load,
+  //    transition, pause, warmup) ends the run like a normal sample.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+    }
+    CHECK(c.OutlierStreak() == 3U);
+    c.ResetOutlierStreak();
+    CHECK(c.OutlierStreak() == 0U);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+    }
+    CHECK(c.Stats().Outliers == 6U);
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+  }
+
+  // 6) Invalid samples (0, NaN, infinity) neither count toward the cap nor
+  //    end the run.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    CHECK(!c.ObservePair(kStallMs));
+    CHECK(!c.ObservePair(kStallMs));
+    CHECK(!c.ObservePair(0.0));
+    CHECK(!c.ObservePair(std::nan("")));
+    CHECK(!c.ObservePair(HUGE_VAL));
+    CHECK(c.OutlierStreak() == 2U);
+    CHECK(c.Stats().Outliers == 2U);
+    const double avgBefore = c.AveragePairMs();
+    CHECK(!c.ObservePair(kStallMs));
+    CHECK(c.OutlierStreak() == 3U);
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    // The 4th frame above the limit is observed.
+    CHECK(!c.ObservePair(kStallMs));
+    CHECK(c.Stats().Outliers == 3U);
+    CHECK(c.AveragePairMs() > avgBefore + 1.0);
+  }
+
+  // 7) The limit itself is exclusive, and HiddenGpuMs counts toward it: a
+  //    sample just under the limit is a normal one and ends the run.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    const double limitMs = cfg.OutlierPairBudgetMultiple * budget60;
+    const double hiddenMs = cfg.HiddenGpuMs > 0.0 ? cfg.HiddenGpuMs : 0.0;
+    CHECK(!c.ObservePair(limitMs - hiddenMs + 0.01));
+    CHECK(c.OutlierStreak() == 1U);
+    CHECK(c.Stats().Outliers == 1U);
+    (void)c.ObservePair(limitMs - hiddenMs - 0.01);
+    CHECK(c.OutlierStreak() == 0U);
+    CHECK(c.Stats().Outliers == 1U);
+  }
+
+  // 8) Configure() starts a new run.
+  {
+    DynamicResolutionController c;
+    warm(c);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(kStallMs));
+    }
+    CHECK(c.OutlierStreak() == 3U);
+    c.Configure(cfg, budget60);
+    CHECK(c.OutlierStreak() == 0U);
+  }
+
+  // 9) Profiles without an outlier limit (legacy GL) never discard and
+  //    never count: the first 250 ms sample is observed.
+  {
+    DynamicResolutionConfig gl;
+    gl.MaxScale = 3.0F;
+    gl.MinScale = 2.0F;
+    ApplyDynamicResolutionBackendProfile(gl, false, false);
+    CHECK(Near(gl.OutlierPairBudgetMultiple, 0.0));
+    DynamicResolutionController c;
+    c.Configure(gl, budget60);
+    for (int i = 0; i < 20; ++i) {
+      (void)c.ObservePair(9.0);
+    }
+    const float scaleBefore = c.Scale();
+    const bool changed = c.ObservePair(kStallMs);
+    CHECK(changed);
+    CHECK(c.Scale() < scaleBefore);
+    CHECK(c.OutlierStreak() == 0U);
+    CHECK(c.Stats().Outliers == 0U);
+  }
+
+  // 10) Same cap on the Deko3D interpolated 30->60 Hz profile (pair budget).
+  {
+    DynamicResolutionConfig interp;
+    interp.MaxScale = 3.0F;
+    interp.MinScale = 2.0F;
+    ApplyDynamicResolutionBackendProfile(interp, true, true);
+    CHECK(Near(interp.OutlierPairBudgetMultiple, 2.5));
+    DynamicResolutionController c;
+    c.Configure(interp, kPair);
+    for (int i = 0; i < 20; ++i) {
+      CHECK(!c.ObservePair(2.0 * 13.0));
+    }
+    const double avgBefore = c.AveragePairMs();
+    for (int i = 0; i < 3; ++i) {
+      CHECK(!c.ObservePair(400.0, false, true));
+    }
+    CHECK(Near(c.AveragePairMs(), avgBefore));
+    CHECK(c.Stats().Outliers == 3U);
+    CHECK(c.Stats().Changes == 0U);
+    (void)c.ObservePair(400.0);
+    CHECK(c.Stats().Outliers == 3U);
+    CHECK(c.AveragePairMs() > avgBefore + 1.0);
+    for (int i = 0; i < 200; ++i) {
+      (void)c.ObservePair(400.0);
+    }
+    CHECK(Near(c.Scale(), 2.0));
+    CHECK(c.Stats().Outliers == 3U);
+  }
+}
+
 int main() {
   TestTour19WaterTempleHiddenGpu();
   TestTour19FittingAreasStay();
@@ -1186,6 +1419,7 @@ int main() {
   TestFreezeDownClockBeforeDrsPriority();
   TestDeko3dNative60HzBackendProfile();
   TestDeko3dInterpolatedBackendProfile();
+  TestSustainedOutlierCap();
   TestUploadBurstAndWarmupSuppression();
   TestBackendAppliesAtFirstDraw();
   TestParser();

@@ -255,6 +255,10 @@ class HandheldClockController {
     static constexpr uint32_t kRamInterpDropStepUpFrames = 4U;
     static constexpr uint32_t kRamStepDownFrames = 180U;
     static constexpr uint32_t kRamDrsStepDownFrames = kRamStepDownFrames * 2U;
+    // Longest run of GPU samples above kGpuOutlierBudgetMultiple that is
+    // discarded as a stall (capture, screenshot, OS hitch). The next sample in
+    // the same run is a sustained GPU overload and is evaluated normally.
+    static constexpr uint32_t kGpuMaxConsecutiveOutlierFrames = 3U;
 
     static constexpr double kGpuStepUpFraction = 0.84;
     static constexpr double kGpuStepUpImmediateFraction = 0.93;
@@ -300,6 +304,7 @@ class HandheldClockController {
             mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = false;
             mPostBlackoutBoostHoldFrames = 0U;
+            mGpuOutlierStreak = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -308,10 +313,25 @@ class HandheldClockController {
         }
 
         const double budget = (frameBudgetMs > 0.0) ? frameBudgetMs : (1000.0 / 60.0);
-        const bool gpuOutlier =
-            (gpuMs > 0.0) && (gpuMs < 1.0e6) &&
-            (gpuMs > kGpuOutlierBudgetMultiple * budget);
-        const bool hasGpuSample = (gpuMs > 0.0) && (gpuMs < 1.0e6) && !gpuOutlier;
+        const bool gpuSampleValid = (gpuMs > 0.0) && (gpuMs < 1.0e6);
+        const bool gpuOverOutlierLimit =
+            gpuSampleValid && (gpuMs > kGpuOutlierBudgetMultiple * budget);
+        // A stall of 1-3 frames is discarded whole; a longer run above the
+        // limit is real GPU load. The run ends on any normal GPU sample, and an
+        // opaque transition curtain (stage change) forgives every stall under it.
+        if (opaqueBlackout) {
+            mGpuOutlierStreak = 0U;
+        }
+        bool gpuOutlier = false;
+        if (gpuOverOutlierLimit) {
+            if (mGpuOutlierStreak < kGpuMaxConsecutiveOutlierFrames) {
+                ++mGpuOutlierStreak;
+                gpuOutlier = true;
+            }
+        } else if (gpuSampleValid) {
+            mGpuOutlierStreak = 0U;
+        }
+        const bool hasGpuSample = gpuSampleValid && !gpuOutlier;
         const bool effectiveTailLate = gpuOutlier ? false : tailLate;
         const double util = hasGpuSample ? (gpuMs / budget) : 0.0;
 
@@ -717,6 +737,12 @@ class HandheldClockController {
         return mMeasuredRatioFrom384;
     }
 
+    // Stall outliers discarded in a row (at most
+    // kGpuMaxConsecutiveOutlierFrames); 0 after any normal GPU sample.
+    [[nodiscard]] uint32_t ConsecutiveGpuOutlierFrames() const noexcept {
+        return mGpuOutlierStreak;
+    }
+
     void Reset() noexcept {
         mGpuTier = 2U;
         mRam1600 = false;
@@ -732,6 +758,7 @@ class HandheldClockController {
         mMeasuredRatioFrom384 = kGpuDefaultMeasuredRatio384;
         mHasMeasuredRatioFrom460 = false;
         mHasMeasuredRatioFrom384 = false;
+        mGpuOutlierStreak = 0U;
         ResetCounters();
         ResetSmoothedUtil();
         ResetPairWindow();
@@ -990,6 +1017,7 @@ class HandheldClockController {
     uint32_t mGpuHighFrames = 0U;
     uint32_t mGpuTailLateFrames = 0U;
     uint32_t mGpuLowFrames = 0U;
+    uint32_t mGpuOutlierStreak = 0U;
     uint32_t mRamHighFrames = 0U;
     uint32_t mRamDrsHighFrames = 0U;
     uint32_t mRamTailLateWindowFrames = 0U;

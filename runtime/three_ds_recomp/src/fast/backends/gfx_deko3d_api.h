@@ -95,7 +95,7 @@ struct Deko3dBackendCounters {
     uint64_t PicaNoEarlyZFragDepthOorDraws = 0;
     uint64_t PicaNoEarlyZFragDepthInRangeDraws = 0;
     uint64_t PicaDepthBiasFoldedDraws = 0;     // polygon-offset draws folded into HW Z24S8 depth bias
-    uint64_t PicaZcullBarriers = 0;            // standalone ZCULL invalidation barriers emitted by PicaZcullTracker
+    Deko3d::PicaZcullBarrierCensus PicaZcull;  // standalone ZCULL invalidation barriers by reason, plus elided ones
     uint64_t PicaFusedSmaaPostFastGi1Passes = 0;
     uint64_t PicaFusedSmaaPostFastGi2Passes = 0;
     uint64_t PicaFusedSmaaPostFastNoGiPasses = 0;

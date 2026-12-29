@@ -111,9 +111,11 @@ struct DynamicResolutionConfig {
   //   when GPU-bound (e.g. sudden boss/cutscene particle storms).
   // - EmergencyAfter: consecutive emergency/severe frames required before
   //   firing an immediate emergency/severe drop (default 1 preserves legacy).
-  // - OutlierPairBudgetMultiple: when > 0, ignore single-frame totalPairMs
-  //   above this multiple of budget (e.g. OS/capture/screenshot stalls)
-  //   without poisoning EMA, tail-late hold-up, or stepping down.
+  // - OutlierPairBudgetMultiple: when > 0, ignore totalPairMs above this
+  //   multiple of budget (e.g. OS/capture/screenshot stalls) without
+  //   poisoning EMA, tail-late hold-up, or stepping down, for at most
+  //   kDrsMaxConsecutiveOutlierDiscards step frames in a row; a longer run
+  //   is a real GPU overload and is observed like any other sample.
   // - DownSettleSteps: settle steps after a down-step (0 uses SettleSteps).
   // - TailLateImmediateAboveDown: step down immediately on the first GPU-bound
   //   late tail when raw pairMs >= DownFraction * budget.
@@ -139,6 +141,10 @@ inline constexpr uint32_t kDrsUploadGraceFrames = 2U;
 inline constexpr uint32_t kDrsMaxConsecutiveUploadSuppressFrames = 30U;
 inline constexpr uint32_t kDrsShaderCompileGraceFrames = 4U;
 inline constexpr uint32_t kDrsMaxConsecutiveShaderCompileSuppressFrames = 240U;
+// Longest run of step samples above OutlierPairBudgetMultiple that is
+// discarded as a stall (capture, screenshot, OS hitch). The next sample in
+// the same run is a sustained GPU overload and is observed.
+inline constexpr uint32_t kDrsMaxConsecutiveOutlierDiscards = 3U;
 
 [[nodiscard]] constexpr bool IsDynamicResolutionUploadBurst(
     uint64_t texturesNew, uint64_t programsNew, uint64_t textureCreateDeltaNs,
@@ -354,6 +360,7 @@ struct DynamicResolutionStats {
   uint64_t Ups = 0;
   uint64_t Bounces = 0;  // up steps undone within BounceWindow
   uint64_t Shedding = 0; // results counted over because the governor shed
+  uint64_t Outliers = 0; // results discarded as stall outliers
 };
 
 class DynamicResolutionController {
@@ -392,6 +399,7 @@ public:
     mTailLateWindowCount = 0U;
     mTailLateHoldUp = 0U;
     mWasFreezeDown = false;
+    mOutlierStreak = 0U;
     mBackoff.fill(1U);
   }
 
@@ -412,6 +420,14 @@ public:
   [[nodiscard]] const DynamicResolutionConfig &Config() const noexcept {
     return mConfig;
   }
+  // Stall outliers discarded in a row (at most
+  // kDrsMaxConsecutiveOutlierDiscards); 0 after any normal sample.
+  [[nodiscard]] uint32_t OutlierStreak() const noexcept {
+    return mOutlierStreak;
+  }
+  // A stage change or any other stretch of suppressed samples ends a run of
+  // stall outliers: the next stall gets the full allowance again.
+  void ResetOutlierStreak() noexcept { mOutlierStreak = 0U; }
 
   // Relative cost of one replay at scale `to` against scale `from`.
   [[nodiscard]] double CostRatio(float from, float to) const noexcept {
@@ -457,8 +473,17 @@ public:
     const double totalPairMs = pairMs + std::max(0.0, mConfig.HiddenGpuMs);
     if (mConfig.OutlierPairBudgetMultiple > 0.0 &&
         totalPairMs > mConfig.OutlierPairBudgetMultiple * mBudgetMs) {
-      ++mStats.Steps;
-      return false;
+      if (mOutlierStreak < kDrsMaxConsecutiveOutlierDiscards) {
+        // A stall of 1-3 step frames: ignored whole.
+        ++mOutlierStreak;
+        ++mStats.Steps;
+        ++mStats.Outliers;
+        return false;
+      }
+      // Still above the limit after the allowance: a sustained overload,
+      // observed below until one normal sample ends the run.
+    } else {
+      mOutlierStreak = 0U;
     }
     const bool gpuBound = pairMs >= mConfig.GpuBoundFraction * mBudgetMs;
     const bool shedOver = governorShedding && gpuBound;
@@ -629,6 +654,7 @@ private:
   uint32_t mTailLateWindowCount = 0U;
   uint32_t mTailLateHoldUp = 0U;
   bool mWasFreezeDown = false;
+  uint32_t mOutlierStreak = 0U;
   std::array<uint32_t, kMaxLevels> mBackoff{};
   DynamicResolutionStats mStats{};
 };

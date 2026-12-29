@@ -599,6 +599,12 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           shedding &&
               pairMs + dynamicResolution.Config().HiddenGpuMs >= busyPairMs,
           tailLate, false, freezeDrsDown);
+    } else if (dynamicResolutionActive && suppressDrsSample &&
+               result.Kind ==
+                   static_cast<uint8_t>(Sm3dlNativeGame::RenderFrameKind::Step)) {
+      // A suppressed step sample (stage load, transition, pause, warmup) ends
+      // a run of stall outliers.
+      dynamicResolution.ResetOutlierStreak();
     }
     // Both sides of a frame overlap the neighbouring frames: the pair fits
     // only if each fits.

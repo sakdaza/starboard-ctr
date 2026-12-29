@@ -6451,6 +6451,86 @@ int main() {
                                     HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                                     kApmHandheldGpu384Ram1331,
                                 "Real 25 ms GPU spike (< 3.0x budget) still steps up immediately");
+
+                        // 5D. The stall allowance is capped at 3 consecutive GPU samples:
+                        //     a 4th one above 3.0x budget is a sustained overload and is
+                        //     evaluated exactly like the real spike of 5C.
+                        static_assert(HandheldClockController::kGpuMaxConsecutiveOutlierFrames == 3U);
+                        const auto stall = [&](HandheldClockController& c, bool opaqueBlackout = false) {
+                            return c.Update(false, 250.0, kBudget, false, opaqueBlackout,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                            false, /*tailLate=*/true, false);
+                        };
+                        const auto calm = [&](HandheldClockController& c) {
+                            return c.Update(false, 7.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        };
+                        Require(stallCtrl.ConsecutiveGpuOutlierFrames() == 0U,
+                                "Calm frames after a stall leave no outlier run behind");
+                        HandheldClockController capCtrl = stallCtrl;
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            Require(stall(capCtrl) == kApmHandheldGpu307Ram1331 &&
+                                        capCtrl.ConsecutiveGpuOutlierFrames() == i + 1U,
+                                    "Up to 3 consecutive 250 ms stalls are discarded whole (no clock step-up)");
+                        }
+                        Require(stall(capCtrl) == kApmHandheldGpu384Ram1331 &&
+                                    capCtrl.ConsecutiveGpuOutlierFrames() == 3U,
+                                "4th consecutive sample above 3.0x budget is a sustained overload and steps the GPU up");
+
+                        // One normal GPU sample ends the run: the next stall is forgiven whole again.
+                        HandheldClockController rearmCtrl = stallCtrl;
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            (void)stall(rearmCtrl);
+                        }
+                        Require(calm(rearmCtrl) == kApmHandheldGpu307Ram1331 &&
+                                    rearmCtrl.ConsecutiveGpuOutlierFrames() == 0U,
+                                "A normal GPU sample ends the outlier run");
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            Require(stall(rearmCtrl) == kApmHandheldGpu307Ram1331,
+                                    "3 + 3 stall frames around one normal sample are all discarded");
+                        }
+                        Require(rearmCtrl.ConsecutiveGpuOutlierFrames() == 3U, "Second run counts from zero");
+
+                        // A missing GPU sample (0.0 ms) neither counts toward the cap nor ends the run.
+                        HandheldClockController gapCtrl = stallCtrl;
+                        (void)stall(gapCtrl);
+                        (void)stall(gapCtrl);
+                        Require(gapCtrl.Update(false, 0.0, kBudget, false, false, HandheldGpuMode::Auto,
+                                               HandheldRamMode::Auto) == kApmHandheldGpu307Ram1331 &&
+                                    gapCtrl.ConsecutiveGpuOutlierFrames() == 2U,
+                                "Missing GPU sample leaves the outlier run untouched");
+                        Require(stall(gapCtrl) == kApmHandheldGpu307Ram1331 &&
+                                    gapCtrl.ConsecutiveGpuOutlierFrames() == 3U,
+                                "3rd stall after a sample gap is still discarded");
+                        Require(stall(gapCtrl) == kApmHandheldGpu384Ram1331,
+                                "4th stall after a sample gap is evaluated");
+
+                        // An opaque transition curtain (stage change) forgives every stall under it.
+                        HandheldClockController curtainCtrl = stallCtrl;
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            (void)stall(curtainCtrl);
+                        }
+                        for (uint32_t i = 0U; i < 8U; ++i) {
+                            (void)stall(curtainCtrl, /*opaqueBlackout=*/true);
+                            Require(curtainCtrl.ConsecutiveGpuOutlierFrames() == 1U,
+                                    "Every stall under an opaque curtain restarts the run and is discarded");
+                        }
+
+                        // Docked mode and Reset() both end the run.
+                        HandheldClockController dockCtrl = stallCtrl;
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            (void)stall(dockCtrl);
+                        }
+                        Require(dockCtrl.Update(true, 250.0, kBudget, false, false, HandheldGpuMode::Auto,
+                                                HandheldRamMode::Auto) == 0U &&
+                                    dockCtrl.ConsecutiveGpuOutlierFrames() == 0U,
+                                "Docked frame clears the outlier run");
+                        HandheldClockController resetCtrl = stallCtrl;
+                        for (uint32_t i = 0U; i < 3U; ++i) {
+                            (void)stall(resetCtrl);
+                        }
+                        resetCtrl.Reset();
+                        Require(resetCtrl.ConsecutiveGpuOutlierFrames() == 0U, "Reset() clears the outlier run");
                     }
                 }
             }

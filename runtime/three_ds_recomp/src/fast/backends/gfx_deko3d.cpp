@@ -1583,7 +1583,9 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 "alpha_always_pass=%llu(triv=%llu,tex=%llu,v=%llu) alpha_fail_skipped=%llu(v=%llu) "
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
-                "depth_bias_folded=%llu zcull_barriers=%llu clear_quads_promoted=%llu "
+                "depth_bias_folded=%llu "
+                "zcull_barriers=%llu(clear=%llu target=%llu pending=%llu frag_depth=%llu stencil=%llu "
+                "flip=%llu elided=%llu) clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
                 "normquat_gs=%llu",
                 when,
@@ -1606,7 +1608,14 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthOorDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthInRangeDraws),
                 static_cast<unsigned long long>(mCounters.PicaDepthBiasFoldedDraws),
-                static_cast<unsigned long long>(mCounters.PicaZcullBarriers),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Emitted()),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Clear),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Target),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Pending),
+                static_cast<unsigned long long>(mCounters.PicaZcull.FragDepth),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Stencil),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Flip),
+                static_cast<unsigned long long>(mCounters.PicaZcull.Elided),
                 static_cast<unsigned long long>(mCounters.PicaClearQuadsPromoted),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi1Passes),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi2Passes),

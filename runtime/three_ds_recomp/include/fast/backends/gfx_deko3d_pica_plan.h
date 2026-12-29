@@ -2126,12 +2126,86 @@ struct PicaZcullDrawInfo {
     bool StencilFailOrDepthFailModifies = false;
 };
 
+// Why a standalone ZCULL invalidation barrier was emitted (or, for an elided
+// one, why the barrier would have been needed). One reason per barrier.
+enum class PicaZcullBarrierReason : uint8_t {
+    None = 0,
+    Clear,     // scissored/partial or mid-range depth clear (DkBarrier_None, clear path)
+    Target,    // depth image view / 1x<->MSAA switch that was not immediately full-cleared
+    Pending,   // deferred post-draw invalidation of an earlier hazard, on an otherwise clean draw
+    FragDepth, // fragment shader writes gl_FragDepth (W-buffer, shadow, out-of-range depth)
+    Stencil,   // stencil Fail/DepthFail != Keep with writeMask != 0
+    Flip,      // monotonic compare direction flip (<0 <-> >0)
+};
+
 struct PicaZcullDrawActions {
+    // Emit DkBarrier_Fragments | DkInvalidateFlags_Zcull before the draw.
     bool InvalidateBefore = false;
-    bool InvalidateAfter = false;
+    // The hazard rules asked for that barrier, but ZCULL is still invalidated
+    // from an earlier barrier (PicaZcullTracker::CleanSinceInvalidate), so it
+    // was skipped. Never set together with InvalidateBefore.
+    bool Elided = false;
+    // Primary hazard behind InvalidateBefore or Elided (None when neither).
+    // Priority: Target > FragDepth > Stencil > Flip > Pending.
+    PicaZcullBarrierReason Reason = PicaZcullBarrierReason::None;
 
     bool operator==(const PicaZcullDrawActions&) const = default;
 };
+
+// Per-reason census of the standalone ZCULL barriers (deko3d.txt "pica census").
+struct PicaZcullBarrierCensus {
+    uint64_t Clear = 0U;
+    uint64_t Target = 0U;
+    uint64_t Pending = 0U;
+    uint64_t FragDepth = 0U;
+    uint64_t Stencil = 0U;
+    uint64_t Flip = 0U;
+    uint64_t Elided = 0U; // barriers skipped because ZCULL was still invalidated
+
+    // Barriers actually recorded into the command buffer.
+    [[nodiscard]] constexpr uint64_t Emitted() const noexcept {
+        return Clear + Target + Pending + FragDepth + Stencil + Flip;
+    }
+
+    // The clear path emitted DkBarrier_None + DkInvalidateFlags_Zcull.
+    constexpr void NoteClearBarrier() noexcept { ++Clear; }
+
+    // Accounts for one PicaZcullTracker::PrepareDraw() result.
+    constexpr void NoteDraw(const PicaZcullDrawActions& actions) noexcept {
+        if (actions.Elided) {
+            ++Elided;
+            return;
+        }
+        if (!actions.InvalidateBefore) {
+            return;
+        }
+        switch (actions.Reason) {
+        case PicaZcullBarrierReason::Clear: ++Clear; break;
+        case PicaZcullBarrierReason::Target: ++Target; break;
+        case PicaZcullBarrierReason::FragDepth: ++FragDepth; break;
+        case PicaZcullBarrierReason::Stencil: ++Stencil; break;
+        case PicaZcullBarrierReason::Flip: ++Flip; break;
+        case PicaZcullBarrierReason::Pending: ++Pending; break;
+        case PicaZcullBarrierReason::None: break;
+        }
+    }
+};
+
+// True when a draw may start repopulating an invalidated ZCULL: it writes
+// depth on the early-Z path. A draw whose fragment shader writes gl_FragDepth
+// runs late-Z and never updates ZCULL, whatever its depth/stencil write state.
+// Stencil-only writes whose Fail/DepthFail ops are Keep are counted as
+// repopulating too, out of caution (they are never elision candidates
+// themselves, so this can only add a barrier, never remove one).
+[[nodiscard]] constexpr bool PicaZcullDrawRepopulates(const PicaZcullDrawInfo& info) noexcept {
+    if (info.ShaderWritesFragDepth) {
+        return false;
+    }
+    if (info.DepthWriteEnabled) {
+        return true;
+    }
+    return info.StencilEnabled && info.StencilWriteMask != 0U && !info.StencilFailOrDepthFailModifies;
+}
 
 // Pure per-frame Maxwell GM20B ZCULL hazard tracker.
 // Enforces all safety invariants without ever invalidating on depth_bias
@@ -2155,11 +2229,43 @@ struct PicaZcullDrawActions {
 //   5. Depth MSAA resolve, depth blit/upload, scissored/partial depth clear,
 //      or mid-range (non-0.0/1.0) depth clear invalidate cleanly; full-alloc
 //      extremal clears reset CompareDir to 0 without an extra barrier.
+//   6. CleanSinceInvalidate elision. Rules 2-4 only ever need ZCULL to be
+//      INVALID at the draw; they do not need a fresh barrier. The tracker
+//      therefore remembers whether ZCULL is still invalidated:
+//        CleanSinceInvalidate == true  <=>  this tracker's last ZCULL event was
+//        its own DkBarrier_Fragments | DkInvalidateFlags_Zcull (pipeline
+//        drained, ZCULL invalid) and nothing since could have repopulated it.
+//      Set by:     a barrier PrepareDraw() itself returns (InvalidateBefore).
+//      Cleared by: any draw for which PicaZcullDrawRepopulates() holds (early-Z
+//                  depth write), every depth clear (a full extremal clear
+//                  repopulates ZCULL; a partial/mid-range one is only followed
+//                  by DkBarrier_None, which does not drain in-flight
+//                  fragments), every resolve/blit/upload/external write, a
+//                  depth-using draw on an untracked (id 0) image, ResetFrame().
+//      Kept by:    gl_FragDepth draws (late-Z, no ZCULL update, even with
+//                  DepthWriteEnabled), read-only depth/stencil draws, unsafe
+//                  stencil draws that do not write depth, inert draws.
+//      While it holds, the FragDepth / Stencil / Flip / Pending barriers are
+//      elided (PicaZcullDrawActions::Elided). A Target barrier is never elided.
+//      Every other piece of state (LastDepthImageId, LastCompareDir,
+//      PendingInvalidate) evolves exactly as it did before elision existed, so
+//      the emitted barriers are always a subset of the pre-elision ones and
+//      each skipped barrier would have invalidated an already-invalid ZCULL.
+//      In particular a gl_FragDepth + DepthWrite draw still arms
+//      PendingInvalidate, but that draw ran with ZCULL invalid and did not
+//      update it, so the next normal early-Z draw needs no barrier: it tests
+//      against the real depth buffer and repopulates ZCULL from its own writes.
+//      An unsafe-stencil draw that DOES write depth repopulates ZCULL, so its
+//      deferred invalidation still fires.
+//      Hardware premises (GM20B; not checkable on the host): an invalidated
+//      ZCULL is repopulated only by depth clears and early-Z depth writes, and
+//      a shader depth output forces late-Z with ZCULL updates disabled.
 struct PicaZcullTracker {
     uint64_t LastDepthImageId = 0U;
     bool LastDepthIsMsaa = false;
     int8_t LastCompareDir = 0;
     bool PendingInvalidate = false;
+    bool CleanSinceInvalidate = false;
     bool InvalidatedForCurrentDraw = false;
 
     constexpr void ResetFrame() noexcept {
@@ -2167,6 +2273,7 @@ struct PicaZcullTracker {
         LastDepthIsMsaa = false;
         LastCompareDir = 0;
         PendingInvalidate = false;
+        CleanSinceInvalidate = false;
         InvalidatedForCurrentDraw = false;
     }
 
@@ -2179,6 +2286,10 @@ struct PicaZcullTracker {
         LastDepthIsMsaa = isMsaa;
         LastCompareDir = 0;
         InvalidatedForCurrentDraw = false;
+        // A full extremal clear repopulates ZCULL; a partial/mid-range one is
+        // followed by DkBarrier_None only (no fragment drain). Neither leaves
+        // ZCULL provably invalid.
+        CleanSinceInvalidate = false;
         if (!zcullEnabled) {
             PendingInvalidate = false;
             return false;
@@ -2202,39 +2313,40 @@ struct PicaZcullTracker {
         LastDepthIsMsaa = false;
         LastCompareDir = 0;
         PendingInvalidate = !alreadyInvalidatedByBarrier;
+        // The next depth draw re-binds an image (Target barrier, never elided).
+        CleanSinceInvalidate = false;
         InvalidatedForCurrentDraw = false;
     }
 
     [[nodiscard]] constexpr PicaZcullDrawActions PrepareDraw(const PicaZcullDrawInfo& info) noexcept {
         InvalidatedForCurrentDraw = false;
-        if (!info.ZcullEnabled || !info.HasBoundDepth || info.DepthImageId == 0U) {
+        if (!info.ZcullEnabled || !info.HasBoundDepth) {
             return {};
         }
         if (!info.DepthTestEnabled && !info.DepthWriteEnabled && !info.StencilEnabled) {
             return {};
         }
-        bool invBefore = PendingInvalidate;
+        if (info.DepthImageId == 0U) {
+            // Untracked depth image: no barrier (as before), but its writes may
+            // repopulate ZCULL behind the tracker's back.
+            CleanSinceInvalidate = false;
+            return {};
+        }
+        const bool pending = PendingInvalidate;
         bool needsPostInvalidate = false;
 
         const bool depthImageChanged =
             (LastDepthImageId != info.DepthImageId) || (LastDepthIsMsaa != info.DepthIsMsaa);
         if (depthImageChanged) {
-            invBefore = true;
             LastCompareDir = 0;
         }
 
         const uint8_t effCompareOp = info.DepthTestEnabled ? info.DkDepthCompareOp : 8U;
         const int8_t dir = PicaZcullCompareDirection(effCompareOp);
         const bool compareFlipped = (dir != 0 && LastCompareDir != 0 && dir != LastCompareDir);
-        if (compareFlipped) {
-            invBefore = true;
-        }
 
         const bool stencilUnsafe =
             info.StencilEnabled && info.StencilWriteMask != 0U && info.StencilFailOrDepthFailModifies;
-        if (info.ShaderWritesFragDepth || stencilUnsafe) {
-            invBefore = true;
-        }
         if ((info.ShaderWritesFragDepth && info.DepthWriteEnabled) || stencilUnsafe) {
             needsPostInvalidate = true;
         }
@@ -2248,6 +2360,25 @@ struct PicaZcullTracker {
             }
         }
 
+        // The hazard that needs ZCULL to be invalid at this draw, if any.
+        PicaZcullBarrierReason reason = PicaZcullBarrierReason::None;
+        if (depthImageChanged) {
+            reason = PicaZcullBarrierReason::Target;
+        } else if (info.ShaderWritesFragDepth) {
+            reason = PicaZcullBarrierReason::FragDepth;
+        } else if (stencilUnsafe) {
+            reason = PicaZcullBarrierReason::Stencil;
+        } else if (compareFlipped) {
+            reason = PicaZcullBarrierReason::Flip;
+        } else if (pending) {
+            reason = PicaZcullBarrierReason::Pending;
+        }
+        const bool wantsInvalid = reason != PicaZcullBarrierReason::None;
+        // ZCULL is still invalidated: a second barrier would invalidate
+        // nothing. A depth image switch always pays its barrier.
+        const bool elided = wantsInvalid && !depthImageChanged && CleanSinceInvalidate;
+        const bool invBefore = wantsInvalid && !elided;
+
         LastDepthImageId = info.DepthImageId;
         LastDepthIsMsaa = info.DepthIsMsaa;
         InvalidatedForCurrentDraw = invBefore;
@@ -2260,7 +2391,13 @@ struct PicaZcullTracker {
                 LastCompareDir = dir;
             }
         }
-        return {invBefore, false};
+        if (invBefore) {
+            CleanSinceInvalidate = true;
+        }
+        if (PicaZcullDrawRepopulates(info)) {
+            CleanSinceInvalidate = false;
+        }
+        return {invBefore, elided, reason};
     }
 };
 

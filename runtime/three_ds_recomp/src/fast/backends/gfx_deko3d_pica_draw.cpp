@@ -669,7 +669,7 @@ void GfxRenderingAPIDeko3d::ActivatePicaTargetMsaa(PicaTarget& target, PicaDepth
             if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth->MsaaImageId, true, depthFullAlloc,
                                            depth->PendingMsaaClearDepth)) {
                 dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-                ++mCounters.PicaZcullBarriers;
+                mCounters.PicaZcull.NoteClearBarrier();
             }
             if (depth->MsaaHwCompressed) {
                 mDevice.NoteCompressedTargetWrite();
@@ -948,7 +948,7 @@ void GfxRenderingAPIDeko3d::MaterializePendingPicaDepthClear(PicaDepthTarget& de
         if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth.MsaaImageId, true, depthFullAlloc,
                                        depth.PendingMsaaClearDepth)) {
             dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-            ++mCounters.PicaZcullBarriers;
+            mCounters.PicaZcull.NoteClearBarrier();
         }
         mDevice.NoteRenderTargetWrite();
         if (depth.MsaaHwCompressed) {
@@ -984,7 +984,7 @@ void GfxRenderingAPIDeko3d::MaterializePendingPicaDepthClear(PicaDepthTarget& de
         if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth.ImageId, false, depthFullAlloc,
                                        depth.Pending1xClearDepth)) {
             dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-            ++mCounters.PicaZcullBarriers;
+            mCounters.PicaZcull.NoteClearBarrier();
         }
         mDevice.NoteRenderTargetWrite();
         if (depth.HwCompressed) {
@@ -1420,7 +1420,7 @@ void GfxRenderingAPIDeko3d::ApplyPicaDepthFill(const GfxNativePicaMemoryFillView
         clearRect.X == 0 && clearRect.Y == 0 && clearW == depth.Alloc.Width && clearH == depth.Alloc.Height;
     if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth.ImageId, false, depthFullAlloc, depthValue)) {
         dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-        ++mCounters.PicaZcullBarriers;
+        mCounters.PicaZcull.NoteClearBarrier();
     }
     mDevice.NoteRenderTargetWrite();
     if (depth.HwCompressed) {
@@ -1836,7 +1836,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
                                            depthUseMsaa ? depth->MsaaImageId : depth->ImageId, depthUseMsaa,
                                            growFullAlloc, depth->DepthClearDepth)) {
                 dkCmdBufBarrier(clearCmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-                ++mCounters.PicaZcullBarriers;
+                mCounters.PicaZcull.NoteClearBarrier();
             }
             mDevice.NoteRenderTargetWrite();
             if (depthCompressed) {
@@ -2513,7 +2513,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                                    useClearMsaa, depthFullAlloc,
                                                    clearQuad.ClearDepthValue)) {
                         dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-                        ++mCounters.PicaZcullBarriers;
+                        mCounters.PicaZcull.NoteClearBarrier();
                     }
                     mDevice.NoteRenderTargetWrite();
                     if (depthCompressed) {
@@ -3062,8 +3062,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     const Deko3d::PicaZcullDrawActions zcullActions = mZcullTracker.PrepareDraw(zcullInfo);
     if (zcullActions.InvalidateBefore) {
         dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
-        ++mCounters.PicaZcullBarriers;
     }
+    mCounters.PicaZcull.NoteDraw(zcullActions);
 
     const auto issueDraw = [&]() {
         if (draw.Indexed) {
@@ -3365,10 +3365,6 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawState.AlphaCompareOp = ropAlpha.DkAlphaCompareOp;
     }
     issueDraw();
-    if (zcullActions.InvalidateAfter) {
-        dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Zcull);
-        ++mCounters.PicaZcullBarriers;
-    }
     mDevice.NoteRenderTargetWrite();
     if (target.HwCompressed && merger.ColorMask != 0U) {
         mDevice.NoteCompressedTargetWrite();
@@ -6407,7 +6403,7 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
                     if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth->ImageId, false, depthFullAlloc,
                                                    1.0F)) {
                         dkCmdBufBarrier(dCmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-                        ++mCounters.PicaZcullBarriers;
+                        mCounters.PicaZcull.NoteClearBarrier();
                     }
                     mDevice.NoteRenderTargetWrite();
                     if (depth->HwCompressed) {
@@ -6465,7 +6461,7 @@ bool GfxRenderingAPIDeko3d::ClearPicaRenderTarget(uint64_t renderTargetNamespace
                 static_cast<uint32_t>(depthClearRect.Height) == depth->Alloc.Height;
             if (mZcullTracker.OnDepthClear(mDevice.ZcullEnabled(), depth->ImageId, false, depthFullAlloc, 1.0F)) {
                 dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
-                ++mCounters.PicaZcullBarriers;
+                mCounters.PicaZcull.NoteClearBarrier();
             }
             if (depth->HwCompressed) {
                 mDevice.NoteCompressedTargetWrite();
