@@ -17,6 +17,7 @@
 #include "fast/renderer3ds/pica_proctex_program.h"
 #include "sm3dl/renderer/azahar_texture_pack.h"
 #include "sm3dl/renderer/ui_presentation_layout.h"
+#include "starboard_title_identity.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_deko3d_scanout_dksh.h"
 #include "../../../runtime/three_ds_recomp/src/fast/backends/gfx_opengl_pica_uniform_trim.h"
 
@@ -2291,26 +2292,33 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
-  // Adaptive early-submit cadence: up to 4 early kickoffs at perPart (64, 128,
-  // 192, 256) + 1 final flush (capped by kEarlySubmitMaxPartsPerFrame == 4U so
-  // draw-heavy 250-450 draw 3D scenes keep Maxwell fed continuously without GPU
-  // idle bubbles while skipping trailing sub-half flushes), plus a cold-burst
-  // GPFIFO safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when
-  // open command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks /
-  // 192 KiB) or when early submit is disabled (perPart == 0) and drawsSincePart
-  // reaches kEarlySubmitDisabledEmergencyDraws (256).
-  Require(kEarlySubmitMaxPartsPerFrame == 4U, "early submit caps steady-state mid-frame kickoffs to 4");
+  // Early-submit cadence: keep 1 initial kickoff at perPart (64) + 1 final
+  // EndFrame flush (capped by kEarlySubmitMaxPartsPerFrame == 1U so Maxwell
+  // wakes promptly at frame start without paying redundant mid-scene
+  // DkBarrier_Full WFI drains), plus a command-memory pressure safety valve up
+  // to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open command memory
+  // reaches kEarlySubmitPressureChunkThreshold (3 chunks / 192 KiB), fills
+  // > 75% of the 1 MiB slice, or when early submit is disabled (perPart == 0)
+  // and drawsSincePart reaches kEarlySubmitDisabledEmergencyDraws (256).
+  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
   Require(kEarlySubmitMaxPartsPerFrame * 2U + 16U <= 64U,
-          "4 early submit parts (8 GPU marks) fit comfortably inside kMaxGpuMarks (64)");
+          "steady-state early submit parts fit comfortably inside kMaxGpuMarks (64)");
   Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
   Require(kEarlySubmitPressureChunkThreshold == 3U, "command pressure threshold is 3 chunks (192 KiB)");
   Require(kEarlySubmitDisabledEmergencyDraws == 256U, "disabled early submit emergency draw threshold is 256");
+  Require(!IsEarlySubmitSliceSpaceTight(0U) &&
+              !IsEarlySubmitSliceSpaceTight((kEarlySubmitCommandSliceBytes * 3U) / 4U) &&
+              IsEarlySubmitSliceSpaceTight((kEarlySubmitCommandSliceBytes * 3U) / 4U + 1U) &&
+              !IsEarlySubmitSliceSpaceTight(1024U, 0U),
+          "IsEarlySubmitSliceSpaceTight triggers strictly above 75% of command slice");
   Require(!IsEarlySubmitCommandPressureHigh(2U, 64U, 64U) &&
               IsEarlySubmitCommandPressureHigh(3U, 64U, 1U) &&
+              !IsEarlySubmitCommandPressureHigh(1U, 64U, 64U, (kEarlySubmitCommandSliceBytes * 3U) / 4U) &&
+              IsEarlySubmitCommandPressureHigh(1U, 64U, 64U, (kEarlySubmitCommandSliceBytes * 3U) / 4U + 1U) &&
               !IsEarlySubmitCommandPressureHigh(2U, 0U, 255U) &&
               IsEarlySubmitCommandPressureHigh(0U, 0U, 256U) &&
               !IsEarlySubmitCommandPressureHigh(0U, 64U, 256U),
-          "IsEarlySubmitCommandPressureHigh fires at >=3 chunks (192 KiB) or perPart==0 && >=256 draws");
+          "IsEarlySubmitCommandPressureHigh fires at >=3 chunks (192 KiB), >75% slice, or perPart==0 && >=256 draws");
   Require(!ShouldSubmitEarlyScenePart(0U, 64U, 64U, 0U, 200U), "disabled early submit does not kick below 256 draws");
   Require(!ShouldSubmitEarlyScenePart(0U, 255U, 255U, 0U, 300U), "disabled early submit holds at 255 draws");
   Require(ShouldSubmitEarlyScenePart(0U, 256U, 256U, 0U, 300U),
@@ -2321,18 +2329,17 @@ void TestEarlySubmit() {
           "disabled early submit emergency flush stops at kEarlySubmitSafetyMaxPartsPerFrame");
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
-  Require(ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
-          "second part kicks at 128 draws on a 204-draw frame");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 64U, 2U, 204U),
-          "trailing kick within perPart/2 of previous frame end is skipped");
-  // Heavy 380-draw scene streams 4 early parts at draws 64, 128, 192, 256 and
-  // stops at kEarlySubmitMaxPartsPerFrame (4), letting the rest finish in EndFrame.
+  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
+          "second mid-scene WFI split is suppressed once initial kickoff ran");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 204U),
+          "subsequent mid-scene splits stay suppressed without command pressure");
+  // Heavy 380-draw scene wakes GPU once at draw 64 and suppresses redundant
+  // mid-scene WFI splits (128, 192, 256) unless command pressure rises.
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U) &&
-              ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
-              ShouldSubmitEarlyScenePart(64U, 192U, 64U, 2U, 380U) &&
-              ShouldSubmitEarlyScenePart(64U, 256U, 64U, 3U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 320U, 64U, 4U, 380U),
-          "heavy 380-draw frame streams 4 steady-state parts (64, 128, 192, 256) and caps at 4");
+              !ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 256U, 64U, 1U, 380U),
+          "heavy 380-draw frame kicks once at 64 and suppresses redundant mid-scene splits");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
@@ -2345,7 +2352,7 @@ void TestEarlySubmit() {
   Require(ShouldSubmitEarlyScenePart(64U, 20U, 20U, 0U, 34U, /*commandPressureHigh=*/true),
           "command pressure flushes even before perPart draws");
   Require(ShouldSubmitEarlyScenePart(64U, 320U, 1U, kEarlySubmitMaxPartsPerFrame, 400U, /*commandPressureHigh=*/true),
-          "command pressure bypasses steady-state 4-kickoff cap");
+          "command pressure bypasses steady-state 1-kickoff cap");
   Require(ShouldSubmitEarlyScenePart(0U, 10U, 10U, 0U, 100U, /*commandPressureHigh=*/true),
           "command pressure flushes even when early submit is disabled (perPart == 0)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 0U, 1U, 204U, /*commandPressureHigh=*/true),
@@ -2414,9 +2421,8 @@ void TestEarlySubmit() {
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "configured kickoff threshold is preserved across small and large frames");
   Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
-              EarlySubmitPartAllowed(3U, 6U, 64U, true) &&
               !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
-          "at most kEarlySubmitMaxPartsPerFrame (4) steady-state early parts per frame");
+          "at most kEarlySubmitMaxPartsPerFrame (1) steady-state early part per frame");
   Require(EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true, /*commandPressureHigh=*/true) &&
               EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame - 1U, 0U, 64U, true,
                                      /*commandPressureHigh=*/true) &&
@@ -9084,17 +9090,17 @@ int main() {
                       !ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 12U, false, 1U,
                                                   false, /*isSoftTranslucentVfx=*/true, false) &&
                       !ShouldGpuScaleForceTexture(true, false, false, 16U, 16U, false, 0U, 0U, false, 13U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 12U, false, 1U,
                                                   false, /*isSoftTranslucentVfx=*/true, false),
-                  "tiny soft translucent VFX (<=32x32) skip GPU ScaleForce when unreplaced");
+                  "tiny soft translucent VFX and 32x64/64x32 shadow gradients skip GPU ScaleForce when unreplaced");
 
-          // Opaque world textures, >=64px blended decals, 1.0x pack replacements,
+          // Opaque world textures, >=64x64 blended decals, 1.0x pack replacements,
           // and 2D UI artwork stay eligible.
-          Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U,
+          Require(ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
                                              false, /*isSoftTranslucentVfx=*/true, false) &&
-                      ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 12U, false, 1U,
-                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
-                      ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 13U, false, 1U,
-                                                 false, /*isSoftTranslucentVfx=*/true, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U,
                                                  false, /*isSoftTranslucentVfx=*/true, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 64U, 128U, false, 0U, 0U, false, 12U, false, 1U,
@@ -9113,7 +9119,7 @@ int main() {
                                                  false, 12U, false, 1U, false, /*isSoftTranslucentVfx=*/true, false) &&
                       ShouldGpuScaleForceTexture(false, true, false, 128U, 128U, false, 0U, 0U,
                                                  /*allowLargeUnreplaced2d=*/true, 12U, false, 1U, false, true, true),
-                  "opaque 32x16, >=64px blended decals, 1.0x pack replacements, and 2D UI stay eligible");
+                  "opaque 32x16, >=64x64 blended decals, 1.0x pack replacements, and 2D UI stay eligible");
 
           // (b) Tiny AlphaTest dissolve heightmaps (min axis <= 32) skipped when unreplaced;
           // >= 64x64 alpha-cutout foliage/fences and opaque 32x64 stay eligible.
@@ -9590,11 +9596,15 @@ int main() {
                       !ShouldGpuScaleForceTexture(true, true, false, 256U, 256U, true, 256U, 256U, true, 11U, false, 1U),
                   "Wave 24B: 1.0x 2D/ortho pack backdrops upscale when allowLargeUnreplaced2d is active");
 
-          // Soft translucent VFX narrowed to <=32x32 so 64x64 / 128x64 lava & floor decals upscale.
+          // Soft translucent VFX & 32x64/64x32 shadow-gradient atlases stay native while
+          // 64x64 / 128x64 blended decals and opaque 32x64 world textures upscale via EASU.
           Require(!ShouldGpuScaleForceTexture(true, false, false, 32U, 32U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
+                      !ShouldGpuScaleForceTexture(true, false, false, 64U, 32U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
+                      ShouldGpuScaleForceTexture(true, false, false, 32U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, false, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 64U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, true, false) &&
                       ShouldGpuScaleForceTexture(true, false, false, 128U, 64U, false, 0U, 0U, false, 12U, false, 1U, false, true, false),
-                  "Wave 24B: 64x64 and 128x64 blended decals upscale via EASU while <=32x32 soft VFX stay native");
+                  "Wave 24B/28: 64x64 and 128x64 blended decals + opaque 32x64 upscale while <=32x64 soft VFX/shadows stay native");
 
           // Frame-0 dynamic atlas seed saturates ScaleForce budget and defers Band 0 to Frame 1+.
           {
@@ -10481,6 +10491,534 @@ int main() {
             const uint32_t scratchBytes = progHdr[5];
             Require(progType == 2U && numGprs > 0U && numGprs <= 32U && scratchBytes == 0U,
                     "Wave 28A: kPicaNormquatAlignGeometryDksh must be Geometry stage (type=2), <=32 GPRs, 0 scratch");
+          }
+
+          // Zero-pack-rebuild GPU optimizations (Ranks #1, #2, #4):
+          //   Rank #1: CanonicalizeVertexNormalQuaternion defaults true while keeping bump/tangent GS guarded.
+          //   Rank #2: Exact conservative alpha-test AlwaysPass/AlwaysFail prover + texture opacity + ROP bypass.
+          //   Rank #4: Fullscreen DepthCompare=Always clear-quad promotion to HW fast-clear + ZCULL reset.
+          {
+            // ---- Rank #1: Global CanonicalizeVertexNormalQuaternion = true ----
+            const StarboardCtr::TitleIdentity defaultIdentity{};
+            Require(defaultIdentity.CanonicalizeVertexNormalQuaternion,
+                    "Rank #1: TitleIdentity::CanonicalizeVertexNormalQuaternion defaults to true");
+            Require(!Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader(
+                        Fast::Deko3d::kDeko3dNormquatGsModeAuto, false, false, false, true,
+                        defaultIdentity.CanonicalizeVertexNormalQuaternion, 0U,
+                        Fast::Renderer3ds::PicaTopology::TriangleList, 0.0F),
+                    "Rank #1: canonicalized non-bump lit draws drop Maxwell normquat GS in Auto mode");
+            Require(Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader(
+                        Fast::Deko3d::kDeko3dNormquatGsModeAuto, false, false, false, true,
+                        defaultIdentity.CanonicalizeVertexNormalQuaternion, 1U,
+                        Fast::Renderer3ds::PicaTopology::TriangleList, 0.0F) &&
+                        Fast::Deko3d::ShouldUsePicaNormquatAlignGeometryShader(
+                            Fast::Deko3d::kDeko3dNormquatGsModeAuto, false, false, false, true,
+                            false, 0U, Fast::Renderer3ds::PicaTopology::TriangleList, 0.0F),
+                    "Rank #1: bump-mapped and uncanonicalized tangent-lit draws retain normquat GS");
+
+            // ---- Rank #2: Opaque / Always-Pass Alpha-Test Early-Z Folding ----
+            using C = Fast::Renderer3ds::PicaCompareFunction;
+            using TevProg = Fast::Renderer3ds::PicaTevProgram;
+            using Fast::Deko3d::CanPicaAlphaTestUsePrecompiledRopVariant;
+            using Fast::Deko3d::EvaluatePicaAlphaTestOutcome;
+            using Fast::Deko3d::IsPicaSampledTextureAlphaOpaque;
+            using Fast::Deko3d::PicaAlphaTestOutcome;
+            using Fast::Deko3d::PicaAlphaTestProofKind;
+            using Fast::Deko3d::PlanPicaRopAlphaTest;
+
+            // (a) Precompiled ROP alpha-test variant parity (Less/LEqual/Greater/GEqual only).
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::Never, 0U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::Always, 0U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::Equal, 0U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::NotEqual, 0U, 0.0F));
+            static_assert(CanPicaAlphaTestUsePrecompiledRopVariant(true, C::Less, 0U, 0.0F));
+            static_assert(CanPicaAlphaTestUsePrecompiledRopVariant(true, C::LessOrEqual, 0U, 0.0F));
+            static_assert(CanPicaAlphaTestUsePrecompiledRopVariant(true, C::Greater, 0U, 0.0F));
+            static_assert(CanPicaAlphaTestUsePrecompiledRopVariant(true, C::GreaterOrEqual, 0U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(false, C::GreaterOrEqual, 0U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::GreaterOrEqual, 3U, 0.0F));
+            static_assert(!CanPicaAlphaTestUsePrecompiledRopVariant(true, C::GreaterOrEqual, 0U, 1.0F));
+
+            // (b) Sampled texture opacity vs wrap mode & border color alpha.
+            static_assert(!IsPicaSampledTextureAlphaOpaque(false, 2U, 2U, 0xFFFFFFFFU));
+            static_assert(IsPicaSampledTextureAlphaOpaque(true, 0U, 2U, 0x00000000U));
+            static_assert(IsPicaSampledTextureAlphaOpaque(true, 3U, 6U, 0x00000000U));
+            static_assert(!IsPicaSampledTextureAlphaOpaque(true, 1U, 2U, 0x00FFFFFFU));
+            static_assert(!IsPicaSampledTextureAlphaOpaque(true, 2U, 5U, 0xFEFFFFFFU));
+            static_assert(IsPicaSampledTextureAlphaOpaque(true, 1U, 5U, 0xFF000000U));
+            static_assert(!IsPicaSampledTextureAlphaOpaque(true, 4U, 2U, 0xFFFFFFFFU));
+
+            // (c) Trivial compare/ref AlwaysPass and AlwaysFail without needing TEV.
+            const std::array<bool, 3> noOpaque{false, false, false};
+            const std::array<bool, 3> tex0Opaque{true, false, false};
+            const std::array<bool, 3> tex01Opaque{true, true, false};
+            {
+              const auto rOff = EvaluatePicaAlphaTestOutcome(false, C::Never, 0U, nullptr, nullptr, nullptr, noOpaque);
+              Require(rOff.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          rOff.Proof == PicaAlphaTestProofKind::Trivial,
+                      "Rank #2: disabled alpha test is trivially AlwaysPass");
+            }
+            {
+              const auto rAlways = EvaluatePicaAlphaTestOutcome(true, C::Always, 128U, nullptr, nullptr, nullptr, noOpaque);
+              const auto rGe0 = EvaluatePicaAlphaTestOutcome(true, C::GreaterOrEqual, 0U, nullptr, nullptr, nullptr, noOpaque);
+              const auto rLe255 = EvaluatePicaAlphaTestOutcome(true, C::LessOrEqual, 255U, nullptr, nullptr, nullptr, noOpaque);
+              Require(rAlways.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          rAlways.Proof == PicaAlphaTestProofKind::Trivial &&
+                          rGe0.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          rGe0.Proof == PicaAlphaTestProofKind::Trivial &&
+                          rLe255.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          rLe255.Proof == PicaAlphaTestProofKind::Trivial,
+                      "Rank #2: Always, GEqual(0), and LEqual(255) prove trivial AlwaysPass");
+              const auto rNever = EvaluatePicaAlphaTestOutcome(true, C::Never, 0U, nullptr, nullptr, nullptr, noOpaque);
+              const auto rLt0 = EvaluatePicaAlphaTestOutcome(true, C::Less, 0U, nullptr, nullptr, nullptr, noOpaque);
+              const auto rGt255 = EvaluatePicaAlphaTestOutcome(true, C::Greater, 255U, nullptr, nullptr, nullptr, noOpaque);
+              Require(rNever.Outcome == PicaAlphaTestOutcome::AlwaysFail &&
+                          rNever.Proof == PicaAlphaTestProofKind::Trivial &&
+                          rLt0.Outcome == PicaAlphaTestOutcome::AlwaysFail &&
+                          rLt0.Proof == PicaAlphaTestProofKind::Trivial &&
+                          rGt255.Outcome == PicaAlphaTestOutcome::AlwaysFail &&
+                          rGt255.Proof == PicaAlphaTestProofKind::Trivial,
+                      "Rank #2: Never, Less(0), and Greater(255) prove trivial AlwaysFail");
+            }
+
+            // Helper building TEV stage words for alpha/color tests.
+            auto makeTevStage = [](uint32_t cSrc0, uint32_t cSrc1, uint32_t cSrc2,
+                                   uint32_t cOp0, uint32_t cOp1, uint32_t cOp2, uint32_t colorComb,
+                                   uint32_t aSrc0, uint32_t aSrc1, uint32_t aSrc2,
+                                   uint32_t aOp0, uint32_t aOp1, uint32_t aOp2, uint32_t alphaComb,
+                                   uint32_t colorScale = 0U, uint32_t alphaScale = 0U) noexcept
+                -> std::array<uint32_t, 4> {
+              const uint32_t w0 = (cSrc0 & 0xFU) | ((cSrc1 & 0xFU) << 4U) | ((cSrc2 & 0xFU) << 8U) |
+                                  ((aSrc0 & 0xFU) << 16U) | ((aSrc1 & 0xFU) << 20U) | ((aSrc2 & 0xFU) << 24U);
+              const uint32_t w1 = (cOp0 & 0xFU) | ((cOp1 & 0xFU) << 4U) | ((cOp2 & 0xFU) << 8U) |
+                                  ((aOp0 & 7U) << 12U) | ((aOp1 & 7U) << 16U) | ((aOp2 & 7U) << 20U);
+              const uint32_t w2 = (colorComb & 0xFU) | ((alphaComb & 0xFU) << 16U);
+              const uint32_t w3 = (colorScale & 3U) | ((alphaScale & 3U) << 16U);
+              return {w0, w1, w2, w3};
+            };
+            auto makePassTev = [&]() noexcept -> TevProg {
+              TevProg p{};
+              for (size_t s = 0U; s < 6U; ++s) {
+                p.Stages[s] = makeTevStage(15U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                           15U, 15U, 15U, 0U, 0U, 0U, 0U);
+              }
+              return p;
+            };
+            std::array<std::array<float, 4>, 6> tevConsts{};
+            for (auto& c : tevConsts) c = {1.0F, 1.0F, 1.0F, 1.0F};
+            std::array<float, 4> combBuf{1.0F, 1.0F, 1.0F, 1.0F};
+
+            // (d) Opaque Texture0 Replace, Modulate, OneMinusAlpha, Add, Subtract, Interpolate, MultAdd.
+            {
+              TevProg replTex0 = makePassTev();
+              replTex0.Stages[0] = makeTevStage(3U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                3U, 15U, 15U, 0U, 0U, 0U, 0U);
+              const auto opGt0 = EvaluatePicaAlphaTestOutcome(
+                  true, C::Greater, 0U, &replTex0, &tevConsts, &combBuf, tex0Opaque);
+              const auto opGe128 = EvaluatePicaAlphaTestOutcome(
+                  true, C::GreaterOrEqual, 128U, &replTex0, &tevConsts, &combBuf, tex0Opaque);
+              const auto opLt128 = EvaluatePicaAlphaTestOutcome(
+                  true, C::Less, 128U, &replTex0, &tevConsts, &combBuf, tex0Opaque);
+              const auto dynNonOpaque = EvaluatePicaAlphaTestOutcome(
+                  true, C::Greater, 0U, &replTex0, &tevConsts, &combBuf, noOpaque);
+              Require(opGt0.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          opGt0.Proof == PicaAlphaTestProofKind::TevOpaqueTex &&
+                          opGe128.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          opLt128.Outcome == PicaAlphaTestOutcome::AlwaysFail &&
+                          dynNonOpaque.Outcome == PicaAlphaTestOutcome::Dynamic,
+                      "Rank #2: Replace(Tex0.a) proves AlwaysPass/AlwaysFail when opaque and Dynamic otherwise");
+
+              // Non-alpha operand (Red = op 2) on opaque texture must stay conservatively Dynamic.
+              TevProg redOpTex0 = makePassTev();
+              redOpTex0.Stages[0] = makeTevStage(3U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                 3U, 15U, 15U, 2U, 0U, 0U, 0U);
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::Greater, 0U, &redOpTex0, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::Dynamic,
+                      "Rank #2: non-alpha channel operand (Red) stays conservatively Dynamic");
+
+              // Modulate(Tex0.a, Const0.a) across 1.0, 0.5, and 0.0.
+              TevProg modTexConst = makePassTev();
+              modTexConst.Stages[0] = makeTevStage(3U, 14U, 15U, 0U, 0U, 0U, 1U,
+                                                   3U, 14U, 15U, 0U, 0U, 0U, 1U);
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::GreaterOrEqual, 128U, &modTexConst, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::AlwaysPass,
+                      "Rank #2: Modulate(OpaqueTex0.a, 1.0) proves AlwaysPass for GEqual(128)");
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 0.5F};
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::Greater, 0U, &modTexConst, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                              PicaAlphaTestOutcome::AlwaysPass &&
+                          EvaluatePicaAlphaTestOutcome(
+                              true, C::GreaterOrEqual, 128U, &modTexConst, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                              PicaAlphaTestOutcome::Dynamic &&
+                          EvaluatePicaAlphaTestOutcome(
+                              true, C::GreaterOrEqual, 200U, &modTexConst, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                              PicaAlphaTestOutcome::AlwaysFail,
+                      "Rank #2: Modulate(OpaqueTex0.a, 0.5) handles conservative [127, 128] interval");
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 0.0F};
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::Greater, 0U, &modTexConst, &tevConsts, &combBuf, noOpaque).Outcome ==
+                          PicaAlphaTestOutcome::AlwaysFail,
+                      "Rank #2: Modulate(Unknown, 0.0) proves AlwaysFail for Greater(0)");
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+
+              // OneMinusAlpha(OpaqueTex0.a) -> [0, 0] -> AlwaysFail for Greater(0).
+              TevProg invTex0 = makePassTev();
+              invTex0.Stages[0] = makeTevStage(3U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                               3U, 15U, 15U, 1U, 0U, 0U, 0U);
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::Greater, 0U, &invTex0, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::AlwaysFail,
+                      "Rank #2: OneMinusAlpha(OpaqueTex0.a) proves AlwaysFail for Greater(0)");
+
+              // Add(OpaqueTex0.a, PrimaryColor.a) -> clamped [255, 255] -> AlwaysPass.
+              TevProg addTexVtx = makePassTev();
+              addTexVtx.Stages[0] = makeTevStage(3U, 0U, 15U, 0U, 0U, 0U, 2U,
+                                                 3U, 0U, 15U, 0U, 0U, 0U, 2U);
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::GreaterOrEqual, 255U, &addTexVtx, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::AlwaysPass,
+                      "Rank #2: Add(OpaqueTex0.a, PrimaryColor.a) saturates to 255 -> AlwaysPass");
+
+              // Subtract(OpaqueTex0.a, OpaqueTex1.a) -> [0, 0] -> AlwaysFail for Greater(0).
+              TevProg subTex01 = makePassTev();
+              subTex01.Stages[0] = makeTevStage(3U, 4U, 15U, 0U, 0U, 0U, 5U,
+                                                3U, 4U, 15U, 0U, 0U, 0U, 5U);
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::Greater, 0U, &subTex01, &tevConsts, &combBuf, tex01Opaque).Outcome ==
+                              PicaAlphaTestOutcome::AlwaysFail &&
+                          EvaluatePicaAlphaTestOutcome(
+                              true, C::Greater, 0U, &subTex01, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                              PicaAlphaTestOutcome::Dynamic,
+                      "Rank #2: Subtract(OpaqueTex0.a, OpaqueTex1.a) proves AlwaysFail only when both opaque");
+
+              // Interpolate(OpaqueTex0.a, PrimaryColor.a, Const0.a=1.0) -> 255; Const0.a=0.0 -> Dynamic.
+              TevProg interp = makePassTev();
+              interp.Stages[0] = makeTevStage(3U, 0U, 14U, 0U, 0U, 0U, 4U,
+                                              3U, 0U, 14U, 0U, 0U, 0U, 4U);
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::GreaterOrEqual, 128U, &interp, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::AlwaysPass,
+                      "Rank #2: Interpolate(OpaqueTex0, Unknown, 1.0) proves AlwaysPass");
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 0.0F};
+              Require(EvaluatePicaAlphaTestOutcome(
+                          true, C::GreaterOrEqual, 128U, &interp, &tevConsts, &combBuf, tex0Opaque).Outcome ==
+                          PicaAlphaTestOutcome::Dynamic,
+                      "Rank #2: Interpolate(OpaqueTex0, Unknown, 0.0) stays Dynamic");
+
+              // Packed fragment UBO overload parity.
+              std::vector<uint8_t> fragUbo(
+                  Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset + Fast::Sm3dl::kPicaPackedVec4Bytes, 0U);
+              tevConsts[0] = {1.0F, 1.0F, 1.0F, 1.0F};
+              std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                          tevConsts.data(), sizeof(tevConsts));
+              std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                          combBuf.data(), sizeof(combBuf));
+              const auto uboRes = EvaluatePicaAlphaTestOutcome(
+                  true, C::Greater, 0U, &replTex0, fragUbo, false, tex0Opaque);
+              Require(uboRes.Outcome == PicaAlphaTestOutcome::AlwaysPass &&
+                          uboRes.Proof == PicaAlphaTestProofKind::TevOpaqueTex,
+                      "Rank #2: fragmentUniformBytes overload matches explicit TEV constants");
+
+              // PlanPicaRopAlphaTest disables ROP test when alphaAlwaysPass == true.
+              const auto ropBypassDepthWrite = PlanPicaRopAlphaTest(
+                  /*shaderHasNoDiscard=*/true, true, C::GreaterOrEqual, 128U,
+                  /*depthWriteEnabled=*/true, /*stencilWrites=*/false, 0U, false, false, false,
+                  /*alphaAlwaysPass=*/true);
+              const auto ropNormalReadOnly = PlanPicaRopAlphaTest(
+                  /*shaderHasNoDiscard=*/true, true, C::GreaterOrEqual, 128U,
+                  /*depthWriteEnabled=*/false, /*stencilWrites=*/false, 0U, false, false, false,
+                  /*alphaAlwaysPass=*/false);
+              const auto ropBypassReadOnly = PlanPicaRopAlphaTest(
+                  /*shaderHasNoDiscard=*/true, true, C::GreaterOrEqual, 128U,
+                  /*depthWriteEnabled=*/false, /*stencilWrites=*/false, 0U, false, false, false,
+                  /*alphaAlwaysPass=*/true);
+              Require(!ropBypassDepthWrite.HandledByRop && ropBypassDepthWrite.DkAlphaCompareOp == 8U &&
+                          ropNormalReadOnly.HandledByRop && ropNormalReadOnly.DkAlphaCompareOp == 7U &&
+                          !ropBypassReadOnly.HandledByRop && ropBypassReadOnly.DkAlphaCompareOp == 8U,
+                      "Rank #2: PlanPicaRopAlphaTest folds alphaAlwaysPass to DkCompareOp_Always (no ROP reject)");
+            }
+
+            // ---- Rank #4: Fullscreen Clear-Quad Promotion + ZCULL Reset ----
+            {
+              using Fast::Deko3d::PicaFullscreenClearQuadMatch;
+              using Fast::Deko3d::PicaOutputMergerPlan;
+              using Fast::Deko3d::PicaViewportF;
+              using Fast::Deko3d::PicaZcullDrawInfo;
+              using Fast::Deko3d::PicaZcullTracker;
+              using Fast::Deko3d::PlanPicaOutputMerger;
+              using Fast::Deko3d::TryEvaluatePicaTevConstantRgba;
+              using Fast::Deko3d::TryMatchPicaFullscreenClearQuad;
+              using L = Fast::Renderer3ds::PicaLogicOperation;
+              using S = Fast::Renderer3ds::PicaStencilAction;
+              using T = Fast::Renderer3ds::PicaTopology;
+
+              // (a) TryEvaluatePicaTevConstantRgba positive + negative + partial mask.
+              TevProg constTev = makePassTev();
+              constTev.Stages[0] = makeTevStage(14U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                14U, 15U, 15U, 0U, 0U, 0U, 0U);
+              tevConsts[0] = {64.0F / 255.0F, 128.0F / 255.0F, 192.0F / 255.0F, 1.0F};
+              std::array<float, 4> evalRgba{};
+              Require(TryEvaluatePicaTevConstantRgba(constTev, tevConsts, combBuf, 0xFU, evalRgba) &&
+                          std::fabs(evalRgba[0] - 64.0F / 255.0F) < 1.0e-5F &&
+                          std::fabs(evalRgba[1] - 128.0F / 255.0F) < 1.0e-5F &&
+                          std::fabs(evalRgba[2] - 192.0F / 255.0F) < 1.0e-5F &&
+                          std::fabs(evalRgba[3] - 1.00F) < 1.0e-5F,
+                      "Rank #4: TryEvaluatePicaTevConstantRgba evaluates exact constant RGBA");
+
+              // Constant RGB + Texture0 alpha: rejected for RGBA mask (0xF), accepted for RGB-only mask (0x7).
+              TevProg constRgbTexA = makePassTev();
+              constRgbTexA.Stages[0] = makeTevStage(14U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                    3U, 15U, 15U, 0U, 0U, 0U, 0U);
+              Require(!TryEvaluatePicaTevConstantRgba(constRgbTexA, tevConsts, combBuf, 0xFU, evalRgba) &&
+                          TryEvaluatePicaTevConstantRgba(constRgbTexA, tevConsts, combBuf, 0x7U, evalRgba),
+                      "Rank #4: TryEvaluatePicaTevConstantRgba respects written channel mask");
+
+              // (b) Fullscreen clear quad via TransformProgram (6-vertex TriangleList).
+              std::vector<uint8_t> fragUbo(
+                  Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset + Fast::Sm3dl::kPicaPackedVec4Bytes, 0U);
+              std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                          tevConsts.data(), sizeof(tevConsts));
+              std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                          combBuf.data(), sizeof(combBuf));
+
+              std::vector<uint8_t> vtxUbo(Fast::Sm3dl::kPicaPackedVertexFloatOffset + 12U * 16U, 0U);
+              // Projection = c0..c3 (identity), View = c4..c6 (identity 3x4), Model = c7..c9 (identity 3x4).
+              const std::array<std::array<float, 4>, 10> idMats{{
+                  {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1},
+                  {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0},
+                  {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0},
+              }};
+              std::memcpy(vtxUbo.data() + Fast::Sm3dl::kPicaPackedVertexFloatOffset,
+                          idMats.data(), sizeof(idMats));
+              const std::array<std::array<float, 3>, 6> quadVerts{{
+                  {-1.0F, -1.0F, -1.0F}, {1.0F, -1.0F, -1.0F}, {1.0F, 1.0F, -1.0F},
+                  {-1.0F, -1.0F, -1.0F}, {1.0F, 1.0F, -1.0F}, {-1.0F, 1.0F, -1.0F},
+              }};
+              Fast::Renderer3ds::PicaVertexBindingView vb{};
+              vb.Binding = 0U;
+              vb.ByteStride = 12U;
+              vb.PerInstance = false;
+              vb.Bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(quadVerts.data()), sizeof(quadVerts));
+              const Fast::Renderer3ds::PicaVertexAttributeView va{
+                  0U, 0U, Fast::Renderer3ds::PicaVertexFormat::Float, 3U, 0U};
+
+              Fast::Renderer3ds::PicaDrawView draw{};
+              draw.Topology = T::TriangleList;
+              draw.CullMode = Fast::Renderer3ds::NativeCullMode::KeepAll;
+              draw.VertexCount = 6U;
+              draw.VertexBindings = std::span<const Fast::Renderer3ds::PicaVertexBindingView>(&vb, 1U);
+              draw.VertexAttributes = std::span<const Fast::Renderer3ds::PicaVertexAttributeView>(&va, 1U);
+              draw.VertexUniformBytes = vtxUbo;
+              draw.FragmentUniformBytes = fragUbo;
+              draw.TevProgram = &constTev;
+              draw.DepthTestEnabled = true;
+              draw.DepthWriteEnabled = true;
+              draw.DepthCompare = C::Always;
+              draw.DepthRange = -1.0F;
+              draw.NearPlane = 0.0F;
+              draw.ColorWriteMask = 0xFU;
+              draw.LogicOperation = L::Copy;
+              draw.TemporalVertexProgram.Hooks.Semantics =
+                  Fast::Renderer3ds::PicaVertexShaderSemantic::TransformProgram;
+              draw.TemporalVertexProgram.Hooks.Transform.Operation =
+                  Fast::Renderer3ds::PicaVertexTransformOperation::ModelViewProjection3x4;
+              draw.TemporalVertexProgram.Hooks.Transform.PositionInputRegister = 0U;
+              draw.TemporalVertexProgram.Hooks.Transform.NormalInputRegister = 1U;
+              draw.TemporalVertexProgram.Hooks.Transform.ProjectionFirstUniform = 0U;
+              draw.TemporalVertexProgram.Hooks.Transform.ProjectionRowCount = 4U;
+              draw.TemporalVertexProgram.Hooks.Transform.ViewFirstUniform = 4U;
+              draw.TemporalVertexProgram.Hooks.Transform.ViewRowCount = 3U;
+              draw.TemporalVertexProgram.Hooks.Transform.ModelFirstUniform = 7U;
+              draw.TemporalVertexProgram.Hooks.Transform.ModelRowCount = 3U;
+
+              const PicaOutputMergerPlan copyMerger = PlanPicaOutputMerger(draw.Blend, L::Copy, 0xFU);
+              const PicaViewportF fullVp{0.0F, 0.0F, 1200.0F, 720.0F, 0.0F, 1.0F};
+              const auto matched = TryMatchPicaFullscreenClearQuad(
+                  draw, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                  true, false, false, false, PicaAlphaTestOutcome::Dynamic);
+              Require(matched.Matched && matched.ClearColor && matched.ColorMask == 0xFU &&
+                          std::fabs(matched.ColorRgba[0] - 64.0F / 255.0F) < 1.0e-5F &&
+                          matched.ClearDepth && std::fabs(matched.ClearDepthValue - 1.0F) < 1.0e-5F &&
+                          !matched.ClearStencil,
+                      "Rank #4: 6-vertex fullscreen TriangleList clear quad promotes cleanly");
+
+              // (c) PreEvaluatedClipPositions (4-vertex TriangleStrip, no TransformProgram, stencil Replace).
+              const std::array<std::array<float, 4>, 4> stripClips{{
+                  {-1.0F, -1.0F, -0.5F, 1.0F}, {1.0F, -1.0F, -0.5F, 1.0F},
+                  {-1.0F, 1.0F, -0.5F, 1.0F}, {1.0F, 1.0F, -0.5F, 1.0F},
+              }};
+              Fast::Renderer3ds::PicaDrawView stripDraw = draw;
+              stripDraw.TemporalVertexProgram = {};
+              stripDraw.Topology = T::TriangleStrip;
+              stripDraw.VertexCount = 4U;
+              stripDraw.PreEvaluatedClipPositions = stripClips;
+              stripDraw.Stencil.Enabled = true;
+              stripDraw.Stencil.Compare = C::Always;
+              stripDraw.Stencil.Pass = S::Replace;
+              stripDraw.Stencil.WriteMask = 0xFFU;
+              stripDraw.Stencil.Reference = 0x5AU;
+              const auto stripMatch = TryMatchPicaFullscreenClearQuad(
+                  stripDraw, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                  true, false, false, false, PicaAlphaTestOutcome::Dynamic);
+              Require(stripMatch.Matched && stripMatch.ClearColor && stripMatch.ClearDepth &&
+                          std::fabs(stripMatch.ClearDepthValue - 0.5F) < 1.0e-5F &&
+                          stripMatch.ClearStencil && stripMatch.StencilMask == 0xFFU &&
+                          stripMatch.StencilValue == 0x5AU,
+                      "Rank #4: 4-vertex PreEvaluatedClipPositions strip + stencil Replace promotes cleanly");
+
+              // (d) Oversized single triangle depth-only clear + FramebufferFlipped winding check.
+              const std::array<std::array<float, 4>, 3> triClipsCcw{{
+                  {-1.0F, -1.0F, -1.0F, 1.0F}, {3.0F, -1.0F, -1.0F, 1.0F}, {-1.0F, 3.0F, -1.0F, 1.0F},
+              }};
+              Fast::Renderer3ds::PicaDrawView triDraw = stripDraw;
+              triDraw.Topology = T::TriangleList;
+              triDraw.VertexCount = 3U;
+              triDraw.PreEvaluatedClipPositions = triClipsCcw;
+              triDraw.Stencil.Enabled = false;
+              triDraw.CullMode = Fast::Renderer3ds::NativeCullMode::KeepCounterClockwise;
+              const PicaOutputMergerPlan depthOnlyMerger = PlanPicaOutputMerger(triDraw.Blend, L::Copy, 0x0U);
+              Require(TryMatchPicaFullscreenClearQuad(
+                          triDraw, depthOnlyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                          true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched &&
+                          !TryMatchPicaFullscreenClearQuad(
+                              triDraw, depthOnlyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                              true, false, false, false, PicaAlphaTestOutcome::Dynamic, /*depthBiasEnabled=*/true).Matched,
+                      "Rank #4: single-triangle depth-only clear matches and rejects depthBiasEnabled");
+              triDraw.FramebufferFlipped = true;
+              Require(!TryMatchPicaFullscreenClearQuad(
+                          triDraw, depthOnlyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                          true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                      "Rank #4: CCW triangle with KeepCounterClockwise is rejected when FramebufferFlipped");
+              triDraw.CullMode = Fast::Renderer3ds::NativeCullMode::KeepClockwise;
+              Require(TryMatchPicaFullscreenClearQuad(
+                          triDraw, depthOnlyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                          true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                      "Rank #4: CCW triangle with KeepClockwise matches when FramebufferFlipped");
+
+              // (e) Negative edge cases: ALL must cleanly reject.
+              // 1. Partial scissor
+              Require(!TryMatchPicaFullscreenClearQuad(
+                          draw, copyMerger, fullVp, 0U, 0U, 1199U, 720U, 1200U, 720U,
+                          true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                      "Rank #4 negative: partial scissor rejects");
+              // 2. Partial viewport
+              const PicaViewportF partialVp{0.0F, 0.0F, 1198.0F, 720.0F, 0.0F, 1.0F};
+              Require(!TryMatchPicaFullscreenClearQuad(
+                          draw, copyMerger, partialVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                          true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                      "Rank #4 negative: partial viewport rejects");
+              // 3. Varying Z
+              auto varyingClips = stripClips;
+              varyingClips[3][2] = -0.25F;
+              {
+                auto d = stripDraw;
+                d.PreEvaluatedClipPositions = varyingClips;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            d, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: varying vertex Z rejects");
+              }
+              // 4. Blend enabled
+              {
+                PicaOutputMergerPlan blendedMerger = copyMerger;
+                blendedMerger.BlendEnable = true;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            draw, blendedMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: blend enabled rejects");
+              }
+              // 5. Textured TEV
+              {
+                TevProg texTev = makePassTev();
+                texTev.Stages[0] = makeTevStage(3U, 15U, 15U, 0U, 0U, 0U, 0U,
+                                                3U, 15U, 15U, 0U, 0U, 0U, 0U);
+                auto d = draw;
+                d.TevProgram = &texTev;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            d, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: textured TEV rejects");
+              }
+              // 6. Stencil test (Compare != Always)
+              {
+                auto d = stripDraw;
+                d.Stencil.Compare = C::Equal;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            d, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: stencil Compare != Always rejects");
+              }
+              // 7. Fog enabled & Dynamic alpha test vs AlwaysPass alpha test
+              {
+                auto dFog = draw;
+                dFog.FogEnabled = true;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            dFog, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: FogEnabled rejects");
+                auto dAlpha = draw;
+                dAlpha.AlphaTestEnabled = true;
+                dAlpha.AlphaCompare = C::Greater;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            dAlpha, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched &&
+                            TryMatchPicaFullscreenClearQuad(
+                                dAlpha, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                                true, false, false, false, PicaAlphaTestOutcome::AlwaysPass).Matched,
+                        "Rank #4: dynamic alpha test rejects while provably AlwaysPass alpha test promotes");
+              }
+              // 8. DepthCompare != Always
+              {
+                auto d = draw;
+                d.DepthCompare = C::Less;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            d, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: DepthCompare != Always rejects");
+              }
+              // 9. Partial coverage quad
+              {
+                const std::array<std::array<float, 4>, 4> smallClips{{
+                    {-0.5F, -0.5F, -1.0F, 1.0F}, {0.5F, -0.5F, -1.0F, 1.0F},
+                    {-0.5F, 0.5F, -1.0F, 1.0F}, {0.5F, 0.5F, -1.0F, 1.0F},
+                }};
+                auto d = stripDraw;
+                d.PreEvaluatedClipPositions = smallClips;
+                Require(!TryMatchPicaFullscreenClearQuad(
+                            d, copyMerger, fullVp, 0U, 0U, 1200U, 720U, 1200U, 720U,
+                            true, false, false, false, PicaAlphaTestOutcome::Dynamic).Matched,
+                        "Rank #4 negative: partial-screen quad rejects");
+              }
+              // (f) ZCULL tracker zero-barrier reset after promoted fullscreen clear quad.
+              {
+                PicaZcullTracker zcull;
+                PicaZcullDrawInfo lessDraw{};
+                lessDraw.ZcullEnabled = true;
+                lessDraw.HasBoundDepth = true;
+                lessDraw.DepthImageId = 42U;
+                lessDraw.DepthTestEnabled = true;
+                lessDraw.DepthWriteEnabled = true;
+                lessDraw.DkDepthCompareOp = 2U; // Less
+                (void)zcull.PrepareDraw(lessDraw);
+                // Without promotion, an Always depth-write draw sets PendingInvalidate
+                // so the next Less depth draw trips InvalidateBefore (ZCULL drain).
+                PicaZcullDrawInfo alwaysDraw = lessDraw;
+                alwaysDraw.DkDepthCompareOp = 8U; // Always
+                (void)zcull.PrepareDraw(alwaysDraw);
+                Require(zcull.PrepareDraw(lessDraw).InvalidateBefore,
+                        "Rank #4 baseline: unpromoted Always depth-write draw trips ZCULL barrier on next Less draw");
+                // With promotion, OnDepthClear(fullAlloc=true) resets ZCULL with ZERO barrier
+                // and the following Less draw also needs ZERO ZCULL barrier.
+                const bool clearNeedsBarrier = zcull.OnDepthClear(true, 42U, false, true, 1.0F);
+                const auto afterClear = zcull.PrepareDraw(lessDraw);
+                Require(!clearNeedsBarrier && !afterClear.InvalidateBefore,
+                        "Rank #4: promoted full-alloc depth clear resets ZCULL with zero barriers");
+              }
+            }
           }
         }
       }

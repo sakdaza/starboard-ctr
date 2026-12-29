@@ -3,6 +3,7 @@
 // changing a value, the comparison-cycle bits and the file action, closing.
 #include "ctr_handheld_clocks.h"
 #include "ctr_single_screen_layout.h"
+#include "sm3dl_native_dynamic_resolution.h"
 #include "sm3dl_native_settings_menu.h"
 #include "sm3dl_switch_clocks.h"
 #include "starboard_async_file_writer.h"
@@ -6086,6 +6087,300 @@ int main() {
                                                    HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
                                     kApmHandheldGpu460Ram1331,
                                 "Wave 27A-3B: 10th post-gap calm frame steps RAM 1600 -> 1331 (missing samples preserved streak)");
+                    }
+                }
+
+                // Handheld Auto RAM headroom + 12-frame RAM step-up grace +
+                // GPU-bound tailLate / interpDropped RAM escalation + coupled
+                // HandheldClockController + DynamicResolutionController sims.
+                {
+                    // 1. ShouldFreezeDrsDownForHandheldAutoClocks static truth table.
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Auto, 0U, false));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Auto, 1U, false));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Auto, 2U, false));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Auto, 2U, true, 0U, 1U));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Auto, 2U, true, 0U, 0U));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto, 2U, false));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto, 2U, true, 0U, 3U));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto, 2U, true, 0U, 0U));
+                    // Manual 307/384 GPU pins, manual 1331/1600 RAM pins, and docked never claim RAM headroom.
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Mhz307, HandheldRamMode::Auto, 0U, false));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto, 1U, false));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Mhz1331, 2U, false));
+                    static_assert(ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Mhz1331, 1U, false));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        false, HandheldGpuMode::Auto, HandheldRamMode::Mhz1600, 2U, true));
+                    static_assert(!ShouldFreezeDrsDownForHandheldAutoClocks(
+                        true, HandheldGpuMode::Auto, HandheldRamMode::Auto, 0U, false, 4U, 4U));
+
+                    // 2. HasClockHeadroom + 12-frame RAM step-up grace in Auto and Mhz460 modes,
+                    //    plus clean grace zeroing on blackout step-down, manual 1331, docked, and Reset.
+                    {
+                        HandheldClockController ramGraceCtrl;
+                        Require(ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Auto, HandheldRamMode::Auto) &&
+                                    ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto) &&
+                                    !ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Mhz307, HandheldRamMode::Auto) &&
+                                    !ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Mhz384, HandheldRamMode::Auto) &&
+                                    !ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Auto, HandheldRamMode::Mhz1331) &&
+                                    !ramGraceCtrl.HasClockHeadroom(true, HandheldGpuMode::Auto, HandheldRamMode::Auto),
+                                "HasClockHeadroom matches official Auto GPU + Auto RAM headroom rules");
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramGraceCtrl.Update(false, 12.0, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)ramGraceCtrl.Update(false, 15.0, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(ramGraceCtrl.IsRam1600() &&
+                                    ramGraceCtrl.RamStepUpGraceFramesRemaining() ==
+                                        HandheldClockController::kRamStepUpDrsGraceFrames &&
+                                    ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Auto, HandheldRamMode::Auto),
+                                "RAM 1331 -> 1600 arms 12-frame DRS grace window");
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpDrsGraceFrames - 1U; ++i) {
+                            (void)ramGraceCtrl.Update(false, 13.8, kBudget, false, false,
+                                                      HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                            Require(ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Auto, HandheldRamMode::Auto),
+                                    "HasClockHeadroom stays true throughout 12-frame RAM grace");
+                        }
+                        (void)ramGraceCtrl.Update(false, 13.8, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        Require(!ramGraceCtrl.HasClockHeadroom(false, HandheldGpuMode::Auto, HandheldRamMode::Auto) &&
+                                    ramGraceCtrl.RamStepUpGraceFramesRemaining() == 0U,
+                                "HasClockHeadroom clears cleanly once 12-frame RAM grace completes");
+
+                        // Mhz460 + Auto RAM mode also arms and decrements 12-frame RAM grace cleanly.
+                        HandheldClockController pin460Ctrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)pin460Ctrl.Update(false, 15.0, kBudget, false, false,
+                                                    HandheldGpuMode::Mhz460, HandheldRamMode::Auto);
+                        }
+                        Require(pin460Ctrl.IsRam1600() &&
+                                    pin460Ctrl.RamStepUpGraceFramesRemaining() ==
+                                        HandheldClockController::kRamStepUpDrsGraceFrames &&
+                                    pin460Ctrl.HasClockHeadroom(false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto),
+                                "Mhz460 + Auto RAM arms 12-frame RAM grace");
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpDrsGraceFrames; ++i) {
+                            (void)pin460Ctrl.Update(false, 13.8, kBudget, false, false,
+                                                    HandheldGpuMode::Mhz460, HandheldRamMode::Auto);
+                        }
+                        Require(pin460Ctrl.RamStepUpGraceFramesRemaining() == 0U &&
+                                    !pin460Ctrl.HasClockHeadroom(false, HandheldGpuMode::Mhz460, HandheldRamMode::Auto),
+                                "Mhz460 + Auto RAM decrements 12-frame RAM grace to 0");
+
+                        // Grace zeroes cleanly on blackout step-down, manual 1331, docked, and Reset.
+                        HandheldClockController zeroCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)zeroCtrl.Update(false, 15.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(zeroCtrl.RamStepUpGraceFramesRemaining() ==
+                                    HandheldClockController::kRamStepUpDrsGraceFrames,
+                                "zeroing test starts with active RAM grace");
+                        (void)zeroCtrl.Update(false, 10.0, kBudget, false, true,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        Require(!zeroCtrl.IsRam1600() && zeroCtrl.RamStepUpGraceFramesRemaining() == 0U,
+                                "opaqueBlackout RAM step-down zeroes RAM grace");
+
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)zeroCtrl.Update(false, 15.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        (void)zeroCtrl.Update(false, 13.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Mhz1331);
+                        Require(!zeroCtrl.IsRam1600() && zeroCtrl.RamStepUpGraceFramesRemaining() == 0U,
+                                "manual 1331 RAM zeroes RAM grace");
+
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)zeroCtrl.Update(false, 15.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        (void)zeroCtrl.Update(true, 13.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        Require(zeroCtrl.RamStepUpGraceFramesRemaining() == 0U,
+                                "docked transition zeroes RAM grace");
+
+                        zeroCtrl.Reset();
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamStepUpFrames; ++i) {
+                            (void)zeroCtrl.Update(false, 15.0, kBudget, false, false,
+                                                  HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(zeroCtrl.RamStepUpGraceFramesRemaining() > 0U,
+                                "RAM grace armed before Reset");
+                        zeroCtrl.Reset();
+                        Require(zeroCtrl.RamStepUpGraceFramesRemaining() == 0U && !zeroCtrl.IsRam1600(),
+                                "Reset zeroes RAM grace and restores 1331 MHz");
+                    }
+
+                    // 3. GPU-bound tailLate (>= 80%, 2 in 150) and interpDropped (>= 65%, 4 frames)
+                    //    escalate RAM to 1600 MHz, while CPU-bound drops/late tails stay at 1331 MHz.
+                    {
+                        HandheldClockController ramTailCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        // Low-util tailLate (10.0 ms = 60% < 80%) never boosts RAM.
+                        for (uint32_t i = 0U; i < 20U; ++i) {
+                            Require(ramTailCtrl.Update(false, 10.0, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                       false, true, false) == kApmHandheldGpu460Ram1331,
+                                    "low-util tailLate (< 80%) does not escalate RAM to 1600");
+                        }
+                        // Single GPU-bound tailLate (14.0 ms = 84% >= 80%) does not escalate;
+                        // after 150 calm frames the sliding window expires cleanly.
+                        Require(ramTailCtrl.Update(false, 14.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                   false, true, false) == kApmHandheldGpu460Ram1331,
+                                "1st GPU-bound tailLate stays at 1331 MHz RAM");
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamTailLateWindowFrames; ++i) {
+                            (void)ramTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(ramTailCtrl.Update(false, 14.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                   false, true, false) == kApmHandheldGpu460Ram1331,
+                                "expired tailLate window starts fresh on next single hit");
+                        for (uint32_t i = 0U; i < 20U; ++i) {
+                            (void)ramTailCtrl.Update(false, 12.5, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        Require(ramTailCtrl.Update(false, 14.0, kBudget, false, false,
+                                                   HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                   false, true, false) == kApmHandheldGpu460Ram1600 &&
+                                    ramTailCtrl.RamStepUpGraceFramesRemaining() ==
+                                        HandheldClockController::kRamStepUpDrsGraceFrames,
+                                "2nd GPU-bound tailLate within 150 frames escalates RAM to 1600 with 12-frame grace");
+
+                        // CPU-bound interpDropped (6.0 ms = 36% < 65%) ignores RAM 1600;
+                        // GPU-bound interpDropped (11.5 ms = 69% >= 65%) escalates on 4th frame.
+                        HandheldClockController ramInterpCtrl;
+                        for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames; ++i) {
+                            (void)ramInterpCtrl.Update(false, 12.5, kBudget, false, false,
+                                                       HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                        }
+                        for (uint32_t i = 0U; i < 60U; ++i) {
+                            Require(ramInterpCtrl.Update(false, 6.0, kBudget, false, false,
+                                                         HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                         false, false, true) == kApmHandheldGpu460Ram1331,
+                                    "CPU-bound interpDropped (< 65% GPU) never escalates RAM to 1600");
+                        }
+                        for (uint32_t i = 0U; i < HandheldClockController::kRamInterpDropStepUpFrames - 1U; ++i) {
+                            Require(ramInterpCtrl.Update(false, 11.5, kBudget, false, false,
+                                                         HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                         false, false, true) == kApmHandheldGpu460Ram1331,
+                                    "first 3 GPU-bound interpDropped frames hold 1331 MHz RAM");
+                            // Interleaved Dropped-only repeat-scanout frame (gpuMs=0.0) preserves streak.
+                            Require(ramInterpCtrl.Update(false, 0.0, kBudget, false, false,
+                                                         HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                         false, false, true) == kApmHandheldGpu460Ram1331,
+                                    "Dropped-only repeat frame holds GPU-bound interpDropped RAM streak");
+                        }
+                        Require(ramInterpCtrl.Update(false, 11.5, kBudget, false, false,
+                                                     HandheldGpuMode::Auto, HandheldRamMode::Auto,
+                                                     false, false, true) == kApmHandheldGpu460Ram1600 &&
+                                    ramInterpCtrl.RamStepUpGraceFramesRemaining() ==
+                                        HandheldClockController::kRamStepUpDrsGraceFrames,
+                                "4th GPU-bound interpDropped frame escalates RAM to 1600 with 12-frame grace");
+                    }
+
+                    // 4. Coupled HandheldClockController + DynamicResolutionController simulations.
+                    {
+                        DynamicResolutionConfig deko60Cfg;
+                        deko60Cfg.MaxScale = 3.0F;
+                        deko60Cfg.MinScale = 2.0F;
+                        ApplyDynamicResolutionBackendProfile(deko60Cfg, false, true);
+
+                        // 4A. Heavy scene: 15.6 ms at 460/1331 -> 13.84 ms at 460/1600.
+                        //     RAM escalates first; DRS holds crisp 3.00x with 0 drops!
+                        {
+                            HandheldClockController clk;
+                            DynamicResolutionController drs;
+                            drs.Configure(deko60Cfg, kBudget);
+                            uint32_t ram1600Frames = 0U;
+                            for (int f = 0; f < 240; ++f) {
+                                // Model 2-frame timestamp pipeline lag after RAM hits 1600 MHz.
+                                const double gpuMs =
+                                    (clk.IsRam1600() && ram1600Frames >= 2U) ? 13.84 : 15.60;
+                                const bool freezeDown = clk.HasClockHeadroom(
+                                    false, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                                (void)drs.ObservePair(gpuMs, false, false, false, freezeDown);
+                                (void)clk.Update(false, gpuMs, kBudget, drs.Level() > 0U, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                                if (clk.IsRam1600()) {
+                                    ++ram1600Frames;
+                                }
+                            }
+                            Require(clk.CurrentConfig() == kApmHandheldGpu460Ram1600 &&
+                                        std::fabs(drs.Scale() - 3.0F) < 1e-4F &&
+                                        drs.Stats().Downs == 0U && drs.Stats().Changes == 0U,
+                                    "Coupled heavy scene (15.6 -> 13.84 ms) escalates RAM 1600 first and holds 3.00x");
+                        }
+
+                        // 4B. Extreme scene: 17.2 ms at 460/1331 -> 15.8 ms at 460/1600 (3.00x),
+                        //     dropping to 14.3 ms once DRS steps down to 2.75x.
+                        //     RAM ramps first during freezeDown, then DRS steps down as safety net.
+                        {
+                            HandheldClockController clk;
+                            DynamicResolutionController drs;
+                            drs.Configure(deko60Cfg, kBudget);
+                            bool drsDroppedBeforeRam1600 = false;
+                            for (int f = 0; f < 120; ++f) {
+                                const double gpuMs =
+                                    !clk.IsRam1600()
+                                        ? 17.20
+                                        : (drs.Level() == 0U ? 15.80 : 14.30);
+                                const bool freezeDown = clk.HasClockHeadroom(
+                                    false, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                                (void)drs.ObservePair(gpuMs, false, false, false, freezeDown);
+                                if (drs.Level() > 0U && !clk.IsRam1600()) {
+                                    drsDroppedBeforeRam1600 = true;
+                                }
+                                (void)clk.Update(false, gpuMs, kBudget, drs.Level() > 0U, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                            }
+                            Require(!drsDroppedBeforeRam1600 &&
+                                        clk.CurrentConfig() == kApmHandheldGpu460Ram1600 &&
+                                        std::fabs(drs.Scale() - 2.75F) < 1e-4F &&
+                                        drs.Stats().Downs == 1U,
+                                    "Coupled extreme scene (15.8 ms at 460/1600) ramps RAM first then drops DRS to 2.75x");
+                        }
+
+                        // 4C. Light 60 Hz title (6.5 ms at 460 -> 7.5 ms at 384 -> 8.8 ms at 307):
+                        //     stays at 1331 MHz RAM, steps GPU 460 -> 384 -> 307 MHz, holds 3.00x.
+                        {
+                            HandheldClockController clk;
+                            DynamicResolutionController drs;
+                            drs.Configure(deko60Cfg, kBudget);
+                            for (int f = 0; f < 500; ++f) {
+                                const double gpuMs =
+                                    clk.CurrentGpuTier() == 2U
+                                        ? 6.50
+                                        : (clk.CurrentGpuTier() == 1U ? 7.50 : 8.80);
+                                const bool freezeDown = clk.HasClockHeadroom(
+                                    false, HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                                (void)drs.ObservePair(gpuMs, false, false, false, freezeDown);
+                                (void)clk.Update(false, gpuMs, kBudget, drs.Level() > 0U, false,
+                                                 HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                            }
+                            Require(clk.CurrentConfig() == kApmHandheldGpu307Ram1331 &&
+                                        !clk.IsRam1600() &&
+                                        std::fabs(drs.Scale() - 3.0F) < 1e-4F &&
+                                        drs.Stats().Changes == 0U,
+                                    "Coupled light 60 Hz title (6.5 ms) steps GPU down 460 -> 384 -> 307 MHz at 1331 MHz RAM");
+                        }
                     }
                 }
             }

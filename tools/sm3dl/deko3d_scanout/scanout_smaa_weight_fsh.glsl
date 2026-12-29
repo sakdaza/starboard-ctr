@@ -1,6 +1,10 @@
 #version 460
+layout(early_fragment_tests) in;
 // Clean-room analytical SMAA 1x - Pass 2: analytical subpixel trapezoid blend
 // weight evaluation for deko3d (zero external LUT textures).
+// Early-stencil rejection (layout(early_fragment_tests) + StencilCompare=Equal(1))
+// skips ~85-90% non-edge fragments before warp launch; caller fast-clears
+// Weights to 0 before Pass 2.
 // Input:  pica_edges (RG8_Unorm bound with hardware linear clamp sampler:
 //                     .r = horizontal edge on top border,
 //                     .g = vertical edge on left border)

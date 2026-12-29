@@ -81,6 +81,13 @@ struct Deko3dBackendCounters {
     uint64_t PicaAlphaZeroSkippedVertices = 0;
     uint64_t PicaNoEarlyZAlphaTestDraws = 0;   // draws with shader discard (no early_fragment_tests)
     uint64_t PicaNoEarlyZAlphaTestVertices = 0;
+    uint64_t PicaAlphaAlwaysPassDraws = 0;     // alpha-tested draws folded to no-discard Early-Z
+    uint64_t PicaAlphaAlwaysPassTrivialDraws = 0;
+    uint64_t PicaAlphaAlwaysPassTexDraws = 0;
+    uint64_t PicaAlphaAlwaysPassVertices = 0;
+    uint64_t PicaAlphaTestAlwaysFailSkippedDraws = 0; // provably always-fail alpha-test draws skipped whole
+    uint64_t PicaAlphaTestAlwaysFailSkippedVertices = 0;
+    uint64_t PicaClearQuadsPromoted = 0;       // fullscreen clear quads promoted to HW fast-clear
     uint64_t PicaNoEarlyZFragDepthDraws = 0;   // draws writing explicit gl_FragDepth (no early_fragment_tests)
     uint64_t PicaNoEarlyZFragDepthVertices = 0;
     uint64_t PicaNoEarlyZFragDepthWBufDraws = 0;
@@ -249,7 +256,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         uint8_t FragmentStageFlags = 0U;
     };
     // The shaders of a draw (package 3); no draw ever compiles.
-    PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false);
+    PicaProgram ResolvePicaProgram(const GfxNativePicaDrawView& draw, bool noColorShader = false,
+                                   bool preferNoDiscard = false);
+    // Strictly ready-only lookup for the precompiled ropAlphaTestHandled=true
+    // Early-Z fragment variant (never compiles on console, never uses uber).
+    bool TryResolveNoDiscardFragment(const GfxNativePicaDrawView& draw, PicaProgram& program);
     [[nodiscard]] bool IsPlainNoSideEffectFragment(const GfxNativePicaDrawView& draw) noexcept;
     Deko3d::PicaStageEntry<DkShader> ResolvePicaStage(Deko3d::ShaderStage stage, std::string_view canonical,
                                                       Renderer3ds::PicaShaderSourceIdentity identity, bool block = true,
@@ -289,7 +300,8 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                         Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth, bool anyCopyReference,
                         bool copySourceUnprocessed3d, bool needFxaaClass, bool is2dUi,
                         bool noColorShader = false, bool repaintsPassedScene = false,
-                        uint64_t targetNamespace = 0U);
+                        uint64_t targetNamespace = 0U,
+                        Deko3d::PicaAlphaTestEvaluation alphaEval = {});
     void ApplyTargetFxaa(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* sceneDepth);
     // Clean-room analytical SMAA 1x: runs Pass 1 (edge) + Pass 2 (2-texel linear
     // weights), plus Pass 3 (blend into FxaaAlt + swap) only when !fuseWithPost.
@@ -605,6 +617,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     struct LastProgramCache {
         bool Valid = false;
         bool DepthOnly = false;
+        bool PreferNoDiscard = false;
         Renderer3ds::PicaShaderSourceIdentity VertexId{};
         Renderer3ds::PicaShaderSourceIdentity FragmentId{};
         PicaProgram Program{};
@@ -625,8 +638,11 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     };
     static constexpr size_t kPlainNoSideEffectFragSlots = 32U;
     std::array<PlainNoSideEffectFragL1, kPlainNoSideEffectFragSlots> mPlainNoSideEffectFragL1{};
-    static size_t ProgramL1Index(uint64_t vertexId, uint64_t fragmentId, bool depthOnly) noexcept {
-        uint64_t h = vertexId ^ (fragmentId * 0x9E3779B97F4A7C15ULL) ^ (depthOnly ? 0x517CC1B727220A95ULL : 0ULL);
+    static size_t ProgramL1Index(uint64_t vertexId, uint64_t fragmentId, bool depthOnly,
+                                 bool preferNoDiscard = false) noexcept {
+        uint64_t h = vertexId ^ (fragmentId * 0x9E3779B97F4A7C15ULL) ^
+                     (depthOnly ? 0x517CC1B727220A95ULL : 0ULL) ^
+                     (preferNoDiscard ? 0x94D049BB133111EBULL : 0ULL);
         h ^= h >> 33U;
         h *= 0xFF51AFD7ED558CCDULL;
         h ^= h >> 33U;
@@ -698,6 +714,15 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool mPicaLean = true;       // config/gl_lean (identical display copies skipped)
     Deko3d::PicaStageCache<DkShader> mVertexStages;
     Deko3d::PicaStageCache<DkShader> mFragmentStages;
+    struct NoDiscardFragmentCacheEntry {
+        bool Available = false;
+        const DkShader* Shader = nullptr;
+        size_t UsedUniformBytes = static_cast<size_t>(-1);
+        uint8_t StageFlags = 0U;
+    };
+    std::unordered_map<Renderer3ds::PicaShaderSourceIdentity, NoDiscardFragmentCacheEntry,
+                       Deko3d::PicaShaderIdentityHash>
+        mNoDiscardFragmentCache;
     // Stages the console compiler is working on (identity -> key, used uniform
     // bytes, and optional ready fallback shader): looked at before the stage cache.
     using PendingStage = Deko3d::PicaPendingStage<DkShader>;

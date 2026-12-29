@@ -1649,15 +1649,44 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     };
 
     uint64_t canonicalFragmentProgramId = 0U;
-    const auto isAlphaZeroSkipCandidate = [&]() noexcept -> bool {
+    const auto needsTevProgramForBackendOpt = [&]() noexcept -> bool {
         const auto& om = submission.State.OutputMerger;
+        if (om.FragmentOperationMode != 0U) {
+            return false;
+        }
+        // Alpha-tested draws (except Always, which folds out in v8+) need
+        // TevProgram to prove AlwaysPass / AlwaysFail in the backend.
+        const uint32_t reg104 = packet.Registers[0x104U];
+        const bool alphaTestOn = (reg104 & 1U) != 0U;
+        const uint8_t alphaFn = static_cast<uint8_t>((reg104 >> 4U) & 7U);
+        if (alphaTestOn && alphaFn != 1U) {
+            return true;
+        }
+        // Depth-writing DepthCompare=Always clear-quad candidates need
+        // TevProgram to prove constant output RGBA.
+        if (om.Depth.WriteEnabled &&
+            (!om.Depth.TestEnabled ||
+             om.Depth.Compare == Sm3dlPicaCompareFunction::Always)) {
+            if (!om.Blend.Enabled) {
+                return true;
+            }
+            using E = Sm3dlPicaBlendEquation;
+            using F = Sm3dlPicaBlendFactor;
+            const auto& b = om.Blend;
+            if (b.ColorEquation == E::Add && b.AlphaEquation == E::Add &&
+                b.SourceColor == F::One && b.DestinationColor == F::Zero &&
+                b.SourceAlpha == F::One && b.DestinationAlpha == F::Zero) {
+                return true;
+            }
+        }
+        // Blended read-only Z/S draws (alpha-zero no-op skip candidates).
         const bool stencilWrites =
             om.Stencil.Enabled && om.Stencil.WriteMask != 0U &&
             !(om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
               om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
               om.Stencil.Pass == Sm3dlPicaStencilAction::Keep);
         return om.Blend.Enabled && !om.Depth.WriteEnabled && !stencilWrites &&
-               om.FragmentOperationMode == 0U && (om.ColorWriteMask & 0xFU) != 0U;
+               (om.ColorWriteMask & 0xFU) != 0U;
     };
 
     bool fragmentStructuralHit = false;
@@ -1850,6 +1879,28 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                         plan.SharedUberFragmentShaderSource.reset();
                     }
                 }
+                if (cached.HasNoDiscardVariant) {
+                    plan.NoDiscardFragmentShader.StateKey =
+                        cached.NoDiscardShaderStateKey;
+                    plan.NoDiscardFragmentShader.SourceIdentity =
+                        cached.NoDiscardIdentity;
+                    plan.NoDiscardFragmentShader.PrewarmedDkshKey =
+                        cached.NoDiscardPrewarmedDkshKey;
+                    plan.NoDiscardFragmentShader.PrewarmedUsedUniformBytes =
+                        cached.NoDiscardPrewarmedUsedUniformBytes;
+                    plan.NoDiscardFragmentShader.PrewarmedStageFlags =
+                        cached.NoDiscardPrewarmedStageFlags;
+                    AssignSharedPtr(plan.SharedNoDiscardFragmentShaderSource,
+                                    cached.NoDiscardSource);
+                } else {
+                    if (plan.HasUninitializedLightBinding() ||
+                        plan.NoDiscardFragmentShader.StateKey != 0U) {
+                        plan.NoDiscardFragmentShader = {};
+                    }
+                    if (plan.SharedNoDiscardFragmentShaderSource != nullptr) {
+                        plan.SharedNoDiscardFragmentShaderSource.reset();
+                    }
+                }
                 const bool skipDisabledLighting = minimalPlan;
                 const bool skipProgramUniforms =
                     minimalPlan && !(cached.HasUber && cached.Uber.Available) &&
@@ -1861,7 +1912,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     skipProgramUniforms);
                 if (!skipProgramUniforms) {
                     plan.FragmentShader.TevProgramValid = true;
-                } else if (cached.HasTevProgram && isAlphaZeroSkipCandidate()) {
+                } else if (cached.HasTevProgram &&
+                           needsTevProgramForBackendOpt()) {
                     plan.FragmentShader.Uniforms.TevProgram = cached.TevProgram;
                     plan.FragmentShader.TevProgramValid = true;
                 } else {
@@ -2089,6 +2141,148 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 plan.SharedUberFragmentShaderSource.reset();
             }
         }
+        bool hasNoDiscardVariant = false;
+        uint64_t noDiscardStateKey = 0U;
+        std::shared_ptr<const std::string> noDiscardSource;
+        Sm3dl::Renderer::PicaShaderSourceIdentity noDiscardIdentity{};
+        uint64_t noDiscardPrewarmedDkshKey = 0U;
+        uint32_t noDiscardPrewarmedUsedUniformBytes = 0U;
+        uint8_t noDiscardPrewarmedStageFlags = 0U;
+        {
+            const bool fragDeko3dHw =
+                TevExpressions::FragmentDeko3dHwFeaturesEnabled();
+            const bool useFoldedDepth = fragFastMathV9 && fragDeko3dHw;
+            const uint32_t reg104 = packet.Registers[0x104U];
+            const bool hasAlphaTest = (reg104 & 1U) != 0U;
+            const uint8_t alphaFn = static_cast<uint8_t>((reg104 >> 4U) & 7U);
+            const auto& om = submission.State.OutputMerger;
+            if (activeTevMode == Sm3dlPicaTevMode::Specialized &&
+                useFoldedDepth && hasAlphaTest &&
+                alphaFn >= 4U && alphaFn <= 7U &&
+                om.FragmentOperationMode == 0U &&
+                submission.State.Viewport.GlyphOutline <= 0.0F &&
+                !Sm3dlPicaCanUseRopAlphaTest(submission.Packet,
+                                             submission.State, activeTevMode)) {
+                auto altState = submission.State;
+                altState.OutputMerger.Depth.WriteEnabled = false;
+                altState.OutputMerger.Stencil.Enabled = false;
+                altState.OutputMerger.Blend.Enabled = false;
+                noDiscardStateKey = ComputeSm3dlPicaFragmentShaderStateKey(
+                    submission.Packet, altState, activeTevMode);
+                const uint64_t noDiscardCacheKey =
+                    noDiscardStateKey ^
+                    (fragFastMath ? 0x9E3779B97F4A7C15ULL : 0ULL) ^
+                    (fragFastMathV8 ? 0xD1B54A32D192ED03ULL : 0ULL) ^
+                    (fragFastMathV9 ? 0x94D049BB133111EBULL : 0ULL) ^
+                    (fragFastMathV10 ? 0xBF58476D1CE4E5B9ULL : 0ULL);
+                bool resolvedNoDiscard = false;
+                if (shaderCache != nullptr) {
+                    const auto cachedNoDiscard =
+                        shaderCache->FragmentSources.find(noDiscardCacheKey);
+                    if (cachedNoDiscard != shaderCache->FragmentSources.end() &&
+                        cachedNoDiscard->second.DialectFlags == fragDialectFlags) {
+                        noDiscardSource = cachedNoDiscard->second.Source;
+                        noDiscardIdentity = cachedNoDiscard->second.Identity;
+                        noDiscardPrewarmedDkshKey =
+                            cachedNoDiscard->second.PrewarmedDkshKey;
+                        noDiscardPrewarmedUsedUniformBytes =
+                            cachedNoDiscard->second.PrewarmedUsedUniformBytes;
+                        noDiscardPrewarmedStageFlags =
+                            cachedNoDiscard->second.PrewarmedStageFlags;
+                        resolvedNoDiscard = true;
+                    }
+                }
+                if (!resolvedNoDiscard && shaderCache != nullptr &&
+                    minimalPlan && shaderCache->WarmDkshLookup != nullptr) {
+                    Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult
+                        warmAlt{};
+                    if (shaderCache->WarmDkshLookup(
+                            Fast::Deko3d::ShaderStage::Fragment,
+                            noDiscardStateKey, fragDialectFlags, warmAlt,
+                            shaderCache->WarmDkshLookupUserData) &&
+                        warmAlt.DkshKey != 0U) {
+                        noDiscardPrewarmedDkshKey = warmAlt.DkshKey;
+                        noDiscardPrewarmedUsedUniformBytes =
+                            warmAlt.UsedUniformBytes;
+                        noDiscardPrewarmedStageFlags = warmAlt.StageFlags;
+                        noDiscardIdentity = MakePrewarmedPicaShaderSourceIdentity(
+                            Fast::Deko3d::ShaderStage::Fragment,
+                            noDiscardStateKey, fragDialectFlags,
+                            warmAlt.DkshKey);
+                        shaderCache->FragmentSources.insert_or_assign(
+                            noDiscardCacheKey,
+                            Sm3dlPicaVulkanCachedShaderSource{
+                                nullptr,
+                                noDiscardIdentity,
+                                nullptr,
+                                warmAlt.DkshKey,
+                                warmAlt.UsedUniformBytes,
+                                fragDialectFlags,
+                                warmAlt.StageFlags});
+                        resolvedNoDiscard = true;
+                    }
+                }
+                if (!resolvedNoDiscard) {
+                    auto altFrag =
+                        std::make_unique<Sm3dlPicaGeneratedFragmentShader>(
+                            kSm3dlPicaUninitialized);
+                    const auto altGenStarted = std::chrono::steady_clock::now();
+                    const bool altOk = GenerateSm3dlPicaFragmentShader(
+                        submission.Packet, altState, *altFrag, nullptr,
+                        Sm3dlPicaShaderBuildPurpose::RuntimeDraw, activeTevMode);
+                    RecordShaderGenElapsed(altGenStarted);
+                    if (altOk) {
+                        noDiscardPrewarmedStageFlags =
+                            Fast::Deko3d::ComputeCanonicalShaderStageFlags(
+                                Fast::Deko3d::ShaderStage::Fragment,
+                                altFrag->Source);
+                        noDiscardIdentity = altFrag->SourceIdentity;
+                        noDiscardSource = std::make_shared<const std::string>(
+                            std::move(altFrag->Source));
+                        if (shaderCache != nullptr) {
+                            shaderCache->FragmentSources.insert_or_assign(
+                                noDiscardCacheKey,
+                                Sm3dlPicaVulkanCachedShaderSource{
+                                    noDiscardSource,
+                                    noDiscardIdentity,
+                                    nullptr,
+                                    0U,
+                                    0U,
+                                    fragDialectFlags,
+                                    noDiscardPrewarmedStageFlags});
+                            shaderCache->FragmentHooks.insert_or_assign(
+                                noDiscardCacheKey, altFrag->Hooks);
+                        }
+                        resolvedNoDiscard = true;
+                    }
+                }
+                if (resolvedNoDiscard &&
+                    (noDiscardPrewarmedDkshKey != 0U ||
+                     noDiscardSource != nullptr)) {
+                    hasNoDiscardVariant = true;
+                    plan.NoDiscardFragmentShader.StateKey = noDiscardStateKey;
+                    plan.NoDiscardFragmentShader.SourceIdentity =
+                        noDiscardIdentity;
+                    plan.NoDiscardFragmentShader.PrewarmedDkshKey =
+                        noDiscardPrewarmedDkshKey;
+                    plan.NoDiscardFragmentShader.PrewarmedUsedUniformBytes =
+                        noDiscardPrewarmedUsedUniformBytes;
+                    plan.NoDiscardFragmentShader.PrewarmedStageFlags =
+                        noDiscardPrewarmedStageFlags;
+                    AssignSharedPtr(plan.SharedNoDiscardFragmentShaderSource,
+                                    noDiscardSource);
+                }
+            }
+            if (!hasNoDiscardVariant) {
+                if (plan.HasUninitializedLightBinding() ||
+                    plan.NoDiscardFragmentShader.StateKey != 0U) {
+                    plan.NoDiscardFragmentShader = {};
+                }
+                if (plan.SharedNoDiscardFragmentShaderSource != nullptr) {
+                    plan.SharedNoDiscardFragmentShaderSource.reset();
+                }
+            }
+        }
         if (fragCacheable) {
             constexpr size_t kMaxFragmentStructuralStates = 4096U;
             if (shaderCache->FragmentStructuralStates.size() >=
@@ -2116,7 +2310,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                          submission.Packet.Registers, entry.TevProgram) ==
                      Fast::Renderer3ds::PicaTevDecodeError::None);
                 entry.LightingProgram = {};
-                if (entry.HasTevProgram && isAlphaZeroSkipCandidate()) {
+                if (entry.HasTevProgram && needsTevProgramForBackendOpt()) {
                     plan.FragmentShader.Uniforms.TevProgram = entry.TevProgram;
                     plan.FragmentShader.TevProgramValid = true;
                 }
@@ -2132,6 +2326,14 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             entry.PrewarmedStageFlags = plan.FragmentShader.PrewarmedStageFlags;
             entry.HasUber = hasUber;
             entry.Uber = std::move(cachedUber);
+            entry.HasNoDiscardVariant = hasNoDiscardVariant;
+            entry.NoDiscardShaderStateKey = noDiscardStateKey;
+            entry.NoDiscardSource = std::move(noDiscardSource);
+            entry.NoDiscardIdentity = noDiscardIdentity;
+            entry.NoDiscardPrewarmedDkshKey = noDiscardPrewarmedDkshKey;
+            entry.NoDiscardPrewarmedUsedUniformBytes =
+                noDiscardPrewarmedUsedUniformBytes;
+            entry.NoDiscardPrewarmedStageFlags = noDiscardPrewarmedStageFlags;
             plan.FragmentShader.Uniforms.ProgramRevision =
                 (minimalPlan && !uberAttached &&
                  shaderCache->TevMode == Sm3dlPicaTevMode::Specialized)
@@ -2160,7 +2362,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 l1->LastFragmentPage = fp;
             }
         } else if (!plan.FragmentShader.TevProgramValid &&
-                   isAlphaZeroSkipCandidate()) {
+                   needsTevProgramForBackendOpt()) {
             plan.FragmentShader.TevProgramValid =
                 (Fast::Renderer3ds::DecodePicaTevProgram(
                      submission.Packet.Registers,
@@ -2256,6 +2458,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         submission.State.VertexInput.IndicesAre16Bit;
     plan.VertexCount = submission.State.VertexInput.VertexCount;
     if (plan.VertexCount == 0U) {
+        plan.PreEvaluatedClipPositionCount = 0U;
         plan.Indexed = false;
         plan.IndicesAre16Bit = false;
         plan.BaseVertex = 0;
@@ -2637,6 +2840,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 Sm3dlPicaVertexFormat::Float, 4U, 0U};
     }
     if constexpr (PreparationOnly) {
+        plan.PreEvaluatedClipPositionCount = 0U;
         plan.GeometryIdentity = 0U;
         plan.GeometryContentVersion = 0U;
         plan.GeometryIdentityAvailable = false;
@@ -2644,6 +2848,198 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
         return true;
     }
     FinalizeGeometryContract(plan, submission.State.Topology, l1, useNewCaches);
+    plan.PreEvaluatedClipPositionCount = 0U;
+    {
+        // Pre-evaluate PICA clip positions for tiny DepthCompare=Always clear-quad
+        // candidates (3..6 vertices) so the backend can promote fullscreen clear
+        // quads to hardware fast-clear + ZCULL reset even on 60 Hz titles where
+        // SkipTemporalProgram omits TransformProgram and for pass-through VS.
+        const auto& om = submission.State.OutputMerger;
+        const auto topo = submission.State.Topology;
+        const size_t idxBytes = plan.IndicesAre16Bit ? 2U : 1U;
+        const auto indexSpan = plan.ResolvedIndexBytes();
+        const size_t count =
+            plan.Indexed
+                ? std::min<size_t>(plan.VertexCount, indexSpan.size() / idxBytes)
+                : plan.VertexCount;
+        const bool validClearCount =
+            (topo == Sm3dlPicaPrimitiveTopology::TriangleList &&
+             (count == 3U || count == 6U)) ||
+            ((topo == Sm3dlPicaPrimitiveTopology::TriangleStrip ||
+              topo == Sm3dlPicaPrimitiveTopology::TriangleFan) &&
+             (count == 3U || count == 4U));
+        const bool blendAllowsClear = [&]() noexcept -> bool {
+            if (!om.Blend.Enabled) {
+                return true;
+            }
+            using E = Sm3dlPicaBlendEquation;
+            using F = Sm3dlPicaBlendFactor;
+            const auto& b = om.Blend;
+            return b.ColorEquation == E::Add && b.AlphaEquation == E::Add &&
+                   b.SourceColor == F::One && b.DestinationColor == F::Zero &&
+                   b.SourceAlpha == F::One && b.DestinationAlpha == F::Zero;
+        }();
+        const auto& vs = submission.Packet.VertexShader;
+        if (validClearCount && om.FragmentOperationMode == 0U &&
+            om.Depth.WriteEnabled &&
+            (!om.Depth.TestEnabled ||
+             om.Depth.Compare == Sm3dlPicaCompareFunction::Always) &&
+            blendAllowsClear &&
+            vs.ProgramWordCount > 0U && vs.ProgramWordCount <= vs.Program.size() &&
+            submission.State.ShaderInterface.VertexMainOffset < vs.ProgramWordCount) {
+            uint8_t posReg = 0U;
+            std::array<uint8_t, 4> posComp{0U, 1U, 2U, 3U};
+            bool posFound = false;
+            uint32_t outMask = submission.Packet.Registers[0x2BDU] & 0xFFFFU;
+            unsigned mapIndex = 0U;
+            while (outMask != 0U && mapIndex < 7U) {
+                const unsigned reg = static_cast<unsigned>(std::countr_zero(outMask));
+                outMask &= outMask - 1U;
+                const uint32_t map = submission.Packet.Registers[0x050U + mapIndex++];
+                if ((map & 0x1F1F1F1FU) == 0x03020100U) {
+                    posReg = static_cast<uint8_t>(reg);
+                    posComp = {0U, 1U, 2U, 3U};
+                    posFound = true;
+                    break;
+                }
+                uint8_t seenMask = 0U;
+                std::array<uint8_t, 4> comp{0U, 1U, 2U, 3U};
+                for (unsigned c = 0U; c < 4U; ++c) {
+                    const uint32_t sem = (map >> (c * 8U)) & 0x1FU;
+                    if (sem < 4U) {
+                        comp[sem] = static_cast<uint8_t>(c);
+                        seenMask |= static_cast<uint8_t>(1U << sem);
+                    }
+                }
+                if (seenMask == 0x0FU) {
+                    posReg = static_cast<uint8_t>(reg);
+                    posComp = comp;
+                    posFound = true;
+                    break;
+                }
+            }
+            if (posFound) {
+                std::array<std::array<float, 4>, 96> vsFloatUniforms{};
+                vs.FloatUniforms.CopyTo(vsFloatUniforms);
+                PicaVertexProgramCpuInput cpuIn{};
+                cpuIn.Program =
+                    std::span<const uint32_t>(vs.Program.data(), vs.ProgramWordCount);
+                cpuIn.Swizzles = std::span<const uint32_t>(
+                    vs.Swizzles.data(),
+                    std::min<size_t>(vs.SwizzleWordCount, vs.Swizzles.size()));
+                cpuIn.FloatUniforms = &vsFloatUniforms;
+                cpuIn.IntegerUniforms = &vs.IntegerUniforms;
+                cpuIn.BooleanUniforms = &vs.BooleanUniforms;
+                cpuIn.EntryPoint = submission.State.ShaderInterface.VertexMainOffset;
+                cpuIn.ProgramIdentity = vs.Program.MutationIdentity();
+                cpuIn.SwizzleIdentity = vs.Swizzles.MutationIdentity();
+                bool allOk = true;
+                for (size_t item = 0U; item < count; ++item) {
+                    uint32_t idx = static_cast<uint32_t>(item);
+                    if (plan.Indexed) {
+                        if (plan.IndicesAre16Bit) {
+                            uint16_t raw = 0U;
+                            std::memcpy(&raw, indexSpan.data() + item * 2U, sizeof(raw));
+                            idx = raw;
+                        } else {
+                            idx = indexSpan[item];
+                        }
+                    }
+                    const int64_t vertex = int64_t{idx} + plan.BaseVertex;
+                    if (vertex < 0) {
+                        allOk = false;
+                        break;
+                    }
+                    std::array<std::array<float, 4>, 16> vsInputs{};
+                    for (auto& in : vsInputs) {
+                        in = {0.0F, 0.0F, 0.0F, 1.0F};
+                    }
+                    for (const auto& attr : plan.VertexAttributes) {
+                        if (attr.Location >= 16U || attr.ComponentCount == 0U ||
+                            attr.ComponentCount > 4U) {
+                            allOk = false;
+                            break;
+                        }
+                        const Sm3dlPicaVulkanVertexBinding* bind = nullptr;
+                        for (const auto& b : plan.VertexBindings) {
+                            if (b.Binding == attr.Binding) {
+                                bind = &b;
+                                break;
+                            }
+                        }
+                        if (bind == nullptr) {
+                            allOk = false;
+                            break;
+                        }
+                        const auto bytes = bind->ResolvedBytes();
+                        const bool perInst =
+                            bind->InputRate == Sm3dlPicaVertexInputRate::PerInstance;
+                        const size_t compSize =
+                            attr.Format == Sm3dlPicaVertexFormat::Float
+                                ? 4U
+                                : (attr.Format == Sm3dlPicaVertexFormat::SignedShort
+                                       ? 2U
+                                       : 1U);
+                        const size_t attrBytes =
+                            static_cast<size_t>(attr.ComponentCount) * compSize;
+                        const uint64_t offset =
+                            (perInst ? 0ULL
+                                     : (static_cast<uint64_t>(vertex) * bind->ByteStride)) +
+                            attr.ByteOffset;
+                        if (offset > bytes.size() ||
+                            attrBytes > bytes.size() - offset) {
+                            allOk = false;
+                            break;
+                        }
+                        const uint8_t* ptr = bytes.data() + offset;
+                        std::array<float, 4> val{0.0F, 0.0F, 0.0F, 1.0F};
+                        for (uint8_t c = 0U; c < attr.ComponentCount; ++c) {
+                            switch (attr.Format) {
+                                case Sm3dlPicaVertexFormat::Float: {
+                                    float f = 0.0F;
+                                    std::memcpy(&f, ptr + size_t{c} * 4U, sizeof(f));
+                                    val[c] = f;
+                                    break;
+                                }
+                                case Sm3dlPicaVertexFormat::SignedShort: {
+                                    int16_t s = 0;
+                                    std::memcpy(&s, ptr + size_t{c} * 2U, sizeof(s));
+                                    val[c] = static_cast<float>(s);
+                                    break;
+                                }
+                                case Sm3dlPicaVertexFormat::SignedByte: {
+                                    int8_t sb = 0;
+                                    std::memcpy(&sb, ptr + size_t{c}, sizeof(sb));
+                                    val[c] = static_cast<float>(sb);
+                                    break;
+                                }
+                                case Sm3dlPicaVertexFormat::UnsignedByte: {
+                                    val[c] = static_cast<float>(ptr[c]);
+                                    break;
+                                }
+                            }
+                        }
+                        vsInputs[attr.Location] = val;
+                    }
+                    if (!allOk) {
+                        break;
+                    }
+                    std::array<float, 4> rawOut{};
+                    if (!EvaluatePicaVertexProgramOutputOnCpu(
+                            cpuIn, vsInputs, posReg, rawOut)) {
+                        allOk = false;
+                        break;
+                    }
+                    plan.PreEvaluatedClipPositions[item] = {
+                        rawOut[posComp[0]], rawOut[posComp[1]],
+                        rawOut[posComp[2]], rawOut[posComp[3]]};
+                }
+                if (allOk) {
+                    plan.PreEvaluatedClipPositionCount = static_cast<uint8_t>(count);
+                }
+            }
+        }
+    }
     } // !geometryShaderEnabled
 
     for (uint32_t texBits = enabledTextureMask; texBits != 0U;

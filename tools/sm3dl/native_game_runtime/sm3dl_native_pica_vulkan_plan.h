@@ -345,6 +345,26 @@ struct Sm3dlPicaPlanUberFragmentShader {
     Sm3dl::Renderer::PicaShaderHookLayout Hooks;
 };
 
+// Optional precompiled Early-Z no-discard fragment variant (ropAlphaTestHandled = true)
+// for depth-writing alpha-tested draws whose alpha test is provably always-pass.
+struct Sm3dlPicaPlanNoDiscardFragmentShader {
+    Sm3dlPicaPlanNoDiscardFragmentShader()
+        : StateKey(0U),
+          SourceIdentity(),
+          PrewarmedDkshKey(0U),
+          PrewarmedUsedUniformBytes(0U),
+          PrewarmedStageFlags(0U) {}
+    explicit Sm3dlPicaPlanNoDiscardFragmentShader(
+        Sm3dlPicaUninitializedTag) noexcept
+        : SourceIdentity(
+              Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}) {}
+    uint64_t StateKey;
+    Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
+    uint64_t PrewarmedDkshKey;
+    uint32_t PrewarmedUsedUniformBytes;
+    uint8_t PrewarmedStageFlags;
+};
+
 // 1-byte validity flag automatically invalidated on copy so callers that copy
 // a built plan and mutate its uniform/loader arrays directly fall back to full
 // scans, while moves and warm-plan recycling preserve tracked bitmasks.
@@ -432,7 +452,8 @@ struct Sm3dlPicaVulkanDrawPlan {
           IndexContentVersionAvailable(false),
           Indexed(false),
           IndicesAre16Bit(false),
-          GeometryIdentityAvailable(false) {}
+          GeometryIdentityAvailable(false),
+          PreEvaluatedClipPositionCount(0U) {}
     explicit Sm3dlPicaVulkanDrawPlan(Sm3dlPicaUninitializedTag tag)
         : HudViewportLinear(),
           LightBindingFlags(kLightBindingUninitializedFlag),
@@ -440,6 +461,7 @@ struct Sm3dlPicaVulkanDrawPlan {
           CanonicalIdentity(tag),
           FragmentFeatures(tag),
           UberFragmentShader(tag),
+          NoDiscardFragmentShader(tag),
           LightBinding(Fast::Renderer3ds::PicaNativeLightBinding::UninitializedTag{}),
           VertexShader(tag),
           FragmentShader(tag) {}
@@ -463,6 +485,7 @@ struct Sm3dlPicaVulkanDrawPlan {
           CanonicalIdentity(Sm3dlPicaUninitializedTag{}),
           FragmentFeatures(Sm3dlPicaUninitializedTag{}),
           UberFragmentShader(Sm3dlPicaUninitializedTag{}),
+          NoDiscardFragmentShader(Sm3dlPicaUninitializedTag{}),
           LightBinding(Fast::Renderer3ds::PicaNativeLightBinding::UninitializedTag{}),
           VertexShader(Sm3dlPicaUninitializedTag{}),
           FragmentShader(Sm3dlPicaUninitializedTag{}) {
@@ -475,6 +498,8 @@ struct Sm3dlPicaVulkanDrawPlan {
             SharedPositionOnlyVertexShaderSource =
                 other.SharedPositionOnlyVertexShaderSource;
             SharedFragmentShaderSource = other.SharedFragmentShaderSource;
+            SharedNoDiscardFragmentShaderSource =
+                other.SharedNoDiscardFragmentShaderSource;
             SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
             SharedIndexBytes = other.SharedIndexBytes;
             SharedIndexByteOffset = other.SharedIndexByteOffset;
@@ -488,6 +513,7 @@ struct Sm3dlPicaVulkanDrawPlan {
             CanonicalIdentity = other.CanonicalIdentity;
             FragmentFeatures = other.FragmentFeatures;
             UberFragmentShader = other.UberFragmentShader;
+            NoDiscardFragmentShader = other.NoDiscardFragmentShader;
             IndexPhysicalAddress = other.IndexPhysicalAddress;
             IndexContentVersion = other.IndexContentVersion;
             IndexContentVersionAvailable = other.IndexContentVersionAvailable;
@@ -498,6 +524,10 @@ struct Sm3dlPicaVulkanDrawPlan {
             GeometryIdentity = other.GeometryIdentity;
             GeometryContentVersion = other.GeometryContentVersion;
             GeometryIdentityAvailable = other.GeometryIdentityAvailable;
+            PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
+            if (PreEvaluatedClipPositionCount != 0U) {
+                PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+            }
             VertexShader = other.VertexShader;
             FragmentShader = other.FragmentShader;
         }
@@ -535,6 +565,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         SharedPositionOnlyVertexShaderSource =
             other.SharedPositionOnlyVertexShaderSource;
         SharedFragmentShaderSource = other.SharedFragmentShaderSource;
+        SharedNoDiscardFragmentShaderSource =
+            other.SharedNoDiscardFragmentShaderSource;
         SharedUberFragmentShaderSource = other.SharedUberFragmentShaderSource;
         SharedIndexBytes = other.SharedIndexBytes;
         SharedIndexByteOffset = other.SharedIndexByteOffset;
@@ -548,6 +580,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         CanonicalIdentity = other.CanonicalIdentity;
         FragmentFeatures = other.FragmentFeatures;
         UberFragmentShader = other.UberFragmentShader;
+        NoDiscardFragmentShader = other.NoDiscardFragmentShader;
         IndexPhysicalAddress = other.IndexPhysicalAddress;
         IndexContentVersion = other.IndexContentVersion;
         IndexContentVersionAvailable = other.IndexContentVersionAvailable;
@@ -558,6 +591,10 @@ struct Sm3dlPicaVulkanDrawPlan {
         GeometryIdentity = other.GeometryIdentity;
         GeometryContentVersion = other.GeometryContentVersion;
         GeometryIdentityAvailable = other.GeometryIdentityAvailable;
+        PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
+        if (PreEvaluatedClipPositionCount != 0U) {
+            PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+        }
         VertexShader = other.VertexShader;
         FragmentShader = other.FragmentShader;
         return *this;
@@ -576,6 +613,7 @@ struct Sm3dlPicaVulkanDrawPlan {
           CanonicalIdentity(Sm3dlPicaUninitializedTag{}),
           FragmentFeatures(Sm3dlPicaUninitializedTag{}),
           UberFragmentShader(Sm3dlPicaUninitializedTag{}),
+          NoDiscardFragmentShader(Sm3dlPicaUninitializedTag{}),
           LightBinding(Fast::Renderer3ds::PicaNativeLightBinding::UninitializedTag{}),
           VertexShader(Sm3dlPicaUninitializedTag{}),
           FragmentShader(Sm3dlPicaUninitializedTag{}) {
@@ -601,6 +639,9 @@ struct Sm3dlPicaVulkanDrawPlan {
                 std::move(other.SharedPositionOnlyVertexShaderSource);
             SharedFragmentShaderSource =
                 std::move(other.SharedFragmentShaderSource);
+            NoDiscardFragmentShader = other.NoDiscardFragmentShader;
+            SharedNoDiscardFragmentShaderSource =
+                std::move(other.SharedNoDiscardFragmentShaderSource);
             UberFragmentShader = other.UberFragmentShader;
             SharedUberFragmentShaderSource =
                 std::move(other.SharedUberFragmentShaderSource);
@@ -622,6 +663,10 @@ struct Sm3dlPicaVulkanDrawPlan {
             GeometryIdentity = other.GeometryIdentity;
             GeometryContentVersion = other.GeometryContentVersion;
             GeometryIdentityAvailable = other.GeometryIdentityAvailable;
+            PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
+            if (PreEvaluatedClipPositionCount != 0U) {
+                PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+            }
             DeferredMetaValid = std::move(other.DeferredMetaValid);
             LightBindingFlags =
                 other.LightBindingFlags & ~kLightBindingUninitializedFlag;
@@ -680,6 +725,9 @@ struct Sm3dlPicaVulkanDrawPlan {
             std::move(other.SharedPositionOnlyVertexShaderSource);
         SharedFragmentShaderSource =
             std::move(other.SharedFragmentShaderSource);
+        NoDiscardFragmentShader = other.NoDiscardFragmentShader;
+        SharedNoDiscardFragmentShaderSource =
+            std::move(other.SharedNoDiscardFragmentShaderSource);
         UberFragmentShader = other.UberFragmentShader;
         SharedUberFragmentShaderSource =
             std::move(other.SharedUberFragmentShaderSource);
@@ -701,6 +749,10 @@ struct Sm3dlPicaVulkanDrawPlan {
         GeometryIdentity = other.GeometryIdentity;
         GeometryContentVersion = other.GeometryContentVersion;
         GeometryIdentityAvailable = other.GeometryIdentityAvailable;
+        PreEvaluatedClipPositionCount = other.PreEvaluatedClipPositionCount;
+        if (PreEvaluatedClipPositionCount != 0U) {
+            PreEvaluatedClipPositions = other.PreEvaluatedClipPositions;
+        }
         DeferredMetaValid = std::move(other.DeferredMetaValid);
         LightBindingFlags =
             other.LightBindingFlags & ~kLightBindingUninitializedFlag;
@@ -716,6 +768,9 @@ struct Sm3dlPicaVulkanDrawPlan {
         if (SharedFallbackVertexShaderSource != nullptr) SharedFallbackVertexShaderSource.reset();
         if (SharedPositionOnlyVertexShaderSource != nullptr) SharedPositionOnlyVertexShaderSource.reset();
         if (SharedFragmentShaderSource != nullptr) SharedFragmentShaderSource.reset();
+        if (SharedNoDiscardFragmentShaderSource != nullptr) {
+            SharedNoDiscardFragmentShaderSource.reset();
+        }
         if (SharedUberFragmentShaderSource != nullptr) SharedUberFragmentShaderSource.reset();
         if (SharedIndexBytes != nullptr) SharedIndexBytes.reset();
         SharedIndexByteOffset = 0U;
@@ -762,6 +817,8 @@ struct Sm3dlPicaVulkanDrawPlan {
         FragmentShader.DialectFlags = 0U;
         FragmentShader.PrewarmedStageFlags = 0U;
         FragmentShader.TevProgramValid = false;
+        NoDiscardFragmentShader = {};
+        PreEvaluatedClipPositionCount = 0U;
         FragmentShader.Uniforms.FogLut.ResetToZero();
         FragmentShader.Uniforms.ProcTexProgram.Lut.ResetToZero();
         SkinnedAnchorCache.Reset();
@@ -805,6 +862,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     std::shared_ptr<const std::string> SharedFallbackVertexShaderSource;
     std::shared_ptr<const std::string> SharedPositionOnlyVertexShaderSource;
     std::shared_ptr<const std::string> SharedFragmentShaderSource;
+    std::shared_ptr<const std::string> SharedNoDiscardFragmentShaderSource;
     std::shared_ptr<const std::string> SharedUberFragmentShaderSource;
     std::shared_ptr<const std::vector<uint8_t>> SharedIndexBytes;
     uint32_t SharedIndexByteOffset = 0U;
@@ -827,6 +885,7 @@ struct Sm3dlPicaVulkanDrawPlan {
     // The parametric program of the same draw (hybrid preparation); no source
     // when the draw has none or the specialized program is already parametric.
     Sm3dlPicaPlanUberFragmentShader UberFragmentShader;
+    Sm3dlPicaPlanNoDiscardFragmentShader NoDiscardFragmentShader;
     uint32_t IndexPhysicalAddress;
     uint64_t IndexContentVersion;
     uint64_t GeometryIdentity;
@@ -837,6 +896,8 @@ struct Sm3dlPicaVulkanDrawPlan {
     bool Indexed;
     bool IndicesAre16Bit;
     bool GeometryIdentityAvailable;
+    uint8_t PreEvaluatedClipPositionCount;
+    std::array<std::array<float, 4>, 6> PreEvaluatedClipPositions;
     Fast::Renderer3ds::PicaNativeLightBinding LightBinding;
     Sm3dlPicaSmallTrivialVector<Sm3dlPicaVulkanVertexAttribute, 16> VertexAttributes;
     Sm3dlPicaGeneratedVertexShader VertexShader;
@@ -903,6 +964,12 @@ struct Sm3dlPicaVulkanDrawPlan {
         return SharedFragmentShaderSource != nullptr
                    ? std::string_view(*SharedFragmentShaderSource)
                    : std::string_view(FragmentShader.Source);
+    }
+
+    std::string_view ResolvedNoDiscardFragmentShaderSource() const {
+        return SharedNoDiscardFragmentShaderSource != nullptr
+                   ? std::string_view(*SharedNoDiscardFragmentShaderSource)
+                   : std::string_view{};
     }
 };
 
@@ -1177,6 +1244,13 @@ struct Sm3dlPicaVulkanCachedFragmentStructuralState {
     bool HasTevProgram = false;
     bool HasUber = false;
     Sm3dlPicaVulkanCachedUberFragment Uber;
+    bool HasNoDiscardVariant = false;
+    uint64_t NoDiscardShaderStateKey = 0U;
+    std::shared_ptr<const std::string> NoDiscardSource;
+    Sm3dl::Renderer::PicaShaderSourceIdentity NoDiscardIdentity;
+    uint64_t NoDiscardPrewarmedDkshKey = 0U;
+    uint32_t NoDiscardPrewarmedUsedUniformBytes = 0U;
+    uint8_t NoDiscardPrewarmedStageFlags = 0U;
 };
 
 template <typename T>

@@ -20,6 +20,7 @@
 #include "fast/backends/gfx_deko3d.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -60,28 +61,59 @@ struct BootStatusAsyncWriter {
   bool HasPending = false;
   bool Busy = false;
   bool Stop = false;
+  bool ShutdownDone = false;
   std::thread Thread;
 
-  ~BootStatusAsyncWriter() {
-    {
-      std::lock_guard lock(Mutex);
-      Stop = true;
-    }
-    Wake.notify_all();
-    if (Thread.joinable()) {
-      Thread.join();
+  static void WriteDirect(const std::string& path, const std::string& content) noexcept {
+    try {
+      if (std::ofstream out(path, std::ios::trunc); out) {
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+      }
+    } catch (...) {
     }
   }
 
-  void Enqueue(std::string path, std::string content) {
+  ~BootStatusAsyncWriter() {
+    Shutdown();
+  }
+
+  void Shutdown() noexcept {
+    std::thread toJoin;
     {
       std::lock_guard lock(Mutex);
-      PendingPath = std::move(path);
-      PendingBody = std::move(content);
-      HasPending = true;
-      if (!Thread.joinable()) {
-        Thread = std::thread([this] { Loop(); });
+      Stop = true;
+      ShutdownDone = true;
+      toJoin = std::move(Thread);
+    }
+    Wake.notify_all();
+    if (toJoin.joinable()) {
+      try {
+        toJoin.join();
+      } catch (...) {
       }
+    }
+    std::lock_guard lock(Mutex);
+    Idle.notify_all();
+  }
+
+  void Enqueue(std::string path, std::string content) {
+    bool writeSync = false;
+    {
+      std::lock_guard lock(Mutex);
+      if (ShutdownDone || Stop) {
+        writeSync = true;
+      } else {
+        PendingPath = std::move(path);
+        PendingBody = std::move(content);
+        HasPending = true;
+        if (!Thread.joinable()) {
+          Thread = std::thread([this] { Loop(); });
+        }
+      }
+    }
+    if (writeSync) {
+      WriteDirect(path, content);
+      return;
     }
     Wake.notify_one();
   }
@@ -103,9 +135,7 @@ struct BootStatusAsyncWriter {
       HasPending = false;
       Busy = true;
       lock.unlock();
-      if (std::ofstream out(path, std::ios::trunc); out) {
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-      }
+      WriteDirect(path, content);
       lock.lock();
       Busy = false;
       Idle.notify_all();
@@ -113,8 +143,11 @@ struct BootStatusAsyncWriter {
   }
 };
 
+std::atomic<BootStatusAsyncWriter*> gBootStatusAsyncWriter{nullptr};
+
 BootStatusAsyncWriter& SwitchBootStatusAsyncWriter() noexcept {
   static BootStatusAsyncWriter writer;
+  gBootStatusAsyncWriter.store(&writer, std::memory_order_release);
   return writer;
 }
 } // namespace
@@ -124,7 +157,17 @@ bool SwitchConfigFilePresent(std::string_view name) {
 }
 
 void DrainSwitchBootStatusWriter() noexcept {
-  SwitchBootStatusAsyncWriter().Drain();
+  if (BootStatusAsyncWriter* writer =
+          gBootStatusAsyncWriter.load(std::memory_order_acquire)) {
+    writer->Drain();
+  }
+}
+
+void ShutdownSwitchBootStatusWriterImpl() noexcept {
+  if (BootStatusAsyncWriter* writer =
+          gBootStatusAsyncWriter.load(std::memory_order_acquire)) {
+    writer->Shutdown();
+  }
 }
 
 void WriteSwitchBootStage(const char* stage) {
@@ -617,6 +660,7 @@ NativeA32WindowSession::~NativeA32WindowSession() {
   Sm3dlNativeGame::EndSwitchBootFastLoad();
   Sm3dlNativeGame::HangWatch::Stop();
   DrainSwitchBootStatusWriter();
+  Sm3dlNativeGame::ShutdownSwitchBootStatusWriter();
 #endif
   StopRendering();
 }
@@ -792,3 +836,11 @@ void RunSm3dlNativeA32Window(const Sm3dlNativeGameLaunch &launch) {
   Sm3dlA32Window::NativeA32WindowSession session(launch);
   session.Run();
 }
+
+namespace Sm3dlNativeGame {
+void ShutdownSwitchBootStatusWriter() noexcept {
+#if defined(__SWITCH__)
+  Sm3dlA32Window::ShutdownSwitchBootStatusWriterImpl();
+#endif
+}
+} // namespace Sm3dlNativeGame

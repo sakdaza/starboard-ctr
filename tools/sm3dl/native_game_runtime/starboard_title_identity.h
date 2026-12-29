@@ -57,7 +57,7 @@ struct TitleIdentity {
     // normal-only quaternion when lighting does not use bump mapping or
     // tangent input, avoiding antipodal quaternion interpolation seams
     // without modifying fragment shaders.
-    bool CanonicalizeVertexNormalQuaternion = false;
+    bool CanonicalizeVertexNormalQuaternion = true;
 
     // GameFontArchive, then each non-empty fallback.
     [[nodiscard]] std::vector<std::string_view> GameFontArchives() const {

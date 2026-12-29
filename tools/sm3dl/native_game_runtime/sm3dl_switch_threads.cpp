@@ -55,21 +55,9 @@ void MirrorTlsPointer() {
     asm volatile("msr tpidr_el0, %0" : : "r"(tp));
 }
 
-struct ThreadEntry {
-    ThreadFunc Entry;
-    void* Argument;
-};
-
 // Before any static constructor of instrumented code runs on the main thread.
 __attribute__((constructor(101))) void MirrorMainThreadTlsPointer() {
     MirrorTlsPointer();
-}
-
-void RunThreadEntry(void* raw) {
-    const ThreadEntry entry = *static_cast<ThreadEntry*>(raw);
-    delete static_cast<ThreadEntry*>(raw);
-    MirrorTlsPointer();
-    entry.Entry(entry.Argument);
 }
 
 uint32_t ApplicationCoreMask() {
@@ -120,10 +108,16 @@ std::mutex gRegistryMutex;
 std::array<ThreadRecord, 48> gRecords;
 uint64_t gLastSummaryTick = 0;
 bool gPlanAbToggled = false;
+std::atomic<uint32_t> gMainThreadHandle{INVALID_HANDLE};
+std::atomic<size_t> gLiveWorkerThreads{0U};
 thread_local ThreadRecord* tRecord = nullptr;
+thread_local bool tWorkerAccounted = false;
 
 void RegisterCurrentThread(SwitchThreadRole role) {
     const Handle self = threadGetCurHandle();
+    if (role == SwitchThreadRole::Game) {
+        gMainThreadHandle.store(self, std::memory_order_release);
+    }
     std::lock_guard lock(gRegistryMutex);
     if (tRecord == nullptr) {
         for (auto& record : gRecords) {
@@ -169,6 +163,43 @@ void UnregisterCurrentThread() {
     }
 }
 
+// Accounts for every live non-main worker thread across both pthread_create
+// and direct threadCreate with zero double-counting (even when libnx's
+// pthread_create delegates internally to threadCreate).
+struct ScopedWorkerThreadAccounting {
+    bool Owned = false;
+    ScopedWorkerThreadAccounting() noexcept {
+        if (!tWorkerAccounted) {
+            tWorkerAccounted = true;
+            Owned = true;
+            gLiveWorkerThreads.fetch_add(1U, std::memory_order_acq_rel);
+            RegisterCurrentThread(SwitchThreadRole::Service);
+        }
+    }
+    ~ScopedWorkerThreadAccounting() noexcept {
+        if (Owned) {
+            UnregisterCurrentThread();
+            tWorkerAccounted = false;
+            gLiveWorkerThreads.fetch_sub(1U, std::memory_order_acq_rel);
+        }
+    }
+    ScopedWorkerThreadAccounting(const ScopedWorkerThreadAccounting&) = delete;
+    ScopedWorkerThreadAccounting& operator=(const ScopedWorkerThreadAccounting&) = delete;
+};
+
+struct ThreadEntry {
+    ThreadFunc Entry;
+    void* Argument;
+};
+
+void RunThreadEntry(void* raw) {
+    const ThreadEntry entry = *static_cast<ThreadEntry*>(raw);
+    delete static_cast<ThreadEntry*>(raw);
+    MirrorTlsPointer();
+    ScopedWorkerThreadAccounting accounting;
+    entry.Entry(entry.Argument);
+}
+
 void ApplyPlacement(SwitchThreadRole role, int alternateCore) {
     const SwitchThreadPlacement placement =
         ResolveSwitchThreadPlacement(Layout().Layout, role, ApplicationCoreMask());
@@ -193,10 +224,10 @@ struct Trampoline {
 void* RunPlaced(void* raw) {
     const Trampoline trampoline = *static_cast<Trampoline*>(raw);
     delete static_cast<Trampoline*>(raw);
+    MirrorTlsPointer();
+    ScopedWorkerThreadAccounting accounting;
     ApplyPlacement(SwitchThreadRole::Service, trampoline.AlternateCore);
-    void* const result = trampoline.Start(trampoline.Argument);
-    UnregisterCurrentThread();
-    return result;
+    return trampoline.Start(trampoline.Argument);
 }
 
 } // namespace
@@ -286,6 +317,54 @@ size_t SnapshotSwitchThreads(uint32_t* handles, SwitchThreadRole* roles,
         ++count;
     }
     return count;
+}
+
+size_t CountLiveSwitchWorkerThreads(uint32_t excludeHandle) noexcept {
+    const uint32_t self = threadGetCurHandle();
+    const uint32_t mainHandle = gMainThreadHandle.load(std::memory_order_acquire);
+    size_t liveRecords = 0U;
+    bool excludeMatched = false;
+    size_t atomicLive = 0U;
+    {
+        std::lock_guard lock(gRegistryMutex);
+        atomicLive = gLiveWorkerThreads.load(std::memory_order_acquire);
+        for (const auto& record : gRecords) {
+            if (record.ThreadHandle == INVALID_HANDLE) {
+                continue;
+            }
+            if (excludeHandle != 0U && record.ThreadHandle == excludeHandle &&
+                record.Role != SwitchThreadRole::Game && record.ThreadHandle != self &&
+                (mainHandle == 0U || record.ThreadHandle != mainHandle)) {
+                excludeMatched = true;
+                continue;
+            }
+            if (IsCountedLiveWorkerRecord(record.ThreadHandle, record.Role, self, mainHandle,
+                                          excludeHandle)) {
+                ++liveRecords;
+            }
+        }
+    }
+    return ResolveLiveSwitchWorkerCount(atomicLive, excludeMatched, liveRecords);
+}
+
+std::string DescribeLiveSwitchWorkerThreads(uint32_t excludeHandle) {
+    const uint32_t self = threadGetCurHandle();
+    const uint32_t mainHandle = gMainThreadHandle.load(std::memory_order_acquire);
+    std::array<SwitchLiveWorkerSnapshot, 48> snapshots{};
+    size_t snapshotCount = 0U;
+    size_t atomicLive = 0U;
+    {
+        std::lock_guard lock(gRegistryMutex);
+        atomicLive = gLiveWorkerThreads.load(std::memory_order_acquire);
+        for (const auto& record : gRecords) {
+            if (record.ThreadHandle == INVALID_HANDLE || snapshotCount == snapshots.size()) {
+                continue;
+            }
+            snapshots[snapshotCount++] = {record.ThreadHandle, record.Role};
+        }
+    }
+    return FormatLiveSwitchWorkerThreads(atomicLive, snapshots.data(), snapshotCount, self,
+                                         mainHandle, excludeHandle);
 }
 
 SwitchThreadLayoutConfig ActiveSwitchThreadLayout() {
@@ -446,6 +525,7 @@ extern "C" int __wrap_SDL_SetThreadPriority(int priority) {
 // Called once from main: the game thread runs alone on core 0.
 void PlaceSwitchMainThread() {
     Sm3dlNativeGame::MirrorTlsPointer();
+    Sm3dlNativeGame::gMainThreadHandle.store(threadGetCurHandle(), std::memory_order_release);
     Sm3dlNativeGame::PlaceSwitchThread(Sm3dlNativeGame::SwitchThreadRole::Game);
 }
 #endif

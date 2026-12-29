@@ -298,6 +298,10 @@ struct AzaharTextureReplacement {
     // at ColorTransformRevision, so backends upload directly with zero stall.
     bool ColorTransformApplied = false;
     uint64_t ColorTransformRevision = 0U;
+    // True ONLY when every texel across every uploaded mip level is provably
+    // opaque (alpha == 255): e.g. BC1 RGB, R8Luminance (swizzled A=1), or an
+    // RGBA8 replacement scanned clean off-thread on the decode worker.
+    bool OpaqueAlpha = false;
     AzaharTexturePixelFormat Format = AzaharTexturePixelFormat::Rgba8;
     std::shared_ptr<const std::vector<uint8_t>> Rgba8;
     // Optional pre-generated mip levels 1..N-1 (level 0 is Rgba8).

@@ -7,6 +7,9 @@
 // All texelFetch coordinates strictly clamp inside [ivec2(0), maxCoord] so DRS
 // active sub-rect borders never bleed from unrendered padding (7 single-texel
 // TLD loads instead of 7x4 bilinear footprint reads).
+// Non-edge pixels (~85-90% of screen) discard so early-stencil rejection in
+// Pass 2 skips writing stencil=1 and avoids shading non-edge fragments.
+// Caller clears Edges (RGBA8=0) and Stencil (0) before Pass 1.
 // uam safety invariants: zero early return statements inside main(), 0 B scratch.
 layout(binding = 0) uniform sampler2D pica_color;
 layout(std140, binding = 0) uniform SmaaParams {
@@ -57,5 +60,9 @@ void main() {
         edgeV = (dL >= localThresh) ? 1.0 : 0.0;
     }
 
-    pica_color_out = vec4(edgeH, edgeV, 0.0, 0.0);
+    vec2 edges = vec2(edgeH, edgeV);
+    if (dot(edges, vec2(1.0)) == 0.0) {
+        discard;
+    }
+    pica_color_out = vec4(edges, 0.0, 0.0);
 }

@@ -257,6 +257,9 @@ void PicaTargets::SetDocked(bool docked) {
                 ++it;
             }
         }
+        if (mSmaa.Allocated() && mSmaa.HwCompressed != mCompressionActive) {
+            DestroySmaa(true);
+        }
         RebuildColorAddressFilter();
         Log("targets: dock state %s -> fb compression %s (top-screen targets only)",
             mDocked ? "docked" : "handheld",
@@ -310,6 +313,9 @@ bool PicaTargets::SetMsaaSamples(uint8_t samples) {
         } else {
             ++it;
         }
+    }
+    if (compressionChanged && mSmaa.Allocated() && mSmaa.HwCompressed != mCompressionActive) {
+        DestroySmaa(true);
     }
     if (retiredAny) {
         RebuildColorAddressFilter();
@@ -1128,6 +1134,9 @@ void PicaTargets::BeginFrame(uint64_t frame) {
                 ++it;
             }
         }
+        if (mSmaa.Allocated() && mSmaa.HwCompressed != mCompressionActive) {
+            DestroySmaa(true);
+        }
         RebuildColorAddressFilter();
         Log("targets: fb compression %s (top-screen targets made again)",
             FbCompressionReason(mCompressionActive, mCompressionMode, mDocked, mMsaaSamples));
@@ -1569,12 +1578,18 @@ void PicaTargets::DestroySmaa(bool retire) noexcept {
         if (mSmaa.WeightsMemory != nullptr || mSmaa.WeightsSlot < PicaResources::kMaxImages) {
             mRetired.push_back({{mSmaa.WeightsMemory, {}}, mSmaa.WeightsSlot, mFrame});
         }
+        if (mSmaa.StencilMemory != nullptr) {
+            mRetired.push_back({{mSmaa.StencilMemory, {}}, PicaResources::kMaxImages, mFrame});
+        }
     } else {
         if (mSmaa.EdgesMemory != nullptr) {
             Device::DestroyBlock(mSmaa.EdgesMemory);
         }
         if (mSmaa.WeightsMemory != nullptr) {
             Device::DestroyBlock(mSmaa.WeightsMemory);
+        }
+        if (mSmaa.StencilMemory != nullptr) {
+            Device::DestroyBlock(mSmaa.StencilMemory);
         }
         if (mResources != nullptr) {
             mResources->FreeImageSlot(mSmaa.EdgesSlot);
@@ -1585,9 +1600,11 @@ void PicaTargets::DestroySmaa(bool retire) noexcept {
     mSmaa.EdgesSlot = PicaResources::kMaxImages;
     mSmaa.WeightsMemory = nullptr;
     mSmaa.WeightsSlot = PicaResources::kMaxImages;
+    mSmaa.StencilMemory = nullptr;
     ReleasePicaGroupBytes(mStats.LiveTargetBytes, mSmaa.Bytes);
     mSmaa.Width = 0U;
     mSmaa.Height = 0U;
+    mSmaa.HwCompressed = false;
 }
 
 void PicaTargets::ReleaseSmaaIfAllocated() noexcept {
@@ -1600,19 +1617,32 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
     if (mDevice == nullptr || mResources == nullptr || width == 0U || height == 0U) {
         return false;
     }
-    if (mSmaa.Ready(width, height)) {
+    const bool useHwCompression = ResolveDeko3dSurfaceHwCompression(
+        mCompressionMode, mDocked, PicaAbCycle::Toggled(PicaAbCycle::kFbCompression),
+        Deko3dImageSurfaceRole::TopScreenDedicatedTarget, mMsaaSamples);
+    if (mSmaa.Ready(width, height, useHwCompression)) {
         return true;
     }
     DestroySmaa(true);
-    // Keep both SMAA working surfaces strictly uncompressed (kDefaultRenderFlags)
-    // and cleared on creation for Tegra X1 Maxwell cross-pass ROP -> TEX safety.
+    // Dedicated-DkMemBlock SMAA working surfaces enable Maxwell lossless CBC
+    // compression when FB compression is active (RGBA8 Weights -> C32_2CRA,
+    // S8 Stencil -> S8_2S, RG8 Edges falls back safely to Generic_16BX2 in
+    // libdeko3d), matching top-screen Color/FxaaAlt/Depth invariants.
+    const uint32_t colorFlags =
+        kDefaultRenderFlags | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
+    const uint32_t stencilFlags =
+        DkImageFlags_UsageRender | (useHwCompression ? static_cast<uint32_t>(DkImageFlags_HwCompression) : 0U);
     ImagePlacement edgesPlacement{
-        MakeLayout(mDevice->Handle(), DkImageFormat_RG8_Unorm, kDefaultRenderFlags, width, height)};
+        MakeLayout(mDevice->Handle(), DkImageFormat_RG8_Unorm, colorFlags, width, height)};
     ImagePlacement weightsPlacement{
-        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, kDefaultRenderFlags, width, height)};
+        MakeLayout(mDevice->Handle(), DkImageFormat_RGBA8_Unorm, colorFlags, width, height)};
+    ImagePlacement stencilPlacement{
+        MakeLayout(mDevice->Handle(), DkImageFormat_S8, stencilFlags, width, height)};
     uint64_t edgesBytes = 0U;
     uint64_t weightsBytes = 0U;
-    if (!Place({&edgesPlacement}, edgesBytes) || !Place({&weightsPlacement}, weightsBytes)) {
+    uint64_t stencilBytes = 0U;
+    if (!Place({&edgesPlacement}, edgesBytes) || !Place({&weightsPlacement}, weightsBytes) ||
+        !Place({&stencilPlacement}, stencilBytes)) {
         (void)mStats.RecordOomFailure();
         return false;
     }
@@ -1628,12 +1658,20 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
             ? mDevice->MakeBlock(static_cast<uint32_t>(weightsBytes),
                                  DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "smaa weights")
             : nullptr;
-    if (edgesMem == nullptr || weightsMem == nullptr) {
+    DkMemBlock stencilMem =
+        (weightsMem != nullptr)
+            ? mDevice->MakeBlock(static_cast<uint32_t>(stencilBytes),
+                                 DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "smaa stencil")
+            : nullptr;
+    if (edgesMem == nullptr || weightsMem == nullptr || stencilMem == nullptr) {
         if (edgesMem != nullptr) {
             Device::DestroyBlock(edgesMem);
         }
         if (weightsMem != nullptr) {
             Device::DestroyBlock(weightsMem);
+        }
+        if (stencilMem != nullptr) {
+            Device::DestroyBlock(stencilMem);
         }
         mResources->FreeImageSlot(edgesSlot);
         mResources->FreeImageSlot(weightsSlot);
@@ -1654,28 +1692,36 @@ bool PicaTargets::EnsureSmaa(uint32_t width, uint32_t height) {
     dkImageViewDefaults(&mSmaa.WeightsView, &mSmaa.WeightsImage);
     mResources->WriteImageDescriptor(weightsSlot, mSmaa.WeightsImage);
 
+    mSmaa.StencilMemory = stencilMem;
+    dkImageInitialize(&mSmaa.StencilImage, &stencilPlacement.Layout, stencilMem, stencilPlacement.Offset);
+    dkImageViewDefaults(&mSmaa.StencilView, &mSmaa.StencilImage);
+
     mSmaa.Width = width;
     mSmaa.Height = height;
+    mSmaa.HwCompressed = useHwCompression;
     if (DkCmdBuf cmd = mDevice->Cmd(); cmd != nullptr) {
         BindTargetMsaaState(cmd, 1U);
         const DkScissor scissor = {0, 0, width, height};
         dkCmdBufSetScissors(cmd, 0, &scissor, 1);
         const DkImageView* edgesRt[] = {&mSmaa.EdgesView};
-        dkCmdBufBindRenderTargets(cmd, edgesRt, 1, nullptr);
+        dkCmdBufBindRenderTargets(cmd, edgesRt, 1, &mSmaa.StencilView);
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
+        dkCmdBufClearDepthStencil(cmd, false, 1.0F, 0xFF, 0);
         const DkImageView* weightsRt[] = {&mSmaa.WeightsView};
         dkCmdBufBindRenderTargets(cmd, weightsRt, 1, nullptr);
         dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0F, 0.0F, 0.0F, 0.0F);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
         dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
         dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors);
+                        DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache | DkInvalidateFlags_Descriptors |
+                            (mDevice->ZcullEnabled() ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U));
         mDevice->ClearRenderTargetDirty();
         mDevice->ClearCompressedTargetDirty();
     }
-    const uint64_t totalBytes = edgesBytes + weightsBytes;
+    const uint64_t totalBytes = edgesBytes + weightsBytes + stencilBytes;
     CommitPicaGroupBytes(mStats.LiveTargetBytes, mStats.PeakLiveTargetBytes, mSmaa.Bytes, totalBytes);
-    Log("targets: smaa %ux%u RG8+RGBA8 (%llu KiB)", width, height,
+    Log("targets: smaa %ux%u RG8+RGBA8+S8%s (%llu KiB)", width, height,
+        useHwCompression ? " (cbc)" : "",
         static_cast<unsigned long long>(mSmaa.Bytes >> 10));
     return true;
 }

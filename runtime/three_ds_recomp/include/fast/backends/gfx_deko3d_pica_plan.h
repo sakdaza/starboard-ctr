@@ -2362,12 +2362,16 @@ struct PicaRopAlphaTestPlan {
 
 // Plans Maxwell fixed-function ROP alpha testing for read-only-Z/S draws whose
 // fragment shader omitted `discard;` in favor of `early_fragment_tests`.
-// When shaderHasNoDiscard is false (e.g. depth/stencil-writing cutout, legacy
-// v7/v8 shader, or uber fallback), leaves ROP alpha test to alphaZeroDrop only.
+// When alphaAlwaysPass is true, PICA alpha test is provably always-pass so ROP
+// alpha testing stays disabled (DkCompareOp_Always, unless alphaZeroDrop wants
+// Greater(0)). When shaderHasNoDiscard is false (e.g. depth/stencil-writing
+// cutout, legacy v7/v8 shader, or uber fallback), leaves ROP alpha test to
+// alphaZeroDrop only.
 [[nodiscard]] inline PicaRopAlphaTestPlan PlanPicaRopAlphaTest(
     bool shaderHasNoDiscard, bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare,
     uint8_t alphaReference, bool depthWriteEnabled, bool stencilWrites, uint8_t fragmentOperationMode,
-    bool alphaZeroDropActive, bool postModifiesAlpha = false, bool glyphOutlineActive = false) noexcept {
+    bool alphaZeroDropActive, bool postModifiesAlpha = false, bool glyphOutlineActive = false,
+    bool alphaAlwaysPass = false) noexcept {
     using C = Renderer3ds::PicaCompareFunction;
     const auto fallbackAlphaZero = [&]() noexcept -> PicaRopAlphaTestPlan {
         if (alphaZeroDropActive) {
@@ -2375,6 +2379,9 @@ struct PicaRopAlphaTestPlan {
         }
         return {false, 8U /* DkCompareOp_Always */, 0.0F};
     };
+    if (alphaAlwaysPass) {
+        return fallbackAlphaZero();
+    }
     if (!shaderHasNoDiscard || !alphaTestEnabled || depthWriteEnabled || stencilWrites ||
         fragmentOperationMode != 0U || postModifiesAlpha || glyphOutlineActive) {
         return fallbackAlphaZero();
@@ -2463,46 +2470,61 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited: cap steady-state mid-frame submits to 4 early
-// kickoffs (at ~64, 128, 192, 256 draws) so heavy 250-450 draw 3D scenes keep
-// Maxwell GM20B fed continuously while the render thread records the rest of
-// the frame, eliminating multi-millisecond GPU idle bubbles between the first
-// part and the final EndFrame/SubmitTail flush. 4 early parts use only 8 of
-// Device::kMaxGpuMarks (64) timestamp marks, leaving ample headroom.
+// Parts per frame are limited: keep 1 initial early kickoff (at ~64 draws) so
+// the GPU wakes promptly at frame start, and suppress redundant subsequent
+// mid-scene SubmitScenePart WFI drains (each Device::Submit emits an
+// unconditional DkBarrier_Full(0U) WFI before dkQueueFlush) unless command
+// memory is genuinely getting tight.
 // During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
-// 70+ textures and growing a single open command list past >= 192 KiB), a
-// command-memory pressure safety valve allows up to
-// kEarlySubmitSafetyMaxPartsPerFrame (12) emergency flushes so GPFIFO /
-// nvGpuChannelKickoff never overflows. Even when deko3d_early_submit=0 disables
-// steady-state early submit, an emergency flush still fires every
-// kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold room loads.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 4U;
+// 70+ textures and growing a single open command list past >= 192 KiB or filling
+// > 75% of the frame's 1 MiB command slice), a command-memory pressure safety
+// valve allows up to kEarlySubmitSafetyMaxPartsPerFrame (12) emergency flushes
+// so GPFIFO / nvGpuChannelKickoff never overflows. Even when
+// deko3d_early_submit=0 disables steady-state early submit, an emergency flush
+// still fires every kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold
+// room loads.
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
 constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
 constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
+constexpr uint32_t kEarlySubmitCommandSliceBytes = 1U << 20;
+constexpr uint32_t kEarlySubmitSlicePressureNumerator = 3U;
+constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
+
+[[nodiscard]] constexpr bool IsEarlySubmitSliceSpaceTight(
+    uint32_t commandSliceUsedBytes,
+    uint32_t commandSliceTotalBytes = kEarlySubmitCommandSliceBytes) noexcept {
+    if (commandSliceTotalBytes == 0U) {
+        return false;
+    }
+    return static_cast<uint64_t>(commandSliceUsedBytes) * kEarlySubmitSlicePressureDenominator >
+           static_cast<uint64_t>(commandSliceTotalBytes) * kEarlySubmitSlicePressureNumerator;
+}
 
 [[nodiscard]] constexpr bool IsEarlySubmitCommandPressureHigh(
-    uint32_t commandChunksSinceSubmit, uint32_t perPart, uint32_t drawsSincePart) noexcept {
+    uint32_t commandChunksSinceSubmit, uint32_t perPart, uint32_t drawsSincePart,
+    uint32_t commandSliceUsedBytes = 0U,
+    uint32_t commandSliceTotalBytes = kEarlySubmitCommandSliceBytes) noexcept {
     return commandChunksSinceSubmit >= kEarlySubmitPressureChunkThreshold ||
+           IsEarlySubmitSliceSpaceTight(commandSliceUsedBytes, commandSliceTotalBytes) ||
            (perPart == 0U && drawsSincePart >= kEarlySubmitDisabledEmergencyDraws);
 }
 
-// Draws before each early kickoff: returns the configured draw count
-// (default 64) when enabled so the GPU wakes up early regardless of total
-// frame draw count, and 0 when disabled.
+// Draws before the early kickoff: returns the configured draw count (default
+// 64) when enabled so the GPU wakes up promptly at start of frame, and 0 when
+// disabled.
 [[nodiscard]] constexpr uint32_t EarlySubmitPartDraws(uint32_t configured,
                                                       [[maybe_unused]] uint32_t previousFrameDraws) noexcept {
     return configured;
 }
 
 // Decides whether to submit the current partial scene to the GPU. Steady-state
-// fires up to kEarlySubmitMaxPartsPerFrame (4) times per frame every `perPart`
-// (~64) draws so the GPU stays fed continuously, skipping a kickoff when a
-// similarly sized previous frame ended within `perPart / 2` draws so short or
-// trailing partial frames go in the final flush. When `commandPressureHigh` is
-// true (>= kEarlySubmitPressureChunkThreshold chunks accumulated in one open
-// command list) or when early submit is disabled (`perPart == 0U`) and
-// `drawsSincePart` reaches `kEarlySubmitDisabledEmergencyDraws` (256), allows
+// fires at most once per frame (kEarlySubmitMaxPartsPerFrame == 1) at `perPart`
+// (~64) draws to wake the GPU promptly without paying redundant mid-scene
+// DkBarrier_Full WFI drains, skipping that kickoff when a similarly sized
+// previous frame ended within `perPart / 2` draws so short frames go in one
+// final flush. When `commandPressureHigh` is true (>= 3 open command chunks,
+// > 75% command slice used, or perPart == 0 with >= 256 draws), allows
 // emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
@@ -4313,7 +4335,8 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
     if (hasReplacement) {
         return is1xReplacement;
     }
-    if (isSoftTranslucentVfx && nativeWidth <= 32U && nativeHeight <= 32U) {
+    if (isSoftTranslucentVfx && std::min(nativeWidth, nativeHeight) <= 32U &&
+        std::max(nativeWidth, nativeHeight) <= 64U) {
         return false;
     }
     if (isAlphaTestDissolve && std::min(nativeWidth, nativeHeight) <= 32U) {

@@ -287,6 +287,7 @@ void GfxRenderingAPIDeko3d::Shutdown() {
         ShutdownUi();
         mVertexStages.Clear();
         mFragmentStages.Clear();
+        mNoDiscardFragmentCache.clear();
         mLastProgramCache.Valid = false;
         for (auto& slot : mProgramL1) {
             slot.Valid = false;
@@ -1137,8 +1138,113 @@ bool GfxRenderingAPIDeko3d::IsPlainNoSideEffectFragment(const GfxNativePicaDrawV
            src.find("imageAtomic") == std::string_view::npos;
 }
 
+bool GfxRenderingAPIDeko3d::TryResolveNoDiscardFragment(const GfxNativePicaDrawView& draw, PicaProgram& program) {
+    if (draw.NoDiscardFragmentShaderKey == 0U ||
+        (draw.PrewarmedNoDiscardFragmentDkshKey == 0U && draw.NoDiscardFragmentShaderSource.empty())) {
+        return false;
+    }
+    Renderer3ds::PicaShaderSourceIdentity identity = draw.NoDiscardFragmentShaderSourceIdentity;
+    if (!identity.Available()) {
+        if (draw.NoDiscardFragmentShaderSource.empty()) {
+            return false;
+        }
+        identity = Renderer3ds::IdentifyPicaShaderSource(draw.NoDiscardFragmentShaderSource);
+    }
+    if (const auto found = mNoDiscardFragmentCache.find(identity); found != mNoDiscardFragmentCache.end()) {
+        if (!found->second.Available || found->second.Shader == nullptr) {
+            return false;
+        }
+        program.Fragment = found->second.Shader;
+        program.FragmentUsedBytes = found->second.UsedUniformBytes;
+        program.FragmentStageFlags = found->second.StageFlags;
+        return true;
+    }
+    if (mNoDiscardFragmentCache.size() >= 4096U) {
+        mNoDiscardFragmentCache.clear();
+    }
+    const auto cacheNegative = [&]() -> bool {
+        mNoDiscardFragmentCache.emplace(identity, NoDiscardFragmentCacheEntry{});
+        return false;
+    };
+    const auto cachePositive = [&](const DkShader* shader, size_t usedBytes, uint8_t stageFlags) -> bool {
+        if (shader == nullptr || (stageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U) {
+            return cacheNegative();
+        }
+        mNoDiscardFragmentCache.emplace(identity, NoDiscardFragmentCacheEntry{true, shader, usedBytes, stageFlags});
+        program.Fragment = shader;
+        program.FragmentUsedBytes = usedBytes;
+        program.FragmentStageFlags = stageFlags;
+        return true;
+    };
+
+    // Fast path 1: prewarmed DKSH key from persisted shader_state_map (zero translation).
+    if (draw.PrewarmedNoDiscardFragmentDkshKey != 0U) {
+        if (const DkShader* shader =
+                mShaders.FindReadyKey(Deko3d::ShaderStage::Fragment, draw.PrewarmedNoDiscardFragmentDkshKey)) {
+            const size_t usedBytes = draw.PrewarmedNoDiscardFragmentUsedUniformBytes != 0U
+                                         ? static_cast<size_t>(draw.PrewarmedNoDiscardFragmentUsedUniformBytes)
+                                         : static_cast<size_t>(-1);
+            return cachePositive(shader, usedBytes, draw.PrewarmedNoDiscardFragmentStageFlags);
+        }
+        if (draw.NoDiscardFragmentShaderSource.empty()) {
+            return cacheNegative();
+        }
+    }
+
+    const std::string_view canonical = draw.NoDiscardFragmentShaderSource;
+    if (canonical.empty()) {
+        return cacheNegative();
+    }
+    const uint8_t canonicalStageFlags =
+        Deko3d::ComputeCanonicalShaderStageFlags(Deko3d::ShaderStage::Fragment, canonical);
+    if ((canonicalStageFlags & Deko3d::kShaderStageFlagNoDiscard) == 0U) {
+        return cacheNegative();
+    }
+
+    // Fast path 2: warm stage_meta cache (skips GLSL 4.3 translation on render thread).
+    const uint64_t canonicalMetaHash =
+        identity.Available() ? (identity.Id ^ (identity.SecondaryHash * 0x9E3779B97F4A7C15ULL)) : 0U;
+    if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
+        uint64_t cachedKey = 0U;
+        size_t cachedUsedBytes = 0U;
+        if (mShaders.LookupStageMeta(Deko3d::ShaderStage::Fragment, canonicalMetaHash,
+                                     static_cast<uint32_t>(identity.Size), cachedKey, cachedUsedBytes)) {
+            if (const DkShader* cachedShader = mShaders.FindReadyKey(Deko3d::ShaderStage::Fragment, cachedKey)) {
+                mShaders.RecordShaderStateMap(Deko3d::ShaderStage::Fragment, draw.NoDiscardFragmentShaderKey,
+                                              draw.FragmentShaderDialectFlags, cachedKey, cachedUsedBytes,
+                                              canonicalStageFlags);
+                return cachePositive(cachedShader, cachedUsedBytes, canonicalStageFlags);
+            }
+        }
+    }
+
+    // Cold path: translate canonical GLSL -> OpenGL 4.3 once and probe ready pack/cache ONLY.
+    // Strictly read-only: never invokes UAM compile, never triggers uber fallback.
+    std::string translated;
+    std::string error;
+    if (!Renderer3ds::TranslatePicaShaderToOpenGl43(canonical, translated, &error)) {
+        return cacheNegative();
+    }
+    const uint64_t key = Deko3d::ShaderTextKey(Deko3d::ShaderStage::Fragment, translated);
+    const DkShader* shader = mShaders.FindReadyKey(Deko3d::ShaderStage::Fragment, key);
+    if (shader == nullptr) {
+        return cacheNegative();
+    }
+    const size_t usedBytes = (canonicalStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U
+                                 ? PicaGlUniformTrim::FragmentUsedBytesCompact(translated)
+                                 : PicaGlUniformTrim::FragmentUsedBytes(translated);
+    if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
+        mShaders.RecordStageMeta(Deko3d::ShaderStage::Fragment, canonicalMetaHash,
+                                 static_cast<uint32_t>(identity.Size), key, usedBytes);
+    }
+    mShaders.RecordShaderStateMap(Deko3d::ShaderStage::Fragment, draw.NoDiscardFragmentShaderKey,
+                                  draw.FragmentShaderDialectFlags, key, usedBytes, canonicalStageFlags);
+    return cachePositive(shader, usedBytes, canonicalStageFlags);
+}
+
 GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(const GfxNativePicaDrawView& draw,
-                                                                             bool noColorShader) {
+                                                                             bool noColorShader,
+                                                                             bool preferNoDiscard) {
     const ScopedVertexFallbackDksh fallbackDkshScope(draw.FallbackVertexDkshKey,
                                                      draw.FallbackVertexUsedUniformBytes, &draw);
     PicaProgram program;
@@ -1241,6 +1347,14 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     Deko3d::PicaStageEntry<DkShader> specialized;
     bool specializedResolved = false;
     bool blockVertex = mustComplete || mVertexCompile.Mode != Deko3d::VertexCompileMode::Skip;
+    if (preferNoDiscard && draw.NoDiscardFragmentShaderKey != 0U) {
+        PicaProgram noDiscardFrag;
+        if (TryResolveNoDiscardFragment(draw, noDiscardFrag)) {
+            specialized = {noDiscardFrag.Fragment, noDiscardFrag.FragmentUsedBytes, false,
+                           noDiscardFrag.FragmentStageFlags};
+            specializedResolved = true;
+        }
+    }
     // During transitions, black-screen cuts, room loads, and frame 1 after a
     // 0-draw frame, wait synchronously (bounded per frame) for specialized
     // fragment stages so newly entered scenes render at full speed without
@@ -1249,7 +1363,7 @@ GfxRenderingAPIDeko3d::PicaProgram GfxRenderingAPIDeko3d::ResolvePicaProgram(con
     // precompiled parametric uber shader while the specialized stage compiles
     // asynchronously; opt-in "skip" mode checks non-blocking first so a pending
     // fragment does not waste vertex wait budget on a skipped draw.
-    if (!mustComplete && !mShaders.CompileAlwaysBlocks()) {
+    if (!specializedResolved && !mustComplete && !mShaders.CompileAlwaysBlocks()) {
         if (transitionShaderSync) {
             specialized = resolveWithTransitionWait(Deko3d::ShaderStage::Fragment, draw.FragmentShaderSource,
                                                     draw.FragmentShaderSourceIdentity, {}, draw.FragmentShaderKey,
@@ -1466,9 +1580,10 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
             ? (mCounters.PicaFusedSmaaPostPasses - smaaFastPasses)
             : 0U;
     Deko3d::Log("pica census (%s): alpha_zero_drop=%llu(v=%llu) alpha_zero_skipped=%llu(v=%llu) "
+                "alpha_always_pass=%llu(triv=%llu,tex=%llu,v=%llu) alpha_fail_skipped=%llu(v=%llu) "
                 "no_earlyz_alpha=%llu(v=%llu) "
                 "no_earlyz_depth=%llu(v=%llu wbuf=%llu shadow=%llu oor=%llu in_range=%llu) "
-                "depth_bias_folded=%llu zcull_barriers=%llu "
+                "depth_bias_folded=%llu zcull_barriers=%llu clear_quads_promoted=%llu "
                 "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu) "
                 "normquat_gs=%llu",
                 when,
@@ -1476,6 +1591,12 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDropVertices),
                 static_cast<unsigned long long>(mCounters.PicaAlphaZeroSkippedDraws),
                 static_cast<unsigned long long>(mCounters.PicaAlphaZeroSkippedVertices),
+                static_cast<unsigned long long>(mCounters.PicaAlphaAlwaysPassDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaAlwaysPassTrivialDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaAlwaysPassTexDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaAlwaysPassVertices),
+                static_cast<unsigned long long>(mCounters.PicaAlphaTestAlwaysFailSkippedDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaTestAlwaysFailSkippedVertices),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestDraws),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestVertices),
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthDraws),
@@ -1486,6 +1607,7 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthInRangeDraws),
                 static_cast<unsigned long long>(mCounters.PicaDepthBiasFoldedDraws),
                 static_cast<unsigned long long>(mCounters.PicaZcullBarriers),
+                static_cast<unsigned long long>(mCounters.PicaClearQuadsPromoted),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi1Passes),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi2Passes),
                 static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastNoGiPasses),

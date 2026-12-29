@@ -349,6 +349,7 @@ struct PicaAoImage {
 // allocated when SMAA is off, FXAA, or hardware MSAA):
 //   Edges:   RG8_Unorm   (.r = horizontal edge on top border, .g = vertical edge on left border)
 //   Weights: RGBA8_Unorm (.r = wTop, .g = wBot, .b = wLeft, .a = wRight)
+//   Stencil: S8          (early-stencil mask: 1 on edge pixels from Pass 1, 0 elsewhere)
 struct PicaSmaaTargets {
     DkMemBlock EdgesMemory = nullptr;
     DkImage EdgesImage{};
@@ -358,17 +359,26 @@ struct PicaSmaaTargets {
     DkImage WeightsImage{};
     DkImageView WeightsView{};
     uint32_t WeightsSlot = PicaResources::kMaxImages;
+    DkMemBlock StencilMemory = nullptr;
+    DkImage StencilImage{};
+    DkImageView StencilView{};
     uint32_t Width = 0;
     uint32_t Height = 0;
     uint64_t Bytes = 0;
+    bool HwCompressed = false;
 
+    [[nodiscard]] bool Ready(uint32_t width, uint32_t height, bool hwCompressed) const noexcept {
+        return Width == width && Height == height && HwCompressed == hwCompressed &&
+               EdgesMemory != nullptr && WeightsMemory != nullptr && StencilMemory != nullptr &&
+               EdgesSlot < PicaResources::kMaxImages && WeightsSlot < PicaResources::kMaxImages;
+    }
     [[nodiscard]] bool Ready(uint32_t width, uint32_t height) const noexcept {
         return Width == width && Height == height &&
-               EdgesMemory != nullptr && WeightsMemory != nullptr &&
+               EdgesMemory != nullptr && WeightsMemory != nullptr && StencilMemory != nullptr &&
                EdgesSlot < PicaResources::kMaxImages && WeightsSlot < PicaResources::kMaxImages;
     }
     [[nodiscard]] bool Allocated() const noexcept {
-        return EdgesMemory != nullptr || WeightsMemory != nullptr ||
+        return EdgesMemory != nullptr || WeightsMemory != nullptr || StencilMemory != nullptr ||
                EdgesSlot < PicaResources::kMaxImages || WeightsSlot < PicaResources::kMaxImages;
     }
 };

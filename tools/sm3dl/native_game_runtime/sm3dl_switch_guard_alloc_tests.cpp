@@ -3,7 +3,9 @@
 #include "sm3dl_switch_guard_alloc.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -107,8 +109,13 @@ void TestCanary() {
     Require(!ring.Push(10U, evicted) && !ring.Push(20U, evicted), "fill");
     Require(ring.Push(30U, evicted) && evicted == 10U && ring.Count() == 2U, "fifo");
     Require(ring.Push(40U, evicted) && evicted == 20U, "fifo again");
+    uintptr_t popped = 0;
+    Require(ring.Pop(popped) && popped == 30U && ring.Count() == 1U, "pointer ring pop oldest");
+    Require(ring.Pop(popped) && popped == 40U && ring.Count() == 0U, "pointer ring pop next");
+    Require(!ring.Pop(popped) && ring.Count() == 0U, "pointer ring empty pop");
     PointerRing none(nullptr, 0U);
     Require(none.Push(5U, evicted) && evicted == 5U, "zero capacity");
+    Require(!none.Pop(popped), "zero capacity pop");
 }
 
 void TestQuarantine() {
@@ -132,9 +139,73 @@ void TestQuarantine() {
     Require(ring.Find(0x40000U + kBlockBytes) == nullptr, "end is exclusive");
     Require(ring.Find(0x40000U + kBlockBytes - 1U) != nullptr, "last byte is inside");
 
+    // Drain quarantine on exit: FIFO order and Find() clears completely.
+    QuarantineEntry drained;
+    Require(ring.Pop(drained) && drained.Serial == 2U && ring.Count() == 2U, "drain 1");
+    Require(ring.Pop(drained) && drained.Serial == 3U && ring.Count() == 1U, "drain 2");
+    Require(ring.Pop(drained) && drained.Serial == 4U && ring.Count() == 0U, "drain 3");
+    Require(!ring.Pop(drained) && ring.Find(0x40000U) == nullptr, "empty after full drain");
+
     QuarantineRing none(nullptr, 0U);
     Require(none.Push(fourth, evicted) && evicted.Serial == 4U,
             "zero capacity releases the block at once");
+    Require(!none.Pop(drained), "zero capacity pop");
+}
+
+void TestBenchCrashReporting() {
+    char rawPath[kBenchPathCapacity];
+    std::memset(rawPath, 0x5A, sizeof(rawPath));
+    Require(StripSdmcPrefixForRawFs("sdmc:/switch/sm3dl/config/bench_return_nro",
+                                    rawPath, sizeof(rawPath)),
+            "strip sdmc prefix");
+    Require(std::string(rawPath) == "/switch/sm3dl/config/bench_return_nro",
+            "stripped path matches");
+    // Tail bytes beyond NUL must be zeroed for libnx raw FS IPC.
+    Require(rawPath[kBenchPathCapacity - 1U] == '\0', "tail bytes zeroed");
+
+    Require(StripSdmcPrefixForRawFs("/switch/starboard_bench/status.txt",
+                                    rawPath, sizeof(rawPath)) &&
+                std::string(rawPath) == "/switch/starboard_bench/status.txt",
+            "leading slash preserved");
+    Require(!StripSdmcPrefixForRawFs("relative/path", rawPath, sizeof(rawPath)),
+            "relative path rejected");
+    Require(!StripSdmcPrefixForRawFs("sdmc:/too/long", rawPath, 6U),
+            "overflow path rejected");
+
+    char body[256];
+    const size_t written = FormatBenchCrashStatus(
+        body, sizeof(body), "job-42\nignored", "sm3dl",
+        0x0000000012345678ULL, 0x92000047ULL, 0x710004abc0ULL);
+    const std::string expected =
+        "state=crashed\n"
+        "id=job-42 ignored\n"
+        "app=sm3dl\n"
+        "far=0x12345678\n"
+        "esr=0x92000047\n"
+        "pc=0x710004abc0\n";
+    Require(written == expected.size() && std::string(body) == expected,
+            "bench crash status formatting");
+
+    char tiny[20];
+    const size_t tinyWritten = FormatBenchCrashStatus(
+        tiny, sizeof(tiny), "j", "sm3dl", 0U, 0U, 0U);
+    Require(tinyWritten == sizeof(tiny) - 1U && tiny[sizeof(tiny) - 1U] == '\0',
+            "bench crash status truncates safely");
+
+    ResetBenchCrashStateForTest();
+    Require(!BenchCrashStateForTest().Armed, "bench crash starts disarmed");
+    ArmBenchCrashReport("bench-99", "sm3dl",
+                        "sdmc:/switch/sm3dl/config/bench_return_nro",
+                        "sdmc:/switch/sm3dl/config/bench_job_id");
+    const BenchCrashStateSnapshot snap = BenchCrashStateForTest();
+    Require(snap.Armed &&
+                std::string(snap.JobId) == "bench-99" &&
+                std::string(snap.AppSlug) == "sm3dl" &&
+                std::string(snap.ReturnNroPath) == "/switch/sm3dl/config/bench_return_nro" &&
+                std::string(snap.JobIdPath) == "/switch/sm3dl/config/bench_job_id",
+            "bench crash arm caches fixed static buffers");
+    ResetBenchCrashStateForTest();
+    Require(!BenchCrashStateForTest().Armed, "bench crash reset");
 }
 
 } // namespace
@@ -144,6 +215,7 @@ int main() {
     TestLayout();
     TestQuarantine();
     TestCanary();
+    TestBenchCrashReporting();
     std::cout << "sm3dl_switch_guard_alloc_tests: ok\n";
     return 0;
 }

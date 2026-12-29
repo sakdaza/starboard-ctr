@@ -15,6 +15,7 @@
 #include "fast/backends/gfx_pica_raw_texture_copy.h"
 #include "fast/renderer3ds/pica_native_state.h"
 #include "fast/renderer3ds/pica_render_backend.h"
+#include "fast/renderer3ds/pica_vertex_geometry.h"
 #include "fast/sm3dl/pica_uniform_layout.h"
 
 #include <algorithm>
@@ -416,6 +417,390 @@ struct PicaOutputMergerPlan {
                 fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
                 sizeof(combinerBufferColor));
     return IsPicaTevAlphaProvablyZero(program, tevConstants, combinerBufferColor);
+}
+
+// ---- exact conservative alpha-test outcome & opaque-texture Early-Z folding -
+
+enum class PicaAlphaTestOutcome : uint8_t {
+    Dynamic = 0U,
+    AlwaysPass = 1U,
+    AlwaysFail = 2U,
+};
+
+enum class PicaAlphaTestProofKind : uint8_t {
+    None = 0U,
+    Trivial = 1U,      // Proved from compare op + reference alone
+    TevConstant = 2U,  // Proved through TEV constants/buffer without texture opacity
+    TevOpaqueTex = 3U, // Proved through TEV using at least one provably opaque texture unit
+};
+
+struct PicaAlphaTestEvaluation {
+    PicaAlphaTestOutcome Outcome = PicaAlphaTestOutcome::Dynamic;
+    PicaAlphaTestProofKind Proof = PicaAlphaTestProofKind::None;
+    bool UsedOpaqueTexture = false;
+
+    bool operator==(const PicaAlphaTestEvaluation&) const = default;
+};
+
+struct PicaAlphaByteRange {
+    int16_t MinByte = 0;
+    int16_t MaxByte = 255;
+
+    bool operator==(const PicaAlphaByteRange&) const = default;
+};
+
+// True when a sampled texture unit is provably guaranteed to sample alpha == 255
+// for every UV coordinate. Conservative on border wrap (requires border alpha
+// byte == 255) and rejects unsupported wrap modes (matches MapPicaWrap).
+[[nodiscard]] constexpr bool IsPicaSampledTextureAlphaOpaque(
+    bool textureOpaqueAlpha, uint8_t nativeWrapS, uint8_t nativeWrapT,
+    uint32_t borderColor) noexcept {
+    if (!textureOpaqueAlpha) {
+        return false;
+    }
+    const auto wrapSafe = [&](uint8_t wrap) noexcept -> bool {
+        switch (wrap) {
+            case 0U: // ClampToEdge
+            case 2U: // Repeat
+            case 3U: // MirroredRepeat
+            case 6U: // Repeat alias
+            case 7U: // Repeat alias
+                return true;
+            case 1U: // ClampToBorder
+            case 5U: // ClampToBorder alias
+                return ((borderColor >> 24U) & 0xFFU) == 255U;
+            default:
+                return false;
+        }
+    };
+    return wrapSafe(nativeWrapS) && wrapSafe(nativeWrapT);
+}
+
+// Parity with sm3dl_switch_shader_precompile.cpp:3431 and Sm3dlPicaCanUseRopAlphaTest:
+// precompiled shipping shader packs contain the ropAlphaTestHandled=true
+// (early_fragment_tests, no discard) variant for Less/LEqual/Greater/GEqual
+// when FragmentOperationMode == 0 and GlyphOutline == 0.
+[[nodiscard]] constexpr bool CanPicaAlphaTestUsePrecompiledRopVariant(
+    bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare,
+    uint8_t fragmentOperationMode, float glyphOutline) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    if (!alphaTestEnabled || fragmentOperationMode != 0U || glyphOutline > 0.0F) {
+        return false;
+    }
+    return alphaCompare == C::Less || alphaCompare == C::LessOrEqual ||
+           alphaCompare == C::Greater || alphaCompare == C::GreaterOrEqual;
+}
+
+[[nodiscard]] constexpr PicaAlphaTestOutcome ClassifyPicaAlphaRangeCompare(
+    Renderer3ds::PicaCompareFunction alphaCompare, uint8_t alphaReference,
+    PicaAlphaByteRange range) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    const int lo = std::clamp<int>(range.MinByte, 0, 255);
+    const int hi = std::clamp<int>(range.MaxByte, lo, 255);
+    const int ref = static_cast<int>(alphaReference);
+    switch (alphaCompare) {
+        case C::Never:
+            return PicaAlphaTestOutcome::AlwaysFail;
+        case C::Always:
+            return PicaAlphaTestOutcome::AlwaysPass;
+        case C::Equal:
+            if (lo == hi && lo == ref) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (ref < lo || ref > hi) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+        case C::NotEqual:
+            if (ref < lo || ref > hi) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (lo == hi && lo == ref) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+        case C::Less:
+            if (hi < ref) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (lo >= ref) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+        case C::LessOrEqual:
+            if (hi <= ref) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (lo > ref) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+        case C::Greater:
+            if (lo > ref) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (hi <= ref) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+        case C::GreaterOrEqual:
+            if (lo >= ref) {
+                return PicaAlphaTestOutcome::AlwaysPass;
+            }
+            if (hi < ref) {
+                return PicaAlphaTestOutcome::AlwaysFail;
+            }
+            return PicaAlphaTestOutcome::Dynamic;
+    }
+    return PicaAlphaTestOutcome::Dynamic;
+}
+
+// Conservative interval evaluation of the 6 PICA TEV alpha stages in integer
+// byte space [0, 255]. Exact [0, 0] and [255, 255] propagate without slack;
+// intermediate constants and products widen conservatively by +/- 1 LSB so
+// fast-math or truncation rounding can never produce a false proof.
+[[nodiscard]] inline PicaAlphaByteRange EvaluatePicaTevAlphaRange(
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    const std::array<float, 4>& combinerBufferColor,
+    const std::array<bool, 3>& texOpaqueAlpha) noexcept {
+    static constexpr PicaAlphaByteRange kUnknown{0, 255};
+    static constexpr PicaAlphaByteRange kZero{0, 0};
+    static constexpr PicaAlphaByteRange kOpaque{255, 255};
+
+    const auto classifyFloat = [](float v) noexcept -> PicaAlphaByteRange {
+        if (!std::isfinite(v) || v < 0.0F || v > 1.0F) {
+            return kUnknown;
+        }
+        if (v == 0.0F) {
+            return kZero;
+        }
+        if (v == 1.0F) {
+            return kOpaque;
+        }
+        const float scaled = v * 255.0F;
+        const int lo = std::clamp<int>(static_cast<int>(std::floor(scaled)) - 1, 0, 255);
+        const int hi = std::clamp<int>(static_cast<int>(std::ceil(scaled)) + 1, lo, 255);
+        return {static_cast<int16_t>(lo), static_cast<int16_t>(hi)};
+    };
+    const auto invertRange = [](PicaAlphaByteRange r) noexcept -> PicaAlphaByteRange {
+        return {static_cast<int16_t>(255 - r.MaxByte), static_cast<int16_t>(255 - r.MinByte)};
+    };
+    const auto modulateRange = [](PicaAlphaByteRange a, PicaAlphaByteRange b) noexcept -> PicaAlphaByteRange {
+        if (a.MaxByte == 0 || b.MaxByte == 0) {
+            return kZero;
+        }
+        if (a.MinByte == 255 && a.MaxByte == 255) {
+            return b;
+        }
+        if (b.MinByte == 255 && b.MaxByte == 255) {
+            return a;
+        }
+        const int lo = (a.MinByte == 0 || b.MinByte == 0)
+                           ? 0
+                           : std::clamp<int>(
+                                 static_cast<int>((static_cast<int32_t>(a.MinByte) * b.MinByte) / 255) - 1, 0, 255);
+        const int hi = (a.MaxByte == 255 && b.MaxByte == 255)
+                           ? 255
+                           : std::clamp<int>(
+                                 static_cast<int>((static_cast<int32_t>(a.MaxByte) * b.MaxByte + 254) / 255) + 1,
+                                 lo, 255);
+        return {static_cast<int16_t>(lo), static_cast<int16_t>(hi)};
+    };
+    const auto addRange = [](PicaAlphaByteRange a, PicaAlphaByteRange b) noexcept -> PicaAlphaByteRange {
+        const int lo = std::min<int>(255, static_cast<int>(a.MinByte) + b.MinByte);
+        const int hi = std::min<int>(255, static_cast<int>(a.MaxByte) + b.MaxByte);
+        return {static_cast<int16_t>(lo), static_cast<int16_t>(hi)};
+    };
+    const auto addSignedRange = [](PicaAlphaByteRange a, PicaAlphaByteRange b) noexcept -> PicaAlphaByteRange {
+        const int lo = std::clamp<int>(static_cast<int>(a.MinByte) + b.MinByte - 128, 0, 255);
+        const int hi = std::clamp<int>(static_cast<int>(a.MaxByte) + b.MaxByte - 127, lo, 255);
+        return {static_cast<int16_t>(lo), static_cast<int16_t>(hi)};
+    };
+    const auto interpolateRange = [](PicaAlphaByteRange a0, PicaAlphaByteRange a1,
+                                     PicaAlphaByteRange a2) noexcept -> PicaAlphaByteRange {
+        if (a2.MinByte == 0 && a2.MaxByte == 0) {
+            return a1;
+        }
+        if (a2.MinByte == 255 && a2.MaxByte == 255) {
+            return a0;
+        }
+        return {std::min(a0.MinByte, a1.MinByte), std::max(a0.MaxByte, a1.MaxByte)};
+    };
+    const auto subtractRange = [](PicaAlphaByteRange a0, PicaAlphaByteRange a1) noexcept -> PicaAlphaByteRange {
+        const int lo = std::clamp<int>(static_cast<int>(a0.MinByte) - a1.MaxByte, 0, 255);
+        const int hi = std::clamp<int>(static_cast<int>(a0.MaxByte) - a1.MinByte, lo, 255);
+        return {static_cast<int16_t>(lo), static_cast<int16_t>(hi)};
+    };
+
+    std::array<PicaAlphaByteRange, 4> buffer{kZero, kZero, kZero, kZero};
+    std::array<PicaAlphaByteRange, 4> nextBuffer{
+        classifyFloat(combinerBufferColor[0]), classifyFloat(combinerBufferColor[1]),
+        classifyFloat(combinerBufferColor[2]), classifyFloat(combinerBufferColor[3])};
+    PicaAlphaByteRange prevAlpha = kZero;
+
+    for (size_t stage = 0U; stage < program.Stages.size(); ++stage) {
+        const auto& words = program.Stages[stage];
+        const uint32_t colorOp = words[2] & 0xFU;
+        const uint32_t alphaOp = (words[2] >> 16U) & 0xFU;
+
+        if (colorOp == 7U) {
+            // Dot3_RGBA overwrites alpha with the RGB dot product.
+            prevAlpha = kUnknown;
+        } else {
+            uint32_t activeInputs = 0U;
+            switch (alphaOp) {
+                case 0U: activeInputs = 1U; break;
+                case 1U: case 2U: case 3U: case 5U: activeInputs = 2U; break;
+                case 4U: case 8U: case 9U: activeInputs = 3U; break;
+                default: activeInputs = 0U; break;
+            }
+            if (activeInputs == 0U) {
+                prevAlpha = kUnknown;
+            } else {
+                std::array<PicaAlphaByteRange, 3> a{kUnknown, kUnknown, kUnknown};
+                for (uint32_t input = 0U; input < activeInputs; ++input) {
+                    uint32_t src = (words[0] >> (16U + input * 4U)) & 0xFU;
+                    if (stage == 0U && input < 2U && src == 15U) {
+                        src = (words[0] >> 24U) & 0xFU;
+                    }
+                    const uint32_t operand = (words[1] >> (12U + input * 4U)) & 7U;
+                    const size_t channel =
+                        operand < 2U ? 3U : (operand < 4U ? 0U : (operand < 6U ? 1U : 2U));
+                    PicaAlphaByteRange base = kUnknown;
+                    if (src == 14U) {
+                        base = classifyFloat(tevConstants[stage][channel]);
+                    } else if (src == 13U) {
+                        base = buffer[channel];
+                    } else if (src == 15U) {
+                        if (stage == 0U) {
+                            base = kZero;
+                        } else if (channel == 3U) {
+                            base = prevAlpha;
+                        }
+                    } else if (src >= 3U && src <= 5U && channel == 3U) {
+                        if (texOpaqueAlpha[src - 3U]) {
+                            base = kOpaque;
+                        }
+                    }
+                    a[input] = ((operand & 1U) != 0U) ? invertRange(base) : base;
+                }
+
+                PicaAlphaByteRange out = kUnknown;
+                switch (alphaOp) {
+                    case 0U: out = a[0]; break;
+                    case 1U: out = modulateRange(a[0], a[1]); break;
+                    case 2U: out = addRange(a[0], a[1]); break;
+                    case 3U: out = addSignedRange(a[0], a[1]); break;
+                    case 4U: out = interpolateRange(a[0], a[1], a[2]); break;
+                    case 5U: out = subtractRange(a[0], a[1]); break;
+                    case 8U: out = addRange(modulateRange(a[0], a[1]), a[2]); break;
+                    case 9U: out = modulateRange(addRange(a[0], a[1]), a[2]); break;
+                    default: out = kUnknown; break;
+                }
+                const uint32_t alphaScaleBits = (words[3] >> 16U) & 3U;
+                const int alphaScale = (alphaScaleBits < 3U) ? (1 << alphaScaleBits) : 1;
+                if (alphaScale > 1) {
+                    out.MinByte = static_cast<int16_t>(std::min<int>(255, static_cast<int>(out.MinByte) * alphaScale));
+                    out.MaxByte = static_cast<int16_t>(std::min<int>(255, static_cast<int>(out.MaxByte) * alphaScale));
+                }
+                prevAlpha = out;
+            }
+        }
+
+        buffer = nextBuffer;
+        if (stage < 4U) {
+            if ((program.Control[0] & (1U << (8U + stage))) != 0U) {
+                nextBuffer[0] = kUnknown;
+                nextBuffer[1] = kUnknown;
+                nextBuffer[2] = kUnknown;
+            }
+            if ((program.Control[0] & (1U << (12U + stage))) != 0U) {
+                nextBuffer[3] = prevAlpha;
+            }
+        }
+    }
+    return prevAlpha;
+}
+
+[[nodiscard]] inline PicaAlphaTestEvaluation EvaluatePicaAlphaTestOutcome(
+    bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare, uint8_t alphaReference,
+    const Renderer3ds::PicaTevProgram* program,
+    const std::array<std::array<float, 4>, 6>* tevConstants,
+    const std::array<float, 4>* combinerBufferColor,
+    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false}) noexcept {
+    if (!alphaTestEnabled) {
+        return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
+    }
+    const PicaAlphaTestOutcome trivial =
+        ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, PicaAlphaByteRange{0, 255});
+    if (trivial != PicaAlphaTestOutcome::Dynamic) {
+        return {trivial, PicaAlphaTestProofKind::Trivial, false};
+    }
+    if (program == nullptr || tevConstants == nullptr || combinerBufferColor == nullptr) {
+        return {};
+    }
+    const PicaAlphaByteRange range =
+        EvaluatePicaTevAlphaRange(*program, *tevConstants, *combinerBufferColor, texOpaqueAlpha);
+    const PicaAlphaTestOutcome outcome = ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, range);
+    if (outcome == PicaAlphaTestOutcome::Dynamic) {
+        return {};
+    }
+    const bool anyOpaqueTex = texOpaqueAlpha[0] || texOpaqueAlpha[1] || texOpaqueAlpha[2];
+    bool usedTex = false;
+    if (anyOpaqueTex) {
+        const PicaAlphaByteRange noTexRange =
+            EvaluatePicaTevAlphaRange(*program, *tevConstants, *combinerBufferColor, {false, false, false});
+        usedTex = (ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, noTexRange) != outcome);
+    }
+    return {outcome,
+            usedTex ? PicaAlphaTestProofKind::TevOpaqueTex : PicaAlphaTestProofKind::TevConstant,
+            usedTex};
+}
+
+[[nodiscard]] inline PicaAlphaTestEvaluation EvaluatePicaAlphaTestOutcome(
+    bool alphaTestEnabled, Renderer3ds::PicaCompareFunction alphaCompare, uint8_t alphaReference,
+    const Renderer3ds::PicaTevProgram* program, std::span<const uint8_t> fragmentUniformBytes,
+    bool fragmentUniformBytesCompact = false,
+    const std::array<bool, 3>& texOpaqueAlpha = {false, false, false}) noexcept {
+    if (!alphaTestEnabled) {
+        return {PicaAlphaTestOutcome::AlwaysPass, PicaAlphaTestProofKind::Trivial, false};
+    }
+    const PicaAlphaTestOutcome trivial =
+        ClassifyPicaAlphaRangeCompare(alphaCompare, alphaReference, PicaAlphaByteRange{0, 255});
+    if (trivial != PicaAlphaTestOutcome::Dynamic) {
+        return {trivial, PicaAlphaTestProofKind::Trivial, false};
+    }
+    constexpr size_t kMinBytes =
+        Sm3dl::kPicaPackedFragmentCombinerBufferOffset + Sm3dl::kPicaPackedVec4Bytes;
+    if (fragmentUniformBytes.size() < kMinBytes) {
+        return {};
+    }
+    Renderer3ds::PicaTevProgram unpackedTev{};
+    const Renderer3ds::PicaTevProgram* effectiveProgram = program;
+    if (effectiveProgram == nullptr) {
+        constexpr size_t kTevEnd =
+            Sm3dl::kPicaPackedFragmentTevProgramOffset + sizeof(Renderer3ds::PicaTevProgram);
+        if (!fragmentUniformBytesCompact && fragmentUniformBytes.size() >= kTevEnd) {
+            std::memcpy(&unpackedTev,
+                        fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevProgramOffset,
+                        sizeof(unpackedTev));
+            effectiveProgram = &unpackedTev;
+        } else {
+            return {};
+        }
+    }
+    std::array<std::array<float, 4>, 6> tevConstants{};
+    std::array<float, 4> combinerBufferColor{};
+    std::memcpy(tevConstants.data(),
+                fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                sizeof(tevConstants));
+    std::memcpy(combinerBufferColor.data(),
+                fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                sizeof(combinerBufferColor));
+    return EvaluatePicaAlphaTestOutcome(
+        alphaTestEnabled, alphaCompare, alphaReference, effectiveProgram, &tevConstants, &combinerBufferColor,
+        texOpaqueAlpha);
 }
 
 // ---- provably constant-blend no-op skip & constant-identity ROP fold -------
@@ -3832,6 +4217,645 @@ struct PicaTargetFailureAccounting {
 [[nodiscard]] constexpr uint64_t ComputeDeko3dOutOfMemoryEvents(
     uint64_t streamFailures, uint64_t targetOomFailures) noexcept {
     return streamFailures + targetOomFailures;
+}
+
+// ---- fullscreen clear-quad hardware fast-clear & ZCULL reset promotion ------
+
+// Statically proves whether every enabled channel in `colorMask` (R=1, G=2,
+// B=4, A=8) produced by the 6 PICA TEV stages is an exact fragment-independent
+// constant (depends ONLY on Constant, Previous, and PreviousBuffer -- never
+// PrimaryColor, lighting, Texture0..2, or ProcTex). Evaluates the exact RGBA
+// using PICA's 8-bit quantization, clamping, and 1x/2x/4x scale rules.
+[[nodiscard]] inline bool TryEvaluatePicaTevConstantRgba(
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    const std::array<float, 4>& combinerBufferColor, uint8_t colorMask,
+    std::array<float, 4>& outRgba) noexcept {
+    outRgba = {0.0F, 0.0F, 0.0F, 0.0F};
+    const uint8_t mask = static_cast<uint8_t>(colorMask & 0xFU);
+    if (mask == 0U) {
+        return true;
+    }
+    struct KnownScalar {
+        bool Known = false;
+        float Value = 0.0F;
+    };
+    using KnownVec4 = std::array<KnownScalar, 4>;
+    const auto makeConst = [](float v) noexcept -> KnownScalar {
+        if (!std::isfinite(v) || v < 0.0F || v > 1.0F) {
+            return {false, 0.0F};
+        }
+        return {true, v};
+    };
+    const auto round255 = [](float v) noexcept -> float {
+        return std::floor(std::clamp(v, 0.0F, 1.0F) * 255.0F + 0.5F) / 255.0F;
+    };
+    const auto applyColorOp = [](const KnownVec4& src, uint32_t op) noexcept -> std::array<KnownScalar, 3> {
+        std::array<KnownScalar, 3> r{src[0], src[1], src[2]};
+        switch (op & 14U) {
+            case 0U: break;
+            case 2U: r = {src[3], src[3], src[3]}; break;
+            case 4U: r = {src[0], src[0], src[0]}; break;
+            case 8U: r = {src[1], src[1], src[1]}; break;
+            case 12U: r = {src[2], src[2], src[2]}; break;
+            default: return {};
+        }
+        if ((op & 1U) != 0U) {
+            for (auto& c : r) {
+                if (c.Known) {
+                    c.Value = 1.0F - c.Value;
+                }
+            }
+        }
+        return r;
+    };
+    const auto applyAlphaOp = [](const KnownVec4& src, uint32_t op) noexcept -> KnownScalar {
+        const size_t ch = op < 2U ? 3U : (op < 4U ? 0U : (op < 6U ? 1U : 2U));
+        KnownScalar s = src[ch];
+        if ((op & 1U) != 0U && s.Known) {
+            s.Value = 1.0F - s.Value;
+        }
+        return s;
+    };
+    const auto evalScalarOp = [&](uint32_t op, KnownScalar a, KnownScalar b, KnownScalar c) noexcept -> KnownScalar {
+        switch (op) {
+            case 0U:
+                return a.Known ? KnownScalar{true, round255(a.Value)} : KnownScalar{};
+            case 1U:
+                return (a.Known && b.Known) ? KnownScalar{true, round255(a.Value * b.Value)} : KnownScalar{};
+            case 2U:
+                return (a.Known && b.Known) ? KnownScalar{true, round255(a.Value + b.Value)} : KnownScalar{};
+            case 3U:
+                return (a.Known && b.Known) ? KnownScalar{true, round255(a.Value + b.Value - 0.5F)} : KnownScalar{};
+            case 4U:
+                if (c.Known && c.Value == 0.0F && b.Known) {
+                    return {true, round255(b.Value)};
+                }
+                if (c.Known && c.Value == 1.0F && a.Known) {
+                    return {true, round255(a.Value)};
+                }
+                return (a.Known && b.Known && c.Known)
+                           ? KnownScalar{true, round255(b.Value + (a.Value - b.Value) * c.Value)}
+                           : KnownScalar{};
+            case 5U:
+                return (a.Known && b.Known) ? KnownScalar{true, round255(a.Value - b.Value)} : KnownScalar{};
+            case 8U:
+                return (a.Known && b.Known && c.Known)
+                           ? KnownScalar{true, round255(a.Value * b.Value + c.Value)}
+                           : KnownScalar{};
+            case 9U:
+                return (a.Known && b.Known && c.Known)
+                           ? KnownScalar{true, round255(std::min(a.Value + b.Value, 1.0F) * c.Value)}
+                           : KnownScalar{};
+            default:
+                return {};
+        }
+    };
+
+    KnownVec4 buffer{{{true, 0.0F}, {true, 0.0F}, {true, 0.0F}, {true, 0.0F}}};
+    KnownVec4 nextBuffer{{makeConst(combinerBufferColor[0]), makeConst(combinerBufferColor[1]),
+                          makeConst(combinerBufferColor[2]), makeConst(combinerBufferColor[3])}};
+    KnownVec4 previous{{{true, 0.0F}, {true, 0.0F}, {true, 0.0F}, {true, 0.0F}}};
+
+    const auto resolveSource = [&](uint32_t src, size_t stage) noexcept -> KnownVec4 {
+        if (src == 13U) {
+            return buffer;
+        }
+        if (src == 14U) {
+            return {{makeConst(tevConstants[stage][0]), makeConst(tevConstants[stage][1]),
+                     makeConst(tevConstants[stage][2]), makeConst(tevConstants[stage][3])}};
+        }
+        if (src == 15U) {
+            return previous;
+        }
+        return {};
+    };
+
+    for (size_t stage = 0U; stage < program.Stages.size(); ++stage) {
+        const auto& words = program.Stages[stage];
+        const uint32_t colorOp = words[2] & 0xFU;
+        const uint32_t alphaOp = (words[2] >> 16U) & 0xFU;
+        const uint32_t rgbScaleBits = words[3] & 3U;
+        const uint32_t alphaScaleBits = (words[3] >> 16U) & 3U;
+        const float rgbFactor = static_cast<float>(rgbScaleBits < 3U ? (1U << rgbScaleBits) : 1U);
+        const float alphaFactor = static_cast<float>(alphaScaleBits < 3U ? (1U << alphaScaleBits) : 1U);
+
+        std::array<std::array<KnownScalar, 3>, 3> rgbInputs{};
+        std::array<KnownScalar, 3> alphaInputs{};
+        for (uint32_t inp = 0U; inp < 3U; ++inp) {
+            uint32_t rgbSrc = (words[0] >> (inp * 4U)) & 0xFU;
+            uint32_t alphaSrc = (words[0] >> (16U + inp * 4U)) & 0xFU;
+            if (stage == 0U && inp < 2U) {
+                if (rgbSrc == 15U) {
+                    rgbSrc = (words[0] >> 8U) & 0xFU;
+                }
+                if (alphaSrc == 15U) {
+                    alphaSrc = (words[0] >> 24U) & 0xFU;
+                }
+            }
+            rgbInputs[inp] = applyColorOp(resolveSource(rgbSrc, stage), (words[1] >> (inp * 4U)) & 0xFU);
+            alphaInputs[inp] = applyAlphaOp(resolveSource(alphaSrc, stage), (words[1] >> (12U + inp * 4U)) & 7U);
+        }
+
+        KnownVec4 nextPrev{};
+        if (colorOp == 6U || colorOp == 7U) {
+            const bool allKnown = rgbInputs[0][0].Known && rgbInputs[0][1].Known && rgbInputs[0][2].Known &&
+                                  rgbInputs[1][0].Known && rgbInputs[1][1].Known && rgbInputs[1][2].Known;
+            if (allKnown) {
+                float dot = 0.0F;
+                for (size_t c = 0U; c < 3U; ++c) {
+                    dot += (rgbInputs[0][c].Value - 0.5F) * (rgbInputs[1][c].Value - 0.5F);
+                }
+                const float r = round255(dot * 4.0F);
+                for (size_t c = 0U; c < 3U; ++c) {
+                    nextPrev[c] = {true, std::clamp(r * rgbFactor, 0.0F, 1.0F)};
+                }
+                if (colorOp == 7U) {
+                    nextPrev[3] = {true, std::clamp(r * alphaFactor, 0.0F, 1.0F)};
+                }
+            }
+        } else {
+            for (size_t c = 0U; c < 3U; ++c) {
+                const KnownScalar out = evalScalarOp(colorOp, rgbInputs[0][c], rgbInputs[1][c], rgbInputs[2][c]);
+                if (out.Known) {
+                    nextPrev[c] = {true, std::clamp(out.Value * rgbFactor, 0.0F, 1.0F)};
+                }
+            }
+        }
+        if (colorOp != 7U) {
+            const KnownScalar outA = evalScalarOp(alphaOp, alphaInputs[0], alphaInputs[1], alphaInputs[2]);
+            if (outA.Known) {
+                nextPrev[3] = {true, std::clamp(outA.Value * alphaFactor, 0.0F, 1.0F)};
+            }
+        }
+
+        previous = nextPrev;
+        buffer = nextBuffer;
+        if (stage < 4U) {
+            if ((program.Control[0] & (1U << (8U + stage))) != 0U) {
+                nextBuffer[0] = previous[0];
+                nextBuffer[1] = previous[1];
+                nextBuffer[2] = previous[2];
+            }
+            if ((program.Control[0] & (1U << (12U + stage))) != 0U) {
+                nextBuffer[3] = previous[3];
+            }
+        }
+    }
+
+    for (size_t c = 0U; c < 4U; ++c) {
+        if ((mask & (1U << c)) != 0U) {
+            if (!previous[c].Known || !std::isfinite(previous[c].Value)) {
+                return false;
+            }
+            outRgba[c] = previous[c].Value;
+        }
+    }
+    return true;
+}
+
+struct PicaFullscreenClearQuadMatch {
+    bool Matched = false;
+    bool ClearColor = false;
+    uint8_t ColorMask = 0U;
+    std::array<float, 4> ColorRgba{};
+    bool ClearDepth = false;
+    float ClearDepthValue = 1.0F;
+    bool ClearStencil = false;
+    uint8_t StencilMask = 0U;
+    uint8_t StencilValue = 0U;
+
+    bool operator==(const PicaFullscreenClearQuadMatch&) const = default;
+};
+
+// Ultra-conservative detector promoting fullscreen constant-depth / constant-
+// color clear quads (DepthCompare == Always) into hardware fast-clear +
+// ZCULL reset. Falls back to normal draw on ANY ambiguity (fog, blend,
+// dynamic alpha test, partial scissor/viewport, varying Z, textured/lit/
+// vertex-color TEV, stencil compare != Always, unknown vertex transform, or
+// non-convex / partial / culled coverage).
+[[nodiscard]] inline PicaFullscreenClearQuadMatch TryMatchPicaFullscreenClearQuad(
+    const Renderer3ds::PicaDrawView& draw, const PicaOutputMergerPlan& merger,
+    const PicaViewportF& viewport, uint32_t scissorX, uint32_t scissorY,
+    uint32_t scissorWidth, uint32_t scissorHeight,
+    uint32_t targetExtentWidth, uint32_t targetExtentHeight,
+    bool hasDepthTarget, bool anyCopyReference, bool bottomScrimActive,
+    bool cullInvert, PicaAlphaTestOutcome alphaTestOutcome,
+    bool depthBiasEnabled = false) noexcept {
+    using C = Renderer3ds::PicaCompareFunction;
+    using S = Renderer3ds::PicaStencilAction;
+    using T = Renderer3ds::PicaTopology;
+    using namespace Renderer3ds::VertexGeometry;
+
+    PicaFullscreenClearQuadMatch result{};
+    if (!hasDepthTarget || draw.DepthOnly || draw.FragmentOperationMode != 0U ||
+        draw.WBuffering || draw.GlyphOutline > 0.0F || bottomScrimActive ||
+        draw.FogEnabled || draw.FragmentFeatures.FogEnabled || cullInvert ||
+        depthBiasEnabled || targetExtentWidth == 0U || targetExtentHeight == 0U) {
+        return result;
+    }
+    if (!std::isfinite(draw.DepthRange) || !std::isfinite(draw.NearPlane)) {
+        return result;
+    }
+    // Must unconditionally overwrite depth.
+    if (!draw.DepthWriteEnabled || (draw.DepthTestEnabled && draw.DepthCompare != C::Always)) {
+        return result;
+    }
+    // Must not discard any fragment via alpha test.
+    if (draw.AlphaTestEnabled && alphaTestOutcome != PicaAlphaTestOutcome::AlwaysPass) {
+        return result;
+    }
+    // Stencil: allow disabled, read-only Always, or unconditional Keep/Zero/Replace.
+    bool clearStencil = false;
+    uint8_t stencilMask = 0U;
+    uint8_t stencilValue = 0U;
+    if (draw.Stencil.Enabled) {
+        if (draw.Stencil.Compare != C::Always) {
+            return result;
+        }
+        if (draw.Stencil.WriteMask != 0U) {
+            if (draw.Stencil.Pass == S::Zero) {
+                clearStencil = true;
+                stencilMask = draw.Stencil.WriteMask;
+                stencilValue = 0U;
+            } else if (draw.Stencil.Pass == S::Replace) {
+                clearStencil = true;
+                stencilMask = draw.Stencil.WriteMask;
+                stencilValue = draw.Stencil.Reference;
+            } else if (draw.Stencil.Pass != S::Keep) {
+                return result;
+            }
+        }
+    }
+    // Full unclipped viewport and scissor covering the entire active target.
+    if (!(viewport.X <= 0.5F && viewport.Y <= 0.5F &&
+          viewport.X >= -0.5F && viewport.Y >= -0.5F &&
+          viewport.X + viewport.Width >= static_cast<float>(targetExtentWidth) - 0.5F &&
+          viewport.Y + viewport.Height >= static_cast<float>(targetExtentHeight) - 0.5F)) {
+        return result;
+    }
+    if (scissorX != 0U || scissorY != 0U ||
+        scissorWidth < targetExtentWidth || scissorHeight < targetExtentHeight) {
+        return result;
+    }
+    // Output merger: if color writes are enabled, must overwrite with exact constant RGBA.
+    std::array<float, 4> clearColorRgba{};
+    const bool clearColor = (merger.ColorMask != 0U);
+    if (clearColor) {
+        if (merger.BlendEnable || merger.LogicOp != kDekoLogicOpCopy || anyCopyReference) {
+            return result;
+        }
+        constexpr size_t kMinFragBytes =
+            Sm3dl::kPicaPackedFragmentCombinerBufferOffset + Sm3dl::kPicaPackedVec4Bytes;
+        if (draw.FragmentUniformBytes.size() < kMinFragBytes) {
+            return result;
+        }
+        Renderer3ds::PicaTevProgram unpackedTev{};
+        const Renderer3ds::PicaTevProgram* tev = draw.TevProgram;
+        if (tev == nullptr) {
+            constexpr size_t kTevEnd =
+                Sm3dl::kPicaPackedFragmentTevProgramOffset + sizeof(Renderer3ds::PicaTevProgram);
+            if (!draw.FragmentUniformBytesCompact && draw.FragmentUniformBytes.size() >= kTevEnd) {
+                std::memcpy(&unpackedTev,
+                            draw.FragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevProgramOffset,
+                            sizeof(unpackedTev));
+                tev = &unpackedTev;
+            } else {
+                return result;
+            }
+        }
+        std::array<std::array<float, 4>, 6> tevConstants{};
+        std::array<float, 4> combinerBufferColor{};
+        std::memcpy(tevConstants.data(),
+                    draw.FragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                    sizeof(tevConstants));
+        std::memcpy(combinerBufferColor.data(),
+                    draw.FragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                    sizeof(combinerBufferColor));
+        if (!TryEvaluatePicaTevConstantRgba(
+                *tev, tevConstants, combinerBufferColor, merger.ColorMask, clearColorRgba)) {
+            return result;
+        }
+    }
+
+    // Geometry: 1 triangle (3 verts) or 2-triangle quad (4 strip/fan or 6 list verts).
+    if (draw.Topology != T::TriangleList && draw.Topology != T::TriangleStrip &&
+        draw.Topology != T::TriangleFan) {
+        return result;
+    }
+    const size_t indexSize = draw.IndicesAre16Bit ? 2U : 1U;
+    const size_t count =
+        draw.Indexed ? std::min<size_t>(draw.VertexCount, draw.IndexBytes.size() / indexSize)
+                     : draw.VertexCount;
+    const bool validCount =
+        (draw.Topology == T::TriangleList && (count == 3U || count == 6U)) ||
+        ((draw.Topology == T::TriangleStrip || draw.Topology == T::TriangleFan) &&
+         (count == 3U || count == 4U));
+    if (!validCount) {
+        return result;
+    }
+
+    struct NdcPoint {
+        double X = 0.0;
+        double Y = 0.0;
+    };
+    std::array<NdcPoint, 6> ndcPts{};
+    double refPicaNdcZ = 0.0;
+    const auto acceptClipPos = [&](size_t item, double cx, double cy, double cz, double cw) noexcept -> bool {
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(cw) ||
+            !(cw > 1.0e-6)) {
+            return false;
+        }
+        const double x = cx / cw;
+        const double y = cy / cw;
+        double z = cz / cw;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return false;
+        }
+        // Match exact PICA VS depth edge snap (sm3dl_native_pica_shader_gen.cpp:1286-1289).
+        if (z > 0.0 && z < 1.0e-6) {
+            z = 0.0;
+        }
+        if (z < -1.0 && z > -1.00001) {
+            z = -1.0;
+        }
+        if (z < -1.0 - 1.0e-6 || z > 0.0 + 1.0e-6) {
+            return false;
+        }
+        if (item == 0U) {
+            refPicaNdcZ = z;
+        } else if (std::fabs(z - refPicaNdcZ) > 1.0e-5) {
+            return false;
+        }
+        ndcPts[item] = {x, y};
+        return true;
+    };
+
+    if (draw.PreEvaluatedClipPositions.size() == count) {
+        for (size_t item = 0U; item < count; ++item) {
+            const auto& clip = draw.PreEvaluatedClipPositions[item];
+            if (!acceptClipPos(item, clip[0], clip[1], clip[2], clip[3])) {
+                return result;
+            }
+        }
+    } else {
+        const auto& hooks = draw.TemporalVertexProgram.Hooks;
+        const auto* transform = hooks.TransformProgram();
+        if (transform == nullptr) {
+            return result;
+        }
+        if (draw.VertexUniformBytes.size() < Sm3dl::kPicaPackedVertexFloatOffset) {
+            return result;
+        }
+        uint32_t booleanUniforms = 0U;
+        std::memcpy(&booleanUniforms,
+                    draw.VertexUniformBytes.data() + Sm3dl::kPicaPackedVertexBooleanMaskOffset,
+                    sizeof(booleanUniforms));
+        if (const auto* skeleton = hooks.SkeletonProgram();
+            skeleton != nullptr && skeleton->EnableBooleanUniform < 32U &&
+            (booleanUniforms & (1U << skeleton->EnableBooleanUniform)) != 0U) {
+            return result;
+        }
+        const std::span<const uint8_t> floatUniforms =
+            draw.VertexUniformBytes.subspan(Sm3dl::kPicaPackedVertexFloatOffset);
+        Renderer3ds::ShadowMatrix view;
+        Renderer3ds::ShadowMatrix model;
+        std::array<Vec4, 4> projection{};
+        if (!UniformMatrix(floatUniforms, transform->ViewFirstUniform, view) ||
+            !UniformMatrix(floatUniforms, transform->ModelFirstUniform, model) ||
+            floatUniforms.size() <
+                (size_t{transform->ProjectionFirstUniform} + projection.size()) * sizeof(Vec4)) {
+            return result;
+        }
+        for (size_t row = 0U; row < projection.size(); ++row) {
+            std::memcpy(projection[row].data(),
+                        floatUniforms.data() + (transform->ProjectionFirstUniform + row) * sizeof(Vec4),
+                        sizeof(Vec4));
+            if (!std::all_of(projection[row].begin(), projection[row].end(),
+                             [](float value) { return std::isfinite(value); })) {
+                return result;
+            }
+        }
+        const auto attribute = std::find_if(
+            draw.VertexAttributes.begin(), draw.VertexAttributes.end(),
+            [&](const auto& item) { return item.Location == transform->PositionInputRegister; });
+        if (attribute == draw.VertexAttributes.end() ||
+            attribute->ComponentCount < 2U || attribute->ComponentCount > 4U) {
+            return result;
+        }
+        const auto binding = std::find_if(
+            draw.VertexBindings.begin(), draw.VertexBindings.end(),
+            [&](const auto& item) { return item.Binding == attribute->Binding; });
+        if (binding == draw.VertexBindings.end() || binding->PerInstance || binding->ByteStride == 0U) {
+            return result;
+        }
+        const size_t compBytes = (attribute->Format == Renderer3ds::PicaVertexFormat::Float)
+                                     ? 4U
+                                     : ((attribute->Format == Renderer3ds::PicaVertexFormat::SignedShort) ? 2U : 1U);
+        const size_t attrBytes = size_t{attribute->ComponentCount} * compBytes;
+
+        for (size_t item = 0U; item < count; ++item) {
+            uint32_t index = static_cast<uint32_t>(item);
+            if (draw.Indexed) {
+                if (draw.IndicesAre16Bit) {
+                    uint16_t v = 0U;
+                    std::memcpy(&v, draw.IndexBytes.data() + item * 2U, sizeof(v));
+                    index = v;
+                } else {
+                    index = draw.IndexBytes[item];
+                }
+            }
+            const int64_t vertex = int64_t{index} + draw.BaseVertex;
+            const uint64_t offset =
+                static_cast<uint64_t>(vertex) * binding->ByteStride + attribute->ByteOffset;
+            if (vertex < 0 || offset > binding->Bytes.size() || attrBytes > binding->Bytes.size() - offset) {
+                return result;
+            }
+            Vec4 position{0.0F, 0.0F, 0.0F, 1.0F};
+            const uint8_t* ptr = binding->Bytes.data() + offset;
+            for (uint8_t c = 0U; c < attribute->ComponentCount; ++c) {
+                switch (attribute->Format) {
+                    case Renderer3ds::PicaVertexFormat::Float: {
+                        float f = 0.0F;
+                        std::memcpy(&f, ptr + size_t{c} * 4U, sizeof(f));
+                        position[c] = f;
+                        break;
+                    }
+                    case Renderer3ds::PicaVertexFormat::SignedShort: {
+                        int16_t s = 0;
+                        std::memcpy(&s, ptr + size_t{c} * 2U, sizeof(s));
+                        position[c] = static_cast<float>(s);
+                        break;
+                    }
+                    case Renderer3ds::PicaVertexFormat::SignedByte: {
+                        int8_t b = 0;
+                        std::memcpy(&b, ptr + size_t{c}, sizeof(b));
+                        position[c] = static_cast<float>(b);
+                        break;
+                    }
+                    case Renderer3ds::PicaVertexFormat::UnsignedByte: {
+                        position[c] = static_cast<float>(ptr[c]);
+                        break;
+                    }
+                }
+            }
+            if (!std::all_of(position.begin(), position.end(),
+                             [](float value) { return std::isfinite(value); })) {
+                return result;
+            }
+            const auto modelPos = Transform(model, position);
+            const auto eye = Transform(view, {modelPos[0], modelPos[1], modelPos[2], 1.0F});
+            const Vec4 eye4{eye[0], eye[1], eye[2], 1.0F};
+            const auto projRow = [&](size_t which) noexcept -> double {
+                double sum = 0.0;
+                for (size_t col = 0U; col < 4U; ++col) {
+                    sum += double{projection[which][col]} * eye4[col];
+                }
+                return sum;
+            };
+            if (!acceptClipPos(item, projRow(0U), projRow(1U), projRow(2U), projRow(3U))) {
+                return result;
+            }
+        }
+    }
+
+    // Expand primitive into 1 or 2 triangles and reject any culled or degenerate triangle.
+    std::array<std::array<NdcPoint, 3>, 2> tris{};
+    size_t triCount = 0U;
+    if (count == 3U) {
+        tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+        triCount = 1U;
+    } else if (draw.Topology == T::TriangleList) {
+        tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+        tris[1] = {ndcPts[3], ndcPts[4], ndcPts[5]};
+        triCount = 2U;
+    } else if (draw.Topology == T::TriangleStrip) {
+        tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+        tris[1] = {ndcPts[2], ndcPts[1], ndcPts[3]};
+        triCount = 2U;
+    } else {
+        tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+        tris[1] = {ndcPts[0], ndcPts[2], ndcPts[3]};
+        triCount = 2U;
+    }
+
+    const auto cross2d = [](NdcPoint o, NdcPoint a, NdcPoint b) noexcept -> double {
+        return (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
+    };
+    const auto isTriangleKept = [&](const std::array<NdcPoint, 3>& t) noexcept -> bool {
+        const double area2 = cross2d(t[0], t[1], t[2]);
+        if (std::fabs(area2) <= 1.0e-6) {
+            return false;
+        }
+        if (draw.CullMode == Renderer3ds::NativeCullMode::KeepCounterClockwise) {
+            return draw.FramebufferFlipped ? (area2 < 0.0) : (area2 > 0.0);
+        }
+        if (draw.CullMode == Renderer3ds::NativeCullMode::KeepClockwise) {
+            return draw.FramebufferFlipped ? (area2 > 0.0) : (area2 < 0.0);
+        }
+        return true;
+    };
+    for (size_t i = 0U; i < triCount; ++i) {
+        if (!isTriangleKept(tris[i])) {
+            return result;
+        }
+    }
+
+    static constexpr std::array<NdcPoint, 4> kViewportCorners{{
+        {-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0},
+    }};
+    const auto convexPolyCoversViewport = [&](const NdcPoint* poly, size_t n) noexcept -> bool {
+        // Ensure strict CCW orientation and convexity.
+        std::array<NdcPoint, 4> ccw{};
+        for (size_t i = 0U; i < n; ++i) {
+            ccw[i] = poly[i];
+        }
+        if (cross2d(ccw[0], ccw[1], ccw[2]) < 0.0) {
+            std::reverse(ccw.begin(), ccw.begin() + static_cast<std::ptrdiff_t>(n));
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            const NdcPoint a = ccw[i];
+            const NdcPoint b = ccw[(i + 1U) % n];
+            const NdcPoint c = ccw[(i + 2U) % n];
+            if (!(cross2d(a, b, c) > 1.0e-5)) {
+                return false;
+            }
+        }
+        for (const NdcPoint& corner : kViewportCorners) {
+            for (size_t i = 0U; i < n; ++i) {
+                const NdcPoint a = ccw[i];
+                const NdcPoint b = ccw[(i + 1U) % n];
+                const double edgeLen = std::hypot(b.X - a.X, b.Y - a.Y);
+                if (cross2d(a, b, corner) < -1.0e-3 * std::max(1.0, edgeLen)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    bool fullCoverage = false;
+    if (triCount == 1U) {
+        fullCoverage = convexPolyCoversViewport(tris[0].data(), 3U);
+    } else {
+        const auto ptsMatch = [](NdcPoint a, NdcPoint b) noexcept -> bool {
+            return std::fabs(a.X - b.X) <= 1.0e-4 && std::fabs(a.Y - b.Y) <= 1.0e-4;
+        };
+        // Find shared diagonal edge between the two triangles so their union is
+        // guaranteed to be a gap-free convex quad.
+        int sharedA0 = -1;
+        int sharedC0 = -1;
+        int sharedA1 = -1;
+        int sharedC1 = -1;
+        for (int i0 = 0; i0 < 3 && sharedC0 < 0; ++i0) {
+            for (int i1 = 0; i1 < 3; ++i1) {
+                if (ptsMatch(tris[0][static_cast<size_t>(i0)], tris[1][static_cast<size_t>(i1)])) {
+                    if (sharedA0 < 0) {
+                        sharedA0 = i0;
+                        sharedA1 = i1;
+                    } else if (i0 != sharedA0 && i1 != sharedA1) {
+                        sharedC0 = i0;
+                        sharedC1 = i1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (sharedA0 >= 0 && sharedC0 >= 0) {
+            const int opp0 = 3 - sharedA0 - sharedC0;
+            const int opp1 = 3 - sharedA1 - sharedC1;
+            const NdcPoint pA = tris[0][static_cast<size_t>(sharedA0)];
+            const NdcPoint pB = tris[0][static_cast<size_t>(opp0)];
+            const NdcPoint pC = tris[0][static_cast<size_t>(sharedC0)];
+            const NdcPoint pD = tris[1][static_cast<size_t>(opp1)];
+            const double sideB = cross2d(pA, pC, pB);
+            const double sideD = cross2d(pA, pC, pD);
+            if (sideB * sideD < -1.0e-8) {
+                const std::array<NdcPoint, 4> quad{pA, pB, pC, pD};
+                fullCoverage = convexPolyCoversViewport(quad.data(), 4U);
+            }
+        }
+    }
+    if (!fullCoverage) {
+        return result;
+    }
+
+    const float clearDepth =
+        std::clamp(static_cast<float>(refPicaNdcZ) * draw.DepthRange + draw.NearPlane, 0.0F, 1.0F);
+    if (!std::isfinite(clearDepth)) {
+        return result;
+    }
+
+    result.Matched = true;
+    result.ClearColor = clearColor;
+    result.ColorMask = clearColor ? merger.ColorMask : 0U;
+    result.ColorRgba = clearColorRgba;
+    result.ClearDepth = true;
+    result.ClearDepthValue = clearDepth;
+    result.ClearStencil = clearStencil;
+    result.StencilMask = stencilMask;
+    result.StencilValue = stencilValue;
+    return result;
 }
 
 } // namespace Fast::Deko3d

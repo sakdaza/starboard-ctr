@@ -246,9 +246,13 @@ class HandheldClockController {
     static constexpr uint32_t kRatioMeasureSkipFrames = 4U;
     static constexpr uint32_t kRatioMeasureSampleFrames = 20U;
     static constexpr uint32_t kGpuStepUpDrsGraceFrames = 12U;
+    static constexpr uint32_t kRamStepUpDrsGraceFrames = 12U;
     static constexpr uint32_t kPostBlackoutBoostHoldFrames = 45U;
     static constexpr uint32_t kRamStepUpFrames = 6U;
     static constexpr uint32_t kRamDrsStepUpFrames = 10U;
+    static constexpr uint32_t kRamTailLateWindowFrames = 150U;
+    static constexpr uint32_t kRamTailLateStepUpCount = 2U;
+    static constexpr uint32_t kRamInterpDropStepUpFrames = 4U;
     static constexpr uint32_t kRamStepDownFrames = 180U;
     static constexpr uint32_t kRamDrsStepDownFrames = kRamStepDownFrames * 2U;
 
@@ -270,6 +274,7 @@ class HandheldClockController {
     static constexpr double kGpuUtilEmaAlpha = 1.0 / 16.0;
     static constexpr double kRamStepUpFraction = 0.86;
     static constexpr double kRamDrsStepUpMinUtil = 0.80;
+    static constexpr double kRamInterpDropMinUtil = 0.65;
     static constexpr double kRamStepDownFraction = 0.78;
     static constexpr double kRamDrsStepDownFraction = 0.75;
     static constexpr double kRamStepDownBlackoutFraction = 0.82;
@@ -291,6 +296,7 @@ class HandheldClockController {
                                   bool interpDropped = false) noexcept {
         if (docked) {
             mGpuStepUpGraceFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = false;
             mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
@@ -309,6 +315,7 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = true;
             mGpuStepUpGraceFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = opaqueBlackout;
             mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
@@ -323,6 +330,7 @@ class HandheldClockController {
             mGpuTier = 0U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = opaqueBlackout;
             mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
@@ -335,6 +343,7 @@ class HandheldClockController {
             mGpuTier = 1U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = opaqueBlackout;
             mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
@@ -349,6 +358,7 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
             mPrevOpaqueBlackout = opaqueBlackout;
             mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
@@ -393,6 +403,9 @@ class HandheldClockController {
                 ResetPairWindow();
             }
             mGpuStepUpGraceFrames = 0U;
+            if (mRamStepUpGraceFrames > 0U) {
+                --mRamStepUpGraceFrames;
+            }
             mPrevOpaqueBlackout = opaqueBlackout;
             mPostBlackoutBoostHoldFrames = 0U;
             CancelPendingRatioMeasurement();
@@ -402,7 +415,7 @@ class HandheldClockController {
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout);
+                        drsDropped, opaqueBlackout, tailLate, interpDropped);
             return CurrentConfig();
         }
 
@@ -411,6 +424,9 @@ class HandheldClockController {
         mPrevOpaqueBlackout = opaqueBlackout;
         if (mGpuStepUpGraceFrames > 0U) {
             --mGpuStepUpGraceFrames;
+        }
+        if (mRamStepUpGraceFrames > 0U) {
+            --mRamStepUpGraceFrames;
         }
         if (mPostBlackoutBoostHoldFrames > 0U) {
             --mPostBlackoutBoostHoldFrames;
@@ -424,8 +440,8 @@ class HandheldClockController {
                 ResetSmoothedUtil();
                 ResetPairWindow();
             }
-            mRamHighFrames = 0U;
-            mRamDrsHighFrames = 0U;
+            mRamStepUpGraceFrames = 0U;
+            ResetRamStepUpCounters();
             mRamLowFrames = 0U;
         }
 
@@ -447,7 +463,7 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout);
+                            drsDropped, opaqueBlackout, tailLate, interpDropped);
             }
             return CurrentConfig();
         }
@@ -486,7 +502,7 @@ class HandheldClockController {
             }
             if (ramMode == HandheldRamMode::Auto) {
                 StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                            drsDropped, opaqueBlackout);
+                            drsDropped, opaqueBlackout, tailLate, interpDropped);
             }
             return CurrentConfig();
         }
@@ -567,7 +583,7 @@ class HandheldClockController {
         // Auto RAM step-UP (1331 -> 1600): only when ALREADY at 460 MHz GPU.
         if (wasAt460 && ramMode == HandheldRamMode::Auto) {
             StepAutoRam(hasGpuSample, util, peakSample, pairActive, isInterpFrame,
-                        drsDropped, opaqueBlackout);
+                        drsDropped, opaqueBlackout, tailLate, interpDropped);
             if (mRam1600) {
                 mGpuLowFrames = 0U;
                 CancelPendingRatioMeasurement();
@@ -645,6 +661,10 @@ class HandheldClockController {
         return mGpuStepUpGraceFrames;
     }
 
+    [[nodiscard]] uint32_t RamStepUpGraceFramesRemaining() const noexcept {
+        return mRamStepUpGraceFrames;
+    }
+
     [[nodiscard]] uint32_t PostBlackoutBoostHoldFramesRemaining() const noexcept {
         return mPostBlackoutBoostHoldFrames;
     }
@@ -657,6 +677,23 @@ class HandheldClockController {
                                            HandheldGpuMode gpuMode) const noexcept {
         return !docked && gpuMode == HandheldGpuMode::Auto &&
                (mGpuTier < 2U || mGpuStepUpGraceFrames > 0U);
+    }
+
+    // Returns true while handheld Auto GPU or Auto RAM still has unused
+    // official clock headroom (< 460 MHz GPU, < 1600 MHz RAM when GPU is
+    // Auto or 460 MHz, or within either post-step-up timestamp-drain grace
+    // window), so dynamic resolution freezes downward drops until official
+    // handheld clocks escalate first.
+    [[nodiscard]] bool HasClockHeadroom(bool docked,
+                                        HandheldGpuMode gpuMode,
+                                        HandheldRamMode ramMode) const noexcept {
+        if (HasGpuClockHeadroom(docked, gpuMode)) {
+            return true;
+        }
+        return !docked && ramMode == HandheldRamMode::Auto &&
+               (gpuMode == HandheldGpuMode::Auto ||
+                gpuMode == HandheldGpuMode::Mhz460) &&
+               (!mRam1600 || mRamStepUpGraceFrames > 0U);
     }
 
     [[nodiscard]] uint32_t CurrentGpuStepDownHoldFrames() const noexcept {
@@ -680,6 +717,7 @@ class HandheldClockController {
         mRam1600 = false;
         mWarmupRemaining = kWarmupFrames;
         mGpuStepUpGraceFrames = 0U;
+        mRamStepUpGraceFrames = 0U;
         mPrevOpaqueBlackout = false;
         mPostBlackoutBoostHoldFrames = 0U;
         mGpuStepDownHoldFrames = kGpuStepDownFrames;
@@ -705,12 +743,28 @@ class HandheldClockController {
                         kGpuStepDownTargetPostUtil / ExpectedRatioForTier(tier));
     }
 
+    void ResetRamStepUpCounters() noexcept {
+        mRamHighFrames = 0U;
+        mRamDrsHighFrames = 0U;
+        mRamTailLateWindowFrames = 0U;
+        mRamTailLateWindowCount = 0U;
+        mRamInterpDropFrames = 0U;
+    }
+
+    void EngageRam1600() noexcept {
+        mRam1600 = true;
+        mRamStepUpGraceFrames = kRamStepUpDrsGraceFrames;
+        ResetRamStepUpCounters();
+        mRamLowFrames = 0U;
+        ResetSmoothedUtil();
+        ResetPairWindow();
+    }
+
     void ResetCounters() noexcept {
         mGpuHighFrames = 0U;
         mGpuTailLateFrames = 0U;
         mGpuLowFrames = 0U;
-        mRamHighFrames = 0U;
-        mRamDrsHighFrames = 0U;
+        ResetRamStepUpCounters();
         mRamLowFrames = 0U;
     }
 
@@ -810,9 +864,17 @@ class HandheldClockController {
 
     void StepAutoRam(bool hasGpuSample, double util, double peakSample,
                      bool pairActive, bool isInterpFrame,
-                     bool drsDropped, bool opaqueBlackout) noexcept {
+                     bool drsDropped, bool opaqueBlackout,
+                     bool tailLate = false,
+                     bool interpDropped = false) noexcept {
         if (!mRam1600) {
             mRamLowFrames = 0U;
+            if (mRamTailLateWindowCount > 0U) {
+                if (++mRamTailLateWindowFrames >= kRamTailLateWindowFrames) {
+                    mRamTailLateWindowFrames = 0U;
+                    mRamTailLateWindowCount = 0U;
+                }
+            }
             // On pipelined 0-drain frames when GPU timestamps are active
             // (mHasSmoothedUtil == true), missing an observation is NOT load:
             // hold counters without falsely boosting a calm GPU to 1600 MHz.
@@ -827,11 +889,7 @@ class HandheldClockController {
             if (drsDropped && drsRamLoadHigh) {
                 ++mRamDrsHighFrames;
                 if (mRamDrsHighFrames >= kRamDrsStepUpFrames) {
-                    mRam1600 = true;
-                    mRamHighFrames = 0U;
-                    mRamDrsHighFrames = 0U;
-                    ResetSmoothedUtil();
-                    ResetPairWindow();
+                    EngageRam1600();
                     return;
                 }
             } else {
@@ -840,14 +898,35 @@ class HandheldClockController {
             if (hasGpuSample && util > kRamStepUpFraction) {
                 ++mRamHighFrames;
                 if (mRamHighFrames >= kRamStepUpFrames) {
-                    mRam1600 = true;
-                    mRamHighFrames = 0U;
-                    mRamDrsHighFrames = 0U;
-                    ResetSmoothedUtil();
-                    ResetPairWindow();
+                    EngageRam1600();
+                    return;
                 }
             } else if (!(pairActive && isInterpFrame && peakSample > kRamStepUpFraction)) {
                 mRamHighFrames = 0U;
+            }
+            // Escalate RAM to 1600 MHz on sustained GPU-bound interpolation
+            // drops (>= 65% util for 4 frames) so DRS freezeDown never deadlocks
+            // waiting for RAM 1600; pure CPU-bound drops stay at 1331 MHz.
+            if (interpDropped && hasGpuSample && peakSample >= kRamInterpDropMinUtil) {
+                ++mRamInterpDropFrames;
+                if (mRamInterpDropFrames >= kRamInterpDropStepUpFrames) {
+                    EngageRam1600();
+                    return;
+                }
+            } else if (!(interpDropped && !hasGpuSample)) {
+                mRamInterpDropFrames = 0U;
+            }
+            // Escalate RAM to 1600 MHz on sporadic GPU-bound late tails
+            // (>= 80% util, 2 hits within 150 frames) before DRS drops.
+            if (tailLate && hasGpuSample && peakSample >= kRamDrsStepUpMinUtil) {
+                if (mRamTailLateWindowCount == 0U) {
+                    mRamTailLateWindowFrames = 0U;
+                }
+                ++mRamTailLateWindowCount;
+                if (mRamTailLateWindowCount >= kRamTailLateStepUpCount) {
+                    EngageRam1600();
+                    return;
+                }
             }
             return;
         }
@@ -858,11 +937,11 @@ class HandheldClockController {
         // even while drsDropped is true (breaking permanent RAM 1600 <-> DRS
         // deadlock during backoff/hysteresis), OR during an invisible
         // opaqueBlackout curtain under < 82% (never on missing GPU timing).
-        mRamHighFrames = 0U;
-        mRamDrsHighFrames = 0U;
+        ResetRamStepUpCounters();
         if (hasGpuSample && opaqueBlackout &&
             peakSample < kRamStepDownBlackoutFraction) {
             mRam1600 = false;
+            mRamStepUpGraceFrames = 0U;
             mRamLowFrames = 0U;
             mGpuLowFrames = 0U;
             ResetSmoothedUtil();
@@ -885,6 +964,7 @@ class HandheldClockController {
                 drsDropped ? kRamDrsStepDownFrames : kRamStepDownFrames;
             if (mRamLowFrames >= requiredFrames) {
                 mRam1600 = false;
+                mRamStepUpGraceFrames = 0U;
                 mRamLowFrames = 0U;
                 mGpuLowFrames = 0U;
                 ResetSmoothedUtil();
@@ -899,6 +979,7 @@ class HandheldClockController {
     bool mRam1600 = false;
     uint32_t mWarmupRemaining = kWarmupFrames;
     uint32_t mGpuStepUpGraceFrames = 0U;
+    uint32_t mRamStepUpGraceFrames = 0U;
     bool mPrevOpaqueBlackout = false;
     uint32_t mPostBlackoutBoostHoldFrames = 0U;
     uint32_t mGpuHighFrames = 0U;
@@ -906,6 +987,9 @@ class HandheldClockController {
     uint32_t mGpuLowFrames = 0U;
     uint32_t mRamHighFrames = 0U;
     uint32_t mRamDrsHighFrames = 0U;
+    uint32_t mRamTailLateWindowFrames = 0U;
+    uint32_t mRamTailLateWindowCount = 0U;
+    uint32_t mRamInterpDropFrames = 0U;
     uint32_t mRamLowFrames = 0U;
     bool mHasSmoothedUtil = false;
     double mSmoothedUtil = 0.0;
@@ -940,6 +1024,24 @@ class HandheldClockController {
     uint32_t stepUpGraceFrames = 0U) noexcept {
     return !docked && gpuMode == HandheldGpuMode::Auto &&
            (currentGpuTier < 2U || stepUpGraceFrames > 0U);
+}
+
+// Pure constexpr helper matching HandheldClockController::HasClockHeadroom():
+// freezes dynamic resolution down-steps while handheld Auto GPU or Auto RAM
+// still has unused official clock headroom or is within post-step-up grace.
+[[nodiscard]] constexpr bool ShouldFreezeDrsDownForHandheldAutoClocks(
+    bool docked, HandheldGpuMode gpuMode, HandheldRamMode ramMode,
+    uint8_t currentGpuTier, bool ram1600,
+    uint32_t gpuStepUpGraceFrames = 0U,
+    uint32_t ramStepUpGraceFrames = 0U) noexcept {
+    if (ShouldFreezeDrsDownForHandheldAutoClock(docked, gpuMode, currentGpuTier,
+                                                gpuStepUpGraceFrames)) {
+        return true;
+    }
+    return !docked && ramMode == HandheldRamMode::Auto &&
+           (gpuMode == HandheldGpuMode::Auto ||
+            gpuMode == HandheldGpuMode::Mhz460) &&
+           (!ram1600 || ramStepUpGraceFrames > 0U);
 }
 
 struct ApmPerfDispatchRequest {

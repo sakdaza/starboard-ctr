@@ -2,6 +2,7 @@
 #if defined(__SWITCH__)
 #include "gfx_deko3d_pica_resources.h"
 #include "fast/backends/gfx_deko3d_memory_policy.h"
+#include "fast/backends/gfx_deko3d_pica_pipeline.h"
 #include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
 
@@ -4314,13 +4315,23 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                                          bool allowWorldUpscale, bool* multiLevelReplacementOut,
                                          bool isBumpMap, bool isSoftTranslucentVfx,
                                          bool isAlphaTestDissolve,
-                                         int8_t* samplerLodBiasQuartersOut) {
+                                         int8_t* samplerLodBiasQuartersOut,
+                                         bool* opaqueAlphaOut) {
     if (multiLevelReplacementOut != nullptr) {
         *multiLevelReplacementOut = false;
     }
     if (samplerLodBiasQuartersOut != nullptr) {
         *samplerLodBiasQuartersOut = 0;
     }
+    if (opaqueAlphaOut != nullptr) {
+        *opaqueAlphaOut = false;
+    }
+    const auto publishOpaque = [&](bool textureOpaque) noexcept {
+        if (opaqueAlphaOut != nullptr) {
+            *opaqueAlphaOut =
+                IsPicaSampledTextureAlphaOpaque(textureOpaque, view.NativeWrapS, view.NativeWrapT, view.BorderColor);
+        }
+    };
     const DkResHandle fallback = dkMakeTextureHandle(kFallbackColorImage, kNearestSampler);
     const uint64_t contentHash = view.NativeContentHashAvailable ? view.NativeContentHash : HashBytes(view.NativeBytes);
     const uint32_t levels = Sm3dl::PicaTextureMipCount(view.Width, view.Height, view.MaxMipLevel);
@@ -4387,6 +4398,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 if (set.Ways[w].ExtraLastUsedFrame != nullptr) {
                     *set.Ways[w].ExtraLastUsedFrame = mFrame;
                 }
+                publishOpaque(set.Ways[w].OpaqueAlpha);
                 return set.Ways[w].Handle;
             }
         }
@@ -4452,6 +4464,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                     InsertTextureL1(l1Slot, contentHash, key, sfHandle, &replTex, sfLastUsed, sfMultiLevel,
                                     sfMultiLevel ? sfLodBiasQuarters : int8_t{0});
                 }
+                publishOpaque(replTex.OpaqueAlpha);
                 return sfHandle;
             }
         }
@@ -4459,6 +4472,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             InsertTextureL1(l1Slot, contentHash, key, replHandle, &replTex, nullptr, replMultiLevel,
                             replLodBiasQuarters);
         }
+        publishOpaque(replTex.OpaqueAlpha);
         return replHandle;
     };
     auto maybeScaleForceNative = [&](Texture& nativeTex, DkResHandle nativeHandle) -> DkResHandle {
@@ -4488,6 +4502,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 }
                 InsertTextureL1(l1Slot, contentHash, key, sfHandle, &nativeTex, sfLastUsed, sfMultiLevel,
                                 sfMultiLevel ? sfLodBiasQuarters : int8_t{0});
+                publishOpaque(nativeTex.OpaqueAlpha);
                 return sfHandle;
             }
         }
@@ -4504,6 +4519,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             InsertTextureL1(l1Slot, contentHash, key, nativeHandle, &nativeTex, nullptr,
                             nativeBumpMipBoost, nativeBumpMipBoost ? samplerKey.DrsLodBiasQuarters : int8_t{0});
         }
+        publishOpaque(nativeTex.OpaqueAlpha);
         return nativeHandle;
     };
     // The handle of an entry that already holds a pack replacement.
@@ -4979,6 +4995,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (const DkResHandle handle = UploadUpscaledResult(view, upscaledKey, ready, &stored)) {
             if (stored != nullptr) {
                 InsertTextureL1(l1Slot, contentHash, key, handle, stored);
+                publishOpaque(stored->OpaqueAlpha);
             }
             return handle;
         }
@@ -5007,6 +5024,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             if (!(packActive && upscaled.PackPending)) {
                 InsertTextureL1(l1Slot, contentHash, key, handle, &upscaled);
             }
+            publishOpaque(upscaled.OpaqueAlpha);
             return handle;
         }
     }
@@ -5443,6 +5461,22 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             }
         }
     }
+    bool nativeOpaqueAlpha =
+        !Renderer3ds::PicaTextureFormatCarriesAlpha(view.NativeFormat) &&
+        !(ctMatch.Matched && ct.ShouldTransform());
+    if (!nativeOpaqueAlpha) {
+        nativeOpaqueAlpha = true;
+        for (uint32_t level = 0U; level < levels; ++level) {
+            const auto& mip = mips[level];
+            const auto& bytes = decoded->Mips[level];
+            if (bytes.size() < mip.Bytes ||
+                ::Sm3dl::Renderer::Rgba8HasNonOpaqueAlpha(bytes.data(), mip.Width, mip.Height)) {
+                nativeOpaqueAlpha = false;
+                break;
+            }
+        }
+    }
+    texture.OpaqueAlpha = nativeOpaqueAlpha;
     for (uint32_t level = 0U; level < levels; ++level) {
         const auto& mip = mips[level];
         const auto& bytes = decoded->Mips[level];
@@ -5541,6 +5575,7 @@ DkResHandle PicaResources::UploadEtc2(const Renderer3ds::PicaTextureView& view, 
     mDescriptorWritten = true;
     texture.LastUsedFrame = mFrame;
     texture.LastPhysicalAddress = view.PhysicalAddress;
+    texture.OpaqueAlpha = true;
     mTextureBytes += texture.Bytes;
     mStats.TextureBytes = mTextureBytes;
     mStats.TextureUploadBytes += total;
@@ -5773,6 +5808,7 @@ void PicaResources::PreUploadBootReplacements(uint64_t budgetNs, uint64_t budget
         texture.PackSourceId = replacement.SourceId;
         texture.PackHash = replacement.NativeHash;
         texture.ColorTransformMatched = replacement.ColorTransformApplied;
+        texture.OpaqueAlpha = replacement.OpaqueAlpha;
         texture.LastUsedFrame = mFrame;
         mTextureBytes += texture.Bytes;
         mStats.TextureBytes = mTextureBytes;
@@ -6149,6 +6185,7 @@ DkResHandle PicaResources::UploadReplacement(
     }
     auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
     texture.ColorTransformMatched = ctMatch.Matched;
+    texture.OpaqueAlpha = runRenderThreadColorTransform ? false : replacement.OpaqueAlpha;
     if (runRenderThreadColorTransform) {
         auto& prevMip = mColorTransformScratchA;
         auto& nextMip = mColorTransformScratchB;
@@ -6427,6 +6464,18 @@ DkResHandle PicaResources::UploadUpscaledResult(const Renderer3ds::PicaTextureVi
 
     auto* stagingBytesPtr = static_cast<uint8_t*>(stagingCpu);
     texture.ColorTransformMatched = ctMatch.Matched;
+    bool upscaledOpaque = false;
+    if (!applyColorTransform) {
+        if (upscaled.Format == Sm3dl::PicaUiUpscaleFormat::R8Luminance) {
+            upscaledOpaque = true;
+        } else if (upscaled.Format == Sm3dl::PicaUiUpscaleFormat::Rgba8 &&
+                   !Renderer3ds::PicaTextureFormatCarriesAlpha(view.NativeFormat)) {
+            upscaledOpaque =
+                !::Sm3dl::Renderer::Rgba8HasNonOpaqueAlpha(baseSpan.data(), upscaled.Width, upscaled.Height) &&
+                (!useMip1 || !::Sm3dl::Renderer::Rgba8HasNonOpaqueAlpha(upscaled.Mip1Pixels.data(), mip1W, mip1H));
+        }
+    }
+    texture.OpaqueAlpha = upscaledOpaque;
     if (applyColorTransform) {
         std::vector<uint8_t> workBuf(static_cast<size_t>(mip0Bytes));
         if (expandToRgba8) {
@@ -7150,6 +7199,7 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         }
         return false;
     };
+    out.TextureOpaqueAlpha.fill(false);
     out.CachedGeometry = nullptr;
     out.VertexStream = DK_GPU_ADDR_INVALID;
     out.IndexStream = DK_GPU_ADDR_INVALID;
@@ -7251,7 +7301,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                     out.Textures[texture.Slot] = TextureHandle(
                         texture, is2dUi, allowWorldUpscale && !skipZeroWeightScaleForce,
                         &isMultiLevelReplacement, isBumpMap,
-                        isSoftTranslucentVfx, isAlphaTestDissolve, &slotLodBiasQuarters);
+                        isSoftTranslucentVfx, isAlphaTestDissolve, &slotLodBiasQuarters,
+                        &out.TextureOpaqueAlpha[texture.Slot]);
                     if (isMultiLevelReplacement) {
                         multiLevelReplacementMask |= static_cast<uint8_t>(1U << texture.Slot);
                         samplerLodBiasQuarters[texture.Slot] = slotLodBiasQuarters;

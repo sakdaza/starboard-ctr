@@ -4,6 +4,7 @@
 #include "sm3dl_hang_watchdog.h"
 #include "sm3dl_hang_guest_threads.h"
 #include "sm3dl_heap_bin_check.h"
+#include "sm3dl_switch_threads.h"
 
 #include <array>
 #include <cstdint>
@@ -427,6 +428,54 @@ void TestGuestPointerRegisters() {
     Require(HangWatch::SelectGuestPointerRegisters(none, pointers) == 0U, "zero registers select nothing");
 }
 
+void TestLiveWorkerThreadLeakDetector() {
+    using Sm3dlNativeGame::FormatLiveSwitchWorkerThreads;
+    using Sm3dlNativeGame::IsCountedLiveWorkerRecord;
+    using Sm3dlNativeGame::ResolveLiveSwitchWorkerCount;
+    using Sm3dlNativeGame::SwitchLiveWorkerSnapshot;
+    using Sm3dlNativeGame::SwitchThreadRole;
+
+    constexpr uint32_t kMainHandle = 0x1001U;
+    constexpr uint32_t kFlushHandle = 0x2002U;
+    constexpr uint32_t kLeakA = 0x3003U;
+    constexpr uint32_t kLeakB = 0x400aU;
+
+    Require(!IsCountedLiveWorkerRecord(0U, SwitchThreadRole::Service, kMainHandle, kMainHandle),
+            "invalid handle ignored");
+    Require(!IsCountedLiveWorkerRecord(kMainHandle, SwitchThreadRole::Game, kMainHandle, kMainHandle),
+            "main thread ignored");
+    Require(!IsCountedLiveWorkerRecord(kFlushHandle, SwitchThreadRole::Service, kMainHandle,
+                                       kMainHandle, kFlushHandle),
+            "excluded thread ignored");
+    Require(IsCountedLiveWorkerRecord(kLeakA, SwitchThreadRole::Service, kMainHandle, kMainHandle,
+                                      kFlushHandle),
+            "live worker counted");
+
+    // Clean exit: only main thread + optional excluded flush thread alive.
+    const SwitchLiveWorkerSnapshot cleanEntries[] = {
+        {kMainHandle, SwitchThreadRole::Game},
+        {kFlushHandle, SwitchThreadRole::Service},
+    };
+    Require(FormatLiveSwitchWorkerThreads(1U, cleanEntries, 2U, kMainHandle, kMainHandle,
+                                          kFlushHandle)
+                .empty(),
+            "clean exit produces empty leak summary");
+    Require(ResolveLiveSwitchWorkerCount(1U, true, 0U) == 0U,
+            "excluded flush thread subtracts cleanly");
+
+    // Leaked workers: service + render still alive, plus 1 overflow untracked thread.
+    const SwitchLiveWorkerSnapshot leakedEntries[] = {
+        {kMainHandle, SwitchThreadRole::Game},
+        {kFlushHandle, SwitchThreadRole::Service},
+        {kLeakA, SwitchThreadRole::Service},
+        {kLeakB, SwitchThreadRole::Render},
+    };
+    const std::string summary = FormatLiveSwitchWorkerThreads(
+        4U, leakedEntries, 4U, kMainHandle, kMainHandle, kFlushHandle);
+    Require(summary == "count=3 [service:0x3003, render:0x400a] (+1 untracked)",
+            "leak summary lists roles, hex handles, and untracked overflow count");
+}
+
 int main() {
     TestTrackerReportsOnceAndRecovers();
     TestTrackerIgnoresFocusLossAndSuspend();
@@ -439,6 +488,7 @@ int main() {
     TestHeapWalkMatchesMallinfo();
     TestHeapWalkStopsOnCorruption();
     TestHeapWalkFuzz();
+    TestLiveWorkerThreadLeakDetector();
     std::puts("sm3dl_hang_watchdog_tests: ok");
     return 0;
 }

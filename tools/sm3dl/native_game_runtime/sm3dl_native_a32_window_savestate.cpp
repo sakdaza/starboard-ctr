@@ -945,6 +945,7 @@ bool NativeA32WindowSession::LoadState(const std::filesystem::path &path,
     throw;
   }
   ++savestateStats.LoadCount;
+  savestateLoadGeneration.fetch_add(1U, std::memory_order_release);
   savestateStats.LoadBytes += ioResult.FileBytes;
   savestateStats.LoadSeconds += SecondsSince(started);
   savestateStats.ReadSeconds += ioResult.IoSeconds;

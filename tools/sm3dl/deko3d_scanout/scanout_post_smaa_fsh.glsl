@@ -7,8 +7,11 @@
 // - POST_ENABLE_GAMMA:     1 = non-unit pow() gamma inside Grade()
 // - POST_GI_MODE:          0 = GI off, 1 = legacy additive GI only,
 //                          2 = Glamayre multiplicative GI only, 3 = dynamic both
-// - POST_COMPACT_CAS:      1 = compact 4-tap CAS loop + inlined SMAA blend taps
-//                              to keep Maxwell GM20B GPR pressure <= 24
+// - POST_COMPACT_CAS:      1 = unrolled 4-tap back-to-back TLD CAS + inlined SMAA
+//                              blend taps keeping GM20B GPRs <= 28 (100% occupancy)
+// - POST_GRADE_VIB_ONLY:   1 = straight-line clamp + vibrance Grade() fast path
+//                              (selected only when Grade!=0, Exposure==1, Gamma==1,
+//                              Saturation==0, Lift==1)
 #ifndef POST_ENABLE_AO
 #define POST_ENABLE_AO 1
 #endif
@@ -29,6 +32,9 @@
 #endif
 #ifndef POST_COMPACT_CAS
 #define POST_COMPACT_CAS 0
+#endif
+#ifndef POST_GRADE_VIB_ONLY
+#define POST_GRADE_VIB_ONLY 0
 #endif
 
 // Fused SMAA 1x neighborhood blend + 3D remaster post pass for deko3d
@@ -95,6 +101,12 @@ float Luma(vec3 rgb) {
 }
 
 vec3 Grade(vec3 c) {
+#if POST_GRADE_VIB_ONLY
+    c = clamp(c, 0.0, 1.0);
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float luma = Luma(c);
+    return clamp(c + (c - vec3(luma)) * (pica_post1.w * (1.0 - sat)), 0.0, 1.0);
+#else
     c = clamp(c * pica_post1.x, 0.0, 1.0);
 #if POST_ENABLE_GAMMA
     if (pica_post1.y != 1.0) {
@@ -115,6 +127,7 @@ vec3 Grade(vec3 c) {
         c = (c * k) / (vec3(1.0) + (k - 1.0) * c);
     }
     return c;
+#endif
 }
 
 #if POST_ENABLE_LIGHTROOM
@@ -223,16 +236,13 @@ void main() {
         if (maxW <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
             vec3 color0 = rgbaM.rgb;
 #if POST_COMPACT_CAS
-            vec3 rgbMin = color0;
-            vec3 rgbMax = color0;
-            vec3 cSum = vec3(0.0);
-            for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
-                ivec2 ioff = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
-                vec3 cn = texelFetch(pica_scanout, clamp(p + ioff, ivec2(0), ivec2(pica_post10.zw)), 0).rgb;
-                rgbMin = min(rgbMin, cn);
-                rgbMax = max(rgbMax, cn);
-                cSum += cn;
-            }
+            vec3 cN = texelFetch(pica_scanout, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
+            vec3 cS = texelFetch(pica_scanout, ivec2(p.x, min(p.y + 1, maxCoord.y)), 0).rgb;
+            vec3 cW = texelFetch(pica_scanout, ivec2(max(p.x - 1, 0), p.y), 0).rgb;
+            vec3 cE = texelFetch(pica_scanout, ivec2(min(p.x + 1, maxCoord.x), p.y), 0).rgb;
+            vec3 rgbMin = min(min(min(min(color0, cN), cS), cW), cE);
+            vec3 rgbMax = max(max(max(max(color0, cN), cS), cW), cE);
+            vec3 cSum = ((cN + cS) + cW) + cE;
 #else
             ivec2 casMax = ivec2(pica_post10.zw);
             vec3 cN = texelFetch(pica_scanout, clamp(p + ivec2(0, -1), ivec2(0), casMax), 0).rgb;
@@ -299,9 +309,21 @@ void main() {
 
     vec3 color = rgbaM.rgb;
 
+#if POST_GI_MODE == 1 || POST_GI_MODE == 2
+    vec2 bUv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
+    if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
+    vec2 bloomMin = pica_post7.xy - pica_post7.zw;
+    vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
+    vec4 bloom = texture(pica_bloom, bloomUv);
+#endif
+
+#if POST_GRADE_VIB_ONLY
+    color = Grade(color);
+#else
     if (pica_post0.w != 0.0) {
         color = Grade(color);
     }
+#endif
 
 #if POST_ENABLE_AO && POST_ENABLE_DEBUG
     bool debugOverride = false;
@@ -315,11 +337,6 @@ void main() {
 #endif
 #if POST_GI_MODE == 1 || POST_GI_MODE == 2
     {
-        vec2 bUv = (pica_params.y != 0.0) ? pica_uv : vec2(pica_uv.y, pica_uv.x);
-        if (pica_params.x != 0.0) bUv.y = 1.0 - bUv.y;
-        vec2 bloomMin = pica_post7.xy - pica_post7.zw;
-        vec2 bloomUv = clamp(bUv * pica_post7.xy, bloomMin, pica_post7.zw);
-        vec4 bloom = texture(pica_bloom, bloomUv);
         color = clamp(color, 0.0, 1.0);
         float luma = Luma(color);
         float localLuma = clamp(bloom.a, 0.0, 1.0);

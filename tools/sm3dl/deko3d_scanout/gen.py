@@ -83,6 +83,20 @@ def main():
                 "POST_COMPACT_CAS": 1,
             },
         )
+        post_smaa_fast_gi1_vib = compile_stage(
+            args.uam, "frag", HERE / "scanout_post_smaa_fsh.glsl", workdir,
+            out_name="scanout_post_smaa_fast_gi1_vib_fsh",
+            defines={
+                "POST_ENABLE_AO": 0,
+                "POST_ENABLE_DEBUG": 0,
+                "POST_ENABLE_LIGHTROOM": 0,
+                "POST_ENABLE_FAR_CAS": 0,
+                "POST_ENABLE_GAMMA": 0,
+                "POST_GI_MODE": 1,
+                "POST_COMPACT_CAS": 1,
+                "POST_GRADE_VIB_ONLY": 1,
+            },
+        )
         post_smaa_fast_gi2 = compile_stage(
             args.uam, "frag", HERE / "scanout_post_smaa_fsh.glsl", workdir,
             out_name="scanout_post_smaa_fast_gi2_fsh",
@@ -132,6 +146,7 @@ def main():
         "#include <cstdint>",
         "",
         "#define SM3DL_HAS_FUSED_SMAA_POST_PERMUTATIONS 1",
+        "#define SM3DL_HAS_FUSED_SMAA_POST_VIB_ONLY 1",
         "",
         "namespace Fast::Deko3d {",
         array("kScanoutVertexDksh", vsh),
@@ -158,6 +173,7 @@ def main():
         array("kScanoutPostSmaaFragmentDksh", post_smaa),
         array("kScanoutPostSmaaLeanFragmentDksh", post_smaa_lean),
         array("kScanoutPostSmaaFastGi1FragmentDksh", post_smaa_fast_gi1),
+        array("kScanoutPostSmaaFastGi1VibFragmentDksh", post_smaa_fast_gi1_vib),
         array("kScanoutPostSmaaFastGi2FragmentDksh", post_smaa_fast_gi2),
         array("kScanoutPostSmaaFastNoGiFragmentDksh", post_smaa_fast_nogi),
         array("kScanoutPostSmaaNoAoFragmentDksh", post_smaa_no_ao),
@@ -174,7 +190,7 @@ def main():
           f"color resolve {len(color_resolve)} B, ao msaa {len(ao_msaa)} B, "
           f"post msaa {len(post_msaa)} B, post msaa lean {len(post_msaa_lean)} B, resolve grade msaa {len(resolve_grade_msaa)} B, smaa edge {len(smaa_edge)} B, "
           f"smaa weight {len(smaa_weight)} B, smaa blend {len(smaa_blend)} B, post smaa {len(post_smaa)} B, post smaa lean {len(post_smaa_lean)} B, "
-          f"post smaa fast_gi1 {len(post_smaa_fast_gi1)} B, post smaa fast_gi2 {len(post_smaa_fast_gi2)} B, "
+          f"post smaa fast_gi1 {len(post_smaa_fast_gi1)} B, post smaa fast_gi1_vib {len(post_smaa_fast_gi1_vib)} B, post smaa fast_gi2 {len(post_smaa_fast_gi2)} B, "
           f"post smaa fast_nogi {len(post_smaa_fast_nogi)} B, post smaa no_ao {len(post_smaa_no_ao)} B, "
           f"pica normquat align geom {len(pica_normquat_align)} B")
 

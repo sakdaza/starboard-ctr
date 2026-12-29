@@ -769,6 +769,17 @@ private:
   uint32_t autoSaveDrsGraceFrames = 0U;
   bool lastDrsPausedState = false;
   uint32_t pauseResumeDrsGraceFrames = 0U;
+  std::atomic<uint64_t> savestateLoadGeneration{0U};
+  uint64_t lastSavestateLoadGeneration = 0U;
+  uint32_t drsWarmupGraceFrames = Sm3dlNativeGame::kDrsWarmupGraceFrames;
+  uint32_t drsUploadGraceFrames = 0U;
+  uint32_t drsConsecutiveUploadSuppressFrames = 0U;
+  bool drsUploadStatsInitialized = false;
+  uint64_t drsPrevTexturesCreated = 0U;
+  uint64_t drsPrevProgramsLive = 0U;
+  uint64_t drsPrevTextureCreateNs = 0U;
+  uint64_t drsPrevProgramLoadNs = 0U;
+  std::string lastDrsStageName;
   // Presentation cadence (render thread): counters and the locked 30.
   Sm3dlNativeGame::NativeCadenceGovernor cadenceGovernor;
   bool cadenceGovernorConfigured = false;

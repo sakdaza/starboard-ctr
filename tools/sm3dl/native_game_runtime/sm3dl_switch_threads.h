@@ -40,6 +40,12 @@ void BoostSwitchStepPrePreparePriority(uint32_t threadHandle, bool boost) noexce
 // Hang watchdog: handles and roles of the registered threads, without
 // blocking (try_lock; 0 if the registry is busy) and without allocating.
 size_t SnapshotSwitchThreads(uint32_t* handles, SwitchThreadRole* roles, size_t capacity) noexcept;
+// Exit-time leak detector: returns the count of live non-main worker threads
+// created via pthread_create or threadCreate (excluding the main Game thread
+// and any optional excluded thread handle).
+[[nodiscard]] size_t CountLiveSwitchWorkerThreads(uint32_t excludeHandle = 0U) noexcept;
+// Diagnostic summary of any live non-main worker threads (empty when 0).
+[[nodiscard]] std::string DescribeLiveSwitchWorkerThreads(uint32_t excludeHandle = 0U);
 #else
 inline void PlaceSwitchThread(SwitchThreadRole) {}
 inline void NoteSwitchThreadCore() {}
@@ -47,6 +53,95 @@ inline SwitchThreadLayoutConfig ActiveSwitchThreadLayout() { return {}; }
 inline std::string SwitchThreadPerfSummary() { return {}; }
 inline void ApplySwitchPicaPlanAbToggle(bool) {}
 inline void BoostSwitchStepPrePreparePriority(uint32_t, bool) noexcept {}
+[[nodiscard]] inline size_t CountLiveSwitchWorkerThreads(uint32_t = 0U) noexcept { return 0U; }
+[[nodiscard]] inline std::string DescribeLiveSwitchWorkerThreads(uint32_t = 0U) { return {}; }
 #endif
+
+// Pure, host-testable exit-time live-worker filtering & diagnostic formatting.
+struct SwitchLiveWorkerSnapshot {
+    uint32_t ThreadHandle = 0U;
+    SwitchThreadRole Role = SwitchThreadRole::Service;
+};
+
+[[nodiscard]] inline bool IsCountedLiveWorkerRecord(
+    uint32_t handle, SwitchThreadRole role, uint32_t selfHandle,
+    uint32_t mainThreadHandle, uint32_t excludeHandle = 0U) noexcept {
+    if (handle == 0U || handle == selfHandle ||
+        (mainThreadHandle != 0U && handle == mainThreadHandle) ||
+        (excludeHandle != 0U && handle == excludeHandle) ||
+        role == SwitchThreadRole::Game) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline size_t ResolveLiveSwitchWorkerCount(
+    size_t atomicLiveWorkers, bool excludeHandleMatchedRecord,
+    size_t liveRecordCount) noexcept {
+    const size_t adjustedAtomic =
+        (excludeHandleMatchedRecord && atomicLiveWorkers > 0U)
+            ? (atomicLiveWorkers - 1U)
+            : atomicLiveWorkers;
+    return liveRecordCount > adjustedAtomic ? liveRecordCount : adjustedAtomic;
+}
+
+[[nodiscard]] inline std::string FormatLiveSwitchWorkerThreads(
+    size_t atomicLiveWorkers, const SwitchLiveWorkerSnapshot* entries,
+    size_t entryCount, uint32_t selfHandle, uint32_t mainThreadHandle,
+    uint32_t excludeHandle = 0U) {
+    size_t liveRecords = 0U;
+    bool excludeMatched = false;
+    std::string listed;
+    for (size_t i = 0U; entries != nullptr && i < entryCount; ++i) {
+        const auto& e = entries[i];
+        if (e.ThreadHandle == 0U) {
+            continue;
+        }
+        if (excludeHandle != 0U && e.ThreadHandle == excludeHandle &&
+            e.Role != SwitchThreadRole::Game && e.ThreadHandle != selfHandle &&
+            (mainThreadHandle == 0U || e.ThreadHandle != mainThreadHandle)) {
+            excludeMatched = true;
+            continue;
+        }
+        if (!IsCountedLiveWorkerRecord(e.ThreadHandle, e.Role, selfHandle,
+                                       mainThreadHandle, excludeHandle)) {
+            continue;
+        }
+        if (liveRecords != 0U) {
+            listed.append(", ");
+        }
+        listed.append(SwitchThreadRoleName(e.Role));
+        listed.append(":0x");
+        static constexpr char kHex[] = "0123456789abcdef";
+        char digits[8];
+        size_t n = 0U;
+        uint32_t v = e.ThreadHandle;
+        do {
+            digits[n++] = kHex[v & 0xFU];
+            v >>= 4U;
+        } while (v != 0U);
+        while (n != 0U) {
+            listed.push_back(digits[--n]);
+        }
+        ++liveRecords;
+    }
+    const size_t total =
+        ResolveLiveSwitchWorkerCount(atomicLiveWorkers, excludeMatched, liveRecords);
+    if (total == 0U) {
+        return {};
+    }
+    std::string out = "count=" + std::to_string(total);
+    if (!listed.empty()) {
+        out.append(" [");
+        out.append(listed);
+        out.push_back(']');
+    }
+    if (total > liveRecords) {
+        out.append(" (+");
+        out.append(std::to_string(total - liveRecords));
+        out.append(" untracked)");
+    }
+    return out;
+}
 
 } // namespace Sm3dlNativeGame

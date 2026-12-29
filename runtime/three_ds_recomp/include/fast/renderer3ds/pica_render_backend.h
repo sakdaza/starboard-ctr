@@ -61,9 +61,26 @@ struct PicaDrawView {
     // for minimalView backends so lightweight passes (such as the Deko3D
     // normquat-alignment geometry shader) know whether pica_normquat is used.
     bool FragmentLightingEnabled = false;
+    // True when PICA distance fog (mode 5) is active on this draw (and not
+    // suppressed by fog strength 0%). Populated even for minimalView backends.
+    bool FogEnabled = false;
+    // Optional CPU-evaluated PICA clip-space positions (cx, cy, cz, cw) for
+    // tiny DepthCompare=Always clear-quad candidates (3..6 verts), populated
+    // even when TemporalVertexProgram is skipped on native 60 Hz titles.
+    std::span<const std::array<float, 4>> PreEvaluatedClipPositions;
     // True when the vertex shader already canonicalizes pica_normquat into a
     // single hemisphere for this draw. Populated even for minimalView backends.
     bool NormquatCanonicalized = false;
+    // Optional precompiled read-only-Z/S (ropAlphaTestHandled = true,
+    // early_fragment_tests, no discard) fragment variant for depth-writing
+    // alpha-tested draws (Less/LEqual/Greater/GEqual). Bound ready-only when
+    // the backend statically proves the draw's alpha test always passes.
+    uint64_t NoDiscardFragmentShaderKey = 0;
+    std::string_view NoDiscardFragmentShaderSource;
+    PicaShaderSourceIdentity NoDiscardFragmentShaderSourceIdentity;
+    uint64_t PrewarmedNoDiscardFragmentDkshKey = 0;
+    uint32_t PrewarmedNoDiscardFragmentUsedUniformBytes = 0;
+    uint8_t PrewarmedNoDiscardFragmentStageFlags = 0;
     // Optional pre-canonicalization (v6) or normal full vertex shader GLSL used
     // as a zero-wait fallback while a primary vertex shader compiles in the
     // background.

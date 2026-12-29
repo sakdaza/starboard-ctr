@@ -201,6 +201,17 @@ class PointerRing {
         return full;
     }
 
+    // Removes the oldest value into `out`; false when empty.
+    bool Pop(uintptr_t& out) noexcept {
+        if (mCount == 0U) {
+            return false;
+        }
+        out = mEntries[mHead];
+        mHead = (mHead + 1U) % mCapacity;
+        --mCount;
+        return true;
+    }
+
     [[nodiscard]] size_t Count() const noexcept { return mCount; }
 
   private:
@@ -231,6 +242,17 @@ class QuarantineRing {
         mEntries[(mHead + mCount) % mCapacity] = entry;
         ++mCount;
         return full;
+    }
+
+    // Removes the oldest entry into `out`; false when empty.
+    bool Pop(QuarantineEntry& out) noexcept {
+        if (mCount == 0U) {
+            return false;
+        }
+        out = mEntries[mHead];
+        mHead = (mHead + 1U) % mCapacity;
+        --mCount;
+        return true;
     }
 
     // Block whose pages contain `address` (linear search; only in the handler).
@@ -267,6 +289,45 @@ struct Stats {
 void Start() noexcept;
 // Enables, if the file existed (start of the game session, after the boot).
 void Arm() noexcept;
+// Disables new guarded allocations, drains the quarantine, restores Perm_Rw on
+// every quarantined page, and prevents subsequent frees during atexit() from
+// leaving Perm_None holes in nx-hbloader's persistent heap.
+void Shutdown() noexcept;
 [[nodiscard]] Stats CurrentStats() noexcept;
+
+// Zero-malloc bench-mode crash reporting (used by __libnx_exception_handler).
+inline constexpr size_t kBenchPathCapacity = 0x301U;  // >= libnx FS_MAX_PATH
+
+// Copies `path` (stripping a leading "sdmc:" if present) into `out[capacity]`,
+// zero-filling the entire buffer so libnx raw FS IPC never reads past bounds.
+// Returns false if the resulting path does not start with '/' or does not fit.
+[[nodiscard]] bool StripSdmcPrefixForRawFs(const char* path, char* out,
+                                           size_t capacity) noexcept;
+
+// Formats the key=value crash status body into `out` with zero heap allocation:
+//   state=crashed\nid=...\napp=...\nfar=0x...\nesr=0x...\npc=0x...\n
+// Returns the number of bytes written (excluding the NUL terminator).
+[[nodiscard]] size_t FormatBenchCrashStatus(char* out, size_t capacity,
+                                            const char* jobId,
+                                            const char* appSlug,
+                                            uint64_t far, uint64_t esr,
+                                            uint64_t pc) noexcept;
+
+// Caches bench-mode metadata into static fixed-size buffers at startup in main()
+// so __libnx_exception_handler can write state=crashed to status.txt and unlink
+// config/bench_return_nro using raw FsFileSystem IPC without calling malloc.
+void ArmBenchCrashReport(const char* jobId, const char* appSlug,
+                         const char* returnNroPath,
+                         const char* jobIdPath = nullptr) noexcept;
+
+struct BenchCrashStateSnapshot {
+    bool Armed = false;
+    const char* JobId = "";
+    const char* AppSlug = "";
+    const char* ReturnNroPath = "";
+    const char* JobIdPath = "";
+};
+[[nodiscard]] BenchCrashStateSnapshot BenchCrashStateForTest() noexcept;
+void ResetBenchCrashStateForTest() noexcept;
 
 } // namespace Sm3dlNativeGame::GuardAlloc

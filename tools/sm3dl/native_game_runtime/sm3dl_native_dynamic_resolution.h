@@ -119,6 +119,97 @@ struct DynamicResolutionConfig {
 // Default lowest scale: three steps below the configured one (3 -> 2.25).
 inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
 
+// Texture/shader upload burst and cold-start warmup suppression thresholds for
+// dynamic resolution. Catches HD replacement / GPU upscaling bursts even when
+// TexturesCreated delta is 0 (in-place upgrades), while ignoring cheap
+// (< 0.3 ms) dynamic subtile blits during steady gameplay.
+inline constexpr uint64_t kDrsUploadTexCreateMinNs = 1'500'000ULL;
+inline constexpr uint64_t kDrsUploadProgLoadMinNs = 500'000ULL;
+inline constexpr uint32_t kDrsWarmupGraceFrames = 16U;
+inline constexpr uint32_t kDrsUploadGraceFrames = 2U;
+inline constexpr uint32_t kDrsMaxConsecutiveUploadSuppressFrames = 30U;
+
+[[nodiscard]] constexpr bool IsDynamicResolutionUploadBurst(
+    uint64_t texturesNew, uint64_t programsNew, uint64_t textureCreateDeltaNs,
+    uint64_t programLoadDeltaNs, bool shaderCompileActive) noexcept {
+  return shaderCompileActive || texturesNew > 0U || programsNew > 0U ||
+         textureCreateDeltaNs >= kDrsUploadTexCreateMinNs ||
+         programLoadDeltaNs >= kDrsUploadProgLoadMinNs;
+}
+
+// Applies the backend- and pacing-specific dynamic resolution tuning profile.
+// Leaves DynamicResolutionConfig's default struct fields untouched so legacy
+// callers and GL unit tests retain their exact defaults.
+inline void ApplyDynamicResolutionBackendProfile(
+    DynamicResolutionConfig &cfg, bool visualInterpolationEnabled,
+    bool deko3dTiming) noexcept {
+  if (!visualInterpolationEnabled) {
+    if (deko3dTiming) {
+      cfg.HiddenGpuMs = 0.5;
+      cfg.FixedFraction = 0.50;
+      cfg.GpuBoundFraction = 0.65;
+      cfg.DownFraction = 0.93;
+      cfg.UpFraction = 0.88;
+      cfg.DownAfter = 4U;
+      cfg.UpAfter = 45U;
+      cfg.DownSettleSteps = 3U;
+      cfg.EmergencyDownFraction = 1.02;
+      cfg.SevereDownFraction = 1.15;
+      cfg.TailLateImmediateAboveDown = false;
+      cfg.TailLateGpuFloorFraction = 0.92;
+      cfg.TailLateDownCount = 3U;
+      cfg.TailLateHoldUpSteps = 90U;
+    } else {
+      cfg.HiddenGpuMs = 1.5;
+      cfg.FixedFraction = 0.35;
+      cfg.GpuBoundFraction = 0.52;
+      cfg.DownFraction = 0.80;
+      cfg.UpFraction = 0.72;
+      cfg.DownAfter = 2U;
+      cfg.UpAfter = 60U;
+      cfg.DownSettleSteps = 3U;
+      cfg.EmergencyDownFraction = 0.94;
+      cfg.SevereDownFraction = 1.05;
+      cfg.TailLateImmediateAboveDown = true;
+      cfg.TailLateGpuFloorFraction = 0.0;
+      cfg.TailLateDownCount = 2U;
+      cfg.TailLateHoldUpSteps = 180U;
+    }
+  } else {
+    if (deko3dTiming) {
+      cfg.HiddenGpuMs = 0.5;
+      cfg.FixedFraction = 0.50;
+      cfg.GpuBoundFraction = 0.65;
+      cfg.DownFraction = 0.91;
+      cfg.UpFraction = 0.86;
+      cfg.DownAfter = 3U;
+      cfg.UpAfter = 30U;
+      cfg.DownSettleSteps = 3U;
+      cfg.EmergencyDownFraction = 1.00;
+      cfg.SevereDownFraction = 1.12;
+      cfg.TailLateImmediateAboveDown = false;
+      cfg.TailLateGpuFloorFraction = 0.90;
+      cfg.TailLateDownCount = 3U;
+      cfg.TailLateHoldUpSteps = 60U;
+    } else {
+      cfg.HiddenGpuMs = 3.0;
+      cfg.FixedFraction = 0.35;
+      cfg.GpuBoundFraction = 0.65;
+      cfg.DownFraction = 0.82;
+      cfg.UpFraction = 0.74;
+      cfg.DownAfter = 2U;
+      cfg.UpAfter = 60U;
+      cfg.DownSettleSteps = 3U;
+      cfg.EmergencyDownFraction = 0.96;
+      cfg.SevereDownFraction = 1.08;
+      cfg.TailLateImmediateAboveDown = false;
+      cfg.TailLateGpuFloorFraction = 0.0;
+      cfg.TailLateDownCount = 2U;
+      cfg.TailLateHoldUpSteps = 180U;
+    }
+  }
+}
+
 [[nodiscard]] inline bool IsPausedModeMarker(const char *modeMarker) noexcept {
   if (modeMarker == nullptr || modeMarker[0] == '\0')
     return false;
@@ -154,8 +245,10 @@ inline constexpr float kDynamicResolutionDefaultSteps = 3.0F;
     bool fastLoadActive, bool hasStageNameHook, const char *stageName,
     bool activeNonStageScene = false,
     bool pausedOrAutoSaveActive = false,
-    bool non3dOrTransitionActive = false) noexcept {
-  if (fastLoadActive || pausedOrAutoSaveActive || non3dOrTransitionActive)
+    bool non3dOrTransitionActive = false,
+    bool warmupOrUploadBurstActive = false) noexcept {
+  if (fastLoadActive || pausedOrAutoSaveActive || non3dOrTransitionActive ||
+      warmupOrUploadBurstActive)
     return true;
   if (hasStageNameHook && !activeNonStageScene &&
       (stageName == nullptr || stageName[0] == '\0'))

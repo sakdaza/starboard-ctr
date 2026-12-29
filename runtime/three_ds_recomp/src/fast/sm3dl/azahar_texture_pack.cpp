@@ -3126,6 +3126,7 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
                     replacement->UiTexture = false;
                     replacement->ColorTransformApplied = false;
                     replacement->ColorTransformRevision = 0U;
+                    replacement->OpaqueAlpha = (bcFmt == AzaharTexturePixelFormat::Bc1Rgb);
                     replacement->CompactPixels = std::move(cached.BasePixels);
                     replacement->CompactExtraMips = std::move(cached.ExtraMips);
                     replacement->SourcePath = indexed.Path;
@@ -3399,6 +3400,26 @@ std::shared_ptr<const AzaharTextureReplacement> DecodeReplacement(
     replacement->UiTexture = uiTexture;
     replacement->ColorTransformApplied = colorTransformApplied;
     replacement->ColorTransformRevision = colorTransformRevision;
+    bool opaqueAlpha = false;
+    if (pixelFormat == AzaharTexturePixelFormat::R8Luminance) {
+        opaqueAlpha = true;
+    } else if (pixelFormat == AzaharTexturePixelFormat::Rgba8 && pixels != nullptr) {
+        opaqueAlpha = !Rgba8HasNonOpaqueAlpha(pixels->data(), curW, curH);
+        if (opaqueAlpha && extraMips != nullptr) {
+            uint32_t mipW = curW;
+            uint32_t mipH = curH;
+            for (const auto& mip : *extraMips) {
+                mipW = std::max<uint32_t>(1U, mipW >> 1U);
+                mipH = std::max<uint32_t>(1U, mipH >> 1U);
+                const size_t expectedBytes = static_cast<size_t>(mipW) * mipH * 4U;
+                if (mip.size() < expectedBytes || Rgba8HasNonOpaqueAlpha(mip.data(), mipW, mipH)) {
+                    opaqueAlpha = false;
+                    break;
+                }
+            }
+        }
+    }
+    replacement->OpaqueAlpha = opaqueAlpha;
     replacement->Rgba8 = std::move(pixels);
     replacement->ExtraMipsRgba8 = std::move(extraMips);
     replacement->CompactPixels = std::move(compactPixels);

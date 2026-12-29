@@ -197,40 +197,8 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
           StarboardCtr::GetTitleHooks().InitialDockedDrsScale;
     }
     const bool deko3dTiming = Fast::Deko3dRendererSelected();
-    if (!visualInterpolationEnabled) {
-      drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 1.5;
-      // Native 60 Hz titles: Deko3D already times the full scene + scanout tail
-      // (no 3 ms hidden GL swap overhead). Keep healthy 11.5-13.8 ms 1080p60
-      // frames locked at 4.50x (DownFraction=0.90 -> 14.50 ms raw GPU,
-      // TailLateGpuFloorFraction=0.88 -> 14.17 ms) instead of panic-shedding
-      // DRS down to 2.50x (600p).
-      drsConfig.GpuBoundFraction = deko3dTiming ? 0.65 : 0.52;
-      drsConfig.DownFraction = deko3dTiming ? 0.90 : 0.80;
-      drsConfig.UpFraction = deko3dTiming ? 0.82 : 0.72;
-      drsConfig.DownAfter = 2U;
-      drsConfig.DownSettleSteps = 3U;
-      drsConfig.EmergencyDownFraction = 0.94;
-      drsConfig.SevereDownFraction = 1.05;
-      drsConfig.TailLateImmediateAboveDown = true;
-      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.88 : 0.0;
-    } else {
-      // Interpolated 30->60 Hz titles: Deko3D already times the full scene +
-      // scanout tail (no 3 ms hidden GL swap overhead). Match native 60 Hz's
-      // safety margin (DownFraction=0.88 -> ~14.42 ms/frame raw GPU,
-      // UpFraction=0.82 -> ~11.9 ms/frame at 2.75x) so steady 10.5-11.8 ms
-      // stages recover cleanly to full 3.00x (releasing RAM1600 and higher
-      // handheld clocks) while sustained GPU-bound scenes still step down.
-      drsConfig.HiddenGpuMs = deko3dTiming ? 0.5 : 3.0;
-      drsConfig.GpuBoundFraction = 0.65;
-      drsConfig.DownFraction = deko3dTiming ? 0.88 : 0.82;
-      drsConfig.UpFraction = deko3dTiming ? 0.82 : 0.74;
-      drsConfig.DownAfter = 2U;
-      drsConfig.DownSettleSteps = 3U;
-      drsConfig.EmergencyDownFraction = 0.96;
-      drsConfig.SevereDownFraction = 1.08;
-      drsConfig.TailLateImmediateAboveDown = false;
-      drsConfig.TailLateGpuFloorFraction = deko3dTiming ? 0.82 : 0.0;
-    }
+    Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile(
+        drsConfig, visualInterpolationEnabled, deko3dTiming);
     dynamicResolutionOptionEnabled = options.DynamicResolution;
     dynamicResolutionOptionText = options.DynamicResolutionText;
     dynamicResolutionActive = options.DynamicResolution &&
@@ -241,6 +209,9 @@ void NativeA32WindowSession::EnsureInterpolationPacing() {
                                    : (1000.0 / static_cast<double>(rateHz));
     dynamicResolutionBudgetMs = drsBudgetMs;
     dynamicResolution.Configure(drsConfig, drsBudgetMs);
+    drsWarmupGraceFrames =
+        std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+    drsConsecutiveUploadSuppressFrames = 0U;
     backendScale.Requested =
         (dynamicResolutionActive && dynamicResolution.Level() > 0U)
             ? dynamicResolution.Scale()
@@ -398,6 +369,9 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (fastLoadReleaseNow != lastFastLoadReleaseCount) {
     lastFastLoadReleaseCount = fastLoadReleaseNow;
     fastLoadDrsGraceFrames = 6U;
+    drsWarmupGraceFrames =
+        std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+    drsConsecutiveUploadSuppressFrames = 0U;
   }
   const bool fastLoadActiveOrGrace =
       Sm3dlNativeGame::IsSwitchFastLoadBoostActive() || fastLoadDrsGraceFrames > 0U;
@@ -416,6 +390,42 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   if (autoSaveDrsGraceFrames > 0U) {
     --autoSaveDrsGraceFrames;
   }
+  const uint64_t savestateLoadGenNow =
+      savestateLoadGeneration.load(std::memory_order_acquire);
+  if (savestateLoadGenNow != lastSavestateLoadGeneration) {
+    lastSavestateLoadGeneration = savestateLoadGenNow;
+    drsWarmupGraceFrames =
+        std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+    drsConsecutiveUploadSuppressFrames = 0U;
+    drsUploadStatsInitialized = false;
+  }
+  const auto &backendScaleNow = Fast::PicaGlDynamicScale::gState;
+  if (dynamicResolutionOptionEnabled && dynamicResolutionBudgetMs > 0.0 &&
+      backendScaleNow.Supported &&
+      std::abs(backendScaleNow.MaxScale - dynamicResolution.Config().MaxScale) > 0.01F) {
+    auto drsConfig = dynamicResolution.Config();
+    drsConfig.MaxScale = backendScaleNow.MaxScale;
+    drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
+        dynamicResolutionOptionText, drsConfig.MaxScale);
+    if (dynamicResolutionOptionText.empty()) {
+      if (drsConfig.MaxScale > 3.0F) {
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.50F);
+      } else if (drsConfig.MaxScale > 2.0F) {
+        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.00F);
+      }
+    }
+    drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
+        dynamicResolutionOptionText);
+    dynamicResolutionActive = drsConfig.MinScale < drsConfig.MaxScale;
+    dynamicResolution.Configure(drsConfig, dynamicResolutionBudgetMs);
+    Fast::PicaGlDynamicScale::gState.Requested = 0.0F;
+    drsWarmupGraceFrames =
+        std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+    drsConsecutiveUploadSuppressFrames = 0U;
+    std::lock_guard lock(interpolationPerfMutex);
+    interpolationPerf.DrsActive = dynamicResolutionActive;
+    interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
+  }
   const auto &drsStageHooks = StarboardCtr::GetTitleHooks().Cheats;
   const char *drsStageName =
       drsStageHooks.CurrentStageName != nullptr ? drsStageHooks.CurrentStageName()
@@ -423,6 +433,65 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const char *drsModeName =
       drsStageHooks.CurrentModeMarker != nullptr ? drsStageHooks.CurrentModeMarker()
                                                  : nullptr;
+  const std::string_view drsStageView =
+      drsStageName != nullptr ? std::string_view(drsStageName) : std::string_view{};
+  if (drsStageView != lastDrsStageName) {
+    const bool seamlessTileTransition =
+        IsSameSeamlessWorldTileTransition(lastDrsStageName, drsStageView);
+    const bool enteredRealStage = !drsStageView.empty();
+    lastDrsStageName.assign(drsStageView);
+    if (enteredRealStage && !seamlessTileTransition) {
+      drsWarmupGraceFrames =
+          std::max(drsWarmupGraceFrames, Sm3dlNativeGame::kDrsWarmupGraceFrames);
+      drsConsecutiveUploadSuppressFrames = 0U;
+    }
+  }
+  const auto drsGpuStats = apiPointer->GetNativePicaBackendStats();
+  bool uploadBurstNow = false;
+  if (drsUploadStatsInitialized) {
+    const auto statDelta = [](uint64_t cur, uint64_t prev) noexcept -> uint64_t {
+      return cur > prev ? (cur - prev) : 0U;
+    };
+    const uint64_t texNew =
+        statDelta(drsGpuStats.TexturesCreated, drsPrevTexturesCreated);
+    const uint64_t progNew =
+        statDelta(drsGpuStats.ProgramsLive, drsPrevProgramsLive);
+    const uint64_t texCreateDeltaNs =
+        statDelta(drsGpuStats.TextureCreateNanoseconds, drsPrevTextureCreateNs);
+    const uint64_t progLoadDeltaNs =
+        statDelta(drsGpuStats.ProgramLoadNanoseconds, drsPrevProgramLoadNs);
+    uploadBurstNow = Sm3dlNativeGame::IsDynamicResolutionUploadBurst(
+        texNew, progNew, texCreateDeltaNs, progLoadDeltaNs,
+        drsGpuStats.ShaderCompileActive);
+  } else {
+    drsUploadStatsInitialized = true;
+    uploadBurstNow = drsGpuStats.ShaderCompileActive;
+  }
+  drsPrevTexturesCreated = drsGpuStats.TexturesCreated;
+  drsPrevProgramsLive = drsGpuStats.ProgramsLive;
+  drsPrevTextureCreateNs = drsGpuStats.TextureCreateNanoseconds;
+  drsPrevProgramLoadNs = drsGpuStats.ProgramLoadNanoseconds;
+  const bool warmupActive = drsWarmupGraceFrames > 0U;
+  if (drsWarmupGraceFrames > 0U) {
+    --drsWarmupGraceFrames;
+  }
+  const bool uploadRawActive = uploadBurstNow || drsUploadGraceFrames > 0U;
+  if (uploadBurstNow) {
+    drsUploadGraceFrames = Sm3dlNativeGame::kDrsUploadGraceFrames;
+  } else if (drsUploadGraceFrames > 0U) {
+    --drsUploadGraceFrames;
+  }
+  bool uploadSuppressActive = false;
+  if (uploadRawActive) {
+    if (drsConsecutiveUploadSuppressFrames <
+        Sm3dlNativeGame::kDrsMaxConsecutiveUploadSuppressFrames) {
+      uploadSuppressActive = true;
+      ++drsConsecutiveUploadSuppressFrames;
+    }
+  } else {
+    drsConsecutiveUploadSuppressFrames = 0U;
+  }
+  const bool warmupOrUploadActive = warmupActive || uploadSuppressActive;
   const auto drsScene =
       singleScreenComposerStorage.has_value()
           ? singleScreenComposerStorage->Scene()
@@ -455,7 +524,8 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
   const bool suppressDrsNow = Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample(
       fastLoadActiveOrGrace, drsStageHooks.CurrentStageName != nullptr,
       drsStageName, drsActiveNonStageScene,
-      autoSaveDrsGrace || pauseOrResumeGrace, non3dOrTransitionNow);
+      autoSaveDrsGrace || pauseOrResumeGrace, non3dOrTransitionNow,
+      warmupOrUploadActive);
   Sm3dlNativeGame::SetSm3dlPicaDepthPrepassSamplingSuppressed(suppressDrsNow);
   const bool gpuAvailable = timer.Available() || deko3dTiming;
   if (deko3dTiming) {
@@ -479,30 +549,6 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
     glFlush();
   }
 #endif
-  const auto &backendScaleNow = Fast::PicaGlDynamicScale::gState;
-  if (dynamicResolutionOptionEnabled && dynamicResolutionBudgetMs > 0.0 &&
-      backendScaleNow.Supported &&
-      std::abs(backendScaleNow.MaxScale - dynamicResolution.Config().MaxScale) > 0.01F) {
-    auto drsConfig = dynamicResolution.Config();
-    drsConfig.MaxScale = backendScaleNow.MaxScale;
-    drsConfig.MinScale = Sm3dlNativeGame::ParseDynamicResolutionMinScale(
-        dynamicResolutionOptionText, drsConfig.MaxScale);
-    if (dynamicResolutionOptionText.empty()) {
-      if (drsConfig.MaxScale > 3.0F) {
-        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.50F);
-      } else if (drsConfig.MaxScale > 2.0F) {
-        drsConfig.MinScale = std::min(drsConfig.MinScale, 2.00F);
-      }
-    }
-    drsConfig.PinMinScale = Sm3dlNativeGame::ParseDynamicResolutionPinMinScale(
-        dynamicResolutionOptionText);
-    dynamicResolutionActive = drsConfig.MinScale < drsConfig.MaxScale;
-    dynamicResolution.Configure(drsConfig, dynamicResolutionBudgetMs);
-    Fast::PicaGlDynamicScale::gState.Requested = 0.0F;
-    std::lock_guard lock(interpolationPerfMutex);
-    interpolationPerf.DrsActive = dynamicResolutionActive;
-    interpolationPerf.DrsMinScale = dynamicResolution.Config().MinScale;
-  }
   Sm3dlNativeGame::HandheldGpuDrainBatch handheldDrain{};
   const auto onGpuResult = [&](const Sm3dlNativeGame::NativeGpuFrameTime &result,
                                bool tailLate, bool suppressDrsSample) {
@@ -531,10 +577,16 @@ void NativeA32WindowSession::FinishRenderFrameCost() {
           (interpolationPacing.Level() != interpolationPacing.PreferredLevel() ||
            cadenceGovernor.DropsInBetween());
       const double busyPairMs = 2.0 * drsRenderBusyAverageMs;
+#if defined(__SWITCH__)
       const bool freezeDrsDown =
-          handheldClockController.HasGpuClockHeadroom(
+          Sm3dlNativeGame::SwitchApmInitialized() &&
+          handheldClockController.HasClockHeadroom(
               handheldClockLastDocked,
-              Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting());
+              Sm3dlNativeGame::SettingsMenuRuntime::HandheldGpuModeSetting(),
+              Sm3dlNativeGame::SettingsMenuRuntime::HandheldRamModeSetting());
+#else
+      const bool freezeDrsDown = false;
+#endif
       (void)dynamicResolution.ObservePair(
           pairMs,
           shedding &&

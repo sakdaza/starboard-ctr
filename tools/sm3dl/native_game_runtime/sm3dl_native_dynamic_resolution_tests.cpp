@@ -769,6 +769,273 @@ void TestFreezeDownClockBeforeDrsPriority() {
   }
 }
 
+// Deko3D native 60 Hz backend profile (backed by real hardware measurements:
+// FixedFraction=0.50, 13.84 ms holds 3.00x, 12.69 ms at 2.75x recovers to 3.00x
+// with 0 bounce, 15.5 ms overload drops cleanly, single 15.2 ms late tail holds).
+void TestDeko3dNative60HzBackendProfile() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  const double budget60 = 1000.0 / 60.0;
+
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, /*visualInterpolationEnabled=*/false,
+                                       /*deko3dTiming=*/true);
+  CHECK(Near(cfg.HiddenGpuMs, 0.5));
+  CHECK(Near(cfg.FixedFraction, 0.50));
+  CHECK(Near(cfg.GpuBoundFraction, 0.65));
+  CHECK(Near(cfg.DownFraction, 0.93));
+  CHECK(Near(cfg.UpFraction, 0.88));
+  CHECK(cfg.DownAfter == 4U);
+  CHECK(cfg.UpAfter == 45U);
+  CHECK(cfg.DownSettleSteps == 3U);
+  CHECK(Near(cfg.EmergencyDownFraction, 1.02));
+  CHECK(Near(cfg.SevereDownFraction, 1.15));
+  CHECK(!cfg.TailLateImmediateAboveDown);
+  CHECK(Near(cfg.TailLateGpuFloorFraction, 0.92));
+  CHECK(cfg.TailLateDownCount == 3U);
+  CHECK(cfg.TailLateHoldUpSteps == 90U);
+
+  // Verify non-Deko3D GL profiles preserve legacy thresholds verbatim.
+  {
+    DynamicResolutionConfig gl60;
+    ApplyDynamicResolutionBackendProfile(gl60, false, false);
+    CHECK(Near(gl60.HiddenGpuMs, 1.5));
+    CHECK(Near(gl60.FixedFraction, 0.35));
+    CHECK(Near(gl60.GpuBoundFraction, 0.52));
+    CHECK(Near(gl60.DownFraction, 0.80));
+    CHECK(Near(gl60.UpFraction, 0.72));
+    CHECK(gl60.DownAfter == 2U);
+    CHECK(gl60.UpAfter == 60U);
+    CHECK(gl60.DownSettleSteps == 3U);
+    CHECK(Near(gl60.EmergencyDownFraction, 0.94));
+    CHECK(Near(gl60.SevereDownFraction, 1.05));
+    CHECK(gl60.TailLateImmediateAboveDown);
+    CHECK(Near(gl60.TailLateGpuFloorFraction, 0.0));
+    CHECK(gl60.TailLateDownCount == 2U);
+    CHECK(gl60.TailLateHoldUpSteps == 180U);
+
+    DynamicResolutionConfig glInterp;
+    ApplyDynamicResolutionBackendProfile(glInterp, true, false);
+    CHECK(Near(glInterp.HiddenGpuMs, 3.0));
+    CHECK(Near(glInterp.FixedFraction, 0.35));
+    CHECK(Near(glInterp.GpuBoundFraction, 0.65));
+    CHECK(Near(glInterp.DownFraction, 0.82));
+    CHECK(Near(glInterp.UpFraction, 0.74));
+    CHECK(glInterp.DownAfter == 2U);
+    CHECK(glInterp.UpAfter == 60U);
+    CHECK(glInterp.DownSettleSteps == 3U);
+    CHECK(Near(glInterp.EmergencyDownFraction, 0.96));
+    CHECK(Near(glInterp.SevereDownFraction, 1.08));
+    CHECK(!glInterp.TailLateImmediateAboveDown);
+    CHECK(Near(glInterp.TailLateGpuFloorFraction, 0.0));
+    CHECK(glInterp.TailLateDownCount == 2U);
+    CHECK(glInterp.TailLateHoldUpSteps == 180U);
+  }
+
+  // 1) Heavy native 60 Hz overworld scene at 13.84 ms holds 3.00x with 0 drops.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    for (int i = 0; i < 300; ++i) {
+      CHECK(!c.ObservePair(13.84, false, (i % 15) == 0));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+  }
+
+  // 2) Sustained 15.5 ms overload drops cleanly after DownAfter (4) frames,
+  //    then 12.69 ms at 2.75x recovers cleanly back to 3.00x with 0 bounce.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    CHECK(!c.ObservePair(15.5));
+    CHECK(!c.ObservePair(15.5));
+    CHECK(!c.ObservePair(15.5));
+    CHECK(c.ObservePair(15.5));
+    CHECK(Near(c.Scale(), 2.75));
+    CHECK(c.Stats().Downs == 1U);
+
+    // 3 DownSettleSteps + 45 UpAfter frames at 12.69 ms -> climbs to 3.00x.
+    for (int i = 0; i < 47; ++i) {
+      CHECK(!c.ObservePair(12.69));
+    }
+    CHECK(c.ObservePair(12.69));
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Ups == 1U);
+
+    // At 3.00x, steady 13.84 ms holds cleanly with 0 bounce!
+    for (int i = 0; i < 240; ++i) {
+      CHECK(!c.ObservePair(13.84));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Bounces == 0U);
+    CHECK(c.Stats().Downs == 1U);
+  }
+
+  // 3) Single 15.2 ms late tail does NOT immediately drop; 3 late tails within
+  //    TailLateWindowSteps drop cleanly.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, budget60);
+    for (int i = 0; i < 10; ++i) {
+      (void)c.ObservePair(12.0);
+    }
+    CHECK(!c.ObservePair(15.2, false, true));
+    CHECK(Near(c.Scale(), 3.0));
+    for (int i = 0; i < 5; ++i) {
+      (void)c.ObservePair(12.0);
+    }
+    CHECK(!c.ObservePair(15.2, false, true));
+    CHECK(Near(c.Scale(), 3.0));
+    for (int i = 0; i < 5; ++i) {
+      (void)c.ObservePair(12.0);
+    }
+    CHECK(c.ObservePair(15.2, false, true));
+    CHECK(Near(c.Scale(), 2.75));
+  }
+
+  // 4) Emergency (>= 1.02) and severe (>= 1.15) spikes still step down immediately.
+  {
+    DynamicResolutionController em;
+    em.Configure(cfg, budget60);
+    CHECK(em.ObservePair(16.6));
+    CHECK(Near(em.Scale(), 2.75));
+
+    DynamicResolutionController sev;
+    sev.Configure(cfg, budget60);
+    CHECK(sev.ObservePair(18.8));
+    CHECK(Near(sev.Scale(), 2.5));
+  }
+}
+
+// Deko3D interpolated 30->60 Hz backend profile: 13.8 ms holds 3.00x, 15.5 ms
+// drops after 3 steps, 12.5 ms at 2.75x recovers cleanly back to 3.00x.
+void TestDeko3dInterpolatedBackendProfile() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, /*visualInterpolationEnabled=*/true,
+                                       /*deko3dTiming=*/true);
+  CHECK(Near(cfg.HiddenGpuMs, 0.5));
+  CHECK(Near(cfg.FixedFraction, 0.50));
+  CHECK(Near(cfg.GpuBoundFraction, 0.65));
+  CHECK(Near(cfg.DownFraction, 0.91));
+  CHECK(Near(cfg.UpFraction, 0.86));
+  CHECK(cfg.DownAfter == 3U);
+  CHECK(cfg.UpAfter == 30U);
+  CHECK(cfg.DownSettleSteps == 3U);
+  CHECK(Near(cfg.EmergencyDownFraction, 1.00));
+  CHECK(Near(cfg.SevereDownFraction, 1.12));
+  CHECK(!cfg.TailLateImmediateAboveDown);
+  CHECK(Near(cfg.TailLateGpuFloorFraction, 0.90));
+  CHECK(cfg.TailLateDownCount == 3U);
+  CHECK(cfg.TailLateHoldUpSteps == 60U);
+
+  // 1) 13.8 ms/frame (pair 27.6 ms) holds 3.00x cleanly.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, kPair);
+    for (int i = 0; i < 300; ++i) {
+      CHECK(!c.ObservePair(2.0 * 13.8));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Changes == 0U);
+  }
+
+  // 2) 15.5 ms/frame (pair 31.0 ms) drops after 3 steps, then 12.5 ms/frame
+  //    at 2.75x recovers cleanly back to 3.00x with 0 bounce.
+  {
+    DynamicResolutionController c;
+    c.Configure(cfg, kPair);
+    CHECK(!c.ObservePair(2.0 * 15.5));
+    CHECK(!c.ObservePair(2.0 * 15.5));
+    CHECK(c.ObservePair(2.0 * 15.5));
+    CHECK(Near(c.Scale(), 2.75));
+    // 3 DownSettleSteps + 30 UpAfter steps at 12.5 ms/frame -> 3.00x.
+    for (int i = 0; i < 32; ++i) {
+      CHECK(!c.ObservePair(2.0 * 12.5));
+    }
+    CHECK(c.ObservePair(2.0 * 12.5));
+    CHECK(Near(c.Scale(), 3.0));
+    for (int i = 0; i < 200; ++i) {
+      CHECK(!c.ObservePair(2.0 * 13.8));
+    }
+    CHECK(Near(c.Scale(), 3.0));
+    CHECK(c.Stats().Bounces == 0U);
+  }
+}
+
+// Upload-burst detection and warmup suppression: catches in-place HD pack /
+// upscaling bursts even when texturesNew == 0 (>= 1.5 ms tex create delta),
+// ignores cheap < 1.5 ms dynamic subtile blits, and suppresses cold frames.
+void TestUploadBurstAndWarmupSuppression() {
+  using Sm3dlNativeGame::ApplyDynamicResolutionBackendProfile;
+  using Sm3dlNativeGame::IsDynamicResolutionUploadBurst;
+  using Sm3dlNativeGame::kDrsMaxConsecutiveUploadSuppressFrames;
+  using Sm3dlNativeGame::kDrsUploadGraceFrames;
+  using Sm3dlNativeGame::kDrsUploadProgLoadMinNs;
+  using Sm3dlNativeGame::kDrsUploadTexCreateMinNs;
+  using Sm3dlNativeGame::kDrsWarmupGraceFrames;
+  using Sm3dlNativeGame::ShouldSuppressDynamicResolutionSample;
+
+  static_assert(kDrsUploadTexCreateMinNs == 1'500'000ULL);
+  static_assert(kDrsUploadProgLoadMinNs == 500'000ULL);
+  static_assert(kDrsWarmupGraceFrames == 16U);
+  static_assert(kDrsUploadGraceFrames == 2U);
+  static_assert(kDrsMaxConsecutiveUploadSuppressFrames == 30U);
+
+  // Calm frame and < 1.5 ms dynamic subtile blits (tex_new == 0) are NOT bursts.
+  CHECK(!IsDynamicResolutionUploadBurst(0U, 0U, 0U, 0U, false));
+  CHECK(!IsDynamicResolutionUploadBurst(0U, 0U, 280'000ULL, 0U, false));
+  CHECK(!IsDynamicResolutionUploadBurst(0U, 0U, 1'499'999ULL, 499'999ULL, false));
+
+  // In-place HD replacement / upscaling burst with tex_new == 0 and >= 1.5 ms.
+  CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 1'500'000ULL, 0U, false));
+  CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 4'200'000ULL, 0U, false));
+  // New texture or program allocation, >= 0.5 ms program load, or active shader compile.
+  CHECK(IsDynamicResolutionUploadBurst(1U, 0U, 0U, 0U, false));
+  CHECK(IsDynamicResolutionUploadBurst(0U, 1U, 0U, 0U, false));
+  CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 0U, 500'000ULL, false));
+  CHECK(IsDynamicResolutionUploadBurst(0U, 0U, 0U, 0U, true));
+
+  // 7th parameter of ShouldSuppressDynamicResolutionSample (backward-compatible default).
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, false));
+  CHECK(!ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, false, false));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, "StageA", false, false, false, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, true, nullptr, true, false, false, true));
+  CHECK(ShouldSuppressDynamicResolutionSample(false, false, nullptr, false, false, false, true));
+
+  // Cold-start simulation: frames 1..8 have 17.3..30.6 ms HD-pack upload spikes
+  // inside the 16-frame warmup window, followed by steady 13.84 ms -> holds 3.00x.
+  DynamicResolutionConfig cfg;
+  cfg.MaxScale = 3.0F;
+  cfg.MinScale = 2.0F;
+  ApplyDynamicResolutionBackendProfile(cfg, false, true);
+  DynamicResolutionController c;
+  c.Configure(cfg, 1000.0 / 60.0);
+  const double coldSpikes[8] = {30.6, 26.4, 24.1, 21.8, 19.5, 18.7, 17.9, 17.3};
+  uint32_t warmup = kDrsWarmupGraceFrames;
+  for (int frame = 0; frame < 120; ++frame) {
+    const bool burst = (frame < 8)
+                           ? IsDynamicResolutionUploadBurst(0U, 0U, 2'500'000ULL, 0U, false)
+                           : false;
+    const bool warmupActive = warmup > 0U;
+    if (warmup > 0U)
+      --warmup;
+    const bool suppress = ShouldSuppressDynamicResolutionSample(
+        false, true, "Overworld_A01", false, false, false, warmupActive || burst);
+    const double gpuMs = (frame < 8) ? coldSpikes[frame] : 13.84;
+    if (!suppress) {
+      (void)c.ObservePair(gpuMs);
+    }
+  }
+  CHECK(Near(c.Scale(), 3.0));
+  CHECK(c.Stats().Changes == 0U);
+  CHECK(c.Stats().Steps == 120U - kDrsWarmupGraceFrames);
+}
+
 } // namespace
 
 int main() {
@@ -782,6 +1049,9 @@ int main() {
   TestDeko3dNative60HzHealthyClimbBackAndOverload();
   TestInitialScaleBootStartAndClimb();
   TestFreezeDownClockBeforeDrsPriority();
+  TestDeko3dNative60HzBackendProfile();
+  TestDeko3dInterpolatedBackendProfile();
+  TestUploadBurstAndWarmupSuppression();
   TestBackendAppliesAtFirstDraw();
   TestParser();
   TestLevels();

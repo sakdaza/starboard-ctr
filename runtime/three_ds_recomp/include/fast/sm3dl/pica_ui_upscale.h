@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -2132,7 +2133,22 @@ class PicaUiUpscaleWorker {
 
     static PicaUiUpscaleWorker& Instance() {
         static PicaUiUpscaleWorker worker;
+        SingletonSlot().store(&worker, std::memory_order_release);
         return worker;
+    }
+
+    // Explicitly shuts down and joins the singleton worker thread ONLY if
+    // Instance() was previously created (never constructs the singleton or
+    // registers an atexit() slot when unused). Required on Switch before
+    // returning to nx-hbloader because devkitA64's 32-slot atexit() can drop
+    // ~PicaUiUpscaleWorker().
+    static void ShutdownIfCreated() noexcept {
+        if (PicaUiUpscaleWorker* worker = SingletonSlot().load(std::memory_order_acquire)) {
+            try {
+                worker->Shutdown();
+            } catch (...) {
+            }
+        }
     }
 
     [[nodiscard]] PicaUiUpscaleState State(const PicaUiUpscaleKey& key) const {
@@ -2249,6 +2265,11 @@ class PicaUiUpscaleWorker {
     }
 
   private:
+    static std::atomic<PicaUiUpscaleWorker*>& SingletonSlot() noexcept {
+        static std::atomic<PicaUiUpscaleWorker*> slot{nullptr};
+        return slot;
+    }
+
     struct Job {
         PicaUiUpscaleKey Key{};
         uint64_t Generation = 0U;

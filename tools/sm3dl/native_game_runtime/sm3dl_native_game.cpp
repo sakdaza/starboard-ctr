@@ -54,19 +54,31 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "sm3dl_exception_selftest.h"
+#include "sm3dl_hang_watchdog.h"
 #include "sm3dl_switch_clocks.h"
 #include "sm3dl_switch_elf_loader.h"
+#include "sm3dl_switch_guard_alloc.h"
 #include "sm3dl_switch_shader_precompile.h"
+#include "sm3dl_switch_threads.h"
 #include "sm3dl_whole_aot_asm_helpers.h"
 #include "sm3dl_whole_aot_gcov.h"
 #include "starboard_config_defaults.h"
+#include "starboard_hd_rumble.h"
 #include "starboard_mii_bridge.h"
 #include "starboard_mii_model_renderer.h"
+#include "starboard_runtime_toggles.h"
+#include "fast/sm3dl/pica_ui_upscale.h"
 #include "ctr_fast_libc_hle.h"
 #include "ctr_yaz0_hle.h"
-#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+#if defined(SM3DL_NATIVE_A32_WINDOW_AVAILABLE)
 #include "sm3dl_native_settings_menu_runtime.h"
+#endif
+#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
 #include "sm3dl_switch_updater.h"
+#endif
+#if __has_include(<spdlog/spdlog.h>)
+#include <spdlog/spdlog.h>
+#define SM3DL_HAS_SPDLOG_SHUTDOWN 1
 #endif
 void PlaceSwitchMainThread(); // sm3dl_switch_threads.cpp
 #endif
@@ -77,31 +89,41 @@ namespace {
 struct ScopedStderrFlushThread {
     std::mutex Mutex;
     std::condition_variable Wake;
-    bool Stop = false;
+    bool StopRequested = false;
     std::thread Thread;
 
     void Start() {
-        if (Thread.joinable()) return;
+        const std::lock_guard<std::mutex> lock(Mutex);
+        if (Thread.joinable() || StopRequested) return;
         Thread = std::thread([this] {
-            std::unique_lock<std::mutex> lock(Mutex);
-            while (!Wake.wait_for(lock, std::chrono::seconds(1), [this] { return Stop; })) {
-                lock.unlock();
+            std::unique_lock<std::mutex> innerLock(Mutex);
+            while (!Wake.wait_for(innerLock, std::chrono::seconds(1), [this] { return StopRequested; })) {
+                innerLock.unlock();
                 std::fflush(stderr);
-                lock.lock();
+                innerLock.lock();
             }
         });
     }
 
-    ~ScopedStderrFlushThread() {
+    void Stop() noexcept {
+        std::thread toJoin;
         {
             const std::lock_guard<std::mutex> lock(Mutex);
-            Stop = true;
+            StopRequested = true;
+            toJoin = std::move(Thread);
         }
-        Wake.notify_one();
-        if (Thread.joinable()) {
-            Thread.join();
+        Wake.notify_all();
+        if (toJoin.joinable()) {
+            try {
+                toJoin.join();
+            } catch (...) {
+            }
         }
         std::fflush(stderr);
+    }
+
+    ~ScopedStderrFlushThread() {
+        Stop();
     }
 };
 
@@ -117,11 +139,29 @@ struct ScopedSwitchApm {
 };
 
 struct ScopedSwitchExitTeardown {
+    ScopedStderrFlushThread* StderrFlush = nullptr;
     bool VideoCaptureActive = false;
-    ~ScopedSwitchExitTeardown() {
-        // Stop background worker threads and release Switch resources in reverse
-        // dependency order before unloading the AOT plugin so nx-hbloader sees
-        // a clean heap with no pinned transfer memory or CodeOut pages.
+    bool Completed = false;
+    size_t LeakedWorkerThreads = 0U;
+
+    void Run() noexcept {
+        if (Completed) {
+            return;
+        }
+        Completed = true;
+        // Stop every background/singleton worker thread and release Switch
+        // resources in reverse dependency order before unloading the AOT plugin
+        // so nx-hbloader sees a clean heap with zero leaked worker threads
+        // (4.15 MiB stack holes), no pinned transfer memory, no CodeOut pages,
+        // and no Perm_None guard pages. devkitA64's newlib atexit() only holds
+        // 32 entries and silently drops static destructors #33+, so every
+        // singleton worker thread MUST be joined explicitly here.
+        Fast::Sm3dl::PicaUiUpscaleWorker::ShutdownIfCreated();
+#if defined(SM3DL_NATIVE_A32_WINDOW_AVAILABLE)
+        Sm3dlNativeGame::ShutdownSwitchBootStatusWriter();
+#endif
+        (void)Sm3dlNativeGame::JoinPendingAsyncSavestate();
+        Sm3dlNativeGame::ReleaseAutoSavestateResources();
         StarboardCtr::MiiBridge::Shutdown();
         StarboardCtr::MiiModelRenderer::Shutdown();
         Sm3dl::Renderer::AzaharTexturePackRuntime::Instance().Shutdown();
@@ -129,18 +169,49 @@ struct ScopedSwitchExitTeardown {
         Fast::Deko3dShutdownPrefetchShaderPack();
         Sm3dlNativeGame::ClearPreloadedCodeBin();
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
+        Sm3dlNativeGame::ShutdownSwitchApmAsyncDispatcher();
         Sm3dlNativeGame::ShutdownSwitchClockReader();
+        Sm3dlNativeGame::HangWatch::Stop();
+        StarboardCtr::HdRumble::Shutdown();
+#if defined(SM3DL_NATIVE_A32_WINDOW_AVAILABLE)
+        Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
+#endif
+#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
+        Sm3dlNativeGame::ShutdownSwitchSockets();
+#endif
+#if defined(SM3DL_HAS_SPDLOG_SHUTDOWN)
+        spdlog::shutdown();
+#endif
         if (VideoCaptureActive) {
             (void)appletSetGamePlayRecordingState(false);
             VideoCaptureActive = false;
         }
-#if defined(SM3DL_ENABLE_SWITCH_UPDATER)
-        Sm3dlNativeGame::SettingsMenuRuntime::Shutdown();
-        Sm3dlNativeGame::ShutdownSwitchSockets();
-#endif
+        Sm3dlNativeGame::GuardAlloc::Shutdown();
 #if defined(SM3DL_REQUIRE_WHOLE_AOT_PLUGIN_V2)
         Sm3dlNativeGame::UnloadTitlePlugin();
 #endif
+        if (StderrFlush != nullptr) {
+            StderrFlush->Stop();
+        }
+        LeakedWorkerThreads = Sm3dlNativeGame::CountLiveSwitchWorkerThreads();
+        if (LeakedWorkerThreads != 0U) {
+            std::string detail;
+            try {
+                detail = Sm3dlNativeGame::DescribeLiveSwitchWorkerThreads();
+            } catch (...) {
+            }
+            std::fprintf(
+                stderr,
+                "SM3DL_SWITCH_EXIT_THREAD_LEAK ERROR: %zu worker thread(s) still alive at exit (%s)\n",
+                LeakedWorkerThreads, detail.empty() ? "untracked" : detail.c_str());
+        } else {
+            std::fprintf(stderr, "SM3DL_SWITCH_EXIT_CLEAN live_worker_threads=0\n");
+        }
+        std::fflush(stderr);
+    }
+
+    ~ScopedSwitchExitTeardown() {
+        Run();
     }
 };
 
@@ -184,7 +255,8 @@ void WriteSwitchBootStatus(const char* status, const std::string& detail = {}) {
 
 bool MaybeReturnToBenchWaiter(const StarboardCtr::TitleIdentity& titleId,
                               const char* exitState,
-                              const std::string& detail = {}) {
+                              const std::string& detail = {},
+                              size_t leakedThreads = 0U) {
     const std::string cfgPath = titleId.SwitchConfigPath("bench_return_nro");
     std::string returnNro;
     {
@@ -218,7 +290,8 @@ bool MaybeReturnToBenchWaiter(const StarboardCtr::TitleIdentity& titleId,
     const char* dst = "sdmc:/switch/starboard_bench/status.txt";
     if (std::ofstream out(tmp, std::ios::trunc); out) {
         out << "state=done\nid=" << jobId << "\napp=" << titleId.Slug
-            << "\nexit=" << exitState << '\n';
+            << "\nexit=" << exitState
+            << "\nleaked_threads=" << leakedThreads << '\n';
         if (!detail.empty()) {
             std::string clean = detail;
             for (char& c : clean) {
@@ -399,13 +472,32 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
     ScopedStderrFlushThread stderrFlushThread;
     ScopedSwitchApm apmGuard;
-    ScopedSwitchExitTeardown switchExitTeardown;
+    ScopedSwitchExitTeardown switchExitTeardown{&stderrFlushThread};
     const auto& titleId = StarboardCtr::GetTitleHooks().Identity;
+    const std::string benchReturnNroCfgPath = titleId.SwitchConfigPath("bench_return_nro");
+    const bool switchBenchMode =
+        Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_return_nro") &&
+        std::ifstream(benchReturnNroCfgPath).good();
+    if (switchBenchMode) {
+        std::string benchJobId;
+        const std::string benchJobIdCfgPath = titleId.SwitchConfigPath("bench_job_id");
+        if (std::ifstream idIn(benchJobIdCfgPath); idIn && std::getline(idIn, benchJobId)) {
+            while (!benchJobId.empty() &&
+                   (benchJobId.back() == '\r' || benchJobId.back() == '\n' ||
+                    benchJobId.back() == ' ' || benchJobId.back() == '\t')) {
+                benchJobId.pop_back();
+            }
+        }
+        const std::string appSlug(titleId.Slug);
+        Sm3dlNativeGame::GuardAlloc::ArmBenchCrashReport(
+            benchJobId.c_str(), appSlug.c_str(),
+            benchReturnNroCfgPath.c_str(), benchJobIdCfgPath.c_str());
+    }
     const bool switchInteractiveLaunch =
         argc <= 1 &&
         (!Sm3dlNativeGame::SwitchBootConfigFilePresent("extra_args.txt") ||
          !std::ifstream(titleId.SwitchConfigPath("extra_args.txt")).good()) &&
-        !Sm3dlNativeGame::SwitchBootConfigFilePresent("bench_return_nro");
+        !switchBenchMode;
 #endif
     bool runtimeEntered = false;
     try {
@@ -569,6 +661,10 @@ int main(int argc, char** argv) {
                 "override mode, then start it again.",
                 "Press + or B to return to the Homebrew Menu",
                 switchInteractiveLaunch);
+            switchExitTeardown.Run();
+            (void)MaybeReturnToBenchWaiter(
+                titleId, "failed", "launched in applet mode; title override required",
+                switchExitTeardown.LeakedWorkerThreads);
             return 0;
         }
         Sm3dlNativeGame::SwitchLoadingScreen::Instance().Start();
@@ -759,8 +855,9 @@ int main(int argc, char** argv) {
         // config/extra_args.txt: one argument per line, appended to the default
         // homebrew arguments (screenshots, input timelines, diagnostics) so a
         // test run on the console or in an emulator needs no rebuild.
-        static std::vector<std::string> extraArgumentStorage;
-        static std::vector<char*> extendedArguments;
+        // Local (non-static) vectors avoid burning 2 of devkitA64's 32 atexit() slots.
+        std::vector<std::string> extraArgumentStorage;
+        std::vector<char*> extendedArguments;
         if (argc <= 1) {
             // Friendly early check for the most common SD card copy mistake.
             if (switchInteractiveLaunch &&
@@ -1214,6 +1311,10 @@ int main(int argc, char** argv) {
                     std::filesystem::path(std::string(titleId.SwitchRootDir)),
                     romfsPath, codeBinPath)) {
                 WriteSwitchBootStatus("cancelled", "closed during shader setup");
+                switchExitTeardown.Run();
+                (void)MaybeReturnToBenchWaiter(
+                    titleId, "cancelled", "closed during shader setup",
+                    switchExitTeardown.LeakedWorkerThreads);
                 return 0;
             }
         }
@@ -1232,7 +1333,9 @@ int main(int argc, char** argv) {
         DestroyContextForDemo();
 #if defined(__SWITCH__)
         WriteSwitchBootStatus("completed");
-        (void)MaybeReturnToBenchWaiter(titleId, "completed");
+        switchExitTeardown.Run();
+        (void)MaybeReturnToBenchWaiter(titleId, "completed", {},
+                                       switchExitTeardown.LeakedWorkerThreads);
 #endif
         return 0;
 #else
@@ -1240,21 +1343,54 @@ int main(int argc, char** argv) {
             "native A32 window runtime is unavailable in this build");
 #endif
     } catch (const std::exception& ex) {
-        std::cerr << "sm3dl_native_game: " << ex.what() << '\n';
+        const char* message = ex.what() != nullptr ? ex.what() : "exception";
+        std::cerr << "sm3dl_native_game: " << message << '\n';
 #if defined(__SWITCH__)
-        WriteSwitchBootStatus("failed", ex.what());
+        try {
+            WriteSwitchBootStatus("failed", message);
+        } catch (...) {
+        }
 #endif
-        LogFatalErrorForDemo(ex.what());
+        LogFatalErrorForDemo(message);
         Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
         DestroyContextForDemo();
 #if defined(__SWITCH__)
-        if (MaybeReturnToBenchWaiter(titleId, "failed", ex.what())) {
+        switchExitTeardown.Run();
+        if (MaybeReturnToBenchWaiter(titleId, "failed", message,
+                                     switchExitTeardown.LeakedWorkerThreads)) {
             return 1;
         }
         if (switchInteractiveLaunch) {
             Sm3dlNativeGame::ShowSwitchStartupNotice(
                 runtimeEntered ? "Runtime error" : "Could not start",
-                ex.what(),
+                message,
+                "Press + or B to return to the Homebrew Menu",
+                true);
+        }
+#endif
+        return 1;
+    } catch (...) {
+        constexpr const char* kUnknownMessage = "unknown exception";
+        std::cerr << "sm3dl_native_game: " << kUnknownMessage << '\n';
+#if defined(__SWITCH__)
+        try {
+            WriteSwitchBootStatus("failed", kUnknownMessage);
+        } catch (...) {
+        }
+#endif
+        LogFatalErrorForDemo(kUnknownMessage);
+        Sm3dlNativeGame::StopSwitchLoadingScreenFramebuffer();
+        DestroyContextForDemo();
+#if defined(__SWITCH__)
+        switchExitTeardown.Run();
+        if (MaybeReturnToBenchWaiter(titleId, "failed", kUnknownMessage,
+                                     switchExitTeardown.LeakedWorkerThreads)) {
+            return 1;
+        }
+        if (switchInteractiveLaunch) {
+            Sm3dlNativeGame::ShowSwitchStartupNotice(
+                runtimeEntered ? "Runtime error" : "Could not start",
+                kUnknownMessage,
                 "Press + or B to return to the Homebrew Menu",
                 true);
         }

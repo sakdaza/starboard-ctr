@@ -1,12 +1,82 @@
 // Allocator with guard pages: see sm3dl_switch_guard_alloc.h.
 #include "sm3dl_switch_guard_alloc.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(__SWITCH__)
+#include <switch.h>
+#endif
 
 namespace Sm3dlNativeGame::GuardAlloc {
 
 namespace {
+
+// Static fixed-size bench-mode crash metadata (zero heap allocation in
+// __libnx_exception_handler).
+std::atomic<bool> gBenchCrashArmed{false};
+std::atomic<bool> gBenchCrashWritten{false};
+char gBenchJobId[128] = {};
+char gBenchAppSlug[64] = {};
+char gBenchReturnNroPath[kBenchPathCapacity] = {};
+char gBenchJobIdPath[kBenchPathCapacity] = {};
+#if defined(__SWITCH__)
+static_assert(kBenchPathCapacity >= FS_MAX_PATH,
+              "bench raw FS path buffer must fit libnx FS_MAX_PATH");
+FsFileSystem* gBenchSdmc = nullptr;
+#endif
+
+void CopyFixedSanitized(char* dst, size_t capacity, const char* src) noexcept {
+    if (dst == nullptr || capacity == 0U) return;
+    std::memset(dst, 0, capacity);
+    if (src == nullptr) return;
+    size_t pos = 0U;
+    while (src[pos] != '\0' && pos + 1U < capacity) {
+        const unsigned char ch = static_cast<unsigned char>(src[pos]);
+        dst[pos] = (ch < 0x20U || ch >= 0x7FU) ? '_' : static_cast<char>(ch);
+        ++pos;
+    }
+    dst[pos] = '\0';
+}
+
+void AppendRaw(char* out, size_t capacity, size_t& pos, const char* text) noexcept {
+    if (text == nullptr) return;
+    while (*text != '\0' && pos + 1U < capacity) {
+        out[pos++] = *text++;
+    }
+    if (capacity != 0U) out[pos] = '\0';
+}
+
+void AppendSanitizedValue(char* out, size_t capacity, size_t& pos, const char* text) noexcept {
+    if (text == nullptr) return;
+    while (*text != '\0' && pos + 1U < capacity) {
+        const unsigned char ch = static_cast<unsigned char>(*text++);
+        if (ch == '\r' || ch == '\n') {
+            out[pos++] = ' ';
+        } else if (ch < 0x20U || ch >= 0x7FU) {
+            out[pos++] = '_';
+        } else {
+            out[pos++] = static_cast<char>(ch);
+        }
+    }
+    if (capacity != 0U) out[pos] = '\0';
+}
+
+void AppendHex64(char* out, size_t capacity, size_t& pos, uint64_t value) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char digits[16];
+    size_t count = 0U;
+    do {
+        digits[count++] = kHex[value & 0xFU];
+        value >>= 4U;
+    } while (value != 0U);
+    AppendRaw(out, capacity, pos, "0x");
+    while (count != 0U && pos + 1U < capacity) {
+        out[pos++] = digits[--count];
+    }
+    if (capacity != 0U) out[pos] = '\0';
+}
 
 // Next unsigned number of `text` (skips spaces); false if there is no number
 // or it is invalid. `text` advances.
@@ -69,14 +139,82 @@ bool ParseConfig(const char* text, Config& config) noexcept {
     return true;
 }
 
+bool StripSdmcPrefixForRawFs(const char* path, char* out, size_t capacity) noexcept {
+    if (out == nullptr || capacity == 0U) return false;
+    std::memset(out, 0, capacity);
+    if (path == nullptr) return false;
+    if (std::strncmp(path, "sdmc:", 5U) == 0) {
+        path += 5U;
+    }
+    if (path[0] != '/') return false;
+    const size_t len = std::strlen(path);
+    if (len + 1U > capacity) return false;
+    std::memcpy(out, path, len);
+    out[len] = '\0';
+    return true;
+}
+
+size_t FormatBenchCrashStatus(char* out, size_t capacity, const char* jobId,
+                              const char* appSlug, uint64_t far, uint64_t esr,
+                              uint64_t pc) noexcept {
+    if (out == nullptr || capacity == 0U) return 0U;
+    size_t pos = 0U;
+    out[0] = '\0';
+    AppendRaw(out, capacity, pos, "state=crashed\nid=");
+    AppendSanitizedValue(out, capacity, pos, jobId);
+    AppendRaw(out, capacity, pos, "\napp=");
+    AppendSanitizedValue(out, capacity, pos, appSlug);
+    AppendRaw(out, capacity, pos, "\nfar=");
+    AppendHex64(out, capacity, pos, far);
+    AppendRaw(out, capacity, pos, "\nesr=");
+    AppendHex64(out, capacity, pos, esr);
+    AppendRaw(out, capacity, pos, "\npc=");
+    AppendHex64(out, capacity, pos, pc);
+    AppendRaw(out, capacity, pos, "\n");
+    return pos;
+}
+
+void ArmBenchCrashReport(const char* jobId, const char* appSlug,
+                         const char* returnNroPath,
+                         const char* jobIdPath) noexcept {
+    gBenchCrashArmed.store(false, std::memory_order_release);
+    CopyFixedSanitized(gBenchJobId, sizeof(gBenchJobId), jobId);
+    CopyFixedSanitized(gBenchAppSlug, sizeof(gBenchAppSlug), appSlug);
+    (void)StripSdmcPrefixForRawFs(returnNroPath, gBenchReturnNroPath,
+                                  sizeof(gBenchReturnNroPath));
+    (void)StripSdmcPrefixForRawFs(jobIdPath, gBenchJobIdPath,
+                                  sizeof(gBenchJobIdPath));
+#if defined(__SWITCH__)
+    gBenchSdmc = fsdevGetDeviceFileSystem("sdmc");
+#endif
+    gBenchCrashWritten.store(false, std::memory_order_relaxed);
+    gBenchCrashArmed.store(true, std::memory_order_release);
+}
+
+BenchCrashStateSnapshot BenchCrashStateForTest() noexcept {
+    return {
+        gBenchCrashArmed.load(std::memory_order_acquire),
+        gBenchJobId,
+        gBenchAppSlug,
+        gBenchReturnNroPath,
+        gBenchJobIdPath,
+    };
+}
+
+void ResetBenchCrashStateForTest() noexcept {
+    gBenchCrashArmed.store(false, std::memory_order_release);
+    gBenchCrashWritten.store(false, std::memory_order_relaxed);
+    std::memset(gBenchJobId, 0, sizeof(gBenchJobId));
+    std::memset(gBenchAppSlug, 0, sizeof(gBenchAppSlug));
+    std::memset(gBenchReturnNroPath, 0, sizeof(gBenchReturnNroPath));
+    std::memset(gBenchJobIdPath, 0, sizeof(gBenchJobIdPath));
+}
+
 } // namespace Sm3dlNativeGame::GuardAlloc
 
 #if defined(__SWITCH__)
-#include <switch.h>
 
-#include <atomic>
 #include <cstdio>
-#include <cstring>
 #include <new>
 #include <reent.h>
 
@@ -105,6 +243,7 @@ constexpr const char* kConfigPath = STARBOARD_SWITCH_ROOT_DIR "/config/guard_all
 Config gConfig;
 std::atomic<bool> gConfigured{false};  // config/guard_alloc read
 std::atomic<bool> gEnabled{false};
+std::atomic<bool> gShuttingDown{false};
 std::atomic<bool> gUsed{false};  // some guarded block already exists
 std::atomic<uint64_t> gSerial{0};
 std::atomic<uint64_t> gGuarded{0};
@@ -268,6 +407,13 @@ void CanaryFree(struct _reent* reent, CanaryHeader* header) noexcept {
         ReportCanary("DOUBLE FREE (canary)", *header, nullptr, 0U, 0U, true);
         return;
     }
+    if (gShuttingDown.load(std::memory_order_acquire)) {
+        gLive.fetch_sub(1U, std::memory_order_relaxed);
+        header->Block.Magic = 0;
+        header->TailMagic = 0;
+        __real__free_r(reent, header);
+        return;
+    }
     header->Block.Magic = kCanaryFreedMagic;
     header->FreeTicks = armGetSystemTick();
     header->FreeThread = threadGetCurHandle();
@@ -318,6 +464,11 @@ void Release(struct _reent* reent, uintptr_t page) noexcept {
 }
 
 void GuardedFree(struct _reent* reent, BlockHeader* header) noexcept {
+    if (gShuttingDown.load(std::memory_order_acquire)) {
+        gLive.fetch_sub(1U, std::memory_order_relaxed);
+        Release(reent, reinterpret_cast<uintptr_t>(header));
+        return;
+    }
     QuarantineEntry entry;
     entry.Page = reinterpret_cast<uintptr_t>(header);
     entry.Size = header->Size;
@@ -372,6 +523,83 @@ void AppendGuardVerdict(HangWatch::Text& text, uintptr_t address) {
 }
 
 char gFaultDetails[8 * 1024];
+char gBenchCrashBody[512];
+char gBenchStatusTmpPath[kBenchPathCapacity];
+char gBenchStatusDstPath[kBenchPathCapacity];
+
+// Zero-malloc bench-mode crash notification for __libnx_exception_handler:
+// writes state=crashed to /switch/starboard_bench/status.txt via raw FsFileSystem
+// IPC and deletes config/bench_return_nro so manual launches are never trapped.
+void WriteBenchCrashStatus(const ThreadExceptionDump* context) noexcept {
+    if (!gBenchCrashArmed.load(std::memory_order_acquire)) {
+        return;
+    }
+    bool expected = false;
+    if (!gBenchCrashWritten.compare_exchange_strong(expected, true,
+                                                    std::memory_order_acq_rel)) {
+        return;
+    }
+    FsFileSystem* sdmc = gBenchSdmc;
+    if (sdmc == nullptr) {
+        sdmc = fsdevGetDeviceFileSystem("sdmc");
+    }
+    if (sdmc == nullptr) {
+        return;
+    }
+    const uint64_t far = context != nullptr ? context->far.x : 0U;
+    const uint64_t esr = context != nullptr ? static_cast<uint64_t>(context->esr) : 0U;
+    const uint64_t pc = context != nullptr ? context->pc.x : 0U;
+    const size_t bodySize = FormatBenchCrashStatus(
+        gBenchCrashBody, sizeof(gBenchCrashBody), gBenchJobId, gBenchAppSlug,
+        far, esr, pc);
+    if (bodySize > 0U &&
+        StripSdmcPrefixForRawFs("/switch/starboard_bench/status.txt.tmp",
+                                gBenchStatusTmpPath, sizeof(gBenchStatusTmpPath)) &&
+        StripSdmcPrefixForRawFs("/switch/starboard_bench/status.txt",
+                                gBenchStatusDstPath, sizeof(gBenchStatusDstPath))) {
+        bool wroteAtomic = false;
+        (void)fsFsDeleteFile(sdmc, gBenchStatusTmpPath);
+        if (R_SUCCEEDED(fsFsCreateFile(sdmc, gBenchStatusTmpPath,
+                                       static_cast<s64>(bodySize), 0))) {
+            FsFile file{};
+            if (R_SUCCEEDED(fsFsOpenFile(sdmc, gBenchStatusTmpPath,
+                                         FsOpenMode_Write | FsOpenMode_Append,
+                                         &file))) {
+                const Result wr = fsFileWrite(&file, 0, gBenchCrashBody,
+                                              bodySize, FsWriteOption_Flush);
+                (void)fsFileFlush(&file);
+                fsFileClose(&file);
+                if (R_SUCCEEDED(wr)) {
+                    (void)fsFsDeleteFile(sdmc, gBenchStatusDstPath);
+                    if (R_SUCCEEDED(fsFsRenameFile(sdmc, gBenchStatusTmpPath,
+                                                   gBenchStatusDstPath))) {
+                        wroteAtomic = true;
+                    }
+                }
+            }
+        }
+        if (!wroteAtomic) {
+            (void)fsFsDeleteFile(sdmc, gBenchStatusTmpPath);
+            (void)fsFsCreateFile(sdmc, gBenchStatusDstPath, 0, 0);
+            FsFile file{};
+            if (R_SUCCEEDED(fsFsOpenFile(sdmc, gBenchStatusDstPath,
+                                         FsOpenMode_Write | FsOpenMode_Append,
+                                         &file))) {
+                (void)fsFileSetSize(&file, static_cast<s64>(bodySize));
+                (void)fsFileWrite(&file, 0, gBenchCrashBody, bodySize,
+                                  FsWriteOption_Flush);
+                (void)fsFileFlush(&file);
+                fsFileClose(&file);
+            }
+        }
+    }
+    if (gBenchReturnNroPath[0] == '/') {
+        (void)fsFsDeleteFile(sdmc, gBenchReturnNroPath);
+    }
+    if (gBenchJobIdPath[0] == '/') {
+        (void)fsFsDeleteFile(sdmc, gBenchJobIdPath);
+    }
+}
 
 void HandleException(ThreadExceptionDump* context) {
     HangWatch::Text text(gFaultDetails, sizeof(gFaultDetails));
@@ -395,6 +623,7 @@ void HandleException(ThreadExceptionDump* context) {
     frame.X2 = context->cpu_gprs[2].x;
     frame.X19 = context->cpu_gprs[19].x;
     HangWatch::ReportFault("EXCEPTION", text.Data(), frame);
+    WriteBenchCrashStatus(context);
 }
 
 // Before the game's constructors (libnx has already mounted sdmc in __appInit).
@@ -434,8 +663,39 @@ void Start() noexcept {
 }
 
 void Arm() noexcept {
-    if (gConfigured.load(std::memory_order_acquire)) {
+    if (gConfigured.load(std::memory_order_acquire) &&
+        !gShuttingDown.load(std::memory_order_acquire)) {
         gEnabled.store(true, std::memory_order_release);
+    }
+}
+
+void Shutdown() noexcept {
+    gEnabled.store(false, std::memory_order_release);
+    gShuttingDown.store(true, std::memory_order_release);
+    if (!gConfigured.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (gConfig.GuardMode == Mode::Page) {
+        for (;;) {
+            QuarantineEntry entry;
+            mutexLock(&gRingMutex);
+            const bool popped = gRing.Pop(entry);
+            mutexUnlock(&gRingMutex);
+            if (!popped) break;
+            Release(_REENT, entry.Page);
+        }
+    } else {
+        for (;;) {
+            uintptr_t pointer = 0U;
+            mutexLock(&gRingMutex);
+            const bool popped = gCanaryRing.Pop(pointer);
+            mutexUnlock(&gRingMutex);
+            if (!popped) break;
+            auto* header = reinterpret_cast<CanaryHeader*>(pointer);
+            header->Block.Magic = 0;
+            header->TailMagic = 0;
+            __real__free_r(_REENT, header);
+        }
     }
 }
 
@@ -547,7 +807,7 @@ size_t __wrap__malloc_usable_size_r(struct _reent* reent, void* pointer) {
 }
 
 // libnx exception handler (always on: writes the report and returns,
-// so the crash continues as before and Atmosphère still generates the crash report).
+// so the crash continues as before and Atmosphere still generates the crash report).
 alignas(16) u8 __nx_exception_stack[0x10000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 

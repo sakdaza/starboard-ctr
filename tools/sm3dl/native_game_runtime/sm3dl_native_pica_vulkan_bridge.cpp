@@ -568,6 +568,7 @@ struct PackedUniformScratch {
     const Sm3dlPicaTemporalVertexProgram* LastTemporalProgramPtr = nullptr;
     uint64_t LastTemporalProgramId = 0U;
     bool HasTemporalVertexProgram = false;
+    bool HasNoDiscardFragmentShader = false;
     bool HasUberFragmentShader = false;
     bool HasLightingLut = false;
     bool HasFogLut = false;
@@ -1447,6 +1448,31 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.FragmentShaderDialectFlags = plan.FragmentShader.DialectFlags;
         draw.PrewarmedFragmentStageFlags =
             plan.FragmentShader.PrewarmedStageFlags;
+        if (plan.NoDiscardFragmentShader.StateKey != 0U &&
+            (plan.NoDiscardFragmentShader.PrewarmedDkshKey != 0U ||
+             plan.SharedNoDiscardFragmentShaderSource != nullptr)) {
+            draw.NoDiscardFragmentShaderKey =
+                plan.NoDiscardFragmentShader.StateKey;
+            draw.NoDiscardFragmentShaderSource =
+                plan.ResolvedNoDiscardFragmentShaderSource();
+            draw.NoDiscardFragmentShaderSourceIdentity =
+                plan.NoDiscardFragmentShader.SourceIdentity;
+            draw.PrewarmedNoDiscardFragmentDkshKey =
+                plan.NoDiscardFragmentShader.PrewarmedDkshKey;
+            draw.PrewarmedNoDiscardFragmentUsedUniformBytes =
+                plan.NoDiscardFragmentShader.PrewarmedUsedUniformBytes;
+            draw.PrewarmedNoDiscardFragmentStageFlags =
+                plan.NoDiscardFragmentShader.PrewarmedStageFlags;
+            scratch.HasNoDiscardFragmentShader = true;
+        } else if (scratch.HasNoDiscardFragmentShader) {
+            draw.NoDiscardFragmentShaderKey = 0U;
+            draw.NoDiscardFragmentShaderSource = {};
+            draw.NoDiscardFragmentShaderSourceIdentity = {};
+            draw.PrewarmedNoDiscardFragmentDkshKey = 0U;
+            draw.PrewarmedNoDiscardFragmentUsedUniformBytes = 0U;
+            draw.PrewarmedNoDiscardFragmentStageFlags = 0U;
+            scratch.HasNoDiscardFragmentShader = false;
+        }
         if (!minimalView) {
             draw.FragmentShaderHooks = plan.FragmentShader.Hooks;
         }
@@ -1476,6 +1502,15 @@ bool WithSm3dlPicaVulkanDrawView(
         draw.PrewarmedFragmentUsedUniformBytes = 0U;
         draw.FragmentShaderDialectFlags = 0U;
         draw.PrewarmedFragmentStageFlags = 0U;
+        if (scratch.HasNoDiscardFragmentShader) {
+            draw.NoDiscardFragmentShaderKey = 0U;
+            draw.NoDiscardFragmentShaderSource = {};
+            draw.NoDiscardFragmentShaderSourceIdentity = {};
+            draw.PrewarmedNoDiscardFragmentDkshKey = 0U;
+            draw.PrewarmedNoDiscardFragmentUsedUniformBytes = 0U;
+            draw.PrewarmedNoDiscardFragmentStageFlags = 0U;
+            scratch.HasNoDiscardFragmentShader = false;
+        }
         if (!minimalView) {
             draw.FragmentShaderHooks = {};
         }
@@ -1499,6 +1534,18 @@ bool WithSm3dlPicaVulkanDrawView(
             : 0U;
     draw.FragmentLightingEnabled =
         !replaceFragmentShader && plan.FragmentFeatures.FragmentLightingEnabled;
+    draw.FogEnabled =
+        !replaceFragmentShader && !fogDisabled && plan.FragmentFeatures.FogEnabled;
+    const bool hasVertexOverride =
+        overrides != nullptr &&
+        (overrides->VertexUniforms != nullptr || overrides->VertexBindings != nullptr);
+    draw.PreEvaluatedClipPositions =
+        (!hasVertexOverride && plan.PreEvaluatedClipPositionCount != 0U &&
+         plan.PreEvaluatedClipPositionCount <= plan.PreEvaluatedClipPositions.size())
+            ? std::span<const std::array<float, 4>>(
+                  plan.PreEvaluatedClipPositions.data(),
+                  plan.PreEvaluatedClipPositionCount)
+            : std::span<const std::array<float, 4>>{};
     draw.NormquatCanonicalized = canonicalizeNormquat;
     if (!minimalView) {
         draw.FragmentFeatures.SurfaceColorResponse = plan.FragmentFeatures.SurfaceColorResponse;

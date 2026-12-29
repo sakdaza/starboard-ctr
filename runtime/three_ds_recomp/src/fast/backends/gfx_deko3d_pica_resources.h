@@ -204,6 +204,7 @@ static_assert(sizeof(Renderer3ds::PicaVertexAttributeView) == 6U &&
 // streams and the uniform blocks (vertex binding 0, fragment binding 4).
 struct PicaDrawResources {
     std::array<DkResHandle, 3> Textures{};
+    std::array<bool, 3> TextureOpaqueAlpha{};
     DkResHandle LightingLut = 0;
     const PicaCachedGeometry* CachedGeometry = nullptr;
     PicaVertexPlan Vertices;
@@ -473,6 +474,7 @@ class PicaResources {
         uint32_t LastSamplerSlot = 0;
         bool LastSamplerValid = false;
         bool ColorTransformMatched = false;
+        bool OpaqueAlpha = false;
     };
 
     // Non-copyable / non-movable in-place GPU ScaleForce render target stored
@@ -555,6 +557,7 @@ class PicaResources {
         uint64_t* ExtraLastUsedFrame = nullptr;
         bool MultiLevel = false;
         int8_t SamplerLodBiasQuarters = 0;
+        bool OpaqueAlpha = false;
     };
     static constexpr size_t kTextureL1Ways = 4U;
     static constexpr size_t kTextureL1Sets = 256U;
@@ -587,7 +590,8 @@ class PicaResources {
             set.Ways[j] = set.Ways[j - 1U];
         }
         set.Hashes[0] = contentHash;
-        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame, multiLevel, samplerLodBiasQuarters};
+        set.Ways[0] = {true, key, handle, entry, extraLastUsedFrame, multiLevel, samplerLodBiasQuarters,
+                       entry != nullptr && entry->OpaqueAlpha};
     }
 
     struct LutL1Entry {
@@ -748,7 +752,8 @@ class PicaResources {
                               bool allowWorldUpscale = false, bool* multiLevelReplacementOut = nullptr,
                               bool isBumpMap = false, bool isSoftTranslucentVfx = false,
                               bool isAlphaTestDissolve = false,
-                              int8_t* samplerLodBiasQuartersOut = nullptr);
+                              int8_t* samplerLodBiasQuartersOut = nullptr,
+                              bool* opaqueAlphaOut = nullptr);
     DkResHandle LightingLutHandle(const Renderer3ds::PicaLightingLutView& lut);
     DkResHandle FloatLutHandle(const Renderer3ds::PicaLightingLutView& lighting,
                                const Renderer3ds::PicaFogLutView& fog);
