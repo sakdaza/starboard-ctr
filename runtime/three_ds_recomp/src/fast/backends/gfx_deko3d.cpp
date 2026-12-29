@@ -1312,6 +1312,61 @@ void GfxRenderingAPIDeko3d::LogPicaProgramCounters(const char* when) {
                 mResources.SmallImageSlabCount(), mResources.LargeImageSlabCount(),
                 mResources.GeometrySlabCount(), static_cast<unsigned long long>(mResources.SlabBytes() >> 20),
                 mTargets.LiveCopySurfaces(), mTargets.LiveDerivedCopies(), mTargets.RetiredBlocks());
+    const uint64_t smaaFastPasses = mCounters.PicaFusedSmaaPostFastGi1Passes +
+                                    mCounters.PicaFusedSmaaPostFastGi2Passes +
+                                    mCounters.PicaFusedSmaaPostFastNoGiPasses +
+                                    mCounters.PicaFusedSmaaPostNoAoPasses;
+    const uint64_t smaaOtherPasses =
+        mCounters.PicaFusedSmaaPostPasses >= smaaFastPasses
+            ? (mCounters.PicaFusedSmaaPostPasses - smaaFastPasses)
+            : 0U;
+    Deko3d::Log("pica census (%s): alpha_zero_drop=%llu(v=%llu) alpha_zero_skipped=%llu(v=%llu) "
+                "no_earlyz_alpha=%llu(v=%llu) no_earlyz_depth=%llu(v=%llu) "
+                "smaa_post(fast_gi1=%llu fast_gi2=%llu fast_nogi=%llu no_ao=%llu other=%llu)",
+                when,
+                static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDrop),
+                static_cast<unsigned long long>(mCounters.PicaDrawsAlphaZeroDropVertices),
+                static_cast<unsigned long long>(mCounters.PicaAlphaZeroSkippedDraws),
+                static_cast<unsigned long long>(mCounters.PicaAlphaZeroSkippedVertices),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestDraws),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZAlphaTestVertices),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthDraws),
+                static_cast<unsigned long long>(mCounters.PicaNoEarlyZFragDepthVertices),
+                static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi1Passes),
+                static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastGi2Passes),
+                static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostFastNoGiPasses),
+                static_cast<unsigned long long>(mCounters.PicaFusedSmaaPostNoAoPasses),
+                static_cast<unsigned long long>(smaaOtherPasses));
+    const Deko3d::DepthPrepassCensusSnapshot pre = Deko3d::ReadDepthPrepassCensus();
+    if (pre.Pictures != 0U || pre.EligibleDraws != 0U || pre.AfterStencilDraws != 0U) {
+        Deko3d::Log("pica prepass_census (%s): pics=%llu segs=%llu post_stencil_segs=%llu post_stencil_draws=%llu "
+                    "eligible=%llu(v=%llu) excl(afterStencil=%llu/%llu alphaTest=%llu/%llu blend=%llu/%llu "
+                    "otherTarget=%llu/%llu discardInShader=%llu/%llu noDepthWrite=%llu/%llu depthFunc=%llu/%llu "
+                    "farPlaneOrTinySkipped=%llu/%llu)",
+                    when,
+                    static_cast<unsigned long long>(pre.Pictures),
+                    static_cast<unsigned long long>(pre.Segments),
+                    static_cast<unsigned long long>(pre.PostStencilSegments),
+                    static_cast<unsigned long long>(pre.PostStencilPrepassDraws),
+                    static_cast<unsigned long long>(pre.EligibleDraws),
+                    static_cast<unsigned long long>(pre.EligibleVertices),
+                    static_cast<unsigned long long>(pre.AfterStencilDraws),
+                    static_cast<unsigned long long>(pre.AfterStencilVertices),
+                    static_cast<unsigned long long>(pre.AlphaTestDraws),
+                    static_cast<unsigned long long>(pre.AlphaTestVertices),
+                    static_cast<unsigned long long>(pre.BlendDraws),
+                    static_cast<unsigned long long>(pre.BlendVertices),
+                    static_cast<unsigned long long>(pre.OtherTargetDraws),
+                    static_cast<unsigned long long>(pre.OtherTargetVertices),
+                    static_cast<unsigned long long>(pre.DiscardInShaderDraws),
+                    static_cast<unsigned long long>(pre.DiscardInShaderVertices),
+                    static_cast<unsigned long long>(pre.NoDepthWriteDraws),
+                    static_cast<unsigned long long>(pre.NoDepthWriteVertices),
+                    static_cast<unsigned long long>(pre.DepthFuncDraws),
+                    static_cast<unsigned long long>(pre.DepthFuncVertices),
+                    static_cast<unsigned long long>(pre.FarPlaneOrTinySkippedDraws),
+                    static_cast<unsigned long long>(pre.FarPlaneOrTinySkippedVertices));
+    }
     LogUiCounters(when);
 }
 

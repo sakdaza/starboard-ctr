@@ -602,23 +602,56 @@ void RunSyntheticTests() {
                         true, true, 10U, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7),
                 "ResolveFastMathV10Mode must keep existing recipe=9 packs on v9 dialect and fresh/v10 packs on v10");
 
-        // Regression guard: ANY update precompile when an existing pack is present
-        // MUST be hard-capped at <= 15s (well under the 20s user ceiling), while
-        // fresh first-time setups remain uncapped and resumable.
+        // Regression guard: both fresh installs and explicit rebuilds compile the
+        // complete shader set without truncating or overwriting a valid pack with
+        // an incomplete partial pack (MaxWallSeconds == 0.0). Custom bounded
+        // budgets (if ever constructed) still honor must-keep + MinHotFragments.
         const auto updateBudget = Sm3dlNativeGame::ComputePrecompileBootBudget(/*hasValidExistingPack=*/true);
         const auto freshBudget = Sm3dlNativeGame::ComputePrecompileBootBudget(/*hasValidExistingPack=*/false);
+        const Sm3dlNativeGame::PrecompileBootBudget customCappedBudget{true, 20.0, 250U};
         Require(updateBudget.IsUpdate &&
-                    updateBudget.MaxWallSeconds > 0.0 &&
-                    updateBudget.MaxWallSeconds <= 15.0 &&
-                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 14.99) &&
-                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 15.0) &&
-                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 20.0) &&
+                    updateBudget.MaxWallSeconds == 0.0 &&
+                    updateBudget.MinHotFragments == 0U &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 300.0) &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(updateBudget, 300.0, false, 999U) &&
                     !freshBudget.IsUpdate &&
                     freshBudget.MaxWallSeconds == 0.0 &&
-                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(freshBudget, 300.0),
-                "update precompile budget must hard-cap blocking boot wait at <= 15s");
+                    freshBudget.MinHotFragments == 0U &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(freshBudget, 300.0) &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(customCappedBudget, 19.99) &&
+                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(customCappedBudget, 20.0) &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(customCappedBudget, 30.0, true, 500U) &&
+                    !Sm3dlNativeGame::ShouldStopPrecompileForBudget(customCappedBudget, 30.0, false, 249U) &&
+                    Sm3dlNativeGame::ShouldStopPrecompileForBudget(customCappedBudget, 20.0, false, 250U),
+                "ComputePrecompileBootBudget must be uncapped for complete non-destructive rebuilds and fresh setups");
 
-        // Update-cap priority ordering must place parametric uber fallbacks first,
+        // Seamless zero-wait update policy: existing recipe 2..9 packs stay instant
+        // on Auto (no forced boot rebuild, no auto background rebuild). Boot rebuild
+        // runs ONLY on explicit ForceV8 (Settings -> Rebuild Shader Cache).
+        Require(!Sm3dlNativeGame::ShouldForceBootShaderUpgrade(true, Sm3dlNativeGame::FastMathV8Override::Auto, false) &&
+                    !Sm3dlNativeGame::ShouldForceBootShaderUpgrade(true, Sm3dlNativeGame::FastMathV8Override::Auto, true) &&
+                    Sm3dlNativeGame::ShouldForceBootShaderUpgrade(true, Sm3dlNativeGame::FastMathV8Override::ForceV8, false) &&
+                    Sm3dlNativeGame::ShouldForceBootShaderUpgrade(true, Sm3dlNativeGame::FastMathV8Override::ForceV8, true) &&
+                    !Sm3dlNativeGame::ShouldForceBootShaderUpgrade(true, Sm3dlNativeGame::FastMathV8Override::ForceLegacyV7, false) &&
+                    !Sm3dlNativeGame::ShouldForceBootShaderUpgrade(false, Sm3dlNativeGame::FastMathV8Override::ForceV8, false),
+                "ShouldForceBootShaderUpgrade must trigger only on explicit ForceV8 with fastMath enabled");
+
+        // ETA formatter & active shader pack recipe version tracker.
+        Require(Sm3dlNativeGame::FormatPrecompileEta(0.2) == "~1s left" &&
+                    Sm3dlNativeGame::FormatPrecompileEta(45.2) == "~46s left" &&
+                    Sm3dlNativeGame::FormatPrecompileEta(59.1) == "~1m 0s left" &&
+                    Sm3dlNativeGame::FormatPrecompileEta(135.0) == "~2m 15s left",
+                "FormatPrecompileEta must format seconds and minutes cleanly");
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(9U);
+        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 9U,
+                "ActiveShaderPackRecipeVersion must record active recipe");
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(10U);
+        Require(Sm3dlNativeGame::ActiveShaderPackRecipeVersion() == 10U,
+                "ActiveShaderPackRecipeVersion must update to latest recipe after rebuild");
+        Sm3dlNativeGame::SetActiveShaderPackRecipeVersion(0U);
+
+        // Update-cap priority ordering must place hot extra_fragment_states /
+        // pack_boot_prewarm shaders first, then parametric uber fallbacks,
         // then vertex shaders, then specialized fragments by frequency weight.
         Sm3dlNativeGame::StaticPrecompileShaderJob fragLow{
             Fast::Deko3d::ShaderStage::Fragment, 10ULL, 5U, "fragLow"};
@@ -637,6 +670,66 @@ void RunSyntheticTests() {
                     orderTest[2] == &fragHigh &&
                     orderTest[3] == &fragLow,
                 "OrderPendingPrecompileJobs must prioritize ubers -> vertex -> weighted fragments under update cap");
+
+        // Prewarm key manifest parsing + hot-first prioritization + background cap.
+        {
+            const std::filesystem::path prewarmPath = tmpDir / "pack_boot_prewarm.txt";
+            {
+                std::ofstream pf(prewarmPath, std::ios::trunc);
+                pf << "# comment line\n"
+                   << "0x0000000000000055\n"
+                   << "key=0000000000000066.dksh non_hex_label\n"
+                   << "texture_name_ignored.png\n";
+            }
+            std::unordered_set<uint64_t> prewarmKeys;
+            const size_t parsedKeys = Sm3dlNativeGame::LoadPrewarmShaderKeySet(prewarmPath, prewarmKeys);
+            Require(parsedKeys == 2U && prewarmKeys.count(0x55ULL) == 1U && prewarmKeys.count(0x66ULL) == 1U,
+                    "LoadPrewarmShaderKeySet must parse hex shader keys and ignore comments/non-hex tokens");
+
+            Sm3dlNativeGame::StaticPrecompileShaderJob prewarmJob{
+                Fast::Deko3d::ShaderStage::Fragment, 0x55ULL, 1U, "prewarmFrag", false};
+            Sm3dlNativeGame::StaticPrecompileShaderJob extraSeededJob{
+                Fast::Deko3d::ShaderStage::Fragment, 0x77ULL, 2U, "extraSeeded", true};
+            std::vector<const Sm3dlNativeGame::StaticPrecompileShaderJob*> hotOrder{
+                &fragLow, &vertJob, &prewarmJob, &fragHigh, &uberJob, &extraSeededJob};
+            Sm3dlNativeGame::OrderPendingPrecompileJobs(hotOrder, true, &prewarmKeys);
+            Require(hotOrder.size() == 6U &&
+                        hotOrder[0] == &extraSeededJob &&
+                        hotOrder[1] == &prewarmJob &&
+                        hotOrder[2] == &uberJob &&
+                        hotOrder[3] == &vertJob &&
+                        hotOrder[4] == &fragHigh &&
+                        hotOrder[5] == &fragLow,
+                    "OrderPendingPrecompileJobs with prewarm keys must place extra/prewarm -> ubers -> vertex -> weighted fragments");
+
+            // Capping at 3 jobs must STILL retain all 4 must-keep jobs (extra, prewarm, uber, vertex)
+            // while trimming only the low-priority static tail.
+            auto capped = hotOrder;
+            Sm3dlNativeGame::PrioritizeAndCapBackgroundUpgradeJobs(capped, prewarmKeys, 3U);
+            Require(capped.size() == 4U &&
+                        capped[0] == &extraSeededJob &&
+                        capped[1] == &prewarmJob &&
+                        capped[2] == &uberJob &&
+                        capped[3] == &vertJob,
+                    "PrioritizeAndCapBackgroundUpgradeJobs must retain all must-keep jobs even when exceeding cap");
+
+            // Capping at 5 jobs retains all 4 must-keep jobs + highest-weight fragment (dropping fragLow).
+            auto capped5 = hotOrder;
+            Sm3dlNativeGame::PrioritizeAndCapBackgroundUpgradeJobs(capped5, prewarmKeys, 5U);
+            Require(capped5.size() == 5U && capped5[4] == &fragHigh,
+                    "PrioritizeAndCapBackgroundUpgradeJobs must fill remaining slots with highest-weight fragments");
+
+            // Adaptive inter-compile pacing: 0ms test, <11ms fast (2ms), moderate (15ms), warm (>12ms -> 30ms).
+            Sm3dlNativeGame::BackgroundShaderUpgradePacingConfig pacing{};
+            Require(Sm3dlNativeGame::ComputeAdaptiveInterCompilePauseMs(pacing, true, 8.0) == 2U &&
+                        Sm3dlNativeGame::ComputeAdaptiveInterCompilePauseMs(pacing, true, 11.5) == 15U &&
+                        Sm3dlNativeGame::ComputeAdaptiveInterCompilePauseMs(pacing, true, 13.5) == 30U &&
+                        Sm3dlNativeGame::ComputeAdaptiveInterCompilePauseMs(pacing, false, 8.0) == 15U,
+                    "ComputeAdaptiveInterCompilePauseMs must speed up under light load and back off under warm frames");
+            pacing.InterCompilePauseMs = 0U;
+            Require(Sm3dlNativeGame::ComputeAdaptiveInterCompilePauseMs(pacing, true, 13.5) == 0U,
+                    "ComputeAdaptiveInterCompilePauseMs must honor InterCompilePauseMs == 0 for instant host tests");
+        }
 
         // Verify fast-math specialized lit fragment shader translates cleanly to GL 4.3 with early_fragment_tests.
         {
@@ -1072,6 +1165,8 @@ void RunSyntheticTests() {
                 cfg.Pacing.MaxSteadyFrameMs = 15.0;
                 cfg.Pacing.BusyBackoffMs = 5U;
                 cfg.Pacing.InterCompilePauseMs = 1U;
+                cfg.Pacing.ScanBatchPauseMs = 0U;
+                cfg.Pacing.PackReadChunkPauseMs = 0U;
                 cfg.Pacing.SteadyFramesRequired = 2U;
                 cfg.OnToast = [&](std::string_view text) {
                     std::lock_guard lock(toastMutex);
@@ -1142,12 +1237,19 @@ void RunSyntheticTests() {
                 }
                 Require(startToastsConsumed == 1U && !upgrader.ConsumePendingStartToast(),
                         "ConsumePendingStartToast must return true exactly once when upgrade begins");
+                Require(!upgrader.ConsumePendingCompleteToast(),
+                        "ConsumePendingCompleteToast must remain false while upgrade is still running");
+                const auto midProg = upgrader.SnapshotProgress();
+                Require(midProg.TotalJobs > 0U && midProg.Percent >= 0 && midProg.Percent <= 99,
+                        "SnapshotProgress must report 0..99% progress once jobs are queued");
                 Require(bgCompiledCalls.load(std::memory_order_acquire) >= 4U && liveV7Checked > 0U,
                         "bg upgrader did not make steady-frame progress before cancel test");
 
                 // Cancel and join cleanly mid-upgrade (must persist resumable .v8.part and keep v6 pack intact).
                 upgrader.Shutdown();
                 Require(!upgrader.IsRunning(), "upgrader thread must be joined after Shutdown()");
+                Require(!upgrader.ConsumePendingCompleteToast(),
+                        "cancelled mid-upgrade must never fire ConsumePendingCompleteToast");
                 const auto phase1Stats = upgrader.SnapshotStats();
                 Require(phase1Stats.Cancelled && !phase1Stats.SwappedToV8 && !phase1Stats.Failed,
                         "mid-upgrade Shutdown() must cancel cleanly without swapping incomplete pack");
@@ -1189,6 +1291,8 @@ void RunSyntheticTests() {
                 cfg2.Pacing.MaxSteadyFrameMs = 15.0;
                 cfg2.Pacing.BusyBackoffMs = 5U;
                 cfg2.Pacing.InterCompilePauseMs = 0U;
+                cfg2.Pacing.ScanBatchPauseMs = 0U;
+                cfg2.Pacing.PackReadChunkPauseMs = 0U;
                 cfg2.Pacing.SteadyFramesRequired = 1U;
                 cfg2.CompileStage = [&](Fast::Deko3d::ShaderStage stage, std::string_view glsl,
                                         std::vector<uint8_t>& outDksh, bool& outBusy) -> bool {
@@ -1216,6 +1320,13 @@ void RunSyntheticTests() {
                 Require(phase2Stats.Completed && phase2Stats.SwappedToV8 && !phase2Stats.Failed &&
                             !phase2Stats.Cancelled,
                         "resumed background v8 upgrade must complete and atomically swap to recipe=8");
+                Require(upgrader2.ConsumePendingCompleteToast() && !upgrader2.ConsumePendingCompleteToast(),
+                        "ConsumePendingCompleteToast must return true exactly once after swap completion");
+                const auto doneProg = upgrader2.SnapshotProgress();
+                Require(doneProg.Completed && !doneProg.Active && doneProg.Percent == 100 &&
+                            Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(doneProg) ==
+                                Sm3dlNativeGame::kShaderUpgradeCompleteToast,
+                        "SnapshotProgress after swap completion must report Completed=true and 100%");
                 Require(bgV8EarlyZSeen.load(std::memory_order_relaxed) > 0U,
                         "background upgrader must emit v8 specialized shaders with early_fragment_tests");
                 Require(phase2Stats.ResumedFromPart >= 4U,
@@ -1322,14 +1433,16 @@ void RunSyntheticTests() {
             const uint64_t expectedKey =
                 Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, expectedGl43);
             bool foundSeededKey = false;
+            bool seededMarkedHot = false;
             for (const auto& j : seededJobs) {
                 if (j.Stage == Fast::Deko3d::ShaderStage::Fragment && j.Key == expectedKey) {
                     foundSeededKey = true;
+                    seededMarkedHot = j.HotSeeded;
                     break;
                 }
             }
-            Require(foundSeededKey,
-                    "seeded extra fragment state key must be present in extracted v9 job list");
+            Require(foundSeededKey && seededMarkedHot,
+                    "seeded extra fragment state key must be present and marked HotSeeded in extracted v9 job list");
         }
 
         // 9. Silent Core-1 background pack upgrade v9 -> v10 keeping
@@ -1412,7 +1525,15 @@ void RunSyntheticTests() {
             cfg.Pacing.MaxSteadyFrameMs = 15.0;
             cfg.Pacing.BusyBackoffMs = 5U;
             cfg.Pacing.InterCompilePauseMs = 0U;
+            cfg.Pacing.ScanBatchPauseMs = 0U;
+            cfg.Pacing.PackReadChunkPauseMs = 0U;
             cfg.Pacing.SteadyFramesRequired = 1U;
+            std::mutex v10ToastMutex;
+            std::vector<std::string> v10Toasts;
+            cfg.OnToast = [&](std::string_view text) {
+                std::lock_guard lock(v10ToastMutex);
+                v10Toasts.emplace_back(text);
+            };
             cfg.CompileStage = [&](Fast::Deko3d::ShaderStage stage, std::string_view glsl,
                                    std::vector<uint8_t>& outDksh, bool& outBusy) -> bool {
                 outBusy = false;
@@ -1446,6 +1567,15 @@ void RunSyntheticTests() {
             const auto stats = upgrader.SnapshotStats();
             Require(stats.Completed && stats.SwappedToV8 && !stats.Failed && !stats.Cancelled,
                     "v9->v10 background upgrade must complete and swap atomically");
+            Require(upgrader.ConsumePendingCompleteToast() && !upgrader.ConsumePendingCompleteToast(),
+                    "v9->v10 completion must fire ConsumePendingCompleteToast exactly once");
+            {
+                std::lock_guard lock(v10ToastMutex);
+                Require(v10Toasts.size() == 2U &&
+                            v10Toasts[0] == Sm3dlNativeGame::kShaderUpgradeUpdatingToast &&
+                            v10Toasts[1] == Sm3dlNativeGame::kShaderUpgradeCompleteToast,
+                        "v9->v10 OnToast must fire Updating shaders on start and Shaders updated on completion");
+            }
             Require(stats.ReusedFromExistingPack >= 12U,
                     "v9->v10 background upgrade must reuse bit-identical parametric ubers and VS from v9 pack");
             Require(seenCompactV10.load(std::memory_order_relaxed) > 0U,
@@ -1457,6 +1587,174 @@ void RunSyntheticTests() {
             Require(Sm3dlNativeGame::ParseShaderPrecompileStampRecipeVersion(newStampLine, newRecipe) &&
                         newRecipe == 10U,
                     "swapped stamp after v9->v10 background upgrade must be recipe=10");
+
+            // 10. Crash-recovery swap path + chunked >256 KiB pack read + progress text formatting.
+            {
+                Sm3dlNativeGame::BackgroundShaderUpgradeProgress scanP{};
+                scanP.Active = true;
+                scanP.TotalJobs = 0U;
+                scanP.Percent = -1;
+                Require(Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(scanP) == "Updating shaders",
+                        "initial scan toast text must be 'Updating shaders' without percentage");
+                Sm3dlNativeGame::BackgroundShaderUpgradeProgress midP{};
+                midP.Active = true;
+                midP.TotalJobs = 100U;
+                midP.CompletedJobs = 42U;
+                midP.Percent = 42;
+                Require(Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(midP) ==
+                            "Updating shaders (42%)",
+                        "active compile toast text must include rounded live percentage");
+                Sm3dlNativeGame::BackgroundShaderUpgradeProgress capP{};
+                capP.Active = true;
+                capP.TotalJobs = 100U;
+                capP.CompletedJobs = 100U;
+                capP.Percent = 100;
+                Require(Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(capP) ==
+                            "Updating shaders (99%)",
+                        "pre-swap active toast must cap at 99% until atomic swap finishes");
+                Sm3dlNativeGame::BackgroundShaderUpgradeProgress doneP{};
+                doneP.Completed = true;
+                doneP.TotalJobs = 100U;
+                doneP.CompletedJobs = 100U;
+                doneP.Percent = 100;
+                Require(Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(doneP) ==
+                            "Shaders updated (restart to apply)",
+                        "completed toast text must match kShaderUpgradeCompleteToast");
+
+                // Stage a >256 KiB verified DKP1 pack in deko3d-fast.v8.part with matching
+                // v10 stamp to exercise BOTH chunked 256 KiB ReadFileBytesChunked AND
+                // crash-recovery ConsumePendingCompleteToast().
+                const std::filesystem::path recoveryDir = tmpDir / "bg_recovery_chunked";
+                std::filesystem::create_directories(recoveryDir, ec);
+                const std::filesystem::path recPartPack = recoveryDir / "deko3d-fast.v8.part";
+                const std::filesystem::path recPartStamp = recoveryDir / "precompile-fast.v8.part.stamp";
+                const std::filesystem::path recLivePack = recoveryDir / "deko3d-fast.pack";
+                const std::filesystem::path recLiveStamp = recoveryDir / "precompile-fast.stamp";
+                std::vector<Sm3dlNativeGame::CompiledShaderBlob> bigEntries;
+                bigEntries.reserve(8U);
+                for (uint64_t k = 1U; k <= 8U; ++k) {
+                    // 40 KiB synthetic DKSH each -> ~320 KiB total (> 256 KiB chunk boundary).
+                    auto bigDksh = MakeSyntheticDksh(0U, static_cast<uint8_t>(0x30U + k));
+                    bigDksh.resize(40U * 1024U, static_cast<uint8_t>(0x30U + k));
+                    const uint32_t header[6] = {
+                        Fast::Deko3d::kDkshMagic, 24U, 64U,
+                        static_cast<uint32_t>(bigDksh.size() - 88U), 24U, 1U,
+                    };
+                    std::memcpy(bigDksh.data(), header, sizeof(header));
+                    bigEntries.push_back({Fast::Deko3d::ShaderStage::Fragment, 0xABC000ULL + k,
+                                          std::move(bigDksh)});
+                }
+                std::string recErr;
+                Require(Sm3dlNativeGame::WriteDeko3dShaderPack(recPartPack, std::move(bigEntries), nullptr,
+                                                               &recErr),
+                        ("failed to stage >256 KiB recovery pack: " + recErr).c_str());
+                const std::string targetStamp = Sm3dlNativeGame::BuildShaderPrecompileStamp(
+                    uamId, true, fakeRomfsSize, fakeCodeSize,
+                    Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion);
+                {
+                    std::ofstream sf(recPartStamp, std::ios::binary | std::ios::trunc);
+                    sf << targetStamp;
+                }
+
+                std::vector<std::string> recToasts;
+                std::mutex recToastMutex;
+                BackgroundShaderPackUpgrader recUpgrader;
+                BackgroundShaderUpgradeConfig recCfg;
+                recCfg.CacheDir = recoveryDir;
+                recCfg.RomfsPath = cmbDir;
+                recCfg.UamIdentity = uamId;
+                recCfg.RomfsSize = fakeRomfsSize;
+                recCfg.CodeSize = fakeCodeSize;
+                recCfg.ExistingRecipeVersion = 9U;
+                recCfg.RespectLiveUamBusy = false;
+                recCfg.Pacing.BootGraceSeconds = 0.0;
+                recCfg.Pacing.BusyBackoffMs = 5U;
+                recCfg.Pacing.InterCompilePauseMs = 0U;
+                recCfg.Pacing.ScanBatchPauseMs = 0U;
+                recCfg.Pacing.PackReadChunkPauseMs = 1U; // exercise inter-chunk sleep on >256 KiB pack
+                recCfg.Pacing.SteadyFramesRequired = 1U;
+                recCfg.OnToast = [&](std::string_view text) {
+                    std::lock_guard lock(recToastMutex);
+                    recToasts.emplace_back(text);
+                };
+                Require(recUpgrader.Start(std::move(recCfg)),
+                        "crash-recovery BackgroundShaderPackUpgrader::Start failed");
+                const auto recDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!recUpgrader.IsDone() && std::chrono::steady_clock::now() < recDeadline) {
+                    recUpgrader.NotifyFrameTiming(6.0, false, false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                recUpgrader.Shutdown();
+                const auto recStats = recUpgrader.SnapshotStats();
+                Require(recStats.Completed && recStats.SwappedToV8 && recStats.TotalJobs == 8U &&
+                            !recStats.Failed && !recStats.Cancelled,
+                        "crash-recovery chunked swap must verify >256 KiB pack and finalize cleanly");
+                Require(!recUpgrader.ConsumePendingStartToast(),
+                        "crash-recovery instant swap must not emit Updating shaders start toast");
+                Require(recUpgrader.ConsumePendingCompleteToast() && !recUpgrader.ConsumePendingCompleteToast(),
+                        "crash-recovery swap must fire ConsumePendingCompleteToast exactly once");
+                Require(std::filesystem::exists(recLivePack) && std::filesystem::exists(recLiveStamp) &&
+                            !std::filesystem::exists(recPartPack) && !std::filesystem::exists(recPartStamp),
+                        "crash-recovery swap must atomically promote .v8.part and stamp");
+                {
+                    std::lock_guard lock(recToastMutex);
+                    Require(recToasts.size() == 1U &&
+                                recToasts[0] == Sm3dlNativeGame::kShaderUpgradeCompleteToast,
+                            "crash-recovery OnToast must emit Shaders updated (restart to apply)");
+                }
+            }
+
+            // 11. Scan ProgressCallback fires monotonically across files and shaders stages.
+            {
+                std::filesystem::path sampleArchive;
+                for (const auto& ent : std::filesystem::directory_iterator(cmbDir, ec)) {
+                    if (ent.is_regular_file(ec) && ent.path().extension() == ".lzs") {
+                        sampleArchive = ent.path();
+                        break;
+                    }
+                }
+                Require(!sampleArchive.empty(), "synthetic archive fixture must exist for scan progress test");
+                const std::filesystem::path multiDir = tmpDir / "scan_progress_romfs";
+                std::filesystem::create_directories(multiDir, ec);
+                for (int idx = 0; idx < 12; ++idx) {
+                    const std::filesystem::path dst =
+                        multiDir / ("archive_" + std::to_string(idx) + ".gar.lzs");
+                    std::filesystem::copy_file(
+                        sampleArchive, dst, std::filesystem::copy_options::overwrite_existing, ec);
+                }
+                std::vector<std::pair<size_t, size_t>> fileProg;
+                std::vector<std::pair<size_t, size_t>> shaderProg;
+                Sm3dlNativeGame::StaticPrecompileExtractOptions progOpts{};
+                progOpts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10;
+                progOpts.ProgressCallback = [&](size_t done, size_t total, const char* stage) {
+                    if (stage != nullptr && std::strcmp(stage, "files") == 0) {
+                        fileProg.emplace_back(done, total);
+                    } else if (stage != nullptr && std::strcmp(stage, "shaders") == 0) {
+                        shaderProg.emplace_back(done, total);
+                    }
+                };
+                std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> progJobs;
+                std::string progErr;
+                Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                            multiDir, {}, progJobs, progOpts, nullptr, &progErr),
+                        ("ExtractStaticSm3dlShadersWithOptions progress test failed: " + progErr).c_str());
+                Require(fileProg.size() >= 3U && fileProg.front().first == 0U &&
+                            fileProg.back().first == 12U && fileProg.back().second == 12U,
+                        "scan ProgressCallback must report monotonic 0..N progress across archives");
+                for (size_t k = 1U; k < fileProg.size(); ++k) {
+                    Require(fileProg[k].first >= fileProg[k - 1U].first &&
+                                fileProg[k].first <= fileProg[k].second,
+                            "files scan ProgressCallback must be monotonically non-decreasing");
+                }
+                Require(!shaderProg.empty() && shaderProg.back().first == shaderProg.back().second &&
+                            shaderProg.back().second > 0U,
+                        "shaders scan ProgressCallback must reach completion cleanly");
+                for (size_t k = 1U; k < shaderProg.size(); ++k) {
+                    Require(shaderProg[k].first >= shaderProg[k - 1U].first &&
+                                shaderProg[k].first <= shaderProg[k].second,
+                            "shaders scan ProgressCallback must be monotonically non-decreasing");
+                }
+            }
         }
     }
 

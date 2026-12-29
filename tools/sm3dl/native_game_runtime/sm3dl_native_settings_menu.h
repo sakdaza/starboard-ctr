@@ -1518,6 +1518,106 @@ struct TitleRowPlacement {
     return (base > minLift ? base : minLift) + extraStackOffset;
 }
 
+// Unified geometry shared by ALL bottom-left / corner status pills
+// ("Updating shaders", "Updating shaders (42%)", "Shaders updated (restart to apply)",
+// "Update available: ...", and the "(L3) + (R3) Settings" shortcut hint pill) so
+// stacked corner pills share one consistent height, font scale, symmetric horizontal
+// padding, border thickness, and left-edge alignment at both 720p and 1080p.
+struct CornerStatusPillMetrics {
+    float FontSize = 18.0F;
+    float PadX = 12.0F;
+    float PadY = 7.0F;
+    float DotRadius = 4.0F;
+    float DotGap = 8.0F;
+    float PillHeight = 32.0F;
+    float BorderThickness = 1.5F;
+};
+
+[[nodiscard]] inline CornerStatusPillMetrics ComputeCornerStatusPillMetrics(
+    float height) noexcept {
+    const float safeH = height > 0.0F ? height : 720.0F;
+    CornerStatusPillMetrics m{};
+    m.FontSize = std::max(15.0F, std::round(safeH / 40.0F));
+    m.PadX = std::max(10.0F, std::round(m.FontSize * 0.67F));
+    m.PadY = std::max(6.0F, std::round(m.FontSize * 0.39F));
+    m.DotRadius = std::max(3.5F, std::round(m.FontSize * 0.22F));
+    m.DotGap = std::max(6.0F, std::round(m.FontSize * 0.44F));
+    m.PillHeight = m.FontSize + m.PadY * 2.0F;
+    m.BorderThickness = std::max(1.25F, std::round(safeH * 0.002F * 2.0F) * 0.5F);
+    return m;
+}
+
+// Unified pixel-snapped rectangle for bottom corner debug boxes (FPS counter and
+// live CPU/GPU/RAM clock overlay) so both boxes always share exact matching height,
+// top/bottom edge Y alignment, and integer pixel bounds at both 720p and 1080p.
+struct CornerDebugBoxRect {
+    float MinX = 0.0F;
+    float MinY = 0.0F;
+    float MaxX = 0.0F;
+    float MaxY = 0.0F;
+    float Width = 0.0F;
+    float Height = 0.0F;
+};
+
+[[nodiscard]] inline CornerDebugBoxRect ComputeCornerDebugBoxRect(
+    float viewportWidth, float viewportHeight, float textWidth,
+    float padX, float marginX, float marginY, float pillHeight,
+    float bottomHudLift, bool alignRight, bool topLeft,
+    float avoidLeftPx = 0.0F) noexcept {
+    const float w = std::round(std::max(0.0F, textWidth) + padX * 2.0F);
+    const float h = std::round(pillHeight);
+    const float minX = alignRight
+                           ? std::round(viewportWidth - marginX - w)
+                           : std::round(std::max(marginX, avoidLeftPx));
+    const float minY = topLeft
+                           ? std::round(marginY)
+                           : std::round(viewportHeight - marginY - bottomHudLift - h);
+    return {minX, minY, minX + w, minY + h, w, h};
+}
+
+// Current latest DKP1 shader precompile recipe version displayed in
+// Settings -> Display -> Graphics -> Rebuild Shader Cache.
+inline constexpr uint32_t kLatestShaderPackRecipeVersion = 10U;
+
+// True when a valid older shader pack is active and an optional full rebuild
+// would upgrade it to a newer recipe version.
+[[nodiscard]] constexpr bool IsShaderCacheUpdateAvailable(
+    uint32_t activeRecipe,
+    uint32_t latestRecipe = kLatestShaderPackRecipeVersion) noexcept {
+    return activeRecipe > 0U && latestRecipe > 0U && activeRecipe < latestRecipe;
+}
+
+// Formats the live shader version chip on the "Rebuild Shader Cache" row:
+// - active in [1..latest-1]: "v7 -> v10" / "v9 -> v10"
+// - active >= latest:        "v10 (Latest)"
+// - active == 0 (no pack):   "Rebuild"
+[[nodiscard]] inline std::string FormatShaderCacheVersionLabel(
+    uint32_t activeRecipe,
+    uint32_t latestRecipe = kLatestShaderPackRecipeVersion) {
+    if (activeRecipe > 0U && latestRecipe > 0U && activeRecipe < latestRecipe) {
+        return "v" + std::to_string(activeRecipe) + " -> v" + std::to_string(latestRecipe);
+    }
+    if (activeRecipe >= latestRecipe && latestRecipe > 0U) {
+        return "v" + std::to_string(activeRecipe) + " (Latest)";
+    }
+    return "Rebuild";
+}
+
+// Action row under Display > Graphics allowing players to trigger a clean
+// complete shader cache rebuild on the next launch.
+[[nodiscard]] inline Row MakeRebuildShaderCacheRow() {
+    Row row;
+    row.Key = "rebuild_shader_cache";
+    row.File.clear();
+    row.Label = "Rebuild Shader Cache";
+    row.When = Applies::NextStart;
+    row.Values = {{"Rebuild", std::nullopt, 0U}};
+    row.Configured = row.Current = 0;
+    row.DefaultValue = 0;
+    row.Resettable = false;
+    return row;
+}
+
 // Settings > Display "Soft bloom" / "Depth AO" (config/post_bloom,
 // config/post_ao): on unless the file starts with '0' (no file or an empty
 // file = on, as the deko3d renderer reads them at boot); "off" writes "0",
@@ -2680,7 +2780,7 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     }
     pushTitleRowsForCategory("Display");
 
-    // --- Display > Graphics sub-page (5-6 rows, 100% individually customisable, zero scrollbar) ---
+    // --- Display > Graphics sub-page (6-7 rows, 100% individually customisable, zero scrollbar) ---
     placements.push_back({"fxaa", "Display", kAntiAliasingFooterNote, "graphics"});
     placements.push_back({"post_grade", "Display", "Filmic 3D color and contrast", "graphics"});
     placements.push_back({"post_bloom", "Display", "Soft glow on bright 3D lights", "graphics"});
@@ -2690,6 +2790,8 @@ inline std::vector<RowPlacement> BuildStandardRowPlacements(
     if (p.ShowDistanceFogSetting) {
         placements.push_back({"distance_fog", "Display", "Adjust in-game 3D distance fog intensity", "graphics"});
     }
+    placements.push_back({"rebuild_shader_cache", "Display",
+                          "Rebuild shader cache on next launch", "graphics"});
 
     // --- Display > HUD sub-page (1-3 rows, zero scrollbar) ---
     if (titleProvidesHudMode) {

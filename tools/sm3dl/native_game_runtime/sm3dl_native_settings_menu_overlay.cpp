@@ -290,7 +290,10 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
     const auto hud = ComputeCornerHudPillMetrics(h);
-    ImFont* font = Detail::ResolveBodyFont(snap.Fonts, hud.FontSize);
+    const auto statusPill = SettingsMenu::ComputeCornerStatusPillMetrics(h);
+    const float textSize = statusPill.FontSize;
+    const float padX = statusPill.PadX;
+    ImFont* font = Detail::ResolveBodyFont(snap.Fonts, textSize);
     if (font == nullptr) font = ImGui::GetFont();
     if (font == nullptr) {
         ov.ShortcutHint = {};
@@ -339,20 +342,22 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
             settingsText = "Settings";
         }
     }
-    const ImVec2 settingsSz = font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, settingsText);
+    const ImVec2 settingsSz = font->CalcTextSizeA(textSize, FLT_MAX, 0.0F, settingsText);
 
-    const float plusSz = std::max(12.0F, std::round(hud.FontSize * 0.82F));
+    const float plusSz = std::max(12.0F, std::round(textSize * 0.82F));
     const ImVec2 plusTxtSz = font->CalcTextSizeA(plusSz, FLT_MAX, 0.0F, "+");
-    const float elemGap = std::max(3.5F, std::round(hud.FontSize * 0.24F));
-    const float chevH = std::max(6.0F, std::round(hud.FontSize * 0.44F));
+    const float elemGap = std::max(3.5F, std::round(textSize * 0.24F));
+    const float chevH = std::max(6.0F, std::round(textSize * 0.44F));
     const float chevW = std::max(4.0F, std::round(chevH * 0.72F));
-    const float chevGap = std::max(5.0F, std::round(hud.FontSize * 0.38F));
+    const float chevGap = std::max(5.0F, std::round(textSize * 0.38F));
 
     // Geometry for either custom analog-stick-click vector icons (L3 + R3)
-    // or clean Switch button caps (L + R + +, L + R + -, ZL + ZR + -).
-    const float stickOuterR = std::max(10.5F, std::round(hud.FontSize * 0.64F));
-    const float stickIconW = stickOuterR * 2.0F + 4.0F;
-    const float capH = std::max(16.0F, std::round(hud.FontSize * 1.12F));
+    // or clean Switch button caps (L + R + +, L + R + -, ZL + ZR + -), sized
+    // cleanly inside the unified corner status pill height with symmetric padX.
+    const float pillH = statusPill.PillHeight;
+    const float stickOuterR = std::max(8.5F, std::round(pillH * 0.30F));
+    const float stickIconW = stickOuterR * 2.0F;
+    const float capH = std::max(16.0F, std::round(pillH * 0.64F));
     const float capFontSz = std::max(10.0F, std::round(capH * 0.62F));
     const auto capWidthFor = [&](const char* lbl, bool circular) noexcept -> float {
         if (circular) return capH;
@@ -393,10 +398,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         }
     }
 
-    const float pillH = isStickClick
-                            ? std::max(hud.PillHeight, std::round(stickOuterR * 2.48F + hud.PadY * 1.6F))
-                            : std::max(hud.PillHeight, std::round(capH + hud.PadY * 2.0F));
-    const float pillW = std::round(hud.PadX * 2.0F + comboW + chevGap + chevW + chevGap + settingsSz.x);
+    const float pillW = std::round(padX * 2.0F + comboW + chevGap + chevW + chevGap + settingsSz.x);
 
     // Place cleanly in the corner; stack vertically above any FPS/GPU pills
     // occupying that corner and record the exact corner stack height and right
@@ -434,12 +436,15 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
 
     const ImVec2 pMin(pMinX, pMinY);
     const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
-    const float radius = std::min(pillH * 0.42F, hud.PillHeight * 0.42F);
+    const float radius = pillH * 0.5F;
     const float midY = (pMin.y + pMax.y) * 0.5F;
 
     ImDrawList* list = ImGui::GetForegroundDrawList();
-    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, scaledAlpha(196)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, scaledAlpha(62)), radius, 0, 1.0F);
+    list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
+                        IM_COL32(0, 0, 0, scaledAlpha(96)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, scaledAlpha(224)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, scaledAlpha(140)), radius, 0,
+                  statusPill.BorderThickness);
 
     const ImU32 shadowCol = IM_COL32(0, 0, 0, scaledAlpha(200));
     const ImU32 accentCol = IM_COL32(150, 208, 255, scaledAlpha(245));
@@ -459,8 +464,8 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         const float capR = std::round(stickOuterR * 0.78F);
 
         // Downward press chevron + top press-in arc ticks signifying "click stick in".
-        const float triH = std::max(3.5F, std::round(stickOuterR * 0.28F));
-        const float triW = std::max(6.0F, std::round(triH * 1.75F));
+        const float triH = std::max(3.0F, std::round(stickOuterR * 0.28F));
+        const float triW = std::max(5.5F, std::round(triH * 1.75F));
         const float tipY = std::round(cy - stickOuterR - 0.5F);
         const float baseY = tipY - triH;
         list->AddTriangleFilled(ImVec2(cx + 0.5F, tipY + 1.0F),
@@ -471,7 +476,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
                                 ImVec2(cx - triW * 0.5F, baseY),
                                 ImVec2(cx + triW * 0.5F, baseY),
                                 accentCol);
-        const float arcR = stickOuterR + 1.6F;
+        const float arcR = stickOuterR + 1.3F;
         const float arcStroke = std::max(1.1F, stickOuterR * 0.095F);
         const ImU32 arcCol = IM_COL32(150, 208, 255, scaledAlpha(165));
         list->PathClear();
@@ -550,7 +555,7 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
         return cw;
     };
 
-    float x = std::round(pMin.x + hud.PadX);
+    float x = std::round(pMin.x + padX);
     if (isStickClick) {
         drawStickClickIcon(x, "L3");
         x += stickIconW + elemGap;
@@ -582,9 +587,9 @@ void DrawMenuShortcutHint(uint32_t width, uint32_t height, float strength, bool 
     x += chevW + chevGap;
 
     const float sx = std::round(x);
-    const float textY = std::round(midY - hud.FontSize * 0.50F);
-    list->AddText(font, hud.FontSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
-    list->AddText(font, hud.FontSize, ImVec2(sx, textY), labelCol, settingsText);
+    const float textY = std::round(midY - textSize * 0.50F);
+    list->AddText(font, textSize, ImVec2(sx + 1.0F, textY + 1.0F), shadowCol, settingsText);
+    list->AddText(font, textSize, ImVec2(sx, textY), labelCol, settingsText);
 }
 
 

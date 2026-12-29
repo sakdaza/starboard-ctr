@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <sstream>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -565,13 +567,15 @@ struct RegBucket {
     uint8_t ColorWriteMask = 0x0FU;
     uint8_t ColorFormat = 0U;
     bool DepthWriteEnabled = true;
+    bool ExtraSeeded = false;
 };
 
 class UniqueRegCollector {
   public:
     void Add(RegMap regs, uint32_t weight, bool emitExplicitDepth = true,
              uint8_t tex0Type = 0U, uint8_t colorWriteMask = 0x0FU,
-             uint8_t colorFormat = 0U, bool depthWriteEnabled = true) {
+             uint8_t colorFormat = 0U, bool depthWriteEnabled = true,
+             bool extraSeeded = false) {
         SortRegs(regs);
         uint64_t h = HashRegMap(regs);
         const uint32_t metaWord =
@@ -590,12 +594,14 @@ class UniqueRegCollector {
                 existing.Regs == regs) {
                 existing.Weight += weight;
                 existing.EmitExplicitDepth = existing.EmitExplicitDepth || emitExplicitDepth;
+                existing.ExtraSeeded = existing.ExtraSeeded || extraSeeded;
                 return;
             }
         }
         const size_t next = mItems.size();
         mItems.push_back({std::move(regs), weight, emitExplicitDepth,
-                          tex0Type, colorWriteMask, colorFormat, depthWriteEnabled});
+                          tex0Type, colorWriteMask, colorFormat, depthWriteEnabled,
+                          extraSeeded});
         bucket.push_back(next);
     }
 
@@ -1544,8 +1550,8 @@ bool AtomicRenameOverwrite(const std::filesystem::path& src, const std::filesyst
 
 unsigned ExtractWorkerCount(size_t itemCount) noexcept {
 #if defined(__SWITCH__)
-    (void)itemCount;
-    return 1U;
+    if (itemCount < 8U) return 1U;
+    return static_cast<unsigned>(std::min<size_t>(3U, itemCount));
 #else
     if (itemCount < 8U) return 1U;
     if (const char* env = std::getenv("SM3DL_SHADER_EXTRACT_JOBS")) {
@@ -1558,6 +1564,60 @@ unsigned ExtractWorkerCount(size_t itemCount) noexcept {
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned want = hw > 0U ? std::min(hw, 16U) : 1U;
     return static_cast<unsigned>(std::min<size_t>(want, itemCount));
+#endif
+}
+
+template <typename WorkerFn>
+void RunParallelWorkerLoop(unsigned workers, WorkerFn&& fn) {
+    if (workers <= 1U) {
+        fn(0U);
+        return;
+    }
+#if defined(__SWITCH__)
+    using FnType = std::remove_reference_t<WorkerFn>;
+    struct SwitchWorkerCtx {
+        FnType* Fn = nullptr;
+        unsigned WorkerId = 0U;
+    };
+    auto entry = [](void* arg) {
+        auto* ctx = static_cast<SwitchWorkerCtx*>(arg);
+        (*ctx->Fn)(ctx->WorkerId);
+    };
+    std::vector<Thread> threads(workers);
+    std::vector<SwitchWorkerCtx> ctxs(workers);
+    std::vector<bool> started(workers, false);
+    // Spawn (workers - 1) libnx workers with 512 KiB stack across cores 0..2
+    // and run worker 0 inline on the 4 MiB scan thread so all 3 Tegra X1 cores
+    // decompress and translate archives concurrently during boot FastLoad boost.
+    for (unsigned w = 1U; w < workers; ++w) {
+        ctxs[w] = {&fn, w};
+        const int idealCore = static_cast<int>(w % 3U);
+        if (R_SUCCEEDED(threadCreate(&threads[w], entry, &ctxs[w], nullptr,
+                                     512U << 10, 0x2C, idealCore))) {
+            (void)svcSetThreadCoreMask(threads[w].handle, idealCore, 0x7);
+            if (R_SUCCEEDED(threadStart(&threads[w]))) {
+                started[w] = true;
+            } else {
+                threadClose(&threads[w]);
+            }
+        }
+    }
+    fn(0U);
+    for (unsigned w = 1U; w < workers; ++w) {
+        if (started[w]) {
+            threadWaitForExit(&threads[w]);
+            threadClose(&threads[w]);
+        }
+    }
+#else
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (unsigned w = 0U; w < workers; ++w) {
+        threads.emplace_back([&, w]() { fn(w); });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
 #endif
 }
 
@@ -1757,39 +1817,97 @@ inline float ReadLeF32(std::span<const uint8_t> d, size_t at) noexcept {
     return v;
 }
 
-// Decompresses LzS\x01 compressed containers (e.g. .gar.lzs / .zsi.lzs /
-// .cmb.lzs archives), or returns an empty buffer if uncompressed.
-std::vector<uint8_t> DecompressLzsIfNeeded(std::span<const uint8_t> data) {
-    if (data.size() < 16U || std::memcmp(data.data(), "LzS\x01", 4U) != 0) {
-        return {};
-    }
-    const uint32_t uncompressedSize = ReadLe32(data, 12U);
-    if (uncompressedSize == 0U || uncompressedSize > (64U << 20)) {
-        return {};
-    }
-    std::vector<uint8_t> out;
-    out.reserve(uncompressedSize);
-    size_t pos = 16U;
-    while (out.size() < uncompressedSize && pos < data.size()) {
-        const uint8_t flags = data[pos++];
-        for (int bit = 7; bit >= 0 && out.size() < uncompressedSize; --bit) {
-            if ((flags & (1U << bit)) != 0U) {
-                if (pos >= data.size()) return out;
-                out.push_back(data[pos++]);
-            } else {
-                if (pos + 2U > data.size()) return out;
-                const uint8_t b0 = data[pos++];
-                const uint8_t b1 = data[pos++];
-                const size_t length = static_cast<size_t>(b0 >> 4U) + 3U;
-                const size_t distance = ((static_cast<size_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
-                if (distance > out.size()) return out;
-                for (size_t i = 0U; i < length && out.size() < uncompressedSize; ++i) {
-                    out.push_back(out[out.size() - distance]);
+// Decompresses LzS\x01 or Yaz0 containers into a caller-owned reusable scratch
+// buffer (avoiding per-archive heap alloc/free churn across 1,600+ .szs files),
+// or returns a zero-copy view of `raw` directly when uncompressed.
+std::span<const uint8_t> DecompressArchiveIntoScratch(std::span<const uint8_t> raw,
+                                                      std::vector<uint8_t>& scratch) {
+    if (raw.empty()) return {};
+    if (raw.size() >= 16U && std::memcmp(raw.data(), "LzS\x01", 4U) == 0) {
+        const uint32_t uncompressedSize = ReadLe32(raw, 12U);
+        if (uncompressedSize == 0U || uncompressedSize > (64U << 20)) {
+            return {};
+        }
+        scratch.clear();
+        if (scratch.capacity() < uncompressedSize) {
+            scratch.reserve(uncompressedSize);
+        }
+        size_t pos = 16U;
+        while (scratch.size() < uncompressedSize && pos < raw.size()) {
+            const uint8_t flags = raw[pos++];
+            for (int bit = 7; bit >= 0 && scratch.size() < uncompressedSize; --bit) {
+                if ((flags & (1U << bit)) != 0U) {
+                    if (pos >= raw.size()) return scratch;
+                    scratch.push_back(raw[pos++]);
+                } else {
+                    if (pos + 2U > raw.size()) return scratch;
+                    const uint8_t b0 = raw[pos++];
+                    const uint8_t b1 = raw[pos++];
+                    const size_t length = static_cast<size_t>(b0 >> 4U) + 3U;
+                    const size_t distance = ((static_cast<size_t>(b0 & 0x0FU) << 8U) | b1) + 1U;
+                    if (distance > scratch.size()) return scratch;
+                    for (size_t i = 0U; i < length && scratch.size() < uncompressedSize; ++i) {
+                        scratch.push_back(scratch[scratch.size() - distance]);
+                    }
                 }
             }
         }
+        return scratch;
     }
-    return out;
+    if (raw.size() >= 4U && std::memcmp(raw.data(), "Yaz0", 4U) == 0) {
+        if (raw.size() < 16U) {
+            return {};
+        }
+        const uint32_t uncompressedSize =
+            (static_cast<uint32_t>(raw[4U]) << 24U) |
+            (static_cast<uint32_t>(raw[5U]) << 16U) |
+            (static_cast<uint32_t>(raw[6U]) << 8U) |
+            static_cast<uint32_t>(raw[7U]);
+        if (uncompressedSize == 0U || uncompressedSize > (64U << 20)) {
+            return {};
+        }
+        scratch.resize(uncompressedSize);
+        size_t src = 16U;
+        size_t dst = 0U;
+        while (dst < uncompressedSize) {
+            if (src >= raw.size()) {
+                return {};
+            }
+            const uint8_t header = raw[src++];
+            for (int bit = 7; bit >= 0 && dst < uncompressedSize; --bit) {
+                if ((header & (1U << bit)) != 0U) {
+                    if (src >= raw.size()) {
+                        return {};
+                    }
+                    scratch[dst++] = raw[src++];
+                } else {
+                    if (src + 2U > raw.size()) {
+                        return {};
+                    }
+                    const uint8_t b1 = raw[src++];
+                    const uint8_t b2 = raw[src++];
+                    const size_t dist =
+                        ((static_cast<size_t>(b1 & 0x0FU) << 8U) | b2) + 1U;
+                    size_t length = static_cast<size_t>(b1 >> 4U) + 2U;
+                    if (length == 2U) {
+                        if (src >= raw.size()) {
+                            return {};
+                        }
+                        length = static_cast<size_t>(raw[src++]) + 0x12U;
+                    }
+                    if (dist > dst || dst + length > uncompressedSize) {
+                        return {};
+                    }
+                    for (size_t copy = 0U; copy < length; ++copy) {
+                        scratch[dst] = scratch[dst - dist];
+                        ++dst;
+                    }
+                }
+            }
+        }
+        return scratch;
+    }
+    return raw;
 }
 
 uint32_t MapCmbGlSource(uint16_t gl) noexcept {
@@ -2230,22 +2348,24 @@ struct ArchiveWorkerAccum {
     bool SawCmb = false;
     bool SawBchPointLight = false;
     bool SawBchMultiLight = false;
+    // Reusable scratch storage across archives to avoid per-file heap
+    // alloc/free churn contending on newlib's global __malloc_lock on Switch.
+    std::vector<uint8_t> DecompScratch;
+    std::vector<std::span<const uint8_t>> BlobsScratch;
+    std::unordered_set<uint64_t> SeenInArchiveScratch;
+    std::vector<DictEntry> ModelsScratch;
+    std::vector<DictEntry> MaterialsScratch;
 };
 
 void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& acc) {
     ++acc.Stats.SzsArchivesScanned;
-    std::vector<uint8_t> dec;
-    if (rawSzs.size() >= 16U && std::memcmp(rawSzs.data(), "LzS\x01", 4U) == 0) {
-        dec = DecompressLzsIfNeeded(rawSzs);
-    } else {
-        dec = DecompressYaz0IfNeeded(rawSzs);
-    }
+    const std::span<const uint8_t> dec = DecompressArchiveIntoScratch(rawSzs, acc.DecompScratch);
     if (dec.empty()) return;
     // MSHD .bshdat shader containers wrap a standard PICA200 DVLB at
     // fixed offset 0x80 after the 128-byte MSHD header.
     if (dec.size() >= 0x84U && std::memcmp(dec.data(), "MSHD", 4U) == 0 &&
         std::memcmp(dec.data() + 0x80U, "DVLB", 4U) == 0) {
-        EmitVertexJobsFromBytes(std::span<const uint8_t>(dec).subspan(0x80U),
+        EmitVertexJobsFromBytes(dec.subspan(0x80U),
                                 acc.SeenVertexKeys, acc.VertexJobs, acc.Stats);
         return;
     }
@@ -2253,7 +2373,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
     if (ExtractCmbMaterials(dec, acc.DeferredCmbMaterials, acc.Stats)) {
         acc.SawCmb = true;
     }
-    std::vector<std::span<const uint8_t>> blobs;
+    auto& blobs = acc.BlobsScratch;
+    blobs.clear();
     if (!ParseNarcBlobs(dec, blobs) && !ParseSarcBlobs(dec, blobs)) {
         if ((dec.size() >= 0x14U && std::memcmp(dec.data(), "CGFX", 4U) == 0) ||
             (dec.size() >= 0x38U && std::memcmp(dec.data(), "BCH\0", 4U) == 0) ||
@@ -2264,7 +2385,8 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         }
     }
 
-    std::unordered_set<uint64_t> seenInArchive;
+    auto& seenInArchive = acc.SeenInArchiveScratch;
+    seenInArchive.clear();
     for (const auto& blob : blobs) {
         if (blob.size() >= 0x18U && std::memcmp(blob.data(), "FLYT", 4U) == 0) {
             acc.SawFlyt = true;
@@ -2293,9 +2415,10 @@ void ProcessArchiveBuffer(std::span<const uint8_t> rawSzs, ArchiveWorkerAccum& a
         const size_t modelsDict = ReadRelPtr(blob, dataOff + 0x0CU);
         if (modelsDict == 0U) continue;
         const LutAbsMap lutAbs = ParseCgfxLutsAbs(blob);
-        std::vector<DictEntry> models;
+        auto& models = acc.ModelsScratch;
+        models.clear();
         if (!ParseCgfxDict(blob, modelsDict, models)) continue;
-        std::vector<DictEntry> materials;
+        auto& materials = acc.MaterialsScratch;
         for (const auto& model : models) {
             if (model.DataOffset == 0U ||
                 !CheckRange(blob.size(), model.DataOffset, kCmdlMaterialsOffset + 8U) ||
@@ -2703,6 +2826,27 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             options.YieldCallback();
         }
     };
+    std::mutex progressMutex;
+    auto lastProgressAt = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+    const char* lastProgressStage = nullptr;
+    size_t lastProgressDone = 0U;
+    const auto reportProgress = [&](size_t done, size_t total, const char* stageLabel, bool force) {
+        if (!options.ProgressCallback) return;
+        std::lock_guard<std::mutex> lock(progressMutex);
+        const bool stageChanged = (lastProgressStage != stageLabel);
+        if (stageChanged) {
+            lastProgressStage = stageLabel;
+            lastProgressDone = 0U;
+        }
+        const size_t monotonicDone = std::min(total, std::max(done, lastProgressDone));
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && !stageChanged && (now - lastProgressAt) < std::chrono::milliseconds(80)) {
+            return;
+        }
+        lastProgressAt = now;
+        lastProgressDone = monotonicDone;
+        options.ProgressCallback(monotonicDone, total, stageLabel);
+    };
     if (isCancelled()) {
         if (error != nullptr) *error = "cancelled";
         return false;
@@ -2711,12 +2855,17 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     // 1. Scan code.bin (DVLB vertex programs + fixed eft/lyt/Mii fragment combiners).
     std::vector<uint8_t> codeBytes;
     if (!codeBinPath.empty()) {
+        reportProgress(0U, 1U, "code", true);
         if (!ReadFileBytes(codeBinPath, codeBytes)) {
             if (error != nullptr) *error = "could not read code.bin: " + codeBinPath.string();
             return false;
         }
         EmitVertexJobsFromBytes(codeBytes, seenVertexKeys, outJobs, stats);
         CollectCodeBinFragmentRegs(codeBytes, fragRegs, stats.FoundCodeBinEftTable);
+        reportProgress(1U, 1U, "code", true);
+        if (options.YieldCallback) {
+            options.YieldCallback();
+        }
     }
     if (isCancelled()) {
         if (error != nullptr) *error = "cancelled";
@@ -2742,7 +2891,11 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             if (error != nullptr) *error = "invalid IVFC romfs.bin header: " + romfsPath.string();
             return false;
         }
+        if (options.YieldCallback) {
+            options.YieldCallback();
+        }
         const unsigned workers = options.SingleThreaded ? 1U : ExtractWorkerCount(extents.size());
+        reportProgress(0U, extents.size(), "files", true);
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             std::vector<uint8_t> buf;
@@ -2753,13 +2906,19 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
                 }
                 maybeYield(idx, 4U);
                 const auto& ext = extents[idx];
-                if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
-                buf.resize(static_cast<size_t>(ext.Size));
-                img.seekg(static_cast<std::streamoff>(ext.FileOffset));
-                if (!img.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
-                    continue;
+                if (ext.Size > 0U && ext.Size <= (32ULL << 20)) {
+                    buf.resize(static_cast<size_t>(ext.Size));
+                    img.seekg(static_cast<std::streamoff>(ext.FileOffset));
+                    if (img.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
+                        ProcessArchiveBuffer(buf, acc);
+                    }
                 }
-                ProcessArchiveBuffer(buf, acc);
+                const size_t doneCount = idx + 1U;
+                reportProgress(doneCount, extents.size(), "files",
+                               doneCount == extents.size() || (doneCount % 8U) == 0U);
+            }
+            if (options.YieldCallback) {
+                options.YieldCallback();
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
@@ -2768,35 +2927,32 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             img.close();
             std::vector<ArchiveWorkerAccum> accums(workers);
             std::atomic<size_t> nextIdx{0U};
-            std::vector<std::thread> threads;
-            threads.reserve(workers);
-            for (unsigned w = 0U; w < workers; ++w) {
-                threads.emplace_back([&, w]() {
-                    std::vector<char> localIoBuf(64U << 10);
-                    std::ifstream localImg;
-                    localImg.rdbuf()->pubsetbuf(localIoBuf.data(), static_cast<std::streamsize>(localIoBuf.size()));
-                    localImg.open(romfsPath, std::ios::binary);
-                    if (!localImg) return;
-                    std::vector<uint8_t> buf;
-                    auto& acc = accums[w];
-                    for (;;) {
-                        if (isCancelled()) break;
-                        const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
-                        if (i >= extents.size()) break;
-                        const auto& ext = extents[i];
-                        if (ext.Size == 0U || ext.Size > (32ULL << 20)) continue;
+            std::atomic<size_t> doneIdx{0U};
+            RunParallelWorkerLoop(workers, [&](unsigned w) {
+                std::vector<char> localIoBuf(64U << 10);
+                std::ifstream localImg;
+                localImg.rdbuf()->pubsetbuf(localIoBuf.data(), static_cast<std::streamsize>(localIoBuf.size()));
+                localImg.open(romfsPath, std::ios::binary);
+                if (!localImg) return;
+                std::vector<uint8_t> buf;
+                auto& acc = accums[w];
+                for (;;) {
+                    if (isCancelled()) break;
+                    const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                    if (i >= extents.size()) break;
+                    const auto& ext = extents[i];
+                    if (ext.Size > 0U && ext.Size <= (32ULL << 20)) {
                         buf.resize(static_cast<size_t>(ext.Size));
                         localImg.seekg(static_cast<std::streamoff>(ext.FileOffset));
-                        if (!localImg.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
-                            continue;
+                        if (localImg.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(ext.Size))) {
+                            ProcessArchiveBuffer(buf, acc);
                         }
-                        ProcessArchiveBuffer(buf, acc);
                     }
-                });
-            }
-            for (auto& t : threads) {
-                t.join();
-            }
+                    const size_t doneCount = doneIdx.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                    reportProgress(doneCount, extents.size(), "files",
+                                   doneCount == extents.size() || (doneCount % 8U) == 0U);
+                }
+            });
             if (isCancelled()) {
                 if (error != nullptr) *error = "cancelled";
                 return false;
@@ -2812,6 +2968,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         }
         std::sort(szsFiles.begin(), szsFiles.end());
         const unsigned workers = options.SingleThreaded ? 1U : ExtractWorkerCount(szsFiles.size());
+        reportProgress(0U, szsFiles.size(), "files", true);
         if (workers <= 1U) {
             ArchiveWorkerAccum acc;
             std::vector<uint8_t> buf;
@@ -2824,6 +2981,12 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
                 if (ReadFileBytes(szsFiles[idx], buf)) {
                     ProcessArchiveBuffer(buf, acc);
                 }
+                const size_t doneCount = idx + 1U;
+                reportProgress(doneCount, szsFiles.size(), "files",
+                               doneCount == szsFiles.size() || (doneCount % 8U) == 0U);
+            }
+            if (options.YieldCallback) {
+                options.YieldCallback();
             }
             std::vector<ArchiveWorkerAccum> one;
             one.push_back(std::move(acc));
@@ -2831,25 +2994,22 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
         } else {
             std::vector<ArchiveWorkerAccum> accums(workers);
             std::atomic<size_t> nextIdx{0U};
-            std::vector<std::thread> threads;
-            threads.reserve(workers);
-            for (unsigned w = 0U; w < workers; ++w) {
-                threads.emplace_back([&, w]() {
-                    std::vector<uint8_t> buf;
-                    auto& acc = accums[w];
-                    for (;;) {
-                        if (isCancelled()) break;
-                        const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
-                        if (i >= szsFiles.size()) break;
-                        if (ReadFileBytes(szsFiles[i], buf)) {
-                            ProcessArchiveBuffer(buf, acc);
-                        }
+            std::atomic<size_t> doneIdx{0U};
+            RunParallelWorkerLoop(workers, [&](unsigned w) {
+                std::vector<uint8_t> buf;
+                auto& acc = accums[w];
+                for (;;) {
+                    if (isCancelled()) break;
+                    const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                    if (i >= szsFiles.size()) break;
+                    if (ReadFileBytes(szsFiles[i], buf)) {
+                        ProcessArchiveBuffer(buf, acc);
                     }
-                });
-            }
-            for (auto& t : threads) {
-                t.join();
-            }
+                    const size_t doneCount = doneIdx.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                    reportProgress(doneCount, szsFiles.size(), "files",
+                                   doneCount == szsFiles.size() || (doneCount % 8U) == 0U);
+                }
+            });
             if (isCancelled()) {
                 if (error != nullptr) *error = "cancelled";
                 return false;
@@ -2882,7 +3042,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             if (ParseExtraFragmentStateLine(line, rec)) {
                 fragRegs.Add(std::move(rec.Regs), rec.Weight, rec.EmitExplicitDepth,
                              rec.Tex0Type, rec.ColorWriteMask, rec.ColorFormat,
-                             rec.DepthWriteEnabled);
+                             rec.DepthWriteEnabled, /*extraSeeded=*/true);
                 ++stats.ExtraFragmentStatesSeeded;
             }
         }
@@ -3011,6 +3171,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     };
 
     const unsigned genWorkers = options.SingleThreaded ? 1U : ExtractWorkerCount(items.size());
+    reportProgress(0U, items.size(), "shaders", true);
     if (genWorkers <= 1U) {
         for (size_t i = 0U; i < items.size(); ++i) {
             if (isCancelled()) {
@@ -3019,24 +3180,24 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             }
             maybeYield(i, 8U);
             translateOne(i);
+            const size_t doneCount = i + 1U;
+            reportProgress(doneCount, items.size(), "shaders",
+                           doneCount == items.size() || (doneCount % 16U) == 0U);
         }
     } else {
         std::atomic<size_t> nextIdx{0U};
-        std::vector<std::thread> threads;
-        threads.reserve(genWorkers);
-        for (unsigned w = 0U; w < genWorkers; ++w) {
-            threads.emplace_back([&]() {
-                for (;;) {
-                    if (isCancelled()) break;
-                    const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
-                    if (i >= items.size()) break;
-                    translateOne(i);
-                }
-            });
-        }
-        for (auto& t : threads) {
-            t.join();
-        }
+        std::atomic<size_t> doneIdx{0U};
+        RunParallelWorkerLoop(genWorkers, [&](unsigned) {
+            for (;;) {
+                if (isCancelled()) break;
+                const size_t i = nextIdx.fetch_add(1U, std::memory_order_relaxed);
+                if (i >= items.size()) break;
+                translateOne(i);
+                const size_t doneCount = doneIdx.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+                reportProgress(doneCount, items.size(), "shaders",
+                               doneCount == items.size() || (doneCount % 16U) == 0U);
+            }
+        });
         if (isCancelled()) {
             if (error != nullptr) *error = "cancelled";
             return false;
@@ -3045,23 +3206,26 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
 
     std::unordered_map<uint64_t, size_t> fragKeyToIndex;
     fragKeyToIndex.reserve(emitExplicitDepth ? items.size() * 2U : items.size());
-    auto pushFragJob = [&](uint64_t key, uint32_t weight, std::string&& source) {
+    auto pushFragJob = [&](uint64_t key, uint32_t weight, std::string&& source, bool hotSeeded) {
         const auto existing = fragKeyToIndex.find(key);
         if (existing != fragKeyToIndex.end()) {
             outJobs[existing->second].PriorityWeight += weight;
+            outJobs[existing->second].HotSeeded = outJobs[existing->second].HotSeeded || hotSeeded;
         } else {
             fragKeyToIndex.emplace(key, outJobs.size());
-            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, key, weight, std::move(source)});
+            outJobs.push_back({Fast::Deko3d::ShaderStage::Fragment, key, weight, std::move(source), hotSeeded});
             ++stats.UniqueFragmentJobs;
         }
     };
-    for (auto& item : translatedFrags) {
+    for (size_t idx = 0U; idx < translatedFrags.size(); ++idx) {
+        auto& item = translatedFrags[idx];
         if (!item.Ok) {
             ++stats.GenerationFailures;
             continue;
         }
+        const bool hotSeeded = items[idx].ExtraSeeded;
         for (auto& variant : item.Variants) {
-            pushFragJob(variant.Key, variant.Weight, std::move(variant.Source));
+            pushFragJob(variant.Key, variant.Weight, std::move(variant.Source), hotSeeded);
         }
     }
 
@@ -3086,7 +3250,7 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             continue;
         }
         const uint64_t key = Fast::Deko3d::ShaderTextKey(Fast::Deko3d::ShaderStage::Fragment, translated);
-        pushFragJob(key, 1000000U, std::move(translated));
+        pushFragJob(key, 1000000U, std::move(translated), false);
     }
 
     // Deterministic order: Vertex shaders first, then higher-priority fragments first.
@@ -3106,10 +3270,13 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     return !outJobs.empty();
 }
 
-bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
-                           std::vector<CompiledShaderBlob> entries,
-                           size_t* writtenCount,
-                           std::string* error) {
+namespace {
+
+bool WriteDeko3dShaderPackInternal(const std::filesystem::path& packPath,
+                                   std::vector<CompiledShaderBlob> entries,
+                                   size_t* writtenCount,
+                                   std::string* error,
+                                   const std::function<bool()>& yieldBetweenChunks) {
     if (writtenCount != nullptr) *writtenCount = 0U;
     std::vector<CompiledShaderBlob> valid;
     valid.reserve(entries.size());
@@ -3161,9 +3328,24 @@ bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
             out.write(reinterpret_cast<const char*>(table.data()),
                       static_cast<std::streamsize>(table.size() * sizeof(Fast::Deko3d::ShaderPackEntry)));
         }
+        constexpr size_t kWriteYieldBytes = 256U << 10;
+        size_t bytesSinceYield = 0U;
         for (const auto& item : valid) {
             out.write(reinterpret_cast<const char*>(item.Dksh.data()),
                       static_cast<std::streamsize>(item.Dksh.size()));
+            if (yieldBetweenChunks) {
+                bytesSinceYield += item.Dksh.size();
+                if (bytesSinceYield >= kWriteYieldBytes) {
+                    bytesSinceYield = 0U;
+                    if (!yieldBetweenChunks()) {
+                        out.close();
+                        std::error_code rmEc;
+                        std::filesystem::remove(tmpPath, rmEc);
+                        if (error != nullptr) *error = "cancelled";
+                        return false;
+                    }
+                }
+            }
         }
         out.close();
         if (!out) {
@@ -3178,6 +3360,15 @@ bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
     }
     if (writtenCount != nullptr) *writtenCount = valid.size();
     return true;
+}
+
+} // namespace
+
+bool WriteDeko3dShaderPack(const std::filesystem::path& packPath,
+                           std::vector<CompiledShaderBlob> entries,
+                           size_t* writtenCount,
+                           std::string* error) {
+    return WriteDeko3dShaderPackInternal(packPath, std::move(entries), writtenCount, error, {});
 }
 
 size_t LoadPartialPrecompileLog(const std::filesystem::path& partPath,
@@ -3269,23 +3460,82 @@ bool ParseShaderPrecompileStampRecipeVersion(std::string_view stamp,
     return true;
 }
 
+size_t LoadPrewarmShaderKeySet(const std::filesystem::path& path,
+                               std::unordered_set<uint64_t>& outKeys) {
+    outKeys.clear();
+    if (path.empty()) return 0U;
+    std::ifstream in(path);
+    if (!in) return 0U;
+
+    const auto tryParseHex64 = [](std::string_view token, uint64_t& outVal) noexcept -> bool {
+        if (token.starts_with("key=")) token.remove_prefix(4U);
+        else if (token.starts_with("hash=")) token.remove_prefix(5U);
+        if (token.starts_with("0x") || token.starts_with("0X")) token.remove_prefix(2U);
+        if (token.ends_with(".dksh")) token.remove_suffix(5U);
+        if (token.empty() || token.size() > 16U) return false;
+        uint64_t val = 0U;
+        for (const char ch : token) {
+            uint64_t digit = 0U;
+            if (ch >= '0' && ch <= '9') digit = static_cast<uint64_t>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') digit = static_cast<uint64_t>(10 + (ch - 'a'));
+            else if (ch >= 'A' && ch <= 'F') digit = static_cast<uint64_t>(10 + (ch - 'A'));
+            else return false;
+            val = (val << 4U) | digit;
+        }
+        if (val == 0U) return false;
+        outVal = val;
+        return true;
+    };
+
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string_view sv(line);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+            sv.remove_prefix(1U);
+        }
+        if (sv.empty() || sv.front() == '#' || sv.front() == ';') continue;
+        size_t pos = 0U;
+        while (pos < sv.size()) {
+            while (pos < sv.size() && (sv[pos] == ' ' || sv[pos] == '\t' || sv[pos] == ',' || sv[pos] == '\r')) {
+                ++pos;
+            }
+            const size_t start = pos;
+            while (pos < sv.size() && sv[pos] != ' ' && sv[pos] != '\t' && sv[pos] != ',' && sv[pos] != '\r') {
+                ++pos;
+            }
+            if (pos > start) {
+                uint64_t key = 0U;
+                if (tryParseHex64(sv.substr(start, pos - start), key)) {
+                    outKeys.insert(key);
+                }
+            }
+        }
+    }
+    return outKeys.size();
+}
+
 void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
-                                bool prioritizeForUpdateCap) noexcept {
+                                bool prioritizeForUpdateCap,
+                                const std::unordered_set<uint64_t>* prewarmKeys) noexcept {
     if (!prioritizeForUpdateCap || pending.size() <= 1U) {
         return;
     }
-    // Under a bounded update budget, compile parametric uber fallbacks first
-    // (12 small stages so zero draws ever drop), then vertex stages (which
-    // block on first draw), then specialized fragments by frequency weight.
-    auto bucketOf = [](const StaticPrecompileShaderJob* j) noexcept -> uint8_t {
-        if (j == nullptr) return 3U;
-        if (j->Stage == Fast::Deko3d::ShaderStage::Fragment && j->PriorityWeight >= 1000000U) {
+    // Under a bounded update budget, compile hot seeded / prewarmed shaders
+    // first, then parametric uber fallbacks (12 small stages so zero draws ever
+    // drop), then vertex stages (which block on first draw), then specialized
+    // fragments by frequency weight.
+    auto bucketOf = [&](const StaticPrecompileShaderJob* j) noexcept -> uint8_t {
+        if (j == nullptr) return 4U;
+        if (j->HotSeeded || (prewarmKeys != nullptr && prewarmKeys->count(j->Key) != 0U)) {
             return 0U;
         }
-        if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+        if (j->Stage == Fast::Deko3d::ShaderStage::Fragment && j->PriorityWeight >= 1000000U) {
             return 1U;
         }
-        return 2U;
+        if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+            return 2U;
+        }
+        return 3U;
     };
     std::stable_sort(pending.begin(), pending.end(),
                      [&](const StaticPrecompileShaderJob* a, const StaticPrecompileShaderJob* b) noexcept {
@@ -3300,6 +3550,32 @@ void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& p
                          }
                          return a != nullptr;
                      });
+}
+
+void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                bool prioritizeForUpdateCap) noexcept {
+    OrderPendingPrecompileJobs(pending, prioritizeForUpdateCap, nullptr);
+}
+
+void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                           const std::unordered_set<uint64_t>& prewarmKeys,
+                                           size_t maxTotalNonReused,
+                                           size_t alreadyResumed) noexcept {
+    OrderPendingPrecompileJobs(pending, /*prioritizeForUpdateCap=*/true, &prewarmKeys);
+    if (maxTotalNonReused == 0U) {
+        return;
+    }
+    size_t mustKeepCount = 0U;
+    while (mustKeepCount < pending.size() &&
+           IsMustKeepUpdatePrecompileJob(pending[mustKeepCount], &prewarmKeys)) {
+        ++mustKeepCount;
+    }
+    const size_t remainingCap =
+        maxTotalNonReused > alreadyResumed ? (maxTotalNonReused - alreadyResumed) : 0U;
+    const size_t keepCount = std::max(remainingCap, mustKeepCount);
+    if (pending.size() > keepCount) {
+        pending.resize(keepCount);
+    }
 }
 
 std::string BuildShaderPrecompileStamp(std::string_view uamIdentity,
@@ -3378,6 +3654,36 @@ double EstimatePrecompileRemainingSeconds(size_t doneVert,
     return static_cast<double>(remVert) * avgVert + static_cast<double>(remFrag) * avgFrag;
 }
 
+std::string FormatPrecompileEta(double remainingSeconds) {
+    const unsigned totalSec = static_cast<unsigned>(std::max(1.0, std::ceil(remainingSeconds)));
+    char buf[32];
+    if (totalSec >= 60U) {
+        const unsigned mins = totalSec / 60U;
+        const unsigned secs = totalSec % 60U;
+        std::snprintf(buf, sizeof(buf), "~%um %us left", mins, secs);
+    } else {
+        std::snprintf(buf, sizeof(buf), "~%us left", totalSec);
+    }
+    return std::string(buf);
+}
+
+namespace {
+
+std::atomic<uint32_t>& ActiveShaderPackRecipeStorage() noexcept {
+    static std::atomic<uint32_t> recipe{0U};
+    return recipe;
+}
+
+} // namespace
+
+uint32_t ActiveShaderPackRecipeVersion() noexcept {
+    return ActiveShaderPackRecipeStorage().load(std::memory_order_acquire);
+}
+
+void SetActiveShaderPackRecipeVersion(uint32_t recipeVersion) noexcept {
+    ActiveShaderPackRecipeStorage().store(recipeVersion, std::memory_order_release);
+}
+
 namespace {
 
 struct SessionBackgroundUpgradeState {
@@ -3419,20 +3725,6 @@ bool WriteTextFileAtomic(const std::filesystem::path& path, std::string_view tex
     return AtomicRenameOverwrite(tmp, path, nullptr);
 }
 
-bool VerifyDkp1PackFile(const std::filesystem::path& packPath, size_t* outCount = nullptr) {
-    if (outCount != nullptr) *outCount = 0U;
-    std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(packPath, bytes)) {
-        return false;
-    }
-    Fast::Deko3d::ShaderPackIndex index;
-    if (!index.Parse(std::move(bytes), nullptr) || index.Count() == 0U) {
-        return false;
-    }
-    if (outCount != nullptr) *outCount = index.Count();
-    return true;
-}
-
 } // namespace
 
 bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDir,
@@ -3454,6 +3746,17 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             return ch != '0';
         }
         return true;
+    };
+    const auto readSwitchFlagDefaultOff = [&](const char* name) -> bool {
+        if (!SwitchBootConfigFilePresent(name)) {
+            return false;
+        }
+        if (std::FILE* f = std::fopen((switchRootDir / "config" / name).c_str(), "rb")) {
+            const int ch = std::fgetc(f);
+            std::fclose(f);
+            return ch == '1';
+        }
+        return false;
     };
     const auto readFastMathV8Override = [&]() -> FastMathV8Override {
         if (!SwitchBootConfigFilePresent("shader_fast_v8")) {
@@ -3551,10 +3854,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
 
     if (!Fast::Deko3d::ShaderCompilerOnConsole()) {
         (void)applyExistingPackDialect();
+        if (hasValidExistingPack && existingStampRecipe > 0U) {
+            SetActiveShaderPackRecipeVersion(existingStampRecipe);
+        }
         return true;
     }
     if (!readSwitchFlagDefaultOn("shader_precompile")) {
         (void)applyExistingPackDialect();
+        if (hasValidExistingPack && existingStampRecipe > 0U) {
+            SetActiveShaderPackRecipeVersion(existingStampRecipe);
+        }
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE skipped (config/shader_precompile=0)\n");
         return true;
     }
@@ -3562,6 +3871,9 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     struct stat codeSt{};
     if (::stat(romfsPath.c_str(), &romfsSt) != 0 || ::stat(codeBinPath.c_str(), &codeSt) != 0) {
         (void)applyExistingPackDialect();
+        if (hasValidExistingPack && existingStampRecipe > 0U) {
+            SetActiveShaderPackRecipeVersion(existingStampRecipe);
+        }
         return true;
     }
     const uint64_t romfsSize =
@@ -3569,7 +3881,9 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const uint64_t codeSize =
         (S_ISREG(codeSt.st_mode) && codeSt.st_size > 0) ? static_cast<uint64_t>(codeSt.st_size) : 0U;
     const std::string uamIdentity = Fast::Deko3d::ShaderCompilerIdentity();
-    const bool forceFastV8Upgrade = (v8Override == FastMathV8Override::ForceV8);
+    const bool bgUpgradeOptIn = readSwitchFlagDefaultOff("shader_bg_upgrade");
+    const bool forceFastV8Upgrade =
+        ShouldForceBootShaderUpgrade(fastMath, v8Override, bgUpgradeOptIn);
     const uint32_t minCompatibleRecipe = EffectiveMinCompatibleShaderRecipeVersion(
         StarboardCtr::GetTitleIdentity().MinCompatibleShaderRecipeVersion, fastMath, forceFastV8Upgrade);
 
@@ -3580,6 +3894,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         if (ShaderPrecompileStampIsCompatible(existingStamp, uamIdentity, fastMath, romfsSize, codeSize,
                                               minCompatibleRecipe)) {
             const auto [useV8, useV9, useV10] = applyExistingPackDialect();
+            SetActiveShaderPackRecipeVersion(existingStampRecipe);
             // Clean any leftover boot partial logs only when actually present
             // in shadercache/ (avoids 4 unconditional FAT32 unlink IPCs per boot).
             std::error_code rmEc;
@@ -3589,7 +3904,7 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 if (sawV8BgPart) std::filesystem::remove(v8BgPartPath, rmEc);
                 if (sawV8BgStamp) std::filesystem::remove(v8BgStampPath, rmEc);
             } else if (ShouldStartBackgroundV8Upgrade(
-                           true, true, readSwitchFlagDefaultOn("shader_bg_upgrade"), fastMath,
+                           true, true, bgUpgradeOptIn, fastMath,
                            hasValidExistingPack, existingStampRecipe, v8Override)) {
                 BackgroundShaderUpgradeConfig bgConfig{};
                 bgConfig.CacheDir = cacheDir;
@@ -3604,14 +3919,16 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
                 bgConfig.ExistingRecipeVersion = existingStampRecipe;
                 ArmPendingBackgroundShaderPackUpgrade(std::move(bgConfig));
                 std::fprintf(stderr,
-                             "SM3DL_SHADER_PRECOMPILE armed silent background v%u->v%u upgrade "
+                             "SM3DL_SHADER_PRECOMPILE armed opt-in background v%u->v%u upgrade "
                              "(instant boot on legacy v%s)\n",
                              existingStampRecipe, kSwitchShaderPrecompileRecipeVersion,
                              useV9 ? "9" : (useV8 ? "8" : "7"));
             }
             std::fprintf(stderr,
-                         "SM3DL_SHADER_PRECOMPILE up to date (%s, recipe=%u fast_math_v8=%d fast_math_v9=%d fast_math_v10=%d)\n",
-                         packPath.c_str(), existingStampRecipe, useV8 ? 1 : 0, useV9 ? 1 : 0, useV10 ? 1 : 0);
+                         "SM3DL_SHADER_PRECOMPILE up to date (%s, shader_recipe=%u recipe=%u "
+                         "fast_math_v8=%d fast_math_v9=%d fast_math_v10=%d)\n",
+                         packPath.c_str(), existingStampRecipe, existingStampRecipe,
+                         useV8 ? 1 : 0, useV9 ? 1 : 0, useV10 ? 1 : 0);
             return true;
         }
         updatingExistingPack = ShaderPrecompileStampMatchesCompiler(existingStamp, uamIdentity, fastMath);
@@ -3649,27 +3966,114 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const ScopedSwitchFastLoadBoost boostGuard(true);
 
     const auto totalStart = std::chrono::steady_clock::now();
+    const bool isUpdatePass = updatingExistingPack || bootBudget.IsUpdate;
+    const char* scanPhasePrefix = isUpdatePass ? "Updating shaders" : "First-time setup";
     SwitchLoadingScreen::Instance().SetStage(
         "preparing_shaders",
-        (updatingExistingPack || bootBudget.IsUpdate)
-            ? "Updating shader cache: scanning game data..."
-            : "First-time setup: scanning game data...");
+        isUpdatePass ? "Updating shaders: scanning files..." : "First-time setup: scanning files...");
 
     std::vector<StaticPrecompileShaderJob> jobs;
     StaticPrecompileExtractionStats extractStats;
     std::string extractError;
-    StaticPrecompileExtractOptions extractOpts{};
-    if (sawExtraStates) {
-        extractOpts.ExtraFragmentStatesPath = extraStatesPath;
+    std::atomic<bool> scanCancel{false};
+    std::atomic<bool> scanDone{false};
+    bool extractOk = false;
+    {
+        struct ScanCtx {
+            const std::filesystem::path* RomfsPath = nullptr;
+            const std::filesystem::path* CodeBinPath = nullptr;
+            const std::filesystem::path* ExtraStatesPath = nullptr;
+            bool SawExtraStates = false;
+            const char* PhasePrefix = "Updating shaders";
+            std::vector<StaticPrecompileShaderJob>* Jobs = nullptr;
+            StaticPrecompileExtractionStats* Stats = nullptr;
+            std::string* Error = nullptr;
+            std::atomic<bool>* Cancel = nullptr;
+            std::atomic<bool>* Done = nullptr;
+            bool* Ok = nullptr;
+        };
+        ScanCtx scanCtx{
+            &romfsPath, &codeBinPath, &extraStatesPath, sawExtraStates, scanPhasePrefix,
+            &jobs, &extractStats, &extractError, &scanCancel, &scanDone, &extractOk};
+        auto scanEntry = [](void* arg) {
+            auto* s = static_cast<ScanCtx*>(arg);
+            StaticPrecompileExtractOptions extractOpts{};
+            if (s->SawExtraStates) {
+                extractOpts.ExtraFragmentStatesPath = *s->ExtraStatesPath;
+            }
+            extractOpts.CancelRequested = s->Cancel;
+            extractOpts.ProgressCallback = [prefix = s->PhasePrefix](size_t done, size_t total,
+                                                                     const char* stageLabel) {
+                char detail[112];
+                if (stageLabel != nullptr && std::strcmp(stageLabel, "files") == 0) {
+                    const float ratio = total > 0U
+                        ? std::clamp(static_cast<float>(done) / static_cast<float>(total), 0.0F, 1.0F)
+                        : 0.0F;
+                    // preparing_shaders stage opens at 0.07F; advance smoothly from file 1.
+                    const float barFrac = 0.07F + 0.15F * ratio;
+                    if (total > 0U) {
+                        std::snprintf(detail, sizeof(detail), "%s: scanning files (%zu / %zu)...",
+                                      prefix, done, total);
+                    } else {
+                        std::snprintf(detail, sizeof(detail), "%s: scanning files...", prefix);
+                    }
+                    SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
+                } else if (stageLabel != nullptr && std::strcmp(stageLabel, "shaders") == 0) {
+                    const float ratio = total > 0U
+                        ? std::clamp(static_cast<float>(done) / static_cast<float>(total), 0.0F, 1.0F)
+                        : 1.0F;
+                    const float barFrac = 0.22F + 0.03F * ratio;
+                    if (total > 0U) {
+                        std::snprintf(detail, sizeof(detail), "%s: preparing shaders (%zu / %zu)...",
+                                      prefix, done, total);
+                    } else {
+                        std::snprintf(detail, sizeof(detail), "%s: preparing shaders...", prefix);
+                    }
+                    SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
+                } else {
+                    std::snprintf(detail, sizeof(detail), "%s: scanning game code...", prefix);
+                    SwitchLoadingScreen::Instance().SetProgress(0.07F, detail);
+                }
+            };
+            *s->Ok = ExtractStaticSm3dlShadersWithOptions(
+                *s->RomfsPath, *s->CodeBinPath, *s->Jobs, extractOpts, s->Stats, s->Error);
+            s->Done->store(true, std::memory_order_release);
+        };
+        Thread scanThread{};
+        if (R_SUCCEEDED(threadCreate(&scanThread, scanEntry, &scanCtx, nullptr, 4U << 20, 0x2C, -2)) &&
+            R_SUCCEEDED(svcSetThreadCoreMask(scanThread.handle, -1, 0x7)) &&
+            R_SUCCEEDED(threadStart(&scanThread))) {
+            while (!scanDone.load(std::memory_order_acquire)) {
+                if (!appletMainLoop()) {
+                    scanCancel.store(true, std::memory_order_release);
+                    break;
+                }
+                svcSleepThread(25'000'000ULL);
+            }
+            threadWaitForExit(&scanThread);
+            threadClose(&scanThread);
+        } else {
+            scanEntry(&scanCtx);
+        }
     }
-    if (!ExtractStaticSm3dlShadersWithOptions(romfsPath, codeBinPath, jobs, extractOpts,
-                                              &extractStats, &extractError)) {
+    if (scanCancel.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE scan interrupted by HOME close\n");
+        return false;
+    }
+    if (!extractOk) {
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE scan skipped: %s\n", extractError.c_str());
         if (hasValidExistingPack) {
             (void)applyExistingPackDialect();
+            if (existingStampRecipe > 0U) {
+                SetActiveShaderPackRecipeVersion(existingStampRecipe);
+            }
         }
         return true;
     }
+    SwitchLoadingScreen::Instance().SetProgress(
+        0.25F,
+        isUpdatePass ? "Updating shaders: loading cached shaders..."
+                     : "First-time setup: loading cached shaders...");
 
     const double scanSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();
     std::fprintf(stderr,
@@ -3742,20 +4146,30 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
             pending.push_back(&job);
         }
     }
-    OrderPendingPrecompileJobs(pending, bootBudget.IsUpdate);
+    std::unordered_set<uint64_t> prewarmKeys;
+    (void)LoadPrewarmShaderKeySet(cacheDir / "pack_boot_prewarm.txt", prewarmKeys);
+    OrderPendingPrecompileJobs(pending, /*prioritizeForUpdateCap=*/true, &prewarmKeys);
+    size_t mustKeepPendingCount = 0U;
+    for (const StaticPrecompileShaderJob* job : pending) {
+        if (IsMustKeepUpdatePrecompileJob(job, &prewarmKeys)) {
+            ++mustKeepPendingCount;
+        }
+    }
 
     // Run UAM compilation on a dedicated 4 MiB stack thread (libnx main/std::thread
     // stacks are too small for Mesa/uam GLSL recursion) while checking appletMainLoop()
-    // so HOME -> Close exits promptly.
+    // so HOME -> Close exits promptly. Note: the update compile budget starts
+    // strictly AFTER extraction & reuse so scanning never starves shader compiles.
     struct CompileCtx {
         const std::vector<const StaticPrecompileShaderJob*>* Pending = nullptr;
+        const std::unordered_set<uint64_t>* PrewarmKeys = nullptr;
         std::vector<CompiledShaderBlob>* Compiled = nullptr;
         const std::filesystem::path* PartPath = nullptr;
         size_t TotalJobs = 0U;
         size_t AlreadyDone = 0U;
+        size_t MustKeepPending = 0U;
         bool UpdatingExistingPack = false;
         PrecompileBootBudget Budget{};
-        std::chrono::steady_clock::time_point TotalStart{};
         std::atomic<bool> Cancel{false};
         std::atomic<bool> BudgetReached{false};
         std::atomic<bool> Done{false};
@@ -3765,142 +4179,180 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
 
     CompileCtx ctx;
     ctx.Pending = &pending;
+    ctx.PrewarmKeys = &prewarmKeys;
     ctx.Compiled = &compiled;
     ctx.PartPath = &partPath;
     ctx.TotalJobs = jobs.size();
     ctx.AlreadyDone = reusedCount;
-    ctx.UpdatingExistingPack = updatingExistingPack || bootBudget.IsUpdate;
+    ctx.MustKeepPending = mustKeepPendingCount;
+    ctx.UpdatingExistingPack = isUpdatePass;
     ctx.Budget = bootBudget;
-    ctx.TotalStart = totalStart;
 
     if (!pending.empty()) {
-        const double preCompileElapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - totalStart).count();
-        if (ShouldStopPrecompileForBudget(bootBudget, preCompileElapsed)) {
-            ctx.BudgetReached.store(true, std::memory_order_release);
-        } else {
-            auto workerEntry = [](void* arg) {
-                auto* c = static_cast<CompileCtx*>(arg);
-                std::vector<CompiledShaderBlob> batch;
-                batch.reserve(64U);
-                const size_t total = std::max<size_t>(1U, c->TotalJobs);
-                const size_t pendingTotal = c->Pending->size();
-                size_t pendingVert = 0U;
-                size_t pendingFrag = 0U;
-                for (const StaticPrecompileShaderJob* j : *c->Pending) {
-                    if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                        ++pendingVert;
-                    } else {
-                        ++pendingFrag;
-                    }
+        auto workerEntry = [](void* arg) {
+            auto* c = static_cast<CompileCtx*>(arg);
+            std::vector<CompiledShaderBlob> batch;
+            batch.reserve(64U);
+            const size_t total = std::max<size_t>(1U, c->TotalJobs);
+            const size_t pendingTotal = c->Pending->size();
+            size_t pendingVert = 0U;
+            size_t pendingFrag = 0U;
+            for (const StaticPrecompileShaderJob* j : *c->Pending) {
+                if (j->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                    ++pendingVert;
+                } else {
+                    ++pendingFrag;
                 }
-                size_t doneVert = 0U;
-                size_t doneFrag = 0U;
-                double vertElapsedSec = 0.0;
-                double fragElapsedSec = 0.0;
-                const auto compileStart = std::chrono::steady_clock::now();
-                auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
-                for (size_t i = 0U; i < pendingTotal; ++i) {
-                    if (c->Cancel.load(std::memory_order_acquire)) break;
-                    const auto iterStart = std::chrono::steady_clock::now();
-                    const double totalElapsedBefore =
-                        std::chrono::duration<double>(iterStart - c->TotalStart).count();
-                    if (ShouldStopPrecompileForBudget(c->Budget, totalElapsedBefore)) {
-                        c->BudgetReached.store(true, std::memory_order_release);
-                        break;
-                    }
-                    const StaticPrecompileShaderJob* job = (*c->Pending)[i];
-                    std::vector<uint8_t> dksh;
-                    if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
-                        const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
-                        if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
-                            batch.push_back({job->Stage, job->Key, dksh});
-                            c->Compiled->push_back({job->Stage, job->Key, std::move(dksh)});
-                            c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
-                        } else {
-                            c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
+            }
+            size_t doneVert = 0U;
+            size_t doneFrag = 0U;
+            size_t hotFragCompiled = 0U;
+            double vertElapsedSec = 0.0;
+            double fragElapsedSec = 0.0;
+            const auto compileStart = std::chrono::steady_clock::now();
+            auto lastUiUpdate = compileStart - std::chrono::milliseconds(200);
+            for (size_t i = 0U; i < pendingTotal; ++i) {
+                if (c->Cancel.load(std::memory_order_acquire)) break;
+                const StaticPrecompileShaderJob* job = (*c->Pending)[i];
+                const bool isMustKeep = IsMustKeepUpdatePrecompileJob(job, c->PrewarmKeys);
+                const auto iterStart = std::chrono::steady_clock::now();
+                const double compileElapsedBefore =
+                    std::chrono::duration<double>(iterStart - compileStart).count();
+                if (ShouldStopPrecompileForBudget(c->Budget, compileElapsedBefore,
+                                                  isMustKeep, hotFragCompiled)) {
+                    c->BudgetReached.store(true, std::memory_order_release);
+                    break;
+                }
+                std::vector<uint8_t> dksh;
+                if (Fast::Deko3d::CompileGlslStageToDksh(job->Stage, job->Glsl, dksh)) {
+                    const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
+                    if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
+                        batch.push_back({job->Stage, job->Key, dksh});
+                        c->Compiled->push_back({job->Stage, job->Key, std::move(dksh)});
+                        c->CompiledOk.fetch_add(1U, std::memory_order_relaxed);
+                        if (job->Stage == Fast::Deko3d::ShaderStage::Fragment &&
+                            job->PriorityWeight < 1000000U) {
+                            ++hotFragCompiled;
                         }
                     } else {
                         c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
                     }
-                    const auto now = std::chrono::steady_clock::now();
-                    const double stageSec = std::chrono::duration<double>(now - iterStart).count();
-                    if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
-                        ++doneVert;
-                        vertElapsedSec += stageSec;
-                    } else {
-                        ++doneFrag;
-                        fragElapsedSec += stageSec;
-                    }
-                    if (batch.size() >= 64U) {
-                        (void)AppendPartialPrecompileLog(*c->PartPath, batch);
-                        batch.clear();
-                    }
-                    const bool isLast = (i + 1U == pendingTotal);
-                    if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
-                        lastUiUpdate = now;
-                        const size_t doneNow = c->AlreadyDone + i + 1U;
-                        const double totalElapsedNow =
-                            std::chrono::duration<double>(now - c->TotalStart).count();
-                        const float jobRatio = static_cast<float>(doneNow) / static_cast<float>(total);
-                        const float progressRatio =
-                            c->Budget.MaxWallSeconds > 0.0
-                                ? std::max(jobRatio,
-                                           static_cast<float>(std::clamp(
-                                               totalElapsedNow / c->Budget.MaxWallSeconds, 0.0, 1.0)))
-                                : jobRatio;
-                        const unsigned pct = static_cast<unsigned>(
-                            std::clamp(progressRatio, 0.0F, 1.0F) * 100.0F);
-                        const float barFrac = 0.07F + 0.78F * std::clamp(progressRatio, 0.0F, 1.0F);
-                        char detail[112];
-                        const double elapsed = std::chrono::duration<double>(now - compileStart).count();
-                        const size_t remaining = pendingTotal - (i + 1U);
-                        const char* phaseLabel =
-                            c->UpdatingExistingPack ? "Updating shader cache" : "First-time setup";
-                        if (i + 1U >= 12U && remaining > 0U && elapsed >= 0.5) {
-                            double remSec = EstimatePrecompileRemainingSeconds(
-                                doneVert, pendingVert - doneVert, vertElapsedSec,
-                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
-                            if (c->Budget.MaxWallSeconds > 0.0) {
-                                const double remCap = std::max(0.0, c->Budget.MaxWallSeconds - totalElapsedNow);
-                                remSec = std::min(remSec, remCap);
-                            }
-                            const unsigned eta = static_cast<unsigned>(std::max(1.0, std::ceil(remSec)));
-                            std::snprintf(detail, sizeof(detail),
-                                          "%s: %u%% (%zu / %zu) - ~%us left",
-                                          phaseLabel, pct, doneNow, total, eta);
-                        } else {
-                            std::snprintf(detail, sizeof(detail),
-                                          "%s: %u%% (%zu / %zu)",
-                                          phaseLabel, pct, doneNow, total);
-                        }
-                        SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
-                    }
+                } else {
+                    c->CompiledFailed.fetch_add(1U, std::memory_order_relaxed);
                 }
-                if (!batch.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                const double stageSec = std::chrono::duration<double>(now - iterStart).count();
+                if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) {
+                    ++doneVert;
+                    vertElapsedSec += stageSec;
+                } else {
+                    ++doneFrag;
+                    fragElapsedSec += stageSec;
+                }
+                if (batch.size() >= 64U) {
                     (void)AppendPartialPrecompileLog(*c->PartPath, batch);
                     batch.clear();
                 }
-                c->Done.store(true, std::memory_order_release);
-            };
-
-            Thread worker{};
-            if (R_SUCCEEDED(threadCreate(&worker, workerEntry, &ctx, nullptr, 4U << 20, 0x2C, -2)) &&
-                R_SUCCEEDED(svcSetThreadCoreMask(worker.handle, -1, 0x7)) &&
-                R_SUCCEEDED(threadStart(&worker))) {
-                while (!ctx.Done.load(std::memory_order_acquire)) {
-                    if (!appletMainLoop()) {
-                        ctx.Cancel.store(true, std::memory_order_release);
-                        break;
+                const bool isLast = (i + 1U == pendingTotal);
+                if (isLast || (now - lastUiUpdate) >= std::chrono::milliseconds(100)) {
+                    lastUiUpdate = now;
+                    const size_t compiledThisRun = i + 1U;
+                    const double compileElapsedNow =
+                        std::chrono::duration<double>(now - compileStart).count();
+                    char detail[112];
+                    float progressRatio = 0.0F;
+                    if (c->Budget.MaxWallSeconds > 0.0) {
+                        const size_t minTarget =
+                            std::min(pendingTotal, c->MustKeepPending + c->Budget.MinHotFragments);
+                        size_t estimatedTarget = std::min(pendingTotal, std::max<size_t>(minTarget, 400U));
+                        if (compiledThisRun >= 8U && compileElapsedNow >= 0.5) {
+                            const double rate = static_cast<double>(compiledThisRun) / compileElapsedNow;
+                            const size_t projected = static_cast<size_t>(
+                                std::ceil(rate * c->Budget.MaxWallSeconds));
+                            estimatedTarget = std::min(
+                                pendingTotal, std::max({compiledThisRun, minTarget, projected}));
+                        }
+                        const float countRatio = estimatedTarget > 0U
+                            ? std::clamp(static_cast<float>(compiledThisRun) /
+                                             static_cast<float>(estimatedTarget),
+                                         0.0F, 1.0F)
+                            : 1.0F;
+                        const float timeRatio = static_cast<float>(
+                            std::clamp(compileElapsedNow / c->Budget.MaxWallSeconds, 0.0, 1.0));
+                        const float floorCap =
+                            (compiledThisRun < minTarget)
+                                ? std::min(0.92F, std::max(countRatio, timeRatio * 0.85F))
+                                : std::max(countRatio, timeRatio);
+                        progressRatio = isLast ? 1.0F : std::clamp(floorCap, 0.0F, 0.99F);
+                        const size_t remainingTarget =
+                            estimatedTarget > compiledThisRun ? (estimatedTarget - compiledThisRun) : 0U;
+                        if (compiledThisRun >= 8U && remainingTarget > 0U && compileElapsedNow >= 0.5) {
+                            double remSec = EstimatePrecompileRemainingSeconds(
+                                doneVert, pendingVert - doneVert, vertElapsedSec,
+                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
+                            const double remCap =
+                                std::max(0.0, c->Budget.MaxWallSeconds - compileElapsedNow);
+                            if (compiledThisRun >= minTarget) {
+                                remSec = std::min(remSec, remCap);
+                            } else if (compileElapsedNow > 0.1) {
+                                const double minRem =
+                                    static_cast<double>(minTarget - compiledThisRun) *
+                                    (compileElapsedNow / static_cast<double>(compiledThisRun));
+                                remSec = std::min(remSec, std::max(remCap, minRem));
+                            }
+                            const std::string etaText = FormatPrecompileEta(remSec);
+                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
+                                          compiledThisRun, estimatedTarget, etaText.c_str());
+                        } else {
+                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
+                                          compiledThisRun, estimatedTarget);
+                        }
+                    } else {
+                        const size_t doneNow = c->AlreadyDone + compiledThisRun;
+                        progressRatio = std::clamp(
+                            static_cast<float>(compiledThisRun) /
+                                static_cast<float>(std::max<size_t>(1U, pendingTotal)),
+                            0.0F, 1.0F);
+                        const size_t remaining = pendingTotal - compiledThisRun;
+                        if (compiledThisRun >= 8U && remaining > 0U && compileElapsedNow >= 0.5) {
+                            const double remSec = EstimatePrecompileRemainingSeconds(
+                                doneVert, pendingVert - doneVert, vertElapsedSec,
+                                doneFrag, pendingFrag - doneFrag, fragElapsedSec);
+                            const std::string etaText = FormatPrecompileEta(remSec);
+                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu (%s)",
+                                          doneNow, total, etaText.c_str());
+                        } else {
+                            std::snprintf(detail, sizeof(detail), "Compiling shaders: %zu / %zu",
+                                          doneNow, total);
+                        }
                     }
-                    svcSleepThread(25'000'000ULL);
+                    const float barFrac = 0.25F + 0.67F * std::clamp(progressRatio, 0.0F, 1.0F);
+                    SwitchLoadingScreen::Instance().SetProgress(barFrac, detail);
                 }
-                threadWaitForExit(&worker);
-                threadClose(&worker);
-            } else {
-                std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile thread\n");
-                return true;
             }
+            if (!batch.empty()) {
+                (void)AppendPartialPrecompileLog(*c->PartPath, batch);
+                batch.clear();
+            }
+            c->Done.store(true, std::memory_order_release);
+        };
+
+        Thread worker{};
+        if (R_SUCCEEDED(threadCreate(&worker, workerEntry, &ctx, nullptr, 4U << 20, 0x2C, -2)) &&
+            R_SUCCEEDED(svcSetThreadCoreMask(worker.handle, -1, 0x7)) &&
+            R_SUCCEEDED(threadStart(&worker))) {
+            while (!ctx.Done.load(std::memory_order_acquire)) {
+                if (!appletMainLoop()) {
+                    ctx.Cancel.store(true, std::memory_order_release);
+                    break;
+                }
+                svcSleepThread(25'000'000ULL);
+            }
+            threadWaitForExit(&worker);
+            threadClose(&worker);
+        } else {
+            std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE failed to start 4 MiB compile thread\n");
+            return true;
         }
     }
 
@@ -3919,18 +4371,20 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
         return true;
     }
 
-    SwitchLoadingScreen::Instance().SetProgress(0.86F, "Saving shader cache...");
+    SwitchLoadingScreen::Instance().SetProgress(0.95F, "Saving shader cache...");
     size_t packEntries = 0U;
     std::string writeErr;
     if (!WriteDeko3dShaderPack(packPath, std::move(compiled), &packEntries, &writeErr)) {
         std::fprintf(stderr, "SM3DL_SHADER_PRECOMPILE write failed: %s\n", writeErr.c_str());
+        if (hasValidExistingPack && existingStampRecipe > 0U) {
+            (void)applyExistingPackDialect();
+            SetActiveShaderPackRecipeVersion(existingStampRecipe);
+        }
         return true;
     }
 
-    {
-        std::ofstream sf(stampPath, std::ios::binary | std::ios::trunc);
-        sf << expectedStamp;
-    }
+    (void)WriteTextFileAtomic(stampPath, expectedStamp);
+    SetActiveShaderPackRecipeVersion(targetRecipe);
     std::error_code rmEc;
     std::filesystem::remove(partPath, rmEc);
     std::filesystem::remove(partStampPath, rmEc);
@@ -3945,9 +4399,10 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
     const size_t remainingAfterCap =
         pending.size() > compiledNow ? (pending.size() - compiledNow) : 0U;
     std::fprintf(stderr,
-                 "SM3DL_SHADER_PRECOMPILE complete: entries=%zu compiled=%zu reused=%zu failed=%zu "
-                 "pack_kib=%llu elapsed_s=%.2f update_budget_capped=%d remaining=%zu fast_math_v8=%d\n",
-                 packEntries, compiledNow, reusedCount,
+                 "SM3DL_SHADER_PRECOMPILE complete: shader_recipe=%u entries=%zu compiled=%zu reused=%zu "
+                 "failed=%zu pack_kib=%llu elapsed_s=%.2f update_budget_capped=%d remaining=%zu "
+                 "fast_math_v8=%d\n",
+                 targetRecipe, packEntries, compiledNow, reusedCount,
                  ctx.CompiledFailed.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(packBytes >> 10), totalSec,
                  budgetCapped ? 1 : 0, remainingAfterCap, compileV8 ? 1 : 0);
@@ -3970,7 +4425,10 @@ bool BackgroundShaderPackUpgrader::Start(BackgroundShaderUpgradeConfig config) {
     mCancel.store(false, std::memory_order_release);
     mRunning.store(true, std::memory_order_release);
     mDone.store(false, std::memory_order_release);
+    mStartToastFired.store(false, std::memory_order_release);
+    mProgressReady.store(false, std::memory_order_release);
     mPendingStartToast.store(false, std::memory_order_release);
+    mPendingCompleteToast.store(false, std::memory_order_release);
     mStarted.store(true, std::memory_order_release);
     mCompleted.store(false, std::memory_order_release);
     mSwappedToV8.store(false, std::memory_order_release);
@@ -3992,11 +4450,12 @@ bool BackgroundShaderPackUpgrader::Start(BackgroundShaderUpgradeConfig config) {
 #if defined(__SWITCH__)
     auto* thread = new Thread{};
     // Pin strictly off Core 0 (Game) and Core 2 (Render) onto spare/service
-    // Core 1 at lowest Horizon priority (0x3B, attempting 0x3C when allowed),
+    // Core 1 at Horizon's time-sliced Service priority (0x3B - strictly below
+    // Audio 0x2B, Game/Render 0x2C, GX 0x2D, StepPrePrepare 0x2E, Plan 0x2F,
+    // while avoiding 0x3C starvation while holding newlib's __malloc_lock),
     // with a 4 MiB stack for Mesa/UAM GLSL recursion.
     if (R_SUCCEEDED(threadCreate(thread, &BackgroundShaderPackUpgrader::SwitchWorkerEntry, this, nullptr,
                                  4U << 20, 0x3B, 1))) {
-        (void)svcSetThreadPriority(thread->handle, 0x3C);
         if (R_FAILED(svcSetThreadCoreMask(thread->handle, 1, 0x2))) {
             (void)svcSetThreadCoreMask(thread->handle, 1, 0x6);
         }
@@ -4086,8 +4545,157 @@ BackgroundShaderUpgradeStats BackgroundShaderPackUpgrader::SnapshotStats() const
     return s;
 }
 
+BackgroundShaderUpgradeProgress BackgroundShaderPackUpgrader::SnapshotProgress() const noexcept {
+    BackgroundShaderUpgradeProgress p{};
+    const bool completed = mCompleted.load(std::memory_order_acquire) &&
+                           mSwappedToV8.load(std::memory_order_acquire);
+    const bool running = mRunning.load(std::memory_order_acquire) &&
+                         !mDone.load(std::memory_order_acquire);
+    const bool startedToast = mStartToastFired.load(std::memory_order_acquire);
+    const bool progressReady = mProgressReady.load(std::memory_order_acquire);
+    const size_t total = mTotalJobs.load(std::memory_order_acquire);
+    const size_t reused = mReusedFromExistingPack.load(std::memory_order_acquire);
+    const size_t resumed = mResumedFromPart.load(std::memory_order_acquire);
+    const size_t compiled = mCompiledThisRun.load(std::memory_order_acquire);
+    const size_t failed = mFailedCompiles.load(std::memory_order_acquire);
+    const size_t done = std::min(total, reused + resumed + compiled + failed);
+
+    p.Completed = completed;
+    p.Active = running && startedToast && !completed;
+    p.TotalJobs = total;
+    p.CompletedJobs = completed ? total : done;
+    if (completed) {
+        p.Percent = 100;
+    } else if (progressReady && total > 0U) {
+        const uint64_t pct = (static_cast<uint64_t>(done) * 100ULL) / static_cast<uint64_t>(total);
+        p.Percent = static_cast<int>(std::min<uint64_t>(99ULL, pct));
+    } else {
+        p.Percent = -1;
+    }
+    return p;
+}
+
 bool BackgroundShaderPackUpgrader::ConsumePendingStartToast() noexcept {
     return mPendingStartToast.exchange(false, std::memory_order_acq_rel);
+}
+
+bool BackgroundShaderPackUpgrader::ConsumePendingCompleteToast() noexcept {
+    return mPendingCompleteToast.exchange(false, std::memory_order_acq_rel);
+}
+
+uint32_t BackgroundShaderPackUpgrader::EffectiveInterCompilePauseMs() const noexcept {
+    const bool hasTiming = mHasFrameTiming.load(std::memory_order_acquire);
+    const double dtMs = static_cast<double>(mLastDtMicros.load(std::memory_order_acquire)) / 1000.0;
+    return ComputeAdaptiveInterCompilePauseMs(mPacing, hasTiming, dtMs);
+}
+
+bool BackgroundShaderPackUpgrader::ReadFileBytesChunked(const std::filesystem::path& path,
+                                                        std::vector<uint8_t>& out) {
+    out.clear();
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return false;
+    }
+    const std::streamoff sz = in.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    in.seekg(0);
+    constexpr size_t kChunkBytes = 256U << 10;
+    size_t offset = 0U;
+    while (offset < out.size()) {
+        if (mCancel.load(std::memory_order_acquire)) {
+            out.clear();
+            return false;
+        }
+        const size_t toRead = std::min(kChunkBytes, out.size() - offset);
+        if (!in.read(reinterpret_cast<char*>(out.data() + offset), static_cast<std::streamsize>(toRead))) {
+            out.clear();
+            return false;
+        }
+        offset += toRead;
+        if (offset < out.size()) {
+            if (mPacing.PackReadChunkPauseMs > 0U) {
+                if (!SleepInterruptible(mPacing.PackReadChunkPauseMs)) {
+                    out.clear();
+                    return false;
+                }
+            }
+            if (!WaitUntilPacingAllowsWork()) {
+                out.clear();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool BackgroundShaderPackUpgrader::VerifyDkp1PackFileChunked(const std::filesystem::path& packPath,
+                                                             size_t* outCount) {
+    if (outCount != nullptr) *outCount = 0U;
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytesChunked(packPath, bytes)) {
+        return false;
+    }
+    Fast::Deko3d::ShaderPackIndex index;
+    if (!index.Parse(std::move(bytes), nullptr) || index.Count() == 0U) {
+        return false;
+    }
+    if (outCount != nullptr) *outCount = index.Count();
+    return true;
+}
+
+size_t BackgroundShaderPackUpgrader::LoadPartialPrecompileLogYielded(
+    const std::filesystem::path& partPath,
+    std::vector<CompiledShaderBlob>& outEntries) {
+    outEntries.clear();
+    std::ifstream in(partPath, std::ios::binary);
+    if (!in) return 0U;
+    uint32_t header[2]{};
+    if (!in.read(reinterpret_cast<char*>(header), sizeof(header))) return 0U;
+    if (header[0] != kPartialLogMagic || header[1] != kPartialLogVersion) return 0U;
+
+    constexpr size_t kYieldBytes = 256U << 10;
+    size_t loaded = 0U;
+    size_t bytesSinceYield = 0U;
+    while (in.good()) {
+        if (mCancel.load(std::memory_order_acquire)) {
+            break;
+        }
+        uint64_t key = 0U;
+        uint32_t stage = 0U;
+        uint32_t size = 0U;
+        if (!in.read(reinterpret_cast<char*>(&key), sizeof(key)) ||
+            !in.read(reinterpret_cast<char*>(&stage), sizeof(stage)) ||
+            !in.read(reinterpret_cast<char*>(&size), sizeof(size))) {
+            break;
+        }
+        if (stage > static_cast<uint32_t>(Fast::Deko3d::ShaderStage::Fragment) ||
+            size < 24U || size > (4U << 20)) {
+            break;
+        }
+        std::vector<uint8_t> dksh(size);
+        if (!in.read(reinterpret_cast<char*>(dksh.data()), static_cast<std::streamsize>(size))) {
+            break;
+        }
+        bytesSinceYield += size + 16U;
+        const auto scratch = Fast::Deko3d::DkshPerWarpScratchBytes(dksh);
+        if (scratch.has_value() && *scratch <= Fast::Deko3d::kPerWarpScratchBytes) {
+            outEntries.push_back({static_cast<Fast::Deko3d::ShaderStage>(stage), key, std::move(dksh)});
+            ++loaded;
+        }
+        if (bytesSinceYield >= kYieldBytes) {
+            bytesSinceYield = 0U;
+            if (mPacing.PackReadChunkPauseMs > 0U && !SleepInterruptible(mPacing.PackReadChunkPauseMs)) {
+                break;
+            }
+            if (!WaitUntilPacingAllowsWork()) {
+                break;
+            }
+        }
+    }
+    return loaded;
 }
 
 void BackgroundShaderPackUpgrader::SwitchWorkerEntry(void* arg) {
@@ -4180,13 +4788,19 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
             existingPartStamp.assign((std::istreambuf_iterator<char>(psf)), std::istreambuf_iterator<char>());
         }
         size_t prebuiltCount = 0U;
-        if (existingPartStamp == expectedV8Stamp && VerifyDkp1PackFile(v8PartPath, &prebuiltCount)) {
+        if (existingPartStamp == expectedV8Stamp && VerifyDkp1PackFileChunked(v8PartPath, &prebuiltCount)) {
             std::string renameErr;
             if (AtomicRenameOverwrite(v8PartPath, packPath, &renameErr) &&
                 AtomicRenameOverwrite(v8PartStampPath, stampPath, &renameErr)) {
                 mTotalJobs.store(prebuiltCount, std::memory_order_release);
+                mReusedFromExistingPack.store(prebuiltCount, std::memory_order_release);
+                mProgressReady.store(true, std::memory_order_release);
                 mSwappedToV8.store(true, std::memory_order_release);
                 mCompleted.store(true, std::memory_order_release);
+                mPendingCompleteToast.store(true, std::memory_order_release);
+                if (mConfig.OnToast) {
+                    mConfig.OnToast(kShaderUpgradeCompleteToast);
+                }
                 std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE finalized staged v8 pack (%zu entries)\n",
                              prebuiltCount);
                 return;
@@ -4195,9 +4809,10 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     }
 
     // Fire the one-shot compact toast right as the background upgrade begins.
+    mStartToastFired.store(true, std::memory_order_release);
     mPendingStartToast.store(true, std::memory_order_release);
     if (mConfig.OnToast) {
-        mConfig.OnToast("Updating shaders");
+        mConfig.OnToast(kShaderUpgradeUpdatingToast);
     }
 
     // Extract v10 shader set offline with explicit ForceFastV10 dialect so live
@@ -4210,7 +4825,18 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     extractOpts.ExtraFragmentStatesPath = mConfig.ExtraFragmentStatesPath;
     extractOpts.SingleThreaded = true;
     extractOpts.CancelRequested = &mCancel;
-    extractOpts.YieldCallback = [this]() { (void)WaitUntilPacingAllowsWork(); };
+    size_t scanYieldTicks = 0U;
+    extractOpts.YieldCallback = [this, &scanYieldTicks]() {
+        ++scanYieldTicks;
+        // Every 4th tick (~every 16 .szs archives) voluntarily yield Core 1
+        // and SD bus so steady 60fps gameplay never hits __malloc_lock or I/O bursts.
+        if (mPacing.ScanBatchPauseMs > 0U && (scanYieldTicks % 4U) == 0U) {
+            if (!SleepInterruptible(mPacing.ScanBatchPauseMs)) {
+                return;
+            }
+        }
+        (void)WaitUntilPacingAllowsWork();
+    };
     if (!ExtractStaticSm3dlShadersWithOptions(mConfig.RomfsPath, mConfig.CodeBinPath, jobs, extractOpts,
                                               &extractStats, &extractErr)) {
         if (mCancel.load(std::memory_order_acquire)) {
@@ -4256,8 +4882,20 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
     {
         std::vector<uint8_t> prevBytes;
         Fast::Deko3d::ShaderPackIndex prevIndex;
-        if (ReadFileBytes(packPath, prevBytes) && prevIndex.Parse(std::move(prevBytes), nullptr)) {
-            for (const auto& job : jobs) {
+        if (ReadFileBytesChunked(packPath, prevBytes) && prevIndex.Parse(std::move(prevBytes), nullptr)) {
+            for (size_t ji = 0U; ji < jobs.size(); ++ji) {
+                if (mCancel.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (ji > 0U && (ji % 32U) == 0U) {
+                    if (mPacing.ScanBatchPauseMs > 0U && !SleepInterruptible(mPacing.ScanBatchPauseMs)) {
+                        break;
+                    }
+                    if (!WaitUntilPacingAllowsWork()) {
+                        break;
+                    }
+                }
+                const auto& job = jobs[ji];
                 Fast::Deko3d::ShaderStage foundStage = job.Stage;
                 const auto blob = prevIndex.Find(job.Key, &foundStage);
                 if (!blob.empty() && foundStage == job.Stage) {
@@ -4273,11 +4911,15 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
         }
     }
     mReusedFromExistingPack.store(reusedFromPack, std::memory_order_release);
+    if (mCancel.load(std::memory_order_acquire)) {
+        mCancelled.store(true, std::memory_order_release);
+        return;
+    }
 
     size_t resumedFromPart = 0U;
     {
         std::vector<CompiledShaderBlob> partial;
-        LoadPartialPrecompileLog(v8PartPath, partial);
+        LoadPartialPrecompileLogYielded(v8PartPath, partial);
         for (auto& entry : partial) {
             const auto it = jobStages.find(entry.Key);
             if (it != jobStages.end() && it->second == entry.Stage && readyKeys.insert(entry.Key).second) {
@@ -4287,7 +4929,10 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
         }
     }
     mResumedFromPart.store(resumedFromPart, std::memory_order_release);
-
+    if (mCancel.load(std::memory_order_acquire)) {
+        mCancelled.store(true, std::memory_order_release);
+        return;
+    }
     std::vector<const StaticPrecompileShaderJob*> pending;
     pending.reserve(jobs.size());
     for (const auto& job : jobs) {
@@ -4295,7 +4940,12 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
             pending.push_back(&job);
         }
     }
-    OrderPendingPrecompileJobs(pending, true);
+    std::unordered_set<uint64_t> prewarmKeys;
+    (void)LoadPrewarmShaderKeySet(mConfig.CacheDir / "pack_boot_prewarm.txt", prewarmKeys);
+    PrioritizeAndCapBackgroundUpgradeJobs(pending, prewarmKeys, mConfig.MaxBackgroundCompileJobs,
+                                          resumedFromPart);
+    mTotalJobs.store(reusedFromPack + resumedFromPart + pending.size(), std::memory_order_release);
+    mProgressReady.store(true, std::memory_order_release);
 
     std::vector<CompiledShaderBlob> batch;
     batch.reserve(8U);
@@ -4333,8 +4983,9 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
             (void)AppendPartialPrecompileLog(v8PartPath, batch);
             batch.clear();
         }
-        if (i + 1U < pending.size() && mPacing.InterCompilePauseMs > 0U) {
-            if (!SleepInterruptible(mPacing.InterCompilePauseMs)) {
+        const uint32_t pauseMs = EffectiveInterCompilePauseMs();
+        if (i + 1U < pending.size() && pauseMs > 0U) {
+            if (!SleepInterruptible(pauseMs)) {
                 break;
             }
         }
@@ -4365,17 +5016,36 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
 
     size_t writtenCount = 0U;
     std::string writeErr;
-    if (!WriteDeko3dShaderPack(v8StagedPackPath, std::move(compiled), &writtenCount, &writeErr)) {
-        std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack write failed: %s\n", writeErr.c_str());
-        mFailed.store(true, std::memory_order_release);
+    const auto yieldChunkWrite = [this]() -> bool {
+        if (mCancel.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (mPacing.PackReadChunkPauseMs > 0U && !SleepInterruptible(mPacing.PackReadChunkPauseMs)) {
+            return false;
+        }
+        return WaitUntilPacingAllowsWork();
+    };
+    if (!WriteDeko3dShaderPackInternal(v8StagedPackPath, std::move(compiled), &writtenCount,
+                                       &writeErr, yieldChunkWrite)) {
+        if (mCancel.load(std::memory_order_acquire)) {
+            mCancelled.store(true, std::memory_order_release);
+        } else {
+            std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack write failed: %s\n", writeErr.c_str());
+            mFailed.store(true, std::memory_order_release);
+        }
         return;
     }
     size_t verifiedCount = 0U;
-    if (writtenCount == 0U || !VerifyDkp1PackFile(v8StagedPackPath, &verifiedCount) || verifiedCount != writtenCount) {
+    if (writtenCount == 0U || !VerifyDkp1PackFileChunked(v8StagedPackPath, &verifiedCount) ||
+        verifiedCount != writtenCount) {
         std::error_code rmEc;
         std::filesystem::remove(v8StagedPackPath, rmEc);
-        std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack verification failed\n");
-        mFailed.store(true, std::memory_order_release);
+        if (mCancel.load(std::memory_order_acquire)) {
+            mCancelled.store(true, std::memory_order_release);
+        } else {
+            std::fprintf(stderr, "SM3DL_SHADER_BG_UPGRADE pack verification failed\n");
+            mFailed.store(true, std::memory_order_release);
+        }
         return;
     }
 
@@ -4394,6 +5064,10 @@ void BackgroundShaderPackUpgrader::WorkerMain() {
 
     mSwappedToV8.store(true, std::memory_order_release);
     mCompleted.store(true, std::memory_order_release);
+    mPendingCompleteToast.store(true, std::memory_order_release);
+    if (mConfig.OnToast) {
+        mConfig.OnToast(kShaderUpgradeCompleteToast);
+    }
     std::fprintf(stderr,
                  "SM3DL_SHADER_BG_UPGRADE complete: v%u->v%u entries=%zu compiled=%zu resumed=%zu reused=%zu "
                  "failed=%zu yields=%llu\n",
@@ -4425,6 +5099,14 @@ void NotifyBackgroundShaderUpgradeFrameTiming(double dtMs,
 
 bool ConsumePendingBackgroundShaderUpgradeToast() noexcept {
     return SessionBackgroundUpgrade().Upgrader.ConsumePendingStartToast();
+}
+
+bool ConsumePendingBackgroundShaderUpgradeCompleteToast() noexcept {
+    return SessionBackgroundUpgrade().Upgrader.ConsumePendingCompleteToast();
+}
+
+BackgroundShaderUpgradeProgress QueryBackgroundShaderUpgradeProgress() noexcept {
+    return SessionBackgroundUpgrade().Upgrader.SnapshotProgress();
 }
 
 void ShutdownBackgroundShaderPackUpgrade() noexcept {

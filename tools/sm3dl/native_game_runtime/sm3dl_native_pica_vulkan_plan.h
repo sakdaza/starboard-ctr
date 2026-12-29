@@ -761,6 +761,7 @@ struct Sm3dlPicaVulkanDrawPlan {
         FragmentShader.PrewarmedUsedUniformBytes = 0U;
         FragmentShader.DialectFlags = 0U;
         FragmentShader.PrewarmedStageFlags = 0U;
+        FragmentShader.TevProgramValid = false;
         FragmentShader.Uniforms.FogLut.ResetToZero();
         FragmentShader.Uniforms.ProcTexProgram.Lut.ResetToZero();
         SkinnedAnchorCache.Reset();
@@ -1173,6 +1174,7 @@ struct Sm3dlPicaVulkanCachedFragmentStructuralState {
     uint32_t PrewarmedUsedUniformBytes = 0U;
     uint16_t DialectFlags = 0U;
     uint8_t PrewarmedStageFlags = 0U;
+    bool HasTevProgram = false;
     bool HasUber = false;
     Sm3dlPicaVulkanCachedUberFragment Uber;
 };

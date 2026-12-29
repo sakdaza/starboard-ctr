@@ -1964,6 +1964,7 @@ std::vector<Row> MakeRows() {
         rows.push_back(std::move(row));
     }
 #endif
+    rows.push_back(MakeRebuildShaderCacheRow());
     {
         Row row;
         row.Key = "reset_all_settings";
@@ -3221,6 +3222,41 @@ void Apply(State& state, const Change& change) {
             state.TheMenu.OverrideAtStart(row.Key, row.Configured);
             return;
         }
+    }
+    if (row.Key == "rebuild_shader_cache") {
+        if (!state.ConfigDirectory.empty()) {
+            WriteSettingFile(state.ConfigDirectory + "shader_fast_v8", std::string("1"));
+        }
+        const uint32_t activeRecipe = ActiveShaderPackRecipeVersion();
+        // When upgrading an older pack (v2..v9 -> v10), keep both deko3d-fast.pack
+        // AND precompile-fast.stamp untouched so boot reuses 100% of compatible stages
+        // and pressing HOME mid-rebuild leaves the working pack intact. Only clear
+        // the stamp when already on the latest recipe (or unknown) to force a clean
+        // full rebuild while still keeping deko3d-fast.pack intact until atomic swap.
+        if (activeRecipe == 0U || activeRecipe >= SettingsMenu::kLatestShaderPackRecipeVersion) {
+            std::filesystem::path cacheDir;
+#if defined(__SWITCH__)
+            cacheDir = std::filesystem::path(StarboardCtr::GetTitleHooks().Identity.SwitchRootDir) / "shadercache";
+#else
+            if (!state.ConfigDirectory.empty()) {
+                std::filesystem::path cfgDir(state.ConfigDirectory);
+                if (!cfgDir.has_filename()) {
+                    cfgDir = cfgDir.parent_path();
+                }
+                cacheDir = cfgDir.parent_path() / "shadercache";
+            }
+#endif
+            if (!cacheDir.empty()) {
+                std::error_code rmEc;
+                std::filesystem::remove(cacheDir / "precompile-fast.stamp", rmEc);
+                std::filesystem::remove(cacheDir / "precompile-exact.stamp", rmEc);
+            }
+        }
+        StarboardCtr::HdRumble::TriggerPreset(
+            StarboardCtr::HdRumblePreset::SettingsConfirm, 0.80F, 0.80F, true);
+        SetStatusToast(state, "Restart to rebuild shaders", 4.0F);
+        state.LogLines.push_back("rebuild_shader_cache=1");
+        return;
     }
     if (row.Key == "reset_all_settings") {
         state.ConfirmModal.Show(
@@ -5817,6 +5853,23 @@ std::string ActiveUiLanguageCode() {
         return state.SelectedUiLanguageCode;
     }
     return ActiveBootLanguageCode();
+}
+
+namespace {
+
+std::atomic<uint32_t>& ActiveShaderPackRecipeStorage() noexcept {
+    static std::atomic<uint32_t> recipe{0U};
+    return recipe;
+}
+
+} // namespace
+
+void SetActiveShaderPackRecipeVersion(uint32_t recipeVersion) noexcept {
+    ActiveShaderPackRecipeStorage().store(recipeVersion, std::memory_order_release);
+}
+
+uint32_t ActiveShaderPackRecipeVersion() noexcept {
+    return ActiveShaderPackRecipeStorage().load(std::memory_order_acquire);
 }
 
 

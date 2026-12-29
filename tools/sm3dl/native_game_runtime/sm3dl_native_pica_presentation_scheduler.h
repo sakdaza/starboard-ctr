@@ -29,6 +29,63 @@ enum class Sm3dlPicaPresentationExecutionKind : uint8_t {
   NativeFrame,
 };
 
+struct Sm3dlPicaDepthPrepassSegment {
+  size_t InsertBeforeDrawIndex = 0U;
+  uint32_t PrepassOffset = 0U;
+  uint32_t PrepassCount = 0U;
+  bool AfterStencil = false;
+};
+
+struct Sm3dlPicaDepthPrepassCensus {
+  uint64_t Pictures = 0U;
+  uint64_t Segments = 0U;
+  uint64_t PostStencilSegments = 0U;
+  uint64_t PostStencilPrepassDraws = 0U;
+  uint64_t EligibleDraws = 0U;
+  uint64_t EligibleVertices = 0U;
+  uint64_t AfterStencilDraws = 0U;
+  uint64_t AfterStencilVertices = 0U;
+  uint64_t AlphaTestDraws = 0U;
+  uint64_t AlphaTestVertices = 0U;
+  uint64_t BlendDraws = 0U;
+  uint64_t BlendVertices = 0U;
+  uint64_t OtherTargetDraws = 0U;
+  uint64_t OtherTargetVertices = 0U;
+  uint64_t DiscardInShaderDraws = 0U;
+  uint64_t DiscardInShaderVertices = 0U;
+  uint64_t NoDepthWriteDraws = 0U;
+  uint64_t NoDepthWriteVertices = 0U;
+  uint64_t DepthFuncDraws = 0U;
+  uint64_t DepthFuncVertices = 0U;
+  uint64_t FarPlaneOrTinySkippedDraws = 0U;
+  uint64_t FarPlaneOrTinySkippedVertices = 0U;
+
+  void Add(const Sm3dlPicaDepthPrepassCensus &other) noexcept {
+    Pictures += other.Pictures;
+    Segments += other.Segments;
+    PostStencilSegments += other.PostStencilSegments;
+    PostStencilPrepassDraws += other.PostStencilPrepassDraws;
+    EligibleDraws += other.EligibleDraws;
+    EligibleVertices += other.EligibleVertices;
+    AfterStencilDraws += other.AfterStencilDraws;
+    AfterStencilVertices += other.AfterStencilVertices;
+    AlphaTestDraws += other.AlphaTestDraws;
+    AlphaTestVertices += other.AlphaTestVertices;
+    BlendDraws += other.BlendDraws;
+    BlendVertices += other.BlendVertices;
+    OtherTargetDraws += other.OtherTargetDraws;
+    OtherTargetVertices += other.OtherTargetVertices;
+    DiscardInShaderDraws += other.DiscardInShaderDraws;
+    DiscardInShaderVertices += other.DiscardInShaderVertices;
+    NoDepthWriteDraws += other.NoDepthWriteDraws;
+    NoDepthWriteVertices += other.NoDepthWriteVertices;
+    DepthFuncDraws += other.DepthFuncDraws;
+    DepthFuncVertices += other.DepthFuncVertices;
+    FarPlaneOrTinySkippedDraws += other.FarPlaneOrTinySkippedDraws;
+    FarPlaneOrTinySkippedVertices += other.FarPlaneOrTinySkippedVertices;
+  }
+};
+
 struct Sm3dlPicaPresentationSchedulerStats {
   uint64_t ProducedGuestDraws = 0;
   uint64_t CapturedMemoryFills = 0;
@@ -64,9 +121,11 @@ struct Sm3dlPicaPresentationSchedulerStats {
   uint64_t CompositionDrawReferencesPublished = 0;
   uint64_t CompositionPublicationFailures = 0;
   uint64_t Resets = 0;
-  // config/depth_prepass: pictures that got a depth-only pass, and its draws.
+  // config/depth_prepass: pictures that got a depth-only pass, segments, and draws.
   uint64_t DepthPrepassPictures = 0;
+  uint64_t DepthPrepassSegments = 0;
   uint64_t DepthPrepassDraws = 0;
+  Sm3dlPicaDepthPrepassCensus PrepassCensus{};
 };
 
 struct Sm3dlPicaPresentationSchedulerTimings {
@@ -357,6 +416,7 @@ private:
       mDepthPrepassPlainFragmentL1{};
   std::unordered_map<uint64_t, bool> mDepthPrepassPlainFragment;
   std::vector<uint32_t> mDepthPrepassDraws;
+  std::vector<Sm3dlPicaDepthPrepassSegment> mDepthPrepassSegments;
   std::atomic<uint64_t> mBottomSkipMissing{0U};
 };
 
@@ -370,11 +430,18 @@ void ObserveSm3dlPicaDepthPrepassGpuTime(bool usedPrepass, double gpuMs);
 void SetSm3dlPicaDepthPrepassSamplingSuppressed(bool suppressed) noexcept;
 void NotifySm3dlPicaDepthPrepassSceneChange() noexcept;
 [[nodiscard]] std::string Sm3dlPicaDepthPrepassAutoReport();
+[[nodiscard]] Sm3dlPicaDepthPrepassCensus TakeSm3dlPicaDepthPrepassCensus() noexcept;
+[[nodiscard]] std::string Sm3dlPicaDepthPrepassCensusReport();
 // The settings menu's row "Depth-only pass first": 0 auto, 1 off, 2 on.
 [[nodiscard]] int Sm3dlPicaConfiguredDepthPrepassMenuValue();
 void SetSm3dlPicaDepthPrepassMenuValue(int value);
 size_t PlanSm3dlPicaDepthPrepassForTesting(
     const Sm3dlPicaVisualFrameViewSample &sample,
     std::vector<uint32_t> &prepassOut);
+void PlanSm3dlPicaDepthPrepassSegmentsForTesting(
+    const Sm3dlPicaVisualFrameViewSample &sample,
+    std::vector<Sm3dlPicaDepthPrepassSegment> &segmentsOut,
+    std::vector<uint32_t> &prepassOut,
+    Sm3dlPicaDepthPrepassCensus *censusOut = nullptr);
 
 } // namespace Sm3dlNativeGame

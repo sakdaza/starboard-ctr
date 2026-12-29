@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace Sm3dlNativeGame {
@@ -29,11 +30,12 @@ inline constexpr uint32_t kSwitchShaderPrecompileFastV10RecipeVersion = 10U;
 // instantaneously while matching their on-disk pack's fast-math dialect.
 inline constexpr uint32_t kSwitchShaderPrecompileMinCompatibleRecipeVersion = 2U;
 inline constexpr uint32_t kSwitchShaderPrecompileFastCodegenMinVersion = 2U;
-// Hard upper bound (seconds) on blocking boot-time shader precompile when
-// updating an installation that already has a valid DKP1 shader pack on SD.
-// Fresh first-time setups with no existing pack remain uncapped (0.0) and
-// resumable via .part logs.
-inline constexpr double kMaxUpdatePrecompileWallSeconds = 15.0;
+// Complete, non-destructive shader precompile policy: both fresh first-time
+// setups and explicit user-triggered rebuilds compile the complete static
+// shader set without truncating or overwriting a valid pack with a partial
+// build (resumable via .part logs if cancelled via HOME).
+inline constexpr double kMaxUpdatePrecompileWallSeconds = 0.0;
+inline constexpr size_t kMinUpdateHotFragmentCompiles = 0U;
 
 enum class FastMathV8Override : uint8_t {
     Auto = 0,
@@ -43,8 +45,21 @@ enum class FastMathV8Override : uint8_t {
 
 struct PrecompileBootBudget {
     bool IsUpdate = false;
-    double MaxWallSeconds = 0.0; // 0.0 = uncapped (fresh first-time setup)
+    double MaxWallSeconds = 0.0; // 0.0 = uncapped complete build
+    size_t MinHotFragments = 0U; // minimum specialized fragments before early stop
 };
+
+// Seamless update policy: existing recipe 2..9 packs continue booting with 0s
+// wait and zero background churn on Auto. A full v10 rebuild on boot runs ONLY
+// when explicitly triggered via config/shader_fast_v8=1 (ForceV8, e.g. from
+// Settings -> Display -> Graphics -> Rebuild Shader Cache).
+[[nodiscard]] constexpr bool ShouldForceBootShaderUpgrade(
+    bool fastMath,
+    FastMathV8Override overrideMode,
+    bool backgroundUpgradeOptIn = false) noexcept {
+    (void)backgroundUpgradeOptIn;
+    return fastMath && overrideMode == FastMathV8Override::ForceV8;
+}
 
 [[nodiscard]] constexpr uint32_t EffectiveMinCompatibleShaderRecipeVersion(
     uint32_t titleMinCompatibleRecipeVersion,
@@ -138,17 +153,30 @@ struct PrecompileBootBudget {
     return true;
 }
 
+// Complete, non-destructive boot build budget: never truncates or overwrites
+// an existing valid shader pack with an incomplete partial pack.
 [[nodiscard]] constexpr PrecompileBootBudget ComputePrecompileBootBudget(
     bool hasValidExistingPack) noexcept {
-    if (hasValidExistingPack) {
-        return {true, kMaxUpdatePrecompileWallSeconds};
-    }
-    return {false, 0.0};
+    return {hasValidExistingPack, 0.0, 0U};
 }
 
 [[nodiscard]] constexpr bool ShouldStopPrecompileForBudget(
-    const PrecompileBootBudget& budget, double elapsedSeconds) noexcept {
-    return budget.MaxWallSeconds > 0.0 && elapsedSeconds >= budget.MaxWallSeconds;
+    const PrecompileBootBudget& budget, double compileElapsedSeconds) noexcept {
+    return budget.MaxWallSeconds > 0.0 && compileElapsedSeconds >= budget.MaxWallSeconds;
+}
+
+[[nodiscard]] constexpr bool ShouldStopPrecompileForBudget(
+    const PrecompileBootBudget& budget,
+    double compileElapsedSeconds,
+    bool nextJobIsMustKeep,
+    size_t hotFragmentsCompiled) noexcept {
+    if (budget.MaxWallSeconds <= 0.0) {
+        return false;
+    }
+    if (nextJobIsMustKeep || hotFragmentsCompiled < budget.MinHotFragments) {
+        return false;
+    }
+    return compileElapsedSeconds >= budget.MaxWallSeconds;
 }
 
 struct StaticPrecompileShaderJob {
@@ -156,6 +184,7 @@ struct StaticPrecompileShaderJob {
     uint64_t Key = 0U;
     uint32_t PriorityWeight = 0U;
     std::string Glsl;
+    bool HotSeeded = false;
 };
 
 struct StaticPrecompileExtractionStats {
@@ -206,6 +235,7 @@ struct StaticPrecompileExtractOptions {
     bool SingleThreaded = false;
     const std::atomic<bool>* CancelRequested = nullptr;
     std::function<void()> YieldCallback{};
+    std::function<void(size_t done, size_t total, const char* stageLabel)> ProgressCallback{};
 };
 
 // Scans the user's legally dumped romfs.bin (or extracted romfs folder) and
@@ -247,11 +277,42 @@ bool AppendPartialPrecompileLog(const std::filesystem::path& partPath,
 [[nodiscard]] bool ParseShaderPrecompileStampRecipeVersion(std::string_view stamp,
                                                            uint32_t& outVersion) noexcept;
 
+// Parses optional 64-bit hex shader keys from a boot prewarm manifest
+// (e.g. shadercache/pack_boot_prewarm.txt). Ignores comments and non-hex lines.
+size_t LoadPrewarmShaderKeySet(const std::filesystem::path& path,
+                               std::unordered_set<uint64_t>& outKeys);
+
+// True when a pending job is in the must-keep hot update tier: seeded from
+// extra_fragment_states.txt or pack_boot_prewarm.txt, one of the 12 parametric
+// uber fallbacks, or a vertex shader stage.
+[[nodiscard]] inline bool IsMustKeepUpdatePrecompileJob(
+    const StaticPrecompileShaderJob* job,
+    const std::unordered_set<uint64_t>* prewarmKeys = nullptr) noexcept {
+    if (job == nullptr) return false;
+    if (job->HotSeeded) return true;
+    if (prewarmKeys != nullptr && prewarmKeys->count(job->Key) != 0U) return true;
+    if (job->Stage == Fast::Deko3d::ShaderStage::Vertex) return true;
+    return job->Stage == Fast::Deko3d::ShaderStage::Fragment && job->PriorityWeight >= 1000000U;
+}
+
 // Orders pending precompile jobs so update-capped compiles always build
-// fallback parametric uber shaders and vertex shaders first, then highest
-// frequency specialized fragments.
+// extra_fragment_states / pack_boot_prewarm hot shaders, fallback parametric
+// uber shaders, and vertex shaders first, then highest-frequency specialized
+// fragments.
+void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                bool prioritizeForUpdateCap,
+                                const std::unordered_set<uint64_t>* prewarmKeys) noexcept;
+
 void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
                                 bool prioritizeForUpdateCap) noexcept;
+
+// Orders pending jobs hot-first and trims only the low-priority static RomFS
+// tail when maxTotalNonReused > 0, always preserving all must-keep hot/uber/VS
+// jobs.
+void PrioritizeAndCapBackgroundUpgradeJobs(std::vector<const StaticPrecompileShaderJob*>& pending,
+                                           const std::unordered_set<uint64_t>& prewarmKeys,
+                                           size_t maxTotalNonReused,
+                                           size_t alreadyResumed = 0U) noexcept;
 
 // Builds the deterministic stamp string identifying the compiler, fast-math
 // mode, recipe version, and game dump file sizes.
@@ -291,6 +352,15 @@ void OrderPendingPrecompileJobs(std::vector<const StaticPrecompileShaderJob*>& p
                                                         size_t remFrag,
                                                         double fragElapsedSec) noexcept;
 
+// Formats remaining shader precompile seconds cleanly as "~45s left" or
+// "~2m 15s left" (pure 7-bit ASCII).
+[[nodiscard]] std::string FormatPrecompileEta(double remainingSeconds);
+
+// Returns / records the active shader pack recipe version loaded or built
+// during this session (e.g., 7, 9, or 10; 0 when no precompiled pack is active).
+[[nodiscard]] uint32_t ActiveShaderPackRecipeVersion() noexcept;
+void SetActiveShaderPackRecipeVersion(uint32_t recipeVersion) noexcept;
+
 // Switch startup entry point: if the target DKP1 shader pack (deko3d-fast.pack
 // or deko3d.pack) is missing or stale relative to precompile.stamp, scans the
 // user's local romfs.bin + code.bin, compiles missing shaders on a 4 MiB stack
@@ -324,13 +394,65 @@ bool RunSwitchShaderPrecompileIfNeeded(const std::filesystem::path& switchRootDi
            existingStampRecipeVersion < kSwitchShaderPrecompileRecipeVersion;
 }
 
+inline constexpr std::string_view kShaderUpgradeUpdatingToast = "Updating shaders";
+inline constexpr std::string_view kShaderUpgradeCompleteToast =
+    "Shaders updated (restart to apply)";
+
 struct BackgroundShaderUpgradePacingConfig {
     double BootGraceSeconds = 3.0;
     double MaxSteadyFrameMs = 15.0;
+    double FastFrameThresholdMs = 11.0;
     uint32_t BusyBackoffMs = 75U;
+    uint32_t FastInterCompilePauseMs = 2U;
     uint32_t InterCompilePauseMs = 15U;
+    uint32_t ScanBatchPauseMs = 2U;
+    uint32_t PackReadChunkPauseMs = 2U;
     uint32_t SteadyFramesRequired = 6U;
 };
+
+[[nodiscard]] constexpr uint32_t ComputeAdaptiveInterCompilePauseMs(
+    const BackgroundShaderUpgradePacingConfig& pacing,
+    bool hasFrameTiming,
+    double lastFrameMs) noexcept {
+    if (pacing.InterCompilePauseMs == 0U) {
+        return 0U;
+    }
+    if (!hasFrameTiming) {
+        return pacing.InterCompilePauseMs;
+    }
+    if (lastFrameMs < pacing.FastFrameThresholdMs) {
+        return pacing.FastInterCompilePauseMs < pacing.InterCompilePauseMs
+                   ? pacing.FastInterCompilePauseMs
+                   : pacing.InterCompilePauseMs;
+    }
+    if (lastFrameMs > pacing.MaxSteadyFrameMs * 0.80) {
+        const uint32_t doubled = pacing.InterCompilePauseMs * 2U;
+        return (pacing.BusyBackoffMs > 0U && doubled > pacing.BusyBackoffMs)
+                   ? pacing.BusyBackoffMs
+                   : doubled;
+    }
+    return pacing.InterCompilePauseMs;
+}
+
+struct BackgroundShaderUpgradeProgress {
+    bool Active = false;
+    bool Completed = false;
+    size_t TotalJobs = 0U;
+    size_t CompletedJobs = 0U;
+    int Percent = -1; // -1 while scanning/loading pack, 0..99 while compiling, 100 when swapped
+};
+
+[[nodiscard]] inline std::string FormatBackgroundShaderUpgradeToastText(
+    const BackgroundShaderUpgradeProgress& progress) {
+    if (progress.Completed) {
+        return std::string(kShaderUpgradeCompleteToast);
+    }
+    if (progress.TotalJobs == 0U || progress.Percent < 0) {
+        return std::string(kShaderUpgradeUpdatingToast);
+    }
+    const int pct = progress.Percent > 99 ? 99 : progress.Percent;
+    return std::string(kShaderUpgradeUpdatingToast) + " (" + std::to_string(pct) + "%)";
+}
 
 struct BackgroundShaderUpgradeConfig {
     std::filesystem::path CacheDir;
@@ -349,10 +471,13 @@ struct BackgroundShaderUpgradeConfig {
                        std::vector<uint8_t>& outDksh,
                        bool& outBusy)>
         CompileStage;
-    // Optional one-shot notification hook fired with "Updating shaders" when
-    // background upgrade work begins.
+    // Optional notification hook fired with "Updating shaders" on start and
+    // "Shaders updated (restart to apply)" on verified swap completion.
     std::function<void(std::string_view toastText)> OnToast;
     bool RespectLiveUamBusy = true;
+    // Hot-first background compile cap (0 = uncapped). Always retains all
+    // vertex, parametric uber, extra_fragment_states, and pack_boot_prewarm jobs.
+    size_t MaxBackgroundCompileJobs = 600U;
 };
 
 struct BackgroundShaderUpgradeStats {
@@ -370,11 +495,12 @@ struct BackgroundShaderUpgradeStats {
     uint64_t BusyContentionYields = 0U;
 };
 
-// Joinable, lowest-priority background worker that upgrades an existing
-// recipe 2..7 deko3d-fast.pack to Maxwell v8 completely offline into
-// deko3d-fast.v8.part + precompile-fast.v8.part.stamp with zero shared
-// rendering mutexes, active 60 FPS frame-pacing yield gating, thread-isolated
-// v8 dialect codegen, resumable partial progress, and verified atomic swap.
+// Joinable, time-sliced background worker that upgrades an existing
+// recipe 2..9 deko3d-fast.pack to the current fast-math recipe completely
+// offline into deko3d-fast.v8.part + precompile-fast.v8.part.stamp with zero
+// shared rendering mutexes, active 60 FPS frame-pacing yield gating, chunked
+// SD pack reads/writes, thread-isolated dialect codegen, resumable partial
+// progress, and verified atomic swap.
 class BackgroundShaderPackUpgrader final {
   public:
     BackgroundShaderPackUpgrader() = default;
@@ -394,7 +520,9 @@ class BackgroundShaderPackUpgrader final {
     [[nodiscard]] bool IsRunning() const noexcept;
     [[nodiscard]] bool IsDone() const noexcept;
     [[nodiscard]] BackgroundShaderUpgradeStats SnapshotStats() const noexcept;
+    [[nodiscard]] BackgroundShaderUpgradeProgress SnapshotProgress() const noexcept;
     [[nodiscard]] bool ConsumePendingStartToast() noexcept;
+    [[nodiscard]] bool ConsumePendingCompleteToast() noexcept;
 
   private:
     static void SwitchWorkerEntry(void* arg);
@@ -402,6 +530,11 @@ class BackgroundShaderPackUpgrader final {
     bool SleepInterruptible(uint32_t ms);
     bool IsPacingBusyNow() const noexcept;
     bool WaitUntilPacingAllowsWork();
+    [[nodiscard]] uint32_t EffectiveInterCompilePauseMs() const noexcept;
+    bool ReadFileBytesChunked(const std::filesystem::path& path, std::vector<uint8_t>& out);
+    bool VerifyDkp1PackFileChunked(const std::filesystem::path& packPath, size_t* outCount = nullptr);
+    size_t LoadPartialPrecompileLogYielded(const std::filesystem::path& partPath,
+                                           std::vector<CompiledShaderBlob>& outEntries);
 
     BackgroundShaderUpgradeConfig mConfig{};
     BackgroundShaderUpgradePacingConfig mPacing{};
@@ -411,7 +544,10 @@ class BackgroundShaderPackUpgrader final {
     std::atomic<bool> mCancel{false};
     std::atomic<bool> mRunning{false};
     std::atomic<bool> mDone{false};
+    std::atomic<bool> mStartToastFired{false};
+    std::atomic<bool> mProgressReady{false};
     std::atomic<bool> mPendingStartToast{false};
+    std::atomic<bool> mPendingCompleteToast{false};
 
     // Lock-free frame pacing state.
     std::atomic<bool> mHasFrameTiming{false};
@@ -448,6 +584,8 @@ void NotifyBackgroundShaderUpgradeFrameTiming(double dtMs,
                                               bool inTransitionOrLoad,
                                               bool hdPackOrAutoSaveBusy) noexcept;
 [[nodiscard]] bool ConsumePendingBackgroundShaderUpgradeToast() noexcept;
+[[nodiscard]] bool ConsumePendingBackgroundShaderUpgradeCompleteToast() noexcept;
+[[nodiscard]] BackgroundShaderUpgradeProgress QueryBackgroundShaderUpgradeProgress() noexcept;
 void ShutdownBackgroundShaderPackUpgrade() noexcept;
 
 } // namespace Sm3dlNativeGame

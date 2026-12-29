@@ -98,6 +98,7 @@ struct Sm3dlPicaGeneratedFragmentShader {
           PrewarmedUsedUniformBytes(0),
           DialectFlags(0),
           PrewarmedStageFlags(0),
+          TevProgramValid(false),
           SourceIdentity(),
           Hooks() {}
     explicit Sm3dlPicaGeneratedFragmentShader(Sm3dlPicaUninitializedTag tag) noexcept
@@ -107,6 +108,7 @@ struct Sm3dlPicaGeneratedFragmentShader {
           PrewarmedUsedUniformBytes(0),
           DialectFlags(0),
           PrewarmedStageFlags(0),
+          TevProgramValid(false),
           SourceIdentity(
               Sm3dl::Renderer::PicaShaderSourceIdentity::UninitializedTag{}),
           Hooks(Sm3dl::Renderer::PicaShaderHookLayout::UninitializedTag{}) {}
@@ -117,6 +119,7 @@ struct Sm3dlPicaGeneratedFragmentShader {
     uint32_t PrewarmedUsedUniformBytes;
     uint16_t DialectFlags;
     uint8_t PrewarmedStageFlags;
+    bool TevProgramValid;
     Sm3dl::Renderer::PicaShaderSourceIdentity SourceIdentity;
     Sm3dl::Renderer::PicaShaderHookLayout Hooks;
 };

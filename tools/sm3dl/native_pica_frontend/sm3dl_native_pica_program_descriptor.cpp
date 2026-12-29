@@ -218,9 +218,6 @@ uint64_t BuildFragmentProgramId(const Sm3dlPicaDrawPacket& packet,
     // Fragment-lighting, procedural-texture and fog modes alter generated
     // shader control flow. Data tables and colors remain dynamic state.
     hash.AppendU32(packet.Registers[0x08FU]);
-    for (uint16_t reg = 0x0A8U; reg <= 0x0AFU; ++reg) {
-        hash.AppendU32(packet.Registers[reg]);
-    }
     if ((packet.Registers[0x080U] & (1U << 10U)) != 0U) {
         bool shadowProcTexReferenced = false;
         if (Fast::Sm3dl::IsPicaFragmentLightingEnabled(packet.Registers)) {
@@ -231,6 +228,9 @@ uint64_t BuildFragmentProgramId(const Sm3dlPicaDrawPacket& packet,
         }
         if (Sm3dlPicaReferencesProceduralTexture(packet) ||
             shadowProcTexReferenced) {
+            for (uint16_t reg = 0x0A8U; reg <= 0x0ADU; ++reg) {
+                hash.AppendU32(packet.Registers[reg]);
+            }
             hash.AppendWords(packet.ProcTexLuts.Noise.Values());
             hash.AppendWords(packet.ProcTexLuts.ColorMap.Values());
             hash.AppendWords(packet.ProcTexLuts.AlphaMap.Values());

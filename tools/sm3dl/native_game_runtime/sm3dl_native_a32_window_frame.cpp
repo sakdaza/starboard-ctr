@@ -733,9 +733,51 @@ bool NativeA32WindowSession::RunFrame() {
 #endif
     }
 #if defined(__SWITCH__)
-    if (preparationScreen.Done() &&
-        Sm3dlNativeGame::ConsumePendingBackgroundShaderUpgradeToast()) {
-      Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast("Updating shaders", 3.0F);
+    static bool syncedShaderRecipe = false;
+    if (!syncedShaderRecipe) {
+      syncedShaderRecipe = true;
+      const uint32_t activeRecipe = Sm3dlNativeGame::ActiveShaderPackRecipeVersion();
+      Sm3dlNativeGame::SettingsMenuRuntime::SetActiveShaderPackRecipeVersion(activeRecipe);
+      std::fprintf(stderr,
+                   "SM3DL_SHADER_PACK_RECIPE shader_recipe=%u latest_recipe=%u\n",
+                   activeRecipe, Sm3dlNativeGame::kSwitchShaderPrecompileRecipeVersion);
+    }
+    if (preparationScreen.Done()) {
+      static bool bgUpgradeToastActive = false;
+      static std::string bgUpgradeLastToastText;
+      static FastClockStamp bgUpgradeLastToastRefresh{};
+      if (Sm3dlNativeGame::ConsumePendingBackgroundShaderUpgradeCompleteToast()) {
+        bgUpgradeToastActive = false;
+        bgUpgradeLastToastText.clear();
+        Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(
+            std::string(Sm3dlNativeGame::kShaderUpgradeCompleteToast), 6.0F);
+      } else {
+        const bool startConsumed =
+            Sm3dlNativeGame::ConsumePendingBackgroundShaderUpgradeToast();
+        const auto bgProgress =
+            Sm3dlNativeGame::QueryBackgroundShaderUpgradeProgress();
+        if (startConsumed || bgProgress.Active) {
+          const std::string toastText =
+              Sm3dlNativeGame::FormatBackgroundShaderUpgradeToastText(bgProgress);
+          const bool settingsOpenNow =
+              Sm3dlNativeGame::SettingsMenuRuntime::IsOpen();
+          const bool shouldPost =
+              startConsumed ||
+              (!settingsOpenNow &&
+               (!bgUpgradeToastActive ||
+                toastText != bgUpgradeLastToastText ||
+                FastSecondsSince(bgUpgradeLastToastRefresh) >= 2.0));
+          if (shouldPost) {
+            Sm3dlNativeGame::SettingsMenuRuntime::NotifyStatusToast(toastText, 3.2F);
+            bgUpgradeToastActive = true;
+            bgUpgradeLastToastText = toastText;
+            bgUpgradeLastToastRefresh = FastClockNow();
+          }
+        } else if (bgUpgradeToastActive) {
+          bgUpgradeToastActive = false;
+          bgUpgradeLastToastText.clear();
+        }
+      }
     }
 #endif
     if (hostServicesStorage.has_value()) {
@@ -1485,6 +1527,34 @@ bool NativeA32WindowSession::RunFrame() {
   // consistently at the bottom-left corner across all screens (World Map tabs
   // are centred in the bottom strip, leaving the bottom-left clear).
   const float bottomHudLift = 0.0F;
+  // Shared corner debug box drawer so FPS and Clock boxes ALWAYS render at
+  // bit-identical height, top/bottom Y alignment, border, and pixel-snapped bounds.
+  const auto drawCornerDebugBox = [&](const char *text, ImU32 textColor,
+                                      bool alignRight, bool topLeft,
+                                      float avoidLeftPx, float fallbackChars) {
+    const auto hud =
+        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(
+            static_cast<float>(height));
+    ImFont *font = ImGui::GetFont();
+    const ImVec2 textSz = font != nullptr
+                              ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, text)
+                              : ImVec2(hud.FontSize * fallbackChars, hud.FontSize);
+    const auto box = Sm3dlNativeGame::SettingsMenu::ComputeCornerDebugBoxRect(
+        static_cast<float>(width), static_cast<float>(height), textSz.x,
+        hud.PadX, hud.MarginX, hud.MarginY, hud.PillHeight, bottomHudLift,
+        alignRight, topLeft, avoidLeftPx);
+    const ImVec2 pMin(box.MinX, box.MinY);
+    const ImVec2 pMax(box.MaxX, box.MaxY);
+    const float radius = box.Height * 0.35F;
+    auto *drawList = ImGui::GetForegroundDrawList();
+    drawList->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
+    drawList->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 72), radius, 0, 1.0F);
+    const ImVec2 textPos(std::round(pMin.x + hud.PadX),
+                         std::round(pMin.y + (box.Height - textSz.y) * 0.5F));
+    drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
+                      IM_COL32(0, 0, 0, 200), text);
+    drawList->AddText(font, hud.FontSize, textPos, textColor, text);
+  };
   // config/fps_counter: FPS and average frame period of the real presented
   // frames (both step and fps60 in-between swaps) in the corner of the screen.
   static bool fpsCounterWasOn = false;
@@ -1506,14 +1576,6 @@ bool NativeA32WindowSession::RunFrame() {
     // Corner pill: tucked tightly in bottom-left so it never overlaps the
     // bottom-left Reserve Item ring (which ends ~5.8% above the bottom edge),
     // or top-left when configured by the title profile.
-    const auto hud =
-        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
-    ImFont *font = ImGui::GetFont();
-    const ImVec2 textSz = font != nullptr
-                              ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, fpsCounter.Text())
-                              : ImVec2(hud.FontSize * 9.0F, hud.FontSize);
-    const float pillW = textSz.x + hud.PadX * 2.0F;
-    const float pillH = hud.PillHeight;
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
     const bool fpsRight = (fpsPos == 2);
     const float avoidLeftPx =
@@ -1522,22 +1584,9 @@ bool NativeA32WindowSession::RunFrame() {
             ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
                          (static_cast<float>(height) / 720.0F))
             : 0.0F;
-    const float fpsMinX = fpsRight
-                              ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
-                              : std::max(hud.MarginX, avoidLeftPx);
-    const float fpsMinY = (!fpsRight && titleProfile.FpsCounterTopLeft)
-                              ? hud.MarginY
-                              : std::round(static_cast<float>(height) - hud.MarginY - bottomHudLift - pillH);
-    const ImVec2 pMin(fpsMinX, fpsMinY);
-    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
-    const float radius = pillH * 0.35F;
-    auto *drawList = ImGui::GetForegroundDrawList();
-    drawList->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
-    drawList->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 58), radius, 0, 1.0F);
-    const ImVec2 textPos(std::round(pMin.x + hud.PadX), std::round(pMin.y + hud.PadY));
-    drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
-                      IM_COL32(0, 0, 0, 200), fpsCounter.Text());
-    drawList->AddText(font, hud.FontSize, textPos, IM_COL32(255, 244, 110, 255), fpsCounter.Text());
+    drawCornerDebugBox(fpsCounter.Text(), IM_COL32(255, 244, 110, 255),
+                       fpsRight, (!fpsRight && titleProfile.FpsCounterTopLeft),
+                       avoidLeftPx, 9.0F);
   }
   // config/clock_overlay: live CPU, GPU, and RAM clock speeds corner pill
   // (sys-clk measured values when present, otherwise docked stock or active
@@ -1574,14 +1623,6 @@ bool NativeA32WindowSession::RunFrame() {
         liveReading.RamMhz);
     char clockText[64];
     Sm3dlNativeGame::FormatSwitchClockOverlayText(clockInfo, clockText, sizeof(clockText));
-    const auto hud =
-        Sm3dlNativeGame::SettingsMenuRuntime::ComputeCornerHudPillMetrics(static_cast<float>(height));
-    ImFont *font = ImGui::GetFont();
-    const ImVec2 textSz = font != nullptr
-                              ? font->CalcTextSizeA(hud.FontSize, FLT_MAX, 0.0F, clockText)
-                              : ImVec2(hud.FontSize * 14.0F, hud.FontSize);
-    const float pillW = textSz.x + hud.PadX * 2.0F;
-    const float pillH = hud.PillHeight;
     const int fpsPos = Sm3dlNativeGame::SettingsMenuRuntime::FpsCounterPosition();
     const bool clockRight = Sm3dlNativeGame::ClockOverlayOnBottomRight(true, fpsPos);
     const bool clockTopLeft = (!clockRight && titleProfile.FpsCounterTopLeft);
@@ -1591,23 +1632,8 @@ bool NativeA32WindowSession::RunFrame() {
             ? std::round(titleOverlayLastResult.BottomLeftFpsAvoidWidth *
                          (static_cast<float>(height) / 720.0F))
             : 0.0F;
-    const float clockMinX = clockRight
-                                ? std::round(static_cast<float>(width) - hud.MarginX - pillW)
-                                : std::max(hud.MarginX, avoidLeftPx);
-    const float clockMinY = clockTopLeft
-                                ? hud.MarginY
-                                : std::round(static_cast<float>(height) - hud.MarginY -
-                                             bottomHudLift - pillH);
-    const ImVec2 pMin(clockMinX, clockMinY);
-    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
-    const float radius = pillH * 0.35F;
-    auto *drawList = ImGui::GetForegroundDrawList();
-    drawList->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, 196), radius);
-    drawList->AddRect(pMin, pMax, IM_COL32(255, 255, 255, 58), radius, 0, 1.0F);
-    const ImVec2 textPos(std::round(pMin.x + hud.PadX), std::round(pMin.y + hud.PadY));
-    drawList->AddText(font, hud.FontSize, ImVec2(textPos.x + 1.0F, textPos.y + 1.0F),
-                      IM_COL32(0, 0, 0, 200), clockText);
-    drawList->AddText(font, hud.FontSize, textPos, IM_COL32(140, 232, 255, 255), clockText);
+    drawCornerDebugBox(clockText, IM_COL32(140, 232, 255, 255),
+                       clockRight, clockTopLeft, avoidLeftPx, 14.0F);
   }
   // Comparison cycle: the active variant in the corner while it runs.
   if (guiFrameActive && abCycleVisible) {
@@ -3885,7 +3911,8 @@ bool NativeA32WindowSession::RunFrame() {
          widescreenFilterStorage->UpperOpaqueFullscreenFadeActive());
     const bool solidBlackoutNow =
         (singleScreenComposerStorage.has_value() &&
-         singleScreenComposerStorage->UpperFadeAlpha() >= 0.99F) ||
+         singleScreenComposerStorage->UpperFadeAlpha() >=
+             Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold) ||
         (widescreenFilterStorage.has_value() &&
          widescreenFilterStorage->UpperSolidBlackoutActive());
     const float upperFadeAlphaNow =
@@ -3894,10 +3921,12 @@ bool NativeA32WindowSession::RunFrame() {
             : (widescreenFilterStorage.has_value()
                    ? widescreenFilterStorage->UpperFadeAlpha()
                    : 0.0F);
-    const bool upperBlackoutNow =
-        solidBlackoutNow ||
-        upperFadeAlphaNow >=
-            Fast::Deko3d::TransitionCurtainDrainState::kBlackoutFadeAlphaThreshold;
+    // Only genuine opaque dark blackouts qualify for the black transition
+    // curtain. Do NOT OR in upperFadeAlphaNow >= 0.99F when widescreenFilter
+    // is active, because textured fullscreen 256x512 capture/menu quads set
+    // UpperFadeAlpha=1.0 while intentionally keeping UpperSolidBlackoutActive
+    // false; treating them as blackouts flashes solid black over File Select.
+    const bool upperBlackoutNow = solidBlackoutNow;
     auto &packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     const bool packActiveForCurtain =
         packRuntime.IsIndexReady() && packRuntime.HasIndexedTextures() &&

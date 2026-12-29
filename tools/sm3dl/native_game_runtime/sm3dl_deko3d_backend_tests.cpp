@@ -8850,6 +8850,301 @@ int main() {
                       singleMipKey.DrsLodBiasQuarters == 0,
                   "MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world textures");
         }
+        // Wave 24: whole-draw provably-alpha-zero TEV analysis, fused SMAA+post
+        // specialization permutation selector, and depth-prepass census atomics.
+        {
+          using F = Fast::Renderer3ds::NativeBlendFactor;
+          using E = Fast::Renderer3ds::NativeBlendEquation;
+          using L = Fast::Renderer3ds::PicaLogicOperation;
+          using TevProg = Fast::Renderer3ds::PicaTevProgram;
+
+          auto makeStage = [](uint32_t aSrc0, uint32_t aSrc1, uint32_t aSrc2,
+                              uint32_t aOp0, uint32_t aOp1, uint32_t aOp2,
+                              uint32_t alphaComb, uint32_t alphaScale = 0U,
+                              uint32_t colorComb = 0U) noexcept -> std::array<uint32_t, 4> {
+            const uint32_t w0 = ((aSrc0 & 0xFU) << 16U) | ((aSrc1 & 0xFU) << 20U) | ((aSrc2 & 0xFU) << 24U);
+            const uint32_t w1 = ((aOp0 & 7U) << 12U) | ((aOp1 & 7U) << 16U) | ((aOp2 & 7U) << 20U);
+            const uint32_t w2 = (colorComb & 0xFU) | ((alphaComb & 0xFU) << 16U);
+            const uint32_t w3 = (alphaScale & 3U) << 16U;
+            return {w0, w1, w2, w3};
+          };
+          auto makePassThrough = [&]() noexcept -> TevProg {
+            TevProg prog{};
+            // Stage 0: Replace(Constant.a), stages 1..5: Replace(Previous.a)
+            prog.Stages[0] = makeStage(14U, 15U, 15U, 0U, 0U, 0U, 0U);
+            for (size_t s = 1U; s < 6U; ++s) {
+              prog.Stages[s] = makeStage(15U, 15U, 15U, 0U, 0U, 0U, 0U);
+            }
+            return prog;
+          };
+
+          Fast::Renderer3ds::NativeBlendState alphaBlend{};
+          alphaBlend.Enabled = true;
+          alphaBlend.EquationRgb = E::Add;
+          alphaBlend.EquationAlpha = E::Add;
+          alphaBlend.SourceRgb = F::SourceAlpha;
+          alphaBlend.DestRgb = F::OneMinusSourceAlpha;
+          alphaBlend.SourceAlpha = F::Zero;
+          alphaBlend.DestAlpha = F::One;
+          const PicaOutputMergerPlan alphaMerger = PlanPicaOutputMerger(alphaBlend, L::Copy, 0xFU);
+
+          std::array<std::array<float, 4>, 6> consts{};
+          for (auto& c : consts) c = {1.0F, 1.0F, 1.0F, 1.0F};
+          std::array<float, 4> bufColor{1.0F, 1.0F, 1.0F, 1.0F};
+
+          // 1. Constant-0 Replace -> provably zero; non-zero constant -> NOT zero.
+          {
+            TevProg prog = makePassThrough();
+            consts[0] = {1.0F, 1.0F, 1.0F, 0.0F};
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Replace(Const0.a == 0) must be provably zero");
+            Require(IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, 0U, false, false,
+                                                    prog, consts, bufColor),
+                    "blended non-Z/S draw with Replace(Const0.a == 0) must be skipped");
+            consts[0][3] = 1.0F / 255.0F;
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Replace(Const0.a == 1/255) must NOT be provably zero");
+          }
+
+          // 2. Modulate(Tex0.a, Const.a == 0) and OneMinusAlpha(Const.a == 1.0) + 4x scale -> provably zero.
+          {
+            TevProg prog = makePassThrough();
+            prog.Stages[0] = makeStage(3U, 14U, 15U, 0U, 0U, 0U, 1U, /*scale=*/2U); // Tex0.a * Const0.a * 4
+            consts[0] = {1.0F, 0.5F, 0.25F, 0.0F};
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Modulate(Tex0.a, Const0.a==0) with 4x scale must be provably zero");
+            prog.Stages[0] = makeStage(14U, 3U, 15U, 1U, 0U, 0U, 1U, /*scale=*/1U); // (1 - Const0.a) * Tex0.a * 2
+            consts[0][3] = 1.0F;
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Modulate(1 - Const0.a==1, Tex0.a) must be provably zero");
+            // RGB channel operand: (1 - Const0.r) when r == 1.0 -> 0.
+            prog.Stages[0] = makeStage(14U, 3U, 15U, 3U, 0U, 0U, 1U); // (1 - Const0.r) * Tex0.a
+            consts[0] = {1.0F, 0.5F, 0.5F, 0.5F};
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Modulate(1 - Const0.r==1, Tex0.a) must be provably zero");
+          }
+
+          // 3. Add, AddSigned, Subtract, Interpolate, MultiplyAdd, AddMult.
+          {
+            TevProg prog = makePassThrough();
+            consts[0] = {0.0F, 0.0F, 0.0F, 0.0F};
+            // AddSigned(0, 0) = clamp(0 + 0 - 0.5, 0, 1) == 0.
+            prog.Stages[0] = makeStage(14U, 14U, 15U, 0U, 0U, 0U, 3U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV AddSigned(0, 0) must clamp to 0");
+            // Subtract(0, Tex0.a) = clamp(0 - Tex0.a, 0, 1) == 0.
+            prog.Stages[0] = makeStage(14U, 3U, 15U, 0U, 0U, 0U, 5U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Subtract(0, Tex0.a) must clamp to 0");
+            // Subtract(Tex0.a, 0) must NOT be provably zero.
+            prog.Stages[0] = makeStage(3U, 14U, 15U, 0U, 0U, 0U, 5U);
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Subtract(Tex0.a, 0) must NOT be provably zero");
+            // Interpolate: mix(b=0, a=Tex0, c=0) == 0.
+            prog.Stages[0] = makeStage(3U, 14U, 14U, 0U, 0U, 0U, 4U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Interpolate(Tex0, 0, 0) must be provably zero");
+            // Interpolate: mix(b=Tex0, a=0, c=1) == 0.
+            consts[0] = {1.0F, 0.0F, 0.0F, 0.0F}; // r=1, a=0
+            prog.Stages[0] = makeStage(14U, 3U, 14U, 0U, 0U, 2U, 4U); // a=Const.a(0), b=Tex0, c=Const.r(1)
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV Interpolate(0, Tex0, 1) must be provably zero");
+            // MultiplyAdd((Tex0 * 0) + 0) == 0.
+            prog.Stages[0] = makeStage(3U, 14U, 14U, 0U, 0U, 0U, 8U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV MultiplyAdd(Tex0, 0, 0) must be provably zero");
+            // MultiplyAdd((Tex0 * 0) + Tex0) != 0.
+            prog.Stages[0] = makeStage(3U, 14U, 3U, 0U, 0U, 0U, 8U);
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV MultiplyAdd(Tex0, 0, Tex0) must NOT be provably zero");
+            // AddMult(min(Tex0 + Tex1, 1) * 0) == 0.
+            prog.Stages[0] = makeStage(3U, 4U, 14U, 0U, 0U, 0U, 9U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "TEV AddMult(Tex0, Tex1, 0) must be provably zero");
+          }
+
+          // 4. Multi-stage overwrite: stage 0 is 0, stage 1 overwrites with texture -> MUST NOT skip!
+          {
+            TevProg prog = makePassThrough();
+            consts[0][3] = 0.0F;
+            prog.Stages[1] = makeStage(3U, 15U, 15U, 0U, 0U, 0U, 0U); // Replace(Tex0.a)
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "stage 1 overwriting stage 0 zero with texture must NOT skip");
+            // Stage 2 Dot3_RGBA (colorOp == 7) overwrites alpha -> MUST NOT skip!
+            prog = makePassThrough();
+            consts[0][3] = 0.0F;
+            prog.Stages[2] = makeStage(15U, 15U, 15U, 0U, 0U, 0U, 0U, 0U, /*colorComb=*/7U);
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "Dot3_RGBA (colorOp == 7) overwriting alpha must NOT skip");
+          }
+
+          // 5. PreviousBuffer 1-stage delay carry & buffer-update mask.
+          {
+            TevProg prog = makePassThrough();
+            // Stage 0 produces 0 and updates nextBuffer.a (bit 12 = 1 << (12 + 0)).
+            // Stage 1 produces unknown Tex0.a (does NOT update nextBuffer.a), while buffer.a becomes CombinerBufferColor.a.
+            // Stage 2 reads buffer.a (which is now stage 0's 0.0!).
+            consts[0][3] = 0.0F;
+            bufColor = {1.0F, 1.0F, 1.0F, 0.5F};
+            prog.Stages[0] = makeStage(14U, 15U, 15U, 0U, 0U, 0U, 0U); // prev=0 -> nextBuffer.a=0
+            prog.Stages[1] = makeStage(3U, 15U, 15U, 0U, 0U, 0U, 0U);  // prev=Tex0
+            prog.Stages[2] = makeStage(13U, 15U, 15U, 0U, 0U, 0U, 0U); // Replace(PreviousBuffer.a) -> 0!
+            prog.Control[0] = 1U << 12U;
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "PreviousBuffer carry from stage 0 (bit 12) visible in stage 2 must be provably zero");
+            // Without bit 12, stage 2 sees CombinerBufferColor.a == 0.5 -> MUST NOT skip!
+            prog.Control[0] = 0U;
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "without buffer alpha update bit, stage 2 reads non-zero CombinerBufferColor.a");
+            // If CombinerBufferColor.a == 0.0, stage 1 reading PreviousBuffer.a sees 0.0!
+            bufColor[3] = 0.0F;
+            prog.Stages[1] = makeStage(13U, 15U, 15U, 0U, 0U, 0U, 0U);
+            prog.Stages[2] = makeStage(15U, 15U, 15U, 0U, 0U, 0U, 0U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "stage 1 reading CombinerBufferColor.a == 0.0 must be provably zero");
+          }
+
+          // 6. Stage-0 PREVIOUS aliasing to source C + output-merger safety guards + UBO span overload.
+          {
+            TevProg prog = makePassThrough();
+            // Stage 0 input 0 = 15 (PREVIOUS) aliases input 2 = 3 (Tex0) -> NOT zero!
+            prog.Stages[0] = makeStage(15U, 15U, 3U, 0U, 0U, 0U, 0U);
+            Require(!IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "stage 0 PREVIOUS aliasing to Tex0 source C must NOT be provably zero");
+            // Stage 0 input 0 = 15 aliases input 2 = 14 (Const0.a == 0) -> zero!
+            consts[0][3] = 0.0F;
+            prog.Stages[0] = makeStage(15U, 15U, 14U, 0U, 0U, 0U, 0U);
+            Require(IsPicaTevAlphaProvablyZero(prog, consts, bufColor),
+                    "stage 0 PREVIOUS aliasing to Const0.a==0 source C must be provably zero");
+
+            // Output-merger safety guards on provably-zero TEV program:
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, /*depthWrite=*/true, false, 0U, false, false,
+                                                     prog, consts, bufColor),
+                    "active depthWrite must NOT skip provably-zero-alpha draw");
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, /*stencilWrites=*/true, 0U, false, false,
+                                                     prog, consts, bufColor),
+                    "active stencilWrites must NOT skip provably-zero-alpha draw");
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, /*fragOpMode=*/3U, false, false,
+                                                     prog, consts, bufColor),
+                    "non-zero FragmentOperationMode must NOT skip");
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, 0U, /*glyphOutline=*/true, false,
+                                                     prog, consts, bufColor),
+                    "active glyph outline must NOT skip");
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, 0U, false, /*bottomScrim=*/true,
+                                                     prog, consts, bufColor),
+                    "active bottom scrim must NOT skip");
+
+            // Non-identity blend equations MUST NOT skip:
+            Fast::Renderer3ds::NativeBlendState badRgb = alphaBlend;
+            badRgb.DestRgb = F::Zero;
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(PlanPicaOutputMerger(badRgb, L::Copy, 0xFU),
+                                                     false, false, 0U, false, false, prog, consts, bufColor),
+                    "DestRgb == Zero clears destination color and must NOT skip");
+            Fast::Renderer3ds::NativeBlendState badAlpha = alphaBlend;
+            badAlpha.DestAlpha = F::Zero;
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(PlanPicaOutputMerger(badAlpha, L::Copy, 0xFU),
+                                                     false, false, 0U, false, false, prog, consts, bufColor),
+                    "ColorMask 0xF with DestAlpha == Zero modifies dstA and must NOT skip");
+            Require(IsPicaDrawProvablyAlphaZeroNoOp(PlanPicaOutputMerger(badAlpha, L::Copy, 0x7U),
+                                                    false, false, 0U, false, false, prog, consts, bufColor),
+                    "ColorMask 0x7 (alpha write masked off) with DestAlpha == Zero may safely skip");
+
+            // FragmentUniformBytes span overload:
+            std::vector<uint8_t> fragUbo(Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset + 16U, 0U);
+            std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                        consts.data(), sizeof(consts));
+            std::memcpy(fragUbo.data() + Fast::Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                        bufColor.data(), sizeof(bufColor));
+            Require(IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, 0U, false, false, prog, fragUbo),
+                    "FragmentUniformBytes span overload must skip provably-zero-alpha draw");
+            Require(!IsPicaDrawProvablyAlphaZeroNoOp(alphaMerger, false, false, 0U, false, false, prog,
+                                                     std::span<const uint8_t>(fragUbo).subspan(0U, 64U)),
+                    "truncated FragmentUniformBytes span must conservatively refuse to skip");
+          }
+
+          // 7. Fused SMAA 1x + 3D post permutation selector.
+          {
+            const PicaScanoutUvParams uv{};
+            const FusedSmaaPostAvailableShaders allAvail{
+                .Full = true, .NoAo = true, .Lean = true, .FastNoGi = true, .FastGi1 = true, .FastGi2 = true};
+            // Hot shipping neutral additive-GI config (post_ao=0, gamma=1, lr=0, gi=0.12, gicon=0, cas=0.20, casfar=0):
+            const PicaPostTuning hotNeutral =
+                ParsePicaPostTuning("look=neutral vib=0.12 cas=0.20 casfar=0.0 bloom=0.09 bloomth=0.82 gi=0.12");
+            const PicaScanoutPostParams hotParams = BuildPicaScanoutPostParams(
+                uv, /*fxaa=*/false, /*grade=*/true, /*bloom=*/true, hotNeutral, /*sharpen=*/true);
+            Require(SelectFusedSmaaPostVariant(hotParams, allAvail) == FusedSmaaPostVariant::FastGi1 &&
+                        !FusedSmaaPostVariantUsesDepthOrAo(FusedSmaaPostVariant::FastGi1),
+                    "shipping neutral additive-GI config must select FastGi1 without depth/AO bindings");
+
+            // Glamayre GI mode (gicon > 0) -> FastGi2.
+            PicaScanoutPostParams gi2Params = hotParams;
+            gi2Params.GiContrast = 0.35F;
+            Require(SelectFusedSmaaPostVariant(gi2Params, allAvail) == FusedSmaaPostVariant::FastGi2,
+                    "Glamayre GI config must select FastGi2");
+
+            // GI off -> FastNoGi.
+            PicaScanoutPostParams noGiParams = hotParams;
+            noGiParams.GiStrength = 0.0F;
+            noGiParams.GiContrast = 0.0F;
+            Require(SelectFusedSmaaPostVariant(noGiParams, allAvail) == FusedSmaaPostVariant::FastNoGi,
+                    "GI-off config must select FastNoGi");
+
+            // Non-unit gamma or Lightroom with AO=0, CasFar=0, Debug=0 -> NoAo (strips BilateralAo + depth).
+            PicaScanoutPostParams cinematicNoAo = hotParams;
+            cinematicNoAo.Gamma = 1.271F;
+            cinematicNoAo.Lightroom = 1.0F;
+            Require(SelectFusedSmaaPostVariant(cinematicNoAo, allAvail) == FusedSmaaPostVariant::NoAo &&
+                        !FusedSmaaPostVariantUsesDepthOrAo(FusedSmaaPostVariant::NoAo),
+                    "non-unit gamma / Lightroom with AO=0 and casfar=0 must select NoAo");
+
+            // Active AO, convex shine, casfar, or debug view -> Full fallback.
+            PicaScanoutPostParams withAo = hotParams;
+            withAo.AoStrength = 0.4F;
+            PicaScanoutPostParams withShine = hotParams;
+            withShine.AoShine = 0.2F;
+            PicaScanoutPostParams withFarCas = hotParams;
+            withFarCas.CasFarFade = 0.3F;
+            PicaScanoutPostParams withDebug = hotParams;
+            withDebug.AoDebug = 1.0F;
+            Require(SelectFusedSmaaPostVariant(withAo, allAvail) == FusedSmaaPostVariant::Full &&
+                        SelectFusedSmaaPostVariant(withShine, allAvail) == FusedSmaaPostVariant::Full &&
+                        SelectFusedSmaaPostVariant(withFarCas, allAvail) == FusedSmaaPostVariant::Full &&
+                        SelectFusedSmaaPostVariant(withDebug, allAvail) == FusedSmaaPostVariant::Full &&
+                        FusedSmaaPostVariantUsesDepthOrAo(FusedSmaaPostVariant::Full),
+                    "active AO, shine, casfar, or debug view must fall back to Full shader");
+
+            // Graceful fallback to Lean / Full when specialized permutations are absent.
+            const FusedSmaaPostAvailableShaders leanOnly{.Full = true, .Lean = true};
+            Require(SelectFusedSmaaPostVariant(hotParams, leanOnly) == FusedSmaaPostVariant::Lean &&
+                        SelectFusedSmaaPostVariant(cinematicNoAo, leanOnly) == FusedSmaaPostVariant::Full,
+                    "missing specialized permutations must fall back cleanly to Lean / Full");
+          }
+
+          // 8. Depth-prepass census atomic snapshot round-trip.
+          {
+            const DepthPrepassCensusSnapshot before = ReadDepthPrepassCensus();
+            DepthPrepassCensusSnapshot delta{};
+            delta.Pictures = 2U;
+            delta.Segments = 5U;
+            delta.PostStencilSegments = 3U;
+            delta.PostStencilPrepassDraws = 14U;
+            delta.AfterStencilDraws = 6U;
+            delta.AfterStencilVertices = 360U;
+            delta.FarPlaneOrTinySkippedDraws = 4U;
+            delta.FarPlaneOrTinySkippedVertices = 24U;
+            AddDepthPrepassCensus(delta);
+            const DepthPrepassCensusSnapshot after = ReadDepthPrepassCensus();
+            Require(after.Pictures == before.Pictures + 2U &&
+                        after.Segments == before.Segments + 5U &&
+                        after.PostStencilSegments == before.PostStencilSegments + 3U &&
+                        after.PostStencilPrepassDraws == before.PostStencilPrepassDraws + 14U &&
+                        after.AfterStencilDraws == before.AfterStencilDraws + 6U &&
+                        after.AfterStencilVertices == before.AfterStencilVertices + 360U &&
+                        after.FarPlaneOrTinySkippedDraws == before.FarPlaneOrTinySkippedDraws + 4U &&
+                        after.FarPlaneOrTinySkippedVertices == before.FarPlaneOrTinySkippedVertices + 24U,
+                    "AddDepthPrepassCensus/ReadDepthPrepassCensus must accumulate all fields atomically");
+          }
+        }
       }
     }
   }

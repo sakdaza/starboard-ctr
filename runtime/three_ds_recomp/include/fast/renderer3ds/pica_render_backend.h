@@ -6,6 +6,7 @@
 #include "fast/renderer3ds/pica_light_binding.h"
 #include "fast/renderer3ds/pica_shader_hooks.h"
 #include "fast/renderer3ds/pica_shader_source_identity.h"
+#include "fast/renderer3ds/pica_tev_program.h"
 #include "fast/renderer3ds/pica_texture_copy_plan.h"
 #include "fast/renderer3ds/pica_vertex_artifact.h"
 
@@ -77,6 +78,11 @@ struct PicaDrawView {
     PicaFragmentFeatureView FragmentFeatures;
     std::span<const uint8_t> VertexUniformBytes;
     std::span<const uint8_t> FragmentUniformBytes;
+    // Optional pointer to the draw's decoded PICA TEV program (valid for the
+    // duration of SubmitPicaDraw). Populated even on specialized warm paths
+    // where FragmentUniformBytes omits trailing parametric program blocks so
+    // backends can prove whole-draw alpha-zero no-ops without extra UBO copies.
+    const PicaTevProgram* TevProgram = nullptr;
     // Optional exact content generation of FragmentUniformBytes (0 = untracked).
     // Two draws on the same backend thread with equal non-zero generation are
     // guaranteed to carry bit-identical packed fragment uniform bytes.

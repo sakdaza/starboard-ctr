@@ -3641,6 +3641,124 @@ int main() {
         stressProducer.join();
     }
 
+    // Wave 24: End-to-end segmented depth prepass execution order across a
+    // stencil run, tiny-draw prepass skip (keeping normal draw), and
+    // TevProgram pointer propagation for specialized minimal-plan draws.
+    {
+        struct SegmentedOrderBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            struct Event {
+                uint64_t SubmissionId = 0U;
+                bool DepthOnly = false;
+                bool HasTevProgram = false;
+            };
+            std::vector<Event> Events;
+            [[nodiscard]] bool SupportsPicaDepthOnlyDraws() const override { return true; }
+            [[nodiscard]] bool UsesMinimalPicaDrawView() const noexcept override { return true; }
+            [[nodiscard]] bool UsesPicaCompositionSequence() const noexcept override { return false; }
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw, std::string*) override {
+                Events.push_back({draw.SubmissionId, draw.DepthOnly, draw.TevProgram != nullptr});
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView&, std::string*) override {
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView&, std::string*) override {
+                return true;
+            }
+        } segBackend;
+
+        constexpr uint32_t kSegTopColor = 0x1808CA00U;
+        constexpr uint32_t kSegTopDepth = 0x18200000U;
+        auto makeDraw = [&](uint64_t id, uint32_t verts, bool stencil) {
+            Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan p = firstPlan;
+            p.SubmissionId = id;
+            p.VertexCount = verts;
+            p.State.Topology = Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::TriangleList;
+            p.State.Framebuffer.ColorPhysicalAddress = kSegTopColor;
+            p.State.Framebuffer.DepthPhysicalAddress = kSegTopDepth;
+            p.State.Framebuffer.Width = 240U;
+            p.State.Framebuffer.Height = 400U;
+            p.State.Framebuffer.ColorFormat = 0U;
+            p.State.Framebuffer.DepthFormat = 3U;
+            p.State.Viewport.HalfWidth = 120.0F;
+            p.State.Viewport.HalfHeight = 200.0F;
+            p.State.Viewport.DepthRange = -1.0F;
+            p.State.Viewport.NearPlane = 0.0F;
+            p.State.Viewport.ZBuffering = true;
+            p.State.OutputMerger.FragmentOperationMode = 0U;
+            p.State.OutputMerger.ColorWriteMask = stencil ? 0U : 0xFU;
+            p.State.OutputMerger.Depth.TestEnabled = true;
+            p.State.OutputMerger.Depth.WriteEnabled = !stencil;
+            p.State.OutputMerger.Depth.Compare = Sm3dlNativeGame::Sm3dlPicaCompareFunction::LessOrEqual;
+            p.State.OutputMerger.Stencil.Enabled = stencil;
+            p.State.OutputMerger.Blend.Enabled = false;
+            p.State.OutputMerger.LogicOperation = Sm3dlNativeGame::Sm3dlPicaLogicOperation::Copy;
+            p.FragmentShader.Uniforms.FragmentControl[1] = 0U;
+            p.FragmentShader.Source = "void main() { outColor = vec4(1.0); }";
+            p.SharedFragmentShaderSource.reset();
+            p.FragmentShader.PrewarmedDkshKey = 0U;
+            return p;
+        };
+
+        const auto d0 = makeDraw(500U, 120U, false);
+        const auto d1 = makeDraw(501U, 120U, false);
+        const auto st = makeDraw(502U, 36U, true);
+        auto d2 = makeDraw(503U, 180U, false);
+        // Mark d2 with ProgramRevision == Unused + TevProgramValid == true to verify
+        // PicaDrawView::TevProgram still propagates for specialized warm plans.
+        d2.FragmentShader.Uniforms.ProgramRevision = Sm3dlNativeGame::kSm3dlPicaProgramUnusedRevision;
+        d2.FragmentShader.TevProgramValid = true;
+        const auto d3 = makeDraw(504U, 180U, false);
+        const auto dTiny = makeDraw(505U, 6U, false); // 2 tris -> no prepass copy, normal draw preserved!
+
+        Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample{};
+        sample.TopTransfer.InputPhysicalAddress = kSegTopColor;
+        sample.TopTransfer.OutputPhysicalAddress = 0x18400000U;
+        sample.TopTransfer.CompletionId = 9001U;
+        sample.Draws.push_back({.BasePlan = &d0});
+        sample.Draws.push_back({.BasePlan = &d1});
+        sample.Draws.push_back({.BasePlan = &st});
+        sample.Draws.push_back({.BasePlan = &d2});
+        sample.Draws.push_back({.BasePlan = &d3});
+        sample.Draws.push_back({.BasePlan = &dTiny});
+
+        const int prevPrepassMode = Sm3dlNativeGame::Sm3dlPicaConfiguredDepthPrepassMenuValue();
+        Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(2); // On
+        Sm3dlNativeGame::Sm3dlPicaPresentationScheduler sched;
+        sched.BeginPresentation(1U);
+        std::string schedErr;
+        const bool ok = sched.Execute(
+            segBackend, sample, 1U, Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+            /*present=*/false, &schedErr);
+        Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(prevPrepassMode);
+        Require(ok, "segmented prepass Execute failed: " + schedErr);
+
+        // Expected exact draw order:
+        // [500(depth), 501(depth), 500(real), 501(real), 502(stencil),
+        //  503(depth), 504(depth), 503(real), 504(real), 505(real, no depth copy)]
+        Require(segBackend.Events.size() == 10U,
+                "segmented prepass must emit 4 depth-only copies + 6 real draws");
+        Require(segBackend.Events[0].SubmissionId == 500U && segBackend.Events[0].DepthOnly &&
+                    segBackend.Events[1].SubmissionId == 501U && segBackend.Events[1].DepthOnly &&
+                    segBackend.Events[2].SubmissionId == 500U && !segBackend.Events[2].DepthOnly &&
+                    segBackend.Events[3].SubmissionId == 501U && !segBackend.Events[3].DepthOnly &&
+                    segBackend.Events[4].SubmissionId == 502U && !segBackend.Events[4].DepthOnly &&
+                    segBackend.Events[5].SubmissionId == 503U && segBackend.Events[5].DepthOnly &&
+                    segBackend.Events[6].SubmissionId == 504U && segBackend.Events[6].DepthOnly &&
+                    segBackend.Events[7].SubmissionId == 503U && !segBackend.Events[7].DepthOnly &&
+                    segBackend.Events[7].HasTevProgram &&
+                    segBackend.Events[8].SubmissionId == 504U && !segBackend.Events[8].DepthOnly &&
+                    segBackend.Events[9].SubmissionId == 505U && !segBackend.Events[9].DepthOnly,
+                "post-stencil prepass copies must run strictly AFTER stencil draw 502, tiny draw 505 must keep normal draw, and TevProgram must propagate");
+        Require(sched.Stats().DepthPrepassPictures == 1U &&
+                    sched.Stats().DepthPrepassSegments == 2U &&
+                    sched.Stats().DepthPrepassDraws == 4U &&
+                    sched.Stats().PrepassCensus.PostStencilSegments == 1U &&
+                    sched.Stats().PrepassCensus.PostStencilPrepassDraws == 2U,
+                "scheduler stats must record segmented prepass counts accurately");
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

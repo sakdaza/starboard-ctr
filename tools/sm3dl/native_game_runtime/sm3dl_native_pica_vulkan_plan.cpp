@@ -1617,6 +1617,17 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
     };
 
     uint64_t canonicalFragmentProgramId = 0U;
+    const auto isAlphaZeroSkipCandidate = [&]() noexcept -> bool {
+        const auto& om = submission.State.OutputMerger;
+        const bool stencilWrites =
+            om.Stencil.Enabled && om.Stencil.WriteMask != 0U &&
+            !(om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
+              om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
+              om.Stencil.Pass == Sm3dlPicaStencilAction::Keep);
+        return om.Blend.Enabled && !om.Depth.WriteEnabled && !stencilWrites &&
+               om.FragmentOperationMode == 0U && (om.ColorWriteMask & 0xFU) != 0U;
+    };
+
     bool fragmentStructuralHit = false;
     Sm3dlPicaVulkanFragmentStructuralStateKey fragStructuralKey(
         kSm3dlPicaUninitialized);
@@ -1816,6 +1827,14 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     &cached.TevProgram, &cached.LightingProgram,
                     cached.ProgramRevision, skipDisabledLighting,
                     skipProgramUniforms);
+                if (!skipProgramUniforms) {
+                    plan.FragmentShader.TevProgramValid = true;
+                } else if (cached.HasTevProgram && isAlphaZeroSkipCandidate()) {
+                    plan.FragmentShader.Uniforms.TevProgram = cached.TevProgram;
+                    plan.FragmentShader.TevProgramValid = true;
+                } else {
+                    plan.FragmentShader.TevProgramValid = false;
+                }
                 ++shaderCache->FragmentHits;
                 fragmentStructuralHit = true;
             }
@@ -1897,6 +1916,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             PopulateSm3dlPicaFragmentUniformState(
                 submission.Packet, plan.FragmentShader.Uniforms, nullptr,
                 nullptr, 0U, minimalPlan, skipProgramUniforms);
+            plan.FragmentShader.TevProgramValid = !skipProgramUniforms;
             ++shaderCache->FragmentHits;
         } else {
             Sm3dlPicaVulkanShaderSourceCache::WarmDkshLookupResult warmFrag{};
@@ -1934,6 +1954,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 PopulateSm3dlPicaFragmentUniformState(
                     submission.Packet, plan.FragmentShader.Uniforms, nullptr,
                     nullptr, 0U, true, skipProgramUniforms);
+                plan.FragmentShader.TevProgramValid = !skipProgramUniforms;
                 shaderCache->FragmentSources.insert_or_assign(
                     fragmentCacheKey,
                     Sm3dlPicaVulkanCachedShaderSource{
@@ -1963,6 +1984,7 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     Fast::Deko3d::ComputeCanonicalShaderStageFlags(
                         Fast::Deko3d::ShaderStage::Fragment,
                         plan.FragmentShader.Source);
+                plan.FragmentShader.TevProgramValid = true;
                 if (shaderCache != nullptr) {
                     plan.SharedFragmentShaderSource =
                         std::make_shared<const std::string>(
@@ -2053,11 +2075,19 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
             if (plan.FragmentShader.Uniforms.ProgramRevision !=
                 kSm3dlPicaProgramUnusedRevision) {
                 entry.TevProgram = plan.FragmentShader.Uniforms.TevProgram;
+                entry.HasTevProgram = true;
                 entry.LightingProgram =
                     plan.FragmentShader.Uniforms.LightingProgram;
             } else {
-                entry.TevProgram = {};
+                entry.HasTevProgram =
+                    (Fast::Renderer3ds::DecodePicaTevProgram(
+                         submission.Packet.Registers, entry.TevProgram) ==
+                     Fast::Renderer3ds::PicaTevDecodeError::None);
                 entry.LightingProgram = {};
+                if (entry.HasTevProgram && isAlphaZeroSkipCandidate()) {
+                    plan.FragmentShader.Uniforms.TevProgram = entry.TevProgram;
+                    plan.FragmentShader.TevProgramValid = true;
+                }
             }
             entry.HasSource = true;
             entry.Source = plan.SharedFragmentShaderSource;
@@ -2097,6 +2127,13 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                 l1->FragmentPageL1[fPageSlot] = fp;
                 l1->LastFragmentPage = fp;
             }
+        } else if (!plan.FragmentShader.TevProgramValid &&
+                   isAlphaZeroSkipCandidate()) {
+            plan.FragmentShader.TevProgramValid =
+                (Fast::Renderer3ds::DecodePicaTevProgram(
+                     submission.Packet.Registers,
+                     plan.FragmentShader.Uniforms.TevProgram) ==
+                 Fast::Renderer3ds::PicaTevDecodeError::None);
         }
     }
 

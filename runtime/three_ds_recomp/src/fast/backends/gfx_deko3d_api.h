@@ -75,6 +75,17 @@ struct Deko3dBackendCounters {
     uint64_t PicaTransfersDirect = 0;   // no copy: the scanout samples the target itself
     uint64_t PicaDepthFillsRepeated = 0; // a depth clear of a depth buffer that is already clear
     uint64_t PicaDrawsAlphaZeroDrop = 0; // draws issued with the alpha test "greater than zero"
+    uint64_t PicaDrawsAlphaZeroDropVertices = 0;
+    uint64_t PicaAlphaZeroSkippedDraws = 0;    // provably constant-zero-alpha blended no-op draws skipped whole
+    uint64_t PicaAlphaZeroSkippedVertices = 0;
+    uint64_t PicaNoEarlyZAlphaTestDraws = 0;   // draws with shader discard (no early_fragment_tests)
+    uint64_t PicaNoEarlyZAlphaTestVertices = 0;
+    uint64_t PicaNoEarlyZFragDepthDraws = 0;   // draws writing explicit gl_FragDepth (no early_fragment_tests)
+    uint64_t PicaNoEarlyZFragDepthVertices = 0;
+    uint64_t PicaFusedSmaaPostFastGi1Passes = 0;
+    uint64_t PicaFusedSmaaPostFastGi2Passes = 0;
+    uint64_t PicaFusedSmaaPostFastNoGiPasses = 0;
+    uint64_t PicaFusedSmaaPostNoAoPasses = 0;
     uint64_t PicaTransfersRejected = 0;
     uint64_t PicaScanouts = 0;
     uint64_t PicaBloomPasses = 0; // remaster bloom chains (3 small passes each)
@@ -419,7 +430,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mScanoutSmaaEdgeFragment = nullptr;   // clean-room SMAA 1x pass 1 (edges)
     const DkShader* mScanoutSmaaWeightFragment = nullptr; // clean-room SMAA 1x pass 2 (weights)
     const DkShader* mScanoutSmaaBlendFragment = nullptr;  // clean-room SMAA 1x pass 3 (blend)
-    const DkShader* mScanoutPostSmaaFragment = nullptr;   // fused SMAA 1x blend + 3D remaster post
+    const DkShader* mScanoutPostSmaaFragment = nullptr;   // fused SMAA 1x blend + 3D remaster post (full fallback)
+    const DkShader* mScanoutPostSmaaLeanFragment = nullptr; // lean 21-GPR fused SMAA+post fallback
+    const DkShader* mScanoutPostSmaaNoAoFragment = nullptr; // AO=0, Debug=0, FarCas=0 (Gamma+LR+Dynamic GI)
+    const DkShader* mScanoutPostSmaaFastNoGiFragment = nullptr; // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=0
+    const DkShader* mScanoutPostSmaaFastGi1Fragment = nullptr;  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=1
+    const DkShader* mScanoutPostSmaaFastGi2Fragment = nullptr;  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=2
     const DkShader* mDepthOnlyFragment = nullptr; // config/depth_prepass
     uint32_t mLinearClampSampler = 0;
     uint32_t mNearestClampSampler = 0; // the post pass's depth taps

@@ -2452,6 +2452,20 @@ void DrawMenuImpl(State& state, float width, float height) {
                     btnText = kNoteText;
                 }
             }
+            if (row.Key == "rebuild_shader_cache") {
+                const uint32_t activeRecipe = ActiveShaderPackRecipeVersion();
+                dynamicBtnLabel = TranslateUiDynamic(FormatShaderCacheVersionLabel(activeRecipe), uiLang);
+                btnLabel = dynamicBtnLabel.c_str();
+                if (IsShaderCacheUpdateAvailable(activeRecipe)) {
+                    btnFill = selected ? kOn : kControlSurface;
+                    btnBorder = selected ? kOn : WithAlpha(kOn, 185);
+                    btnText = selected ? ContrastTextOn(kOn) : kOn;
+                } else if (activeRecipe >= kLatestShaderPackRecipeVersion) {
+                    btnFill = selected ? kOther : kControlSurface;
+                    btnBorder = selected ? WithAlpha(kSelectRim, 175) : kDivider;
+                    btnText = selected ? ContrastTextOn(kOther) : kNoteText;
+                }
+            }
 #if defined(__SWITCH__) && defined(SM3DL_ENABLE_SWITCH_UPDATER)
             if (row.Key == "check_updates" && updaterSnap.has_value()) {
                 if (updaterSnap->Phase == SwitchUpdaterUiPhase::UpdateAvailable ||
@@ -2824,6 +2838,8 @@ void DrawMenuImpl(State& state, float width, float height) {
                 change = (state.MiiEditorPendingFrames > 0 || state.MiiEditorRequested) ? "Opening..." : "Open";
             } else if (rows[selected].Key == "button_mapping") {
                 change = "Open";
+            } else if (rows[selected].Key == "rebuild_shader_cache") {
+                change = "Rebuild";
             } else if (rows[selected].Key == "reset_all_settings") {
                 change = "Reset";
             } else if (rows[selected].Key == "update_version") {
@@ -4254,18 +4270,18 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     const auto aByte = [alpha](int base) {
         return static_cast<int>(std::lround(static_cast<float>(base) * alpha));
     };
-    const float textSize = std::max(16.0F, std::round(height * 0.028F));
-    const float padX = textSize * 0.85F;
-    const float padY = textSize * 0.45F;
-    const float dotR = textSize * 0.24F;
-    const float dotGap = textSize * 0.48F;
-    const float textW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
+    const auto pill = SettingsMenu::ComputeCornerStatusPillMetrics(height);
     const auto hud = ComputeCornerHudPillMetrics(height);
+    const float textSize = pill.FontSize;
+    const float padX = pill.PadX;
+    const float dotR = pill.DotRadius;
+    const float dotGap = pill.DotGap;
+    const float rawTextW = TextWidth(BodyFont(state.Fonts, textSize), textSize, text.c_str());
     const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
     const float pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
-    const float pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
-                                 padX * 2.0F + dotR * 2.0F + dotGap + textW);
-    const float pillH = textSize + padY * 2.0F;
+    const float pillW = std::round(std::min(std::max(80.0F, width - pMinX - hud.MarginX),
+                                            padX * 2.0F + dotR * 2.0F + dotGap + rawTextW));
+    const float pillH = pill.PillHeight;
     const bool collidesWithShortcut =
         shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
         pMinX < shortcutBottomLeftRightX + hud.Gap;
@@ -4287,13 +4303,16 @@ float DrawUpdateToastImpl(State& state, float width, float height, float bottomH
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
     list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
-                        IM_COL32(0, 0, 0, aByte(95)), radius);
-    list->AddRectFilled(pMin, pMax, IM_COL32(20, 26, 38, aByte(228)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(185)), radius, 0, std::max(1.5F, height * 0.002F));
-    const ImVec2 dotC(pMin.x + padX + dotR, (pMin.y + pMax.y) * 0.5F);
+                        IM_COL32(0, 0, 0, aByte(108)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(234)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(192)), radius, 0, pill.BorderThickness);
+    const ImVec2 dotC(std::round(pMin.x + padX + dotR), std::round((pMin.y + pMax.y) * 0.5F));
     list->AddCircleFilled(dotC, dotR, IM_COL32(52, 200, 89, aByte(255)), 16);
-    DrawBodyText(list, state.Fonts, textSize,
-                 ImVec2(dotC.x + dotR + dotGap, std::round(pMin.y + (pillH - textSize) * 0.5F)),
+    const float maxTextW = std::max(40.0F, pillW - (padX * 2.0F + dotR * 2.0F + dotGap));
+    const float drawSz = rawTextW > maxTextW ? std::max(11.0F, textSize * (maxTextW / rawTextW)) : textSize;
+    DrawBodyText(list, state.Fonts, drawSz,
+                 ImVec2(std::round(pMin.x + padX + dotR * 2.0F + dotGap),
+                        std::round(pMin.y + (pillH - drawSz) * 0.5F)),
                  IM_COL32(248, 250, 255, aByte(255)), text.c_str());
     return pillH + hud.Gap;
 }
@@ -4338,36 +4357,37 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
         return static_cast<int>(std::lround(static_cast<float>(base) * alpha));
     };
     const auto hud = ComputeCornerHudPillMetrics(height);
+    const auto pill = SettingsMenu::ComputeCornerStatusPillMetrics(height);
     const bool subtleTopRight =
         (toastStyle == SettingsMenuRuntime::StatusToastStyle::SubtleTopRight);
     const float textSize = subtleTopRight
         ? std::max(14.0F, std::round(height * 0.021F))
-        : std::max(16.0F, std::round(height * 0.025F));
+        : pill.FontSize;
     ImFont* toastFont = BodyFont(state.Fonts, textSize);
     if (!HasAllFontGlyphs(toastFont, text.c_str())) {
         text = rawEnglish;
     }
-    const float padX = textSize * (subtleTopRight ? 0.72F : 0.80F);
-    const float padY = textSize * (subtleTopRight ? 0.34F : 0.42F);
-    const float dotR = textSize * (subtleTopRight ? 0.19F : 0.22F);
-    const float dotGap = textSize * 0.44F;
+    const float padX = subtleTopRight ? std::round(textSize * 0.72F) : pill.PadX;
+    const float padY = subtleTopRight ? std::round(textSize * 0.34F) : pill.PadY;
+    const float dotR = subtleTopRight ? std::max(3.0F, std::round(textSize * 0.19F)) : pill.DotRadius;
+    const float dotGap = subtleTopRight ? std::round(textSize * 0.44F) : pill.DotGap;
     const float rawTextW = TextWidth(toastFont, textSize, text.c_str());
     float pMinX = 0.0F;
     float pMinY = 0.0F;
     float pillW = 0.0F;
     float pillH = 0.0F;
     if (subtleTopRight) {
-        pillW = std::min(std::max(80.0F, width - hud.MarginX * 2.0F),
-                         padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
-        pillH = std::max(textSize + padY * 2.0F, hud.PillHeight * 0.84F);
+        pillW = std::round(std::min(std::max(80.0F, width - hud.MarginX * 2.0F),
+                                    padX * 2.0F + dotR * 2.0F + dotGap + rawTextW));
+        pillH = std::round(std::max(textSize + padY * 2.0F, hud.PillHeight * 0.84F));
         pMinX = std::round(width - hud.MarginX - pillW);
         pMinY = std::round(hud.MarginY);
     } else {
         const bool shiftRightOfBottomLeft = !overlayTopLeft && offsetX > hud.MarginX;
         pMinX = shiftRightOfBottomLeft ? std::round(offsetX) : hud.MarginX;
-        pillW = std::min(std::max(80.0F, width - pMinX - hud.MarginX),
-                         padX * 2.0F + dotR * 2.0F + dotGap + rawTextW);
-        pillH = std::max(hud.PillHeight, textSize + padY * 2.0F);
+        pillW = std::round(std::min(std::max(80.0F, width - pMinX - hud.MarginX),
+                                    padX * 2.0F + dotR * 2.0F + dotGap + rawTextW));
+        pillH = pill.PillHeight;
         float cornerPillStack = 0.0F;
         const bool collidesWithShortcut =
             shiftRightOfBottomLeft && shortcutBottomLeftRightX > 0.0F &&
@@ -4392,19 +4412,23 @@ void DrawStatusToastImpl(State& state, float width, float height, float bottomHu
     const float radius = pillH * 0.5F;
     ImDrawList* list = ImGui::GetForegroundDrawList();
     list->AddRectFilled(ImVec2(pMin.x + 2.0F, pMin.y + 3.0F), ImVec2(pMax.x + 2.0F, pMax.y + 3.0F),
-                        IM_COL32(0, 0, 0, aByte(subtleTopRight ? 72 : 115)), radius);
-    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(subtleTopRight ? 204 : 238)), radius);
-    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(subtleTopRight ? 92 : 205)), radius, 0,
-                  std::max(1.2F, height * (subtleTopRight ? 0.0014F : 0.002F)));
-    const ImVec2 dotC(pMin.x + padX + dotR, (pMin.y + pMax.y) * 0.5F);
+                        IM_COL32(0, 0, 0, aByte(subtleTopRight ? 72 : 108)), radius);
+    list->AddRectFilled(pMin, pMax, IM_COL32(16, 22, 34, aByte(subtleTopRight ? 204 : 234)), radius);
+    list->AddRect(pMin, pMax, IM_COL32(255, 255, 255, aByte(subtleTopRight ? 92 : 192)), radius, 0,
+                  subtleTopRight ? std::max(1.2F, height * 0.0014F) : pill.BorderThickness);
+    const ImVec2 dotC(std::round(pMin.x + padX + dotR), std::round((pMin.y + pMax.y) * 0.5F));
+    const bool isGreenStatusDot = (rawEnglish == "Shaders updated (restart to apply)");
     const ImU32 accentDot = subtleTopRight
         ? IM_COL32(226, 232, 240, 232)
-        : StarboardCtr::GetTitleHooks().MenuTheme.SelectRim;
+        : (isGreenStatusDot
+               ? IM_COL32(52, 200, 89, 255)
+               : StarboardCtr::GetTitleHooks().MenuTheme.SelectRim);
     list->AddCircleFilled(dotC, dotR, ScaleAlpha(accentDot, alpha), 16);
     const float maxTextW = std::max(40.0F, pillW - (padX * 2.0F + dotR * 2.0F + dotGap));
     const float drawSz = rawTextW > maxTextW ? std::max(11.0F, textSize * (maxTextW / rawTextW)) : textSize;
     DrawBodyText(list, state.Fonts, drawSz,
-                 ImVec2(dotC.x + dotR + dotGap, std::round(pMin.y + (pillH - drawSz) * 0.5F)),
+                 ImVec2(std::round(pMin.x + padX + dotR * 2.0F + dotGap),
+                        std::round(pMin.y + (pillH - drawSz) * 0.5F)),
                  IM_COL32(248, 250, 255, aByte(subtleTopRight ? 242 : 255)), text.c_str());
 }
 

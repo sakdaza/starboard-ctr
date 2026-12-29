@@ -15,6 +15,7 @@
 #include "fast/backends/gfx_pica_raw_texture_copy.h"
 #include "fast/renderer3ds/pica_native_state.h"
 #include "fast/renderer3ds/pica_render_backend.h"
+#include "fast/sm3dl/pica_uniform_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +23,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -197,6 +200,221 @@ struct PicaOutputMergerPlan {
     plan.ColorMask = mask;
     plan.LogicOp = DekoLogicOp(logicOperation);
     return plan;
+}
+
+// ---- provably constant-zero-alpha whole-draw skip --------------------------
+
+// Statically proves through PICA TEV stages 0..5 whether the final fragment
+// output alpha is unconditionally exact 0.0 for EVERY fragment. Conservative:
+// returns false on any unknown source, operand, combiner operation, Dot3_RGBA
+// alpha overwrite, or non-constant channel value.
+[[nodiscard]] inline bool IsPicaTevAlphaProvablyZero(
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    const std::array<float, 4>& combinerBufferColor) noexcept {
+    enum class ConstScalar : uint8_t { Unknown = 0U, Zero = 1U, One = 2U };
+    const auto classifyFloat = [](float v) noexcept -> ConstScalar {
+        if (!std::isfinite(v)) {
+            return ConstScalar::Unknown;
+        }
+        if (v == 0.0F) {
+            return ConstScalar::Zero;
+        }
+        if (v == 1.0F) {
+            return ConstScalar::One;
+        }
+        return ConstScalar::Unknown;
+    };
+    const auto invertScalar = [](ConstScalar v) noexcept -> ConstScalar {
+        if (v == ConstScalar::Zero) {
+            return ConstScalar::One;
+        }
+        if (v == ConstScalar::One) {
+            return ConstScalar::Zero;
+        }
+        return ConstScalar::Unknown;
+    };
+
+    // PICA hardware initializes combiner_buffer = vec4(0.0), next_combiner_buffer
+    // = combiner_buffer_color, and previous = vec4(0.0) before stage 0.
+    std::array<ConstScalar, 4> buffer{
+        ConstScalar::Zero, ConstScalar::Zero, ConstScalar::Zero, ConstScalar::Zero};
+    std::array<ConstScalar, 4> nextBuffer{
+        classifyFloat(combinerBufferColor[0]), classifyFloat(combinerBufferColor[1]),
+        classifyFloat(combinerBufferColor[2]), classifyFloat(combinerBufferColor[3])};
+    ConstScalar prevAlpha = ConstScalar::Zero;
+
+    for (size_t stage = 0U; stage < program.Stages.size(); ++stage) {
+        const auto& words = program.Stages[stage];
+        const uint32_t colorOp = words[2] & 0xFU;
+        const uint32_t alphaOp = (words[2] >> 16U) & 0xFU;
+
+        if (colorOp == 7U) {
+            // Dot3_RGBA writes the RGB dot product into alpha too.
+            prevAlpha = ConstScalar::Unknown;
+        } else {
+            uint32_t activeInputs = 0U;
+            switch (alphaOp) {
+                case 0U: activeInputs = 1U; break;                         // Replace
+                case 1U: case 2U: case 3U: case 5U: activeInputs = 2U; break; // Modulate, Add, AddSigned, Subtract
+                case 4U: case 8U: case 9U: activeInputs = 3U; break;       // Interpolate, MultiplyAdd, AddMult
+                default: activeInputs = 0U; break;
+            }
+            if (activeInputs == 0U) {
+                prevAlpha = ConstScalar::Unknown;
+            } else {
+                std::array<ConstScalar, 3> a{
+                    ConstScalar::Unknown, ConstScalar::Unknown, ConstScalar::Unknown};
+                for (uint32_t input = 0U; input < activeInputs; ++input) {
+                    uint32_t src = (words[0] >> (16U + input * 4U)) & 0xFU;
+                    // Native stage-0 PREVIOUS aliases source C for inputs A and B.
+                    if (stage == 0U && input < 2U && src == 15U) {
+                        src = (words[0] >> 24U) & 0xFU;
+                    }
+                    const uint32_t operand = (words[1] >> (12U + input * 4U)) & 7U;
+                    const size_t channel =
+                        operand < 2U ? 3U : (operand < 4U ? 0U : (operand < 6U ? 1U : 2U));
+                    ConstScalar base = ConstScalar::Unknown;
+                    if (src == 14U) {
+                        base = classifyFloat(tevConstants[stage][channel]);
+                    } else if (src == 13U) {
+                        base = buffer[channel];
+                    } else if (src == 15U) {
+                        if (stage == 0U) {
+                            base = ConstScalar::Zero;
+                        } else if (channel == 3U) {
+                            base = prevAlpha;
+                        }
+                    }
+                    a[input] = ((operand & 1U) != 0U) ? invertScalar(base) : base;
+                }
+
+                ConstScalar out = ConstScalar::Unknown;
+                switch (alphaOp) {
+                    case 0U: // Replace(a0)
+                        out = a[0];
+                        break;
+                    case 1U: // Modulate(a0 * a1)
+                        if (a[0] == ConstScalar::Zero || a[1] == ConstScalar::Zero) {
+                            out = ConstScalar::Zero;
+                        } else if (a[0] == ConstScalar::One && a[1] == ConstScalar::One) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    case 2U: // Add(clamp(a0 + a1, 0, 1))
+                    case 3U: // AddSigned(clamp(a0 + a1 - 0.5, 0, 1))
+                        if (a[0] == ConstScalar::Zero && a[1] == ConstScalar::Zero) {
+                            out = ConstScalar::Zero;
+                        } else if (alphaOp == 2U && (a[0] == ConstScalar::One || a[1] == ConstScalar::One)) {
+                            out = ConstScalar::One;
+                        } else if (alphaOp == 3U && a[0] == ConstScalar::One && a[1] == ConstScalar::One) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    case 4U: // Interpolate(mix(a1, a0, a2) = a1*(1-a2) + a0*a2)
+                        if ((a[0] == ConstScalar::Zero && a[1] == ConstScalar::Zero) ||
+                            (a[2] == ConstScalar::Zero && a[1] == ConstScalar::Zero) ||
+                            (a[2] == ConstScalar::One && a[0] == ConstScalar::Zero)) {
+                            out = ConstScalar::Zero;
+                        } else if ((a[0] == ConstScalar::One && a[1] == ConstScalar::One) ||
+                                   (a[2] == ConstScalar::Zero && a[1] == ConstScalar::One) ||
+                                   (a[2] == ConstScalar::One && a[0] == ConstScalar::One)) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    case 5U: // Subtract(clamp(a0 - a1, 0, 1)); all PICA TEV inputs >= 0
+                        if (a[0] == ConstScalar::Zero) {
+                            out = ConstScalar::Zero;
+                        } else if (a[0] == ConstScalar::One && a[1] == ConstScalar::Zero) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    case 8U: { // MultiplyAdd(clamp(a0 * a1 + a2, 0, 1))
+                        const bool abZero = (a[0] == ConstScalar::Zero || a[1] == ConstScalar::Zero);
+                        const bool abOne = (a[0] == ConstScalar::One && a[1] == ConstScalar::One);
+                        if (abZero && a[2] == ConstScalar::Zero) {
+                            out = ConstScalar::Zero;
+                        } else if (abOne || a[2] == ConstScalar::One) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    }
+                    case 9U: { // AddMult(min(a0 + a1, 1) * a2)
+                        const bool abZero = (a[0] == ConstScalar::Zero && a[1] == ConstScalar::Zero);
+                        const bool abOne = (a[0] == ConstScalar::One || a[1] == ConstScalar::One);
+                        if (abZero || a[2] == ConstScalar::Zero) {
+                            out = ConstScalar::Zero;
+                        } else if (abOne && a[2] == ConstScalar::One) {
+                            out = ConstScalar::One;
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                // Scale factor (1x, 2x, 4x) preserves both exact 0.0 and clamped 1.0.
+                prevAlpha = out;
+            }
+        }
+
+        // Buffer updates become visible one stage later than PREVIOUS.
+        buffer = nextBuffer;
+        if (stage < 4U) {
+            if ((program.Control[0] & (1U << (8U + stage))) != 0U) {
+                nextBuffer[0] = ConstScalar::Unknown;
+                nextBuffer[1] = ConstScalar::Unknown;
+                nextBuffer[2] = ConstScalar::Unknown;
+            }
+            if ((program.Control[0] & (1U << (12U + stage))) != 0U) {
+                nextBuffer[3] = prevAlpha;
+            }
+        }
+    }
+    return prevAlpha == ConstScalar::Zero;
+}
+
+// True when a blended PICA draw writes neither depth nor stencil, leaves every
+// enabled color channel equal to its destination value whenever srcA == 0, has
+// no side-effect fragment mode or synthetic overlay pass, and its TEV alpha
+// chain statically evaluates to exact 0.0 for every fragment.
+[[nodiscard]] inline bool IsPicaDrawProvablyAlphaZeroNoOp(
+    const PicaOutputMergerPlan& merger, bool depthWriteEnabled, bool stencilWrites,
+    uint8_t fragmentOperationMode, bool glyphOutlineActive, bool bottomScrimActive,
+    const Renderer3ds::PicaTevProgram& program,
+    const std::array<std::array<float, 4>, 6>& tevConstants,
+    const std::array<float, 4>& combinerBufferColor) noexcept {
+    if (merger.ColorMask == 0U || !merger.BlendEnable || !merger.AlphaZeroKeepsDestination ||
+        depthWriteEnabled || stencilWrites || fragmentOperationMode != 0U ||
+        glyphOutlineActive || bottomScrimActive) {
+        return false;
+    }
+    return IsPicaTevAlphaProvablyZero(program, tevConstants, combinerBufferColor);
+}
+
+[[nodiscard]] inline bool IsPicaDrawProvablyAlphaZeroNoOp(
+    const PicaOutputMergerPlan& merger, bool depthWriteEnabled, bool stencilWrites,
+    uint8_t fragmentOperationMode, bool glyphOutlineActive, bool bottomScrimActive,
+    const Renderer3ds::PicaTevProgram& program,
+    std::span<const uint8_t> fragmentUniformBytes) noexcept {
+    if (merger.ColorMask == 0U || !merger.BlendEnable || !merger.AlphaZeroKeepsDestination ||
+        depthWriteEnabled || stencilWrites || fragmentOperationMode != 0U ||
+        glyphOutlineActive || bottomScrimActive) {
+        return false;
+    }
+    constexpr size_t kMinBytes =
+        Sm3dl::kPicaPackedFragmentCombinerBufferOffset + Sm3dl::kPicaPackedVec4Bytes;
+    if (fragmentUniformBytes.size() < kMinBytes) {
+        return false;
+    }
+    std::array<std::array<float, 4>, 6> tevConstants{};
+    std::array<float, 4> combinerBufferColor{};
+    std::memcpy(tevConstants.data(),
+                fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentTevConstantsOffset,
+                sizeof(tevConstants));
+    std::memcpy(combinerBufferColor.data(),
+                fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
+                sizeof(combinerBufferColor));
+    return IsPicaTevAlphaProvablyZero(program, tevConstants, combinerBufferColor);
 }
 
 // ---- synthetic glyph outline (lifted lower-screen captions) -----------------

@@ -3786,11 +3786,11 @@ void TestPlanDepthPrepassUnblocked() {
         p.State.OutputMerger.ColorWriteMask = colorMask;
         p.State.OutputMerger.Depth.TestEnabled = true;
         p.State.OutputMerger.Depth.WriteEnabled = true;
-        p.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunc::LessOrEqual;
-        p.State.OutputMerger.Stencil.TestEnabled = false;
-        p.State.OutputMerger.AlphaTest.Enabled = false;
+        p.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::LessOrEqual;
+        p.State.OutputMerger.Stencil.Enabled = false;
+        p.FragmentShader.Uniforms.FragmentControl[1] = 0U;
         p.State.OutputMerger.Blend.Enabled = false;
-        p.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOp::Copy;
+        p.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOperation::Copy;
         p.FragmentShader.Source = "void main() { outColor = vec4(1.0); }";
         return p;
     };
@@ -3840,6 +3840,186 @@ void TestPlanDepthPrepassUnblocked() {
             "skip ColorWriteMask==0 draws, and still truncate at top-target copies");
 }
 
+void TestPlanDepthPrepassSegmentedAndCostSelection() {
+    constexpr uint32_t kTopColor = 0x1808CA00U;
+    constexpr uint32_t kTopDepth = 0x18200000U;
+    constexpr uint32_t kOtherColor = 0x18600000U;
+    constexpr uint32_t kOtherDepth = 0x18700000U;
+
+    auto makeOpaque = [&](uint64_t id, uint32_t verts) {
+        Sm3dlPicaVulkanDrawPlan p{};
+        p.SubmissionId = id;
+        p.VertexCount = verts;
+        p.State.Topology = Sm3dlPicaPrimitiveTopology::TriangleList;
+        p.State.Framebuffer.ColorPhysicalAddress = kTopColor;
+        p.State.Framebuffer.DepthPhysicalAddress = kTopDepth;
+        p.State.Framebuffer.Width = 240U;
+        p.State.Framebuffer.Height = 400U;
+        p.State.Framebuffer.ColorFormat = 0U;
+        p.State.Framebuffer.DepthFormat = 3U;
+        p.State.Viewport.HalfWidth = 120.0F;
+        p.State.Viewport.HalfHeight = 200.0F;
+        p.State.Viewport.DepthRange = -1.0F;
+        p.State.Viewport.NearPlane = 0.0F;
+        p.State.Viewport.ZBuffering = true;
+        p.State.OutputMerger.FragmentOperationMode = 0U;
+        p.State.OutputMerger.ColorWriteMask = 0xFU;
+        p.State.OutputMerger.Depth.TestEnabled = true;
+        p.State.OutputMerger.Depth.WriteEnabled = true;
+        p.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::LessOrEqual;
+        p.State.OutputMerger.Stencil.Enabled = false;
+        p.State.OutputMerger.Blend.Enabled = false;
+        p.State.OutputMerger.LogicOperation = Sm3dlPicaLogicOperation::Copy;
+        p.FragmentShader.Uniforms.FragmentControl[1] = 0U;
+        p.FragmentShader.Source = "void main() { outColor = vec4(1.0); }";
+        return p;
+    };
+
+    // Stream with 3 opaque segments separated by stencil runs, depth clear,
+    // target-partner switch, non-monotonic depth op, and excluded draws:
+    //  0: Seg 0 opaque (120 v)
+    //  1: Seg 0 tiny card (6 v -> 2 tris -> skipped by Item #3)
+    //  2: Seg 0 far-plane skybox (NearPlane=0.999, DepthRange=0 -> skipped by Item #3)
+    //  3: Seg 0 tiny scissor 16x16 (120 v -> skipped by Item #3)
+    //  4: Seg 0 opaque (90 v)
+    //  5: Stencil shadow volume (48 v -> breaks Seg 0)
+    //  6: Stencil shadow darken (6 v -> stays in stencil run)
+    //  7: Seg 1 opaque (150 v) -> Seg 1 inserts at 7 (AFTER stencil!)
+    //  8: Seg 1 alpha-tested cutout (30 v -> AlphaTest census)
+    //  9: Seg 1 blended depth-writer (42 v -> Blend census)
+    // 10: Seg 1 discard-in-shader (36 v -> DiscardInShader census)
+    // 11: Seg 1 no-depth-write decal (24 v -> NoDepthWrite census)
+    // 12: Seg 1 opaque (180 v)
+    // 13: Non-monotonic depth write (Compare=Always clear quad, 6 v -> breaks Seg 1!)
+    // 14: Seg 2 opaque (240 v) -> Seg 2 inserts at 14 (AFTER clear quad!)
+    // 15: Unrelated offscreen target (60 v -> OtherTarget census, does NOT break Seg 2)
+    // 16: Seg 2 opaque (300 v)
+    // 17: Same depth + different color (72 v -> breaks Seg 2!)
+    // 18: Post-switch lone opaque (120 v -> single draw alone -> skipped)
+    std::vector<Sm3dlPicaVulkanDrawPlan> plans;
+    plans.push_back(makeOpaque(100U, 120U)); // 0
+    plans.push_back(makeOpaque(101U, 6U));   // 1: tiny 2-tri card
+    {
+        auto sky = makeOpaque(102U, 60U);
+        sky.State.Viewport.NearPlane = 0.999F;
+        sky.State.Viewport.DepthRange = 0.0F;
+        plans.push_back(std::move(sky));     // 2: far-plane
+    }
+    {
+        auto tinyScissor = makeOpaque(103U, 120U);
+        tinyScissor.State.Scissor.Mode = Sm3dlPicaScissorMode::Include;
+        tinyScissor.State.Scissor.X1 = 10U;
+        tinyScissor.State.Scissor.Y1 = 10U;
+        tinyScissor.State.Scissor.X2 = 25U; // 16 px
+        tinyScissor.State.Scissor.Y2 = 25U; // 16 px -> area 256 <= 1024
+        plans.push_back(std::move(tinyScissor)); // 3: tiny scissor area
+    }
+    plans.push_back(makeOpaque(104U, 90U));  // 4
+    {
+        auto st0 = makeOpaque(105U, 48U);
+        st0.State.OutputMerger.Stencil.Enabled = true;
+        st0.State.OutputMerger.ColorWriteMask = 0U;
+        st0.State.OutputMerger.Depth.WriteEnabled = false;
+        plans.push_back(std::move(st0));     // 5: stencil
+    }
+    {
+        auto st1 = makeOpaque(106U, 6U);
+        st1.State.OutputMerger.Stencil.Enabled = true;
+        st1.State.OutputMerger.Depth.WriteEnabled = false;
+        plans.push_back(std::move(st1));     // 6: stencil
+    }
+    plans.push_back(makeOpaque(107U, 150U)); // 7: Seg 1 start
+    {
+        auto at = makeOpaque(108U, 30U);
+        at.FragmentShader.Uniforms.FragmentControl[1] = 1U | (6U << 4U) | (128U << 8U); // Greater 128
+        plans.push_back(std::move(at));      // 8: alphaTest
+    }
+    {
+        auto bl = makeOpaque(109U, 42U);
+        bl.State.OutputMerger.Blend.Enabled = true;
+        bl.State.OutputMerger.Blend.SourceColor = Sm3dlPicaBlendFactor::SourceAlpha;
+        bl.State.OutputMerger.Blend.DestinationColor = Sm3dlPicaBlendFactor::OneMinusSourceAlpha;
+        plans.push_back(std::move(bl));      // 9: blend
+    }
+    {
+        auto disc = makeOpaque(110U, 36U);
+        disc.FragmentShader.Source = "void main() { discard; outColor = vec4(1.0); }";
+        plans.push_back(std::move(disc));    // 10: discardInShader
+    }
+    {
+        auto noZw = makeOpaque(111U, 24U);
+        noZw.State.OutputMerger.Depth.WriteEnabled = false;
+        plans.push_back(std::move(noZw));    // 11: noDepthWrite
+    }
+    plans.push_back(makeOpaque(112U, 180U)); // 12: Seg 1 end
+    {
+        auto clr = makeOpaque(113U, 6U);
+        clr.State.OutputMerger.Depth.Compare = Sm3dlPicaCompareFunction::Always;
+        plans.push_back(std::move(clr));     // 13: depth clear quad (depthFunc break)
+    }
+    plans.push_back(makeOpaque(114U, 240U)); // 14: Seg 2 start
+    {
+        auto off = makeOpaque(115U, 60U);
+        off.State.Framebuffer.ColorPhysicalAddress = kOtherColor;
+        off.State.Framebuffer.DepthPhysicalAddress = kOtherDepth;
+        plans.push_back(std::move(off));     // 15: unrelated offscreen target
+    }
+    plans.push_back(makeOpaque(116U, 300U)); // 16: Seg 2 end
+    {
+        auto partner = makeOpaque(117U, 72U);
+        partner.State.Framebuffer.ColorPhysicalAddress = kOtherColor;
+        partner.State.Framebuffer.DepthPhysicalAddress = kTopDepth;
+        plans.push_back(std::move(partner)); // 17: shared depth + different color -> breaks Seg 2
+    }
+    plans.push_back(makeOpaque(118U, 120U)); // 18: lone draw after break -> not worth prepassing
+
+    Sm3dlPicaVisualFrameViewSample sample{};
+    sample.TopTransfer.InputPhysicalAddress = kTopColor;
+    for (const auto &p : plans) {
+        sample.Draws.push_back({.BasePlan = &p});
+    }
+
+    std::vector<Sm3dlPicaDepthPrepassSegment> segments;
+    std::vector<uint32_t> prepass;
+    Sm3dlPicaDepthPrepassCensus census{};
+    PlanSm3dlPicaDepthPrepassSegmentsForTesting(sample, segments, prepass, &census);
+
+    Require(segments.size() == 3U,
+            "segmented prepass must emit 3 segments across stencil run and mid-frame depth clear");
+    Require(segments[0].InsertBeforeDrawIndex == 0U && !segments[0].AfterStencil &&
+                segments[0].PrepassCount == 2U &&
+                prepass[segments[0].PrepassOffset + 0U] == 0U &&
+                prepass[segments[0].PrepassOffset + 1U] == 4U,
+            "Segment 0 must insert at 0 with {0, 4} and skip tiny/far-plane draws {1, 2, 3}");
+    Require(segments[1].InsertBeforeDrawIndex == 7U && segments[1].AfterStencil &&
+                segments[1].PrepassCount == 2U &&
+                prepass[segments[1].PrepassOffset + 0U] == 7U &&
+                prepass[segments[1].PrepassOffset + 1U] == 12U,
+            "Segment 1 must insert at 7 (strictly AFTER stencil draws 5..6) with {7, 12}");
+    Require(segments[2].InsertBeforeDrawIndex == 14U && segments[2].AfterStencil &&
+                segments[2].PrepassCount == 2U &&
+                prepass[segments[2].PrepassOffset + 0U] == 14U &&
+                prepass[segments[2].PrepassOffset + 1U] == 16U,
+            "Segment 2 must insert at 14 (strictly AFTER depth clear quad 13) with {14, 16}");
+
+    // Verify all Item #0 census buckets (both draw counts and vertex weights):
+    Require(census.Pictures == 1U && census.Segments == 3U &&
+                census.PostStencilSegments == 2U && census.PostStencilPrepassDraws == 4U &&
+                census.EligibleDraws == 6U &&
+                census.EligibleVertices == (120U + 90U + 150U + 180U + 240U + 300U),
+            "prepass census must report exact segment and eligible draw/vertex totals");
+    Require(census.AfterStencilDraws == 2U && census.AfterStencilVertices == (48U + 6U) &&
+                census.AlphaTestDraws == 1U && census.AlphaTestVertices == 30U &&
+                census.BlendDraws == 1U && census.BlendVertices == 42U &&
+                census.DiscardInShaderDraws == 1U && census.DiscardInShaderVertices == 36U &&
+                census.NoDepthWriteDraws == 1U && census.NoDepthWriteVertices == 24U &&
+                census.DepthFuncDraws == 1U && census.DepthFuncVertices == 6U &&
+                census.OtherTargetDraws == 2U && census.OtherTargetVertices == (60U + 72U) &&
+                census.FarPlaneOrTinySkippedDraws == 4U &&
+                census.FarPlaneOrTinySkippedVertices == (6U + 60U + 120U + 120U),
+            "prepass census must accurately count every exclusion bucket and its vertex weight");
+}
+
 } // namespace
 
 int main() {
@@ -3854,6 +4034,7 @@ int main() {
     TestSmallResourceVectorAndOverrideMaskEquivalence();
     TestDrawPacketCompactCowAndFrontendFastPath();
     TestPlanDepthPrepassUnblocked();
+    TestPlanDepthPrepassSegmentedAndCostSelection();
     std::puts("sm3dl_pica_draw_copy_equivalence_tests: ok");
     return 0;
 }

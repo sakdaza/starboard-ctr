@@ -249,6 +249,10 @@ void SetGameLanguageContext(std::vector<GameLanguage> available,
 // Configures optional side-by-side code patch availability and active boot state
 // before Init() so System exposes the toggle ONLY when a code patch is installed.
 void SetCodePatchContext(bool available, bool activeAtBoot, std::string label = {});
+// Records / queries the active precompiled shader pack recipe version loaded
+// at boot (e.g. 7, 9, or 10; 0 when no precompiled pack is active).
+void SetActiveShaderPackRecipeVersion(uint32_t recipeVersion) noexcept;
+[[nodiscard]] uint32_t ActiveShaderPackRecipeVersion() noexcept;
 
 // Switch-themed modal chrome and corner minimap bezel for dual-screen titles
 // using CtrTitleProfile::OverlayStyledModalChrome.

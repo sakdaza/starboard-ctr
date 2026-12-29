@@ -146,6 +146,34 @@ inline std::atomic<uint64_t>& CurtainHdDrainRemainingUsValue() noexcept {
     static std::atomic<uint64_t> remainingUs{0U};
     return remainingUs;
 }
+struct DepthPrepassCensusAtomics {
+    std::atomic<uint64_t> Pictures{0U};
+    std::atomic<uint64_t> Segments{0U};
+    std::atomic<uint64_t> PostStencilSegments{0U};
+    std::atomic<uint64_t> PostStencilPrepassDraws{0U};
+    std::atomic<uint64_t> EligibleDraws{0U};
+    std::atomic<uint64_t> EligibleVertices{0U};
+    std::atomic<uint64_t> AfterStencilDraws{0U};
+    std::atomic<uint64_t> AfterStencilVertices{0U};
+    std::atomic<uint64_t> AlphaTestDraws{0U};
+    std::atomic<uint64_t> AlphaTestVertices{0U};
+    std::atomic<uint64_t> BlendDraws{0U};
+    std::atomic<uint64_t> BlendVertices{0U};
+    std::atomic<uint64_t> OtherTargetDraws{0U};
+    std::atomic<uint64_t> OtherTargetVertices{0U};
+    std::atomic<uint64_t> DiscardInShaderDraws{0U};
+    std::atomic<uint64_t> DiscardInShaderVertices{0U};
+    std::atomic<uint64_t> NoDepthWriteDraws{0U};
+    std::atomic<uint64_t> NoDepthWriteVertices{0U};
+    std::atomic<uint64_t> DepthFuncDraws{0U};
+    std::atomic<uint64_t> DepthFuncVertices{0U};
+    std::atomic<uint64_t> FarPlaneOrTinySkippedDraws{0U};
+    std::atomic<uint64_t> FarPlaneOrTinySkippedVertices{0U};
+};
+inline DepthPrepassCensusAtomics& SharedDepthPrepassCensus() noexcept {
+    static DepthPrepassCensusAtomics census;
+    return census;
+}
 using DirectRttPortraitOverrideFn = bool (*)(uint32_t colorAddress,
                                              uint32_t sortedSlotIndex,
                                              uint64_t writeSerial,
@@ -676,6 +704,85 @@ inline void SetSwitchRootDir(std::string_view rootDir) {
     } catch (...) {
         return true;
     }
+}
+
+struct DepthPrepassCensusSnapshot {
+    uint64_t Pictures = 0U;
+    uint64_t Segments = 0U;
+    uint64_t PostStencilSegments = 0U;
+    uint64_t PostStencilPrepassDraws = 0U;
+    uint64_t EligibleDraws = 0U;
+    uint64_t EligibleVertices = 0U;
+    uint64_t AfterStencilDraws = 0U;
+    uint64_t AfterStencilVertices = 0U;
+    uint64_t AlphaTestDraws = 0U;
+    uint64_t AlphaTestVertices = 0U;
+    uint64_t BlendDraws = 0U;
+    uint64_t BlendVertices = 0U;
+    uint64_t OtherTargetDraws = 0U;
+    uint64_t OtherTargetVertices = 0U;
+    uint64_t DiscardInShaderDraws = 0U;
+    uint64_t DiscardInShaderVertices = 0U;
+    uint64_t NoDepthWriteDraws = 0U;
+    uint64_t NoDepthWriteVertices = 0U;
+    uint64_t DepthFuncDraws = 0U;
+    uint64_t DepthFuncVertices = 0U;
+    uint64_t FarPlaneOrTinySkippedDraws = 0U;
+    uint64_t FarPlaneOrTinySkippedVertices = 0U;
+};
+
+inline void AddDepthPrepassCensus(const DepthPrepassCensusSnapshot& delta) noexcept {
+    auto& dst = detail::SharedDepthPrepassCensus();
+    dst.Pictures.fetch_add(delta.Pictures, std::memory_order_relaxed);
+    dst.Segments.fetch_add(delta.Segments, std::memory_order_relaxed);
+    dst.PostStencilSegments.fetch_add(delta.PostStencilSegments, std::memory_order_relaxed);
+    dst.PostStencilPrepassDraws.fetch_add(delta.PostStencilPrepassDraws, std::memory_order_relaxed);
+    dst.EligibleDraws.fetch_add(delta.EligibleDraws, std::memory_order_relaxed);
+    dst.EligibleVertices.fetch_add(delta.EligibleVertices, std::memory_order_relaxed);
+    dst.AfterStencilDraws.fetch_add(delta.AfterStencilDraws, std::memory_order_relaxed);
+    dst.AfterStencilVertices.fetch_add(delta.AfterStencilVertices, std::memory_order_relaxed);
+    dst.AlphaTestDraws.fetch_add(delta.AlphaTestDraws, std::memory_order_relaxed);
+    dst.AlphaTestVertices.fetch_add(delta.AlphaTestVertices, std::memory_order_relaxed);
+    dst.BlendDraws.fetch_add(delta.BlendDraws, std::memory_order_relaxed);
+    dst.BlendVertices.fetch_add(delta.BlendVertices, std::memory_order_relaxed);
+    dst.OtherTargetDraws.fetch_add(delta.OtherTargetDraws, std::memory_order_relaxed);
+    dst.OtherTargetVertices.fetch_add(delta.OtherTargetVertices, std::memory_order_relaxed);
+    dst.DiscardInShaderDraws.fetch_add(delta.DiscardInShaderDraws, std::memory_order_relaxed);
+    dst.DiscardInShaderVertices.fetch_add(delta.DiscardInShaderVertices, std::memory_order_relaxed);
+    dst.NoDepthWriteDraws.fetch_add(delta.NoDepthWriteDraws, std::memory_order_relaxed);
+    dst.NoDepthWriteVertices.fetch_add(delta.NoDepthWriteVertices, std::memory_order_relaxed);
+    dst.DepthFuncDraws.fetch_add(delta.DepthFuncDraws, std::memory_order_relaxed);
+    dst.DepthFuncVertices.fetch_add(delta.DepthFuncVertices, std::memory_order_relaxed);
+    dst.FarPlaneOrTinySkippedDraws.fetch_add(delta.FarPlaneOrTinySkippedDraws, std::memory_order_relaxed);
+    dst.FarPlaneOrTinySkippedVertices.fetch_add(delta.FarPlaneOrTinySkippedVertices, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline DepthPrepassCensusSnapshot ReadDepthPrepassCensus() noexcept {
+    const auto& src = detail::SharedDepthPrepassCensus();
+    return {
+        src.Pictures.load(std::memory_order_relaxed),
+        src.Segments.load(std::memory_order_relaxed),
+        src.PostStencilSegments.load(std::memory_order_relaxed),
+        src.PostStencilPrepassDraws.load(std::memory_order_relaxed),
+        src.EligibleDraws.load(std::memory_order_relaxed),
+        src.EligibleVertices.load(std::memory_order_relaxed),
+        src.AfterStencilDraws.load(std::memory_order_relaxed),
+        src.AfterStencilVertices.load(std::memory_order_relaxed),
+        src.AlphaTestDraws.load(std::memory_order_relaxed),
+        src.AlphaTestVertices.load(std::memory_order_relaxed),
+        src.BlendDraws.load(std::memory_order_relaxed),
+        src.BlendVertices.load(std::memory_order_relaxed),
+        src.OtherTargetDraws.load(std::memory_order_relaxed),
+        src.OtherTargetVertices.load(std::memory_order_relaxed),
+        src.DiscardInShaderDraws.load(std::memory_order_relaxed),
+        src.DiscardInShaderVertices.load(std::memory_order_relaxed),
+        src.NoDepthWriteDraws.load(std::memory_order_relaxed),
+        src.NoDepthWriteVertices.load(std::memory_order_relaxed),
+        src.DepthFuncDraws.load(std::memory_order_relaxed),
+        src.DepthFuncVertices.load(std::memory_order_relaxed),
+        src.FarPlaneOrTinySkippedDraws.load(std::memory_order_relaxed),
+        src.FarPlaneOrTinySkippedVertices.load(std::memory_order_relaxed),
+    };
 }
 } // namespace Deko3d
 

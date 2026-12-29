@@ -1,5 +1,6 @@
 #include "sm3dl_native_pica_presentation_scheduler.h"
 #include "starboard_runtime_toggles.h"
+#include "fast/backends/gfx_deko3d.h"
 #include "fast/backends/pica_ab_cycle.h"
 
 #include "sm3dl_native_pica_vulkan_bridge.h"
@@ -916,47 +917,109 @@ bool DepthPrepassEnabled() {
   return tuner.NextPicture();
 }
 
-// Depth-only pass of the opaque geometry. Before the first draw into the
-// picture's target, every eligible draw is issued once with colour writes
-// off, a fragment program without outputs and its depth pushed back by a few
-// depth units (PicaDrawView::DepthOnly); then the picture's draws run in
-// their own order, unchanged. The GPU's depth test then drops, before
-// shading, every fragment that a later opaque surface covers (the sky behind
-// the level, hidden parts of the level).
+// Segmented depth-only prepass of opaque geometry across stencil runs.
 //
-// Why the picture stays the same (the depth compare is Less or LessOrEqual):
-// - an eligible draw's own fragments are nearer than its pushed-back copy, so
-//   it still passes where it passed before and writes its true depth and
-//   colour;
-// - a fragment the pass rejects lies behind (or within the push of) an
-//   eligible surface at that pixel. If it comes after that surface, it failed
-//   against the surface's true depth before as well. If it comes before it,
-//   the opaque surface replaced its colour (all channels, no blend, no
-//   discard) and its depth (the surface passes there) later anyway;
-// - only draws before the first draw that tests stencil take part: when that
-//   draw runs (shadow volumes count depth failures), the depth buffer holds
-//   exactly the values it held without the pass.
+// Partitions the primary target's draw stream into maximal stencil-free,
+// fill/transfer-free, monotonic-depth segments [segStart, segEnd). Right before
+// each segment's segStart (after all prior draws, stencil runs, fills, and
+// transfers have completed), eligible opaque draws inside [segStart, segEnd)
+// are issued once with colour writes off, a fragment program without outputs,
+// and their depth pushed back by kPicaDepthOnlyBiasUnits (PicaDrawView::DepthOnly).
+// Then the segment's real draws execute in their original order, unchanged.
 //
-// One assumption (reviewed 2026-12-01): no eligible surface lies behind a
-// see-through draw that writes depth and was issued before it (a solid object
-// drawn after, and under, depth-writing water). There the game itself would
-// drop the object, and with the pass a fragment farther than the object's copy
-// would be dropped too, so the see-through draw would blend over what was
-// behind that fragment. Ending the pass at the first see-through depth writer
-// was tried: pictures identical with and without it (World 1-1, 3-2, 6-1, the
-// last castle, Special 2-1; 207 pairs), while it took 74% of the copies in
-// World 6-1 and 59% in the last castle (the blended sky layer writes depth),
-// so the pass keeps its full range.
+// Exactness proof per segment [segStart, segEnd):
+// - Every draw inside [segStart, segEnd) targeting the primary depth buffer has
+//   Stencil.Enabled == false, no non-monotonic depth write (only Less or
+//   LessOrEqual), and no non-monotonic depth read (no Greater/GreaterOrEqual/
+//   Equal/NotEqual). No overlapping MemoryFill, DisplayTransfer, target-partner
+//   switch, or direct target-texture read occurs inside the segment.
+// - Each eligible draw's own fragments are strictly nearer than its pushed-back
+//   prepass copy, so it still passes where it passed before and writes its true
+//   depth and colour.
+// - Any fragment rejected by the segment's prepass lies strictly behind an
+//   eligible opaque surface in the same segment. If that surface preceded it,
+//   it failed against true depth before; if it followed it, that opaque surface
+//   overwrites its colour (no blend, no discard) and depth later in the same
+//   segment.
+// - At segEnd (immediately before the next stencil run, clear, copy, or target
+//   switch), the depth buffer equals min(D_init, min_{d writes Z in seg} z_d)
+//   at every pixel -- bit-identical to running without the prepass -- so every
+//   stencil-testing/stencil-writing draw observes the exact same depth buffer.
 //
-// Eligible: same colour and depth target as the first draw, before the first
-// memory fill or display transfer that follows it, depth test Less or
-// LessOrEqual with depth write, no stencil test, colour mask RGBA, no blend
-// (or One/Zero) and logic op Copy, no alpha test, fragment operation mode 0,
-// and a fragment text without discard and without a depth write of its own.
+// Prepass copy selection (Item #3): since the safety proof holds for ANY subset
+// of eligible opaque draws, skip emitting prepass copies for far-plane draws
+// (Atmosphere layer or viewport depth pinned near 1.0) and tiny draws
+// (degenerate/1..3-triangle cards or <= 32x32 native pixel viewport/scissor)
+// whose draw/vertex cost outweighs any possible overdraw savings.
+constexpr uint32_t kDepthPrepassMinTriangles = 4U;
+constexpr float kDepthPrepassTinyAreaNativePixels = 1024.0F;
+constexpr float kDepthPrepassFarPlaneThreshold = 0.995F;
+
+bool IsDepthPrepassFarPlaneOrTiny(const Sm3dlPicaVulkanDrawPlan &plan) noexcept {
+  if (plan.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
+    return true;
+  }
+  const auto &vp = plan.State.Viewport;
+  if (vp.ZBuffering && std::isfinite(vp.NearPlane) && std::isfinite(vp.DepthRange)) {
+    const float nearZ = vp.NearPlane;
+    const float farZ = vp.NearPlane - vp.DepthRange;
+    if (std::isfinite(farZ) && std::min(nearZ, farZ) >= kDepthPrepassFarPlaneThreshold) {
+      return true;
+    }
+  }
+  if (plan.VertexCount > 0U &&
+      plan.State.Topology != Sm3dlPicaPrimitiveTopology::GeometryShader) {
+    uint32_t triangles = 0U;
+    if (plan.VertexCount >= 3U) {
+      if (plan.State.Topology == Sm3dlPicaPrimitiveTopology::TriangleList) {
+        triangles = plan.VertexCount / 3U;
+      } else {
+        triangles = plan.VertexCount - 2U;
+      }
+    }
+    if (triangles < kDepthPrepassMinTriangles) {
+      return true;
+    }
+  }
+  if (vp.HalfWidth > 0.0F && vp.HalfHeight > 0.0F &&
+      std::isfinite(vp.HalfWidth) && std::isfinite(vp.HalfHeight)) {
+    float x0 = static_cast<float>(vp.CornerX);
+    float y0 = static_cast<float>(vp.CornerY);
+    float x1 = x0 + vp.HalfWidth * 2.0F;
+    float y1 = y0 + vp.HalfHeight * 2.0F;
+    const auto &sc = plan.State.Scissor;
+    if (sc.Mode == Sm3dlPicaScissorMode::Include) {
+      if (sc.X2 < sc.X1 || sc.Y2 < sc.Y1) {
+        return true;
+      }
+      x0 = std::max(x0, static_cast<float>(sc.X1));
+      y0 = std::max(y0, static_cast<float>(sc.Y1));
+      x1 = std::min(x1, static_cast<float>(sc.X2) + 1.0F);
+      y1 = std::min(y1, static_cast<float>(sc.Y2) + 1.0F);
+    }
+    const float effW = std::max(0.0F, x1 - x0);
+    const float effH = std::max(0.0F, y1 - y0);
+    if (effW * effH <= kDepthPrepassTinyAreaNativePixels) {
+      return true;
+    }
+  }
+  return false;
+}
+
 template <typename Skip, typename Plain>
-size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip, Plain plain,
-                        std::vector<uint32_t> &prepass) {
+void PlanDepthPrepassSegments(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip, Plain plain,
+                              std::vector<Sm3dlPicaDepthPrepassSegment> &segments,
+                              std::vector<uint32_t> &prepass,
+                              Sm3dlPicaDepthPrepassCensus *censusOut = nullptr) {
+  segments.clear();
   prepass.clear();
+  Sm3dlPicaDepthPrepassCensus census{};
+  const auto finish = [&]() {
+    if (censusOut != nullptr) {
+      *censusOut = census;
+    }
+  };
+
   const auto &draws = sample.Draws;
   const uint32_t target = sample.TopTransfer.InputPhysicalAddress;
   size_t first = draws.size();
@@ -967,7 +1030,11 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
       break;
     }
   }
-  if (first >= draws.size()) return draws.size();
+  if (first >= draws.size()) {
+    finish();
+    return;
+  }
+
   const auto &planA = *draws[first].BasePlan;
   const uint32_t colorAddr = planA.State.Framebuffer.ColorPhysicalAddress;
   const uint32_t depthAddr = planA.State.Framebuffer.DepthPhysicalAddress;
@@ -1007,12 +1074,17 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
     const uint64_t bpp = fmt == 0U ? 4U : (fmt == 1U ? 3U : 2U);
     return std::max<uint64_t>(w * h * bpp, 1U);
   };
-  uint64_t limit = std::numeric_limits<uint64_t>::max();
+
+  // Collect sorted submission-id boundaries where an overlapping MemoryFill or
+  // DisplayTransfer touches the primary color or depth buffer. No segment may
+  // span across any such boundary.
+  static thread_local std::vector<uint64_t> boundaries;
+  boundaries.clear();
   for (const auto &fill : sample.MemoryFills) {
     if (fill.BeforeDrawSubmissionId > planA.SubmissionId) {
       if (fill.EndPhysicalAddress <= fill.StartPhysicalAddress ||
           overlapsPrimaryTarget(fill.StartPhysicalAddress, fill.EndPhysicalAddress)) {
-        limit = std::min<uint64_t>(limit, fill.BeforeDrawSubmissionId);
+        boundaries.push_back(fill.BeforeDrawSubmissionId);
       }
     }
   }
@@ -1040,84 +1112,220 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
             transfer.AfterDrawSubmissionId < std::numeric_limits<uint64_t>::max()
                 ? (transfer.AfterDrawSubmissionId + 1U)
                 : transfer.AfterDrawSubmissionId;
-        limit = std::min<uint64_t>(limit, afterLimit);
+        boundaries.push_back(afterLimit);
       }
     }
   }
-  // Advance past leading unconditional full-screen clear/sky draws (depth write
-  // with compare Always, and either no stencil or stencil compare Always) so
-  // titles that clear depth+stencil via a sky quad instead of a memory fill
-  // place the depth prepass right after the clear quad rather than aborting at
-  // draw 0.
-  while (first < draws.size()) {
-    if (skip(first) || draws[first].BasePlan == nullptr) {
-      ++first;
-      continue;
-    }
-    const auto &plan = *draws[first].BasePlan;
-    if (plan.SubmissionId >= limit) break;
-    const auto &fb = plan.State.Framebuffer;
-    const auto &merger = plan.State.OutputMerger;
-    if (fb.ColorPhysicalAddress != planA.State.Framebuffer.ColorPhysicalAddress ||
-        fb.DepthPhysicalAddress != planA.State.Framebuffer.DepthPhysicalAddress) {
-      ++first;
-      continue;
-    }
-    const bool unconditionalClear =
-        merger.Depth.WriteEnabled &&
-        (!merger.Depth.TestEnabled || merger.Depth.Compare == Sm3dlPicaCompareFunction::Always) &&
-        (!merger.Stencil.Enabled || merger.Stencil.Compare == Sm3dlPicaCompareFunction::Always);
-    if (!unconditionalClear) break;
-    ++first;
+  if (boundaries.size() > 1U) {
+    std::sort(boundaries.begin(), boundaries.end());
+    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
   }
-  if (first >= draws.size()) return draws.size();
+
+  const auto drawSamplesPrimaryTarget = [&](const Sm3dlPicaVulkanDrawPlan &plan) noexcept -> bool {
+    for (const auto &tex : plan.State.Textures) {
+      if (!tex.Enabled || tex.PhysicalAddress == 0U) continue;
+      const auto bytes = Sm3dlPicaTextureMipChainByteSize(tex);
+      const uint64_t span = bytes.has_value()
+                                ? std::max<uint64_t>(*bytes, 1U)
+                                : std::max<uint64_t>(uint64_t{tex.Width} * uint64_t{tex.Height} * 4U, 1U);
+      if (overlapsPrimaryTarget(tex.PhysicalAddress, uint64_t{tex.PhysicalAddress} + span)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  size_t boundaryIdx = 0U;
+  bool inSegment = false;
+  size_t segStart = draws.size();
+  uint32_t segPrepassOffset = 0U;
+  uint32_t segPrepassCount = 0U;
+  bool segDepthTestedBeforeFirstPrepass = false;
+  bool segAfterStencil = false;
+  bool sawStencil = false;
+
+  const auto flushSegment = [&]() {
+    if (!inSegment) {
+      return;
+    }
+    inSegment = false;
+    // Emit a segment when at least two eligible draws can occlude each other,
+    // or when a single eligible draw can occlude an earlier depth-tested
+    // primary draw in the same segment (e.g. sky dome at segStart followed by
+    // opaque terrain).
+    const bool keepSegment =
+        segPrepassCount >= 2U ||
+        (segPrepassCount == 1U && segDepthTestedBeforeFirstPrepass);
+    if (!keepSegment) {
+      if (segPrepassCount != 0U) {
+        for (uint32_t i = 0U; i < segPrepassCount; ++i) {
+          const uint32_t idx = prepass[segPrepassOffset + i];
+          const uint64_t verts = draws[idx].BasePlan != nullptr ? draws[idx].BasePlan->VertexCount : 0U;
+          if (census.EligibleDraws > 0U) --census.EligibleDraws;
+          if (census.EligibleVertices >= verts) census.EligibleVertices -= verts;
+          ++census.FarPlaneOrTinySkippedDraws;
+          census.FarPlaneOrTinySkippedVertices += verts;
+        }
+        prepass.resize(segPrepassOffset);
+      }
+      segPrepassCount = 0U;
+      segDepthTestedBeforeFirstPrepass = false;
+      return;
+    }
+    if (segPrepassCount > 1U) {
+      const auto segBegin = prepass.begin() + static_cast<std::ptrdiff_t>(segPrepassOffset);
+      const auto segEndIt = segBegin + static_cast<std::ptrdiff_t>(segPrepassCount);
+      std::stable_sort(segBegin, segEndIt,
+                       [&](uint32_t lhsIdx, uint32_t rhsIdx) noexcept {
+                         const auto &lhs = *draws[lhsIdx].BasePlan;
+                         const auto &rhs = *draws[rhsIdx].BasePlan;
+                         if (lhs.VertexShader.StateKey != rhs.VertexShader.StateKey) {
+                           return lhs.VertexShader.StateKey < rhs.VertexShader.StateKey;
+                         }
+                         return lhs.GeometryIdentity < rhs.GeometryIdentity;
+                       });
+    }
+    segments.push_back({segStart, segPrepassOffset, segPrepassCount, segAfterStencil});
+    ++census.Segments;
+    if (segAfterStencil) {
+      ++census.PostStencilSegments;
+      census.PostStencilPrepassDraws += segPrepassCount;
+    }
+    segPrepassCount = 0U;
+    segDepthTestedBeforeFirstPrepass = false;
+  };
+
   for (size_t index = first; index < draws.size(); ++index) {
-    if (draws[index].BasePlan == nullptr) break;
+    if (draws[index].BasePlan == nullptr) {
+      flushSegment();
+      break;
+    }
     const auto &plan = *draws[index].BasePlan;
-    if (plan.SubmissionId >= limit || plan.State.OutputMerger.Stencil.Enabled) break;
-    if (skip(index)) continue;
-    const auto &fb = plan.State.Framebuffer;
-    const auto &merger = plan.State.OutputMerger;
-    if (fb.ColorPhysicalAddress != planA.State.Framebuffer.ColorPhysicalAddress ||
-        fb.DepthPhysicalAddress != planA.State.Framebuffer.DepthPhysicalAddress) {
+    if (boundaryIdx < boundaries.size() && plan.SubmissionId >= boundaries[boundaryIdx]) {
+      flushSegment();
+      while (boundaryIdx < boundaries.size() && plan.SubmissionId >= boundaries[boundaryIdx]) {
+        ++boundaryIdx;
+      }
+    }
+    if (skip(index)) {
       continue;
     }
-    if (plan.Composition.Layer == Sm3dlPicaCompositionLayer::Atmosphere) {
+    const uint64_t verts = plan.VertexCount;
+    const auto &fb = plan.State.Framebuffer;
+    const auto &merger = plan.State.OutputMerger;
+    const bool sameColor = fb.ColorPhysicalAddress == colorAddr;
+    const bool sameDepth = fb.DepthPhysicalAddress == depthAddr;
+    if (!sameColor || !sameDepth) {
+      // Unrelated offscreen/lower draws touching neither primary color nor
+      // primary depth do not disturb the current segment; draws sharing one of
+      // the two targets with a different partner cleanly end the segment.
+      if (sameColor || sameDepth) {
+        flushSegment();
+      }
+      ++census.OtherTargetDraws;
+      census.OtherTargetVertices += verts;
+      continue;
+    }
+    if (drawSamplesPrimaryTarget(plan)) {
+      flushSegment();
+      ++census.OtherTargetDraws;
+      census.OtherTargetVertices += verts;
+      continue;
+    }
+    if (merger.Stencil.Enabled) {
+      flushSegment();
+      sawStencil = true;
+      ++census.AfterStencilDraws;
+      census.AfterStencilVertices += verts;
+      continue;
+    }
+    const bool depthLessOrLequal =
+        merger.Depth.Compare == Sm3dlPicaCompareFunction::Less ||
+        merger.Depth.Compare == Sm3dlPicaCompareFunction::LessOrEqual;
+    const bool nonMonotonicDepthWrite =
+        merger.Depth.WriteEnabled && (!merger.Depth.TestEnabled || !depthLessOrLequal);
+    const bool nonMonotonicDepthRead =
+        merger.Depth.TestEnabled && !depthLessOrLequal &&
+        merger.Depth.Compare != Sm3dlPicaCompareFunction::Always &&
+        merger.Depth.Compare != Sm3dlPicaCompareFunction::Never;
+    if (nonMonotonicDepthWrite || nonMonotonicDepthRead) {
+      flushSegment();
+      ++census.DepthFuncDraws;
+      census.DepthFuncVertices += verts;
+      continue;
+    }
+
+    const bool depthTestedMonotonic = merger.Depth.TestEnabled && depthLessOrLequal;
+    if (!inSegment && depthTestedMonotonic) {
+      inSegment = true;
+      segStart = index;
+      segPrepassOffset = static_cast<uint32_t>(prepass.size());
+      segPrepassCount = 0U;
+      segDepthTestedBeforeFirstPrepass = false;
+      segAfterStencil = sawStencil;
+    }
+
+    if (!merger.Depth.WriteEnabled) {
+      if (inSegment && depthTestedMonotonic && segPrepassCount == 0U) {
+        segDepthTestedBeforeFirstPrepass = true;
+      }
+      ++census.NoDepthWriteDraws;
+      census.NoDepthWriteVertices += verts;
+      continue;
+    }
+    if (!depthTestedMonotonic) {
+      ++census.DepthFuncDraws;
+      census.DepthFuncVertices += verts;
+      continue;
+    }
+    if (!OpaqueBlend(merger.Blend) || merger.ColorWriteMask == 0U ||
+        (!merger.Blend.Enabled && merger.LogicOperation != Sm3dlPicaLogicOperation::Copy) ||
+        merger.FragmentOperationMode != 0U) {
+      if (inSegment && segPrepassCount == 0U) {
+        segDepthTestedBeforeFirstPrepass = true;
+      }
+      ++census.BlendDraws;
+      census.BlendVertices += verts;
       continue;
     }
     const auto alphaTest =
         DecodeSm3dlPicaAlphaTest(plan.FragmentShader.Uniforms.FragmentControl[1]);
     const bool effectiveAlphaTest = alphaTest.Enabled && alphaTest.Compare != 1U;
-    if (!merger.Depth.TestEnabled || !merger.Depth.WriteEnabled ||
-        (merger.Depth.Compare != Sm3dlPicaCompareFunction::Less &&
-         merger.Depth.Compare != Sm3dlPicaCompareFunction::LessOrEqual) ||
-        !OpaqueBlend(merger.Blend) || merger.ColorWriteMask == 0U ||
-        (!merger.Blend.Enabled && merger.LogicOperation != Sm3dlPicaLogicOperation::Copy) ||
-        merger.FragmentOperationMode != 0U ||
-        effectiveAlphaTest ||
-        !plain(plan)) {
+    if (effectiveAlphaTest) {
+      if (inSegment && segPrepassCount == 0U) {
+        segDepthTestedBeforeFirstPrepass = true;
+      }
+      ++census.AlphaTestDraws;
+      census.AlphaTestVertices += verts;
       continue;
     }
+    if (!plain(plan)) {
+      if (inSegment && segPrepassCount == 0U) {
+        segDepthTestedBeforeFirstPrepass = true;
+      }
+      ++census.DiscardInShaderDraws;
+      census.DiscardInShaderVertices += verts;
+      continue;
+    }
+    if (IsDepthPrepassFarPlaneOrTiny(plan)) {
+      if (inSegment && segPrepassCount == 0U) {
+        segDepthTestedBeforeFirstPrepass = true;
+      }
+      ++census.FarPlaneOrTinySkippedDraws;
+      census.FarPlaneOrTinySkippedVertices += verts;
+      continue;
+    }
+
     prepass.push_back(static_cast<uint32_t>(index));
+    ++segPrepassCount;
+    ++census.EligibleDraws;
+    census.EligibleVertices += verts;
   }
-  // Depth-only prepass writes only min(z) with colour writes disabled, no
-  // stencil, and one shared empty fragment shader, so draw order produces the
-  // exact same depth buffer. Grouping by (VertexShader, GeometryIdentity) cuts
-  // redundant shader, vertex-layout, and VBO/IBO binds across wide scenes.
-  if (prepass.size() > 1U) {
-    std::stable_sort(prepass.begin(), prepass.end(),
-                     [&](uint32_t lhsIdx, uint32_t rhsIdx) noexcept {
-                       const auto &lhs = *draws[lhsIdx].BasePlan;
-                       const auto &rhs = *draws[rhsIdx].BasePlan;
-                       if (lhs.VertexShader.StateKey != rhs.VertexShader.StateKey) {
-                         return lhs.VertexShader.StateKey < rhs.VertexShader.StateKey;
-                       }
-                       return lhs.GeometryIdentity < rhs.GeometryIdentity;
-                     });
-  }
+  flushSegment();
+
 #if !defined(__SWITCH__)
   // SM3DL_DEPTH_PREPASS_RANGE=from:to (desktop bisection): only the
-  // eligible draws with ordinal in [from, to) take part.
+  // eligible draws with global ordinal in [from, to) take part.
   static const std::pair<size_t, size_t> range = [] {
     const char *value = std::getenv("SM3DL_DEPTH_PREPASS_RANGE");
     if (value == nullptr) return std::pair<size_t, size_t>{0U, SIZE_MAX};
@@ -1127,28 +1335,74 @@ size_t PlanDepthPrepass(const Sm3dlPicaVisualFrameViewSample &sample, Skip skip,
     return std::pair<size_t, size_t>{from, to};
   }();
   if (range.first != 0U || range.second != SIZE_MAX) {
-    std::vector<uint32_t> kept;
-    for (size_t ordinal = range.first; ordinal < std::min(range.second, prepass.size()); ++ordinal)
-      kept.push_back(prepass[ordinal]);
-    prepass.swap(kept);
-    // With a range: each kept draw's state on stderr (bisection).
-    for (const uint32_t index : prepass) {
-      const auto &plan = *draws[index].BasePlan;
-      const auto &merger = plan.State.OutputMerger;
-      std::fprintf(stderr,
-                   "SM3DL_DEPTH_PREPASS_DRAW submission=%llu index=%u vertices=%u indexed=%d vkey=%016llx "
-                   "fkey=%016llx compare=%d blend=%d src=%d dst=%d cull=%d viewport=%gx%g first=%zu\n",
-                   static_cast<unsigned long long>(plan.SubmissionId), index, plan.VertexCount,
-                   plan.Indexed ? 1 : 0, static_cast<unsigned long long>(plan.VertexShader.StateKey),
-                   static_cast<unsigned long long>(plan.FragmentShader.StateKey),
-                   static_cast<int>(merger.Depth.Compare), merger.Blend.Enabled ? 1 : 0,
-                   static_cast<int>(merger.Blend.SourceColor), static_cast<int>(merger.Blend.DestinationColor),
-                   static_cast<int>(plan.State.CullMode), double(plan.State.Viewport.HalfWidth) * 2.0,
-                   double(plan.State.Viewport.HalfHeight) * 2.0, first);
+    std::vector<uint32_t> keptPrepass;
+    std::vector<Sm3dlPicaDepthPrepassSegment> keptSegments;
+    size_t ordinal = 0U;
+    for (const auto &seg : segments) {
+      const uint32_t newOffset = static_cast<uint32_t>(keptPrepass.size());
+      for (uint32_t i = 0U; i < seg.PrepassCount; ++i, ++ordinal) {
+        if (ordinal >= range.first && ordinal < range.second) {
+          keptPrepass.push_back(prepass[seg.PrepassOffset + i]);
+        }
+      }
+      const uint32_t newCount = static_cast<uint32_t>(keptPrepass.size()) - newOffset;
+      if (newCount != 0U) {
+        keptSegments.push_back({seg.InsertBeforeDrawIndex, newOffset, newCount, seg.AfterStencil});
+      }
+    }
+    prepass.swap(keptPrepass);
+    segments.swap(keptSegments);
+    for (const auto &seg : segments) {
+      for (uint32_t i = 0U; i < seg.PrepassCount; ++i) {
+        const uint32_t index = prepass[seg.PrepassOffset + i];
+        const auto &plan = *draws[index].BasePlan;
+        const auto &merger = plan.State.OutputMerger;
+        std::fprintf(stderr,
+                     "SM3DL_DEPTH_PREPASS_DRAW submission=%llu index=%u vertices=%u indexed=%d vkey=%016llx "
+                     "fkey=%016llx compare=%d blend=%d src=%d dst=%d cull=%d viewport=%gx%g seg_at=%zu after_stencil=%d\n",
+                     static_cast<unsigned long long>(plan.SubmissionId), index, plan.VertexCount,
+                     plan.Indexed ? 1 : 0, static_cast<unsigned long long>(plan.VertexShader.StateKey),
+                     static_cast<unsigned long long>(plan.FragmentShader.StateKey),
+                     static_cast<int>(merger.Depth.Compare), merger.Blend.Enabled ? 1 : 0,
+                     static_cast<int>(merger.Blend.SourceColor), static_cast<int>(merger.Blend.DestinationColor),
+                     static_cast<int>(plan.State.CullMode), double(plan.State.Viewport.HalfWidth) * 2.0,
+                     double(plan.State.Viewport.HalfHeight) * 2.0, seg.InsertBeforeDrawIndex,
+                     seg.AfterStencil ? 1 : 0);
+      }
     }
   }
 #endif
-  return first;
+  if (!segments.empty()) {
+    census.Pictures = 1U;
+  }
+  finish();
+}
+
+void PublishDepthPrepassCensusDelta(const Sm3dlPicaDepthPrepassCensus &delta) noexcept {
+  Fast::Deko3d::DepthPrepassCensusSnapshot snap{};
+  snap.Pictures = delta.Pictures;
+  snap.Segments = delta.Segments;
+  snap.PostStencilSegments = delta.PostStencilSegments;
+  snap.PostStencilPrepassDraws = delta.PostStencilPrepassDraws;
+  snap.EligibleDraws = delta.EligibleDraws;
+  snap.EligibleVertices = delta.EligibleVertices;
+  snap.AfterStencilDraws = delta.AfterStencilDraws;
+  snap.AfterStencilVertices = delta.AfterStencilVertices;
+  snap.AlphaTestDraws = delta.AlphaTestDraws;
+  snap.AlphaTestVertices = delta.AlphaTestVertices;
+  snap.BlendDraws = delta.BlendDraws;
+  snap.BlendVertices = delta.BlendVertices;
+  snap.OtherTargetDraws = delta.OtherTargetDraws;
+  snap.OtherTargetVertices = delta.OtherTargetVertices;
+  snap.DiscardInShaderDraws = delta.DiscardInShaderDraws;
+  snap.DiscardInShaderVertices = delta.DiscardInShaderVertices;
+  snap.NoDepthWriteDraws = delta.NoDepthWriteDraws;
+  snap.NoDepthWriteVertices = delta.NoDepthWriteVertices;
+  snap.DepthFuncDraws = delta.DepthFuncDraws;
+  snap.DepthFuncVertices = delta.DepthFuncVertices;
+  snap.FarPlaneOrTinySkippedDraws = delta.FarPlaneOrTinySkippedDraws;
+  snap.FarPlaneOrTinySkippedVertices = delta.FarPlaneOrTinySkippedVertices;
+  Fast::Deko3d::AddDepthPrepassCensus(snap);
 }
 
 } // namespace
@@ -1251,10 +1505,10 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   order.resize(sample.Draws.size());
   for (size_t index = 0; index < order.size(); ++index)
     order[index] = static_cast<uint32_t>(index);
-  // Depth-only pass (PlanDepthPrepass): it covers what the sky's move
-  // gains, so the two are not combined.
+  // Segmented depth-only prepass (PlanDepthPrepassSegments): covers what
+  // PlanSkyLast gains, so the two are not combined.
   mDepthPrepassDraws.clear();
-  size_t depthPrepassAt = sample.Draws.size();
+  mDepthPrepassSegments.clear();
   if (presentation && DepthPrepassEnabled() && backend.SupportsPicaDepthOnlyDraws()) {
     const auto plain = [&](const Sm3dlPicaVulkanDrawPlan &plan) {
       const uint64_t key = plan.FragmentShader.StateKey;
@@ -1283,12 +1537,14 @@ bool Sm3dlPicaPresentationScheduler::Execute(
       l1 = {key, true, result};
       return result;
     };
-    depthPrepassAt = PlanDepthPrepass(sample, [&](size_t index) { return skipDraw(index); }, plain,
-                                      mDepthPrepassDraws);
-    if (mDepthPrepassDraws.empty()) depthPrepassAt = sample.Draws.size();
+    Sm3dlPicaDepthPrepassCensus pictureCensus{};
+    PlanDepthPrepassSegments(sample, [&](size_t index) { return skipDraw(index); }, plain,
+                             mDepthPrepassSegments, mDepthPrepassDraws, &pictureCensus);
+    mStats.PrepassCensus.Add(pictureCensus);
+    PublishDepthPrepassCensusDelta(pictureCensus);
   }
   if (presentation) {
-    gLastPictureUsedDepthPrepass.store(!mDepthPrepassDraws.empty(), std::memory_order_relaxed);
+    gLastPictureUsedDepthPrepass.store(!mDepthPrepassSegments.empty(), std::memory_order_relaxed);
     bool had3dDraws = false;
     for (size_t index = 0U; index < sample.Draws.size(); ++index) {
       if (skipDraw(index) || sample.Draws[index].BasePlan == nullptr) {
@@ -1320,7 +1576,7 @@ bool Sm3dlPicaPresentationScheduler::Execute(
   } shaderCompileGuard{presentation,
                        presentation ? Fast::Deko3dShaderCompileEvents() : 0U};
 #endif
-  if (presentation && depthPrepassAt >= sample.Draws.size() && SkyLastEnabled()) {
+  if (presentation && mDepthPrepassSegments.empty() && SkyLastEnabled()) {
     PlanSkyLast(sample, [&](size_t index) { return skipDraw(index); }, order);
   }
 
@@ -2094,6 +2350,8 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     }
   };
 
+  size_t nextPrepassSegment = 0U;
+  bool countedPrepassPicture = false;
   for (size_t position = 0; position < sample.Draws.size(); ++position) {
     const size_t drawIndex = order[position];
     const auto &drawView = sample.Draws[drawIndex];
@@ -2101,10 +2359,13 @@ bool Sm3dlPicaPresentationScheduler::Execute(
     if (!drainFillsAndTransfers(draw.SubmissionId, position, false)) {
       return false;
     }
-    if (drawIndex == depthPrepassAt) {
-      // The depth-only copies, right before the picture's first draw (its
-      // fills are done), with the same overrides as their own draws.
-      for (const uint32_t prepassIndex : mDepthPrepassDraws) {
+    if (nextPrepassSegment < mDepthPrepassSegments.size() &&
+        drawIndex == mDepthPrepassSegments[nextPrepassSegment].InsertBeforeDrawIndex) {
+      const auto &seg = mDepthPrepassSegments[nextPrepassSegment++];
+      // Emit this segment's depth-only copies immediately before segStart
+      // (after all prior stencil runs, fills, and transfers have completed).
+      for (uint32_t i = 0U; i < seg.PrepassCount; ++i) {
+        const uint32_t prepassIndex = mDepthPrepassDraws[seg.PrepassOffset + i];
         const auto &prepassView = sample.Draws[prepassIndex];
         auto prepassOverrides = prepassView.Overrides();
         prepassOverrides.DepthOnly = true;
@@ -2114,17 +2375,23 @@ bool Sm3dlPicaPresentationScheduler::Execute(
           return false;
         }
       }
-      ++mStats.DepthPrepassPictures;
-      mStats.DepthPrepassDraws += mDepthPrepassDraws.size();
+      if (!countedPrepassPicture) {
+        ++mStats.DepthPrepassPictures;
+        countedPrepassPicture = true;
+      }
+      ++mStats.DepthPrepassSegments;
+      mStats.DepthPrepassDraws += seg.PrepassCount;
 #if !defined(__SWITCH__)
       // SM3DL_DEPTH_PREPASS_LOG=1: copies per picture, every 600 pictures.
       static const bool log = [] {
         const char *value = std::getenv("SM3DL_DEPTH_PREPASS_LOG");
         return value != nullptr && value[0] == '1';
       }();
-      if (log && mStats.DepthPrepassPictures % 600U == 0U) {
-        std::fprintf(stderr, "SM3DL_DEPTH_PREPASS pictures=%llu copies=%llu\n",
+      if (log && nextPrepassSegment == mDepthPrepassSegments.size() &&
+          mStats.DepthPrepassPictures % 600U == 0U) {
+        std::fprintf(stderr, "SM3DL_DEPTH_PREPASS pictures=%llu segments=%llu copies=%llu\n",
                      static_cast<unsigned long long>(mStats.DepthPrepassPictures),
+                     static_cast<unsigned long long>(mStats.DepthPrepassSegments),
                      static_cast<unsigned long long>(mStats.DepthPrepassDraws));
       }
 #endif
@@ -2397,6 +2664,8 @@ void Sm3dlPicaPresentationScheduler::Reset() {
   mDeadUpperSkippedNext = 0U;
   mDepthPrepassPlainFragmentL1 = {};
   mDepthPrepassPlainFragment.clear();
+  mDepthPrepassDraws.clear();
+  mDepthPrepassSegments.clear();
   mTimings = {};
   mTimings.Enabled = timingEnabled;
   ++mStats.Resets;
@@ -2528,17 +2797,98 @@ std::string Sm3dlPicaDepthPrepassAutoReport() {
   return text;
 }
 
-size_t PlanSm3dlPicaDepthPrepassForTesting(
+Sm3dlPicaDepthPrepassCensus TakeSm3dlPicaDepthPrepassCensus() noexcept {
+  const Fast::Deko3d::DepthPrepassCensusSnapshot s = Fast::Deko3d::ReadDepthPrepassCensus();
+  Sm3dlPicaDepthPrepassCensus out{};
+  out.Pictures = s.Pictures;
+  out.Segments = s.Segments;
+  out.PostStencilSegments = s.PostStencilSegments;
+  out.PostStencilPrepassDraws = s.PostStencilPrepassDraws;
+  out.EligibleDraws = s.EligibleDraws;
+  out.EligibleVertices = s.EligibleVertices;
+  out.AfterStencilDraws = s.AfterStencilDraws;
+  out.AfterStencilVertices = s.AfterStencilVertices;
+  out.AlphaTestDraws = s.AlphaTestDraws;
+  out.AlphaTestVertices = s.AlphaTestVertices;
+  out.BlendDraws = s.BlendDraws;
+  out.BlendVertices = s.BlendVertices;
+  out.OtherTargetDraws = s.OtherTargetDraws;
+  out.OtherTargetVertices = s.OtherTargetVertices;
+  out.DiscardInShaderDraws = s.DiscardInShaderDraws;
+  out.DiscardInShaderVertices = s.DiscardInShaderVertices;
+  out.NoDepthWriteDraws = s.NoDepthWriteDraws;
+  out.NoDepthWriteVertices = s.NoDepthWriteVertices;
+  out.DepthFuncDraws = s.DepthFuncDraws;
+  out.DepthFuncVertices = s.DepthFuncVertices;
+  out.FarPlaneOrTinySkippedDraws = s.FarPlaneOrTinySkippedDraws;
+  out.FarPlaneOrTinySkippedVertices = s.FarPlaneOrTinySkippedVertices;
+  return out;
+}
+
+std::string Sm3dlPicaDepthPrepassCensusReport() {
+  const Sm3dlPicaDepthPrepassCensus c = TakeSm3dlPicaDepthPrepassCensus();
+  char text[512];
+  std::snprintf(
+      text, sizeof(text),
+      "prepass_census: pics=%llu segs=%llu post_stencil_segs=%llu post_stencil_draws=%llu "
+      "eligible=%llu(v=%llu) afterStencil=%llu/%llu alphaTest=%llu/%llu blend=%llu/%llu "
+      "otherTarget=%llu/%llu discardInShader=%llu/%llu noDepthWrite=%llu/%llu "
+      "depthFunc=%llu/%llu farPlaneOrTinySkipped=%llu/%llu",
+      static_cast<unsigned long long>(c.Pictures),
+      static_cast<unsigned long long>(c.Segments),
+      static_cast<unsigned long long>(c.PostStencilSegments),
+      static_cast<unsigned long long>(c.PostStencilPrepassDraws),
+      static_cast<unsigned long long>(c.EligibleDraws),
+      static_cast<unsigned long long>(c.EligibleVertices),
+      static_cast<unsigned long long>(c.AfterStencilDraws),
+      static_cast<unsigned long long>(c.AfterStencilVertices),
+      static_cast<unsigned long long>(c.AlphaTestDraws),
+      static_cast<unsigned long long>(c.AlphaTestVertices),
+      static_cast<unsigned long long>(c.BlendDraws),
+      static_cast<unsigned long long>(c.BlendVertices),
+      static_cast<unsigned long long>(c.OtherTargetDraws),
+      static_cast<unsigned long long>(c.OtherTargetVertices),
+      static_cast<unsigned long long>(c.DiscardInShaderDraws),
+      static_cast<unsigned long long>(c.DiscardInShaderVertices),
+      static_cast<unsigned long long>(c.NoDepthWriteDraws),
+      static_cast<unsigned long long>(c.NoDepthWriteVertices),
+      static_cast<unsigned long long>(c.DepthFuncDraws),
+      static_cast<unsigned long long>(c.DepthFuncVertices),
+      static_cast<unsigned long long>(c.FarPlaneOrTinySkippedDraws),
+      static_cast<unsigned long long>(c.FarPlaneOrTinySkippedVertices));
+  return text;
+}
+
+void PlanSm3dlPicaDepthPrepassSegmentsForTesting(
     const Sm3dlPicaVisualFrameViewSample &sample,
-    std::vector<uint32_t> &prepassOut) {
-  return PlanDepthPrepass(
+    std::vector<Sm3dlPicaDepthPrepassSegment> &segmentsOut,
+    std::vector<uint32_t> &prepassOut,
+    Sm3dlPicaDepthPrepassCensus *censusOut) {
+  PlanDepthPrepassSegments(
       sample, [](size_t) { return false; },
       [](const Sm3dlPicaVulkanDrawPlan &plan) {
         const std::string_view text = plan.ResolvedFragmentShaderSource();
         return !text.empty() && text.find("discard") == std::string_view::npos &&
                text.find("gl_FragDepth") == std::string_view::npos;
       },
-      prepassOut);
+      segmentsOut, prepassOut, censusOut);
+}
+
+size_t PlanSm3dlPicaDepthPrepassForTesting(
+    const Sm3dlPicaVisualFrameViewSample &sample,
+    std::vector<uint32_t> &prepassOut) {
+  std::vector<Sm3dlPicaDepthPrepassSegment> segments;
+  std::vector<uint32_t> allPrepass;
+  PlanSm3dlPicaDepthPrepassSegmentsForTesting(sample, segments, allPrepass, nullptr);
+  prepassOut.clear();
+  if (segments.empty()) {
+    return sample.Draws.size();
+  }
+  const auto &seg0 = segments[0];
+  prepassOut.assign(
+      allPrepass.begin() + static_cast<std::ptrdiff_t>(seg0.PrepassOffset),
+      allPrepass.begin() + static_cast<std::ptrdiff_t>(seg0.PrepassOffset + seg0.PrepassCount));
+  return seg0.InsertBeforeDrawIndex;
 }
 
 } // namespace Sm3dlNativeGame

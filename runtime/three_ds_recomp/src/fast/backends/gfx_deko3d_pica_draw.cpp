@@ -82,6 +82,10 @@ constexpr uint64_t kScanoutPostSmaaFragmentKey = 0xDE0C3D5CA0000016ULL;
 constexpr uint64_t kScanoutPostMsaaLeanFragmentKey = 0xDE0C3D5CA0000017ULL;
 constexpr uint64_t kScanoutArtUpscaleFragmentKey = 0xDE0C3D5CA0000018ULL;
 constexpr uint64_t kScanoutPostSmaaLeanFragmentKey = 0xDE0C3D5CA0000019ULL;
+constexpr uint64_t kScanoutPostSmaaFastGi1FragmentKey = 0xDE0C3D5CA000001AULL;
+constexpr uint64_t kScanoutPostSmaaFastGi2FragmentKey = 0xDE0C3D5CA000001BULL;
+constexpr uint64_t kScanoutPostSmaaFastNoGiFragmentKey = 0xDE0C3D5CA000001CULL;
+constexpr uint64_t kScanoutPostSmaaNoAoFragmentKey = 0xDE0C3D5CA000001DULL;
 
 std::atomic<uint64_t> gLeanSmaaPostPasses{0U};
 
@@ -402,8 +406,18 @@ void GfxRenderingAPIDeko3d::InitPica() {
         kScanoutPostSmaaFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFragmentDksh));
     const DkShader* artUpscaleFrag = mShaders.Embedded(
         kScanoutArtUpscaleFragmentKey, std::span<const uint8_t>(kScanoutArtUpscaleFragmentDksh));
-    const DkShader* postSmaaLeanFrag = mShaders.Embedded(
+    mScanoutPostSmaaLeanFragment = mShaders.Embedded(
         kScanoutPostSmaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaLeanFragmentDksh));
+#if defined(SM3DL_HAS_FUSED_SMAA_POST_PERMUTATIONS)
+    mScanoutPostSmaaFastGi1Fragment = mShaders.Embedded(
+        kScanoutPostSmaaFastGi1FragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFastGi1FragmentDksh));
+    mScanoutPostSmaaFastGi2Fragment = mShaders.Embedded(
+        kScanoutPostSmaaFastGi2FragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFastGi2FragmentDksh));
+    mScanoutPostSmaaFastNoGiFragment = mShaders.Embedded(
+        kScanoutPostSmaaFastNoGiFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaFastNoGiFragmentDksh));
+    mScanoutPostSmaaNoAoFragment = mShaders.Embedded(
+        kScanoutPostSmaaNoAoFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaNoAoFragmentDksh));
+#endif
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -412,13 +426,18 @@ void GfxRenderingAPIDeko3d::InitPica() {
                 mBloom ? 1 : 0, mScanoutAoFragment != nullptr ? "ready" : "MISSING", mAo ? 1 : 0,
                 scaleForceReady ? "ready" : "MISSING",
                 artUpscaleFrag != nullptr ? "ready" : "MISSING");
-    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_smaa_post %s, lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; post grade %s, configured %d), cull invert %d, "
-                "flip y %d, lean %d",
+    Deko3d::Log("pica: scanout shaders %s (fxaa %s, smaa %s, fused_smaa_post %s, lean_smaa_post %s, "
+                "smaa_perms[gi1=%d gi2=%d nogi=%d noao=%d], lean_msaa_post %s, resolve_grade_msaa %s, post_aa %s; "
+                "post grade %s, configured %d), cull invert %d, flip y %d, lean %d",
                 mScanoutVertex != nullptr && mScanoutFragment != nullptr ? "ready" : "MISSING",
                 mScanoutFxaaFragment != nullptr ? "ready" : "MISSING",
                 SmaaShadersReady() ? "ready" : "MISSING",
                 FusedSmaaPostShadersReady() ? "ready" : "MISSING",
-                postSmaaLeanFrag != nullptr ? "ready" : "MISSING",
+                mScanoutPostSmaaLeanFragment != nullptr ? "ready" : "MISSING",
+                mScanoutPostSmaaFastGi1Fragment != nullptr ? 1 : 0,
+                mScanoutPostSmaaFastGi2Fragment != nullptr ? 1 : 0,
+                mScanoutPostSmaaFastNoGiFragment != nullptr ? 1 : 0,
+                mScanoutPostSmaaNoAoFragment != nullptr ? 1 : 0,
                 mScanoutPostMsaaLeanFragment != nullptr ? "ready" : "MISSING",
                 mScanoutResolveGradeMsaaFragment != nullptr ? "ready" : "MISSING",
                 mPostAaMode == Deko3d::kDeko3dPostAaModeSmaa
@@ -1674,6 +1693,20 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         ++mCounters.PicaNoEffectSkipped;
         return true;
     }
+    // Whole-draw drop for blended draws whose TEV alpha chain statically
+    // evaluates to exact 0.0 for every fragment and whose output-merger state
+    // leaves color/depth/stencil untouched when srcA == 0.
+    if (!draw.DepthOnly && draw.TevProgram != nullptr &&
+        Deko3d::IsPicaDrawProvablyAlphaZeroNoOp(
+            merger, draw.DepthWriteEnabled, stencilWrites, draw.FragmentOperationMode,
+            draw.GlyphOutline > 0.0F,
+            draw.BottomScrimAlpha > 0.005F && draw.BottomScrimHeightFrac > 0.005F,
+            *draw.TevProgram, draw.FragmentUniformBytes)) {
+        ++mCounters.PicaAlphaZeroSkippedDraws;
+        mCounters.PicaAlphaZeroSkippedVertices += draw.VertexCount;
+        ++mCounters.PicaNoEffectSkipped;
+        return true;
+    }
 
     // Colour-mask-zero stencil/depth passes (such as stencil shadow volume
     // extrusions) without effective alpha test or fragment side effects never
@@ -2339,9 +2372,20 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                !draw.DepthWriteEnabled && !draw.Stencil.Enabled && draw.FragmentOperationMode == 0U;
     if (alphaZeroDrop) {
         ++mCounters.PicaDrawsAlphaZeroDrop;
+        mCounters.PicaDrawsAlphaZeroDropVertices += draw.VertexCount;
     }
     const bool shaderHasNoDiscard =
         (program.FragmentStageFlags & Deko3d::kShaderStageFlagNoDiscard) != 0U;
+    if (!noColorShader) {
+        if (!shaderHasNoDiscard) {
+            ++mCounters.PicaNoEarlyZAlphaTestDraws;
+            mCounters.PicaNoEarlyZAlphaTestVertices += draw.VertexCount;
+        }
+        if (shaderWritesFragDepth) {
+            ++mCounters.PicaNoEarlyZFragDepthDraws;
+            mCounters.PicaNoEarlyZFragDepthVertices += draw.VertexCount;
+        }
+    }
     const Deko3d::PicaRopAlphaTestPlan ropAlpha = Deko3d::PlanPicaRopAlphaTest(
         shaderHasNoDiscard && !noColorShader, draw.AlphaTestEnabled, draw.AlphaCompare, draw.AlphaReference,
         draw.DepthWriteEnabled, stencilWrites, draw.FragmentOperationMode, alphaZeroDrop,
@@ -4725,8 +4769,8 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
 
-    bool useLeanSmaaPost = false;
-    const DkShader* postSmaaLeanFrag = nullptr;
+    Deko3d::FusedSmaaPostVariant smaaPostVariant = Deko3d::FusedSmaaPostVariant::Full;
+    const DkShader* smaaPostFrag = mScanoutPostSmaaFragment;
     if (usePostShader) {
         const float currentScale = PicaTargetNominalScale(target.Extent);
         const bool fxaaActive = !smaaRendered && PicaPostFxaaActiveForTarget(
@@ -4752,19 +4796,51 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
         }
         if (useFusedSmaaPost) {
             SetPicaScanoutPostMsaaMaxCoord(post, contentW, contentH);
-            postSmaaLeanFrag = mShaders.Embedded(
-                kScanoutPostSmaaLeanFragmentKey, std::span<const uint8_t>(kScanoutPostSmaaLeanFragmentDksh));
-            useLeanSmaaPost = Deko3d::CanUseLeanSmaaPostPass(post, postSmaaLeanFrag != nullptr);
+            const Deko3d::FusedSmaaPostAvailableShaders avail{
+                .Full = mScanoutPostSmaaFragment != nullptr,
+                .NoAo = mScanoutPostSmaaNoAoFragment != nullptr,
+                .Lean = mScanoutPostSmaaLeanFragment != nullptr,
+                .FastNoGi = mScanoutPostSmaaFastNoGiFragment != nullptr,
+                .FastGi1 = mScanoutPostSmaaFastGi1Fragment != nullptr,
+                .FastGi2 = mScanoutPostSmaaFastGi2Fragment != nullptr,
+            };
+            smaaPostVariant = Deko3d::SelectFusedSmaaPostVariant(post, avail);
+            switch (smaaPostVariant) {
+                case Deko3d::FusedSmaaPostVariant::FastGi1:
+                    smaaPostFrag = mScanoutPostSmaaFastGi1Fragment;
+                    break;
+                case Deko3d::FusedSmaaPostVariant::FastGi2:
+                    smaaPostFrag = mScanoutPostSmaaFastGi2Fragment;
+                    break;
+                case Deko3d::FusedSmaaPostVariant::FastNoGi:
+                    smaaPostFrag = mScanoutPostSmaaFastNoGiFragment;
+                    break;
+                case Deko3d::FusedSmaaPostVariant::Lean:
+                    smaaPostFrag = mScanoutPostSmaaLeanFragment;
+                    break;
+                case Deko3d::FusedSmaaPostVariant::NoAo:
+                    smaaPostFrag = mScanoutPostSmaaNoAoFragment;
+                    break;
+                case Deko3d::FusedSmaaPostVariant::Full:
+                default:
+                    smaaPostFrag = mScanoutPostSmaaFragment;
+                    break;
+            }
+            if (smaaPostFrag == nullptr) {
+                smaaPostVariant = Deko3d::FusedSmaaPostVariant::Full;
+                smaaPostFrag = mScanoutPostSmaaFragment;
+            }
         }
         std::memcpy(params.Cpu, &post, sizeof(post));
     } else {
         std::memcpy(params.Cpu, &uvParams, sizeof(uvParams));
     }
 
+    const bool bindDepthAndAo =
+        !useFusedSmaaPost || Deko3d::FusedSmaaPostVariantUsesDepthOrAo(smaaPostVariant);
     const DkShader* postFragShader =
         usePostShader
-            ? (useFusedSmaaPost ? (useLeanSmaaPost ? postSmaaLeanFrag : mScanoutPostSmaaFragment)
-                                : mScanoutPostFragment)
+            ? (useFusedSmaaPost ? smaaPostFrag : mScanoutPostFragment)
             : mScanoutFxaaFragment;
     const DkShader* shaders[] = {mScanoutVertex, postFragShader};
     dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
@@ -4773,7 +4849,7 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     if (usePostShader) {
         const uint32_t bloomSlot = bloomRendered ? mTargets.Bloom().ResultSlot() : target.ColorSlot;
         dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(bloomSlot, mLinearClampSampler));
-        if (!useLeanSmaaPost) {
+        if (bindDepthAndAo) {
             const uint32_t depthSlot =
                 (aoRendered || wantDepthCas) && depthSampleSlot != PicaResources::kMaxImages ? depthSampleSlot
                                                                                              : target.ColorSlot;
@@ -4793,10 +4869,36 @@ void GfxRenderingAPIDeko3d::ApplyTargetFxaa(PicaTarget& target, PicaDepthTarget*
     }
     if (useFusedSmaaPost) {
         ++mCounters.PicaFusedSmaaPostPasses;
-        if (useLeanSmaaPost) {
-            gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+        const char* smaaTag = "smaa.fused.post";
+        switch (smaaPostVariant) {
+            case Deko3d::FusedSmaaPostVariant::FastGi1:
+                ++mCounters.PicaFusedSmaaPostFastGi1Passes;
+                gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+                smaaTag = "smaa.fast_gi1.post";
+                break;
+            case Deko3d::FusedSmaaPostVariant::FastGi2:
+                ++mCounters.PicaFusedSmaaPostFastGi2Passes;
+                gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+                smaaTag = "smaa.fast_gi2.post";
+                break;
+            case Deko3d::FusedSmaaPostVariant::FastNoGi:
+                ++mCounters.PicaFusedSmaaPostFastNoGiPasses;
+                gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+                smaaTag = "smaa.fast_nogi.post";
+                break;
+            case Deko3d::FusedSmaaPostVariant::Lean:
+                gLeanSmaaPostPasses.fetch_add(1U, std::memory_order_relaxed);
+                smaaTag = "smaa.lean.post";
+                break;
+            case Deko3d::FusedSmaaPostVariant::NoAo:
+                ++mCounters.PicaFusedSmaaPostNoAoPasses;
+                smaaTag = "smaa.no_ao.post";
+                break;
+            case Deko3d::FusedSmaaPostVariant::Full:
+            default:
+                break;
         }
-        mDevice.Checkpoint(useLeanSmaaPost ? "smaa.lean.post" : "smaa.fused.post", contentW, contentH);
+        mDevice.Checkpoint(smaaTag, contentW, contentH);
     }
 
     std::swap(target.Memory, target.FxaaAltMemory);

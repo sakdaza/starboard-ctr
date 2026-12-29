@@ -1273,6 +1273,14 @@ bool WithSm3dlPicaVulkanDrawView(
         (overrides != nullptr && overrides->FrameStableVertexUniforms) &&
         (vertexUniforms.data() != scratch.Vertex.data());
     draw.FragmentUniformBytes = fragmentUniforms;
+    const bool baseTevProgramValid =
+        plan.FragmentShader.TevProgramValid ||
+        plan.FragmentShader.Uniforms.ProgramRevision !=
+            kSm3dlPicaProgramUnusedRevision;
+    draw.TevProgram =
+        (fragmentState && !plainDepthOnly && baseTevProgramValid)
+            ? &plan.FragmentShader.Uniforms.TevProgram
+            : nullptr;
     draw.FragmentUniformGeneration = fragmentUniformGeneration;
     draw.VertexBindings =
         std::span<const Sm3dl::Renderer::PicaVertexBindingView>(

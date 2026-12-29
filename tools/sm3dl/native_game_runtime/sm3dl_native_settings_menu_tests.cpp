@@ -6232,6 +6232,206 @@ int main() {
             Require(approxEq(legacyCanvas.LastX, 87.0F) && approxEq(legacyCanvas.LastY, 70.0F),
                     "Legacy TitleOverlayCanvas subclasses without MeasureTextInkBounds compile and fall back cleanly");
         }
+
+        // Wave 24: unified corner status pill geometry, pixel-snapped FPS/Clock
+        // debug box alignment, and 12-language shader upgrade toast i18n coverage.
+        {
+            const auto isWholePx = [](float v) noexcept {
+                return std::fabs(v - std::round(v)) < 1.0e-4F;
+            };
+            for (const float h : {720.0F, 1080.0F}) {
+                const float w = (h == 720.0F) ? 1280.0F : 1920.0F;
+                const auto pill = ComputeCornerStatusPillMetrics(h);
+                const float hudFont = std::max(14.0F, std::round(h / 40.0F));
+                const float hudPadX = std::round(hudFont * 0.50F);
+                const float hudPadY = std::round(hudFont * 0.22F);
+                const float hudMarginX = std::round(h * 0.012F);
+                const float hudMarginY = std::round(h * 0.010F);
+                const float hudPillH = hudFont + hudPadY * 2.0F;
+
+                // All bottom-left status pills share one unified integer height,
+                // font scale, and symmetric horizontal padding.
+                Require(isWholePx(pill.FontSize) && isWholePx(pill.PadX) && isWholePx(pill.PadY) &&
+                            isWholePx(pill.PillHeight) &&
+                            pill.FontSize == hudFont &&
+                            pill.PillHeight == pill.FontSize + pill.PadY * 2.0F &&
+                            pill.PadX >= 10.0F && pill.DotRadius >= 3.5F && pill.DotGap >= 6.0F &&
+                            pill.BorderThickness >= 1.25F,
+                        "CornerStatusPillMetrics must produce unified integer height, font scale, and symmetric padding");
+
+                // FPS (bottom-left) and Clock (bottom-right) debug boxes must share
+                // bit-identical Height, MinY, MaxY, and integer pixel bounds regardless
+                // of differing fractional text widths.
+                const auto fpsBox = ComputeCornerDebugBoxRect(
+                    w, h, 142.35F, hudPadX, hudMarginX, hudMarginY, hudPillH,
+                    0.0F, false, false, 0.0F);
+                const auto clockBox = ComputeCornerDebugBoxRect(
+                    w, h, 268.70F, hudPadX, hudMarginX, hudMarginY, hudPillH,
+                    0.0F, true, false, 0.0F);
+                Require(fpsBox.Height == clockBox.Height &&
+                            fpsBox.MinY == clockBox.MinY &&
+                            fpsBox.MaxY == clockBox.MaxY &&
+                            fpsBox.MaxY == h - hudMarginY &&
+                            fpsBox.MinX == hudMarginX &&
+                            clockBox.MaxX == w - hudMarginX &&
+                            isWholePx(fpsBox.MinX) && isWholePx(fpsBox.MaxX) &&
+                            isWholePx(fpsBox.MinY) && isWholePx(fpsBox.MaxY) &&
+                            isWholePx(clockBox.MinX) && isWholePx(clockBox.MaxX) &&
+                            isWholePx(clockBox.MinY) && isWholePx(clockBox.MaxY),
+                        "FPS and Clock corner debug boxes must match height and bottom-edge Y exactly");
+            }
+
+            // Verify exact 720p handheld unified pill metrics (32px height, 18px font, 12px symmetric padX).
+            const auto p720 = ComputeCornerStatusPillMetrics(720.0F);
+            Require(p720.PillHeight == 32.0F && p720.FontSize == 18.0F && p720.PadX == 12.0F,
+                    "720p CornerStatusPillMetrics must lock to 32px height, 18px font, 12px symmetric padX");
+
+            // Verify 12-language i18n for shader-upgrade toasts (static + live "%").
+            using Sm3dlNativeGame::Big5CommonTraditionalChineseRanges;
+            using Sm3dlNativeGame::CjkRangeContainsCodepoint;
+            using Sm3dlNativeGame::Gb2312SimplifiedChineseRanges;
+            using Sm3dlNativeGame::TranslateUiDynamic;
+            using Sm3dlNativeGame::TranslateUiText;
+
+            constexpr std::array<const char*, 11> kNonEnLangs = {
+                "de", "fr", "es", "it", "nl", "pt", "ru", "ja", "ko", "zh-Hans", "zh-Hant",
+            };
+            Require(TranslateUiDynamic("Updating shaders (42%)", "en") == "Updating shaders (42%)" &&
+                        TranslateUiDynamic("Shaders updated (restart to apply)", "en") ==
+                            "Shaders updated (restart to apply)",
+                    "English shader upgrade toasts pass through verbatim");
+            for (const char* lang : kNonEnLangs) {
+                const char* trUpd = TranslateUiText("Updating shaders", lang);
+                const char* trDone = TranslateUiText("Shaders updated (restart to apply)", lang);
+                Require(trUpd != nullptr && trUpd[0] != '\0' &&
+                            std::string_view(trUpd) != "Updating shaders",
+                        (std::string("missing i18n translation for 'Updating shaders' in ") + lang).c_str());
+                Require(trDone != nullptr && trDone[0] != '\0' &&
+                            std::string_view(trDone) != "Shaders updated (restart to apply)",
+                        (std::string("missing i18n translation for 'Shaders updated (restart to apply)' in ") +
+                         lang)
+                            .c_str());
+                const std::string trPct = TranslateUiDynamic("Updating shaders (42%)", lang);
+                Require(trPct == std::string(trUpd) + " (42%)",
+                        (std::string("dynamic shader progress toast mismatch in ") + lang).c_str());
+            }
+            const auto checkAllHanziInRanges = [](const char* utf8, const uint16_t* ranges) -> bool {
+                if (utf8 == nullptr) return false;
+                const auto* p = reinterpret_cast<const unsigned char*>(utf8);
+                size_t hanzi = 0U;
+                while (*p != 0U) {
+                    uint32_t cp = 0U;
+                    if (*p < 0x80U) {
+                        cp = *p++;
+                    } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x1FU) << 6U) |
+                             (static_cast<uint32_t>(p[1]) & 0x3FU);
+                        p += 2;
+                    } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0U && p[2] != 0U) {
+                        cp = ((static_cast<uint32_t>(p[0]) & 0x0FU) << 12U) |
+                             ((static_cast<uint32_t>(p[1]) & 0x3FU) << 6U) |
+                             (static_cast<uint32_t>(p[2]) & 0x3FU);
+                        p += 3;
+                    } else {
+                        return false;
+                    }
+                    if (cp >= 0x4E00U && cp <= 0x9FFFU) {
+                        ++hanzi;
+                        if (!CjkRangeContainsCodepoint(ranges, cp)) return false;
+                    }
+                }
+                return hanzi > 0U;
+            };
+            Require(checkAllHanziInRanges(TranslateUiText("Updating shaders", "zh-Hans"),
+                                          Gb2312SimplifiedChineseRanges()) &&
+                        checkAllHanziInRanges(
+                            TranslateUiText("Shaders updated (restart to apply)", "zh-Hans"),
+                            Gb2312SimplifiedChineseRanges()) &&
+                        checkAllHanziInRanges(TranslateUiText("Updating shaders", "zh-Hant"),
+                                              Big5CommonTraditionalChineseRanges()) &&
+                        checkAllHanziInRanges(
+                            TranslateUiText("Shaders updated (restart to apply)", "zh-Hant"),
+                            Big5CommonTraditionalChineseRanges()),
+                    "CJK shader upgrade toast translations must be 100% covered by GB2312 / Big5 ranges");
+
+            // Wave 24 follow-up: "Rebuild Shader Cache" action row in Display > Graphics +
+            // complete 12-language pure-ASCII i18n and GB2312/Big5 CJK coverage.
+            {
+                const Row rebuildRow = MakeRebuildShaderCacheRow();
+                Require(rebuildRow.Key == "rebuild_shader_cache" &&
+                            rebuildRow.Label == "Rebuild Shader Cache" &&
+                            rebuildRow.When == Applies::NextStart &&
+                            !rebuildRow.Resettable &&
+                            !rebuildRow.CanReset() &&
+                            rebuildRow.Values.size() == 1U &&
+                            rebuildRow.Values[0].Name == "Rebuild",
+                        "MakeRebuildShaderCacheRow must build a non-resettable NextStart action row");
+                StandardPlacementProfile prof{};
+                prof.ShowDistanceFogSetting = true;
+                std::vector<TitleRowPlacement> noTitleRows;
+                const auto placements = BuildStandardRowPlacements(prof, noTitleRows);
+                bool foundRebuildPlacement = false;
+                size_t graphicsRowsCount = 0U;
+                for (const auto& pl : placements) {
+                    if (pl.Category == "Display" && pl.SubPage == "graphics") {
+                        ++graphicsRowsCount;
+                        if (pl.Key == "rebuild_shader_cache" &&
+                            pl.Description == "Rebuild shader cache on next launch") {
+                            foundRebuildPlacement = true;
+                        }
+                    }
+                }
+                Require(foundRebuildPlacement &&
+                            graphicsRowsCount <= MenuLayoutMetrics::kMaxVisibleSlots,
+                        "rebuild_shader_cache must sit under Display > Graphics within the 8-row zero-scroll limit");
+
+                // Live shader pack recipe label & update availability indicator.
+                Require(FormatShaderCacheVersionLabel(7U, 10U) == "v7 -> v10" &&
+                            FormatShaderCacheVersionLabel(9U, 10U) == "v9 -> v10" &&
+                            FormatShaderCacheVersionLabel(10U, 10U) == "v10 (Latest)" &&
+                            FormatShaderCacheVersionLabel(0U, 10U) == "Rebuild" &&
+                            IsShaderCacheUpdateAvailable(7U, 10U) &&
+                            IsShaderCacheUpdateAvailable(9U, 10U) &&
+                            !IsShaderCacheUpdateAvailable(10U, 10U) &&
+                            !IsShaderCacheUpdateAvailable(0U, 10U),
+                        "FormatShaderCacheVersionLabel must display vN -> v10, v10 (Latest), or Rebuild");
+                Require(TranslateUiDynamic("v10 (Latest)", "en") == "v10 (Latest)",
+                        "v10 (Latest) passes through verbatim in English");
+                for (const char* lang : kNonEnLangs) {
+                    const std::string dynLatest = TranslateUiDynamic("v10 (Latest)", lang);
+                    Require(dynLatest.rfind("v10 (", 0U) == 0U && dynLatest != "v10 (Latest)",
+                            (std::string("missing dynamic i18n for 'v10 (Latest)' in ") + lang).c_str());
+                }
+                Require(checkAllHanziInRanges(TranslateUiDynamic("v10 (Latest)", "zh-Hans").c_str(),
+                                              Gb2312SimplifiedChineseRanges()) &&
+                            checkAllHanziInRanges(TranslateUiDynamic("v10 (Latest)", "zh-Hant").c_str(),
+                                                  Big5CommonTraditionalChineseRanges()),
+                        "CJK dynamic v10 (Latest) must stay within GB2312/Big5 ranges");
+
+                constexpr std::array<const char*, 4> kRebuildKeys = {
+                    "Rebuild Shader Cache",
+                    "Rebuild",
+                    "Rebuild shader cache on next launch",
+                    "Restart to rebuild shaders",
+                };
+                for (const char* key : kRebuildKeys) {
+                    Require(TranslateUiText(key, "en") == nullptr,
+                            "Rebuild Shader Cache i18n: English passes through verbatim");
+                    for (const char* lang : kNonEnLangs) {
+                        const char* tr = TranslateUiText(key, lang);
+                        Require(tr != nullptr && tr[0] != '\0' && std::string_view(tr) != key,
+                                (std::string("missing i18n translation for '") + key + "' in " + lang).c_str());
+                    }
+                    Require(checkAllHanziInRanges(TranslateUiText(key, "zh-Hans"),
+                                                  Gb2312SimplifiedChineseRanges()) &&
+                                checkAllHanziInRanges(TranslateUiText(key, "zh-Hant"),
+                                                      Big5CommonTraditionalChineseRanges()),
+                            (std::string("CJK Rebuild Shader Cache translation outside GB2312/Big5 for '") +
+                             key + "'")
+                                .c_str());
+                }
+            }
+        }
     }
 
     if (gFailures == 0) std::printf("sm3dl_native_settings_menu_tests: all passed\n");

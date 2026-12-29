@@ -4700,6 +4700,67 @@ template <typename PostParamsT>
                                   params.Gamma, hasLeanShader, params.AoDebug);
 }
 
+// Specialized fused SMAA 1x + 3D post permutations compiled from
+// tools/sm3dl/deko3d_scanout/scanout_post_smaa_fsh.glsl (plus the existing
+// lean fallback). Every variant is bit-identical to the full shader for the
+// uniform subspace it handles while stripping dead branches to maximize GM20B
+// SM warp occupancy.
+enum class FusedSmaaPostVariant : uint8_t {
+    Full = 0U,     // AO / Debug / Far-CAS / Lightroom / Gamma / Dynamic GI
+    NoAo = 1U,     // AO=0, Debug=0, FarCas=0 (supports Lightroom, Gamma, Dynamic GI)
+    Lean = 2U,     // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, Dynamic GI
+    FastNoGi = 3U, // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=0
+    FastGi1 = 4U,  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=1 (additive)
+    FastGi2 = 5U,  // AO=0, Debug=0, LR=0, FarCas=0, Gamma=1, GI=2 (Glamayre)
+};
+
+struct FusedSmaaPostAvailableShaders {
+    bool Full = false;
+    bool NoAo = false;
+    bool Lean = false;
+    bool FastNoGi = false;
+    bool FastGi1 = false;
+    bool FastGi2 = false;
+};
+
+[[nodiscard]] constexpr bool FusedSmaaPostVariantUsesDepthOrAo(
+    FusedSmaaPostVariant variant) noexcept {
+    return variant == FusedSmaaPostVariant::Full;
+}
+
+template <typename PostParamsT>
+[[nodiscard]] constexpr FusedSmaaPostVariant SelectFusedSmaaPostVariant(
+    const PostParamsT& params, const FusedSmaaPostAvailableShaders& available) noexcept {
+    const bool aoActive = params.AoStrength > 0.0F || params.AoShine > 0.0F;
+    const bool debugActive = params.AoDebug != 0.0F;
+    const bool farCasActive = params.CasFarFade > 0.0F;
+    if (aoActive || debugActive || farCasActive) {
+        return FusedSmaaPostVariant::Full;
+    }
+    const bool lightroomActive = params.Lightroom != 0.0F;
+    const bool unitGamma = params.Gamma == 1.0F;
+    if (!lightroomActive && unitGamma) {
+        if (params.GiContrast > 0.0F) {
+            if (available.FastGi2) {
+                return FusedSmaaPostVariant::FastGi2;
+            }
+        } else if (params.GiStrength > 0.0F) {
+            if (available.FastGi1) {
+                return FusedSmaaPostVariant::FastGi1;
+            }
+        } else if (available.FastNoGi) {
+            return FusedSmaaPostVariant::FastNoGi;
+        }
+        if (available.Lean) {
+            return FusedSmaaPostVariant::Lean;
+        }
+    }
+    if (available.NoAo) {
+        return FusedSmaaPostVariant::NoAo;
+    }
+    return FusedSmaaPostVariant::Full;
+}
+
 // Pure gate deciding whether a progressive dynamic-atlas band (bandPixels) may
 // run on the current frame alongside `dirtyPixels` (0 for no-op frames, >0 for
 // incremental dirty-tile frames) without stacking multiple atlases/bursts or

@@ -106,14 +106,14 @@ void TestInvariants() {
         if (layout != SwitchThreadLayout::Legacy) {
             Require(audio.Priority < game.Priority &&
                         game.Priority == render.Priority &&
-                        render.Priority < preprep.Priority &&
-                        preprep.Priority < gx.Priority &&
-                        gx.Priority < plan.Priority &&
+                        render.Priority < gx.Priority &&
+                        gx.Priority < preprep.Priority &&
+                        preprep.Priority < plan.Priority &&
                         plan.Priority < service.Priority,
-                    "priority order must be Audio < Game == Render < StepPrePrepare < PicaFrontend < PicaPlan < Service");
+                    "priority order must be Audio < Game == Render < PicaFrontend < StepPrePrepare < PicaPlan < Service");
             Require(preprep.Priority == kSwitchStepPrePreparePriority &&
-                        preprep.Priority == 0x2D,
-                    "StepPrePrepare runs at 0x2D, strictly below audio/game/render and above gx/plan/service");
+                        preprep.Priority == 0x2E,
+                    "StepPrePrepare runs at 0x2E, strictly below audio/game/render/gx and above plan/service");
             Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2,
                     "StepPrePrepare floats across cores 0|1|2 with ideal core 2");
             Require(service.Priority == kSwitchServicePriority &&
@@ -135,11 +135,11 @@ void TestLayouts() {
     Require(plan.CoreMask == 0x6U && plan.IdealCore == 2 && plan.Priority == 0x2F,
             "fixed: plan worker on cores 1|2, ideal 2 at 0x2F (beside the render thread)");
     const auto gx = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::PicaFrontend);
-    Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2E,
-            "fixed: GX worker on cores 1|2, ideal 1 at 0x2E");
+    Require(gx.CoreMask == 0x6U && gx.IdealCore == 1 && gx.Priority == 0x2D,
+            "fixed: GX worker on cores 1|2, ideal 1 at 0x2D");
     const auto preprep = Place(SwitchThreadLayout::Fixed, SwitchThreadRole::StepPrePrepare);
-    Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2 && preprep.Priority == 0x2D,
-            "fixed: StepPrePrepare on cores 0|1|2, ideal 2 at 0x2D");
+    Require(preprep.CoreMask == 0x7U && preprep.IdealCore == 2 && preprep.Priority == 0x2E,
+            "fixed: StepPrePrepare on cores 0|1|2, ideal 2 at 0x2E");
     for (const auto role :
          {SwitchThreadRole::Game, SwitchThreadRole::Render,
           SwitchThreadRole::StepPrePrepare, SwitchThreadRole::PicaFrontend,
