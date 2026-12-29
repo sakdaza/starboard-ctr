@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -415,6 +416,162 @@ struct PicaOutputMergerPlan {
                 fragmentUniformBytes.data() + Sm3dl::kPicaPackedFragmentCombinerBufferOffset,
                 sizeof(combinerBufferColor));
     return IsPicaTevAlphaProvablyZero(program, tevConstants, combinerBufferColor);
+}
+
+// ---- provably constant-blend no-op skip & constant-identity ROP fold -------
+
+[[nodiscard]] constexpr bool PicaFloatIsFiniteExact(float value, float expected) noexcept {
+    if (!std::is_constant_evaluated()) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    } else if (!(value == value) || !((value - value) == 0.0F)) {
+        return false;
+    }
+    return value == expected;
+}
+
+[[nodiscard]] constexpr bool PicaBlendFactorIsConstZero(
+    Renderer3ds::NativeBlendFactor factor, const float constColor[4],
+    uint8_t channelMask, bool isAlpha) noexcept {
+    using F = Renderer3ds::NativeBlendFactor;
+    switch (factor) {
+        case F::Zero:
+            return true;
+        case F::ConstantAlpha:
+            return PicaFloatIsFiniteExact(constColor[3], 0.0F);
+        case F::OneMinusConstantAlpha:
+            return PicaFloatIsFiniteExact(constColor[3], 1.0F);
+        case F::ConstantColor:
+            if (isAlpha) {
+                return PicaFloatIsFiniteExact(constColor[3], 0.0F);
+            }
+            if ((channelMask & 0x7U) == 0U) {
+                return false;
+            }
+            for (uint32_t c = 0U; c < 3U; ++c) {
+                if ((channelMask & (1U << c)) != 0U &&
+                    !PicaFloatIsFiniteExact(constColor[c], 0.0F)) {
+                    return false;
+                }
+            }
+            return true;
+        case F::OneMinusConstantColor:
+            if (isAlpha) {
+                return PicaFloatIsFiniteExact(constColor[3], 1.0F);
+            }
+            if ((channelMask & 0x7U) == 0U) {
+                return false;
+            }
+            for (uint32_t c = 0U; c < 3U; ++c) {
+                if ((channelMask & (1U << c)) != 0U &&
+                    !PicaFloatIsFiniteExact(constColor[c], 1.0F)) {
+                    return false;
+                }
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] constexpr bool PicaBlendFactorIsConstOne(
+    Renderer3ds::NativeBlendFactor factor, const float constColor[4],
+    uint8_t channelMask, bool isAlpha) noexcept {
+    using F = Renderer3ds::NativeBlendFactor;
+    switch (factor) {
+        case F::One:
+            return true;
+        case F::ConstantAlpha:
+            return PicaFloatIsFiniteExact(constColor[3], 1.0F);
+        case F::OneMinusConstantAlpha:
+            return PicaFloatIsFiniteExact(constColor[3], 0.0F);
+        case F::ConstantColor:
+            if (isAlpha) {
+                return PicaFloatIsFiniteExact(constColor[3], 1.0F);
+            }
+            if ((channelMask & 0x7U) == 0U) {
+                return false;
+            }
+            for (uint32_t c = 0U; c < 3U; ++c) {
+                if ((channelMask & (1U << c)) != 0U &&
+                    !PicaFloatIsFiniteExact(constColor[c], 1.0F)) {
+                    return false;
+                }
+            }
+            return true;
+        case F::OneMinusConstantColor:
+            if (isAlpha) {
+                return PicaFloatIsFiniteExact(constColor[3], 0.0F);
+            }
+            if ((channelMask & 0x7U) == 0U) {
+                return false;
+            }
+            for (uint32_t c = 0U; c < 3U; ++c) {
+                if ((channelMask & (1U << c)) != 0U &&
+                    !PicaFloatIsFiniteExact(constColor[c], 0.0F)) {
+                    return false;
+                }
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+// True when a blended draw writes neither depth nor stencil, has no fragment
+// side effects or synthetic bottom scrim, and its constant blend factors prove
+// `src * 0 + dst * 1 == dst` across every enabled channel in ColorMask.
+[[nodiscard]] constexpr bool IsPicaDrawProvablyConstantBlendNoOp(
+    const PicaOutputMergerPlan& merger, const Renderer3ds::NativeBlendState& blend,
+    bool depthWriteEnabled, bool stencilWrites, uint8_t fragmentOperationMode,
+    bool bottomScrimActive) noexcept {
+    using E = Renderer3ds::NativeBlendEquation;
+    const uint8_t mask = static_cast<uint8_t>(merger.ColorMask & 0xFU);
+    if (mask == 0U || !merger.BlendEnable || !blend.Enabled ||
+        depthWriteEnabled || stencilWrites || fragmentOperationMode != 0U ||
+        bottomScrimActive) {
+        return false;
+    }
+    const bool writesRgb = (mask & 0x7U) != 0U;
+    const bool writesAlpha = (mask & 0x8U) != 0U;
+    const bool rgbNoOp =
+        !writesRgb ||
+        (blend.EquationRgb == E::Add &&
+         PicaBlendFactorIsConstZero(blend.SourceRgb, blend.ConstantColor, mask, false) &&
+         PicaBlendFactorIsConstOne(blend.DestRgb, blend.ConstantColor, mask, false));
+    const bool alphaNoOp =
+        !writesAlpha ||
+        (blend.EquationAlpha == E::Add &&
+         PicaBlendFactorIsConstZero(blend.SourceAlpha, blend.ConstantColor, mask, true) &&
+         PicaBlendFactorIsConstOne(blend.DestAlpha, blend.ConstantColor, mask, true));
+    return rgbNoOp && alphaNoOp;
+}
+
+// True when a blended draw's constant blend factors prove `src * 1 + dst * 0`
+// across every enabled channel in ColorMask, allowing the ROP to disable blend
+// and skip destination reads (guarded against active synthetic glyph outlines).
+[[nodiscard]] constexpr bool IsPicaDrawProvablyConstantBlendIdentity(
+    const PicaOutputMergerPlan& merger, const Renderer3ds::NativeBlendState& blend,
+    bool glyphOutlineActive) noexcept {
+    using E = Renderer3ds::NativeBlendEquation;
+    const uint8_t mask = static_cast<uint8_t>(merger.ColorMask & 0xFU);
+    if (mask == 0U || !merger.BlendEnable || !blend.Enabled || glyphOutlineActive) {
+        return false;
+    }
+    const bool writesRgb = (mask & 0x7U) != 0U;
+    const bool writesAlpha = (mask & 0x8U) != 0U;
+    const bool rgbIdentity =
+        !writesRgb ||
+        (blend.EquationRgb == E::Add &&
+         PicaBlendFactorIsConstOne(blend.SourceRgb, blend.ConstantColor, mask, false) &&
+         PicaBlendFactorIsConstZero(blend.DestRgb, blend.ConstantColor, mask, false));
+    const bool alphaIdentity =
+        !writesAlpha ||
+        (blend.EquationAlpha == E::Add &&
+         PicaBlendFactorIsConstOne(blend.SourceAlpha, blend.ConstantColor, mask, true) &&
+         PicaBlendFactorIsConstZero(blend.DestAlpha, blend.ConstantColor, mask, true));
+    return rgbIdentity && alphaIdentity;
 }
 
 // ---- synthetic glyph outline (lifted lower-screen captions) -----------------
@@ -2290,6 +2447,74 @@ inline void ReleasePicaGroupBytes(uint64_t& live, uint64_t& owned) noexcept {
            isReplacePresentation && framePostPassActive;
 }
 
+// Preserves pending 3D post-pass state across a host frame boundary when a
+// guest frame's 3D draws landed in host frame N-1 and its HUD draw or display
+// transfer arrives in host frame N. Only re-arms targets whose prior post pass
+// already settled (or that have not seen 3D draws yet).
+[[nodiscard]] constexpr bool ShouldRearmPicaTargetPostPassAtBeginFrame(
+    bool saw3dDrawSinceClear, bool fxaaAppliedSinceClear) noexcept {
+    return !(saw3dDrawSinceClear && !fxaaAppliedSinceClear);
+}
+
+// Before running a HUD-less post pass on a display transfer, reset a pending
+// COW snapshot if it belongs to this exact transfer (so we do not snapshot
+// pre-post pixels into the display image and discard ApplyTargetFxaa via
+// ReuseCapturedDisplay); preserve only snapshots belonging to other transfers.
+[[nodiscard]] constexpr bool ShouldResetPendingSnapshotBeforeNoHudPost(
+    uint64_t snapCompletionId, uint32_t snapOutputAddress,
+    uint64_t transferCompletionId, uint32_t transferOutputAddress) noexcept {
+    return snapCompletionId == transferCompletionId && snapOutputAddress == transferOutputAddress;
+}
+
+// Early-out predicate for BindPicaDepthOnly: requires RT0 color to already be
+// unbound so Maxwell's 2x depth/stencil-only rasterization (rtCount == 0) is
+// never bypassed by a stale color target binding.
+[[nodiscard]] constexpr bool CanSkipBindPicaDepthOnly(
+    bool boundTargetIsNull, bool boundDepthMatches, bool boundDepthIsMsaa,
+    bool wantMsaa) noexcept {
+    return boundTargetIsNull && boundDepthMatches && boundDepthIsMsaa == wantMsaa;
+}
+
+// True when RecordPicaDraw should bind only the depth/stencil attachment
+// (rtCount = 0) instead of pairing RT0 color.
+[[nodiscard]] constexpr bool ShouldBindPicaDepthOnlyForDraw(
+    bool noColorShader, bool hasDepthTarget) noexcept {
+    return noColorShader && hasDepthTarget;
+}
+
+// Per-stage shader rebind plan for RecordPicaDraw: when ShadersValid is already
+// true, only stages whose bound DkShader pointer changed are rebound.
+struct PicaShaderRebindPlan {
+    bool BindVertex = false;
+    bool BindFragment = false;
+};
+
+[[nodiscard]] constexpr PicaShaderRebindPlan PlanPicaShaderRebind(
+    bool shadersValid, const void* boundVertex, const void* boundFragment,
+    const void* nextVertex, const void* nextFragment) noexcept {
+    if (!shadersValid) {
+        return {true, true};
+    }
+    return {boundVertex != nextVertex, boundFragment != nextFragment};
+}
+
+// True when DrawPicaScanout is a plain 1:1 pixel-aligned copy (no post/FXAA/
+// round-mask shader, no crop or sub-pixel source rect, and rotated portrait
+// content dimensions match the landscape viewport 1:1), allowing nearest
+// sampling instead of bilinear filtering with bit-exact output.
+[[nodiscard]] constexpr bool CanUseNearestDirectPicaScanout(
+    bool postShaderEnabled, bool fxaaEnabled, bool roundMask, bool hasCrop,
+    float scanoutSourceWidth, float scanoutSourceHeight,
+    int32_t viewportWidth, int32_t viewportHeight,
+    uint32_t contentWidth, uint32_t contentHeight) noexcept {
+    return !postShaderEnabled && !fxaaEnabled && !roundMask && !hasCrop &&
+           scanoutSourceWidth <= 0.0F && scanoutSourceHeight <= 0.0F &&
+           viewportWidth > 0 && viewportHeight > 0 &&
+           contentWidth > 0U && contentHeight > 0U &&
+           static_cast<uint32_t>(viewportWidth) == contentHeight &&
+           static_cast<uint32_t>(viewportHeight) == contentWidth;
+}
+
 // Dedicated lower-screen target latch: includes both sub-rect transfers out of
 // a 240x400 target (targetHeight > outputHeight) and dedicated 240x320 lower
 // targets (targetHeight == outputHeight <= 320), never latching on primary top.
@@ -3393,7 +3618,7 @@ struct PicaBloomAdaptiveResult {
 // dynamic resolution scale, so sub-native DRS scenes (e.g. 2.75x..3.50x on a
 // 4.50x docked target) never lose edge anti-aliasing or expose raw staircases
 // to AMD CAS sharpening.
-inline constexpr float kPicaDrsCasAttenuationStartScale = 3.75F;
+inline constexpr float kPicaDrsCasAttenuationStartScale = 3.00F;
 inline constexpr float kPicaDrsCasAttenuationFloorScale = 2.00F;
 inline constexpr float kPicaDrsCasMinFactor = 0.35F;
 
@@ -3489,6 +3714,13 @@ static_assert(sizeof(PicaSmaaPassParams) == 64U && sizeof(PicaSmaaPassParams) <=
                                                      bool usePostShader,
                                                      bool hasPostSmaaShader) noexcept {
     return wantSmaa && targetMsaaSamples <= 1U && usePostShader && hasPostSmaaShader;
+}
+
+// True when fused SMAA Pass 1/2 and Bloom Pass 0/1/2 can interleave inside
+// ApplyTargetFxaa to eliminate two DkBarrier_Full pipeline stalls per frame.
+[[nodiscard]] constexpr bool CanInterleaveFusedSmaaAndBloom(bool useFusedSmaaPost,
+                                                            bool needBloomImage) noexcept {
+    return useFusedSmaaPost && needBloomImage;
 }
 
 // Trailing DkBarrier_Full after RenderPicaSmaa is redundant whenever SMAA Pass 3

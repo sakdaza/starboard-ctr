@@ -264,6 +264,7 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     bool ResolvePicaTargetMsaaIfDirty(Deko3d::PicaTarget& target, bool exitMsaa = false, bool fullExtent = false);
     static void FormatDiagnosticSnapshot(void* user, char* outBuf, size_t outBufSize);
     void BindPicaTarget(Deko3d::PicaTarget& target, Deko3d::PicaDepthTarget* depth, bool alphaToCoverage = false);
+    void MaterializePendingPicaDepthClear(Deko3d::PicaDepthTarget& depth, bool wantMsaa);
     void BindPicaDepthOnly(Deko3d::PicaDepthTarget& depth, bool useMsaa = false);
     bool ApplyPendingPicaColorFills(const Deko3d::PicaColorTargetKey& key, Deko3d::PicaTarget& target);
     bool ApplyPendingPicaDepthFills(const Deko3d::PicaDepthTargetKey& key, Deko3d::PicaDepthTarget& depth);
@@ -288,6 +289,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // When fuseWithPost is true, Pass 3 is folded into scanout_post_smaa_fsh.glsl.
     bool RenderPicaSmaa(Deko3d::PicaTarget& target, const Deko3d::PicaScanoutUvParams& uvParams,
                         bool fuseWithPost = false, bool postPassFollows = false);
+    // Interleaved fused SMAA Pass 1/2 + Bloom Pass 0/1/2 (and optional wide
+    // halo passes 3..5) sharing barriers 1 and 2 to save 2 DkBarrier_Full stalls.
+    bool RenderPicaSmaaAndBloomInterleaved(Deko3d::PicaTarget& target, const Deko3d::PicaScanoutUvParams& uvParams,
+                                           Deko3d::PicaBloomPlan* planOut, bool applyGrade);
     // 3D bloom pass (config/post_bloom, independent of config/post_grade):
     // threshold + 1/8 downsample of the source content rect, then a separable
     // Gaussian into mTargets.Bloom(). Returns false if shaders/images missing.

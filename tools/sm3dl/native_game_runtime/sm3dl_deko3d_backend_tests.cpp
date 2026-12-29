@@ -25,6 +25,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <deque>
 #include <map>
@@ -4075,16 +4076,19 @@ void TestDrsMipLodBiasAndFxaaPolicy() {
     casTune.SharpenLimit = 0.10F;
     PicaScanoutPostParams nativeCas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
     ApplyPicaDrsCasAttenuation(nativeCas, 4.50F);
-    PicaScanoutPostParams drs30Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
-    ApplyPicaDrsCasAttenuation(drs30Cas, 3.00F);
+    PicaScanoutPostParams hh30Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
+    ApplyPicaDrsCasAttenuation(hh30Cas, 3.00F);
+    PicaScanoutPostParams drs25Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
+    ApplyPicaDrsCasAttenuation(drs25Cas, 2.50F);
     PicaScanoutPostParams drs20Cas = BuildPicaScanoutPostParams(uv, true, true, false, casTune);
     ApplyPicaDrsCasAttenuation(drs20Cas, 2.00F);
     Require(std::fabs(nativeCas.SharpenStrength - 0.50F) < 1e-6F &&
-                drs30Cas.SharpenStrength < nativeCas.SharpenStrength &&
-                drs20Cas.SharpenStrength < drs30Cas.SharpenStrength &&
+                std::fabs(hh30Cas.SharpenStrength - 0.50F) < 1e-6F &&
+                drs25Cas.SharpenStrength < hh30Cas.SharpenStrength &&
+                drs20Cas.SharpenStrength < drs25Cas.SharpenStrength &&
                 std::fabs(drs20Cas.SharpenStrength - 0.50F * kPicaDrsCasMinFactor) < 1e-5F &&
                 std::fabs(drs20Cas.SharpenLimit - 0.10F * kPicaDrsCasMinFactor) < 1e-5F,
-            "ApplyPicaDrsCasAttenuation smoothly scales down CAS strength and limit under sub-3.75x DRS");
+            "ApplyPicaDrsCasAttenuation keeps 100% CAS at >=3.00x (720p handheld) and scales down under sub-3.00x DRS");
   }
 
   using namespace Sm3dl::Renderer;
@@ -4876,8 +4880,8 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 staticMipOutKey.Mip == PicaMipFilter::Linear && staticMipOutKey.MinLevel == 0U &&
                 staticMipOutKey.MaxLevel == 4U &&
                 staticMipOutKey.DrsLodBiasQuarters == Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters &&
-                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -2,
-            "static 3D ScaleForce mipmapped sampler applies -0.50 (-2 quarters) LOD bias for crisp oblique Mip0");
+                Fast::Deko3d::kScaleForceStaticWorldLodBiasQuarters == -4,
+            "static 3D ScaleForce mipmapped sampler applies -1.00 (-4 quarters) LOD bias for crisp 4x world detail");
     const PicaSamplerKey staticSingleMipOutKey = MakeScaleForceOutputSamplerKey(staticTex, 512U, 512U, 1U, false);
     Require(staticSingleMipOutKey.Mip == PicaMipFilter::None && staticSingleMipOutKey.DrsLodBiasQuarters == 0,
             "single-mip static ScaleForce output sampler keeps neutral 0 LOD bias");
@@ -8975,10 +8979,11 @@ int main() {
           Require(!ClampPicaReplacementFragmentLodBias(lodUbo, 0x2U, outBias) && outBias[1] == -0.102F,
                   "Wave 23 ClampPicaReplacementFragmentLodBias returns false when masked slot is already in [-0.5, 0.0]");
 
-          // (d2) Wave 24C anti-double-stacking: when sampler already carries -0.50F
-          // (-2 quarters on multi-mip world replacements / static ScaleForce),
-          // negative guest bias clamps to 0.0F so combined bias stays >= -0.50F
-          // (never -1.0F), while positive guest bias up to +0.50F stays intact.
+          // (d2) Wave 24C/25B anti-double-stacking + positive-blur prevention:
+          // when sampler already carries -0.50F..-1.00F (-2..-4 quarters),
+          // negative guest bias clamps up to 0.0F (zero Nyquist foliage shimmer)
+          // AND positive guest blur (> 0.0F) clamps down to 0.0F so positive
+          // guest blur never cancels our negative sampler bias on world surfaces.
           {
             std::vector<uint8_t> stackUbo(Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset + 16U, 0U);
             const std::array<float, 4> guestNeg{-0.5F, -0.102F, 0.25F, 0.0F};
@@ -8987,34 +8992,34 @@ int main() {
             std::array<float, 4> clamped{};
             const std::array<int8_t, 3> worldSampler{-2, -2, -2}; // -0.50F on all 3 slots
             Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, worldSampler) &&
-                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.25F && clamped[3] == 0.0F,
-                    "Wave 24C -0.50F world sampler clamps negative guest bias to 0.0F and keeps +0.25F intact");
-            // Positive +0.50F stays intact (combined 0.0F); +1.25F caps to +0.50F (combined 0.0F);
-            // 0.0F needs no change (returns false).
+                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.0F && clamped[3] == 0.0F,
+                    "Wave 25B -0.50F world sampler clamps both negative and positive guest bias to 0.0F");
+            // 0.0F needs no change (returns false); positive +0.50F / +1.25F both clamp to 0.0F.
             const std::array<float, 4> guestPos{0.0F, 0.5F, 1.25F, 0.0F};
             std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestPos.data(),
                         sizeof(guestPos));
-            Require(!ClampPicaReplacementFragmentLodBias(stackUbo, 0x3U, clamped, worldSampler) &&
-                        clamped[0] == 0.0F && clamped[1] == 0.5F,
-                    "Wave 24C -0.50F sampler keeps 0.0F and +0.50F guest bias untouched");
-            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x4U, clamped, worldSampler) &&
-                        clamped[2] == 0.5F,
-                    "Wave 24C -0.50F sampler caps excessive +1.25F guest blur to +0.50F (combined 0.0F)");
-            // -0.25F (-1 quarter) sampler clamps -0.50F -> -0.25F (combined -0.50F), keeps -0.102F.
+            Require(!ClampPicaReplacementFragmentLodBias(stackUbo, 0x1U, clamped, worldSampler) &&
+                        clamped[0] == 0.0F,
+                    "Wave 25B -0.50F sampler keeps 0.0F guest bias untouched");
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x6U, clamped, worldSampler) &&
+                        clamped[1] == 0.0F && clamped[2] == 0.0F,
+                    "Wave 25B -0.50F sampler clamps positive +0.50F and +1.25F guest blur to 0.0F");
+            // -0.25F (-1 quarter) sampler clamps -0.50F -> -0.25F (combined -0.50F), keeps -0.102F,
+            // and clamps +0.25F -> 0.0F.
             const std::array<int8_t, 3> quarterSampler{-1, -1, -3};
             std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, guestNeg.data(),
                         sizeof(guestNeg));
             Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, quarterSampler) &&
-                        clamped[0] == -0.25F && clamped[1] == -0.102F && clamped[2] == 0.25F,
-                    "Wave 24C -0.25F sampler clamps -0.50F -> -0.25F, keeps -0.102F, and -0.75F keeps +0.25F");
-            // -0.75F (-3 quarters) dynamic atlas / font sampler prevents negative stacking below -0.75F.
-            const std::array<float, 4> dynNeg{-0.5F, 0.0F, 0.5F, 0.0F};
-            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, dynNeg.data(),
-                        sizeof(dynNeg));
-            const std::array<int8_t, 3> dynSampler{-3, -3, -3};
-            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, dynSampler) &&
-                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.5F,
-                    "Wave 24C -0.75F sampler clamps negative guest bias to 0.0F without shifting 0.0F or +0.5F");
+                        clamped[0] == -0.25F && clamped[1] == -0.102F && clamped[2] == 0.0F,
+                    "Wave 25B -0.25F sampler clamps -0.50F -> -0.25F, keeps -0.102F, and -0.75F clamps +0.25F -> 0.0F");
+            // -1.00F (-4 quarters) static 4x ScaleForce world sampler clamps both negative & positive guest bias to 0.0F.
+            const std::array<float, 4> sfBias{-0.5F, 0.0F, 0.5F, 0.0F};
+            std::memcpy(stackUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset, sfBias.data(),
+                        sizeof(sfBias));
+            const std::array<int8_t, 3> sfSampler{-4, -4, -4};
+            Require(ClampPicaReplacementFragmentLodBias(stackUbo, 0x7U, clamped, sfSampler) &&
+                        clamped[0] == 0.0F && clamped[1] == 0.0F && clamped[2] == 0.0F,
+                    "Wave 25B -1.00F static world sampler clamps negative and positive guest bias to 0.0F");
           }
           // (d3) Wave 24C config/trace_lighting_frames parser and per-frame line cap.
           {
@@ -9034,7 +9039,7 @@ int main() {
                     "TraceLightingMaxLinesPerFrame balances per-frame lines within 200-line log cap");
           }
 
-          // (e) MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world targets.
+          // (e) MakeScaleForceOutputSamplerKey applies -4 quarters (-1.00) on multi-mip static world targets.
           Fast::Renderer3ds::PicaTextureView floorTex{};
           floorTex.Width = 128U;
           floorTex.Height = 128U;
@@ -9044,11 +9049,11 @@ int main() {
           const auto staticFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false);
           const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
           const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
-          Require(staticFloorKey.DrsLodBiasQuarters == -2 &&
+          Require(staticFloorKey.DrsLodBiasQuarters == -4 &&
                       staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
                       dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       singleMipKey.DrsLodBiasQuarters == 0,
-                  "MakeScaleForceOutputSamplerKey applies -2 quarters (-0.50) on multi-mip static world textures");
+                  "MakeScaleForceOutputSamplerKey applies -4 quarters (-1.00) on multi-mip static world textures");
         }
         // Wave 24: whole-draw provably-alpha-zero TEV analysis, fused SMAA+post
         // specialization permutation selector, and depth-prepass census atomics.
@@ -9420,6 +9425,335 @@ int main() {
             ProgressiveAtlasBand band0{};
             Require(prog.AdvanceBand(101U, band0) && band0.BandIndex == 0U && band0.SrcRect.Y == 0U,
                     "Wave 24B: Band 0 must begin cleanly on Frame 1 after deferred seed");
+          }
+        }
+        // Wave 25A: frame-boundary post-pass preservation, legacy pack VS guard,
+        // depth-only RT binding (rtCount=0), interleaved SMAA+Bloom, constant-blend
+        // no-op/identity ROP folding, 1:1 nearest direct scanout, and per-stage shader rebind.
+        {
+          using namespace Fast::Deko3d;
+          using E = Fast::Renderer3ds::NativeBlendEquation;
+          using F = Fast::Renderer3ds::NativeBlendFactor;
+          using L = Fast::Renderer3ds::PicaLogicOperation;
+
+          // 1. Frame-boundary post-pass re-arm + no-HUD COW snapshot reset/apply gates.
+          static_assert(ShouldRearmPicaTargetPostPassAtBeginFrame(false, false));
+          static_assert(ShouldRearmPicaTargetPostPassAtBeginFrame(false, true));
+          static_assert(ShouldRearmPicaTargetPostPassAtBeginFrame(true, true));
+          static_assert(!ShouldRearmPicaTargetPostPassAtBeginFrame(true, false));
+          Require(ShouldRearmPicaTargetPostPassAtBeginFrame(false, false) &&
+                      ShouldRearmPicaTargetPostPassAtBeginFrame(false, true) &&
+                      ShouldRearmPicaTargetPostPassAtBeginFrame(true, true) &&
+                      !ShouldRearmPicaTargetPostPassAtBeginFrame(true, false),
+                  "Wave 25A: BeginFrame must preserve pending 3D post-pass state across frame boundary");
+
+          static_assert(ShouldResetPendingSnapshotBeforeNoHudPost(42U, 0x18000000U, 42U, 0x18000000U));
+          static_assert(!ShouldResetPendingSnapshotBeforeNoHudPost(41U, 0x18000000U, 42U, 0x18000000U));
+          static_assert(!ShouldResetPendingSnapshotBeforeNoHudPost(42U, 0x18100000U, 42U, 0x18000000U));
+          Require(ShouldResetPendingSnapshotBeforeNoHudPost(99U, 0x18200000U, 99U, 0x18200000U) &&
+                      !ShouldResetPendingSnapshotBeforeNoHudPost(98U, 0x18200000U, 99U, 0x18200000U) &&
+                      !ShouldResetPendingSnapshotBeforeNoHudPost(99U, 0x18280000U, 99U, 0x18200000U),
+                  "Wave 25A: matching pending COW snapshot resets before no-HUD post; mismatched snapshot preserves");
+
+          Require(PicaTransferNeedsNoHudPostPass(true, false, true, false, true, true) &&
+                      !PicaTransferNeedsNoHudPostPass(true, true, true, false, true, true) &&
+                      !PicaTransferNeedsNoHudPostPass(true, false, true, true, true, true) &&
+                      !PicaTransferNeedsNoHudPostPass(false, false, true, false, true, true),
+                  "Wave 25A: COW snapshot no-HUD post pass runs only on unsettled primary top 3D frames");
+
+          // 2. Optional PositionOnly VS ready-only variant guard (protects legacy packs).
+          static_assert(IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectPositionOnly));
+          static_assert(IsOptionalReadyOnlyVertexVariant(
+              ShaderStage::Vertex,
+              static_cast<uint16_t>(kShaderDialectPositionOnly | kShaderDialectCanonicalizeNormquat)));
+          static_assert(!IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, 0U));
+          static_assert(!IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat));
+          static_assert(!IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectBoolSpecialized));
+          static_assert(!IsOptionalReadyOnlyVertexVariant(
+              ShaderStage::Vertex,
+              static_cast<uint16_t>(kShaderDialectPositionOnly | kShaderDialectBoolSpecialized)));
+          static_assert(!IsOptionalReadyOnlyVertexVariant(ShaderStage::Fragment, kShaderDialectPositionOnly));
+          Require(IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectPositionOnly) &&
+                      !IsOptionalReadyOnlyVertexVariant(ShaderStage::Vertex, kShaderDialectCanonicalizeNormquat) &&
+                      !IsOptionalReadyOnlyVertexVariant(
+                          ShaderStage::Vertex,
+                          static_cast<uint16_t>(kShaderDialectPositionOnly | kShaderDialectBoolSpecialized)) &&
+                      !IsOptionalReadyOnlyVertexVariant(ShaderStage::Fragment, kShaderDialectPositionOnly),
+                  "Wave 25A: PositionOnly VS (0x20/0x28) must be ready-only while generic and opt-in bool-spec stay normal");
+
+          // 3. True depth-only RT binding (rtCount = 0) early-out and draw gate.
+          static_assert(CanSkipBindPicaDepthOnly(true, true, false, false));
+          static_assert(CanSkipBindPicaDepthOnly(true, true, true, true));
+          static_assert(!CanSkipBindPicaDepthOnly(false, true, false, false));
+          static_assert(!CanSkipBindPicaDepthOnly(false, true, true, true));
+          static_assert(!CanSkipBindPicaDepthOnly(true, false, false, false));
+          static_assert(!CanSkipBindPicaDepthOnly(true, true, false, true));
+          static_assert(ShouldBindPicaDepthOnlyForDraw(true, true));
+          static_assert(!ShouldBindPicaDepthOnlyForDraw(false, true));
+          static_assert(!ShouldBindPicaDepthOnlyForDraw(true, false));
+          Require(CanSkipBindPicaDepthOnly(true, true, false, false) &&
+                      !CanSkipBindPicaDepthOnly(false, true, false, false) &&
+                      !CanSkipBindPicaDepthOnly(true, true, true, false) &&
+                      ShouldBindPicaDepthOnlyForDraw(true, true) &&
+                      !ShouldBindPicaDepthOnlyForDraw(false, true),
+                  "Wave 25A: BindPicaDepthOnly must never early-out while RT0 color is still bound");
+
+          // 4. Interleaved fused SMAA Pass 1/2 + Bloom Pass 0/1/2 eligibility gate.
+          static_assert(CanInterleaveFusedSmaaAndBloom(true, true));
+          static_assert(!CanInterleaveFusedSmaaAndBloom(true, false));
+          static_assert(!CanInterleaveFusedSmaaAndBloom(false, true));
+          static_assert(!CanInterleaveFusedSmaaAndBloom(false, false));
+          Require(CanInterleaveFusedSmaaAndBloom(true, true) &&
+                      !CanInterleaveFusedSmaaAndBloom(true, false) &&
+                      !CanInterleaveFusedSmaaAndBloom(false, true) &&
+                      !CanInterleaveFusedSmaaAndBloom(false, false),
+                  "Wave 25A: interleaved SMAA+Bloom activates iff both fused SMAA post and bloom image are active");
+
+          // 5. Provable constant-blend no-op whole-draw skip + constant-identity ROP fold.
+          {
+            constexpr float kZero[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+            constexpr float kOne[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+            constexpr float kMixed[4] = {0.0F, 0.5F, 0.0F, 1.0F};
+            const float kNan[4] = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F, 0.0F};
+            const float kInf[4] = {0.0F, 0.0F, 0.0F, std::numeric_limits<float>::infinity()};
+
+            static_assert(PicaBlendFactorIsConstZero(F::Zero, kOne, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstZero(F::ConstantAlpha, kZero, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstZero(F::OneMinusConstantAlpha, kOne, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstZero(F::ConstantColor, kZero, 0x7U, false));
+            static_assert(PicaBlendFactorIsConstZero(F::ConstantColor, kMixed, 0x5U, false));
+            static_assert(!PicaBlendFactorIsConstZero(F::ConstantColor, kMixed, 0x7U, false));
+            static_assert(!PicaBlendFactorIsConstZero(F::ConstantColor, kMixed, 0xFU, true));
+            static_assert(PicaBlendFactorIsConstZero(F::OneMinusConstantColor, kMixed, 0xFU, true));
+            static_assert(PicaBlendFactorIsConstOne(F::One, kZero, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstOne(F::ConstantAlpha, kOne, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstOne(F::OneMinusConstantAlpha, kZero, 0xFU, false));
+            static_assert(PicaBlendFactorIsConstOne(F::ConstantColor, kOne, 0x7U, false));
+            static_assert(PicaBlendFactorIsConstOne(F::ConstantColor, kMixed, 0xFU, true));
+            static_assert(!PicaBlendFactorIsConstOne(F::ConstantColor, kMixed, 0x7U, false));
+            static_assert(!PicaBlendFactorIsConstZero(F::SourceAlpha, kZero, 0xFU, false));
+            static_assert(!PicaBlendFactorIsConstOne(F::SourceAlpha, kOne, 0xFU, false));
+
+            Require(!PicaBlendFactorIsConstZero(F::ConstantColor, kNan, 0x7U, false) &&
+                        !PicaBlendFactorIsConstZero(F::ConstantAlpha, kInf, 0xFU, false) &&
+                        !PicaBlendFactorIsConstOne(F::ConstantColor, kNan, 0x7U, false) &&
+                        !PicaBlendFactorIsConstOne(F::ConstantAlpha, kInf, 0xFU, false),
+                    "Wave 25A: non-finite constant blend values must conservatively return false");
+
+            // Constant-blend no-op: constA = 0.0 -> src*0 + dst*1 == dst.
+            Fast::Renderer3ds::NativeBlendState constFade{};
+            constFade.Enabled = true;
+            constFade.EquationRgb = E::Add;
+            constFade.EquationAlpha = E::Add;
+            constFade.SourceRgb = F::ConstantAlpha;
+            constFade.DestRgb = F::OneMinusConstantAlpha;
+            constFade.SourceAlpha = F::ConstantColor;
+            constFade.DestAlpha = F::OneMinusConstantColor;
+            constFade.ConstantColor[0] = 0.5F;
+            constFade.ConstantColor[1] = 0.25F;
+            constFade.ConstantColor[2] = 0.75F;
+            constFade.ConstantColor[3] = 0.0F;
+            const PicaOutputMergerPlan fadeMerger = PlanPicaOutputMerger(constFade, L::Copy, 0xFU);
+            Require(fadeMerger.BlendEnable && fadeMerger.UsesConstantColor,
+                    "Wave 25A: PlanPicaOutputMerger keeps ConstantColor flag intact");
+            Require(IsPicaDrawProvablyConstantBlendNoOp(fadeMerger, constFade, false, false, 0U, false),
+                    "Wave 25A: ConstantAlpha(0)/OneMinusConstantAlpha(1) + Alpha ConstantColor([3]==0) skips whole draw");
+            Require(!IsPicaDrawProvablyConstantBlendNoOp(fadeMerger, constFade, true, false, 0U, false) &&
+                        !IsPicaDrawProvablyConstantBlendNoOp(fadeMerger, constFade, false, true, 0U, false) &&
+                        !IsPicaDrawProvablyConstantBlendNoOp(fadeMerger, constFade, false, false, 3U, false) &&
+                        !IsPicaDrawProvablyConstantBlendNoOp(fadeMerger, constFade, false, false, 0U, true),
+                    "Wave 25A: depth write, stencil write, frag op mode, or bottom scrim must block constant-blend no-op skip");
+            Fast::Renderer3ds::NativeBlendState badEq = constFade;
+            badEq.EquationRgb = E::Subtract;
+            Require(!IsPicaDrawProvablyConstantBlendNoOp(PlanPicaOutputMerger(badEq, L::Copy, 0xFU),
+                                                         badEq, false, false, 0U, false),
+                    "Wave 25A: non-Add equation must not be treated as constant-blend no-op");
+            // Alpha masked off (0x7) ignores non-constant alpha factors.
+            Fast::Renderer3ds::NativeBlendState rgbOnlyNoOp = constFade;
+            rgbOnlyNoOp.SourceAlpha = F::SourceAlpha;
+            rgbOnlyNoOp.DestAlpha = F::Zero;
+            Require(!IsPicaDrawProvablyConstantBlendNoOp(PlanPicaOutputMerger(rgbOnlyNoOp, L::Copy, 0xFU),
+                                                         rgbOnlyNoOp, false, false, 0U, false) &&
+                        IsPicaDrawProvablyConstantBlendNoOp(PlanPicaOutputMerger(rgbOnlyNoOp, L::Copy, 0x7U),
+                                                            rgbOnlyNoOp, false, false, 0U, false),
+                    "Wave 25A: constant-blend no-op checks only channels enabled in ColorMask");
+
+            // Constant-identity blend fold: constA = 1.0 -> src*1 + dst*0 == src.
+            constFade.ConstantColor[3] = 1.0F;
+            const PicaOutputMergerPlan idMerger = PlanPicaOutputMerger(constFade, L::Copy, 0xFU);
+            Require(IsPicaDrawProvablyConstantBlendIdentity(idMerger, constFade, false) &&
+                        !IsPicaDrawProvablyConstantBlendIdentity(idMerger, constFade, true),
+                    "Wave 25A: constant-identity blend folds when glyphOutline is inactive and blocks when active");
+            // Non-exact constant (0.99F) must not fold.
+            constFade.ConstantColor[3] = 0.99F;
+            Require(!IsPicaDrawProvablyConstantBlendIdentity(idMerger, constFade, false) &&
+                        !IsPicaDrawProvablyConstantBlendNoOp(idMerger, constFade, false, false, 0U, false),
+                    "Wave 25A: fractional ConstantColor must neither skip nor fold");
+            // Partial RGB mask (0x7) with One/Zero RGB and SourceAlpha/OneMinusSourceAlpha Alpha folds to identity.
+            Fast::Renderer3ds::NativeBlendState rgbIdentityBlend{};
+            rgbIdentityBlend.Enabled = true;
+            rgbIdentityBlend.EquationRgb = E::Add;
+            rgbIdentityBlend.EquationAlpha = E::Add;
+            rgbIdentityBlend.SourceRgb = F::One;
+            rgbIdentityBlend.DestRgb = F::Zero;
+            rgbIdentityBlend.SourceAlpha = F::SourceAlpha;
+            rgbIdentityBlend.DestAlpha = F::OneMinusSourceAlpha;
+            Require(IsPicaDrawProvablyConstantBlendIdentity(
+                        PlanPicaOutputMerger(rgbIdentityBlend, L::Copy, 0x7U), rgbIdentityBlend, false) &&
+                        !IsPicaDrawProvablyConstantBlendIdentity(
+                            PlanPicaOutputMerger(rgbIdentityBlend, L::Copy, 0xFU), rgbIdentityBlend, false),
+                    "Wave 25A: RGB-only One/Zero blend with masked alpha folds to ROP identity");
+          }
+
+          // 6. 1:1 nearest-sampler direct scanout + per-stage dkCmdBufBindShaders split.
+          static_assert(CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 1280, 720, 720U, 1280U));
+          static_assert(!CanUseNearestDirectPicaScanout(true, false, false, false, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, true, false, false, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, true, false, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, false, true, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, false, false, 240.0F, 0.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 400.0F, 1920, 1080, 1080U, 1920U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 1920, 1080, 720U, 1280U));
+          static_assert(!CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 1920, 1080, 1920U, 1080U));
+          Require(CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 1920, 1080, 1080U, 1920U) &&
+                      !CanUseNearestDirectPicaScanout(false, false, false, false,
+                                                      std::numeric_limits<float>::quiet_NaN(), 0.0F,
+                                                      1920, 1080, 1080U, 1920U) &&
+                      !CanUseNearestDirectPicaScanout(false, false, false, false, 0.0F, 0.0F, 0, 1080, 1080U, 0U),
+                  "Wave 25A: nearest direct scanout triggers only on plain 1:1 rotated pixel-aligned copies");
+
+          {
+            const int vsA = 1;
+            const int vsB = 2;
+            const int fsA = 3;
+            const int fsB = 4;
+            const auto cold = PlanPicaShaderRebind(false, &vsA, &fsA, &vsA, &fsA);
+            const auto same = PlanPicaShaderRebind(true, &vsA, &fsA, &vsA, &fsA);
+            const auto vsOnly = PlanPicaShaderRebind(true, &vsA, &fsA, &vsB, &fsA);
+            const auto fsOnly = PlanPicaShaderRebind(true, &vsA, &fsA, &vsA, &fsB);
+            const auto both = PlanPicaShaderRebind(true, &vsA, &fsA, &vsB, &fsB);
+            Require(cold.BindVertex && cold.BindFragment &&
+                        !same.BindVertex && !same.BindFragment &&
+                        vsOnly.BindVertex && !vsOnly.BindFragment &&
+                        !fsOnly.BindVertex && fsOnly.BindFragment &&
+                        both.BindVertex && both.BindFragment,
+                    "Wave 25A: PlanPicaShaderRebind must only rebind changed shader stages once ShadersValid is true");
+          }
+
+          // Wave 25B: 3-bit replLodKey packing (0..4 quarters), native multi-mip
+          // bump-map Linear mip + -0.50 LOD bias + L1 key isolation, compact UBO
+          // clamped-LOD packing, and static 4x ScaleForce native-source mip seeding.
+          {
+            using Fast::Deko3d::kPicaNativeBumpMapMipLodBiasQuarters;
+            using Fast::Deko3d::MakePicaNativeSamplerKey;
+            using Fast::Deko3d::MakePicaTextureKey;
+            using Fast::Deko3d::PackCompactPicaFragmentUniforms;
+            using Fast::Deko3d::PackPicaReplacementLodKey;
+            using Fast::Deko3d::PackPicaTextureKeyMode;
+            using Fast::Deko3d::PicaMipFilter;
+            using Fast::Deko3d::PlanScaleForceStaticMipStep;
+            using Fast::Deko3d::ScaleForceMipSource;
+
+            // 1) PackPicaReplacementLodKey uses 3 bits/slot (0..4) without saturating -4 to -3 or colliding with bit 12.
+            const uint16_t kSlot0_q3 = PackPicaReplacementLodKey(0x1U, {-3, 0, 0});
+            const uint16_t kSlot0_q4 = PackPicaReplacementLodKey(0x1U, {-4, 0, 0});
+            const uint16_t kSlot1_q4 = PackPicaReplacementLodKey(0x2U, {0, -4, 0});
+            const uint16_t kSlot2_q3 = PackPicaReplacementLodKey(0x4U, {0, 0, -3});
+            const uint16_t kSlot2_q4 = PackPicaReplacementLodKey(0x4U, {0, 0, -4});
+            const uint16_t kAll_q4 = PackPicaReplacementLodKey(0x7U, {-4, -4, -4});
+            Require(kSlot0_q3 != kSlot0_q4 && kSlot2_q3 != kSlot2_q4 && kSlot0_q4 != kSlot1_q4 &&
+                        kAll_q4 < 4096U && (kAll_q4 & 0x7U) == 0x7U &&
+                        ((kAll_q4 >> 3U) & 0x7U) == 4U && ((kAll_q4 >> 6U) & 0x7U) == 4U &&
+                        ((kAll_q4 >> 9U) & 0x7U) == 4U,
+                    "Wave 25B: PackPicaReplacementLodKey encodes 0..4 quarters across 3 slots inside 12 bits");
+            Require(PackPicaReplacementLodKey(0x1U, {-4, -4, -4}) == kSlot0_q4 &&
+                        PackPicaReplacementLodKey(0x0U, {-4, -4, -4}) == 0U,
+                    "Wave 25B: PackPicaReplacementLodKey ignores unmasked texture slots");
+
+            // 2) Native multi-mip bump/normal maps promote Nearest -> Linear mip & -2 quarters (-0.50F),
+            //    and PackPicaTextureKeyMode isolates bump vs non-bump entries in mTextureL1.
+            Fast::Renderer3ds::PicaTextureView bumpTex{};
+            bumpTex.Width = 128U;
+            bumpTex.Height = 128U;
+            bumpTex.NativeFormat = 12U;
+            bumpTex.MinLinear = true;
+            bumpTex.MagLinear = true;
+            bumpTex.MipLinear = false; // Nearest mip authored by game
+            bumpTex.MaxMipLevel = 3U;
+            const auto bumpMultiKey = MakePicaNativeSamplerKey(bumpTex, 4U, /*isBumpMap=*/true);
+            const auto nonBumpMultiKey = MakePicaNativeSamplerKey(bumpTex, 4U, /*isBumpMap=*/false);
+            const auto bumpSingleKey = MakePicaNativeSamplerKey(bumpTex, 1U, /*isBumpMap=*/true);
+            Require(bumpMultiKey.Mip == PicaMipFilter::Linear &&
+                        bumpMultiKey.DrsLodBiasQuarters == kPicaNativeBumpMapMipLodBiasQuarters &&
+                        kPicaNativeBumpMapMipLodBiasQuarters == -2 &&
+                        nonBumpMultiKey.Mip == PicaMipFilter::Nearest &&
+                        nonBumpMultiKey.DrsLodBiasQuarters == 0 &&
+                        bumpSingleKey.Mip == PicaMipFilter::None &&
+                        bumpSingleKey.DrsLodBiasQuarters == 0,
+                    "Wave 25B: MakePicaNativeSamplerKey promotes multi-mip linear bump maps to trilinear + -0.50 bias");
+            Fast::Renderer3ds::PicaTextureView pointBump = bumpTex;
+            pointBump.MinLinear = false;
+            const auto pointBumpKey = MakePicaNativeSamplerKey(pointBump, 4U, /*isBumpMap=*/true);
+            Require(pointBumpKey.Mip == PicaMipFilter::Nearest &&
+                        pointBumpKey.DrsLodBiasQuarters == kPicaNativeBumpMapMipLodBiasQuarters,
+                    "Wave 25B: point-filtered multi-mip bump map keeps Nearest mip while applying -0.50 bias");
+            const auto l1NonBump = MakePicaTextureKey(bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, 0, false, false));
+            const auto l1Bump = MakePicaTextureKey(bumpTex, 0x55AAULL, PackPicaTextureKeyMode(0U, 0, false, true));
+            Require(!(l1NonBump == l1Bump) &&
+                        (PackPicaTextureKeyMode(0U, 0, false, true) & 0x20U) != 0U &&
+                        (PackPicaTextureKeyMode(0U, 0, false, false) & 0x20U) == 0U,
+                    "Wave 25B: PackPicaTextureKeyMode prevents bump vs non-bump L1 aliasing");
+
+            // 3) PackCompactPicaFragmentUniforms applies clampedLodBias even on partial tail copies (>144 B).
+            std::vector<uint8_t> legacyUbo(Fast::Sm3dl::kPicaPackedFragmentLegacyUniformSize, 0x33U);
+            const std::array<float, 4> rawBias{1.5F, 0.75F, -0.5F, 0.0F};
+            const std::array<float, 4> clampedBias{0.0F, 0.0F, 0.0F, 0.0F};
+            std::memcpy(legacyUbo.data() + Fast::Sm3dl::kPicaPackedFragmentTextureLodBiasOffset,
+                        rawBias.data(), sizeof(rawBias));
+            std::array<uint8_t, Fast::Sm3dl::kPicaPackedFragmentCompactUniformSize> packedBuf{};
+            const size_t n160 = PackCompactPicaFragmentUniforms(
+                legacyUbo, packedBuf.data(), Fast::Sm3dl::kPicaPackedFragmentCompactBaseUniformSize, &clampedBias);
+            std::array<float, 4> readBack{};
+            std::memcpy(readBack.data(), packedBuf.data() + Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+                        sizeof(readBack));
+            Require(n160 == 160U && packedBuf[0] == 0x33U && packedBuf[143] == 0x33U &&
+                        readBack[0] == 0.0F && readBack[1] == 0.0F && readBack[2] == 0.0F,
+                    "Wave 25B: PackCompactPicaFragmentUniforms writes clamped LOD bias at compact offset 144");
+            packedBuf.fill(0xAAU);
+            const size_t n148 = PackCompactPicaFragmentUniforms(
+                legacyUbo, packedBuf.data(), Fast::Sm3dl::kPicaPackedFragmentCompactPrefixBytes + 4U, &clampedBias);
+            float partialLane0 = 9.0F;
+            std::memcpy(&partialLane0, packedBuf.data() + Fast::Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+                        sizeof(partialLane0));
+            Require(n148 == 148U && partialLane0 == 0.0F,
+                    "Wave 25B: PackCompactPicaFragmentUniforms clamps partial tail copies above prefix cleanly");
+
+            // 4) PlanScaleForceStaticMipStep seeds 4x Mip 2 from native Mip 0 and Mip 3+ from native Mip (lv - 2),
+            //    falling back cleanly to linear downsample when native mips run out or scale != 4x.
+            const auto sMip1 = PlanScaleForceStaticMipStep(1U, 128U, 128U, 4U, 512U, 512U, true);
+            const auto sMip2 = PlanScaleForceStaticMipStep(2U, 128U, 128U, 4U, 512U, 512U, true);
+            const auto sMip3 = PlanScaleForceStaticMipStep(3U, 128U, 128U, 4U, 512U, 512U, true);
+            const auto sMip5 = PlanScaleForceStaticMipStep(5U, 128U, 128U, 4U, 512U, 512U, true);
+            const auto sMip6 = PlanScaleForceStaticMipStep(6U, 128U, 128U, 4U, 512U, 512U, true);
+            const auto sSingleSrcMip2 = PlanScaleForceStaticMipStep(2U, 128U, 128U, 1U, 512U, 512U, true);
+            const auto sSingleSrcMip3 = PlanScaleForceStaticMipStep(3U, 128U, 128U, 1U, 512U, 512U, true);
+            const auto s2xMip2 = PlanScaleForceStaticMipStep(2U, 128U, 128U, 4U, 256U, 256U, true);
+            const auto sNoSrcMip2 = PlanScaleForceStaticMipStep(2U, 128U, 128U, 4U, 512U, 512U, false);
+            Require(sMip1.Source == ScaleForceMipSource::DownsamplePrevMip && sMip1.Width == 256U && sMip1.Height == 256U &&
+                        sMip2.Source == ScaleForceMipSource::CopyNativeSourceMip && sMip2.SourceMipLevel == 0U &&
+                        sMip2.Width == 128U && sMip2.Height == 128U &&
+                        sMip3.Source == ScaleForceMipSource::CopyNativeSourceMip && sMip3.SourceMipLevel == 1U &&
+                        sMip3.Width == 64U && sMip3.Height == 64U &&
+                        sMip5.Source == ScaleForceMipSource::CopyNativeSourceMip && sMip5.SourceMipLevel == 3U &&
+                        sMip5.Width == 16U && sMip5.Height == 16U &&
+                        sMip6.Source == ScaleForceMipSource::DownsamplePrevMip && sMip6.SourceMipLevel == 5U &&
+                        sMip6.Width == 8U && sMip6.Height == 8U &&
+                        sSingleSrcMip2.Source == ScaleForceMipSource::CopyNativeSourceMip && sSingleSrcMip2.SourceMipLevel == 0U &&
+                        sSingleSrcMip3.Source == ScaleForceMipSource::DownsamplePrevMip &&
+                        s2xMip2.Source == ScaleForceMipSource::DownsamplePrevMip &&
+                        sNoSrcMip2.Source == ScaleForceMipSource::DownsamplePrevMip,
+                    "Wave 25B: PlanScaleForceStaticMipStep seeds 4x Mip 2..N from native Mip (lv-2) and falls back cleanly");
           }
         }
       }

@@ -4,8 +4,9 @@
 // Output (RG8_Unorm):
 //   .r = horizontal edge along the top border of pixel p (between y-1 and y)
 //   .g = vertical edge along the left border of pixel p (between x-1 and x)
-// All UV taps strictly clamp inside [pica_offset.zw, pica_clamp.xy] so DRS
-// active sub-rect borders never bleed from unrendered padding.
+// All texelFetch coordinates strictly clamp inside [ivec2(0), maxCoord] so DRS
+// active sub-rect borders never bleed from unrendered padding (7 single-texel
+// TLD loads instead of 7x4 bilinear footprint reads).
 // uam safety invariants: zero early return statements inside main(), 0 B scratch.
 layout(binding = 0) uniform sampler2D pica_color;
 layout(std140, binding = 0) uniform SmaaParams {
@@ -26,15 +27,11 @@ float EdgeMetric(vec3 a, vec3 b) {
 
 void main() {
     ivec2 maxCoord = ivec2(pica_smaa.xy);
-    ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
-    vec2 rcp = pica_clamp.zw;
-    vec2 uvMin = pica_offset.zw;
-    vec2 uvMax = pica_clamp.xy;
-    vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * rcp, uvMin, uvMax);
+    ivec2 p = clamp(ivec2(gl_FragCoord.xy), ivec2(0), maxCoord);
 
-    vec3 cM = texture(pica_color, baseUv).rgb;
-    vec3 cL = texture(pica_color, vec2(max(baseUv.x - rcp.x, uvMin.x), baseUv.y)).rgb;
-    vec3 cT = texture(pica_color, vec2(baseUv.x, max(baseUv.y - rcp.y, uvMin.y))).rgb;
+    vec3 cM = texelFetch(pica_color, p, 0).rgb;
+    vec3 cL = texelFetch(pica_color, ivec2(max(p.x - 1, 0), p.y), 0).rgb;
+    vec3 cT = texelFetch(pica_color, ivec2(p.x, max(p.y - 1, 0)), 0).rgb;
 
     float dL = EdgeMetric(cM, cL);
     float dT = EdgeMetric(cM, cT);
@@ -43,10 +40,10 @@ void main() {
     float edgeH = 0.0;
     float edgeV = 0.0;
     if (max(dL, dT) >= thresh) {
-        vec3 cR = texture(pica_color, vec2(min(baseUv.x + rcp.x, uvMax.x), baseUv.y)).rgb;
-        vec3 cB = texture(pica_color, vec2(baseUv.x, min(baseUv.y + rcp.y, uvMax.y))).rgb;
-        vec3 cL2 = texture(pica_color, vec2(max(baseUv.x - 2.0 * rcp.x, uvMin.x), baseUv.y)).rgb;
-        vec3 cT2 = texture(pica_color, vec2(baseUv.x, max(baseUv.y - 2.0 * rcp.y, uvMin.y))).rgb;
+        vec3 cR = texelFetch(pica_color, ivec2(min(p.x + 1, maxCoord.x), p.y), 0).rgb;
+        vec3 cB = texelFetch(pica_color, ivec2(p.x, min(p.y + 1, maxCoord.y)), 0).rgb;
+        vec3 cL2 = texelFetch(pica_color, ivec2(max(p.x - 2, 0), p.y), 0).rgb;
+        vec3 cT2 = texelFetch(pica_color, ivec2(p.x, max(p.y - 2, 0)), 0).rgb;
 
         float dR = EdgeMetric(cM, cR);
         float dB = EdgeMetric(cM, cB);

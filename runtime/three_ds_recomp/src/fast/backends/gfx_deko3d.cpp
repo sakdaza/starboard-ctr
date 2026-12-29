@@ -502,14 +502,16 @@ void GfxRenderingAPIDeko3d::EnsureFrame() {
             mTargets.PrewarmOnePostImage(wantFxaaAlt, wantBloom, wantAo);
         }
         // The 3D-only post pass (FXAA / remaster grade) is armed per target by
-        // its first 3D draw and spent by its first HUD draw. A colour clear or
-        // fill used to be the only reset, so titles that never clear their
-        // top-screen colour target (titles that cover it with full-screen
-        // background layers every frame) got the pass on their first frame
-        // only. Re-arm every target at the start of each frame (a no-op for
-        // titles that clear their colour target each frame).
+        // its first 3D draw and spent by its first HUD draw. Re-arm targets
+        // whose previous post pass already settled (or that have not drawn 3D
+        // yet), while preserving pending post-pass state when a guest frame's
+        // 3D draws landed in Host Frame N-1 and its transfer/HUD arrives in
+        // Host Frame N.
         mTargets.ForEach([](const Deko3d::PicaColorTargetKey&, Deko3d::PicaTarget& target) {
-            Deko3d::RearmPicaTargetPostPass(target);
+            if (Deko3d::ShouldRearmPicaTargetPostPassAtBeginFrame(target.Saw3dDrawSinceClear,
+                                                                 target.FxaaAppliedSinceClear)) {
+                Deko3d::RearmPicaTargetPostPass(target);
+            }
         });
         CollectUiRetired();
         DrainCompletedPendingStages();
@@ -966,8 +968,10 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                 }
                 return {};
             }
+            const bool optionalReadyOnly = Deko3d::IsOptionalReadyOnlyVertexVariant(stage, dialectFlags);
             uint64_t fallbackKey = 0U;
             size_t fallbackUsedBytes = static_cast<size_t>(-1);
+            std::string translatedFallback;
             if (stage == Deko3d::ShaderStage::Vertex) {
                 const uint64_t primaryKey = Deko3d::ShaderTextKey(stage, translated);
                 if (!mShaders.HasReadyKey(stage, primaryKey)) {
@@ -978,7 +982,6 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                                                 ? static_cast<size_t>(prewarmedFallbackUsed)
                                                 : static_cast<size_t>(-1);
                     } else if (!fallbackCanonical.empty()) {
-                        std::string translatedFallback;
                         std::string fallbackError;
                         if (Renderer3ds::TranslatePicaShaderToOpenGl43(fallbackCanonical, translatedFallback,
                                                                        &fallbackError)) {
@@ -996,11 +999,28 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
             const uint64_t failuresBefore = beforeStats.CompileFailures;
             bool pending = false;
             bool usedFallback = false;
+            bool resolvedFromOptionalFallback = false;
             uint64_t key = 0;
-            const DkShader* shader = fallbackKey != 0U
-                                         ? mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending,
-                                                                     &key, waitLimitNs, &usedFallback)
-                                         : mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
+            const DkShader* shader = nullptr;
+            if (optionalReadyOnly) {
+                shader = mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending, &key, waitLimitNs,
+                                                   &usedFallback, /*allowCompile=*/false);
+                if (shader == nullptr && !translatedFallback.empty()) {
+                    // Neither the optional optimization variant nor its generic
+                    // fallback is ready (e.g. no shader pack installed): resolve
+                    // only the generic fallback so we never compile the optional
+                    // variant.
+                    fallbackUsedBytes = PicaGlUniformTrim::VertexUsedBytes(translatedFallback);
+                    shader = mShaders.Find(stage, translatedFallback, block, &pending, &key, waitLimitNs);
+                    usedFallback = true;
+                }
+                resolvedFromOptionalFallback = usedFallback;
+            } else {
+                shader = fallbackKey != 0U
+                             ? mShaders.FindWithFallback(stage, translated, fallbackKey, block, &pending, &key,
+                                                         waitLimitNs, &usedFallback, /*allowCompile=*/true)
+                             : mShaders.Find(stage, translated, block, &pending, &key, waitLimitNs);
+            }
             const auto& afterStats = mShaders.Stats();
             const bool triggeredUam =
                 pending || afterStats.Compiled != compiledBefore || afterStats.CompileFailures != failuresBefore;
@@ -1032,7 +1052,7 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                     : ((canonicalStageFlags & Deko3d::kShaderStageFlagCompactFragmentUbo) != 0U
                            ? PicaGlUniformTrim::FragmentUsedBytesCompact(translated)
                            : PicaGlUniformTrim::FragmentUsedBytes(translated));
-            if (key != 0U && ((shader != nullptr && !usedFallback) || pending)) {
+            if (key != 0U && !resolvedFromOptionalFallback && ((shader != nullptr && !usedFallback) || pending)) {
                 if (canonicalMetaHash != 0U && identity.Size <= UINT32_MAX) {
                     mShaders.RecordStageMeta(stage, canonicalMetaHash, static_cast<uint32_t>(identity.Size), key,
                                              usedBytes);
@@ -1043,6 +1063,10 @@ Deko3d::PicaStageEntry<DkShader> GfxRenderingAPIDeko3d::ResolvePicaStage(
                 }
             }
             if (pending) {
+                if (resolvedFromOptionalFallback) {
+                    pendingInfo = {key, fallbackUsedBytes, nullptr, static_cast<size_t>(-1), 0U, 0U};
+                    return {nullptr, fallbackUsedBytes, true, 0U};
+                }
                 pendingInfo = {key, usedBytes, usedFallback ? shader : nullptr,
                                usedFallback ? fallbackUsedBytes : static_cast<size_t>(-1),
                                canonicalStageFlags, 0U};

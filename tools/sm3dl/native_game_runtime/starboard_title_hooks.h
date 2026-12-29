@@ -530,12 +530,11 @@ struct TitleHooks {
     // hardware 2DMS -> 2D depth resolve; config/deko3d_msaa overrides at runtime.
     uint8_t DefaultDeko3dMsaa = 0U;
     // Enable runtime PICA vertex-shader boolean specialization
-    // (kShaderDialectBoolSpecialized, 0x40). True by default so existing 3D
-    // titles keep current behavior; titles whose precompiled shader pack
-    // already covers generic vertex shaders can set this to false to avoid live
-    // runtime UAM compiles and allocator-lock hitches (config/vs_bool_spec
-    // overrides at runtime).
-    bool EnableRuntimeVertexBoolSpec = true;
+    // (kShaderDialectBoolSpecialized, 0x40). False by default so precompiled
+    // generic vertex-shader packs run with zero live UAM compiles or
+    // allocator-lock hitches; titles or users can opt in via
+    // EnableRuntimeVertexBoolSpec = true or config/vs_bool_spec=1.
+    bool EnableRuntimeVertexBoolSpec = false;
 };
 
 namespace detail {

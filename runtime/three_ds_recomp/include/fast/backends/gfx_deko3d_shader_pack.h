@@ -480,6 +480,18 @@ inline constexpr uint16_t kShaderDialectPositionOnly = 1U << 5U;
 inline constexpr uint16_t kShaderDialectBoolSpecialized = 1U << 6U;
 inline constexpr uint16_t kShaderDialectFastMathV10 = 1U << 7U;
 
+// Optional optimization vertex-shader variants (PositionOnly, 0x20/0x28, added
+// in shader-pack recipe 10) must only be used when already ready in the shader
+// pack or compiled disk cache. On legacy recipe 2..9 packs where they are
+// absent, fall back immediately to the precompiled generic vertex shader
+// without queueing a live UAM compile.
+[[nodiscard]] constexpr bool IsOptionalReadyOnlyVertexVariant(ShaderStage stage,
+                                                              uint16_t dialectFlags) noexcept {
+    return stage == ShaderStage::Vertex &&
+           (dialectFlags & kShaderDialectPositionOnly) != 0U &&
+           (dialectFlags & kShaderDialectBoolSpecialized) == 0U;
+}
+
 inline constexpr uint8_t kShaderStageFlagNoDiscard = 1U << 0U;
 inline constexpr uint8_t kShaderStageFlagNoFragDepth = 1U << 1U;
 inline constexpr uint8_t kShaderStageFlagNoImageStore = 1U << 2U;

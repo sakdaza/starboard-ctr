@@ -81,7 +81,7 @@ struct PicaSamplerKey {
     int16_t LodBiasRaw = 0; // 1/256 units, as the GL backend's GL_TEXTURE_LOD_BIAS
     uint8_t MinLevel = 0;   // GL_TEXTURE_BASE_LEVEL
     uint8_t MaxLevel = 0;   // GL_TEXTURE_MAX_LEVEL (clamped to the uploaded chain)
-    int8_t DrsLodBiasQuarters = 0; // [-3..0]: -0.25 mip steps applied when DRS dips below native
+    int8_t DrsLodBiasQuarters = 0; // [-4..0]: -0.25 mip steps applied to multi-mip replacements / ScaleForce / bump maps
     uint32_t BorderColor = 0; // packed RGBA8 when WrapS/WrapT == ClampToBorder, else 0
 
     bool operator==(const PicaSamplerKey&) const = default;
@@ -115,13 +115,16 @@ inline constexpr float kPicaDrsMaxAnisotropy = 4.0F;
     return 0;
 }
 
-// Packs the 2-bit upscale mode (0..3) and 2-bit DRS LOD bias magnitude (0..3)
+// Packs the 2-bit upscale mode (0..3), 2-bit DRS LOD bias magnitude (0..3),
+// smooth-2D-artwork flag (bit 4), and native multi-mip bump-map flag (bit 5)
 // into PicaTextureKey::UpscaleMode without growing the 32-byte L1 key.
 [[nodiscard]] constexpr uint8_t PackPicaTextureKeyMode(uint8_t upscaleMode, int8_t drsLodBiasQuarters,
-                                                       bool smooth2dArtwork = false) noexcept {
+                                                       bool smooth2dArtwork = false,
+                                                       bool bumpMapMipBoost = false) noexcept {
     const int clamped = std::clamp<int>(drsLodBiasQuarters, static_cast<int>(kPicaMinDrsLodBiasQuarters), 0);
     const uint8_t biasCode = static_cast<uint8_t>(-clamped) & 0x3U;
-    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U));
+    return static_cast<uint8_t>((upscaleMode & 0x3U) | (biasCode << 2U) | (smooth2dArtwork ? 0x10U : 0U) |
+                                (bumpMapMipBoost ? 0x20U : 0U));
 }
 
 // Hardware anisotropic filtering (config/deko3d_aniso: "0" off, "2"/"4"/"8"/
@@ -187,6 +190,25 @@ inline constexpr float kPicaDefaultMaxAnisotropy = 8.0F;
     return key;
 }
 
+// Moderate negative LOD bias (-0.50 = -2 quarters) for native multi-mip
+// bump/normal maps so oblique 3D surfaces keep crisp normal detail instead of
+// snapping early into flattened lower mips.
+inline constexpr int8_t kPicaNativeBumpMapMipLodBiasQuarters = -2;
+
+[[nodiscard]] constexpr PicaSamplerKey MakePicaNativeSamplerKey(const Renderer3ds::PicaTextureView& texture,
+                                                                uint32_t mipLevels,
+                                                                bool isBumpMap = false) noexcept {
+    PicaSamplerKey key = MakePicaSamplerKey(texture, mipLevels);
+    if (isBumpMap && mipLevels > 1U) {
+        if (key.MinLinear && key.MagLinear) {
+            key.Mip = PicaMipFilter::Linear;
+        }
+        key.DrsLodBiasQuarters =
+            std::min<int8_t>(key.DrsLodBiasQuarters, kPicaNativeBumpMapMipLodBiasQuarters);
+    }
+    return key;
+}
+
 // PICA alpha / luminance-alpha formats commonly used for font and UI atlases:
 // 5 = LA8, 8 = A8, 9 = LA4, 11 = A4.
 [[nodiscard]] constexpr bool IsPicaAlphaAtlasFormat(uint8_t nativeFormat) noexcept {
@@ -249,16 +271,16 @@ inline constexpr int8_t kPicaReplacementWorldMipLodBiasQuarters = -2;
 inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
 
 // Clamps guest fragment_uniforms.texture_lod_bias[slot] lanes for texture slots
-// (bits 0..2) bound to multi-level HD pack or ScaleForce textures so the
-// combined effective LOD bias (samplerBias + guestBias) stays within
-// [min(samplerBias, -0.5F), 0.0F]:
+// (bits 0..2) bound to multi-level HD pack, ScaleForce, or native bump-map
+// textures so positive guest blur (> 0.0F) never cancels our negative sampler
+// bias while negative guest sharpen bias never double-stacks below
+// min(samplerBias, -0.5F):
 // - When samplerLodBiasQuarters[slot] == 0 (0.0F): clamps guest bias to
 //   [-0.5F, 0.0F].
-// - When samplerLodBiasQuarters[slot] == -2 (-0.50F, world HD packs / static
-//   ScaleForce): clamps negative guest bias up to 0.0F (preventing -1.0F
-//   double-stacking) while keeping positive guest bias in (0.0F, +0.50F]
-//   intact and capping > +0.50F so combined bias never exceeds 0.0F.
-// - Native 3DS textures (bit == 0) remain untouched.
+// - When samplerLodBiasQuarters[slot] <= -2 (-0.50F..-1.00F): clamps both
+//   negative and positive guest bias to 0.0F so neither Nyquist foliage shimmer
+//   nor positive blur cancels the sampler LOD bias.
+// - Native non-bump textures (bit == 0) remain untouched.
 // Returns true iff any lane changed and writes the 4 resulting float lanes to
 // patchedOut.
 [[nodiscard]] inline bool ClampPicaReplacementFragmentLodBias(
@@ -281,7 +303,7 @@ inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
         const float samplerBias = std::clamp(
             static_cast<float>(samplerLodBiasQuarters[slot]) * 0.25F, -1.0F, 4.0F);
         const float minGuestBias = std::min(0.0F, kPicaReplacementMinFragmentLodBias - samplerBias);
-        const float maxGuestBias = std::max(0.0F, -samplerBias);
+        const float maxGuestBias = 0.0F;
         if (patchedOut[slot] > maxGuestBias) {
             patchedOut[slot] = maxGuestBias;
             changed = true;
@@ -291,6 +313,25 @@ inline constexpr float kPicaReplacementMinFragmentLodBias = -0.5F;
         }
     }
     return changed;
+}
+
+// Packs the 3-bit multi-level replacement mask (bits 0..2) plus three 3-bit
+// negative sampler LOD bias magnitudes (0..4 quarters = 0.00..-1.00 mip levels
+// per slot in bits 3..11) into a collision-free 12-bit key for mFragmentGenFast.
+[[nodiscard]] constexpr uint16_t PackPicaReplacementLodKey(
+    uint8_t replMask, std::array<int8_t, 3> samplerLodBiasQuarters) noexcept {
+    const uint8_t masked = static_cast<uint8_t>(replMask & 0x07U);
+    uint16_t key = static_cast<uint16_t>(masked);
+    if (masked != 0U) {
+        for (size_t slot = 0U; slot < 3U; ++slot) {
+            if ((masked & (1U << slot)) != 0U) {
+                const uint16_t negQ = static_cast<uint16_t>(
+                    std::clamp<int>(-static_cast<int>(samplerLodBiasQuarters[slot]), 0, 4));
+                key |= static_cast<uint16_t>(negQ << (3U + slot * 3U));
+            }
+        }
+    }
+    return key;
 }
 
 // Parses config/trace_lighting_frames (diagnostic lighting trace to deko3d.txt).
@@ -4287,11 +4328,57 @@ inline constexpr uint32_t kPicaScaleForceLarge2dMaxDim = 512U;
 // and 0% crisp Mip0. Biasing by -0.75 keeps ~75% Mip0 sharpness at 720p while
 // still transitioning smoothly to Mip1/Mip2 on zoomed-out cameras.
 inline constexpr int8_t kScaleForceDynamicAtlasLodBiasQuarters = -3;
-// Moderate negative sampler LOD bias (-0.50) for multi-mip static 3D world
-// ScaleForce textures: with 8x anisotropy on 720p handheld, this keeps sharp
-// xBRZ Mip0 on oblique grazing floor tiles and walls instead of dropping early
-// into 2x2 box-blurred Mip1/2.
-inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -2;
+// Negative sampler LOD bias (-1.00 = -4 quarters) for multi-mip static 4x
+// ScaleForce 3D world textures: 4x upscaling adds +2.0 mip octaves, so -1.00
+// recovers 1 full octave of crisp grain/strata detail while staying 1 full
+// octave inside Nyquist on 720p handheld and oblique surfaces.
+inline constexpr int8_t kScaleForceStaticWorldLodBiasQuarters = -4;
+
+enum class ScaleForceMipSource : uint8_t {
+    DownsamplePrevMip,
+    CopyNativeSourceMip,
+};
+
+struct ScaleForceStaticMipStep {
+    ScaleForceMipSource Source = ScaleForceMipSource::DownsamplePrevMip;
+    uint32_t SourceMipLevel = 0U;
+    uint32_t Width = 0U;
+    uint32_t Height = 0U;
+};
+
+// Plans one mip-generation step for a static ScaleForce texture:
+// - Mip 1 always linearly downsamples from the 4x EASU Mip 0.
+// - For 4x ScaleForce targets, Mip 2 copies 1:1 from native source Mip 0 and
+//   Mip 3+ copies 1:1 from native source Mip (dstLevel - 2) whenever that
+//   native level exists with exact matching dimensions (avoiding cascaded 2x2
+//   box-blur over 4x upscaled output); otherwise falls back to linear 2x2
+//   downsampling from dstLevel - 1.
+[[nodiscard]] constexpr ScaleForceStaticMipStep PlanScaleForceStaticMipStep(
+    uint32_t dstLevel, uint32_t srcWidth, uint32_t srcHeight, uint32_t srcMipLevels,
+    uint32_t dstWidth, uint32_t dstHeight, bool hasSourceImage) noexcept {
+    const uint32_t curW = dstLevel < 32U ? std::max<uint32_t>(1U, dstWidth >> dstLevel) : 1U;
+    const uint32_t curH = dstLevel < 32U ? std::max<uint32_t>(1U, dstHeight >> dstLevel) : 1U;
+    ScaleForceStaticMipStep step{};
+    step.Width = curW;
+    step.Height = curH;
+    const bool is4x =
+        srcWidth > 0U && srcHeight > 0U && dstWidth == srcWidth * 4U && dstHeight == srcHeight * 4U;
+    if (hasSourceImage && is4x && dstLevel >= 2U) {
+        const uint32_t srcLevel = dstLevel - 2U;
+        if (srcLevel < srcMipLevels) {
+            const uint32_t srcMipW = srcLevel < 32U ? std::max<uint32_t>(1U, srcWidth >> srcLevel) : 1U;
+            const uint32_t srcMipH = srcLevel < 32U ? std::max<uint32_t>(1U, srcHeight >> srcLevel) : 1U;
+            if (srcMipW == curW && srcMipH == curH) {
+                step.Source = ScaleForceMipSource::CopyNativeSourceMip;
+                step.SourceMipLevel = srcLevel;
+                return step;
+            }
+        }
+    }
+    step.Source = ScaleForceMipSource::DownsamplePrevMip;
+    step.SourceMipLevel = dstLevel > 0U ? dstLevel - 1U : 0U;
+    return step;
+}
 
 // Output sampler for a 2x/4x xBRZ Freescale RGBA8 target: preserves the source
 // texture's wrap modes and border color while enabling smooth bilinear
@@ -5973,8 +6060,8 @@ inline void EncodePicaFloatLut256x25(std::span<const uint32_t> lightingEntries,
     if (outBytes > kPrefix) {
         const size_t tailCopy = outBytes - kPrefix;
         std::memcpy(dst + kPrefix, legacyBytes.data() + kTailSrc, tailCopy);
-        if (clampedLodBias != nullptr && outBytes >= kPrefix + sizeof(*clampedLodBias)) {
-            std::memcpy(dst + kPrefix, clampedLodBias->data(), sizeof(*clampedLodBias));
+        if (clampedLodBias != nullptr) {
+            std::memcpy(dst + kPrefix, clampedLodBias->data(), std::min<size_t>(tailCopy, sizeof(*clampedLodBias)));
         }
     }
     return outBytes;

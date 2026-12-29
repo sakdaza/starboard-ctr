@@ -1485,10 +1485,11 @@ void PicaResources::WriteSamplerDescriptor(uint32_t slot, const PicaSamplerKey& 
     sampler.lodClampMax = static_cast<float>(key.MaxLevel - key.MinLevel);
     // The fragment shader already passes fragment_uniforms.texture_lod_bias[N]
     // to texture(..., bias) / textureLod(...). Multi-mip alpha-atlas font sheets
-    // and dynamic ScaleForce atlases opt into -0.75 (-3 quarters), while
-    // multi-mip upscaled HD pack world replacements and static world ScaleForce
-    // targets opt into -0.50 (-2 quarters) so 720p handheld and oblique surfaces
-    // keep crisp Mip 0/Mip 1 detail instead of dropping early into blurry mips.
+    // and dynamic ScaleForce atlases opt into -0.75 (-3 quarters), static world
+    // 4x ScaleForce targets opt into -1.00 (-4 quarters), and multi-mip HD pack
+    // world replacements and native bump/normal maps opt into -0.50 (-2 quarters)
+    // so 720p handheld and oblique surfaces keep crisp detail instead of dropping
+    // early into blurry mips.
     sampler.lodBias = std::clamp(static_cast<float>(key.DrsLodBiasQuarters) * 0.25F, -1.0F, 4.0F);
     DkSamplerDescriptor descriptor;
     dkSamplerDescriptorInitialize(&descriptor, &sampler);
@@ -1530,6 +1531,9 @@ bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t
     maker.dimensions[0] = width;
     maker.dimensions[1] = height;
     maker.mipLevels = levels;
+    if (format == DkImageFormat_RGBA8_Unorm) {
+        maker.flags |= DkImageFlags_Usage2DEngine;
+    }
     // Heights 6 to 8 (rows of 4x4 blocks for ETC2/BC1/BC3/BC7): the block
     // deko3d sizes the image with (PicaDekoTileHeightShift).
     const uint32_t rows =
@@ -1550,6 +1554,10 @@ bool PicaResources::CreateImage(Texture& texture, DkImageFormat format, uint32_t
         return false;
     }
     dkImageInitialize(&texture.Image, &layout, texture.Allocation.Memory, texture.Allocation.Offset());
+    texture.Format = format;
+    texture.Width = static_cast<uint16_t>(std::min<uint32_t>(width, 65535U));
+    texture.Height = static_cast<uint16_t>(std::min<uint32_t>(height, 65535U));
+    texture.MipLevels = static_cast<uint8_t>(std::min<uint32_t>(levels, 255U));
     texture.ImageSlot = mImageSlots.Allocate();
     if (texture.ImageSlot >= kMaxImages) {
         FreeImageBlock(texture.Allocation);
@@ -2528,6 +2536,27 @@ bool PicaResources::BuildPendingScaleForceRenderView(const PendingScaleForceJob&
         return false;
     }
     dkImageViewDefaults(&outView, &target->Image);
+    outView.mipLevelOffset = mipLevel;
+    outView.mipLevelCount = 1U;
+    return true;
+}
+
+bool PicaResources::BuildPendingScaleForceSourceView(const PendingScaleForceJob& job,
+                                                     DkImageView& outView,
+                                                     uint32_t mipLevel) const noexcept {
+    if (job.IsDynamicSlot || !job.HasSrcImageKey) {
+        return false;
+    }
+    const auto found = mTextures.find(job.SrcImageKey);
+    if (found == mTextures.end()) {
+        return false;
+    }
+    const Texture& src = found->second;
+    if (!src.Allocation.Valid() || src.Format != DkImageFormat_RGBA8_Unorm ||
+        src.Width != job.SrcWidth || src.Height != job.SrcHeight || mipLevel >= src.MipLevels) {
+        return false;
+    }
+    dkImageViewDefaults(&outView, &src.Image);
     outView.mipLevelOffset = mipLevel;
     outView.mipLevelCount = 1U;
     return true;
@@ -3695,7 +3724,9 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
                                                    bool colorTransformMatched, bool isReplacement, bool addrDynamic,
                                                    uint64_t** outLastUsedFrame, bool* outDeferred, bool is2dUi,
                                                    bool* multiLevelOut, bool smooth2dArtwork,
-                                                   int8_t* samplerLodBiasQuartersOut) {
+                                                   int8_t* samplerLodBiasQuartersOut,
+                                                   const PicaImageKey* srcImageKey, uint8_t srcMipLevels,
+                                                   bool srcImageCompressed) {
     if (outLastUsedFrame != nullptr) {
         *outLastUsedFrame = nullptr;
     }
@@ -3774,15 +3805,29 @@ DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextur
         job.SrcHeight = view.Height;
         job.DstWidth = dstW;
         job.DstHeight = dstH;
+        job.Scale = static_cast<uint8_t>(scale);
+        job.SrcMipLevels = srcMipLevels > 0U ? srcMipLevels : 1U;
         job.IsDynamicSlot = isDynamicSlot;
         job.Smooth2dArtwork = !isDynamicSlot && smooth2dArtwork;
+        job.HasSrcImageKey = (!isDynamicSlot && srcImageKey != nullptr);
+        job.SrcImageCompressed = (!isDynamicSlot && srcImageCompressed);
         job.DynamicSlotIndex = dynamicSlotIdx;
         job.StaticKey = staticKey;
+        if (job.HasSrcImageKey) {
+            job.SrcImageKey = *srcImageKey;
+        }
         if (bandCount > 1U) {
             job.ScissorRects.push_back({rect.X, rect.Y, rect.W, rect.H});
         }
         if (completedBand >= bandCount) {
             job.MipLevels = target.MipLevels;
+            if (!isDynamicSlot && scale == 4U && job.MipLevels > 2U && job.SrcImageCompressed) {
+                PicaSamplerKey nearestMip{};
+                nearestMip.Mip = job.SrcMipLevels > 1U ? PicaMipFilter::Nearest : PicaMipFilter::None;
+                nearestMip.MinLevel = 0U;
+                nearestMip.MaxLevel = static_cast<uint8_t>(job.SrcMipLevels - 1U);
+                job.SrcNearestMipSamplerSlot = SamplerSlot(nearestMip);
+            }
         }
         mPendingScaleForceJobs.push_back(std::move(job));
         ++mStats.ScaleForcePassesQueued;
@@ -4065,8 +4110,9 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
     const int8_t effectiveDrsLodBias = is2dUi ? 0 : mDrsLodBiasQuarters;
     const uint8_t upscaleModeCode =
         wantGpuScaleForceBase ? 3U : (wantUpscale ? (isWorldUpscale ? 2U : 1U) : 0U);
+    const bool nativeBumpMipBoost = isBumpMap && levels > 1U;
     const uint8_t textureKeyUpscaleMode =
-        PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase);
+        PackPicaTextureKeyMode(upscaleModeCode, effectiveDrsLodBias, smooth2dArtworkBase, nativeBumpMipBoost);
     const PicaTextureKey key = MakePicaTextureKey(view, contentHash, textureKeyUpscaleMode);
     const size_t l1Slot = TextureL1Index(contentHash, key);
     {
@@ -4104,7 +4150,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         }
     }
     const bool packActive = mFrameTexturePackActive;
-    const PicaSamplerKey samplerKey = MakePicaSamplerKey(view, levels);
+    const PicaSamplerKey samplerKey = MakePicaNativeSamplerKey(view, levels, isBumpMap);
     const PicaImageKey imageKey = MakePicaImageKey(view, contentHash, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
     const PicaTextureAddressKey addrKey =
         MakePicaTextureAddressKey(view, levels, samplerKey.MinLevel, samplerKey.MaxLevel);
@@ -4144,10 +4190,14 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
             int8_t sfLodBiasQuarters = 0;
+            const PicaImageKey replSrcKey = MakePicaReplacementImageKey(view, contentHash);
+            const uint8_t replSrcMips = replTex.MipLevels > 0U ? replTex.MipLevels : 1U;
+            const bool replSrcCompressed = (replTex.Format != DkImageFormat_RGBA8_Unorm);
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, replTex.ImageSlot, replTex.PackSourceId, replTex.ColorTransformMatched,
                     /*isReplacement=*/true, /*addrDynamic=*/false, &sfLastUsed, &sfDeferred, is2dUi,
-                    &sfMultiLevel, /*smooth2dArtwork=*/false, &sfLodBiasQuarters)) {
+                    &sfMultiLevel, /*smooth2dArtwork=*/false, &sfLodBiasQuarters,
+                    &replSrcKey, replSrcMips, replSrcCompressed)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;
@@ -4177,10 +4227,15 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             uint64_t* sfLastUsed = nullptr;
             bool sfMultiLevel = false;
             int8_t sfLodBiasQuarters = 0;
+            const uint8_t nativeSrcMips = static_cast<uint8_t>(std::min<uint32_t>(
+                nativeTex.MipLevels > 0U ? nativeTex.MipLevels : levels,
+                static_cast<uint32_t>(samplerKey.MaxLevel - samplerKey.MinLevel + 1U)));
+            const bool nativeSrcCompressed = (nativeTex.Format != DkImageFormat_RGBA8_Unorm);
             if (const DkResHandle sfHandle = TryResolveGpuScaleForce(
                     view, contentHash, nativeTex.ImageSlot, /*packSourceId=*/0U, nativeTex.ColorTransformMatched,
                     /*isReplacement=*/false, worldAddrDynamic, &sfLastUsed, &sfDeferred, is2dUi,
-                    &sfMultiLevel, smooth2dArtworkBase, &sfLodBiasQuarters)) {
+                    &sfMultiLevel, smooth2dArtworkBase, &sfLodBiasQuarters,
+                    &imageKey, nativeSrcMips, nativeSrcCompressed)) {
                 if (sfMultiLevel) {
                     if (multiLevelReplacementOut != nullptr) {
                         *multiLevelReplacementOut = true;
@@ -4194,9 +4249,18 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 return sfHandle;
             }
         }
+        if (nativeBumpMipBoost) {
+            if (multiLevelReplacementOut != nullptr) {
+                *multiLevelReplacementOut = true;
+            }
+            if (samplerLodBiasQuartersOut != nullptr) {
+                *samplerLodBiasQuartersOut = samplerKey.DrsLodBiasQuarters;
+            }
+        }
         if (!sfDeferred && !(packActive && nativeTex.PackPending) &&
             (!wantUpscale || nativeTex.UpscaleFailed || worldAddrDynamic)) {
-            InsertTextureL1(l1Slot, contentHash, key, nativeHandle, &nativeTex);
+            InsertTextureL1(l1Slot, contentHash, key, nativeHandle, &nativeTex, nullptr,
+                            nativeBumpMipBoost, nativeBumpMipBoost ? samplerKey.DrsLodBiasQuarters : int8_t{0});
         }
         return nativeHandle;
     };
@@ -6981,21 +7045,12 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         uint32_t size = std::min<uint32_t>(maxBind, PicaUniformBindBytes(std::max<size_t>(send, 1U)));
         const uint64_t contentGen = draw.FragmentUniformGeneration;
         const uint8_t replMask = static_cast<uint8_t>(multiLevelReplacementMask & 0x07U);
-        uint16_t replLodKey = static_cast<uint16_t>(replMask);
-        if (replMask != 0U) {
-            for (size_t slot = 0U; slot < 3U; ++slot) {
-                if ((replMask & (1U << slot)) != 0U) {
-                    const uint16_t negQ = static_cast<uint16_t>(
-                        std::clamp<int>(-static_cast<int>(samplerLodBiasQuarters[slot]), 0, 3));
-                    replLodKey |= static_cast<uint16_t>(negQ << (3U + slot * 2U));
-                }
-            }
-        }
+        const uint16_t replLodKey = PackPicaReplacementLodKey(replMask, samplerLodBiasQuarters);
         FragmentGenFastEntry* fastEntry = nullptr;
         if (contentGen != 0U) {
             const size_t fastSlot =
                 static_cast<size_t>(contentGen ^
-                                    ((static_cast<uint64_t>(replLodKey) | (useCompact ? 512ULL : 0ULL)) *
+                                    ((static_cast<uint64_t>(replLodKey) | (useCompact ? 4096ULL : 0ULL)) *
                                      0x9e3779b97f4a7c15ULL)) &
                 (kFragmentGenFastSlots - 1U);
             fastEntry = &mFragmentGenFast[fastSlot];
@@ -7016,6 +7071,8 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
         std::span<const uint8_t> bytes = rawBytes;
         bool borrowExternalPtr = DrawFragmentUniformBytesFrameStable(draw);
         if (useCompact) {
+            static_assert(Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset >=
+                          Sm3dl::kPicaPackedFragmentCompactPrefixBytes);
             if (send > Sm3dl::kPicaPackedFragmentCompactPrefixBytes) {
                 const size_t packed = PackCompactPicaFragmentUniforms(
                     rawBytes, mCompactFragmentUniformScratch.data(), send,
@@ -7023,7 +7080,19 @@ bool PicaResources::Prepare(const GfxNativePicaDrawView& draw, PicaDrawResources
                 bytes = std::span<const uint8_t>(mCompactFragmentUniformScratch.data(), packed);
                 borrowExternalPtr = false;
             } else {
-                bytes = rawBytes.subspan(0U, std::min<size_t>(rawBytes.size(), logicalBlockBytes));
+                const size_t prefixBytes = std::min<size_t>(rawBytes.size(), logicalBlockBytes);
+                if (clampFragmentLodBias && send > Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset &&
+                    prefixBytes >= Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset + sizeof(clampedLodBias)) {
+                    mClampedFragmentUniformScratch.assign(
+                        rawBytes.begin(), rawBytes.begin() + static_cast<std::ptrdiff_t>(prefixBytes));
+                    std::memcpy(mClampedFragmentUniformScratch.data() +
+                                    Sm3dl::kPicaPackedFragmentCompactTextureLodBiasOffset,
+                                clampedLodBias.data(), sizeof(clampedLodBias));
+                    bytes = std::span<const uint8_t>(mClampedFragmentUniformScratch);
+                    borrowExternalPtr = false;
+                } else {
+                    bytes = rawBytes.subspan(0U, prefixBytes);
+                }
             }
         } else if (clampFragmentLodBias) {
             mClampedFragmentUniformScratch.assign(rawBytes.begin(), rawBytes.end());

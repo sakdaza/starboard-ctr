@@ -785,7 +785,7 @@ const DkShader* ShaderStore::FindReadyKey(ShaderStage stage, uint64_t key) {
 
 const DkShader* ShaderStore::FindWithFallback(ShaderStage stage, std::string_view text, uint64_t fallbackKey,
                                               bool block, bool* pending, uint64_t* keyOut, uint64_t waitLimitNs,
-                                              bool* usedFallbackOut) {
+                                              bool* usedFallbackOut, bool allowCompile) {
     if (pending != nullptr) *pending = false;
     if (usedFallbackOut != nullptr) *usedFallbackOut = false;
     const uint64_t key = ShaderTextKey(stage, text);
@@ -795,6 +795,10 @@ const DkShader* ShaderStore::FindWithFallback(ShaderStage stage, std::string_vie
     }
     if (fallbackKey != 0U && fallbackKey != key) {
         if (const DkShader* fallback = FindReadyKey(stage, fallbackKey); fallback != nullptr) {
+            if (!allowCompile) {
+                if (usedFallbackOut != nullptr) *usedFallbackOut = true;
+                return fallback;
+            }
             if (mCompileEnabled && !text.empty()) {
                 std::vector<uint8_t> doneDksh;
                 bool compileFailed = false;
@@ -829,6 +833,9 @@ const DkShader* ShaderStore::FindWithFallback(ShaderStage stage, std::string_vie
             if (usedFallbackOut != nullptr) *usedFallbackOut = true;
             return fallback;
         }
+    }
+    if (!allowCompile) {
+        return nullptr;
     }
     return FindKey(stage, key, text, block, pending, waitLimitNs);
 }

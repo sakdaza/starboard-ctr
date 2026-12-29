@@ -1468,6 +1468,10 @@ inline Sm3dlPicaVertexSemanticLocations ResolveSm3dlCmbVertexSemanticLocations(
     return true;
 }
 
+// Returns whether runtime PICA vertex-shader boolean specialization is active
+// (TitleHooks::EnableRuntimeVertexBoolSpec, overridden on Switch by config/vs_bool_spec).
+[[nodiscard]] bool IsRuntimeVertexBoolSpecEnabled() noexcept;
+
 // Monotonic time spent generating vertex and fragment GLSL on shader cache
 // misses (0 on hits; sampled only when a hitch line is formatted).
 [[nodiscard]] uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept;

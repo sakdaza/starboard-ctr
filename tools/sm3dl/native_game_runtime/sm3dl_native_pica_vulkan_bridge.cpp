@@ -31,34 +31,6 @@ namespace {
 
 std::atomic<uint32_t> gDistanceFogStrengthPercent{100U};
 
-[[nodiscard]] bool IsRuntimeVertexBoolSpecEnabled() noexcept {
-#if defined(__SWITCH__)
-    static const int sConfigOverride = []() noexcept -> int {
-        std::ifstream file(StarboardCtr::GetTitleIdentity().SwitchConfigPath("vs_bool_spec"));
-        if (!file.is_open()) {
-            return -1;
-        }
-        std::string line;
-        if (!std::getline(file, line)) {
-            return 1;
-        }
-        for (const char ch : line) {
-            if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
-                return 0;
-            }
-            if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') {
-                return 1;
-            }
-        }
-        return 1;
-    }();
-    if (sConfigOverride >= 0) {
-        return sConfigOverride != 0;
-    }
-#endif
-    return StarboardCtr::GetTitleHooks().EnableRuntimeVertexBoolSpec;
-}
-
 constexpr uint64_t kIdentityFogLutIdentity =
     std::numeric_limits<uint64_t>::max();
 

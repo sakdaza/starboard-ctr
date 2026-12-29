@@ -24,6 +24,7 @@
 #include "sm3dl_native_pica_visual_frame_reference.inc"
 #include "sm3dl_native_pica_affine_layout.h"
 #include "sm3dl_native_pica_tev_expressions.h"
+#include "starboard_title_hooks.h"
 #include "fast/backends/gfx_deko3d_shader_pack.h"
 
 #include <algorithm>
@@ -1373,6 +1374,96 @@ void TestWarmShaderStateMapPlanLookup() {
                     fbCache.WarmDkshVertexHits == 1U && fbCache.WarmDkshFragmentHits == 0U &&
                     fbCache.FragmentMisses == 1U,
                 "missing DKSH must seamlessly fall back to full GLSL generation");
+    }
+
+    // (d) Wave 25A: warm VS + warm PositionOnly VS skips BuildSm3dlPicaVertexShaderBlueprint
+    //     when IsRuntimeVertexBoolSpecEnabled() is false (even when UsedBoolMask != 0),
+    //     and still builds it when runtime bool-spec is explicitly enabled or PositionOnly misses.
+    {
+        auto boolSub = base;
+        boolSub.Packet.VertexShader.ProgramWordCount = 3U;
+        boolSub.Packet.VertexShader.Program[0] = 0x9C000800U; // IFU b0, dest=2, num=0
+        boolSub.Packet.VertexShader.Program[1] = 0x84000000U; // NOP
+        boolSub.Packet.VertexShader.Program[2] = 0x88000000U; // END
+
+        Sm3dlPicaVulkanShaderSourceCache boolColdCache;
+        boolColdCache.MinimalPlan = true;
+        boolColdCache.SkipTemporalProgram = true;
+        Sm3dlPicaVulkanDrawPlan boolColdPlan;
+        Require(BuildSm3dlPicaVulkanDrawPlan(boolSub, boolColdPlan, &err, &boolColdCache),
+                "Wave 25A bool-VS cold plan failed: " + err);
+        Require(boolColdPlan.VertexShader.UsedBoolMask == 1U,
+                "Wave 25A bool-VS fixture must set UsedBoolMask bit 0");
+
+        constexpr uint64_t kBoolVertDksh = 0x2020202020202020ULL;
+        constexpr uint64_t kBoolPosVertDksh = 0x2020202020202028ULL;
+        const uint16_t boolVtxDialect = boolColdPlan.VertexShader.DialectFlags;
+        const uint16_t boolPosDialect =
+            static_cast<uint16_t>(boolVtxDialect | Fast::Deko3d::kShaderDialectPositionOnly);
+        fixture.StateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, boolColdPlan.VertexShader.StateKey,
+                                boolVtxDialect, kBoolVertDksh, kVertUsed, 0U);
+        fixture.StateMap.Insert(Fast::Deko3d::ShaderStage::Vertex, boolColdPlan.VertexShader.StateKey,
+                                boolPosDialect, kBoolPosVertDksh, 96U, 0U);
+        fixture.ReadyDkshKeys.insert(kBoolVertDksh);
+        fixture.ReadyDkshKeys.insert(kBoolPosVertDksh);
+
+        Require(!IsRuntimeVertexBoolSpecEnabled(),
+                "Wave 25A: IsRuntimeVertexBoolSpecEnabled must default to false");
+
+        TevExpressions::ScopedThreadLocalFastMathDialect v7Scope(true, false);
+        // Warm generic + warm PositionOnly with bool-spec off -> Blueprint skipped (nullptr).
+        {
+            Sm3dlPicaVulkanShaderSourceCache cache;
+            cache.MinimalPlan = true;
+            cache.SkipTemporalProgram = true;
+            cache.WarmDkshLookup = lookupFn;
+            cache.WarmDkshLookupUserData = &fixture;
+            auto sub = boolSub;
+            Sm3dlPicaVulkanDrawPlan p(Sm3dlPicaUninitializedTag{});
+            Require(BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, p, &err, &cache), err);
+            Require(p.VertexShader.PrewarmedDkshKey == kBoolVertDksh &&
+                        p.VertexShader.PositionOnlyPrewarmedDkshKey == kBoolPosVertDksh &&
+                        p.VertexShader.UsedBoolMask == 1U &&
+                        p.VertexShader.Blueprint == nullptr,
+                    "Wave 25A: warm VS + warm PositionOnly must skip blueprint when bool-spec is off");
+        }
+        // Explicit opt-in EnableRuntimeVertexBoolSpec = true -> Blueprint built for UsedBoolMask != 0.
+        {
+            const StarboardCtr::TitleHooks savedHooks = StarboardCtr::GetTitleHooks();
+            StarboardCtr::TitleHooks enabledHooks = savedHooks;
+            enabledHooks.EnableRuntimeVertexBoolSpec = true;
+            StarboardCtr::SetTitleHooks(enabledHooks);
+            Sm3dlPicaVulkanShaderSourceCache cache;
+            cache.MinimalPlan = true;
+            cache.SkipTemporalProgram = true;
+            cache.WarmDkshLookup = lookupFn;
+            cache.WarmDkshLookupUserData = &fixture;
+            auto sub = boolSub;
+            Sm3dlPicaVulkanDrawPlan p(Sm3dlPicaUninitializedTag{});
+            const bool ok = BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, p, &err, &cache);
+            StarboardCtr::SetTitleHooks(savedHooks);
+            Require(ok, err);
+            Require(p.VertexShader.PrewarmedDkshKey == kBoolVertDksh &&
+                        p.VertexShader.PositionOnlyPrewarmedDkshKey == kBoolPosVertDksh &&
+                        p.VertexShader.Blueprint != nullptr,
+                    "Wave 25A: opt-in runtime bool-spec must still build blueprint when UsedBoolMask != 0");
+        }
+        // Missing warm PositionOnly (legacy pack / first run) -> Blueprint still built to check pack.
+        {
+            fixture.ReadyDkshKeys.erase(kBoolPosVertDksh);
+            Sm3dlPicaVulkanShaderSourceCache cache;
+            cache.MinimalPlan = true;
+            cache.SkipTemporalProgram = true;
+            cache.WarmDkshLookup = lookupFn;
+            cache.WarmDkshLookupUserData = &fixture;
+            auto sub = boolSub;
+            Sm3dlPicaVulkanDrawPlan p(Sm3dlPicaUninitializedTag{});
+            Require(BuildSm3dlPicaVulkanDrawPlanAndConsumeResources(sub, p, &err, &cache), err);
+            Require(p.VertexShader.PrewarmedDkshKey == kBoolVertDksh &&
+                        p.VertexShader.PositionOnlyPrewarmedDkshKey == 0U &&
+                        p.VertexShader.Blueprint != nullptr,
+                    "Wave 25A: missing warm PositionOnly must still build blueprint so pack lookup can run");
+        }
     }
 }
 

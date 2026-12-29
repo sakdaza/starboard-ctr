@@ -1,4 +1,5 @@
 #include "sm3dl_native_pica_vulkan_plan.h"
+#include "starboard_title_hooks.h"
 #include "starboard_title_identity.h"
 #include "fast/backends/pica_ab_cycle.h"
 #include "sm3dl_cpu_phase_probe.h"
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <span>
@@ -1257,7 +1259,8 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                     submission.Packet,
                     submission.State.ShaderInterface.VertexMainOffset);
                 std::shared_ptr<const Sm3dlPicaVertexShaderBlueprint> blueprint;
-                if (!warmPosVtxHit || vtxStats.UsedBoolMask != 0U) {
+                if (!warmPosVtxHit ||
+                    (vtxStats.UsedBoolMask != 0U && IsRuntimeVertexBoolSpecEnabled())) {
                     blueprint = BuildSm3dlPicaVertexShaderBlueprint(
                         submission.Packet, submission.State, vertexShaderKey,
                         vertDialectFlags, canonicalizeNormquat);
@@ -2674,6 +2677,35 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
 bool ResolveSm3dlPicaTextureContentIdentity(
     Sm3dlPicaVulkanTextureBinding& texture, std::string* error) {
     return ResolveTextureContentIdentity(texture, error);
+}
+
+bool IsRuntimeVertexBoolSpecEnabled() noexcept {
+#if defined(__SWITCH__)
+    static const int sConfigOverride = []() noexcept -> int {
+        std::ifstream file(
+            StarboardCtr::GetTitleIdentity().SwitchConfigPath("vs_bool_spec"));
+        if (!file.is_open()) {
+            return -1;
+        }
+        std::string line;
+        if (!std::getline(file, line)) {
+            return 1;
+        }
+        for (const char ch : line) {
+            if (ch == '0' || ch == 'f' || ch == 'F' || ch == 'n' || ch == 'N') {
+                return 0;
+            }
+            if (ch == '1' || ch == 't' || ch == 'T' || ch == 'y' || ch == 'Y') {
+                return 1;
+            }
+        }
+        return 1;
+    }();
+    if (sConfigOverride >= 0) {
+        return sConfigOverride != 0;
+    }
+#endif
+    return StarboardCtr::GetTitleHooks().EnableRuntimeVertexBoolSpec;
 }
 
 uint64_t GetSm3dlPicaShaderGenNanoseconds() noexcept {

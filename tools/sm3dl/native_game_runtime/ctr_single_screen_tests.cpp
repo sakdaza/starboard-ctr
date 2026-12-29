@@ -7528,8 +7528,8 @@ void TestCtrWidescreenFilter() {
     // 16. LowerHudRegion::IgnoreLowerDimOverlay, LastMatchedLowerHudMask,
     //     LastLowerHudComposedActive, and TitleHooks::EnableRuntimeVertexBoolSpec default.
     {
-        Require(StarboardCtr::TitleHooks{}.EnableRuntimeVertexBoolSpec,
-                "TitleHooks::EnableRuntimeVertexBoolSpec must default to true");
+        Require(!StarboardCtr::TitleHooks{}.EnableRuntimeVertexBoolSpec,
+                "TitleHooks::EnableRuntimeVertexBoolSpec must default to false");
 
         auto makeLowerDimQuad = [&]() {
             auto pkt = makeLowerRect(0.0F, 0.0F, 320.0F, 240.0F);
@@ -10027,8 +10027,9 @@ void TestRc5Worker2ComposerFixes() {
                     "Gate B MOVA NoteFlatRows failed to preserve c7 exclusively for 8x8 border draws");
         }
 
-        // Gate C: off-center 128x128 WinWipeRingC square quad (center x = 60 < 133.33).
-        const auto ringCenter = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 128U, 6U, 1.0F);
+        // Gate C: off-center 128x128 WinWipeRingC square quad (A4 format=11, center x = 60 < 133.33).
+        auto ringCenter = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 128U, 6U, 1.0F);
+        ringCenter.Registers[0x08EU] = 11U; // A4 iris mask format
         // Without iris: gets canvas placement anchored to left side (WidePlacement = 2, WideCanvasShift = +1.0).
         FeedCustomLowerFrame(stream, courseLower, 2U, {ringCenter});
         {
@@ -10055,7 +10056,8 @@ void TestRc5Worker2ComposerFixes() {
         }
         // Wave 21A: Large starting iris (RadiusY=568 > 260) keeps both WinWipeRingC (128x128)
         // and WipeMario (128x256) pinned to WidePlacement=1, Shift=0 even when drawn BEFORE WinWipeRingLT.
-        const auto wipeMarioOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 256U, 6U, 1.0F);
+        auto wipeMarioOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 128U, 256U, 6U, 1.0F);
+        wipeMarioOrtho.Registers[0x08EU] = 11U; // A4 iris mask format
         FeedCustomLowerFrame(stream, courseLower, 5U, {MakeIrisDraw(568.0F), ringCenter, wipeMarioOrtho});
         {
             const auto batch = fixture.Queue->TakePendingBatch();
@@ -10076,7 +10078,8 @@ void TestRc5Worker2ComposerFixes() {
         }
 
         // Wave 22: WipeLuigi (256x256) also stays pinned to WidePlacement=1, Shift=0 during active iris.
-        const auto wipeLuigiOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 256U, 256U, 6U, 1.0F);
+        auto wipeLuigiOrtho = makeUpperTexRect({20.0F, 80.0F, 100.0F, 160.0F}, 256U, 256U, 6U, 1.0F);
+        wipeLuigiOrtho.Registers[0x08EU] = 8U; // A8 iris mask format
         FeedCustomLowerFrame(stream, courseLower, 7U, {MakeIrisDraw(568.0F), wipeLuigiOrtho});
         {
             const auto batch = fixture.Queue->TakePendingBatch();
@@ -10777,9 +10780,12 @@ void TestCutscenePhotoWidescreenFrame() {
 
         const auto irisLt568 = makeUnkIrisRingLt(568.0F);
         const auto irisLt540 = makeUnkIrisRingLt(540.0F);
-        const auto ringCFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 128U);
-        const auto wipeMarioFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 256U);
-        const auto wipeLuigiFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 256U, 256U);
+        auto ringCFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 128U);
+        ringCFull.Registers[0x08EU] = 11U; // A4 iris mask
+        auto wipeMarioFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 128U, 256U);
+        wipeMarioFull.Registers[0x08EU] = 11U; // A4 iris mask
+        auto wipeLuigiFull = makeUnkLayoutDraw(-1.5F, -1.5F, 1.5F, 1.5F, 6U, 256U, 256U);
+        wipeLuigiFull.Registers[0x08EU] = 8U; // A8 iris mask
 
         // Frame 1 (Unknown scene): WinWipeRingLT(24v 8x8, RadiusY=568) MUST trigger NoteUpperIris
         // so WinWipeRingC (128x128), WipeMario (128x256), and WipeLuigi (256x256) keep fillsView=false (1/kWide).
@@ -10870,9 +10876,12 @@ void TestCutscenePhotoWidescreenFrame() {
             return pkt;
         };
         const auto photoWinFrame = makeExactPhotoFrame();
-        const auto picKoopa = makeUnkLayoutDraw(-0.4F, -0.7F, 0.4F, -0.1F, 6U, 128U, 128U);
-        const auto picLuigi = makeUnkLayoutDraw(-0.5F, -0.4F, 0.5F, 0.4F, 6U, 128U, 256U);
-        const auto picBoo = makeUnkLayoutDraw(-0.4F, 0.2F, 0.4F, 0.8F, 6U, 256U, 256U);
+        auto picKoopa = makeUnkLayoutDraw(-0.4F, -0.7F, 0.4F, -0.1F, 6U, 128U, 128U);
+        picKoopa.Registers[0x08EU] = 13U; // ETC1A4 postcard artwork sprite
+        auto picLuigi = makeUnkLayoutDraw(-0.5F, -0.4F, 0.5F, 0.4F, 6U, 128U, 256U);
+        picLuigi.Registers[0x08EU] = 13U; // ETC1A4 postcard artwork sprite
+        auto picBoo = makeUnkLayoutDraw(-0.4F, 0.2F, 0.4F, 0.8F, 6U, 256U, 256U);
+        picBoo.Registers[0x08EU] = 13U; // ETC1A4 postcard artwork sprite
 
         // Prime postcard + closing iris (Frame 3): establishes mPrevUpperPhotoFrameActive and mPrevUpperIris.
         unkStream.Fill();
@@ -13865,6 +13874,266 @@ int main() {
         Require(composer.UpperIrisCovers(ringX, ringY), "Wave 22: small iris must cover reserve ring before Reset");
         composer.Reset();
         Require(!composer.UpperIrisCovers(ringX, ringY), "Wave 22: Reset must clear mPublishedUpperIris");
+    }
+
+    // Wave 25B: Hardened NoteUpperFade (KoopaThirdStage stencil shadow-volume & dark-TEV
+    // false positives), ETC1A4 postcard sprite vs A4/A8 iris mask format gate, and
+    // StartFrameAfterMissedLowerPass state rollover.
+    {
+        gSection = "Wave 25B NoteUpperFade hardening, iris A4/A8 format gate, and missed-lower rollover";
+        Fixture fixture;
+        auto& composer = *fixture.Composer;
+        constexpr float kWide = 16.0F / 15.0F;
+        composer.SetWidescreenFactor(kWide);
+        Stream stream(composer);
+
+        std::vector<Sm3dlPicaDrawPacket> courseLower;
+        for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+
+        // Prime Course scene (2 frames so mUpperScene == Course).
+        FeedCustomLowerFrame(stream, courseLower, 0U);
+        (void)fixture.Queue->TakePendingBatch();
+        FeedCustomLowerFrame(stream, courseLower, 1U);
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.Scene() == CtrSingleScreenScene::Course, "Wave 25B: expected Course scene");
+
+        auto encodeF24 = [](float v) -> uint32_t {
+            const uint32_t bits = std::bit_cast<uint32_t>(v);
+            if ((bits & 0x7FFFFFFFU) == 0U) return 0U;
+            return ((bits >> 8U) & 0x800000U) | (((bits & 0x7FFFFFFFU) - 0x20000000U) >> 7U);
+        };
+        Sm3dlPicaShaderState layoutColorShader;
+        layoutColorShader.Swizzles[0] = Asm::Descriptor("x");
+        layoutColorShader.Swizzles[1] = Asm::Descriptor("y");
+        layoutColorShader.Swizzles[2] = Asm::Descriptor("z");
+        layoutColorShader.Swizzles[3] = Asm::Descriptor("w");
+        layoutColorShader.Swizzles[4] = Asm::Descriptor("xyzw");
+        layoutColorShader.SwizzleWordCount = 5U;
+        layoutColorShader.Program[0] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(4U), Asm::V(0), 0);
+        layoutColorShader.Program[1] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(5U), Asm::V(0), 1);
+        layoutColorShader.Program[2] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(6U), Asm::V(0), 2);
+        layoutColorShader.Program[3] = Asm::F1(Asm::DP4, Asm::O(0), Asm::C(7U), Asm::V(0), 3);
+        layoutColorShader.Program[4] = Asm::F1(Asm::MOV, Asm::O(1), Asm::C(3U), 0, 4);
+        layoutColorShader.Program[5] = Asm::F2(Asm::END, 0, 0);
+        layoutColorShader.ProgramWordCount = 6U;
+
+        constexpr uint32_t kWave25bVboBase = 0x00072000U;
+        uint32_t nextVbo = kWave25bVboBase;
+        auto makeUpperFadeQuad = [&](std::array<float, 4> vtxColor, uint32_t reg100, uint32_t reg101,
+                                     uint32_t reg105, uint32_t reg107, uint32_t reg103 = 0xFFFFFFFFU,
+                                     bool darkTevConst = false) {
+            const float quadVerts[6 * 4] = {
+                -1.0F, -1.0F, -1.0F, 1.0F,  1.0F, -1.0F, -1.0F, 1.0F,  -1.0F, 1.0F, -1.0F, 1.0F,
+                 1.0F, -1.0F, -1.0F, 1.0F,  1.0F,  1.0F, -1.0F, 1.0F,  -1.0F, 1.0F, -1.0F, 1.0F,
+            };
+            const uint32_t vboOff = nextVbo;
+            nextVbo += 128U;
+            Require(fixture.Memory.WriteBytes(
+                        kGuestBase + vboOff,
+                        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(quadVerts), sizeof(quadVerts))),
+                    "Wave 25B: write fullscreen fade quad vertices");
+            Sm3dlPicaDrawPacket pkt = MakeDraw(UpperQuad, Pass::Upper);
+            pkt.VertexShader = layoutColorShader;
+            pkt.VertexShader.FloatUniforms[3] = vtxColor;
+            pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+            pkt.VertexShader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+            pkt.Registers[0x2BDU] = 3U;           // o0 (pos) + o1 (color)
+            pkt.Registers[0x050U] = 0x03020100U;
+            pkt.Registers[0x051U] = 0x0B0A0908U;  // RGBA
+            pkt.Registers[0x201U] = 0x0000000FU;  // 4 floats
+            pkt.Registers[0x203U] = vboOff;
+            pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+            pkt.Registers[0x228U] = 6U;
+            pkt.Registers[0x22AU] = 0U;
+            pkt.Registers[0x080U] = 1U;
+            pkt.Registers[0x082U] = (8U << 16U) | 8U;
+            pkt.Registers[0x100U] = reg100;
+            pkt.Registers[0x101U] = reg101;
+            pkt.Registers[0x102U] = 3U; // LogicOp::Copy
+            pkt.Registers[0x103U] = reg103;
+            pkt.Registers[0x105U] = reg105;
+            pkt.Registers[0x107U] = reg107;
+            if (darkTevConst) {
+                // Stage 0: Replace RGB/A with TEV constant (0, 0, 0, 1) despite white vertex color.
+                pkt.Registers[0x0C0U] = 0x000E000EU; // src0 RGB = 14 (const), src0 A = 14 (const)
+                pkt.Registers[0x0C2U] = 0x00000000U; // Replace RGB & A
+                pkt.Registers[0x0C3U] = 0xFF000000U; // R=0, G=0, B=0, A=255
+                for (uint16_t base : {uint16_t{0x0C8U}, uint16_t{0x0D0U}, uint16_t{0x0D8U},
+                                      uint16_t{0x0F0U}, uint16_t{0x0F8U}}) {
+                    pkt.Registers[base] = 0x000F000FU; // Previous passthrough
+                    pkt.Registers[base + 2U] = 0U;
+                }
+            }
+            return pkt;
+        };
+
+        const uint32_t kStdAlphaBlend = (6U << 16U) | (7U << 20U) | (6U << 24U) | (7U << 28U);
+        const uint32_t kAdditiveBlend = (6U << 16U) | (1U << 20U) | (6U << 24U) | (1U << 28U);
+        const uint32_t kConstAlphaBlend = (12U << 16U) | (13U << 20U) | (12U << 24U) | (13U << 28U);
+
+        // 1) Fullscreen stencil-tested white-vertex-color shadow-volume quad MUST NOT trigger UpperFadeAlpha > 0.
+        const auto stencilShadowQuad = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kStdAlphaBlend, /*stencilEnable=*/1U, 0x0F00U);
+        FeedCustomLowerFrame(stream, courseLower, 2U, {stencilShadowQuad});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.UpperFadeAlpha() == 0.0F,
+                "Wave 25B: fullscreen stencil-tested white-vertex-color shadow quad must NOT trigger UpperFadeAlpha");
+
+        // 2) Fullscreen dark-TEV-constant quad with white vertex color MUST NOT trigger UpperFadeAlpha > 0.
+        const auto darkTevQuad = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kStdAlphaBlend, 0U, 0x0F00U, 0xFFFFFFFFU, /*darkTevConst=*/true);
+        FeedCustomLowerFrame(stream, courseLower, 3U, {darkTevQuad});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.UpperFadeAlpha() == 0.0F,
+                "Wave 25B: fullscreen dark-TEV-constant quad with white vertex color must NOT trigger UpperFadeAlpha");
+
+        // Also reject DepthWrite=1, partial ColorWriteMask != 0x0F, and additive blend quads.
+        const auto depthWriteQuad = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kStdAlphaBlend, 0U, 0x1F00U);
+        const auto alphaOnlyMaskQuad = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kStdAlphaBlend, 0U, 0x0800U);
+        const auto additiveWhiteQuad = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kAdditiveBlend, 0U, 0x0F00U);
+        FeedCustomLowerFrame(stream, courseLower, 4U, {depthWriteQuad, alphaOnlyMaskQuad, additiveWhiteQuad});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(composer.UpperFadeAlpha() == 0.0F,
+                "Wave 25B: depth-write, partial color-mask, and additive white quads must NOT trigger UpperFadeAlpha");
+
+        // 3) Real Course white fade STILL sets UpperFadeAlpha (SrcAlpha/OneMinusSrcAlpha and ConstantAlpha).
+        const auto realWhiteFade = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 0.65F}, 0x0100U, kStdAlphaBlend, 0U, 0x0F00U);
+        FeedCustomLowerFrame(stream, courseLower, 5U, {realWhiteFade});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(Near(composer.UpperFadeAlpha(), 0.65F, 1e-3F),
+                "Wave 25B: genuine Course white fade must publish UpperFadeAlpha == 0.65");
+
+        const auto constAlphaFade = makeUpperFadeQuad(
+            {1.0F, 1.0F, 1.0F, 1.0F}, 0x0100U, kConstAlphaBlend, 0U, 0x0F00U, 0x80FFFFFFU); // constA = 128/255
+        FeedCustomLowerFrame(stream, courseLower, 6U, {constAlphaFade});
+        (void)fixture.Queue->TakePendingBatch();
+        Require(Near(composer.UpperFadeAlpha(), 128.0F / 255.0F, 0.01F),
+                "Wave 25B: ConstantAlpha white fade must scale UpperFadeAlpha by blend constant alpha");
+
+        // 4) StartFrameAfterMissedLowerPass rolls over UpperFadeAlpha, mPrevUpperIris, and mPrevUpperPhotoFrameActive.
+        //    First emit a frame with NO lower pass after an active white fade (alpha 0.502): the missed-lower
+        //    rollover on the next left-eye start MUST clear UpperFadeAlpha back to 0.0 when no fade is drawn!
+        stream.Fill();
+        stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        stream.Interrupt();
+        stream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize); // startsFrame -> rolls over
+        stream.Fill();
+        stream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+        stream.Interrupt();
+        stream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+        // Miss the lower pass and jump straight to the next frame's left-eye upper pass:
+        stream.Fill();
+        stream.Draw(MakeIrisDraw(80.0F));
+        stream.Interrupt();
+        stream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize); // StartFrameAfterMissedLowerPass!
+        Require(composer.UpperFadeAlpha() == 0.0F,
+                "Wave 25B: StartFrameAfterMissedLowerPass must roll over and clear stale UpperFadeAlpha");
+
+        // 5) 128x128 ETC1A4 (format 13) postcard sprite during closing iris stays stretched (fillsView = true,
+        //    FloatUniforms[5][1] == 1.0F) even AFTER WinFrame during irisMaskPhase, while 128x128 A4 (format 11)
+        //    iris center stays unstretched (fillsView = false, FloatUniforms[5][1] == 1.0F / kWide).
+        {
+            Fixture pcFix;
+            auto& pcComposer = *pcFix.Composer;
+            pcComposer.SetWidescreenFactor(kWide);
+            Stream pcStream(pcComposer);
+            uint32_t pcVbo = kWave25bVboBase;
+            auto makePcQuad = [&](float x0, float y0, float x1, float y1, uint16_t tw, uint16_t th, uint8_t fmt) {
+                const float v[6 * 4] = {
+                    x0, y0, -1.0F, 1.0F,  x1, y0, -1.0F, 1.0F,  x0, y1, -1.0F, 1.0F,
+                    x1, y0, -1.0F, 1.0F,  x1, y1, -1.0F, 1.0F,  x0, y1, -1.0F, 1.0F,
+                };
+                const uint32_t off = pcVbo;
+                pcVbo += 128U;
+                Require(pcFix.Memory.WriteBytes(
+                            kGuestBase + off,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(v), sizeof(v))),
+                        "Wave 25B: write postcard quad");
+                Sm3dlPicaDrawPacket pkt = MakeDraw(UpperQuad, Pass::Upper);
+                pkt.VertexShader = layoutColorShader;
+                pkt.VertexShader.FloatUniforms[3] = {1.0F, 1.0F, 1.0F, 1.0F};
+                pkt.VertexShader.FloatUniforms[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[5] = {0.0F, 1.0F, 0.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[6] = {0.0F, 0.0F, 1.0F, 0.0F};
+                pkt.VertexShader.FloatUniforms[7] = {0.0F, 0.0F, -1.0F, 0.0F};
+                pkt.Registers[0x041U] = encodeF24(120.0F);
+                pkt.Registers[0x043U] = encodeF24(200.0F);
+                pkt.Registers[0x2BDU] = 1U;
+                pkt.Registers[0x050U] = 0x03020100U;
+                pkt.Registers[0x201U] = 0x0000000FU;
+                pkt.Registers[0x203U] = off;
+                pkt.Registers[0x205U] = (16U << 16U) | (1U << 28U);
+                pkt.Registers[0x228U] = 6U;
+                pkt.Registers[0x22AU] = 0U;
+                pkt.Registers[0x080U] = 1U;
+                pkt.Registers[0x082U] = (static_cast<uint32_t>(tw) << 16U) | static_cast<uint32_t>(th);
+                pkt.Registers[0x08EU] = fmt;
+                pkt.Registers[0x107U] = 0x0F00U;
+                return pkt;
+            };
+            auto makeHollow24 = [&](float outer, float inner) {
+                std::vector<float> verts;
+                verts.reserve(24U * 4U);
+                auto push = [&](float ax0, float ay0, float ax1, float ay1) {
+                    const float pts[6][2] = {{ax0, ay0}, {ax1, ay0}, {ax0, ay1},
+                                             {ax1, ay0}, {ax1, ay1}, {ax0, ay1}};
+                    for (const auto& pt : pts) {
+                        verts.push_back(pt[0]); verts.push_back(pt[1]);
+                        verts.push_back(-1.0F); verts.push_back(1.0F);
+                    }
+                };
+                push(-outer, -outer, -inner, outer);
+                push(inner, -outer, outer, outer);
+                push(-inner, -outer, inner, -inner);
+                push(-inner, inner, inner, outer);
+                const uint32_t off = pcVbo;
+                pcVbo += 512U;
+                Require(pcFix.Memory.WriteBytes(
+                            kGuestBase + off,
+                            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts.data()),
+                                                     verts.size() * sizeof(float))),
+                        "Wave 25B: write hollow 24v");
+                Sm3dlPicaDrawPacket pkt = makePcQuad(-outer, -outer, outer, outer, 8U, 8U, 11U);
+                pkt.Registers[0x203U] = off;
+                pkt.Registers[0x228U] = 24U;
+                return pkt;
+            };
+            const auto winFrame = makeHollow24(1.0F, 0.92F);
+            const auto etc1a4Sprite = makePcQuad(-0.6F, -0.6F, 0.6F, 0.6F, 128U, 128U, 13U); // ETC1A4 PicEnemyL
+            const auto a4IrisCenter = makePcQuad(-1.5F, -1.5F, 1.5F, 1.5F, 128U, 128U, 11U); // A4 WinWipeRingC
+            // Prime mPrevUpperIris and mPrevUpperPhotoFrameActive via missed lower pass (upper-only rollover!).
+            pcStream.Fill();
+            pcStream.Draw(winFrame);
+            pcStream.Draw(MakeIrisDraw(180.0F));
+            pcStream.Interrupt();
+            pcStream.Transfer(kColorOffset, kLeftFramebufferOffsets[0], kUpperTransferSize);
+            pcStream.Fill();
+            pcStream.Draw(MakeDraw(UpperQuad, Pass::Upper));
+            pcStream.Interrupt();
+            pcStream.Transfer(kColorOffset, kRightFramebufferOffsets[0], kUpperTransferSize);
+            (void)pcFix.Queue->TakePendingBatch();
+            // Frame 2 (no lower pass on Frame 1 -> upper-only rollover preserves mPrevUpperIris + mPrevUpperPhotoFrameActive):
+            // Draw WinFrame (sets mUpperPhotoFrameSeenThisFrame=true -> irisMaskPhase=true!), then ETC1A4 128x128
+            // postcard sprite AND A4 128x128 iris center.
+            pcStream.Fill();
+            pcStream.Draw(winFrame);
+            pcStream.Draw(etc1a4Sprite);
+            pcStream.Draw(a4IrisCenter);
+            pcStream.Interrupt();
+            pcStream.Transfer(kColorOffset, kLeftFramebufferOffsets[1], kUpperTransferSize);
+            const auto b = pcFix.Queue->TakePendingBatch();
+            Require(b.Draws.size() >= 3U &&
+                        Near(b.Draws[0].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b.Draws[1].Packet.VertexShader.FloatUniforms[5][1], 1.0F, 1e-4F) &&
+                        Near(b.Draws[2].Packet.VertexShader.FloatUniforms[5][1], 1.0F / kWide, 1e-4F),
+                    "Wave 25B: ETC1A4 128x128 postcard sprite stays stretched during closing iris while A4 128x128 iris center stays 1:1");
+        }
     }
     std::cout << "ctr_single_screen_tests: ok\n";
     return 0;

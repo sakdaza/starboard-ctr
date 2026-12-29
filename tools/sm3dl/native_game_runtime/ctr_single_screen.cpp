@@ -342,6 +342,14 @@ void CtrSingleScreenComposer::StartFrameAfterMissedLowerPass() {
     mComposedTarget.reset();
     mComposingLowerPass = false;
     mUpper2dLayoutSeenThisFrame = false;
+    mPrevUpperIris = mUpperIris;
+    mUpperIris = {};
+    mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
+    mUpperPhotoFrameSeenThisFrame = false;
+    mUpperBookWipeSeenThisFrame = false;
+    mUpperWhiteFadeApplied = mUpperWhiteFadeMeasured;
+    mPublishedUpperFadeAlpha.store(mUpperWhiteFadeApplied, std::memory_order_relaxed);
+    mUpperWhiteFadeMeasured = 0.0F;
     ClearLowerElements();
     mPlaced.clear();
     if (++mConsecutiveMissedLowerPasses >= kMissedLowerPassesBeforeReset) ResetPrediction();
@@ -1207,6 +1215,10 @@ void CtrSingleScreenComposer::NoteUpperFade(const DrawView& draw, const Sm3dlPic
         state.VertexInput.VertexCount == 0U || state.VertexInput.VertexCount > 12U) {
         return;
     }
+    if (state.OutputMerger.Stencil.Enabled || state.OutputMerger.Depth.WriteEnabled ||
+        state.OutputMerger.ColorWriteMask != 0x0FU || state.OutputMerger.FragmentOperationMode != 0U) {
+        return;
+    }
     if (upper.Left > 4.0F || upper.Top > 4.0F ||
         upper.Right < kCtrUpperScreenWidth - 4.0F || upper.Bottom < kCtrUpperScreenHeight - 4.0F) {
         return;
@@ -1215,12 +1227,48 @@ void CtrSingleScreenComposer::NoteUpperFade(const DrawView& draw, const Sm3dlPic
         (state.Textures[0].Width > 16U || state.Textures[0].Height > 16U)) {
         return;
     }
-    if (const auto color = MeasureVertexColor(draw, state)) {
-        const bool isWhite = (*color)[0] > 0.95F && (*color)[1] > 0.95F && (*color)[2] > 0.95F;
-        const float alpha = std::clamp((*color)[3], 0.0F, 1.0F);
-        if (isWhite && alpha > 0.001F) {
-            mUpperWhiteFadeMeasured = std::max(mUpperWhiteFadeMeasured, alpha);
+    const auto color = MeasureVertexColor(draw, state);
+    if (!color.has_value()) {
+        return;
+    }
+    const auto evaluated = EvaluateBackdropTevColor(draw.Registers, *color);
+    const bool isWhite = evaluated[0] > 0.95F && evaluated[1] > 0.95F && evaluated[2] > 0.95F;
+    if (!isWhite) {
+        return;
+    }
+    float alpha = std::clamp(evaluated[3], 0.0F, 1.0F);
+    const auto& blend = state.OutputMerger.Blend;
+    if (!blend.Enabled) {
+        if (state.OutputMerger.LogicOperation != Sm3dlPicaLogicOperation::Copy) {
+            return;
         }
+    } else {
+        if (blend.ColorEquation != Sm3dlPicaBlendEquation::Add) {
+            return;
+        }
+        using BF = Sm3dlPicaBlendFactor;
+        const bool isStandardAlpha =
+            blend.SourceColor == BF::SourceAlpha && blend.DestinationColor == BF::OneMinusSourceAlpha;
+        const bool isConstAlpha =
+            blend.SourceColor == BF::ConstantAlpha && blend.DestinationColor == BF::OneMinusConstantAlpha;
+        const bool isInvConstAlpha =
+            blend.SourceColor == BF::OneMinusConstantAlpha && blend.DestinationColor == BF::ConstantAlpha;
+        const bool isOpaqueReplace =
+            blend.SourceColor == BF::One && blend.DestinationColor == BF::Zero;
+        if (isStandardAlpha) {
+            if (blend.SourceAlpha == BF::ConstantAlpha) {
+                alpha *= std::clamp(blend.ConstantColor[3], 0.0F, 1.0F);
+            }
+        } else if (isConstAlpha) {
+            alpha *= std::clamp(blend.ConstantColor[3], 0.0F, 1.0F);
+        } else if (isInvConstAlpha) {
+            alpha *= (1.0F - std::clamp(blend.ConstantColor[3], 0.0F, 1.0F));
+        } else if (!isOpaqueReplace) {
+            return;
+        }
+    }
+    if (alpha > 0.001F) {
+        mUpperWhiteFadeMeasured = std::max(mUpperWhiteFadeMeasured, alpha);
     }
 }
 
@@ -2278,12 +2326,14 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
                         }
                     } else if (irisMaskPhase && isLayoutProj &&
                                st.Textures[0].Enabled && !st.Textures[1].Enabled && !st.Textures[2].Enabled &&
+                               (st.Textures[0].Format == 11U || st.Textures[0].Format == 8U) &&
                                ((st.Textures[0].Width == 128U &&
                                  (st.Textures[0].Height == 128U || st.Textures[0].Height == 256U)) ||
                                 (st.Textures[0].Width == 256U && st.Textures[0].Height == 256U))) {
-                        // Keep the 128x128 / 128x256 / 256x256 iris ring center unstretched so it
+                        // Keep the 128x128 / 128x256 / 256x256 A4/A8 iris ring center unstretched so it
                         // matches the 24-vertex outer black frame (which always takes 1/mWideFactor)
-                        // at every radius without horizontal overlap bars or ovalizing.
+                        // at every radius without horizontal overlap bars or ovalizing, while never
+                        // misclassifying ETC1A4 (format 13) postcard character sprites as iris masks.
                         fillsView = false;
                     } else if (photoCardScene) {
                         // Photo Album & story cutscene photo cards: stretch every layout
@@ -2464,6 +2514,7 @@ void CtrSingleScreenComposer::PlaceUpperDraw(const DrawView& draw) {
             mUpperIris.RadiusY > 0.0F || mPrevUpperIris.RadiusY > 0.0F;
         if (irisActive && state.Textures[0].Enabled &&
             !state.Textures[1].Enabled && !state.Textures[2].Enabled &&
+            (state.Textures[0].Format == 11U || state.Textures[0].Format == 8U) &&
             ((state.Textures[0].Width == 128U &&
               (state.Textures[0].Height == 128U || state.Textures[0].Height == 256U)) ||
              (state.Textures[0].Width == 256U && state.Textures[0].Height == 256U)) &&
@@ -3468,6 +3519,14 @@ bool CtrSingleScreenComposer::SubmitDisplayTransfer(const Sm3dlPicaDisplayTransf
             mUpperTransfers = 0U;
             mFirstUpperTransfer.reset();
             mComposedTarget.reset();
+            mPrevUpperIris = mUpperIris;
+            mUpperIris = {};
+            mPrevUpperPhotoFrameActive = mUpperPhotoFrameSeenThisFrame;
+            mUpperPhotoFrameSeenThisFrame = false;
+            mUpperBookWipeSeenThisFrame = false;
+            mUpperWhiteFadeApplied = mUpperWhiteFadeMeasured;
+            mPublishedUpperFadeAlpha.store(mUpperWhiteFadeApplied, std::memory_order_relaxed);
+            mUpperWhiteFadeMeasured = 0.0F;
             ClearLowerElements();
         }
         if (mUpperTransfers == 0U) {

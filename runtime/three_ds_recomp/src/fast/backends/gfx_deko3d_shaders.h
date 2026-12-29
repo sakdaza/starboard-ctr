@@ -73,12 +73,16 @@ class ShaderStore {
     // without queueing compilation or recording a miss.
     const DkShader* FindReadyKey(ShaderStage stage, uint64_t key);
     // Like Find, except when the primary stage misses both pack and compiled
-    // cache and `fallbackKey` is already ready: queues the primary stage
-    // asynchronously (never blocking) and returns the ready fallback immediately
-    // with `*pending = true` and `*usedFallbackOut = true`.
+    // cache and `fallbackKey` is already ready: if `allowCompile` is true,
+    // queues the primary stage asynchronously (never blocking) and returns the
+    // ready fallback immediately with `*pending = true` and `*usedFallbackOut = true`;
+    // if `allowCompile` is false (optional optimization variants), returns the
+    // ready fallback immediately with `*pending = false` and `*usedFallbackOut = true`
+    // without queueing compilation or recording a miss (or nullptr if neither is ready).
     const DkShader* FindWithFallback(ShaderStage stage, std::string_view text, uint64_t fallbackKey, bool block = true,
                                      bool* pending = nullptr, uint64_t* keyOut = nullptr,
-                                     uint64_t waitLimitNs = kUnlimitedWaitNs, bool* usedFallbackOut = nullptr);
+                                     uint64_t waitLimitNs = kUnlimitedWaitNs, bool* usedFallbackOut = nullptr,
+                                     bool allowCompile = true);
     // An already computed key (internal shaders embedded in the binary).
     const DkShader* FindKey(ShaderStage stage, uint64_t key, std::string_view textForRecord, bool block = true,
                             bool* pending = nullptr, uint64_t waitLimitNs = kUnlimitedWaitNs);

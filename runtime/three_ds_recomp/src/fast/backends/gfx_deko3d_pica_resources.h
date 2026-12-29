@@ -351,17 +351,23 @@ class PicaResources {
     struct PendingScaleForceJob {
         uint32_t SrcImageSlot = 0U;
         uint32_t SrcSamplerSlot = 0U;
+        uint32_t SrcNearestMipSamplerSlot = 0U;
         uint32_t SrcWidth = 0U;
         uint32_t SrcHeight = 0U;
         uint32_t DstWidth = 0U;
         uint32_t DstHeight = 0U;
+        uint8_t Scale = 1U;
         uint8_t MipLevels = 1U;
+        uint8_t SrcMipLevels = 1U;
         bool IsDynamicSlot = false;
         bool SkipUpscale = false;
         bool SeedBlitFromDynamicSource = false;
         bool Smooth2dArtwork = false;
+        bool HasSrcImageKey = false;
+        bool SrcImageCompressed = false;
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
+        PicaImageKey SrcImageKey{};
         std::vector<DirtyAtlasRect> ScissorRects;
         std::vector<PendingSubTileBlit> SubTileBlits;
     };
@@ -374,6 +380,9 @@ class PicaResources {
         return mPendingScaleForceJobs;
     }
     [[nodiscard]] bool BuildPendingScaleForceRenderView(const PendingScaleForceJob& job,
+                                                        DkImageView& outView,
+                                                        uint32_t mipLevel = 0U) const noexcept;
+    [[nodiscard]] bool BuildPendingScaleForceSourceView(const PendingScaleForceJob& job,
                                                         DkImageView& outView,
                                                         uint32_t mipLevel = 0U) const noexcept;
     [[nodiscard]] bool BuildDynamicSourceView(size_t slotIndex, DkImageView& outView) const noexcept;
@@ -439,6 +448,10 @@ class PicaResources {
     struct Texture {
         ImageSlabBlock Allocation;
         DkImage Image{};
+        DkImageFormat Format = DkImageFormat_None;
+        uint16_t Width = 0U;
+        uint16_t Height = 0U;
+        uint8_t MipLevels = 1U;
         uint32_t ImageSlot = 0;
         uint32_t SamplerSlot = 0;
         uint32_t ReplacementWidth = 0;
@@ -781,7 +794,9 @@ class PicaResources {
                                         bool isReplacement, bool addrDynamic, uint64_t** outLastUsedFrame,
                                         bool* outDeferred = nullptr, bool is2dUi = false,
                                         bool* multiLevelOut = nullptr, bool smooth2dArtwork = false,
-                                        int8_t* samplerLodBiasQuartersOut = nullptr);
+                                        int8_t* samplerLodBiasQuartersOut = nullptr,
+                                        const PicaImageKey* srcImageKey = nullptr, uint8_t srcMipLevels = 1U,
+                                        bool srcImageCompressed = false);
     void TrackAndSupersedeDynamicAddress(const PicaTextureAddressKey& addrKey, const PicaImageKey& imageKey,
                                          uint64_t entryBytes);
     void Evict();

@@ -166,13 +166,13 @@ void main() {
     vec2 edgeT = vec2(-edgeN.y, edgeN.x);
 
     // Anisotropic elliptical Lanczos-2 (FSR EASU) reconstruction over all 12 taps:
-    // elongates smoothly along the edge tangent (scaleT -> 0.55) while tightening
-    // the negative sharpening lobe (lob -> -0.44) and keeping scaleN near 1.0 so
-    // smooth linear gradients remain strictly monotonic with zero staircasing.
+    // moderates tangent elongation (scaleT -> 0.72) and tightens the normal &
+    // negative sharpening lobes (scaleN 1.04..1.14, lob -0.40..-0.48) so stone/
+    // sandstone micro-grain stays crisp without painterly smearing.
     float aniso = smoothstep(0.20, 0.75, len);
-    float scaleT = mix(1.0, 0.55, aniso);
-    float scaleN = mix(1.0, 1.04, aniso);
-    float lob = mix(-0.32, -0.44, aniso);
+    float scaleT = mix(1.0, 0.72, aniso);
+    float scaleN = mix(1.04, 1.14, aniso);
+    float lob = mix(-0.40, -0.48, aniso);
     float clp = -1.0 / lob;
 
     vec4 accumPm = vec4(0.0);
@@ -263,9 +263,12 @@ void main() {
         vec3 rgbMax = max(max(rf, rg), max(rj, rk));
         resRgb = clamp(resRgb, rgbMin, rgbMax);
 
+        vec3 bilinRgb = mix(mix(rf, rg, fp.x), mix(rj, rk, fp.x), fp.y);
+        resRgb = clamp(resRgb + (0.22 * (1.0 - aniso)) * (resRgb - bilinRgb), rgbMin, rgbMax);
+
         vec3 span = rgbMax - rgbMin;
         float contrast = max(span.r, max(span.g, span.b));
-        float tighten = smoothstep(0.14, 0.34, contrast) * smoothstep(0.45, 0.80, len);
+        float tighten = smoothstep(0.07, 0.24, contrast) * smoothstep(0.32, 0.72, len);
         if (tighten > 0.001) {
             vec3 dX = (rg - rf) + (rk - rj);
             vec3 dY = (rj - rf) + (rk - rg);
@@ -290,7 +293,7 @@ void main() {
                 float dnSharp = dn0 + (dn - dn0) * steepen;
                 vec2 fs = clamp(vec2(0.5) + edgeN * dnSharp + edgeT * dt, vec2(0.0), vec2(1.0));
                 vec3 sharpRgb = mix(mix(rf, rg, fs.x), mix(rj, rk, fs.x), fs.y);
-                resRgb = clamp(mix(resRgb, sharpRgb, 0.45 * tighten), rgbMin, rgbMax);
+                resRgb = clamp(mix(resRgb, sharpRgb, 0.50 * tighten), rgbMin, rgbMax);
             }
         }
     }

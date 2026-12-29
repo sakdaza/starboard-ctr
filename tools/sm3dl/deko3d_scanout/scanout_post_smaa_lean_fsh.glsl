@@ -73,7 +73,6 @@ vec3 GradeLean(vec3 c) {
 void main() {
     ivec2 maxCoord = ivec2(pica_post10.zw);
     ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
-    vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
 
     vec4 wCur = texelFetch(pica_smaa_weights, p, 0);
     float wTop = wCur.r;
@@ -84,12 +83,27 @@ void main() {
     float maxV = max(wTop, wBot);
     float maxH = max(wLeft, wRight);
     float maxW = max(maxV, maxH);
-    bool doCas = (wTop + wBot + wLeft + wRight) <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0;
 
     vec4 rgbaM;
     if (maxW < 1.0e-4) {
-        rgbaM = texture(pica_scanout, baseUv);
+        rgbaM = texelFetch(pica_scanout, p, 0);
+        if (maxW <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
+            vec3 color0 = rgbaM.rgb;
+            vec3 rgbMin = color0;
+            vec3 rgbMax = color0;
+            vec3 cSum = vec3(0.0);
+            for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
+                ivec2 ioff = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
+                vec3 cn = texelFetch(pica_scanout, clamp(p + ioff, ivec2(0), ivec2(pica_post10.zw)), 0).rgb;
+                rgbMin = min(rgbMin, cn);
+                rgbMax = max(rgbMax, cn);
+                cSum += cn;
+            }
+            float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, Luma(rgbMax) - Luma(rgbMin));
+            rgbaM.rgb = color0 + CasRgbSum(color0, cSum, rgbMin, rgbMax) * casEdgeDamp;
+        }
     } else if (maxH > 1.0e-4 && maxV > 1.0e-4) {
+        vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
         vec4 cH = (wRight * texture(pica_scanout, clamp(baseUv + vec2(pica_clamp.z * wRight, 0.0), pica_offset.zw, pica_clamp.xy)) +
                    wLeft * texture(pica_scanout, clamp(baseUv - vec2(pica_clamp.z * wLeft, 0.0), pica_offset.zw, pica_clamp.xy))) /
                   max(wRight + wLeft, 1.0e-5);
@@ -98,6 +112,7 @@ void main() {
                   max(wBot + wTop, 1.0e-5);
         rgbaM = (maxH * cH + maxV * cV) / max(maxH + maxV, 1.0e-5);
     } else {
+        vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
         bool horiz = maxH > maxV;
         float wNeg = horiz ? wLeft : wTop;
         float wPos = horiz ? wRight : wBot;
@@ -108,22 +123,6 @@ void main() {
     }
 
     vec3 color = rgbaM.rgb;
-
-    if (doCas) {
-        vec3 rgbMin = color;
-        vec3 rgbMax = color;
-        vec3 cSum = vec3(0.0);
-        for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
-            vec2 off = (i < 2) ? vec2(0.0, float(i * 2 - 1) * pica_clamp.w)
-                               : vec2(float((i - 2) * 2 - 1) * pica_clamp.z, 0.0);
-            vec3 cn = texture(pica_scanout, clamp(baseUv + off, pica_offset.zw, pica_clamp.xy)).rgb;
-            rgbMin = min(rgbMin, cn);
-            rgbMax = max(rgbMax, cn);
-            cSum += cn;
-        }
-        float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, Luma(rgbMax) - Luma(rgbMin));
-        color += CasRgbSum(color, cSum, rgbMin, rgbMax) * casEdgeDamp;
-    }
 
     if (pica_post0.w != 0.0) {
         color = GradeLean(color);

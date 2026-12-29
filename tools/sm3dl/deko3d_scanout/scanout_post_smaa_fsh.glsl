@@ -200,7 +200,6 @@ vec2 BilateralAo(float d0, vec2 bUv) {
 void main() {
     ivec2 maxCoord = ivec2(pica_post10.zw);
     ivec2 p = min(ivec2(gl_FragCoord.xy), maxCoord);
-    vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
 
     // Exact SMAA 1x Pass 3 directional neighborhood blend in place of center fetch.
     vec4 wCur = texelFetch(pica_smaa_weights, p, 0);
@@ -212,12 +211,64 @@ void main() {
     float maxV = max(wTop, wBot);
     float maxH = max(wLeft, wRight);
     float maxW = max(maxV, maxH);
-    bool doCas = (wTop + wBot + wLeft + wRight) <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0;
 
+#if POST_ENABLE_AO || POST_ENABLE_FAR_CAS
+    float centerDepth = -1.0;
+#endif
     vec4 rgbaM;
     if (maxW < 1.0e-4) {
-        rgbaM = texture(pica_scanout, baseUv);
+        rgbaM = texelFetch(pica_scanout, p, 0);
+        // Skip CAS delta completely on SMAA-blended edge pixels (maxW > 0.0)
+        // so antialiased silhouettes never re-sharpen against pre-AA neighbors.
+        if (maxW <= 0.0 && pica_clamp.z > 0.0 && pica_clamp.w > 0.0 && pica_post0.y > 0.0) {
+            vec3 color0 = rgbaM.rgb;
+#if POST_COMPACT_CAS
+            vec3 rgbMin = color0;
+            vec3 rgbMax = color0;
+            vec3 cSum = vec3(0.0);
+            for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
+                ivec2 ioff = (i < 2) ? ivec2(0, i * 2 - 1) : ivec2((i - 2) * 2 - 1, 0);
+                vec3 cn = texelFetch(pica_scanout, clamp(p + ioff, ivec2(0), ivec2(pica_post10.zw)), 0).rgb;
+                rgbMin = min(rgbMin, cn);
+                rgbMax = max(rgbMax, cn);
+                cSum += cn;
+            }
+#else
+            ivec2 casMax = ivec2(pica_post10.zw);
+            vec3 cN = texelFetch(pica_scanout, clamp(p + ivec2(0, -1), ivec2(0), casMax), 0).rgb;
+            vec3 rgbMin = min(color0, cN);
+            vec3 rgbMax = max(color0, cN);
+            vec3 cSum = cN;
+            vec3 cS = texelFetch(pica_scanout, clamp(p + ivec2(0, 1), ivec2(0), casMax), 0).rgb;
+            rgbMin = min(rgbMin, cS);
+            rgbMax = max(rgbMax, cS);
+            cSum += cS;
+            vec3 cW = texelFetch(pica_scanout, clamp(p + ivec2(-1, 0), ivec2(0), casMax), 0).rgb;
+            rgbMin = min(rgbMin, cW);
+            rgbMax = max(rgbMax, cW);
+            cSum += cW;
+            vec3 cE = texelFetch(pica_scanout, clamp(p + ivec2(1, 0), ivec2(0), casMax), 0).rgb;
+            rgbMin = min(rgbMin, cE);
+            rgbMax = max(rgbMax, cE);
+            cSum += cE;
+#endif
+            vec3 casDelta = CasRgbSum(color0, cSum, rgbMin, rgbMax);
+            float casLumaRange = Luma(rgbMax) - Luma(rgbMin);
+            float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, casLumaRange);
+            casDelta *= casEdgeDamp;
+#if POST_ENABLE_FAR_CAS
+            if (pica_post9.z > 0.0) {
+                centerDepth = texelFetch(pica_depth, p, 0).r;
+                float centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
+                float nt = clamp(centerE0 / max(pica_post9.w, 1.0e-6) - 0.2, 0.0, 1.0);
+                float nearW = nt * nt * (3.0 - 2.0 * nt);
+                casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
+            }
+#endif
+            rgbaM.rgb = color0 + casDelta;
+        }
     } else if (maxH > 1.0e-4 && maxV > 1.0e-4) {
+        vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
 #if POST_COMPACT_CAS
         vec4 cH = (wRight * texture(pica_scanout, clamp(baseUv + vec2(pica_clamp.z * wRight, 0.0), pica_offset.zw, pica_clamp.xy)) +
                    wLeft * texture(pica_scanout, clamp(baseUv - vec2(pica_clamp.z * wLeft, 0.0), pica_offset.zw, pica_clamp.xy))) /
@@ -236,6 +287,7 @@ void main() {
         rgbaM = (maxH * cH + maxV * cV) / max(maxH + maxV, 1.0e-5);
 #endif
     } else {
+        vec2 baseUv = clamp((vec2(p) + vec2(0.5)) * pica_clamp.zw, pica_offset.zw, pica_clamp.xy);
         bool horiz = maxH > maxV;
         float wNeg = horiz ? wLeft : wTop;
         float wPos = horiz ? wRight : wBot;
@@ -246,58 +298,6 @@ void main() {
     }
 
     vec3 color = rgbaM.rgb;
-#if POST_ENABLE_AO || POST_ENABLE_FAR_CAS
-    float centerDepth = -1.0;
-#endif
-
-    // Skip CAS delta completely on SMAA-blended edge pixels (weightSum > 0.0)
-    // so antialiased silhouettes never re-sharpen against pre-AA neighbors.
-    if (doCas) {
-#if POST_COMPACT_CAS
-        vec3 rgbMin = color;
-        vec3 rgbMax = color;
-        vec3 cSum = vec3(0.0);
-        for (int i = 0; i < int(step(0.0, pica_post0.y)) * 4; ++i) {
-            vec2 off = (i < 2) ? vec2(0.0, float(i * 2 - 1) * pica_clamp.w)
-                               : vec2(float((i - 2) * 2 - 1) * pica_clamp.z, 0.0);
-            vec3 cn = texture(pica_scanout, clamp(baseUv + off, pica_offset.zw, pica_clamp.xy)).rgb;
-            rgbMin = min(rgbMin, cn);
-            rgbMax = max(rgbMax, cn);
-            cSum += cn;
-        }
-#else
-        vec3 cN = texture(pica_scanout, vec2(baseUv.x, max(baseUv.y - pica_clamp.w, pica_offset.w))).rgb;
-        vec3 rgbMin = min(color, cN);
-        vec3 rgbMax = max(color, cN);
-        vec3 cSum = cN;
-        vec3 cS = texture(pica_scanout, vec2(baseUv.x, min(baseUv.y + pica_clamp.w, pica_clamp.y))).rgb;
-        rgbMin = min(rgbMin, cS);
-        rgbMax = max(rgbMax, cS);
-        cSum += cS;
-        vec3 cW = texture(pica_scanout, vec2(max(baseUv.x - pica_clamp.z, pica_offset.z), baseUv.y)).rgb;
-        rgbMin = min(rgbMin, cW);
-        rgbMax = max(rgbMax, cW);
-        cSum += cW;
-        vec3 cE = texture(pica_scanout, vec2(min(baseUv.x + pica_clamp.z, pica_clamp.x), baseUv.y)).rgb;
-        rgbMin = min(rgbMin, cE);
-        rgbMax = max(rgbMax, cE);
-        cSum += cE;
-#endif
-        vec3 casDelta = CasRgbSum(color, cSum, rgbMin, rgbMax);
-        float casLumaRange = Luma(rgbMax) - Luma(rgbMin);
-        float casEdgeDamp = 1.0 - smoothstep(0.18, 0.42, casLumaRange);
-        casDelta *= casEdgeDamp;
-#if POST_ENABLE_FAR_CAS
-        if (pica_post9.z > 0.0) {
-            centerDepth = texture(pica_depth, baseUv).r;
-            float centerE0 = abs((centerDepth - pica_post5.z) * pica_post5.w);
-            float nt = clamp(centerE0 / max(pica_post9.w, 1.0e-6) - 0.2, 0.0, 1.0);
-            float nearW = nt * nt * (3.0 - 2.0 * nt);
-            casDelta *= (1.0 - pica_post9.z * (1.0 - nearW));
-        }
-#endif
-        color += casDelta;
-    }
 
     if (pica_post0.w != 0.0) {
         color = Grade(color);
@@ -343,7 +343,7 @@ void main() {
 #endif
 #if POST_ENABLE_AO
         if (wantAoPass) {
-            float d0 = (centerDepth >= 0.0) ? centerDepth : texture(pica_depth, baseUv).r;
+            float d0 = (centerDepth >= 0.0) ? centerDepth : texelFetch(pica_depth, p, 0).r;
 #if POST_ENABLE_DEBUG
             if (pica_post3.w == 2.0) {
                 debugOverride = true;
@@ -395,7 +395,7 @@ void main() {
             bloom = texture(pica_bloom, bloomUv);
         }
         if (wantAoPass) {
-            float d0 = (centerDepth >= 0.0) ? centerDepth : texture(pica_depth, baseUv).r;
+            float d0 = (centerDepth >= 0.0) ? centerDepth : texelFetch(pica_depth, p, 0).r;
 #if POST_ENABLE_DEBUG
             if (pica_post3.w == 2.0) {
                 debugOverride = true;
@@ -483,7 +483,7 @@ void main() {
         }
 #if POST_ENABLE_AO
         if (wantAoPass) {
-            float d0 = (centerDepth >= 0.0) ? centerDepth : texture(pica_depth, baseUv).r;
+            float d0 = (centerDepth >= 0.0) ? centerDepth : texelFetch(pica_depth, p, 0).r;
 #if POST_ENABLE_DEBUG
             if (pica_post3.w == 2.0) {
                 debugOverride = true;
