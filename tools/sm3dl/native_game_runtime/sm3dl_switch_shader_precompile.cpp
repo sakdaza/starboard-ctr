@@ -701,6 +701,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                          const LutAbsMap& lutAbs,
                          bool hasPointLight,
                          bool hasMultiLight,
+                         uint32_t totalArchiveWeight,
                          UniqueRegCollector& fragRegs) {
     RegMap regs = mat.Regs;
     if (mat.UsesLight && mat.HasMetadata && mat.LightEnabled && !lutAbs.empty()) {
@@ -758,8 +759,25 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
         }
     };
 
+    const bool recurringBch = totalArchiveWeight >= 2U;
+    uint32_t reg0E0 = 0U;
+    for (const auto& [k, v] : regs) {
+        if (k == 0x0E0U) {
+            reg0E0 = v;
+            break;
+        }
+    }
+
     const uint32_t primaryWeight = mat.Weight > 0U ? mat.Weight + 1U : 0U;
     emitWithScale(regs, primaryWeight, true, true);
+    if (recurringBch && (reg0E0 & 7U) == 0U) {
+        // Recurring BCH materials with fog disabled in static material commands
+        // can still render inside fogged rooms/dungeons with 0x0E0 = bufMask | 5.
+        RegMap fogRegs = regs;
+        SetReg(fogRegs, 0x0E0U, (reg0E0 & 0xFF00U) | 5U);
+        SortRegs(fogRegs);
+        emitWithScale(fogRegs, mat.Weight > 0U ? mat.Weight : 0U, false, true);
+    }
 
     // When BCH LightSet assets in the title declare attenuated point lights
     // alongside directional scene lights, emit the matching runtime light-slot
@@ -781,7 +799,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                 SetReg(pt1, 0x1C4U, reg1C4 & ~(1U << 24U));
                 SetReg(pt1, 0x1D9U, 0x76543210U);
                 SortRegs(pt1);
-                emitWithScale(pt1, altWeight, false, false);
+                emitWithScale(pt1, altWeight, false, recurringBch);
             }
             // 2. Point light (L0: PT+ATT) + directional light (L1: DIR).
             {
@@ -804,7 +822,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                     SetReg(pt2, 0x1C4U, reg1C4 & ~((1U << 24U) | (1U << 25U)));
                     SetReg(pt2, 0x1D9U, 0x76543210U);
                     SortRegs(pt2);
-                    emitWithScale(pt2, altWeight, false, false);
+                    emitWithScale(pt2, altWeight, false, recurringBch);
                 }
                 // 4. Two point lights (L0, L1: PT+ATT) + directional light (L2: DIR).
                 {
@@ -817,7 +835,7 @@ void FinalizeBchMaterial(const DeferredBchMaterial& mat,
                            (reg1C4 & ~((1U << 24U) | (1U << 25U))) | (1U << 26U));
                     SetReg(pt2Dir, 0x1D9U, 0x76543210U);
                     SortRegs(pt2Dir);
-                    emitWithScale(pt2Dir, altWeight, false, false);
+                    emitWithScale(pt2Dir, altWeight, false, recurringBch);
                 }
                 // 5. Three point lights with distance attenuation (L0, L1, L2: PT+ATT).
                 {
@@ -2257,9 +2275,9 @@ void FinalizeCmbMaterials(const std::vector<DeferredCmbMaterial>& materials,
     }
 }
 
-void CollectCmbCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
-                                           UniqueRegCollector& collector) {
-    // 1. Scan code.bin for hardcoded PICA TEV command blocks starting with 0x804F00C0.
+void CollectCodeBinTevBlockFragmentRegs(std::span<const uint8_t> codeBytes,
+                                        UniqueRegCollector& collector) {
+    // Scan code.bin for hardcoded PICA TEV command blocks starting with 0x804F00C0.
     for (size_t off = 4U; off + 24U <= codeBytes.size(); off += 4U) {
         if (ReadLe32(codeBytes, off) != 0x804F00C0U) continue;
         RegMap base = MakeBlankTev(0U);
@@ -2293,8 +2311,10 @@ void CollectCmbCodeBinAndUiFragmentRegs(std::span<const uint8_t> codeBytes,
             }
         }
     }
+}
 
-    // 2. Canonical CMB-engine 2D UI / HUD / screen-fade / sprite combiners.
+void CollectCmbUiFragmentRegs(UniqueRegCollector& collector) {
+    // Canonical CMB-engine 2D UI / HUD / screen-fade / sprite combiners.
     struct CmbUiTemplate {
         uint32_t TexMask;
         uint32_t C0;
@@ -2492,9 +2512,21 @@ void MergeWorkerAccums(std::vector<ArchiveWorkerAccum>& accums,
             allCmbMaterials.push_back(std::move(cmbMat));
         }
     }
+    std::unordered_map<uint64_t, uint32_t> bchArchiveWeights;
     for (const auto& acc : accums) {
         for (const auto& mat : acc.DeferredBchMaterials) {
-            FinalizeBchMaterial(mat, mergedBchLuts, sawBchPointLight, sawBchMultiLight, fragRegs);
+            if (mat.Weight > 0U) {
+                bchArchiveWeights[HashRegMap(mat.Regs)] += mat.Weight;
+            }
+        }
+    }
+    for (const auto& acc : accums) {
+        for (const auto& mat : acc.DeferredBchMaterials) {
+            const auto found = bchArchiveWeights.find(HashRegMap(mat.Regs));
+            const uint32_t totalArchiveWeight =
+                found != bchArchiveWeights.end() ? found->second : mat.Weight;
+            FinalizeBchMaterial(mat, mergedBchLuts, sawBchPointLight, sawBchMultiLight,
+                                totalArchiveWeight, fragRegs);
         }
     }
     if (!allCmbMaterials.empty()) {
@@ -3024,8 +3056,11 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
     if (sawFlyt) {
         CollectNw4fFlytFragmentRegs(fragRegs);
     }
+    if (sawCmb || sawBch) {
+        CollectCodeBinTevBlockFragmentRegs(codeBytes, fragRegs);
+    }
     if (sawCmb) {
-        CollectCmbCodeBinAndUiFragmentRegs(codeBytes, fragRegs);
+        CollectCmbUiFragmentRegs(fragRegs);
     }
     if (!options.ExtraFragmentStatesPath.empty()) {
         std::ifstream extraIn(options.ExtraFragmentStatesPath);
@@ -3161,6 +3196,12 @@ bool ExtractStaticSm3dlShadersWithOptions(const std::filesystem::path& romfsPath
             const uint32_t explicitWeight =
                 bucket.Weight > 1U ? (bucket.Weight / 2U) : bucket.Weight;
             (void)tryEmitVariant(explicitState, explicitWeight);
+            if (isV9Deko3dHw && hasAlphaTest && alphaFn >= 4U && alphaFn <= 7U) {
+                auto explicitAltDepthWrite = explicitState;
+                explicitAltDepthWrite.OutputMerger.Depth.WriteEnabled =
+                    !explicitState.OutputMerger.Depth.WriteEnabled;
+                (void)tryEmitVariant(explicitAltDepthWrite, explicitWeight);
+            }
             if (isV9FastMath && (!hasAlphaTest || alphaFn == 1U) &&
                 !Sm3dlPicaFragmentOutputAlphaDead(packet, explicitState, Sm3dlPicaTevMode::Specialized)) {
                 auto explicitDeadAlpha = explicitState;

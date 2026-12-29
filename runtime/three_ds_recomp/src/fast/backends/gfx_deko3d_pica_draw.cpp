@@ -4211,8 +4211,15 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
             }
             DkImageView srcView{};
             if (mResources.BuildDynamicSourceView(job.DynamicSlotIndex, srcView)) {
-                const DkImageRect srcRect = {0U, 0U, 0U, job.SrcWidth, job.SrcHeight, 1U};
-                const DkImageRect dstRect = {0U, 0U, 0U, job.DstWidth, job.DstHeight, 1U};
+                const bool hasSeedRect = !job.SeedSrcRect.Empty() && !job.SeedDstRect.Empty();
+                const DkImageRect srcRect =
+                    hasSeedRect
+                        ? DkImageRect{job.SeedSrcRect.X, job.SeedSrcRect.Y, 0U, job.SeedSrcRect.W, job.SeedSrcRect.H, 1U}
+                        : DkImageRect{0U, 0U, 0U, job.SrcWidth, job.SrcHeight, 1U};
+                const DkImageRect dstRect =
+                    hasSeedRect
+                        ? DkImageRect{job.SeedDstRect.X, job.SeedDstRect.Y, 0U, job.SeedDstRect.W, job.SeedDstRect.H, 1U}
+                        : DkImageRect{0U, 0U, 0U, job.DstWidth, job.DstHeight, 1U};
                 dkCmdBufBlitImage(cmd, &srcView, &srcRect, &p.Mip0View, &dstRect, DkBlitFlag_FilterLinear, 0U);
                 mDevice.NoteRenderTargetWrite();
                 const uint32_t seedMipEnd = std::min<uint32_t>(job.MipLevels, 3U);
@@ -4221,7 +4228,17 @@ void GfxRenderingAPIDeko3d::ExecutePendingScaleForcePasses() {
                     if (mResources.BuildPendingScaleForceRenderView(job, mipView, lv)) {
                         const uint32_t mipW = std::max<uint32_t>(1U, job.DstWidth >> lv);
                         const uint32_t mipH = std::max<uint32_t>(1U, job.DstHeight >> lv);
-                        const DkImageRect mipDstRect = {0U, 0U, 0U, mipW, mipH, 1U};
+                        const DkImageRect mipDstRect =
+                            hasSeedRect
+                                ? DkImageRect{
+                                      job.SeedDstRect.X >> lv,
+                                      job.SeedDstRect.Y >> lv,
+                                      0U,
+                                      std::max<uint32_t>(1U, job.SeedDstRect.W >> lv),
+                                      std::max<uint32_t>(1U, job.SeedDstRect.H >> lv),
+                                      1U,
+                                  }
+                                : DkImageRect{0U, 0U, 0U, mipW, mipH, 1U};
                         const uint32_t mipFlags = (mipW == job.SrcWidth && mipH == job.SrcHeight)
                                                       ? DkBlitFlag_FilterNearest
                                                       : DkBlitFlag_FilterLinear;

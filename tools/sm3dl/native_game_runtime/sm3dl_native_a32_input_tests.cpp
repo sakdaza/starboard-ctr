@@ -610,20 +610,24 @@ void TestSingleScreenInput() {
             Require(std::fabs(cross.CrossBoundaryDelayMs(Bucket::SingleStep) - 6.0) < 1e-9,
                     "SetCrossBoundaryEnabled(true) restores Stage 2");
 
-            // Late GPU tail or missed deadline must zero Stage 2 in 1 frame
-            // while preserving Stage 1 intact.
-            const std::array<Headroom, 2> hardUnsafeSamples{{
-                {1.5, 6.5, 5.5, false, false}, // TailFence late (!GpuFinishedBeforeSwap)
-                {1.5, 6.5, 5.5, true, true},   // DeadlineMissed
-            }};
-            for (const auto& bad : hardUnsafeSamples) {
-                InputFrameDelay testCross = cross;
-                testCross.ObserveRenderHeadroom(Bucket::SingleStep, bad);
-                Require(testCross.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
-                        "late GPU/deadline sample must instantly zero Stage 2");
-                Require(std::fabs(testCross.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
-                            std::fabs(testCross.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
-                        "Stage 2 backoff must preserve Stage 1 intact for zero stutter");
+            // Late GPU tail zeroes Stage 2 in 1 frame while keeping Stage 1 intact;
+            // an actual DeadlineMissed with active Stage 1 delay ALSO immediately
+            // backs off Stage 1 by kStage1DeadlineMissStepDownMs (2.5 ms) even when
+            // Stage 2 was on and GpuFinishedBeforeSwap == true.
+            {
+                InputFrameDelay testLateGpu = cross;
+                testLateGpu.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, false, false});
+                Require(testLateGpu.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(testLateGpu.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
+                            std::fabs(testLateGpu.DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
+                        "non-deadline late GPU sample zeroes Stage 2 while preserving Stage 1 intact");
+
+                InputFrameDelay testMiss = cross;
+                testMiss.ObserveRenderHeadroom(Bucket::SingleStep, {1.5, 6.5, 5.5, true, true});
+                Require(testMiss.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
+                            std::fabs(testMiss.Stage1DelayMs(Bucket::SingleStep) -
+                                      (9.0 - InputFrameDelay::kStage1DeadlineMissStepDownMs)) < 1e-9,
+                        "DeadlineMissed with GpuFinishedBeforeSwap=true immediately zeroes Stage 2 and backs off Stage 1 by 2.5 ms");
             }
             // Tight (but on-time) render slack steps Stage 2 down proportionally
             // without sawtoothing to 0 when totalHeadroom > kRenderMarginMs, and
@@ -670,35 +674,38 @@ void TestSingleScreenInput() {
                 const Headroom deadlineMissNoIdle{0.0, 0.0, 4.0, true, true};
                 const Headroom deadlineMissWithIdle{0.6, 0.0, 4.0, true, true};
                 const Headroom tightOnly{0.0, 0.5, 4.0, true, false};
-                // Repeated pure GPU-bound frames and non-causal deadline misses
-                // (RenderIdleMs == 0) cool Stage 2 without falsely locking out Stage 1.
+                // Repeated pure GPU-bound frames (RenderIdleMs == 0, DeadlineMissed == false)
+                // cool Stage 2 without falsely locking out Stage 1.
                 for (int i = 0; i < 5; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
                 }
-                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
                 Require(backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0 &&
                             std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
-                        "non-causal GPU/deadline misses with zero render idle must not falsely lock out Stage 1");
+                        "pure GPU-bound !GpuFinishedBeforeSwap with zero render idle must not falsely lock out Stage 1");
                 // Tight slack alone while Stage 2 is cooling does NOT penalise Stage 1.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, tightOnly);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9,
                         "tight slack alone must not penalise Stage 1");
-                // Causal misses (RenderIdleMs > 0.25) while Stage 2 is off step Stage 1 down by 1.0 ms each.
+                // Causal misses while Stage 2 is off step Stage 1 down smoothly:
+                // render-starved late GPU steps down by 1.0 ms; DeadlineMissed steps down by 2.5 ms.
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9,
                         "render-starved late GPU while Stage 2 is off steps Stage 1 down by 1.0 ms");
+                backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissNoIdle);
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 5.5) < 1e-9,
+                        "DeadlineMissed with GpuFinishedBeforeSwap=true and zero idle immediately backs off Stage 1 by 2.5 ms");
                 backoff.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9,
-                        "causal deadline miss with render idle while Stage 2 is off steps Stage 1 down smoothly");
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 3.0) < 1e-9,
+                        "second DeadlineMissed backs off Stage 1 by another 2.5 ms");
                 // Clean passes recover Stage 1 by 1.0 ms every kStage1RenderRecoveryPasses (6),
-                // keeping Stage 2 disabled until penalty fully clears.
+                // keeping Stage 2 disabled until penalty (6.0 ms) fully clears.
                 for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
-                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 8.0) < 1e-9 &&
+                Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 4.0) < 1e-9 &&
                             backoff.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "6 clean passes recover 1.0 ms of Stage 1 while keeping Stage 2 off");
-                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses; ++i) {
+                for (uint32_t i = 0U; i < InputFrameDelay::kStage1RenderRecoveryPasses * 5U; ++i) {
                     backoff.ObserveRenderHeadroom(Bucket::SingleStep, healthy);
                 }
                 Require(std::fabs(backoff.Stage1DelayMs(Bucket::SingleStep) - 9.0) < 1e-9 &&
@@ -711,7 +718,7 @@ void TestSingleScreenInput() {
                 InputFrameDelay fifo2Recovery = cross;
                 fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, gpuOnlyNoIdle);
                 fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
-                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, deadlineMissWithIdle);
+                fifo2Recovery.ObserveRenderHeadroom(Bucket::SingleStep, renderStarvedLateGpu);
                 Require(std::fabs(fifo2Recovery.Stage1DelayMs(Bucket::SingleStep) - 7.0) < 1e-9 &&
                             fifo2Recovery.CrossBoundaryDelayMs(Bucket::SingleStep) == 0.0,
                         "causal misses establish 2.0 ms Stage 1 penalty before GPU-bound recovery test");
@@ -920,7 +927,9 @@ void TestSingleScreenInput() {
                 // Continuous double-margin elimination across heavy, medium, and light GPU:
                 // 1) Heavy docked GPU profile (S_g = 8.8 ms, H_r = 4.0 ms):
                 //    Legacy gives (8.8-2.0) + (4.0-2.5) = 8.3 ms (still pre-boundary!).
-                //    Unified gives 8.8 + 4.0 - 2.75 = 10.05 ms (+1.75 ms saved, 2.75 ms GPU margin).
+                //    Unified ramps reclaimed margin smoothly over [2.75..4.75 ms]:
+                //    at H_r = 4.0 (ramp = 1.25/2.0 = 0.625), total = 6.8 + 1.25 + 1.25 = 9.30 ms;
+                //    at H_r = 4.75 (ramp = 1.0), total = 8.8 + 4.75 - 2.75 = 10.80 ms.
                 InputFrameDelay heavyDocked;
                 heavyDocked.SetUnifiedAdaptiveEnabled(true);
                 for (size_t i = 0; i < InputFrameDelay::kWindow; ++i) {
@@ -928,8 +937,37 @@ void TestSingleScreenInput() {
                     heavyDocked.ObserveRenderHeadroom(Bucket::SingleStep, {0.0, 12.0, 4.0, true, false});
                 }
                 Require(std::fabs(heavyDocked.Stage1DelayMs(Bucket::SingleStep) - 6.8) < 1e-9 &&
-                            std::fabs(heavyDocked.DelayMs(Bucket::SingleStep) - 10.05) < 1e-9,
-                        "unified mode eliminates double-margin penalty on heavy docked GPU frames");
+                            std::fabs(heavyDocked.DelayMs(Bucket::SingleStep) - 9.30) < 1e-9,
+                        "unified mode ramps smoothly without discontinuity on heavy docked GPU frames");
+
+                // Stage 2 ramp continuity sweep across 2.75..4.75 ms (zero +2.01 ms step cliff).
+                {
+                    auto queryUnifiedStage2 = [](double renderHeadroomMs) -> double {
+                        InputFrameDelay d;
+                        d.SetUnifiedAdaptiveEnabled(true);
+                        for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                            d.Observe(Bucket::SingleStep, 11.5, 0.0);
+                            d.ObserveRenderHeadroom(
+                                Bucket::SingleStep, {0.0, 14.0, renderHeadroomMs, true, false});
+                        }
+                        return d.CrossBoundaryDelayMs(Bucket::SingleStep);
+                    };
+                    Require(queryUnifiedStage2(2.75) == 0.0,
+                            "Stage 2 stays 0.0 ms at kAdaptiveEndToEndMarginMs (2.75 ms)");
+                    const double at276 = queryUnifiedStage2(2.76);
+                    Require(at276 > 0.0 && at276 < 0.05,
+                            "Stage 2 at 2.76 ms ramps continuously (~0.02 ms) with zero +2.01 ms cliff");
+                    double prev = 0.0;
+                    for (int step = 0; step <= 44; ++step) {
+                        const double hr = 2.75 + static_cast<double>(step) * 0.05;
+                        const double s2 = queryUnifiedStage2(hr);
+                        Require(s2 >= prev - 1e-9 && (s2 - prev) <= 0.105,
+                                "Stage 2 ramp is monotonic and continuous across 2.75..4.95 ms");
+                        prev = s2;
+                    }
+                    Require(std::fabs(queryUnifiedStage2(4.75) - 4.0) < 1e-9,
+                            "Stage 2 reaches full double-margin reclamation (4.0 ms) at 4.75 ms");
+                }
 
                 // 2) Light docked GPU profile (S_g = 12.5 ms, H_r = 10.8 ms):
                 //    Legacy caps at 16.0 ms; unified reaches 12.5 + 10.8 - 2.75 = 20.55 ms
@@ -1060,48 +1098,93 @@ void TestSingleScreenInput() {
                             spikeRecovery.PostSpikeGpuLates == 0U,
                         "unified adaptive backoff recovers immediately from sudden 5.3 -> 13.2 ms GPU+GX spike with 0 deadline misses");
 
-                // 6) GPU-aware Stage 1 cap & zero Stage 2 margin-stealing on tight
-                //    high-GPU / low-CPU 60fps scenes: Stage 1 stays uncapped up to
-                //    13.17 ms GPU (gpuFree >= 3.5 ms) so real-hardware 11-13 ms 60fps
-                //    titles keep full pre-boundary late polling, while tapering smoothly
-                //    over 13.17..15.17 ms to 0.0 ms at >= 15.17 ms GPU.
+                // 6) Wave 25C: Tightened GPU-aware Stage 1/2 headroom caps & mid-sleep abort:
+                //    - Easy frames (gpu <= 11.17 ms at 60 Hz, gpuFree >= 5.5 ms) stay 100%
+                //      uncapped at 14.0 ms.
+                //    - Heavy 60 Hz frames (gpu = 13.0 ms -> gpuFree = 3.67 ms) taper Stage 1
+                //      quadratically to ~2.12 ms and hit 0.0 ms at gpu >= 14.17 ms (floor 2.5 ms).
+                //    - Stage 2 cross-boundary shuts off whenever gpuFree < 5.0 ms (gpu > 11.67 ms).
                 {
                     constexpr double kPeriod60 = 1000.0 / 60.0;
+                    const double cap13 = InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 13.0, 14.0);
+                    Require(InputFrameDelay::kStage1GpuFullHeadroomMs == 5.5 &&
+                                InputFrameDelay::kStage1GpuFloorMs == 2.5 &&
+                                InputFrameDelay::kStage2GpuMinFreeMs == 5.0,
+                            "Wave 25C GPU headroom thresholds match 5.5 / 2.5 / 5.0 ms");
                     Require(std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 5.3, 14.0) - 14.0) < 1e-9 &&
-                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 12.7, 14.0) - 14.0) < 1e-9 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 13.4, 14.0) >= 10.0 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 14.5, 14.0) <= 2.0 &&
-                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 15.2, 14.0) == 0.0 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 10.0, 14.0) - 14.0) < 1e-9 &&
+                                std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 11.1, 14.0) - 14.0) < 1e-9 &&
+                                std::fabs(cap13 - 2.1172839506) < 0.02 &&
+                                InputFrameDelay::ComputeStage1GpuCapMs(kPeriod60, 14.2, 14.0) == 0.0 &&
                                 std::fabs(InputFrameDelay::ComputeStage1GpuCapMs(1000.0 / 30.0, 14.5, 14.0) - 14.0) < 1e-9,
-                            "ComputeStage1GpuCapMs keeps <=13.17 ms 60fps uncapped while cooling 13.4-15.2 ms GPU smoothly");
+                            "ComputeStage1GpuCapMs keeps <=11.17 ms 60fps uncapped, caps 13.0 ms to ~2.12 ms, and zeroes >=14.17 ms");
 
-                    // Unified mode with smallestRender <= endToEndMargin (2.75 ms)
-                    // must return 0.0 Stage 2 even when mExtraSafetyMarginMs == 0.0,
-                    // while retaining full pre-boundary Stage 1 on 12.3 ms GPU frames.
-                    InputFrameDelay tightNative60;
-                    tightNative60.SetUnifiedAdaptiveEnabled(true);
+                    // Mid-sleep abort predicate fires on DeadlineMissed or gpuFree < 2.5 ms.
+                    Require(InputFrameDelay::ShouldAbortSleepForSample({0.0, 0.0, 4.0, true, true, 0.0, 10.0, kPeriod60}) &&
+                                InputFrameDelay::ShouldAbortSleepForSample({0.0, 6.0, 2.0, true, false, 0.0, 14.3, kPeriod60}) &&
+                                !InputFrameDelay::ShouldAbortSleepForSample({0.0, 8.0, 6.0, true, false, 0.0, 10.0, kPeriod60}) &&
+                                !InputFrameDelay::ShouldAbortSleepForSample({0.0, 6.0, 3.0, true, false, 0.0, 13.0, kPeriod60}),
+                            "ShouldAbortSleepForSample aborts mid-sleep on DeadlineMissed or gpuFree < kStage1GpuFloorMs");
+
+                    // Easy 60 Hz GPU (gpu = 10.0 ms): Stage 1 stays uncapped (9.5 ms),
+                    // while tight render headroom (2.2 <= 2.75 ms) keeps Stage 2 at 0.0 ms.
+                    InputFrameDelay easyNative60;
+                    easyNative60.SetUnifiedAdaptiveEnabled(true);
                     for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
-                        tightNative60.Observe(Bucket::Native30, 11.5, 0.0);
-                        tightNative60.ObserveRenderHeadroom(
-                            Bucket::Native30, {0.0, 11.0, 2.2, true, false, 0.0, 12.3, kPeriod60});
+                        easyNative60.Observe(Bucket::Native30, 11.5, 0.0);
+                        easyNative60.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 11.0, 2.2, true, false, 0.0, 10.0, kPeriod60});
                     }
-                    Require(tightNative60.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
-                                std::fabs(tightNative60.Stage1DelayMs(Bucket::Native30) - 9.5) < 1e-9 &&
-                                std::fabs(tightNative60.DelayMs(Bucket::Native30) - 9.5) < 1e-9,
-                            "high-GPU / low-CPU 60fps (cpu=5 ms, gpu=12.3 ms) zeroes Stage 2 while keeping full 9.5 ms Stage 1");
+                    Require(easyNative60.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
+                                std::fabs(easyNative60.Stage1DelayMs(Bucket::Native30) - 9.5) < 1e-9 &&
+                                std::fabs(easyNative60.DelayMs(Bucket::Native30) - 9.5) < 1e-9,
+                            "easy 60fps (gpu=10.0 ms) stays uncapped at full 9.5 ms Stage 1 while zeroing Stage 2 on tight render slack");
+
+                    // Heavy 60 Hz GPU (gpu = 13.0 ms): Stage 1 caps to ~2.12 ms and Stage 2 is 0.0 ms.
+                    InputFrameDelay heavyNative60;
+                    heavyNative60.SetUnifiedAdaptiveEnabled(true);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        heavyNative60.Observe(Bucket::Native30, 2.0, 9.5);
+                        heavyNative60.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 11.0, 6.0, true, false, 0.0, 13.0, kPeriod60});
+                    }
+                    Require(heavyNative60.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
+                                std::fabs(heavyNative60.Stage1DelayMs(Bucket::Native30) - cap13) < 1e-6,
+                            "gpu=13.0 ms at 60fps caps Stage 1 to ~2.12 ms and disables Stage 2");
+
+                    // DeadlineMissed with GpuFinishedBeforeSwap=true while Stage 1 & Stage 2 were
+                    // active immediately backs off Stage 1 penalty on the very next frame (fixing
+                    // back-to-back double-hitches).
+                    InputFrameDelay missBackoff;
+                    missBackoff.SetUnifiedAdaptiveEnabled(true);
+                    for (size_t i = 0U; i < InputFrameDelay::kWindow; ++i) {
+                        missBackoff.Observe(Bucket::Native30, 2.0, 9.5);
+                        missBackoff.ObserveRenderHeadroom(
+                            Bucket::Native30, {0.0, 12.0, 6.0, true, false, 0.0, 10.0, kPeriod60});
+                    }
+                    Require(std::fabs(missBackoff.Stage1DelayMs(Bucket::Native30) - 9.5) < 1e-9 &&
+                                missBackoff.CrossBoundaryDelayMs(Bucket::Native30) > 0.0,
+                            "healthy 60fps bucket arms both Stage 1 and Stage 2 before miss test");
+                    missBackoff.ObserveRenderHeadroom(
+                        Bucket::Native30, {0.0, 0.0, 0.0, true, true, 0.0, 10.0, kPeriod60});
+                    Require(missBackoff.CrossBoundaryDelayMs(Bucket::Native30) == 0.0 &&
+                                std::fabs(missBackoff.Stage1DelayMs(Bucket::Native30) -
+                                          (9.5 - InputFrameDelay::kStage1DeadlineMissStepDownMs)) < 1e-9,
+                            "DeadlineMissed with GpuFinishedBeforeSwap=true immediately backs off Stage 1 by 2.5 ms even when Stage 2 was active");
 
                     // Tight-GPU early_tail_late (!GpuFinishedBeforeSwap with tight
                     // GpuWallSlackMs / heavy GpuMs) backs Stage 1 down smoothly to 0.0 ms.
                     for (int i = 0; i < 10; ++i) {
-                        tightNative60.ObserveRenderHeadroom(
+                        easyNative60.ObserveRenderHeadroom(
                             Bucket::Native30, {0.0, 10.0, 1.5, false, false, 0.0, 14.2, kPeriod60});
                     }
-                    Require(tightNative60.DelayMs(Bucket::Native30) == 0.0,
+                    Require(easyNative60.DelayMs(Bucket::Native30) == 0.0,
                             "repeated tight-GPU early_tail_late cools Stage 1 all the way to 0.0 ms");
 
-                    // Closed-loop 60fps simulation of high-GPU / low-CPU scene
+                    // Closed-loop 60fps simulation of heavy-GPU / low-CPU scene
                     // (guest=4-5 ms with +1.5 ms jitter, rt=2.5 ms, gpu=12.3..13.4 ms):
-                    // must cool frame delay so steady-state early_tail_late == 0.
+                    // tightened GPU cap cools frame delay cleanly so steady-state
+                    // early_tail_late == 0 and deadline misses == 0.
                     InputFrameDelay highGpuSim;
                     highGpuSim.SetUnifiedAdaptiveEnabled(true);
                     double prevHandoffMs = 0.0;
@@ -1168,8 +1251,8 @@ void TestSingleScreenInput() {
                         prevCrossActive = expCross > 0.0;
                     }
                     const double avgSteadyDelay = steadyDelaySum / static_cast<double>(steadyCount);
-                    Require(steadyTailLates == 0U && avgSteadyDelay >= 6.0,
-                            "high-GPU / low-CPU 60fps simulation preserves full pre-boundary Stage 1 while keeping early_tail_late == 0");
+                    Require(steadyTailLates == 0U && avgSteadyDelay > 0.5 && avgSteadyDelay <= 2.5,
+                            "high-GPU / low-CPU 60fps simulation tapers Stage 1 safely while keeping early_tail_late == 0");
                 }
             }
         }

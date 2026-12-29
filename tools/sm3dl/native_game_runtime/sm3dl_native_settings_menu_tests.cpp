@@ -5845,6 +5845,67 @@ int main() {
                     Require(native384Ctrl.CurrentConfig() == kApmHandheldGpu384Ram1331,
                             "Wave 24B: native 60 Hz 11.8 ms (70.8% < 72%) steps down 460 -> 384");
                 }
+
+                // Wave 25C: Blackout-exit 460 MHz pre-boost (opaqueBlackout true -> false).
+                {
+                    HandheldClockController boCtrl;
+                    for (uint32_t i = 0U; i < HandheldClockController::kWarmupFrames +
+                                                  HandheldClockController::kGpuStepDownFrames * 2U + 20U;
+                         ++i) {
+                        (void)boCtrl.Update(false, 6.0, kBudget, false, false,
+                                            HandheldGpuMode::Auto, HandheldRamMode::Auto);
+                    }
+                    Require(boCtrl.CurrentConfig() == kApmHandheldGpu307Ram1331 &&
+                                boCtrl.CurrentGpuTier() == 0U &&
+                                boCtrl.CurrentGpuStepDownHoldFrames() == HandheldClockController::kGpuStepDownFrames,
+                            "Wave 25C: blackout-exit test starts settled at 307 MHz");
+                    // Entering opaqueBlackout keeps 307 MHz (never wastes power during dark curtain).
+                    for (uint32_t i = 0U; i < 15U; ++i) {
+                        Require(boCtrl.Update(false, 3.0, kBudget, false, true,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu307Ram1331,
+                                "Wave 25C: staying inside opaqueBlackout stays at 307 MHz");
+                    }
+                    // Exiting opaqueBlackout (true -> false) immediately pre-boosts 307 -> 460/1331
+                    // and arms a 45-frame hold without doubling bounce-back hysteresis!
+                    Require(boCtrl.Update(false, 5.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu460Ram1331 &&
+                                boCtrl.CurrentGpuTier() == 2U &&
+                                !boCtrl.IsRam1600() &&
+                                boCtrl.PostBlackoutBoostHoldFramesRemaining() ==
+                                    HandheldClockController::kPostBlackoutBoostHoldFrames &&
+                                boCtrl.CurrentGpuStepDownHoldFrames() ==
+                                    HandheldClockController::kGpuStepDownFrames,
+                            "Wave 25C: exiting opaqueBlackout immediately pre-boosts to 460/1331 for 45 frames");
+                    // Must stay at 460 MHz across the 45-frame hold + first 119 calm frames.
+                    for (uint32_t i = 0U;
+                         i < HandheldClockController::kPostBlackoutBoostHoldFrames +
+                                 HandheldClockController::kGpuStepDownFrames - 2U;
+                         ++i) {
+                        Require(boCtrl.Update(false, 5.0, kBudget, false, false,
+                                              HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                    kApmHandheldGpu460Ram1331,
+                                "Wave 25C: holds 460 MHz across post-blackout hold and normal calm window");
+                    }
+                    Require(boCtrl.Update(false, 5.0, kBudget, false, false,
+                                          HandheldGpuMode::Auto, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu384Ram1331,
+                            "Wave 25C: resumes normal step-down to 384 MHz after post-blackout hold + 120 calm frames");
+
+                    // Manual 307 pin & docked mode never boost on blackout exit.
+                    HandheldClockController pinCtrl;
+                    (void)pinCtrl.Update(false, 5.0, kBudget, false, true,
+                                         HandheldGpuMode::Mhz307, HandheldRamMode::Auto);
+                    Require(pinCtrl.Update(false, 5.0, kBudget, false, false,
+                                           HandheldGpuMode::Mhz307, HandheldRamMode::Auto) ==
+                                kApmHandheldGpu307Ram1331 &&
+                                pinCtrl.PostBlackoutBoostHoldFramesRemaining() == 0U,
+                            "Wave 25C: manual 307 pin ignores blackout-exit pre-boost");
+                    Require(pinCtrl.Update(true, 5.0, kBudget, false, false,
+                                           HandheldGpuMode::Auto, HandheldRamMode::Auto) == 0U,
+                            "Wave 25C: docked mode remains a no-op");
+                }
             }
 
             // Wave 14A-2C: AsyncApmConfigDispatcher coalescing + clean shutdown.

@@ -229,6 +229,7 @@ class HandheldClockController {
     static constexpr uint32_t kRatioMeasureSkipFrames = 4U;
     static constexpr uint32_t kRatioMeasureSampleFrames = 20U;
     static constexpr uint32_t kGpuStepUpDrsGraceFrames = 12U;
+    static constexpr uint32_t kPostBlackoutBoostHoldFrames = 45U;
     static constexpr uint32_t kRamStepUpFrames = 6U;
     static constexpr uint32_t kRamDrsStepUpFrames = 10U;
     static constexpr uint32_t kRamStepDownFrames = 180U;
@@ -273,6 +274,8 @@ class HandheldClockController {
                                   bool interpDropped = false) noexcept {
         if (docked) {
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = false;
+            mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -289,6 +292,8 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = true;
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = opaqueBlackout;
+            mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -301,6 +306,8 @@ class HandheldClockController {
             mGpuTier = 0U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = opaqueBlackout;
+            mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -311,6 +318,8 @@ class HandheldClockController {
             mGpuTier = 1U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = opaqueBlackout;
+            mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -323,6 +332,8 @@ class HandheldClockController {
             mGpuTier = 2U;
             mRam1600 = false;
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = opaqueBlackout;
+            mPostBlackoutBoostHoldFrames = 0U;
             ResetCounters();
             ResetSmoothedUtil();
             ResetPairWindow();
@@ -365,6 +376,8 @@ class HandheldClockController {
                 ResetPairWindow();
             }
             mGpuStepUpGraceFrames = 0U;
+            mPrevOpaqueBlackout = opaqueBlackout;
+            mPostBlackoutBoostHoldFrames = 0U;
             CancelPendingRatioMeasurement();
             if (hasGpuSample) {
                 ObserveSmoothedUtil(emaSample, peakSample);
@@ -377,8 +390,16 @@ class HandheldClockController {
         }
 
         // Auto GPU mode (with Auto or pinned 1331 MHz RAM).
+        const bool exitingBlackout = mPrevOpaqueBlackout && !opaqueBlackout;
+        mPrevOpaqueBlackout = opaqueBlackout;
         if (mGpuStepUpGraceFrames > 0U) {
             --mGpuStepUpGraceFrames;
+        }
+        if (mPostBlackoutBoostHoldFrames > 0U) {
+            --mPostBlackoutBoostHoldFrames;
+        }
+        if (opaqueBlackout) {
+            mPostBlackoutBoostHoldFrames = 0U;
         }
         if (ramMode == HandheldRamMode::Mhz1331) {
             if (mRam1600) {
@@ -394,6 +415,9 @@ class HandheldClockController {
         const bool inWarmup = (mWarmupRemaining > 0U);
         if (inWarmup) {
             --mWarmupRemaining;
+            if (exitingBlackout) {
+                mPostBlackoutBoostHoldFrames = kPostBlackoutBoostHoldFrames;
+            }
             mGpuTier = 2U;
             mGpuHighFrames = 0U;
             mGpuLowFrames = 0U;
@@ -409,6 +433,26 @@ class HandheldClockController {
                             drsDropped, opaqueBlackout);
             }
             return CurrentConfig();
+        }
+
+        // Proactively pre-boost handheld Auto GPU to 460 MHz (preserving 1331 MHz
+        // RAM unless already at 1600 MHz) when exiting an opaque transition
+        // curtain (true -> false) so the first frame of a newly loaded course or
+        // stage never runs at 307 MHz. Hold 460 MHz for kPostBlackoutBoostHoldFrames
+        // without penalizing bounce-back step-down hysteresis.
+        if (exitingBlackout) {
+            mPostBlackoutBoostHoldFrames = kPostBlackoutBoostHoldFrames;
+            if (mGpuTier < 2U) {
+                mGpuTier = 2U;
+                mGpuStepUpGraceFrames = kGpuStepUpDrsGraceFrames;
+                mFramesSinceStepDown = kBounceWindowFrames + 1U;
+                ResetCounters();
+                ResetSmoothedUtil();
+                ResetPairWindow();
+                CancelPendingRatioMeasurement();
+                return CurrentConfig();
+            }
+            mGpuLowFrames = 0U;
         }
 
         const bool wasAt460 = (mGpuTier == 2U);
@@ -516,7 +560,7 @@ class HandheldClockController {
 
         // Adaptive EMA-smoothed GPU step-DOWN with measured clock scaling ratio,
         // pair-peak safety guard, and exponential bounce-back hold window.
-        if (mGpuTier > 0U) {
+        if (mGpuTier > 0U && mPostBlackoutBoostHoldFrames == 0U) {
             const double expectedRatio = ExpectedRatioForTier(mGpuTier);
             const double downThreshold = DownThresholdForTier(mGpuTier);
             const bool peakSafeAtLowerClock =
@@ -570,6 +614,10 @@ class HandheldClockController {
         return mGpuStepUpGraceFrames;
     }
 
+    [[nodiscard]] uint32_t PostBlackoutBoostHoldFramesRemaining() const noexcept {
+        return mPostBlackoutBoostHoldFrames;
+    }
+
     // Returns true while handheld Auto GPU still has unused clock tiers
     // (< 460 MHz) or is within the brief post-step-up timestamp-drain grace
     // window, so dynamic resolution freezes downward drops until GPU clock
@@ -601,6 +649,8 @@ class HandheldClockController {
         mRam1600 = false;
         mWarmupRemaining = kWarmupFrames;
         mGpuStepUpGraceFrames = 0U;
+        mPrevOpaqueBlackout = false;
+        mPostBlackoutBoostHoldFrames = 0U;
         mGpuStepDownHoldFrames = kGpuStepDownFrames;
         mFramesSinceStepDown = kBounceWindowFrames + 1U;
         mStableFramesSinceBounce = 0U;
@@ -809,6 +859,8 @@ class HandheldClockController {
     bool mRam1600 = false;
     uint32_t mWarmupRemaining = kWarmupFrames;
     uint32_t mGpuStepUpGraceFrames = 0U;
+    bool mPrevOpaqueBlackout = false;
+    uint32_t mPostBlackoutBoostHoldFrames = 0U;
     uint32_t mGpuHighFrames = 0U;
     uint32_t mGpuTailLateFrames = 0U;
     uint32_t mGpuLowFrames = 0U;

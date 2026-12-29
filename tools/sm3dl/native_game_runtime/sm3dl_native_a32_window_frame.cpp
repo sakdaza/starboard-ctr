@@ -122,17 +122,32 @@ public:
     mWrite.store(next, std::memory_order_release);
   }
 
-  bool Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
+  struct DrainSummary {
+    bool DrainedAny = false;
+    bool AnyUrgentSleepAbort = false;
+  };
+
+  [[nodiscard]] bool HasPending() const noexcept {
+    return mRead.load(std::memory_order_relaxed) !=
+           mWrite.load(std::memory_order_acquire);
+  }
+
+  DrainSummary Drain(Sm3dlNativeGame::InputFrameDelay &delay) noexcept {
     uint32_t read = mRead.load(std::memory_order_relaxed);
     const uint32_t write = mWrite.load(std::memory_order_acquire);
-    const bool drained = read != write;
+    DrainSummary summary{};
+    summary.DrainedAny = (read != write);
     while (read != write) {
       const auto &entry = mEntries[read];
+      if (Sm3dlNativeGame::InputFrameDelay::ShouldAbortSleepForSample(
+              entry.Sample)) {
+        summary.AnyUrgentSleepAbort = true;
+      }
       delay.ObserveRenderHeadroom(entry.Bucket, entry.Sample);
       read = (read + 1U) & kMask;
     }
     mRead.store(read, std::memory_order_release);
-    return drained;
+    return summary;
   }
 
   void Clear() noexcept {
@@ -1970,14 +1985,17 @@ bool NativeA32WindowSession::RunFrame() {
     const double targetSleepMs =
         std::max(0.0, plannedTotalDelayMs - startOffsetPastBoundaryMs);
     if (targetSleepMs >= 0.5) {
+      const double initialStage1DelayMs = plannedStage1DelayMs;
+      const bool hadPlannedStage2 = plannedStage2DelayMs > 0.0;
       const auto sleepStart = std::chrono::steady_clock::now();
       auto wakeDeadline =
           sleepStart +
           std::chrono::microseconds(static_cast<int64_t>(targetSleepMs * 1000.0));
-      // When unified Stage 2 sleeps past the previous render completion
-      // boundary D_{K-1} (total delay > 1 display period), check the lock-free
-      // headroom queue once right after D_{K-1} so any sudden GPU/deadline
-      // spike on frame K-1 aborts the remaining Stage 2 sleep in 0 frames.
+      // Check the lock-free headroom queue mid-sleep both when Stage 2 sleeps
+      // past D_{K-1} and during Stage 1 sleeps (>= 1.5 ms) so a fresh
+      // RenderHeadroomSample reporting DeadlineMissed or tight GPU headroom
+      // (< kStage1GpuFloorMs) aborts remaining sleep cleanly instead of
+      // compounding into a back-to-back hitch.
       const double singlePeriodMs =
           realtimePacer.TargetRateHz() > 0U
               ? 1000.0 / static_cast<double>(realtimePacer.TargetRateHz())
@@ -1988,9 +2006,12 @@ bool NativeA32WindowSession::RunFrame() {
                            (predictedDelayBucket == DelayBucket::Pair ? 2.0 : 1.0) -
                        startOffsetPastBoundaryMs) +
           0.35;
-      const bool checkHeadroomMidSleep =
+      const bool checkStage2MidSleep =
           plannedStage2DelayMs > 0.0 &&
           expectedPrevRenderEndMs + 0.75 < targetSleepMs;
+      const bool checkHeadroomMidSleep =
+          checkStage2MidSleep ||
+          (plannedStage1DelayMs > 0.0 && targetSleepMs >= 1.5);
       const auto midSleepCheckAt =
           sleepStart +
           std::chrono::microseconds(
@@ -2016,7 +2037,7 @@ bool NativeA32WindowSession::RunFrame() {
         const std::atomic<bool> *const idleGxAttention =
             idleGxWorker != nullptr ? &idleGxWorker->Attention() : nullptr;
         const auto boostStop =
-          checkHeadroomMidSleep
+          checkStage2MidSleep
               ? std::min(wakeDeadline - std::chrono::microseconds(800),
                          midSleepCheckAt)
               : (wakeDeadline - std::chrono::microseconds(800));
@@ -2024,6 +2045,9 @@ bool NativeA32WindowSession::RunFrame() {
         bool ranIdleBoost = false;
         for (unsigned slice = 0U; slice < kMaxIdleSlices; ++slice) {
           if (std::chrono::steady_clock::now() >= boostStop) {
+            break;
+          }
+          if (checkHeadroomMidSleep && gRenderHeadroomQueue.HasPending()) {
             break;
           }
           const double elapsedFromBoundarySec =
@@ -2077,40 +2101,94 @@ bool NativeA32WindowSession::RunFrame() {
         }
       }
       const auto nowAfterBoost = std::chrono::steady_clock::now();
-      bool abortedStage2MidSleep = false;
-      if (checkHeadroomMidSleep && nowAfterBoost < wakeDeadline) {
-        if (nowAfterBoost < midSleepCheckAt) {
-          std::this_thread::sleep_until(midSleepCheckAt);
+      bool abortedMidSleep = false;
+      const auto drainAndAdjustMidSleep =
+          [&](std::chrono::steady_clock::time_point now) -> bool {
+        const auto summary = gRenderHeadroomQueue.Drain(inputFrameDelay);
+        if (!summary.DrainedAny) {
+          return false;
         }
-        if (gRenderHeadroomQueue.Drain(inputFrameDelay)) {
-          const double refreshedStage1Ms =
-              inputFrameDelay.Stage1DelayMs(predictedDelayBucket);
-          const double refreshedTotalMs =
-              inputFrameDelay.DelayMs(predictedDelayBucket);
-          if (refreshedTotalMs + 0.05 < plannedTotalDelayMs) {
-            plannedStage1DelayMs = refreshedStage1Ms;
-            plannedStage2DelayMs =
-                std::max(0.0, refreshedTotalMs - refreshedStage1Ms);
-            const double refreshedSleepMs =
-                std::max(0.0, refreshedTotalMs - startOffsetPastBoundaryMs);
-            wakeDeadline =
-                sleepStart +
-                std::chrono::microseconds(
-                    static_cast<int64_t>(refreshedSleepMs * 1000.0));
-            abortedStage2MidSleep = true;
+        const double refreshedStage1Ms =
+            inputFrameDelay.Stage1DelayMs(predictedDelayBucket);
+        const double refreshedTotalMs =
+            inputFrameDelay.DelayMs(predictedDelayBucket);
+        if (summary.AnyUrgentSleepAbort) {
+          plannedStage1DelayMs = refreshedStage1Ms;
+          plannedStage2DelayMs =
+              std::max(0.0, refreshedTotalMs - refreshedStage1Ms);
+          wakeDeadline = std::min(wakeDeadline, now);
+          abortedMidSleep = true;
+          return true;
+        }
+        if (refreshedTotalMs + 0.05 < plannedTotalDelayMs) {
+          plannedStage1DelayMs = refreshedStage1Ms;
+          plannedStage2DelayMs =
+              std::max(0.0, refreshedTotalMs - refreshedStage1Ms);
+          const double refreshedSleepMs =
+              std::max(0.0, refreshedTotalMs - startOffsetPastBoundaryMs);
+          wakeDeadline = std::min(
+              wakeDeadline,
+              sleepStart +
+                  std::chrono::microseconds(
+                      static_cast<int64_t>(refreshedSleepMs * 1000.0)));
+          abortedMidSleep = true;
+          return true;
+        }
+        return false;
+      };
+      if (checkStage2MidSleep && nowAfterBoost < wakeDeadline) {
+        auto cursor = nowAfterBoost;
+        while (cursor < midSleepCheckAt && cursor < wakeDeadline) {
+          if (gRenderHeadroomQueue.HasPending() &&
+              drainAndAdjustMidSleep(cursor)) {
+            break;
           }
+          const auto stepTarget =
+              std::min(midSleepCheckAt, cursor + std::chrono::milliseconds(2));
+          std::this_thread::sleep_until(stepTarget);
+          cursor = std::chrono::steady_clock::now();
+        }
+        if (cursor < wakeDeadline) {
+          (void)drainAndAdjustMidSleep(cursor);
         }
       }
-      const auto nowBeforeFinalSleep = std::chrono::steady_clock::now();
+      auto nowBeforeFinalSleep = std::chrono::steady_clock::now();
+      if (checkHeadroomMidSleep && gRenderHeadroomQueue.HasPending() &&
+          nowBeforeFinalSleep < wakeDeadline) {
+        (void)drainAndAdjustMidSleep(nowBeforeFinalSleep);
+        nowBeforeFinalSleep = std::chrono::steady_clock::now();
+      }
       if (nowBeforeFinalSleep < wakeDeadline) {
 #if defined(__SWITCH__)
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(250);
 #else
         constexpr auto kInputDelaySpinWindow = std::chrono::microseconds(500);
 #endif
-        const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
-        if (nowBeforeFinalSleep < sleepTarget) {
-          std::this_thread::sleep_until(sleepTarget);
+        if (checkHeadroomMidSleep) {
+          auto cursor = nowBeforeFinalSleep;
+          for (;;) {
+            const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
+            if (cursor >= sleepTarget) {
+              break;
+            }
+            if (gRenderHeadroomQueue.HasPending() &&
+                drainAndAdjustMidSleep(cursor)) {
+              cursor = std::chrono::steady_clock::now();
+              if (cursor >= wakeDeadline) {
+                break;
+              }
+              continue;
+            }
+            const auto stepTarget =
+                std::min(sleepTarget, cursor + std::chrono::milliseconds(2));
+            std::this_thread::sleep_until(stepTarget);
+            cursor = std::chrono::steady_clock::now();
+          }
+        } else {
+          const auto sleepTarget = wakeDeadline - kInputDelaySpinWindow;
+          if (nowBeforeFinalSleep < sleepTarget) {
+            std::this_thread::sleep_until(sleepTarget);
+          }
         }
         while (std::chrono::steady_clock::now() < wakeDeadline) {
 #if defined(__aarch64__)
@@ -2125,11 +2203,11 @@ bool NativeA32WindowSession::RunFrame() {
           std::chrono::duration<double, std::milli>(
               std::chrono::steady_clock::now() - sleepStart)
               .count());
-      if (abortedStage2MidSleep) {
+      if (abortedMidSleep && hadPlannedStage2) {
         plannedStage2DelayMs = std::max(
             plannedStage2DelayMs,
             std::max(0.0, (startOffsetPastBoundaryMs + actualSleptDelayMs) -
-                              plannedStage1DelayMs));
+                              initialStage1DelayMs));
       }
     }
   }

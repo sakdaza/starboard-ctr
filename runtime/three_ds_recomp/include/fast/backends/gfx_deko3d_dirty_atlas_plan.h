@@ -465,6 +465,45 @@ inline constexpr uint32_t kProgressiveAtlasMaxBands = 64U;
     return std::max<uint32_t>(1U, std::min<uint32_t>(clamped, maxTileBands));
 }
 
+inline constexpr uint64_t kProgressiveSeedStripTargetPixels = 2048ULL * 1024ULL;
+inline constexpr uint32_t kProgressiveSeedMaxStrips = 8U;
+
+// Slices initial full-atlas dynamic seed blits (e.g. 4096x4096 Mip0..2 = 84 MiB)
+// into mip-aligned horizontal strips (~2 MiPx Mip0 = 10.5 MiB with Mip0..2 per
+// frame) so course/stage entry never dumps 84 MiB of 2D blit writes into a
+// single frame while DynamicSource renders the complete native atlas cleanly.
+[[nodiscard]] constexpr uint32_t ComputeProgressiveSeedStripCount(uint32_t srcW, uint32_t srcH,
+                                                                  uint32_t scaleFactor) noexcept {
+    if (srcW == 0U || srcH < kDirtyAtlasTileSize * 2U || scaleFactor == 0U) {
+        return 1U;
+    }
+    const uint64_t dstPixels =
+        static_cast<uint64_t>(srcW) * scaleFactor * static_cast<uint64_t>(srcH) * scaleFactor;
+    if (dstPixels <= kProgressiveSeedStripTargetPixels) {
+        return 1U;
+    }
+    const uint64_t rawStrips =
+        (dstPixels + kProgressiveSeedStripTargetPixels - 1ULL) / kProgressiveSeedStripTargetPixels;
+    uint32_t chosen = static_cast<uint32_t>(
+        std::clamp<uint64_t>(rawStrips, 2ULL, static_cast<uint64_t>(kProgressiveSeedMaxStrips)));
+    // Keep every strip height dividing srcH evenly and >= 8 texels so Mip 1
+    // (dstH/2) and Mip 2 (dstH/4) strip bounds are exact integers with zero seams.
+    while (chosen > 1U && ((srcH % chosen) != 0U || (srcH / chosen) < kDirtyAtlasTileSize)) {
+        --chosen;
+    }
+    return std::max<uint32_t>(1U, chosen);
+}
+
+struct ProgressiveSeedStrip {
+    uint32_t StripIndex = 0U;
+    uint32_t StripCount = 1U;
+    DirtyAtlasRect SrcRect{};
+    DirtyAtlasRect DstRect{};
+    bool FinalStrip = true;
+
+    constexpr bool operator==(const ProgressiveSeedStrip&) const noexcept = default;
+};
+
 struct ProgressiveAtlasBand {
     uint32_t BandIndex = 0U;
     uint32_t BandCount = 1U;
@@ -482,6 +521,9 @@ struct ProgressiveAtlasRefreshState {
     uint32_t BandCount = 0U;
     uint32_t NextBand = 0U;
     uint64_t LastBandFrame = ~0ULL;
+    uint32_t SeedStripCount = 0U;
+    uint32_t NextSeedStrip = 0U;
+    uint64_t LastSeedFrame = ~0ULL;
 
     constexpr void Reset() noexcept {
         SrcWidth = 0U;
@@ -490,18 +532,47 @@ struct ProgressiveAtlasRefreshState {
         BandCount = 0U;
         NextBand = 0U;
         LastBandFrame = ~0ULL;
+        SeedStripCount = 0U;
+        NextSeedStrip = 0U;
+        LastSeedFrame = ~0ULL;
+    }
+
+    [[nodiscard]] constexpr bool SeedPending() const noexcept {
+        return SeedStripCount > 0U && NextSeedStrip < SeedStripCount;
+    }
+
+    [[nodiscard]] constexpr bool CanAdvanceSeedOnFrame(uint64_t frame) const noexcept {
+        return SeedPending() && LastSeedFrame != frame;
+    }
+
+    [[nodiscard]] constexpr uint32_t SeededSrcRows() const noexcept {
+        if (!SeedPending() || SeedStripCount == 0U) {
+            return SrcHeight;
+        }
+        return (SrcHeight * NextSeedStrip) / SeedStripCount;
+    }
+
+    [[nodiscard]] constexpr uint64_t NextSeedStripDstPixels() const noexcept {
+        if (!SeedPending()) {
+            return 0ULL;
+        }
+        const uint32_t k = NextSeedStrip;
+        const uint32_t srcY0 = (SrcHeight * k) / SeedStripCount;
+        const uint32_t srcY1 = (SrcHeight * (k + 1U)) / SeedStripCount;
+        return static_cast<uint64_t>(SrcWidth) * ScaleFactor *
+               static_cast<uint64_t>(srcY1 - srcY0) * ScaleFactor;
     }
 
     [[nodiscard]] constexpr bool Active() const noexcept {
-        return BandCount > 1U && NextBand < BandCount;
+        return SeedPending() || (BandCount > 1U && NextBand < BandCount);
     }
 
     [[nodiscard]] constexpr bool CanAdvanceOnFrame(uint64_t frame) const noexcept {
-        return Active() && LastBandFrame != frame;
+        return !SeedPending() && BandCount > 1U && NextBand < BandCount && LastBandFrame != frame;
     }
 
     [[nodiscard]] constexpr uint64_t NextBandDstPixels() const noexcept {
-        if (!Active()) {
+        if (SeedPending() || !(BandCount > 1U && NextBand < BandCount)) {
             return 0ULL;
         }
         const uint32_t k = NextBand;
@@ -549,8 +620,55 @@ struct ProgressiveAtlasRefreshState {
         LastBandFrame = frame;
     }
 
+    // Starts a banded seed-blit + multi-band progressive refresh and returns
+    // Seed Strip 0 for `frame`. While SeedPending() remains true, callers bind
+    // the already-complete DynamicSource image and advance one strip per frame;
+    // once the final seed strip runs, SeedPending() clears and Band 0..N-1
+    // progressive xBRZ/sub-tile refresh begins on the following frame.
+    [[nodiscard]] constexpr ProgressiveSeedStrip BeginBandedSeed(
+        uint32_t srcW, uint32_t srcH, uint32_t scaleFactor, uint32_t bands, uint64_t frame) noexcept {
+        Reset();
+        const uint32_t strips = ComputeProgressiveSeedStripCount(srcW, srcH, scaleFactor);
+        SrcWidth = srcW;
+        SrcHeight = srcH;
+        ScaleFactor = scaleFactor;
+        BandCount = (bands > 1U) ? bands : 0U;
+        NextBand = 0U;
+        LastBandFrame = frame;
+        SeedStripCount = strips;
+        NextSeedStrip = 0U;
+        LastSeedFrame = ~0ULL;
+        ProgressiveSeedStrip strip{};
+        (void)AdvanceSeedStrip(frame, strip);
+        return strip;
+    }
+
+    // Advances one horizontal seed strip (at most once per host frame).
+    [[nodiscard]] constexpr bool AdvanceSeedStrip(uint64_t frame, ProgressiveSeedStrip& outStrip) noexcept {
+        outStrip = {};
+        if (!CanAdvanceSeedOnFrame(frame)) {
+            return false;
+        }
+        const uint32_t k = NextSeedStrip;
+        const uint32_t srcY0 = (SrcHeight * k) / SeedStripCount;
+        const uint32_t srcY1 = (SrcHeight * (k + 1U)) / SeedStripCount;
+        outStrip.StripIndex = k;
+        outStrip.StripCount = SeedStripCount;
+        outStrip.SrcRect = {0U, srcY0, SrcWidth, srcY1 - srcY0};
+        outStrip.DstRect = {0U, srcY0 * ScaleFactor, SrcWidth * ScaleFactor, (srcY1 - srcY0) * ScaleFactor};
+        ++NextSeedStrip;
+        LastSeedFrame = frame;
+        LastBandFrame = frame;
+        outStrip.FinalStrip = (NextSeedStrip >= SeedStripCount);
+        if (outStrip.FinalStrip) {
+            SeedStripCount = 0U;
+            NextSeedStrip = 0U;
+        }
+        return true;
+    }
+
     // Advances to the next horizontal strip (at most once per host frame).
-    // Returns false when inactive or already advanced on `frame`.
+    // Returns false when inactive, still seeding, or already advanced on `frame`.
     [[nodiscard]] constexpr bool AdvanceBand(uint64_t frame, ProgressiveAtlasBand& outBand) noexcept {
         outBand = {};
         if (!CanAdvanceOnFrame(frame)) {

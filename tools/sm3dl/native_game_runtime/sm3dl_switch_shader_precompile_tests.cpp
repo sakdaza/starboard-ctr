@@ -437,6 +437,151 @@ void RunSyntheticTests() {
                 "BCH with multi-light LightSets must emit 3 attenuated point-light shader variant");
         Require(sawSpbdAlphaTest,
                 "SPBD TEV + MATC extraction must emit particle fragment shader with alpha test");
+
+        // 4c. Wave 25C BCH scanner completeness (v9/v10 Deko3dHw dialect):
+        //     - Explicit gl_FragDepth + alpha test emits BOTH flags=0x1c (discard + gl_FragDepth)
+        //       and flags=0x1d (ROP alpha-test + gl_FragDepth).
+        //     - Recurring BCH materials (appearing in >= 2 archives) with fogMode=0 emit a
+        //       fog=5 variant AND explicit-depth variants for pt1, pt2, and pt2Dir.
+        //     - Single-archive one-off BCH materials do not explode with pt1/pt2/pt2Dir
+        //       explicit-depth or extra fog=5 variants.
+        //     - code.bin 0x804F00C0 TEV blocks are scanned when sawBch is true (without CMB).
+        {
+            std::vector<uint8_t> alphaMatGpu;
+            // Lit stage 0 + alpha test Greater (0x61 = enable | fn=6) + fog=0 (0x0E0=0).
+            pushLe32(alphaMatGpu, 0x00000041U); pushLe32(alphaMatGpu, 0x000F00C0U);
+            pushLe32(alphaMatGpu, 0x00000000U); pushLe32(alphaMatGpu, 0x000F00C1U);
+            pushLe32(alphaMatGpu, 0x00010001U); pushLe32(alphaMatGpu, 0x000F00C2U);
+            pushLe32(alphaMatGpu, 0x00000000U); pushLe32(alphaMatGpu, 0x000F00C4U);
+            pushLe32(alphaMatGpu, 0x00000000U); pushLe32(alphaMatGpu, 0x000F00E0U);
+            pushLe32(alphaMatGpu, 0x00008061U); pushLe32(alphaMatGpu, 0x000F0104U);
+            pushLe32(alphaMatGpu, 0x00000001U); pushLe32(alphaMatGpu, 0x000F023DU);
+
+            std::vector<uint8_t> alphaMatMain = matMain;
+            writeU32At(alphaMatMain, mp + 0xCCU, static_cast<uint32_t>(alphaMatGpu.size() / 4U));
+            const auto alphaMatBch = makeBchFile(alphaMatMain, lutStr, alphaMatGpu);
+
+            // Synthetic code.bin containing a distinct 0x804F00C0 TEV block (stage 0: tex2 * const0).
+            std::vector<uint8_t> fakeCodeBin(64U, 0U);
+            std::vector<uint8_t> codeBlock;
+            pushLe32(codeBlock, 0x000E005EU); // src0: tex2 (5) * const0 (E)
+            pushLe32(codeBlock, 0x804F00C0U);
+            pushLe32(codeBlock, 0x00000000U); // op
+            pushLe32(codeBlock, 0x00010001U); // combine: modulate
+            pushLe32(codeBlock, 0xFFFFFFFFU); // const color
+            pushLe32(codeBlock, 0x00000000U); // scale
+            fakeCodeBin.insert(fakeCodeBin.end(), codeBlock.begin(), codeBlock.end());
+            fakeCodeBin.resize(fakeCodeBin.size() + 16U, 0U);
+
+            // (i) Single-archive BCH: should emit explicit alpha-test toggle (0x1c + 0x1d) on
+            //     primary material and scan code.bin 0x804F00C0, without recurring fog/pt1 depth.
+            const std::filesystem::path singleDir = tmpDir / "bch_wave25c_single";
+            std::filesystem::create_directories(singleDir, ec);
+            const std::filesystem::path fakeCodePath = tmpDir / "bch_wave25c_code.bin";
+            {
+                std::ofstream out(singleDir / "lut_and_lights.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(lutBch.data()), static_cast<std::streamsize>(lutBch.size()));
+            }
+            {
+                std::ofstream out(singleDir / "model_only.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(alphaMatBch.data()),
+                          static_cast<std::streamsize>(alphaMatBch.size()));
+            }
+            {
+                std::ofstream out(fakeCodePath, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(fakeCodeBin.data()),
+                          static_cast<std::streamsize>(fakeCodeBin.size()));
+            }
+
+            Sm3dlNativeGame::StaticPrecompileExtractOptions v10Opts{};
+            v10Opts.FastMathDialect = Sm3dlNativeGame::Sm3dlPicaFastMathDialect::ForceFastV10;
+            v10Opts.SingleThreaded = true;
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> singleJobs;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        singleDir, fakeCodePath, singleJobs, v10Opts, nullptr, &err),
+                    ("Wave 25C single BCH extract failed: " + err).c_str());
+
+            bool singleSaw0x1c = false;
+            bool singleSaw0x1d = false;
+            bool singleSawCodeBinTev = false;
+            bool singleSawBchFog = false;
+            bool singleSawPt1Explicit = false;
+            for (const auto& j : singleJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                const uint8_t flags = Fast::Deko3d::ComputeCanonicalShaderStageFlags(j.Stage, j.Glsl);
+                const bool isBchMat = j.Glsl.find("pica_bump_sample = pica_sample_texture0(") != std::string::npos;
+                if (isBchMat) {
+                    if (flags == 0x1cU) singleSaw0x1c = true;
+                    if (flags == 0x1dU) singleSaw0x1d = true;
+                    if (j.Glsl.find("float fog_factor") != std::string::npos) singleSawBchFog = true;
+                    const bool isPt1 = j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos &&
+                                       j.Glsl.find("lighting_position[1]") == std::string::npos;
+                    if (isPt1 && j.Glsl.find("gl_FragDepth =") != std::string::npos) {
+                        singleSawPt1Explicit = true;
+                    }
+                }
+                if (j.Glsl.find("pica_tex_sample2") != std::string::npos &&
+                    j.Glsl.find("tev_constants[0]") != std::string::npos) {
+                    singleSawCodeBinTev = true;
+                }
+            }
+            Require(singleSaw0x1c && singleSaw0x1d,
+                    "Wave 25C: explicit gl_FragDepth alpha-test toggle must emit both flags=0x1c and flags=0x1d");
+            Require(singleSawCodeBinTev,
+                    "Wave 25C: sawBch titles must scan code.bin 0x804F00C0 TEV blocks");
+            Require(!singleSawBchFog && !singleSawPt1Explicit,
+                    "Wave 25C: single-archive BCH materials must stay bounded without extra fog=5 or pt1 explicit-depth");
+
+            // (ii) Recurring BCH material (2 distinct archive files -> totalArchiveWeight == 2):
+            //      emits fog=5 variant AND explicit gl_FragDepth for pt1, pt2, and pt2Dir!
+            const std::filesystem::path recurDir = tmpDir / "bch_wave25c_recurring";
+            std::filesystem::create_directories(recurDir, ec);
+            {
+                std::ofstream out(recurDir / "lut_and_lights.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(lutBch.data()), static_cast<std::streamsize>(lutBch.size()));
+            }
+            {
+                std::ofstream out(recurDir / "model_a.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(alphaMatBch.data()),
+                          static_cast<std::streamsize>(alphaMatBch.size()));
+            }
+            {
+                std::ofstream out(recurDir / "model_b.bch", std::ios::binary);
+                out.write(reinterpret_cast<const char*>(alphaMatBch.data()),
+                          static_cast<std::streamsize>(alphaMatBch.size()));
+            }
+
+            std::vector<Sm3dlNativeGame::StaticPrecompileShaderJob> recurJobs;
+            Require(Sm3dlNativeGame::ExtractStaticSm3dlShadersWithOptions(
+                        recurDir, {}, recurJobs, v10Opts, nullptr, &err),
+                    ("Wave 25C recurring BCH extract failed: " + err).c_str());
+
+            bool recurSawFog = false;
+            bool recurSawPt1Explicit = false;
+            bool recurSawPt2Explicit = false;
+            bool recurSawPt2DirExplicit = false;
+            for (const auto& j : recurJobs) {
+                if (j.Stage != Fast::Deko3d::ShaderStage::Fragment) continue;
+                if (j.Glsl.find("pica_bump_sample = pica_sample_texture0(") == std::string::npos) continue;
+                if (j.Glsl.find("float fog_factor") != std::string::npos) {
+                    recurSawFog = true;
+                }
+                const bool hasExplicit = j.Glsl.find("gl_FragDepth =") != std::string::npos;
+                if (!hasExplicit) continue;
+                const bool pt0 = j.Glsl.find("lighting_position[0].xyz + pica_view") != std::string::npos;
+                const bool pt1 = j.Glsl.find("lighting_position[1].xyz + pica_view") != std::string::npos;
+                const bool hasL1 = j.Glsl.find("lighting_position[1]") != std::string::npos;
+                const bool dir2 = j.Glsl.find("lighting_position[2].xyz;") != std::string::npos;
+                const bool hasL2 = j.Glsl.find("lighting_position[2]") != std::string::npos;
+                if (pt0 && !hasL1) recurSawPt1Explicit = true;
+                if (pt0 && pt1 && !hasL2) recurSawPt2Explicit = true;
+                if (pt0 && pt1 && dir2) recurSawPt2DirExplicit = true;
+            }
+            Require(recurSawFog,
+                    "Wave 25C: recurring BCH materials with fogMode==0 must emit a fog=5 variant");
+            Require(recurSawPt1Explicit && recurSawPt2Explicit && recurSawPt2DirExplicit,
+                    "Wave 25C: recurring BCH materials must emit explicit gl_FragDepth variants for pt1, pt2, and pt2Dir");
+        }
     }
 
     // 5. Stage-weighted ETA avoids 4x inflation during the opening vertex batch.

@@ -237,6 +237,40 @@ void BuildHaloAndScissorRects(std::span<const DirtyAtlasRect> srcRects, uint32_t
     return key;
 }
 
+// Re-entrant render-thread texture creation/resolve timer feeding
+// mStats.TextureCreateNanoseconds (the hitch log's tex_ms) without double-counting
+// nested calls such as AcquireSubTilePackImage inside TryResolveDirtyTileDynamicAtlas
+// or UploadReplacement inside tryResolvePendingPack / native creation.
+struct ScopedTextureCreateTimer {
+    bool& Active;
+    uint64_t& Total;
+    uint64_t* FrameNativeNs = nullptr;
+    bool CountAsNative = false;
+    bool Owns = false;
+    std::chrono::steady_clock::time_point Start{};
+
+    ScopedTextureCreateTimer(bool& active, uint64_t& total, uint64_t* frameNativeNs = nullptr) noexcept
+        : Active(active), Total(total), FrameNativeNs(frameNativeNs), CountAsNative(frameNativeNs != nullptr) {
+        if (!Active) {
+            Active = true;
+            Owns = true;
+            Start = std::chrono::steady_clock::now();
+        }
+    }
+    ~ScopedTextureCreateTimer() {
+        if (!Owns) {
+            return;
+        }
+        const uint64_t elapsed = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start).count());
+        Total += elapsed;
+        if (CountAsNative && FrameNativeNs != nullptr) {
+            *FrameNativeNs += elapsed;
+        }
+        Active = false;
+    }
+};
+
 struct ColorTransformMatch {
     uint64_t NativeHash = 0U;
     uint64_t LegacyHash = 0U;
@@ -2152,7 +2186,38 @@ void PicaResources::BeginFrame(uint64_t frame) {
             }
             const PicaSamplerKey srcSamplerKey = MakeScaleForceSourceSamplerKeyFromWrapFlags(meta.LastWrapFlags);
             const std::span<const uint8_t> rawSpan(src.LastRawBytes);
-            if (src.ProgressiveRefresh.Active() &&
+            if (src.ProgressiveRefresh.SeedPending() &&
+                src.ProgressiveRefresh.ScaleFactor == scale &&
+                src.ProgressiveRefresh.SrcWidth == src.Width &&
+                src.ProgressiveRefresh.SrcHeight == src.Height &&
+                src.ProgressiveRefresh.CanAdvanceSeedOnFrame(frame) &&
+                mScaleForceBudget.UsedPasses() == 0U && mScaleForceBudget.UsedPixels() == 0U) {
+                ProgressiveSeedStrip strip{};
+                if (src.ProgressiveRefresh.AdvanceSeedStrip(frame, strip)) {
+                    InvalidateTextureL1ForExtraFrame(mScaleForceDynamicPool.MutableLastUsedFrame(slotIdx));
+                    PendingScaleForceJob job{};
+                    job.SrcImageSlot = src.ImageSlot;
+                    job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                    job.SrcWidth = src.Width;
+                    job.SrcHeight = src.Height;
+                    job.DstWidth = slot.DstWidth;
+                    job.DstHeight = slot.DstHeight;
+                    job.MipLevels = slot.MipLevels;
+                    job.IsDynamicSlot = true;
+                    job.SkipUpscale = true;
+                    job.SeedBlitFromDynamicSource = true;
+                    job.DynamicSlotIndex = slotIdx;
+                    job.SeedSrcRect = strip.SrcRect;
+                    job.SeedDstRect = strip.DstRect;
+                    const uint64_t stripPx = strip.DstRect.Area();
+                    mScaleForceBudget.RecordPixels(std::max<uint64_t>(
+                        mScaleForceBudget.MaxPixels(),
+                        stripPx + ComputePicaScaleForceAreaMipPixels(stripPx, slot.MipLevels)));
+                    mPendingScaleForceJobs.push_back(std::move(job));
+                    ++mStats.ScaleForceIncrementalPasses;
+                    break;
+                }
+            } else if (src.ProgressiveRefresh.Active() &&
                 src.ProgressiveRefresh.ScaleFactor == scale &&
                 src.ProgressiveRefresh.SrcWidth == src.Width &&
                 src.ProgressiveRefresh.SrcHeight == src.Height &&
@@ -2734,6 +2799,7 @@ bool PicaResources::AcquireSubTilePackImage(const DynamicAtlasSubTileReplacement
         outPackH = found->second.Height;
         return true;
     }
+    ScopedTextureCreateTimer subTileTimer{mTextureCreateTimerActive, mStats.TextureCreateNanoseconds};
     auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
     if (!packRuntime.IsIndexReady()) {
         outPending = true;
@@ -3041,6 +3107,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     if (baseBytes == 0U || view.NativeBytes.size() < baseBytes) {
         return 0U;
     }
+    ScopedTextureCreateTimer dirtyTimer{mTextureCreateTimerActive, mStats.TextureCreateNanoseconds};
     const std::span<const uint8_t> rawSpan = view.NativeBytes.first(baseBytes);
     RefreshSubTileRuleIndex();
 
@@ -3175,17 +3242,58 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     slot.Rendered = true;
     const bool isMultiLevel = slot.MipLevels > 1U;
     const int8_t outLodBiasQuarters = isMultiLevel ? outSamplerKey.DrsLodBiasQuarters : int8_t{0};
-    if (multiLevelOut != nullptr && isMultiLevel) {
-        *multiLevelOut = true;
-    }
-    if (samplerLodBiasQuartersOut != nullptr && isMultiLevel) {
-        *samplerLodBiasQuartersOut = outLodBiasQuarters;
-    }
-
     const DkResHandle outHandle = dkMakeTextureHandle(slot.ImageSlot, SamplerSlot(outSamplerKey));
     const DirtyAtlasRect fullSrcRect{0U, 0U, view.Width, view.Height};
+    const auto returnSlotOrDynamicSource = [&]() -> DkResHandle {
+        if (src.ProgressiveRefresh.SeedPending()) {
+            const PicaSamplerKey fallbackSamplerKey = MakeScaleForceOutputSamplerKey(
+                view, view.Width, view.Height, /*mipLevels=*/1U, /*dynamicAtlasLodBias=*/false);
+            return dkMakeTextureHandle(src.ImageSlot, SamplerSlot(fallbackSamplerKey));
+        }
+        if (multiLevelOut != nullptr && isMultiLevel) {
+            *multiLevelOut = true;
+        }
+        if (samplerLodBiasQuartersOut != nullptr && isMultiLevel) {
+            *samplerLodBiasQuartersOut = outLodBiasQuarters;
+        }
+        return outHandle;
+    };
+    const auto queueSeedStripJob = [&](const ProgressiveSeedStrip& strip) {
+        InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
+        PendingScaleForceJob job{};
+        job.SrcImageSlot = src.ImageSlot;
+        job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+        job.SrcWidth = view.Width;
+        job.SrcHeight = view.Height;
+        job.DstWidth = dstW;
+        job.DstHeight = dstH;
+        job.MipLevels = slot.MipLevels;
+        job.IsDynamicSlot = true;
+        job.SkipUpscale = true;
+        job.SeedBlitFromDynamicSource = true;
+        job.DynamicSlotIndex = slotIdx;
+        job.SeedSrcRect = strip.SrcRect;
+        job.SeedDstRect = strip.DstRect;
+        const uint64_t stripPx = strip.DstRect.Area();
+        mScaleForceBudget.RecordPixels(std::max<uint64_t>(
+            mScaleForceBudget.MaxPixels(),
+            stripPx + ComputePicaScaleForceAreaMipPixels(stripPx, slot.MipLevels)));
+        mPendingScaleForceJobs.push_back(std::move(job));
+        ++mStats.ScaleForceIncrementalPasses;
+    };
 
     auto finishNoOp = [&](bool countDirtyNoOp) -> DkResHandle {
+        if (src.ProgressiveRefresh.SeedPending()) {
+            if (src.ProgressiveRefresh.CanAdvanceSeedOnFrame(mFrame)) {
+                ProgressiveSeedStrip strip{};
+                if (src.ProgressiveRefresh.AdvanceSeedStrip(mFrame, strip)) {
+                    queueSeedStripJob(strip);
+                    return returnSlotOrDynamicSource();
+                }
+            }
+            ++mStats.ScaleForceCacheHits;
+            return returnSlotOrDynamicSource();
+        }
         if (src.ProgressiveRefresh.Active()) {
             const uint64_t nextBandPx = src.ProgressiveRefresh.NextBandDstPixels();
             if (src.ProgressiveRefresh.CanAdvanceOnFrame(mFrame) &&
@@ -3233,11 +3341,11 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                         InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                                         outLodBiasQuarters);
                     }
-                    return outHandle;
+                    return returnSlotOrDynamicSource();
                 }
             }
             ++mStats.ScaleForceCacheHits;
-            return outHandle;
+            return returnSlotOrDynamicSource();
         }
         if (countDirtyNoOp) {
             ++mStats.ScaleForceDirtyNoOps;
@@ -3272,7 +3380,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
             InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                             outLodBiasQuarters);
         }
-        return outHandle;
+        return returnSlotOrDynamicSource();
     };
 
     if (decision.Action == PicaScaleForceSlotAction::HitClean && src.LastRawValid && !forceFullRefresh) {
@@ -3305,6 +3413,126 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         }
         if (mDirtyAtlasPlanScratch.Mode == DirtyAtlasUpdateMode::Incremental &&
             !mDirtyAtlasPlanScratch.DirtyRects.empty() && !mDirtyAtlasPlanScratch.UpscaleScissorRects.empty()) {
+            if (src.ProgressiveRefresh.SeedPending()) {
+                // While banded seeding is still populating slot.Image, the scene
+                // is sampling DynamicSource (src.Image) directly: keep src.Image
+                // 100% up-to-date with the dirty rects, mirror any dirty rect in
+                // already-seeded rows into slot.Image, and advance 1 seed strip.
+                const std::span<const DirtyAtlasRect> dirtyRects(mDirtyAtlasPlanScratch.DirtyRects);
+                uint64_t totalStagingBytes = 0U;
+                for (const DirtyAtlasRect& r : dirtyRects) {
+                    totalStagingBytes =
+                        (totalStagingBytes + kStagingAlignment - 1ULL) & ~static_cast<uint64_t>(kStagingAlignment - 1U);
+                    totalStagingBytes += r.Area() * 4ULL;
+                }
+                if (totalStagingBytes > 0U && totalStagingBytes <= 0x7FFFFFFFULL) {
+                    const uint32_t stagingSize = static_cast<uint32_t>(totalStagingBytes);
+                    void* stagingCpu = nullptr;
+                    DkGpuAddr stagingGpu = DK_GPU_ADDR_INVALID;
+                    DkMemBlock stagingBlock = nullptr;
+                    uint32_t stagingFlushOffset = 0U;
+                    bool stagingOk = false;
+                    if (stagingSize > kTempStagingThresholdBytes) {
+                        stagingOk = AcquireLargeStaging(stagingSize, "dirty atlas seed staging", stagingCpu, stagingGpu,
+                                                        stagingBlock, &stagingFlushOffset);
+                    } else {
+                        const StreamSpan span = mDevice->Stream(stagingSize, kStagingAlignment);
+                        if (span.Cpu != nullptr) {
+                            stagingCpu = span.Cpu;
+                            stagingGpu = span.Gpu;
+                            stagingOk = true;
+                        } else {
+                            ++mStats.StreamFailures;
+                        }
+                    }
+                    if (stagingOk) {
+                        DkImageView srcView;
+                        dkImageViewDefaults(&srcView, &src.Image);
+                        srcView.mipLevelOffset = 0U;
+                        srcView.mipLevelCount = 1U;
+                        uint32_t offset = 0U;
+                        bool decodeOk = true;
+                        for (const DirtyAtlasRect& r : dirtyRects) {
+                            offset = AlignUp(offset, kStagingAlignment);
+                            const uint32_t rectBytes = static_cast<uint32_t>(r.Area() * 4ULL);
+                            if (!::Sm3dl::Renderer::DecodePicaTextureSubRectRgba8(
+                                    view.NativeFormat, view.Width, view.Height, rawSpan, r.X, r.Y, r.W, r.H,
+                                    static_cast<uint8_t*>(stagingCpu) + offset, rectBytes)) {
+                                decodeOk = false;
+                                break;
+                            }
+                            offset += rectBytes;
+                        }
+                        if (decodeOk) {
+                            if (stagingBlock != nullptr) {
+                                const uint32_t blockSize = dkMemBlockGetSize(stagingBlock);
+                                const uint32_t maxFlush =
+                                    blockSize > stagingFlushOffset ? (blockSize - stagingFlushOffset) : 0U;
+                                const uint32_t flushBytes = std::min<uint32_t>(AlignUp(stagingSize, 64U), maxFlush);
+                                if (flushBytes != 0U) {
+                                    dkMemBlockFlushCpuCache(stagingBlock, stagingFlushOffset, flushBytes);
+                                }
+                            }
+                            dkCmdBufBarrier(mDevice->Cmd(), DkBarrier_Full, 0U);
+                            mDevice->ClearRenderTargetDirty();
+                            mDevice->ClearCompressedTargetDirty();
+                            offset = 0U;
+                            for (const DirtyAtlasRect& r : dirtyRects) {
+                                offset = AlignUp(offset, kStagingAlignment);
+                                const uint32_t rectBytes = static_cast<uint32_t>(r.Area() * 4ULL);
+                                const DkCopyBuf copy = {stagingGpu + offset, 0U, 0U};
+                                const DkImageRect imgRect = {r.X, r.Y, 0U, r.W, r.H, 1U};
+                                dkCmdBufCopyBufferToImage(mDevice->Cmd(), &copy, &srcView, &imgRect, 0U);
+                                mStats.TextureUploadBytes += rectBytes;
+                                offset += rectBytes;
+                            }
+                            for (const DirtyAtlasRect& r : dirtyRects) {
+                                (void)CopyDirtyAtlasRectRawTiles(rawSpan, src.LastRawBytes, view.Width, view.Height,
+                                                                 view.NativeFormat, r);
+                            }
+                            mImageUploaded = true;
+                            if (!curBasePageHashes.empty()) {
+                                src.Last4KPageHashes.assign(curBasePageHashes.begin(), curBasePageHashes.end());
+                            } else {
+                                src.Last4KPageHashes.clear();
+                            }
+                            const uint32_t seededRows = src.ProgressiveRefresh.SeededSrcRows();
+                            for (const DirtyAtlasRect& r : dirtyRects) {
+                                if (r.Y >= seededRows || r.Empty()) {
+                                    continue;
+                                }
+                                const uint32_t clippedH = std::min<uint32_t>(r.Y + r.H, seededRows) - r.Y;
+                                if (clippedH == 0U) {
+                                    continue;
+                                }
+                                PendingScaleForceJob patchJob{};
+                                patchJob.SrcImageSlot = src.ImageSlot;
+                                patchJob.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+                                patchJob.SrcWidth = view.Width;
+                                patchJob.SrcHeight = view.Height;
+                                patchJob.DstWidth = dstW;
+                                patchJob.DstHeight = dstH;
+                                patchJob.MipLevels = slot.MipLevels;
+                                patchJob.IsDynamicSlot = true;
+                                patchJob.SkipUpscale = true;
+                                patchJob.SeedBlitFromDynamicSource = true;
+                                patchJob.DynamicSlotIndex = slotIdx;
+                                patchJob.SeedSrcRect = {r.X, r.Y, r.W, clippedH};
+                                patchJob.SeedDstRect = {r.X * scale, r.Y * scale, r.W * scale, clippedH * scale};
+                                mPendingScaleForceJobs.push_back(std::move(patchJob));
+                            }
+                            if (src.ProgressiveRefresh.CanAdvanceSeedOnFrame(mFrame)) {
+                                ProgressiveSeedStrip strip{};
+                                if (src.ProgressiveRefresh.AdvanceSeedStrip(mFrame, strip)) {
+                                    queueSeedStripJob(strip);
+                                }
+                            }
+                            ++mStats.ScaleForceDynamicReuses;
+                            return returnSlotOrDynamicSource();
+                        }
+                    }
+                }
+            }
             // SubTile-First Bypass: match ready HD sub-tile blits directly from
             // raw encoded bytes BEFORE CPU decode, staging upload, and GPU
             // xBRZ/EASU upscaling, then subtract 100%-covered dirty cells.
@@ -3388,7 +3616,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                     InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                                     outLodBiasQuarters);
                 }
-                return outHandle;
+                return returnSlotOrDynamicSource();
             }
 
             const std::span<const DirtyAtlasRect> uploadRects(uncoveredDirtyRects);
@@ -3534,7 +3762,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
                             InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr,
                                             isMultiLevel, outLodBiasQuarters);
                         }
-                        return outHandle;
+                        return returnSlotOrDynamicSource();
                     }
                 }
             }
@@ -3655,34 +3883,31 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
     const uint32_t plannedBands =
         ComputeProgressiveAtlasBandCount(view.Width, view.Height, scale, mDocked, opaqueBlackout);
     // For multi-band dynamic atlases (e.g. 1024x1024 -> 4096x4096), Frame 0
-    // ALWAYS defers Band 0 GPU upscale to Frame 1 and runs ONLY the linear
-    // seed blit (Mip 0 + Mip 1/2 seeded directly from L2-hot DynamicSource),
-    // saturating this frame's ScaleForce budget so static world ScaleForce
-    // passes defer cleanly to Frame 1+ (killing 27-31 ms Frame-0 spikes).
+    // ALWAYS defers Band 0 GPU upscale and slices the 84 MiB Mip0..2 seed blit
+    // across mip-aligned ~10.5 MiB strips (8 frames for 4096x4096) while
+    // binding the already-complete 1024x1024 DynamicSource image until the
+    // final seed strip completes, saturating each seed frame's ScaleForce
+    // budget so static world ScaleForce passes defer cleanly.
     const bool deferBand0Upscale = plannedBands > 1U;
 
     InvalidateTextureL1ForExtraFrame(slotLastUsedPtr);
-    PendingScaleForceJob job{};
-    job.SrcImageSlot = src.ImageSlot;
-    job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
-    job.SrcWidth = view.Width;
-    job.SrcHeight = view.Height;
-    job.DstWidth = dstW;
-    job.DstHeight = dstH;
-    job.MipLevels = slot.MipLevels;
-    job.IsDynamicSlot = true;
-    job.DynamicSlotIndex = slotIdx;
     if (deferBand0Upscale) {
-        src.ProgressiveRefresh.BeginDeferredAfterSeed(view.Width, view.Height, scale, plannedBands, mFrame);
+        const ProgressiveSeedStrip strip0 =
+            src.ProgressiveRefresh.BeginBandedSeed(view.Width, view.Height, scale, plannedBands, mFrame);
         src.PendingSubTilePackRetry = false;
         src.LastSubTileHadMatches = false;
-        job.SeedBlitFromDynamicSource = true;
-        job.SkipUpscale = true;
-        const uint64_t seedChargePixels = std::max<uint64_t>(
-            mScaleForceBudget.MaxPixels(),
-            static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH));
-        mScaleForceBudget.RecordPixels(seedChargePixels);
+        queueSeedStripJob(strip0);
     } else {
+        PendingScaleForceJob job{};
+        job.SrcImageSlot = src.ImageSlot;
+        job.SrcSamplerSlot = SamplerSlot(srcSamplerKey);
+        job.SrcWidth = view.Width;
+        job.SrcHeight = view.Height;
+        job.DstWidth = dstW;
+        job.DstHeight = dstH;
+        job.MipLevels = slot.MipLevels;
+        job.IsDynamicSlot = true;
+        job.DynamicSlotIndex = slotIdx;
         const ProgressiveAtlasBand band0 =
             src.ProgressiveRefresh.Begin(view.Width, view.Height, scale, mDocked, mFrame, opaqueBlackout);
         std::vector<PendingSubTileBlit> blits;
@@ -3707,8 +3932,8 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         }
         job.SubTileBlits = std::move(blits);
         ++mStats.ScaleForcePassesQueued;
+        mPendingScaleForceJobs.push_back(std::move(job));
     }
-    mPendingScaleForceJobs.push_back(std::move(job));
     if (decision.Action == PicaScaleForceSlotAction::ReuseInPlace) {
         ++mStats.ScaleForceDynamicReuses;
     }
@@ -3716,7 +3941,7 @@ DkResHandle PicaResources::TryResolveDirtyTileDynamicAtlas(const Renderer3ds::Pi
         InsertTextureL1(l1Slot, contentHash, l1Key, outHandle, nullptr, slotLastUsedPtr, isMultiLevel,
                         outLodBiasQuarters);
     }
-    return outHandle;
+    return returnSlotOrDynamicSource();
 }
 
 DkResHandle PicaResources::TryResolveGpuScaleForce(const Renderer3ds::PicaTextureView& view, uint64_t contentHash,
@@ -4408,6 +4633,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         if (!packActive || !entry.PackPending) {
             return 0U;
         }
+        ScopedTextureCreateTimer packTimer{mTextureCreateTimerActive, mStats.TextureCreateNanoseconds};
         auto& packRuntime = ::Sm3dl::Renderer::AzaharTexturePackRuntime::Instance();
         const bool opaqueBlackout = Deko3dOpaqueBlackoutActive();
         const bool curtainHdDrain = CurtainHdDrainActive() && opaqueBlackout;
@@ -4547,7 +4773,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
                 Texture* storedRepl = nullptr;
                 if (const DkResHandle handle =
                         UploadReplacement(view, replacementKey, resolved.Replacement, is2dUi,
-                                          /*alreadyTimed=*/false, resolved.UpgradePending, &storedRepl)) {
+                                          /*alreadyTimed=*/true, resolved.UpgradePending, &storedRepl)) {
                     entry.PackPending = false;
                     return storedRepl != nullptr
                                ? maybeScaleForceReplacement(*storedRepl, handle, /*canInsertL1=*/true)
@@ -4604,7 +4830,7 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
             Texture* storedRepl = nullptr;
             if (const DkResHandle handle =
                     UploadReplacement(view, replacementKey, polled.Replacement, is2dUi,
-                                      /*alreadyTimed=*/false, polled.UpgradePending, &storedRepl)) {
+                                      /*alreadyTimed=*/true, polled.UpgradePending, &storedRepl)) {
                 if (!alreadyHasReplacement) {
                     entry.PackPending = false; // emplace may rehash: the reference stays valid, `found` not
                 }
@@ -4813,21 +5039,8 @@ DkResHandle PicaResources::TextureHandle(const Renderer3ds::PicaTextureView& vie
         return maybeScaleForceNative(native, handle);
     }
     // Render-thread time of a new texture (the hitch log's tex_ms).
-    struct CreateTimer {
-        uint64_t& Total;
-        uint64_t& FrameNativeNs;
-        bool CountAsNative = true;
-        std::chrono::steady_clock::time_point Start = std::chrono::steady_clock::now();
-        ~CreateTimer() {
-            const uint64_t elapsed = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start)
-                    .count());
-            Total += elapsed;
-            if (CountAsNative) {
-                FrameNativeNs += elapsed;
-            }
-        }
-    } createTimer{mStats.TextureCreateNanoseconds, mNativeTexCreateNsThisFrame};
+    ScopedTextureCreateTimer createTimer{mTextureCreateTimerActive, mStats.TextureCreateNanoseconds,
+                                         &mNativeTexCreateNsThisFrame};
     std::array<PicaMipPlan, kMaxPicaMipLevels> mips{};
     const uint32_t stagingBytes = PlanPicaRgba8Mips(view.Width, view.Height, levels, kStagingAlignment, mips);
     // A texture that cannot decode is remembered as the fallback (no new
@@ -5887,7 +6100,8 @@ DkResHandle PicaResources::UploadReplacement(
                 *TotalStats += elapsed;
             }
         }
-    } uploadTimer{mReplacementUploadNsThisFrame, alreadyTimed ? nullptr : &mStats.TextureCreateNanoseconds};
+    } uploadTimer{mReplacementUploadNsThisFrame,
+                  (alreadyTimed || mTextureCreateTimerActive) ? nullptr : &mStats.TextureCreateNanoseconds};
 
     Texture texture;
     if (!CreateImage(texture, dkFormat, replacement.Width, replacement.Height, levels)) {

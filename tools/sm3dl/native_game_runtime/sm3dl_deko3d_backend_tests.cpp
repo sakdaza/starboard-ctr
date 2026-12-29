@@ -2291,14 +2291,17 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
-  // Adaptive early-submit cadence: 1 early kickoff at perPart (64) + 1 final
-  // flush (capped by kEarlySubmitMaxPartsPerFrame == 1U to avoid mid-frame
-  // dkQueueSubmitCommands/DkBarrier_Full bubbles), plus a cold-burst GPFIFO
-  // safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open
-  // command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks / 192 KiB)
-  // or when early submit is disabled (perPart == 0) and drawsSincePart reaches
-  // kEarlySubmitDisabledEmergencyDraws (256).
-  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
+  // Adaptive early-submit cadence: up to 4 early kickoffs at perPart (64, 128,
+  // 192, 256) + 1 final flush (capped by kEarlySubmitMaxPartsPerFrame == 4U so
+  // draw-heavy 250-450 draw 3D scenes keep Maxwell fed continuously without GPU
+  // idle bubbles while skipping trailing sub-half flushes), plus a cold-burst
+  // GPFIFO safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when
+  // open command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks /
+  // 192 KiB) or when early submit is disabled (perPart == 0) and drawsSincePart
+  // reaches kEarlySubmitDisabledEmergencyDraws (256).
+  Require(kEarlySubmitMaxPartsPerFrame == 4U, "early submit caps steady-state mid-frame kickoffs to 4");
+  Require(kEarlySubmitMaxPartsPerFrame * 2U + 16U <= 64U,
+          "4 early submit parts (8 GPU marks) fit comfortably inside kMaxGpuMarks (64)");
   Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
   Require(kEarlySubmitPressureChunkThreshold == 3U, "command pressure threshold is 3 chunks (192 KiB)");
   Require(kEarlySubmitDisabledEmergencyDraws == 256U, "disabled early submit emergency draw threshold is 256");
@@ -2318,11 +2321,18 @@ void TestEarlySubmit() {
           "disabled early submit emergency flush stops at kEarlySubmitSafetyMaxPartsPerFrame");
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
-  Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U), "second part blocked by 1-kickoff cap");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 204U),
-          "kick within perPart/2 of previous frame end is skipped");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 128U, 1U, 380U),
-          "second mid-frame kick is suppressed even on large frames (1 early + 1 final)");
+  Require(ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
+          "second part kicks at 128 draws on a 204-draw frame");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 64U, 2U, 204U),
+          "trailing kick within perPart/2 of previous frame end is skipped");
+  // Heavy 380-draw scene streams 4 early parts at draws 64, 128, 192, 256 and
+  // stops at kEarlySubmitMaxPartsPerFrame (4), letting the rest finish in EndFrame.
+  Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U) &&
+              ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
+              ShouldSubmitEarlyScenePart(64U, 192U, 64U, 2U, 380U) &&
+              ShouldSubmitEarlyScenePart(64U, 256U, 64U, 3U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 320U, 64U, 4U, 380U),
+          "heavy 380-draw frame streams 4 steady-state parts (64, 128, 192, 256) and caps at 4");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
@@ -2334,8 +2344,8 @@ void TestEarlySubmit() {
   // Cold-burst GPFIFO safety valve (commandPressureHigh == true).
   Require(ShouldSubmitEarlyScenePart(64U, 20U, 20U, 0U, 34U, /*commandPressureHigh=*/true),
           "command pressure flushes even before perPart draws");
-  Require(ShouldSubmitEarlyScenePart(64U, 128U, 1U, 1U, 204U, /*commandPressureHigh=*/true),
-          "command pressure bypasses steady-state 1-kickoff cap");
+  Require(ShouldSubmitEarlyScenePart(64U, 320U, 1U, kEarlySubmitMaxPartsPerFrame, 400U, /*commandPressureHigh=*/true),
+          "command pressure bypasses steady-state 4-kickoff cap");
   Require(ShouldSubmitEarlyScenePart(0U, 10U, 10U, 0U, 100U, /*commandPressureHigh=*/true),
           "command pressure flushes even when early submit is disabled (perPart == 0)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 0U, 1U, 204U, /*commandPressureHigh=*/true),
@@ -2393,10 +2403,10 @@ void TestEarlySubmit() {
   Require(EarlySubmitMarksFit(0U, 64U) && EarlySubmitMarksFit(62U, 64U) && !EarlySubmitMarksFit(63U, 64U) &&
               !EarlySubmitMarksFit(64U, 64U),
           "a part needs room for two marks");
-  // Single early kickoff cap: EarlySubmitPartDraws preserves the configured
+  // Steady-state early kickoff cap: EarlySubmitPartDraws preserves the configured
   // kickoff draw count (e.g. 64) regardless of total frame draw count, and
-  // EarlySubmitPartAllowed allows at most kEarlySubmitMaxPartsPerFrame (1)
-  // mid-frame submission before the final EndFrame flush.
+  // EarlySubmitPartAllowed allows up to kEarlySubmitMaxPartsPerFrame (4)
+  // mid-frame submissions before the final EndFrame flush.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
   Require(EarlySubmitPartDraws(64U, 0U) == 64U && EarlySubmitPartDraws(64U, 100U) == 64U &&
               EarlySubmitPartDraws(64U, 5000U) == 64U &&
@@ -2404,8 +2414,9 @@ void TestEarlySubmit() {
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "configured kickoff threshold is preserved across small and large frames");
   Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
+              EarlySubmitPartAllowed(3U, 6U, 64U, true) &&
               !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
-          "at most kEarlySubmitMaxPartsPerFrame (1) steady-state early part per frame");
+          "at most kEarlySubmitMaxPartsPerFrame (4) steady-state early parts per frame");
   Require(EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true, /*commandPressureHigh=*/true) &&
               EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame - 1U, 0U, 64U, true,
                                      /*commandPressureHigh=*/true) &&
@@ -5626,6 +5637,61 @@ void TestDirtyTileQuarantine1000FramesAndProgressiveBands() {
                 deferredBand.BandIndex == 0U && deferredBand.BandCount == 64U &&
                 deferredBand.DstRect.Area() == 256ULL * 1024ULL,
             "BeginDeferredAfterSeed holds Band 0 until the next frame without skipping Band 0");
+
+    // Wave 25C: Banded seed blit slices 4096x4096 Mip0..2 (84 MiB) into 8 mip-aligned
+    // ~10.5 MiB strips while keeping SeedPending()==true until Strip 7 runs, then
+    // starts progressive Band 0..63 on the following frame.
+    {
+      using Fast::Deko3d::ComputeProgressiveSeedStripCount;
+      using Fast::Deko3d::ProgressiveSeedStrip;
+      Require(ComputeProgressiveSeedStripCount(1024U, 1024U, 4U) == 8U &&
+                  ComputeProgressiveSeedStripCount(512U, 1024U, 4U) == 4U &&
+                  ComputeProgressiveSeedStripCount(512U, 512U, 4U) == 2U &&
+                  ComputeProgressiveSeedStripCount(1024U, 1024U, 2U) == 2U &&
+                  ComputeProgressiveSeedStripCount(256U, 256U, 4U) == 1U,
+              "ComputeProgressiveSeedStripCount slices >=2048x2048 atlases into mip-aligned ~2 MiPx strips");
+
+      ProgressiveAtlasRefreshState seededProg{};
+      const ProgressiveSeedStrip strip0 = seededProg.BeginBandedSeed(1024U, 1024U, 4U, 64U, /*frame=*/100U);
+      Require(strip0.StripIndex == 0U && strip0.StripCount == 8U && !strip0.FinalStrip &&
+                  strip0.SrcRect == (DirtyAtlasRect{0U, 0U, 1024U, 128U}) &&
+                  strip0.DstRect == (DirtyAtlasRect{0U, 0U, 4096U, 512U}) &&
+                  seededProg.SeedPending() && seededProg.Active() &&
+                  seededProg.SeededSrcRows() == 128U &&
+                  !seededProg.CanAdvanceSeedOnFrame(100U) &&
+                  !seededProg.CanAdvanceOnFrame(100U) &&
+                  !seededProg.CanAdvanceOnFrame(101U),
+              "BeginBandedSeed queues Strip 0 (4096x512) and defers Band 0 until all 8 seed strips finish");
+
+      uint32_t expectedSrcY = 128U;
+      for (uint32_t k = 1U; k < 8U; ++k) {
+        const uint64_t f = 100U + k;
+        ProgressiveSeedStrip nextStrip{};
+        Require(seededProg.CanAdvanceSeedOnFrame(f) && seededProg.AdvanceSeedStrip(f, nextStrip),
+                "AdvanceSeedStrip advances 1 strip per host frame");
+        Require(nextStrip.StripIndex == k && nextStrip.StripCount == 8U &&
+                    nextStrip.SrcRect == (DirtyAtlasRect{0U, expectedSrcY, 1024U, 128U}) &&
+                    nextStrip.DstRect == (DirtyAtlasRect{0U, expectedSrcY * 4U, 4096U, 512U}) &&
+                    (nextStrip.DstRect.Y & 3U) == 0U && (nextStrip.DstRect.H & 3U) == 0U &&
+                    nextStrip.FinalStrip == (k == 7U),
+                "each seed strip covers exact 128 src / 512 dst rows aligned to Mip 2 boundaries");
+        expectedSrcY += 128U;
+        if (k < 7U) {
+          Require(seededProg.SeedPending() && seededProg.SeededSrcRows() == expectedSrcY &&
+                      !seededProg.CanAdvanceOnFrame(f + 1U),
+                  "SeedPending stays true and blocks Band 0 while strips remain");
+        } else {
+          Require(!seededProg.SeedPending() && seededProg.Active() &&
+                      !seededProg.CanAdvanceOnFrame(f) && seededProg.CanAdvanceOnFrame(f + 1U),
+                  "final seed strip clears SeedPending and unlocks Band 0 on the next frame");
+        }
+      }
+      Require(expectedSrcY == 1024U, "8 seed strips cover 100% of 1024 source rows");
+      ProgressiveAtlasBand bandAfterSeed{};
+      Require(seededProg.AdvanceBand(108U, bandAfterSeed) && bandAfterSeed.BandIndex == 0U &&
+                  bandAfterSeed.BandCount == 64U && bandAfterSeed.SrcRect.Y == 0U,
+              "progressive Band 0 begins cleanly on the frame immediately after the final seed strip");
+    }
 
     // Dirty-rect Mip0..2 hardware 2D downsample alignment, halo expansion, and clamping.
     {

@@ -368,6 +368,8 @@ class PicaResources {
         size_t DynamicSlotIndex = 0U;
         PicaScaleForceStaticKey StaticKey{};
         PicaImageKey SrcImageKey{};
+        DirtyAtlasRect SeedSrcRect{};
+        DirtyAtlasRect SeedDstRect{};
         std::vector<DirtyAtlasRect> ScissorRects;
         std::vector<PendingSubTileBlit> SubTileBlits;
     };
@@ -1023,6 +1025,7 @@ class PicaResources {
     bool mDescriptorWritten = false;
     bool mGeometryUploaded = false;
     bool mFallbacksUploaded = false;
+    bool mTextureCreateTimerActive = false;
     PicaVertexUniform2WayCache<32U> mLastVertexUniforms;
     PicaUniformDedupCache<64U, 2560U, 6144U> mLastFragmentUniforms;
     struct FragmentGenFastEntry {

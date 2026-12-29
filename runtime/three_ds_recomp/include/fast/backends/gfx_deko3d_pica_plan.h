@@ -2425,11 +2425,12 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited: cap steady-state mid-frame submits to 1 early
-// kickoff (at ~64 draws) so the GPU starts work immediately while the render
-// thread records the rest of the frame, followed by 1 final flush at
-// EndFrame/SubmitTail. This avoids up to 12 mid-frame dkQueueSubmitCommands +
-// dkQueueFlush + DkBarrier_Full round-trips on draw-heavy 3D scenes.
+// Parts per frame are limited: cap steady-state mid-frame submits to 4 early
+// kickoffs (at ~64, 128, 192, 256 draws) so heavy 250-450 draw 3D scenes keep
+// Maxwell GM20B fed continuously while the render thread records the rest of
+// the frame, eliminating multi-millisecond GPU idle bubbles between the first
+// part and the final EndFrame/SubmitTail flush. 4 early parts use only 8 of
+// Device::kMaxGpuMarks (64) timestamp marks, leaving ample headroom.
 // During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
 // 70+ textures and growing a single open command list past >= 192 KiB), a
 // command-memory pressure safety valve allows up to
@@ -2437,7 +2438,7 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 // nvGpuChannelKickoff never overflows. Even when deko3d_early_submit=0 disables
 // steady-state early submit, an emergency flush still fires every
 // kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold room loads.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 4U;
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
 constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
 constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
@@ -2448,7 +2449,7 @@ constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
            (perPart == 0U && drawsSincePart >= kEarlySubmitDisabledEmergencyDraws);
 }
 
-// Draws before the single early kickoff: returns the configured draw count
+// Draws before each early kickoff: returns the configured draw count
 // (default 64) when enabled so the GPU wakes up early regardless of total
 // frame draw count, and 0 when disabled.
 [[nodiscard]] constexpr uint32_t EarlySubmitPartDraws(uint32_t configured,
@@ -2457,14 +2458,14 @@ constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
 }
 
 // Decides whether to submit the current partial scene to the GPU. Steady-state
-// fires at most once per frame (kEarlySubmitMaxPartsPerFrame = 1) at `perPart`
-// (~64) draws so the GPU begins work early, skipping the kickoff when a
-// similarly sized previous frame ended within `perPart / 2` draws so short
-// frames go in a single final flush. When `commandPressureHigh` is true
-// (>= kEarlySubmitPressureChunkThreshold chunks accumulated in one open command
-// list) or when early submit is disabled (`perPart == 0U`) and `drawsSincePart`
-// reaches `kEarlySubmitDisabledEmergencyDraws` (256), allows emergency safety
-// flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
+// fires up to kEarlySubmitMaxPartsPerFrame (4) times per frame every `perPart`
+// (~64) draws so the GPU stays fed continuously, skipping a kickoff when a
+// similarly sized previous frame ended within `perPart / 2` draws so short or
+// trailing partial frames go in the final flush. When `commandPressureHigh` is
+// true (>= kEarlySubmitPressureChunkThreshold chunks accumulated in one open
+// command list) or when early submit is disabled (`perPart == 0U`) and
+// `drawsSincePart` reaches `kEarlySubmitDisabledEmergencyDraws` (256), allows
+// emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
