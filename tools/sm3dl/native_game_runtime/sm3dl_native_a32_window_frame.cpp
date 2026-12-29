@@ -3611,8 +3611,24 @@ bool NativeA32WindowSession::RunFrame() {
             Fast::Deko3d::ResetCurtainHdDrainBudget(
                 Fast::Deko3d::kCurtainHdDrainCapUs);
           }
-          Fast::Deko3d::SetCurtainHdDrainActive(readiness.Active && opaqueBlackoutNow);
-          if (readiness.Active && opaqueBlackoutNow && hasPendingLoads) {
+          const bool curtainHoldActive = transitionCurtainDrain.Holding();
+          // Keep uncapped GPU replacement uploads enabled throughout an active
+          // solid-black transition curtain hold even after the 200 ms CPU
+          // sync-wait budget has been consumed waiting on cold async decodes.
+          // EffectiveCurtainHdSyncWaitMs enforces remainingUs == 0 -> 0 ms so
+          // CPU waits stay strictly bounded while GPU uploads drain immediately
+          // once decoded textures arrive.
+          Fast::Deko3d::SetCurtainHdDrainActive(
+              (readiness.Active || curtainHoldActive) && opaqueBlackoutNow);
+          // During an active multi-texture curtain hold, avoid spinning Core 0
+          // on a 4 ms pre-present WaitForPendingLoads (which always times out
+          // when > 2 cold textures remain and prematurely drains the 200 ms
+          // readiness budget before GPU uploads arrive); save the pre-present
+          // catch-up wait for the final 1-2 textures or non-holding blackouts.
+          const bool allowPrePresentLoadWait =
+              !curtainHoldActive || packRuntime.PendingLoadsCount() <= 2U;
+          if (readiness.Active && opaqueBlackoutNow && hasPendingLoads &&
+              allowPrePresentLoadWait) {
             const uint64_t remainingUs =
                 Fast::Deko3d::CurtainHdDrainRemainingUs();
             const uint64_t sliceUs = std::min<uint64_t>(

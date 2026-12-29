@@ -1505,6 +1505,7 @@ void Device::BeginFrame() {
     if (mFrameOpen || mDevice == nullptr) {
         return;
     }
+    gLastFenceNs = 0;
     mSlot = static_cast<uint32_t>(mFrame % kFramesInFlight);
     FrameSlot& slot = mSlots[mSlot];
     if (slot.Fenced) {
@@ -2267,13 +2268,12 @@ StreamSpan Device::StreamSlow(uint32_t size, uint32_t alignment) {
     }
 }
 
-SwapClock::SwapClock() noexcept : mBegin(NowNanoseconds()) {
-    gLastFenceNs = 0;
-}
+SwapClock::SwapClock() noexcept : mBegin(NowNanoseconds()) {}
 
 SwapClock::~SwapClock() {
     gLastSwap.FinishMs = static_cast<float>(static_cast<double>(NowNanoseconds() - mBegin) / 1.0e6);
     gLastSwap.FenceMs = static_cast<float>(static_cast<double>(gLastFenceNs) / 1.0e6);
+    gLastFenceNs = 0;
 }
 
 void Device::CountSwapAcquire() {

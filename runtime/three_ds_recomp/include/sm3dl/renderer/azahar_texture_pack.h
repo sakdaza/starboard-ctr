@@ -672,8 +672,12 @@ inline constexpr uint64_t kAzaharProactivePrewarmBudgetBytes = 64ULL << 20;
 #endif
 inline constexpr uint16_t kAzaharProactiveSmallMaxDimension = 512U;
 inline constexpr uint16_t kAzaharOverlayCacheMaxNativeDim = 128U;
-inline constexpr uint64_t kAzaharOverlayCacheMaxSingleBytes = 2ULL << 20;
-inline constexpr uint64_t kAzaharOverlayCacheBudgetBytes = 16ULL << 20;
+// Transient CPU cache limits for small overlay-decoded 2D UI icons: each entry
+// is freed immediately via RetireReplacement() on its first GPU upload, so
+// sizing for 1024x1024 single icons (8 MiB) and full 50-65 icon atlases (64 MiB)
+// eliminates late-table icon eviction without inflating steady-state RAM.
+inline constexpr uint64_t kAzaharOverlayCacheMaxSingleBytes = 8ULL << 20;
+inline constexpr uint64_t kAzaharOverlayCacheBudgetBytes = 64ULL << 20;
 
 // Matches HD texture pack paths belonging to UI/HUD/menu/font/icon/title/file
 // folders or filenames (word-boundary aware so world names like "fluid" or

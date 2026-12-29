@@ -4098,10 +4098,12 @@ struct DrawUniformReads {
     static constexpr size_t kMaxIndexedBranchPcs = 8U;
     RowMask Direct{};
     RowMask Indexed{};
+    RowMask NonDp3{};
     uint16_t MovaAttrMask = 0U;
     uint16_t DiscreteAttrMask = 0U;
     uint16_t IndexedAttrMask = 0U;
     uint8_t IndexedBranchCount = 0U;
+    bool HasDp4 = false;
     bool HasLoop = false;
     bool IndexedBranchOverflow = false;
     std::array<uint16_t, kMaxIndexedBranchPcs> IndexedBranchPcs{};
@@ -4123,6 +4125,35 @@ struct DrawUniformReads {
         IndexedBranchPcs[IndexedBranchCount++] = pc16;
     }
 };
+// True when reachable bytecode proves `row` is only read directly by DP3
+// (opcode 0x01) in a shader that also executes DP4 (opcode 0x02). DP3 ignores
+// column 3 (.w), so such rows are 3x3 direction/normal matrices whose column 3
+// is never consumed by hardware and may hold non-zero inverse-matrix artifacts
+// rather than world positions.
+bool IsDp3OnlyDirectionRow(const DrawUniformReads& reads, size_t row) noexcept {
+    if (!reads.HasDp4 || row >= 96U) return false;
+    const uint64_t bit = uint64_t{1} << (row & 63U);
+    const size_t word = row >> 6U;
+    if ((reads.Direct[word] & bit) == 0ULL ||
+        (reads.Indexed[word] & bit) != 0ULL ||
+        (reads.NonDp3[word] & bit) != 0ULL) {
+        return false;
+    }
+    const uint64_t idxNonDp30 = reads.Indexed[0] & reads.NonDp3[0];
+    const uint64_t idxNonDp31 = reads.Indexed[1] & reads.NonDp3[1];
+    if (word == 0U) {
+        if ((idxNonDp30 & (bit - 1ULL)) != 0ULL) return false;
+    } else {
+        if (idxNonDp30 != 0ULL || (idxNonDp31 & (bit - 1ULL)) != 0ULL) return false;
+    }
+    return true;
+}
+bool IsDp3OnlyDirectionMatrix(const DrawUniformReads& reads, size_t start) noexcept {
+    return start + 3U <= 96U &&
+           IsDp3OnlyDirectionRow(reads, start) &&
+           IsDp3OnlyDirectionRow(reads, start + 1U) &&
+           IsDp3OnlyDirectionRow(reads, start + 2U);
+}
 struct WalkTaintState {
     std::array<uint16_t, 16> Temp{};
     uint16_t Mova = 0U;
@@ -4214,11 +4245,14 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             taint.Temp[dst - 0x10U] |= mask;
         }
     };
-    const auto mark = [&](uint32_t source, uint32_t addrReg) noexcept {
+    const auto mark = [&](uint32_t source, uint32_t addrReg, bool isDp3 = false) noexcept {
         if (source >= 0x20U && source < 0x20U + 96U) {
             const uint32_t row = source - 0x20U;
             const uint64_t bit = uint64_t{1} << (row & 63U);
             reads.Direct[row >> 6U] |= bit;
+            if (!isDp3) {
+                reads.NonDp3[row >> 6U] |= bit;
+            }
             if (addrReg != 0U) {
                 reads.Indexed[row >> 6U] |= bit;
                 if (addrReg == 3U) {
@@ -4296,7 +4330,10 @@ void WalkProgramRows(const std::vector<uint32_t>& words, size_t start, size_t li
             const uint32_t addr = (word >> 19U) & 3U;
             const uint32_t s1 = (word >> 12U) & 0x7FU;
             const uint32_t s2 = (word >> 7U) & 0x1FU;
-            mark(s1, addr);
+            if (opcode == 0x02U) {
+                reads.HasDp4 = true;
+            }
+            mark(s1, addr, opcode == 0x01U);
             const bool binary = opcode == 0x00U || opcode == 0x01U || opcode == 0x02U || opcode == 0x03U ||
                                 opcode == 0x04U || opcode == 0x08U || opcode == 0x09U || opcode == 0x0AU ||
                                 opcode == 0x0CU || opcode == 0x0DU;
@@ -5099,6 +5136,7 @@ PlaceMove MeasurePairMove(const Sm3dlPicaVulkanDrawPlan& before, const Sm3dlPica
         out.Start = start;
         if (!transformVerified) {
             if (!reads(start) || !reads(start + 1U) || !reads(start + 2U)) return out;
+            if (IsDp3OnlyDirectionMatrix(afterReads, start)) return out;
             if (!transform(a, start) || !transform(b, start)) return out;
         }
         for (size_t reading = 0; reading < 2U; ++reading) {
@@ -5814,6 +5852,7 @@ bool PairGroupByPlace(const Sm3dlPicaVisualFrame& previous, const Sm3dlPicaVisua
     const auto considerCandidate = [&](size_t start) noexcept -> float {
         if (start + 3U > kPlaceRows) return -1.0F;
         if (!rowDiffers(start) && !rowDiffers(start + 1U) && !rowDiffers(start + 2U)) return -1.0F;
+        if (IsDp3OnlyDirectionMatrix(leadReads, start)) return -1.0F;
         if (!matrixRead(start) || !invertible(start)) return -1.0F;
         const float spread = translationSpread(start);
         if (spread < 0.0F) return -1.0F;
@@ -7876,7 +7915,7 @@ AnalyzeVisualTransitionWithMatching(const Sm3dlPicaVisualFrame& previous, const 
             if (!readsKnown) return true;
             const uint64_t bit = uint64_t{1} << (rowIdx & 63U);
             if ((drawReads.Direct[rowIdx >> 6U] & bit) != 0ULL) {
-                return true;
+                return !IsDp3OnlyDirectionRow(drawReads, rowIdx);
             }
             if (rowIdx < minIndexedRow) {
                 return false;
@@ -17571,7 +17610,7 @@ bool IsNw4cViewModelC3C5Draw(const Sm3dlPicaVulkanDrawPlan& draw) {
     const DrawUniformReads reads = UniformReadsByDraw(draw);
     constexpr uint64_t kC3C5Mask = uint64_t{0x7U} << 3U;
     constexpr uint64_t kC25C27Mask = uint64_t{0x7U} << 25U;
-    if ((reads.Direct[0] & kC3C5Mask) != kC3C5Mask) return false;
+    if ((reads.Direct[0] & kC3C5Mask) != kC3C5Mask || IsDp3OnlyDirectionMatrix(reads, 3U)) return false;
     if (((reads.Direct[0] | reads.Indexed[0]) & kC25C27Mask) != 0ULL) return false;
     const auto& floats = draw.VertexShader.Uniforms.Floats;
     if (floats.size() < 0x5DU) return false;
@@ -17600,7 +17639,7 @@ std::optional<std::array<float, 3>> ExtractCarryWorldPos(
         }
     }
     constexpr uint64_t kC3C5Mask = uint64_t{0x7U} << 3U;
-    if ((reads.Direct[0] & kC3C5Mask) == kC3C5Mask && viewInv.has_value()) {
+    if ((reads.Direct[0] & kC3C5Mask) == kC3C5Mask && !IsDp3OnlyDirectionMatrix(reads, 3U) && viewInv.has_value()) {
         DrawPlace place;
         if (MatrixPlace(&floats[3U], *viewInv, place) && place.LinearNorm > 1.0e-4F) {
             return place.Translation;

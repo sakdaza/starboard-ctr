@@ -2370,6 +2370,66 @@ void TestMapCurtainWipeClippingAndHints() {
         Require(Near(vpPillL.HalfWidth, 120.0F * 0.80F, 1e-2F) &&
                     Near(vpPillL.HalfHeight, 200.0F * 0.80F, 1e-2F),
                 "Map-scene WipeCurtain Best Time viewport must scale cleanly by 0.80x");
+
+        // Course result curtain regression (Unknown with mResultTransitionFromCourse):
+        // when IntroCounter < 1.0 and the upper curtain is active, 128x128/256x128
+        // font quads inside the y=187..213 time capsule must enter UpperRuleMayApply
+        // and share the exact 0.80x viewport of the 16x16 capsule halves, while
+        // header text above y=98 stays at 1.0x and non-curtain result frames leave
+        // non-counter draws untouched.
+        {
+            std::vector<Sm3dlPicaDrawPacket> courseLower;
+            for (const uint32_t sprite : kCourseSprites) courseLower.push_back(MakeDraw(sprite, Pass::Lower));
+            FeedCustomLowerFrame(stream, courseLower, 22U, {});
+            (void)fixture.Queue->TakePendingBatch();
+            FeedCustomLowerFrame(stream, courseLower, 23U, {});
+            (void)fixture.Queue->TakePendingBatch();
+            Require(composer.Scene() == CtrSingleScreenScene::Course,
+                    "course result curtain test did not settle Course scene");
+
+            // Transition Course -> Unknown (sets mResultTransitionFromCourse = true)
+            // without an active curtain: font quad at y=187..213 must NOT be scaled.
+            const auto resultHeader = makeLayoutRect({80.0F, 55.0F, 320.0F, 92.0F}, 128U, 128U);
+            const auto resultPillL = makeLayoutRect({72.0F, 187.2F, 200.0F, 212.8F}, 16U, 16U);
+            const auto resultPillR = makeLayoutRect({200.0F, 187.2F, 328.0F, 212.8F}, 16U, 16U);
+            const auto resultLabel = makeLayoutRect({93.0F, 187.2F, 250.0F, 212.8F}, 128U, 128U);
+            const auto resultDigits = makeLayoutRect({268.0F, 187.2F, 306.0F, 212.8F}, 256U, 128U);
+            FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 24U, {resultLabel});
+            {
+                const auto noCurtainBatch = fixture.Queue->TakePendingBatch();
+                Require(composer.Scene() == CtrSingleScreenScene::Unknown &&
+                            !composer.UpperCurtainActive() && noCurtainBatch.Draws.size() >= 3U,
+                        "Course->Unknown transition without curtain failed");
+                const auto& vpUnscaled = noCurtainBatch.Draws[2].State.Viewport;
+                Require(Near(vpUnscaled.HalfWidth, 120.0F, 1e-2F) &&
+                            Near(vpUnscaled.HalfHeight, 200.0F, 1e-2F),
+                        "non-curtain result transition must leave font quads unscaled");
+            }
+
+            // Now draw the active result curtain + header + 16x16 capsule halves + font quads.
+            FeedCustomLowerFrame(stream, {MakeDraw(Backdrop, Pass::Lower)}, 25U,
+                                 {curtain, resultHeader, resultPillL, resultPillR, resultLabel, resultDigits});
+            const auto resultBatch = fixture.Queue->TakePendingBatch();
+            // Draws 0..1: base upper; 2: curtain; 3: header; 4..5: pillL/R; 6..7: label/digits.
+            Require(composer.Scene() == CtrSingleScreenScene::Unknown &&
+                        composer.UpperCurtainActive() && resultBatch.Draws.size() >= 8U,
+                    "course result curtain frame did not emit expected draws");
+            const auto& vpHeader = resultBatch.Draws[3].State.Viewport;
+            const auto& vpResPillL = resultBatch.Draws[4].State.Viewport;
+            const auto& vpResPillR = resultBatch.Draws[5].State.Viewport;
+            const auto& vpResLabel = resultBatch.Draws[6].State.Viewport;
+            const auto& vpResDigits = resultBatch.Draws[7].State.Viewport;
+            Require(Near(vpHeader.HalfWidth, 120.0F, 1e-2F) &&
+                        Near(vpHeader.HalfHeight, 200.0F, 1e-2F),
+                    "course result curtain header above y=98 must stay at 1.0x");
+            Require(sameViewport(vpResPillL, vpResPillR) &&
+                        sameViewport(vpResPillL, vpResLabel) &&
+                        sameViewport(vpResPillL, vpResDigits),
+                    "course result curtain time label/digits must share exact viewport with 16x16 pill halves");
+            Require(Near(vpResPillL.HalfWidth, 120.0F * 0.80F, 1e-2F) &&
+                        Near(vpResPillL.HalfHeight, 200.0F * 0.80F, 1e-2F),
+                    "course result curtain time pill and text must scale cleanly by 0.80x");
+        }
         composer.SetUpperPanelScaleConfig(CtrUpperPanelScaleConfig{});
     }
 

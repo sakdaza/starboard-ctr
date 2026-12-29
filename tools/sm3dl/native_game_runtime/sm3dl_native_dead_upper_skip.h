@@ -1,34 +1,43 @@
 #pragma once
 
-// Epoch-based dead secondary upper-screen target pruning for stereoscopic
-// titles that render two upper-screen eye targets (e.g. left and right eye)
-// into distinct VRAM colour buffers before emitting either LCD transfer.
+// Epoch-based dead upper-screen target and superseded-pass pruning for:
+// 1. Stereoscopic titles that render two upper-screen eye targets (e.g. left
+//    and right eye) into distinct VRAM colour buffers before emitting either
+//    LCD transfer.
+// 2. Merged single-target visual frames where an earlier upper pass into the
+//    primary colour target is completely overwritten by a later full-target
+//    MemoryFill or verified fullscreen clear quad before TopTransfer.
 //
 // Why colour epochs matter:
 // - Some engines interleave left-eye and right-eye draws per mesh and even
 //   ping-pong post-process passes across both eye colour targets (e.g. writing
 //   Eye A's bloom composite via a full-screen opaque overwrite into Eye B's
 //   colour buffer, copying it out, and blitting it back into Eye A).
-// - Grouping every draw to a buffer into one monolithic liveness bit falsely
-//   marks Eye B's entire 3D scene live whenever Eye A reuses Eye B's buffer as
-//   a temporary full-overwrite bounce target.
+// - When an earlier upper pass is withheld and merged with the next frame on
+//   the same single upper colour target, grouping all draws into one liveness
+//   bit would execute both full passes instead of only the final live pass.
 // - Splitting each tracked upper colour target into chronological epochs at
-//   full-target MemoryFills and full-viewport opaque copy-repaint overwrites
-//   lets backward reachability prove Eye B's scene, bloom pyramid, bounce, UI,
-//   final post-pass, and clears dead while keeping Eye A's bounce draw live.
+//   full-target MemoryFills and full-viewport opaque overwrites / clear quads
+//   lets backward reachability prove dead eye passes and superseded single-
+//   target passes dead while preserving every live dependency.
 //
 // Strict soundness guarantees:
-// - Activates only when the sample has at least one secondary upper-screen
-//   colour target distinct from TopTransfer.InputPhysicalAddress.
+// - Normal single-target, single-epoch frames exit immediately on the zero-
+//   allocation fast path (only cascading previouslySkippedCompletions).
 // - Every draw targeting an untracked buffer or non-upper-screen dimensions
 //   starts unconditionally live (PlanBottomSkip owns lower-screen skipping).
+// - In single-target mode, the final primary colour epoch, any depth-writing
+//   draw not covered by a strictly later full depth clear, and any non-LCD
+//   transfer whose output is not overwritten later in the sample all start
+//   live so cross-frame state is never lost.
 // - Every root transfer (TopTransfer, live lower LCD when bottomNeeded,
 //   MaterializeGuest, non-copy transfers) starts live.
 // - Deduplicated CopyReference CompletionIds track exact producer-consumer
 //   chains across shared scratch addresses; overflow or plain-texture sampling
 //   falls back conservatively to address-overlap reachability.
 // - Depth reads conservatively pull in earlier depth-writing draws on the
-//   same depth range back to the most recent covering depth fill.
+//   same depth range back to the most recent covering depth fill or verified
+//   fullscreen depth-overwrite clear quad.
 // - Copy transfers sourced from a live epoch are never skipped even if unread
 //   within the current sample (preserving cross-frame history buffers).
 //
@@ -57,8 +66,12 @@ struct DeadUpperDraw {
   uint8_t PlainTextureMask = 0U;
   // True only when this draw provably overwrites every pixel of Color
   // (opaque, unblended, no discard/alpha-test, no depth/stencil test,
-  // full-viewport, full-scissor fullscreen post-process quad).
+  // full-viewport, full-scissor fullscreen post-process or clear quad).
   bool IsFullColorOverwrite = false;
+  // True only when this draw provably overwrites every pixel of Depth (and
+  // Stencil when stencil is read in the sample) via a verified fullscreen
+  // DepthCompare=Always clear quad.
+  bool IsFullDepthOverwrite = false;
   // True when depth or stencil testing reads prior depth/stencil contents.
   bool ReadsDepth = false;
   // True when depth or stencil writes modify the bound depth/stencil buffer.
@@ -226,11 +239,41 @@ inline void PlanDeadUpperTargetSkip(
     }
   }
 
-  // Only engage full dead-target epoch analysis when at least one secondary
-  // upper target is present. Even with a single target, still prune any
-  // transfer whose input copy reference depends on a previously skipped
-  // completion from an earlier sample (and cascade within this sample).
-  if (targetCount < 2U) {
+  // Engage full dead-target epoch analysis when either:
+  // - At least one secondary upper target is present, OR
+  // - The single primary upper target has >= 2 colour epochs separated by a
+  //   full-target overwrite (MemoryFill or fullscreen clear quad) after an
+  //   earlier draw to that target.
+  // Normal single-target, single-epoch frames stay on the zero-allocation fast
+  // path (still cascading previouslySkippedCompletions for transfers).
+  const bool singleTargetMode = (targetCount == 1U);
+  bool hasSingleTargetMultiEpoch = false;
+  if (singleTargetMode) {
+    uint64_t firstDrawSub = UINT64_MAX;
+    for (const auto &d : draws) {
+      if (d.Color.Begin == targets[0].Color.Begin &&
+          targets[0].Color.Overlaps(d.Color)) {
+        if (firstDrawSub == UINT64_MAX) {
+          firstDrawSub = d.SubmissionId;
+        } else if (IsUpperScreenFramebufferDims(d.FramebufferWidth,
+                                                d.FramebufferHeight) &&
+                   d.IsFullColorOverwrite) {
+          hasSingleTargetMultiEpoch = true;
+          break;
+        }
+      }
+    }
+    if (!hasSingleTargetMultiEpoch && firstDrawSub != UINT64_MAX) {
+      for (const auto &f : fills) {
+        if (f.BeforeDrawSubmissionId > firstDrawSub &&
+            f.Range.Contains(targets[0].ActiveColor)) {
+          hasSingleTargetMultiEpoch = true;
+          break;
+        }
+      }
+    }
+  }
+  if (targetCount < 2U && !hasSingleTargetMultiEpoch) {
     if (previouslySkippedCompletions != nullptr &&
         previouslySkippedCompletionCount != 0U) {
       bool changed = true;
@@ -418,6 +461,69 @@ inline void PlanDeadUpperTargetSkip(
     }
   }
 
+  if (singleTargetMode) {
+    // Keep the final primary colour epoch live so trailing work after
+    // TopTransfer (or cross-frame colour persistence) is never pruned.
+    for (size_t rev = epochs.size(); rev > 0U; --rev) {
+      const size_t e = rev - 1U;
+      if (epochs[e].TargetIdx == 0U &&
+          (!epochDraws[e].empty() || epochs[e].StartsWithFullOverwrite)) {
+        epochLive[e] = 1U;
+        break;
+      }
+    }
+    // Keep any depth-writing draw live unless a strictly later full depth
+    // clear (MemoryFill or IsFullDepthOverwrite draw) covers its depth range
+    // before end-of-sample, preserving cross-frame depth/stencil state.
+    for (size_t di = 0U; di < draws.size(); ++di) {
+      if (drawLive[di] != 0U) continue;
+      const auto &d = draws[di];
+      if ((!d.WritesDepth && !d.IsFullDepthOverwrite) || d.Depth.Empty()) {
+        continue;
+      }
+      bool overwrittenLater = false;
+      for (const auto &f : fills) {
+        if (f.BeforeDrawSubmissionId > d.SubmissionId &&
+            f.Range.Contains(d.Depth)) {
+          overwrittenLater = true;
+          break;
+        }
+      }
+      if (!overwrittenLater) {
+        for (size_t dk = di + 1U; dk < draws.size(); ++dk) {
+          if (draws[dk].IsFullDepthOverwrite &&
+              draws[dk].SubmissionId > d.SubmissionId &&
+              draws[dk].Depth.Contains(d.Depth)) {
+            overwrittenLater = true;
+            break;
+          }
+        }
+      }
+      if (!overwrittenLater) {
+        drawLive[di] = 1U;
+      }
+    }
+  }
+
+  const auto wasPreviouslySkipped = [&](uint64_t cid) noexcept -> bool {
+    if (cid == 0U || previouslySkippedCompletions == nullptr) return false;
+    for (size_t i = 0U; i < previouslySkippedCompletionCount; ++i) {
+      if (previouslySkippedCompletions[i] == cid) return true;
+    }
+    return false;
+  };
+  bool hasExplicitTop = false;
+  size_t lastPrimaryUpperLcdIdx = transfers.size();
+  for (size_t ti = 0U; ti < transfers.size(); ++ti) {
+    if (transfers[ti].IsTop) {
+      hasExplicitTop = true;
+    }
+    if (transfers[ti].IsUpperLcd && !transfers[ti].Input.Empty() &&
+        transfers[ti].Input.Begin == topTransferInputAddr) {
+      lastPrimaryUpperLcdIdx = ti;
+    }
+  }
+
   for (size_t ti = 0U; ti < transfers.size(); ++ti) {
     const auto &t = transfers[ti];
     // Non-LCD transfers that are either chained copies (raw/CopyRef) OR read
@@ -429,9 +535,30 @@ inline void PlanDeadUpperTargetSkip(
         t.IsRawCopy || t.InputCopyRefCount > 0U || t.InputCopyRefOverflow ||
         xferReadEpoch[ti] >= 0;
     const bool isPrimaryUpperLcd =
-        t.IsUpperLcd && !t.Input.Empty() && t.Input.Begin == topTransferInputAddr;
+        !hasExplicitTop && ti == lastPrimaryUpperLcdIdx;
+    bool singleTargetPreservedCopy = false;
+    if (singleTargetMode && !t.IsUpperLcd && !t.IsLowerLcd &&
+        !t.Output.Empty()) {
+      bool dependsOnPrevSkipped = false;
+      for (uint8_t r = 0U; r < t.InputCopyRefCount; ++r) {
+        if (wasPreviouslySkipped(t.InputCopyRefIds[r])) {
+          dependsOnPrevSkipped = true;
+          break;
+        }
+      }
+      if (!dependsOnPrevSkipped) {
+        bool outputOverwrittenLater = false;
+        for (size_t tj = ti + 1U; tj < transfers.size(); ++tj) {
+          if (transfers[tj].Output.Contains(t.Output)) {
+            outputOverwrittenLater = true;
+            break;
+          }
+        }
+        singleTargetPreservedCopy = !outputOverwrittenLater;
+      }
+    }
     if (t.IsTop || isPrimaryUpperLcd || t.MaterializeGuest ||
-        (t.IsLowerLcd && bottomNeeded) ||
+        (t.IsLowerLcd && bottomNeeded) || singleTargetPreservedCopy ||
         (!t.IsUpperLcd && !t.IsLowerLcd && !isChainableCopy)) {
       xferLive[ti] = 1U;
     }
@@ -548,6 +675,15 @@ inline void PlanDeadUpperTargetSkip(
                   depthClearSub = f.BeforeDrawSubmissionId;
                 }
               }
+              for (size_t dk = 0U; dk < di; ++dk) {
+                const auto &cand = draws[dk];
+                if (cand.IsFullDepthOverwrite &&
+                    cand.SubmissionId < d.SubmissionId &&
+                    cand.Depth.Contains(targets[t].Depth) &&
+                    cand.SubmissionId > depthClearSub) {
+                  depthClearSub = cand.SubmissionId;
+                }
+              }
               for (size_t dj = 0U; dj < di; ++dj) {
                 if (drawLive[dj] != 0U) continue;
                 const auto &prev = draws[dj];
@@ -580,13 +716,23 @@ inline void PlanDeadUpperTargetSkip(
         }
       }
       if (d.ReadsDepth && !d.Depth.Empty()) {
-        // Find the most recent depth fill covering d.Depth before d.SubmissionId.
+        // Find the most recent depth fill or fullscreen depth-overwrite quad
+        // covering d.Depth before d.SubmissionId.
         uint64_t depthClearSub = 0U;
         for (const auto &f : fills) {
           if (f.BeforeDrawSubmissionId <= d.SubmissionId &&
               f.Range.Contains(d.Depth) &&
               f.BeforeDrawSubmissionId > depthClearSub) {
             depthClearSub = f.BeforeDrawSubmissionId;
+          }
+        }
+        for (size_t dk = 0U; dk < di; ++dk) {
+          const auto &cand = draws[dk];
+          if (cand.IsFullDepthOverwrite &&
+              cand.SubmissionId < d.SubmissionId &&
+              cand.Depth.Contains(d.Depth) &&
+              cand.SubmissionId > depthClearSub) {
+            depthClearSub = cand.SubmissionId;
           }
         }
         for (size_t dj = 0U; dj < di; ++dj) {
@@ -607,13 +753,6 @@ inline void PlanDeadUpperTargetSkip(
   // buffers stay intact. Dead-epoch copies and chains derived from them (or
   // referencing a completion skipped by an earlier dead-upper pass) stay
   // skipped.
-  const auto wasPreviouslySkipped = [&](uint64_t cid) noexcept -> bool {
-    if (cid == 0U || previouslySkippedCompletions == nullptr) return false;
-    for (size_t i = 0U; i < previouslySkippedCompletionCount; ++i) {
-      if (previouslySkippedCompletions[i] == cid) return true;
-    }
-    return false;
-  };
   bool transferPreserveProgress = true;
   while (transferPreserveProgress) {
     transferPreserveProgress = false;
@@ -713,7 +852,10 @@ inline void PlanDeadUpperTargetSkip(
             break;
           }
         }
-        for (size_t di = 0U; di < draws.size(); ++di) {
+        if (tIdx == 0U && nextOverwriteSub == UINT64_MAX) {
+          readBeforeOverwrite = true;
+        }
+        for (size_t di = 0U; di < draws.size() && !readBeforeOverwrite; ++di) {
           if (drawLive[di] == 0U) continue;
           const auto &d = draws[di];
           if (d.SubmissionId < f.BeforeDrawSubmissionId ||
@@ -736,8 +878,10 @@ inline void PlanDeadUpperTargetSkip(
           for (size_t ti = 0U; ti < transfers.size(); ++ti) {
             if (xferLive[ti] == 0U) continue;
             const auto &t = transfers[ti];
-            if (t.AfterDrawSubmissionId >= f.BeforeDrawSubmissionId &&
-                t.AfterDrawSubmissionId < nextOverwriteSub &&
+            const bool afterFill =
+                f.BeforeDrawSubmissionId == 0U ||
+                t.AfterDrawSubmissionId + 1U >= f.BeforeDrawSubmissionId;
+            if (afterFill && t.AfterDrawSubmissionId < nextOverwriteSub &&
                 (t.Input.Overlaps(f.Range) || t.Output.Overlaps(f.Range))) {
               readBeforeOverwrite = true;
               break;
@@ -760,6 +904,68 @@ inline void PlanDeadUpperTargetSkip(
       }
       if (insideSecondaryDepth && !overlapsLiveWork(f.Range)) {
         skipFill = true;
+      } else if (!targets[0].Depth.Empty() &&
+                 targets[0].Depth.Contains(f.Range)) {
+        // Primary-target dead depth fill: skip only when a strictly later
+        // covering depth clear (MemoryFill or live IsFullDepthOverwrite draw)
+        // runs with no intervening live draw or live transfer touching f.Range.
+        uint64_t nextDepthClearSub = UINT64_MAX;
+        for (size_t fi2 = fi + 1U; fi2 < fills.size(); ++fi2) {
+          if (fills[fi2].Range.Contains(f.Range) &&
+              fills[fi2].BeforeDrawSubmissionId >= f.BeforeDrawSubmissionId) {
+            nextDepthClearSub =
+                std::min(nextDepthClearSub, fills[fi2].BeforeDrawSubmissionId);
+          }
+        }
+        for (size_t dk = 0U; dk < draws.size(); ++dk) {
+          if (drawLive[dk] != 0U && draws[dk].IsFullDepthOverwrite &&
+              !draws[dk].ReadsDepth &&
+              draws[dk].SubmissionId >= f.BeforeDrawSubmissionId &&
+              draws[dk].Depth.Contains(f.Range)) {
+            nextDepthClearSub =
+                std::min(nextDepthClearSub, draws[dk].SubmissionId);
+          }
+        }
+        if (nextDepthClearSub != UINT64_MAX) {
+          bool touchedBeforeClear = false;
+          for (size_t di = 0U; di < draws.size(); ++di) {
+            if (drawLive[di] == 0U) continue;
+            const auto &d = draws[di];
+            if (d.SubmissionId < f.BeforeDrawSubmissionId ||
+                d.SubmissionId >= nextDepthClearSub) {
+              continue;
+            }
+            if (d.Color.Overlaps(f.Range) ||
+                ((d.ReadsDepth || d.WritesDepth) && d.Depth.Overlaps(f.Range))) {
+              touchedBeforeClear = true;
+              break;
+            }
+            for (const auto &tex : d.Textures) {
+              if (tex.Overlaps(f.Range)) {
+                touchedBeforeClear = true;
+                break;
+              }
+            }
+            if (touchedBeforeClear) break;
+          }
+          if (!touchedBeforeClear) {
+            for (size_t ti = 0U; ti < transfers.size(); ++ti) {
+              if (xferLive[ti] == 0U) continue;
+              const auto &t = transfers[ti];
+              const bool afterFill =
+                  f.BeforeDrawSubmissionId == 0U ||
+                  t.AfterDrawSubmissionId + 1U >= f.BeforeDrawSubmissionId;
+              if (afterFill && t.AfterDrawSubmissionId < nextDepthClearSub &&
+                  (t.Input.Overlaps(f.Range) || t.Output.Overlaps(f.Range))) {
+                touchedBeforeClear = true;
+                break;
+              }
+            }
+          }
+          if (!touchedBeforeClear) {
+            skipFill = true;
+          }
+        }
       }
     }
 

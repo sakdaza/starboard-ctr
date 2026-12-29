@@ -1418,6 +1418,11 @@ void CtrWidescreenFilter::HandleSkippedLowerPassWithheldUpper(std::string* error
         !mUpperSolidBlackoutSeenThisPass &&
         !mLowerHudSuppressed.load(std::memory_order_relaxed);
     if (dropWithinGrace) {
+        // Hold the prior composed HUD on screen instead of flashing an
+        // uncomposed upper transfer. Earlier upper-pass draws that were already
+        // drained into the visual frame accumulator stay intact for cross-pass
+        // copy soundness; single-target epoch pruning in PlanDeadUpperSkip
+        // drops the overwritten pass once the next full clear/overwrite runs.
         ++mConsecutiveSkippedLowerPasses;
         mWithheldUpperTransfer.reset();
         PublishWithheldUpperTransfer(mWithheldUpperTransfer);

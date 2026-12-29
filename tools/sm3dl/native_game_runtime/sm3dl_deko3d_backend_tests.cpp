@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,7 @@
 #include <string>
 #include <deque>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <cstring>
 #include <string_view>
@@ -2267,6 +2269,44 @@ void TestUiPlan() {
   }
 }
 
+// A frame of `draws` recorded draws run through the early-submit planner with
+// the counters MaybeSubmitScenePart keeps: the draws at which a part goes to
+// the GPU (the EndFrame flush is not listed). `pressureAt` is a draw at which
+// command pressure is high (0: never); `refuseFrom` makes the device refuse
+// every part from that draw on (0: never), as it does after the window acquire
+// or when the GPU marks are used up.
+struct EarlySubmitFrame {
+  std::vector<uint32_t> Parts;
+  uint32_t Tail = 0; // draws left for the EndFrame flush
+};
+EarlySubmitFrame SimulateEarlySubmitFrame(uint32_t perPart, uint32_t draws, uint32_t previousFrameDraws,
+                                          uint32_t maxParts = Fast::Deko3d::kEarlySubmitMaxPartsPerFrame,
+                                          uint32_t pressureAt = 0U, uint32_t refuseFrom = 0U) {
+  using namespace Fast::Deko3d;
+  EarlySubmitFrame frame;
+  uint32_t sincePart = 0U;
+  uint32_t parts = 0U;
+  for (uint32_t draw = 1U; draw <= draws; ++draw) {
+    ++sincePart;
+    const bool pressure = draw == pressureAt || IsEarlySubmitCommandPressureHigh(0U, perPart, sincePart);
+    if (perPart == 0U && !pressure) {
+      continue;
+    }
+    if (!ShouldSubmitEarlyScenePart(perPart, draw, sincePart, parts, previousFrameDraws, pressure, maxParts)) {
+      continue;
+    }
+    if (refuseFrom != 0U && draw >= refuseFrom) {
+      continue; // Device::SubmitScenePart returned false: counters stay
+    }
+    Require(sincePart > 0U, "a submitted part is never empty");
+    frame.Parts.push_back(draw);
+    sincePart = 0U;
+    ++parts;
+  }
+  frame.Tail = sincePart;
+  return frame;
+}
+
 // config/deko3d_early_submit: the setting, the turn by the comparison cycle,
 // and the split of a scene's GPU time at its marks with the waits between
 // submitted parts left out.
@@ -2293,17 +2333,26 @@ void TestEarlySubmit() {
   Require(EffectiveEarlySubmitDraws(0U, true) == kEarlySubmitDefaultDraws, "turned from off: default part size");
   Require(EffectiveEarlySubmitDraws(40U, true) == 0U, "turned from on: off");
 
-  // Early-submit cadence: keep 1 initial kickoff at perPart (64) + 1 final
-  // EndFrame flush (capped by kEarlySubmitMaxPartsPerFrame == 1U so Maxwell
-  // wakes promptly at frame start without paying redundant mid-scene
-  // DkBarrier_Full WFI drains), plus a command-memory pressure safety valve up
-  // to kEarlySubmitSafetyMaxPartsPerFrame (12U) when open command memory
-  // reaches kEarlySubmitPressureChunkThreshold (3 chunks / 192 KiB), fills
-  // > 75% of the 1 MiB slice, or when early submit is disabled (perPart == 0)
-  // and drawsSincePart reaches kEarlySubmitDisabledEmergencyDraws (256).
-  Require(kEarlySubmitMaxPartsPerFrame == 1U, "early submit caps steady-state mid-frame kickoffs to 1");
+  // Early-submit cadence: 1 initial kickoff at perPart (64) so Maxwell wakes
+  // promptly at frame start, on heavy frames (>= 160 draws) 1 more part around
+  // the middle of the draws that are left, and the final EndFrame flush
+  // (capped by kEarlySubmitMaxPartsPerFrame == 2U: every part pays one
+  // DkBarrier_Full WFI drain and one dkQueueFlush), plus a command-memory
+  // pressure safety valve up to kEarlySubmitSafetyMaxPartsPerFrame (12U) when
+  // open command memory reaches kEarlySubmitPressureChunkThreshold (3 chunks /
+  // 192 KiB), fills > 75% of the 1 MiB slice, or when early submit is disabled
+  // (perPart == 0) and drawsSincePart reaches
+  // kEarlySubmitDisabledEmergencyDraws (256).
+  Require(kEarlySubmitMaxPartsPerFrame == 2U, "early submit caps steady-state mid-frame kickoffs to 2");
   Require(kEarlySubmitMaxPartsPerFrame * 2U + 16U <= 64U,
           "steady-state early submit parts fit comfortably inside kMaxGpuMarks (64)");
+  Require(kEarlySubmitMaxPartsPerFrame < kEarlySubmitSafetyMaxPartsPerFrame,
+          "the steady-state cap stays below the safety valve's");
+  Require(kEarlySubmitSecondPartHeavyPreviousDraws == 180U && kEarlySubmitSecondPartMinFrameDraws == 160U &&
+              kEarlySubmitSecondPartMinStrideDraws == 80U && kEarlySubmitSecondPartMinTailDraws == 32U,
+          "part 2: heavy from 180 previous draws, not before draw 160, 80 draws apart, 32 draws of tail");
+  Require(kEarlySubmitDefaultDraws + kEarlySubmitSecondPartMinStrideDraws <= kEarlySubmitSecondPartMinFrameDraws,
+          "with the default kickoff the 160-draw floor already keeps the parts 80 draws apart");
   Require(kEarlySubmitSafetyMaxPartsPerFrame == 12U, "cold-burst safety valve allows up to 12 parts per frame");
   Require(kEarlySubmitPressureChunkThreshold == 3U, "command pressure threshold is 3 chunks (192 KiB)");
   Require(kEarlySubmitDisabledEmergencyDraws == 256U, "disabled early submit emergency draw threshold is 256");
@@ -2331,29 +2380,206 @@ void TestEarlySubmit() {
   Require(!ShouldSubmitEarlyScenePart(64U, 63U, 63U, 0U, 204U), "below first threshold does not kick");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 204U), "first part kicks at perPart (64)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 204U),
-          "second mid-scene WFI split is suppressed once initial kickoff ran");
-  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 204U),
-          "subsequent mid-scene splits stay suppressed without command pressure");
-  // Heavy 380-draw scene wakes GPU once at draw 64 and suppresses redundant
-  // mid-scene WFI splits (128, 192, 256) unless command pressure rises.
+          "no second part 64 draws after the kickoff: below draw 160 and below the 80-draw stride");
+  Require(!ShouldSubmitEarlyScenePart(64U, 159U, 95U, 1U, 204U), "no second part at draw 159");
+  Require(ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 204U),
+          "204-draw frame: part 2 at draw 160 (halfway 134 is raised to the floor)");
+  Require(!ShouldSubmitEarlyScenePart(64U, 192U, 32U, 2U, 204U) &&
+              !ShouldSubmitEarlyScenePart(64U, 204U, 44U, 2U, 204U),
+          "no third steady-state part");
+  // Heavy 380-draw scene: GPU wakes at draw 64, part 2 halfway through the
+  // 316 draws that are left (64 + 158 = 222), nothing in between or after.
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U) &&
               !ShouldSubmitEarlyScenePart(64U, 128U, 64U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 192U, 64U, 1U, 380U) &&
-              !ShouldSubmitEarlyScenePart(64U, 256U, 64U, 1U, 380U),
-          "heavy 380-draw frame kicks once at 64 and suppresses redundant mid-scene splits");
+              !ShouldSubmitEarlyScenePart(64U, 160U, 96U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 221U, 157U, 1U, 380U) &&
+              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 302U, 80U, 2U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U),
+          "heavy 380-draw frame kicks at 64 and 222 only");
+  Require(!ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
+              ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/1U) &&
+              !ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/0U) &&
+              ShouldSubmitEarlyScenePart(64U, 222U, 158U, 1U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/9U) &&
+              !ShouldSubmitEarlyScenePart(64U, 380U, 158U, 2U, 380U, /*commandPressureHigh=*/false, /*maxParts=*/9U),
+          "maxParts lowers the steady-state cap and cannot raise it past kEarlySubmitMaxPartsPerFrame");
+
+  // PlanEarlySubmitSecondPartDraw: max(160, last + max(80, (prev - last) / 2 if prev >= 180)).
+  Require(PlanEarlySubmitSecondPartDraw(64U, 0U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 34U) == 160U &&
+              PlanEarlySubmitSecondPartDraw(64U, 179U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 180U) == 160U &&
+              PlanEarlySubmitSecondPartDraw(64U, 256U) == 160U && PlanEarlySubmitSecondPartDraw(64U, 258U) == 161U,
+          "part 2 sits on the 160-draw floor up to 256 previous draws");
+  Require(PlanEarlySubmitSecondPartDraw(64U, 300U) == 182U && PlanEarlySubmitSecondPartDraw(64U, 350U) == 207U &&
+              PlanEarlySubmitSecondPartDraw(64U, 380U) == 222U && PlanEarlySubmitSecondPartDraw(64U, 400U) == 232U,
+          "part 2 halves the draws a heavy previous frame predicts are left");
+  Require(PlanEarlySubmitSecondPartDraw(4U, 0U) == 160U && PlanEarlySubmitSecondPartDraw(4U, 400U) == 202U &&
+              PlanEarlySubmitSecondPartDraw(120U, 0U) == 200U && PlanEarlySubmitSecondPartDraw(120U, 250U) == 200U &&
+              PlanEarlySubmitSecondPartDraw(512U, 600U) == 592U && PlanEarlySubmitSecondPartDraw(512U, 400U) == 592U,
+          "other kickoff draws: the 80-draw stride and the 160-draw floor hold");
+  Require(PlanEarlySubmitSecondPartDraw(~uint32_t{0}, ~uint32_t{0}) == ~uint32_t{0} &&
+              PlanEarlySubmitSecondPartDraw(~uint32_t{0} - 10U, 0U) == ~uint32_t{0},
+          "the plan saturates instead of wrapping");
+  for (uint32_t last = 0U; last <= 600U; ++last) {
+    for (uint32_t prev = 0U; prev <= 900U; ++prev) {
+      const uint32_t at = PlanEarlySubmitSecondPartDraw(last, prev);
+      Require(at >= kEarlySubmitSecondPartMinFrameDraws && at >= last + kEarlySubmitSecondPartMinStrideDraws,
+              "part 2 is never before draw 160 nor within 80 draws of the last flush");
+      Require(PlanEarlySubmitSecondPartDraw(last + 1U, prev) >= at && PlanEarlySubmitSecondPartDraw(last, prev + 1U) >= at,
+              "the plan is monotonic in the last flush and in the previous frame's draws");
+    }
+  }
+  Require(!IsEarlySubmitSecondPartTailShort(160U, 0U) && !IsEarlySubmitSecondPartTailShort(160U, 192U) &&
+              IsEarlySubmitSecondPartTailShort(160U, 191U) && IsEarlySubmitSecondPartTailShort(160U, 160U) &&
+              IsEarlySubmitSecondPartTailShort(191U, 160U) && !IsEarlySubmitSecondPartTailShort(192U, 160U) &&
+              !IsEarlySubmitSecondPartTailShort(160U, 34U),
+          "short tail: within 32 draws on either side of the previous frame's end, never without a prediction");
+  Require(!ShouldSubmitSecondScenePart(300U, 0U, 400U) && !ShouldSubmitSecondScenePart(100U, 101U, 400U) &&
+              !ShouldSubmitSecondScenePart(300U, 79U, 0U) && ShouldSubmitSecondScenePart(300U, 80U, 0U),
+          "part 2 needs draws since the last flush: none never, 80 at least");
+
+  // Whole frames, steady scene (previous frame == this frame), default kickoff.
+  const auto parts = [](uint32_t perPart, uint32_t draws, uint32_t previous,
+                        uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) {
+    return SimulateEarlySubmitFrame(perPart, draws, previous, maxParts).Parts;
+  };
+  using Draws = std::vector<uint32_t>;
+  // Small frames: no early part at all.
+  for (uint32_t draws = 0U; draws < 64U; ++draws) {
+    Require(parts(64U, draws, draws).empty() && parts(64U, draws, 0U).empty() && parts(64U, draws, 400U).empty(),
+            "small frame (< 64 draws): 0 early parts");
+  }
+  Require(parts(64U, 80U, 80U).empty() && parts(64U, 95U, 95U).empty() && parts(64U, 96U, 96U).empty(),
+          "steady frame ending within 32 draws of the kickoff: 0 early parts");
+  // Medium frames: exactly the kickoff, whatever the previous frame was.
+  for (uint32_t draws = 100U; draws <= 159U; ++draws) {
+    for (const uint32_t previous : {0U, 34U, draws - 1U, draws, draws + 1U, 250U, 400U}) {
+      Require(parts(64U, draws, previous) == Draws{64U}, "medium frame (100..159 draws): 1 early part at 64");
+    }
+  }
+  for (uint32_t draws = 160U; draws <= 191U; ++draws) {
+    Require(parts(64U, draws, draws) == Draws{64U}, "steady 160..191-draw frame: part 2's tail is short, 1 early part");
+  }
+  Require(parts(64U, 192U, 192U) == Draws({64U, 160U}), "steady 192-draw frame: parts at 64 and 160");
+  // Heavy frames: two parts, well spaced, with a tail worth a flush.
+  Require(parts(64U, 250U, 250U) == Draws({64U, 160U}) && parts(64U, 300U, 300U) == Draws({64U, 182U}) &&
+              parts(64U, 350U, 350U) == Draws({64U, 207U}) && parts(64U, 380U, 380U) == Draws({64U, 222U}) &&
+              parts(64U, 400U, 400U) == Draws({64U, 232U}),
+          "heavy steady frames: 250 -> 64,160; 300 -> 64,182; 350 -> 64,207; 380 -> 64,222; 400 -> 64,232");
+  for (uint32_t draws = 192U; draws <= 512U; ++draws) {
+    for (const uint32_t previous : {draws, draws - 7U, draws + 7U}) {
+      const EarlySubmitFrame frame = SimulateEarlySubmitFrame(64U, draws, previous);
+      Require(frame.Parts.size() <= kEarlySubmitMaxPartsPerFrame && !frame.Parts.empty() && frame.Parts[0] == 64U,
+              "heavy frame: kickoff at 64 and at most 2 early parts");
+      if (frame.Parts.size() == 2U) {
+        Require(frame.Parts[1] >= 160U && frame.Parts[1] - frame.Parts[0] >= kEarlySubmitSecondPartMinStrideDraws,
+                "heavy frame: part 2 at draw 160 or later, 80 draws or more after the kickoff");
+        Require(frame.Tail >= kEarlySubmitSecondPartMinTailDraws - 7U, "heavy frame: part 2 leaves a real tail");
+      }
+    }
+    if (draws >= 250U) {
+      const EarlySubmitFrame frame = SimulateEarlySubmitFrame(64U, draws, draws);
+      Require(frame.Parts.size() == 2U && frame.Tail >= 90U && frame.Tail == draws - frame.Parts[1],
+              "heavy steady frame (>= 250 draws): 2 early parts and 90 draws or more left for EndFrame");
+      // Part 2 sits within one draw of the middle of what the kickoff left.
+      Require(frame.Parts[1] == std::max(160U, 64U + (draws - 64U) / 2U), "part 2 is halfway through the rest");
+    }
+  }
+  // Draw count jumps: a stale short previous frame, no previous frame, growth.
+  Require(parts(64U, 350U, 34U) == Draws({64U, 160U}) && parts(64U, 350U, 0U) == Draws({64U, 160U}),
+          "2D -> 3D jump or first frame: parts at 64 and at the 160-draw floor");
+  Require(parts(64U, 300U, 170U) == Draws({64U, 202U}),
+          "growth past a 170-draw frame: part 2 waits until the frame is 32 draws past the old end");
+  Require(parts(64U, 171U, 170U) == Draws{64U} && parts(64U, 201U, 170U) == Draws{64U},
+          "a steady scene's jitter past the previous count does not flush a zero-draw tail");
+  Require(parts(64U, 150U, 400U) == Draws{64U} && parts(64U, 232U, 400U) == Draws({64U, 232U}),
+          "a frame that shrank: no part 2 before the planned draw");
+  Require(parts(64U, 100U, 80U) == Draws{81U} && parts(64U, 300U, 80U) == Draws({81U, 161U}),
+          "late kickoff (previous frame ended at 80): part 2 keeps 80 draws of distance");
+  // config/deko3d_early_submit overrides.
+  for (const uint32_t draws : {40U, 150U, 255U}) {
+    Require(parts(0U, draws, draws).empty(), "off: no early part below the 256-draw emergency flush");
+  }
+  Require(parts(0U, 400U, 400U) == Draws{256U} && parts(0U, 600U, 600U) == Draws({256U, 512U}),
+          "off: only the emergency flush every 256 draws");
+  Require(parts(64U, 380U, 380U, 1U) == Draws{64U} && parts(64U, 150U, 150U, 1U) == Draws{64U} &&
+              parts(64U, 40U, 40U, 1U).empty(),
+          "max parts 1: the single kickoff schedule, no part 2");
+  Require(parts(48U, 380U, 380U) == Draws({48U, 214U}) && parts(48U, 150U, 150U) == Draws{48U} &&
+              parts(128U, 380U, 380U) == Draws({128U, 254U}) && parts(128U, 250U, 250U) == Draws({128U, 208U}) &&
+              parts(512U, 400U, 400U).empty() && parts(4U, 120U, 120U) == Draws{4U} &&
+              parts(4U, 300U, 300U) == Draws({4U, 160U}),
+          "configured kickoff draws move part 1; part 2 follows the same plan");
+  // Safety guards. The device refusing parts (after the window acquire, GPU
+  // marks used up) leaves the counters alone: no part is recorded, none is lost.
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/1U).Parts.empty() &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/1U).Tail == 380U,
+          "a refusing device: everything goes with EndFrame");
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, 0U, /*refuseFrom=*/100U).Parts == Draws{64U},
+          "a device refusing from draw 100: only the kickoff");
+  // Command pressure counts as a part: after one before the kickoff a frame
+  // gets one more steady-state part at most, 80 draws or more later.
+  Require(SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/20U).Parts == Draws({20U, 200U}) &&
+              SimulateEarlySubmitFrame(64U, 150U, 150U, 2U, /*pressureAt=*/20U).Parts == Draws{20U} &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/100U).Parts == Draws({64U, 100U}) &&
+              SimulateEarlySubmitFrame(64U, 380U, 380U, 2U, /*pressureAt=*/300U).Parts == Draws({64U, 222U, 300U}),
+          "command pressure parts count toward the steady-state cap and still fire past it");
+  Require(!ShouldSubmitEarlyScenePart(64U, 222U, 0U, 1U, 380U) &&
+              !ShouldSubmitEarlyScenePart(64U, 400U, 0U, 1U, 0U) &&
+              !ShouldSubmitEarlyScenePart(64U, 222U, 300U, 1U, 380U),
+          "no part 2 with no draw since the last flush or with counters that do not add up");
+  // Exhaustive: no schedule ever submits an empty part, more than 2 steady
+  // parts, a part 2 below draw 160 or within 80 draws of the part before it.
+  for (const uint32_t perPart : {4U, 32U, 48U, 64U, 96U, 128U, 512U}) {
+    for (uint32_t draws = 0U; draws <= 640U; draws += 3U) {
+      for (uint32_t previous = 0U; previous <= 640U; previous += 5U) {
+        const EarlySubmitFrame frame = SimulateEarlySubmitFrame(perPart, draws, previous);
+        Require(frame.Parts.size() <= kEarlySubmitMaxPartsPerFrame, "at most 2 steady-state early parts");
+        Require(draws >= kEarlySubmitSecondPartMinFrameDraws || frame.Parts.size() <= 1U,
+                "a frame below 160 draws flushes early once at most");
+        Require(frame.Parts.empty() || frame.Parts[0] >= perPart, "the kickoff is not before perPart draws");
+        if (frame.Parts.size() == 2U) {
+          Require(frame.Parts[1] >= kEarlySubmitSecondPartMinFrameDraws &&
+                      frame.Parts[1] - frame.Parts[0] >= kEarlySubmitSecondPartMinStrideDraws,
+                  "part 2 respects the floor and the stride");
+        }
+        Require(SimulateEarlySubmitFrame(perPart, draws, previous, 1U).Parts.size() <= 1U &&
+                    (frame.Parts.empty() ||
+                     SimulateEarlySubmitFrame(perPart, draws, previous, 1U).Parts == Draws{frame.Parts[0]}),
+                "max parts 1 is the same schedule without part 2");
+      }
+    }
+  }
+  // The second token of config/deko3d_early_submit_draws.
+  Require(ParseEarlySubmitMaxParts(false, "", 2U) == 2U && ParseEarlySubmitMaxParts(false, "64 1", 2U) == 2U,
+          "no file: the default cap");
+  Require(ParseEarlySubmitMaxParts(true, "", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, " 64 \r", 2U) == 2U && ParseEarlySubmitMaxParts(true, "on", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "0", 2U) == 2U,
+          "no second token: the default cap");
+  Require(ParseEarlySubmitMaxParts(true, "64 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, " 64\t1\r", 2U) == 1U &&
+              ParseEarlySubmitMaxParts(true, "on 1", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 2", 2U) == 2U,
+          "second token: the cap");
+  Require(ParseEarlySubmitMaxParts(true, "64 0", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 9", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 99999999999999999999", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 x", 2U) == 2U && ParseEarlySubmitMaxParts(true, "64 1x", 2U) == 2U &&
+              ParseEarlySubmitMaxParts(true, "64 1 7", 2U) == 1U && ParseEarlySubmitMaxParts(true, "64 1", 0U) == 0U,
+          "second token: clamped to 1..cap, other text leaves the default");
+  Require(ParseEarlySubmitDraws(true, "64 1") == 64U && ParseEarlySubmitDraws(true, "48 2") == 48U &&
+              ParseEarlySubmitDraws(true, "0 2") == 0U,
+          "the second token leaves the draws per part alone");
   Require(!ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 80U),
           "first kick skipped when previous frame ended shortly after perPart");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 34U),
           "2D->3D transition exceeding short previousFrameDraws still fires first kickoff");
   Require(ShouldSubmitEarlyScenePart(64U, 64U, 64U, 0U, 0U),
           "first frame with unknown previous count still kicks at perPart");
-  Require(!ShouldSubmitEarlyScenePart(64U, 1000U, 128U, kEarlySubmitMaxPartsPerFrame, 2000U),
+  Require(!ShouldSubmitEarlyScenePart(64U, 1100U, 500U, kEarlySubmitMaxPartsPerFrame, 2000U),
           "respects max parts per frame cap");
   // Cold-burst GPFIFO safety valve (commandPressureHigh == true).
   Require(ShouldSubmitEarlyScenePart(64U, 20U, 20U, 0U, 34U, /*commandPressureHigh=*/true),
           "command pressure flushes even before perPart draws");
   Require(ShouldSubmitEarlyScenePart(64U, 320U, 1U, kEarlySubmitMaxPartsPerFrame, 400U, /*commandPressureHigh=*/true),
-          "command pressure bypasses steady-state 1-kickoff cap");
+          "command pressure bypasses the steady-state cap");
   Require(ShouldSubmitEarlyScenePart(0U, 10U, 10U, 0U, 100U, /*commandPressureHigh=*/true),
           "command pressure flushes even when early submit is disabled (perPart == 0)");
   Require(!ShouldSubmitEarlyScenePart(64U, 128U, 0U, 1U, 204U, /*commandPressureHigh=*/true),
@@ -2413,7 +2639,7 @@ void TestEarlySubmit() {
           "a part needs room for two marks");
   // Steady-state early kickoff cap: EarlySubmitPartDraws preserves the configured
   // kickoff draw count (e.g. 64) regardless of total frame draw count, and
-  // EarlySubmitPartAllowed allows up to kEarlySubmitMaxPartsPerFrame (4)
+  // EarlySubmitPartAllowed allows up to kEarlySubmitMaxPartsPerFrame (2)
   // mid-frame submissions before the final EndFrame flush.
   Require(EarlySubmitPartDraws(0U, 5000U) == 0U, "off stays off");
   Require(EarlySubmitPartDraws(64U, 0U) == 64U && EarlySubmitPartDraws(64U, 100U) == 64U &&
@@ -2421,9 +2647,11 @@ void TestEarlySubmit() {
               EarlySubmitPartDraws(96U, 0U) == 96U && EarlySubmitPartDraws(96U, 900U) == 96U &&
               EarlySubmitPartDraws(32U, 0U) == 32U && EarlySubmitPartDraws(32U, 300U) == 32U,
           "configured kickoff threshold is preserved across small and large frames");
-  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) &&
+  Require(EarlySubmitPartAllowed(0U, 0U, 64U, true) && EarlySubmitPartAllowed(1U, 2U, 64U, true) &&
               !EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true),
-          "at most kEarlySubmitMaxPartsPerFrame (1) steady-state early part per frame");
+          "at most kEarlySubmitMaxPartsPerFrame (2) steady-state early parts per frame");
+  Require(!EarlySubmitPartAllowed(1U, 63U, 64U, true) && EarlySubmitPartAllowed(1U, 62U, 64U, true),
+          "part 2 is refused as well when its two marks would not fit");
   Require(EarlySubmitPartAllowed(kEarlySubmitMaxPartsPerFrame, 0U, 64U, true, /*commandPressureHigh=*/true) &&
               EarlySubmitPartAllowed(kEarlySubmitSafetyMaxPartsPerFrame - 1U, 0U, 64U, true,
                                      /*commandPressureHigh=*/true) &&
@@ -4607,6 +4835,119 @@ void TestDeko3dHwCompressionSyncAndSlabPolicy() {
                 !Fast::Deko3d::ShouldEmitPreL2InvalidateWfi(kDekoInvalidateImage, true),
             "pre-L2-invalidate WFI must fire iff L2Cache is invalidated while ROP writes are dirty");
 
+    // 10b. Wave C2: barriers between passes of one GPU-only post-FX chain
+    //      (RenderPicaBloom, RenderPicaSmaa, RenderPicaSmaaAndBloomInterleaved)
+    //      and the MSAA depth-resolve barriers. Default stays DkBarrier_Full +
+    //      Image; config/deko3d_lean_barriers may only relax a hazard-free
+    //      color-only chain to DkBarrier_Fragments + Image.
+    {
+      namespace D = Fast::Deko3d;
+      struct C2 {
+        static constexpr D::PicaPostBetweenPassesInputs Inputs(uint32_t bits) noexcept {
+          D::PicaPostBetweenPassesInputs in{};
+          in.LeanBarriers = (bits & 1U) != 0U;
+          in.AnyTargetHwCompressed = (bits & 2U) != 0U;
+          in.DepthStencilWritten = (bits & 4U) != 0U;
+          in.SamplesDepthStencil = (bits & 8U) != 0U;
+          in.Used2dEngine = (bits & 16U) != 0U;
+          in.ConsumerUnknown = (bits & 32U) != 0U;
+          in.DescriptorWritten = (bits & 64U) != 0U;
+          in.CodeWritten = (bits & 128U) != 0U;
+          in.ImageUploaded = (bits & 256U) != 0U;
+          return in;
+        }
+        static constexpr bool Same(const D::PicaPostFxBarrierPlan& a, const D::PicaPostFxBarrierPlan& b) noexcept {
+          return a.EmitPreWfi == b.EmitPreWfi && a.Mode == b.Mode && a.Flags == b.Flags;
+        }
+        // Exhaustive over all 2^9 input combinations.
+        static constexpr uint32_t Violations() noexcept {
+          uint32_t violations = 0U;
+          for (uint32_t bits = 0U; bits < 512U; ++bits) {
+            const D::PicaPostBetweenPassesInputs in = Inputs(bits);
+            const D::PicaPostFxBarrierPlan plan = D::PlanPicaPostBetweenPassesBarrier(in);
+            const D::PicaPostFxBarrierPlan strict =
+                D::PlanPicaPostFxBarrier(in.DescriptorWritten, in.CodeWritten, in.ImageUploaded);
+            const bool hazard = (bits & ~1U) != 0U;
+            if (in.LeanBarriers && !hazard) {
+              // The single relaxed case: fragment ordering + Image only.
+              if (plan.EmitPreWfi || plan.Mode != D::kDekoBarrierFragments || plan.Flags != D::kDekoInvalidateImage) {
+                ++violations;
+              }
+            } else if (!Same(plan, strict) || plan.Mode != D::kDekoBarrierFull) {
+              // Lean off, or any hazard: byte-identical to the strict post-FX plan.
+              ++violations;
+            }
+            // A mode below Full never carries L2Cache/Descriptors/Shader/Zcull.
+            if (plan.Mode < D::kDekoBarrierFull && plan.Flags != D::kDekoInvalidateImage) {
+              ++violations;
+            }
+            // L2Cache invalidation always rides DkBarrier_Full behind a pre-WFI.
+            if ((plan.Flags & D::kDekoInvalidateL2Cache) != 0U &&
+                (!plan.EmitPreWfi || plan.Mode != D::kDekoBarrierFull)) {
+              ++violations;
+            }
+            if ((plan.Flags & D::kDekoInvalidateImage) == 0U) {
+              ++violations;
+            }
+            // Dirty-target trackers are cleared by a Full barrier only.
+            if (D::PicaPostBarrierDrainsRop(plan) != (plan.Mode == D::kDekoBarrierFull)) {
+              ++violations;
+            }
+          }
+          return violations;
+        }
+        static constexpr uint32_t RelaxedCases() noexcept {
+          uint32_t relaxed = 0U;
+          for (uint32_t bits = 0U; bits < 512U; ++bits) {
+            if (D::PlanPicaPostBetweenPassesBarrier(Inputs(bits)).Mode != D::kDekoBarrierFull) {
+              ++relaxed;
+            }
+          }
+          return relaxed;
+        }
+      };
+      static_assert(C2::Violations() == 0U);
+      static_assert(C2::RelaxedCases() == 1U);
+      Require(C2::Violations() == 0U && C2::RelaxedCases() == 1U,
+              "Wave C2: of 512 between-pass input cases exactly one (lean, hazard-free) relaxes to Fragments + Image");
+
+      const D::PicaPostFxBarrierPlan strictPost = D::PlanPicaPostFxBarrier(false, false, false);
+      static_assert(C2::Same(D::PlanPicaPostBetweenPassesBarrier(D::PicaPostBetweenPassesInputs{}),
+                             D::PlanPicaPostFxBarrier(false, false, false)));
+      // Default config: every site keeps the pre-C2 DkBarrier_Full + Image barrier.
+      Require(C2::Same(D::PlanPicaPostColorChainBarrier(false, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostColorChainBarrier(false, true), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(false, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(false, true), strictPost) &&
+                  C2::Same(D::PlanPicaPostTrailingBarrier(), strictPost),
+              "Wave C2: default between-pass barriers are unchanged DkBarrier_Full + Image at every site");
+      // Lean opt-in: only the uncompressed color-only chain relaxes.
+      const D::PicaPostFxBarrierPlan leanColor = D::PlanPicaPostColorChainBarrier(true, false);
+      Require(!leanColor.EmitPreWfi && leanColor.Mode == D::kDekoBarrierFragments &&
+                  leanColor.Flags == D::kDekoInvalidateImage && !D::PicaPostBarrierDrainsRop(leanColor),
+              "Wave C2: lean uncompressed color chain uses Fragments + Image and leaves dirty-target trackers set");
+      Require(C2::Same(D::PlanPicaPostColorChainBarrier(true, true), strictPost) &&
+                  D::PicaPostBarrierDrainsRop(D::PlanPicaPostColorChainBarrier(true, true)),
+              "Wave C2: a CBC-compressed surface keeps DkBarrier_Full even with lean barriers");
+      Require(C2::Same(D::PlanPicaPostStencilWaveBarrier(true, false), strictPost) &&
+                  C2::Same(D::PlanPicaPostStencilWaveBarrier(true, true), strictPost),
+              "Wave C2: a wave that wrote stencil keeps DkBarrier_Full even with lean barriers");
+      Require(C2::Same(D::PlanPicaPostTrailingBarrier(), strictPost) &&
+                  D::PicaPostBarrierDrainsRop(D::PlanPicaPostTrailingBarrier()),
+              "Wave C2: a trailing barrier with an unknown consumer keeps DkBarrier_Full");
+
+      // MSAA depth resolve / deferred depth clear: Z24S8 -> TEX is always Full.
+      const D::PicaPostFxBarrierPlan resolveNoZcull = D::PlanPicaDepthResolveBarrier(false);
+      const D::PicaPostFxBarrierPlan resolveZcull = D::PlanPicaDepthResolveBarrier(true);
+      Require(!resolveNoZcull.EmitPreWfi && resolveNoZcull.Mode == D::kDekoBarrierFull &&
+                  resolveNoZcull.Flags == D::kDekoInvalidateImage && !resolveZcull.EmitPreWfi &&
+                  resolveZcull.Mode == D::kDekoBarrierFull &&
+                  resolveZcull.Flags == (D::kDekoInvalidateImage | D::kDekoInvalidateZcull) &&
+                  D::PicaPostBarrierDrainsRop(resolveNoZcull) && D::PicaPostBarrierDrainsRop(resolveZcull),
+              "Wave C2: depth-resolve barriers stay DkBarrier_Full + Image (+ Zcull), never L2Cache");
+      std::puts("sm3dl_deko3d_backend_tests: Wave C2 post-FX between-pass barriers: ok");
+    }
+
     // Non-aliasing 3-image bloom pipeline: Pass 0, Pass 1, Pass 2 write distinct slots.
     Require(Fast::Deko3d::kPicaBloomImageCount == 3U &&
                 Fast::Deko3d::kPicaBloomResultIndex == 2U &&
@@ -4892,6 +5233,10 @@ void TestGpuScaleForcePolicyAndDynamicPool() {
                 mipOutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                 mipOutKey.WrapS == PicaWrap::Repeat && mipOutKey.WrapT == PicaWrap::MirroredRepeat,
             "mipmapped ScaleForce output sampler enables linear Mip0..2 filtering with crisp -0.75 LOD bias");
+    const PicaSamplerKey mipCutoutOutKey = MakeScaleForceOutputSamplerKey(tex, 4096U, 4096U, 3U, true, true);
+    Require(mipCutoutOutKey.Mip == PicaMipFilter::Linear &&
+                mipCutoutOutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters,
+            "alpha-tested dynamic-atlas ScaleForce sampler keeps -0.75 LOD bias so 2D cutout tiles sample Mip0");
     Fast::Renderer3ds::PicaTextureView staticTex = tex;
     staticTex.Width = 128U;
     staticTex.Height = 128U;
@@ -6025,6 +6370,39 @@ void TestTransitionCurtainDrainState() {
   }
   Require(extendedHeld == TransitionCurtainDrainState::kExtendedMaxHoldFrames - 1U && !state.Holding(),
           "actively draining burst caps cleanly at kExtendedMaxHoldFrames (45 frames / 750 ms)");
+
+  // 4b. When cold pack decodes finish right near kDefaultMaxHoldFrames (frame 35)
+  //     while GPU uploads are still draining (PendingPackLoads == 0, PendingGpuUploads == true),
+  //     the cap must stay at kExtendedMaxHoldFrames instead of snapping back to 36 and
+  //     revealing un-uploaded textures!
+  state.Reset();
+  for (uint32_t f = 0U; f < 3U; ++f) {
+    (void)state.Observe({.UpperBlackout = true, .PackActive = true, .PendingPackLoads = 4U});
+  }
+  for (uint32_t f = 0U; f < 35U; ++f) {
+    const uint32_t rem = f < 10U ? 4U : (f < 20U ? 2U : (f < 34U ? 1U : 0U));
+    const auto r = state.Observe(
+        {.UpperBlackout = false, .PackActive = true, .PendingPackLoads = rem, .PendingGpuUploads = true});
+    Require(r.HoldBlackCurtain && r.CurtainAlpha == 1.0F,
+            "curtain holds cleanly across cold decode progress up to frame 35");
+  }
+  // Frames 36..37: PendingPackLoads == 0, PendingGpuUploads == true -> must stay held!
+  for (uint32_t f = 0U; f < 2U; ++f) {
+    const auto r = state.Observe(
+        {.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 0U, .PendingGpuUploads = true});
+    Require(r.HoldBlackCurtain && r.CurtainAlpha == 1.0F,
+            "curtain must not snap cap back to 36 while PendingGpuUploads is still true");
+  }
+  // Two clean frames -> lifts cleanly.
+  {
+    const auto rClean1 = state.Observe(
+        {.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 0U, .PendingGpuUploads = false});
+    Require(rClean1.HoldBlackCurtain, "1st clean confirmation frame stays held");
+    const auto rClean2 = state.Observe(
+        {.UpperBlackout = false, .PackActive = true, .PendingPackLoads = 0U, .PendingGpuUploads = false});
+    Require(!rClean2.HoldBlackCurtain && rClean2.CurtainAlpha < 1.0F,
+            "curtain lifts cleanly on 2nd clean frame after GPU uploads drain");
+  }
 
   // 5. Threshold must be strictly >= 0.99F so partially visible fade-in frames
   //    (e.g. 14/15 = 0.9333 or 44/45 = 0.976) are never treated as opaque blackouts.
@@ -7329,7 +7707,1047 @@ void TestMsaaPerfOptimizationsAndSafetyGuards() {
   }
 }
 
+void TestWaveC3DrawStateElision() {
+  // Wave C3: the pure parts of RecordPicaDraw's redundant-state elision.
+  using Fast::Deko3d::kPicaDkCompareOpAlways;
+  using Fast::Deko3d::kPicaVertexAttributeCount;
+  using Fast::Deko3d::PackPicaBlendStateKey;
+  using Fast::Deko3d::PackPicaColorStateKey;
+  using Fast::Deko3d::PicaBufferExtentKey;
+  using Fast::Deko3d::PicaDepthStencilStateInfo;
+  using Fast::Deko3d::PicaDepthStencilStatePlan;
+  using Fast::Deko3d::PicaSlotRun;
+  using Fast::Deko3d::PicaVertexExtentCache;
+  using Fast::Deko3d::PlanPicaDepthStencilState;
+  using Fast::Deko3d::PlanPicaSlotSpanRebind;
+  using Fast::Deko3d::TakePicaLowestSlotRun;
+  static_assert(kPicaVertexAttributeCount == 16U);
+  uint64_t cases = 0U;
+
+  // 1) Dirty-slot mask -> runs of consecutive slots: every 16-bit mask, low and high half.
+  {
+    for (uint32_t mask = 0U; mask <= 0xFFFFU; ++mask) {
+      for (const uint32_t shift : {0U, 16U}) {
+        const uint32_t original = mask << shift;
+        uint32_t rest = original;
+        uint32_t rebuilt = 0U;
+        uint32_t previousEnd = 0U;
+        uint32_t runs = 0U;
+        while (rest != 0U) {
+          const PicaSlotRun run = TakePicaLowestSlotRun(rest);
+          Require(run.Count != 0U && run.First + run.Count <= 32U, "Wave C3: a slot run stays inside the mask");
+          Require(runs == 0U || run.First > previousEnd, "Wave C3: slot runs ascend and never touch");
+          const uint32_t bits = run.Count >= 32U ? ~uint32_t{0} : ((uint32_t{1} << run.Count) - 1U);
+          Require((rebuilt & (bits << run.First)) == 0U, "Wave C3: slot runs never overlap");
+          rebuilt |= bits << run.First;
+          previousEnd = run.First + run.Count;
+          ++runs;
+        }
+        Require(rebuilt == original, "Wave C3: the slot runs cover exactly the dirty slots");
+        Require(runs == static_cast<uint32_t>(std::popcount(original & ~(original << 1U))),
+                "Wave C3: one bind call per maximal run of dirty slots");
+        ++cases;
+      }
+    }
+    uint32_t none = 0U;
+    Require(TakePicaLowestSlotRun(none) == PicaSlotRun{} && none == 0U, "Wave C3: no dirty slot, no run");
+    uint32_t all = ~uint32_t{0};
+    Require(TakePicaLowestSlotRun(all) == (PicaSlotRun{0U, 32U}) && all == 0U, "Wave C3: 32 dirty slots are one run");
+    uint32_t top = 0x80000000U;
+    Require(TakePicaLowestSlotRun(top) == (PicaSlotRun{31U, 1U}) && top == 0U, "Wave C3: the top slot alone");
+    uint32_t split = 0x0000A005U;
+    Require(TakePicaLowestSlotRun(split) == (PicaSlotRun{0U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{2U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{13U, 1U}) &&
+                TakePicaLowestSlotRun(split) == (PicaSlotRun{15U, 1U}) && split == 0U,
+            "Wave C3: isolated dirty slots come out lowest first");
+  }
+
+  // 2) Texture units 1 .. 3: the smallest span covering every changed unit, on
+  //    every (bound, wanted) pair of a 4-value alphabet, cache valid or not.
+  {
+    for (uint32_t boundCode = 0U; boundCode < 64U; ++boundCode) {
+      for (uint32_t wantedCode = 0U; wantedCode < 64U; ++wantedCode) {
+        for (const bool valid : {false, true}) {
+          const std::array<uint32_t, 3> bound{boundCode & 3U, (boundCode >> 2U) & 3U, (boundCode >> 4U) & 3U};
+          const std::array<uint32_t, 3> wanted{wantedCode & 3U, (wantedCode >> 2U) & 3U, (wantedCode >> 4U) & 3U};
+          const PicaSlotRun run = PlanPicaSlotSpanRebind(valid, bound, wanted);
+          Require(run.First + run.Count <= 3U, "Wave C3: the texture span stays inside the three units");
+          // The hardware holds the bound handles, or anything at all when the cache is invalid.
+          std::array<uint32_t, 3> hardware = valid ? bound : std::array<uint32_t, 3>{0xDEADU, 0xBEEFU, 0xF00DU};
+          for (uint32_t unit = run.First; unit < run.First + run.Count; ++unit) {
+            hardware[unit] = wanted[unit];
+          }
+          Require(hardware == wanted, "Wave C3: after the span bind every texture unit holds the wanted handle");
+          if (!valid) {
+            Require(run == (PicaSlotRun{0U, 3U}), "Wave C3: an invalid texture cache rebinds all three units");
+          } else if (bound == wanted) {
+            Require(run.Count == 0U, "Wave C3: unchanged textures bind nothing");
+          } else {
+            Require(run.Count != 0U && bound[run.First] != wanted[run.First] &&
+                        bound[run.First + run.Count - 1U] != wanted[run.First + run.Count - 1U],
+                    "Wave C3: the texture span starts and ends on a changed unit");
+          }
+          ++cases;
+        }
+      }
+    }
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{1U, 9U, 3U}) == PicaSlotRun{1U, 1U});
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{9U, 2U, 9U}) == PicaSlotRun{0U, 3U});
+    static_assert(PlanPicaSlotSpanRebind(true, std::array<uint32_t, 3>{1U, 2U, 3U},
+                                         std::array<uint32_t, 3>{1U, 2U, 9U}) == PicaSlotRun{2U, 1U});
+  }
+
+  // 3) Vertex-buffer extents per slot against a simulated register file.
+  {
+    struct Extent { // the layout of DkBufExtents
+      uint64_t addr;
+      uint32_t size;
+    };
+    std::array<Extent, 16> wanted{};
+    for (uint32_t slot = 0U; slot < 16U; ++slot) {
+      wanted[slot] = {0x100000ULL + slot * 0x1000ULL, 64U + slot};
+    }
+    // A cache that knows nothing rebinds every slot of the draw (and never more than 16).
+    for (uint32_t count = 0U; count <= 40U; ++count) {
+      const PicaVertexExtentCache fresh{};
+      const uint32_t clamped = count < 16U ? count : 16U;
+      Require(fresh.PlanRebindMask(wanted.data(), count) == (uint32_t{1} << clamped) - 1U,
+              "Wave C3: a default extent cache rebinds every slot of the draw");
+    }
+    {
+      PicaVertexExtentCache cache{};
+      cache.NoteAllBound(wanted.data(), 5U);
+      Require(cache.ValidMask == 0x1FU && cache.PlanRebindMask(wanted.data(), 5U) == 0U,
+              "Wave C3: slots bound by an unconditional bind are known");
+      Require(cache.PlanRebindMask(wanted.data(), 7U) == 0x60U, "Wave C3: slots above the last bind are unknown");
+      std::array<Extent, 16> moved = wanted;
+      moved[2].addr += 4U;
+      Require(cache.PlanRebindMask(moved.data(), 5U) == 0x04U, "Wave C3: an address change rebinds that slot only");
+      moved = wanted;
+      moved[4].size -= 1U;
+      Require(cache.PlanRebindMask(moved.data(), 5U) == 0x10U, "Wave C3: a size change rebinds that slot only");
+      cache.NoteAllBound(wanted.data(), 99U);
+      Require(cache.ValidMask == 0xFFFFU && cache.PlanRebindMask(wanted.data(), 16U) == 0U,
+              "Wave C3: the bound slot count clamps to the 16 slots");
+      cache.Invalidate();
+      Require(cache.ValidMask == 0U && cache.PlanRebindMask(wanted.data(), 16U) == 0xFFFFU,
+              "Wave C3: an invalidated extent cache rebinds everything even with matching contents");
+      cache.NoteBound(wanted.data(), 0xFFFF0001U);
+      Require(cache.ValidMask == 0x1U, "Wave C3: slots past 16 are never noted");
+    }
+    // Reset() of the draw state cache is a whole-struct assignment: the nested
+    // extent cache and every key fall back to "unknown".
+    {
+      struct DrawStateMirror {
+        bool OutputMergerValid = false;
+        uint32_t ColorStateKey = 0U;
+        bool DepthStencilValid = false;
+        uint64_t DepthStencilKey = 0U;
+        bool TexturesValid = false;
+        std::array<uint32_t, 3> Textures{};
+        PicaVertexExtentCache VtxExtents{};
+        void Reset() noexcept { *this = DrawStateMirror{}; }
+      };
+      DrawStateMirror state{};
+      state.OutputMergerValid = true;
+      state.ColorStateKey = PackPicaColorStateKey(true, 3U, 5U);
+      state.DepthStencilValid = true;
+      state.DepthStencilKey = 0x1234U;
+      state.TexturesValid = true;
+      state.Textures = {7U, 8U, 9U};
+      state.VtxExtents.NoteAllBound(wanted.data(), 16U);
+      Require(state.VtxExtents.PlanRebindMask(wanted.data(), 16U) == 0U, "Wave C3: bound extents are elided");
+      state.Reset();
+      Require(!state.OutputMergerValid && !state.DepthStencilValid && !state.TexturesValid &&
+                  state.ColorStateKey == 0U && state.DepthStencilKey == 0U && state.VtxExtents.ValidMask == 0U,
+              "Wave C3: Reset() forgets every cached key");
+      Require(state.VtxExtents.PlanRebindMask(wanted.data(), 16U) == 0xFFFFU,
+              "Wave C3: after Reset() every vertex-buffer slot rebinds");
+      Require(PlanPicaSlotSpanRebind(state.TexturesValid, state.Textures, std::array<uint32_t, 3>{}) ==
+                  (PicaSlotRun{0U, 3U}),
+              "Wave C3: after Reset() all three texture units rebind even when the handles look equal");
+    }
+    // 200000 draws with foreign binds in between: the register file always
+    // holds what the draw wants, and a slot is bound exactly when it has to be.
+    {
+      PicaVertexExtentCache cache{};
+      std::array<Extent, 16> hardware{};
+      uint32_t rng = 0x2F6E2B1U;
+      const auto next = [&rng]() noexcept {
+        rng = rng * 1664525U + 1013904223U;
+        return rng >> 8U;
+      };
+      const auto scribble = [&]() {
+        for (Extent& slot : hardware) {
+          slot = {0xF0000000ULL + next(), 0x80000000U + next()};
+        }
+      };
+      scribble();
+      uint64_t boundSlots = 0U;
+      uint64_t elidedSlots = 0U;
+      uint64_t bindCalls = 0U;
+      uint64_t resets = 0U;
+      for (uint32_t step = 0U; step < 200000U; ++step) {
+        const uint32_t event = next() % 48U;
+        if (event == 0U) { // UI, post-FX, clear ...: Reset() after their own vertex buffer binds
+          scribble();
+          cache = PicaVertexExtentCache{};
+          ++resets;
+        } else if (event == 1U) { // glyph outline solid quad
+          hardware[0] = {0xE0000000ULL + next(), 12U};
+          cache.Invalidate();
+          ++resets;
+        }
+        const uint32_t count = 1U + next() % 16U;
+        std::array<Extent, 16> draw{};
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          draw[slot] = {0x1000ULL * (next() % 3U), 16U + 16U * (next() % 2U)};
+        }
+        const PicaVertexExtentCache before = cache;
+        uint32_t dirty = cache.PlanRebindMask(draw.data(), count);
+        Require((count == 32U ? 0U : (dirty >> count)) == 0U, "Wave C3: only slots of the draw are bound");
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          const bool mustBind = ((before.ValidMask >> slot) & 1U) == 0U ||
+                                before.Slots[slot].Addr != draw[slot].addr ||
+                                before.Slots[slot].Size != draw[slot].size;
+          Require((((dirty >> slot) & 1U) != 0U) == mustBind,
+                  "Wave C3: a vertex-buffer slot rebinds exactly when it is unknown or changed");
+        }
+        cache.NoteBound(draw.data(), dirty);
+        elidedSlots += count - static_cast<uint32_t>(std::popcount(dirty));
+        while (dirty != 0U) {
+          const PicaSlotRun run = TakePicaLowestSlotRun(dirty);
+          for (uint32_t slot = run.First; slot < run.First + run.Count; ++slot) {
+            hardware[slot] = draw[slot];
+            ++boundSlots;
+          }
+          ++bindCalls;
+        }
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+          Require(hardware[slot].addr == draw[slot].addr && hardware[slot].size == draw[slot].size,
+                  "Wave C3: every vertex-buffer slot of the draw holds the wanted extents");
+        }
+        Require((cache.ValidMask >> 16U) == 0U, "Wave C3: the valid mask stays inside the 16 slots");
+        for (uint32_t slot = 0U; slot < 16U; ++slot) {
+          if (((cache.ValidMask >> slot) & 1U) != 0U) {
+            Require(cache.Slots[slot] == (PicaBufferExtentKey{hardware[slot].addr, hardware[slot].size}),
+                    "Wave C3: a valid cache slot mirrors the register file");
+          }
+        }
+        ++cases;
+      }
+      Require(resets > 1000U && boundSlots > 100000U && elidedSlots > 100000U && bindCalls <= boundSlots,
+              "Wave C3: the extent sweep exercised binds, elisions and resets");
+    }
+  }
+
+  // 4) DkColorState key: equal exactly when the bound state is equal.
+  {
+    for (uint32_t a = 0U; a < 2U * 16U * 9U; ++a) {
+      const bool blendA = (a & 1U) != 0U;
+      const auto logicA = static_cast<uint8_t>((a >> 1U) % 16U);
+      const auto alphaA = static_cast<uint8_t>((a >> 1U) / 16U);
+      for (uint32_t b = 0U; b < 2U * 16U * 9U; ++b) {
+        const bool blendB = (b & 1U) != 0U;
+        const auto logicB = static_cast<uint8_t>((b >> 1U) % 16U);
+        const auto alphaB = static_cast<uint8_t>((b >> 1U) / 16U);
+        // A blending DkColorState keeps the default logic op: it is not state.
+        const bool sameState = blendA == blendB && alphaA == alphaB && (blendA || logicA == logicB);
+        Require((PackPicaColorStateKey(blendA, logicA, alphaA) == PackPicaColorStateKey(blendB, logicB, alphaB)) ==
+                    sameState,
+                "Wave C3: color state keys collide exactly on identical DkColorState");
+        ++cases;
+      }
+    }
+    static_assert(PackPicaColorStateKey(true, 3U, 8U) == PackPicaColorStateKey(true, 12U, 8U));
+    static_assert(PackPicaColorStateKey(false, 3U, 8U) != PackPicaColorStateKey(false, 12U, 8U));
+    static_assert(PackPicaColorStateKey(false, 3U, 8U) != PackPicaColorStateKey(true, 3U, 8U));
+    static_assert(PackPicaColorStateKey(true, 3U, 8U) != PackPicaColorStateKey(true, 3U, 5U));
+  }
+
+  // 5) DkBlendState key: each of the six bytes is recoverable (so it is injective).
+  {
+    uint32_t rng = 0x00C0FFEEU;
+    const auto nextByte = [&rng]() noexcept {
+      rng = rng * 1664525U + 1013904223U;
+      return static_cast<uint8_t>(rng >> 24U);
+    };
+    for (uint32_t sample = 0U; sample < 100000U; ++sample) {
+      const std::array<uint8_t, 6> f{nextByte(), nextByte(), nextByte(), nextByte(), nextByte(), nextByte()};
+      const uint64_t key = PackPicaBlendStateKey(f[0], f[1], f[2], f[3], f[4], f[5]);
+      Require((key >> 48U) == 0U, "Wave C3: the blend key uses 48 bits");
+      for (uint32_t field = 0U; field < 6U; ++field) {
+        Require(static_cast<uint8_t>(key >> (8U * field)) == f[field],
+                "Wave C3: every blend equation / factor is recoverable from the key");
+        std::array<uint8_t, 6> g = f;
+        g[field] = static_cast<uint8_t>(g[field] + 1U + (sample % 255U));
+        Require(PackPicaBlendStateKey(g[0], g[1], g[2], g[3], g[4], g[5]) != key,
+                "Wave C3: changing one blend field changes the key");
+      }
+      ++cases;
+    }
+    static_assert(PackPicaBlendStateKey(1U, 2U, 3U, 4U, 5U, 6U) == 0x060504030201ULL);
+  }
+
+  // 6) DkDepthStencilState: canonical state and key over every input.
+  {
+    std::unordered_map<uint64_t, uint64_t> stateOfKey;
+    std::unordered_map<uint64_t, uint64_t> keyOfState;
+    for (uint32_t code = 0U; code < 2U * 2U * 8U * 2U * 4096U; ++code) {
+      PicaDepthStencilStateInfo info{};
+      info.DepthTestEnable = (code & 1U) != 0U;
+      info.DepthWriteEnable = (code & 2U) != 0U;
+      info.DkDepthCompareOp = static_cast<uint8_t>(1U + ((code >> 2U) & 7U)); // DkCompareOp_Never .. _Always
+      info.StencilEnable = (code & 32U) != 0U;
+      info.StencilFail = static_cast<uint8_t>((code >> 6U) & 7U);
+      info.StencilDepthFail = static_cast<uint8_t>((code >> 9U) & 7U);
+      info.StencilPass = static_cast<uint8_t>((code >> 12U) & 7U);
+      info.StencilCompare = static_cast<uint8_t>((code >> 15U) & 7U);
+      const PicaDepthStencilStatePlan plan = PlanPicaDepthStencilState(info);
+      Require(plan.DepthTestEnable == info.DepthTestEnable && plan.StencilEnable == info.StencilEnable,
+              "Wave C3: the depth and stencil test enables pass through");
+      if (info.DepthTestEnable) {
+        Require(plan.DepthWriteEnable == info.DepthWriteEnable && plan.DkDepthCompareOp == info.DkDepthCompareOp,
+                "Wave C3: a depth-tested draw keeps its depth write and compare op");
+        // The pre-C3 key, bit for bit, wherever the depth test is on.
+        uint64_t legacy = 1ULL | (info.DepthWriteEnable ? 2ULL : 0ULL) |
+                          (static_cast<uint64_t>(info.DkDepthCompareOp) << 2U) |
+                          (info.StencilEnable ? (1ULL << 10U) : 0ULL);
+        if (info.StencilEnable) {
+          legacy |= (static_cast<uint64_t>(info.StencilFail) << 16U) |
+                    (static_cast<uint64_t>(info.StencilDepthFail) << 24U) |
+                    (static_cast<uint64_t>(info.StencilPass) << 32U) |
+                    (static_cast<uint64_t>(info.StencilCompare) << 40U);
+        }
+        Require(plan.Key == legacy, "Wave C3: depth-tested keys are unchanged");
+      } else {
+        Require(!plan.DepthWriteEnable && plan.DkDepthCompareOp == kPicaDkCompareOpAlways,
+                "Wave C3: without the depth test there is no depth write and the compare op is ALWAYS");
+      }
+      // The state the hardware gets, encoded independently of the key layout.
+      uint64_t state = (plan.DepthTestEnable ? 1U : 0U) + 2U * (plan.DepthWriteEnable ? 1U : 0U) +
+                       4U * static_cast<uint64_t>(plan.DkDepthCompareOp) + 64U * (plan.StencilEnable ? 1U : 0U);
+      if (plan.StencilEnable) {
+        state += 128U * (1U + info.StencilFail + 8U * info.StencilDepthFail + 64U * info.StencilPass +
+                         512U * static_cast<uint64_t>(info.StencilCompare));
+      }
+      const auto [stateIt, newKey] = stateOfKey.emplace(plan.Key, state);
+      Require(newKey || stateIt->second == state, "Wave C3: one depth/stencil key never names two states");
+      const auto [keyIt, newState] = keyOfState.emplace(state, plan.Key);
+      Require(newState || keyIt->second == plan.Key, "Wave C3: one depth/stencil state never has two keys");
+      ++cases;
+    }
+    // 16 depth-tested (write x compare) + 1 untested, times stencil off + 8^4 stencil op sets.
+    Require(stateOfKey.size() == 17U * 4097U && keyOfState.size() == 17U * 4097U,
+            "Wave C3: 69649 distinct depth/stencil states, one key each");
+    // Cutout pass 2 restores its own key: depth test on, no write, the pass-2 compare op.
+    for (uint8_t compare = 1U; compare <= 8U; ++compare) {
+      PicaDepthStencilStateInfo pass2{};
+      pass2.DepthTestEnable = true;
+      pass2.DkDepthCompareOp = compare;
+      Require(PlanPicaDepthStencilState(pass2).Key == (1ULL | (static_cast<uint64_t>(compare) << 2U)),
+              "Wave C3: the cutout pass-2 depth key matches the pre-C3 encoding");
+    }
+    // No depth target: depth write / compare differences no longer rebind.
+    PicaDepthStencilStateInfo a{};
+    a.DepthWriteEnable = true;
+    a.DkDepthCompareOp = 2U;
+    PicaDepthStencilStateInfo b{};
+    b.DkDepthCompareOp = 7U;
+    Require(PlanPicaDepthStencilState(a).Key == PlanPicaDepthStencilState(b).Key &&
+                PlanPicaDepthStencilState(a).Key == PlanPicaDepthStencilState(PicaDepthStencilStateInfo{}).Key,
+            "Wave C3: untested depth states share one key");
+    b.StencilEnable = true;
+    Require(PlanPicaDepthStencilState(a).Key != PlanPicaDepthStencilState(b).Key,
+            "Wave C3: the stencil enable still separates untested depth states");
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C3 draw state elision: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
+void TestWaveC4DrawStateElision() {
+  // Wave C4: viewport emit cache, split vertex-input rebind, index base reuse.
+  using Fast::Deko3d::kPicaIndexBaseReuseMaxIndex;
+  using Fast::Deko3d::PicaIndexBindPlan;
+  using Fast::Deko3d::PicaVertexInputRebindPlan;
+  using Fast::Deko3d::PicaViewportEmitCache;
+  using Fast::Deko3d::PlanPicaIndexBind;
+  using Fast::Deko3d::PlanPicaVertexInputRebind;
+  using Fast::Deko3d::ResolveDeko3dIndexBaseReuse;
+  uint64_t cases = 0U;
+  uint32_t rng = 0x51C4D00DU;
+  const auto next = [&rng]() noexcept {
+    rng = rng * 1664525U + 1013904223U;
+    return rng >> 8U;
+  };
+
+  // 1) Viewport: written exactly when the viewport in place is unknown or differs.
+  {
+    using Viewport = std::array<float, 6>;
+    using Bits = std::array<uint32_t, 6>;
+    const auto bitsOf = [](const Viewport& v) {
+      Bits bits{};
+      for (size_t i = 0U; i < bits.size(); ++i) {
+        bits[i] = std::bit_cast<uint32_t>(v[i]);
+      }
+      return bits;
+    };
+    static_assert([] {
+      PicaViewportEmitCache cache{};
+      return cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F) &&
+             !cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F) &&
+             cache.ShouldEmit(0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 0.5F);
+    }());
+    PicaViewportEmitCache cache{};
+    const auto emit = [&cache](const Viewport& v) { return cache.ShouldEmit(v[0], v[1], v[2], v[3], v[4], v[5]); };
+    const Viewport base = {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F};
+    Require(!cache.Valid && emit(base) && cache.Valid, "Wave C4: an unknown viewport is written");
+    Require(!emit(base) && !emit(base), "Wave C4: the viewport in place is not written again");
+    for (size_t field = 0U; field < base.size(); ++field) {
+      Viewport changed = base;
+      changed[field] += 0.25F;
+      Require(emit(changed) && !emit(changed) && emit(base) && !emit(base),
+              "Wave C4: each of the six viewport fields is part of the key");
+      ++cases;
+    }
+    cache.Invalidate();
+    Require(emit(base) && !emit(base), "Wave C4: Invalidate() forgets the viewport");
+    cache = PicaViewportEmitCache{};
+    Require(emit(base), "Wave C4: Reset() (a fresh cache) forgets the viewport");
+    Viewport negativeZero = base;
+    negativeZero[0] = -0.0F;
+    Require(emit(negativeZero) && !emit(negativeZero), "Wave C4: -0.0 after +0.0 is written (bit patterns)");
+    Viewport notANumber = base;
+    notANumber[4] = std::numeric_limits<float>::quiet_NaN();
+    Require(emit(notANumber) && !emit(notANumber), "Wave C4: a repeated NaN viewport is written once");
+
+    // 200000 viewports from PICA draws and from the paths that never touched
+    // the PICA cache (glyph outline, clears, post-FX), with Reset() in between.
+    const std::array<Viewport, 6> palette = {{
+        {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 1.0F},   {0.0F, 0.0F, 400.0F, 240.0F, 0.0F, 0.5F},
+        {0.0F, 0.0F, 1280.0F, 720.0F, 0.0F, 1.0F},  {40.0F, 0.0F, 320.0F, 240.0F, 0.0F, 1.0F},
+        {0.5F, -0.5F, 400.0F, 240.0F, 0.0F, 1.0F},  {0.0F, 0.0F, 640.0F, 360.0F, 0.0F, 1.0F},
+    }};
+    cache = PicaViewportEmitCache{};
+    Bits hardware{};
+    bool known = false;
+    uint64_t written = 0U;
+    uint64_t elided = 0U;
+    uint64_t resets = 0U;
+    for (uint32_t step = 0U; step < 200000U; ++step) {
+      if (next() % 40U == 0U) { // new frame / UI / post-FX epilogue: Reset()
+        for (uint32_t& word : hardware) {
+          word = 0xDEAD0000U + next();
+        }
+        cache = PicaViewportEmitCache{};
+        known = false;
+        ++resets;
+      }
+      // PICA draws repeat their viewport; other paths pick any.
+      const Viewport& want = palette[(next() % 8U < 6U) ? (step / 64U) % 2U : next() % palette.size()];
+      const Bits wantBits = bitsOf(want);
+      const bool mustWrite = !known || hardware != wantBits;
+      const bool wrote = emit(want);
+      if (wrote) {
+        hardware = wantBits;
+        known = true;
+        ++written;
+      } else {
+        ++elided;
+      }
+      Require(wrote == mustWrite, "Wave C4: a viewport is written exactly when it is unknown or differs");
+      Require(hardware == wantBits, "Wave C4: the viewport in place is always the one asked for");
+      ++cases;
+    }
+    Require(written > resets && elided > written, "Wave C4: repeated viewports are elided, resets re-write");
+  }
+
+  // 2) Vertex input: attribute state and buffer state each only when its own half changed.
+  {
+    for (uint32_t mask = 0U; mask < 16U; ++mask) {
+      const bool valid = (mask & 1U) != 0U;
+      const bool attribsEqual = (mask & 2U) != 0U;
+      const bool sameCount = (mask & 4U) != 0U;
+      const bool buffersEqual = (mask & 8U) != 0U;
+      const PicaVertexInputRebindPlan plan = PlanPicaVertexInputRebind(valid, attribsEqual, sameCount, buffersEqual);
+      Require(plan.BindAttribs == (!valid || !attribsEqual) &&
+                  plan.BindBuffers == (!valid || !sameCount || !buffersEqual),
+              "Wave C4: vertex-input halves rebind exactly when unknown or changed");
+      ++cases;
+    }
+    static_assert(PlanPicaVertexInputRebind(true, true, true, true) == (PicaVertexInputRebindPlan{false, false}));
+    static_assert(PlanPicaVertexInputRebind(true, false, true, true) == (PicaVertexInputRebindPlan{true, false}));
+    static_assert(PlanPicaVertexInputRebind(true, true, false, true) == (PicaVertexInputRebindPlan{false, true}));
+    static_assert(PlanPicaVertexInputRebind(false, true, true, true) == (PicaVertexInputRebindPlan{true, true}));
+
+    // Register model: layouts that share one half keep it bound.
+    struct Layout {
+      uint32_t Attribs = 0U; // identity of the 16 attribute states
+      uint32_t Buffers = 0U; // identity of the first Count buffer states
+      uint32_t Count = 0U;
+    };
+    const std::array<Layout, 6> layouts = {{{1U, 1U, 1U}, {2U, 1U, 1U}, {3U, 2U, 2U},
+                                            {3U, 3U, 2U}, {4U, 2U, 3U}, {1U, 1U, 1U}}};
+    Layout hardware{};
+    Layout tracked{};
+    bool valid = false;
+    uint64_t attribBinds = 0U;
+    uint64_t bufferBinds = 0U;
+    uint64_t pairedBinds = 0U; // the pre-C4 rule: both halves whenever either changed
+    for (uint32_t step = 0U; step < 100000U; ++step) {
+      if (next() % 50U == 0U) { // Reset(): something else bound vertex input state
+        hardware = {0xFFFFU + next(), 0xFFFFU + next(), 7U};
+        tracked = Layout{};
+        valid = false;
+      }
+      const Layout& want = layouts[next() % layouts.size()];
+      const PicaVertexInputRebindPlan plan = PlanPicaVertexInputRebind(
+          valid, tracked.Attribs == want.Attribs, tracked.Count == want.Count, tracked.Buffers == want.Buffers);
+      if (plan.BindAttribs || plan.BindBuffers) {
+        pairedBinds += 2U;
+      }
+      if (plan.BindAttribs) {
+        hardware.Attribs = want.Attribs;
+        tracked.Attribs = want.Attribs;
+        ++attribBinds;
+      }
+      if (plan.BindBuffers) {
+        hardware.Buffers = want.Buffers;
+        hardware.Count = want.Count;
+        tracked.Buffers = want.Buffers;
+        tracked.Count = want.Count;
+        ++bufferBinds;
+      }
+      valid = true;
+      Require(hardware.Attribs == want.Attribs && hardware.Buffers == want.Buffers && hardware.Count == want.Count,
+              "Wave C4: after a draw both vertex-input halves hold the draw's layout");
+      ++cases;
+    }
+    Require(attribBinds + bufferBinds < pairedBinds && attribBinds != 0U && bufferBinds != 0U,
+            "Wave C4: layouts sharing a half bind fewer halves than the paired rule");
+  }
+
+  // 3) Index buffer: firstIndex from the bound address instead of a new bind.
+  {
+    static_assert(PlanPicaIndexBind(true, false, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, false, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{false, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 2U, 6U) == (PicaIndexBindPlan{false, 8U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 1U, 6U) == (PicaIndexBindPlan{false, 16U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1011U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x0FFEU, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1010U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(false, true, 0x1000U, true, 0x1000U, 2U, 6U) == (PicaIndexBindPlan{false, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1010U, 0U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    // The cap: first index + count <= kPicaIndexBaseReuseMaxIndex, without overflow.
+    static_assert(kPicaIndexBaseReuseMaxIndex == 0x0FFFFFFFU);
+    constexpr uint64_t kFar = 0x1000U + (kPicaIndexBaseReuseMaxIndex - 6U) * 2U;
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar, 2U, 6U) ==
+                  (PicaIndexBindPlan{false, static_cast<uint32_t>(kPicaIndexBaseReuseMaxIndex - 6U)}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar, 2U, 7U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, kFar + 2U, 2U, 6U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0U, true, 0xFFFFFFFFFFULL, 1U, 3U) == (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0x1000U, true, 0x1002U, 2U, 0xFFFFFFFFU) ==
+                  (PicaIndexBindPlan{true, 0U}));
+    static_assert(PlanPicaIndexBind(true, true, 0U, true, 0xFFFFFFFFFFFFFFFFULL, 1U, 0xFFFFFFFFU) ==
+                  (PicaIndexBindPlan{true, 0U}));
+
+    // Every small case against the definition: the draw reads its own bytes.
+    for (uint32_t flags = 0U; flags < 8U; ++flags) {
+      const bool reuse = (flags & 1U) != 0U;
+      const bool valid = (flags & 2U) != 0U;
+      const bool sameFormat = (flags & 4U) != 0U;
+      for (const uint32_t size : {1U, 2U}) {
+        for (const uint32_t count : {0U, 1U, 6U, 300U}) {
+          for (uint64_t want = 0x0FF0U; want <= 0x1040U; ++want) {
+            const uint64_t base = 0x1000U;
+            const PicaIndexBindPlan plan = PlanPicaIndexBind(reuse, valid, base, sameFormat, want, size, count);
+            const uint64_t boundAfter = plan.Rebind ? want : base;
+            Require(boundAfter + static_cast<uint64_t>(plan.FirstIndex) * size == want,
+                    "Wave C4: bound address + firstIndex * indexSize is the draw's index address");
+            Require(!plan.Rebind || plan.FirstIndex == 0U, "Wave C4: a fresh index bind starts at index 0");
+            const bool reachable = valid && sameFormat &&
+                                   (want == base || (reuse && want > base && (want - base) % size == 0U));
+            Require(plan.Rebind == !reachable, "Wave C4: an index bind happens exactly when the base cannot serve");
+            Require(reuse || plan.FirstIndex == 0U, "Wave C4: reuse off never uses firstIndex");
+            ++cases;
+          }
+        }
+      }
+    }
+
+    // 200000 indexed draws: streamed indices moving up, cached geometry at
+    // fixed addresses, both index formats, Reset() in between. Reuse on and
+    // off run side by side on their own register files.
+    struct IndexRegisters {
+      bool Valid = false;    // the cache (mDrawState.IndexValid)
+      uint64_t Base = 0U;    // the cache (mDrawState.IndexBase)
+      uint32_t Format = 0U;  // the cache (mDrawState.IndexFormat)
+      uint64_t HwBase = 0xBAD0BAD0ULL;
+      uint32_t HwFormat = 99U;
+      uint64_t Binds = 0U;
+    };
+    IndexRegisters on{};
+    IndexRegisters off{};
+    uint64_t streamHead = 0x40000000ULL;
+    const std::array<uint64_t, 4> cachedGeometry = {0x30000000ULL, 0x30004000ULL, 0x30004001ULL, 0x50000000ULL};
+    uint64_t draws = 0U;
+    for (uint32_t step = 0U; step < 200000U; ++step) {
+      const uint32_t event = next() % 64U;
+      if (event == 0U) { // UI / post-FX / new frame: Reset()
+        for (IndexRegisters* regs : {&on, &off}) {
+          regs->Valid = false;
+          regs->HwBase = 0xBAD00000ULL + next();
+          regs->HwFormat = 99U;
+        }
+        if (next() % 4U == 0U) {
+          streamHead = 0x40000000ULL; // the stream starts over with the frame
+        }
+      }
+      const uint32_t size = (next() % 4U == 0U) ? 1U : 2U;
+      const uint32_t count = 3U + 3U * (next() % 64U);
+      uint64_t want = 0U;
+      if (next() % 4U == 0U) {
+        want = cachedGeometry[next() % cachedGeometry.size()];
+        if (size == 2U && (want & 1U) != 0U && next() % 2U == 0U) {
+          want &= ~uint64_t{1};
+        }
+      } else {
+        want = streamHead;
+        streamHead += (static_cast<uint64_t>(count) * size + 3U) & ~uint64_t{3};
+      }
+      for (IndexRegisters* regs : {&on, &off}) {
+        const bool reuse = regs == &on;
+        const PicaIndexBindPlan plan =
+            PlanPicaIndexBind(reuse, regs->Valid, regs->Base, regs->Format == size, want, size, count);
+        if (plan.Rebind) {
+          regs->HwBase = want;
+          regs->HwFormat = size;
+          regs->Valid = true;
+          regs->Base = want;
+          regs->Format = size;
+          ++regs->Binds;
+        }
+        Require(regs->HwFormat == size &&
+                    regs->HwBase + static_cast<uint64_t>(plan.FirstIndex) * size == want,
+                "Wave C4: every indexed draw reads its own indices in its own format");
+        Require(static_cast<uint64_t>(plan.FirstIndex) + count <= kPicaIndexBaseReuseMaxIndex,
+                "Wave C4: firstIndex + count stays within the cap");
+        Require(reuse || plan.FirstIndex == 0U, "Wave C4: reuse off is the pre-C4 bind rule");
+        ++cases;
+      }
+      ++draws;
+    }
+    Require(on.Binds < off.Binds && off.Binds <= draws, "Wave C4: index base reuse binds less often");
+    std::printf("sm3dl_deko3d_backend_tests: Wave C4 index binds over %llu simulated draws: %llu -> %llu\n",
+                static_cast<unsigned long long>(draws), static_cast<unsigned long long>(off.Binds),
+                static_cast<unsigned long long>(on.Binds));
+  }
+
+  // 4) config/deko3d_index_base_reuse: on unless the file starts with '0'.
+  {
+    static_assert(ResolveDeko3dIndexBaseReuse(false, ""));
+    static_assert(ResolveDeko3dIndexBaseReuse(false, "0"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, ""));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, " \r\n"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, "1"));
+    static_assert(ResolveDeko3dIndexBaseReuse(true, "on"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, "0"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, "0\n"));
+    static_assert(!ResolveDeko3dIndexBaseReuse(true, " \t0 # one bind per index address"));
+    cases += 9U;
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C4 draw state elision: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
+void TestWaveC5UniformReuse() {
+  // Wave C5: uniform buffer bind slots, stream reuse of uniform blocks that
+  // have no frame-stable source pointer, constant stream reuse.
+  using Fast::Deko3d::PicaConstantStreamCache;
+  using Fast::Deko3d::PicaUniformBindSlot;
+  using Fast::Deko3d::PicaUniformStreamReuseCache;
+  uint64_t cases = 0U;
+  const auto block = [](uint8_t seed) noexcept {
+    std::array<uint8_t, 96> bytes{};
+    for (size_t i = 0U; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<uint8_t>(static_cast<size_t>(seed) * 31U + i * 7U + 1U);
+    }
+    return bytes;
+  };
+
+  // 1) PicaUniformBindSlot: an equal (address, bytes) pair is bound once.
+  {
+    static_assert([] {
+      PicaUniformBindSlot slot{};
+      return slot.ShouldBind(1U, 2U) && !slot.ShouldBind(1U, 2U) && slot.ShouldBind(1U, 3U) &&
+             slot.ShouldBind(2U, 3U) && !slot.ShouldBind(2U, 3U);
+    }());
+    PicaUniformBindSlot slot{};
+    Require(!slot.Valid && slot.ShouldBind(0x1000U, 256U) && slot.Valid,
+            "Wave C5: an unknown uniform buffer slot is bound");
+    Require(!slot.ShouldBind(0x1000U, 256U) && !slot.ShouldBind(0x1000U, 256U),
+            "Wave C5: the uniform buffer in place is not bound again");
+    Require(slot.ShouldBind(0x1100U, 256U) && !slot.ShouldBind(0x1100U, 256U),
+            "Wave C5: the address is part of the bind key");
+    Require(slot.ShouldBind(0x1100U, 512U) && !slot.ShouldBind(0x1100U, 512U),
+            "Wave C5: the size is part of the bind key");
+    Require(slot.ShouldBind(0x1100U, 256U), "Wave C5: a smaller range at the same address is bound");
+    slot.Invalidate();
+    Require(!slot.Valid && slot.ShouldBind(0x1100U, 256U) && !slot.ShouldBind(0x1100U, 256U),
+            "Wave C5: Invalidate() (a foreign bind) forgets the slot");
+    slot = PicaUniformBindSlot{};
+    Require(slot.ShouldBind(0x1100U, 256U), "Wave C5: Reset() (a fresh slot) forgets the slot");
+    PicaUniformBindSlot zero{};
+    Require(zero.ShouldBind(0U, 0U) && !zero.ShouldBind(0U, 0U),
+            "Wave C5: address 0 with size 0 is an ordinary key, not the empty slot");
+    Require(zero.ShouldBind(1ULL << 32U, 0U) && zero.ShouldBind(0U, 0U) &&
+                zero.ShouldBind(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max()) &&
+                !zero.ShouldBind(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max()),
+            "Wave C5: all 64 address bits and all 32 size bits are compared");
+    PicaUniformBindSlot vertexSlot{};
+    PicaUniformBindSlot fragmentSlot{};
+    Require(vertexSlot.ShouldBind(0x2000U, 256U) && fragmentSlot.ShouldBind(0x2000U, 256U) &&
+                !vertexSlot.ShouldBind(0x2000U, 256U) && !fragmentSlot.ShouldBind(0x2000U, 256U),
+            "Wave C5: the vertex and fragment slots are tracked apart");
+    fragmentSlot.Invalidate();
+    Require(!vertexSlot.ShouldBind(0x2000U, 256U) && fragmentSlot.ShouldBind(0x2000U, 256U),
+            "Wave C5: invalidating one slot leaves the other");
+    cases += 12U;
+
+    // Every sequence of five operations over three addresses, two sizes and
+    // Invalidate(), against "bind unless the slot holds exactly this pair".
+    constexpr std::array<uint64_t, 3> kAddresses{0x1000U, 0x1100U, 0x100001000ULL};
+    constexpr std::array<uint32_t, 2> kSizes{256U, 512U};
+    constexpr uint32_t kSymbols = 7U;
+    constexpr uint32_t kLength = 5U;
+    uint32_t sequences = 1U;
+    for (uint32_t i = 0U; i < kLength; ++i) {
+      sequences *= kSymbols;
+    }
+    bool modelOk = true;
+    for (uint32_t sequence = 0U; sequence < sequences; ++sequence) {
+      PicaUniformBindSlot checked{};
+      bool refValid = false;
+      uint64_t refGpu = 0U;
+      uint32_t refBytes = 0U;
+      uint32_t digits = sequence;
+      for (uint32_t step = 0U; step < kLength; ++step) {
+        const uint32_t symbol = digits % kSymbols;
+        digits /= kSymbols;
+        if (symbol == 6U) {
+          checked.Invalidate();
+          refValid = false;
+          continue;
+        }
+        const uint64_t gpu = kAddresses[symbol % 3U];
+        const uint32_t bytes = kSizes[symbol / 3U];
+        const bool expected = !refValid || refGpu != gpu || refBytes != bytes;
+        modelOk = modelOk && checked.ShouldBind(gpu, bytes) == expected;
+        refValid = true;
+        refGpu = gpu;
+        refBytes = bytes;
+        ++cases;
+      }
+    }
+    Require(modelOk, "Wave C5: the bind slot matches the reference model over every 5-step sequence");
+  }
+
+  // 2) PicaUniformStreamReuseCache: exact byte compare over what was sent.
+  {
+    using Small = PicaUniformStreamReuseCache<64U, 2U>;
+    const std::array<uint8_t, 96> a = block(1U);
+    const std::array<uint8_t, 96> b = block(2U);
+    const std::array<uint8_t, 96> c = block(3U);
+    const std::array<uint8_t, 96> d = block(4U);
+    Small cache{};
+    Require(!cache.Find(7U, 96U, a, 48U, 256U).Found, "Wave C5: an empty stream reuse cache finds nothing");
+    cache.Remember(7U, 0x4000U, 256U, 96U, a, 48U);
+    {
+      const auto hit = cache.Find(7U, 96U, a, 48U, 256U);
+      Require(hit.Found && hit.Address == 0x4000U && hit.BoundSize == 256U,
+              "Wave C5: an identical block of the same frame reuses the streamed address");
+    }
+    ++cases;
+
+    // Every single-bit difference inside the sent prefix is a miss.
+    bool bitOk = true;
+    for (size_t byte = 0U; byte < 48U; ++byte) {
+      for (uint32_t bit = 0U; bit < 8U; ++bit) {
+        std::array<uint8_t, 96> changed = a;
+        changed[byte] = static_cast<uint8_t>(changed[byte] ^ (1U << bit));
+        bitOk = bitOk && !cache.Find(7U, 96U, changed, 48U, 256U).Found;
+        ++cases;
+      }
+    }
+    Require(bitOk, "Wave C5: any one-bit difference in the sent bytes is a miss (384 cases)");
+    // Bytes past the sent prefix are not streamed and not compared.
+    bool tailOk = true;
+    for (size_t byte = 48U; byte < 96U; ++byte) {
+      std::array<uint8_t, 96> changed = a;
+      changed[byte] = static_cast<uint8_t>(changed[byte] ^ 0xFFU);
+      const auto hit = cache.Find(7U, 96U, changed, 48U, 256U);
+      tailOk = tailOk && hit.Found && hit.Address == 0x4000U;
+      ++cases;
+    }
+    Require(tailOk, "Wave C5: bytes past the sent prefix do not take part in the compare");
+
+    Require(!cache.Find(7U, 96U, a, 47U, 256U).Found && !cache.Find(7U, 96U, a, 49U, 256U).Found,
+            "Wave C5: a different number of sent bytes is a miss");
+    Require(!cache.Find(7U, 95U, a, 48U, 256U).Found && !cache.Find(7U, 97U, a, 48U, 256U).Found,
+            "Wave C5: a different logical block size is a miss");
+    Require(!cache.Find(7U, 96U, a, 48U, 257U).Found && !cache.Find(7U, 96U, a, 48U, 512U).Found &&
+                cache.Find(7U, 96U, a, 48U, 255U).Found && cache.Find(7U, 96U, a, 48U, 1U).Found,
+            "Wave C5: the streamed range must cover the range asked for");
+    Require(!cache.Find(6U, 96U, a, 48U, 256U).Found && !cache.Find(8U, 96U, a, 48U, 256U).Found &&
+                !cache.Find(7U + (1ULL << 32U), 96U, a, 48U, 256U).Found,
+            "Wave C5: another frame never reuses the address (stream memory rolls over)");
+    Require(!cache.Find(7U, 96U, a, 0U, 256U).Found, "Wave C5: nothing sent is never a hit");
+    Require(!cache.Find(7U, 96U, std::span<const uint8_t>(a.data(), 40U), 48U, 256U).Found,
+            "Wave C5: more sent bytes than the block has is a miss, not an overread");
+    Require(!cache.Find(7U, 96U, a, 65U, 256U).Found, "Wave C5: a block past the way capacity is a miss");
+    cases += 14U;
+
+    // Refused Remember() calls keep nothing and evict nothing.
+    cache.Remember(7U, 0x5000U, 256U, 96U, b, 65U);
+    cache.Remember(7U, 0x5100U, 256U, 96U, b, 0U);
+    cache.Remember(7U, 0x5200U, 32U, 96U, b, 48U);
+    cache.Remember(7U, 0x5300U, 256U, 96U, std::span<const uint8_t>(b.data(), 40U), 48U);
+    Require(!cache.Find(7U, 96U, b, 65U, 256U).Found && !cache.Find(7U, 96U, b, 48U, 32U).Found &&
+                !cache.Find(7U, 96U, b, 48U, 256U).Found && !cache.Find(7U, 96U, b, 40U, 256U).Found &&
+                cache.Find(7U, 96U, a, 48U, 256U).Found,
+            "Wave C5: oversized, empty, short-range and overreading blocks are not kept");
+    cases += 5U;
+
+    // The cache owns its copy: the source can change or go away.
+    {
+      Small owned{};
+      {
+        std::vector<uint8_t> source(a.begin(), a.end());
+        owned.Remember(7U, 0x6000U, 256U, 96U, source, 64U);
+        source[5] = static_cast<uint8_t>(source[5] ^ 0x10U);
+        Require(!owned.Find(7U, 96U, source, 64U, 256U).Found,
+                "Wave C5: a source changed after it was streamed is a miss");
+      }
+      const auto hit = owned.Find(7U, 96U, a, 64U, 256U);
+      Require(hit.Found && hit.Address == 0x6000U,
+              "Wave C5: the owned copy outlives the source buffer");
+      cases += 2U;
+    }
+
+    // Two ways: the way after the most recently used one is replaced.
+    {
+      Small lru{};
+      lru.Remember(7U, 0x1000U, 256U, 96U, a, 48U);
+      lru.Remember(7U, 0x1100U, 256U, 96U, b, 48U);
+      Require(lru.Find(7U, 96U, a, 48U, 256U).Address == 0x1000U &&
+                  lru.Find(7U, 96U, b, 48U, 256U).Address == 0x1100U,
+              "Wave C5: two alternating blocks are both kept");
+      lru.Remember(7U, 0x1200U, 256U, 96U, c, 48U);
+      Require(!lru.Find(7U, 96U, a, 48U, 256U).Found && lru.Find(7U, 96U, b, 48U, 256U).Found &&
+                  lru.Find(7U, 96U, c, 48U, 256U).Address == 0x1200U,
+              "Wave C5: a third block replaces the least recently used way");
+      Require(lru.Find(7U, 96U, b, 48U, 256U).Found, "Wave C5: a hit marks its way most recently used");
+      lru.Remember(7U, 0x1300U, 256U, 96U, d, 48U);
+      Require(lru.Find(7U, 96U, b, 48U, 256U).Found && lru.Find(7U, 96U, d, 48U, 256U).Found &&
+                  !lru.Find(7U, 96U, c, 48U, 256U).Found,
+              "Wave C5: the way that was just hit survives the next replacement");
+      // Stream memory rolled over: the same addresses hold other bytes now.
+      Require(!lru.Find(8U, 96U, b, 48U, 256U).Found && !lru.Find(8U, 96U, d, 48U, 256U).Found,
+              "Wave C5: frame start, nothing of the last frame is reused");
+      lru.Remember(8U, 0x1000U, 256U, 96U, c, 48U);
+      lru.Remember(8U, 0x1100U, 256U, 96U, a, 48U);
+      Require(lru.Find(8U, 96U, c, 48U, 256U).Address == 0x1000U &&
+                  lru.Find(8U, 96U, a, 48U, 256U).Address == 0x1100U &&
+                  !lru.Find(8U, 96U, b, 48U, 256U).Found && !lru.Find(8U, 96U, d, 48U, 256U).Found &&
+                  !lru.Find(7U, 96U, b, 48U, 256U).Found && !lru.Find(7U, 96U, d, 48U, 256U).Found,
+              "Wave C5: ways of an older frame are replaced first and never answer for the new frame");
+      lru.Invalidate();
+      Require(!lru.Find(8U, 96U, c, 48U, 256U).Found && !lru.Find(8U, 96U, a, 48U, 256U).Found,
+              "Wave C5: Invalidate() forgets every way");
+      cases += 7U;
+    }
+
+    // Other shapes: one way, eight ways, the default 1664-byte ways.
+    {
+      PicaUniformStreamReuseCache<16U, 1U> one{};
+      one.Remember(1U, 0x100U, 256U, 16U, std::span<const uint8_t>(a.data(), 16U), 16U);
+      one.Remember(1U, 0x200U, 256U, 16U, std::span<const uint8_t>(b.data(), 16U), 16U);
+      Require(!one.Find(1U, 16U, std::span<const uint8_t>(a.data(), 16U), 16U, 256U).Found &&
+                  one.Find(1U, 16U, std::span<const uint8_t>(b.data(), 16U), 16U, 256U).Address == 0x200U,
+              "Wave C5: a one-way cache keeps the last block only");
+      PicaUniformStreamReuseCache<64U, 8U> eight{};
+      bool eightOk = true;
+      for (uint8_t seed = 0U; seed < 8U; ++seed) {
+        eight.Remember(1U, 0x1000U + seed * 0x100U, 256U, 96U, block(seed), 64U);
+      }
+      for (uint8_t seed = 0U; seed < 8U; ++seed) {
+        eightOk = eightOk && eight.Find(1U, 96U, block(seed), 64U, 256U).Address == 0x1000U + seed * 0x100U;
+      }
+      Require(eightOk, "Wave C5: eight ways keep eight different blocks");
+      auto big = std::make_unique<PicaUniformStreamReuseCache<>>();
+      std::vector<uint8_t> large(1700U);
+      for (size_t i = 0U; i < large.size(); ++i) {
+        large[i] = static_cast<uint8_t>(i * 13U + 5U);
+      }
+      big->Remember(1U, 0x8000U, 1792U, 1664U, large, 1664U);
+      Require(big->Find(1U, 1664U, large, 1664U, 1792U).Address == 0x8000U,
+              "Wave C5: a full 1664-byte block fits a default way");
+      large[1663] = static_cast<uint8_t>(large[1663] ^ 1U);
+      Require(!big->Find(1U, 1664U, large, 1664U, 1792U).Found,
+              "Wave C5: the last byte of a full way takes part in the compare");
+      big->Remember(1U, 0x9000U, 1792U, 1700U, large, 1665U);
+      Require(!big->Find(1U, 1700U, large, 1665U, 1792U).Found,
+              "Wave C5: 1665 bytes do not fit a default way and are streamed every time");
+      cases += 5U;
+    }
+
+    // Randomized run against a mock of the stream memory: a hit must name an
+    // address that holds exactly the bytes of this draw, written this frame.
+    {
+      uint64_t rng = 0x243F6A8885A308D3ULL;
+      const auto next = [&rng]() noexcept {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 33U);
+      };
+      Small fuzz{};
+      std::map<std::pair<uint64_t, uint64_t>, std::vector<uint8_t>> written;
+      uint64_t frame = 100U;
+      uint64_t cursor = 0x10000U;
+      uint64_t hits = 0U;
+      uint64_t misses = 0U;
+      bool exact = true;
+      bool repeats = true;
+      for (uint32_t step = 0U; step < 20000U; ++step) {
+        const uint32_t op = next() % 64U;
+        if (op == 0U) {
+          // Next frame: the ring starts over at the same addresses.
+          ++frame;
+          cursor = 0x10000U;
+          continue;
+        }
+        if (op == 1U) {
+          fuzz.Invalidate();
+          continue;
+        }
+        std::array<uint8_t, 96> bytes = block(static_cast<uint8_t>(next() % 5U));
+        if ((next() & 3U) == 0U) {
+          const size_t at = next() % 64U;
+          bytes[at] = static_cast<uint8_t>(bytes[at] ^ (1U << (next() % 8U)));
+        }
+        const size_t send = (next() & 1U) != 0U ? 64U : 40U;
+        const size_t blockBytes = (next() & 7U) == 0U ? 80U : 96U;
+        const uint32_t size = 256U;
+        const auto match = fuzz.Find(frame, blockBytes, bytes, send, size);
+        if (match.Found) {
+          ++hits;
+          const auto it = written.find({frame, match.Address});
+          exact = exact && it != written.end() && it->second.size() == send && match.BoundSize >= size &&
+                  std::memcmp(it->second.data(), bytes.data(), send) == 0;
+        } else {
+          ++misses;
+          written[{frame, cursor}] =
+              std::vector<uint8_t>(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(send));
+          fuzz.Remember(frame, cursor, size, blockBytes, bytes, send);
+          cursor += 256U;
+        }
+        repeats = repeats && fuzz.Find(frame, blockBytes, bytes, send, size).Found;
+        ++cases;
+      }
+      Require(exact, "Wave C5: every reuse names an address holding exactly the sent bytes of this frame");
+      Require(repeats, "Wave C5: an immediate repeat of a block always reuses it");
+      Require(hits > 1000U && misses > 1000U, "Wave C5: the randomized run exercises hits and misses");
+    }
+  }
+
+  // 3) Bind slot and stream reuse together, as RecordPicaDraw uses them.
+  {
+    PicaUniformStreamReuseCache<64U, 2U> cache{};
+    PicaUniformBindSlot slot{};
+    const std::array<uint8_t, 96> a = block(9U);
+    const std::array<uint8_t, 96> b = block(10U);
+    uint64_t cursor = 0x20000U;
+    uint32_t streams = 0U;
+    uint32_t binds = 0U;
+    const auto draw = [&](uint64_t frame, const std::array<uint8_t, 96>& bytes) {
+      uint64_t address = 0U;
+      if (const auto hit = cache.Find(frame, 96U, bytes, 64U, 256U); hit.Found) {
+        address = hit.Address;
+      } else {
+        address = cursor;
+        cursor += 256U;
+        ++streams;
+        cache.Remember(frame, address, 256U, 96U, bytes, 64U);
+      }
+      if (slot.ShouldBind(address, 256U)) {
+        ++binds;
+      }
+      return address;
+    };
+    const uint64_t first = draw(1U, a);
+    Require(draw(1U, a) == first && draw(1U, a) == first && streams == 1U && binds == 1U,
+            "Wave C5: three equal draws stream once and bind once");
+    const uint64_t second = draw(1U, b);
+    Require(second != first && draw(1U, b) == second && streams == 2U && binds == 2U,
+            "Wave C5: a different block streams and binds once");
+    Require(draw(1U, a) == first && streams == 2U && binds == 3U,
+            "Wave C5: going back to an earlier block rebinds its address without streaming");
+    slot.Invalidate(); // a UI / post / helper pass bound the slot
+    Require(draw(1U, a) == first && streams == 2U && binds == 4U && draw(1U, a) == first && binds == 4U,
+            "Wave C5: after a foreign bind the address is bound again, and nothing is streamed again");
+    // Frame start: Deko3dDrawStateCache::Reset() and PicaResources::BeginFrame.
+    slot = PicaUniformBindSlot{};
+    cache.Invalidate();
+    cursor = 0x20000U;
+    Require(draw(2U, b) == first && streams == 3U && binds == 5U,
+            "Wave C5: a new frame streams and binds again, even at a recycled address");
+    Require(draw(2U, b) == first && streams == 3U && binds == 5U,
+            "Wave C5: and reuses from there on");
+    cases += 6U;
+  }
+
+  // 4) PicaConstantStreamCache: constant data streamed once per frame.
+  {
+    static_assert([] {
+      PicaConstantStreamCache cache{};
+      uint64_t gpu = 0U;
+      if (cache.Find(1U, 256U, gpu)) {
+        return false;
+      }
+      cache.Remember(1U, 0x9000U, 256U);
+      return cache.Find(1U, 256U, gpu) && gpu == 0x9000U;
+    }());
+    PicaConstantStreamCache cache{};
+    uint64_t gpu = 0xDEADU;
+    Require(!cache.Find(3U, 256U, gpu) && gpu == 0xDEADU, "Wave C5: an empty constant stream entry is a miss");
+    cache.Remember(3U, 0x9000U, 256U);
+    Require(cache.Find(3U, 256U, gpu) && gpu == 0x9000U, "Wave C5: constant data is streamed once per frame");
+    gpu = 0xDEADU;
+    Require(!cache.Find(4U, 256U, gpu) && !cache.Find(2U, 256U, gpu) && gpu == 0xDEADU,
+            "Wave C5: another frame never reuses a constant stream address");
+    Require(!cache.Find(3U, 96U, gpu) && !cache.Find(3U, 257U, gpu) && gpu == 0xDEADU,
+            "Wave C5: the size is part of the constant stream key");
+    cache.Remember(4U, 0x9100U, 256U);
+    Require(cache.Find(4U, 256U, gpu) && gpu == 0x9100U && !cache.Find(3U, 256U, gpu),
+            "Wave C5: remembering replaces the entry");
+    cache.Invalidate();
+    gpu = 0xDEADU;
+    Require(!cache.Find(4U, 256U, gpu) && gpu == 0xDEADU, "Wave C5: Invalidate() forgets the constant stream");
+    cache = PicaConstantStreamCache{};
+    Require(!cache.Find(0U, 0U, gpu), "Wave C5: a fresh entry does not answer for frame 0, size 0");
+    cases += 7U;
+  }
+  std::printf("sm3dl_deko3d_backend_tests: Wave C5 uniform reuse: ok (%llu cases)\n",
+              static_cast<unsigned long long>(cases));
+}
+
 int main() {
+  TestWaveC5UniformReuse();
+  TestWaveC4DrawStateElision();
+  TestWaveC3DrawStateElision();
   TestMsaaPerfOptimizationsAndSafetyGuards();
   TestPass2HardwareHitchKillersAndZeroLossPost();
   TestDeko3dConfigDirIndex();
@@ -9727,6 +11145,7 @@ int main() {
           const auto staticFloorKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false);
           const auto cutoutFoliageKey = MakeScaleForceOutputSamplerKey(floorTex, 512U, 512U, 5U, false, true);
           const auto dynAtlasKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true);
+          const auto dynAtlasCutoutKey = MakeScaleForceOutputSamplerKey(floorTex, 4096U, 4096U, 3U, true, true);
           const auto singleMipKey = MakeScaleForceOutputSamplerKey(floorTex, 128U, 128U, 1U, false);
           Require(staticFloorKey.DrsLodBiasQuarters == -1 &&
                       staticFloorKey.DrsLodBiasQuarters == kScaleForceStaticWorldLodBiasQuarters &&
@@ -9734,8 +11153,9 @@ int main() {
                       cutoutFoliageKey.DrsLodBiasQuarters ==
                           Fast::Deko3d::kScaleForceStaticWorldAlphaTestLodBiasQuarters &&
                       dynAtlasKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
+                      dynAtlasCutoutKey.DrsLodBiasQuarters == kScaleForceDynamicAtlasLodBiasQuarters &&
                       singleMipKey.DrsLodBiasQuarters == 0,
-                  "MakeScaleForceOutputSamplerKey applies -1 quarter on opaque static world and 0 on alpha-test cutouts");
+                  "MakeScaleForceOutputSamplerKey keeps -0.75 on dynamic-atlas cutouts, -0.25 on opaque static world, and 0 on static cutouts");
           const auto opaqueL1Key = MakePicaTextureKey(
               floorTex, 0xCAFE1234ULL, PackPicaTextureKeyMode(3U, 0, false, false, false));
           const auto cutoutL1Key = MakePicaTextureKey(

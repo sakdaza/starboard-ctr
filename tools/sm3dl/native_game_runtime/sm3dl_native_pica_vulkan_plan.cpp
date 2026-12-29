@@ -2879,9 +2879,24 @@ bool BuildSm3dlPicaVulkanDrawPlanImpl(
                    b.SourceColor == F::One && b.DestinationColor == F::Zero &&
                    b.SourceAlpha == F::One && b.DestinationAlpha == F::Zero;
         }();
+        const auto& fb = submission.State.Framebuffer;
+        const auto& vp = submission.State.Viewport;
+        const uint32_t activeW =
+            (fb.Width == 256U) ? 240U : ((fb.Width == 512U) ? 480U : fb.Width);
+        const uint32_t activeH =
+            (fb.Height == 416U || fb.Height == 512U) ? 400U : fb.Height;
+        const bool fullUpperColorClearCandidate =
+            enabledTextureMask == 0U &&
+            fb.ColorWriteEnabled && (om.ColorWriteMask & 0x7U) == 0x7U &&
+            activeW >= 240U && activeH >= 400U &&
+            vp.CornerX <= 0 && vp.CornerY <= 0 &&
+            static_cast<float>(vp.CornerX) + vp.HalfWidth * 2.0F >=
+                static_cast<float>(activeW) - 0.5F &&
+            static_cast<float>(vp.CornerY) + vp.HalfHeight * 2.0F >=
+                static_cast<float>(activeH) - 0.5F;
         const auto& vs = submission.Packet.VertexShader;
         if (validClearCount && om.FragmentOperationMode == 0U &&
-            om.Depth.WriteEnabled &&
+            (om.Depth.WriteEnabled || fullUpperColorClearCandidate) &&
             (!om.Depth.TestEnabled ||
              om.Depth.Compare == Sm3dlPicaCompareFunction::Always) &&
             blendAllowsClear &&

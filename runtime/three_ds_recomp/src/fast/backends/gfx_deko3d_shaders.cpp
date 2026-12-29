@@ -41,6 +41,8 @@ std::string FastSwitchPath() { return SwitchPath("config/shader_fast"); }
 // are generated from the game's shader programs.
 std::string MissingDirectory() { return SwitchPath("shadercache/failed"); }
 std::string CompiledDirectory() { return SwitchPath("shadercache/compiled"); }
+[[maybe_unused]] std::string CompiledPackPath() { return SwitchPath("shadercache/deko3d-compiled.pack"); }
+[[maybe_unused]] std::string CompiledPackStampPath() { return SwitchPath("shadercache/deko3d-compiled.stamp"); }
 std::string StageMetaCachePath() { return SwitchPath("shadercache/stage_meta.v1.cache"); }
 std::string ShaderStateMapCachePath() { return SwitchPath("shadercache/shader_state_map.v1.cache"); }
 std::string CompileSwitchPath() { return SwitchPath("config/shader_compile"); }
@@ -117,7 +119,7 @@ bool WriteCompiled(uint64_t key, const std::vector<uint8_t>& dksh) {
     return WriteAtomicBytes(CompiledPath(key), dksh);
 }
 
-bool ReadPackBuffered(const std::string& path, std::vector<uint8_t>& outBytes) {
+bool ReadPackBuffered(const std::string& path, std::vector<uint8_t>& outBytes, size_t maxBytes = 0U) {
     outBytes.clear();
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -128,7 +130,12 @@ bool ReadPackBuffered(const std::string& path, std::vector<uint8_t>& outBytes) {
         ::close(fd);
         return false;
     }
-    const size_t total = static_cast<size_t>(st.st_size);
+    const uint64_t rawSize = static_cast<uint64_t>(st.st_size);
+    if (maxBytes != 0U && rawSize > maxBytes) {
+        ::close(fd);
+        return false;
+    }
+    const size_t total = static_cast<size_t>(rawSize);
     outBytes.resize(total);
     size_t offset = 0U;
     constexpr size_t kChunkBytes = 2U * 1024U * 1024U;
@@ -406,6 +413,11 @@ bool ShaderStore::Init(Device& device) {
     }
     mStats.PackEntries = mPack.Count();
     Log("shaders: %zu precompiled stages in the pack", mPack.Count());
+    mCompiledPack.Clear();
+#if defined(SM3DL_HAVE_UAM)
+    mCompileEnabled = ShaderCompilerOnConsole();
+    LoadCompiledPack();
+#endif
     mStageMetaCache.Clear();
     mStateMapCache.Clear();
     mWarmStateMapSnapshot.Clear();
@@ -424,7 +436,10 @@ bool ShaderStore::Init(Device& device) {
                 return;
             }
             ShaderStage packedStage = stage;
-            const auto dksh = mPack.Find(dkshKey, &packedStage);
+            auto dksh = mPack.Find(dkshKey, &packedStage);
+            if (dksh.empty() && mCompiledPack.Count() != 0U) {
+                dksh = mCompiledPack.Find(dkshKey, &packedStage);
+            }
             if (!dksh.empty() && packedStage == stage &&
                 static_cast<uint64_t>(mCodeUsed) + dksh.size() <= kMaxPreloadCodeBytes) {
                 if (Load(dkshKey, dksh) != nullptr) {
@@ -446,7 +461,7 @@ bool ShaderStore::Init(Device& device) {
                                        mFastMathV10Configured)) {
             if (!stateMapPackCountMatched) {
                 const size_t pruned = mStateMapCache.RetainIf([&](ShaderStage, uint64_t dkshKey) {
-                    return !mPack.Find(dkshKey).empty();
+                    return !mPack.Find(dkshKey).empty() || !mCompiledPack.Find(dkshKey).empty();
                 });
                 if (mStateMapCache.Count() != 0U) {
                     mStateMapDirty = true;
@@ -470,7 +485,6 @@ bool ShaderStore::Init(Device& device) {
         }
     }
 #if defined(SM3DL_HAVE_UAM)
-    mCompileEnabled = ShaderCompilerOnConsole();
     PendingFragmentPolicy pendingPolicy = PendingFragmentPolicy::Uber;
     if (ConfigFilePresent("shader_compile")) {
         if (std::ifstream flag(CompileSwitchPath()); flag) {
@@ -535,14 +549,11 @@ bool ShaderStore::Init(Device& device) {
                     leftovers.push_back(compiledDir + "/" + std::string(name));
                     continue;
                 }
-                if (name.size() != 21U || name.substr(16) != ".dksh" || !IsHexKeyPrefix(name.substr(0, 16))) {
+                uint64_t key = 0U;
+                if (!ParseCompiledStageFileKey(name, key)) {
                     continue;
                 }
-                char keyBuf[17];
-                std::memcpy(keyBuf, name.data(), 16U);
-                keyBuf[16] = '\0';
-                const uint64_t key = std::strtoull(keyBuf, nullptr, 16);
-                if (!mPack.Find(key).empty()) {
+                if (!mPack.Find(key).empty() || !mCompiledPack.Find(key).empty()) {
                     ++skippedPackCovered;
                     continue;
                 }
@@ -645,12 +656,14 @@ void ShaderStore::Shutdown() noexcept {
         mWorkerThread = nullptr;
         mWorkerStarted = false;
     }
+    CompactCompiledPackOnShutdown();
 #endif
     mStageMetaCache.Clear();
     mStateMapCache.Clear();
     mWarmStateMapSnapshot.Clear();
     mBootCachedKeys.clear();
     gCompiledRamCache.Clear();
+    mCompiledPack.Clear();
     mLoaded.clear();
     if (mCode != nullptr) {
         dkMemBlockDestroy(mCode);
@@ -664,12 +677,209 @@ bool ShaderStore::LookupStageMeta(ShaderStage stage, uint64_t canonicalHash, uin
     return mStageMetaCache.Find(stage, canonicalHash, canonicalLength, dkshKeyOut, usedUniformBytesOut);
 }
 
+void ShaderStore::LoadCompiledPack() {
+#if defined(SM3DL_HAVE_UAM) && defined(SM3DL_UAM_IDENTITY)
+    if (!mCompileEnabled) {
+        return;
+    }
+    const std::string_view cleanIdentity = TrimStampAsciiWhitespace(SM3DL_UAM_IDENTITY);
+    if (cleanIdentity.empty()) {
+        return;
+    }
+    const std::string packPath = CompiledPackPath();
+    const std::string stampPath = CompiledPackStampPath();
+    std::error_code ec;
+    std::filesystem::remove(packPath + ".tmp", ec);
+    std::filesystem::remove(stampPath + ".tmp", ec);
+
+    std::string stampIdentity;
+    const bool hasStamp = ReadCompilerStampFile(stampPath, stampIdentity);
+    const bool stampMatches = hasStamp && stampIdentity == cleanIdentity;
+    if (!stampMatches) {
+        if (std::filesystem::exists(packPath, ec)) {
+            std::filesystem::remove(packPath, ec);
+            std::filesystem::remove(stampPath, ec);
+            Log("shaders: removed stale compiled pack (compiler mismatch or missing stamp)");
+        }
+        return;
+    }
+    if (!std::filesystem::exists(packPath, ec)) {
+        return;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<uint8_t> bytes;
+    if (!ReadPackBuffered(packPath, bytes, kCompiledShaderPackMaxBytes)) {
+        Log("shaders: compiled pack %s unreadable or over %zu MiB limit; removing",
+            packPath.c_str(), kCompiledShaderPackMaxBytes >> 20);
+        std::filesystem::remove(packPath, ec);
+        return;
+    }
+    const size_t byteSize = bytes.size();
+    std::string parseError;
+    if (!mCompiledPack.Parse(std::move(bytes), &parseError)) {
+        Log("shaders: compiled pack %s rejected (%s); removing", packPath.c_str(), parseError.c_str());
+        std::filesystem::remove(packPath, ec);
+        return;
+    }
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    Log("shaders: loaded compiled pack %zu stages (%.2f MiB) in %.1f ms",
+        mCompiledPack.Count(), static_cast<double>(byteSize) / (1024.0 * 1024.0), ms);
+#endif
+}
+
+void ShaderStore::CompactCompiledPackOnShutdown() noexcept {
+#if defined(SM3DL_HAVE_UAM) && defined(SM3DL_UAM_IDENTITY)
+    if (!mCompileEnabled) {
+        return;
+    }
+    const std::string_view cleanIdentity = TrimStampAsciiWhitespace(SM3DL_UAM_IDENTITY);
+    if (cleanIdentity.empty()) {
+        return;
+    }
+    try {
+        const auto started = std::chrono::steady_clock::now();
+        const std::string compiledDir = CompiledDirectory();
+        struct LooseFileRef {
+            uint64_t Key = 0U;
+            std::string Path;
+        };
+        std::vector<LooseFileRef> newLooseFiles;
+        std::vector<LooseFileRef> redundantLooseFiles;
+        if (DIR* dir = ::opendir(compiledDir.c_str())) {
+            while (const dirent* ent = ::readdir(dir)) {
+                const char* rawName = ent->d_name;
+                if (rawName == nullptr) {
+                    continue;
+                }
+                uint64_t key = 0U;
+                if (!ParseCompiledStageFileKey(std::string_view(rawName), key)) {
+                    continue;
+                }
+                if (!mPack.Find(key).empty()) {
+                    continue;
+                }
+                if (!mCompiledPack.Find(key).empty()) {
+                    redundantLooseFiles.push_back(LooseFileRef{key, compiledDir + "/" + std::string(rawName)});
+                    continue;
+                }
+                if (newLooseFiles.size() < kCompiledShaderPackMaxCompactPerShutdown) {
+                    newLooseFiles.push_back(LooseFileRef{key, compiledDir + "/" + std::string(rawName)});
+                }
+            }
+            ::closedir(dir);
+        }
+
+        size_t prunableExisting = 0U;
+        size_t keptExistingBytes = 16U;
+        for (const ShaderPackEntry& entry : mCompiledPack.Entries()) {
+            if (!mPack.Find(entry.Key).empty()) {
+                ++prunableExisting;
+            } else {
+                keptExistingBytes += sizeof(ShaderPackEntry) + static_cast<size_t>(entry.Size);
+            }
+        }
+
+        const std::string packPath = CompiledPackPath();
+        const std::string stampPath = CompiledPackStampPath();
+        if (newLooseFiles.empty() && prunableExisting == 0U) {
+            if (!redundantLooseFiles.empty()) {
+                std::string verifyIdentity;
+                if (ReadCompilerStampFile(stampPath, verifyIdentity) && verifyIdentity == cleanIdentity) {
+                    for (const LooseFileRef& ref : redundantLooseFiles) {
+                        (void)std::remove(ref.Path.c_str());
+                    }
+                }
+            }
+            return;
+        }
+
+        std::vector<CompiledPackLooseBlob> looseBlobs;
+        looseBlobs.reserve(newLooseFiles.size());
+        size_t approxBytes = keptExistingBytes;
+        for (const LooseFileRef& ref : newLooseFiles) {
+            if (approxBytes + sizeof(ShaderPackEntry) >= kCompiledShaderPackMaxBytes) {
+                break;
+            }
+            const size_t maxBlob = kCompiledShaderPackMaxBytes - approxBytes - sizeof(ShaderPackEntry);
+            std::vector<uint8_t> dksh;
+            if (!ReadPackBuffered(ref.Path, dksh, maxBlob)) {
+                continue;
+            }
+            approxBytes += sizeof(ShaderPackEntry) + dksh.size();
+            looseBlobs.push_back(CompiledPackLooseBlob{ref.Key, std::move(dksh)});
+        }
+
+        std::vector<uint8_t> packBytes;
+        std::vector<uint64_t> compactedKeys;
+        CompiledPackBuildStats buildStats{};
+        if (!BuildCompiledShaderPackBytes(mPack, mCompiledPack, looseBlobs, packBytes, &compactedKeys, &buildStats,
+                                          kCompiledShaderPackMaxBytes)) {
+            return;
+        }
+
+        if (buildStats.TotalEntries == 0U) {
+            if (mCompiledPack.Count() != 0U) {
+                std::error_code ec;
+                std::filesystem::remove(packPath, ec);
+                std::filesystem::remove(stampPath, ec);
+                Log("shaders: removed empty compiled pack (all stages now in main pack)");
+            }
+            return;
+        }
+
+        if (buildStats.AddedFromLoose == 0U && prunableExisting == 0U) {
+            return;
+        }
+
+        std::error_code dirErr;
+        std::filesystem::create_directories(SwitchPath("shadercache"), dirErr);
+        if (!WriteAtomicBytes(packPath, packBytes)) {
+            Log("shaders: compiled pack compaction write failed (keeping loose stages intact)");
+            return;
+        }
+        WriteCompilerStampFile(stampPath, cleanIdentity);
+        std::string verifyIdentity;
+        if (!ReadCompilerStampFile(stampPath, verifyIdentity) || verifyIdentity != cleanIdentity) {
+            Log("shaders: compiled pack stamp write failed (keeping loose stages intact)");
+            return;
+        }
+
+        std::unordered_set<uint64_t> compactedSet(compactedKeys.begin(), compactedKeys.end());
+        size_t removedLoose = 0U;
+        for (const LooseFileRef& ref : newLooseFiles) {
+            if (compactedSet.count(ref.Key) != 0U && std::remove(ref.Path.c_str()) == 0) {
+                ++removedLoose;
+            }
+        }
+        ShaderPackIndex verifyPack;
+        if (!redundantLooseFiles.empty() && verifyPack.Parse(std::move(packBytes), nullptr)) {
+            for (const LooseFileRef& ref : redundantLooseFiles) {
+                if (!verifyPack.Find(ref.Key).empty() && std::remove(ref.Path.c_str()) == 0) {
+                    ++removedLoose;
+                }
+            }
+        }
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        Log("shaders: compacted %zu loose stage(s) into deko3d-compiled.pack (%zu total, %.2f MiB, unlinked %zu) in %.0f ms",
+            buildStats.AddedFromLoose, buildStats.TotalEntries,
+            static_cast<double>(buildStats.TotalBytes) / (1024.0 * 1024.0), removedLoose, ms);
+    } catch (...) {
+    }
+#endif
+}
+
 bool ShaderStore::HasReadyKey(ShaderStage stage, uint64_t key) const noexcept {
     if (mLoaded.count(key) != 0U) {
         return true;
     }
     ShaderStage packedStage = stage;
     if (!mPack.Find(key, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mCompiledPack.Count() != 0U && !mCompiledPack.Find(key, &packedStage).empty() && packedStage == stage) {
         return true;
     }
     if (mPackOther.Count() != 0U && !mPackOther.Find(key, &packedStage).empty() && packedStage == stage) {
@@ -709,6 +919,9 @@ bool ShaderStore::LookupWarmStateSnapshot(ShaderStage stage, uint64_t stateKey, 
     }
     ShaderStage packedStage = stage;
     if (!mPack.Find(dkshKeyOut, &packedStage).empty() && packedStage == stage) {
+        return true;
+    }
+    if (mCompiledPack.Count() != 0U && !mCompiledPack.Find(dkshKeyOut, &packedStage).empty() && packedStage == stage) {
         return true;
     }
     if (mCompileEnabled && mBootCachedKeys.count(dkshKeyOut) != 0U) {
@@ -755,6 +968,9 @@ const DkShader* ShaderStore::FindReadyKey(ShaderStage stage, uint64_t key) {
     }
     ShaderStage packedStage = stage;
     auto dksh = mPack.Find(key, &packedStage);
+    if (dksh.empty() && mCompiledPack.Count() != 0U) {
+        dksh = mCompiledPack.Find(key, &packedStage);
+    }
     if (dksh.empty() && !mPackOtherTried &&
         (PicaAbCycle::gState.MenuTouched.load(std::memory_order_relaxed) & PicaAbCycle::kShader) != 0U) {
         mPackOtherTried = true;
@@ -847,6 +1063,9 @@ const DkShader* ShaderStore::FindKey(ShaderStage stage, uint64_t key, std::strin
     }
     ShaderStage packedStage = stage;
     auto dksh = mPack.Find(key, &packedStage);
+    if (dksh.empty() && mCompiledPack.Count() != 0U) {
+        dksh = mCompiledPack.Find(key, &packedStage);
+    }
     if (dksh.empty() && !mPackOtherTried &&
         (PicaAbCycle::gState.MenuTouched.load(std::memory_order_relaxed) & PicaAbCycle::kShader) != 0U) {
         // The settings menu turned the arithmetic mode: the texts of the

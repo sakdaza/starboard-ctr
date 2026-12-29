@@ -1972,6 +1972,99 @@ struct PicaPostFxBarrierPlan {
     return {true, kDekoBarrierFull, flags};
 }
 
+// ---- Wave C2: barriers between passes of one GPU-only post-FX chain --------
+//
+// Covers the barriers INSIDE RenderPicaBloom, RenderPicaSmaa and
+// RenderPicaSmaaAndBloomInterleaved (wave N renders an image, wave N+1 samples
+// it). The barrier that OPENS each chain stays PlanPicaPostFxBarrier.
+//
+// Default (LeanBarriers == false) is exactly PlanPicaPostFxBarrier:
+// DkBarrier_Full + Image. The between-pass barrier of RenderPicaBloom was
+// DkBarrier_Fragments + Image until the GM20B tile-blowout fix raised every
+// ROP -> TEX barrier to DkBarrier_Full, so the lighter mode is NOT proven
+// over-strict on hardware and must not become the default without a console
+// A/B run.
+//
+// config/deko3d_lean_barriers opts in to DkBarrier_Fragments + Image (the
+// libdeko3d fragment-ordering barrier, already used by the uncompressed pure
+// Subch-0 scale-force upscale path) only when every one of these holds; any
+// single hazard keeps the strict plan:
+//   - no CBC (HwCompression) surface is written by the previous wave or bound
+//     by the next one (compressed tags rely on the full drain);
+//   - the previous wave did not write or clear a depth/stencil attachment
+//     (Z24S8 / S8) and the next wave samples no depth/stencil image;
+//   - no Subch-3 2D-engine work is adjacent and the next reader is known (a
+//     trailing barrier may feed scanout or a 2D blit);
+//   - no descriptor / shader-code / image upload is pending (those need the
+//     pre-WFI + L2Cache plan; L2Cache, Descriptors and Shader invalidation are
+//     never paired with a mode below DkBarrier_Full).
+// DkBarrier_Fragments is not a WFI: callers must leave RenderTargetDirty and
+// CompressedTargetDirty set (PicaPostBarrierDrainsRop) so the pre-submit and
+// pre-L2-invalidate WFI guards still fire.
+struct PicaPostBetweenPassesInputs {
+    bool LeanBarriers = false;          // config/deko3d_lean_barriers (hardware A/B opt-in)
+    bool AnyTargetHwCompressed = false; // CBC surface written by the previous wave or bound by the next
+    bool DepthStencilWritten = false;   // previous wave wrote or cleared a depth/stencil attachment
+    bool SamplesDepthStencil = false;   // next wave samples a depth/stencil image through TEX
+    bool Used2dEngine = false;          // Subch-3 2D/copy engine work adjacent to this barrier
+    bool ConsumerUnknown = false;       // trailing barrier: next reader may be scanout or a 2D blit
+    bool DescriptorWritten = false;
+    bool CodeWritten = false;
+    bool ImageUploaded = false;
+};
+
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostBetweenPassesBarrier(
+    const PicaPostBetweenPassesInputs& in) noexcept {
+    const PicaPostFxBarrierPlan strict =
+        PlanPicaPostFxBarrier(in.DescriptorWritten, in.CodeWritten, in.ImageUploaded);
+    if (!in.LeanBarriers || strict.EmitPreWfi || in.AnyTargetHwCompressed || in.DepthStencilWritten ||
+        in.SamplesDepthStencil || in.Used2dEngine || in.ConsumerUnknown) {
+        return strict;
+    }
+    return {false, kDekoBarrierFragments, kDekoInvalidateImage};
+}
+
+// Only DkBarrier_Full drains ROP, so only it may clear the dirty-target
+// trackers that arm the pre-submit and pre-L2-invalidate WFI guards.
+[[nodiscard]] constexpr bool PicaPostBarrierDrainsRop(const PicaPostFxBarrierPlan& plan) noexcept {
+    return plan.Mode == kDekoBarrierFull;
+}
+
+// Color-only wave -> next wave (bloom blur chain, SMAA weights -> blend).
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostColorChainBarrier(
+    bool leanBarriers, bool anyTargetHwCompressed) noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.LeanBarriers = leanBarriers;
+    in.AnyTargetHwCompressed = anyTargetHwCompressed;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// Wave that cleared/wrote a stencil plane the next wave tests against (SMAA
+// edge detection -> blend weights): always the strict plan.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostStencilWaveBarrier(
+    bool leanBarriers, bool anyTargetHwCompressed) noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.LeanBarriers = leanBarriers;
+    in.AnyTargetHwCompressed = anyTargetHwCompressed;
+    in.DepthStencilWritten = true;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// Trailing barrier of a chain with no post-FX pass after it: the next reader
+// (scanout, 2D blit, later draw) is unknown, so always the strict plan.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaPostTrailingBarrier() noexcept {
+    PicaPostBetweenPassesInputs in{};
+    in.ConsumerUnknown = true;
+    return PlanPicaPostBetweenPassesBarrier(in);
+}
+
+// MSAA depth resolve / deferred 1x depth clear -> TEX: a Z24S8 write (CBC
+// eligible) that also folds the Zcull invalidate. Always DkBarrier_Full +
+// Image (+ Zcull when ZCULL is on), never L2Cache.
+[[nodiscard]] constexpr PicaPostFxBarrierPlan PlanPicaDepthResolveBarrier(bool zcullEnabled) noexcept {
+    return {false, kDekoBarrierFull, kDekoInvalidateImage | (zcullEnabled ? kDekoInvalidateZcull : 0U)};
+}
+
 // Whenever an L2Cache invalidation (Subch-6 MemOpB) is issued while 3D ROP
 // writes are still dirty, emit a standalone DkBarrier_Full(0U) WFI first so
 // dirty GPU-only L2 cache lines drain before sysmem invalidation runs.
@@ -2595,6 +2688,35 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return ParseEarlySubmitDraws(present, firstLine);
 }
 
+// The optional second token of the same line caps the steady-state early parts
+// of a frame: "64 1" keeps the single kickoff at 64 draws (no part 2), "64 2"
+// or no second token allows the heavy-frame part 2. Anything that is not a
+// number leaves the default; numbers are clamped to 1..`maxParts` (off is the
+// first token's "0"). `maxParts` is kEarlySubmitMaxPartsPerFrame.
+[[nodiscard]] constexpr uint32_t ParseEarlySubmitMaxParts(bool present, std::string_view firstLine,
+                                                          uint32_t maxParts) noexcept {
+    if (!present || maxParts == 0U) {
+        return maxParts;
+    }
+    const auto isSpace = [](char c) constexpr noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t at = 0U;
+    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // leading space
+    while (at < firstLine.size() && !isSpace(firstLine[at])) ++at; // first token
+    while (at < firstLine.size() && isSpace(firstLine[at])) ++at;  // separator
+    if (at >= firstLine.size()) {
+        return maxParts;
+    }
+    uint64_t value = 0U;
+    for (; at < firstLine.size() && !isSpace(firstLine[at]); ++at) {
+        const char c = firstLine[at];
+        if (c < '0' || c > '9') {
+            return maxParts;
+        }
+        value = std::min<uint64_t>(value * 10U + static_cast<uint64_t>(c - '0'), 1U << 20U);
+    }
+    return static_cast<uint32_t>(std::clamp<uint64_t>(value, 1U, maxParts));
+}
+
 // The comparison cycle and the settings menu turn the switch around: on
 // becomes off, and off becomes on with the default part size.
 [[nodiscard]] constexpr uint32_t EffectiveEarlySubmitDraws(uint32_t configured, bool toggled) noexcept {
@@ -2604,11 +2726,36 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
     return configured != 0U ? 0U : kEarlySubmitDefaultDraws;
 }
 
-// Parts per frame are limited: keep 1 initial early kickoff (at ~64 draws) so
-// the GPU wakes promptly at frame start, and suppress redundant subsequent
-// mid-scene SubmitScenePart WFI drains (each Device::Submit emits an
-// unconditional DkBarrier_Full(0U) WFI before dkQueueFlush) unless command
-// memory is genuinely getting tight.
+// Parts per frame are limited. Each Device::SubmitScenePart costs one
+// unconditional DkBarrier_Full(0U) WFI drain plus one dkQueueFlush (~0.04 ms
+// of nvhost IPC), so the steady-state schedule is an exact piecewise function
+// of the recorded draw count `d` of the frame, the previous frame's draw count
+// `prev`, the configured kickoff `perPart` (default 64) and the draw `p1` of
+// the frame's last flush:
+//
+//   part 1 (GPU wakeup):  first draw with  d >= perPart, unless a similarly
+//                         sized frame is about to end (d <= prev and
+//                         d + perPart / 2 >= prev). Unchanged.
+//   part 2 (heavy frame): first draw with  d >= PlanEarlySubmitSecondPartDraw
+//                         = max(160, p1 + max(80, (prev - p1) / 2 if prev >= 180))
+//                         and at least 80 draws since the last flush, unless
+//                         the predicted tail is short
+//                         (prev - 32 < d < prev + 32, prev != 0).
+//   final part:           EndFrame, always.
+//
+// With the default perPart == 64 and a steady scene (prev == frame draws):
+//   draws <  64          0 early parts          (1 flush per frame)
+//   draws  64..96        0 early parts          (part 1 skipped: tail <= 32)
+//   draws  97..191       1 early part  at 64    (part 2 skipped: tail < 32)
+//   draws 192..256       2 early parts at 64, 160
+//   draws 257..          2 early parts at 64, 64 + (draws - 64) / 2
+//                        (300 -> 182, 350 -> 207, 380 -> 222, 400 -> 232)
+// so a frame below 160 draws never pays a second flush, and a heavy frame no
+// longer parks draws 65..N behind the EndFrame flush while the GPU sits idle
+// after part 1. kEarlySubmitMaxPartsPerFrame is the hard steady-state cap that
+// Device::SubmitScenePart enforces as well; the second token of
+// config/deko3d_early_submit_draws lowers it (ParseEarlySubmitMaxParts).
+//
 // During cold-burst transition frames (e.g. 2D dialog -> 1st 3D frame uploading
 // 70+ textures and growing a single open command list past >= 192 KiB or filling
 // > 75% of the frame's 1 MiB command slice), a command-memory pressure safety
@@ -2616,8 +2763,13 @@ constexpr uint32_t kEarlySubmitMaxDraws = 512U;
 // so GPFIFO / nvGpuChannelKickoff never overflows. Even when
 // deko3d_early_submit=0 disables steady-state early submit, an emergency flush
 // still fires every kEarlySubmitDisabledEmergencyDraws (256) draws on huge cold
-// room loads.
-constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 1U;
+// room loads. Emergency flushes count as parts, so a frame that took one before
+// part 1 gets at most one more steady-state part.
+constexpr uint32_t kEarlySubmitMaxPartsPerFrame = 2U;
+constexpr uint32_t kEarlySubmitSecondPartHeavyPreviousDraws = 180U; // prev that predicts a heavy frame
+constexpr uint32_t kEarlySubmitSecondPartMinFrameDraws = 160U;      // no part 2 below this draw
+constexpr uint32_t kEarlySubmitSecondPartMinStrideDraws = 80U;      // draws since the last flush
+constexpr uint32_t kEarlySubmitSecondPartMinTailDraws = 32U;        // predicted draws left after part 2
 constexpr uint32_t kEarlySubmitSafetyMaxPartsPerFrame = 12U;
 constexpr uint32_t kEarlySubmitPressureChunkThreshold = 3U; // >= 192 KiB open cmd list
 constexpr uint32_t kEarlySubmitDisabledEmergencyDraws = 256U;
@@ -2652,19 +2804,69 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
     return configured;
 }
 
-// Decides whether to submit the current partial scene to the GPU. Steady-state
-// fires at most once per frame (kEarlySubmitMaxPartsPerFrame == 1) at `perPart`
-// (~64) draws to wake the GPU promptly without paying redundant mid-scene
-// DkBarrier_Full WFI drains, skipping that kickoff when a similarly sized
-// previous frame ended within `perPart / 2` draws so short frames go in one
-// final flush. When `commandPressureHigh` is true (>= 3 open command chunks,
-// > 75% command slice used, or perPart == 0 with >= 256 draws), allows
-// emergency safety flushes up to kEarlySubmitSafetyMaxPartsPerFrame.
+// The draw of the frame (1-based count of recorded draws) from which part 2
+// may go out, given the draw `lastPartDraw` of the frame's last flush: halfway
+// through the draws the previous frame predicts are left when that frame was
+// heavy (prev >= 180), never closer than 80 draws to the last flush and never
+// before draw 160. Monotonic in both arguments; saturates instead of wrapping.
+[[nodiscard]] constexpr uint32_t PlanEarlySubmitSecondPartDraw(uint32_t lastPartDraw,
+                                                               uint32_t previousFrameDraws) noexcept {
+    uint64_t stride = kEarlySubmitSecondPartMinStrideDraws;
+    if (previousFrameDraws >= kEarlySubmitSecondPartHeavyPreviousDraws && previousFrameDraws > lastPartDraw) {
+        stride = std::max<uint64_t>(stride, (previousFrameDraws - lastPartDraw) / 2U);
+    }
+    const uint64_t at =
+        std::max<uint64_t>(kEarlySubmitSecondPartMinFrameDraws, static_cast<uint64_t>(lastPartDraw) + stride);
+    return static_cast<uint32_t>(std::min<uint64_t>(at, ~uint32_t{0}));
+}
+
+// Part 2 would be followed by fewer than 32 draws of a similarly sized frame
+// (the EndFrame flush is about to take them anyway), or the frame has only
+// just outgrown the previous one (jitter of a steady scene, not a jump).
+[[nodiscard]] constexpr bool IsEarlySubmitSecondPartTailShort(uint32_t drawsThisFrame,
+                                                              uint32_t previousFrameDraws) noexcept {
+    if (previousFrameDraws == 0U) {
+        return false; // no prediction
+    }
+    const uint64_t draws = drawsThisFrame;
+    const uint64_t previous = previousFrameDraws;
+    return draws + kEarlySubmitSecondPartMinTailDraws > previous &&
+           draws < previous + kEarlySubmitSecondPartMinTailDraws;
+}
+
+// Part 2 and later steady-state parts (only part 2 exists while
+// kEarlySubmitMaxPartsPerFrame == 2): heavy frames only.
+[[nodiscard]] constexpr bool ShouldSubmitSecondScenePart(uint32_t drawsThisFrame, uint32_t drawsSincePart,
+                                                         uint32_t previousFrameDraws) noexcept {
+    if (drawsSincePart == 0U || drawsSincePart > drawsThisFrame) {
+        return false; // nothing recorded since the last flush / inconsistent counters
+    }
+    if (drawsThisFrame < kEarlySubmitSecondPartMinFrameDraws ||
+        drawsSincePart < kEarlySubmitSecondPartMinStrideDraws) {
+        return false;
+    }
+    if (drawsThisFrame < PlanEarlySubmitSecondPartDraw(drawsThisFrame - drawsSincePart, previousFrameDraws)) {
+        return false;
+    }
+    return !IsEarlySubmitSecondPartTailShort(drawsThisFrame, previousFrameDraws);
+}
+
+// Decides whether to submit the current partial scene to the GPU (the schedule
+// above). Steady state: part 1 at `perPart` (~64) draws to wake the GPU
+// promptly, skipped when a similarly sized previous frame ended within
+// `perPart / 2` draws so short frames go in one final flush; then, on heavy
+// frames only, part 2 (ShouldSubmitSecondScenePart), up to
+// min(maxParts, kEarlySubmitMaxPartsPerFrame) parts. When `commandPressureHigh`
+// is true (>= 3 open command chunks, > 75% command slice used, or perPart == 0
+// with >= 256 draws), allows emergency safety flushes up to
+// kEarlySubmitSafetyMaxPartsPerFrame. Never true with no draw since the last
+// flush, so no part is ever empty.
 [[nodiscard]] constexpr bool ShouldSubmitEarlyScenePart(uint32_t perPart, uint32_t drawsThisFrame,
                                                         uint32_t drawsSincePart,
                                                         uint32_t partsSubmittedThisFrame,
                                                         uint32_t previousFrameDraws,
-                                                        bool commandPressureHigh = false) noexcept {
+                                                        bool commandPressureHigh = false,
+                                                        uint32_t maxParts = kEarlySubmitMaxPartsPerFrame) noexcept {
     if (commandPressureHigh) {
         return partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame && drawsSincePart > 0U;
     }
@@ -2672,8 +2874,11 @@ constexpr uint32_t kEarlySubmitSlicePressureDenominator = 4U; // > 75% of slice
         return drawsSincePart >= kEarlySubmitDisabledEmergencyDraws &&
                partsSubmittedThisFrame < kEarlySubmitSafetyMaxPartsPerFrame;
     }
-    if (partsSubmittedThisFrame >= kEarlySubmitMaxPartsPerFrame) {
+    if (partsSubmittedThisFrame >= std::min(maxParts, kEarlySubmitMaxPartsPerFrame)) {
         return false;
+    }
+    if (partsSubmittedThisFrame != 0U) {
+        return ShouldSubmitSecondScenePart(drawsThisFrame, drawsSincePart, previousFrameDraws);
     }
     if (drawsSincePart < perPart) {
         return false;
@@ -3783,7 +3988,7 @@ class TransitionCurtainDrainState {
             mLastPendingLoads = sig.PendingPackLoads;
             ++mHeldFrames;
             const uint32_t cap =
-                (mDrainingProgressFrames >= 4U && sig.PendingPackLoads > 0U)
+                (mDrainingProgressFrames >= 2U)
                     ? kExtendedMaxHoldFrames
                     : kDefaultMaxHoldFrames;
             if (mHeldFrames >= cap) {
@@ -4624,10 +4829,10 @@ struct ScaleForceStaticMipStep {
                                                                       bool alphaTestCutout = false) noexcept {
     PicaSamplerKey key = MakePicaReplacementSamplerKey(texture, dstWidth, dstHeight, mipLevels, 0);
     if (mipLevels > 1U) {
-        key.DrsLodBiasQuarters = alphaTestCutout
-                                     ? kScaleForceStaticWorldAlphaTestLodBiasQuarters
-                                     : (dynamicAtlasLodBias ? kScaleForceDynamicAtlasLodBiasQuarters
-                                                            : kScaleForceStaticWorldLodBiasQuarters);
+        key.DrsLodBiasQuarters = dynamicAtlasLodBias
+                                     ? kScaleForceDynamicAtlasLodBiasQuarters
+                                     : (alphaTestCutout ? kScaleForceStaticWorldAlphaTestLodBiasQuarters
+                                                        : kScaleForceStaticWorldLodBiasQuarters);
     }
     return key;
 }
@@ -7155,6 +7360,446 @@ struct PicaCutoutTwoPassCensus {
         case PicaCutoutTwoPassReason::None: break;
         }
     }
+};
+
+// ---------------------------------------------------------------------------
+// Wave C3: redundant per-draw state elision of RecordPicaDraw.
+//
+// Every dkCmdBufBind* / dkCmdBufSet* of the draw path costs CPU on the render
+// thread and words in the command chunk. What follows are the pure parts of
+// the draw state cache: canonical state keys (two draws share a key exactly
+// when they bind the same hardware state) and slot planners that rebind only
+// the vertex-buffer / texture slots whose contents changed.
+// ---------------------------------------------------------------------------
+
+// A run of consecutive binding slots [First, First + Count).
+struct PicaSlotRun {
+    uint32_t First = 0U;
+    uint32_t Count = 0U;
+    [[nodiscard]] constexpr bool operator==(const PicaSlotRun&) const noexcept = default;
+};
+
+// Takes the lowest run of consecutive set bits out of a dirty-slot mask.
+// Count == 0 when the mask is empty.
+[[nodiscard]] constexpr PicaSlotRun TakePicaLowestSlotRun(uint32_t& mask) noexcept {
+    if (mask == 0U) {
+        return {};
+    }
+    const auto first = static_cast<uint32_t>(std::countr_zero(mask));
+    const auto count = static_cast<uint32_t>(std::countr_one(mask >> first));
+    const uint32_t runBits = count >= 32U ? ~uint32_t{0} : ((uint32_t{1} << count) - 1U);
+    mask &= ~(runBits << first);
+    return {first, count};
+}
+
+// The smallest span of slots that covers every slot whose wanted value differs
+// from the bound one (one bind call: the per-call overhead outweighs a gap).
+// Everything when the bound values are unknown, nothing when all slots match.
+template <typename T, size_t N>
+[[nodiscard]] constexpr PicaSlotRun PlanPicaSlotSpanRebind(bool boundValid, const std::array<T, N>& bound,
+                                                           const std::array<T, N>& wanted) noexcept {
+    if (!boundValid) {
+        return {0U, static_cast<uint32_t>(N)};
+    }
+    size_t first = 0U;
+    while (first < N && bound[first] == wanted[first]) {
+        ++first;
+    }
+    if (first == N) {
+        return {};
+    }
+    size_t last = N - 1U;
+    while (last > first && bound[last] == wanted[last]) {
+        --last;
+    }
+    return {static_cast<uint32_t>(first), static_cast<uint32_t>(last - first + 1U)};
+}
+
+struct PicaBufferExtentKey {
+    uint64_t Addr = 0U;
+    uint32_t Size = 0U;
+    [[nodiscard]] constexpr bool operator==(const PicaBufferExtentKey&) const noexcept = default;
+};
+
+// What dkCmdBufBindVtxBuffers left in each vertex-buffer slot. A slot keeps its
+// address and size until it is bound again, so only the slots that differ go
+// into the command buffer (the constant-attribute slot and a re-used stream do
+// not). A default-constructed cache knows nothing: every slot rebinds.
+struct PicaVertexExtentCache {
+    uint32_t ValidMask = 0U;
+    std::array<PicaBufferExtentKey, kPicaVertexAttributeCount> Slots{};
+
+    // Something else bound vertex buffers; nothing is known any more.
+    constexpr void Invalidate() noexcept { ValidMask = 0U; }
+
+    // Bit i set: slot i of wanted[0 .. wantedCount) has to be bound.
+    // TExtent is DkBufExtents on the console ({addr, size}).
+    template <typename TExtent>
+    [[nodiscard]] constexpr uint32_t PlanRebindMask(const TExtent* wanted, uint32_t wantedCount) const noexcept {
+        const uint32_t count = std::min<uint32_t>(wantedCount, kPicaVertexAttributeCount);
+        uint32_t dirty = 0U;
+        for (uint32_t slot = 0U; slot < count; ++slot) {
+            const bool same = ((ValidMask >> slot) & 1U) != 0U && Slots[slot].Addr == wanted[slot].addr &&
+                              Slots[slot].Size == wanted[slot].size;
+            if (!same) {
+                dirty |= uint32_t{1} << slot;
+            }
+        }
+        return dirty;
+    }
+
+    // The slots of boundMask now hold wanted[slot].
+    template <typename TExtent>
+    constexpr void NoteBound(const TExtent* wanted, uint32_t boundMask) noexcept {
+        boundMask &= (uint32_t{1} << kPicaVertexAttributeCount) - 1U;
+        for (uint32_t rest = boundMask; rest != 0U; rest &= rest - 1U) {
+            const auto slot = static_cast<uint32_t>(std::countr_zero(rest));
+            Slots[slot].Addr = wanted[slot].addr;
+            Slots[slot].Size = wanted[slot].size;
+        }
+        ValidMask |= boundMask;
+    }
+
+    // Slots [0 .. count) were all bound to wanted (an unconditional bind).
+    template <typename TExtent>
+    constexpr void NoteAllBound(const TExtent* wanted, uint32_t count) noexcept {
+        const uint32_t clamped = std::min<uint32_t>(count, kPicaVertexAttributeCount);
+        NoteBound(wanted, (uint32_t{1} << clamped) - 1U);
+    }
+};
+
+// ---- Wave C4: the binds C3 left paired, per-address or outside the cache ----
+
+// The viewport dkCmdBufSetViewports last wrote, as bit patterns. It lives in
+// the one function every viewport goes through (ApplyDkViewport), so it is what
+// the hardware holds no matter which path set it: a path that forgets to
+// invalidate cannot leave a stale viewport behind, and a viewport that is
+// already in place is not written again. Bit patterns, not float compares:
+// -0.0 after +0.0 is written again, a repeated NaN is not.
+struct PicaViewportEmitCache {
+    bool Valid = false;
+    std::array<uint32_t, 6> Bits{};
+
+    // The command stream may hold another viewport now (new frame, state reset).
+    constexpr void Invalidate() noexcept { Valid = false; }
+
+    // True: this viewport has to be written, and counts as written from now on.
+    // False: it is the viewport already in place.
+    [[nodiscard]] constexpr bool ShouldEmit(float x, float y, float width, float height, float nearZ,
+                                            float farZ) noexcept {
+        const std::array<uint32_t, 6> want = {std::bit_cast<uint32_t>(x),      std::bit_cast<uint32_t>(y),
+                                              std::bit_cast<uint32_t>(width),  std::bit_cast<uint32_t>(height),
+                                              std::bit_cast<uint32_t>(nearZ),  std::bit_cast<uint32_t>(farZ)};
+        if (Valid && want == Bits) {
+            return false;
+        }
+        Bits = want;
+        Valid = true;
+        return true;
+    }
+};
+
+// dkCmdBufBindVtxAttribState and dkCmdBufBindVtxBufferState write disjoint
+// state (attribute formats / buffer strides and divisors), so each is bound
+// only when its own half changed. Two layouts that differ in one half (same
+// strides with other attribute formats or constant-attribute mapping, or the
+// reverse) no longer rebind the half they share.
+struct PicaVertexInputRebindPlan {
+    bool BindAttribs = true;
+    bool BindBuffers = true;
+    [[nodiscard]] constexpr bool operator==(const PicaVertexInputRebindPlan&) const noexcept = default;
+};
+
+// boundValid: the cache knows both halves. attribsEqual: all attribute states
+// match. sameBufferCount / buffersEqual: the buffer-state call has the same
+// count and the same first `count` entries.
+[[nodiscard]] constexpr PicaVertexInputRebindPlan PlanPicaVertexInputRebind(bool boundValid, bool attribsEqual,
+                                                                            bool sameBufferCount,
+                                                                            bool buffersEqual) noexcept {
+    if (!boundValid) {
+        return {true, true};
+    }
+    return {!attribsEqual, !sameBufferCount || !buffersEqual};
+}
+
+// dkCmdBufBindIdxBuffer takes an address and no size, and dkCmdBufDrawIndexed
+// reads index firstIndex + i at address + (firstIndex + i) * indexSize. A draw
+// whose indices sit at or above the bound address, a whole number of indices
+// away, reads the same bytes through firstIndex without a new bind; streamed
+// indices move up with every draw, so most indexed draws qualify. First index
+// plus count stays within kPicaIndexBaseReuseMaxIndex.
+inline constexpr uint64_t kPicaIndexBaseReuseMaxIndex = 0x0FFFFFFFU;
+
+struct PicaIndexBindPlan {
+    bool Rebind = true;       // dkCmdBufBindIdxBuffer(format, wantAddr); the base becomes wantAddr
+    uint32_t FirstIndex = 0U; // firstIndex of dkCmdBufDrawIndexed
+    [[nodiscard]] constexpr bool operator==(const PicaIndexBindPlan&) const noexcept = default;
+};
+
+// reuseEnabled false is the pre-C4 rule: rebind unless address and format are
+// the bound ones, firstIndex 0. indexSize is the size of one index in bytes.
+[[nodiscard]] constexpr PicaIndexBindPlan PlanPicaIndexBind(bool reuseEnabled, bool boundValid, uint64_t boundBase,
+                                                            bool sameFormat, uint64_t wantAddr, uint32_t indexSize,
+                                                            uint32_t indexCount) noexcept {
+    if (!boundValid || !sameFormat) {
+        return {true, 0U};
+    }
+    if (wantAddr == boundBase) {
+        return {false, 0U};
+    }
+    if (!reuseEnabled || indexSize == 0U || wantAddr < boundBase) {
+        return {true, 0U};
+    }
+    const uint64_t deltaBytes = wantAddr - boundBase;
+    if (deltaBytes % indexSize != 0U) {
+        return {true, 0U};
+    }
+    const uint64_t firstIndex = deltaBytes / indexSize;
+    if (firstIndex > kPicaIndexBaseReuseMaxIndex || indexCount > kPicaIndexBaseReuseMaxIndex - firstIndex) {
+        return {true, 0U};
+    }
+    return {false, static_cast<uint32_t>(firstIndex)};
+}
+
+// config/deko3d_index_base_reuse: on unless the file starts with '0' (hardware
+// A/B of PlanPicaIndexBind against one bind per index address).
+[[nodiscard]] constexpr bool ResolveDeko3dIndexBaseReuse(bool filePresent, std::string_view text) noexcept {
+    if (!filePresent) {
+        return true;
+    }
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        return c != '0';
+    }
+    return true;
+}
+
+// Key of dkCmdBufBindBlendState: the two equations and four factors, one byte
+// each (the PICA enumerators; their Dk translation is a function of them).
+[[nodiscard]] constexpr uint64_t PackPicaBlendStateKey(uint8_t equationRgb, uint8_t equationAlpha,
+                                                       uint8_t sourceRgb, uint8_t destRgb, uint8_t sourceAlpha,
+                                                       uint8_t destAlpha) noexcept {
+    return static_cast<uint64_t>(equationRgb) | (static_cast<uint64_t>(equationAlpha) << 8U) |
+           (static_cast<uint64_t>(sourceRgb) << 16U) | (static_cast<uint64_t>(destRgb) << 24U) |
+           (static_cast<uint64_t>(sourceAlpha) << 32U) | (static_cast<uint64_t>(destAlpha) << 40U);
+}
+
+// Key of dkCmdBufBindColorState. A blending draw leaves DkColorState::logicOp
+// at its default, so the logic op of the draw is not part of its state: two
+// blending draws that differ only there bind the same DkColorState.
+[[nodiscard]] constexpr uint32_t PackPicaColorStateKey(bool blendEnable, uint8_t dkLogicOp,
+                                                       uint8_t dkAlphaCompareOp) noexcept {
+    return (blendEnable ? 1U : 0U) | (blendEnable ? 0U : (static_cast<uint32_t>(dkLogicOp) << 8U)) |
+           (static_cast<uint32_t>(dkAlphaCompareOp) << 16U);
+}
+
+inline constexpr uint8_t kPicaDkCompareOpAlways = 8U; // DkCompareOp_Always
+
+struct PicaDepthStencilStateInfo {
+    bool DepthTestEnable = false;  // DkDepthStencilState::depthTestEnable of the draw
+    bool DepthWriteEnable = false;
+    uint8_t DkDepthCompareOp = kPicaDkCompareOpAlways;
+    bool StencilEnable = false;
+    // PICA enumerators (the Dk ops are a function of them); read only when StencilEnable.
+    uint8_t StencilFail = 0U;
+    uint8_t StencilDepthFail = 0U;
+    uint8_t StencilPass = 0U;
+    uint8_t StencilCompare = 0U;
+};
+
+// The DkDepthStencilState to bind and its cache key.
+struct PicaDepthStencilStatePlan {
+    bool DepthTestEnable = false;
+    bool DepthWriteEnable = false;
+    uint8_t DkDepthCompareOp = kPicaDkCompareOpAlways;
+    bool StencilEnable = false;
+    uint64_t Key = 0U;
+};
+
+// Canonical depth/stencil state. Without the depth test there is no depth
+// write and no depth comparison (RecordPicaDraw only gets there with no depth
+// target, or with both already off), so those two collapse to write off and
+// ALWAYS: draws that differ only in them share one key and do not rebind.
+// The stencil ops are part of the key only while the stencil test is on.
+[[nodiscard]] constexpr PicaDepthStencilStatePlan PlanPicaDepthStencilState(
+    const PicaDepthStencilStateInfo& info) noexcept {
+    PicaDepthStencilStatePlan plan{};
+    plan.DepthTestEnable = info.DepthTestEnable;
+    plan.DepthWriteEnable = info.DepthTestEnable && info.DepthWriteEnable;
+    plan.DkDepthCompareOp = info.DepthTestEnable ? info.DkDepthCompareOp : kPicaDkCompareOpAlways;
+    plan.StencilEnable = info.StencilEnable;
+    plan.Key = (plan.DepthTestEnable ? 1ULL : 0ULL) | (plan.DepthWriteEnable ? 2ULL : 0ULL) |
+               (static_cast<uint64_t>(plan.DkDepthCompareOp) << 2U) | (plan.StencilEnable ? (1ULL << 10U) : 0ULL);
+    if (plan.StencilEnable) {
+        plan.Key |= (static_cast<uint64_t>(info.StencilFail) << 16U) |
+                    (static_cast<uint64_t>(info.StencilDepthFail) << 24U) |
+                    (static_cast<uint64_t>(info.StencilPass) << 32U) |
+                    (static_cast<uint64_t>(info.StencilCompare) << 40U);
+    }
+    return plan;
+}
+
+// ---- Wave C5: uniform buffer binds and uniform stream reuse -----------------
+//
+// A PICA draw binds two uniform buffers: the vertex block (DkStage_Vertex,
+// slot 0) and the fragment block (DkStage_Fragment, slot 4). Both are keyed
+// by the stream address the block was written to, so equal blocks have to
+// reach the same address before a bind can be left out. Three pieces:
+//
+//   PicaUniformBindSlot          what dkCmdBufBindUniformBuffer last wrote to
+//                                one (stage, slot); an equal (address, bytes)
+//                                pair is not written again.
+//   PicaUniformStreamReuseCache  owned copies of the blocks streamed without a
+//                                frame-stable source pointer (blocks built in
+//                                scratch storage), which no other cache keeps.
+//   PicaConstantStreamCache      the stream address of data that is the same
+//                                bytes on every use.
+//
+// None of them hashes anything. A reuse is decided by comparing every byte
+// that was sent (or, for the bind slot, the full address and size), so two
+// different blocks can never be taken for each other.
+
+// The buffer bound to one uniform buffer slot of one shader stage. Everything
+// else that binds the slot (UI, post, a solid helper pipeline) must call
+// Invalidate() or rebind what the slot says.
+struct PicaUniformBindSlot {
+    bool Valid = false;
+    uint64_t Gpu = 0U;
+    uint32_t Bytes = 0U;
+
+    // True when (gpu, bytes) has to be written; the slot then holds the pair.
+    [[nodiscard]] constexpr bool ShouldBind(uint64_t gpu, uint32_t bytes) noexcept {
+        if (Valid && Gpu == gpu && Bytes == bytes) {
+            return false;
+        }
+        Valid = true;
+        Gpu = gpu;
+        Bytes = bytes;
+        return true;
+    }
+
+    constexpr void Invalidate() noexcept { Valid = false; }
+};
+
+// Where constant data (the same bytes on every use, guaranteed by the caller)
+// was streamed. A stream address is only good for the device frame it was
+// handed out in, so the frame is part of the key; `gpuOut` is written on a
+// hit only.
+struct PicaConstantStreamCache {
+    bool Valid = false;
+    uint64_t Frame = 0U;
+    uint64_t Gpu = 0U;
+    uint32_t Bytes = 0U;
+
+    [[nodiscard]] constexpr bool Find(uint64_t frame, uint32_t bytes, uint64_t& gpuOut) const noexcept {
+        if (!Valid || Frame != frame || Bytes != bytes) {
+            return false;
+        }
+        gpuOut = Gpu;
+        return true;
+    }
+
+    constexpr void Remember(uint64_t frame, uint64_t gpu, uint32_t bytes) noexcept {
+        Valid = true;
+        Frame = frame;
+        Gpu = gpu;
+        Bytes = bytes;
+    }
+
+    constexpr void Invalidate() noexcept { Valid = false; }
+};
+
+// The last `Ways` uniform blocks that were streamed from a source that does
+// not outlive the draw. Each way owns a copy of the bytes that were sent, so
+// nothing here points at caller memory.
+//
+// Find() reports a block as already streamed only when all of these hold:
+//   - same frame (a stream address is not reused within one frame),
+//   - same logical block size and same number of sent bytes,
+//   - the streamed range is at least as large as the range asked for,
+//   - every sent byte equals the owned copy (std::memcmp over `send` bytes).
+// The bytes past `send` are not read by the shader stage (uniform trim), and
+// they are not compared.
+template <size_t MaxBytes = 1664U, size_t Ways = 2U>
+class PicaUniformStreamReuseCache {
+  public:
+    static_assert(MaxBytes >= 1U && MaxBytes <= 0xFFFFFFFFULL && Ways >= 1U && Ways <= 8U);
+
+    struct Match {
+        uint64_t Address = 0U;
+        uint32_t BoundSize = 0U;
+        bool Found = false;
+    };
+
+    void Invalidate() noexcept {
+        for (Way& way : mWays) {
+            way.Valid = false;
+        }
+        mMru = 0U;
+    }
+
+    [[nodiscard]] Match Find(uint64_t frame, size_t blockBytes, std::span<const uint8_t> bytes, size_t send,
+                             uint32_t size) noexcept {
+        if (send == 0U || send > bytes.size() || send > MaxBytes) {
+            return {};
+        }
+        for (size_t index = 0U; index < Ways; ++index) {
+            const Way& way = mWays[index];
+            if (!way.Valid || way.Frame != frame || way.BlockBytes != blockBytes || way.SentBytes != send ||
+                way.BoundSize < size) {
+                continue;
+            }
+            if (std::memcmp(way.Payload.data(), bytes.data(), send) != 0) {
+                continue;
+            }
+            mMru = index;
+            return {way.Address, way.BoundSize, true};
+        }
+        return {};
+    }
+
+    // `copy` bytes of `bytes` were written to `address` (a range of
+    // `boundSize` bytes). Blocks that do not fit a way are not kept.
+    void Remember(uint64_t frame, uint64_t address, uint32_t boundSize, size_t blockBytes,
+                  std::span<const uint8_t> bytes, size_t copy) noexcept {
+        if (copy == 0U || copy > bytes.size() || copy > MaxBytes || copy > boundSize) {
+            return;
+        }
+        // A way that holds nothing usable for this frame goes first, then the
+        // way after the most recently used one.
+        size_t victim = (mMru + 1U) % Ways;
+        for (size_t index = 0U; index < Ways; ++index) {
+            if (!mWays[index].Valid || mWays[index].Frame != frame) {
+                victim = index;
+                break;
+            }
+        }
+        Way& way = mWays[victim];
+        way.Valid = true;
+        way.Frame = frame;
+        way.Address = address;
+        way.BlockBytes = blockBytes;
+        way.BoundSize = boundSize;
+        way.SentBytes = static_cast<uint32_t>(copy);
+        std::memcpy(way.Payload.data(), bytes.data(), copy);
+        mMru = victim;
+    }
+
+  private:
+    struct Way {
+        bool Valid = false;
+        uint64_t Frame = 0U;
+        uint64_t Address = 0U;
+        size_t BlockBytes = 0U;
+        uint32_t BoundSize = 0U;
+        uint32_t SentBytes = 0U;
+        std::array<uint8_t, MaxBytes> Payload{};
+    };
+
+    std::array<Way, Ways> mWays{};
+    size_t mMru = 0U;
 };
 
 } // namespace Fast::Deko3d

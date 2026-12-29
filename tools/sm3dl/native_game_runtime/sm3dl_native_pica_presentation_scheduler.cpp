@@ -9,7 +9,9 @@
 #include "starboard_title_identity.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -346,6 +348,170 @@ void Sm3dlPicaPresentationScheduler::PlanBottomSkip(
   CountBottomSkip(mBottomSkip.Reason);
 }
 
+namespace {
+
+[[nodiscard]] bool PreEvaluatedClipPositionsCoverViewport(
+    const Sm3dlPicaVulkanDrawPlan &plan) noexcept {
+  const uint8_t count = plan.PreEvaluatedClipPositionCount;
+  if (count < 3U || count > plan.PreEvaluatedClipPositions.size()) {
+    return false;
+  }
+  const auto topo = plan.State.Topology;
+  const bool validCount =
+      (topo == Sm3dlPicaPrimitiveTopology::TriangleList &&
+       (count == 3U || count == 6U)) ||
+      ((topo == Sm3dlPicaPrimitiveTopology::TriangleStrip ||
+        topo == Sm3dlPicaPrimitiveTopology::TriangleFan) &&
+       (count == 3U || count == 4U));
+  if (!validCount) {
+    return false;
+  }
+  struct NdcPoint {
+    double X = 0.0;
+    double Y = 0.0;
+  };
+  std::array<NdcPoint, 6> ndcPts{};
+  for (uint8_t i = 0U; i < count; ++i) {
+    const auto &clip = plan.PreEvaluatedClipPositions[i];
+    const double cx = clip[0];
+    const double cy = clip[1];
+    const double cz = clip[2];
+    const double cw = clip[3];
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) ||
+        !std::isfinite(cw) || !(cw > 1.0e-6)) {
+      return false;
+    }
+    const double x = cx / cw;
+    const double y = cy / cw;
+    double z = cz / cw;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+      return false;
+    }
+    if (z > 0.0 && z < 1.0e-6) {
+      z = 0.0;
+    }
+    if (z < -1.0 && z > -1.00001) {
+      z = -1.0;
+    }
+    if (z < -1.0 - 1.0e-6 || z > 0.0 + 1.0e-6) {
+      return false;
+    }
+    ndcPts[i] = {x, y};
+  }
+  std::array<std::array<NdcPoint, 3>, 2> tris{};
+  size_t triCount = 0U;
+  if (count == 3U) {
+    tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+    triCount = 1U;
+  } else if (topo == Sm3dlPicaPrimitiveTopology::TriangleList) {
+    tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+    tris[1] = {ndcPts[3], ndcPts[4], ndcPts[5]};
+    triCount = 2U;
+  } else if (topo == Sm3dlPicaPrimitiveTopology::TriangleStrip) {
+    tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+    tris[1] = {ndcPts[2], ndcPts[1], ndcPts[3]};
+    triCount = 2U;
+  } else {
+    tris[0] = {ndcPts[0], ndcPts[1], ndcPts[2]};
+    tris[1] = {ndcPts[0], ndcPts[2], ndcPts[3]};
+    triCount = 2U;
+  }
+  const auto cross2d = [](NdcPoint o, NdcPoint a, NdcPoint b) noexcept -> double {
+    return (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
+  };
+  const bool flipped = plan.State.Framebuffer.Flipped;
+  const auto cullMode = plan.State.CullMode;
+  for (size_t i = 0U; i < triCount; ++i) {
+    const double area2 = cross2d(tris[i][0], tris[i][1], tris[i][2]);
+    if (std::fabs(area2) <= 1.0e-6) {
+      return false;
+    }
+    if (cullMode == Sm3dlPicaCullMode::KeepCounterClockwise) {
+      if (!(flipped ? (area2 < 0.0) : (area2 > 0.0))) {
+        return false;
+      }
+    } else if (cullMode == Sm3dlPicaCullMode::KeepClockwise) {
+      if (!(flipped ? (area2 > 0.0) : (area2 < 0.0))) {
+        return false;
+      }
+    }
+  }
+  static constexpr std::array<NdcPoint, 4> kViewportCorners{{
+      {-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0},
+  }};
+  const auto convexPolyCoversViewport = [&](const NdcPoint *poly, size_t n) noexcept -> bool {
+    std::array<NdcPoint, 4> ccw{};
+    for (size_t i = 0U; i < n; ++i) {
+      ccw[i] = poly[i];
+    }
+    if (cross2d(ccw[0], ccw[1], ccw[2]) < 0.0) {
+      std::reverse(ccw.begin(), ccw.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+    for (size_t i = 0U; i < n; ++i) {
+      const NdcPoint a = ccw[i];
+      const NdcPoint b = ccw[(i + 1U) % n];
+      const NdcPoint c = ccw[(i + 2U) % n];
+      if (!(cross2d(a, b, c) > 1.0e-5)) {
+        return false;
+      }
+    }
+    for (const NdcPoint &corner : kViewportCorners) {
+      for (size_t i = 0U; i < n; ++i) {
+        const NdcPoint a = ccw[i];
+        const NdcPoint b = ccw[(i + 1U) % n];
+        const double edgeLen = std::hypot(b.X - a.X, b.Y - a.Y);
+        if (cross2d(a, b, corner) < -1.0e-3 * std::max(1.0, edgeLen)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (triCount == 1U) {
+    return convexPolyCoversViewport(tris[0].data(), 3U);
+  }
+  const auto ptsMatch = [](NdcPoint a, NdcPoint b) noexcept -> bool {
+    return std::fabs(a.X - b.X) <= 1.0e-4 && std::fabs(a.Y - b.Y) <= 1.0e-4;
+  };
+  int sharedA0 = -1;
+  int sharedC0 = -1;
+  int sharedA1 = -1;
+  int sharedC1 = -1;
+  for (int i0 = 0; i0 < 3 && sharedC0 < 0; ++i0) {
+    for (int i1 = 0; i1 < 3; ++i1) {
+      if (ptsMatch(tris[0][static_cast<size_t>(i0)],
+                   tris[1][static_cast<size_t>(i1)])) {
+        if (sharedA0 < 0) {
+          sharedA0 = i0;
+          sharedA1 = i1;
+        } else if (i0 != sharedA0 && i1 != sharedA1) {
+          sharedC0 = i0;
+          sharedC1 = i1;
+          break;
+        }
+      }
+    }
+  }
+  if (sharedA0 < 0 || sharedC0 < 0) {
+    return false;
+  }
+  const int opp0 = 3 - sharedA0 - sharedC0;
+  const int opp1 = 3 - sharedA1 - sharedC1;
+  const NdcPoint pA = tris[0][static_cast<size_t>(sharedA0)];
+  const NdcPoint pB = tris[0][static_cast<size_t>(opp0)];
+  const NdcPoint pC = tris[0][static_cast<size_t>(sharedC0)];
+  const NdcPoint pD = tris[1][static_cast<size_t>(opp1)];
+  const double sideB = cross2d(pA, pC, pB);
+  const double sideD = cross2d(pA, pC, pD);
+  if (!(sideB * sideD < -1.0e-8)) {
+    return false;
+  }
+  const std::array<NdcPoint, 4> quad{pA, pB, pC, pD};
+  return convexPolyCoversViewport(quad.data(), 4U);
+}
+
+} // namespace
+
 void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const Sm3dlPicaVisualFrameViewSample &sample, bool presentation) {
   mDeadUpperSkip.Active = false;
@@ -449,17 +615,49 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     mDeadUpperTransfers.push_back(rec);
   }
   if (!hasUnpresentedUpper) {
+    const uint32_t topAddr = sample.TopTransfer.InputPhysicalAddress;
     bool hasSecondaryUpperDraw = false;
+    bool hasPrimaryClearQuadAfterDraw = false;
+    uint64_t firstPrimaryUpperSub = UINT64_MAX;
+    uint64_t minPrimaryUpperEnd = UINT64_MAX;
     for (const auto &view : sample.Draws) {
-      const auto &fb = view.BasePlan->State.Framebuffer;
-      if (IsUpperScreenFramebufferDims(fb.Width, fb.Height) &&
-          fb.ColorPhysicalAddress != 0U &&
-          fb.ColorPhysicalAddress != sample.TopTransfer.InputPhysicalAddress) {
+      const auto &plan = *view.BasePlan;
+      const auto &fb = plan.State.Framebuffer;
+      if (!IsUpperScreenFramebufferDims(fb.Width, fb.Height) ||
+          fb.ColorPhysicalAddress == 0U) {
+        continue;
+      }
+      if (fb.ColorPhysicalAddress != topAddr) {
         hasSecondaryUpperDraw = true;
         break;
       }
+      const uint64_t colorEnd = BottomSkipEnd(
+          fb.ColorPhysicalAddress,
+          static_cast<uint64_t>(fb.Width) * fb.Height * formatBpp(fb.ColorFormat));
+      if (colorEnd > topAddr && colorEnd < minPrimaryUpperEnd) {
+        minPrimaryUpperEnd = colorEnd;
+      }
+      if (firstPrimaryUpperSub == UINT64_MAX) {
+        firstPrimaryUpperSub = plan.SubmissionId;
+      } else if (plan.PreEvaluatedClipPositionCount >= 3U &&
+                 plan.PreEvaluatedClipPositionCount <= 6U) {
+        hasPrimaryClearQuadAfterDraw = true;
+      }
     }
-    if (!hasSecondaryUpperDraw) {
+    bool hasPrimaryClearFillAfterDraw = false;
+    if (!hasSecondaryUpperDraw && !hasPrimaryClearQuadAfterDraw &&
+        firstPrimaryUpperSub != UINT64_MAX && minPrimaryUpperEnd != UINT64_MAX) {
+      for (const auto &fill : sample.MemoryFills) {
+        if (fill.BeforeDrawSubmissionId > firstPrimaryUpperSub &&
+            fill.StartPhysicalAddress <= topAddr &&
+            fill.EndPhysicalAddress >= minPrimaryUpperEnd) {
+          hasPrimaryClearFillAfterDraw = true;
+          break;
+        }
+      }
+    }
+    if (!hasSecondaryUpperDraw && !hasPrimaryClearQuadAfterDraw &&
+        !hasPrimaryClearFillAfterDraw) {
       return;
     }
   }
@@ -484,6 +682,27 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     rec.IsTop = true;
     rec.IsUpperLcd = true;
     mDeadUpperTransfers.push_back(rec);
+  }
+  bool sampleReadsStencil = false;
+  bool sampleReadsDestAlpha = false;
+  for (const auto &view : sample.Draws) {
+    const auto &om = view.BasePlan->State.OutputMerger;
+    if (om.Stencil.Enabled &&
+        om.Stencil.Compare != Sm3dlPicaCompareFunction::Always) {
+      sampleReadsStencil = true;
+    }
+    if (om.Blend.Enabled) {
+      using F = Sm3dlPicaBlendFactor;
+      const auto usesDstAlpha = [](F f) noexcept {
+        return f == F::DestinationAlpha || f == F::OneMinusDestinationAlpha;
+      };
+      if (usesDstAlpha(om.Blend.SourceColor) ||
+          usesDstAlpha(om.Blend.DestinationColor) ||
+          usesDstAlpha(om.Blend.SourceAlpha) ||
+          usesDstAlpha(om.Blend.DestinationAlpha)) {
+        sampleReadsDestAlpha = true;
+      }
+    }
   }
   mDeadUpperDraws.clear();
   mDeadUpperDraws.reserve(sample.Draws.size());
@@ -530,16 +749,23 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     const auto &om = plan.State.OutputMerger;
     const auto &vp = plan.State.Viewport;
     const auto &sc = plan.State.Scissor;
-    const bool activeStencil =
-        om.Stencil.Enabled &&
+    const bool depthTestAlwaysPasses =
+        !om.Depth.TestEnabled ||
+        om.Depth.Compare == Sm3dlPicaCompareFunction::Always;
+    const bool stencilClearedUnconditionally =
+        om.Stencil.Enabled && depthTestAlwaysPasses &&
+        om.Stencil.Compare == Sm3dlPicaCompareFunction::Always &&
+        om.Stencil.WriteMask == 0xFFU &&
+        (om.Stencil.Pass == Sm3dlPicaStencilAction::Zero ||
+         om.Stencil.Pass == Sm3dlPicaStencilAction::Replace);
+    const bool stencilReadsPrior =
+        om.Stencil.Enabled && !stencilClearedUnconditionally &&
         !(om.Stencil.Compare == Sm3dlPicaCompareFunction::Always &&
-          om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
-          om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
-          om.Stencil.Pass == Sm3dlPicaStencilAction::Keep);
-    rec.ReadsDepth =
-        (om.Depth.TestEnabled &&
-         om.Depth.Compare != Sm3dlPicaCompareFunction::Always) ||
-        activeStencil;
+          (om.Stencil.WriteMask == 0U ||
+           (om.Stencil.Fail == Sm3dlPicaStencilAction::Keep &&
+            om.Stencil.DepthFail == Sm3dlPicaStencilAction::Keep &&
+            om.Stencil.Pass == Sm3dlPicaStencilAction::Keep)));
+    rec.ReadsDepth = !depthTestAlwaysPasses || stencilReadsPrior;
     rec.WritesDepth =
         fb.DepthStencilWriteEnabled &&
         (om.Depth.WriteEnabled ||
@@ -563,68 +789,98 @@ void Sm3dlPicaPresentationScheduler::PlanDeadUpperSkip(
     }();
     const bool effectiveDepthWrite =
         fb.DepthStencilWriteEnabled && om.Depth.TestEnabled && om.Depth.WriteEnabled;
+    const uint32_t activeW =
+        (fb.Width == 256U) ? 240U : ((fb.Width == 512U) ? 480U : fb.Width);
+    const uint32_t activeH =
+        (fb.Height == 416U || fb.Height == 512U) ? 400U : fb.Height;
+    const bool fullViewport =
+        vp.CornerX <= 0 && vp.CornerY <= 0 &&
+        static_cast<float>(vp.CornerX) + vp.HalfWidth * 2.0F >=
+            static_cast<float>(activeW) - 0.5F &&
+        static_cast<float>(vp.CornerY) + vp.HalfHeight * 2.0F >=
+            static_cast<float>(activeH) - 0.5F;
+    const bool fullScissor =
+        sc.Mode == Sm3dlPicaScissorMode::Disabled ||
+        (sc.Mode == Sm3dlPicaScissorMode::Include && sc.X1 == 0U &&
+         sc.Y1 == 0U &&
+         static_cast<uint32_t>(sc.X2) + 1U >= activeW &&
+         static_cast<uint32_t>(sc.Y2) + 1U >= activeH);
+    const bool srcIgnoresDestColor =
+        om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationColor &&
+        om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationColor &&
+        om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationAlpha &&
+        om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationAlpha &&
+        om.Blend.SourceColor != Sm3dlPicaBlendFactor::SourceAlphaSaturate;
+    const bool opaqueColor =
+        !om.Blend.Enabled
+            ? (om.LogicOperation == Sm3dlPicaLogicOperation::Copy ||
+               om.LogicOperation == Sm3dlPicaLogicOperation::CopyInverted ||
+               om.LogicOperation == Sm3dlPicaLogicOperation::Clear ||
+               om.LogicOperation == Sm3dlPicaLogicOperation::Set)
+            : ((om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add ||
+                om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Subtract) &&
+               om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero &&
+               srcIgnoresDestColor);
+    const auto alphaTest = DecodeSm3dlPicaAlphaTest(
+        plan.FragmentShader.Uniforms.FragmentControl[1]);
+    // PICA alpha compare function 1 is ALWAYS (never discards).
+    // Never mark an alpha-tested draw as full-color/depth overwrite even if its
+    // shader carries kShaderStageFlagNoDiscard via fixed-function ROP alpha
+    // testing: ROP alpha rejection still leaves pixels untouched.
+    const bool alphaCanDiscard =
+        alphaTest.Enabled && alphaTest.Compare != 1U;
     if (hasPostProcessTex && plan.VertexCount >= 3U &&
         plan.VertexCount <= 6U && fb.ColorWriteEnabled &&
         (om.ColorWriteMask & 0x7U) == 0x7U && !rec.ReadsDepth &&
-        (rec.CopyRefCount > 0U || !effectiveDepthWrite)) {
-      // Allow active 240x400 / 480x400 full-screen quads inside padded
-      // 256x400 / 256x416 / 256x512 / 512x400 upper framebuffers.
-      const uint32_t activeW =
-          (fb.Width == 256U) ? 240U : ((fb.Width == 512U) ? 480U : fb.Width);
-      const uint32_t activeH =
-          (fb.Height == 416U || fb.Height == 512U) ? 400U : fb.Height;
-      const bool fullViewport =
-          vp.CornerX <= 0 && vp.CornerY <= 0 &&
-          static_cast<float>(vp.CornerX) + vp.HalfWidth * 2.0F >=
-              static_cast<float>(activeW) - 0.5F &&
-          static_cast<float>(vp.CornerY) + vp.HalfHeight * 2.0F >=
-              static_cast<float>(activeH) - 0.5F;
-      const bool fullScissor =
-          sc.Mode == Sm3dlPicaScissorMode::Disabled ||
-          (sc.Mode == Sm3dlPicaScissorMode::Include && sc.X1 == 0U &&
-           sc.Y1 == 0U &&
-           static_cast<uint32_t>(sc.X2) + 1U >= activeW &&
-           static_cast<uint32_t>(sc.Y2) + 1U >= activeH);
-      const bool srcIgnoresDestColor =
-          om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationColor &&
-          om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationColor &&
-          om.Blend.SourceColor != Sm3dlPicaBlendFactor::DestinationAlpha &&
-          om.Blend.SourceColor != Sm3dlPicaBlendFactor::OneMinusDestinationAlpha &&
-          om.Blend.SourceColor != Sm3dlPicaBlendFactor::SourceAlphaSaturate;
-      const bool opaqueColor =
-          !om.Blend.Enabled
-              ? (om.LogicOperation == Sm3dlPicaLogicOperation::Copy ||
-                 om.LogicOperation == Sm3dlPicaLogicOperation::CopyInverted ||
-                 om.LogicOperation == Sm3dlPicaLogicOperation::Clear ||
-                 om.LogicOperation == Sm3dlPicaLogicOperation::Set)
-              : ((om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Add ||
-                  om.Blend.ColorEquation == Sm3dlPicaBlendEquation::Subtract) &&
-                 om.Blend.DestinationColor == Sm3dlPicaBlendFactor::Zero &&
-                 srcIgnoresDestColor);
-      if (fullViewport && fullScissor && opaqueColor) {
-        const auto alphaTest = DecodeSm3dlPicaAlphaTest(
-            plan.FragmentShader.Uniforms.FragmentControl[1]);
-        // PICA alpha compare function 1 is ALWAYS (never discards).
-        // Never mark an alpha-tested draw as full-color overwrite even if its
-        // shader carries kShaderStageFlagNoDiscard via fixed-function ROP alpha
-        // testing: ROP alpha rejection still leaves pixels untouched.
-        const bool alphaCanDiscard =
-            alphaTest.Enabled && alphaTest.Compare != 1U;
-        if (!alphaCanDiscard) {
-          if (om.FragmentOperationMode == 0U) {
-            rec.IsFullColorOverwrite = true;
-          } else if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
-            if ((plan.FragmentShader.PrewarmedStageFlags &
-                 Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
-              rec.IsFullColorOverwrite = true;
-            }
-          } else {
-            const std::string_view fragText = plan.ResolvedFragmentShaderSource();
-            if (!fragText.empty() &&
-                fragText.find("discard") == std::string_view::npos) {
-              rec.IsFullColorOverwrite = true;
-            }
-          }
+        (rec.CopyRefCount > 0U || !effectiveDepthWrite) &&
+        fullViewport && fullScissor && opaqueColor && !alphaCanDiscard) {
+      if (om.FragmentOperationMode == 0U) {
+        rec.IsFullColorOverwrite = true;
+      } else if (plan.FragmentShader.PrewarmedDkshKey != 0U) {
+        if ((plan.FragmentShader.PrewarmedStageFlags &
+             Fast::Deko3d::kShaderStageFlagNoDiscard) != 0U) {
+          rec.IsFullColorOverwrite = true;
+        }
+      } else {
+        const std::string_view fragText = plan.ResolvedFragmentShaderSource();
+        if (!fragText.empty() &&
+            fragText.find("discard") == std::string_view::npos) {
+          rec.IsFullColorOverwrite = true;
+        }
+      }
+    }
+    // Verified fullscreen clear quads (pre-evaluated NDC [-1, 1]^2 coverage):
+    // engines that clear colour and/or depth via a DepthCompare=Always quad
+    // instead of a MemoryFill start a clean overwrite epoch here.
+    if (plan.PreEvaluatedClipPositionCount >= 3U &&
+        plan.PreEvaluatedClipPositionCount <= 6U &&
+        om.FragmentOperationMode == 0U && !rec.ReadsDepth &&
+        fullViewport && fullScissor && !alphaCanDiscard &&
+        PreEvaluatedClipPositionsCoverViewport(plan)) {
+      const bool fbHasAlpha =
+          fb.ColorFormat == 0U || fb.ColorFormat == 3U || fb.ColorFormat == 4U;
+      const bool alphaOverwritten =
+          !fbHasAlpha || !sampleReadsDestAlpha ||
+          ((om.ColorWriteMask & 0x8U) != 0U &&
+           (!om.Blend.Enabled ||
+            ((om.Blend.AlphaEquation == Sm3dlPicaBlendEquation::Add ||
+              om.Blend.AlphaEquation == Sm3dlPicaBlendEquation::Subtract) &&
+             om.Blend.DestinationAlpha == Sm3dlPicaBlendFactor::Zero &&
+             om.Blend.SourceAlpha != Sm3dlPicaBlendFactor::DestinationColor &&
+             om.Blend.SourceAlpha !=
+                 Sm3dlPicaBlendFactor::OneMinusDestinationColor &&
+             om.Blend.SourceAlpha != Sm3dlPicaBlendFactor::DestinationAlpha &&
+             om.Blend.SourceAlpha !=
+                 Sm3dlPicaBlendFactor::OneMinusDestinationAlpha)));
+      if (fb.ColorWriteEnabled && (om.ColorWriteMask & 0x7U) == 0x7U &&
+          opaqueColor && alphaOverwritten) {
+        rec.IsFullColorOverwrite = true;
+      }
+      if (fb.DepthStencilWriteEnabled && om.Depth.WriteEnabled &&
+          depthTestAlwaysPasses) {
+        if (!sampleReadsStencil || fb.DepthFormat != 3U ||
+            stencilClearedUnconditionally) {
+          rec.IsFullDepthOverwrite = true;
         }
       }
     }

@@ -166,6 +166,8 @@ class ShaderStore {
         std::string Path;
     };
     void BoostWorkerForWaitLocked(bool boost) noexcept;
+    void LoadCompiledPack();
+    void CompactCompiledPackOnShutdown() noexcept;
     static void CompileWorkerEntry(void* self);
     bool mCompileEnabled = false;
     // config/shader_compile: "block" = every compile blocks the draw; "skip" =
@@ -223,6 +225,7 @@ class ShaderStore {
     uint32_t mCodeUsed = 0;
     bool mCodeWritten = false;
     ShaderPackIndex mPack;
+    ShaderPackIndex mCompiledPack; // companion DKP1 pack of console-compiled stages (capped at 24 MiB)
     ShaderPackIndex mPackOther; // comparison cycle: the other arithmetic mode's pack
     bool mFastConfigured = false;
     bool mPackOtherTried = false; // loaded at start (cycle) or when the settings menu turns the mode

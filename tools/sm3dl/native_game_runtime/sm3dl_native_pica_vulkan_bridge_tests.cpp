@@ -3929,6 +3929,269 @@ int main() {
                 "evicting a 32-slot compact cache entry must advance its slot Generation");
     }
 
+    // End-to-end single-target dead-epoch pruning through
+    // Sm3dlPicaPresentationScheduler::Execute (MemoryFill clears, verified
+    // fullscreen PreEvaluatedClipPositions clear quads with/without stencil,
+    // and negative partial-coverage / un-cleared-stencil guards).
+    {
+        struct EpochCaptureBackend final : Sm3dl::Renderer::PicaRenderBackend {
+            std::vector<uint64_t> Draws;
+            std::vector<uint32_t> FillAddrs;
+            std::vector<uint64_t> Transfers;
+            [[nodiscard]] bool UsesMinimalPicaDrawView() const noexcept override { return true; }
+            [[nodiscard]] bool UsesPicaCompositionSequence() const noexcept override { return false; }
+            bool SubmitPicaDraw(const Sm3dl::Renderer::PicaDrawView& draw, std::string*) override {
+                Draws.push_back(draw.SubmissionId);
+                return true;
+            }
+            bool ClearPicaRenderTarget(uint64_t, uint32_t, std::string*) override { return true; }
+            bool SubmitPicaMemoryFill(const Sm3dl::Renderer::PicaMemoryFillView& fill,
+                                      std::string*) override {
+                FillAddrs.push_back(fill.StartPhysicalAddress);
+                return true;
+            }
+            bool SubmitPicaDisplayTransfer(const Sm3dl::Renderer::PicaDisplayTransferView& xfer,
+                                           std::string*) override {
+                Transfers.push_back(xfer.CompletionId);
+                return true;
+            }
+        };
+
+        constexpr uint32_t kUpperColor = 0x180BB880U;
+        constexpr uint32_t kUpperDepth = 0x183CE480U;
+        constexpr uint32_t kLcdOut = 0x18000000U;
+        constexpr uint32_t kFbBytes = 240U * 400U * 4U;
+
+        auto makeScenePlan = [&](uint64_t id, bool readsStencil) {
+            Sm3dlNativeGame::Sm3dlPicaVulkanDrawPlan p = firstPlan;
+            p.SubmissionId = id;
+            p.VertexCount = 36U;
+            p.PreEvaluatedClipPositionCount = 0U;
+            p.State.Topology = Sm3dlNativeGame::Sm3dlPicaPrimitiveTopology::TriangleList;
+            p.State.CullMode = Sm3dlNativeGame::Sm3dlPicaCullMode::KeepAll;
+            p.State.Framebuffer.ColorPhysicalAddress = kUpperColor;
+            p.State.Framebuffer.DepthPhysicalAddress = kUpperDepth;
+            p.State.Framebuffer.Width = 240U;
+            p.State.Framebuffer.Height = 400U;
+            p.State.Framebuffer.ColorFormat = 0U;
+            p.State.Framebuffer.DepthFormat = 3U;
+            p.State.Framebuffer.ColorWriteEnabled = true;
+            p.State.Framebuffer.DepthStencilWriteEnabled = true;
+            p.State.Viewport.CornerX = 0;
+            p.State.Viewport.CornerY = 0;
+            p.State.Viewport.HalfWidth = 120.0F;
+            p.State.Viewport.HalfHeight = 200.0F;
+            p.State.Scissor.Mode = Sm3dlNativeGame::Sm3dlPicaScissorMode::Disabled;
+            p.State.OutputMerger.FragmentOperationMode = 0U;
+            p.State.OutputMerger.ColorWriteMask = 0xFU;
+            p.State.OutputMerger.Blend.Enabled = false;
+            p.State.OutputMerger.LogicOperation = Sm3dlNativeGame::Sm3dlPicaLogicOperation::Copy;
+            p.State.OutputMerger.Depth.TestEnabled = true;
+            p.State.OutputMerger.Depth.WriteEnabled = true;
+            p.State.OutputMerger.Depth.Compare = Sm3dlNativeGame::Sm3dlPicaCompareFunction::LessOrEqual;
+            p.State.OutputMerger.Stencil.Enabled = readsStencil;
+            p.State.OutputMerger.Stencil.Compare = readsStencil
+                ? Sm3dlNativeGame::Sm3dlPicaCompareFunction::Equal
+                : Sm3dlNativeGame::Sm3dlPicaCompareFunction::Always;
+            p.State.OutputMerger.Stencil.WriteMask = 0xFFU;
+            p.State.OutputMerger.Stencil.Fail = Sm3dlNativeGame::Sm3dlPicaStencilAction::Keep;
+            p.State.OutputMerger.Stencil.DepthFail = Sm3dlNativeGame::Sm3dlPicaStencilAction::Keep;
+            p.State.OutputMerger.Stencil.Pass = Sm3dlNativeGame::Sm3dlPicaStencilAction::Keep;
+            p.FragmentShader.Uniforms.FragmentControl[1] = 0U;
+            p.Textures.clear();
+            for (auto& tex : p.State.Textures) {
+                tex.Enabled = false;
+                tex.PhysicalAddress = 0U;
+            }
+            return p;
+        };
+
+        auto makeClearQuadPlan = [&](uint64_t id, float ndcHalfExtent, bool clearStencil) {
+            auto p = makeScenePlan(id, false);
+            p.VertexCount = 6U;
+            p.State.OutputMerger.Depth.TestEnabled = true;
+            p.State.OutputMerger.Depth.WriteEnabled = true;
+            p.State.OutputMerger.Depth.Compare = Sm3dlNativeGame::Sm3dlPicaCompareFunction::Always;
+            p.State.OutputMerger.Stencil.Enabled = clearStencil;
+            p.State.OutputMerger.Stencil.Compare = Sm3dlNativeGame::Sm3dlPicaCompareFunction::Always;
+            p.State.OutputMerger.Stencil.WriteMask = clearStencil ? 0xFFU : 0U;
+            p.State.OutputMerger.Stencil.Pass = clearStencil
+                ? Sm3dlNativeGame::Sm3dlPicaStencilAction::Zero
+                : Sm3dlNativeGame::Sm3dlPicaStencilAction::Keep;
+            p.PreEvaluatedClipPositionCount = 6U;
+            const float e = ndcHalfExtent;
+            p.PreEvaluatedClipPositions = {{
+                {-e, -e, -1.0F, 1.0F},
+                { e, -e, -1.0F, 1.0F},
+                { e,  e, -1.0F, 1.0F},
+                {-e, -e, -1.0F, 1.0F},
+                { e,  e, -1.0F, 1.0F},
+                {-e,  e, -1.0F, 1.0F},
+            }};
+            return p;
+        };
+
+        auto makeTopTransfer = [&](uint64_t cid, uint64_t afterSub) {
+            Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission t{};
+            t.CompletionId = cid;
+            t.AfterDrawSubmissionId = afterSub;
+            t.InputPhysicalAddress = kUpperColor;
+            t.OutputPhysicalAddress = kLcdOut;
+            t.Transfer.InputSize = 240U | (400U << 16U);
+            t.Transfer.OutputSize = 240U | (400U << 16U);
+            t.Transfer.Flags = 0U;
+            return t;
+        };
+
+        auto makeFill = [](uint64_t cid, uint64_t beforeSub, uint32_t startAddr, uint32_t bytes) {
+            Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission f{};
+            f.CompletionId = cid;
+            f.BeforeDrawSubmissionId = beforeSub;
+            f.StartPhysicalAddress = startAddr;
+            f.EndPhysicalAddress = startAddr + bytes;
+            f.Value = 0U;
+            f.Control = 0x200U; // 32-bit fill
+            return f;
+        };
+
+        const int prevPrepassMode = Sm3dlNativeGame::Sm3dlPicaConfiguredDepthPrepassMenuValue();
+        Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(0); // Off so draw list is 1:1
+
+        // (1) Single-target 2-epoch frame cleared by MemoryFill: Pass 1 draws + fills skipped.
+        {
+            const auto d0 = makeScenePlan(100U, false);
+            const auto d1 = makeScenePlan(101U, false);
+            const auto d2 = makeScenePlan(102U, false);
+            const auto d3 = makeScenePlan(103U, false);
+            const auto top = makeTopTransfer(9100U, 103U);
+            const std::array<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, 1> xfers{top};
+            const std::array<Sm3dlNativeGame::Sm3dlPicaMemoryFillSubmission, 4> fills{
+                makeFill(1U, 100U, kUpperColor, kFbBytes),
+                makeFill(2U, 100U, kUpperDepth, kFbBytes),
+                makeFill(3U, 102U, kUpperColor, kFbBytes),
+                makeFill(4U, 102U, kUpperDepth, kFbBytes),
+            };
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample{};
+            sample.TopTransfer = top;
+            sample.DisplayTransfers = xfers;
+            sample.MemoryFills = fills;
+            sample.Draws.push_back({.BasePlan = &d0});
+            sample.Draws.push_back({.BasePlan = &d1});
+            sample.Draws.push_back({.BasePlan = &d2});
+            sample.Draws.push_back({.BasePlan = &d3});
+
+            EpochCaptureBackend backend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler sched;
+            sched.BeginPresentation(1U);
+            std::string schedErr;
+            Require(sched.Execute(
+                        backend, sample, 1U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        /*present=*/false, &schedErr),
+                    "single-target MemoryFill epoch Execute failed: " + schedErr);
+            Require(backend.Draws.size() == 2U && backend.Draws[0] == 102U &&
+                        backend.Draws[1] == 103U,
+                    "single-target MemoryFill pruning must skip Pass 1 draws and execute Pass 2");
+            Require(backend.FillAddrs.size() == 2U &&
+                        backend.FillAddrs[0] == kUpperColor &&
+                        backend.FillAddrs[1] == kUpperDepth,
+                    "single-target MemoryFill pruning must skip Pass 1 color+depth fills");
+        }
+
+        // (2) Single-target 2-epoch frame cleared by fullscreen PreEvaluatedClipPositions
+        // clear quads (zero MemoryFills) with D24S8 stencil clear + stencil-reading scene.
+        {
+            const auto c0 = makeClearQuadPlan(200U, 1.0F, true);
+            const auto d0 = makeScenePlan(201U, true);
+            const auto c1 = makeClearQuadPlan(202U, 1.0F, true);
+            const auto d1 = makeScenePlan(203U, true);
+            const auto top = makeTopTransfer(9200U, 203U);
+            const std::array<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, 1> xfers{top};
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample{};
+            sample.TopTransfer = top;
+            sample.DisplayTransfers = xfers;
+            sample.Draws.push_back({.BasePlan = &c0});
+            sample.Draws.push_back({.BasePlan = &d0});
+            sample.Draws.push_back({.BasePlan = &c1});
+            sample.Draws.push_back({.BasePlan = &d1});
+
+            EpochCaptureBackend backend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler sched;
+            sched.BeginPresentation(1U);
+            std::string schedErr;
+            Require(sched.Execute(
+                        backend, sample, 1U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        /*present=*/false, &schedErr),
+                    "single-target clear-quad epoch Execute failed: " + schedErr);
+            Require(backend.Draws.size() == 2U && backend.Draws[0] == 202U &&
+                        backend.Draws[1] == 203U,
+                    "verified fullscreen clear quad (including unconditional stencil clear) must prune Pass 1");
+        }
+
+        // (3) Negative: partial-coverage PreEvaluatedClipPositions [-0.5, 0.5]
+        // must NOT trigger overwrite pruning.
+        {
+            const auto c0 = makeClearQuadPlan(300U, 1.0F, false);
+            const auto d0 = makeScenePlan(301U, false);
+            const auto cPartial = makeClearQuadPlan(302U, 0.5F, false);
+            const auto d1 = makeScenePlan(303U, false);
+            const auto top = makeTopTransfer(9300U, 303U);
+            const std::array<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, 1> xfers{top};
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample{};
+            sample.TopTransfer = top;
+            sample.DisplayTransfers = xfers;
+            sample.Draws.push_back({.BasePlan = &c0});
+            sample.Draws.push_back({.BasePlan = &d0});
+            sample.Draws.push_back({.BasePlan = &cPartial});
+            sample.Draws.push_back({.BasePlan = &d1});
+
+            EpochCaptureBackend backend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler sched;
+            sched.BeginPresentation(1U);
+            std::string schedErr;
+            Require(sched.Execute(
+                        backend, sample, 1U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        /*present=*/false, &schedErr),
+                    "partial clear-quad Execute failed: " + schedErr);
+            Require(backend.Draws.size() == 4U,
+                    "partial-coverage PreEvaluatedClipPositions quad must never prune earlier draws");
+        }
+
+        // (4) Negative: D24S8 sample with stencil-reading draw where Pass 2 clear
+        // quad does NOT clear stencil must preserve Pass 1 depth/stencil writers.
+        {
+            const auto c0 = makeClearQuadPlan(400U, 1.0F, true);
+            const auto d0 = makeScenePlan(401U, true);
+            const auto c1NoStencil = makeClearQuadPlan(402U, 1.0F, false);
+            const auto d1 = makeScenePlan(403U, true);
+            const auto top = makeTopTransfer(9400U, 403U);
+            const std::array<Sm3dlNativeGame::Sm3dlPicaDisplayTransferSubmission, 1> xfers{top};
+            Sm3dlNativeGame::Sm3dlPicaVisualFrameViewSample sample{};
+            sample.TopTransfer = top;
+            sample.DisplayTransfers = xfers;
+            sample.Draws.push_back({.BasePlan = &c0});
+            sample.Draws.push_back({.BasePlan = &d0});
+            sample.Draws.push_back({.BasePlan = &c1NoStencil});
+            sample.Draws.push_back({.BasePlan = &d1});
+
+            EpochCaptureBackend backend;
+            Sm3dlNativeGame::Sm3dlPicaPresentationScheduler sched;
+            sched.BeginPresentation(1U);
+            std::string schedErr;
+            Require(sched.Execute(
+                        backend, sample, 1U,
+                        Sm3dlNativeGame::Sm3dlPicaPresentationExecutionKind::CurrentFrame,
+                        /*present=*/false, &schedErr),
+                    "stencil-preserved Execute failed: " + schedErr);
+            Require(backend.Draws.size() == 4U,
+                    "D24S8 clear quad that does not clear stencil must preserve Pass 1 depth/stencil draws when sample reads stencil");
+        }
+
+        Sm3dlNativeGame::SetSm3dlPicaDepthPrepassMenuValue(prevPrepassMode);
+    }
+
     std::cout << "sm3dl_native_pica_vulkan_bridge_tests: ok\n";
     return 0;
 }

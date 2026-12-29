@@ -252,8 +252,11 @@ void GfxRenderingAPIDeko3d::InitPica() {
                                : (legacyPresent ? ReadConfigFirstLine("deko3d_early_submit") : std::nullopt);
         mEarlySubmitDraws =
             Deko3d::ResolveDeko3dEarlySubmitDraws(present, early.has_value() ? *early : std::string());
-        Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece)",
-                    mEarlySubmitDraws);
+        mEarlySubmitMaxParts = Deko3d::ParseEarlySubmitMaxParts(
+            present, early.has_value() ? *early : std::string(), Deko3d::kEarlySubmitMaxPartsPerFrame);
+        Deko3d::Log("pica: early submit %u draws per part (0: the scene goes to the GPU in one piece), "
+                    "up to %u early parts per frame",
+                    mEarlySubmitDraws, mEarlySubmitMaxParts);
     }
     {
         const bool tracePresent = ConfigFilePresent("trace_lighting_frames") &&
@@ -457,6 +460,16 @@ void GfxRenderingAPIDeko3d::InitPica() {
             cutoutPresent, cutoutLine.has_value() ? std::string_view(*cutoutLine) : std::string_view{});
     }
     Deko3d::Log("pica: cutout_prepass=%s", mCutoutPrepass ? "on" : "off");
+    {
+        const bool indexReusePresent = ConfigFilePresent("deko3d_index_base_reuse") &&
+                                       std::ifstream(SwitchPath("config/deko3d_index_base_reuse")).good();
+        const auto indexReuseLine =
+            indexReusePresent ? ReadConfigFirstLine("deko3d_index_base_reuse") : std::nullopt;
+        mIndexBaseReuse = Deko3d::ResolveDeko3dIndexBaseReuse(
+            indexReusePresent,
+            indexReuseLine.has_value() ? std::string_view(*indexReuseLine) : std::string_view{});
+        Deko3d::Log("pica: index_base_reuse=%s", mIndexBaseReuse ? "on" : "off");
+    }
     gLeanSmaaPostPasses.store(0U, std::memory_order_relaxed);
     const bool scaleForceReady = mScanoutVertex != nullptr && mScanoutXbrzFreescaleFragment != nullptr;
     mResources.SetGpuScaleForceShadersReady(scaleForceReady);
@@ -1077,8 +1090,10 @@ void GfxRenderingAPIDeko3d::MarkDrawRun() {
     mDrawRunStencil = false;
 }
 
-// After a recorded draw: every N draws of a frame's scene the commands so far
-// go to the GPU (Device::SubmitScenePart). Everything a recorded draw reads
+// After a recorded draw: at the draws Deko3d::ShouldSubmitEarlyScenePart picks
+// (part 1 at ~64 draws, and on heavy frames part 2 around the middle of the
+// draws that are left) the commands so far go to the GPU
+// (Device::SubmitScenePart). Everything a recorded draw reads
 // was written before its commands (stream memory, descriptors and geometry
 // in memory no earlier command of a frame in flight uses), which is what
 // already lets the GPU run one frame behind the render thread.
@@ -1102,7 +1117,7 @@ void GfxRenderingAPIDeko3d::MaybeSubmitScenePart() {
         return; // off, and below both command-chunk and emergency draw safety thresholds
     }
     if (!Deko3d::ShouldSubmitEarlyScenePart(perPart, mDrawsThisFrame, mDrawsSincePart, mPartsSubmittedThisFrame,
-                                            mDrawsPreviousFrame, commandPressureHigh)) {
+                                            mDrawsPreviousFrame, commandPressureHigh, mEarlySubmitMaxParts)) {
         return;
     }
     // The run of draws goes on after the part: its kind is kept.
@@ -2013,7 +2028,7 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
     }
     if (uberPlan.ForceRebindBindings) {
         mDrawState.ShadersValid = false;
-        mDrawState.FragmentUboValid = false;
+        mDrawState.FragmentUbo.Invalidate();
         mDrawState.TexturesValid = false;
     }
     mDrawState.LastDrawUsedUber = uberPlan.NextLastDrawUsedUber;
@@ -2763,25 +2778,23 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     mDevice.Checkpoint("draw.shaders");
 
+    // Uniform buffers: an equal (address, bytes) pair is not bound again
+    // (Deko3d::PicaUniformBindSlot; mDrawState.Reset() forgets both slots).
     if (res.VertexUniforms != DK_GPU_ADDR_INVALID &&
-        (!mDrawState.VertexUboValid || mDrawState.VertexUboGpu != res.VertexUniforms ||
-         mDrawState.VertexUboBytes != res.VertexUniformBytes)) {
+        mDrawState.VertexUbo.ShouldBind(res.VertexUniforms, res.VertexUniformBytes)) {
         dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
-        mDrawState.VertexUboValid = true;
-        mDrawState.VertexUboGpu = res.VertexUniforms;
-        mDrawState.VertexUboBytes = res.VertexUniformBytes;
     }
     if (!noColorShader) {
         if (res.FragmentUniforms != DK_GPU_ADDR_INVALID &&
-            (!mDrawState.FragmentUboValid || mDrawState.FragmentUboGpu != res.FragmentUniforms ||
-             mDrawState.FragmentUboBytes != res.FragmentUniformBytes)) {
+            mDrawState.FragmentUbo.ShouldBind(res.FragmentUniforms, res.FragmentUniformBytes)) {
             dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 4, res.FragmentUniforms, res.FragmentUniformBytes);
-            mDrawState.FragmentUboValid = true;
-            mDrawState.FragmentUboGpu = res.FragmentUniforms;
-            mDrawState.FragmentUboBytes = res.FragmentUniformBytes;
         }
-        if (!mDrawState.TexturesValid || mDrawState.Textures != res.Textures) {
-            dkCmdBufBindTextures(cmd, DkStage_Fragment, 1, res.Textures.data(), static_cast<uint32_t>(res.Textures.size()));
+        // Only the span of texture units that changed (units 1 .. 3).
+        const Deko3d::PicaSlotRun textureRun =
+            Deko3d::PlanPicaSlotSpanRebind(mDrawState.TexturesValid, mDrawState.Textures, res.Textures);
+        if (textureRun.Count != 0U) {
+            dkCmdBufBindTextures(cmd, DkStage_Fragment, 1U + textureRun.First,
+                                 res.Textures.data() + textureRun.First, textureRun.Count);
             mDrawState.Textures = res.Textures;
         }
         if (!mDrawState.TexturesValid || mDrawState.LightingLut != res.LightingLut) {
@@ -2801,22 +2814,28 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             const bool layoutMatched =
                 mDrawState.VertexInputValid && mDrawState.VertexInputLayoutId != 0U &&
                 mDrawState.VertexInputLayoutId == cached.DkLayoutId;
-            if (!layoutMatched &&
-                (!mDrawState.VertexInputValid || mDrawState.VertexInputLayoutId != 0U ||
-                 mDrawState.ActiveBufferCount != bufferCount ||
-                 !DkAttribsEqual(mDrawState.Attribs, cached.DkAttribs) ||
-                 !DkBuffersEqual(mDrawState.Buffers, cached.DkBuffers, bufferCount))) {
-                dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
-                                           static_cast<uint32_t>(cached.DkAttribs.size()));
-                dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), bufferCount);
+            if (!layoutMatched) {
+                // Attribute state and buffer state each only when its own half
+                // changed (Wave C4, Deko3d::PlanPicaVertexInputRebind).
+                const Deko3d::PicaVertexInputRebindPlan inputRebind = Deko3d::PlanPicaVertexInputRebind(
+                    mDrawState.VertexInputValid, DkAttribsEqual(mDrawState.Attribs, cached.DkAttribs),
+                    mDrawState.ActiveBufferCount == bufferCount,
+                    DkBuffersEqual(mDrawState.Buffers, cached.DkBuffers, bufferCount));
+                if (inputRebind.BindAttribs) {
+                    dkCmdBufBindVtxAttribState(cmd, cached.DkAttribs.data(),
+                                               static_cast<uint32_t>(cached.DkAttribs.size()));
+                    mDrawState.Attribs = cached.DkAttribs;
+                }
+                if (inputRebind.BindBuffers) {
+                    dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), bufferCount);
+                    std::memcpy(mDrawState.Buffers.data(), cached.DkBuffers.data(),
+                                bufferCount * sizeof(DkVtxBufferState));
+                    mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
+                }
                 mDrawState.VertexInputValid = true;
-                mDrawState.Attribs = cached.DkAttribs;
-                std::memcpy(mDrawState.Buffers.data(), cached.DkBuffers.data(),
-                            bufferCount * sizeof(DkVtxBufferState));
-                mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
             }
             mDrawState.VertexInputLayoutId = cached.DkLayoutId;
-            dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), bufferCount);
+            BindPicaVtxBuffersElided(cmd, cached.DkExtents.data(), bufferCount);
             mDrawState.VertexInputCacheRevision = cached.CacheRevision;
         }
     } else {
@@ -2825,31 +2844,33 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         std::array<DkBufExtents, kPicaVertexAttributeCount> extents;
         const uint32_t bufferCount = FillDkVertexInputState(
             res.Vertices, res.VertexStream, mResources.ConstantAttribute(), attributes, buffers, extents);
-        if (!mDrawState.VertexInputValid || mDrawState.ActiveBufferCount != bufferCount ||
-            !DkAttribsEqual(mDrawState.Attribs, attributes) ||
-            !DkBuffersEqual(mDrawState.Buffers, buffers, bufferCount)) {
+        const Deko3d::PicaVertexInputRebindPlan inputRebind = Deko3d::PlanPicaVertexInputRebind(
+            mDrawState.VertexInputValid, DkAttribsEqual(mDrawState.Attribs, attributes),
+            mDrawState.ActiveBufferCount == bufferCount, DkBuffersEqual(mDrawState.Buffers, buffers, bufferCount));
+        if (inputRebind.BindAttribs) {
             dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
-            dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
-            mDrawState.VertexInputValid = true;
             mDrawState.Attribs = attributes;
+        }
+        if (inputRebind.BindBuffers) {
+            dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
             std::memcpy(mDrawState.Buffers.data(), buffers.data(), bufferCount * sizeof(DkVtxBufferState));
             mDrawState.ActiveBufferCount = static_cast<uint8_t>(bufferCount);
+        }
+        if (inputRebind.BindAttribs || inputRebind.BindBuffers) {
+            mDrawState.VertexInputValid = true;
             mDrawState.VertexInputLayoutId = 0U;
         }
-        dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+        BindPicaVtxBuffersElided(cmd, extents.data(), bufferCount);
         mDrawState.VertexInputCacheRevision = 0U;
     }
     mDevice.Checkpoint("draw.vertex");
 
     // Output merger: blend, else the logic op (COPY = off).
     if (merger.BlendEnable) {
-        const uint64_t blendKey =
-            static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.EquationRgb)) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.EquationAlpha)) << 8U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.SourceRgb)) << 16U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.DestRgb)) << 24U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.SourceAlpha)) << 32U) |
-            (static_cast<uint64_t>(static_cast<uint8_t>(draw.Blend.DestAlpha)) << 40U);
+        const uint64_t blendKey = Deko3d::PackPicaBlendStateKey(
+            static_cast<uint8_t>(draw.Blend.EquationRgb), static_cast<uint8_t>(draw.Blend.EquationAlpha),
+            static_cast<uint8_t>(draw.Blend.SourceRgb), static_cast<uint8_t>(draw.Blend.DestRgb),
+            static_cast<uint8_t>(draw.Blend.SourceAlpha), static_cast<uint8_t>(draw.Blend.DestAlpha));
         if (!mDrawState.BlendStateValid || mDrawState.BlendKey != blendKey) {
             DkBlendState blend{};
             dkBlendStateDefaults(&blend);
@@ -2967,8 +2988,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawState.LastAlphaRef = ropAlpha.AlphaRef;
         mDrawState.AlphaRefValid = true;
     }
-    if (!mDrawState.OutputMergerValid || mDrawState.BlendEnable != merger.BlendEnable ||
-        mDrawState.LogicOp != merger.LogicOp || mDrawState.AlphaCompareOp != ropAlpha.DkAlphaCompareOp) {
+    const uint32_t colorStateKey =
+        Deko3d::PackPicaColorStateKey(merger.BlendEnable, merger.LogicOp, ropAlpha.DkAlphaCompareOp);
+    if (!mDrawState.OutputMergerValid || mDrawState.ColorStateKey != colorStateKey) {
         DkColorState colorState;
         dkColorStateDefaults(&colorState);
         if (merger.BlendEnable) {
@@ -2978,9 +3000,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         colorState.alphaCompareOp = static_cast<DkCompareOp>(ropAlpha.DkAlphaCompareOp);
         dkCmdBufBindColorState(cmd, &colorState);
-        mDrawState.BlendEnable = merger.BlendEnable;
-        mDrawState.LogicOp = merger.LogicOp;
-        mDrawState.AlphaCompareOp = ropAlpha.DkAlphaCompareOp;
+        mDrawState.ColorStateKey = colorStateKey;
     }
     if (!mDrawState.OutputMergerValid || mDrawState.ColorMask != merger.ColorMask) {
         DkColorWriteState writeState;
@@ -2994,14 +3014,16 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
 
     const bool depthTestEnable = (depth != nullptr) && (draw.DepthTestEnabled || draw.DepthWriteEnabled);
     const uint8_t depthCompare = draw.DepthTestEnabled ? DekoCompareOp(draw.DepthCompare) : 8U;
-    uint64_t depthStencilKey =
-        (depthTestEnable ? 1ULL : 0ULL) | (draw.DepthWriteEnabled ? 2ULL : 0ULL) |
-        (static_cast<uint64_t>(depthCompare) << 2U) | (draw.Stencil.Enabled ? (1ULL << 10U) : 0ULL);
+    Deko3d::PicaDepthStencilStateInfo depthStencilInfo{};
+    depthStencilInfo.DepthTestEnable = depthTestEnable;
+    depthStencilInfo.DepthWriteEnable = draw.DepthWriteEnabled;
+    depthStencilInfo.DkDepthCompareOp = depthCompare;
+    depthStencilInfo.StencilEnable = draw.Stencil.Enabled;
     if (draw.Stencil.Enabled) {
-        depthStencilKey |= (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Fail)) << 16U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.DepthFail)) << 24U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Pass)) << 32U) |
-                           (static_cast<uint64_t>(static_cast<uint8_t>(draw.Stencil.Compare)) << 40U);
+        depthStencilInfo.StencilFail = static_cast<uint8_t>(draw.Stencil.Fail);
+        depthStencilInfo.StencilDepthFail = static_cast<uint8_t>(draw.Stencil.DepthFail);
+        depthStencilInfo.StencilPass = static_cast<uint8_t>(draw.Stencil.Pass);
+        depthStencilInfo.StencilCompare = static_cast<uint8_t>(draw.Stencil.Compare);
         const auto wm = static_cast<uint8_t>(draw.Stencil.WriteMask);
         const auto ref = static_cast<uint8_t>(draw.Stencil.Reference);
         const auto cm = static_cast<uint8_t>(draw.Stencil.CompareMask);
@@ -3014,12 +3036,15 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.StencilCompareMask = cm;
         }
     }
-    if (!mDrawState.DepthStencilValid || mDrawState.DepthStencilKey != depthStencilKey) {
+    // Canonical state and key: without the depth test (no depth target here)
+    // the depth write and compare op do not exist, so they do not rebind.
+    const Deko3d::PicaDepthStencilStatePlan depthStencilPlan = Deko3d::PlanPicaDepthStencilState(depthStencilInfo);
+    if (!mDrawState.DepthStencilValid || mDrawState.DepthStencilKey != depthStencilPlan.Key) {
         DkDepthStencilState depthStencil;
         dkDepthStencilStateDefaults(&depthStencil);
-        depthStencil.depthTestEnable = depthTestEnable;
-        depthStencil.depthWriteEnable = draw.DepthWriteEnabled;
-        depthStencil.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+        depthStencil.depthTestEnable = depthStencilPlan.DepthTestEnable;
+        depthStencil.depthWriteEnable = depthStencilPlan.DepthWriteEnable;
+        depthStencil.depthCompareOp = static_cast<DkCompareOp>(depthStencilPlan.DkDepthCompareOp);
         depthStencil.stencilTestEnable = draw.Stencil.Enabled;
         if (draw.Stencil.Enabled) {
             const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
@@ -3037,7 +3062,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         }
         dkCmdBufBindDepthStencilState(cmd, &depthStencil);
         mDrawState.DepthStencilValid = true;
-        mDrawState.DepthStencilKey = depthStencilKey;
+        mDrawState.DepthStencilKey = depthStencilPlan.Key;
     }
 
     // Clip at near/far like the PICA (GL disables GL_DEPTH_CLAMP here).
@@ -3077,11 +3102,8 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
     }
     mDevice.Checkpoint("draw.raster");
 
-    if (!mDrawState.ViewportValid || !(mDrawState.Viewport == viewport)) {
-        ApplyDkViewport(cmd, viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.Near, viewport.Far);
-        mDrawState.ViewportValid = true;
-        mDrawState.Viewport = viewport;
-    }
+    // Written only when it differs from the viewport in place (mDrawState.HwViewport).
+    ApplyDkViewport(cmd, viewport.X, viewport.Y, viewport.Width, viewport.Height, viewport.Near, viewport.Far);
     if (!mDrawState.ScissorValid || mDrawState.Scissor.x != dkScissor.x || mDrawState.Scissor.y != dkScissor.y ||
         mDrawState.Scissor.width != dkScissor.width || mDrawState.Scissor.height != dkScissor.height) {
         dkCmdBufSetScissors(cmd, 0, &dkScissor, 1);
@@ -3096,15 +3118,21 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         mDrawRunStencil = draw.Stencil.Enabled;
     }
     const auto primitive = static_cast<DkPrimitive>(DekoPrimitive(draw.Topology));
+    uint32_t firstIndex = 0U;
     if (draw.Indexed) {
         const DkIdxFormat idxFormat = res.IndexIs16Bit ? DkIdxFormat_Uint16 : DkIdxFormat_Uint8;
-        if (!mDrawState.IndexValid || mDrawState.IndexFormat != idxFormat ||
-            mDrawState.IndexStream != res.IndexStream) {
+        // Wave C4: indices a whole number of indices above the bound address
+        // are reached through firstIndex, without a new bind.
+        const Deko3d::PicaIndexBindPlan indexBind = Deko3d::PlanPicaIndexBind(
+            mIndexBaseReuse, mDrawState.IndexValid, mDrawState.IndexBase, mDrawState.IndexFormat == idxFormat,
+            res.IndexStream, indexSize, res.IndexBytes / indexSize);
+        if (indexBind.Rebind) {
             dkCmdBufBindIdxBuffer(cmd, idxFormat, res.IndexStream);
             mDrawState.IndexValid = true;
             mDrawState.IndexFormat = idxFormat;
-            mDrawState.IndexStream = res.IndexStream;
+            mDrawState.IndexBase = res.IndexStream;
         }
+        firstIndex = indexBind.FirstIndex;
     }
     Deko3d::PicaZcullDrawInfo zcullInfo{};
     zcullInfo.ZcullEnabled = mDevice.ZcullEnabled();
@@ -3131,7 +3159,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
 
     const auto issueSinglePass = [&]() {
         if (draw.Indexed) {
-            dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, 0, draw.BaseVertex, 0);
+            dkCmdBufDrawIndexed(cmd, primitive, res.IndexBytes / indexSize, 1, firstIndex, draw.BaseVertex, 0);
         } else {
             dkCmdBufDraw(cmd, primitive, draw.VertexCount, 1, 0, 0);
         }
@@ -3171,7 +3199,13 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         cutoutColor.logicOp = static_cast<DkLogicOp>(merger.LogicOp);
         cutoutColor.alphaCompareOp = static_cast<DkCompareOp>(cutoutPlan.Pass2DkAlphaCompareOp);
         dkCmdBufBindColorState(cmd, &cutoutColor);
-        dkCmdBufSetAlphaRef(cmd, cutoutPlan.Pass2AlphaRef);
+        // Consecutive cutouts share their reference: set it only when it changes.
+        if (!mDrawState.AlphaRefValid ||
+            std::memcmp(&mDrawState.LastAlphaRef, &cutoutPlan.Pass2AlphaRef, sizeof(float)) != 0) {
+            dkCmdBufSetAlphaRef(cmd, cutoutPlan.Pass2AlphaRef);
+            mDrawState.LastAlphaRef = cutoutPlan.Pass2AlphaRef;
+            mDrawState.AlphaRefValid = true;
+        }
         // Pass 2 is a draw of its own for the ZCULL hazard tracker.
         Deko3d::PicaZcullDrawInfo cutoutZcull = zcullInfo;
         cutoutZcull.DepthTestEnabled = true;
@@ -3186,11 +3220,12 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         // What is bound now, for the next draw's redundant-state checks.
         mDrawState.FragmentShader = cutoutStages.Color;
         mDrawState.ColorMask = merger.ColorMask;
-        mDrawState.DepthStencilKey =
-            1ULL | (static_cast<uint64_t>(cutoutPlan.Pass2DkDepthCompareOp) << 2U);
-        mDrawState.AlphaCompareOp = cutoutPlan.Pass2DkAlphaCompareOp;
-        mDrawState.LastAlphaRef = cutoutPlan.Pass2AlphaRef;
-        mDrawState.AlphaRefValid = true;
+        Deko3d::PicaDepthStencilStateInfo cutoutDepthInfo{};
+        cutoutDepthInfo.DepthTestEnable = true;
+        cutoutDepthInfo.DkDepthCompareOp = cutoutPlan.Pass2DkDepthCompareOp;
+        mDrawState.DepthStencilKey = Deko3d::PlanPicaDepthStencilState(cutoutDepthInfo).Key;
+        mDrawState.ColorStateKey =
+            Deko3d::PackPicaColorStateKey(false, merger.LogicOp, cutoutPlan.Pass2DkAlphaCompareOp);
     };
     const PicaGlyphOutlinePlan outlinePlan =
         PlanPicaGlyphOutline(draw.GlyphOutline, scale, merger, draw.Blend, draw.DepthOnly,
@@ -3258,7 +3293,23 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         StreamSpan solidVerts{};
         bool useTwoTierScale = mUiSolidVertex != nullptr && mUiSolidFragment != nullptr &&
                                target.Extent.Width != 0U && target.Extent.Height != 0U;
+        // Wave C5: the parameter block and the triangle are constants, so the
+        // copies an earlier outlined draw of this device frame streamed are
+        // read again instead of being streamed once per outlined draw.
+        const uint64_t solidStreamFrame = mDevice.Frame();
+        bool solidStreamsReused = false;
         if (useTwoTierScale) {
+            uint64_t solidParamsGpu = 0U;
+            uint64_t solidVertsGpu = 0U;
+            if (mDrawState.OutlineSolidParams.Find(solidStreamFrame, kSolidParamsBytes, solidParamsGpu) &&
+                mDrawState.OutlineSolidVerts.Find(solidStreamFrame, static_cast<uint32_t>(sizeof(kSolidTri)),
+                                                  solidVertsGpu)) {
+                solidParams.Gpu = solidParamsGpu;
+                solidVerts.Gpu = solidVertsGpu;
+                solidStreamsReused = true;
+            }
+        }
+        if (useTwoTierScale && !solidStreamsReused) {
             solidParams = mDevice.Stream(kSolidParamsBytes, DK_UNIFORM_BUF_ALIGNMENT);
             solidVerts = mDevice.Stream(sizeof(kSolidTri), 16U);
             if (solidParams.Cpu == nullptr || solidVerts.Cpu == nullptr) {
@@ -3273,6 +3324,9 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 };
                 std::memcpy(solidParams.Cpu, kIdentityParams, sizeof(kIdentityParams));
                 std::memcpy(solidVerts.Cpu, kSolidTri, sizeof(kSolidTri));
+                mDrawState.OutlineSolidParams.Remember(solidStreamFrame, solidParams.Gpu, kSolidParamsBytes);
+                mDrawState.OutlineSolidVerts.Remember(solidStreamFrame, solidVerts.Gpu,
+                                                      static_cast<uint32_t>(sizeof(kSolidTri)));
             }
         }
 
@@ -3304,6 +3358,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 dkCmdBufBindVtxAttribState(cmd, attributes, 2);
                 dkCmdBufBindVtxBufferState(cmd, &buffer, 1);
                 dkCmdBufBindVtxBuffers(cmd, 0, &extent, 1);
+                mDrawState.VtxExtents.Invalidate();
                 UnbindPicaGeometryShaderIfActive(cmd);
                 const DkShader* uiShaders[] = {mUiSolidVertex, mUiSolidFragment};
                 dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, uiShaders, 2);
@@ -3314,6 +3369,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 dkCmdBufBindShaders(cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, picaShaders, 2);
                 if (res.VertexUniforms != DK_GPU_ADDR_INVALID) {
                     dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, 0, res.VertexUniforms, res.VertexUniformBytes);
+                    (void)mDrawState.VertexUbo.ShouldBind(res.VertexUniforms, res.VertexUniformBytes);
+                } else {
+                    // The helper's parameter block stays in vertex slot 0.
+                    mDrawState.VertexUbo.Invalidate();
                 }
                 if (res.CachedGeometry != nullptr) {
                     const PicaCachedGeometry& cached = *res.CachedGeometry;
@@ -3321,6 +3380,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                                                static_cast<uint32_t>(cached.DkAttribs.size()));
                     dkCmdBufBindVtxBufferState(cmd, cached.DkBuffers.data(), cached.DkBufferCount);
                     dkCmdBufBindVtxBuffers(cmd, 0, cached.DkExtents.data(), cached.DkBufferCount);
+                    mDrawState.VtxExtents.NoteAllBound(cached.DkExtents.data(), cached.DkBufferCount);
                 } else {
                     std::array<DkVtxAttribState, kPicaVertexAttributeCount> attributes;
                     std::array<DkVtxBufferState, kPicaVertexAttributeCount> buffers;
@@ -3330,12 +3390,13 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                     dkCmdBufBindVtxAttribState(cmd, attributes.data(), static_cast<uint32_t>(attributes.size()));
                     dkCmdBufBindVtxBufferState(cmd, buffers.data(), bufferCount);
                     dkCmdBufBindVtxBuffers(cmd, 0, extents.data(), bufferCount);
+                    mDrawState.VtxExtents.NoteAllBound(extents.data(), bufferCount);
                 }
                 DkDepthStencilState picaDepth;
                 dkDepthStencilStateDefaults(&picaDepth);
-                picaDepth.depthTestEnable = depthTestEnable;
-                picaDepth.depthWriteEnable = draw.DepthWriteEnabled;
-                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthCompare);
+                picaDepth.depthTestEnable = depthStencilPlan.DepthTestEnable;
+                picaDepth.depthWriteEnable = depthStencilPlan.DepthWriteEnable;
+                picaDepth.depthCompareOp = static_cast<DkCompareOp>(depthStencilPlan.DkDepthCompareOp);
                 picaDepth.stencilTestEnable = draw.Stencil.Enabled;
                 if (draw.Stencil.Enabled) {
                     const auto fail = static_cast<DkStencilOp>(DekoStencilOp(draw.Stencil.Fail));
@@ -3482,7 +3543,7 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
             mDrawState.AlphaRefValid = true;
         }
         dkCmdBufBindColorState(cmd, &colorState);
-        mDrawState.AlphaCompareOp = ropAlpha.DkAlphaCompareOp;
+        mDrawState.ColorStateKey = Deko3d::PackPicaColorStateKey(true, merger.LogicOp, ropAlpha.DkAlphaCompareOp);
     }
     issueDraw();
     mDevice.NoteRenderTargetWrite();
@@ -4207,6 +4268,21 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDisplayTransfer(const GfxNativePicaDisplay
     return true;
 }
 
+// Emits a planned post-FX barrier. Only DkBarrier_Full drains ROP, so the
+// dirty-target trackers that arm the pre-submit / pre-L2 WFI guards are
+// cleared only then (a lean DkBarrier_Fragments barrier leaves them set).
+template <typename Device>
+static void EmitPicaPostBarrier(Device& device, DkCmdBuf cmd, const Deko3d::PicaPostFxBarrierPlan& plan) {
+    if (plan.EmitPreWfi) {
+        dkCmdBufBarrier(cmd, DkBarrier_Full, 0U);
+    }
+    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(plan.Mode), plan.Flags);
+    if (Deko3d::PicaPostBarrierDrainsRop(plan)) {
+        device.ClearRenderTargetDirty();
+        device.ClearCompressedTargetDirty();
+    }
+}
+
 bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScanoutUvParams& sourceUv,
                                             PicaBloomPlan* planOut, bool sourceHwCompressed, bool applyGrade,
                                             bool sourceIsMsaa) {
@@ -4283,11 +4359,13 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
     // down: source -> [0]; blur U: [0] -> [1]; blur V: [1] -> [2].
     const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
     const uint32_t inputs[3] = {sourceSlot, images.Slot[0], images.Slot[1]};
-    const Deko3d::PicaPostFxBarrierPlan betweenPasses = Deko3d::PlanPicaPostFxBarrier(false, false);
+    // Bloom images are never CBC-compressed and bind no depth/stencil, so the
+    // between-pass plan depends only on config/deko3d_lean_barriers.
+    const Deko3d::PicaPostFxBarrierPlan betweenPasses =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
     for (int pass = 0; pass < 3; ++pass) {
         if (pass > 0) {
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
         }
         const DkImageView* colors[] = {&images.View[outputs[pass]]};
         dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
@@ -4308,8 +4386,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         // Pass 3: [2] -> Wide[0] (wide H-blur + 2x downsample)
         // Pass 4: Wide[0] -> Wide[1] (wide V-blur)
         // Pass 5: Wide[1] -> [2] (ConstAlpha RGB composite preserving [2].a local luma)
-        // All GPU-only ROP->TEX barriers use PlanPicaPostFxBarrier(false, false)
-        // = DkBarrier_Full + DkInvalidateFlags_Image (never L2Cache).
+        // All GPU-only ROP->TEX barriers use PlanPicaPostColorChainBarrier:
+        // DkBarrier_Full + DkInvalidateFlags_Image by default (never L2Cache).
         const DkShader* blurShaders[] = {mScanoutVertex, mScanoutBloomBlurFragment};
         const DkScissor wideScissor = {0, 0, plan.WideWidth, plan.WideHeight};
         dkCmdBufSetScissors(cmd, 0, &wideScissor, 1);
@@ -4317,8 +4395,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
         const uint32_t wideInputs[2] = {images.Slot[2], images.WideSlot[0]};
         for (int wp = 0; wp < 2; ++wp) {
             const int pass = 3 + wp;
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
             const DkImageView* wideColors[] = {&images.WideView[wp]};
             dkCmdBufBindRenderTargets(cmd, wideColors, 1, nullptr);
             UnbindPicaGeometryShaderIfActive(cmd);
@@ -4332,8 +4409,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaBloom(uint32_t sourceSlot, const PicaScano
             mDevice.NoteRenderTargetWrite();
         }
         // Pass 5: hardware ROP blend Wide[1].rgb into Bloom[2].rgb by ConstAlpha = bloomWide.
-        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-        mDevice.ClearRenderTargetDirty();
+        EmitPicaPostBarrier(mDevice, cmd, betweenPasses);
         dkCmdBufSetScissors(cmd, 0, &whole, 1);
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
         DkColorState wideColorState;
@@ -4991,12 +5067,9 @@ bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& dep
         dkCmdBufClearDepthStencil(cmd, true, depth.PendingMsaaClearDepth, depth.PendingMsaaClearStencilMask,
                                   depth.PendingMsaaClearStencil);
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
-        dkCmdBufBarrier(cmd, DkBarrier_Full,
-                        DkInvalidateFlags_Image |
-                            (mDevice.ZcullEnabled() ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U));
+        // Z24S8 depth clear (CBC-eligible) + Zcull invalidate: always DkBarrier_Full.
+        EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaDepthResolveBarrier(mDevice.ZcullEnabled()));
         mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
-        mDevice.ClearRenderTargetDirty();
-        mDevice.ClearCompressedTargetDirty();
         depth.Pending1xClear = false;
         depth.DepthClearValid = false;
         const bool swizzleSet = mDrawState.ViewportSwizzleSet;
@@ -5063,12 +5136,9 @@ bool GfxRenderingAPIDeko3d::ResolvePicaDepthMsaaForSampling(PicaDepthTarget& dep
     dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
 
     // GPU-only ROP -> TEX barrier so subsequent Depth AO / casfar passes see resolved 1x depth.
-    dkCmdBufBarrier(cmd, DkBarrier_Full,
-                    DkInvalidateFlags_Image |
-                        (mDevice.ZcullEnabled() ? static_cast<uint32_t>(DkInvalidateFlags_Zcull) : 0U));
+    // Z24S8 depth write (CBC-eligible) + Zcull invalidate: always DkBarrier_Full.
+    EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaDepthResolveBarrier(mDevice.ZcullEnabled()));
     mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/true);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
     depth.Pending1xClear = false;
     depth.DepthClearValid = false;
 
@@ -5184,9 +5254,9 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         mDevice.NoteCompressedTargetWrite();
     }
 
-    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    // Pass 1 cleared and wrote the S8 stencil plane that Pass 2 early-rejects
+    // against, so this barrier always stays the strict DkBarrier_Full + Image.
+    EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaPostStencilWaveBarrier(mLeanBarriers, smaa.HwCompressed));
 
     // Pass 2: analytical subpixel trapezoid blend weights with 2-texel linear
     // edge search + early-stencil rejection (smaa.Edges [linear] -> smaa.Weights).
@@ -5210,9 +5280,11 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
     mZcullTracker.OnDepthResolveOrExternalWrite(/*alreadyInvalidatedByBarrier=*/false);
 
     if (!fuseWithPost) {
-        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-        mDevice.ClearRenderTargetDirty();
-        mDevice.ClearCompressedTargetDirty();
+        // Pass 2 only tested stencil (Keep ops) and wrote smaa.Weights; Pass 3
+        // samples it and renders target.FxaaAlt.
+        EmitPicaPostBarrier(
+            mDevice, cmd,
+            Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed || target.HwCompressed));
 
         // Pass 3 (standalone fallback when post pass is off): directional
         // neighborhood blending (target.Color + smaa.Weights -> target.FxaaAlt).
@@ -5230,9 +5302,8 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaa(PicaTarget& target, const PicaScanout
         }
 
         if (Deko3d::ShouldEmitSmaaTrailingBarrier(false, postPassFollows)) {
-            dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
-            mDevice.ClearRenderTargetDirty();
-            mDevice.ClearCompressedTargetDirty();
+            // No post-FX pass follows: the next reader is unknown, keep DkBarrier_Full.
+            EmitPicaPostBarrier(mDevice, cmd, Deko3d::PlanPicaPostTrailingBarrier());
         }
 
         std::swap(target.Memory, target.FxaaAltMemory);
@@ -5370,7 +5441,14 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
         static_cast<uint32_t>(smaaClearRect.Width), static_cast<uint32_t>(smaaClearRect.Height)};
     const DkScissor bloomScissor = {0, 0, plan.Width, plan.Height};
     const auto& outputs = Deko3d::kPicaBloomPassOutputIndices;
-    const Deko3d::PicaPostFxBarrierPlan betweenPasses = Deko3d::PlanPicaPostFxBarrier(false, false);
+    // Wave 1 writes the S8 stencil (always strict); wave 2 writes smaa.Weights
+    // (strict when CBC-compressed); later waves touch uncompressed bloom images only.
+    const Deko3d::PicaPostFxBarrierPlan afterStencilWave =
+        Deko3d::PlanPicaPostStencilWaveBarrier(mLeanBarriers, smaa.HwCompressed);
+    const Deko3d::PicaPostFxBarrierPlan afterWeightsWave =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, smaa.HwCompressed);
+    const Deko3d::PicaPostFxBarrierPlan betweenBloomPasses =
+        Deko3d::PlanPicaPostColorChainBarrier(mLeanBarriers, /*anyTargetHwCompressed=*/false);
 
     // Barrier 1 wave: SMAA Pass 1 (target.Color -> smaa.Edges + stencil=1) + Bloom Pass 0
     // (target.Color -> bloom[0]). Both read target.Color with zero dependency.
@@ -5409,9 +5487,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
 
     // Barrier 2 wave: SMAA Pass 2 (smaa.Edges -> smaa.Weights) + Bloom Pass 1
     // (bloom[0] -> bloom[1]). Independent inputs and outputs.
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    EmitPicaPostBarrier(mDevice, cmd, afterStencilWave);
 
     ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(contentW), static_cast<float>(contentH));
     const DkImageView* weightsRt[] = {&smaa.WeightsView};
@@ -5447,9 +5523,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
     mDevice.NoteRenderTargetWrite();
 
     // Barrier 3 wave: Bloom Pass 2 (bloom[1] -> bloom[2]).
-    dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-    mDevice.ClearRenderTargetDirty();
-    mDevice.ClearCompressedTargetDirty();
+    EmitPicaPostBarrier(mDevice, cmd, afterWeightsWave);
 
     const DkImageView* bloom2Rt[] = {&images.View[outputs[2]]};
     dkCmdBufBindRenderTargets(cmd, bloom2Rt, 1, nullptr);
@@ -5465,8 +5539,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
         const uint32_t wideInputs[2] = {images.Slot[2], images.WideSlot[0]};
         for (int wp = 0; wp < 2; ++wp) {
             const uint32_t pass = static_cast<uint32_t>(3 + wp);
-            dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-            mDevice.ClearRenderTargetDirty();
+            EmitPicaPostBarrier(mDevice, cmd, betweenBloomPasses);
             const DkImageView* wideColors[] = {&images.WideView[wp]};
             dkCmdBufBindRenderTargets(cmd, wideColors, 1, nullptr);
             UnbindPicaGeometryShaderIfActive(cmd);
@@ -5477,8 +5550,7 @@ bool GfxRenderingAPIDeko3d::RenderPicaSmaaAndBloomInterleaved(PicaTarget& target
             dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
             mDevice.NoteRenderTargetWrite();
         }
-        dkCmdBufBarrier(cmd, static_cast<DkBarrier>(betweenPasses.Mode), betweenPasses.Flags);
-        mDevice.ClearRenderTargetDirty();
+        EmitPicaPostBarrier(mDevice, cmd, betweenBloomPasses);
         dkCmdBufSetScissors(cmd, 0, &bloomScissor, 1);
         ApplyDkViewport(cmd, 0.0F, 0.0F, static_cast<float>(plan.Width), static_cast<float>(plan.Height));
         DkColorState wideColorState;

@@ -547,7 +547,8 @@ class CtrSingleScreenComposer final : public Sm3dlPicaPacketSink {
             return true;
         }
         if (mUpperScene == CtrSingleScreenScene::Unknown && mResultTransitionFromCourse) {
-            return texW == 32U && texH == 256U;
+            return (texW == 32U && texH == 256U) ||
+                   (mUpperPanelScale.IntroCounter < 0.999F && mUpperCurtain.Active);
         }
         if (mUpperPanelScale.TitleLogo < 0.999F &&
             (mUpperScene == CtrSingleScreenScene::Title ||

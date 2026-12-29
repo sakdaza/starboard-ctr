@@ -189,6 +189,51 @@ constexpr uint32_t kPerWarpScratchBytes = 16U << 10;
     return scratch;
 }
 
+// The stage (Vertex=0, Fragment=1) encoded in a DKSH's first program header,
+// or nothing if malformed or an unsupported stage.
+[[nodiscard]] inline std::optional<ShaderStage> DkshProgramStage(std::span<const uint8_t> dksh) noexcept {
+    if (!DkshLayoutValid(dksh)) {
+        return std::nullopt;
+    }
+    uint32_t programsOffset = 0U;
+    uint32_t programType = 0xFFFFFFFFU;
+    std::memcpy(&programsOffset, dksh.data() + 16U, sizeof(programsOffset));
+    std::memcpy(&programType, dksh.data() + programsOffset, sizeof(programType));
+    if (programType == 0U) {
+        return ShaderStage::Vertex;
+    }
+    if (programType == 1U) {
+        return ShaderStage::Fragment;
+    }
+    return std::nullopt;
+}
+
+// Parses a loose compiled stage filename ("<16 lowercase/uppercase hex>.dksh")
+// into its 64-bit shader key without locale or errno overhead.
+[[nodiscard]] inline bool ParseCompiledStageFileKey(std::string_view fileName, uint64_t& outKey) noexcept {
+    outKey = 0U;
+    if (fileName.size() != 21U || fileName.substr(16U) != ".dksh") {
+        return false;
+    }
+    uint64_t key = 0U;
+    for (size_t i = 0U; i < 16U; ++i) {
+        const char c = fileName[i];
+        uint64_t nibble = 0U;
+        if (c >= '0' && c <= '9') {
+            nibble = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            nibble = static_cast<uint64_t>(10 + (c - 'a'));
+        } else if (c >= 'A' && c <= 'F') {
+            nibble = static_cast<uint64_t>(10 + (c - 'A'));
+        } else {
+            return false;
+        }
+        key = (key << 4U) | nibble;
+    }
+    outKey = key;
+    return true;
+}
+
 struct ShaderPackEntry {
     uint64_t Key = 0;
     uint32_t Offset = 0;
@@ -274,10 +319,216 @@ class ShaderPackIndex {
         return mEntries.size();
     }
 
+    [[nodiscard]] size_t ByteSize() const noexcept {
+        return mBytes.size();
+    }
+
+    [[nodiscard]] const std::vector<ShaderPackEntry>& Entries() const noexcept {
+        return mEntries;
+    }
+
+    [[nodiscard]] std::span<const uint8_t> BlobAt(size_t index) const noexcept {
+        if (index >= mEntries.size()) {
+            return {};
+        }
+        const ShaderPackEntry& entry = mEntries[index];
+        return {mBytes.data() + entry.Offset, entry.Size};
+    }
+
+    void Clear() noexcept {
+        mBytes.clear();
+        mEntries.clear();
+    }
+
   private:
     std::vector<uint8_t> mBytes;
     std::vector<ShaderPackEntry> mEntries;
 };
+
+// Companion DKP1 pack storing console-compiled stages (shadercache/deko3d-compiled.pack)
+// so previously compiled stages load sequentially into RAM at boot (< 5 ms) instead
+// of incurring synchronous per-file microSD stalls before background preload finishes.
+inline constexpr size_t kCompiledShaderPackMaxBytes = 24U << 20;
+inline constexpr size_t kCompiledShaderPackMaxCompactPerShutdown = 512U;
+
+struct CompiledPackLooseBlob {
+    uint64_t Key = 0U;
+    std::vector<uint8_t> Dksh;
+};
+
+struct CompiledPackBuildStats {
+    size_t KeptFromExisting = 0U;
+    size_t AddedFromLoose = 0U;
+    size_t SkippedInBasePack = 0U;
+    size_t SkippedDuplicate = 0U;
+    size_t SkippedInvalid = 0U;
+    size_t SkippedBudget = 0U;
+    size_t TotalEntries = 0U;
+    size_t TotalBytes = 0U;
+};
+
+// Merges valid entries from `existingCompiledPack` and `looseBlobs` (excluding
+// keys already covered by `basePack`, deduplicating by key, validating DKSH
+// layout / stage / scratch <= kPerWarpScratchBytes, and capping total serialized
+// size at `maxBytes`) into a sorted DKP1 binary buffer `outPackBytes`.
+// `outCompactedLooseKeys` receives ONLY loose keys confirmed present in the
+// resulting pack (either newly added or already retained from `existingCompiledPack`)
+// so callers never unlink a loose file that was rejected or over budget.
+[[nodiscard]] inline bool BuildCompiledShaderPackBytes(
+    const ShaderPackIndex& basePack,
+    const ShaderPackIndex& existingCompiledPack,
+    const std::vector<CompiledPackLooseBlob>& looseBlobs,
+    std::vector<uint8_t>& outPackBytes,
+    std::vector<uint64_t>* outCompactedLooseKeys = nullptr,
+    CompiledPackBuildStats* outStats = nullptr,
+    size_t maxBytes = kCompiledShaderPackMaxBytes) {
+    outPackBytes.clear();
+    if (outCompactedLooseKeys != nullptr) {
+        outCompactedLooseKeys->clear();
+    }
+    CompiledPackBuildStats stats{};
+
+    constexpr size_t kHeaderBytes = 16U;
+    constexpr size_t kEntryBytes = sizeof(ShaderPackEntry);
+    if (maxBytes < kHeaderBytes + kEntryBytes) {
+        if (outStats != nullptr) {
+            *outStats = stats;
+        }
+        return false;
+    }
+
+    struct SelectedBlob {
+        uint64_t Key = 0U;
+        ShaderStage Stage = ShaderStage::Vertex;
+        std::span<const uint8_t> Data;
+    };
+
+    std::vector<SelectedBlob> selected;
+    selected.reserve(existingCompiledPack.Count() + looseBlobs.size());
+    std::unordered_map<uint64_t, ShaderStage> selectedKeys;
+    selectedKeys.reserve(existingCompiledPack.Count() + looseBlobs.size());
+
+    size_t totalBytes = kHeaderBytes;
+    const auto canFit = [&](size_t blobSize) noexcept -> bool {
+        if (blobSize == 0U || blobSize > UINT32_MAX) {
+            return false;
+        }
+        const size_t needed = kEntryBytes + blobSize;
+        return needed <= maxBytes && totalBytes <= maxBytes - needed;
+    };
+
+    // 1. Retain valid existing compiled-pack entries not already in basePack.
+    const auto& existingEntries = existingCompiledPack.Entries();
+    for (size_t i = 0U; i < existingEntries.size(); ++i) {
+        const ShaderPackEntry& entry = existingEntries[i];
+        if (!basePack.Find(entry.Key).empty()) {
+            ++stats.SkippedInBasePack;
+            continue;
+        }
+        const std::span<const uint8_t> blob = existingCompiledPack.BlobAt(i);
+        const auto stage = DkshProgramStage(blob);
+        const auto scratch = DkshPerWarpScratchBytes(blob);
+        if (!stage.has_value() || static_cast<uint32_t>(*stage) != entry.Stage ||
+            !scratch.has_value() || *scratch > kPerWarpScratchBytes) {
+            ++stats.SkippedInvalid;
+            continue;
+        }
+        if (selectedKeys.find(entry.Key) != selectedKeys.end()) {
+            ++stats.SkippedDuplicate;
+            continue;
+        }
+        if (!canFit(blob.size())) {
+            ++stats.SkippedBudget;
+            continue;
+        }
+        selectedKeys.emplace(entry.Key, *stage);
+        selected.push_back(SelectedBlob{entry.Key, *stage, blob});
+        totalBytes += kEntryBytes + blob.size();
+        ++stats.KeptFromExisting;
+    }
+
+    // 2. Append valid loose compiled/*.dksh blobs not already in basePack.
+    for (const CompiledPackLooseBlob& item : looseBlobs) {
+        if (!basePack.Find(item.Key).empty()) {
+            ++stats.SkippedInBasePack;
+            continue;
+        }
+        const std::span<const uint8_t> blob(item.Dksh.data(), item.Dksh.size());
+        const auto stage = DkshProgramStage(blob);
+        const auto scratch = DkshPerWarpScratchBytes(blob);
+        if (!stage.has_value() || !scratch.has_value() || *scratch > kPerWarpScratchBytes) {
+            ++stats.SkippedInvalid;
+            continue;
+        }
+        const auto existingIt = selectedKeys.find(item.Key);
+        if (existingIt != selectedKeys.end()) {
+            ++stats.SkippedDuplicate;
+            if (existingIt->second == *stage && outCompactedLooseKeys != nullptr) {
+                outCompactedLooseKeys->push_back(item.Key);
+            }
+            continue;
+        }
+        if (!canFit(blob.size())) {
+            ++stats.SkippedBudget;
+            continue;
+        }
+        selectedKeys.emplace(item.Key, *stage);
+        selected.push_back(SelectedBlob{item.Key, *stage, blob});
+        totalBytes += kEntryBytes + blob.size();
+        ++stats.AddedFromLoose;
+        if (outCompactedLooseKeys != nullptr) {
+            outCompactedLooseKeys->push_back(item.Key);
+        }
+    }
+
+    if (selected.empty()) {
+        if (outStats != nullptr) {
+            *outStats = stats;
+        }
+        return true;
+    }
+
+    std::sort(selected.begin(), selected.end(),
+              [](const SelectedBlob& a, const SelectedBlob& b) noexcept { return a.Key < b.Key; });
+
+    const size_t tableEnd = kHeaderBytes + selected.size() * kEntryBytes;
+    if (totalBytes > UINT32_MAX || tableEnd > totalBytes) {
+        if (outStats != nullptr) {
+            *outStats = stats;
+        }
+        return false;
+    }
+
+    outPackBytes.resize(totalBytes);
+    const uint32_t header[4] = {
+        kShaderPackMagic,
+        kShaderPackVersion,
+        static_cast<uint32_t>(selected.size()),
+        0U,
+    };
+    std::memcpy(outPackBytes.data(), header, sizeof(header));
+
+    size_t blobOffset = tableEnd;
+    for (size_t i = 0U; i < selected.size(); ++i) {
+        const SelectedBlob& item = selected[i];
+        ShaderPackEntry diskEntry{};
+        diskEntry.Key = item.Key;
+        diskEntry.Offset = static_cast<uint32_t>(blobOffset);
+        diskEntry.Size = static_cast<uint32_t>(item.Data.size());
+        diskEntry.Stage = static_cast<uint32_t>(item.Stage);
+        diskEntry.Reserved = 0U;
+        std::memcpy(outPackBytes.data() + kHeaderBytes + i * kEntryBytes, &diskEntry, sizeof(diskEntry));
+        std::memcpy(outPackBytes.data() + blobOffset, item.Data.data(), item.Data.size());
+        blobOffset += item.Data.size();
+    }
+
+    stats.TotalEntries = selected.size();
+    stats.TotalBytes = outPackBytes.size();
+    if (outStats != nullptr) {
+        *outStats = stats;
+    }
+    return true;
+}
 
 // Persistent mapping from canonical PICA shader identity (stage, hash, length)
 // to translated GLSL 4.3 DKSH key + trimmed uniform byte size. On warm Switch

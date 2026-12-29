@@ -6600,3 +6600,327 @@ TEST_F(Sm3dlAzaharTexturePackTest, EagerTexCachePrecleanRunsAtStartupWithoutEnco
         rt.Shutdown();
     }
 }
+
+TEST_F(Sm3dlAzaharTexturePackTest, OverlayCacheRaisedTransientBudgetSupportsLargeAndManySmallUiIcons) {
+    using namespace Sm3dl::Renderer;
+
+    EXPECT_EQ(kAzaharOverlayCacheMaxSingleBytes, 8ULL << 20);
+    EXPECT_EQ(kAzaharOverlayCacheBudgetBytes, 64ULL << 20);
+
+    const auto packDir = Root / "overlay_raised_budget_pack";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"OverlayRaisedBudget","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const auto makeSolidRgba = [](uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4U);
+        for (size_t i = 0U; i < px.size(); i += 4U) {
+            px[i + 0U] = r;
+            px[i + 1U] = g;
+            px[i + 2U] = b;
+            px[i + 3U] = a;
+        }
+        return px;
+    };
+
+    // 1. Single 1024x1024 HD icon for a 64x64 native texture (~5.33 MiB with 3 mips):
+    //    previously exceeded the 2 MiB single-entry cap; now caches cleanly under 8 MiB cap.
+    std::vector<uint8_t> bigIconNative(64U * 64U * 4U, 0xA5U);
+    const uint64_t bigIconHash = ComputeAzaharTextureHash({64U, 64U, 0U, 0U, bigIconNative, {}}, true);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, bigIconHash, 0U, 0U),
+                          1024U, 1024U, makeSolidRgba(1024U, 1024U, 210U, 80U, 40U, 255U));
+
+    // 2. 16 distinct 512x512 HD icons (~1.31 MiB each -> ~21 MiB total > old 16 MiB cap):
+    //    ALL 16 plus the 1024x1024 icon (~26 MiB total) must stay hot until retired.
+    constexpr size_t kIconCount = 16U;
+    std::vector<std::vector<uint8_t>> iconNatives(kIconCount);
+    std::vector<uint64_t> iconHashes(kIconCount);
+    const auto hd512 = makeSolidRgba(512U, 512U, 60U, 170U, 220U, 255U);
+    for (size_t i = 0U; i < kIconCount; ++i) {
+        iconNatives[i].assign(64U * 64U * 4U, static_cast<uint8_t>(0x10U + i));
+        iconHashes[i] = ComputeAzaharTextureHash({64U, 64U, 0U, 0U, iconNatives[i], {}}, true);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, iconHashes[i], 0U, 0U),
+                              512U, 512U, hd512);
+    }
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    AzaharTextureRequest bigReq{64U, 64U, 0U, 0U, bigIconNative, {}};
+    bigReq.UiTexture = true;
+    bigReq.CacheForRenderer = true;
+    const auto bigOverlay = rt.ResolveOverlayRgba8(bigReq);
+    ASSERT_NE(bigOverlay, nullptr);
+    EXPECT_EQ(bigOverlay->Width, 1024U);
+    EXPECT_EQ(bigOverlay->Height, 1024U);
+
+    for (size_t i = 0U; i < kIconCount; ++i) {
+        AzaharTextureRequest req{64U, 64U, 0U, 0U, iconNatives[i], {}};
+        req.UiTexture = true;
+        req.CacheForRenderer = true;
+        const auto rep = rt.ResolveOverlayRgba8(req);
+        ASSERT_NE(rep, nullptr);
+        EXPECT_EQ(rep->Width, 512U);
+    }
+
+    EXPECT_EQ(rt.Snapshot().LoadedTextures, kIconCount + 1U);
+
+    // Every cached icon (including the 1024x1024 entry and the last 512x512 icon)
+    // must hit ResolveOrQueue synchronously at SyncWaitMs=0 with zero pending loads.
+    AzaharTextureRequest bigDrawReq{64U, 64U, 0U, 0U, bigIconNative, {}};
+    bigDrawReq.UiTexture = true;
+    bigDrawReq.SyncWaitMs = 0U;
+    const auto bigHit = rt.ResolveOrQueue(bigDrawReq);
+    EXPECT_EQ(bigHit.State, AzaharTextureResolveState::Ready);
+    EXPECT_EQ(bigHit.Replacement, bigOverlay);
+    rt.RetireReplacement(bigHit.NativeHash, bigHit.Replacement);
+
+    for (size_t i = 0U; i < kIconCount; ++i) {
+        AzaharTextureRequest drawReq{64U, 64U, 0U, 0U, iconNatives[i], {}};
+        drawReq.UiTexture = true;
+        drawReq.SyncWaitMs = 0U;
+        const auto hit = rt.ResolveOrQueue(drawReq);
+        EXPECT_EQ(hit.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(hit.Replacement, nullptr);
+        EXPECT_EQ(hit.NativeHash, iconHashes[i]);
+        rt.RetireReplacement(hit.NativeHash, hit.Replacement);
+    }
+
+    EXPECT_EQ(rt.Snapshot().PendingLoads, 0U);
+    EXPECT_EQ(rt.Snapshot().LoadedTextures, 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, SmallUiDemandLoadsJumpToUrgentFrontAndPromoteAheadOfWorldQueue) {
+    using namespace Sm3dl::Renderer;
+
+    const auto packDir = Root / "urgent_small_ui_pack";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"UrgentSmallUi","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const std::vector<uint8_t> hd32(32U * 32U * 4U, 0xCCU);
+    constexpr size_t kWorldCount = 8U;
+    std::vector<std::vector<uint8_t>> worldNatives(kWorldCount);
+    std::vector<uint64_t> worldHashes(kWorldCount);
+    for (size_t i = 0U; i < kWorldCount; ++i) {
+        worldNatives[i].assign(16U * 16U * 4U, static_cast<uint8_t>(0x30U + i));
+        worldHashes[i] = AzaharCityHash64(worldNatives[i]);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(16U, 16U, worldHashes[i], 0U, 0U),
+                              32U, 32U, hd32);
+    }
+
+    const std::vector<uint8_t> uiIconNative(64U * 64U * 4U, 0xE1U);
+    const uint64_t uiIconHash = AzaharCityHash64(uiIconNative);
+    WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(64U, 64U, uiIconHash, 0U, 0U),
+                          128U, 128U, std::vector<uint8_t>(128U * 128U * 4U, 0xEEU));
+
+    AzaharTexturePackRuntime rt;
+    rt.SetProactivePrewarmBudgetBytesForTest(0U);
+    rt.Configure({
+        .LoadCustomTextures = true,
+        .GenerateMipmaps = true,
+        .CompactFormats = false,
+        .UserDirectory = Root,
+        .LoadDirectory = packDir,
+    });
+    rt.WaitForPendingLoads();
+
+    for (size_t i = 0U; i < kWorldCount; ++i) {
+        (void)rt.ResolveOrQueue({
+            .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = worldNatives[i], .PrioritizeFront = (i >= 4U), .UiTexture = false, .SyncWaitMs = 0U,
+        });
+    }
+    // Small 64x64 UI icon arrives even with PrioritizeFront=false and must jump to urgent front.
+    (void)rt.ResolveOrQueue({
+        .Width = 64U, .Height = 64U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = uiIconNative, .PrioritizeFront = false, .UiTexture = true, .SyncWaitMs = 0U,
+    });
+    // Promoting an already-queued normal entry as a small UI texture upgrades it cleanly.
+    (void)rt.ResolveOrQueue({
+        .Width = 16U, .Height = 16U, .NativeFormat = 0U, .MipLevel = 0U,
+        .NativeBytes = worldNatives[0], .PrioritizeFront = false, .UiTexture = true, .SyncWaitMs = 0U,
+    });
+    rt.WaitForPendingLoads();
+
+    const auto uiRes = rt.PollQueued(uiIconHash);
+    ASSERT_EQ(uiRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(uiRes.Replacement, nullptr);
+    EXPECT_TRUE(uiRes.Replacement->UiTexture);
+    EXPECT_EQ(uiRes.Replacement->Format, AzaharTexturePixelFormat::Rgba8);
+    EXPECT_EQ(uiRes.Replacement->MipLevelCount(), 3U);
+
+    const auto promotedRes = rt.PollQueued(worldHashes[0]);
+    ASSERT_EQ(promotedRes.State, AzaharTextureResolveState::Ready);
+    ASSERT_NE(promotedRes.Replacement, nullptr);
+    EXPECT_TRUE(promotedRes.Replacement->UiTexture);
+    EXPECT_EQ(rt.PendingLoadsCount(), 0U);
+}
+
+TEST_F(Sm3dlAzaharTexturePackTest, GameplayLearnedUiPrewarmPersistsImmediatelyAndPrewarmsNonBlockingOnFlatPack) {
+    using namespace Sm3dl::Renderer;
+
+    // Flat pack (zero UI/HUD/icon subfolders): proactive path matching sees 0 files.
+    const auto packDir = Root / "flat_gameplay_ui_prewarm_pack";
+    const auto manifestPath = Root / "flat_gameplay_ui_prewarm.txt";
+    std::filesystem::create_directories(packDir);
+    WriteTextFile(packDir / "pack.json",
+                  R"({"name":"FlatGameplayUiPack","options":{"use_new_hash":true,"flip_png_files":true}})");
+
+    const auto makeTex = [&](uint8_t fill) {
+        std::vector<uint8_t> native(32U * 32U * 4U, fill);
+        const uint64_t hash = AzaharCityHash64(native);
+        WriteAzaharTexturePng(packDir / MakeAzaharTextureFilename(32U, 32U, hash, 0U, 0U),
+                              64U, 64U, std::vector<uint8_t>(64U * 64U * 4U, fill));
+        return std::pair<std::vector<uint8_t>, uint64_t>{std::move(native), hash};
+    };
+
+    const auto [titleUiNative, titleUiHash] = makeTex(0x21U);
+    const auto [hudIcon1Native, hudIcon1Hash] = makeTex(0x42U);
+    const auto [hudIcon2Native, hudIcon2Hash] = makeTex(0x63U);
+    const auto [worldNative, worldHash] = makeTex(0x84U);
+
+    const auto readManifestLineFor = [&](uint64_t hash) -> std::string {
+        std::ostringstream wantHex;
+        wantHex << std::hex << std::nouppercase << std::setw(16) << std::setfill('0') << hash;
+        std::ifstream in(manifestPath);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.find(wantHex.str()) != std::string::npos) {
+                return line;
+            }
+        }
+        return {};
+    };
+
+    // Session 1: observe title UI during boot menu (PreferSyncUiPackDecode=true),
+    // then transition into gameplay (PreferSyncUiPackDecode=false) and observe two
+    // newly equipped HUD icons + one world texture. Both HUD icons must persist to
+    // pack_boot_prewarm.txt immediately as ui=2 WITHOUT requiring Shutdown().
+    {
+        AzaharTexturePackRuntime rt1;
+        rt1.SetProactivePrewarmBudgetBytesForTest(0U);
+        rt1.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = false,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt1.WaitForPendingLoads();
+
+        rt1.SetPreferSyncUiPackDecode(true);
+        ASSERT_NE(rt1.ResolveAndMaybeDump({
+                      .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+                      .NativeBytes = titleUiNative, .UiTexture = true,
+                  }),
+                  nullptr);
+
+        // Enter gameplay -> flushes titleUiHash as ui=1.
+        rt1.SetPreferSyncUiPackDecode(false);
+        rt1.WaitForPendingLoads();
+
+        // Mid-gameplay: observe 2 new HUD icons + 1 world texture + re-observe titleUiHash.
+        ASSERT_NE(rt1.ResolveAndMaybeDump({
+                      .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+                      .NativeBytes = hudIcon1Native, .UiTexture = true,
+                  }),
+                  nullptr);
+        ASSERT_NE(rt1.ResolveAndMaybeDump({
+                      .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+                      .NativeBytes = hudIcon2Native, .UiTexture = true,
+                  }),
+                  nullptr);
+        ASSERT_NE(rt1.ResolveAndMaybeDump({
+                      .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+                      .NativeBytes = worldNative, .UiTexture = false,
+                  }),
+                  nullptr);
+        // Re-observing titleUiHash during gameplay must NEVER demote it from ui=1 to ui=2.
+        ASSERT_NE(rt1.ResolveAndMaybeDump({
+                      .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+                      .NativeBytes = titleUiNative, .UiTexture = true,
+                  }),
+                  nullptr);
+        rt1.WaitForPendingLoads();
+
+        // Wait briefly for the async worker manifest write BEFORE Shutdown() (simulates HOME->Close safety).
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (!readManifestLineFor(hudIcon2Hash).empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        const std::string titleLine = readManifestLineFor(titleUiHash);
+        const std::string hud1Line = readManifestLineFor(hudIcon1Hash);
+        const std::string hud2Line = readManifestLineFor(hudIcon2Hash);
+        const std::string worldLine = readManifestLineFor(worldHash);
+        EXPECT_TRUE(titleLine.ends_with(" 1") || titleLine.ends_with(" 1\r")) << titleLine;
+        EXPECT_TRUE(hud1Line.ends_with(" 2") || hud1Line.ends_with(" 2\r")) << hud1Line;
+        EXPECT_TRUE(hud2Line.ends_with(" 2") || hud2Line.ends_with(" 2\r")) << hud2Line;
+        EXPECT_TRUE(worldLine.empty());
+        rt1.Shutdown();
+    }
+
+    // Session 2: fresh runtime on the same flat pack must block ONLY on titleUiHash
+    // (total == 1, NOT 3!), while predecoding both learned gameplay HUD icons quietly
+    // in Tier-0 proactive background prewarm so first live bind resolves Ready in 0 ms.
+    {
+        AzaharTexturePackRuntime rt2;
+        rt2.Configure({
+            .LoadCustomTextures = true,
+            .GenerateMipmaps = true,
+            .CompactFormats = false,
+            .UserDirectory = Root,
+            .LoadDirectory = packDir,
+            .PrewarmCachePath = manifestPath,
+        });
+        rt2.WaitForPendingLoads();
+        uint32_t done = 0U;
+        uint32_t total = 0U;
+        EXPECT_FALSE(rt2.BootPrewarmProgress(done, total));
+        EXPECT_EQ(total, 1U);
+        EXPECT_EQ(done, 1U);
+
+        rt2.WaitForProactivePrewarm();
+        EXPECT_EQ(rt2.ProactivePrewarmLoadedCount(), 2U);
+        EXPECT_TRUE(rt2.IsBootPrewarmHash(titleUiHash));
+        EXPECT_TRUE(rt2.IsBootPrewarmHash(hudIcon1Hash));
+        EXPECT_TRUE(rt2.IsBootPrewarmHash(hudIcon2Hash));
+
+        const auto hit1 = rt2.ResolveOrQueue({
+            .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = hudIcon1Native, .UiTexture = true, .SyncWaitMs = 0U,
+        });
+        const auto hit2 = rt2.ResolveOrQueue({
+            .Width = 32U, .Height = 32U, .NativeFormat = 0U, .MipLevel = 0U,
+            .NativeBytes = hudIcon2Native, .UiTexture = true, .SyncWaitMs = 0U,
+        });
+        ASSERT_EQ(hit1.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(hit1.Replacement, nullptr);
+        EXPECT_TRUE(hit1.Replacement->UiTexture);
+        EXPECT_EQ(hit1.Replacement->Format, AzaharTexturePixelFormat::Rgba8);
+        ASSERT_EQ(hit2.State, AzaharTextureResolveState::Ready);
+        ASSERT_NE(hit2.Replacement, nullptr);
+        EXPECT_TRUE(hit2.Replacement->UiTexture);
+        EXPECT_EQ(hit2.Replacement->Format, AzaharTexturePixelFormat::Rgba8);
+        EXPECT_EQ(rt2.PendingLoadsCount(), 0U);
+
+        rt2.Shutdown();
+        const std::string titleAfter = readManifestLineFor(titleUiHash);
+        const std::string hud1After = readManifestLineFor(hudIcon1Hash);
+        EXPECT_TRUE(titleAfter.ends_with(" 1") || titleAfter.ends_with(" 1\r")) << titleAfter;
+        EXPECT_TRUE(hud1After.ends_with(" 2") || hud1After.ends_with(" 2\r")) << hud1After;
+    }
+}

@@ -3688,7 +3688,7 @@ struct BootPrewarmEntry {
     bool operator==(const BootPrewarmEntry&) const = default;
 };
 
-constexpr size_t kMaxBootPrewarmEntries = 160U;
+constexpr size_t kMaxBootPrewarmEntries = 320U;
 
 std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::path& path) noexcept {
     std::vector<BootPrewarmEntry> entries;
@@ -3713,18 +3713,25 @@ std::vector<BootPrewarmEntry> ReadBootPrewarmManifest(const std::filesystem::pat
             unsigned height = 0U;
             unsigned fmt = 0xFFU;
             unsigned ui = 0U;
-            // Optional 6th field (UI texture class); older manifests have 5.
+            // Optional 6th field (UI texture class):
+            //   0 = non-UI (3D/world),
+            //   1 = critical blocking UI (title/menu/file-select),
+            //   2 = non-blocking background gameplay UI (HUD/item icons).
+            // Older manifests omit the 6th field (default 0).
             if (std::sscanf(line.c_str(), "%llx %u %u %u %u %u",
                             reinterpret_cast<unsigned long long*>(&hash),
                             &useNew, &width, &height, &fmt, &ui) >= 5 &&
                 hash != 0U && seen.insert(hash).second) {
+                const bool isUi = (ui != 0U);
+                const bool isBlocking = (ui == 1U);
                 entries.push_back({
                     hash,
                     useNew != 0U,
                     static_cast<uint16_t>(std::min<unsigned>(width, 65535U)),
                     static_cast<uint16_t>(std::min<unsigned>(height, 65535U)),
                     static_cast<uint8_t>(std::min<unsigned>(fmt, 255U)),
-                    ui != 0U,
+                    isUi,
+                    isBlocking,
                 });
             }
         }
@@ -3754,13 +3761,14 @@ void WriteBootPrewarmManifest(const std::filesystem::path& path,
             out << "v1\n";
             char buf[96];
             for (const BootPrewarmEntry& e : entries) {
+                const unsigned uiClass = e.UiTexture ? (e.Blocking ? 1U : 2U) : 0U;
                 const int n = std::snprintf(buf, sizeof(buf), "%016llx %u %u %u %u %u\n",
                                             static_cast<unsigned long long>(e.Hash),
                                             e.UseNewHash ? 1U : 0U,
                                             static_cast<unsigned>(e.Width),
                                             static_cast<unsigned>(e.Height),
                                             static_cast<unsigned>(e.NativeFormat),
-                                            e.UiTexture ? 1U : 0U);
+                                            uiClass);
                 if (n > 0) {
                     out.write(buf, n);
                 }
@@ -4690,6 +4698,7 @@ class AzaharTexturePackRuntime::Impl {
                 mObservedBootPrewarm.clear();
                 mSavedBootPrewarm.clear();
                 mBootPrewarmQueued = false;
+                mGameplayUiLearnedPhaseAtomic.store(false, std::memory_order_release);
                 RebuildBootPrewarmHashSetLocked();
             }
             InvalidateScanLocked();
@@ -5384,19 +5393,39 @@ class AzaharTexturePackRuntime::Impl {
         const uint64_t lookupHash = chosen.LookupHash;
         const IndexedTexture& chosenTexture = *chosen.Indexed;
         const bool preferSyncActive = mPreferSyncUiDecodeAtomic.load(std::memory_order_acquire);
+        const bool gameplayUiPhase =
+            !preferSyncActive && mGameplayUiLearnedPhaseAtomic.load(std::memory_order_acquire);
+        const bool observedBlockingUi = request.UiTexture && !gameplayUiPhase;
         const bool recordForBootPrewarm = request.UiTexture || preferSyncActive;
         if (!mPrewarmCachePath.empty()) {
             if (recordForBootPrewarm) {
                 bool alreadySeen = false;
+                bool learnedGameplayUiChanged = false;
                 for (BootPrewarmEntry& existing : mObservedBootPrewarm) {
                     if (existing.Hash == lookupHash) {
                         alreadySeen = true;
+                        const bool prevUi = existing.UiTexture;
+                        const bool prevBlocking = existing.Blocking;
                         // Never sticky-OR stale ui=1 onto non-alpha-atlas 3D
                         // world textures; keep exact UiTexture when observed.
                         if (IsAlphaAtlasNativeFormat(request.NativeFormat)) {
                             existing.UiTexture = existing.UiTexture || request.UiTexture;
                         } else {
                             existing.UiTexture = request.UiTexture;
+                        }
+                        if (existing.UiTexture) {
+                            // Keep gameplay-learned non-blocking UI (ui=2) non-blocking unless
+                            // actually observed during a blocking Title/Menu phase (preferSyncActive);
+                            // newly upgraded non-UI -> UI entries preserve legacy ui=1 when outside gameplay.
+                            const bool promoteBlocking =
+                                prevUi ? preferSyncActive : observedBlockingUi;
+                            existing.Blocking = existing.Blocking || promoteBlocking;
+                        } else {
+                            existing.Blocking = false;
+                        }
+                        if (gameplayUiPhase && request.UiTexture &&
+                            (existing.UiTexture != prevUi || existing.Blocking != prevBlocking)) {
+                            learnedGameplayUiChanged = true;
                         }
                         break;
                     }
@@ -5409,18 +5438,35 @@ class AzaharTexturePackRuntime::Impl {
                         request.Height,
                         request.NativeFormat,
                         request.UiTexture,
+                        observedBlockingUi,
                     };
+                    bool inserted = false;
                     if (mObservedBootPrewarm.size() < kMaxBootPrewarmEntries) {
                         mObservedBootPrewarm.push_back(entry);
+                        inserted = true;
                     } else {
                         // Preserve learned Title/File Select/UI textures by evicting
                         // the last non-UI entry if the manifest cap is already full.
                         for (auto it = mObservedBootPrewarm.rbegin(); it != mObservedBootPrewarm.rend(); ++it) {
                             if (!it->UiTexture) {
                                 *it = entry;
+                                inserted = true;
                                 break;
                             }
                         }
+                    }
+                    if (inserted && gameplayUiPhase && request.UiTexture) {
+                        learnedGameplayUiChanged = true;
+                    }
+                }
+                if (learnedGameplayUiChanged) {
+                    MergeBootPrewarmUnionLocked(mSavedBootPrewarm);
+                    if (mObservedBootPrewarm != mSavedBootPrewarm) {
+                        mPendingPrewarmWrite = mObservedBootPrewarm;
+                        mSavedBootPrewarm = mObservedBootPrewarm;
+                        mPrewarmWriteRequested = true;
+                        RebuildBootPrewarmHashSetLocked();
+                        mWorkAvailable.notify_all();
                     }
                 }
             } else if (!request.UiTexture && !IsAlphaAtlasNativeFormat(request.NativeFormat)) {
@@ -5429,6 +5475,7 @@ class AzaharTexturePackRuntime::Impl {
                 for (BootPrewarmEntry& existing : mObservedBootPrewarm) {
                     if (existing.Hash == lookupHash) {
                         existing.UiTexture = false;
+                        existing.Blocking = false;
                         break;
                     }
                 }
@@ -5456,6 +5503,11 @@ class AzaharTexturePackRuntime::Impl {
             (request.UiTexture && !cached->second->UiTexture) ||
             worldNeedsUpgradeFromUi ||
             IsReplacementColorTransformStale(*cached->second);
+        const bool urgentSmallUi =
+            request.UiTexture &&
+            request.Width > 0U && request.Height > 0U &&
+            request.Width <= kAzaharOverlayCacheMaxNativeDim &&
+            request.Height <= kAzaharOverlayCacheMaxNativeDim;
         if (cachedStale &&
             !mFailedLoadHashes.contains(lookupHash) && !mPendingLoadGenerations.contains(lookupHash)) {
             mPendingLoadGenerations.emplace(lookupHash, PendingLoadInfo{mGeneration, chosenUseNewHash});
@@ -5483,7 +5535,9 @@ class AzaharTexturePackRuntime::Impl {
             job.SourceId = sourceId;
             job.Texture = chosenTexture;
             job.Texture.UseNewHash = chosenUseNewHash;
-            if (request.PrioritizeFront) {
+            if (urgentSmallUi) {
+                mLoadJobs.PushUrgentFront(std::move(job));
+            } else if (request.PrioritizeFront) {
                 mLoadJobs.PushPriority(std::move(job));
             } else {
                 mLoadJobs.PushNormal(std::move(job));
@@ -5529,7 +5583,11 @@ class AzaharTexturePackRuntime::Impl {
                     return true;
                 });
             }
-            if (request.PrioritizeFront) {
+            if (urgentSmallUi) {
+                (void)mLoadJobs.PromoteFront([&](const LoadJob& queued) noexcept {
+                    return queued.Hash == lookupHash && queued.Generation == mGeneration;
+                });
+            } else if (request.PrioritizeFront) {
                 (void)mLoadJobs.PromoteToPriority([&](const LoadJob& queued) noexcept {
                     return queued.Hash == lookupHash && queued.Generation == mGeneration;
                 });
@@ -5927,6 +5985,7 @@ class AzaharTexturePackRuntime::Impl {
         return mLoadedTexturesAtomic.load(std::memory_order_acquire);
     }
     void SetPreferSyncUiPackDecode(bool enabled) noexcept {
+        mGameplayUiLearnedPhaseAtomic.store(!enabled, std::memory_order_release);
         const bool prev = mPreferSyncUiDecodeAtomic.exchange(enabled, std::memory_order_acq_rel);
         if (prev && !enabled) {
             std::scoped_lock lock(mMutex);
@@ -6412,10 +6471,12 @@ class AzaharTexturePackRuntime::Impl {
                                 enqueueEntry(e, true);
                             }
                         }
-                        // 1b. Matched persisted manifest UI textures next (guaranteed
-                        //     never crowded out by non-UI seeds).
+                        // 1b. Matched persisted manifest critical UI textures next (guaranteed
+                        //     never crowded out by non-UI seeds). Non-blocking gameplay-learned
+                        //     UI entries (ui=2, Blocking=false) skip blockingItems and decode
+                        //     in EnqueueProactivePrewarmLocked Tier 0 without bloating boot.
                         for (const BootPrewarmEntry& e : prewarmEntries) {
-                            if (e.UiTexture) {
+                            if (e.UiTexture && e.Blocking) {
                                 enqueueEntry(e, true);
                             }
                         }
@@ -7138,15 +7199,15 @@ class AzaharTexturePackRuntime::Impl {
                                       : (uint64_t{512U} * 512U);
             candidates.push_back({hash, &tex, useNewHash, uiTexture, w, h, fmt, tier, area});
         };
-        // Tier 0: Learned UiTexture=true entries from persisted manifest beyond blocking cap.
+        // Tier 0: Learned UiTexture=true entries from persisted manifest (both
+        // non-blocking gameplay HUD/item icons and any overflow beyond blocking cap).
         for (const BootPrewarmEntry& e : manifestEntries) {
             if (!e.UiTexture || e.Hash == 0U) continue;
-            const auto& table = e.UseNewHash ? mModernIndex : mLegacyIndex;
-            if (const auto it = table.find(e.Hash); it != table.end()) {
-                addCandidate(e.Hash, it->second, e.UseNewHash, true,
-                             e.Width != 0U ? e.Width : it->second.NativeWidth,
-                             e.Height != 0U ? e.Height : it->second.NativeHeight,
-                             e.NativeFormat != 0xFFU ? e.NativeFormat : it->second.NativeFormat, 0U);
+            if (const IndexedTexture* foundTex = FindIndexedBootPrewarmTextureLocked(e)) {
+                addCandidate(e.Hash, *foundTex, e.UseNewHash, true,
+                             e.Width != 0U ? e.Width : foundTex->NativeWidth,
+                             e.Height != 0U ? e.Height : foundTex->NativeHeight,
+                             e.NativeFormat != 0xFFU ? e.NativeFormat : foundTex->NativeFormat, 0U);
             }
         }
         // Tier 1 only: explicit UI/HUD/menu/font/icon/title/file-select paths.
@@ -7362,8 +7423,10 @@ class AzaharTexturePackRuntime::Impl {
                     e.NativeFormat != 0xFFU ? e.NativeFormat : existing.NativeFormat;
                 if (preferObservedUi && !IsAlphaAtlasNativeFormat(effectiveFmt)) {
                     existing.UiTexture = e.UiTexture;
+                    existing.Blocking = e.UiTexture && (existing.Blocking || e.Blocking);
                 } else {
                     existing.UiTexture = existing.UiTexture || e.UiTexture;
+                    existing.Blocking = existing.UiTexture && (existing.Blocking || e.Blocking);
                 }
                 if (existing.Width == 0U) existing.Width = e.Width;
                 if (existing.Height == 0U) existing.Height = e.Height;
@@ -7916,6 +7979,7 @@ class AzaharTexturePackRuntime::Impl {
     std::atomic<bool> mHasPendingDemandLoadsAtomic{false};
     std::atomic<uint32_t> mPendingLoadsCountAtomic{0U};
     std::atomic<bool> mPreferSyncUiDecodeAtomic{false};
+    std::atomic<bool> mGameplayUiLearnedPhaseAtomic{false};
     std::atomic<bool> mSceneTransitionSyncAtomic{false};
     std::atomic<bool> mSceneTransitionBlockingWaitAtomic{false};
     std::atomic<bool> mSceneTransitionUploadBoostAtomic{false};

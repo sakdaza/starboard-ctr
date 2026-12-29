@@ -9222,6 +9222,275 @@ int main() {
                   "Wave 24B-6: subsequent Prepare strictly advances TemporalHistoryEpoch");
         }
 
+        // DP3-only normal-matrix col-3 skip: non-uniformly scaled models far from
+        // world origin store View * [M^-1 * M^-T | -M^-1 * t] in c3..c5, which
+        // the shader only reads via DP3 (ignoring .w). Rotating by 2-4 deg swings
+        // c3..c5[:,3] by 230-470u/step and creates >12,000u spread between copies.
+        // PairGroupByPlace, MeasurePairMove, and Quiet must skip DP3-only rows so
+        // real DP4 transforms (c25..c27) pair and blend smoothly, while rigid DP4
+        // view-space shadow volumes on c3..c5 still pair and detect jumps normally.
+        {
+            using Rows3 = std::array<std::array<float, 4>, 3>;
+            constexpr uint32_t kOpDp3 = 0x01U;
+            constexpr uint32_t kOpMova = 0x12U;
+            const auto enc = [](uint32_t op, uint32_t dst, uint32_t idx, uint32_t src1, uint32_t src2,
+                                uint32_t desc) -> uint32_t {
+                return (op << 26U) | ((dst & 0x1FU) << 21U) | ((idx & 0x3U) << 19U) |
+                       ((src1 & 0x7FU) << 12U) | ((src2 & 0x1FU) << 7U) | (desc & 0x7FU);
+            };
+            const auto mul3x4 = [](const Rows3& a, const Rows3& b) -> Rows3 {
+                Rows3 out{};
+                for (size_t r = 0U; r < 3U; ++r) {
+                    for (size_t c = 0U; c < 4U; ++c) {
+                        float v = (c == 3U) ? a[r][3] : 0.0F;
+                        for (size_t k = 0U; k < 3U; ++k) v += a[r][k] * b[k][c];
+                        out[r][c] = v;
+                    }
+                }
+                return out;
+            };
+            const auto makeWorld = [](float tx, float ty, float tz, float yawDeg, float sy) -> Rows3 {
+                const float rad = yawDeg * (3.14159265F / 180.0F);
+                const float c = std::cos(rad);
+                const float s = std::sin(rad);
+                return Rows3{{{c, 0.0F, s, tx},
+                              {0.0F, sy, 0.0F, ty},
+                              {-s, 0.0F, c, tz}}};
+            };
+            const auto calcNonUniformNormMtx = [&](const Rows3& view, const Rows3& world) -> Rows3 {
+                // Models NW4C CalcNormMtx non-uniform path:
+                // invW = MTX34Inverse(world) (preserves col3 = -M^-1 * t),
+                // trInvW = Transpose3x3(invW) (col3 = 0),
+                // normMtx = view * (invW * trInvW).
+                const float a00 = world[0][0], a01 = world[0][1], a02 = world[0][2];
+                const float a10 = world[1][0], a11 = world[1][1], a12 = world[1][2];
+                const float a20 = world[2][0], a21 = world[2][1], a22 = world[2][2];
+                const float det = a00 * (a11 * a22 - a12 * a21) -
+                                  a01 * (a10 * a22 - a12 * a20) +
+                                  a02 * (a10 * a21 - a11 * a20);
+                const float invDet = 1.0F / det;
+                Rows3 invW{};
+                invW[0][0] = (a11 * a22 - a12 * a21) * invDet;
+                invW[0][1] = -(a01 * a22 - a02 * a21) * invDet;
+                invW[0][2] = (a01 * a12 - a02 * a11) * invDet;
+                invW[1][0] = -(a10 * a22 - a12 * a20) * invDet;
+                invW[1][1] = (a00 * a22 - a02 * a20) * invDet;
+                invW[1][2] = -(a00 * a12 - a02 * a10) * invDet;
+                invW[2][0] = (a10 * a21 - a11 * a20) * invDet;
+                invW[2][1] = -(a00 * a21 - a01 * a20) * invDet;
+                invW[2][2] = (a00 * a11 - a01 * a10) * invDet;
+                for (size_t r = 0U; r < 3U; ++r) {
+                    invW[r][3] = -(invW[r][0] * world[0][3] +
+                                   invW[r][1] * world[1][3] +
+                                   invW[r][2] * world[2][3]);
+                }
+                Rows3 trInvW{};
+                for (size_t r = 0U; r < 3U; ++r) {
+                    for (size_t c = 0U; c < 3U; ++c) trInvW[r][c] = invW[c][r];
+                    trInvW[r][3] = 0.0F;
+                }
+                return mul3x4(view, mul3x4(invW, trInvW));
+            };
+            const Rows3 kView{{{1.0F, 0.0F, 0.0F, 3500.0F},
+                               {0.0F, 0.8F, 0.6F, -5000.0F},
+                               {0.0F, -0.6F, 0.8F, -4000.0F}}};
+            const Rows3 kIdentity{{{1.0F, 0.0F, 0.0F, 0.0F},
+                                   {0.0F, 1.0F, 0.0F, 0.0F},
+                                   {0.0F, 0.0F, 1.0F, 0.0F}}};
+
+            auto skinnedNormProg = makeTexProgram({
+                enc(kOpMova, 0U, 0U, 7U, 0U, 0U),
+                enc(kOpDp4, 16U, 1U, 32U + 25U, 0U, 1U),
+                enc(kOpDp4, 16U, 1U, 32U + 26U, 0U, 2U),
+                enc(kOpDp4, 16U, 1U, 32U + 27U, 0U, 3U),
+                enc(kOpDp4, 17U, 0U, 32U + 0U, 16U, 1U),
+                enc(kOpDp4, 17U, 0U, 32U + 1U, 16U, 2U),
+                enc(kOpDp4, 17U, 0U, 32U + 2U, 16U, 3U),
+                enc(kOpDp3, 18U, 0U, 32U + 3U, 1U, 1U),
+                enc(kOpDp3, 18U, 0U, 32U + 4U, 1U, 2U),
+                enc(kOpDp3, 18U, 0U, 32U + 5U, 1U, 3U),
+                enc(kOpDp4, 19U, 0U, 32U + 0x5AU, 17U, 1U),
+                enc(kOpDp4, 19U, 0U, 32U + 0x5BU, 17U, 2U),
+                enc(kOpDp4, 19U, 0U, 32U + 0x5CU, 17U, 3U),
+                enc(kOpDp4, 0U, 0U, 32U + 0x56U, 19U, 1U),
+                enc(kOpDp4, 0U, 0U, 32U + 0x57U, 19U, 2U),
+                enc(kOpDp4, 0U, 0U, 32U + 0x58U, 19U, 3U),
+                enc(kOpDp4, 0U, 0U, 32U + 0x59U, 19U, 4U),
+                kOpEnd << 26U,
+            }, 0x28A01001ULL);
+            skinnedNormProg->UsesAddressRegister = true;
+            skinnedNormProg->UsesViewRows = true;
+
+            const auto makeSkinnedStencilDraw = [&](uint64_t subId, const Rows3& world, const Rows3& view) {
+                Sm3dlPicaVulkanDrawPlan plan;
+                plan.SubmissionId = subId;
+                plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                plan.VertexShader.StateKey = 0x28A20001ULL;
+                plan.FragmentShader.StateKey = 0x28A20002ULL;
+                plan.VertexShader.TemporalProgram = skinnedNormProg;
+                plan.State.Framebuffer.ColorPhysicalAddress = kTopAddr;
+                plan.State.Framebuffer.DepthPhysicalAddress = kTopAddr + 0x100000U;
+                plan.State.Framebuffer.Width = 240U;
+                plan.State.Framebuffer.Height = 400U;
+                plan.State.Viewport.HalfWidth = 120.0F;
+                plan.State.Viewport.HalfHeight = 200.0F;
+                plan.State.Viewport.DepthRange = 1.0F;
+                plan.State.OutputMerger.Stencil.Enabled = true;
+                plan.State.OutputMerger.Stencil.WriteMask = 0xFFU;
+                plan.State.OutputMerger.Stencil.DepthFail = Sm3dlPicaStencilAction::IncrementWrap;
+                plan.State.VertexInput.AttributeCount = 4U;
+                plan.VertexCount = 326U;
+                auto& f = plan.VertexShader.Uniforms.Floats;
+                const Rows3 normMtx = calcNonUniformNormMtx(view, world);
+                for (size_t r = 0U; r < 3U; ++r) {
+                    f[0U + r] = kIdentity[r];
+                    f[3U + r] = normMtx[r];
+                    f[25U + r] = world[r];
+                    f[0x5AU + r] = view[r];
+                }
+                f[0x56U] = {0.0F, 2.4F, 0.0F, 0.0F};
+                f[0x57U] = {-1.4F, 0.0F, 0.0F, 0.0F};
+                f[0x58U] = {0.0F, 0.0F, -1.001F, -10.0F};
+                f[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                return plan;
+            };
+
+            // (a) Two identical skinned non-uniform-scale stencil draws turning 4 deg/step
+            //     far from origin (c3..c5 col3 swings >470u, spread >12,000u).
+            {
+                Sm3dlPicaVisualFrame f0, f1, f2;
+                f0.Sequence = 28100U; f1.Sequence = 28101U; f2.Sequence = 28102U;
+                f0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                f1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                f2.TopTransfer.InputPhysicalAddress = kTopAddr;
+                f0.Draws.push_back(makeSkinnedStencilDraw(1U, makeWorld(-3350.0F, 2100.0F, 5900.0F, 20.0F, 0.4F), kView));
+                f0.Draws.push_back(makeSkinnedStencilDraw(2U, makeWorld(-3750.0F, 2100.0F, 6500.0F, 140.0F, 0.4F), kView));
+                f1.Draws.push_back(makeSkinnedStencilDraw(3U, makeWorld(-3342.0F, 2100.0F, 5904.0F, 24.0F, 0.4F), kView));
+                f1.Draws.push_back(makeSkinnedStencilDraw(4U, makeWorld(-3756.0F, 2100.0F, 6508.0F, 144.0F, 0.4F), kView));
+                f2.Draws.push_back(makeSkinnedStencilDraw(5U, makeWorld(-3334.0F, 2100.0F, 5908.0F, 28.0F, 0.4F), kView));
+                f2.Draws.push_back(makeSkinnedStencilDraw(6U, makeWorld(-3762.0F, 2100.0F, 6516.0F, 148.0F, 0.4F), kView));
+
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sMid;
+                Check(tr.Prepare(f0, f1), "DP3-only NormMtx (a): warmup 2-instance transition prepares");
+                Check(tr.Prepare(f1, f2) && tr.Sample(f1, f2, 0.5F, sMid),
+                      "DP3-only NormMtx (a): turning 2-instance transition prepares and samples");
+                Check(tr.PreviousIndexOf(0U) == 0 && tr.PreviousIndexOf(1U) == 1,
+                      "DP3-only NormMtx (a): both non-uniform-scale turning instances pair cleanly via c25..c27");
+                Check(sMid.Draws.size() == 2U &&
+                          sMid.Draws[0].VertexUniforms.has_value() &&
+                          sMid.Draws[1].VertexUniforms.has_value() &&
+                          Near(sMid.Draws[0].VertexUniforms->Floats[25U][3], -3338.0F, 1.0F) &&
+                          Near(sMid.Draws[1].VertexUniforms->Floats[25U][3], -3759.0F, 1.0F),
+                      "DP3-only NormMtx (a): both turning instances blend c25..c27 at alpha=0.5 without jump snap");
+            }
+
+            // (b) Single solo non-uniform-scale skinned draw at (12550, 12400, 2600) turning
+            //     2 deg/step (c3..c5 col3 swings ~447u > kPlaceMaxThreshold).
+            {
+                Sm3dlPicaVisualFrame s0, s1, s2;
+                s0.Sequence = 28110U; s1.Sequence = 28111U; s2.Sequence = 28112U;
+                s0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                s1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                s2.TopTransfer.InputPhysicalAddress = kTopAddr;
+                s0.Draws.push_back(makeSkinnedStencilDraw(11U, makeWorld(12550.0F, 12400.0F, 2600.0F, 30.0F, 0.4F), kView));
+                s1.Draws.push_back(makeSkinnedStencilDraw(12U, makeWorld(12560.0F, 12400.0F, 2600.0F, 30.0F, 0.4F), kView));
+                s2.Draws.push_back(makeSkinnedStencilDraw(13U, makeWorld(12570.0F, 12400.0F, 2600.0F, 32.0F, 0.4F), kView));
+
+                Sm3dlPicaPreparedVisualTransition tr;
+                Sm3dlPicaVisualFrameViewSample sMid;
+                Check(tr.Prepare(s0, s1), "DP3-only NormMtx (b): solo warmup transition prepares");
+                Check(tr.Prepare(s1, s2) && tr.Sample(s1, s2, 0.5F, sMid),
+                      "DP3-only NormMtx (b): solo turning transition prepares and samples");
+                Check(tr.PreviousIndexOf(0U) == 0 &&
+                          sMid.Draws.size() == 1U &&
+                          sMid.Draws[0].VertexUniforms.has_value() &&
+                          Near(sMid.Draws[0].VertexUniforms->Floats[25U][3], 12565.0F, 1.0F),
+                      "DP3-only NormMtx (b): solo turning draw ignores DP3-only c3..c5 col3 swing and blends smoothly");
+            }
+
+            // (c) Positive guard: rigid view-space shadow volumes whose shader reads c3..c5
+            //     via DP4 (never c25+) still pair by c3..c5 across order swaps and still
+            //     detect genuine teleports on c3..c5.
+            {
+                auto dp4C3C5Prog = makeTexProgram({
+                    enc(kOpDp4, 16U, 0U, 32U + 3U, 0U, 1U),
+                    enc(kOpDp4, 16U, 0U, 32U + 4U, 0U, 2U),
+                    enc(kOpDp4, 16U, 0U, 32U + 5U, 0U, 3U),
+                    enc(kOpDp4, 0U, 0U, 32U + 0x56U, 16U, 1U),
+                    enc(kOpDp4, 0U, 0U, 32U + 0x57U, 16U, 2U),
+                    enc(kOpDp4, 0U, 0U, 32U + 0x58U, 16U, 3U),
+                    enc(kOpDp4, 0U, 0U, 32U + 0x59U, 16U, 4U),
+                    kOpEnd << 26U,
+                }, 0x28A01002ULL);
+                const auto makeRigidShadow = [&](uint64_t subId, float tx, float ty, float tz) {
+                    Sm3dlPicaVulkanDrawPlan plan;
+                    plan.SubmissionId = subId;
+                    plan.CompositionDomain = Sm3dlPicaCompositionDomain::Scene;
+                    plan.Composition.Layer = Sm3dlPicaCompositionLayer::OpaqueWorld;
+                    plan.VertexShader.StateKey = 0x28A20003ULL;
+                    plan.FragmentShader.StateKey = 0x28A20004ULL;
+                    plan.VertexShader.TemporalProgram = dp4C3C5Prog;
+                    plan.State.Framebuffer.ColorPhysicalAddress = kTopAddr;
+                    plan.State.Framebuffer.DepthPhysicalAddress = kTopAddr + 0x100000U;
+                    plan.State.Framebuffer.Width = 240U;
+                    plan.State.Framebuffer.Height = 400U;
+                    plan.State.Viewport.HalfWidth = 120.0F;
+                    plan.State.Viewport.HalfHeight = 200.0F;
+                    plan.State.Viewport.DepthRange = 1.0F;
+                    plan.State.OutputMerger.Stencil.Enabled = true;
+                    plan.State.OutputMerger.Stencil.WriteMask = 0xFFU;
+                    plan.State.OutputMerger.Stencil.DepthFail = Sm3dlPicaStencilAction::IncrementWrap;
+                    plan.VertexCount = 36U;
+                    auto& f = plan.VertexShader.Uniforms.Floats;
+                    const Rows3 vm = mul3x4(kView, makeWorld(tx, ty, tz, 0.0F, 1.0F));
+                    for (size_t r = 0U; r < 3U; ++r) {
+                        f[3U + r] = vm[r];
+                        f[0x5AU + r] = kView[r];
+                    }
+                    f[0x56U] = {0.0F, 2.4F, 0.0F, 0.0F};
+                    f[0x57U] = {-1.4F, 0.0F, 0.0F, 0.0F};
+                    f[0x58U] = {0.0F, 0.0F, -1.001F, -10.0F};
+                    f[0x59U] = {0.0F, 0.0F, -1.0F, 0.0F};
+                    return plan;
+                };
+
+                Sm3dlPicaVisualFrame r0, r1;
+                r0.Sequence = 28120U; r1.Sequence = 28121U;
+                r0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                r1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                r0.Draws.push_back(makeRigidShadow(21U, 100.0F, 0.0F, 0.0F));
+                r0.Draws.push_back(makeRigidShadow(22U, 300.0F, 0.0F, 0.0F));
+                r1.Draws.push_back(makeRigidShadow(23U, 308.0F, 0.0F, 0.0F));
+                r1.Draws.push_back(makeRigidShadow(24U, 106.0F, 0.0F, 0.0F));
+                Sm3dlPicaPreparedVisualTransition trSwap;
+                Check(trSwap.Prepare(r0, r1), "DP3-only NormMtx (c): DP4 c3..c5 swapped shadows prepare");
+                Check(trSwap.PreviousIndexOf(0U) == 1 && trSwap.PreviousIndexOf(1U) == 0,
+                      "DP3-only NormMtx (c): rigid DP4 c3..c5 shadow volumes still re-pair cleanly");
+
+                // Real 400u teleport on DP4 c3..c5 must still be flagged as a jump (snapped to cur).
+                Sm3dlPicaVisualFrame j0, j1, j2;
+                j0.Sequence = 28130U; j1.Sequence = 28131U; j2.Sequence = 28132U;
+                j0.TopTransfer.InputPhysicalAddress = kTopAddr;
+                j1.TopTransfer.InputPhysicalAddress = kTopAddr;
+                j2.TopTransfer.InputPhysicalAddress = kTopAddr;
+                j0.Draws.push_back(makeRigidShadow(31U, 100.0F, 0.0F, 0.0F));
+                j1.Draws.push_back(makeRigidShadow(32U, 104.0F, 0.0F, 0.0F));
+                j2.Draws.push_back(makeRigidShadow(33U, 520.0F, 0.0F, 0.0F));
+                Sm3dlPicaPreparedVisualTransition trJump;
+                Sm3dlPicaVisualFrameViewSample sJump;
+                Check(trJump.Prepare(j0, j1) && trJump.Prepare(j1, j2) && trJump.Sample(j1, j2, 0.5F, sJump),
+                      "DP3-only NormMtx (c): DP4 c3..c5 teleport transition prepares and samples");
+                const float curC3X = j2.Draws[0].VertexShader.Uniforms.Floats[3U][3];
+                const float sampledC3X = sJump.Draws[0].VertexUniforms.has_value()
+                                             ? sJump.Draws[0].VertexUniforms->Floats[3U][3]
+                                             : curC3X;
+                Check(Near(sampledC3X, curC3X, 1.0e-2F),
+                      "DP3-only NormMtx (c): genuine DP4 c3..c5 teleport still triggers jump snap");
+            }
+        }
+
         SetSm3dlPicaVisualCarryCameraRowsOverride(-1);
         SetSm3dlPicaVisualCarryParticlesOverride(-1);
         SetSm3dlPicaVisualRigidMatrixBlendOverride(-1);

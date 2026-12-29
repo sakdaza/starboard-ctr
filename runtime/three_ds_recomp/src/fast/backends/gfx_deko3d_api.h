@@ -483,6 +483,10 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     const DkShader* mPicaNormquatAlignGeometry = nullptr; // embedded normquat alignment GS
     uint8_t mNormquatGsMode = Deko3d::kDeko3dNormquatGsModeAuto; // config/deko3d_normquat_gs
     bool mCutoutPrepass = false; // config/deko3d_cutout_prepass (two-pass early-Z alpha cutouts; off by default)
+    // config/deko3d_index_base_reuse: indexed PICA draws above the bound index
+    // address use firstIndex instead of a new dkCmdBufBindIdxBuffer ("0": one
+    // bind per index address, for hardware A/B).
+    bool mIndexBaseReuse = true;
     // Tracks whether the GPU queue currently has a geometry shader bound.
     // Deko3D queue shader state persists across command list submissions, so
     // this MUST only be cleared when UnbindPicaGeometryShaderIfActive() emits
@@ -542,12 +546,14 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         const DkShader* FragmentShader = nullptr;
         const DkShader* GeometryShader = nullptr;
         bool LastDrawUsedUber = false;
-        bool VertexUboValid = false;
-        DkGpuAddr VertexUboGpu = DK_GPU_ADDR_INVALID;
-        uint32_t VertexUboBytes = 0;
-        bool FragmentUboValid = false;
-        DkGpuAddr FragmentUboGpu = DK_GPU_ADDR_INVALID;
-        uint32_t FragmentUboBytes = 0;
+        // What dkCmdBufBindUniformBuffer last wrote for PICA draws (Wave C5):
+        // DkStage_Vertex slot 0 and DkStage_Fragment slot 4.
+        Deko3d::PicaUniformBindSlot VertexUbo{};
+        Deko3d::PicaUniformBindSlot FragmentUbo{};
+        // Stream addresses of the glyph-outline helper's constant parameter
+        // block and constant triangle (Wave C5), keyed by device frame.
+        Deko3d::PicaConstantStreamCache OutlineSolidParams{};
+        Deko3d::PicaConstantStreamCache OutlineSolidVerts{};
         bool TexturesValid = false;
         std::array<DkResHandle, 3> Textures{};
         DkResHandle LightingLut = 0;
@@ -557,12 +563,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         std::array<DkVtxAttribState, Deko3d::kPicaVertexAttributeCount> Attribs{};
         std::array<DkVtxBufferState, Deko3d::kPicaVertexAttributeCount> Buffers{};
         uint8_t ActiveBufferCount = 0;
+        // dkCmdBufBindVtxBuffers per slot (Wave C3): unchanged slots are not rebound.
+        Deko3d::PicaVertexExtentCache VtxExtents{};
         bool OutputMergerValid = false;
-        bool BlendEnable = false;
-        uint8_t AlphaCompareOp = 8U; // DkCompareOp_Always
+        uint32_t ColorStateKey = 0; // Deko3d::PackPicaColorStateKey of the bound DkColorState
         bool AlphaRefValid = false;
         float LastAlphaRef = 0.0F;
-        uint8_t LogicOp = 0;
         uint8_t ColorMask = 0;
         bool BlendStateValid = false;
         uint64_t BlendKey = 0;
@@ -580,14 +586,17 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
         float DepthBiasUnits = 0.0F;
         DkFace CullMode = DkFace_None;
         DkFrontFace FrontFace = DkFrontFace_CCW;
-        bool ViewportValid = false;
-        Deko3d::PicaViewportF Viewport{};
+        // What dkCmdBufSetViewports last wrote (Wave C4). ApplyDkViewport is the
+        // only writer and keeps it, for PICA draws and every other path alike.
+        Deko3d::PicaViewportEmitCache HwViewport{};
         bool ViewportSwizzleSet = false;
         bool ScissorValid = false;
         DkScissor Scissor{};
         bool IndexValid = false;
         DkIdxFormat IndexFormat = DkIdxFormat_Uint16;
-        DkGpuAddr IndexStream = DK_GPU_ADDR_INVALID;
+        // Address dkCmdBufBindIdxBuffer was given; draws above it reach their
+        // indices through firstIndex (Wave C4, Deko3d::PlanPicaIndexBind).
+        DkGpuAddr IndexBase = DK_GPU_ADDR_INVALID;
         bool MultisampleValid = false;
         uint8_t MultisampleSamples = 1U;
         bool MultisampleAlphaToCoverage = false;
@@ -688,6 +697,9 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // GPU while the rest is recorded (Deko3d::ParseEarlySubmitDraws), the
     // draws recorded since the last part, and the device frame they belong to.
     uint32_t mEarlySubmitDraws = 0;
+    // Steady-state early parts a frame may have (the line's second token,
+    // Deko3d::ParseEarlySubmitMaxParts): 2 lets heavy frames flush a second time.
+    uint32_t mEarlySubmitMaxParts = Deko3d::kEarlySubmitMaxPartsPerFrame;
     uint32_t mDrawsSincePart = 0;
     uint32_t mPartsSubmittedThisFrame = 0;
     uint32_t mDrawsThisFrame = 0;     // recorded draws of the frame mPartFrame
@@ -720,8 +732,12 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
     // hardware viewport clip rect garbage: black screen).
     void ApplyDkViewport(DkCmdBuf cmd, float x, float y, float width, float height,
                          float nearZ = 0.0F, float farZ = 1.0F) noexcept {
-        const DkViewport viewport = {x, y, width, height, nearZ, farZ};
-        dkCmdBufSetViewports(cmd, 0, &viewport, 1);
+        // Wave C4: a viewport that is already in place is not written again
+        // (mDrawState.HwViewport; mDrawState.Reset() forgets it).
+        if (mDrawState.HwViewport.ShouldEmit(x, y, width, height, nearZ, farZ)) {
+            const DkViewport viewport = {x, y, width, height, nearZ, farZ};
+            dkCmdBufSetViewports(cmd, 0, &viewport, 1);
+        }
         if (!mDrawState.ViewportSwizzleSet) {
             const DkViewportSwizzle swizzle = {DkSwizzle_PositiveX, Deko3d::ClipYSwizzleNegates(mFlipY)
                                                                         ? DkSwizzle_NegativeY
@@ -729,6 +745,17 @@ class GfxRenderingAPIDeko3d final : public GfxRenderingAPI, public Renderer3ds::
                                                DkSwizzle_PositiveZ, DkSwizzle_PositiveW};
             dkCmdBufSetViewportSwizzles(cmd, 0, &swizzle, 1);
             mDrawState.ViewportSwizzleSet = true;
+        }
+    }
+    // Vertex buffers of a PICA draw: binds only the slots whose address or size
+    // differs from what the slot already holds (Deko3d::PicaVertexExtentCache;
+    // mDrawState.Reset() forgets every slot).
+    void BindPicaVtxBuffersElided(DkCmdBuf cmd, const DkBufExtents* extents, uint32_t bufferCount) noexcept {
+        uint32_t dirty = mDrawState.VtxExtents.PlanRebindMask(extents, bufferCount);
+        mDrawState.VtxExtents.NoteBound(extents, dirty);
+        while (dirty != 0U) {
+            const Deko3d::PicaSlotRun run = Deko3d::TakePicaLowestSlotRun(dirty);
+            dkCmdBufBindVtxBuffers(cmd, run.First, extents + run.First, run.Count);
         }
     }
     bool mPicaLean = true;       // config/gl_lean (identical display copies skipped)

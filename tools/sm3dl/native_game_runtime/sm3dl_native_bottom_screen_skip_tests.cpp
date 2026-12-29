@@ -970,6 +970,364 @@ void TestDeadUpperSkipPrunesPostBounceEye2AndNonRawTransfers() {
         plan.SkipFill[3] == 1U);
 }
 
+void TestDeadUpperSkipSingleTargetTwoEpochMemoryFill() {
+  constexpr uint32_t kFbBytes = 240U * 400U * 4U;
+
+  std::vector<DeadUpperFill> fills = {
+      {10U, Range(kTopColor, kFbBytes)}, // [0] Pass 1 color clear -> DEAD
+      {10U, Range(kTopDepth, kFbBytes)}, // [1] Pass 1 depth clear -> DEAD
+      {20U, Range(kTopColor, kFbBytes)}, // [2] Pass 2 color clear -> LIVE
+      {20U, Range(kTopDepth, kFbBytes)}, // [3] Pass 2 depth clear -> LIVE
+  };
+
+  auto makeDraw = [&](uint64_t sub, bool readsDepth) {
+    DeadUpperDraw d{};
+    d.SubmissionId = sub;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kTopColor, kFbBytes);
+    d.Depth = Range(kTopDepth, kFbBytes);
+    d.ReadsDepth = readsDepth;
+    d.WritesDepth = true;
+    return d;
+  };
+  std::vector<DeadUpperDraw> draws = {
+      makeDraw(10U, true), // [0] Pass 1 -> DEAD
+      makeDraw(11U, true), // [1] Pass 1 -> DEAD
+      makeDraw(20U, true), // [2] Pass 2 -> LIVE
+      makeDraw(21U, true), // [3] Pass 2 -> LIVE
+  };
+
+  std::vector<DeadUpperTransfer> transfers;
+  {
+    DeadUpperTransfer top{};
+    top.CompletionId = 100U;
+    top.AfterDrawSubmissionId = 21U;
+    top.Input = Range(kTopColor, kFbBytes);
+    top.Output = Range(kTopDisplay, kFbBytes);
+    top.IsTop = true;
+    top.IsUpperLcd = true;
+    transfers.push_back(top);
+  }
+
+  DeadUpperSkipPlan plan;
+  PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+  CHECK(plan.Active);
+  CHECK(plan.SkippedDraws == 2U && plan.SkipDraw[0] == 1U &&
+        plan.SkipDraw[1] == 1U && plan.SkipDraw[2] == 0U &&
+        plan.SkipDraw[3] == 0U);
+  CHECK(plan.SkippedFills == 2U && plan.SkipFill[0] == 1U &&
+        plan.SkipFill[1] == 1U && plan.SkipFill[2] == 0U &&
+        plan.SkipFill[3] == 0U);
+  CHECK(plan.SkippedTransfers == 0U && plan.SkipTransfer[0] == 0U);
+}
+
+void TestDeadUpperSkipSingleTargetThreeEpochClearQuads() {
+  // Three merged passes with zero MemoryFills: each pass begins with a
+  // verified fullscreen color+depth clear quad and emits a bloom scratch copy
+  // into the same scratch address (overwritten by the next pass).
+  constexpr uint32_t kFbBytes = 240U * 400U * 4U;
+  constexpr uint32_t kBloomScratch = 0x185B8A00U;
+
+  auto makeClearQuad = [&](uint64_t sub) {
+    DeadUpperDraw d{};
+    d.SubmissionId = sub;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kTopColor, kFbBytes);
+    d.Depth = Range(kTopDepth, kFbBytes);
+    d.IsFullColorOverwrite = true;
+    d.IsFullDepthOverwrite = true;
+    d.ReadsDepth = false;
+    d.WritesDepth = true;
+    return d;
+  };
+  auto makeSceneDraw = [&](uint64_t sub) {
+    DeadUpperDraw d{};
+    d.SubmissionId = sub;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kTopColor, kFbBytes);
+    d.Depth = Range(kTopDepth, kFbBytes);
+    d.ReadsDepth = true;
+    d.WritesDepth = true;
+    return d;
+  };
+
+  std::vector<DeadUpperDraw> draws = {
+      makeClearQuad(10U), // [0] Pass 1 clear -> DEAD
+      makeSceneDraw(11U), // [1] Pass 1 scene -> DEAD
+      makeClearQuad(20U), // [2] Pass 2 clear -> DEAD
+      makeSceneDraw(21U), // [3] Pass 2 scene -> DEAD
+      makeClearQuad(30U), // [4] Pass 3 clear -> LIVE
+      makeSceneDraw(31U), // [5] Pass 3 scene -> LIVE
+  };
+
+  std::vector<DeadUpperTransfer> transfers;
+  auto addScratchCopy = [&](uint64_t cid, uint64_t afterSub) {
+    DeadUpperTransfer x{};
+    x.CompletionId = cid;
+    x.AfterDrawSubmissionId = afterSub;
+    x.Input = Range(kTopColor, kFbBytes);
+    x.Output = Range(kBloomScratch, 0x20000U);
+    x.IsRawCopy = true;
+    transfers.push_back(x);
+  };
+  addScratchCopy(10U, 11U); // [0] Pass 1 bloom copy -> overwritten, DEAD
+  addScratchCopy(20U, 21U); // [1] Pass 2 bloom copy -> overwritten, DEAD
+  addScratchCopy(30U, 31U); // [2] Pass 3 bloom copy -> LIVE
+  {
+    DeadUpperTransfer top{};
+    top.CompletionId = 40U;
+    top.AfterDrawSubmissionId = 31U;
+    top.Input = Range(kTopColor, kFbBytes);
+    top.Output = Range(kTopDisplay, kFbBytes);
+    top.IsTop = true;
+    top.IsUpperLcd = true;
+    transfers.push_back(top); // [3] Top LCD -> LIVE
+  }
+
+  DeadUpperSkipPlan plan;
+  PlanDeadUpperTargetSkip(draws, {}, transfers, kTopColor, false, plan);
+  CHECK(plan.Active);
+  CHECK(plan.SkippedDraws == 4U && plan.SkipDraw[0] == 1U &&
+        plan.SkipDraw[1] == 1U && plan.SkipDraw[2] == 1U &&
+        plan.SkipDraw[3] == 1U && plan.SkipDraw[4] == 0U &&
+        plan.SkipDraw[5] == 0U);
+  CHECK(plan.SkippedTransfers == 2U && plan.SkipTransfer[0] == 1U &&
+        plan.SkipTransfer[1] == 1U && plan.SkipTransfer[2] == 0U &&
+        plan.SkipTransfer[3] == 0U);
+}
+
+void TestDeadUpperSkipSingleTargetNegativeAndEdgeCases() {
+  constexpr uint32_t kFbBytes = 240U * 400U * 4U;
+  constexpr uint32_t kCopyOut = 0x18500000U;
+
+  auto makeDraw = [&](uint64_t sub, bool readsDepth, bool writesDepth) {
+    DeadUpperDraw d{};
+    d.SubmissionId = sub;
+    d.FramebufferWidth = 240U;
+    d.FramebufferHeight = 400U;
+    d.Color = Range(kTopColor, kFbBytes);
+    d.Depth = Range(kTopDepth, kFbBytes);
+    d.ReadsDepth = readsDepth;
+    d.WritesDepth = writesDepth;
+    return d;
+  };
+  auto makeTop = [&](uint64_t cid, uint64_t afterSub) {
+    DeadUpperTransfer top{};
+    top.CompletionId = cid;
+    top.AfterDrawSubmissionId = afterSub;
+    top.Input = Range(kTopColor, kFbBytes);
+    top.Output = Range(kTopDisplay, kFbBytes);
+    top.IsTop = true;
+    top.IsUpperLcd = true;
+    return top;
+  };
+
+  // (a) Normal single-target 1-epoch frame (leading clear fill or leading clear
+  // quad): fast path returns inactive with zero skips.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {10U, Range(kTopDepth, kFbBytes)},
+    };
+    std::vector<DeadUpperDraw> draws = {makeDraw(10U, true, true),
+                                        makeDraw(11U, true, true)};
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 11U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U && plan.SkippedFills == 0U);
+
+    // Leading clear quad as first draw of a 1-epoch frame also stays on fast path.
+    draws[0].IsFullColorOverwrite = true;
+    draws[0].IsFullDepthOverwrite = true;
+    draws[0].ReadsDepth = false;
+    PlanDeadUpperTargetSkip(draws, {}, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U);
+  }
+
+  // (b) Partial MemoryFill between Pass 1 & Pass 2 does NOT split epoch.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {20U, Range(kTopColor, kFbBytes / 2U)},
+        {20U, Range(kTopDepth, kFbBytes)},
+    };
+    std::vector<DeadUpperDraw> draws = {makeDraw(10U, true, true),
+                                        makeDraw(20U, true, true)};
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U);
+  }
+
+  // (c) Pass 2 samples Pass 1 color via plain texture: Pass 1 MUST NOT be pruned.
+  {
+    std::vector<DeadUpperDraw> draws = {makeDraw(10U, false, false),
+                                        makeDraw(20U, false, false)};
+    draws[1].IsFullColorOverwrite = true;
+    draws[1].Textures[0] = Range(kTopColor, kFbBytes);
+    draws[1].PlainTextureMask = 1U;
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, {}, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U);
+  }
+
+  // (d) Pass 2 samples Pass 1 output via raw copy + CopyRef: Pass 1 preserved.
+  {
+    std::vector<DeadUpperDraw> draws = {makeDraw(10U, false, false),
+                                        makeDraw(20U, false, false)};
+    draws[1].IsFullColorOverwrite = true;
+    draws[1].Textures[0] = Range(kCopyOut, kFbBytes);
+    draws[1].CopyRefIds[0] = 55U;
+    draws[1].CopyRefCount = 1U;
+    DeadUpperTransfer copy{};
+    copy.CompletionId = 55U;
+    copy.AfterDrawSubmissionId = 10U;
+    copy.Input = Range(kTopColor, kFbBytes);
+    copy.Output = Range(kCopyOut, kFbBytes);
+    copy.IsRawCopy = true;
+    std::vector<DeadUpperTransfer> transfers = {copy, makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, {}, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U && plan.SkippedTransfers == 0U);
+  }
+
+  // (e) Pass 2 overwrites color WITHOUT clearing depth: Pass 1 depth-writing
+  // draw MUST stay live both when Pass 2 reads depth and for cross-frame depth
+  // persistence when Pass 2 does not read depth.
+  for (const bool pass2ReadsDepth : {true, false}) {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {10U, Range(kTopDepth, kFbBytes)},
+        {20U, Range(kTopColor, kFbBytes)},
+    };
+    std::vector<DeadUpperDraw> draws = {
+        makeDraw(10U, false, true),
+        makeDraw(20U, pass2ReadsDepth, false),
+    };
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(plan.SkipDraw[0] == 0U && plan.SkipDraw[1] == 0U);
+    CHECK(plan.SkipFill[0] == 0U && plan.SkipFill[1] == 0U &&
+          plan.SkipFill[2] == 0U);
+  }
+
+  // (f) Trailing epoch AFTER TopTransfer is kept live (cross-sample safety),
+  // while an earlier overwritten epoch BEFORE TopTransfer is still pruned.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)}, // [0] Pass 1 -> DEAD
+        {10U, Range(kTopDepth, kFbBytes)}, // [1] Pass 1 -> DEAD
+        {20U, Range(kTopColor, kFbBytes)}, // [2] Pass 2 (presented) -> LIVE
+        {20U, Range(kTopDepth, kFbBytes)}, // [3] Pass 2 (presented) -> LIVE
+        {30U, Range(kTopColor, kFbBytes)}, // [4] Trailing next-frame start -> LIVE
+        {30U, Range(kTopDepth, kFbBytes)}, // [5] Trailing next-frame start -> LIVE
+    };
+    std::vector<DeadUpperDraw> draws = {
+        makeDraw(10U, true, true), // [0] Pass 1 -> DEAD
+        makeDraw(20U, true, true), // [1] Pass 2 -> LIVE (read by TopTransfer)
+        makeDraw(30U, true, true), // [2] Trailing next-frame start -> LIVE
+    };
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(plan.Active);
+    CHECK(plan.SkippedDraws == 1U && plan.SkipDraw[0] == 1U &&
+          plan.SkipDraw[1] == 0U && plan.SkipDraw[2] == 0U);
+    CHECK(plan.SkippedFills == 2U && plan.SkipFill[0] == 1U &&
+          plan.SkipFill[1] == 1U && plan.SkipFill[2] == 0U &&
+          plan.SkipFill[3] == 0U && plan.SkipFill[4] == 0U &&
+          plan.SkipFill[5] == 0U);
+  }
+
+  // (g) One-shot non-LCD copy in Pass 1 whose output is NOT overwritten in Pass 2
+  // must preserve the copy and its Pass 1 producer epoch.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {10U, Range(kTopDepth, kFbBytes)},
+        {20U, Range(kTopColor, kFbBytes)},
+        {20U, Range(kTopDepth, kFbBytes)},
+    };
+    std::vector<DeadUpperDraw> draws = {
+        makeDraw(10U, false, true),
+        makeDraw(20U, false, true),
+    };
+    DeadUpperTransfer uniqueSnap{};
+    uniqueSnap.CompletionId = 77U;
+    uniqueSnap.AfterDrawSubmissionId = 10U;
+    uniqueSnap.Input = Range(kTopColor, kFbBytes);
+    uniqueSnap.Output = Range(kCopyOut, kFbBytes);
+    uniqueSnap.IsRawCopy = true;
+    std::vector<DeadUpperTransfer> transfers = {uniqueSnap, makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(!plan.Active && plan.SkippedDraws == 0U && plan.SkippedTransfers == 0U);
+  }
+
+  // (h) Pass 1 MemoryFill depth clear followed by Pass 2 live fullscreen
+  // depth-overwrite quad: Pass 1 draws + both fills pruned; Pass 2 kept.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {10U, Range(kTopDepth, kFbBytes)},
+    };
+    DeadUpperDraw clearQuad = makeDraw(20U, false, true);
+    clearQuad.IsFullColorOverwrite = true;
+    clearQuad.IsFullDepthOverwrite = true;
+    std::vector<DeadUpperDraw> draws = {
+        makeDraw(10U, true, true), // [0] Pass 1 -> DEAD
+        clearQuad,                 // [1] Pass 2 clear quad -> LIVE
+        makeDraw(21U, true, true), // [2] Pass 2 scene -> LIVE
+    };
+    std::vector<DeadUpperTransfer> transfers = {makeTop(100U, 21U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(plan.Active);
+    CHECK(plan.SkippedDraws == 1U && plan.SkipDraw[0] == 1U &&
+          plan.SkipDraw[1] == 0U && plan.SkipDraw[2] == 0U);
+    CHECK(plan.SkippedFills == 2U && plan.SkipFill[0] == 1U &&
+          plan.SkipFill[1] == 1U);
+  }
+
+  // (i) Superseded earlier primary upper LCD transfer from Pass 1 alongside
+  // Pass 2 TopTransfer: Pass 1 draws + Pass 1 LCD transfer pruned.
+  {
+    std::vector<DeadUpperFill> fills = {
+        {10U, Range(kTopColor, kFbBytes)},
+        {10U, Range(kTopDepth, kFbBytes)},
+        {20U, Range(kTopColor, kFbBytes)},
+        {20U, Range(kTopDepth, kFbBytes)},
+    };
+    std::vector<DeadUpperDraw> draws = {
+        makeDraw(10U, true, true),
+        makeDraw(20U, true, true),
+    };
+    DeadUpperTransfer oldTop{};
+    oldTop.CompletionId = 90U;
+    oldTop.AfterDrawSubmissionId = 10U;
+    oldTop.Input = Range(kTopColor, kFbBytes);
+    oldTop.Output = Range(kTopDisplay + 0x80000U, kFbBytes);
+    oldTop.IsTop = false;
+    oldTop.IsUpperLcd = true;
+    std::vector<DeadUpperTransfer> transfers = {oldTop, makeTop(100U, 20U)};
+    DeadUpperSkipPlan plan;
+    PlanDeadUpperTargetSkip(draws, fills, transfers, kTopColor, false, plan);
+    CHECK(plan.Active);
+    CHECK(plan.SkippedDraws == 1U && plan.SkipDraw[0] == 1U &&
+          plan.SkipDraw[1] == 0U);
+    CHECK(plan.SkippedTransfers == 1U && plan.SkipTransfer[0] == 1U &&
+          plan.SkipTransfer[1] == 0U);
+    CHECK(plan.SkippedFills == 2U && plan.SkipFill[0] == 1U &&
+          plan.SkipFill[1] == 1U && plan.SkipFill[2] == 0U &&
+          plan.SkipFill[3] == 0U);
+  }
+}
+
 void TestOrderedSharedTargetTrailingBottomPassSkipped() {
   // Shared color + depth framebuffer (typical 6 MiB VRAM layout):
   //   Fill 0 (sub 10): clear top color + depth
@@ -1170,6 +1528,9 @@ int main() {
   TestDeadUpperSkipKeepsPrimaryDoubleBufferedTopAndLiftedHud();
   TestDeadUpperSkipPrunesCrossSampleOrphanCopyReference();
   TestDeadUpperSkipPrunesPostBounceEye2AndNonRawTransfers();
+  TestDeadUpperSkipSingleTargetTwoEpochMemoryFill();
+  TestDeadUpperSkipSingleTargetThreeEpochClearQuads();
+  TestDeadUpperSkipSingleTargetNegativeAndEdgeCases();
   if (gFailures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", gFailures);
     return 1;
