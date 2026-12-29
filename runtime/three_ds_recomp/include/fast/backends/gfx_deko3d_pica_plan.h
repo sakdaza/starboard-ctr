@@ -5615,6 +5615,18 @@ constexpr void PicaTargetMsaaNoteRawCopy1x(PicaTargetMsaaState& state) noexcept 
            presentedSinceLastRearm;
 }
 
+// Re-arm predicate for 1x (non-MSAA) primary top-screen targets when a second
+// guest frame begins drawing 3D inside the same host frame after a prior
+// primary top-screen display transfer already settled its post-pass (titles
+// that never issue colour/depth MemoryFills or clears, so catch-up steps
+// otherwise skip SMAA/GI/bloom/grade and flash raw 3D for one frame).
+[[nodiscard]] constexpr bool PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+    bool secondaryLowerScreen, bool fxaaAppliedSinceClear,
+    bool presentedSinceLastRearm, bool framePostPassActive) noexcept {
+    return !secondaryLowerScreen && fxaaAppliedSinceClear &&
+           presentedSinceLastRearm && framePostPassActive;
+}
+
 [[nodiscard]] constexpr bool PicaTargetMsaaTryRearmOnDepthClear(
     PicaTargetMsaaState& state, bool secondaryLowerScreen = false) noexcept {
     if (!PicaTargetMsaaShouldRearmOnDepthClear(

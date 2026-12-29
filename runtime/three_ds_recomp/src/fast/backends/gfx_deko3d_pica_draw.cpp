@@ -2035,12 +2035,16 @@ bool GfxRenderingAPIDeko3d::SubmitPicaDraw(const GfxNativePicaDrawView& draw, st
         target->MsaaSamples, target->MsaaMemory != nullptr,
         target->MsaaActive || target->MsaaPendingActivation,
         target->SecondaryLowerScreen, target->RawCopy1xPending, target->PresentedSinceLastRearm);
+    const bool canRearm1xPostTransfer = Deko3d::PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+        target->SecondaryLowerScreen, target->FxaaAppliedSinceClear,
+        target->PresentedSinceLastRearm, FramePostPassActive());
     const bool needFxaaClass = Deko3d::PicaDrawNeedsFxaaClass(
         target->SecondaryLowerScreen, draw.DepthOnly, draw.ColorWriteMask,
         target->Extent.Width, target->Extent.Height, target->Extent.Wide,
         target->Saw3dDrawSinceClear, target->FxaaAppliedSinceClear,
         FramePostPassActive(),
-        target->MsaaActive || target->MsaaPendingActivation || canRearmMsaaPostTransfer);
+        target->MsaaActive || target->MsaaPendingActivation ||
+            canRearmMsaaPostTransfer || canRearm1xPostTransfer);
     bool is2dUi = false;
     const size_t fragmentUsedBytes =
         uberPlan.DisableFragmentUniformTrim ? PicaGlUniformTrim::kAll : program.FragmentUsedBytes;
@@ -2309,7 +2313,10 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
                 target.MsaaSamples, target.MsaaMemory != nullptr,
                 target.MsaaActive || target.MsaaPendingActivation,
                 target.SecondaryLowerScreen, target.RawCopy1xPending,
-                target.PresentedSinceLastRearm)) {
+                target.PresentedSinceLastRearm) ||
+            Deko3d::PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                target.SecondaryLowerScreen, target.FxaaAppliedSinceClear,
+                target.PresentedSinceLastRearm, FramePostPassActive())) {
             Deko3d::RearmPicaTargetPostPass(target);
         }
         if (Deko3d::PicaTargetMsaaShouldActivateOnDraw(target.MsaaSamples, target.MsaaMemory != nullptr,
@@ -2322,11 +2329,14 @@ bool GfxRenderingAPIDeko3d::RecordPicaDraw(const GfxNativePicaDrawView& draw, co
         const bool is3dWorld = Deko3d::IsPica3dWorldDrawForFxaa(draw, is2dUi, anyCopyReference);
         if (is3dWorld) {
             if (primaryTopViewport &&
-                Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
-                    target.MsaaSamples, target.MsaaMemory != nullptr,
-                    target.MsaaActive || target.MsaaPendingActivation,
-                    target.SecondaryLowerScreen, target.RawCopy1xPending,
-                    target.PresentedSinceLastRearm)) {
+                (Deko3d::PicaTargetMsaaShouldRearmOnPostTransfer3dDraw(
+                     target.MsaaSamples, target.MsaaMemory != nullptr,
+                     target.MsaaActive || target.MsaaPendingActivation,
+                     target.SecondaryLowerScreen, target.RawCopy1xPending,
+                     target.PresentedSinceLastRearm) ||
+                 Deko3d::PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                     target.SecondaryLowerScreen, target.FxaaAppliedSinceClear,
+                     target.PresentedSinceLastRearm, FramePostPassActive()))) {
                 Deko3d::RearmPicaTargetPostPass(target);
             }
             if (Deko3d::PicaTargetMsaaShouldActivateOnDraw(target.MsaaSamples, target.MsaaMemory != nullptr,

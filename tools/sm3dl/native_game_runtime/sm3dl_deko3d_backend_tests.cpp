@@ -9937,6 +9937,28 @@ int main() {
             Require(ring.size() == kPicaFloatLutSoftCap && createdImages == kPicaFloatLutSoftCap &&
                         recycledImages > 800U && staticEvictions == 0U,
                     "Wave 25D: 1,800-frame animated FloatLut simulation must cap creations at softCap with 0 static evictions");
+
+            // 4) Wave 25E: 1x (handheld) primary top-screen targets without clears must re-arm
+            //    their post-pass when a second guest frame draws 3D in the same host frame after
+            //    a prior primary top-screen transfer already settled FxaaAppliedSinceClear.
+            Require(PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                        /*secondaryLowerScreen=*/false, /*fxaaAppliedSinceClear=*/true,
+                        /*presentedSinceLastRearm=*/true, /*framePostPassActive=*/true),
+                    "Wave 25E: 1x post-transfer 3D draw must re-arm post-pass on catch-up guest step");
+            Require(!PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                        /*secondaryLowerScreen=*/true, true, true, true) &&
+                        !PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                            false, /*fxaaAppliedSinceClear=*/false, true, true) &&
+                        !PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                            false, true, /*presentedSinceLastRearm=*/false, true) &&
+                        !PicaTargetPostPassShouldRearmOnPostTransfer3dDraw(
+                            false, true, true, /*framePostPassActive=*/false),
+                    "Wave 25E: 1x post-transfer re-arm must stay off for lower screens, pre-transfer draws, or disabled post");
+            Require(PicaDrawNeedsFxaaClass(
+                        /*secondaryLowerScreen=*/false, /*depthOnly=*/false, /*colorMask=*/0xFU,
+                        720U, 1280U, /*wide=*/true, /*saw3d=*/true, /*fxaaApplied=*/true,
+                        /*framePostActive=*/true, /*canRearmPostTransfer=*/true),
+                    "Wave 25E: PicaDrawNeedsFxaaClass stays armed for catch-up 3D draw after transfer");
           }
         }
       }
